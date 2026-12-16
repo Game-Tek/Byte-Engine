@@ -66,8 +66,8 @@ mod tests {
 
 	use super::sample_loading::{AudioLoadCompletion, AudioLoadSource, AudioLoaderCommand, AudioSampleLoaderClient};
 	use super::{
-		AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleCacheKey, AudioSampleLayout, AudioSampleLease,
-		AudioSampleLeaseId, AudioSamplePool, AudioSamplePoolConfig, AudioSampleReleaseQueue, decode_into,
+		AUDIO_SAMPLE_RELEASE_CAPACITY, AudioSampleCacheKey, AudioSampleLayout, AudioSampleLease, AudioSampleLeaseId,
+		AudioSamplePool, AudioSamplePoolConfig, AudioSampleReleaseQueue, decode_into,
 	};
 	use crate::{
 		audio::graph::{

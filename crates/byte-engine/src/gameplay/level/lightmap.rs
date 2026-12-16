@@ -5,11 +5,11 @@ use resource_management::{
 	asset::handler::LoadErrors,
 	processing::processors::{ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding},
 	resources::{
-		image::Image,
 		geometry::level::Level,
 		geometry::lightmap::LightmapModel,
-		shading::material::{Shader, ValueModel, Variant, VariantModel},
 		geometry::mesh::{Mesh, MeshModel},
+		image::Image,
+		shading::material::{Shader, ValueModel, Variant, VariantModel},
 		shading::pipeline::Pipeline,
 	},
 	types::Gamma,
@@ -232,7 +232,6 @@ impl AssetHandler for LightmapAssetHandler {
 	}
 }
 
-
 /// Loads the payload of the baked level `id`, which `level` refers to, or returns the most likely cause of why it can't.
 pub(crate) async fn load_level(mut level: Reference<Level>, id: &str) -> Result<(Level, Vec<u8>), String> {
 	let payload = level
@@ -355,8 +354,7 @@ mod tests {
 	fn a_level_yields_its_meshes_lights_and_lightmap_holder_by_spawn_index() {
 		let (level, payload, _) = bake_level(LEVEL.as_bytes()).expect("the test level should bake");
 
-		let scene =
-			collect_level("arena.lightmap.bead", level, payload).expect("the level should be collected");
+		let scene = collect_level("arena.lightmap.bead", level, payload).expect("the level should be collected");
 
 		assert_eq!(scene.holder, 3);
 		assert_eq!(scene.lights.len(), 1);

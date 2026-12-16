@@ -370,7 +370,9 @@ impl DefaultAudioSystem {
 		let played = output.play(|streams| match streams {
 			Streams::MonoFloat32(buffer) => mixer.mix(buffer.as_chunks_mut::<1>().0),
 			Streams::FivePointOneFloat32(buffer) => mixer.mix(buffer),
-			Streams::StereoFloat32(buffer) => write_mixed(buffer, mix_buffer, |mix| mixer.mix(mix), |[left, right]| (left, right)),
+			Streams::StereoFloat32(buffer) => {
+				write_mixed(buffer, mix_buffer, |mix| mixer.mix(mix), |[left, right]| (left, right))
+			}
 			Streams::Mono16Bit(buffer) => write_mixed(buffer, mix_buffer, |mix| mixer.mix(mix), |[sample]| to_i16(sample)),
 			Streams::Stereo16Bit(buffer) => write_mixed(
 				buffer,
@@ -1831,7 +1833,13 @@ mod tests {
 
 		// Processed stereo averages its planar runs the same way.
 		let placement = point([0.0, 0.0, 2.0]);
-		let mut processed = one_shot(ChannelLayout::Stereo, placement, 2, &stereo(1, 1.0, 0.0), [AudioProcessor::Gain(1.0)]);
+		let mut processed = one_shot(
+			ChannelLayout::Stereo,
+			placement,
+			2,
+			&stereo(1, 1.0, 0.0),
+			[AudioProcessor::Gain(1.0)],
+		);
 
 		assert_samples_close(render_frames::<2>(&mut processed, 1).as_flattened(), &[gain, gain]);
 	}

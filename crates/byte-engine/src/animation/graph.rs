@@ -1524,8 +1524,8 @@ use std::{
 	},
 };
 
-pub use layer::{AnimationLayerId, AnimationLayerRequest, BoneMask, LayerBlend, PoseSpace};
 use layer::{AnimationLayerData, LayerPose, ResolvedPoseLayer, apply_pose_layer, resolve_pose_layer};
+pub use layer::{AnimationLayerId, AnimationLayerRequest, BoneMask, LayerBlend, PoseSpace};
 use math::{AffineMatrix, Vector};
 pub use motion::{
 	AnimationBlend, AnimationMotion, AnimationRequest, LinearGraphState, LinearStateId, MatchedGraphState, MatchedStateId,

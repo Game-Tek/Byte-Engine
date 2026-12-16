@@ -289,11 +289,7 @@ impl SequenceSystem {
 		let source = &sequence.sequence;
 		let registered = Registered {
 			timing: Timing::of(source),
-			payloads: source
-				.tracks
-				.iter()
-				.map(|track| parse(&track.payload))
-				.collect(),
+			payloads: source.tracks.iter().map(|track| parse(&track.payload)).collect(),
 			overrides: sequence
 				.setups
 				.iter()

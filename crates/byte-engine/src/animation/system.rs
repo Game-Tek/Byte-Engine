@@ -15,16 +15,16 @@ use crate::{
 	animation::{
 		AnimationEventId, AnimationSequence, RootMotionDelta,
 		graph::{
-			AnimationGraph, AnimationGraphPlayer, AnimationLayerRequest, AnimationPool, AnimationRequest,
-			AnimationStateId, RootMotionSettings,
+			AnimationGraph, AnimationGraphPlayer, AnimationLayerRequest, AnimationPool, AnimationRequest, AnimationStateId,
+			RootMotionSettings,
 		},
 		sequenced::SequencedPose,
 	},
 	core::{
 		execution::alley::Alley,
-		messaging::channel::{Channel, DefaultChannel},
 		factory::CreateMessage,
 		handle::Handle,
+		messaging::channel::{Channel, DefaultChannel},
 		messaging::listener::{DefaultListener, Listener},
 		messaging::message::{DeleteMessage, Message},
 		messaging::message_bus::MessageScope,
@@ -694,10 +694,7 @@ mod tests {
 			root_displacement: None,
 			events: events
 				.iter()
-				.map(|&(name, time)| ClipEvent {
-					name: name.into(),
-					time,
-				})
+				.map(|&(name, time)| ClipEvent { name: name.into(), time })
 				.collect(),
 		})
 	}
@@ -775,11 +772,18 @@ mod tests {
 			fired.extend(rig.step(0.1));
 		}
 		assert_eq!(names(&fired, &steps)[..5], ["start", "left", "right", "start", "left"]);
-		assert!(fired.iter().all(|event| event.handle() == rig.entity && event.state() == walk.id()));
+		assert!(
+			fired
+				.iter()
+				.all(|event| event.handle() == rig.entity && event.state() == walk.id())
+		);
 		assert!(fired.iter().all(|event| event.weight() == 1.0));
 
 		// One step across two whole cycles fires each event twice, and one across three stops at the step's limit.
-		assert_eq!(names(&rig.step(2.0), &steps), ["right", "start", "left", "right", "start", "left"]);
+		assert_eq!(
+			names(&rig.step(2.0), &steps),
+			["right", "start", "left", "right", "start", "left"]
+		);
 		assert_eq!(rig.step(3.0).len(), crate::animation::event::EVENTS_PER_STEP);
 	}
 
@@ -1168,7 +1172,9 @@ mod tests {
 		math::assert_float_eq!(root_x(&mut rig, 0.1), 1.0);
 
 		// The sender owns the time, so it can go backward, and the weight blends over the graph.
-		rig.scope.set(AnimationSequence::At { time: 0.25, weight: 0.5 }).on(rig.entity);
+		rig.scope
+			.set(AnimationSequence::At { time: 0.25, weight: 0.5 })
+			.on(rig.entity);
 		math::assert_float_eq!(root_x(&mut rig, 0.1), 0.25);
 
 		rig.scope.set(AnimationSequence::Release).on(rig.entity);

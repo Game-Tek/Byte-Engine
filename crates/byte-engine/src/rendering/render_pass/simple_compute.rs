@@ -1,6 +1,8 @@
 //! Reusable construction for BESL compute render passes that bind their resources by name.
 
-use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
+use ghi::submission::command_buffer::{
+	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+};
 use utils::Extent;
 
 use super::{RenderPassReturn, allocate_render_command};

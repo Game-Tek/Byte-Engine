@@ -157,12 +157,7 @@ pub(crate) struct VirtualShadowLevels {
 impl VirtualShadowLevels {
 	/// Returns a conservative orthographic view covering every shadow caster that can land on a page marked by
 	/// `camera_view` within `shadow_distance` meters.
-	pub(crate) fn caster_view(
-		&self,
-		camera_view: View,
-		settings: VirtualShadowSettings,
-		shadow_distance: f32,
-	) -> Option<View> {
+	pub(crate) fn caster_view(&self, camera_view: View, settings: VirtualShadowSettings, shadow_distance: f32) -> Option<View> {
 		let receiver_view = if camera_view.y_fov() > math::Degrees::new(0.0) {
 			let far = camera_view.far().min(shadow_distance);
 			// A NaN range leaves nothing to shadow either.

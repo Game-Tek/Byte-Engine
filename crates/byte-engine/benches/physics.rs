@@ -25,13 +25,15 @@
 use byte_engine::{
 	core::{
 		execution::alley::Alley,
-		messaging::channel::{Channel as _, DefaultChannel},
 		factory::Factory,
+		messaging::channel::{Channel as _, DefaultChannel},
 		messaging::listener::{DefaultListener, Listener as _},
 		messaging::message::DeleteMessage,
 		messaging::message_bus::{MessageBus, MessageBusConfig},
 	},
-	simulation::physics::{Body, BodyTypes, Constraint, ConvexHull, DynabitWorld, LocalSpace, RayQuery, Shapes, build_convex_hull},
+	simulation::physics::{
+		Body, BodyTypes, Constraint, ConvexHull, DynabitWorld, LocalSpace, RayQuery, Shapes, build_convex_hull,
+	},
 	simulation::space::transform::{Transform, TransformationUpdate},
 	simulation::time::MediaTime,
 	simulation::time::Time,

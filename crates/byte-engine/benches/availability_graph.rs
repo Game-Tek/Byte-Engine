@@ -31,9 +31,7 @@ fn readiness_fixture(object_count: usize) -> (ResourceReadiness, Vec<RenderableM
 	let mut readiness = ResourceReadiness::new(TEXTURE_CAPACITY, MATERIAL_CAPACITY);
 	readiness.set_texture_ready(0, true);
 	readiness.set_material(0, [0], true);
-	let objects = (0..object_count)
-		.map(|_| readiness.add_renderable([0]).unwrap())
-		.collect();
+	let objects = (0..object_count).map(|_| readiness.add_renderable([0]).unwrap()).collect();
 	(readiness, objects)
 }
 
@@ -137,7 +135,7 @@ fn graph_batch_teardown(bencher: Bencher, object_count: usize) {
 	bencher
 		.counter(ItemsCount::new(object_count))
 		.with_inputs(|| {
-			let (graph, _, _) = graph_fixture(object_count);
+			let (graph, ..) = graph_fixture(object_count);
 			graph
 		})
 		.bench_local_values(|mut graph| {

@@ -25,6 +25,7 @@ use crate::{
 		speaker::Speaker,
 		voice::{VOICE_CAPACITY, Voice},
 	},
+	configuration::constants::right,
 	core::{
 		factory::CreateMessage,
 		handle::Handle,
@@ -34,7 +35,6 @@ use crate::{
 			message_bus::MessageScope,
 		},
 	},
-	configuration::constants::right,
 	rendering::scene::shown_transforms::ShownTransforms,
 	simulation::space::transform::Transform,
 };
@@ -56,8 +56,14 @@ pub(crate) enum AudioCommand {
 	},
 	Stop(Voice),
 	/// Moves a positioned voice: to a position in its microphone's space, or silent when its scene has none.
-	Place { voice: Voice, placement: Placement },
-	ChannelVolume { channel: u8, volume: f32 },
+	Place {
+		voice: Voice,
+		placement: Placement,
+	},
+	ChannelVolume {
+		channel: u8,
+		volume: f32,
+	},
 	/// Plays on the output device with this identifier, or follows the system default output when `None`.
 	OutputDevice(Option<String>),
 }
@@ -109,13 +115,22 @@ impl Ear {
 		};
 		let orientation = transform.get_orientation();
 		// The microphone in the cuboid's own axes, where its faces are half its scale from the center on each axis.
-		let local = orientation.inverse().rotate_vector(position - transform.get_position()).to_array();
+		let local = orientation
+			.inverse()
+			.rotate_vector(position - transform.get_position())
+			.to_array();
 		let half = (transform.scale() * 0.5).to_array();
 		let outside = std::array::from_fn::<f32, 3, _>(|axis| (local[axis].abs() - half[axis]).max(0.0));
 		let distance = <Vector>::from_array(outside).length();
 		// Linear from 1 at the surface to 0 at the fade distance; a zero fade cuts the sound at the surface.
-		let gain = if distance == 0.0 { 1.0 } else { (1.0 - distance / volume.fade).max(0.0) };
-		let [x, _, z] = inverse.rotate_vector(orientation.rotate_vector(-<Vector>::from(right()))).to_array();
+		let gain = if distance == 0.0 {
+			1.0
+		} else {
+			(1.0 - distance / volume.fade).max(0.0)
+		};
+		let [x, _, z] = inverse
+			.rotate_vector(orientation.rotate_vector(-<Vector>::from(right())))
+			.to_array();
 		let horizontal = x.hypot(z);
 		// A side axis along the microphone's vertical axis is heard to its left and right.
 		let left = if horizontal < 1e-4 {
@@ -317,7 +332,14 @@ impl AudioRouter {
 				let handle = message.handle();
 				let asset = message.into_data();
 				let channel = self.channel_route(asset.channel).index.unwrap_or(MASTER_CHANNEL);
-				self.spawn(handle, asset.speaker, scene, AudioLoadSource::Asset(asset.id), channel, transforms);
+				self.spawn(
+					handle,
+					asset.speaker,
+					scene,
+					AudioLoadSource::Asset(asset.id),
+					channel,
+					transforms,
+				);
 			}
 			// Deletions come after spawns, so a playback spawned and deleted in one tick stops.
 			while let Some(message) = self.scenes[scene].deletions.read() {
@@ -459,7 +481,9 @@ impl AudioRouter {
 			}
 			self.channel_routes.insert(name.clone(), ChannelRoute { index, volume: 1.0 });
 		}
-		self.channel_routes.get_mut(name.as_ref()).expect("The route was just inserted.")
+		self.channel_routes
+			.get_mut(name.as_ref())
+			.expect("The route was just inserted.")
 	}
 }
 
@@ -589,7 +613,8 @@ mod tests {
 		let mut rig = Rig::new();
 		rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 0.0));
 		let character = rig.world.create(Speaker::new()).with(at(0.0, 0.0, 3.0)).handle();
-		rig.world.create(AudioGraphAsset::new("sfx/step.audiograph").through(character));
+		rig.world
+			.create(AudioGraphAsset::new("sfx/step.audiograph").through(character));
 
 		// It starts where the speaker stands, with no transform of its own.
 		let [Placement::At { distance: start, .. }] = placements(&rig.tick())[..] else {
@@ -630,7 +655,8 @@ mod tests {
 		let mut rig = Rig::new();
 		rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 0.0));
 		let not_a_speaker = rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 3.0)).handle();
-		rig.world.create(AudioGraphAsset::new("sfx/step.audiograph").through(not_a_speaker));
+		rig.world
+			.create(AudioGraphAsset::new("sfx/step.audiograph").through(not_a_speaker));
 
 		assert_eq!(placements(&rig.tick()), [Placement::NonDiegetic]);
 	}
@@ -654,7 +680,11 @@ mod tests {
 		let microphone = rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 0.0)).handle();
 		rig.world
 			.create(AudioGraphAsset::new("sfx/forest.audiograph"))
-			.with(Transform::new(Point::new(0.0, 0.0, 0.0), Scale::new(10.0, 10.0, 10.0), Orientation::default()))
+			.with(Transform::new(
+				Point::new(0.0, 0.0, 0.0),
+				Scale::new(10.0, 10.0, 10.0),
+				Orientation::default(),
+			))
 			.with(SoundVolume::cuboid().fade(4.0));
 
 		// Inside, facing the volume's +Z, its left side is the microphone's left.

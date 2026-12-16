@@ -32,14 +32,11 @@ pub(crate) mod shadows;
 #[cfg(test)]
 mod tests;
 
-pub use materials::features::{
-	CORTAO_ENABLED_PARAMETER, CommonShaderGenerator, GTAO_ENABLED_PARAMETER, MATERIAL_EVALUATION_PARAMETER,
-	MaterialEvaluationMode, PROBE_GI_ENABLED_PARAMETER, RENDER_PARAMETERS, SURFEL_GI_ENABLED_PARAMETER, VisibilityFeatures,
-};
 pub use geometry::GeometryCapacity;
 pub(crate) use geometry::GeometryHandles;
-pub(crate) use render_pass::VELOCITY_TARGET;
 pub(crate) use loader::spawn as spawn_loader;
+#[doc(hidden)]
+pub use manager::readiness::{RenderableMaterials, ResourceReadiness};
 pub use manager::{
 	DIRECTIONAL_SHADOW_DISTANCE_PARAMETER, DIRECTIONAL_SHADOW_FITTING_PARAMETER, DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER,
 	DIRECTIONAL_SHADOW_SPLIT_BLEND_PARAMETER, DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER, GEOMETRY_CAPACITY_PARAMETER_PREFIX,
@@ -48,8 +45,11 @@ pub use manager::{
 	SURFEL_RAY_BUDGET_PARAMETER, VIRTUAL_SHADOW_LEVEL_BIAS_PARAMETER, VIRTUAL_SHADOW_LEVEL_SIZE_PARAMETER,
 	VIRTUAL_SHADOW_POOL_PAGES_PARAMETER, VisibilityPipelineManager, VisibilityPipelineSettings,
 };
-pub use scene::InstanceCapacity;
-#[doc(hidden)]
-pub use manager::readiness::{RenderableMaterials, ResourceReadiness};
+pub use materials::features::{
+	CORTAO_ENABLED_PARAMETER, CommonShaderGenerator, GTAO_ENABLED_PARAMETER, MATERIAL_EVALUATION_PARAMETER,
+	MaterialEvaluationMode, PROBE_GI_ENABLED_PARAMETER, RENDER_PARAMETERS, SURFEL_GI_ENABLED_PARAMETER, VisibilityFeatures,
+};
 pub use materials::shader_generator::VisibilityShaderGenerator;
+pub(crate) use render_pass::VELOCITY_TARGET;
+pub use scene::InstanceCapacity;
 pub use shadows::virtual_shadows::{DirectionalShadowTechnique, VirtualShadowSettings};

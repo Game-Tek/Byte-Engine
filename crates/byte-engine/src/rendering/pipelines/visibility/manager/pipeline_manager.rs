@@ -223,9 +223,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				));
 			}
 			for draw in &shadow_draws {
-				active_views.push(ViewFrustum::from_view_projection(
-					&views[draw.view as usize].view_projection,
-				));
+				active_views.push(ViewFrustum::from_view_projection(&views[draw.view as usize].view_projection));
 			}
 		}
 		if let Some((camera_view, _, levels)) = &virtual_shadow_placement
@@ -261,10 +259,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		// Skinned and displaced instances move their vertices only when visible in at least one active view. Their
 		// bounds change with them, so the virtual shadow map's pages over them are drawn again.
 		let (rewritten, moved) = self.deform_instances(frame, &active_views);
-		self.virtual_shadow_changes = range_union(
-			self.virtual_shadow_changes.clone(),
-			range_union(rewritten.clone(), moved),
-		);
+		self.virtual_shadow_changes = range_union(self.virtual_shadow_changes.clone(), range_union(rewritten.clone(), moved));
 		for stale in &mut self.stale_records {
 			*stale = range_union(stale.clone(), rewritten.clone());
 		}
@@ -563,12 +558,12 @@ impl PipelineManager for VisibilityPipelineManager {
 		);
 		// One 32-bit visibility ID per pixel, which names the drawn triangle through the frame's work items.
 		let visibility = render_pass_builder.create_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image).name("Visibility"),
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image)
+				.name("Visibility"),
 		);
 		// The transparent draw's nearest blended surface, resolved in tile memory so it never writes `Depth`.
 		let transparent_depth = render_pass_builder.create_transient_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil)
-				.name("Transparent Depth"),
+			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil).name("Transparent Depth"),
 		);
 		// The blended layer's visibility IDs, which only a frame that takes screen queries stores to `Visibility`.
 		let transparent_visibility = render_pass_builder.create_transient_render_target(

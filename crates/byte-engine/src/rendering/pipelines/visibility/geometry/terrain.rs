@@ -239,7 +239,10 @@ fn nodes(terrain: &Terrain) -> impl Iterator<Item = (usize, TerrainNodeKey)> + '
 }
 
 /// Returns the keys of one level's nodes, by row, then by column.
-fn keys(grid: &resource_management::resources::geometry::terrain::TerrainLevel, level: u32) -> impl Iterator<Item = TerrainNodeKey> {
+fn keys(
+	grid: &resource_management::resources::geometry::terrain::TerrainLevel,
+	level: u32,
+) -> impl Iterator<Item = TerrainNodeKey> {
 	let columns = grid.columns;
 	(0..grid.rows).flat_map(move |row| (0..columns).map(move |column| TerrainNodeKey { level, column, row }))
 }

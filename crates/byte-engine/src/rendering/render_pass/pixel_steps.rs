@@ -245,8 +245,9 @@ impl PixelRun {
 		let output_format = steps
 			.iter()
 			.fold(input_format, |format, (_, _, step)| step.output_format(sink, format));
-		let output = builder
-			.create_main_render_target(ghi::resources::image::Builder::new(output_format, ghi::Uses::Image).name(last.output(sink)));
+		let output = builder.create_main_render_target(
+			ghi::resources::image::Builder::new(output_format, ghi::Uses::Image).name(last.output(sink)),
+		);
 
 		let sampler = builder.context().build_sampler(ghi::resources::sampler::Builder::new());
 		// Every step's layer names its descriptors apart, so the run binds them all by name with its own.
@@ -494,10 +495,18 @@ mod tests {
 				.expect("a fusion's steps")
 				.iter()
 				.map(|step| {
-					let pipeline = step.as_str().and_then(|id| id.strip_prefix("byte_engine/")).expect("an engine pipeline id");
-					let shader = read_json(&assets.join(pipeline))["kind"]["shader"].as_str().map(str::to_string);
+					let pipeline = step
+						.as_str()
+						.and_then(|id| id.strip_prefix("byte_engine/"))
+						.expect("an engine pipeline id");
+					let shader = read_json(&assets.join(pipeline))["kind"]["shader"]
+						.as_str()
+						.map(str::to_string);
 					let shader = shader.expect("a tile step's shader id");
-					shader.strip_prefix("byte_engine/rendering/").expect("an engine shader").to_string()
+					shader
+						.strip_prefix("byte_engine/rendering/")
+						.expect("an engine shader")
+						.to_string()
 				})
 				.collect::<Vec<_>>();
 			let shaders = shaders.iter().map(String::as_str).collect::<Vec<_>>();

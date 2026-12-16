@@ -118,7 +118,10 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 			let index = if hit {
 				Node::literal_expression("0")
 			} else {
-				Node::accessor(Node::member_expression("push_constant"), Node::member_expression("camera_view"))
+				Node::accessor(
+					Node::member_expression("push_constant"),
+					Node::member_expression("camera_view"),
+				)
 			};
 			Node::accessor(views, Node::sentence(vec![index]))
 		};
@@ -417,7 +420,12 @@ fn assign_surface_channels<'a, S: Stage<'a>>(
 	let opacity = value_or_default(lowering, surface.opacity, bemx::Surface::DEFAULT_OPACITY)?;
 	let albedo = Node::call(
 		"vec4f",
-		vec![base_color.component(0), base_color.component(1), base_color.component(2), opacity.syntax],
+		vec![
+			base_color.component(0),
+			base_color.component(1),
+			base_color.component(2),
+			opacity.syntax,
+		],
 	);
 	assign(statements, lowering, "albedo", "vec4f16", albedo);
 	for (name, input, default) in [
@@ -639,12 +647,15 @@ impl<'a> Stage<'a> for ImpostorStage<'a> {
 	}
 
 	fn property(&mut self, name: &'a str, r#type: bemx::Type) -> Option<Node<'a>> {
-		let carried = IMPOSTOR_PROPERTIES.contains(&(name, r#type)) && (!self.raster || IMPOSTOR_RASTER_PROPERTIES.contains(&name));
+		let carried =
+			IMPOSTOR_PROPERTIES.contains(&(name, r#type)) && (!self.raster || IMPOSTOR_RASTER_PROPERTIES.contains(&name));
 		carried.then(|| Node::member_expression(name))
 	}
 
 	fn sample(&mut self, texture: &'a str, _: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
-		Err(LowerError::UnavailableImage { name: texture.to_string() })
+		Err(LowerError::UnavailableImage {
+			name: texture.to_string(),
+		})
 	}
 
 	fn parameter(&mut self, name: &'a str, r#type: bemx::Type) -> Result<Node<'a>, LowerError> {
@@ -699,7 +710,11 @@ pub(super) fn impostor_prologue<'a>(parameters: &[MaterialParameter], raster: bo
 			Ok(material_texture(material(), slot))
 		})
 		.collect::<Result<Vec<_>, String>>()?;
-	let mut statements = vec![Node::let_assignment("impostor_textures", "vec3u", Node::call("vec3u", textures))];
+	let mut statements = vec![Node::let_assignment(
+		"impostor_textures",
+		"vec3u",
+		Node::call("vec3u", textures),
+	)];
 	statements.extend(super::ast::parse_besl_statements(if raster {
 		super::sources::IMPOSTOR_RASTER_PROLOGUE_SOURCE
 	} else {
@@ -732,12 +747,17 @@ pub(super) fn impostor_material_body<'a>(
 			crate::online_docs_url("reference/impostors#impostor-domain")
 		));
 	}
-	let mut lowering = Lowering::new(graph, ImpostorStage { parameters, raster: false });
+	let mut lowering = Lowering::new(
+		graph,
+		ImpostorStage {
+			parameters,
+			raster: false,
+		},
+	);
 	let mut statements = Vec::with_capacity(graph.nodes().len() + 6);
 	let lowered = |error: LowerError| error.to_string();
 
-	let base_color =
-		value_or_default(&mut lowering, surface.base_color, bemx::Surface::DEFAULT_BASE_COLOR).map_err(lowered)?;
+	let base_color = value_or_default(&mut lowering, surface.base_color, bemx::Surface::DEFAULT_BASE_COLOR).map_err(lowered)?;
 	let base_color = lowering.addressable(base_color);
 	assign_surface_channels(&mut statements, &mut lowering, &surface, base_color).map_err(lowered)?;
 	if let Some(normal) = surface.normal {
@@ -756,5 +776,11 @@ pub(super) fn impostor_coverage_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
 ) -> Result<Vec<Node<'a>>, LowerError> {
-	opacity_body(graph, ImpostorStage { parameters, raster: true })
+	opacity_body(
+		graph,
+		ImpostorStage {
+			parameters,
+			raster: true,
+		},
+	)
 }

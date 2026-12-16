@@ -11,11 +11,11 @@
 use facet::{Facet, ScalarType};
 use serde_json::Value;
 
-use super::{DefaultInspector, InspectedAction};
 use super::shape::describe_json_shape;
+use super::{DefaultInspector, InspectedAction};
 use crate::core::{
-	messaging::channel::{Channel, DefaultChannel},
 	handle::Handle,
+	messaging::channel::{Channel, DefaultChannel},
 	messaging::targeted_message::TargetedMessage,
 };
 use crate::input::{self, ActionEvent, Types};
@@ -195,6 +195,8 @@ mod tests {
 	use super::*;
 	use crate::{
 		configuration::Configuration,
+		core::Creator as _,
+		core::metrics::Metrics,
 		core::{
 			factory::Factory,
 			messaging::listener::{DefaultListener, Listener},
@@ -202,16 +204,17 @@ mod tests {
 			messaging::message_bus::MessageBus,
 			messaging::message_observer::MessageObserver,
 		},
-		core::Creator as _,
 		gameplay::Name,
 		input::{Action, ActionEvent, SeatHandle, Types, Value as InputValue},
 		inspector::DefaultInspector,
-		core::metrics::Metrics,
 		simulation::space::{Transform, TransformationUpdate},
 	};
 
 	/// Creates an inspector whose transform route already has a listener.
-	fn test_inspector() -> (DefaultInspector, crate::core::messaging::listener::DefaultListener<TransformationUpdate>) {
+	fn test_inspector() -> (
+		DefaultInspector,
+		crate::core::messaging::listener::DefaultListener<TransformationUpdate>,
+	) {
 		let message_bus = MessageBus::default();
 		message_bus.observe().expect("attach test message observer");
 		let messages = message_bus.new_scope("inspector-test-world");

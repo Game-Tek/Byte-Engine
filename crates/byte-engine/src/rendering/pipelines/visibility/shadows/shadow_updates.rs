@@ -10,14 +10,13 @@
 mod diagnostics;
 #[cfg(debug_assertions)]
 pub(crate) use diagnostics::Probes;
-
 use smallvec::SmallVec;
 
+use super::super::layout::shader_data::ShaderViewData;
 use super::super::layout::{
 	CONE_SHADOW_VIEW_OFFSET, MAX_CONE_SHADOW_COUNT, MAX_DIRECTIONAL_SHADOW_COUNT, MAX_POINT_SHADOW_COUNT,
 	POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT, local_shadow_map_resolution,
 };
-use super::super::layout::shader_data::ShaderViewData;
 use super::shadow_selection::{
 	LightShadow, LocalShadowKind, ShadowLayout, ShadowLightSelection, ShadowSlot, slot_of, sun_cascade_view,
 };
@@ -68,10 +67,7 @@ pub(crate) struct UpdateCandidate {
 ///
 /// Candidates are taken by tier, then by age times importance, highest first; equal ones keep their order. Each one
 /// draws only if it fits. No candidate can borrow from future frames.
-fn schedule_updates(
-	candidates: &[UpdateCandidate],
-	budget: u64,
-) -> (SmallVec<[bool; SHADOW_MAPS_INLINE]>, u64) {
+fn schedule_updates(candidates: &[UpdateCandidate], budget: u64) -> (SmallVec<[bool; SHADOW_MAPS_INLINE]>, u64) {
 	let mut drawn = SmallVec::from_elem(false, candidates.len());
 	let priority = |candidate: &UpdateCandidate| candidate.age as f32 * candidate.importance;
 	let mut order = (0..candidates.len()).collect::<SmallVec<[usize; SHADOW_MAPS_INLINE]>>();
@@ -739,7 +735,21 @@ mod tests {
 		}
 
 		// Even the first draw must wait for enough credit.
-		assert_eq!(frames, [vec![], vec![2], vec![], vec![3], vec![], vec![2], vec![], vec![3], vec![], vec![2]]);
+		assert_eq!(
+			frames,
+			[
+				vec![],
+				vec![2],
+				vec![],
+				vec![3],
+				vec![],
+				vec![2],
+				vec![],
+				vec![3],
+				vec![],
+				vec![2]
+			]
+		);
 	}
 
 	/// Verifies the update order: earlier tiers draw before older or more important maps, age times importance orders the

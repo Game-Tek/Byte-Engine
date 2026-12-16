@@ -713,7 +713,9 @@ mod tests {
 	fn image_arrays_bind_only_arrayed_storage_images_they_fit() {
 		let mut device = ghi::debug::Device::new();
 		let image: ghi::BaseImageHandle = device
-			.build_image(ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage).copies(ghi::Copies::PerFrame))
+			.build_image(
+				ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage).copies(ghi::Copies::PerFrame),
+			)
 			.into();
 		let array = Resource::image_array("pool", &[image, image]);
 		let single = Resource::image("pool", image);
@@ -740,7 +742,9 @@ mod tests {
 	fn cube_mips_bind_only_layered_storage_images() {
 		let mut device = ghi::debug::Device::new();
 		let image: ghi::BaseImageHandle = device
-			.build_image(ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage).copies(ghi::Copies::PerFrame))
+			.build_image(
+				ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage).copies(ghi::Copies::PerFrame),
+			)
 			.into();
 		let layered = layouts(&[binding("faces", BindingKind::StorageImage { layered: true }, 0, false, true)]);
 		let flat = layouts(&[binding("faces", BindingKind::StorageImage { layered: false }, 0, false, true)]);

@@ -1084,7 +1084,8 @@ impl<C: 'static> Engine<C> {
 		// Motion is measured against the previous render only while it shows the same placement at the same size, so a
 		// layout replay, a resize, or a first render draws still.
 		let motion_allowed = placement_unchanged && damage_base.is_some();
-		contents.motion_interval = std::mem::replace(&mut self.motion_interval, crate::simulation::time::MediaTime::ZERO).as_seconds_f32();
+		contents.motion_interval =
+			std::mem::replace(&mut self.motion_interval, crate::simulation::time::MediaTime::ZERO).as_seconds_f32();
 		self.settle_motion = false;
 		let RenderContents {
 			elements,
@@ -1722,12 +1723,8 @@ struct FocusMemory {
 }
 
 /// Drains `queue` into inputs `make` addresses to `target`, the focused element; without one they are dropped.
-fn route_focused<T, E: UiInput>(
-	queue: &mut VecDeque<T>,
-	runtime: &mut Runtime,
-	target: Option<Id>,
-	make: impl Fn(Id, T) -> E,
-) where
+fn route_focused<T, E: UiInput>(queue: &mut VecDeque<T>, runtime: &mut Runtime, target: Option<Id>, make: impl Fn(Id, T) -> E)
+where
 	UiTask: runtime::Routes<E>,
 {
 	let Some(target) = target else {
@@ -2044,9 +2041,9 @@ use crate::ui::{
 	components::{curve::Curve, image::Image},
 	drag::{Drag, DragCapture, DragDrop},
 	font::TextSystem,
-	layout::intersection::{HitCurve, MouseClickAcceleration},
 	geometry::point::normalized_to_layout,
+	geometry::transform::Rotation,
+	layout::intersection::{HitCurve, MouseClickAcceleration},
 	primitive::{Events, Key, Primitives, TextEdit},
 	style::{Color, ConcreteStyle, EdgeFeather, LayerKind},
-	geometry::transform::Rotation,
 };

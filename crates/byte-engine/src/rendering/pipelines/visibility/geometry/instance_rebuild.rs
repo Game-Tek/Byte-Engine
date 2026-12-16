@@ -19,14 +19,14 @@ use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
 use utils::StableVec;
 
-use super::acceleration_structures::TracedPrimitive;
+use super::super::layout::shader_data::{MESH_INSTANCE_FLAG_DOUBLE_SIDED, MESH_INSTANCE_FLAG_HIDDEN, ShaderMeshInstance};
 use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS};
 use super::super::loader::MaterialDisplacement;
-use super::lod::{Held, LodView, WorldSphere};
 use super::super::materials::material_parameters::MaterialParameters;
-use super::residency::{MeshResidencies, ResidencySlot};
 use super::super::scene::{DrawnMeshInstance, SceneMeshInstance};
-use super::super::layout::shader_data::{MESH_INSTANCE_FLAG_DOUBLE_SIDED, MESH_INSTANCE_FLAG_HIDDEN, ShaderMeshInstance};
+use super::acceleration_structures::TracedPrimitive;
+use super::lod::{Held, LodView, WorldSphere};
+use super::residency::{MeshResidencies, ResidencySlot};
 use crate::core::execution::alley::Alley;
 
 /// The raster phases instances are listed by: opaque, masked, double-sided, double-sided masked, transparent, and
@@ -417,7 +417,9 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 	);
 
 	let mut shader_mesh_instance = entity.shader_mesh_instance;
-	let block = sources.parameters.current_block(entity.handle, shader_mesh_instance.material_index());
+	let block = sources
+		.parameters
+		.current_block(entity.handle, shader_mesh_instance.material_index());
 	shader_mesh_instance.set_parameter_block(block.unwrap_or(0));
 	// A primitive that takes over from others of its mesh, such as a billboard, shows only past their range.
 	let takes_over = entity.lods.takes_over();
@@ -456,7 +458,11 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 		};
 	};
 	// Sidedness comes from the currently loaded material, so a reloaded material takes effect next frame.
-	let sides = if admission.double_sided { MESH_INSTANCE_FLAG_DOUBLE_SIDED } else { 0 };
+	let sides = if admission.double_sided {
+		MESH_INSTANCE_FLAG_DOUBLE_SIDED
+	} else {
+		0
+	};
 	// The GPU counts the meshlets of every listed instance's level, so one that only rays hit is marked hidden.
 	let hidden = if wanted.is_some() { 0 } else { MESH_INSTANCE_FLAG_HIDDEN };
 	shader_mesh_instance.set_level(lod.level, sides | hidden);
@@ -718,7 +724,11 @@ mod tests {
 				rebuilt.left_out += 1;
 				continue;
 			}
-			let flags = if admission.double_sided { MESH_INSTANCE_FLAG_DOUBLE_SIDED } else { 0 };
+			let flags = if admission.double_sided {
+				MESH_INSTANCE_FLAG_DOUBLE_SIDED
+			} else {
+				0
+			};
 			let Some(lod) = entity.lods.drawn(0) else {
 				continue;
 			};

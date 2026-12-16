@@ -70,7 +70,14 @@ fn camera() -> View {
 
 /// The fixture camera moved 0.1 m right of [`camera`].
 fn camera_moved_right() -> View {
-	View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::new(0.1, 0.0, 0.0), UnitVector::z_axis())
+	View::new_perspective(
+		Degrees::new(60.0),
+		1.0,
+		0.1,
+		100.0,
+		Point::new(0.1, 0.0, 0.0),
+		UnitVector::z_axis(),
+	)
 }
 
 /// Where `view` shows the world point `point` on the fixture image, in pixels, x right and y down.
@@ -156,10 +163,16 @@ impl Frame {
 			.write("model", Value::Mat4x3F(translated(self.model_offset)))
 			.expect("model");
 		fixture
-			.write("stored_model", Value::Mat4x3F(self.stored_offset.map_or([0.0; 12], translated)))
+			.write(
+				"stored_model",
+				Value::Mat4x3F(self.stored_offset.map_or([0.0; 12], translated)),
+			)
 			.expect("stored model");
 		fixture
-			.write("jittered_view_projection", matrix(self.sink.jittered_view().view_projection().into()))
+			.write(
+				"jittered_view_projection",
+				matrix(self.sink.jittered_view().view_projection().into()),
+			)
 			.expect("jittered view projection");
 		fixture.write("model_point", Value::Vec3F(point)).expect("model point");
 		let mut output = empty_image(EXTENT, EXTENT);
@@ -319,9 +332,7 @@ main: fn (input: StageInput, test: DeltaTest) -> void {
 		fixture.write("position2", Value::Vec3F([0.0, 0.4, WALL_Z])).unwrap();
 		fixture.write("barycentric", Value::Vec2F([0.25, 0.5])).unwrap();
 		for (name, delta) in [("delta0", deltas[0]), ("delta1", deltas[1]), ("delta2", deltas[2])] {
-			fixture
-				.write(name, Value::Vec3F16(delta.map(half::f16::from_f32)))
-				.unwrap();
+			fixture.write(name, Value::Vec3F16(delta.map(half::f16::from_f32))).unwrap();
 		}
 		let mut output = empty_image(EXTENT, EXTENT);
 		let mut descriptors = program.bindings();

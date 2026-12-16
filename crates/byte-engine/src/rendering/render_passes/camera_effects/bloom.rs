@@ -1,4 +1,6 @@
-use ghi::{submission::command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, submission::frame::Frame as _};
+use ghi::{
+	context::ContextCreate as _, submission::command_buffer::CommonCommandBufferMode as _, submission::frame::Frame as _,
+};
 use utils::Extent;
 
 use crate::{
@@ -244,7 +246,8 @@ impl BloomPass {
 		let mut pyramid_target = |name, level: usize, write_uses: ghi::Uses| -> ghi::BaseImageHandle {
 			render_pass_builder
 				.create_scaled_render_target(
-					ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Image | write_uses).name(name),
+					ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Image | write_uses)
+						.name(name),
 					level_divisor(level),
 				)
 				.into()
@@ -288,7 +291,9 @@ impl BloomPass {
 		let parameters = (0..upsample_count)
 			.map(|_| render_pass_builder.create_parameters("Bloom Parameters"))
 			.collect::<Vec<_>>();
-		let sampler = render_pass_builder.context().build_sampler(ghi::resources::sampler::Builder::new());
+		let sampler = render_pass_builder
+			.context()
+			.build_sampler(ghi::resources::sampler::Builder::new());
 
 		let pyramid_formats = [crate::rendering::SCENE_COLOR_FORMAT];
 		let extract_pipelines = [
@@ -296,14 +301,10 @@ impl BloomPass {
 			("Bloom Extract", "byte_engine/rendering/bloom/extract.pipeline"),
 		]
 		.map(|(label, pipeline)| render_pass_builder.tile_pipeline(label, pipeline, &pyramid_formats));
-		let downsample_pipeline = render_pass_builder.compute_pipeline(
-			"Bloom Downsample",
-			"byte_engine/rendering/bloom/downsample.pipeline",
-		);
-		let upsample_pipeline = render_pass_builder.compute_pipeline(
-			"Bloom Upsample",
-			"byte_engine/rendering/bloom/upsample.pipeline",
-		);
+		let downsample_pipeline =
+			render_pass_builder.compute_pipeline("Bloom Downsample", "byte_engine/rendering/bloom/downsample.pipeline");
+		let upsample_pipeline =
+			render_pass_builder.compute_pipeline("Bloom Upsample", "byte_engine/rendering/bloom/upsample.pipeline");
 
 		let extract_passes = extract_pipelines.map(|pipeline| {
 			pipeline.bind(
@@ -345,7 +346,12 @@ impl BloomPass {
 				upsample_pipeline.bind(
 					"Bloom Upsample Descriptor Set",
 					&[
-						simple_compute::Resource::combined_image_sampler("low_resolution_texture", below, sampler, ghi::Layouts::Read),
+						simple_compute::Resource::combined_image_sampler(
+							"low_resolution_texture",
+							below,
+							sampler,
+							ghi::Layouts::Read,
+						),
 						simple_compute::Resource::combined_image_sampler(
 							"high_resolution_texture",
 							downsample_images[level],
@@ -359,8 +365,8 @@ impl BloomPass {
 			})
 			.collect::<Vec<_>>();
 
-		let counters = ["bloom-extract", "bloom-downsample", "bloom-upsample"]
-			.map(|name| render_pass_builder.create_gpu_counter(name));
+		let counters =
+			["bloom-extract", "bloom-downsample", "bloom-upsample"].map(|name| render_pass_builder.create_gpu_counter(name));
 
 		Self {
 			parameters,
@@ -475,7 +481,9 @@ impl BloomCompositePass {
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: BloomPassSettings) -> Self {
 		let pyramid = render_pass_builder.read_from(BLOOM_PYRAMID_TARGET);
 		let parameters = render_pass_builder.create_parameters("Bloom Composite Parameters");
-		let sampler = render_pass_builder.context().build_sampler(ghi::resources::sampler::Builder::new());
+		let sampler = render_pass_builder
+			.context()
+			.build_sampler(ghi::resources::sampler::Builder::new());
 		Self {
 			settings,
 			level_count: settings.resolved_level_count(),

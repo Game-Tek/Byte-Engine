@@ -13,8 +13,8 @@ use byte_engine::{
 	core::{Creator, messaging::message_bus::MessageScope},
 	gameplay::{Loaded, Placement, Spawner},
 	math::{Point, Vector},
-	simulation::physics::{Body, BodyTypes, LocalSpace, Shapes},
 	rendering::RenderableMesh,
+	simulation::physics::{Body, BodyTypes, LocalSpace, Shapes},
 	simulation::space::Transform,
 };
 use divan::{Bencher, counter::ItemsCount};

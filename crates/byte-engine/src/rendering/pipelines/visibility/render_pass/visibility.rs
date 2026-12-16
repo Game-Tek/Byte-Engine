@@ -69,7 +69,12 @@ impl VisibilityPass {
 			(VISIBILITY_CLEAR, ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)))
 		};
 		let attachments = [
-			ghi::AttachmentInformation::color(self.visibility, ghi::Layouts::RenderTarget, load_visibility, ghi::StoreOp::Store),
+			ghi::AttachmentInformation::color(
+				self.visibility,
+				ghi::Layouts::RenderTarget,
+				load_visibility,
+				ghi::StoreOp::Store,
+			),
 			ghi::AttachmentInformation::depth(self.depth, ghi::Layouts::RenderTarget, load_depth, ghi::StoreOp::Store),
 		];
 
@@ -92,7 +97,18 @@ impl VisibilityPass {
 			(dispatches.impostor, pipelines[4]),
 		];
 		// The sink's camera is the one view this pass culls against and draws.
-		record_meshlet_dispatches(c, &self.descriptor_sets, occlusion, ranges, camera_view, 1, 0.0, 0.0, extent, None);
+		record_meshlet_dispatches(
+			c,
+			&self.descriptor_sets,
+			occlusion,
+			ranges,
+			camera_view,
+			1,
+			0.0,
+			0.0,
+			extent,
+			None,
+		);
 		c.end_render_pass();
 		c.end_region();
 	}

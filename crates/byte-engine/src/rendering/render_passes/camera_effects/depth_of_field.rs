@@ -8,7 +8,9 @@
 //! [`DepthOfFieldReferencePass`] renders the same lens exactly but slowly, by averaging frames seen from points
 //! spread over the aperture, to compare the blur against.
 
-use ghi::{submission::command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, submission::frame::Frame as _};
+use ghi::{
+	context::ContextCreate as _, submission::command_buffer::CommonCommandBufferMode as _, submission::frame::Frame as _,
+};
 use utils::Extent;
 
 use crate::{
@@ -133,14 +135,15 @@ impl DepthOfFieldPass {
 		let main_format = render_pass_builder.format_of("main");
 		// Each pixel's color and blur diameter, then the same averaged over 2, 4, and 8 pixels.
 		let levels: [ghi::BaseImageHandle; LEVEL_COUNT + 1] = std::array::from_fn(|level| {
-			let builder = ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage | ghi::Uses::Image).name(
-				[
-					"Depth of Field Source",
-					"Depth of Field Level 1",
-					"Depth of Field Level 2",
-					"Depth of Field Level 3",
-				][level],
-			);
+			let builder = ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage | ghi::Uses::Image)
+				.name(
+					[
+						"Depth of Field Source",
+						"Depth of Field Level 1",
+						"Depth of Field Level 2",
+						"Depth of Field Level 3",
+					][level],
+				);
 			render_pass_builder.create_scaled_render_target(builder, 1 << level).into()
 		});
 		// The gather's blur, with the share of its weight the rings carried in alpha, for the filter to finish.
@@ -151,8 +154,9 @@ impl DepthOfFieldPass {
 				1,
 			)
 			.into();
-		let output = render_pass_builder
-			.create_main_render_target(ghi::resources::image::Builder::new(main_format, ghi::Uses::Storage).name("Depth of Field"));
+		let output = render_pass_builder.create_main_render_target(
+			ghi::resources::image::Builder::new(main_format, ghi::Uses::Storage).name("Depth of Field"),
+		);
 		let [prepare, gather, filter] = [
 			(
 				"Depth of Field Prepare",
@@ -372,8 +376,9 @@ impl DepthOfFieldReferencePass {
 			"Depth of Field Reference Blue",
 		]
 		.map(|name| {
-			render_pass_builder
-				.create_persistent_render_target(ghi::resources::image::Builder::new(ghi::Formats::R32F, ghi::Uses::Storage).name(name))
+			render_pass_builder.create_persistent_render_target(
+				ghi::resources::image::Builder::new(ghi::Formats::R32F, ghi::Uses::Storage).name(name),
+			)
 		});
 		let output = render_pass_builder.create_main_render_target(
 			ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("Depth of Field Reference"),

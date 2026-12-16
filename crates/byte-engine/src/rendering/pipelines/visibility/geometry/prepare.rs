@@ -14,23 +14,23 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use resource_management::Reference;
+use resource_management::resource::stream::StreamMut;
 use resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
 use resource_management::resources::geometry::mesh::Mesh;
 use resource_management::resources::geometry::skeleton::SkinBinding;
-use resource_management::resource::stream::StreamMut;
 use resource_management::types::{IndexStreamTypes, Stream, Streams, VertexSemantics};
 
 use super::{
-	GeometryCounts, ResidentPrimitive, MeshRanges, LodLoad, SKINNING_JOINTS_STRIDE, SKINNING_POSITION_STRIDE,
+	GeometryCounts, LodLoad, MeshRanges, ResidentPrimitive, SKINNING_JOINTS_STRIDE, SKINNING_POSITION_STRIDE,
 	SKINNING_WEIGHTS_STRIDE,
 };
-use crate::rendering::resources::loading::{StagingLease, UploadStagingArena};
 use crate::rendering::mesh::generator::{MeshGenerator, validate_triangle_indices};
-use crate::rendering::pipelines::visibility::layout::{
-	NO_COARSER_LEVEL, RuntimeUnitVector, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex, TRIANGLE_COUNT, VERTEX_COUNT,
-	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere_radius,
-};
 use crate::rendering::pipelines::visibility::geometry::lod::{ResidentLod, ResidentLods};
+use crate::rendering::pipelines::visibility::layout::{
+	NO_COARSER_LEVEL, RuntimeUnitVector, ShaderMeshletData, ShaderMeshletVertex, ShaderPrimitiveLod, TRIANGLE_COUNT,
+	VERTEX_COUNT, VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere_radius,
+};
+use crate::rendering::resources::loading::{StagingLease, UploadStagingArena};
 
 /// Byte size of one baked meshlet record: two u8 counts, padding, and three packed vec4 bounds.
 const RESOURCE_MESHLET_STRIDE: usize = 52;
@@ -644,7 +644,10 @@ impl ResourcePlan {
 				&mut cursor,
 				counts.meshlets as usize * std::mem::size_of::<ShaderMeshletData>(),
 			),
-			levels: take_range(&mut cursor, counts.levels as usize * std::mem::size_of::<ShaderPrimitiveLod>()),
+			levels: take_range(
+				&mut cursor,
+				counts.levels as usize * std::mem::size_of::<ShaderPrimitiveLod>(),
+			),
 			flat_triangles: (flat_triangles && !matches!(levels, PreparedLevels::Finer(_)))
 				.then(|| take_range(&mut cursor, flat_triangle_bound * 6)),
 			skinning_positions: take_range(&mut cursor, counts.skinning_vertices as usize * SKINNING_POSITION_STRIDE),
@@ -959,7 +962,10 @@ impl ResourcePlan {
 					let weight_dst = &mut output[rebase(&streams.skinning_weights)]
 						.as_chunks_mut::<SKINNING_WEIGHTS_STRIDE>()
 						.0[skin_offset..][..count];
-					for (dst, src) in weight_dst.iter_mut().zip(source[raw_weights].as_chunks::<F32_VEC4_STRIDE>().0) {
+					for (dst, src) in weight_dst
+						.iter_mut()
+						.zip(source[raw_weights].as_chunks::<F32_VEC4_STRIDE>().0)
+					{
 						let w = [read_f32(src, 0), read_f32(src, 4), read_f32(src, 8), read_f32(src, 12)];
 						*dst = encode_skinning_weights(w).to_le_bytes();
 					}
@@ -1271,11 +1277,7 @@ fn level_bounds(
 	spheres: impl Iterator<Item = [f32; 4]> + Clone,
 ) -> ([f32; 3], [f32; 3], f32) {
 	let (min, extent) = aabb_from_points(positions.chain(spheres.clone().map(|[cx, cy, cz, _]| [cx, cy, cz])));
-	let center = [
-		min[0] + extent[0] * 0.5,
-		min[1] + extent[1] * 0.5,
-		min[2] + extent[2] * 0.5,
-	];
+	let center = [min[0] + extent[0] * 0.5, min[1] + extent[1] * 0.5, min[2] + extent[2] * 0.5];
 	let radius = spheres
 		.map(|[cx, cy, cz, r]| {
 			let d = ((cx - center[0]).powi(2) + (cy - center[1]).powi(2) + (cz - center[2]).powi(2)).sqrt();
@@ -1386,7 +1388,9 @@ mod tests {
 
 	use math::{Point, Vector};
 	use resource_management::ReferenceModel;
-	use resource_management::processing::processors::mesh::{MeshLodSettings, MeshPrimitiveSource, MeshProcessorSession, MeshSettings};
+	use resource_management::processing::processors::mesh::{
+		MeshLodSettings, MeshPrimitiveSource, MeshProcessorSession, MeshSettings,
+	};
 	use resource_management::resources::shading::material::VariantModel;
 	use resource_management::types::VertexComponent;
 
@@ -1751,7 +1755,11 @@ mod tests {
 			let meshlets: Vec<ShaderMeshletData> = bytemuck::pod_collect_to_vec(&bytes[streams.meshlets.clone()]);
 
 			assert!(streams.meshlet_vertices.is_empty());
-			assert!(meshlets.iter().all(|meshlet| meshlet.vertex_info & MESHLET_LOCAL_VERTICES == 0));
+			assert!(
+				meshlets
+					.iter()
+					.all(|meshlet| meshlet.vertex_info & MESHLET_LOCAL_VERTICES == 0)
+			);
 		});
 	}
 }

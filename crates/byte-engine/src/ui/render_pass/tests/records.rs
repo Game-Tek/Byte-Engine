@@ -375,10 +375,7 @@ pub(super) fn draw_list_sends_trapezoid_shadows_through_the_blur_list() {
 		.shadow
 		.expect("The trapezoid's drop shadow should be a shadow blur");
 	assert_eq!((shadow.offset, shadow.sigma), ([1.0, 2.0], 3.0));
-	assert_eq!(
-		draw_list.blurs[0].trapezoid,
-		Some(Trapezoid::new().left(12.0).right(12.0))
-	);
+	assert_eq!(draw_list.blurs[0].trapezoid, Some(Trapezoid::new().left(12.0).right(12.0)));
 	assert_eq!(draw_list.blurs[0].color, [0.0, 0.0, 0.0, 0.5]);
 	assert_eq!(draw_list.blurs[0].radius, 0.0);
 }

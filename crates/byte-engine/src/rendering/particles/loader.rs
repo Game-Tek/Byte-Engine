@@ -47,7 +47,11 @@ impl LoadPipeline for ParticleSystemLoader {
 					.resources
 					.request::<Flipbook>(flipbook_id)
 					.await
-					.map_err(|error| LoadError(format!("Particle system '{id}' flipbook '{flipbook_id}' could not be loaded. {error}")))?
+					.map_err(|error| {
+						LoadError(format!(
+							"Particle system '{id}' flipbook '{flipbook_id}' could not be loaded. {error}"
+						))
+					})?
 					.into_resource();
 				Some(load_texture(flipbook.image, flipbook_id, 0, lane).await?)
 			}

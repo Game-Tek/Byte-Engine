@@ -7,10 +7,7 @@
 
 use byte_engine::{
 	MediaTime,
-	core::{
-		messaging::channel::Channel as _,
-		messaging::message_bus::MessageScope,
-	},
+	core::{messaging::channel::Channel as _, messaging::message_bus::MessageScope},
 	gameplay::Runtime,
 	simulation::time::Time,
 };

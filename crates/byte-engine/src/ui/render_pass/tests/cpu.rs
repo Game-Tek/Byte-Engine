@@ -191,7 +191,7 @@ fn blur_kernels_match_independent_items_after_radius_and_scale_changes() {
 				corner_radii: [4.0; 4],
 				corner_exponent: 2.0,
 				sector: None,
-		trapezoid: None,
+				trapezoid: None,
 				fade: EdgeFeather::none(),
 				radius,
 				path: None,

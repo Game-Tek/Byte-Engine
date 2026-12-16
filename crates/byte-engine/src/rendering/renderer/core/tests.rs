@@ -33,9 +33,8 @@ fn jitter_offsets_cycle_through_the_halton_points_inside_the_pixel() {
 /// [jitter](/docs/reference/rendering#jitter) specification gives them.
 #[test]
 fn jitter_offsets_take_more_phases_at_a_lower_render_scale() {
-	let period = |scale: f32| {
-		(1..=64).find(|&n| (0..64).all(|frame| jitter_offset(frame, scale) == jitter_offset(frame + n, scale)))
-	};
+	let period =
+		|scale: f32| (1..=64).find(|&n| (0..64).all(|frame| jitter_offset(frame, scale) == jitter_offset(frame + n, scale)));
 	assert_eq!(period(1.0), Some(8));
 	assert_eq!(period(0.5), Some(32));
 }

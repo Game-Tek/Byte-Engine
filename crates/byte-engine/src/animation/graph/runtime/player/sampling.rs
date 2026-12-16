@@ -55,7 +55,11 @@ const _: () = assert!(BlendWeights::MAX == 3);
 
 /// Finds each clip `motion` weighs in `pool`, with its weight, as `graph`'s binding resolved them. Pass the result to
 /// [`sample_motion`].
-pub(super) fn weighted_clips<'a>(motion: &RuntimeMotion, graph: &'a AnimationGraph, pool: &'a AnimationPool) -> WeightedClips<'a> {
+pub(super) fn weighted_clips<'a>(
+	motion: &RuntimeMotion,
+	graph: &'a AnimationGraph,
+	pool: &'a AnimationPool,
+) -> WeightedClips<'a> {
 	let binding = motion.binding(graph);
 	motion
 		.weights

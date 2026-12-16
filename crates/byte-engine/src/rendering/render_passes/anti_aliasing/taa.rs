@@ -10,8 +10,8 @@
 //! [render scale](/docs/reference/rendering#render-scale) specification.
 
 use ghi::{
-	submission::command_buffer::CommandBufferRecording as _,
 	context::{Context as _, ContextCreate as _},
+	submission::command_buffer::CommandBufferRecording as _,
 	submission::frame::Frame as _,
 };
 use utils::Extent;
@@ -312,8 +312,9 @@ impl TaaPass {
 		let depth = render_pass_builder.read_from("Depth");
 		let main_format = render_pass_builder.format_of("main");
 		// The output follows the window's extent, which every technique writes: each one upscales the scene to it.
-		let output = render_pass_builder
-			.create_output_main_render_target(ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("TAA Output"));
+		let output = render_pass_builder.create_output_main_render_target(
+			ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("TAA Output"),
+		);
 		// A vendor upscaler writes a storage image, which an Apple GPU can't keep compressed for the passes that read it
 		// afterward. So the upscaler writes a stand-in for the output, and the engine's resolve the output itself. A
 		// pass that writes the window directly has no stand-in, and so no upscaler.
@@ -721,7 +722,16 @@ mod tests {
 		fn run(&self) -> ([f32; 4], [f32; 4]) {
 			let program = compile_source(RESOLVE_BESL);
 			// The camera looks down +z; the previous frame's stood `camera_step` behind this one's.
-			let camera = |z: f32| View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::new(0.0, 0.0, z), UnitVector::z_axis());
+			let camera = |z: f32| {
+				View::new_perspective(
+					Degrees::new(60.0),
+					1.0,
+					0.1,
+					100.0,
+					Point::new(0.0, 0.0, z),
+					UnitVector::z_axis(),
+				)
+			};
 			let view = camera(0.0);
 			let side = self.render_side;
 			let sink = Sink::new(view, Extent::rectangle(SIDE, SIDE), 0)

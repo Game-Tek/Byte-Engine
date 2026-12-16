@@ -328,8 +328,19 @@ pub(super) fn write_fixture_mesh_instance(mesh_instances: &mut Buffer, flags: u3
 
 /// Writes the fixture level's record: `meshlet_count` meshlets from the fixture meshlet, inside `bounding_sphere`, over
 /// vertices from `vertex_base`.
-pub(super) fn write_fixture_level(primitive_lods: &mut Buffer, bounding_sphere: [f32; 4], meshlet_count: u32, vertex_base: u32) {
-	write_fixture_level_caster(primitive_lods, bounding_sphere, bounding_sphere[3], meshlet_count, vertex_base);
+pub(super) fn write_fixture_level(
+	primitive_lods: &mut Buffer,
+	bounding_sphere: [f32; 4],
+	meshlet_count: u32,
+	vertex_base: u32,
+) {
+	write_fixture_level_caster(
+		primitive_lods,
+		bounding_sphere,
+		bounding_sphere[3],
+		meshlet_count,
+		vertex_base,
+	);
 }
 
 /// Writes the fixture level's record as [`write_fixture_level`] does, casting shadows with `caster_radius` where one
@@ -416,7 +427,12 @@ pub(super) fn task_group_entries(outputs: &TaskOutputs) -> Vec<Vec<[u32; 4]>> {
 			(first..=last)
 				.map(|index| {
 					let packed = entry(index);
-					[packed & 31, packed >> 5 & 7, word(PAYLOAD_LEVELS + index), word(PAYLOAD_MESHLETS + index)]
+					[
+						packed & 31,
+						packed >> 5 & 7,
+						word(PAYLOAD_LEVELS + index),
+						word(PAYLOAD_MESHLETS + index),
+					]
 				})
 				.collect()
 		})
@@ -507,7 +523,10 @@ pub(super) fn task_main_hands_its_work_to_the_mesh_stage() {
 		None,
 	);
 	for lane in 0..TASK_WORKGROUP_SIZE as usize {
-		assert_eq!(payload_word(&outputs, PAYLOAD_INSTANCES + lane), FIXTURE_INSTANCE_INDEX as u32);
+		assert_eq!(
+			payload_word(&outputs, PAYLOAD_INSTANCES + lane),
+			FIXTURE_INSTANCE_INDEX as u32
+		);
 	}
 	// Lanes with items of their own take 32 of them to a workgroup.
 	let shared = TaskMeshFixture {
@@ -677,7 +696,10 @@ pub(super) fn task_main_skips_casters_narrower_than_the_minimum_extent() {
 
 	assert_eq!(payload(0.2, 0, None), []);
 	assert_eq!(payload(0.25, 0, None), [batched_meshlet_instance(0, 0)]);
-	assert_eq!(payload(0.2, MESH_INSTANCE_FLAG_DEFORMED, None), [batched_meshlet_instance(0, 0)]);
+	assert_eq!(
+		payload(0.2, MESH_INSTANCE_FLAG_DEFORMED, None),
+		[batched_meshlet_instance(0, 0)]
+	);
 	// Two units across, well past the half unit the view asks for.
 	assert_eq!(payload(1.0, 0, Some(0.2)), []);
 	assert_eq!(payload(1.0, 0, Some(0.25)), [batched_meshlet_instance(0, 0)]);
@@ -754,7 +776,11 @@ pub(super) fn view_levels(run: &TaskRun, view_count: u32) -> Vec<[u32; 2]> {
 			.expect("an entry names a fixture level")
 	};
 	for &[lane, _, level, meshlet] in &entries {
-		assert_eq!(meshlet, (first_meshlet(steps_of(level)) as u32) + lane, "lane {lane}'s meshlet");
+		assert_eq!(
+			meshlet,
+			(first_meshlet(steps_of(level)) as u32) + lane,
+			"lane {lane}'s meshlet"
+		);
 	}
 	(0..view_count)
 		.map(|view| {

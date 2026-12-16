@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::command_buffer::{
-	BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
-	RasterizationRenderPassMode as _,
+	BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, RasterizationRenderPassMode as _,
 };
 use ghi::submission::frame::Frame as _;
 use ghi::submission::queue::{FrameRequest, Queue as _, QueueExecution as _};
@@ -38,8 +37,8 @@ use crate::rendering::pipelines::visibility::geometry::{
 };
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::layout::shader_data::{
-	FIXED_CUTOFF, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, MaterialEvaluationPushConstant, ShaderFrame, ShaderMeshInstance,
-	ShaderViewData,
+	FIXED_CUTOFF, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, MaterialEvaluationPushConstant, ShaderFrame,
+	ShaderMeshInstance, ShaderViewData,
 };
 use crate::rendering::pipelines::visibility::layout::{MAX_MATERIALS, MESHLET_CULLING_TASK_GROUP_SIZE};
 use crate::rendering::pipelines::visibility::materials::material_parameters::MaterialParameters;
@@ -150,7 +149,17 @@ fn bake(resources: ResourceManager, request: ImpostorRequest) -> Result<Impostor
 		let mut loaded = load_scene(&mut client, [&source], None).await?;
 		let shaders = BakeShaders::new(&request.shaders, &pipelines)?;
 		let arms = material_arms(&resources, &loaded, &shaders).await?;
-		let mut bake = Bake::new(&mut render, &device, &handles, pipelines, pipeline_manager, &source, &mut loaded, &arms, &request)?;
+		let mut bake = Bake::new(
+			&mut render,
+			&device,
+			&handles,
+			pipelines,
+			pipeline_manager,
+			&source,
+			&mut loaded,
+			&arms,
+			&request,
+		)?;
 		bake.prepare(&mut render, &shaders).await?;
 		let side = request.settings.frame_resolution();
 		let frames = request.settings.frames;
@@ -214,11 +223,7 @@ impl BakeShaders {
 
 /// Returns each loaded material's arm in the bake shader, by table slot, and checks the shaders hold every material the
 /// mesh draws.
-async fn material_arms(
-	resources: &ResourceManager,
-	loaded: &LoadedScene,
-	shaders: &BakeShaders,
-) -> Result<Vec<u32>, String> {
+async fn material_arms(resources: &ResourceManager, loaded: &LoadedScene, shaders: &BakeShaders) -> Result<Vec<u32>, String> {
 	let mut arms = vec![u32::MAX; MAX_MATERIALS];
 	for (id, slot, _, description) in &loaded.materials {
 		if matches!(description.alpha_mode, AlphaMode::Blend) {
@@ -229,16 +234,23 @@ async fn material_arms(
 		if let Some(coverage) = description.coverage_arm
 			&& shaders.coverage_keys.binary_search(&coverage).is_err()
 		{
-			return Err(format!("that the coverage shaders the model's bake assembled hold no arm for masked material '{id}'"));
+			return Err(format!(
+				"that the coverage shaders the model's bake assembled hold no arm for masked material '{id}'"
+			));
 		}
 		let reference: Reference<ResourceVariant> = resources
 			.request(id)
 			.await
 			.map_err(|error| format!("that material '{id}' isn't baked ({error})"))?;
 		let variant = reference.resource();
-		let key = impostor_bake_arm_key(variant.material.resource().program.identity, variant.static_values().flatten().copied());
+		let key = impostor_bake_arm_key(
+			variant.material.resource().program.identity,
+			variant.static_values().flatten().copied(),
+		);
 		if shaders.bake_keys.binary_search(&key).is_err() {
-			return Err(format!("that the bake shader the model's bake assembled holds no arm for material '{id}'"));
+			return Err(format!(
+				"that the bake shader the model's bake assembled holds no arm for material '{id}'"
+			));
 		}
 		arms[*slot as usize] = key;
 	}
@@ -336,7 +348,10 @@ impl Bake {
 		let mut ranges: [Vec<u32>; 4] = Default::default();
 		for (instance, primitive) in mesh.primitives.iter().enumerate() {
 			let material = primitive.material_index as usize;
-			let level = primitive.lods.drawn(0).ok_or_else(|| format!("that mesh '{}' has no full detail level", request.mesh))?;
+			let level = primitive
+				.lods
+				.drawn(0)
+				.ok_or_else(|| format!("that mesh '{}' has no full detail level", request.mesh))?;
 			let chunks = level.meshlet_count.div_ceil(CHUNK_MESHLETS);
 			if chunks > MAX_INSTANCE_CHUNKS {
 				return Err(format!(
@@ -347,7 +362,11 @@ impl Bake {
 				));
 			}
 			let mut record = ShaderMeshInstance::new(model, primitive.material_index);
-			let flags = if double_sided[material] { MESH_INSTANCE_FLAG_DOUBLE_SIDED } else { 0 };
+			let flags = if double_sided[material] {
+				MESH_INSTANCE_FLAG_DOUBLE_SIDED
+			} else {
+				0
+			};
 			record.set_level(level.level, flags);
 			record.set_parameter_block(parameters.block(handle, primitive.material_index));
 			instances.push(record);
@@ -427,8 +446,11 @@ impl Bake {
 		});
 
 		let targets = FrameTargets::new(render, request.settings.frame_resolution());
-		let visibility_buffer_set =
-			set_layouts::create_set(render, set_layouts::VISIBILITY_BUFFER, "Impostor Bake Visibility Buffer", |set| {
+		let visibility_buffer_set = set_layouts::create_set(
+			render,
+			set_layouts::VISIBILITY_BUFFER,
+			"Impostor Bake Visibility Buffer",
+			|set| {
 				[
 					set.buffer("material_count", unused),
 					set.buffer("material_offset", unused),
@@ -436,7 +458,8 @@ impl Bake {
 					set.image("visibility", targets.visibility),
 					set.buffer("material_claims", unused),
 				]
-			});
+			},
+		);
 
 		let command_buffer = render.queue(queue).create_command_buffer(Some("Impostor Bake"));
 		let synchronizer = render.create_synchronizer(Some("Impostor Bake"), true);
@@ -486,10 +509,16 @@ impl Bake {
 		view: u32,
 	) -> [ghi::TextureCopyHandle; 3] {
 		let ranges = std::array::from_fn(|index| {
-			let pipeline = self.pipelines.pipeline(shaders.visibility[index]).expect("the bake prepared its pipelines");
+			let pipeline = self
+				.pipelines
+				.pipeline(shaders.visibility[index])
+				.expect("the bake prepared its pipelines");
 			(index as u32, self.range_items[index], pipeline)
 		});
-		let surface = self.pipelines.pipeline(shaders.surface).expect("the bake prepared its pipelines");
+		let surface = self
+			.pipelines
+			.pipeline(shaders.surface)
+			.expect("the bake prepared its pipelines");
 		self.run_frame(render, Some(FrameDraw { view, ranges, surface }))
 			.expect("a frame that draws copies its surfaces")
 	}
@@ -532,7 +561,12 @@ impl Bake {
 					return [];
 				};
 				execution.record(*command_buffer, |recording| {
-					copies = Some(record_draw(recording, targets, [*scene_set, *occlusion_set, *visibility_buffer_set], &draw));
+					copies = Some(record_draw(
+						recording,
+						targets,
+						[*scene_set, *occlusion_set, *visibility_buffer_set],
+						&draw,
+					));
 				});
 				[]
 			},
@@ -560,7 +594,12 @@ fn record_draw(
 ) -> [ghi::TextureCopyHandle; 3] {
 	let extent = targets.extent;
 	let attachments = [
-		ghi::AttachmentInformation::color(targets.visibility, ghi::Layouts::RenderTarget, VISIBILITY_CLEAR, ghi::StoreOp::Store),
+		ghi::AttachmentInformation::color(
+			targets.visibility,
+			ghi::Layouts::RenderTarget,
+			VISIBILITY_CLEAR,
+			ghi::StoreOp::Store,
+		),
 		ghi::AttachmentInformation::depth(
 			targets.depth,
 			ghi::Layouts::RenderTarget,
@@ -594,9 +633,14 @@ fn record_draw(
 		ghi::AttachmentInformation::color(targets.surfaces[0], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
 		ghi::AttachmentInformation::color(targets.surfaces[1], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
 		ghi::AttachmentInformation::color(targets.surfaces[2], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
-		ghi::AttachmentInformation::depth(targets.depth, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Discard)
-			.format(ghi::Formats::Depth32)
-			.read_only(),
+		ghi::AttachmentInformation::depth(
+			targets.depth,
+			ghi::Layouts::RenderTarget,
+			ghi::LoadOp::Load,
+			ghi::StoreOp::Discard,
+		)
+		.format(ghi::Formats::Depth32)
+		.read_only(),
 	];
 	// The pipeline's depth test passes only where the visibility pass drew, so background texels keep their clear.
 	let pass = recording.start_render_pass(extent, &attachments);
@@ -620,12 +664,25 @@ impl FrameTargets {
 		let mut image = |format, uses, name| {
 			render.build_image(ghi::resources::image::Builder::new(format, uses).name(name).extent(extent))
 		};
-		let surfaces = ["Impostor Bake Albedo", "Impostor Bake Normal", "Impostor Bake Surface"]
-			.map(|name| image(ghi::Formats::RGBA16F, ghi::Uses::RenderTarget | ghi::Uses::TransferSource, name));
+		let surfaces = ["Impostor Bake Albedo", "Impostor Bake Normal", "Impostor Bake Surface"].map(|name| {
+			image(
+				ghi::Formats::RGBA16F,
+				ghi::Uses::RenderTarget | ghi::Uses::TransferSource,
+				name,
+			)
+		});
 		Self {
 			extent,
-			visibility: image(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image, "Impostor Bake Visibility"),
-			depth: image(ghi::Formats::Depth32, ghi::Uses::DepthStencil | ghi::Uses::Image, "Impostor Bake Depth"),
+			visibility: image(
+				ghi::Formats::U32,
+				ghi::Uses::RenderTarget | ghi::Uses::Image,
+				"Impostor Bake Visibility",
+			),
+			depth: image(
+				ghi::Formats::Depth32,
+				ghi::Uses::DepthStencil | ghi::Uses::Image,
+				"Impostor Bake Depth",
+			),
 			surfaces,
 		}
 	}
@@ -642,7 +699,11 @@ fn frame_views(request: &ImpostorRequest) -> Vec<ShaderViewData> {
 		for column in 0..frames {
 			let direction = frame_direction(request.settings.projection, frames, [column, row]);
 			// The camera stands two radii out, so the sphere lies between one and three radii in front of it.
-			let position = Point::new(x + direction[0] * 2.0 * radius, y + direction[1] * 2.0 * radius, z + direction[2] * 2.0 * radius);
+			let position = Point::new(
+				x + direction[0] * 2.0 * radius,
+				y + direction[1] * 2.0 * radius,
+				z + direction[2] * 2.0 * radius,
+			);
 			let forward = Vector::new(-direction[0], -direction[1], -direction[2])
 				.normalized()
 				.expect("frame directions are unit vectors");
@@ -672,7 +733,10 @@ impl FrameTexels {
 
 	/// Reads the frame's three surface copies, decoding their half floats. The normal target's alpha holds the depth.
 	fn read(&mut self, render: &mut ghi::implementation::Context, copies: [ghi::TextureCopyHandle; 3]) -> Result<(), String> {
-		for (copy, texels) in copies.into_iter().zip([&mut self.albedo, &mut self.normal, &mut self.surface]) {
+		for (copy, texels) in copies
+			.into_iter()
+			.zip([&mut self.albedo, &mut self.normal, &mut self.surface])
+		{
 			let readback = render
 				.get_image_data(copy)
 				.map_err(|error| format!("that a frame's surfaces couldn't be read back ({error:?})"))?;

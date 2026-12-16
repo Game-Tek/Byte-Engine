@@ -19,18 +19,18 @@ use utils::sync::{Mutex, RwLock};
 
 use crate::{
 	configuration::{Configuration, ConfigurationEvent, ConfigurationEventId, ConfigurationValue, Parameter},
+	core::metrics::Metrics,
 	core::{
-		messaging::channel::{Channel, DefaultChannel},
+		execution::thread::Events,
 		factory::CreateMessage,
 		handle::Handle,
+		messaging::channel::{Channel, DefaultChannel},
 		messaging::message::DeleteMessage,
 		messaging::message_bus::{MessageBus, MessageScope},
 		messaging::message_observer::{MessageObserver, ObservedEntity},
-		execution::thread::Events,
 	},
 	gameplay::Name,
 	input::{Action, Types},
-	core::metrics::Metrics,
 	simulation::space::TransformationUpdate,
 };
 
@@ -468,15 +468,12 @@ mod tests {
 	use super::DefaultInspector;
 	use crate::{
 		configuration::Configuration,
+		core::metrics::Metrics,
 		core::{
-			Creator as _,
-			messaging::channel::Channel as _,
-			handle::Handle,
-			messaging::message::DeleteMessage,
+			Creator as _, handle::Handle, messaging::channel::Channel as _, messaging::message::DeleteMessage,
 			messaging::message_bus::MessageBus,
 		},
 		gameplay::Name,
-		core::metrics::Metrics,
 		rendering::{Camera, CameraUpdate},
 		simulation::space::{Transform, TransformationUpdate},
 	};

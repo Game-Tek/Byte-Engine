@@ -240,8 +240,12 @@ impl Graph {
 		source.kind.is_none_or(|kind| kind.produces)
 			&& from != node
 			&& !self.feeds(node, from)
-			&& resource_management::formats::bemx::json::fits(&self.document, &source.name, &target.name, target.rows[row].field())
-				!= Some(false)
+			&& resource_management::formats::bemx::json::fits(
+				&self.document,
+				&source.name,
+				&target.name,
+				target.rows[row].field(),
+			) != Some(false)
 	}
 
 	/// The input sockets a wire out of node `from` fits, as each one's node and row and its place on the canvas.

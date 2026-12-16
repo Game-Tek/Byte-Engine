@@ -47,9 +47,9 @@ use smallvec::smallvec;
 use crate::{
 	core::EntityHandle,
 	rendering::{
+		mesh::generator::{GeneratedIndexError, MeshGenerator, validate_triangle_indices},
 		resources::loading::{BufferRegion, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane},
 		resources::loading::{StagingLease, UploadStagingArena},
-		mesh::generator::{GeneratedIndexError, MeshGenerator, validate_triangle_indices},
 		scene::renderable::mesh::{MeshKey, MeshSource},
 	},
 };
@@ -205,8 +205,9 @@ impl SimpleResourceStore {
 		let vertex_positions_buffer = context.build_buffer(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Vertex | ghi::Uses::TransferDestination).name("Vertex Positions"),
 		);
-		let indices_buffer =
-			context.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Index | ghi::Uses::TransferDestination).name("Indices"));
+		let indices_buffer = context.build_buffer(
+			ghi::resources::buffer::Builder::new(ghi::Uses::Index | ghi::Uses::TransferDestination).name("Indices"),
+		);
 
 		Self {
 			vertex_positions_buffer,
@@ -532,7 +533,10 @@ async fn prepare_resource_mesh(
 			written += source.len();
 		}
 	}
-	widen_resource_indices(&mut staging.bytes_mut()[index_start..][..drawn_index_size], &layout.primitives)?;
+	widen_resource_indices(
+		&mut staging.bytes_mut()[index_start..][..drawn_index_size],
+		&layout.primitives,
+	)?;
 
 	Ok(PreparedSimpleMesh {
 		staging,

@@ -8,8 +8,8 @@ use resource_management::resources::ModelSpace;
 use resource_management::resources::geometry::skeleton::{SkinBinding, SkinJoint};
 use utils::Extent;
 
-use super::super::layout::builders::frame_buffer;
 use super::super::geometry::GeometryHandles;
+use super::super::layout::builders::frame_buffer;
 use super::lod::WorldSphere;
 use crate::rendering::PipelineManagerClient;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
@@ -152,11 +152,7 @@ const RIGID_TRANSFORM_EPSILON: f32 = 1.0e-4;
 
 /// Returns a conservative object-space bounding sphere (`[x, y, z, radius]`) that encloses `bind_sphere` after
 /// skinning with `binding` and `pose`, or `None` when the pose or binding cannot be bounded safely.
-pub(crate) fn skinned_object_sphere(
-	binding: &SkinBinding,
-	pose: &[AffineMatrix],
-	bind_sphere: [f32; 4],
-) -> Option<[f32; 4]> {
+pub(crate) fn skinned_object_sphere(binding: &SkinBinding, pose: &[AffineMatrix], bind_sphere: [f32; 4]) -> Option<[f32; 4]> {
 	if binding.entries.is_empty() || !bind_sphere.iter().all(|value| value.is_finite()) || bind_sphere[3] < 0.0 {
 		return None;
 	}
@@ -177,11 +173,7 @@ pub(crate) fn skinned_object_sphere(
 			max[axis] = max[axis].max(center[axis] + radius);
 		}
 	}
-	let center = [
-		(min[0] + max[0]) * 0.5,
-		(min[1] + max[1]) * 0.5,
-		(min[2] + max[2]) * 0.5,
-	];
+	let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
 	let half = [max[0] - center[0], max[1] - center[1], max[2] - center[2]];
 	let radius = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
 	Some([center[0], center[1], center[2], radius])
@@ -437,10 +429,15 @@ mod tests {
 				)),
 			)
 			.expect("source position");
-		normals.write(1, Value::Vec2U16(encoded([0.0, 0.0, 1.0]))).expect("source normal");
+		normals
+			.write(1, Value::Vec2U16(encoded([0.0, 0.0, 1.0])))
+			.expect("source normal");
 		joints.write(1, Value::Vec4U16([0, 1, 0, 0])).expect("source joints");
 		weights
-			.write(1, Value::U32(super::super::prepare::encode_skinning_weights([0.5, 0.5, 0.0, 0.0])))
+			.write(
+				1,
+				Value::U32(super::super::prepare::encode_skinning_weights([0.5, 0.5, 0.0, 0.0])),
+			)
 			.expect("source weights");
 		write_translation_matrix(palette, 1, [2.0, 0.0, 0.0]);
 		write_translation_matrix(palette, 2, [0.0, 4.0, 0.0]);
@@ -541,7 +538,10 @@ mod tests {
 			.write(0, Value::Vec4U16([0, 1, u16::MAX, u16::MAX]))
 			.expect("twist joints");
 		weights
-			.write(0, Value::U32(super::super::prepare::encode_skinning_weights([2.0, 2.0, 0.0, 0.0])))
+			.write(
+				0,
+				Value::U32(super::super::prepare::encode_skinning_weights([2.0, 2.0, 0.0, 0.0])),
+			)
 			.expect("twist weights");
 		let sine = 3.0_f32.sqrt() * 0.5;
 		let cosine = 0.5;
@@ -611,19 +611,22 @@ mod tests {
 		let translated = |t: [f32; 3]| AffineMatrix::from_columns([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], t]);
 		// Both joints moved 50 meters along -Z, so the posed sphere moves with them rather than staying at the origin.
 		let pose = [translated([0.0, 0.0, -50.0]), translated([2.0, 0.0, -50.0])];
-		let [cx, cy, cz, radius] =
-			skinned_object_sphere(&binding, &pose, [0.0, 1.0, 0.0, 1.0]).expect("bounded pose");
+		let [cx, cy, cz, radius] = skinned_object_sphere(&binding, &pose, [0.0, 1.0, 0.0, 1.0]).expect("bounded pose");
 		math::assert_float_eq!(cx, 1.0);
 		math::assert_float_eq!(cy, 1.0);
 		math::assert_float_eq!(cz, -50.0);
 		// Every joint-transformed bind sphere must lie inside the returned sphere.
 		for joint_center in [[0.0_f32, 1.0, -50.0], [2.0, 1.0, -50.0]] {
-			let distance = ((joint_center[0] - cx).powi(2) + (joint_center[1] - cy).powi(2) + (joint_center[2] - cz).powi(2)).sqrt();
+			let distance =
+				((joint_center[0] - cx).powi(2) + (joint_center[1] - cy).powi(2) + (joint_center[2] - cz).powi(2)).sqrt();
 			assert!(distance + 1.0 <= radius + 1e-4, "radius {radius} missed {joint_center:?}");
 		}
 
 		// Empty bindings, out-of-range joints, and non-finite matrices return None so culling falls back conservatively.
-		assert_eq!(skinned_object_sphere(&SkinBinding { entries: Vec::new() }, &pose, [0.0, 0.0, 0.0, 1.0]), None);
+		assert_eq!(
+			skinned_object_sphere(&SkinBinding { entries: Vec::new() }, &pose, [0.0, 0.0, 0.0, 1.0]),
+			None
+		);
 		assert_eq!(skinned_object_sphere(&binding, &[pose[0]], [0.0, 0.0, 0.0, 1.0]), None);
 		let nan_pose = [translated([f32::NAN, 0.0, 0.0]), pose[1]];
 		assert_eq!(skinned_object_sphere(&binding, &nan_pose, [0.0, 0.0, 0.0, 1.0]), None);

@@ -6,9 +6,9 @@ use utils::{StableVec, StableVecHandle, hash::HashMap};
 use crate::{
 	core::{
 		execution::alley::{Alley, ConcreteLane, Lane as _, LaneOwned, LaneRanges, Stage},
-		messaging::channel::{Channel, DefaultChannel},
 		factory::{CreateMessage, Factory},
 		handle::Handle,
+		messaging::channel::{Channel, DefaultChannel},
 		messaging::listener::{DefaultListener, Listener},
 		messaging::message::DeleteMessage,
 	},
@@ -595,8 +595,7 @@ impl World {
 			let placed = (transform.get_position(), transform.get_orientation(), transform.scale());
 			// A kinematic body that has been placed turns as it is told, and moves toward the position in the next step.
 			if body.body_type == BodyTypes::Kinematic
-				&& !driven
-				&& let Some(mover) = self.movers.iter_mut().find(|mover| mover.handle == handle)
+				&& !driven && let Some(mover) = self.movers.iter_mut().find(|mover| mover.handle == handle)
 			{
 				if mover.placed {
 					(body.orientation, body.scale) = (placed.1, placed.2);

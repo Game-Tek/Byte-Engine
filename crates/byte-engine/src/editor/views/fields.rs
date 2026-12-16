@@ -375,7 +375,6 @@ fn orientation_from_euler_degrees(degrees: [f32; 3]) -> Option<Orientation> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	
 
 	fn entity(transform: Transform, camera: Option<Camera>) -> SceneEntity {
 		SceneEntity {

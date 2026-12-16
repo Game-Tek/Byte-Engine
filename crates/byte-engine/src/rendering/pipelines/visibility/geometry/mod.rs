@@ -11,19 +11,19 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-mod prepare;
 pub(super) mod frustum;
 pub(super) mod lod;
 pub(super) mod mesh_dispatch;
+mod prepare;
 /// The impostor bake lays out its work header as the renderer does.
 pub(crate) use mesh_dispatch::{CHUNK_BITS, MAX_WORK_ITEMS_PER_INSTANCE, WORK_RANGES};
+pub(crate) mod acceleration_structures;
+pub(super) mod displacement;
 pub(super) mod instance_rebuild;
 pub(super) mod renderables;
 pub(super) mod residency;
 pub(super) mod skinning;
-pub(super) mod displacement;
 pub(super) mod terrain;
-pub(crate) mod acceleration_structures;
 
 use std::{
 	ops::Range,
@@ -31,6 +31,7 @@ use std::{
 };
 
 use ghi::context::ContextCreate as _;
+use lod::ResidentLods;
 use resource_management::resources::geometry::skeleton::SkinBinding;
 use smallvec::SmallVec;
 use utils::RangeAllocator;
@@ -40,11 +41,10 @@ pub(crate) use self::prepare::{
 	encode_octahedral_unit_vector,
 };
 use super::layout::{
-	MAX_ADDRESSABLE_LEVELS, MAX_INSTANCE_MESHLETS, NO_COARSER_LEVEL, RuntimeVertexLightmapUv,
-	RuntimeVertexNormal, RuntimeVertexUv, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex,
-	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE,
+	MAX_ADDRESSABLE_LEVELS, MAX_INSTANCE_MESHLETS, NO_COARSER_LEVEL, RuntimeVertexLightmapUv, RuntimeVertexNormal,
+	RuntimeVertexUv, ShaderMeshletData, ShaderMeshletVertex, ShaderPrimitiveLod, VERTEX_LIGHTMAP_UV_BUFFER_STRIDE,
+	VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE,
 };
-use lod::ResidentLods;
 use crate::rendering::resources::loading::{BufferRegion, Loader};
 
 /// Byte strides of the compact bind-pose streams consumed by GPU skinning.
@@ -279,11 +279,7 @@ impl GeometryRanges {
 
 /// Takes `length` deformed vertices from `ranges`, logging the error for `element` when the deformed vertex capacity
 /// can't hold them.
-pub(crate) fn allocate_deformed_vertices(
-	ranges: &Mutex<GeometryRanges>,
-	length: u32,
-	element: &str,
-) -> Option<Range<u32>> {
+pub(crate) fn allocate_deformed_vertices(ranges: &Mutex<GeometryRanges>, length: u32, element: &str) -> Option<Range<u32>> {
 	let range = ranges
 		.lock()
 		.unwrap_or_else(|error| error.into_inner())
@@ -496,11 +492,7 @@ impl GeometryHandles {
 				geometry | ghi::Uses::TransferSource,
 				total_vertices,
 			)),
-			vertex_lightmap_uvs: context.build_buffer(build(
-				"Visibility Vertex Lightmap UV Buffer",
-				geometry,
-				total_vertices,
-			)),
+			vertex_lightmap_uvs: context.build_buffer(build("Visibility Vertex Lightmap UV Buffer", geometry, total_vertices)),
 			vertex_indices: context.build_buffer(build("Visibility Index Buffer", indices, vertex_indices)),
 			meshlet_vertices: context.build_buffer(build(
 				"Visibility Meshlet Vertices Buffer",

@@ -637,7 +637,9 @@ pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 	screen_view.write("view_z_sign", Value::F32(1.0)).unwrap();
 	// Depth unprojects as 1 / (d + 1/128): the far plane lies 128 units away, and 4 units lie at d = 1/4 - 1/128.
 	screen_view.write("depth_unproject_numerator", Value::F32(1.0)).unwrap();
-	screen_view.write("depth_unproject_denominator_offset", Value::F32(1.0 / 128.0)).unwrap();
+	screen_view
+		.write("depth_unproject_denominator_offset", Value::F32(1.0 / 128.0))
+		.unwrap();
 	let mut views = executable.buffer("views");
 	views
 		.write(
@@ -877,12 +879,10 @@ pub(super) fn evaluation_specializations_hold_the_tile_threshold_and_the_static_
 	assert_eq!(hit_specializations(&values), variables);
 	assert_eq!(
 		evaluation_specializations(64, &values),
-		[
-			SpecializationConstant {
-				id: TILE_THRESHOLD_SPECIALIZATION_ID,
-				value: SpecializationValue::U32(64),
-			},
-		]
+		[SpecializationConstant {
+			id: TILE_THRESHOLD_SPECIALIZATION_ID,
+			value: SpecializationValue::U32(64),
+		},]
 		.into_iter()
 		.chain(variables)
 		.collect::<Vec<_>>()
@@ -1007,9 +1007,30 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		(0, vec![[0, 0]], Box::new(partial(31)), Box::new(full_rate), 2, false),
 		(0, vec![[0, 0]], Box::new(partial(31)), Box::new(full_rate), 2, true),
 		(0, vec![[0, 0]], Box::new(partial(3)), Box::new(full_rate), 1, false),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(30)), Box::new(full_rate), 3, false),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(30)), Box::new(full_rate), 3, true),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(10)), Box::new(full_rate), 2, false),
+		(
+			1,
+			vec![[0, 0], [1, 0], [0, 1]],
+			Box::new(whole(30)),
+			Box::new(full_rate),
+			3,
+			false,
+		),
+		(
+			1,
+			vec![[0, 0], [1, 0], [0, 1]],
+			Box::new(whole(30)),
+			Box::new(full_rate),
+			3,
+			true,
+		),
+		(
+			1,
+			vec![[0, 0], [1, 0], [0, 1]],
+			Box::new(whole(10)),
+			Box::new(full_rate),
+			2,
+			false,
+		),
 		(0, vec![[0, 0]], Box::new(coarse), Box::new(coarse_rates), 1, false),
 		(0, vec![[0, 0]], Box::new(coarse), Box::new(coarse_rates), 1, true),
 	];
@@ -1019,7 +1040,10 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		let filled = |x: u32, y: u32| {
 			let texel = rate_of(x / 8, y / 8);
 			let (rate_x, rate_y) = (1 << (texel & 3), 1 << ((texel >> 2) & 3));
-			let anchor = [x - x % rate_x + ((texel >> 4) & 3) % rate_x, y - y % rate_y + ((texel >> 6) & 3) % rate_y];
+			let anchor = [
+				x - x % rate_x + ((texel >> 4) & 3) % rate_x,
+				y - y % rate_y + ((texel >> 6) & 3) % rate_y,
+			];
 			anchor != [x, y] && anchor[0] < WIDTH && anchor[1] < HEIGHT && slot_of(anchor[0], anchor[1]) == slot_of(x, y)
 		};
 		let mut rates = Texture::new(WIDTH / 8, HEIGHT / 8).unwrap();
@@ -1157,8 +1181,18 @@ pub(super) fn the_impostor_bake_program_links() {
 		domain: "World",
 	};
 	let materials = [
-		material(&masked, &masked_parameters, &static_values[0], resource_management::types::AlphaMode::Mask(0.5)),
-		material(&plain, &plain_parameters, &static_values[1], resource_management::types::AlphaMode::Opaque),
+		material(
+			&masked,
+			&masked_parameters,
+			&static_values[0],
+			resource_management::types::AlphaMode::Mask(0.5),
+		),
+		material(
+			&plain,
+			&plain_parameters,
+			&static_values[1],
+			resource_management::types::AlphaMode::Opaque,
+		),
 	];
 	let arms = [
 		AssembledArm {

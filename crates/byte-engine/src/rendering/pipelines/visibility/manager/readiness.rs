@@ -111,12 +111,7 @@ impl ResourceReadiness {
 	}
 
 	/// Replaces `material`'s texture dependencies and drawable state, returning whether its readiness changed.
-	pub fn set_material(
-		&mut self,
-		material: u32,
-		textures: impl IntoIterator<Item = u32>,
-		drawable: bool,
-	) -> bool {
+	pub fn set_material(&mut self, material: u32, textures: impl IntoIterator<Item = u32>, drawable: bool) -> bool {
 		let Some(slot) = self.material_textures.get_mut(material as usize) else {
 			debug_assert!(
 				(material as usize) < self.material_textures.len(),
@@ -155,10 +150,7 @@ impl ResourceReadiness {
 	}
 
 	/// Registers one renderable's distinct materials and returns its compact readiness token, or `None` when empty.
-	pub fn add_renderable(
-		&mut self,
-		materials: impl IntoIterator<Item = u32>,
-	) -> Option<RenderableMaterials> {
+	pub fn add_renderable(&mut self, materials: impl IntoIterator<Item = u32>) -> Option<RenderableMaterials> {
 		let mut unique = SmallVec::<[u32; 4]>::new();
 		for material in materials {
 			if !unique.contains(&material) {
@@ -173,8 +165,8 @@ impl ResourceReadiness {
 					self.multi_materials[slot as usize] = unique;
 					slot
 				} else {
-					let slot = u32::try_from(self.multi_materials.len())
-						.expect("Multi-material renderable count exceeds u32::MAX.");
+					let slot =
+						u32::try_from(self.multi_materials.len()).expect("Multi-material renderable count exceeds u32::MAX.");
 					self.multi_materials.push(unique);
 					slot
 				};

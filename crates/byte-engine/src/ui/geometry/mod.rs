@@ -1,9 +1,9 @@
 //! Box geometry and sizing values that elements are declared and laid out with.
 
 pub(super) mod point;
-pub(super) mod vector;
 pub mod scale;
 pub mod transform;
+pub(super) mod vector;
 use crate::ui::flow::{Location3, Size};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
 	configuration::ConfigurationValue,
-	core::{EntityHandle, handle::Handle, execution::waker::LoopWaker},
+	core::{EntityHandle, execution::waker::LoopWaker, handle::Handle},
 	inspector::{
 		DefaultInspector, EventCursor, EventFilter, EventWaitError, MAX_EVENT_WAIT, MAX_SCREENSHOT_CAPTURES, ScreenshotError,
 		ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
@@ -917,21 +917,21 @@ mod tests {
 	use crate::rendering::renderer::ScreenshotCapture;
 	use crate::{
 		configuration::Configuration,
+		core::metrics::{MetricKind, Metrics, TickClock},
 		core::{
 			Creator as _, EntityHandle,
-			messaging::channel::Channel as _,
+			execution::thread::Events,
 			handle::Handle,
+			messaging::channel::Channel as _,
 			messaging::listener::{DefaultListener, Listener as _},
 			messaging::message::DeleteMessage,
 			messaging::message_bus::MessageBus,
-			execution::thread::Events,
 		},
 		gameplay::Name,
 		inspector::{
 			DESTROY_MESSAGE_TYPE, DefaultInspector, ScreenshotError, ScreenshotFormat, ScreenshotSelection, Screenshots,
 			TRANSFORMATION_UPDATE_MESSAGE_TYPE, screenshot::ScreenshotBroker,
 		},
-		core::metrics::{MetricKind, Metrics, TickClock},
 		simulation::space::{Transform, TransformationUpdate},
 	};
 

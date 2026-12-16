@@ -1106,18 +1106,19 @@ mod tests {
 				.collect()
 		};
 		let (transparent, opaque) = (shaders(true), shaders(false));
-		let every_mode = [&COVERAGE_SHADERS[..], &IMPOSTOR_SHADERS[..], &[DISPLACEMENT_SHADER], &transparent[..]].concat();
+		let every_mode = [
+			&COVERAGE_SHADERS[..],
+			&IMPOSTOR_SHADERS[..],
+			&[DISPLACEMENT_SHADER],
+			&transparent[..],
+		]
+		.concat();
 		assert_eq!(pipelines.assembled_resources(), every_mode);
 		assert_eq!(pipeline_tiles.assembled_resources(), every_mode);
 		assert_eq!(uber.assembled_resources(), [&every_mode[..], &opaque[..]].concat());
 		assert_eq!(
 			deferred.assembled_resources(),
-			[
-				&every_mode[..],
-				&opaque[..],
-				&[LIGHTING_SHADER, LIGHTING_LOCAL_SHADER]
-			]
-			.concat()
+			[&every_mode[..], &opaque[..], &[LIGHTING_SHADER, LIGHTING_LOCAL_SHADER]].concat()
 		);
 	}
 

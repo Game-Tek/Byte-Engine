@@ -13,21 +13,21 @@ use utils::hash::HashMap;
 use utils::{StableVec, StableVecHandle};
 
 use super::geometry::encode_octahedral_unit_vector;
+use super::geometry::lod::ResidentLods;
+use super::geometry::renderables::Renderables;
+use super::geometry::residency::ResidencySlot;
+use super::geometry::skinning::SkinningDispatch;
+use super::layout::shader_data::{
+	DecalData, DecalTable, IesProfileTexture, InstanceLightmap, LightData, LightingData, NEUTRAL_UNIT_VECTOR, NO_IES_PROFILE,
+	ShaderFrame, ShaderMeshInstance, ShaderViewData,
+};
 use super::layout::{
 	ActiveEvaluationMask, DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_ADDRESSABLE_INSTANCES, MAX_MESHLET_GROUPS, SHADOW_CASCADE_COUNT,
 	VIEW_COUNT,
 };
 use super::loader::CoveragePipelines;
-use super::geometry::lod::ResidentLods;
-use super::geometry::renderables::Renderables;
-use super::geometry::residency::ResidencySlot;
-use super::layout::shader_data::{
-	DecalData, DecalTable, IesProfileTexture, InstanceLightmap, LightData, LightingData, NEUTRAL_UNIT_VECTOR, NO_IES_PROFILE,
-	ShaderFrame, ShaderMeshInstance, ShaderViewData,
-};
 use super::manager::readiness::RenderableMaterials;
 use super::shadows::shadow_selection::{LightShadow, sun_cascade_view};
-use super::geometry::skinning::SkinningDispatch;
 use crate::core::handle::Handle;
 use crate::rendering::Decal;
 use crate::rendering::lighting::lights::Lights;
@@ -336,7 +336,12 @@ impl VisibilityScene {
 		let table = frame.map(self.decal_table);
 		table.write(self.decals.iter().filter_map(|scene_decal| {
 			let (albedo_texture, normal_texture) = textures(&scene_decal.decal)?;
-			Some(decal_data(&scene_decal.decal, &scene_decal.transform, albedo_texture, normal_texture))
+			Some(decal_data(
+				&scene_decal.decal,
+				&scene_decal.transform,
+				albedo_texture,
+				normal_texture,
+			))
 		}));
 		table.count
 	}
@@ -412,9 +417,7 @@ impl VisibilityScene {
 
 	/// Returns whether the scene currently contains any non-directional (point or cone) light.
 	pub(crate) fn has_local_lights(&self) -> bool {
-		self.lights
-			.iter()
-			.any(|(_, light, _)| !matches!(light, Lights::Direction(_)))
+		self.lights.iter().any(|(_, light, _)| !matches!(light, Lights::Direction(_)))
 	}
 }
 

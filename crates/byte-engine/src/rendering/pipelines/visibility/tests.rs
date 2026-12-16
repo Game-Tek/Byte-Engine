@@ -6,7 +6,7 @@ use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, MeshOutputs,
 use super::geometry::mesh_dispatch::MeshDispatchWorkItem;
 use super::geometry::{GeometryCapacity, GeometryCounts, GeometryRanges, RetiredRanges};
 use super::layout::shader_data::{MESH_INSTANCE_FLAG_DEFORMED, MESH_INSTANCE_FLAG_DOUBLE_SIDED, UNBOUNDED_DEFORMATION};
-use super::layout::{VISIBILITY_KEY_SHIFT, NO_COARSER_LEVEL, ShaderPrimitiveLod, ShaderMeshletData, ShaderMeshletVertex};
+use super::layout::{NO_COARSER_LEVEL, ShaderMeshletData, ShaderMeshletVertex, ShaderPrimitiveLod, VISIBILITY_KEY_SHIFT};
 use super::render_pass::{
 	DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL, MAX_DEPTH_PYRAMID_HEIGHT,
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
@@ -215,7 +215,11 @@ fn depth_copy_returns_the_source_depth_as_the_fragment_depth() {
 		let mut descriptors = program.bindings();
 		descriptors.bind_texture("source_depth", &mut depth);
 		run_at(&program, &mut descriptors, pixel);
-		assert_eq!(descriptors.fragment_depth(), Some(expected), "The depth copied at pixel {pixel:?}");
+		assert_eq!(
+			descriptors.fragment_depth(),
+			Some(expected),
+			"The depth copied at pixel {pixel:?}"
+		);
 	}
 }
 
@@ -247,7 +251,11 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		("masked_visibility_mesh", asset_source!("masked-visibility-mesh.besl"), mesh()),
 		("shadow_mesh", asset_source!("shadow-mesh.besl"), mesh()),
 		("masked_shadow_mesh", asset_source!("masked-shadow-mesh.besl"), mesh()),
-		("impostor_visibility_mesh", asset_source!("impostor-visibility-mesh.besl"), mesh()),
+		(
+			"impostor_visibility_mesh",
+			asset_source!("impostor-visibility-mesh.besl"),
+			mesh(),
+		),
 		("impostor_shadow_mesh", asset_source!("impostor-shadow-mesh.besl"), mesh()),
 		("virtual_shadow_mesh", asset_source!("virtual-shadow-mesh.besl"), mesh()),
 		(
@@ -260,15 +268,15 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			asset_source!("visibility-fragment.besl"),
 			Settings::fragment(),
 		),
-		(
-			"depth_copy",
-			asset_source!("depth-copy.besl"),
-			Settings::fragment(),
-		),
+		("depth_copy", asset_source!("depth-copy.besl"), Settings::fragment()),
 		// The transparent phase's forward mesh stage, which feeds the transparent uber shaders.
 		("forward_mesh", asset_source!("forward-mesh.besl"), mesh()),
 		("transparent_ssr_trace", asset_source!("transparent-ssr-trace.besl"), tile()),
-		("transparent_ssr_temporal", asset_source!("transparent-ssr-temporal.besl"), tile()),
+		(
+			"transparent_ssr_temporal",
+			asset_source!("transparent-ssr-temporal.besl"),
+			tile(),
+		),
 		(
 			"transparent_ssr_composite",
 			asset_source!("transparent-ssr-composite.besl"),
@@ -578,13 +586,17 @@ fn deformed_and_static_vertices_occupy_disjoint_partitions() {
 	assert_eq!(deformed_b, 30..50);
 	assert!(ranges.take_deformed_vertices(1).is_none());
 
-	let mesh = ranges.take(&geometry_fixture_mesh()).expect("static mesh fits after deformed prefix");
+	let mesh = ranges
+		.take(&geometry_fixture_mesh())
+		.expect("static mesh fits after deformed prefix");
 	assert_eq!(mesh.vertices, 50..150);
 
 	ranges.give_back_deformed_vertices(deformed_a);
 	assert_eq!(ranges.take_deformed_vertices(30), Some(0..30));
 	ranges.give_back(mesh);
-	let reused = ranges.take(&geometry_fixture_mesh()).expect("freed static mesh range is reused");
+	let reused = ranges
+		.take(&geometry_fixture_mesh())
+		.expect("freed static mesh range is reused");
 	assert_eq!(reused.vertices, 50..150);
 }
 

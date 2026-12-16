@@ -1,11 +1,11 @@
 use std::io::Read as _;
 
-use ghi::{submission::command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _};
+use ghi::{context::ContextCreate as _, submission::command_buffer::CommonCommandBufferMode as _};
 
 use crate::rendering::{
 	RenderFeature, RenderPass, Sink,
-	shaders::lookup_textures::create_lookup_texture,
 	render_pass::{RenderPassBuilder, RenderPassReturn, simple_tile},
+	shaders::lookup_textures::create_lookup_texture,
 };
 
 const AREA_TEXTURE_WIDTH: u32 = 160;

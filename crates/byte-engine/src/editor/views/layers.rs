@@ -7,9 +7,9 @@
 //! This module holds the stack and what each layer is. The editor pushes and pops layers as it answers input, and the
 //! shell draws each one from the stack.
 
+use crate::editor::gym::Gym;
 use crate::editor::interaction::carry::Carry;
 use crate::editor::views::graph::Graph;
-use crate::editor::gym::Gym;
 use crate::editor::views::palette;
 use crate::editor::views::variant::Variant;
 

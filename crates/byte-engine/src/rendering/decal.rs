@@ -36,7 +36,11 @@ impl Decal {
 	/// Returns this decal with the roughness it gives the surfaces it covers, held to the range 0 to 1.
 	pub fn roughness(self, roughness: f32) -> Self {
 		Self {
-			roughness: if roughness.is_finite() { roughness.clamp(0.0, 1.0) } else { 0.5 },
+			roughness: if roughness.is_finite() {
+				roughness.clamp(0.0, 1.0)
+			} else {
+				0.5
+			},
 			..self
 		}
 	}

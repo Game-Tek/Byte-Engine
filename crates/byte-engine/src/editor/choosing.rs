@@ -130,7 +130,10 @@ impl Editor {
 			}
 			// A command's palette gives way to one on what it asks for next: the folder what it creates goes in, or
 			// the material a variant specializes.
-			views::palette::Kind::NewLevel | views::palette::Kind::NewMaterial | views::palette::Kind::NewVariant | views::palette::Kind::Material => {
+			views::palette::Kind::NewLevel
+			| views::palette::Kind::NewMaterial
+			| views::palette::Kind::NewVariant
+			| views::palette::Kind::Material => {
 				let scope = match entry.kind {
 					views::palette::Kind::NewLevel => views::palette::Scope::Folders(views::palette::Create::Level),
 					views::palette::Kind::NewMaterial => views::palette::Scope::Folders(views::palette::Create::Material),

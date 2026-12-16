@@ -99,18 +99,17 @@ pub mod application;
 pub mod audio;
 pub mod configuration;
 pub mod core;
-pub mod input;
-pub mod simulation;
 #[cfg(feature = "headed")]
 pub mod editor;
+pub mod input;
 pub mod inspector;
+pub mod simulation;
 #[cfg(feature = "headed")]
 pub mod ui;
 
 pub mod gameplay;
-pub mod sequence;
 #[cfg(feature = "network")]
 pub mod network;
 #[cfg(feature = "headed")]
 pub mod rendering;
-
+pub mod sequence;

@@ -77,13 +77,8 @@ impl SubsurfaceStage {
 		};
 
 		let attachments = [
-			ghi::AttachmentInformation::color(
-				self.lit,
-				ghi::Layouts::RenderTarget,
-				ghi::LoadOp::Load,
-				ghi::StoreOp::Store,
-			)
-			.format(crate::rendering::SCENE_COLOR_FORMAT),
+			ghi::AttachmentInformation::color(self.lit, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Store)
+				.format(crate::rendering::SCENE_COLOR_FORMAT),
 			ghi::AttachmentInformation::depth(
 				self.depth,
 				ghi::Layouts::RenderTarget,

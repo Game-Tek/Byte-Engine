@@ -618,8 +618,7 @@ impl MaterialEvaluationPushConstant {
 		subsurface_active: bool,
 	) -> Self {
 		let flags = debug_views
-			| (u8::from(subsurface_active)
-				<< super::super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len());
+			| (u8::from(subsurface_active) << super::super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len());
 		Self {
 			evaluation_index,
 			ambient_occlusion,

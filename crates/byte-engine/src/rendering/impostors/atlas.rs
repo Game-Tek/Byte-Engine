@@ -111,7 +111,9 @@ fn dilate_tile(
 	scratch: &mut Vec<(usize, [f32; 4])>,
 ) {
 	let index = |x: u32, y: u32| ((origin[1] + y) * resolution + origin[0] + x) as usize;
-	let mut filled: Vec<bool> = (0..side * side).map(|texel| coverage[index(texel % side, texel / side)]).collect();
+	let mut filled: Vec<bool> = (0..side * side)
+		.map(|texel| coverage[index(texel % side, texel / side)])
+		.collect();
 	if !filled.iter().any(|&filled| filled) {
 		return;
 	}
@@ -126,7 +128,11 @@ fn dilate_tile(
 				let mut count = 0.0;
 				for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
 					let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-					if nx < 0 || ny < 0 || nx >= side as i32 || ny >= side as i32 || !filled[(ny as u32 * side + nx as u32) as usize] {
+					if nx < 0
+						|| ny < 0 || nx >= side as i32
+						|| ny >= side as i32
+						|| !filled[(ny as u32 * side + nx as u32) as usize]
+					{
 						continue;
 					}
 					let neighbor = layer[index(nx as u32, ny as u32)];

@@ -498,8 +498,8 @@ mod tests {
 
 	use super::*;
 	use crate::core::{
-		messaging::channel::Channel as _,
 		factory::Creator as _,
+		messaging::channel::Channel as _,
 		messaging::message_bus::{MessageBus, MessageBusConfig},
 	};
 
@@ -576,7 +576,11 @@ mod tests {
 		assert_eq!(held.velocity, Vector::new(0.0, 0.0, 0.0));
 		assert!(!held.queued);
 		let around = navigation.steer(walker, east() * WALK);
-		assert!(around.velocity.z().abs() > 0.0, "the walker passes the driven agent: {:?}", around.velocity);
+		assert!(
+			around.velocity.z().abs() > 0.0,
+			"the walker passes the driven agent: {:?}",
+			around.velocity
+		);
 
 		bus.begin_tick();
 		world
@@ -629,9 +633,11 @@ mod tests {
 		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
 		let world = bus.new_scope("world");
 		let mut navigation = navigation(&world);
-		let quarter_turn =
-			Orientation::try_from_axis_angle(crate::configuration::constants::up(), math::Radians::new(std::f32::consts::FRAC_PI_2))
-				.expect("a rotation");
+		let quarter_turn = Orientation::try_from_axis_angle(
+			crate::configuration::constants::up(),
+			math::Radians::new(std::f32::consts::FRAC_PI_2),
+		)
+		.expect("a rotation");
 
 		bus.begin_tick();
 		// Four meters along local X turn to four meters along world Z.
@@ -1022,8 +1028,8 @@ use resource_management::parameters::Parameters;
 use {
 	crate::{
 		core::{
-			messaging::channel::{Channel as _, DefaultChannel},
 			factory::Factory,
+			messaging::channel::{Channel as _, DefaultChannel},
 		},
 		rendering::debug::{DebugMesh, DebugShape},
 	},

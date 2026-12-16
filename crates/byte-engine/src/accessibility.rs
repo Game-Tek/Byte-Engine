@@ -80,7 +80,10 @@ pub(crate) const SETTINGS: &[Setting<Choices>] = &[
 
 /// The motion preference in effect: the player's `chosen` one, or, when they follow the system, `Reduced` while the
 /// operating system asks to reduce motion and `Full` otherwise, including when it doesn't say.
-pub(crate) fn motion_in_effect(chosen: Option<MotionPreference>, system: &ghi::platform::window::Preferences) -> MotionPreference {
+pub(crate) fn motion_in_effect(
+	chosen: Option<MotionPreference>,
+	system: &ghi::platform::window::Preferences,
+) -> MotionPreference {
 	chosen.unwrap_or(match system.reduce_motion {
 		Some(true) => MotionPreference::Reduced,
 		Some(false) | None => MotionPreference::Full,

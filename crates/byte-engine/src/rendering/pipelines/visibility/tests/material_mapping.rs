@@ -225,7 +225,10 @@ pub(super) fn visibility_texture(width: u32, instance: impl Fn(usize) -> u32) ->
 	let mut texture = Texture::new(width, width).expect("visibility fixture");
 	for lane in 0..(width * width) as usize {
 		texture
-			.write_u32([lane as u32 % width, lane as u32 / width], instance_visibility(instance(lane)))
+			.write_u32(
+				[lane as u32 % width, lane as u32 / width],
+				instance_visibility(instance(lane)),
+			)
 			.expect("visibility texel");
 	}
 	texture
@@ -919,6 +922,10 @@ pub(super) fn material_count_leaves_out_pixels_their_anchor_shades() {
 		descriptors.bind_image(VISIBILITY, &mut visibility_ids);
 		descriptors.bind_image("shading_rate", &mut rates);
 		run_workgroup_containing::<QUAD_SIZE>(&program, descriptors, QUAD_WIDTH, [0, 0]);
-		assert_eq!(read_slot(&material_counts, PIXELS, 0), shaded, "with {columns} triangles across");
+		assert_eq!(
+			read_slot(&material_counts, PIXELS, 0),
+			shaded,
+			"with {columns} triangles across"
+		);
 	}
 }

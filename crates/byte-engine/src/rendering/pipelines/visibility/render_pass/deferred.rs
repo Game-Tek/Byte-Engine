@@ -114,7 +114,6 @@ impl DeferredEvaluation {
 }
 
 impl DeferredHandles {
-
 	/// Records the deferred render pass over `extent`: attaches the transient G-buffer, `Lit` as color attachment 6
 	/// (cleared to zero so sky pixels need no shader write), and the scene's reverse-Z depth buffer read-only so
 	/// hardware Early-Z (`depth_compare = NotEqual` against `z = 0.0`) rejects all sky pixels across every surface

@@ -26,49 +26,56 @@ use utils::{Extent, StableVec};
 
 use super::geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
 use super::geometry::displacement::{DisplacementDispatch, DisplacementFrame, DisplacementPass, DisplacementPrevious};
-use super::materials::features::{
-	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MATERIAL_EVALUATION_PARAMETER, MaterialEvaluationMode,
-	RENDER_PARAMETERS,
-	UberVariant, VisibilityFeatures,
-};
-use super::geometry::{GeometryCapacity, GeometryHandles, allocate_deformed_vertices};
 use super::geometry::frustum::{ViewFrustum, any_view_sees};
 use super::geometry::instance_rebuild::{
-	Admission, Deferred, Followed, InstanceOutputs, InstanceSources, Kept, LaneScratch, follow_instances,
-	instance_phase, rebuild_instances, rebuild_lanes,
+	Admission, Deferred, Followed, InstanceOutputs, InstanceSources, Kept, LaneScratch, follow_instances, instance_phase,
+	rebuild_instances, rebuild_lanes,
+};
+use super::geometry::lod::{LodSettings, LodView, ResidentLods, WorldSphere};
+use super::geometry::mesh_dispatch::MeshWork;
+use super::geometry::residency::MeshResidencies;
+use super::geometry::skinning::{
+	DualQuaternion, MAX_SKINNING_MATRICES, SkinningDispatch, SkinningPaletteKind, SkinningPass, append_dual_quaternion_palette,
+	skinned_object_sphere,
+};
+use super::geometry::terrain::{TerrainChange, TerrainStreams};
+use super::geometry::{GeometryCapacity, GeometryHandles, allocate_deformed_vertices};
+use super::layout::set_layouts;
+use super::layout::shader_data::{
+	FIXED_CUTOFF, IesProfileTexture, MaterialData, ShaderFrame, ShaderMeshInstance, ShaderViewData,
 };
 use super::layout::{
-	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION, DIRECTIONAL_SHADOW_VIEW_OFFSET,
-	MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, NO_DECAL_TEXTURE, MAX_SINK_CAMERAS, SHADOW_VIEW_COUNT, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS, MAX_MATERIALS,
-	NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT, VERTEX_UV_BUFFER_STRIDE,
+	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION,
+	DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS,
+	MAX_MATERIALS, MAX_SINK_CAMERAS, NO_DECAL_TEXTURE, NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET,
+	SHADOW_CASCADE_COUNT, SHADOW_VIEW_COUNT, VERTEX_UV_BUFFER_STRIDE,
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
 	MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
 	VisibilityLoaderClient, VisibilityLoaderEvent,
 };
-use super::geometry::lod::{LodSettings, LodView, ResidentLods, WorldSphere};
+use super::materials::features::{
+	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MATERIAL_EVALUATION_PARAMETER, MaterialEvaluationMode,
+	RENDER_PARAMETERS, UberVariant, VisibilityFeatures,
+};
 use super::materials::material_parameters::MaterialParameters;
-use super::geometry::mesh_dispatch::MeshWork;
 use super::ray_tracing::{HitShading, PROBE_SHADE_SHADER, SURFEL_SHADE_SHADER};
 use super::render_pass::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings, CortaoTables,
 	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
 	DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE, FrameWork, GiSettings, GtaoSettings, IndirectDiffuseSource, MAX_SURFEL_RAY_BUDGET,
-	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing, ReflectionSettings, ShadingRateSettings,
-	SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadowMaps, ShadowWork, SinkHistory, SinkTargets, SunCascades,
-	SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass, create_ambient_occlusion_targets,
-	create_backdrop_target, create_diffuse_radiance_target, create_fog_light_target, create_indirect_diffuse_targets,
-	create_subsurface_targets, create_sun_visibility_targets, create_surfel_targets, create_transparent_reflection_targets,
-	create_shading_rate_targets, create_velocity_targets,
+	PROBE_RAY_BUDGET_RANGE, PROBE_RAYS, PROBE_SPACING_RANGE, ProbeGiSettings, ProbeVolume, RayHits, RayTracing,
+	ReflectionSettings, SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadingRateSettings, ShadowMaps, ShadowWork,
+	SinkHistory, SinkTargets, SunCascades, SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass,
+	create_ambient_occlusion_targets, create_backdrop_target, create_diffuse_radiance_target, create_fog_light_target,
+	create_indirect_diffuse_targets, create_shading_rate_targets, create_subsurface_targets, create_sun_visibility_targets,
+	create_surfel_targets, create_transparent_reflection_targets, create_velocity_targets,
 };
-use super::geometry::residency::MeshResidencies;
 use super::scene::{
-	InstanceCapacity, MaterialEvaluation, OwnVertices, SceneMeshInstance, RenderInfo, RenderSkin, VisibilityScene,
+	InstanceCapacity, MaterialEvaluation, OwnVertices, RenderInfo, RenderSkin, SceneMeshInstance, VisibilityScene,
 };
 use super::screen_queries::ScreenQueries;
-use super::layout::set_layouts;
-use super::layout::shader_data::{FIXED_CUTOFF, IesProfileTexture, MaterialData, ShaderFrame, ShaderMeshInstance, ShaderViewData};
 use super::shadows::shadow_selection::{
 	SHADOW_DEFAULT_EXPOSURE_SCALE, ShadowBudget, ShadowLayout, ShadowLightSelection, ShadowSlots, make_cone_shadow_view,
 	make_point_shadow_view, retain_layout, sun_cascade_view,
@@ -76,11 +83,6 @@ use super::shadows::shadow_selection::{
 use super::shadows::shadow_updates::{
 	DEFAULT_SHADOW_UPDATE_TEXELS, ShadowMapStates, ShadowViews, drawn_cascade_view, undrawn_cascade_view,
 };
-use super::geometry::skinning::{
-	DualQuaternion, MAX_SKINNING_MATRICES, SkinningDispatch, SkinningPaletteKind, SkinningPass,
-	append_dual_quaternion_palette, skinned_object_sphere,
-};
-use super::geometry::terrain::{TerrainChange, TerrainStreams};
 use super::shadows::virtual_shadows::{
 	DirectionalShadowTechnique, ShaderVirtualShadowFrame, VirtualShadowLevels, VirtualShadowSettings,
 	place_virtual_shadow_levels, range_union,
@@ -94,13 +96,13 @@ use crate::core::{
 	factory::{CreateMessage, Factory},
 	handle::Handle,
 };
-use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
 use crate::rendering::Decal;
+use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
 use crate::rendering::lighting::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
-use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
 use crate::rendering::scene::renderable::mesh::MeshKey;
+use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
 use crate::rendering::{
 	Environment, Lightmap, PipelineManagerClient, RenderableMesh, RenderableTerrain, Resource, SetBinder, SetMaterialParameter,
 	ShownTransforms, Sink, UpdatePose,
@@ -259,15 +261,16 @@ impl VisibilityPipelineSettings {
 				*capacity = value;
 			}
 		}
-		if let Some(value) = parse(&parameters, &format!("{GEOMETRY_CAPACITY_PARAMETER_PREFIX}deformed-vertex-capacity")) {
+		if let Some(value) = parse(
+			&parameters,
+			&format!("{GEOMETRY_CAPACITY_PARAMETER_PREFIX}deformed-vertex-capacity"),
+		) {
 			geometry_capacity.deformed_vertices = value;
 		} else {
 			// When a scene raises `vertex-capacity` without setting `deformed-vertex-capacity`, scale the deformed
 			// prefix to a quarter of `vertices` (at least the default) so existing configs with displaced foliage or
 			// many skinned characters keep working out of the box.
-			geometry_capacity.deformed_vertices = geometry_capacity
-				.deformed_vertices
-				.max(geometry_capacity.vertices / 4);
+			geometry_capacity.deformed_vertices = geometry_capacity.deformed_vertices.max(geometry_capacity.vertices / 4);
 		}
 		if let Some(kept) = parse(&parameters, MESHLET_VERTICES_PARAMETER) {
 			geometry_capacity.meshlet_vertices = kept;
@@ -1033,7 +1036,10 @@ impl VisibilityPipelineManager {
 		let blue_noise = create_blue_noise_texture(context, queue);
 		let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
 		// Every mode draws the transparent phase with its uber shaders; only the uber modes shade the opaque one with them.
-		for variant in UberVariant::ALL.into_iter().filter(|variant| variant.loads_in(settings.features().material_evaluation)) {
+		for variant in UberVariant::ALL
+			.into_iter()
+			.filter(|variant| variant.loads_in(settings.features().material_evaluation))
+		{
 			loader.request_uber_shader(variant);
 		}
 		if settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
@@ -1059,7 +1065,8 @@ impl VisibilityPipelineManager {
 		let views_buffer = context.build_buffer(host_buffer("Visibility Views Data", ghi::Uses::empty()));
 		let frame_buffer = context.build_buffer(host_buffer("Visibility Frame Data", ghi::Uses::empty()));
 		let instances = settings.instance_capacity.instances as usize;
-		let mesh_instances_buffer = context.build_buffer(host_buffer("Visibility Mesh Instances", ghi::Uses::empty()).length(instances));
+		let mesh_instances_buffer =
+			context.build_buffer(host_buffer("Visibility Mesh Instances", ghi::Uses::empty()).length(instances));
 		let lighting_data = context.build_buffer(host_buffer("Lighting Data", copied));
 		let decal_table = context.build_buffer(host_buffer("Decal Table", ghi::Uses::empty()));
 		let scene_layout = set_layouts::layout(set_layouts::SCENE);
@@ -1654,12 +1661,7 @@ impl VisibilityPipelineManager {
 	///
 	/// Returns what changed in the kept instances, which the caller copies to the frame's buffers. The instances that
 	/// need finishing go to [`Self::deformed`]; next, call [`Self::deform_instances`], which every frame does.
-	fn update_active_instances(
-		&mut self,
-		lod_view: Option<LodView>,
-		follow: bool,
-		alley: &mut Alley,
-	) -> Followed {
+	fn update_active_instances(&mut self, lod_view: Option<LodView>, follow: bool, alley: &mut Alley) -> Followed {
 		let _span = debug_span!(
 			"Visibility::rebuild_active_instances",
 			entities = self.scene.scene_mesh_instances.len()
@@ -1683,7 +1685,9 @@ impl VisibilityPipelineManager {
 				Some(Admission {
 					phase: instance_phase(&material.alpha_mode, material.double_sided, material.impostor),
 					evaluation: match material.evaluation {
-						MaterialEvaluator::Pipeline(_) => material_evaluations[entity.shader_mesh_instance.material_index() as usize],
+						MaterialEvaluator::Pipeline(_) => {
+							material_evaluations[entity.shader_mesh_instance.material_index() as usize]
+						}
 						// The phase has one uber shader for its translucent materials and one for the others.
 						MaterialEvaluator::Arm(key) => {
 							UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend)).evaluation_index()
@@ -1833,7 +1837,10 @@ impl VisibilityPipelineManager {
 			let before = *shader_mesh_instance;
 			// Every way out of this block leaves the record finished; the comparison after it says whether it changed.
 			'finish: {
-				shader_mesh_instance.set_parameter_block(self.material_parameters.block(entity.handle, shader_mesh_instance.material_index()));
+				shader_mesh_instance.set_parameter_block(
+					self.material_parameters
+						.block(entity.handle, shader_mesh_instance.material_index()),
+				);
 				// An instance hidden by detail level selection draws in no view.
 				if self.instance_kept[slot].is_hidden() {
 					entity.deformed_last_frame = false;
@@ -1873,7 +1880,10 @@ impl VisibilityPipelineManager {
 					}
 					.is_none_or(|sphere| {
 						let bound = deferred.displacement.map_or(0.0, |displacement| displacement.bound);
-						any_view_sees(active_views, WorldSphere::new(&shader_mesh_instance.model(), sphere).grown(bound))
+						any_view_sees(
+							active_views,
+							WorldSphere::new(&shader_mesh_instance.model(), sphere).grown(bound),
+						)
 					});
 				if !visible {
 					shader_mesh_instance.set_hidden(true);
@@ -1884,7 +1894,7 @@ impl VisibilityPipelineManager {
 				// A posed skinned instance's range holds its skin's vertices; a displaced one's the finest level's, which
 				// holds the most.
 				let vertex_count = match skin_binding {
-					Some((skin, _, _)) => skin.vertex_count,
+					Some((skin, ..)) => skin.vertex_count,
 					None => entity.lods.levels()[0].vertex_count,
 				};
 				// The first deformed frame takes the instance's own vertices, which every later stage reads in place of the
@@ -2008,7 +2018,9 @@ impl VisibilityPipelineManager {
 		};
 		let (joints, centers) = probes.samples.split_at_mut(6);
 		for (samples, deferred) in joints.chunks_exact_mut(3).zip(&self.deformed) {
-			let Some((entity, model)) = visible(deferred.slot as usize) else { continue };
+			let Some((entity, model)) = visible(deferred.slot as usize) else {
+				continue;
+			};
 			let Some(pose) = self.scene.skinning_poses.get(&entity.handle).filter(|pose| !pose.is_empty()) else {
 				continue;
 			};
@@ -2142,9 +2154,8 @@ fn model_of(handle: Handle, transforms: &ShownTransforms) -> ghi::pod::Mat4x3f {
 		.into()
 }
 
-
+mod adoption;
+mod pipeline_manager;
+pub(super) mod readiness;
 #[cfg(test)]
 mod tests;
-mod pipeline_manager;
-mod adoption;
-pub(super) mod readiness;

@@ -205,9 +205,9 @@ use indirect::reflections::ScreenSpaceReflections;
 use indirect::ssgi::SsgiPass;
 use indirect::subsurface::SubsurfacePass;
 use indirect::surfel_gi::SurfelResolvePass;
+use lighting::decal_clusters::DecalClusterPass;
 use lighting::fog_light::FogLightPass;
 pub(crate) use lighting::fog_light::create_fog_light_target;
-use lighting::decal_clusters::DecalClusterPass;
 use lighting::light_clusters::LightClusterPass;
 use lighting::shadows::CascadeFitPass;
 use lighting::sun_visibility::SunVisibilityPass;
@@ -216,10 +216,8 @@ use self::backdrop::BackdropPass;
 pub(crate) use self::backdrop::create_backdrop_target;
 pub(crate) use self::deferred::{
 	GBUFFER_ATTACHMENTS, LIGHTING_LOCAL_PIPELINE as DEFERRED_LIGHTING_LOCAL_PIPELINE,
-	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE,
-	create_gbuffer_targets,
+	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE, create_gbuffer_targets,
 };
-pub(crate) use self::transparent::{TRANSPARENT_FORWARD_PIPELINE, TRANSPARENT_LIT_ATTACHMENT, create_transparent_reflection_targets};
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
 // Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
 #[cfg(test)]
@@ -258,14 +256,17 @@ pub(crate) use self::min_depth_pyramid::ScreenViewData;
 use self::occlusion::OcclusionCulling;
 pub(crate) use self::occlusion::OcclusionPhase;
 use self::screen_query::ScreenQueryPass;
+pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
 use self::shading_rate::{FilledImages, ShadingRatePass};
 pub(crate) use self::shading_rate::{ShadingRateSettings, ShadingRateTargets, create_shading_rate_targets};
-pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
+pub(crate) use self::transparent::{
+	TRANSPARENT_FORWARD_PIPELINE, TRANSPARENT_LIT_ATTACHMENT, create_transparent_reflection_targets,
+};
+use self::transparent::{TransparentPass, TransparentReflectionTargets, TransparentTargets};
 use self::velocity::MotionState;
 #[cfg(test)]
 pub(crate) use self::velocity::{MotionParameters, motion_parameters};
 pub(crate) use self::velocity::{VELOCITY_TARGET, VelocityTargets, create_velocity_targets};
-use self::transparent::{TransparentPass, TransparentReflectionTargets, TransparentTargets};
 use self::visibility::VisibilityPass;
 #[cfg(test)]
 pub(crate) use self::{
@@ -279,9 +280,9 @@ use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
 use super::geometry::skinning::SkinningPass;
 use super::layout::set_layouts;
 use super::layout::shader_data::{DecalTable, LightingData, MaterialEvaluationPushConstant};
-use super::materials::shader_generator::MESHLET_DRAW_PUSH_CONSTANT_SIZE;
 use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
 use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
+use super::materials::shader_generator::MESHLET_DRAW_PUSH_CONSTANT_SIZE;
 use super::scene::RenderInfo;
 use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
 use crate::configuration::{Accepts, Read, Setting};
@@ -800,7 +801,13 @@ impl VisibilityRenderPass {
 			probe_gi.then(|| ProbeResolvePass::new(context, &min_depth_pyramid, targets.indirect_diffuse, &debug_views));
 		let light_clusters = LightClusterPass::new(context, &pipeline_manager, lighting_data, evaluation);
 		let decal_clusters = (features.material_evaluation == MaterialEvaluationMode::Deferred).then(|| {
-			DecalClusterPass::new(context, &pipeline_manager, decal_table, light_clusters.parameters(), evaluation)
+			DecalClusterPass::new(
+				context,
+				&pipeline_manager,
+				decal_table,
+				light_clusters.parameters(),
+				evaluation,
+			)
 		});
 		let reflections = ScreenSpaceReflections::new(
 			context,
@@ -810,13 +817,7 @@ impl VisibilityRenderPass {
 			targets.lit,
 			targets.depth,
 		);
-		let backdrop = BackdropPass::new(
-			context,
-			&pipeline_manager,
-			evaluation,
-			targets.lit,
-			targets.backdrop,
-		);
+		let backdrop = BackdropPass::new(context, &pipeline_manager, evaluation, targets.lit, targets.backdrop);
 		let screen_query = ScreenQueryPass::new(context, &pipeline_manager, base_descriptor_set, targets.visibility);
 		let shading_rate = targets.shading_rate.map(|rates| {
 			ShadingRatePass::new(
@@ -877,7 +878,11 @@ impl VisibilityRenderPass {
 			writes.push(evaluation.image("lit_map", targets.lit));
 		}
 		// Without variable rate shading the shaders leave out the rate test, so nothing is bound there.
-		writes.extend(targets.shading_rate.map(|rates| visibility.image("shading_rate", rates.rates)));
+		writes.extend(
+			targets
+				.shading_rate
+				.map(|rates| visibility.image("shading_rate", rates.rates)),
+		);
 		// Without SSGI the shaders leave out `diffuse_radiance_map`, so nothing is bound there.
 		writes.extend(
 			targets
@@ -1162,8 +1167,9 @@ impl VisibilityRenderPass {
 		let fitted_suns = receiver_fit.len() as u32;
 		let fits_receivers = fitted_suns > 0;
 		let [light_cluster_pipeline] = self.light_clusters.pipelines(pipeline_manager)?;
-		let decal_cluster_pipelines =
-			optional_pipelines(self.decal_clusters.as_ref(), |decal_clusters| decal_clusters.pipelines(pipeline_manager))?;
+		let decal_cluster_pipelines = optional_pipelines(self.decal_clusters.as_ref(), |decal_clusters| {
+			decal_clusters.pipelines(pipeline_manager)
+		})?;
 		let min_depth_pyramid_pipelines = self.min_depth_pyramid.pipelines(pipeline_manager)?;
 		let reflection_light_pyramid_pipelines = self.reflections.pipelines(pipeline_manager)?;
 		let max_depth_pyramid = self.occlusion.prepare(pipeline_manager)?;
@@ -1205,10 +1211,9 @@ impl VisibilityRenderPass {
 		let ambient_occlusion =
 			ambient_occlusion_pipelines.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
 		let subsurface_active = self.subsurface.is_some()
-			&& render_info
-				.opaque_evaluations
-				.iter()
-				.any(|evaluation| evaluation.scatters && evaluation_is_active(&render_info.opaque_evaluation_mask, evaluation.index));
+			&& render_info.opaque_evaluations.iter().any(|evaluation| {
+				evaluation.scatters && evaluation_is_active(&render_info.opaque_evaluation_mask, evaluation.index)
+			});
 		let subsurface = self
 			.subsurface
 			.as_ref()
@@ -1433,7 +1438,8 @@ impl VisibilityRenderPass {
 			// The opaque layer establishes the depth and color retained by every later transparent primitive. Its early
 			// pass draws what was unoccluded last frame, and the late pass draws what that depth does not hide.
 			let draw = |c: &mut ghi::implementation::CommandBufferRecording, occlusion| {
-				self.visibility.record(c, camera_view, extent, occlusion, dispatches, visibility_pipelines);
+				self.visibility
+					.record(c, camera_view, extent, occlusion, dispatches, visibility_pipelines);
 			};
 			c.counter(counters.visibility_early, |c| draw(c, OcclusionPhase::Early));
 			c.counter(counters.max_depth_pyramid, &max_depth_pyramid);
@@ -1452,9 +1458,7 @@ impl VisibilityRenderPass {
 				record_compute_stages(c, None, &[queries.opaque]);
 			}
 			if let Some((prepasses, pipelines)) = material_prepasses {
-				c.counter(counters.material_prepasses, |c| {
-					prepasses.record(c, extent, pipelines)
-				});
+				c.counter(counters.material_prepasses, |c| prepasses.record(c, extent, pipelines));
 			}
 			// The min depth pyramid also finds the directional shadow receiver bounds the cascade fit shrinks to.
 			c.counter(counters.min_depth_pyramid, &min_depth_pyramid);
@@ -1542,11 +1546,15 @@ impl VisibilityRenderPass {
 			// The skipped pixels take their anchors' results before anything reads them: subsurface spreading, the
 			// backdrop copy, and the transparent phase.
 			if let Some(fill) = shading_rate.as_ref().and_then(|stages| stages.fill.as_ref()) {
-				c.counter(counters.shading_rate_fill, |c| record_compute_stages(c, None, std::slice::from_ref(fill)));
+				c.counter(counters.shading_rate_fill, |c| {
+					record_compute_stages(c, None, std::slice::from_ref(fill))
+				});
 			}
 			// Opaque evaluation read the previous frame's transforms for this frame's motion, so the store replaces them now.
 			if let Some(stage) = &velocity {
-				c.counter(counters.velocity, |c| record_compute_stages(c, None, std::slice::from_ref(stage)));
+				c.counter(counters.velocity, |c| {
+					record_compute_stages(c, None, std::slice::from_ref(stage))
+				});
 			}
 			// Subsurface pixels add their spread diffuse light before the background and the backdrop copy, so blended
 			// surfaces see it behind them.

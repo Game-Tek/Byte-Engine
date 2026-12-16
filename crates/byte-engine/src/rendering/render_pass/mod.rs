@@ -946,7 +946,11 @@ impl<'a> RenderPassBuilder<'a> {
 	/// targets whose uses do not overlap share memory. Its contents are undefined when its first pass starts, so that
 	/// pass must write every pixel it later reads. Use [`Self::create_persistent_render_target`] for contents that
 	/// must survive into the next frame.
-	pub fn create_scaled_render_target(&mut self, builder: ghi::resources::image::Builder<'a>, resolution_divisor: u32) -> RenderToResult {
+	pub fn create_scaled_render_target(
+		&mut self,
+		builder: ghi::resources::image::Builder<'a>,
+		resolution_divisor: u32,
+	) -> RenderToResult {
 		let group = self.images.group(self.sink_id, self.context);
 		// The renderer clears a target whose first pass records nothing, so it never reads another target's memory.
 		let builder = builder
@@ -954,7 +958,14 @@ impl<'a> RenderPassBuilder<'a> {
 			.additional_uses(ghi::Uses::Clear | ghi::Uses::TransferSource);
 		let (name, format, uses) = target_identity(&builder);
 		let image = self.context.build_image(builder);
-		self.register_render_target(name, format, uses, image.into(), TargetScale::divided(resolution_divisor), Placement::Member)
+		self.register_render_target(
+			name,
+			format,
+			uses,
+			image.into(),
+			TargetScale::divided(resolution_divisor),
+			Placement::Member,
+		)
 	}
 
 	/// Creates a transferable render-target image with one texel per `tile` × `tile` pixels of the sink, a partial
@@ -1006,15 +1017,9 @@ impl<'a> RenderPassBuilder<'a> {
 		scale: TargetScale,
 		placement: Placement,
 	) -> RenderToResult {
-		let image_index = self.images.insert(
-			name.to_string(),
-			self.sink_id,
-			image,
-			format,
-			uses,
-			scale,
-			placement,
-		);
+		let image_index = self
+			.images
+			.insert(name.to_string(), self.sink_id, image, format, uses, scale, placement);
 		self.accesses.push((image_index, ghi::AccessPolicies::WRITE));
 
 		RenderToResult { image, format }
@@ -1031,7 +1036,11 @@ impl<'a> RenderPassBuilder<'a> {
 	///
 	/// The previous copy holds no usable data on a sink's first frame or right after a resize, so the reading pass must
 	/// track whether it recorded the sink at the same extent in the previous frame.
-	pub fn create_history_target(&mut self, builder: ghi::resources::image::Builder<'a>, resolution_divisor: u32) -> ghi::ImageHandle {
+	pub fn create_history_target(
+		&mut self,
+		builder: ghi::resources::image::Builder<'a>,
+		resolution_divisor: u32,
+	) -> ghi::ImageHandle {
 		let builder = builder
 			.additional_uses(ghi::Uses::Clear | ghi::Uses::TransferSource)
 			.copies(ghi::Copies::PerFrame);

@@ -11,7 +11,10 @@ impl Renderer {
 	///
 	/// Each resize also reaches the window's swapchain, since some surfaces, such as Wayland's, report no size of
 	/// their own.
-	pub fn poll_windows(&mut self, wait: ghi::platform::window::Wait) -> impl Iterator<Item = ghi::platform::window::Event> + '_ {
+	pub fn poll_windows(
+		&mut self,
+		wait: ghi::platform::window::Wait,
+	) -> impl Iterator<Item = ghi::platform::window::Event> + '_ {
 		let (context, sinks) = (&mut self.context, &self.sinks);
 		self.app.iter_mut().flat_map(move |app| app.poll(wait)).inspect(move |event| {
 			let &ghi::platform::window::Event::Window {
@@ -39,7 +42,10 @@ impl Renderer {
 	/// Next, match [`ghi::platform::window::AppEvents::Dialog`] events against the returned id. They reach the application with
 	/// the other [`ghi::platform::window::Event`]s on its message channel, and their [`ghi::platform::window::DialogResult`] carries what
 	/// the user chose.
-	pub fn open_dialog(&mut self, dialog: &ghi::platform::window::Dialog) -> Result<ghi::platform::window::DialogId, ghi::platform::window::DialogError> {
+	pub fn open_dialog(
+		&mut self,
+		dialog: &ghi::platform::window::Dialog,
+	) -> Result<ghi::platform::window::DialogId, ghi::platform::window::DialogError> {
 		// A renderer without windows connects here, as `create_window` does, since dialogs need the window system too.
 		let app = match &mut self.app {
 			Some(app) => app,

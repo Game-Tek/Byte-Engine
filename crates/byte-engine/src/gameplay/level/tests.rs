@@ -4,9 +4,9 @@ use resource_management::asset::handler::implementations::{models::level::bake_l
 use super::{EntityRef, Loaded, Placement, Spawner};
 use crate::{
 	core::{
-		messaging::channel::{Channel, DefaultChannel},
 		factory::CreateMessage,
 		handle::Handle,
+		messaging::channel::{Channel, DefaultChannel},
 		messaging::listener::{DefaultListener, Listener},
 		messaging::message::DeleteMessage,
 		messaging::message_bus::MessageScope,
@@ -331,7 +331,10 @@ fn rendering_kinds_read_the_payloads_the_reference_specifies() {
 fn a_resource_named_by_a_plain_string_fails_the_spawn() {
 	for (kind, payload) in [
 		("mesh", r#"mesh: { resource: "props/crate.glb" }"#),
-		("box material", r#"mesh: { box: { half_extents: [1, 1, 1], material: "floor.bema" } }"#),
+		(
+			"box material",
+			r#"mesh: { box: { half_extents: [1, 1, 1], material: "floor.bema" } }"#,
+		),
 		("lightmap", r#"lightmap: "arena.lightmap.bead""#),
 		("terrain", r#"terrain: "valley.terrain.bead""#),
 	] {

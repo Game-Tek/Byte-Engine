@@ -83,8 +83,8 @@ mod tests {
 	use crate::core::Creator as _;
 	use crate::core::handle::Handle;
 	use crate::core::messaging::message_bus::{MessageBus, MessageScope};
-	use crate::inspector::DefaultInspector;
 	use crate::core::metrics::Metrics;
+	use crate::inspector::DefaultInspector;
 
 	/// An inspector over a scope of named entities, and the scope to spawn them in.
 	fn world() -> (DefaultInspector, MessageScope) {

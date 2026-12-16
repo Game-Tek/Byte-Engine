@@ -553,9 +553,7 @@ impl Batcher {
 		let index = self
 			.cached_files
 			.iter()
-			.position(|(cached_path, cached_compression, _)| {
-				cached_path == path && *cached_compression == compression
-			})?;
+			.position(|(cached_path, cached_compression, _)| cached_path == path && *cached_compression == compression)?;
 		self.cached_files.remove(index).map(|(_, _, handle)| handle)
 	}
 

@@ -4,7 +4,7 @@ use math::Orientation;
 
 use super::*;
 use crate::{
-	core::{messaging::channel::DefaultChannel, factory::Factory},
+	core::{factory::Factory, messaging::channel::DefaultChannel},
 	simulation::physics::{LocalSpace, Resistance, collider::Shapes, dynabit::kinematic::SKIN},
 };
 
@@ -109,7 +109,10 @@ fn overlap(world: &World) -> f32 {
 
 #[test]
 fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
-	let (queries, responses) = (crate::core::standalone::factory::<RayQuery>(), crate::core::standalone::factory::<RayQueryResponse>());
+	let (queries, responses) = (
+		crate::core::standalone::factory::<RayQuery>(),
+		crate::core::standalone::factory::<RayQueryResponse>(),
+	);
 	let mut listener = responses.listener();
 	let mut world = World::new(
 		crate::core::standalone::factory::<Body>().listener(),
@@ -136,7 +139,12 @@ fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
 		queries.create(down_from(-2.0, 2.0)),
 	];
 	// Nothing moves in the step, which leaves the queries for after it.
-	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &crate::core::standalone::channel());
+	step(
+		&mut world,
+		MediaTime::from_seconds_f32(1.0 / 60.0),
+		1,
+		&crate::core::standalone::channel(),
+	);
 
 	let answers = listener.to_vec();
 	assert_eq!(answers.iter().map(|answer| answer.data().query()).collect::<Vec<_>>(), asked);
@@ -159,7 +167,12 @@ fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
 	assert_eq!(hits[2], None, "the segment ends above the ground");
 
 	// Every query is answered once.
-	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &crate::core::standalone::channel());
+	step(
+		&mut world,
+		MediaTime::from_seconds_f32(1.0 / 60.0),
+		1,
+		&crate::core::standalone::channel(),
+	);
 	assert!(listener.read().is_none());
 }
 
@@ -199,8 +212,7 @@ fn character_capsules_come_to_rest_upright_against_what_stops_them() {
 	let mut standing = make_dynamic_character_body(math::Point::new(3.0, 1.0, 0.0), Vector::zero());
 	standing.body_type = BodyTypes::Static;
 	standing.inv_mass = 0.0;
-	let walking =
-		|x: f32, speed: f32| make_dynamic_character_body(math::Point::new(x, 1.0, 0.0), Vector::new(speed, 0.0, 0.0));
+	let walking = |x: f32, speed: f32| make_dynamic_character_body(math::Point::new(x, 1.0, 0.0), Vector::new(speed, 0.0, 0.0));
 	let mut dropped = make_dynamic_character_body(math::Point::new(0.0, 1.5, 0.0), Vector::zero());
 	let mut rough_ground = make_ground_body();
 	(dropped.friction, rough_ground.friction) = (0.5, 0.5);
@@ -317,7 +329,12 @@ fn bodies_outside_contacts_reach_the_end_of_the_step() {
 	]
 	.into_iter()
 	.collect();
-	step(&mut world, MediaTime::from_seconds_f32(0.5), 1, &crate::core::standalone::channel());
+	step(
+		&mut world,
+		MediaTime::from_seconds_f32(0.5),
+		1,
+		&crate::core::standalone::channel(),
+	);
 
 	let free_body = world.bodies.all().get_slot(2).expect("free test body");
 	assert!((free_body.position - math::Point::new(20.0, 0.0, 1.0)).length() <= 1e-4);
@@ -524,7 +541,12 @@ fn overlapping_bodies_that_are_parting_are_left_to_part() {
 	.into_iter()
 	.collect();
 
-	step(&mut world, MediaTime::from_seconds_f32(1.0 / 60.0), 1, &crate::core::standalone::channel());
+	step(
+		&mut world,
+		MediaTime::from_seconds_f32(1.0 / 60.0),
+		1,
+		&crate::core::standalone::channel(),
+	);
 
 	// The contact pushes the spheres apart a little faster and never pulls them back together.
 	let (first, second) = (
@@ -1216,9 +1238,7 @@ fn a_joint_leans_a_bar_down_until_its_limit_or_its_resistance_holds_it() {
 	// joint stops sooner.
 	let limited = |post, bar, axis| Constraint::constant_velocity(post, bar, axis, Some(math::Radians::new(0.5)));
 	let resisted = |stiffness: f32| {
-		move |post, bar, axis| {
-			Constraint::ball(post, bar, axis, None, None).with_resistance(Resistance::Linear { stiffness })
-		}
+		move |post, bar, axis| Constraint::ball(post, bar, axis, None, None).with_resistance(Resistance::Linear { stiffness })
 	};
 	// The limit stops the bar more exactly than a resistance balances it, so it is held to a closer tolerance.
 	let joints: [(&dyn Fn(Handle, Handle, math::UnitVector<LocalSpace>) -> Constraint, f32, f32); 3] = [
@@ -1340,9 +1360,8 @@ fn a_ragdoll_that_falls_over_comes_to_rest_on_the_ground_in_one_piece() {
 	let mut joints: Vec<(Handle, Handle, math::Point)> = Vec::new();
 	let mut join = |scene: &mut Scene, at: math::Point, joint: Constraint| {
 		let [first, second] = joint.bodies();
-		let anchor = |handle| {
-			math::Point::<LocalSpace>::origin() + Vector::from_array((at - scene.body(handle).position).to_array())
-		};
+		let anchor =
+			|handle| math::Point::<LocalSpace>::origin() + Vector::from_array((at - scene.body(handle).position).to_array());
 		scene.join(joint.with_anchors(anchor(first), anchor(second)));
 		joints.push((first, second, at));
 	};
@@ -1908,9 +1927,12 @@ fn boxes_stacked_on_a_slope_that_friction_holds_them_on_stay_where_they_are() {
 
 /// Returns a kinematic capsule shaped like a character, upright, with its feet at its origin.
 fn character(gravity: bool) -> Body {
-	Body::new(BodyTypes::Kinematic, Shapes::capsule(0.35, 1.8, math::Point::new(0.0, 0.9, 0.0)))
-		.with_rotation(false)
-		.with_gravity(gravity)
+	Body::new(
+		BodyTypes::Kinematic,
+		Shapes::capsule(0.35, 1.8, math::Point::new(0.0, 0.9, 0.0)),
+	)
+	.with_rotation(false)
+	.with_gravity(gravity)
 }
 
 /// Creates a static wall four meters tall and wide, half a meter thick, whose side that faces down `axis` is
@@ -1921,7 +1943,10 @@ fn spawn_wall(scene: &Scene, axis: usize) -> Handle {
 	let mut middle = [0.0; 3];
 	middle[axis] = 2.0;
 	scene.spawn(
-		Body::new(BodyTypes::Static, Shapes::cube(Vector::new(half_sizes[0], half_sizes[1], half_sizes[2]))),
+		Body::new(
+			BodyTypes::Static,
+			Shapes::cube(Vector::new(half_sizes[0], half_sizes[1], half_sizes[2])),
+		),
 		math::Point::new(middle[0], middle[1], middle[2]),
 	)
 }
@@ -1940,7 +1965,11 @@ fn a_kinematic_body_stops_one_skin_short_of_a_wall_in_its_way_and_publishes_wher
 	scene.place(walker, math::Point::new(5.0, 0.0, 0.0));
 	assert_eq!(scene.run(1), [walker]);
 	let stopped = scene.body(walker).position;
-	assert!((stopped.x() - BEFORE_WALL).abs() <= 0.002, "the body stopped at {}", stopped.x());
+	assert!(
+		(stopped.x() - BEFORE_WALL).abs() <= 0.002,
+		"the body stopped at {}",
+		stopped.x()
+	);
 	assert_eq!((stopped.y(), stopped.z()), (0.0, 0.0));
 
 	// Sent into the wall again, it stays where it is, and the step still says where that is.
@@ -1972,7 +2001,11 @@ fn a_kinematic_body_sent_into_an_inside_corner_passes_through_neither_wall() {
 	let walker = scene.spawn(character(false), math::Point::origin());
 	scene.run(1);
 
-	for target in [math::Point::new(3.0, 0.0, 3.0), math::Point::new(3.0, 0.0, 2.0), math::Point::new(2.0, 0.0, 3.0)] {
+	for target in [
+		math::Point::new(3.0, 0.0, 3.0),
+		math::Point::new(3.0, 0.0, 2.0),
+		math::Point::new(2.0, 0.0, 3.0),
+	] {
 		scene.place(walker, target);
 		scene.run(1);
 		let at = scene.body(walker).position;
@@ -1989,7 +2022,11 @@ fn a_kinematic_body_with_gravity_falls_to_the_ground_and_one_without_stays() {
 	let floating = scene.spawn(character(false), math::Point::new(3.0, 2.0, 0.0));
 
 	scene.run(120);
-	assert!((scene.height(falling) - SKIN).abs() <= 0.002, "the body fell to {}", scene.height(falling));
+	assert!(
+		(scene.height(falling) - SKIN).abs() <= 0.002,
+		"the body fell to {}",
+		scene.height(falling)
+	);
 	assert_eq!(scene.height(floating), 2.0);
 	// On the ground, it stays put without a target, and no step has to move it.
 	assert!(scene.run(10).is_empty());
@@ -2006,11 +2043,19 @@ fn a_kinematic_body_with_gravity_walks_off_a_ledge_and_falls() {
 	let walker = scene.spawn(character(true), math::Point::new(0.0, 1.0, 0.0));
 	scene.place(walker, math::Point::new(0.0, 0.9, 0.0));
 	scene.run(10);
-	assert!((scene.height(walker) - (1.0 + SKIN)).abs() <= 0.002, "the body stands at {}", scene.height(walker));
+	assert!(
+		(scene.height(walker) - (1.0 + SKIN)).abs() <= 0.002,
+		"the body stands at {}",
+		scene.height(walker)
+	);
 
 	scene.place(walker, math::Point::new(3.0, scene.height(walker), 0.0));
 	scene.run(120);
-	assert!((scene.height(walker) - SKIN).abs() <= 0.002, "the body fell to {}", scene.height(walker));
+	assert!(
+		(scene.height(walker) - SKIN).abs() <= 0.002,
+		"the body fell to {}",
+		scene.height(walker)
+	);
 	assert_eq!(scene.body(walker).position.x(), 3.0);
 }
 
@@ -2028,5 +2073,10 @@ fn a_kinematic_body_is_placed_where_its_first_transform_says_and_moves_out_of_wh
 
 	scene.place(walker, math::Point::new(0.3, 0.0, 0.0));
 	scene.run(1);
-	assert_eq!(overlap(&scene.world), 0.0, "the body is still in the box at {:?}", scene.body(walker).position);
+	assert_eq!(
+		overlap(&scene.world),
+		0.0,
+		"the body is still in the box at {:?}",
+		scene.body(walker).position
+	);
 }

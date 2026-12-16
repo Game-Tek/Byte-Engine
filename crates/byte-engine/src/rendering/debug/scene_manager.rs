@@ -233,7 +233,11 @@ fn upload_mesh(context: &mut ghi::implementation::Context, positions: &[[f32; 3]
 		indices.len() as u32,
 		bytemuck::cast_slice(positions),
 		bytemuck::cast_slice(indices),
-		&[ghi::resources::pipelines::VertexElement::new("POSITION", ghi::DataTypes::Float3, 0)],
+		&[ghi::resources::pipelines::VertexElement::new(
+			"POSITION",
+			ghi::DataTypes::Float3,
+			0,
+		)],
 	)
 }
 
@@ -280,10 +284,7 @@ mod tests {
 	use utils::RGBA;
 
 	use super::*;
-	use crate::{
-		core::messaging::channel::Channel as _,
-		rendering::debug::DebugMesh,
-	};
+	use crate::{core::messaging::channel::Channel as _, rendering::debug::DebugMesh};
 
 	/// Verifies supported geometry passes the message boundary while malformed geometry and color do not.
 	#[test]

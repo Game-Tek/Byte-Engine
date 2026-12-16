@@ -561,8 +561,7 @@ pub(super) fn run_ui_trapezoid_fragment_vm(
 		radii: half(insets),
 		sides: half(stroke_widths),
 		header: UI_KIND_TRAPEZOID,
-		data0: if trapezoid.vertical { TRAPEZOID_VERTICAL } else { 0 }
-			| if stroked { SHAPE_STROKED } else { 0 },
+		data0: if trapezoid.vertical { TRAPEZOID_VERTICAL } else { 0 } | if stroked { SHAPE_STROKED } else { 0 },
 	};
 	UiFragmentVm::new(&[primitive], &[UiClipMaskEntry::NONE], None).at(0, pixel_position)[3]
 }

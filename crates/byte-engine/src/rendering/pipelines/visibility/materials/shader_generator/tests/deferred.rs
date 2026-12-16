@@ -33,8 +33,7 @@ pub(super) fn deferred_material_evaluation_produces_valid_besl() {
 	let lighting_local = material_generator_with(deferred_features())
 		.lighting_local_program(&modules)
 		.expect("the local lighting program should generate");
-	besl::lex(&builtins, lighting_local)
-		.unwrap_or_else(|error| panic!("the local lighting program should link: {error:?}"));
+	besl::lex(&builtins, lighting_local).unwrap_or_else(|error| panic!("the local lighting program should link: {error:?}"));
 }
 
 /// Verifies deferred opaque materials (both translucent and non-translucent) share the single opaque surface shader
@@ -170,11 +169,24 @@ pub(super) fn decal_boxes_map_into_the_unit_cube_and_fade_at_grazing_angles_in_t
 		&[DECAL_BOX_POSITION_SOURCE, DECAL_ANGLE_FADE_SOURCE],
 		members(
 			"f32",
-			&["corner_error", "inner_error", "fade_at_edge", "fade_halfway", "fade_full", "fade_away"],
+			&[
+				"corner_error",
+				"inner_error",
+				"fade_at_edge",
+				"fade_halfway",
+				"fade_full",
+				"fade_away",
+			],
 		),
 	);
-	assert!(read_f32(&results, "corner_error") < 0.00001, "A box corner landed off the cube's corner.");
-	assert!(read_f32(&results, "inner_error") < 0.00001, "A point inside the box landed off its cube coordinates.");
+	assert!(
+		read_f32(&results, "corner_error") < 0.00001,
+		"A box corner landed off the cube's corner."
+	);
+	assert!(
+		read_f32(&results, "inner_error") < 0.00001,
+		"A point inside the box landed off its cube coordinates."
+	);
 	assert_eq!(read_f32(&results, "fade_at_edge"), 0.0);
 	assert!((read_f32(&results, "fade_halfway") - 0.5).abs() < 0.00001);
 	assert_eq!(read_f32(&results, "fade_full"), 1.0);
@@ -217,7 +229,11 @@ pub(super) fn gbuffer_shared_exponent_light_round_trips_within_its_quantization_
 		"A packed light came back {worst_steps} half steps off. The most likely cause is a shared exponent that leaves \
 		 the largest mantissa under 256."
 	);
-	assert_eq!(read_f32(&results, "clamped_high"), 65408.0, "Light above the format's range should clamp to 65408.");
+	assert_eq!(
+		read_f32(&results, "clamped_high"),
+		65408.0,
+		"Light above the format's range should clamp to 65408."
+	);
 	assert_eq!(read_f32(&results, "clamped_low"), 0.0, "Negative light should clamp to zero.");
 	assert_eq!(read_f32(&results, "black"), 0.0, "Black light should come back black.");
 }

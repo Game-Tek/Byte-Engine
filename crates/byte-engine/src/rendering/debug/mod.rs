@@ -5,9 +5,9 @@
 //! [`DebugMesh`] values through the returned factory. Derive a replacement under
 //! the same handle to update a mesh, or delete its handle through the world.
 
+pub mod debug_views;
 mod render_pass;
 mod scene_manager;
-pub mod debug_views;
 
 pub use render_pass::DebugMeshRenderPass;
 pub use scene_manager::DebugSceneManager;

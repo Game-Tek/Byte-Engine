@@ -4,8 +4,8 @@
 //! Upload one with [`create_lookup_texture`] when a pass is built, then bind it with
 //! [`crate::rendering::shaders::set_layout`]'s `sampled` binder method.
 
-use ghi::submission::command_buffer::CommandBufferRecording as _;
 use ghi::context::{Context as _, ContextCreate as _};
+use ghi::submission::command_buffer::CommandBufferRecording as _;
 
 /// The side of each square, tiling slice of [`BLUE_NOISE`], in texels.
 pub(crate) const BLUE_NOISE_SIDE: u32 = 64;

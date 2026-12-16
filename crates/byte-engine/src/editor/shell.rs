@@ -29,13 +29,13 @@ pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
 use crate::core::handle::Handle;
+use crate::editor::interaction::gizmo::Tool;
+use crate::editor::scene::SceneEntity;
 use crate::editor::views::drawer;
 use crate::editor::views::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
-use crate::editor::interaction::gizmo::Tool;
 use crate::editor::views::icons;
 use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette;
-use crate::editor::scene::SceneEntity;
 use crate::ui::animation::Smoothing;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
@@ -649,7 +649,13 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				.with(|shell: &mut Shell| {
 					let shown = palette_shown(&shell.layers)?;
 					let thumbnails: Vec<_> = (shown.0.iter())
-						.map(|entry| shell.thumbnails.get(&entry.label).filter(|_| entry.kind.has_thumbnail()).cloned())
+						.map(|entry| {
+							shell
+								.thumbnails
+								.get(&entry.label)
+								.filter(|_| entry.kind.has_thumbnail())
+								.cloned()
+						})
 						.collect();
 					Some((shown, thumbnails))
 				})
@@ -825,7 +831,9 @@ async fn palette_row(
 		let side = resource_management::resources::thumbnail::THUMBNAIL_EXTENT;
 		picture
 			.element("thumbnail")
-			.image(side, side, thumbnail, |i| i.width(ROW_PICTURE.into()).height(ROW_PICTURE.into()))
+			.image(side, side, thumbnail, |i| {
+				i.width(ROW_PICTURE.into()).height(ROW_PICTURE.into())
+			})
 			.await;
 	} else {
 		row_icon(&mut picture, entry.kind).await;
@@ -849,9 +857,14 @@ async fn palette_row(
 /// Draws the icon of what choosing an entry of `kind` does, or a tinted square when the editor has no icon for it.
 async fn row_icon(parent: &mut EvaluationContext<Shell>, kind: palette::Kind) {
 	let [top, bottom] = kind_tint(kind);
-	if icon_view(parent, kind.icon(), 12.0, [ConcreteLayer::default().color(vertical(top, bottom))])
-		.await
-		.is_none()
+	if icon_view(
+		parent,
+		kind.icon(),
+		12.0,
+		[ConcreteLayer::default().color(vertical(top, bottom))],
+	)
+	.await
+	.is_none()
 	{
 		parent
 			.element("icon")
@@ -1900,19 +1913,26 @@ mod tests {
 
 	#[test]
 	fn a_palette_row_draws_its_resources_thumbnail_once_the_shell_has_it() {
+		use resource_management::resources::thumbnail::{THUMBNAIL_EXTENT, THUMBNAIL_RGBA_BYTES};
+
 		use crate::editor::views::layers::Layer;
 		use crate::editor::views::palette::{Entry, Kind, Scope, State};
 		use crate::simulation::time::MediaTime;
 		use crate::ui::{Engine, ImageSource, Size};
-		use resource_management::resources::thumbnail::{THUMBNAIL_EXTENT, THUMBNAIL_RGBA_BYTES};
 
 		let size = Size::new(800, 600);
 		let allocator = bumpalo::Bump::new();
 		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::merged(&[])));
 		engine.mount(async |ctx| super::shell(ctx).await);
-		let entries = vec![Entry::new("textures/brick.png", Kind::Texture), Entry::new("Multiply", Kind::Node)];
+		let entries = vec![
+			Entry::new("textures/brick.png", Kind::Texture),
+			Entry::new("Multiply", Kind::Node),
+		];
 		engine.ctx_mut().layers.push(Layer::Scene);
-		engine.ctx_mut().layers.push(Layer::Palette(State::new(Scope::Explore, entries, &[])));
+		engine
+			.ctx_mut()
+			.layers
+			.push(Layer::Palette(State::new(Scope::Explore, entries, &[])));
 		// Lays the editor out until it stops moving, and returns the sizes of the images it draws.
 		let images = |engine: &mut Engine<super::Shell>| {
 			for _ in 0..20 {
@@ -1920,14 +1940,24 @@ mod tests {
 				engine.evaluate(size, &allocator);
 			}
 			let render = engine.render();
-			render.images().map(|image| (image.source_width, image.source_height)).collect::<Vec<_>>()
+			render
+				.images()
+				.map(|image| (image.source_width, image.source_height))
+				.collect::<Vec<_>>()
 		};
 		assert!(images(&mut engine).is_empty(), "Without a thumbnail, the row shows its icon.");
 
 		let shell = engine.ctx_mut();
-		shell.thumbnails.insert("textures/brick.png".to_owned(), ImageSource::from(vec![200; THUMBNAIL_RGBA_BYTES]));
+		shell.thumbnails.insert(
+			"textures/brick.png".to_owned(),
+			ImageSource::from(vec![200; THUMBNAIL_RGBA_BYTES]),
+		);
 		shell.thumbnail_revision += 1;
-		assert_eq!(images(&mut engine), [(THUMBNAIL_EXTENT, THUMBNAIL_EXTENT)], "Only the texture's row shows a picture.");
+		assert_eq!(
+			images(&mut engine),
+			[(THUMBNAIL_EXTENT, THUMBNAIL_EXTENT)],
+			"Only the texture's row shows a picture."
+		);
 	}
 
 	#[test]
@@ -1935,7 +1965,6 @@ mod tests {
 		use std::rc::Rc;
 
 		use super::panels::Registration;
-		
 		use crate::editor::scene::SceneEntity;
 		use crate::simulation::space::Transform;
 

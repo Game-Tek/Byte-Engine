@@ -1,11 +1,11 @@
 //! The simple render model provides a simplified rendering model for Byte-Engine applications. Useful for debugging and prototyping.
 
 use ghi::{
+	context::Context as _,
 	submission::command_buffer::{
 		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
 	},
-	context::Context as _,
 	submission::frame::Frame as _,
 };
 use utils::RGBA;

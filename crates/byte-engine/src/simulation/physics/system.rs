@@ -112,9 +112,9 @@ mod tests {
 	use super::*;
 	use crate::{
 		core::{
-			messaging::channel::Channel as _,
 			factory::Creator as _,
 			handle::Handle,
+			messaging::channel::Channel as _,
 			messaging::message_bus::{MessageBus, MessageBusConfig},
 		},
 		simulation::physics::{Body, BodyTypes, OverlapEvent, RayQuery, RayQueryResponse, Shapes},
@@ -170,7 +170,10 @@ mod tests {
 			.handle();
 		let character: Handle = world.create(Body::new(BodyTypes::Static, Shapes::sphere(0.3))).handle();
 		let transforms = world.channel::<TransformationUpdate>();
-		transforms.send(TransformationUpdate::new(wall, Transform::from_position(Point::new(5.0, 0.0, 0.0))));
+		transforms.send(TransformationUpdate::new(
+			wall,
+			Transform::from_position(Point::new(5.0, 0.0, 0.0)),
+		));
 		transforms.send(TransformationUpdate::new(character, Transform::identity()));
 		let along = |y: f32| RayQuery::segment(Point::new(1.0, y, 0.0), Point::new(10.0, y, 0.0)).expect("a segment");
 		// A ball stops its radius short of the wall's face.
@@ -224,12 +227,9 @@ mod tests {
 
 		let target = world
 			.create(
-				Body::new(
-					BodyTypes::Kinematic,
-					Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0)),
-				)
-				.with_rotation(false)
-				.with_gravity(false),
+				Body::new(BodyTypes::Kinematic, Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0)))
+					.with_rotation(false)
+					.with_gravity(false),
 			)
 			.handle();
 		// Place target behind the cone (outside).
@@ -368,7 +368,11 @@ mod tests {
 				.handle();
 			tick(physics);
 			tick(physics);
-			responses.to_vec().last().and_then(|response| response.data().hit()).map(|hit| hit.point().y())
+			responses
+				.to_vec()
+				.last()
+				.and_then(|response| response.data().hit())
+				.map(|hit| hit.point().y())
 		};
 
 		bus.begin_tick();
@@ -378,16 +382,30 @@ mod tests {
 			.handle();
 		for (body, x) in [(falling, 0.0), (walking, 3.0)] {
 			world.factory::<Driven>().derive(body, Driven::by(body));
-			transforms.send(TransformationUpdate::new(body, Transform::from_position(Point::new(x, 5.0, 0.0))));
+			transforms.send(TransformationUpdate::new(
+				body,
+				Transform::from_position(Point::new(x, 5.0, 0.0)),
+			));
 		}
 		for _ in 0..30 {
 			tick(&mut physics);
 		}
-		assert_eq!(top(&mut physics, &mut tick, 0.0), Some(5.5), "gravity doesn't pull a driven dynamic body");
-		assert_eq!(top(&mut physics, &mut tick, 3.0), Some(5.5), "gravity doesn't pull a driven kinematic body");
+		assert_eq!(
+			top(&mut physics, &mut tick, 0.0),
+			Some(5.5),
+			"gravity doesn't pull a driven dynamic body"
+		);
+		assert_eq!(
+			top(&mut physics, &mut tick, 3.0),
+			Some(5.5),
+			"gravity doesn't pull a driven kinematic body"
+		);
 
 		// A later update places the kinematic body at once instead of becoming a target it sweeps toward.
-		transforms.send(TransformationUpdate::new(walking, Transform::from_position(Point::new(3.0, 9.0, 0.0))));
+		transforms.send(TransformationUpdate::new(
+			walking,
+			Transform::from_position(Point::new(3.0, 9.0, 0.0)),
+		));
 		tick(&mut physics);
 		assert_eq!(top(&mut physics, &mut tick, 3.0), Some(9.5));
 
@@ -424,7 +442,11 @@ mod tests {
 				.handle();
 			tick(physics);
 			tick(physics);
-			responses.to_vec().last().and_then(|response| response.data().hit()).map(|hit| hit.point().y())
+			responses
+				.to_vec()
+				.last()
+				.and_then(|response| response.data().hit())
+				.map(|hit| hit.point().y())
 		};
 
 		// The entity is driven for a few steps before it has a body.
@@ -436,24 +458,41 @@ mod tests {
 		}
 		let sphere = || Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5));
 		world.factory::<Body>().derive(entity, sphere());
-		transforms.send(TransformationUpdate::new(entity, Transform::from_position(Point::new(0.0, 5.0, 0.0))));
+		transforms.send(TransformationUpdate::new(
+			entity,
+			Transform::from_position(Point::new(0.0, 5.0, 0.0)),
+		));
 		for _ in 0..30 {
 			tick(&mut physics);
 		}
-		assert_eq!(top(&mut physics, &mut tick), Some(5.5), "gravity doesn't pull a body created driven");
+		assert_eq!(
+			top(&mut physics, &mut tick),
+			Some(5.5),
+			"gravity doesn't pull a body created driven"
+		);
 
 		// A body that replaces the driven one is held too.
 		world.factory::<Body>().derive(entity, sphere());
-		transforms.send(TransformationUpdate::new(entity, Transform::from_position(Point::new(0.0, 5.0, 0.0))));
+		transforms.send(TransformationUpdate::new(
+			entity,
+			Transform::from_position(Point::new(0.0, 5.0, 0.0)),
+		));
 		for _ in 0..30 {
 			tick(&mut physics);
 		}
-		assert_eq!(top(&mut physics, &mut tick), Some(5.5), "gravity doesn't pull a replacing body");
+		assert_eq!(
+			top(&mut physics, &mut tick),
+			Some(5.5),
+			"gravity doesn't pull a replacing body"
+		);
 
 		world.factory::<Driven>().derive(entity, Driven::released());
 		for _ in 0..30 {
 			tick(&mut physics);
 		}
-		assert!(top(&mut physics, &mut tick).is_some_and(|y| y < 5.0), "the released body falls");
+		assert!(
+			top(&mut physics, &mut tick).is_some_and(|y| y < 5.0),
+			"the released body falls"
+		);
 	}
 }

@@ -90,8 +90,8 @@ pub(crate) fn layout(sides: &[u32], max_extent: u32, max_pages: usize) -> Option
 		for (scaled, &side) in scaled.iter_mut().zip(sides) {
 			*scaled = ((side.min(largest) as f32 * factor).floor() as u32).max(1);
 		}
-		let page_count = place_rows(&scaled, &order, max_extent, 0, &mut rectangles)
-			.expect("every side is clamped to what a page holds");
+		let page_count =
+			place_rows(&scaled, &order, max_extent, 0, &mut rectangles).expect("every side is clamped to what a page holds");
 		if page_count <= max_pages {
 			let pages = shrink_last_page(&scaled, &order, max_extent, page_count, &mut rectangles);
 			return Some(Atlas {
@@ -144,7 +144,11 @@ fn place_rows(sides: &[u32], order: &[u32], extent: u32, first_page: u32, rectan
 		x += padded;
 		row_height = row_height.max(padded);
 	}
-	Some(if order.is_empty() { 0 } else { (page - first_page) as usize + 1 })
+	Some(if order.is_empty() {
+		0
+	} else {
+		(page - first_page) as usize + 1
+	})
 }
 
 /// Returns the side of each of `page_count` pages of `max_extent` texels, with the last one halved while the

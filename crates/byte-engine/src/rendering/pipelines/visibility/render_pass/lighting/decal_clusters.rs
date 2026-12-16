@@ -62,7 +62,11 @@ impl DecalClusterPass {
 
 	/// Returns the bucketing recording for a frame whose decal table holds `decal_count` decals, or `None` when it holds
 	/// none, since the surface shaders then read no mask.
-	pub(in super::super) fn prepare(&self, pipeline: ghi::PipelineHandle, decal_count: u32) -> Option<impl RenderPassFunction + use<>> {
+	pub(in super::super) fn prepare(
+		&self,
+		pipeline: ghi::PipelineHandle,
+		decal_count: u32,
+	) -> Option<impl RenderPassFunction + use<>> {
 		if decal_count == 0 {
 			return None;
 		}

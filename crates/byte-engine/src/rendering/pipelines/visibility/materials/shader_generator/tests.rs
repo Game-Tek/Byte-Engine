@@ -9,8 +9,8 @@ use resource_management::shader::program::{
 };
 
 use super::super::super::tests::{
-	GTAO_DEPTH_NUMERATOR, GTAO_DEPTH_OFFSET, SSGI_CONTACT_WALL_Z, SSGI_WALL_NORMAL, gtao_fixture_device_depth,
-	identity_work, instance_visibility, ssgi_contact_images, ssgi_floor_depth, ssgi_projection, ssgi_ray_at,
+	GTAO_DEPTH_NUMERATOR, GTAO_DEPTH_OFFSET, SSGI_CONTACT_WALL_Z, SSGI_WALL_NORMAL, gtao_fixture_device_depth, identity_work,
+	instance_visibility, ssgi_contact_images, ssgi_floor_depth, ssgi_projection, ssgi_ray_at,
 };
 use super::*;
 use crate::rendering::shaders::shader_vm_test::{column_major, compile, run_at, with_engine_modules};
@@ -217,7 +217,8 @@ fn run_helper_test(
 ) -> besl::vm::Buffer {
 	// A texture named like a member of the material evaluation layer is the layer's, where the helpers read it through
 	// the layer. The test declares every other texture itself, numbered after the results.
-	let layout = super::super::super::layout::set_layouts::layout(super::super::super::layout::set_layouts::MATERIAL_EVALUATION);
+	let layout =
+		super::super::super::layout::set_layouts::layout(super::super::super::layout::set_layouts::MATERIAL_EVALUATION);
 	let layer = layout.interface();
 	let mut nodes = (1..)
 		.zip(textures.iter().filter(|(name, ..)| layer.binding(name).is_none()))

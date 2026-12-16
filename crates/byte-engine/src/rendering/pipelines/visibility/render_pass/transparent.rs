@@ -76,7 +76,13 @@ pub(crate) fn create_transparent_reflection_targets(
 			.name("Transparent Reflection History"),
 		2,
 	);
-	TransparentReflectionTargets { ray, specular, depth, output, history }
+	TransparentReflectionTargets {
+		ray,
+		specular,
+		depth,
+		output,
+		history,
+	}
 }
 
 /// The `TransparentPass` struct holds what one sink's transparent phase draws with: its render pass's targets, the
@@ -123,9 +129,10 @@ impl TransparentPass {
 		descriptor_sets: [ghi::DescriptorSetHandle; 4],
 		counters: [ghi::CounterHandle; 4],
 	) -> Self {
-		let depth_copy_descriptor_set = set_layouts::create_set(context, set_layouts::DEPTH_COPY, "Depth Copy Descriptor Set", |set| {
-			[set.texture("source_depth", targets.depth)]
-		});
+		let depth_copy_descriptor_set =
+			set_layouts::create_set(context, set_layouts::DEPTH_COPY, "Depth Copy Descriptor Set", |set| {
+				[set.texture("source_depth", targets.depth)]
+			});
 		let reflections = targets.reflections;
 		let reflections_descriptor_set = set_layouts::create_set(
 			context,
@@ -207,8 +214,13 @@ impl TransparentDraw<'_> {
 		let [depth_copy, prepass, trace, temporal, composite] = self.pipelines;
 		let [draw_counter, trace_counter, temporal_counter, composite_counter] = pass.counters;
 		let [scene, occlusion, evaluation, shadows] = pass.descriptor_sets;
-		let lit = ghi::AttachmentInformation::color(targets.lit, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Store)
-			.format(crate::rendering::SCENE_COLOR_FORMAT);
+		let lit = ghi::AttachmentInformation::color(
+			targets.lit,
+			ghi::Layouts::RenderTarget,
+			ghi::LoadOp::Load,
+			ghi::StoreOp::Store,
+		)
+		.format(crate::rendering::SCENE_COLOR_FORMAT);
 
 		c.counter(draw_counter, |c| {
 			c.start_region(|label| label.write_str("Transparent Draw"));

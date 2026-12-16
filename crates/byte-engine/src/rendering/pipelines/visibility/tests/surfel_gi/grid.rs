@@ -109,8 +109,15 @@ pub(super) fn surfel_grid_flags_each_surfel_in_its_own_cell_only() {
 		}
 	}
 	for slot in 0..8 {
-		assert!(listings[slot as usize] > 1, "surfel {slot} should reach more cells than its own");
-		assert_eq!(own_cells[slot as usize], [cell_of(position(slot))], "surfel {slot}'s own cells");
+		assert!(
+			listings[slot as usize] > 1,
+			"surfel {slot} should reach more cells than its own"
+		);
+		assert_eq!(
+			own_cells[slot as usize],
+			[cell_of(position(slot))],
+			"surfel {slot}'s own cells"
+		);
 	}
 }
 

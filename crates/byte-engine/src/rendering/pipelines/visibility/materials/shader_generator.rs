@@ -13,6 +13,7 @@ mod sources;
 mod tests;
 
 use besl::parser::{Node, TypeName, WhenArm, WhenPattern};
+use resource_management::asset::impostor::IMPOSTOR_DOMAIN;
 use resource_management::formats::bemx;
 use resource_management::parameters::Parameters;
 use resource_management::resource::storage_backend::Query;
@@ -32,16 +33,15 @@ pub(crate) use self::ast::MATERIAL_DEBUG_VIEW_NAMES;
 use self::ast::*;
 use self::sources::*;
 use super::super::VisibilityFeatures;
-use super::features::{
-	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_BAKE_SHADER, IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER,
-	MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant,
-};
-use resource_management::asset::impostor::IMPOSTOR_DOMAIN;
 use super::super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
 	LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES,
 	MAX_MATERIALS, MAX_PIXEL_MAPPING_ENTRIES, MIN_LOCAL_SHADOW_MAP_RESOLUTION, TILE_THRESHOLD_SPECIALIZATION_ID,
 	material_variable_specialization_id,
+};
+use super::features::{
+	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_BAKE_SHADER, IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER,
+	MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant,
 };
 use crate::rendering::shaders::common_shader_generator::common_shader_module;
 
@@ -101,7 +101,8 @@ const IMPOSTOR_BAKE_LAYERS: [(&str, &str); 2] = [MATERIAL_EVALUATION_LAYERS[0], 
 
 /// The layers every material closest-hit shader's `main` takes: the scene and ray-traced scene sets, which the surfel
 /// shade pass takes first so its hit shaders' sets are a prefix of its own.
-pub(in super::super) const MATERIAL_HIT_LAYERS: [(&str, &str); 2] = [("scene", "Scene"), ("ray_traced_scene", "RayTracedScene")];
+pub(in super::super) const MATERIAL_HIT_LAYERS: [(&str, &str); 2] =
+	[("scene", "Scene"), ("ray_traced_scene", "RayTracedScene")];
 
 /// The modules a material closest-hit shader brings in: the scene records, and the modules that declare
 /// [`MATERIAL_HIT_LAYERS`].
@@ -368,7 +369,11 @@ impl VisibilityShaderGenerator {
 		let mut params = vec![Node::parameter("input", "StageInput")];
 		if transparent {
 			let mut forward = parse_besl_function(MATERIAL_FORWARD_FRAGMENT_SOURCE);
-			let besl::parser::Nodes::Function { params: forward_params, statements: forward_statements, .. } = forward.node_mut()
+			let besl::parser::Nodes::Function {
+				params: forward_params,
+				statements: forward_statements,
+				..
+			} = forward.node_mut()
 			else {
 				unreachable!("The forward fragment source defines a function.");
 			};
@@ -441,7 +446,10 @@ impl VisibilityShaderGenerator {
 		// of a left-out feature goes from the whole program. No lightmap lights a blended surface, and the lightmap
 		// reads need the triangle the forward shader doesn't rebuild, so it leaves baked GI out.
 		let visibility_features = if transparent {
-			VisibilityFeatures { baked_gi: false, ..self.features }
+			VisibilityFeatures {
+				baked_gi: false,
+				..self.features
+			}
 		} else {
 			self.features
 		};
@@ -464,7 +472,9 @@ impl VisibilityShaderGenerator {
 		if surface_shader {
 			root.add(deferred_gbuffer_outputs());
 		} else if transparent {
-			root.add(vec![lit_fragment_output(super::super::render_pass::TRANSPARENT_LIT_ATTACHMENT)]);
+			root.add(vec![lit_fragment_output(
+				super::super::render_pass::TRANSPARENT_LIT_ATTACHMENT,
+			)]);
 		}
 
 		Ok(root)
@@ -492,11 +502,7 @@ impl VisibilityShaderGenerator {
 			.collect::<Result<Vec<_>, String>>()?;
 		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, _, features)| *features));
 
-		let mut statements = vec![Node::let_assignment(
-			"transparent",
-			"bool",
-			Node::literal_expression("false"),
-		)];
+		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
 		// The surface as material evaluation rebuilds it, without the motion it writes to the frame's velocity.
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_PREFIX_SOURCE));
@@ -563,11 +569,7 @@ impl VisibilityShaderGenerator {
 	/// code, which keeps its register peak its own. Compile it as a fragment shader; the bake does so through
 	/// [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn lighting_program<'a>(&self, modules: &'a ProgramModules) -> Result<Node<'a>, String> {
-		let mut statements = vec![Node::let_assignment(
-			"transparent",
-			"bool",
-			Node::literal_expression("false"),
-		)];
+		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_PREFIX_SOURCE));
 		statements.extend(material_lighting_statements(self.features, true, false, false));
 		self.features.remove_left_out_code(&mut statements);
@@ -585,11 +587,7 @@ impl VisibilityShaderGenerator {
 	/// filters) from the same on-tile G-buffer, drawn after [`Self::lighting_program`] only on frames with local
 	/// lights.
 	pub(crate) fn lighting_local_program<'a>(&self, modules: &'a ProgramModules) -> Result<Node<'a>, String> {
-		let mut statements = vec![Node::let_assignment(
-			"transparent",
-			"bool",
-			Node::literal_expression("false"),
-		)];
+		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE));
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE));
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_LOCAL_OUTPUT_SOURCE));
@@ -1070,9 +1068,11 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		// Static value parameters are specialization constants, dynamic ones are read from `material_parameters`, and texture parameters reach
 		// the program as slots of `material.textures`. The list source branches on the project's tile threshold, which
 		// folds to one kind of list's path.
-		let mut declarations = vec![
-			Node::specialization("tile_threshold", "u32", TILE_THRESHOLD_SPECIALIZATION_ID),
-		];
+		let mut declarations = vec![Node::specialization(
+			"tile_threshold",
+			"u32",
+			TILE_THRESHOLD_SPECIALIZATION_ID,
+		)];
 		declarations.extend(static_parameter_specializations(parameters));
 		root.add(declarations);
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
@@ -1088,7 +1088,9 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 	fn assembles(&self, id: &str) -> bool {
 		let named = self.features.assembled_resources().contains(&id);
 		if self.impostors {
-			let opaque_evaluation = UberVariant::ALL.into_iter().any(|variant| !variant.transparent && variant.shader() == id);
+			let opaque_evaluation = UberVariant::ALL
+				.into_iter()
+				.any(|variant| !variant.transparent && variant.shader() == id);
 			named && (opaque_evaluation || IMPOSTOR_SHADERS.contains(&id))
 		} else {
 			// Only impostor bakes ask for the impostor bake shader, so no bake assembles it unasked.
@@ -1145,8 +1147,9 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Coverage(_) => (matches!(material.alpha_mode, AlphaMode::Mask(_))
 				&& material.domain != IMPOSTOR_DOMAIN)
 				.then(|| coverage_arm_key(material.identity, static_values)),
-			AssembledShader::Impostor(_) => (material.domain == IMPOSTOR_DOMAIN)
-				.then(|| impostor_arm_key(material.identity, static_values)),
+			AssembledShader::Impostor(_) => {
+				(material.domain == IMPOSTOR_DOMAIN).then(|| impostor_arm_key(material.identity, static_values))
+			}
 			AssembledShader::Displacement => material
 				.graph
 				.displaces()
@@ -1304,7 +1307,10 @@ fn sample_texture_intrinsic<'a>() -> Node<'a> {
 fn impostor_helpers<'a>() -> Vec<Node<'a>> {
 	let surface = Node::r#struct(
 		"ImpostorSurface",
-		IMPOSTOR_SURFACE_MEMBERS.iter().map(|&(name, r#type)| Node::member(name, r#type)).collect(),
+		IMPOSTOR_SURFACE_MEMBERS
+			.iter()
+			.map(|&(name, r#type)| Node::member(name, r#type))
+			.collect(),
 	);
 	std::iter::once(surface)
 		.chain(IMPOSTOR_HELPER_SOURCES.into_iter().map(parse_besl_function))

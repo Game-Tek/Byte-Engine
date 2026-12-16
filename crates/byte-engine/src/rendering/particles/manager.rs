@@ -1,8 +1,8 @@
+use ghi::context::ContextCreate as _;
 use ghi::submission::command_buffer::{
 	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording,
 	CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 };
-use ghi::context::ContextCreate as _;
 use ghi::submission::frame::Frame as _;
 use resource_management::resources::shading::particle_system::ParticleSystem;
 use smallvec::SmallVec;
@@ -19,11 +19,11 @@ use crate::core::messaging::listener::{DefaultListener, Listener as _};
 use crate::core::messaging::message::DeleteMessage;
 use crate::core::messaging::message_bus::MessageScope;
 use crate::core::{factory::CreateMessage, handle::Handle};
-use crate::rendering::scene::adoption::PublishedSets;
-use crate::rendering::resources::loading::{Event, LoaderClient};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
 use crate::rendering::pipelines::visibility::VELOCITY_TARGET;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use crate::rendering::resources::loading::{Event, LoaderClient};
+use crate::rendering::scene::adoption::PublishedSets;
 use crate::rendering::shaders::set_layout::{PipelineSets, Resource};
 use crate::rendering::{PipelineManagerClient, PipelineRef, ShownTransforms, Sink, TargetId, View};
 use crate::simulation::space::Transform;
@@ -339,8 +339,9 @@ impl SystemPool {
 				.name("Particles")
 				.length(system.capacity as usize * 2),
 		);
-		let draws =
-			frame.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect).name("Particle Draws"));
+		let draws = frame.build_buffer(
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect).name("Particle Draws"),
+		);
 		let dispatch = frame.build_buffer(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect).name("Particle Simulation Dispatch"),
 		);
@@ -650,7 +651,10 @@ impl PipelineManager for ParticleManager {
 
 			let camera = sink.view().eye();
 			let (sun_direction, sun_illuminance) = sink.sun().map_or(
-				(ghi::pod::Vec4f::new(0.0, 1.0, 0.0, 0.0), ghi::pod::Vec4f::new(0.0, 0.0, 0.0, 0.0)),
+				(
+					ghi::pod::Vec4f::new(0.0, 1.0, 0.0, 0.0),
+					ghi::pod::Vec4f::new(0.0, 0.0, 0.0, 0.0),
+				),
 				|sun| {
 					(
 						ghi::pod::Vec4f::new(sun.direction.x(), sun.direction.y(), sun.direction.z(), 0.0),
@@ -759,9 +763,8 @@ impl PipelineManager for ParticleManager {
 				collision_depth: depth,
 				no_environment: no_environment.into(),
 				// Unclamped, so the flipbook's frames filter through their whole mip chain; depth and irradiance have one mip.
-				sampler: context.build_sampler(
-					ghi::resources::sampler::Builder::new().max_lod(ghi::resources::sampler::UNCLAMPED_MAX_LOD),
-				),
+				sampler: context
+					.build_sampler(ghi::resources::sampler::Builder::new().max_lod(ghi::resources::sampler::UNCLAMPED_MAX_LOD)),
 			});
 		}
 		let attach = |image: ghi::ImageOrSwapchain| {

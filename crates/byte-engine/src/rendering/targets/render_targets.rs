@@ -133,18 +133,27 @@ impl TargetScale {
 
 	/// The sink's extent divided by `divisor`, rounded down and at least one: `2` gives half resolution.
 	pub const fn divided(divisor: u32) -> Self {
-		Self { divisor, rounds_up: false }
+		Self {
+			divisor,
+			rounds_up: false,
+		}
 	}
 
 	/// One texel per `tile` × `tile` pixels of the sink, a partial tile at the right or bottom edge included.
 	pub const fn tiles(tile: u32) -> Self {
-		Self { divisor: tile, rounds_up: true }
+		Self {
+			divisor: tile,
+			rounds_up: true,
+		}
 	}
 
 	/// Returns the image extent for a sink at `extent`.
 	fn of(self, extent: Extent) -> Extent {
 		if self.rounds_up {
-			Extent::rectangle(extent.width().div_ceil(self.divisor).max(1), extent.height().div_ceil(self.divisor).max(1))
+			Extent::rectangle(
+				extent.width().div_ceil(self.divisor).max(1),
+				extent.height().div_ceil(self.divisor).max(1),
+			)
 		} else {
 			extent.scaled_down(self.divisor)
 		}
@@ -387,7 +396,8 @@ impl RenderTargets {
 			.map(|slot| {
 				let name = format!("Debug View {slot}");
 				let uses = ghi::Uses::Storage | ghi::Uses::Image | ghi::Uses::TransferSource;
-				let image = build_image(ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, uses).name(&name));
+				let image =
+					build_image(ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, uses).name(&name));
 				let index = self.insert(
 					name,
 					sink_id,
@@ -659,8 +669,16 @@ mod tests {
 		let mut targets = RenderTargets::new();
 		targets.groups.push((0, ghi::debug::Device::new().create_image_group(None)));
 		let images = [1, 2, 3].map(image_handle);
-		let [a, b, c] = [("a", images[0]), ("b", images[1]), ("c", images[2])]
-			.map(|(name, image)| insert(&mut targets, name, image, member(ghi::Uses::empty()), TargetScale::FULL, Placement::Member));
+		let [a, b, c] = [("a", images[0]), ("b", images[1]), ("c", images[2])].map(|(name, image)| {
+			insert(
+				&mut targets,
+				name,
+				image,
+				member(ghi::Uses::empty()),
+				TargetScale::FULL,
+				Placement::Member,
+			)
+		});
 		targets.record_node(0, RenderNode::Pass(1), [b, c]);
 		targets.record_node(0, RenderNode::Scene(0), [a]);
 		targets.record_node(0, RenderNode::Pass(0), [a, b]);
@@ -783,7 +801,14 @@ mod tests {
 
 		let mut targets = RenderTargets::new();
 		let scene = (ghi::Formats::RGBu11u11u10, ghi::Uses::Image);
-		let scene = insert(&mut targets, "scene", image_handle(1), scene, TargetScale::FULL, Placement::Member);
+		let scene = insert(
+			&mut targets,
+			"scene",
+			image_handle(1),
+			scene,
+			TargetScale::FULL,
+			Placement::Member,
+		);
 		let encoded = insert(
 			&mut targets,
 			"encoded",
@@ -793,7 +818,14 @@ mod tests {
 			Placement::Member,
 		);
 		let storage = (ghi::Formats::RGBu11u11u10, ghi::Uses::Image | ghi::Uses::Storage);
-		let storage = insert(&mut targets, "storage", image_handle(3), storage, TargetScale::FULL, Placement::Member);
+		let storage = insert(
+			&mut targets,
+			"storage",
+			image_handle(3),
+			storage,
+			TargetScale::FULL,
+			Placement::Member,
+		);
 		assert!(!targets.forward_main(encoded, scene, RenderNode::Pass(0)));
 		// The scene's image lacks a use the replacement's readers and writers need.
 		assert!(!targets.forward_main(storage, scene, RenderNode::Pass(0)));

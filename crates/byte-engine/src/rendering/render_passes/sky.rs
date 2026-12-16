@@ -1,4 +1,6 @@
-use ghi::{submission::command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, submission::frame::Frame as _};
+use ghi::{
+	context::ContextCreate as _, submission::command_buffer::CommonCommandBufferMode as _, submission::frame::Frame as _,
+};
 use math::{Point, UnitVector, inverse};
 use maths_rs::Vec3f;
 use utils::Extent;
@@ -241,9 +243,12 @@ impl AtmosphereTables {
 		]
 		.map(|(name, extent)| {
 			context.build_image(
-				ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Image | ghi::Uses::Storage)
-					.name(name)
-					.extent(extent),
+				ghi::resources::image::Builder::new(
+					crate::rendering::SCENE_COLOR_FORMAT,
+					ghi::Uses::Image | ghi::Uses::Storage,
+				)
+				.name(name)
+				.extent(extent),
 			)
 		});
 		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
@@ -382,8 +387,7 @@ impl AtmosphereSkyRenderPass {
 	/// [`AtmosphereSkyRenderPassSettings::screen_height`] of the screen, and leaves every other pixel untouched.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, targets: SceneBackgroundTargets) -> Self {
 		let SceneBackgroundTargets { color, depth } = targets;
-		let composite_pipeline =
-			render_pass_builder.compute_pipeline("Sky Composite", "byte_engine/rendering/sky.pipeline");
+		let composite_pipeline = render_pass_builder.compute_pipeline("Sky Composite", "byte_engine/rendering/sky.pipeline");
 		let composite_counter = render_pass_builder.create_gpu_counter("sky-composite");
 		let tables = AtmosphereTables::new(render_pass_builder, "Sky Render Pass Parameters", "sky");
 		let (sampler, parameters) = (tables.sampler, tables.parameters);
@@ -598,7 +602,8 @@ impl AtmosphereSkyEnvironment {
 		let specular = cube("Sky Environment Specular", SKY_ENVIRONMENT_FACE_SIZE, SKY_ENVIRONMENT_LEVELS);
 		let irradiance = cube("Sky Environment Irradiance", SKY_ENVIRONMENT_IRRADIANCE_FACE_SIZE, 1);
 		// The prefilter reads every radiance level.
-		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new().max_lod((SKY_ENVIRONMENT_LEVELS - 1) as f32));
+		let sampler =
+			context.build_sampler(ghi::resources::sampler::Builder::new().max_lod((SKY_ENVIRONMENT_LEVELS - 1) as f32));
 		let radiance_texture =
 			simple_compute::Resource::combined_image_sampler("radiance", radiance, sampler, ghi::Layouts::Read);
 

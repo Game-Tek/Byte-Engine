@@ -15,7 +15,6 @@
 use ::utils::Extent;
 use math::direction_from_orientation;
 
-
 pub mod lighting;
 
 /// Retained wireframe geometry for renderer and gameplay diagnostics.
@@ -30,7 +29,6 @@ pub mod scene;
 
 pub mod mesh;
 
-
 // What passes build from published pipelines, rebuilt with them.
 
 pub mod renderer;
@@ -39,46 +37,43 @@ pub mod render_pass;
 pub mod render_passes;
 pub mod shaders;
 
-
 pub mod pipelines;
 pub mod targets;
 
-
-
-pub use targets::camera::{Camera, CameraUpdate};
-pub use decal::Decal;
-pub use debug::{DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape};
 pub use debug::debug_views::{DebugViewCatalog, DebugViews, ShownDebugViews};
+pub use debug::{DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape};
+pub use decal::Decal;
 pub use device::GraphicsDevice;
 pub use lighting::environment::Environment;
 pub use lighting::fog::{ExponentialHeightFog, FogLayer};
 pub use lighting::lightmap::Lightmap;
 pub use lighting::lights::{
-	ConeLight, ConeLightUpdate, DirectionalLight, DirectionalLightUpdate, Emissive, IesProfile, Light, LightClasses, LightColor,
-	LocalEmission, PhotometricError, PhotometricIntensity, PointLight, PointLightUpdate,
+	ConeLight, ConeLightUpdate, DirectionalLight, DirectionalLightUpdate, Emissive, IesProfile, Light, LightClasses,
+	LightColor, LocalEmission, PhotometricError, PhotometricIntensity, PointLight, PointLightUpdate,
 };
-pub(crate) use shaders::material_parameter::MaterialParameterTarget;
-pub use shaders::material_parameter::SetMaterialParameter;
+pub use lighting::sun::Sun;
 pub use particles::ParticleEmitter;
 pub use pipelines::pipeline_compilation::{PipelineManagerClient, PipelineManagerServer, PipelineRef, PipelineState};
 pub use pipelines::pipeline_manager::PipelineManager;
 pub use pipelines::{SimplePipelineManager, VisibilityPipelineManager};
-pub use scene::pose::UpdatePose;
-pub use targets::render_image::{RenderImage, RenderImageReady, SetRenderImageExtent};
 pub use render_pass::{
 	EnvironmentMaps, MainRenderTarget, PassHints, ReadFromResult, RenderFeature, RenderFeatureId, RenderPass,
 	RenderPassBuilder, RenderPassReturn, RenderPassState, RenderToResult, SceneBackground, SceneBackgroundFrame, SinkScope,
 };
-pub use targets::render_targets::{Placement, RenderTargets, TargetId, TargetSet};
-pub use scene::renderable::{mesh::RenderableMesh, terrain::RenderableTerrain};
 pub use renderer::Renderer;
 pub use resources::resource::{Query, Resource};
 pub use scene::SceneId;
-pub use targets::screen_query::{ScreenSceneHit, ScreenSceneQuery};
-pub use shaders::set_layout::{SetBinder, SetLayout};
+pub use scene::pose::UpdatePose;
+pub use scene::renderable::{mesh::RenderableMesh, terrain::RenderableTerrain};
 pub use scene::shown_transforms::ShownTransforms;
+pub(crate) use shaders::material_parameter::MaterialParameterTarget;
+pub use shaders::material_parameter::SetMaterialParameter;
+pub use shaders::set_layout::{SetBinder, SetLayout};
+pub use targets::camera::{Camera, CameraUpdate};
+pub use targets::render_image::{RenderImage, RenderImageReady, SetRenderImageExtent};
+pub use targets::render_targets::{Placement, RenderTargets, TargetId, TargetSet};
+pub use targets::screen_query::{ScreenSceneHit, ScreenSceneQuery};
 pub use targets::sink::{MAX_COVERAGE_REGIONS, MotionBlurReach, ScreenCoverage, Sink};
-pub use lighting::sun::Sun;
 pub use targets::view::View;
 pub use targets::window::{CloseWindow, Features, Pointer, SetWindowCamera, SetWindowFeatures, SetWindowPointer, Window};
 pub use targets::xr_display::{SetXrCamera, XrDisplay};
@@ -146,7 +141,11 @@ pub(crate) fn apply_pending_updates<T>(
 /// space in the world, and `pose` places the view in the tracking space and bounds its frustum.
 ///
 /// The camera's near and far planes apply; its field of view doesn't. See [Views](/docs/reference/xr#views).
-pub fn make_xr_view_from_camera<T: Positionable + Orientable>(camera: &Camera, po: &T, pose: &ghi::platform::xr::ViewPose) -> View {
+pub fn make_xr_view_from_camera<T: Positionable + Orientable>(
+	camera: &Camera,
+	po: &T,
+	pose: &ghi::platform::xr::ViewPose,
+) -> View {
 	let rig = po.orientation();
 	let [x, y, z] = pose.position;
 	let position = po.position() + rig.rotate_vector(math::Vector::new(x, y, z));

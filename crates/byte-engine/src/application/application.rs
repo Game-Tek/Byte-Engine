@@ -15,12 +15,12 @@ use std::sync::Arc;
 
 use crate::{
 	core::execution::thread::Events,
+	core::metrics::{Metrics, MetricsLayer},
 	core::{
 		messaging::channel::{Channel, DefaultChannel},
 		messaging::listener::{DefaultListener, Listener},
 		messaging::message_bus::{MessageBus, MessageBusConfig, MessageScope},
 	},
-	core::metrics::{Metrics, MetricsLayer},
 };
 
 /// The [`BaseApplication`] struct provides shared process configuration and

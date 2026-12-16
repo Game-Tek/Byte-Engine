@@ -4,9 +4,9 @@
 //! `assets/rendering/visibility/layouts`; see [`set_layouts`]. The layers spell out the array sizes, so the
 //! guards here and in [`super::materials::shader_generator`] fail the build when a limit changes without them.
 
+pub(super) mod builders;
 pub(crate) mod set_layouts;
 pub(crate) mod shader_data;
-pub(super) mod builders;
 /* Limits */
 
 /// Meshlets one primitive instance can hold. Task shaders address an instance's meshlets with 12 bits, relative to its
@@ -251,8 +251,14 @@ impl ShaderMeshletData {
 		cone_axis: [f32; 3],
 		cone_cutoff: f32,
 	) -> Self {
-		debug_assert!(vertex_index_offset < (1 << 18), "relative vertex_index_offset {vertex_index_offset} exceeds 18 bits");
-		debug_assert!(triangle_offset < (1 << 19), "relative triangle_offset {triangle_offset} exceeds 19 bits");
+		debug_assert!(
+			vertex_index_offset < (1 << 18),
+			"relative vertex_index_offset {vertex_index_offset} exceeds 18 bits"
+		);
+		debug_assert!(
+			triangle_offset < (1 << 19),
+			"relative triangle_offset {triangle_offset} exceeds 19 bits"
+		);
 		debug_assert!(vertex_count <= 64 && triangle_count <= 126);
 		let [cx, cy, cz, radius] = sphere;
 		let center = [cx, cy, cz].map(|component| component as f64);
@@ -279,12 +285,8 @@ impl ShaderMeshletData {
 			0
 		};
 		Self {
-			vertex_info: (vertex_index_offset & 0x3_FFFF)
-				| (u32::from(vertex_count) << 18)
-				| ((quantized_radius & 0x3F) << 26),
-			triangle_info: (triangle_offset & 0x7_FFFF)
-				| (u32::from(triangle_count) << 19)
-				| ((quantized_radius >> 6) << 26),
+			vertex_info: (vertex_index_offset & 0x3_FFFF) | (u32::from(vertex_count) << 18) | ((quantized_radius & 0x3F) << 26),
+			triangle_info: (triangle_offset & 0x7_FFFF) | (u32::from(triangle_count) << 19) | ((quantized_radius >> 6) << 26),
 			cone: encode_cone(cone_axis, cone_cutoff),
 			bounds: qx | (qy << 11) | (qz << 22),
 		}
@@ -483,10 +485,12 @@ mod tests {
 			let aabb_extent = [level[3] * 2.0; 3];
 			let level_sphere = [level[0], level[1], level[2], radius];
 			for sphere in spheres.into_iter().filter(|&sphere| contains(level_sphere, sphere)) {
-				let stored =
-					ShaderMeshletData::new(0, 0, [0; 2], sphere, aabb_min, aabb_extent, radius, [0.0, 0.0, 1.0], 2.0)
-						.sphere(aabb_min, aabb_extent, radius);
-				assert!(contains(stored, sphere), "{stored:?} leaves out {sphere:?} in {level_sphere:?}");
+				let stored = ShaderMeshletData::new(0, 0, [0; 2], sphere, aabb_min, aabb_extent, radius, [0.0, 0.0, 1.0], 2.0)
+					.sphere(aabb_min, aabb_extent, radius);
+				assert!(
+					contains(stored, sphere),
+					"{stored:?} leaves out {sphere:?} in {level_sphere:?}"
+				);
 				assert!(
 					stored[3] <= sphere[3] + radius / 500.0,
 					"{stored:?} grew too much for {sphere:?}"
@@ -496,8 +500,11 @@ mod tests {
 		// A level without extent holds only meshlets at its center, which decode exactly.
 		let point = [2.0, 3.0, 4.0, 0.0];
 		assert_eq!(
-			ShaderMeshletData::new(0, 0, [0; 2], point, [2.0, 3.0, 4.0], [0.0; 3], 0.0, [0.0, 0.0, 1.0], 2.0)
-				.sphere([2.0, 3.0, 4.0], [0.0; 3], 0.0),
+			ShaderMeshletData::new(0, 0, [0; 2], point, [2.0, 3.0, 4.0], [0.0; 3], 0.0, [0.0, 0.0, 1.0], 2.0).sphere(
+				[2.0, 3.0, 4.0],
+				[0.0; 3],
+				0.0
+			),
 			point
 		);
 	}

@@ -44,10 +44,12 @@ pub use drag::{DragCapture, DragDrop};
 pub use element::Id;
 pub use flow::{FlowFunction, FlowInput, FlowOutput, Location, Location3, Offset, Size};
 pub use font::{Fonts, load_font};
+pub use geometry::point::{UiPoint, UiVector};
+pub use geometry::transform::Transform;
+pub use geometry::vector::{Vector, VectorLayer, VectorView, draw_vector, load_vector};
 pub use geometry::{Anchor, Depth, Geometry, Position, Sizing};
 pub use layout::{
 	ElementGeometry, ElementKey, LayoutExtent,
-	navigation::Direction,
 	engine::{
 		AnimationFrame, AnimationHandle, ContainerContext, Context, ElementContext, ElementKind, ElementSlot, Engine,
 		EvaluationContext, ExtentChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, Properties, Render,
@@ -55,11 +57,9 @@ pub use layout::{
 		reactive::{Next, Polled, Reactive, Source},
 		timer::WaitFuture,
 	},
+	navigation::Direction,
 };
-pub use geometry::point::{UiPoint, UiVector};
 pub use primitive::{Events, Key, Primitives, TextEdit};
 pub use render_pass::UiRenderPass;
 pub use style::{Color, ConcreteLayer, ConcreteStyle, EdgeFeather, LayerKind, LinearGradient, Material, MaterialValue, Shadow};
-pub use geometry::transform::Transform;
-pub use geometry::vector::{Vector, VectorLayer, VectorView, draw_vector, load_vector};
 pub use watch::{Subscriber, Watch};

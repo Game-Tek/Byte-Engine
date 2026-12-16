@@ -14,8 +14,8 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use ghi::context::ContextCreate as _;
-use ghi::submission::frame::Frame as _;
 use ghi::pod::Mat4x3f;
+use ghi::submission::frame::Frame as _;
 use resource_management::types::AlphaMode;
 use utils::hash::HashMap;
 
@@ -267,8 +267,9 @@ impl SceneAccelerationStructures {
 	pub(crate) fn new(context: &mut ghi::implementation::Context, geometry: &GeometryHandles, instances: u32) -> Option<Self> {
 		let flat_triangle_indices = geometry.flat_triangle_indices?;
 		let top_level = context.create_top_level_acceleration_structure(Some("Scene Top Level"), instances);
-		let geometry_records =
-			context.build_buffer(super::super::layout::builders::frame_buffer("Ray Tracing Geometry Records").length(instances as usize));
+		let geometry_records = context.build_buffer(
+			super::super::layout::builders::frame_buffer("Ray Tracing Geometry Records").length(instances as usize),
+		);
 		let descriptor_set = set_layouts::create_set(context, set_layouts::RAY_TRACED_SCENE, "Ray-Traced Scene", |set| {
 			[
 				ghi::DescriptorWrite::acceleration_structure(set.set(), set.slot("scene_structure"), top_level),
@@ -353,10 +354,8 @@ impl SceneAccelerationStructures {
 			builds.push(bottom_level.structure);
 		}
 
-		let mut placed = bumpalo::collections::Vec::with_capacity_in(
-			primitives.len().min(self.instances as usize),
-			frame_allocator,
-		);
+		let mut placed =
+			bumpalo::collections::Vec::with_capacity_in(primitives.len().min(self.instances as usize), frame_allocator);
 		let records = frame.map(self.geometry_records);
 		place_instances(primitives, &self.bottom_levels, &mut placed, records);
 		let instances = bumpalo::collections::Vec::from_iter_in(

@@ -1,4 +1,6 @@
-use ghi::{submission::command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, submission::frame::Frame as _};
+use ghi::{
+	context::ContextCreate as _, submission::command_buffer::CommonCommandBufferMode as _, submission::frame::Frame as _,
+};
 use maths_rs::Vec3f;
 
 use crate::{
@@ -156,8 +158,9 @@ impl LensFlarePass {
 		let source = render_pass_builder.read_from("main");
 		let main_format = render_pass_builder.format_of("main");
 		// The builder gives the replacement for `main` the uses a tile pass writes it with.
-		let output = render_pass_builder
-			.create_main_render_target(ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("Lens Flare Output"));
+		let output = render_pass_builder.create_main_render_target(
+			ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("Lens Flare Output"),
+		);
 
 		// Render targets, so the renderer sizes them with the sink and each stage can be captured by name.
 		// The prefilter writes the half-resolution image as a tile output and compute dispatches write the others.
@@ -186,14 +189,10 @@ impl LensFlarePass {
 			"byte_engine/rendering/bloom/extract.pipeline",
 			&[crate::rendering::SCENE_COLOR_FORMAT],
 		);
-		let downsample_pipeline = render_pass_builder.compute_pipeline(
-			"Lens Flare Downsample",
-			"byte_engine/rendering/bloom/downsample.pipeline",
-		);
-		let features_pipeline = render_pass_builder.compute_pipeline(
-			"Lens Flare Features",
-			"byte_engine/rendering/lens-flare/features.pipeline",
-		);
+		let downsample_pipeline =
+			render_pass_builder.compute_pipeline("Lens Flare Downsample", "byte_engine/rendering/bloom/downsample.pipeline");
+		let features_pipeline =
+			render_pass_builder.compute_pipeline("Lens Flare Features", "byte_engine/rendering/lens-flare/features.pipeline");
 		let composite_pipeline = render_pass_builder.tile_pipeline(
 			"Lens Flare Composite",
 			"byte_engine/rendering/bloom/composite.pipeline",

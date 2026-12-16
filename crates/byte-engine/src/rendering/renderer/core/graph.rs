@@ -181,7 +181,13 @@ impl Renderer {
 	/// node stands relative to the sink's terminal node, which must write the final target.
 	///
 	/// `registrations` are the renderer's, which step aside while the builder borrows `self`.
-	pub(super) fn add_sink_pass(&mut self, registrations: &mut [Registration], sink_id: SinkId, place: MainPlace, work: &Planned) {
+	pub(super) fn add_sink_pass(
+		&mut self,
+		registrations: &mut [Registration],
+		sink_id: SinkId,
+		place: MainPlace,
+		work: &Planned,
+	) {
 		let node_id = self.pass_nodes.len();
 		// An overlay over the final target records after the node or copy that fills that target.
 		let node = match place {

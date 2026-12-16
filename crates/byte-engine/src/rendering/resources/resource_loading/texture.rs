@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use resource_management::{
 	Reference, StreamDescription,
+	resource::stream::StreamMut,
 	resource::{ReadTargets, ResourceGpuBacking, ResourcePayloadEncoding, ResourceReaderBacking},
 	resources::image::Image as ResourceImage,
-	resource::stream::StreamMut,
 };
 use smallvec::SmallVec;
 use utils::Extent;
@@ -335,9 +335,13 @@ async fn prepare_staged_texture(
 	let mut layouts = SmallVec::<[TextureUploadLayout; 16]>::new();
 	let mut upload_byte_count = 0usize;
 	for level in 0..metadata.mip_count {
-		let layout =
-			TextureUploadLayout::new(metadata.format, metadata.extent.mip(level), metadata.layers as usize, upload_byte_count)
-			.ok_or(TexturePreparationError::Layout)?;
+		let layout = TextureUploadLayout::new(
+			metadata.format,
+			metadata.extent.mip(level),
+			metadata.layers as usize,
+			upload_byte_count,
+		)
+		.ok_or(TexturePreparationError::Layout)?;
 		upload_byte_count = upload_byte_count
 			.checked_add(layout.copy.padded_size)
 			.ok_or(TexturePreparationError::Layout)?;

@@ -35,23 +35,23 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+mod choosing;
 mod create;
 mod gym;
 mod interaction;
 mod scene;
 mod shell;
-pub mod views;
-mod choosing;
 mod thumbnails;
+pub mod views;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub use views::icons::Icons;
 pub use shell::Shell;
 pub use shell::{Button, Label, Panel};
+pub use views::icons::Icons;
 
 use crate::accessibility::MotionPreference;
 use crate::application::graphics::GraphicsApplication;
@@ -69,11 +69,11 @@ use crate::ghi::platform::window::{Event, Events};
 use crate::input::{ActionPhase, ResolvedAction, SeatHandle, Value};
 use crate::inspector::{CAMERA_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, InspectedEntity, TRANSFORMATION_UPDATE_MESSAGE_TYPE};
 use crate::math::{Point, Vector};
-use crate::simulation::physics::{RayQuery, RayQueryResponse};
 use crate::rendering::{
 	Camera, CloseWindow, Features, ScreenSceneHit, ScreenSceneQuery, SetWindowCamera, SetWindowFeatures, SetWindowPointer,
 	Window,
 };
+use crate::simulation::physics::{RayQuery, RayQueryResponse};
 use crate::simulation::space::Transform;
 use crate::simulation::space::transform::TransformationUpdate;
 use crate::ui::layout::engine::Engine;
@@ -549,7 +549,13 @@ impl Editor {
 	/// Opens `layer`, such as a material graph or a texture, in a window of its own titled `id`, the asset it shows,
 	/// with `subject` on the stage for its main panel to show. The window draws only its own interface, which its
 	/// engine lays out with `layer` at the bottom of its stack. An asset already open in a window doesn't open again.
-	fn open_resource(&mut self, app: &mut GraphicsApplication, id: &str, layer: Layer, subject: Option<views::preview::Subject>) {
+	fn open_resource(
+		&mut self,
+		app: &mut GraphicsApplication,
+		id: &str,
+		layer: Layer,
+		subject: Option<views::preview::Subject>,
+	) {
 		if self.resources.iter().any(|resource| resource.asset == id) {
 			return;
 		}
@@ -671,8 +677,9 @@ impl Editor {
 				// A character that presses a key runs its binding when one applies, and types otherwise, as it does
 				// into a field taking text, where no such binding applies. It already carries the modifiers that typed
 				// it, such as Shift for a slash on many layouts, so it matches with none held.
-				let run = interaction::bindings::Key::typed(character)
-					.and_then(|key| interaction::bindings::pressed(&self.situation(scene), interaction::bindings::Held::default(), key, repeat));
+				let run = interaction::bindings::Key::typed(character).and_then(|key| {
+					interaction::bindings::pressed(&self.situation(scene), interaction::bindings::Held::default(), key, repeat)
+				});
 				match run {
 					Some(run) => {
 						self.engine.ctx_mut().finished = true;
@@ -888,7 +895,10 @@ impl Editor {
 		self.pop(app);
 		match pick.asset {
 			gym::Asset::Prefab(id) => {
-				let position = self.pointer_ray().and_then(interaction::carry::ground_point).unwrap_or(Point::origin());
+				let position = self
+					.pointer_ray()
+					.and_then(interaction::carry::ground_point)
+					.unwrap_or(Point::origin());
 				self.engine
 					.ctx_mut()
 					.layers
@@ -1357,7 +1367,10 @@ impl Editor {
 	fn spawn_carry(&mut self, app: &GraphicsApplication, entry: &views::palette::Entry, held: bool) {
 		let (light, kind, settings) = match entry.kind {
 			views::palette::Kind::Prefab => {
-				let position = self.pointer_ray().and_then(interaction::carry::ground_point).unwrap_or(Point::origin());
+				let position = self
+					.pointer_ray()
+					.and_then(interaction::carry::ground_point)
+					.unwrap_or(Point::origin());
 				let carry = interaction::carry::Carry::prefab(&entry.label, position, held);
 				self.engine.ctx_mut().layers.push(Layer::Carry(carry));
 				return;
@@ -1384,7 +1397,10 @@ impl Editor {
 		settings: serde_json::Value,
 		held: bool,
 	) {
-		let position = self.pointer_ray().and_then(interaction::carry::ground_point).unwrap_or(Point::origin());
+		let position = self
+			.pointer_ray()
+			.and_then(interaction::carry::ground_point)
+			.unwrap_or(Point::origin());
 		let source = interaction::carry::level_source(name, &interaction::carry::placed(position, light), kind, settings);
 		match app.inspector().spawn_level(&source) {
 			Ok(root) => {
@@ -1416,7 +1432,12 @@ impl Editor {
 			let answer = answer.data();
 			if carry.query == Some(answer.query()) {
 				carry.query = None;
-				target = Some(answer.hit().map(|hit| hit.point()).or_else(|| interaction::carry::ground_point(ray)));
+				target = Some(
+					answer
+						.hit()
+						.map(|hit| hit.point())
+						.or_else(|| interaction::carry::ground_point(ray)),
+				);
 			}
 		}
 		if carry.query.is_none() {
@@ -1553,13 +1574,15 @@ impl Editor {
 		};
 		let entity = match carry.load {
 			interaction::carry::Load::Spawned { entity, .. } => entity,
-			interaction::carry::Load::Prefab(id) => match app.inspector().spawn_resource(&id, Transform::from_position(carry.position)) {
-				Ok(root) => level_entity_handle_from_root(root, 0),
-				Err(error) => {
-					log::warn!("The editor couldn't place prefab '{id}'. {error}");
-					return;
+			interaction::carry::Load::Prefab(id) => {
+				match app.inspector().spawn_resource(&id, Transform::from_position(carry.position)) {
+					Ok(root) => level_entity_handle_from_root(root, 0),
+					Err(error) => {
+						log::warn!("The editor couldn't place prefab '{id}'. {error}");
+						return;
+					}
 				}
-			},
+			}
 		};
 		self.engine.ctx_mut().selected = Some(entity);
 	}
@@ -1818,7 +1841,11 @@ fn remove_carried(app: &GraphicsApplication, carry: interaction::carry::Carry) {
 /// the levels for a gym; nothing for waypoints, which the editor lists; otherwise the stored meshes, the prefabs, every
 /// kind of light, and the Browse gym command, and for everything, also the Save view as waypoint, New level, New
 /// material, and New variant commands, the resources to explore, and the runtime settings.
-fn palette_entries(app: &GraphicsApplication, scope: &views::palette::Scope, graph: Option<&str>) -> Vec<views::palette::Entry> {
+fn palette_entries(
+	app: &GraphicsApplication,
+	scope: &views::palette::Scope,
+	graph: Option<&str>,
+) -> Vec<views::palette::Entry> {
 	use views::palette::{Entry, Kind, Scope};
 	let settings = || app.inspector().configuration_parameters().into_iter().map(Entry::setting);
 	let mut entries = Vec::new();
@@ -1890,7 +1917,11 @@ fn palette_entries(app: &GraphicsApplication, scope: &views::palette::Scope, gra
 		Ok(prefabs) => entries.extend(prefabs.into_iter().map(|id| Entry::new(id, Kind::Prefab))),
 		Err(error) => log::warn!("The palette couldn't list the game's prefabs. {error}"),
 	}
-	entries.extend(interaction::carry::LIGHTS.iter().map(|light| Entry::new(light.name, Kind::Light(light))));
+	entries.extend(
+		interaction::carry::LIGHTS
+			.iter()
+			.map(|light| Entry::new(light.name, Kind::Light(light))),
+	);
 	entries.push(Entry::new("Browse gym", Kind::BrowseGym));
 	if *scope == Scope::All {
 		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));

@@ -65,7 +65,10 @@ impl AudioGraph {
 	fn combine_selector_inputs(
 		inputs: impl IntoIterator<Item = AudioGraph>,
 		selector_name: &str,
-	) -> (SmallVec<[SmallBox<AudioNode, S4>; INLINE_AUDIO_NODE_CAPACITY]>, SelectorInputs) {
+	) -> (
+		SmallVec<[SmallBox<AudioNode, S4>; INLINE_AUDIO_NODE_CAPACITY]>,
+		SelectorInputs,
+	) {
 		let mut nodes = SmallVec::new();
 		let mut input_ids = SmallVec::new();
 

@@ -1688,8 +1688,7 @@ fn player_waits_until_the_initial_clip_supplies_its_canonical_skeleton() {
 #[test]
 fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled_loop() {
 	let root_rotation =
-		math::Orientation::try_from_rotation_vector(Vector::<ParentSpace>::new(0.0, std::f32::consts::FRAC_PI_2, 0.0))
-			.unwrap();
+		math::Orientation::try_from_rotation_vector(Vector::<ParentSpace>::new(0.0, std::f32::consts::FRAC_PI_2, 0.0)).unwrap();
 	let root_rest = LocalTransform {
 		rotation: root_rotation,
 		scale: math::Scale::from_array([0.01; 3]),

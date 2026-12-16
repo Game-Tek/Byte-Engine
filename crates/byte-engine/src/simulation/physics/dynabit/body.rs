@@ -488,8 +488,7 @@ fn meeting_contacts(
 	let closing_speed = |toward_b: UnitVector| {
 		toward_b.dot(a.linear_velocity - b.linear_velocity) + a.spin_speed(Some(toward_b)) + b.spin_speed(Some(toward_b))
 	};
-	let Some((time, nearest, placed_a, placed_b)) = advance_until_touching(place, top_speed, closing_speed, dt, scratch)
-	else {
+	let Some((time, nearest, placed_a, placed_b)) = advance_until_touching(place, top_speed, closing_speed, dt, scratch) else {
 		return;
 	};
 	let first = contacts.len();
@@ -587,10 +586,9 @@ fn own_contact((a, i): (&PhysicsBody, usize), (b, j): (&PhysicsBody, usize)) -> 
 		(Shapes::Sphere { radius: a_radius }, Shapes::Sphere { radius: b_radius }) => {
 			sphere_vs_sphere(&Sphere::new(a.position, *a_radius), &Sphere::new(b.position, *b_radius))
 		}
-		(Shapes::ConvexHull(_), _)
-		| (_, Shapes::ConvexHull(_))
-		| (Shapes::Cone { .. }, _)
-		| (_, Shapes::Cone { .. }) => return None,
+		(Shapes::ConvexHull(_), _) | (_, Shapes::ConvexHull(_)) | (Shapes::Cone { .. }, _) | (_, Shapes::Cone { .. }) => {
+			return None;
+		}
 		_ if a.turns_shape() || b.turns_shape() => return None,
 		(Shapes::Cube { size: a_size }, Shapes::Cube { size: b_size }) => {
 			aabb_vs_aabb(&upright_box(a.position, *a_size), &upright_box(b.position, *b_size))
@@ -1607,7 +1605,11 @@ mod tests {
 		cube.orientation = about_z(std::f32::consts::FRAC_PI_4);
 		cube.rotates = true;
 		let side = 2.0 + std::f32::consts::SQRT_2 - 0.3;
-		assert_hit(cube.ray_cast(&down(0.3, 0.0), f32::INFINITY, 0.0), 10.0 - side, [1.0, 1.0, 0.0]);
+		assert_hit(
+			cube.ray_cast(&down(0.3, 0.0), f32::INFINITY, 0.0),
+			10.0 - side,
+			[1.0, 1.0, 0.0],
+		);
 		// A body that does not rotate keeps its cube along the axes.
 		cube.rotates = false;
 		assert_hit(cube.ray_cast(&down(0.3, 0.0), f32::INFINITY, 0.0), 7.0, [0.0, 1.0, 0.0]);

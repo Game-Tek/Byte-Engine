@@ -2,7 +2,7 @@ use super::{
 	element::Id,
 	flow::{Location, Size},
 };
-use crate::ui::{UiPoint, layout::intersection::MouseClickAcceleration, geometry::point::normalized_to_layout};
+use crate::ui::{UiPoint, geometry::point::normalized_to_layout, layout::intersection::MouseClickAcceleration};
 
 /// The `Snapshot` struct lets a host inspect one evaluated frame's layout and hit-test pointer positions against it.
 ///

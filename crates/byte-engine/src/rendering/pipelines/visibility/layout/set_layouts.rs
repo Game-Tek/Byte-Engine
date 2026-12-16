@@ -177,10 +177,11 @@ layouts! {
 mod tests {
 	use std::mem::size_of;
 
-	use super::super::super::layout::{ShaderPrimitiveLod, ShaderMeshletData};
+	use super::super::super::layout::{ShaderMeshletData, ShaderPrimitiveLod};
 	use super::super::super::render_pass::{CortaoShaderParameters, FogLightShaderParameters, ScreenViewData};
 	use super::super::shader_data::{
-		DecalTable, LightClusterParameters, LightingData, MaterialData, ReflectionShaderParameters, ShaderFrame, ShaderMeshInstance, ShaderViewData,
+		DecalTable, LightClusterParameters, LightingData, MaterialData, ReflectionShaderParameters, ShaderFrame,
+		ShaderMeshInstance, ShaderViewData,
 	};
 	use super::*;
 

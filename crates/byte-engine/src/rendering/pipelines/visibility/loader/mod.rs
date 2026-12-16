@@ -14,10 +14,9 @@
 )]
 
 mod environment;
-pub(crate) use environment::{EnvironmentMaps, load_environment_maps};
-
 use std::sync::{Arc, Mutex};
 
+pub(crate) use environment::{EnvironmentMaps, load_environment_maps};
 use ghi::submission::frame::Frame as _;
 use resource_management::Reference;
 use resource_management::asset::handler::implementations::shaders::bema::WORLD_DOMAIN;
@@ -25,39 +24,42 @@ use resource_management::asset::impostor::IMPOSTOR_DOMAIN;
 use resource_management::formats::bemx;
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::{
-	image::{Image as ResourceImage, ImagePhotometry},
 	geometry::lightmap::{Lightmap as ResourceLightmap, LightmapInstance},
-	shading::material::{AssembledShader, ValueModel, Variant as ResourceVariant},
 	geometry::mesh::Mesh,
 	geometry::terrain::Terrain,
+	image::{Image as ResourceImage, ImagePhotometry},
+	shading::material::{AssembledShader, ValueModel, Variant as ResourceVariant},
 };
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
 use utils::Extent;
 use utils::hash::{HashMap, HashSet};
 
-use super::materials::features::{
-	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MaterialEvaluationMode, UberVariant,
-};
-use super::geometry::{
-	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, MeshData, PreparedLevels, PreparedMesh,
-	PrimitiveBlock, LodLoad, RetiredRanges,
-};
-use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
 use super::geometry::lod::ResidentLods;
+use super::geometry::{
+	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, LodLoad, MeshData, PreparedLevels, PreparedMesh,
+	PrimitiveBlock, RetiredRanges,
+};
 use super::layout::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
+use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
+use super::materials::features::{
+	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MaterialEvaluationMode,
+	UberVariant,
+};
 use super::materials::shader_generator::{
-	coverage_arm_key, displacement_arm_key, impostor_arm_key, evaluation_specializations, hit_specializations, uber_arm_key,
+	coverage_arm_key, displacement_arm_key, evaluation_specializations, hit_specializations, impostor_arm_key, uber_arm_key,
 };
 use crate::core::EntityHandle;
+use crate::rendering::pipelines::pipeline_compilation::{
+	HitGroupShader, SpecializedComputePipelineRequest, specialization_entry,
+};
 use crate::rendering::resources::loading::UploadStagingArena;
 use crate::rendering::resources::loading::{
 	Event as LoaderEvent, ImageDescription, ImageUpload, LoadError, LoadPipeline, Loader, LoaderClient, LoaderLane, Priority,
 };
-use crate::rendering::pipelines::pipeline_compilation::{HitGroupShader, SpecializedComputePipelineRequest, specialization_entry};
-use crate::rendering::scene::renderable::mesh::{MeshKey, MeshSource};
 use crate::rendering::resources::resource_loading::load_texture;
 use crate::rendering::resources::resource_loading::texture::{TextureUploadLayout, load_image_streams};
+use crate::rendering::scene::renderable::mesh::{MeshKey, MeshSource};
 use crate::rendering::{PipelineManagerClient, PipelineRef, PipelineState};
 use crate::rendering::{Query, Resource};
 
@@ -1577,7 +1579,13 @@ impl VisibilityLoader {
 		// Coverage and impostor keys are salted apart, so one list holds both.
 		let mut keys = [(&visibility, &depth), (&impostor_visibility, &impostor_depth)]
 			.into_iter()
-			.flat_map(|(raster, shadow)| raster.keys.iter().copied().filter(|key| shadow.keys.binary_search(key).is_ok()))
+			.flat_map(|(raster, shadow)| {
+				raster
+					.keys
+					.iter()
+					.copied()
+					.filter(|key| shadow.keys.binary_search(key).is_ok())
+			})
 			.collect::<Box<[u32]>>();
 		keys.sort_unstable();
 		let request = |pipelines: [&str; 2], fragment: &str| {
@@ -1603,8 +1611,10 @@ impl VisibilityLoader {
 					("impostor-cone-shadow", &impostor_depth.shader),
 				]
 				.map(|(pipeline, fragment)| {
-					self.pipeline_manager
-						.request_pipeline_with_fragment(&format!("byte_engine/rendering/visibility/{pipeline}.pipeline"), fragment)
+					self.pipeline_manager.request_pipeline_with_fragment(
+						&format!("byte_engine/rendering/visibility/{pipeline}.pipeline"),
+						fragment,
+					)
 				}),
 			},
 		})

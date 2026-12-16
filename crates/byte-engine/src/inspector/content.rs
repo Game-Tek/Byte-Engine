@@ -147,7 +147,9 @@ impl DefaultInspector {
 			let payload = thumbnail
 				.load(resource_management::resource::ReadTargetsMut::backing_storage())
 				.await
-				.map_err(|_| format!("{failure} The most likely cause is an unreadable resource store. Check the resources directory."))?;
+				.map_err(|_| {
+					format!("{failure} The most likely cause is an unreadable resource store. Check the resources directory.")
+				})?;
 			let stored = payload.buffer().ok_or_else(|| {
 				format!("{failure} The most likely cause is a store that doesn't keep payloads in memory. Bake it again.")
 			})?;

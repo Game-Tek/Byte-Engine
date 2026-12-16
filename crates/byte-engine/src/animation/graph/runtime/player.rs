@@ -1980,7 +1980,6 @@ enum Sampled {
 	Destination,
 }
 
-
 /// The `AnimationGraphPlayerError` enum reports invalid player inputs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AnimationGraphPlayerError {
@@ -2097,7 +2096,7 @@ fn resolve_root_motion_target(
 #[cfg(test)]
 mod tests;
 
-mod sampling;
 mod pose;
+mod sampling;
 
 use sampling::*;

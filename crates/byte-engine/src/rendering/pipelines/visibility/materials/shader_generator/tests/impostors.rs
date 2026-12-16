@@ -1,8 +1,9 @@
 //! Tests of the programs an `Impostor` domain material generates: its arms in the impostor raster shaders and in
 //! material evaluation, and the graphs the domain rejects.
 
-use super::*;
 use resource_management::asset::impostor::IMPOSTOR_DOMAIN;
+
+use super::*;
 
 /// An `Impostor` domain graph that reads every geometric property the domain lists and tints the base color by a
 /// dynamic parameter, as a project's own impostor material would.
@@ -35,7 +36,11 @@ fn impostor_parameters() -> Vec<MaterialParameter> {
 /// The static values of [`impostor_parameters`]: 16 frames, hemi-octahedral.
 const IMPOSTOR_STATIC_VALUES: [&[f32]; 2] = [&[16.0], &[0.0]];
 
-fn impostor_material<'a>(graph: &'a bemx::Graph, parameters: &'a [MaterialParameter], static_values: &'a [Vec<f32>]) -> AssembledMaterial<'a> {
+fn impostor_material<'a>(
+	graph: &'a bemx::Graph,
+	parameters: &'a [MaterialParameter],
+	static_values: &'a [Vec<f32>],
+) -> AssembledMaterial<'a> {
 	AssembledMaterial {
 		graph,
 		parameters,
@@ -57,13 +62,17 @@ fn the_impostor_raster_programs_link() {
 	let static_values = IMPOSTOR_STATIC_VALUES.map(<[f32]>::to_vec);
 	let material = impostor_material(&graph, &parameters, &static_values);
 	let key = impostor_arm_key(material.identity, static_values.concat()).to_string();
-	let arms = [AssembledArm { key: &key, material: &material }];
+	let arms = [AssembledArm {
+		key: &key,
+		material: &material,
+	}];
 	for pass in [CoveragePass::Visibility, CoveragePass::Depth] {
 		for arms in [&arms[..], &[]] {
 			let program = generator
 				.impostor_raster_program(pass, arms, &modules)
 				.expect("the impostor arm should generate an impostor raster program");
-			besl::lex(&builtins, program).unwrap_or_else(|error| panic!("the impostor {pass:?} program should link: {error:?}"));
+			besl::lex(&builtins, program)
+				.unwrap_or_else(|error| panic!("the impostor {pass:?} program should link: {error:?}"));
 		}
 	}
 }
@@ -92,12 +101,18 @@ fn opaque_evaluation_links_with_an_impostor_arm() {
 			domain: "World",
 		},
 	];
-	let keys = materials.each_ref().map(|material| {
-		uber_arm_key(material.identity, material.static_values.concat(), opaque).to_string()
-	});
+	let keys = materials
+		.each_ref()
+		.map(|material| uber_arm_key(material.identity, material.static_values.concat(), opaque).to_string());
 	let arms = [
-		AssembledArm { key: &keys[0], material: &materials[0] },
-		AssembledArm { key: &keys[1], material: &materials[1] },
+		AssembledArm {
+			key: &keys[0],
+			material: &materials[0],
+		},
+		AssembledArm {
+			key: &keys[1],
+			material: &materials[1],
+		},
 	];
 	for mode in [MaterialEvaluationMode::Uber, MaterialEvaluationMode::Deferred] {
 		let generator = material_generator_with(VisibilityFeatures {
@@ -169,7 +184,10 @@ fn the_default_impostor_material_links() {
 	let static_values = IMPOSTOR_STATIC_VALUES.map(<[f32]>::to_vec);
 	let material = impostor_material(&graph, &parameters, &static_values);
 	let key = impostor_arm_key(material.identity, static_values.concat()).to_string();
-	let arms = [AssembledArm { key: &key, material: &material }];
+	let arms = [AssembledArm {
+		key: &key,
+		material: &material,
+	}];
 	for pass in [CoveragePass::Visibility, CoveragePass::Depth] {
 		let program = generator
 			.impostor_raster_program(pass, &arms, &modules)

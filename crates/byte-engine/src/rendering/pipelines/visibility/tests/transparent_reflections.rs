@@ -56,9 +56,15 @@ impl TemporalFixture {
 	fn new(traced: impl Fn([u32; 2]) -> f32, previous: impl Fn([u32; 2]) -> f32) -> Self {
 		let blocks = || (0..HALF_SIDE * HALF_SIDE).map(|index| [index % HALF_SIDE, index / HALF_SIDE]);
 		Self {
-			traced: blocks().map(|block| [traced(block); 3]).map(|[r, g, b]| [r, g, b, 0.0]).collect(),
+			traced: blocks()
+				.map(|block| [traced(block); 3])
+				.map(|[r, g, b]| [r, g, b, 0.0])
+				.collect(),
 			depth: vec![0.5; (HALF_SIDE * HALF_SIDE) as usize],
-			previous: blocks().map(|block| [previous(block); 3]).map(|[r, g, b]| [r, g, b, 1.0]).collect(),
+			previous: blocks()
+				.map(|block| [previous(block); 3])
+				.map(|[r, g, b]| [r, g, b, 1.0])
+				.collect(),
 			history_valid: true,
 			camera_shift: 0.0,
 			exposure: 1.0,
@@ -170,13 +176,19 @@ pub(super) fn transparent_reflection_history_follows_the_virtual_point() {
 	let environment = read_at(-1.0);
 	// The camera moved 0.5 along x: x over depth shifts by 0.5 at depth 1 and 0.25 at depth 2, half of that in uv, and
 	// eight blocks per uv; the blend keeps 0.9 of the previous light, and this block's own traced light is zero.
-	assert!((read_at(0.0) - environment + 0.9 * 2.0).abs() < 1e-3, "a surface point shifts by two blocks");
+	assert!(
+		(read_at(0.0) - environment + 0.9 * 2.0).abs() < 1e-3,
+		"a surface point shifts by two blocks"
+	);
 	assert!(
 		(read_at(surface_distance) - environment + 0.9 * 1.0).abs() < 1e-3,
 		"a virtual point at depth 2 shifts by one block"
 	);
 	let still = TemporalFixture::new(checkerboard, |[x, _]| x as f32).run_center()[0];
-	assert!((environment - still).abs() < 1e-3, "the environment's direction doesn't shift");
+	assert!(
+		(environment - still).abs() < 1e-3,
+		"the environment's direction doesn't shift"
+	);
 }
 
 /// Verifies that the blend is this frame's light alone without usable history: no history for the sink, a previous

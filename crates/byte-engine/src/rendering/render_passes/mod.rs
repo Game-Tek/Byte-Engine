@@ -12,4 +12,3 @@ pub(crate) mod debug_view;
 pub mod height_fog;
 pub mod sky;
 pub mod tone_mapping;
-

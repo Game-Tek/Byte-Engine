@@ -24,10 +24,10 @@ use crate::ui::{
 		curve::CurveSegment,
 	},
 	font::TextSystem,
+	geometry::transform::Transform,
 	geometry::{Depth, Geometry, Position, Sizing},
 	primitive::Primitives,
 	style::{ConcreteStyle, EdgeFeather},
-	geometry::transform::Transform,
 };
 
 /// The `LayoutElement` struct stores an element positioned and sized for a viewport.

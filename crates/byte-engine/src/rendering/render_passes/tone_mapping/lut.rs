@@ -276,7 +276,9 @@ mod tests {
 	use besl::vm::{Texture, Value};
 	use resource_management::resources::image::lut::{Lut, LutKind};
 
-	use crate::rendering::shaders::shader_vm_test::{PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel};
+	use crate::rendering::shaders::shader_vm_test::{
+		PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel,
+	};
 
 	// The step shaders, as paths under `assets/rendering`.
 	const LUT_SHADER: &str = "lut/apply.besl";
@@ -470,7 +472,7 @@ use crate::{
 	core::Entity,
 	rendering::{
 		Sink,
-		shaders::lookup_textures::create_lookup_texture,
 		render_pass::{RenderFeature, RenderPassBuilder, pixel_steps::PixelStep, simple_tile},
+		shaders::lookup_textures::create_lookup_texture,
 	},
 };

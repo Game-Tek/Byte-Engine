@@ -289,9 +289,7 @@ fn hits(element: &QueryElement, curves: &[HitCurve], points: &[Location], point:
 				let half = (element.size.x() * 0.5, element.size.y() * 0.5);
 				sector.contains(x - left - half.0, y - top - half.1, half.0.min(half.1))
 			}
-			ContainerShape::Trapezoid(trapezoid) => {
-				trapezoid.contains(x - left, y - top, element.size.x(), element.size.y())
-			}
+			ContainerShape::Trapezoid(trapezoid) => trapezoid.contains(x - left, y - top, element.size.x(), element.size.y()),
 		};
 		if !inside {
 			return false;

@@ -5,7 +5,9 @@
 //! Plausible Motion Blur" (I3D 2012): a tile max and a neighbor max find the longest blur that can reach each pixel,
 //! and a gather that weighs taps by the opaque `Depth` samples along it. See [`MotionBlurPass`] and the motion blur design note.
 
-use ghi::{submission::command_buffer::CommonCommandBufferMode as _, context::ContextCreate as _, submission::frame::Frame as _};
+use ghi::{
+	context::ContextCreate as _, submission::command_buffer::CommonCommandBufferMode as _, submission::frame::Frame as _,
+};
 use utils::Extent;
 
 use crate::{
@@ -361,7 +363,6 @@ impl RenderPass<MotionBlur> for MotionBlurPass {
 		))
 	}
 }
-
 
 /// Builds one sink's blur constants for a frame whose shutter covers `fraction` of the motion over `tiles` tiles of the
 /// output extent, whose `Velocity` and `Depth` have the render extent, and whose view unprojects depth through

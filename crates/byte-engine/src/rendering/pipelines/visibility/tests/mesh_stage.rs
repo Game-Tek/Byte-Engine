@@ -190,7 +190,9 @@ pub(super) fn assert_triangle_mesh_program(
 	// A stage that passes no attributes reads no UVs, so its program keeps no UV binding.
 	let mut vertex_uvs = attributes.has_uv().then(|| program.array_buffer(VERTEX_UVS, vertex_count));
 	// The zero encoding decodes to a normal along +z, which no model of the fixtures turns away from the camera.
-	let mut vertex_normals = attributes.has_normals().then(|| program.array_buffer(VERTEX_NORMALS, vertex_count));
+	let mut vertex_normals = attributes
+		.has_normals()
+		.then(|| program.array_buffer(VERTEX_NORMALS, vertex_count));
 	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 3);
 	let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, 3);
 	for index in 0..3 {
@@ -244,7 +246,10 @@ pub(super) fn assert_triangle_mesh_program(
 
 	let mut mesh_outputs = MeshOutputs::new();
 	let mut descriptors = program.bindings();
-	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
+	descriptors.bind_task_payload(
+		"meshlet_instances",
+		mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK),
+	);
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
 	descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
@@ -406,7 +411,10 @@ pub(super) fn mesh_stages_emit_the_triangle_and_metadata_of_their_view() {
 pub(super) fn forward_mesh_places_vertices_as_the_visibility_mesh_does() {
 	// A model that mirrors x and moves the triangle, so every column of the model reaches the positions.
 	const MOVED_MIRRORING: [f32; 12] = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.125, -0.25, 0.5];
-	for (model, mirror, shift) in [(IDENTITY_AFFINE_MATRIX, 1.0, [0.0; 3]), (MOVED_MIRRORING, -1.0, [0.125, -0.25, 0.5])] {
+	for (model, mirror, shift) in [
+		(IDENTITY_AFFINE_MATRIX, 1.0, [0.0; 3]),
+		(MOVED_MIRRORING, -1.0, [0.125, -0.25, 0.5]),
+	] {
 		let triangle =
 			[[-1.0, -1.0], [0.0, 1.0], [1.0, -1.0]].map(|[x, y]| [mirror * x + shift[0], y + shift[1], shift[2], 1.0]);
 		for local_vertices in [false, true] {
@@ -500,7 +508,10 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 
 	let mut mesh_outputs = MeshOutputs::new();
 	let mut descriptors = program.bindings();
-	descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
+	descriptors.bind_task_payload(
+		"meshlet_instances",
+		mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK),
+	);
 	descriptors.bind_buffer(VIEWS, &mut views);
 	descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
 	descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
@@ -573,7 +584,12 @@ pub(super) fn visibility_mesh_main_draws_every_triangle_of_its_group() {
 		assert_eq!(mesh_outputs.triangle(triangle).expect("mesh triangle output"), [3, 4, 5]);
 		assert_eq!(
 			attributes[2][triangle],
-			Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 1, (triangle - FULL) as u32)))
+			Some(Value::U32(visibility_id(
+				FIXTURE_WORK_KEY,
+				false,
+				1,
+				(triangle - FULL) as u32
+			)))
 		);
 	}
 }
@@ -625,7 +641,7 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			2.0,
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, record);
-			let mut push_constant = program.push_constant_buffer();
+		let mut push_constant = program.push_constant_buffer();
 		for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
 			push_constant.write(member, Value::U32(0)).expect("mesh push constant");
 		}
@@ -648,7 +664,10 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 		}];
 		let mut mesh_outputs = MeshOutputs::new();
 		let mut descriptors = program.bindings();
-		descriptors.bind_task_payload("meshlet_instances", mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
+		descriptors.bind_task_payload(
+			"meshlet_instances",
+			mesh_task_payload(&payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK),
+		);
 		descriptors.bind_buffer(VIEWS, &mut views);
 		descriptors.bind_buffer(MESH_INSTANCES, &mut mesh_instances);
 		descriptors.bind_buffer(PRIMITIVE_LODS, &mut primitive_lods);
@@ -722,7 +741,13 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 	);
 
 	// Double-sided: also keeps tri 1 (back-facing), still culls tri 2 (frustum), tri 3 (zero-area), tri 4 (subpixel).
-	let (out_ds, prims_ds) = run(&vertices, &triangles, MESH_INSTANCE_FLAG_DOUBLE_SIDED, IDENTITY_MATRIX, [100.0, 100.0]);
+	let (out_ds, prims_ds) = run(
+		&vertices,
+		&triangles,
+		MESH_INSTANCE_FLAG_DOUBLE_SIDED,
+		IDENTITY_MATRIX,
+		[100.0, 100.0],
+	);
 	assert_eq!(out_ds.primitive_count(), 3);
 	assert_eq!(
 		prims_ds,
@@ -886,7 +911,10 @@ main: fn (input: StageInput, scene: Scene, decode: Decode) -> void {
 			.write(Place::from(level as usize).member("first_meshlet"), Value::U32(first_meshlet))
 			.expect("VM level first meshlet");
 		inputs
-			.write(Place::from("ids").at(index), Value::U32(visibility_id(key, shared, lane, triangle)))
+			.write(
+				Place::from("ids").at(index),
+				Value::U32(visibility_id(key, shared, lane, triangle)),
+			)
 			.expect("VM visibility ID");
 	}
 	let mut results = program.buffer("results");

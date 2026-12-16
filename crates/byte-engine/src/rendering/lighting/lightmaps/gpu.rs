@@ -10,18 +10,19 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::command_buffer::{
 	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRayTracingPipelineMode as _, CommandBufferRecording as _,
 	CommonCommandBufferMode as _,
 };
-use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 use ghi::submission::queue::{FrameRequest, Queue as _, QueueExecution as _};
 use resource_management::Reference;
 use resource_management::parameters::Parameter;
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::{
-	image::Image as ResourceImage, geometry::lightmap::LightmapInstance, shading::material::Variant as ResourceVariant, geometry::mesh::Mesh as ResourceMesh,
+	geometry::lightmap::LightmapInstance, geometry::mesh::Mesh as ResourceMesh, image::Image as ResourceImage,
+	shading::material::Variant as ResourceVariant,
 };
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
@@ -34,7 +35,6 @@ use super::scene::LevelScene;
 use super::texels::{LightmapTexel, NO_LIGHTMAP_TEXEL, TexelRaster, TexelSurface};
 use crate::core::EntityHandle;
 use crate::core::handle::Handle;
-use crate::rendering::resources::loading::{Event, LoadError, LoadPipeline, Loader, LoaderLane};
 use crate::rendering::pipelines::pipeline_compilation::{PipelineManager, PipelineState};
 use crate::rendering::pipelines::visibility::{
 	geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive},
@@ -42,6 +42,8 @@ use crate::rendering::pipelines::visibility::{
 		GeometryBuffers, GeometryCapacity, GeometryCounts, GeometryHandles, MeshData, PreparedLevels, PreparedMesh,
 		PreparedSurface, decode_octahedral_unit_vector,
 	},
+	layout::set_layouts,
+	layout::shader_data::{LightingData, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, ShaderMeshInstance},
 	layout::{MAX_BINDLESS_TEXTURES, MAX_LIGHTMAP_PAGES, MAX_LIGHTS, MAX_MATERIALS},
 	loader::{
 		EnvironmentMaps, IBL_SPECULAR_LEVEL_COUNT, MaterialDescription, assign_slot, describe_material, load_environment_maps,
@@ -50,11 +52,10 @@ use crate::rendering::pipelines::visibility::{
 	manager::create_fallback_environment,
 	materials::material_parameters::MaterialParameters,
 	ray_tracing::HitShading,
-	layout::set_layouts,
-	layout::shader_data::{LightingData, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, ShaderMeshInstance},
 };
-use crate::rendering::scene::renderable::mesh::{MeshKey, MeshSource};
+use crate::rendering::resources::loading::{Event, LoadError, LoadPipeline, Loader, LoaderLane};
 use crate::rendering::resources::resource_loading::load_texture;
+use crate::rendering::scene::renderable::mesh::{MeshKey, MeshSource};
 use crate::rendering::shaders::set_layout::{ENGINE_MODULES, SetLayout};
 use crate::rendering::{GraphicsDevice, PipelineManagerClient};
 
@@ -174,7 +175,12 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 	}
 
 	runtime.block_on(async move {
-		let mut loaded = load_scene(&mut client, scene.meshes.iter().map(|mesh| &mesh.source), settings.environment.as_deref()).await?;
+		let mut loaded = load_scene(
+			&mut client,
+			scene.meshes.iter().map(|mesh| &mesh.source),
+			settings.environment.as_deref(),
+		)
+		.await?;
 		let layout = lay_out(&scene, &loaded, &settings)?;
 		let mut bake = Bake::new(
 			&mut render,
@@ -279,9 +285,9 @@ pub(crate) async fn mesh_capacity<'a>(
 		capacity.meshlets,
 		seen.len()
 	);
-	capacity.validate().map_err(|error| {
-		format!("that the meshes need more geometry than the visibility pipeline addresses: {error}")
-	})?;
+	capacity
+		.validate()
+		.map_err(|error| format!("that the meshes need more geometry than the visibility pipeline addresses: {error}"))?;
 	Ok(capacity)
 }
 
@@ -452,11 +458,8 @@ impl BakeLoad {
 /// Returns the table slot of `id`, assigning the next free one the first time.
 fn slot(table: &Mutex<HashMap<String, u32>>, id: &str, limit: usize, kind: &str) -> Result<u32, LoadError> {
 	let mut table = table.lock().unwrap_or_else(|error| error.into_inner());
-	assign_slot(&mut table, id, limit, kind).ok_or_else(|| {
-		LoadError(format!(
-			"that the scene uses more than {limit} {kind}s, which a bake holds"
-		))
-	})
+	assign_slot(&mut table, id, limit, kind)
+		.ok_or_else(|| LoadError(format!("that the scene uses more than {limit} {kind}s, which a bake holds")))
 }
 
 /// The `ObjectSurface` struct is one primitive's full-detail triangles in object space, decoded for the texel raster.
@@ -737,7 +740,9 @@ fn rasterize_page(layout: &BakeLayout, loaded: &LoadedScene, page: u32, settings
 
 /// Returns the three rows of a transform's matrix, as an acceleration structure instance takes them.
 fn model_rows(transform: &crate::simulation::space::Transform) -> [[f32; 4]; 3] {
-	crate::rendering::pipelines::visibility::geometry::acceleration_structures::instance_transform(transform.get_matrix().into())
+	crate::rendering::pipelines::visibility::geometry::acceleration_structures::instance_transform(
+		transform.get_matrix().into(),
+	)
 }
 
 fn transform_point(rows: &[[f32; 4]; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
@@ -1357,7 +1362,11 @@ impl BatchSplit {
 }
 
 /// Builds a host-written storage buffer named `name` that holds `values`.
-pub(crate) fn upload<T: bytemuck::Pod>(render: &mut ghi::implementation::Context, name: &str, values: &[T]) -> ghi::BufferHandle<[T]> {
+pub(crate) fn upload<T: bytemuck::Pod>(
+	render: &mut ghi::implementation::Context,
+	name: &str,
+	values: &[T],
+) -> ghi::BufferHandle<[T]> {
 	let builder = ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 		.name(name)
 		.length(values.len())

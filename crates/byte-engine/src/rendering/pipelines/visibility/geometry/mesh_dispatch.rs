@@ -17,9 +17,11 @@
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 
-use super::super::layout::{MAX_ADDRESSABLE_INSTANCES, MAX_INSTANCE_MESHLETS, MESHLET_CULLING_TASK_GROUP_SIZE, ShaderPrimitiveLod};
-use super::super::scene::{DrawnMeshInstance, RenderInfo};
 use super::super::layout::shader_data::ShaderMeshInstance;
+use super::super::layout::{
+	MAX_ADDRESSABLE_INSTANCES, MAX_INSTANCE_MESHLETS, MESHLET_CULLING_TASK_GROUP_SIZE, ShaderPrimitiveLod,
+};
+use super::super::scene::{DrawnMeshInstance, RenderInfo};
 use crate::rendering::{PipelineManagerClient, PipelineRef};
 
 pub(crate) const MAX_WORK_ITEMS_PER_INSTANCE: usize = MAX_INSTANCE_MESHLETS.div_ceil(MESHLET_CULLING_TASK_GROUP_SIZE as usize);
@@ -150,8 +152,8 @@ impl MeshWork {
 		let device = |name, uses, length: usize| fixed(name, uses).length(length);
 		// Room for every instance, with each phase padded to whole groups.
 		let entries = (instances as usize).next_multiple_of(GROUP_ENTRIES) + PHASES * GROUP_ENTRIES;
-		let instance_list =
-			context.build_buffer(super::super::layout::builders::frame_buffer("Visibility Mesh Work Instances").length(entries));
+		let instance_list = context
+			.build_buffer(super::super::layout::builders::frame_buffer("Visibility Mesh Work Instances").length(entries));
 		let entry_items =
 			context.build_buffer::<[u32]>(device("Visibility Mesh Work Entry Items", ghi::Uses::Storage, entries));
 		let group_items = context.build_buffer::<[[u32; 2]]>(device(
@@ -168,8 +170,11 @@ impl MeshWork {
 			"Visibility Mesh Work Dispatches",
 			ghi::Uses::Storage | ghi::Uses::Indirect,
 		));
-		let descriptor_set =
-			super::super::layout::set_layouts::create_set(context, super::super::layout::set_layouts::WORK_BUILD, "Visibility Mesh Work Set", |set| {
+		let descriptor_set = super::super::layout::set_layouts::create_set(
+			context,
+			super::super::layout::set_layouts::WORK_BUILD,
+			"Visibility Mesh Work Set",
+			|set| {
 				[
 					set.buffer("mesh_instances", mesh_instances),
 					set.buffer("primitive_lods", primitive_lods),
@@ -179,7 +184,8 @@ impl MeshWork {
 					set.buffer("work_items", work_items),
 					set.buffer("work_dispatches", records),
 				]
-			});
+			},
+		);
 		context.write(&[scene.buffer("mesh_dispatch_work", work_items)]);
 		Self {
 			descriptor_set,
@@ -259,7 +265,9 @@ impl MeshWork {
 	/// lay the ranges out, and write the items. Record it before any pass that draws meshlets, and after anything
 	/// that writes the frame's instance records.
 	pub(crate) fn record(&self, c: &mut ghi::implementation::CommandBufferRecording, pipelines: [ghi::PipelineHandle; 3]) {
-		use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
+		use ghi::submission::command_buffer::{
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+		};
 
 		let [count, ranges, scatter] = pipelines;
 		let entries = self.phase_ends[PHASES - 1] * GROUP_ENTRIES as u32;
@@ -275,7 +283,15 @@ impl MeshWork {
 		let [opaque, masked, double_sided, double_sided_masked, transparent, impostor] = self.phase_ends;
 		bound.write_push_constant(
 			0,
-			[opaque, masked, double_sided, double_sided_masked, transparent, impostor, self.capacity],
+			[
+				opaque,
+				masked,
+				double_sided,
+				double_sided_masked,
+				transparent,
+				impostor,
+				self.capacity,
+			],
 		);
 		let range_workgroup = utils::Extent::line(RANGE_LANES);
 		bound.dispatch(ghi::DispatchExtent::new(range_workgroup, range_workgroup));

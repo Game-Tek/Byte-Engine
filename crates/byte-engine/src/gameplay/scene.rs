@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 
 use crate::core::{
-	messaging::channel::{Channel, DefaultChannel},
 	factory::CreateMessage,
 	handle::Handle,
+	messaging::channel::{Channel, DefaultChannel},
 	messaging::listener::{DefaultListener, Listener},
 	messaging::message::DeleteMessage,
 	messaging::message_bus::MessageScope,

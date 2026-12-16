@@ -116,7 +116,12 @@ const BLURRED_COLOR: [f32; 3] = [0.75, 0.125, 3.0];
 /// Returns a reflection light pyramid whose six mips, from half of [`REFLECTION_EXTENT`] down, all hold
 /// [`BLURRED_COLOR`] multiplied by `exposure`.
 fn uniform_light_pyramid(exposure: f32) -> Texture {
-	let texel = [BLURRED_COLOR[0] * exposure, BLURRED_COLOR[1] * exposure, BLURRED_COLOR[2] * exposure, 1.0];
+	let texel = [
+		BLURRED_COLOR[0] * exposure,
+		BLURRED_COLOR[1] * exposure,
+		BLURRED_COLOR[2] * exposure,
+		1.0,
+	];
 	let mip = |level: u32| {
 		let side = ((REFLECTION_EXTENT / 2) >> level).max(1);
 		Texture::from_texels(side, side, &vec![texel; (side * side) as usize])
@@ -901,7 +906,10 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 		("vertex_count", local + 1),
 		("instance_index", 0),
 		("displacement_arm", 7),
-		("previous", super::super::super::super::geometry::displacement::DisplacementPrevious::FromRange as u32),
+		(
+			"previous",
+			super::super::super::super::geometry::displacement::DisplacementPrevious::FromRange as u32,
+		),
 		("first_chunk", first_chunk),
 	] {
 		dispatches
@@ -921,9 +929,9 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 		..besl::vm::Lane::default()
 	};
 	let mut run = |positions: &mut besl::vm::Buffer,
-	           normals: &mut besl::vm::Buffer,
-	           previous: &mut besl::vm::Buffer,
-	           dispatches: &mut besl::vm::Buffer| {
+	               normals: &mut besl::vm::Buffer,
+	               previous: &mut besl::vm::Buffer,
+	               dispatches: &mut besl::vm::Buffer| {
 		let mut descriptors = executable.bindings();
 		descriptors.bind_buffer("vertex_positions", positions);
 		descriptors.bind_buffer("vertex_normals", normals);

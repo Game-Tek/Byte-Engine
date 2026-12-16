@@ -43,11 +43,11 @@ use crate::{
 	configuration::{ConfigurationEventId, ConfigurationUpdateState, ConfigurationValue, Parameter},
 	core::{
 		EntityHandle,
-		handle::Handle,
-		messaging::listener::{DefaultListener, Listener as _},
-		log_capture::{self, Entry, LineKind},
 		execution::thread::{Events, Thread},
 		execution::waker::LoopWaker,
+		handle::Handle,
+		log_capture::{self, Entry, LineKind},
+		messaging::listener::{DefaultListener, Listener as _},
 	},
 	inspector::{DefaultInspector, InspectedEntity, RegisteredMessageType, find_entities},
 };
@@ -1864,7 +1864,12 @@ mod tests {
 		let moved = world.inspector.entities(None, Some("shipping crate"));
 		assert_eq!(
 			moved[0].property("transform"),
-			Some(&serde_json::to_value(crate::simulation::space::Transform::from_position(math::Point::new(4.0, 5.0, 6.0))).unwrap())
+			Some(
+				&serde_json::to_value(crate::simulation::space::Transform::from_position(math::Point::new(
+					4.0, 5.0, 6.0
+				)))
+				.unwrap()
+			)
 		);
 	}
 

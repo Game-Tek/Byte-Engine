@@ -736,12 +736,7 @@ impl UiPrimitive {
 	pub(super) fn set_fade(&mut self, fade: u32) {
 		debug_assert!(matches!(
 			self.kind(),
-			UI_KIND_RECT
-				| UI_KIND_BLUR
-				| UI_KIND_SECTOR
-				| UI_KIND_SECTOR_BLUR
-				| UI_KIND_TRAPEZOID
-				| UI_KIND_TRAPEZOID_BLUR
+			UI_KIND_RECT | UI_KIND_BLUR | UI_KIND_SECTOR | UI_KIND_SECTOR_BLUR | UI_KIND_TRAPEZOID | UI_KIND_TRAPEZOID_BLUR
 		));
 		debug_assert!(fade <= SHAPE_FADE_BITS);
 		self.data0 = (self.data0 & !SHAPE_FADE_BITS) | fade;
@@ -824,7 +819,10 @@ impl UiMotionBlur {
 	};
 
 	/// Resolves the pass settings for a draw list whose motions took `interval` seconds.
-	pub(super) fn new(settings: crate::rendering::render_passes::camera_effects::motion_blur::MotionBlurPassSettings, interval: f32) -> Self {
+	pub(super) fn new(
+		settings: crate::rendering::render_passes::camera_effects::motion_blur::MotionBlurPassSettings,
+		interval: f32,
+	) -> Self {
 		let shutter = settings.shutter.as_seconds_f32();
 		// A motion that took no longer than the shutter, such as under a manual clock that wasn't advanced, is
 		// covered whole.

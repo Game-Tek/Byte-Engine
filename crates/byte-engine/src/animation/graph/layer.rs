@@ -297,12 +297,7 @@ pub(super) fn resolve_pose_layer(
 }
 
 /// Applies one resolved pose layer onto `pose` in place, in topological node order.
-pub(super) fn apply_pose_layer(
-	skeleton: &Skeleton,
-	layer: &ResolvedPoseLayer,
-	input: LayerPose,
-	pose: &mut [LocalTransform],
-) {
+pub(super) fn apply_pose_layer(skeleton: &Skeleton, layer: &ResolvedPoseLayer, input: LayerPose, pose: &mut [LocalTransform]) {
 	if !input.is_active() {
 		return;
 	}
@@ -319,8 +314,7 @@ pub(super) fn apply_pose_layer(
 			continue;
 		}
 		let node_index = node as usize;
-		let parent = needs_parent
-			.then(|| model_rotation(skeleton, |n| pose[n].rotation, skeleton.nodes[node_index].parent));
+		let parent = needs_parent.then(|| model_rotation(skeleton, |n| pose[n].rotation, skeleton.nodes[node_index].parent));
 		let local = &mut pose[node_index];
 
 		if let Some(translation) = input.translation {
@@ -343,16 +337,13 @@ pub(super) fn apply_pose_layer(
 					weight,
 				)),
 				(LayerBlend::Additive, Some(parent)) => {
-					let delta = scaled_rotation(
-						additive_rotation.expect("additive rotation vector is precomputed"),
-						weight,
-					);
+					let delta = scaled_rotation(additive_rotation.expect("additive rotation vector is precomputed"), weight);
 					parent.inverse().compose(delta.compose(parent.compose(local.rotation)))
 				}
 				(LayerBlend::Override, None) => local.rotation.slerp(rotation, weight),
-				(LayerBlend::Override, Some(parent)) => {
-					parent.inverse().compose(parent.compose(local.rotation).slerp(rotation, weight))
-				}
+				(LayerBlend::Override, Some(parent)) => parent
+					.inverse()
+					.compose(parent.compose(local.rotation).slerp(rotation, weight)),
 			};
 		}
 
@@ -367,8 +358,7 @@ pub(super) fn apply_pose_layer(
 
 /// Scales an axis-angle rotation vector by `weight` into a unit orientation.
 fn scaled_rotation(vector: Vector<ParentSpace>, weight: f32) -> Orientation {
-	Orientation::try_from_rotation_vector(vector * weight)
-		.expect("a scaled finite rotation vector is a valid orientation")
+	Orientation::try_from_rotation_vector(vector * weight).expect("a scaled finite rotation vector is a valid orientation")
 }
 
 /// Composes an additive scale `delta` onto `base` by `weight`, where identity scale `(1, 1, 1)` is a no-op.

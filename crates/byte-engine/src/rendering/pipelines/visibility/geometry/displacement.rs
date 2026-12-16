@@ -11,10 +11,10 @@ use ghi::context::ContextCreate as _;
 use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
-use super::GeometryHandles;
 use super::super::layout::builders::frame_buffer;
 use super::super::layout::set_layouts;
 use super::super::materials::shader_generator::DISPLACEMENT_WORKGROUP;
+use super::GeometryHandles;
 
 /// The chunks in one row of the dispatch grid. Vulkan and DirectX 12 guarantee 65,535 workgroups in each dimension, so
 /// the grid wraps its chunks into rows. Matches `DISPLACEMENT_CHUNKS_PER_ROW` in `layouts/displacement.besl`.
@@ -184,7 +184,9 @@ impl DisplacementPass {
 		chunk_count: u32,
 		pipeline: ghi::PipelineHandle,
 	) {
-		use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _};
+		use ghi::submission::command_buffer::{
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+		};
 
 		if chunk_count == 0 {
 			return;
@@ -249,7 +251,11 @@ mod tests {
 
 		let mut table = [u32::MAX; 4];
 		frame.write_chunks(&mut table);
-		assert_eq!(table, [0, 1, 3, 3], "each chunk names the record of the instance it belongs to");
+		assert_eq!(
+			table,
+			[0, 1, 3, 3],
+			"each chunk names the record of the instance it belongs to"
+		);
 
 		frame.clear();
 		assert_eq!(frame.chunk_count(), 0);

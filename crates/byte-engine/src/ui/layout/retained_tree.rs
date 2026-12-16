@@ -566,9 +566,9 @@ impl RetainedTree {
 		if properties == property_inputs(&element.primitive)
 			&& transform == element.transform
 			&& opacity == element.opacity
-			&& text_measurement_inputs(&element.primitive).is_none_or(|(content, size, font)| {
-				text_before == Some((size, font)) && content == self.text_before
-			}) && self.style_before.as_slice() == element.style.layers()
+			&& text_measurement_inputs(&element.primitive)
+				.is_none_or(|(content, size, font)| text_before == Some((size, font)) && content == self.text_before)
+			&& self.style_before.as_slice() == element.style.layers()
 			&& self.segments_before.as_slice() == curve_segments(&element.primitive)
 		{
 			self.revisions = before;

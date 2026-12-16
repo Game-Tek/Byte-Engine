@@ -188,7 +188,7 @@ where
 
 #[cfg(test)]
 mod tests {
-	
+
 	use crate::core::{messaging::listener::Listener, messaging::message_bus::MessageBus};
 
 	#[test]
@@ -242,8 +242,8 @@ mod tests {
 }
 
 use crate::core::{
-	messaging::channel::{Channel as _, DefaultChannel},
 	handle::Handle,
+	messaging::channel::{Channel as _, DefaultChannel},
 	messaging::listener::DefaultListener,
 	messaging::message::Message,
 	messaging::message_bus::MessageScope,

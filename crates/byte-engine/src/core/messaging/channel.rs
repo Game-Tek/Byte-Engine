@@ -19,7 +19,6 @@ use crate::core::{
 	messaging::message_bus::{MessageRouteError, MessageScope, Topic},
 };
 
-
 /// The `Channel` trait defines message publication independently of the underlying transport.
 pub trait Channel<M> {
 	fn send(&self, message: M);

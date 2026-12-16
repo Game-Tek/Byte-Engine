@@ -701,8 +701,7 @@ fn trapezoid_shape(
 	sy: f32,
 ) -> (u32, [f16; 4], [f16; 4]) {
 	let insets = trapezoid.scaled([sx, sy]).fitted(width, height);
-	let data0 = if trapezoid.vertical { TRAPEZOID_VERTICAL } else { 0 }
-		| if largest(sides) > 0.0 { SHAPE_STROKED } else { 0 };
+	let data0 = if trapezoid.vertical { TRAPEZOID_VERTICAL } else { 0 } | if largest(sides) > 0.0 { SHAPE_STROKED } else { 0 };
 	(data0, half(insets), half(sides))
 }
 

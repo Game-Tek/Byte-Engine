@@ -19,13 +19,19 @@ pub(super) fn is_empty_bounds(bounds: [f32; 4]) -> bool {
 	bounds[2] <= bounds[0] || bounds[3] <= bounds[1]
 }
 
+/// The fractional pixel bounds `[x0, y0, x1, y1]` of a layout-unit `rect` drawn at `sx` by `sy` pixels per unit.
+pub(super) fn scaled_bounds(rect: Geometry, sx: f32, sy: f32) -> [f32; 4] {
+	[rect.x() * sx, rect.y() * sy, rect.right() * sx, rect.bottom() * sy]
+}
+
 /// Converts layout-unit damage into margin-padded pixel regions.
 pub(super) fn pixel_damage(rects: &[Geometry], layout_size: [f32; 2], viewport: Extent, out: &mut Vec<UiPixelRegion>) {
 	let [sx, sy] = pixel_scale(viewport, layout_size);
-	out.extend(rects.iter().filter_map(|rect| {
-		let bounds = [rect.x() * sx, rect.y() * sy, rect.right() * sx, rect.bottom() * sy];
-		UiPixelRegion::from_bounds(bounds, UI_DAMAGE_MARGIN_PIXELS, viewport)
-	}));
+	out.extend(
+		rects
+			.iter()
+			.filter_map(|rect| UiPixelRegion::from_bounds(scaled_bounds(*rect, sx, sy), UI_DAMAGE_MARGIN_PIXELS, viewport)),
+	);
 }
 
 /// Returns the pixels a backdrop blur reads and writes: its quad, clipped, and the margin its kernel reads past it.

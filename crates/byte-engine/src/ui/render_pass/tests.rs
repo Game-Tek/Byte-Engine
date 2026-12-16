@@ -377,3 +377,50 @@ mod subtree;
 
 use draw_list::*;
 use shapes::*;
+
+/// An adopted render keeps its coverage, and scales it onto a target the size of the sink's scene: opaque rectangles
+/// round inward to whole pixels and blurred ones outward.
+#[test]
+fn adopted_coverage_scales_onto_a_target_rounding_opaque_in_and_blur_out() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::new();
+	engine.mount(async |ctx| {
+		let mut root = ctx.element("root").container(|c| c.clip(false)).await;
+		root.element("panel")
+			.container(|c| {
+				c.size(21.into())
+					.absolute_position(10, 10)
+					.style(ConcreteLayer::default().color(RGBA::new(0.1, 0.1, 0.1, 1.0).into()))
+			})
+			.await;
+		root.element("glass")
+			.container(|c| {
+				c.size(21.into())
+					.absolute_position(51, 51)
+					.style(ConcreteLayer::default().backdrop_blur(8.0))
+			})
+			.await;
+	});
+	engine.evaluate(Size::new(100, 100), &frame_allocator);
+	let mut adopted = super::AdoptedRender::default();
+	assert!(adopted.adopt(engine.render()));
+
+	// At 1.5 pixels per unit the panel spans pixels 15 to 46.5, and the glass 76.5 to 108.
+	let target = Extent::square(150);
+	let opaque: Vec<_> = adopted.opaque_pixels(target).collect();
+	let blurred: Vec<_> = adopted.blurred_pixels(target).collect();
+	assert_eq!(
+		opaque,
+		[UiPixelRegion {
+			origin: [15, 15],
+			extent: Extent::square(31),
+		}]
+	);
+	assert_eq!(
+		blurred,
+		[UiPixelRegion {
+			origin: [76, 76],
+			extent: Extent::square(32),
+		}]
+	);
+}

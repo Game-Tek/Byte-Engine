@@ -177,6 +177,7 @@ impl Default for PointerState {
 mod animations;
 mod clipping;
 mod commands;
+mod coverage;
 mod evaluation_context;
 mod futures;
 #[cfg(test)]
@@ -192,6 +193,8 @@ pub use animations::{AnimationHandle, AnimationWait};
 use clipping::*;
 use commands::UiCommand;
 use commands::apply;
+pub(crate) use coverage::CoverageRects;
+pub use coverage::MAX_COVERAGE_RECTS;
 pub use evaluation_context::*;
 pub use futures::*;
 use poll::*;
@@ -1026,6 +1029,8 @@ impl<C: 'static> Engine<C> {
 			damage,
 			motions,
 			painted,
+			opaque,
+			blurred,
 			..
 		} = contents;
 		damage.clear();
@@ -1323,6 +1328,8 @@ impl<C: 'static> Engine<C> {
 			spares.keep_string(entry.content);
 		}
 		image_elements.truncate(image_count);
+		// Coverage is read from the finished container list, so entries the walk kept in place count as well.
+		coverage::cover(elements, size, opaque, blurred);
 
 		// Elements that were drawn last time and are now culled, removed, or truncated leave a hole.
 		for (index, previous) in previous_footprints.iter().enumerate() {
@@ -1771,6 +1778,10 @@ pub struct RenderContents {
 	motion_interval: f32,
 	/// The layout-unit rectangle that holds everything this render paints; `None` when it paints nothing.
 	painted: Option<Geometry>,
+	/// Layout-unit rectangles nothing under this render shows through; see [`Render::opaque`].
+	opaque: CoverageRects,
+	/// Layout-unit rectangles under this render that only show through a backdrop blur; see [`Render::blurred`].
+	blurred: CoverageRects,
 }
 
 impl RenderContents {
@@ -1791,6 +1802,8 @@ impl RenderContents {
 			motions: Vec::new(),
 			motion_interval: 0.0,
 			painted: None,
+			opaque: CoverageRects::new(),
+			blurred: CoverageRects::new(),
 		}
 	}
 }
@@ -1818,6 +1831,26 @@ impl Render {
 	/// needs to touch this rectangle, plus its own pixel-space margins.
 	pub fn painted(&self) -> Option<Geometry> {
 		self.painted
+	}
+
+	/// Returns layout-unit rectangles inside the viewport that this render paints fully opaque, at most
+	/// [`MAX_COVERAGE_RECTS`].
+	///
+	/// A renderer drawing a scene under the UI can skip shading there. The list never reports a pixel the UI leaves
+	/// partly see-through, so it may miss covered areas; see [Render output](/docs/reference/gui#render-output) for
+	/// which layers count.
+	pub fn opaque(&self) -> &[Geometry] {
+		&self.opaque
+	}
+
+	/// Returns layout-unit rectangles inside the viewport where what lies under this render only shows through a
+	/// backdrop blur, at most [`MAX_COVERAGE_RECTS`].
+	///
+	/// A renderer drawing a scene under the UI can shade it coarsely there. The list may cover more than the blurs do,
+	/// such as their rounded corners or the gaps between blurs it merged; see
+	/// [Render output](/docs/reference/gui#render-output).
+	pub fn blurred(&self) -> &[Geometry] {
+		&self.blurred
 	}
 
 	#[cfg(test)]

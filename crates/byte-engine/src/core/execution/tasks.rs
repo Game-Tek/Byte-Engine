@@ -56,7 +56,10 @@ struct Slot<W> {
 	/// Empty while the task is being polled.
 	future: Option<BoxedTask>,
 	/// Set as the task is spawned, once its slot names it.
-	waker: Option<SharedTaskWaker>,
+	waker_state: Option<SharedTaskWaker>,
+	/// Pre-built [`Waker`] moved out during each poll and restored afterward so polling avoids cloning and dropping
+	/// the underlying `Arc` on every tick.
+	waker: Option<Waker>,
 	/// The number of the task's latest poll.
 	poll: u64,
 	/// Whether the task is in [`Scheduler::ready`].
@@ -94,6 +97,7 @@ impl<W: Default> Scheduler<W> {
 		init(&mut waits);
 		let id = self.tasks.push(Slot {
 			future: Some(future),
+			waker_state: None,
 			waker: None,
 			poll: 0,
 			queued: true,
@@ -117,7 +121,9 @@ impl<W: Default> Scheduler<W> {
 					remote: SharedRemoteWakes::clone(&self.remote),
 				})
 			});
-		self.tasks.get_mut(id).expect("the task was just pushed").waker = Some(waker);
+		let slot = self.tasks.get_mut(id).expect("the task was just pushed");
+		slot.waker = Some(Waker::from(SharedTaskWaker::clone(&waker)));
+		slot.waker_state = Some(waker);
 		self.ready.push_back(id);
 		id
 	}
@@ -132,7 +138,9 @@ impl<W> Scheduler<W> {
 	pub(crate) fn end(&mut self, id: TaskId) -> Option<W> {
 		let slot = self.tasks.remove(id)?;
 		drop(slot.future);
-		self.spare_wakers.extend(slot.waker);
+		// Drop the cached `Waker` first so `waker_state` becomes uniquely owned when nothing else holds a clone.
+		drop(slot.waker);
+		self.spare_wakers.extend(slot.waker_state);
 		Some(slot.waits)
 	}
 
@@ -220,22 +228,24 @@ impl<W> Scheduler<W> {
 	/// Sets the waker that runs the host's next poll, which a wake from a foreign future or another thread also wakes.
 	pub(crate) fn set_host_waker(&self, waker: Waker) {
 		*self.remote.host.lock() = Some(waker);
+		self.remote.has_host.store(true, Ordering::Release);
 	}
 
 	/// Queues the wakes foreign futures sent, then takes the next woken task out for its poll, or returns `None` once
 	/// no task waits.
 	fn take_ready(&mut self) -> Option<Ready> {
+		// Check with a relaxed load first so steady-state polls with no remote wakes avoid an atomic RMW per task.
 		// Clearing the flag before taking the wakes keeps a wake pushed meanwhile flagged for the next poll.
-		if self.remote.pending.swap(false, Ordering::Acquire) {
+		if self.remote.pending.load(Ordering::Relaxed) && self.remote.pending.swap(false, Ordering::Acquire) {
 			std::mem::swap(&mut self.woken, &mut *self.remote.ready.lock());
-		}
-		for id in self.woken.drain(..) {
-			let Some(slot) = self.tasks.get_mut(id) else { continue };
-			// Clear before polling so a wake sent during the poll queues another one.
-			if let Some(waker) = &slot.waker {
-				waker.queued.store(false, Ordering::Release);
+			for id in self.woken.drain(..) {
+				let Some(slot) = self.tasks.get_mut(id) else { continue };
+				// Clear before polling so a wake sent during the poll queues another one.
+				if let Some(waker) = &slot.waker_state {
+					waker.queued.store(false, Ordering::Release);
+				}
+				queue(&mut self.ready, slot, id);
 			}
-			queue(&mut self.ready, slot, id);
 		}
 
 		loop {
@@ -244,6 +254,7 @@ impl<W> Scheduler<W> {
 			slot.queued = false;
 			// Polls don't nest, so only the task being polled lacks its future, and it isn't queued.
 			let Some(future) = slot.future.take() else { continue };
+			let waker = slot.waker.take().expect("a spawned task has a waker");
 			self.polls += 1;
 			slot.poll = self.polls;
 			self.current = Some((id, self.polls));
@@ -251,18 +262,21 @@ impl<W> Scheduler<W> {
 				id,
 				poll: self.polls,
 				future,
-				waker: Waker::from(SharedTaskWaker::clone(
-					slot.waker.as_ref().expect("a spawned task has a waker"),
-				)),
+				waker,
 			});
 		}
 	}
 
-	/// Hands a polled task's future back, or drops it when the poll ended the task.
-	fn restore(&mut self, id: TaskId, future: BoxedTask) {
+	/// Hands a polled task's future and waker back, runs `on_pending` on its waits while the slot is already
+	/// borrowed, and returns its result (or `false` if the task already ended).
+	fn restore(&mut self, id: TaskId, future: BoxedTask, waker: Waker, on_pending: impl FnOnce(&mut W) -> bool) -> bool {
 		self.current = None;
 		if let Some(slot) = self.tasks.get_mut(id) {
 			slot.future = Some(future);
+			slot.waker = Some(waker);
+			on_pending(&mut slot.waits)
+		} else {
+			false
 		}
 	}
 }
@@ -296,10 +310,15 @@ pub(crate) trait Lends: Any {
 
 /// Polls every woken task, including the tasks those polls spawn or wake, lending each poll `lent`.
 ///
-/// After each poll, `settle` receives the task, the number of the poll, and its result, while the task is still
-/// live: drop the waits that poll did not register again when it is pending, and release the task's waits with
-/// [`Scheduler::end`] when it is ready. A ready task `settle` leaves live ends right after.
-pub(crate) fn poll_ready<L: Lends>(lent: &mut L, mut settle: impl FnMut(&mut L, TaskId, u64, Poll<()>)) {
+/// For a pending poll, `on_pending` runs directly on the task's waits while its slot is already borrowed; return
+/// `true` to also run `settle` with the full lent state, or `false` to skip `settle` on the common path.
+/// For a ready poll, `settle` always runs while the task is still live so the runtime can release its waits with
+/// [`Scheduler::end`]; a ready task `settle` leaves live ends right after.
+pub(crate) fn poll_ready<L: Lends>(
+	lent: &mut L,
+	mut on_pending: impl FnMut(&mut L::Waits, u64) -> bool,
+	mut settle: impl FnMut(&mut L, TaskId, u64, Poll<()>),
+) {
 	while let Some(Ready {
 		id,
 		poll,
@@ -312,14 +331,18 @@ pub(crate) fn poll_ready<L: Lends>(lent: &mut L, mut settle: impl FnMut(&mut L, 
 			future.as_mut().poll(&mut context)
 		};
 		let scheduler = lent.scheduler();
-		match result {
-			Poll::Pending => scheduler.restore(id, future),
+		let needs_settle = match result {
+			Poll::Pending => scheduler.restore(id, future, waker, |waits| on_pending(waits, poll)),
 			Poll::Ready(()) => {
 				scheduler.current = None;
+				drop(waker);
 				drop(future);
+				true
 			}
+		};
+		if needs_settle {
+			settle(lent, id, poll, result);
 		}
-		settle(lent, id, poll, result);
 		if result.is_ready() {
 			lent.scheduler().end(id);
 		}
@@ -357,6 +380,8 @@ struct RemoteWakes {
 	ready: Mutex<Vec<TaskId>>,
 	/// Whether [`Self::ready`] may hold wakes, so a scheduler with none skips its lock before every poll.
 	pending: AtomicBool,
+	/// Whether [`Self::host`] holds a waker, so runtimes with no host waker never lock [`Self::host`] on wake.
+	has_host: AtomicBool,
 	/// Runs the host's next poll; see [`Scheduler::set_host_waker`].
 	host: Mutex<Option<Waker>>,
 }
@@ -378,10 +403,15 @@ impl Wake for TaskWaker {
 	fn wake_by_ref(self: &SharedTaskWaker) {
 		if !self.queued.swap(true, Ordering::AcqRel) {
 			self.remote.ready.lock().push(self.task);
-			self.remote.pending.store(true, Ordering::Release);
-			// A wake from another thread must reach the host so the task is polled in its next tick.
-			if let Some(host) = self.remote.host.lock().as_ref() {
-				host.wake_by_ref();
+			// Only the first wake in a batch needs to wake the host, and runtimes without one skip both the RMW and lock.
+			if self.remote.has_host.load(Ordering::Acquire) {
+				if !self.remote.pending.swap(true, Ordering::AcqRel)
+					&& let Some(host) = self.remote.host.lock().as_ref()
+				{
+					host.wake_by_ref();
+				}
+			} else {
+				self.remote.pending.store(true, Ordering::Release);
 			}
 		}
 	}
@@ -439,7 +469,7 @@ mod tests {
 		let mut lent = Lent::default();
 		lent.scheduler.spawn(record(1, 1), |_| {});
 		lent.scheduler.spawn(record(2, 0), |_| {});
-		poll_ready(&mut lent, |_, _, _, _| {});
+		poll_ready(&mut lent, |_, _| false, |_, _, _, _| {});
 		assert_eq!(lent.log, [1, 2, 1]);
 		assert_eq!(lent.scheduler.iter().count(), 0, "finished tasks ended");
 	}
@@ -454,7 +484,7 @@ mod tests {
 			Poll::Ready(())
 		}));
 		lent.scheduler.spawn(parent, |_| {});
-		poll_ready(&mut lent, |_, _, _, _| {});
+		poll_ready(&mut lent, |_, _| false, |_, _, _, _| {});
 		assert_eq!(lent.log, [1, 2]);
 	}
 
@@ -464,7 +494,7 @@ mod tests {
 		let id = lent.scheduler.spawn(record(1, 5), |waits| *waits = 7);
 		assert_eq!(lent.scheduler.end(id), Some(7));
 		lent.scheduler.wake(id);
-		poll_ready(&mut lent, |_, _, _, _| {});
+		poll_ready(&mut lent, |_, _| false, |_, _, _, _| {});
 		assert!(lent.log.is_empty(), "an ended task was polled");
 	}
 
@@ -473,10 +503,14 @@ mod tests {
 		let mut lent = Lent::default();
 		lent.scheduler.spawn(record(1, 1), |_| {});
 		let mut settled = Vec::new();
-		poll_ready(&mut lent, |lent, id, poll, result| {
-			assert!(lent.scheduler.get(id).is_some(), "the task is live while it settles");
-			settled.push((poll, result.is_ready()));
-		});
+		poll_ready(
+			&mut lent,
+			|_, _| true,
+			|lent, id, poll, result| {
+				assert!(lent.scheduler.get(id).is_some(), "the task is live while it settles");
+				settled.push((poll, result.is_ready()));
+			},
+		);
 		assert_eq!(settled, [(1, false), (2, true)]);
 	}
 
@@ -489,7 +523,7 @@ mod tests {
 		/// The `Flag` struct records whether the host was woken.
 		#[derive(Default)]
 		struct Flag(AtomicBool);
-		impl Wake for Flag {
+		impl std::task::Wake for Flag {
 			fn wake(self: std::sync::Arc<Self>) {
 				self.0.store(true, Ordering::Release);
 			}
@@ -507,22 +541,20 @@ mod tests {
 			Poll::Pending
 		}));
 		lent.scheduler.spawn(parked, |_| {});
-		poll_ready(&mut lent, |_, _, _, _| {});
+		poll_ready(&mut lent, |_, _| false, |_, _, _, _| {});
 		assert!(!lent.scheduler.has_ready());
 		// A clone of the parked task's waker, as a worker thread would hold.
 		let waker = {
 			let (id, _) = lent.scheduler.iter().next().expect("the task is parked");
 			let slot = lent.scheduler.tasks.get(id).expect("the task is live");
-			Waker::from(SharedTaskWaker::clone(
-				slot.waker.as_ref().expect("a spawned task has a waker"),
-			))
+			slot.waker.as_ref().expect("a spawned task has a waker").clone()
 		};
 		std::thread::scope(|scope| {
 			scope.spawn(|| waker.wake_by_ref());
 		});
 		assert!(host.0.load(Ordering::Acquire), "the host was not woken");
 		assert!(lent.scheduler.has_ready());
-		poll_ready(&mut lent, |_, _, _, _| {});
+		poll_ready(&mut lent, |_, _| false, |_, _, _, _| {});
 		assert_eq!(lent.scheduler.iter().count(), 0, "the woken task finished");
 	}
 }

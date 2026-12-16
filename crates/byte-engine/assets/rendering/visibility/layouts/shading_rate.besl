@@ -7,8 +7,10 @@ use ::byte_engine::rendering::visibility::layouts::velocity::*;
 
 // The width and height of the pixels one rate texel covers.
 SHADING_RATE_TILE: const u32 = 8;
-// The texel of a tile the sink shows nothing of, which no evaluation shades. No source writes it yet.
+// The texel of a tile an overlay paints over, which no evaluation shades.
 SHADING_RATE_COVERED: const u32 = 255;
+// The most rectangles of each kind of overlay coverage the stage takes.
+SHADING_RATE_COVERAGE_RECTS: const u32 = 8;
 
 // Packed by `ShadingRateParameters` in `render_pass/shading_rate.rs`.
 ShadingRateParameters: struct {
@@ -42,8 +44,13 @@ ShadingRateParameters: struct {
 	frame: u32,
 	// 1 while an enabled pass reads `Velocity`, so the fill copies motion too.
 	copies_motion: u32,
-	// Rounds the record up to the 16 bytes its matrices align to.
-	_padding: vec2u,
+	// How many of `opaque_tiles` and `blurred_tiles` hold rectangles.
+	opaque_count: u32,
+	blurred_count: u32,
+	// The tiles overlays paint over and the tiles they show only through a blur, as first and past-the-last tile
+	// columns and rows: (x0, y0, x1, y1).
+	opaque_tiles: vec4u[8],
+	blurred_tiles: vec4u[8],
 }
 
 // Returns the pixel whose shading `coord` takes under its tile's rate `texel`: the anchor of its block, as the

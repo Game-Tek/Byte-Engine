@@ -1150,13 +1150,11 @@ pub(super) struct UiDrawPush {
 	pub(super) blur_origin: [f32; 2],
 }
 
-/// The `UiPixelRegion` struct is an integer pixel rectangle: a compute dispatch region, a scissor, damage, or what
-/// the UI covers of the scene under it; see [`AdoptedRender::opaque_pixels`].
+/// The `UiPixelRegion` struct is an integer pixel rectangle: a compute dispatch region, a scissor, or damage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UiPixelRegion {
-	/// The first pixel's column and row.
-	pub(crate) origin: [u32; 2],
-	pub(crate) extent: Extent,
+pub(super) struct UiPixelRegion {
+	pub(super) origin: [u32; 2],
+	pub(super) extent: Extent,
 }
 
 /// The `UiRegionPush` struct carries one region-limited dispatch to a production shader.
@@ -1457,19 +1455,6 @@ impl UiPixelRegion {
 		let y0 = clamp((bounds[1] - margin).floor(), viewport.height());
 		let x1 = clamp((bounds[2] + margin).ceil(), viewport.width());
 		let y1 = clamp((bounds[3] + margin).ceil(), viewport.height());
-		(x1 > x0 && y1 > y0).then(|| Self {
-			origin: [x0, y0],
-			extent: Extent::rectangle(x1 - x0, y1 - y0),
-		})
-	}
-
-	/// Rounds fractional pixel bounds inward to the whole pixels they hold, clamped to the viewport.
-	pub(super) fn inside_bounds(bounds: [f32; 4], viewport: Extent) -> Option<Self> {
-		let clamp = |value: f32, limit: u32| value.clamp(0.0, limit as f32) as u32;
-		let x0 = clamp(bounds[0].ceil(), viewport.width());
-		let y0 = clamp(bounds[1].ceil(), viewport.height());
-		let x1 = clamp(bounds[2].floor(), viewport.width());
-		let y1 = clamp(bounds[3].floor(), viewport.height());
 		(x1 > x0 && y1 > y0).then(|| Self {
 			origin: [x0, y0],
 			extent: Extent::rectangle(x1 - x0, y1 - y0),

@@ -22,7 +22,7 @@ use crate::{
 	core::Entity,
 	rendering::{
 		SetLayout, Sink,
-		render_pass::{RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn},
+		render_pass::{PassHints, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn},
 		shaders::set_layout::ENGINE_MODULES,
 		warn_once,
 	},
@@ -55,7 +55,6 @@ use cache::*;
 use blur::*;
 use damage::*;
 use data::*;
-pub(crate) use data::UiPixelRegion;
 use snapshot::update_from_render;
 use fill::*;
 use geometry::*;
@@ -354,30 +353,22 @@ impl AdoptedRender {
 		self.revision
 	}
 
-	/// Returns the pixels of an `extent`-sized target that the adopted UI paints fully opaque, so a scene drawn under
-	/// it can skip shading them.
-	///
-	/// The target is any image the UI is scaled onto as it is drawn, such as a sink's scene at its render extent.
-	/// Rectangles round inward to whole pixels, so every pixel returned is fully covered; see
+	/// Returns what the adopted UI hides of the scene under it: the rectangles it paints fully opaque and the ones
+	/// where the scene shows only through a backdrop blur, as fractions of the frame; see
 	/// [Render output](/docs/reference/gui#render-output).
-	#[cfg_attr(not(test), expect(dead_code, reason = "The scene's shading-rate target reads it, which lands separately."))]
-	pub(crate) fn opaque_pixels(&self, extent: Extent) -> impl Iterator<Item = UiPixelRegion> + '_ {
-		let [sx, sy] = pixel_scale(extent, self.data.layout_size);
-		self.opaque
-			.iter()
-			.filter_map(move |rect| UiPixelRegion::inside_bounds(scaled_bounds(*rect, sx, sy), extent))
-	}
-
-	/// Returns the pixels of an `extent`-sized target where the scene under the adopted UI only shows through a
-	/// backdrop blur, so it can be shaded coarsely there.
 	///
-	/// Rectangles round outward to whole pixels; see [`Self::opaque_pixels`] for the target.
-	#[cfg_attr(not(test), expect(dead_code, reason = "The scene's shading-rate target reads it, which lands separately."))]
-	pub(crate) fn blurred_pixels(&self, extent: Extent) -> impl Iterator<Item = UiPixelRegion> + '_ {
-		let [sx, sy] = pixel_scale(extent, self.data.layout_size);
-		self.blurred
+	/// The UI pass hints it through [`crate::rendering::render_pass::PassHints::coverage`], so variable rate shading
+	/// skips or coarsens the scene there at whatever extent the scene renders.
+	pub(crate) fn coverage(&self) -> crate::rendering::ScreenCoverage {
+		let [width, height] = [self.data.layout_size[0].max(1.0), self.data.layout_size[1].max(1.0)];
+		let fractions = |rect: &Geometry| {
+			[rect.x() as f32 / width, rect.y() as f32 / height, rect.right() as f32 / width, rect.bottom() as f32 / height]
+		};
+		let coverage = self
+			.opaque
 			.iter()
-			.filter_map(move |rect| UiPixelRegion::from_bounds(scaled_bounds(*rect, sx, sy), 0.0, extent))
+			.fold(crate::rendering::ScreenCoverage::default(), |coverage, rect| coverage.with_opaque(fractions(rect)));
+		self.blurred.iter().fold(coverage, |coverage, rect| coverage.with_blurred(fractions(rect)))
 	}
 }
 
@@ -1539,6 +1530,18 @@ impl RenderFeature for UiOverlay {
 }
 
 impl RenderPass<UiOverlay> for UiRenderPass {
+	/// Tells the sink what the UI hides of the scene it draws over, the render this frame's prepare adopts. A pass that
+	/// draws in place of a scene hides none.
+	fn hints(&self, feature: &UiOverlay) -> PassHints {
+		PassHints {
+			coverage: match self.presentation {
+				Presentation::Over { .. } | Presentation::Composite { .. } => feature.adopted().coverage(),
+				Presentation::Layer => crate::rendering::ScreenCoverage::default(),
+			},
+			..PassHints::default()
+		}
+	}
+
 	fn prepare<'a>(
 		&mut self,
 		feature: &mut UiOverlay,

@@ -1,7 +1,8 @@
 // Gives every pixel material evaluation skipped under variable rate shading what its block's anchor was shaded with:
 // its light, and the other images the opaque phase writes at a shaded pixel. A pixel takes its anchor's results only
-// where both show one triangle, the rule material evaluation skipped it by. See the rendering reference's variable rate
-// shading section.
+// where both show one triangle, the rule material evaluation skipped it by. A pixel under an overlay that paints over
+// its tile was skipped too, and takes 0, so no later pass reads what an earlier frame left there. See the rendering
+// reference's variable rate shading section.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
@@ -33,6 +34,24 @@ main: fn (input: StageInput, shading_rate: ShadingRate, fill: ShadingRateFill) -
 		false => {}
 	}
 	let texel: u32 = image_load_u32(shading_rate.rates, tile);
+	when texel == SHADING_RATE_COVERED {
+		true => {
+			write(fill.lit_map, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			write(fill.diffuse_radiance_map, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			write(fill.subsurface_diffuse, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			write(fill.subsurface_shape, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			write(fill.subsurface_albedo, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			when shading_rate.shading_rate_parameters.copies_motion != 0 {
+				true => {
+					write(fill.velocity_map, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+					write(fill.reactive_map, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+				}
+				false => {}
+			}
+			return;
+		}
+		false => {}
+	}
 	let anchor: vec2u = shading_rate_anchor(texel, pixel, extent);
 	// A pixel that is its own anchor, or shows another triangle than its anchor, was shaded.
 	when (anchor.x == pixel.x && anchor.y == pixel.y) || image_load_u32(shading_rate.visibility, anchor) != visibility_id {

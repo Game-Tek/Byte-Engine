@@ -77,7 +77,7 @@ pub use scene::SceneId;
 pub use targets::screen_query::{ScreenSceneHit, ScreenSceneQuery};
 pub use shaders::set_layout::{SetBinder, SetLayout};
 pub use scene::shown_transforms::ShownTransforms;
-pub use targets::sink::Sink;
+pub use targets::sink::{MAX_COVERAGE_REGIONS, MotionBlurReach, ScreenCoverage, Sink};
 pub use lighting::sun::Sun;
 pub use targets::view::View;
 pub use targets::window::{CloseWindow, Features, Pointer, SetWindowCamera, SetWindowFeatures, SetWindowPointer, Window};

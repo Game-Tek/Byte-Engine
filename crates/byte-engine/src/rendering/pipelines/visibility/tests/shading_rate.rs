@@ -20,6 +20,9 @@ struct RateCase {
 	motion: f32,
 	/// The shutter fraction and longest blur, end to end, of the pass that blurs by motion; a fraction of 0 is no pass.
 	motion_blur: [f32; 2],
+	/// A rectangle of tiles an overlay paints over, and one it shows only through a blur, as `[x0, y0, x1, y1]`.
+	opaque: Option<[u32; 4]>,
+	blurred: Option<[u32; 4]>,
 }
 
 impl Default for RateCase {
@@ -32,6 +35,8 @@ impl Default for RateCase {
 			lens_blur: None,
 			motion: 0.0,
 			motion_blur: [0.0, 0.0],
+			opaque: None,
+			blurred: None,
 		}
 	}
 }
@@ -60,8 +65,15 @@ fn rate_of(case: RateCase) -> u32 {
 		("lens_blur", Value::U32(case.lens_blur.is_some() as u32)),
 		("frame", Value::U32(0)),
 		("copies_motion", Value::U32(0)),
+		("opaque_count", Value::U32(case.opaque.is_some() as u32)),
+		("blurred_count", Value::U32(case.blurred.is_some() as u32)),
 	] {
 		parameters.write(member, value).expect("shading rate parameters");
+	}
+	for (member, rect) in [("opaque_tiles", case.opaque), ("blurred_tiles", case.blurred)] {
+		parameters
+			.write(Place::from(member).at(0), Value::Vec4U(rect.unwrap_or_default()))
+			.expect("shading rate coverage");
 	}
 	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, 1);
 	mesh_instances
@@ -191,6 +203,49 @@ fn a_tile_shades_by_no_more_than_the_longest_motion_blur() {
 	);
 }
 
+/// A tile an overlay paints over takes the covered texel even where its content needs full rate.
+#[test]
+fn a_tile_an_overlay_covers_takes_the_covered_texel() {
+	assert_eq!(
+		rate_of(RateCase {
+			light: checkerboard,
+			opaque: Some([0, 0, 1, 1]),
+			blurred: Some([0, 0, 1, 1]),
+			..RateCase::default()
+		}),
+		255
+	);
+}
+
+/// A tile an overlay blurs takes quarter rate across and half rate down, even where its content needs full rate and
+/// it has no history.
+#[test]
+fn a_tile_an_overlay_blurs_shades_at_quarter_by_half_rate() {
+	assert_eq!(
+		rate_of(RateCase {
+			light: checkerboard,
+			history: false,
+			blurred: Some([0, 0, 1, 1]),
+			..RateCase::default()
+		}),
+		QUARTER_BY_HALF
+	);
+}
+
+/// Coverage elsewhere leaves a tile to its content.
+#[test]
+fn a_tile_outside_overlay_coverage_keeps_its_rate() {
+	assert_eq!(
+		rate_of(RateCase {
+			light: checkerboard,
+			opaque: Some([1, 0, 2, 1]),
+			blurred: Some([0, 1, 1, 2]),
+			..RateCase::default()
+		}),
+		0
+	);
+}
+
 #[test]
 fn a_tile_shades_at_full_rate_without_history_surfaces_or_sensitivity() {
 	for case in [
@@ -269,6 +324,52 @@ fn the_fill_copies_each_anchor_within_its_triangle() {
 			};
 			assert_eq!(lit.fetch([x, y]).unwrap(), expected, "light at ({x}, {y})");
 			assert_eq!(velocity.fetch([x, y]).unwrap(), expected, "motion at ({x}, {y})");
+		}
+	}
+}
+
+/// The fill writes 0 to every surface pixel of a tile an overlay paints over, which material evaluation skipped, and
+/// leaves the pixels no surface shows.
+#[test]
+fn the_fill_clears_a_covered_tile() {
+	let program = fill_program();
+	let mut parameters = program.buffer("shading_rate_parameters");
+	parameters.write("copies_motion", Value::U32(1)).expect("fill parameters");
+	let surface = |x: u32| x < 6;
+	let mut visibility = Texture::new(8, 8).unwrap();
+	let mut lit = Texture::new(8, 8).unwrap();
+	let mut velocity = Texture::new(8, 8).unwrap();
+	let mut reactive = Texture::new(8, 8).unwrap();
+	for y in 0..8 {
+		for x in 0..8 {
+			let id = if surface(x) { instance_visibility(0) } else { u32::MAX };
+			visibility.write_u32([x, y], id).unwrap();
+			lit.write([x, y], shaded_light(x, y)).unwrap();
+			velocity.write([x, y], shaded_light(x, y)).unwrap();
+			reactive.write([x, y], [1.0, 0.0, 0.0, 0.0]).unwrap();
+		}
+	}
+	let mut rates = Texture::new(1, 1).unwrap();
+	rates.write_u32([0, 0], 255).unwrap();
+	let mut descriptors = program.bindings();
+	descriptors.bind_buffer("shading_rate_parameters", &mut parameters);
+	descriptors.bind_image(VISIBILITY, &mut visibility);
+	descriptors.bind_image("rates", &mut rates);
+	descriptors.bind_image("lit_map", &mut lit);
+	descriptors.bind_image("velocity_map", &mut velocity);
+	descriptors.bind_image("reactive_map", &mut reactive);
+	run_workgroup_containing::<64>(&program, descriptors, 8, [0, 0]);
+
+	for y in 0..8 {
+		for x in 0..8 {
+			let (light, react) = if surface(x) {
+				([0.0; 4], [0.0; 4])
+			} else {
+				(shaded_light(x, y), [1.0, 0.0, 0.0, 0.0])
+			};
+			assert_eq!(lit.fetch([x, y]).unwrap(), light, "light at ({x}, {y})");
+			assert_eq!(velocity.fetch([x, y]).unwrap(), light, "motion at ({x}, {y})");
+			assert_eq!(reactive.fetch([x, y]).unwrap(), react, "reactive at ({x}, {y})");
 		}
 	}
 }

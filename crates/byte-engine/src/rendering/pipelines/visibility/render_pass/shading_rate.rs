@@ -14,7 +14,7 @@ use super::{ComputeStage, Pipelines, SinkHistory};
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::SHADING_RATE_PIPELINES;
-use crate::rendering::{PipelineManagerClient, Sink, TargetId};
+use crate::rendering::{MAX_COVERAGE_REGIONS, PipelineManagerClient, Sink, TargetId};
 
 /// The name of the target the rate stage writes, one texel per tile.
 pub(crate) const SHADING_RATE_TARGET: &str = "Shading Rate";
@@ -109,8 +109,42 @@ pub(crate) struct ShadingRateParameters {
 	lens_blur: u32,
 	frame: u32,
 	copies_motion: u32,
-	/// Rounds the record up to the 16 bytes its matrices align to.
-	_padding: [u32; 2],
+	opaque_count: u32,
+	blurred_count: u32,
+	/// The tiles overlays paint over and the tiles they blur; see [`coverage_tiles`].
+	opaque_tiles: [[u32; 4]; MAX_COVERAGE_REGIONS],
+	blurred_tiles: [[u32; 4]; MAX_COVERAGE_REGIONS],
+}
+
+/// Places overlay rectangles, in fractions of the frame, on the whole rate tiles of a sink rendering at `extent`, and
+/// returns them with their count. Each is its first and past-the-last tile column and row, `[x0, y0, x1, y1]`.
+/// `inward`, for opaque rectangles, keeps the tiles wholly inside a rectangle's whole pixels; otherwise, for blurred
+/// ones, every tile a pixel of it touches. A rectangle that holds no tile is left out.
+fn coverage_tiles(rects: &[[f32; 4]], extent: Extent, inward: bool) -> ([[u32; 4]; MAX_COVERAGE_REGIONS], u32) {
+	let size = [extent.width() as f32, extent.height() as f32];
+	// Whole tiles only: the image rounds its size down.
+	let tiles = [extent.width() / TILE, extent.height() / TILE];
+	let mut placed = [[0; 4]; MAX_COVERAGE_REGIONS];
+	let mut count = 0;
+	for bounds in rects {
+		// Inward rounds the start up and the end down, first to whole pixels and then to whole tiles; outward the other
+		// way.
+		let tile = |axis: usize, start: bool| {
+			let pixel = (bounds[axis + if start { 0 } else { 2 }] * size[axis]).clamp(0.0, size[axis]);
+			let tile = if start == inward {
+				(pixel.ceil() as u32).div_ceil(TILE)
+			} else {
+				pixel.floor() as u32 / TILE
+			};
+			tile.min(tiles[axis])
+		};
+		let rect = [tile(0, true), tile(1, true), tile(0, false), tile(1, false)];
+		if rect[0] < rect[2] && rect[1] < rect[3] {
+			placed[count] = rect;
+			count += 1;
+		}
+	}
+	(placed, count as u32)
 }
 
 /// The images material evaluation writes at each shaded pixel, which the fill copies from each block's anchor. The
@@ -269,6 +303,8 @@ fn shading_rate_parameters(
 	let [low, high] = lens_blur.unwrap_or_default();
 	// The motion blur pass reaches its radius to either end of a blur, in output pixels.
 	let [shutter_fraction, max_radius] = sink.motion_blur().unwrap_or_default();
+	let (opaque_tiles, opaque_count) = coverage_tiles(sink.coverage().opaque(), sink.render_extent(), true);
+	let (blurred_tiles, blurred_count) = coverage_tiles(sink.coverage().blurred(), sink.render_extent(), false);
 	ShadingRateParameters {
 		world_from_clip: math::inverse(sink.jittered_view().view_projection()).into(),
 		previous_view_projection: previous.view_projection().into(),
@@ -285,7 +321,10 @@ fn shading_rate_parameters(
 		lens_blur: lens_blur.is_some() as u32,
 		frame: frame_index,
 		copies_motion: copies_motion as u32,
-		_padding: [0; 2],
+		opaque_count,
+		blurred_count,
+		opaque_tiles,
+		blurred_tiles,
 	}
 }
 
@@ -301,5 +340,20 @@ mod tests {
 			"shading_rate_parameters",
 			size_of::<ShadingRateParameters>(),
 		)]);
+	}
+
+	/// An overlay paints over the tiles wholly inside its whole pixels and blurs every tile its pixels touch, at whole
+	/// tiles of the render extent.
+	#[test]
+	fn coverage_takes_whole_tiles_inward_when_opaque_and_outward_when_blurred() {
+		// A 68 × 48 render holds 8 × 6 whole tiles; the last 4 columns have no texel.
+		let extent = Extent::rectangle(68, 48);
+		let panel = [0.1, 0.1, 0.9, 0.9];
+		// Pixels 7 to 61 across and 5 to 43 down hold tiles 1 to 7 and 1 to 5. The thin strip holds no whole tile.
+		let (opaque, count) = coverage_tiles(&[panel, [0.0, 0.0, 0.05, 1.0]], extent, true);
+		assert_eq!(&opaque[..count as usize], [[1, 1, 7, 5]]);
+		// The blur's pixels 6 to 62 and 4 to 44 touch tiles 0 to 8 and 0 to 6, the last column cut to the 8 whole ones.
+		let (blurred, count) = coverage_tiles(&[panel], extent, false);
+		assert_eq!(&blurred[..count as usize], [[0, 0, 8, 6]]);
 	}
 }

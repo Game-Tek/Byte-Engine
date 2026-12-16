@@ -173,7 +173,12 @@ pub struct PassHints {
 	/// How far the pass smears the sink along motion, as motion blur's; see [`Sink::with_motion_blur`].
 	///
 	/// [`Sink::with_motion_blur`]: crate::rendering::Sink::with_motion_blur
-	pub motion_blur: Option<crate::rendering::targets::sink::MotionBlurReach>,
+	pub motion_blur: Option<crate::rendering::MotionBlurReach>,
+	/// What the pass paints over the sink's scene, opaque or through a backdrop blur, as the UI's; see
+	/// [`Sink::with_coverage`]. Only a pass that draws over the scene, after it, may set it.
+	///
+	/// [`Sink::with_coverage`]: crate::rendering::Sink::with_coverage
+	pub coverage: crate::rendering::ScreenCoverage,
 }
 
 impl Default for PassHints {
@@ -185,6 +190,7 @@ impl Default for PassHints {
 			writes_main_stand_in: false,
 			lens_blur: None,
 			motion_blur: None,
+			coverage: crate::rendering::ScreenCoverage::default(),
 		}
 	}
 }

@@ -1010,8 +1010,8 @@ same time.
 
 While `render.shading-rate.enabled` was `true` at startup, the opaque phase
 shades parts of the sink at a coarser rate where the difference wouldn't
-show: flat regions, and surfaces that a later pass blurs by motion or by the
-lens. Each frame, the `shading-rate` stage picks a rate for every 8 × 8
+show: flat regions, surfaces that a later pass blurs by motion or by the lens,
+and surfaces an overlay such as the UI hides or blurs. Each frame, the `shading-rate` stage picks a rate for every 8 × 8
 tile of the sink, and material evaluation shades one pixel of each coarse
 block for every triangle in it. The `shading-rate-fill` stage then copies
 that pixel's results to the rest of the block.
@@ -1040,12 +1040,14 @@ opaque surface covers.
 | Quarter-rate factor b<sub>Q</sub>(v) | 2.13 × (1 / (1 + (0.55 v)<sup>2.41</sup>))<sup>0.49</sup>. |
 | Axis rate | Along x: 1 when b<sub>H</sub>(v<sub>x</sub>) E<sub>x</sub> ≥ τ, 4 when b<sub>Q</sub>(v<sub>x</sub>) E<sub>x</sub> < τ, and 2 otherwise. The same along y. When both axes take 4, y takes 2. |
 | Full rate | A tile takes rate 1 on both axes when it holds a disoccluded surface pixel or no surface pixel. Every tile also takes it on a frame without history: the first frame, after the sink's extents change, and after a frame without the stage. |
+| Overlay coverage | The rectangles that the enabled passes drawing over the sink's scene paint fully opaque, and the ones where they show the scene only through a backdrop blur, as [UI render output](/docs/reference/gui#render-output) reports them: at most 8 of each in all, the first passes' first. A pass that draws in place of the scene covers nothing. |
+| Covered tile | A tile wholly inside one opaque rectangle, scaled to the render extent. It takes 255, whatever the rules above give it. |
+| Blurred tile | A tile that isn't covered and overlaps a blurred rectangle, scaled to the render extent. It takes rate 4 along x and 2 along y, whatever the rules above give it. |
 
 The rate image, `Shading Rate`, holds one 32-bit unsigned texel per whole
 tile: log₂ of the horizontal rate in bits 0–1, log₂ of the vertical rate in
 bits 2–3, and the anchor's column and row in its block in bits 4–5 and 6–7.
-The other bits are 0. The value 255 is reserved for tiles the sink shows
-nothing of; no tile takes it yet. The image's size is the render extent divided
+The other bits are 0. A covered tile's texel is 255. The image's size is the render extent divided
 by 8, rounded down, so a partial tile at the right or bottom edge has no texel
 and takes rate 1 on both axes.
 
@@ -1053,9 +1055,10 @@ and takes rate 1 on both axes.
 | --- | --- |
 | Block | The rx × ry pixels of a tile, counted from the tile's corner, that share x / rx and y / ry, rounded down, for the tile's rates rx and ry. |
 | Anchor | The block's pixel at (k mod rx, (k div rx) mod ry) from its corner, for the frame count k, so over frames every pixel of a block takes a turn. The rotation is the engine's own construction. |
-| Shaded pixel | A surface pixel that's its block's anchor, whose anchor lies outside the sink, or whose anchor shows a different triangle in `Visibility`. This is the rule hardware variable rate shading applies: one sample per coarse pixel and primitive. |
-| Filled pixel | Any other surface pixel. Material evaluation skips it, and `shading-rate-fill` copies `Lit` to it from its anchor, along with every other image the opaque phase wrote at the anchor this frame: `Velocity`, `Reactive`, `Diffuse Radiance`, and the subsurface images. |
-| Modes | `pipelines`, `pipeline-tiles`, and `uber` shade only shaded pixels. The material prepasses list only shaded pixels, and a tile counts toward the tile threshold by its shaded pixels. `deferred` shades every pixel. |
+| Covered pixel | A surface pixel of a covered tile. Material evaluation skips it, and `shading-rate-fill` writes 0 to it in every image the opaque phase writes: `Lit`, `Velocity`, `Reactive`, `Diffuse Radiance`, and the subsurface images. |
+| Shaded pixel | A surface pixel of a tile that isn't covered that's its block's anchor, whose anchor lies outside the sink, or whose anchor shows a different triangle in `Visibility`. This is the rule hardware variable rate shading applies: one sample per coarse pixel and primitive. |
+| Filled pixel | Any other surface pixel of a tile that isn't covered. Material evaluation skips it, and `shading-rate-fill` copies `Lit` to it from its anchor, along with every other image the opaque phase wrote at the anchor this frame: `Velocity`, `Reactive`, `Diffuse Radiance`, and the subsurface images. |
+| Modes | `pipelines`, `pipeline-tiles`, and `uber` shade only shaded pixels. The material prepasses list only shaded pixels, and a tile counts toward the tile threshold by its shaded pixels. `deferred` shades every pixel, covered ones included. |
 | Sensitivity 0 | Every tile takes rate 1, so every surface pixel is shaded. |
 
 `render.shading-rate.enabled` also makes the sink keep each instance's

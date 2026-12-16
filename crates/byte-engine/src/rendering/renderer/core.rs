@@ -1130,16 +1130,22 @@ impl Renderer {
 						});
 						// The weakest smear of every pass that blurs by motion, for the same reason.
 						let motion_blur = hints.clone().filter_map(|hints| hints.motion_blur).reduce(|reach, other| {
-							crate::rendering::targets::sink::MotionBlurReach {
+							crate::rendering::MotionBlurReach {
 								shutter: reach.shutter.min(other.shutter),
 								max_radius: reach.max_radius.min(other.max_radius),
 							}
 						});
+						// Every overlay hides its share of the scene, in pass order while the rectangles fit.
+						let coverage = hints
+							.clone()
+							.fold(crate::rendering::ScreenCoverage::default(), |coverage, hints| {
+								coverage.union(hints.coverage)
+							});
 						// Scene pipelines write only the targets an enabled pass reads.
 						let read_targets = sink_nodes
 							.filter(|node| node.state(registrations) == RenderPassState::Enabled)
 							.fold(crate::rendering::TargetSet::default(), |targets, node| targets.union(node.reads));
-						let sink = sink.with_read_targets(read_targets).with_lens_blur(lens_blur).with_motion_blur(motion_blur);
+						let sink = sink.with_read_targets(read_targets).with_lens_blur(lens_blur).with_motion_blur(motion_blur).with_coverage(coverage);
 						// The scene renders at the scale the enabled upscaling pass asks for; any other pass asks for 1.
 						let render_scale = hints.map(|hints| hints.render_scale).fold(1.0f32, f32::min);
 						let sink = sink.with_render_scale(render_scale);

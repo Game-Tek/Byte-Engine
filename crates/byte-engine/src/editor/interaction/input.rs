@@ -15,7 +15,9 @@ use std::rc::Rc;
 use crate::application::graphics::GraphicsApplication;
 use crate::configuration::constants::{forward, right, up};
 use crate::editor::interaction::bindings::Key;
-use crate::input::{ActionBindingDescription, ActionHandle, Axis3, Capture, InputSink, ResolvedAction, TickPolicy, Types};
+use crate::input::{
+	ActionBindingDescription, ActionHandle, Axis3, Capture, InputSink, Repeat, ResolvedAction, TickPolicy, Types,
+};
 
 /// The `Actions` struct names the editor's actions, so [`crate::editor::Editor::frame`] can tell the resolved ones apart.
 pub(crate) struct Actions {
@@ -90,7 +92,7 @@ pub(crate) fn install(app: &mut GraphicsApplication) -> (Actions, Rc<RefCell<Lay
 			let name = format!("Editor{key:?}");
 			// Up and Down step through lists, so they repeat while held; a repeat runs only the bindings that repeat.
 			let policy = if matches!(key, Key::Up | Key::Down) {
-				TickPolicy::OnChangeAndRepeat
+				TickPolicy::OnChangeAndRepeat(Repeat::default())
 			} else {
 				TickPolicy::OnChange
 			};
@@ -103,7 +105,7 @@ pub(crate) fn install(app: &mut GraphicsApplication) -> (Actions, Rc<RefCell<Lay
 		"EditorBackspace",
 		Types::Boolean,
 		&[ActionBindingDescription::new("Keyboard.Backspace")],
-		TickPolicy::OnChangeAndRepeat,
+		TickPolicy::OnChangeAndRepeat(Repeat::default()),
 	);
 	let mut action = |name: &'static str, bindings: &[ActionBindingDescription], kind: Types| {
 		sink.create_action(collector, name, kind, bindings, TickPolicy::OnChange)

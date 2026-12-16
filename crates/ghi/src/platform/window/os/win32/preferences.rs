@@ -10,14 +10,15 @@ use windows::{
 		UI::{
 			Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
 			WindowsAndMessaging::{
-				SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+				SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETKEYBOARDDELAY, SPI_GETKEYBOARDSPEED,
+				SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 			},
 		},
 	},
 	core::{BOOL, w},
 };
 
-use crate::platform::window::{AppEvents, Event, Preferences};
+use crate::platform::window::{AppEvents, Event, KeyboardRepeat, Preferences};
 
 /// The preferences as the settings stand now. A setting Windows can't read is left out.
 pub(super) fn report() -> Event {
@@ -25,6 +26,7 @@ pub(super) fn report() -> Event {
 		reduce_motion: animations().map(|on| !on),
 		increase_contrast: high_contrast(),
 		text_scale: Some(text_scale()),
+		key_repeat: key_repeat(),
 	}))
 }
 
@@ -81,4 +83,32 @@ fn text_scale() -> f32 {
 		)
 	};
 	if read.is_ok() { percent as f32 / 100.0 } else { 1.0 }
+}
+
+/// The keyboard's "Repeat delay" and "Repeat rate", or `None` when either can't be read.
+///
+/// Windows keeps them as steps: the delay from 0 to 3 is 250 ms to 1 s, and the rate from 0 to 31 is about 2.5 to 30
+/// repeats per second. Windows documents only the ends of the rate, so the steps between are taken as even.
+fn key_repeat() -> Option<KeyboardRepeat> {
+	let read = |action| {
+		let mut value = 0u32;
+		// SAFETY: The action writes one `u32` through the pointer, which outlives the call.
+		unsafe {
+			SystemParametersInfoW(
+				action,
+				0,
+				Some((&raw mut value).cast()),
+				SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+			)
+		}
+		.ok()
+		.map(|()| value)
+	};
+	let delay = read(SPI_GETKEYBOARDDELAY)?.min(3);
+	let rate = read(SPI_GETKEYBOARDSPEED)?.min(31);
+	let per_second = 2.5 + rate as f32 * (30.0 - 2.5) / 31.0;
+	Some(KeyboardRepeat {
+		delay: std::time::Duration::from_millis(250 * (u64::from(delay) + 1)),
+		interval: Some(std::time::Duration::from_secs_f32(1.0 / per_second)),
+	})
 }

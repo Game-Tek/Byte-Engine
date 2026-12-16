@@ -173,6 +173,8 @@ struct AppData {
 	held_key: Option<HeldKey>,
 	/// Whether the compositor sends repeats itself (`wl_keyboard` version 10), so the client makes none.
 	compositor_repeats: bool,
+	/// The preferences last reported: the portal's, with the compositor's key repeat.
+	preferences: crate::platform::window::Preferences,
 
 	events: VecDeque<Event>,
 }

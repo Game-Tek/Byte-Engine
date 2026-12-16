@@ -224,7 +224,7 @@ Capturing a press claims its control until it's released, so a drag keeps
 working when the pointer leaves the surface that started it, and the release
 reaches the sink that owns the drag. A control another sink captured contributes
 nothing to this sink's actions, so its held keys can't join your movement
-vector. Repeated down records from platform key repeat are still one hold.
+vector. A platform key repeat changes nothing, so a held key stays one hold.
 
 Mark custom impulse controls with `TriggerDescription::transient()`. Standard
 mouse movement, scroll, and keyboard character controls already use this flag.
@@ -421,6 +421,76 @@ To change every gamepad trigger at once, such as from a settings screen, set
 `input.gamepad.actuation.press` and `input.gamepad.actuation.release`. The
 points and defaults are in [Actuation](/docs/reference/input#actuation).
 
+## Move through a menu with a stick
+
+Give each direction a Boolean action, and bind the stick to it through an
+angular field: the action presses while the stick points into the field, the
+way the D-pad button presses it. Four fields of half-width 45 degrees split the
+circle into right, up, left, and down.
+
+```rust
+let up_field = AngularField::new(90.0, 45.0)?;
+let up = Action::new(
+	"Menu Up",
+	&[
+		ActionBindingDescription::new("Gamepad.DPadUp"),
+		ActionBindingDescription::new("Keyboard.Up"),
+		ActionBindingDescription::new("Gamepad.LeftStick")
+			.mapped(ValueMapping::from(false).field(up_field)),
+	],
+	Types::Boolean,
+);
+```
+
+Angles grow counter-clockwise from right, so right is 0, up 90, left 180, and
+down 270. The stick presses once it's pushed past the binding's
+[actuation](/docs/reference/input#actuation) press point. To keep a stick
+resting on the border between two directions from switching back and forth,
+give the field a margin, such as `up_field.margin(10.0)?`. With the
+`OnChangeAndRepeat` tick policy below, the stick repeats like the D-pad.
+
+The field rules are in
+[Angular fields](/docs/reference/input#angular-fields), and a bindings
+document sets them with the `field` member.
+
+## Repeat an action while a control is held
+
+Give an action the `OnChangeAndRepeat` tick policy to publish it again while
+the player holds its control, such as a D-pad held in a menu or Backspace held
+in a text field. Each repeat has the phase `ActionPhase::Repeated` and carries
+the held value.
+
+```rust
+let down = Action::new(
+	"Menu Down",
+	&[
+		ActionBindingDescription::new("Gamepad.DPadDown"),
+		ActionBindingDescription::new("Keyboard.Down"),
+	],
+	Types::Boolean,
+)
+.tick_policy(TickPolicy::OnChangeAndRepeat(Repeat::default()));
+```
+
+`Repeat::default()` waits half a second, then repeats ten times a second. Keys
+follow the delay and rate of the player's keyboard settings instead. To move
+through a long list faster the longer the player holds, repeat exponentially:
+
+```rust
+.tick_policy(TickPolicy::OnChangeAndRepeat(Repeat::Exponential(
+	ExponentialRepeat::default(),
+)))
+```
+
+Set any value of `ConstantRepeat` or `ExponentialRepeat` to change one part of
+the timing and keep the defaults for the rest. To change the timing of every
+action on one kind of device, call `InputCollector::set_repeat` with the device
+class.
+
+If you drive your own collector, call `InputCollector::set_time` once per tick
+before your sinks pull. `GraphicsApplication` does it for you. The modes and
+their defaults are in [Repeat](/docs/reference/input#repeat).
+
 ## Practical guidance
 
 Name actions after intent, not hardware.
@@ -449,6 +519,10 @@ Input is hot-path code, so prefer compact values and local state over allocating
 - [`ActionEvent`](/docs/api/latest/byte_engine/input/ActionEvent)
 - [`Bindings`](/docs/api/latest/byte_engine/input/Bindings)
 - [`Actuation`](/docs/api/latest/byte_engine/input/Actuation)
+- [`AngularField`](/docs/api/latest/byte_engine/input/AngularField)
+- [`Repeat`](/docs/api/latest/byte_engine/input/Repeat)
+- [`ExponentialRepeat`](/docs/api/latest/byte_engine/input/ExponentialRepeat)
+- [`InputCollector::set_repeat`](/docs/api/latest/byte_engine/input/InputCollector#method.set_repeat)
 - [`ValueMapping::actuation`](/docs/api/latest/byte_engine/input/ValueMapping#method.actuation)
 - [`SetDeviceOutput`](/docs/api/latest/byte_engine/input/SetDeviceOutput)
 - [`OutputTarget`](/docs/api/latest/byte_engine/input/OutputTarget)

@@ -71,6 +71,7 @@ pub use mapping::action::ActionHandle;
 pub use mapping::action::TriggerMode;
 pub use mapping::axis::{Axis2, Axis3, Circle, Sphere};
 pub use mapping::bindings::{Binding, Bindings};
+pub use mapping::repeat::{ConstantRepeat, ExponentialRepeat, Repeat, RepeatTiming};
 use mapping::trigger::InputValue;
 pub use mapping::trigger::{TriggerHandle, TriggerReference};
 use math::Quaternion;
@@ -340,15 +341,16 @@ pub enum Function {
 ///
 /// Applications use this policy to choose event-driven or poll-driven handling
 /// for each action.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
 pub enum TickPolicy {
 	/// Emits events only when a trigger value changes. This is the default.
 	#[default]
 	OnChange,
-	/// Emits events when a trigger value changes, and again on each platform key repeat while the key is held, with
-	/// the phase [`ActionPhase::Repeated`]. Use it for actions that step through something while a key is held, such
-	/// as deleting text or moving through a list. See [Key repeat](/docs/reference/input#key-repeat).
-	OnChangeAndRepeat,
+	/// Emits events when a trigger value changes, and again while the value is held, paced by the [`Repeat`] mode,
+	/// with the phase [`ActionPhase::Repeated`]. Use it for actions that step through something while a control is
+	/// held, such as deleting text or moving through a list; `OnChangeAndRepeat(Repeat::default())` suits most. See
+	/// [Repeat](/docs/reference/input#repeat).
+	OnChangeAndRepeat(Repeat),
 	/// Emits events every frame while the action's resolved value is non-default
 	/// (e.g. while a key is held, while a stick is displaced from center).
 	WhileActive,
@@ -452,6 +454,8 @@ pub struct ValueMapping {
 	pub(crate) actuation: Option<Actuation>,
 	/// The axes the binding inverts.
 	pub(crate) invert: Invert,
+	/// The directions where a Vector2 or Circle source presses a Boolean action.
+	pub(crate) field: Option<AngularField>,
 }
 
 /// The `Invert` struct names the axes a binding flips, such as a look stick's vertical axis for a player who expects
@@ -466,19 +470,21 @@ pub struct Invert {
 	pub y: bool,
 }
 
-/// The `AnalogDefaults` struct holds what a device class's Float, Vector2, and Circle triggers take where a binding
-/// sets none of its own, such as a gamepad's dead zone and curve from the player's settings.
+/// The `ClassDefaults` struct holds what a device class's triggers take where a binding or an action sets none of its
+/// own, such as a gamepad's dead zone and curve from the player's settings, or the keyboard's repeat timing.
 ///
-/// Set them with [`InputCollector::set_float_dead_zone`], [`InputCollector::set_vector_dead_zone`], and
-/// [`InputCollector::set_response_curve`].
+/// Set them with [`InputCollector::set_float_dead_zone`], [`InputCollector::set_vector_dead_zone`],
+/// [`InputCollector::set_response_curve`], [`InputCollector::set_actuation`], and [`InputCollector::set_repeat`].
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(crate) struct AnalogDefaults {
+pub(crate) struct ClassDefaults {
 	/// The dead zone of Float values, such as triggers.
 	pub(crate) float_dead_zone: Option<DeadZone>,
 	/// The dead zone of Vector2 and Circle values, such as sticks.
 	pub(crate) vector_dead_zone: Option<DeadZone>,
 	pub(crate) curve: Option<f32>,
 	pub(crate) actuation: Option<Actuation>,
+	/// The timing held actions repeat at, where their [`Repeat`] mode sets none.
+	pub(crate) repeat: Option<RepeatTiming>,
 }
 
 /// The `DeadZone` struct keeps a resting stick or trigger from moving anything, and lets a worn one still reach its
@@ -522,6 +528,77 @@ impl DeadZone {
 			0.0
 		} else {
 			((magnitude - self.inner) / (self.outer - self.inner)).min(1.0)
+		}
+	}
+}
+
+/// The `AngularField` struct lets a stick, or any two-axis source, press a Boolean action while it points one way, so
+/// a stick can move through a menu as a D-pad does.
+///
+/// Give one to each binding with [`ValueMapping::field`]: four fields of half-width 45 make four directions, and
+/// eight of half-width 22.5 make eight. How far the stick must be pushed comes from the binding's [`Actuation`]. See
+/// [Angular fields](/docs/reference/input#angular-fields).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AngularField {
+	/// The angle the field points at, in degrees counter-clockwise from right, in `[0, 360)`.
+	center: f32,
+	/// How far the field reaches on either side of its center, in degrees.
+	half_width: f32,
+	/// How far inside its half-width a released field needs the value before it presses, in degrees.
+	margin: f32,
+}
+
+impl AngularField {
+	/// Creates a field centered on `center` degrees, counter-clockwise from right with `y` up, reaching
+	/// `half_width` degrees to either side, or returns why it can't make one.
+	///
+	/// Next, give it a margin with [`Self::margin`] to keep a stick held near a border from switching fields back and
+	/// forth.
+	pub fn new(center: f32, half_width: f32) -> Result<Self, String> {
+		if !center.is_finite() || !(half_width > 0.0 && half_width <= 180.0) {
+			return Err(format!(
+				"The angular field centered on {center} with half-width {half_width} can't be used. The most likely cause is a half-width outside 0 to 180 degrees or a center that isn't a number. Give a finite center and a half-width above 0 and at most 180, such as 90 and 45."
+			));
+		}
+		Ok(Self {
+			center: center.rem_euclid(360.0),
+			half_width,
+			margin: 0.0,
+		})
+	}
+
+	/// Makes a released field press only once the value points `margin` degrees inside its half-width, while it still
+	/// releases at the half-width, so a stick resting on the border between two fields presses neither again and
+	/// again. Returns why the margin can't be used.
+	pub fn margin(self, margin: f32) -> Result<Self, String> {
+		if !(margin >= 0.0 && margin < self.half_width) {
+			return Err(format!(
+				"The angular field margin {margin} can't be used with half-width {}. The most likely cause is a negative margin, or one that leaves the field nothing to press in. Give a margin from 0 up to less than the half-width, such as 10.",
+				self.half_width
+			));
+		}
+		Ok(Self { margin, ..self })
+	}
+
+	/// The center, the half-width, and the margin, in degrees.
+	pub fn bounds(self) -> (f32, f32, f32) {
+		(self.center, self.half_width, self.margin)
+	}
+
+	/// Returns whether a value at (`x`, `y`) holds the action pressed, given whether it was pressed and the points
+	/// that decide how far the value must reach.
+	pub(crate) fn pressed(self, x: f32, y: f32, actuation: Actuation, was_pressed: bool) -> bool {
+		let magnitude = x.hypot(y);
+		// The smaller of the two angles between the value and the center, from 0 to 180 degrees.
+		let distance = {
+			let apart = (y.atan2(x).to_degrees() - self.center).rem_euclid(360.0);
+			apart.min(360.0 - apart)
+		};
+		if was_pressed {
+			magnitude > actuation.release && distance <= self.half_width
+		} else {
+			let reach = self.half_width - self.margin;
+			magnitude >= actuation.press && (distance < reach || reach >= 180.0)
 		}
 	}
 }
@@ -584,6 +661,7 @@ impl ValueMapping {
 			curve: None,
 			actuation: None,
 			invert: Invert { x: false, y: false },
+			field: None,
 		}
 	}
 
@@ -618,6 +696,13 @@ impl ValueMapping {
 	/// for a trigger that fires. See [Actuation](/docs/reference/input#actuation).
 	pub fn actuation(mut self, actuation: Actuation) -> Self {
 		self.actuation = Some(actuation);
+		self
+	}
+
+	/// Makes a Vector2 or Circle source, such as a stick, press a Boolean action while it points into `field`, such as
+	/// up for a menu. See [Angular fields](/docs/reference/input#angular-fields).
+	pub fn field(mut self, field: AngularField) -> Self {
+		self.field = Some(field);
 		self
 	}
 
@@ -694,7 +779,7 @@ pub enum ActionPhase {
 	Ended,
 	/// An interaction is interrupted and must not be committed.
 	Cancelled,
-	/// A held key repeated; the value is the one it holds. Only [`TickPolicy::OnChangeAndRepeat`] actions emit it.
+	/// A held value repeated; the value is the one it holds. Only [`TickPolicy::OnChangeAndRepeat`] actions emit it.
 	Repeated,
 }
 

@@ -6,6 +6,7 @@
 //! every sink has pulled past it.
 
 use std::alloc::{Allocator, Global};
+use std::time::Duration;
 
 use log::warn;
 
@@ -15,7 +16,8 @@ use super::super::queue::Queue;
 use super::super::queue::SinkHandle;
 use super::super::registry::Registry;
 use super::super::{
-	ActionBindingDescription, Actuation, AnalogDefaults, DeadZone, DeviceHandle, InputValue, SeatHandle, TriggerHandle, Value,
+	ActionBindingDescription, Actuation, ClassDefaults, DeadZone, DeviceHandle, InputValue, RepeatTiming, SeatHandle,
+	TriggerHandle, Value,
 };
 use super::device::DeviceClassHandle;
 
@@ -50,8 +52,11 @@ pub struct SourceEvent {
 pub struct InputCollector<A: Allocator + Clone = Global> {
 	registry: Registry<A>,
 	queue: Queue<A>,
-	/// Each device class's dead zone and curve, by class index, for its bindings that set none of their own.
-	analog: Vec<AnalogDefaults, A>,
+	/// Each device class's dead zone, curve, actuation, and repeat timing, by class index, for its bindings and
+	/// actions that set none of their own.
+	analog: Vec<ClassDefaults, A>,
+	/// The time of the current tick, which sinks pace held actions' repeats against.
+	now: Duration,
 }
 
 impl<A: Allocator + Clone + Default> Default for InputCollector<A> {
@@ -97,6 +102,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 			registry: Registry::new_in(allocator.clone()),
 			queue: Queue::new_in(allocator.clone()),
 			analog: Vec::new_in(allocator),
+			now: Duration::ZERO,
 		}
 	}
 
@@ -107,7 +113,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 	/// controls with [`Self::register_trigger`].
 	pub fn register_device_class(&mut self, name: &str) -> DeviceClassHandle {
 		let class = self.registry.register_device_class(name);
-		self.analog.push(AnalogDefaults::default());
+		self.analog.push(ClassDefaults::default());
 		class
 	}
 
@@ -130,6 +136,28 @@ impl<A: Allocator + Clone> InputCollector<A> {
 	/// [`Actuation::DEFAULT`]. It applies from the next pull. See [Actuation](/docs/reference/input#actuation).
 	pub fn set_actuation(&mut self, class: DeviceClassHandle, actuation: Option<Actuation>) {
 		self.analog[class.index() as usize].actuation = actuation;
+	}
+
+	/// Sets the delay and interval held actions repeat at for values from `class`, where their [`Repeat`] mode sets
+	/// none, such as the keyboard's from the operating system's settings. `None` restores [`RepeatTiming::DEFAULT`].
+	/// It applies from the next change of a held value. See [Repeat modes](/docs/reference/input#repeat-modes).
+	///
+	/// [`Repeat`]: super::super::Repeat
+	pub fn set_repeat(&mut self, class: DeviceClassHandle, timing: Option<RepeatTiming>) {
+		self.analog[class.index() as usize].repeat = timing;
+	}
+
+	/// Sets the time of the tick the sinks pull next, as time since any fixed start, such as the application's start.
+	///
+	/// Call it once per tick before the first sink pulls. Held actions repeat against it, so give it a clock that
+	/// never goes back. See [Repeat](/docs/reference/input#repeat).
+	pub fn set_time(&mut self, now: Duration) {
+		debug_assert!(
+			now >= self.now,
+			"Input time went back from {:?} to {now:?}. The most likely cause is a clock that isn't monotonic. Pass time since a fixed start, such as the application's elapsed time.",
+			self.now
+		);
+		self.now = now;
 	}
 
 	/// Sets the response curve exponent of every Float and Vector2 trigger of `class`, for each binding that sets none
@@ -179,24 +207,10 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		value: Value,
 		window: Option<crate::core::handle::Handle>,
 	) {
-		self.push(seat, device, reference, value, window, false);
+		self.push(seat, device, reference, value, window);
 	}
 
-	/// Queues a platform key repeat of a held button control, such as a key the platform repeats while it's held.
-	///
-	/// The repeat reaches only actions with [`TickPolicy::OnChangeAndRepeat`](super::super::TickPolicy::OnChangeAndRepeat),
-	/// and is dropped when the control isn't down. See [Key repeat](/docs/reference/input#key-repeat).
-	pub fn record_repeat(
-		&mut self,
-		seat: SeatHandle,
-		device: DeviceHandle,
-		reference: TriggerReference,
-		window: Option<crate::core::handle::Handle>,
-	) {
-		self.push(seat, device, reference, Value::Bool(true), window, true);
-	}
-
-	/// Validates one control value and queues it, as a repeat when `repeat` is set.
+	/// Validates one control value and queues it.
 	fn push(
 		&mut self,
 		seat: SeatHandle,
@@ -204,7 +218,6 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		reference: TriggerReference,
 		value: Value,
 		window: Option<crate::core::handle::Handle>,
-		repeat: bool,
 	) {
 		let Some((trigger_index, trigger)) = self.registry.resolve(&reference) else {
 			warn!("Input trigger is unknown. The most likely cause is an unregistered trigger name or handle.");
@@ -227,8 +240,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 			warn!("Input device is unknown. The most likely cause is a device handle from another collector.");
 			return;
 		}
-		self.queue
-			.push(seat, device, trigger_index, value, window, trigger.transient, repeat);
+		self.queue.push(seat, device, trigger_index, value, window, trigger.transient);
 	}
 
 	/// Iterates over the queued source events in arrival order without allocating.
@@ -315,8 +327,13 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		self.queue.claim_pending(sink);
 	}
 
-	/// Lends the queue a sink pulls from together with the device class defaults it shapes analog values with.
-	pub(in super::super) fn queue_and_analog(&mut self) -> (&mut Queue<A>, &[AnalogDefaults]) {
+	/// Lends the queue a sink pulls from together with the device class defaults it shapes and repeats values with.
+	pub(in super::super) fn queue_and_analog(&mut self) -> (&mut Queue<A>, &[ClassDefaults]) {
 		(&mut self.queue, &self.analog)
+	}
+
+	/// The device class defaults and the time of the current tick, which a sink repeats held values with.
+	pub(in super::super) fn class_defaults_and_time(&self) -> (&[ClassDefaults], Duration) {
+		(&self.analog, self.now)
 	}
 }

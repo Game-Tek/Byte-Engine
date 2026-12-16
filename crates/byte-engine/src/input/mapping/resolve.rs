@@ -7,7 +7,7 @@ use std::f32::consts::PI;
 
 use super::super::mapping::TriggerMapping;
 use super::super::queue::Record;
-use super::super::{Actuation, AnalogDefaults, Axis2, Axis3, Circle, DeadZone, Function, Invert, Types, Value};
+use super::super::{Actuation, Axis2, Axis3, Circle, ClassDefaults, DeadZone, Function, Invert, Types, Value};
 
 /// Resolves one action value from the record driving `mapping` and the visible control state.
 ///
@@ -18,7 +18,7 @@ pub(in super::super) fn resolve_value<'records>(
 	mappings: &[TriggerMapping],
 	mapping: &TriggerMapping,
 	record: &Record,
-	analog: &[AnalogDefaults],
+	analog: &[ClassDefaults],
 	was: Option<Value>,
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Value> {
@@ -60,6 +60,18 @@ pub(in super::super) fn resolve_value<'records>(
 			Value::Float(value) => {
 				let actuation = own.actuation.or(class.actuation).unwrap_or(Actuation::DEFAULT);
 				Some(Value::Bool(actuation.pressed(value.abs(), was == Some(Value::Bool(true)))))
+			}
+			// A two-axis source presses while it points into its binding's angular field.
+			Value::Vector2(_) | Value::Circle(_) => {
+				let field = own.field.or_else(unsupported_conversion)?;
+				let value = planar(record.value)?;
+				let actuation = own.actuation.or(class.actuation).unwrap_or(Actuation::DEFAULT);
+				Some(Value::Bool(field.pressed(
+					value.x,
+					value.y,
+					actuation,
+					was == Some(Value::Bool(true)),
+				)))
 			}
 			_ => unsupported_conversion(),
 		},

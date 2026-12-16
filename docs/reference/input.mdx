@@ -314,17 +314,17 @@ eight ways. Fields belong to bindings, so they can overlap or leave gaps.
 | Angle | The direction of the value after the [dead zone](#dead-zones), the [response curve](#response-curves), and [inversion](#axis-inversion), in degrees counter-clockwise from the positive `x` axis, with `y` growing upward: 0 is right, 90 up, 180 left, and 270 down. |
 | Center | The angle the field points at. Any number of degrees; it wraps to one turn. |
 | Half-width | How far the field reaches on either side of its center. Above 0, up to 180. 45 makes four fields that tile the circle. |
-| Margin | How far past its half-width a pressed field keeps holding. From 0, inclusive. Default 0. |
+| Margin | How far inside its half-width a released field needs the value before it presses. From 0, inclusive, up to less than the half-width. Default 0. |
 | Angular distance | The smaller of the two angles between the value's angle and the center, from 0 to 180. |
 | Magnitude | The value's length after the dead zone, the response curve, and inversion. |
 
 | Rule | Value |
 | --- | --- |
-| Press | A released action becomes `true` when the magnitude is at or above the binding's [actuation](#actuation) press point and the angular distance is less than the half-width, or the half-width is 180. A value exactly on the border between two fields of half-width 45 presses neither. |
-| Release | A pressed action becomes `false` when the magnitude is at or below the actuation release point, or the angular distance is greater than the half-width plus the margin. |
+| Press | A released action becomes `true` when the magnitude is at or above the binding's [actuation](#actuation) press point and the angular distance is less than the half-width minus the margin, or that difference is 180. A value exactly on the border between two fields of half-width 45 presses neither. |
+| Release | A pressed action becomes `false` when the magnitude is at or below the actuation release point, or the angular distance is greater than the half-width. |
 | Otherwise | The action keeps its value, as between the actuation points. |
 | Edges only | As with [actuation](#actuation), the action publishes a value only when it changes for that seat and device. |
-| Default margin | 0, so four fields of half-width 45 pick the stick's dominant axis, as Unity's UI input module turns a move vector into one direction. Give a margin to keep a stick held near a border from switching fields. |
+| Default margin | 0, so four fields of half-width 45 pick the stick's dominant axis, as Unity's UI input module turns a move vector into one direction. Give a margin to keep a stick held near a border from switching fields back and forth: a field it left presses again only once the stick turns the margin back into it. Since fields that tile the circle meet at their half-widths, a margin never presses two of them at once. |
 
 ## Toggles
 

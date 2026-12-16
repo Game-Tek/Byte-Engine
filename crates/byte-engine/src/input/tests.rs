@@ -5,6 +5,8 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+use std::time::Duration;
+
 use math::Quaternion;
 use utils::RGBA;
 
@@ -15,9 +17,10 @@ use crate::{
 		messaging::listener::{DefaultListener, Listener as _},
 	},
 	input::{
-		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, Axis2, Axis3, Bindings, Capture,
-		Circle, DeadZone, DeviceHandle, Function, InputCollector, InputSink, Invert, ResolvedAction, SeatHandle, Sphere,
-		TickPolicy, TriggerMode, TriggerReference, Types, Value, ValueMapping,
+		Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Actuation, AngularField, Axis2, Axis3,
+		Bindings, Capture, Circle, ConstantRepeat, DeadZone, DeviceHandle, ExponentialRepeat, Function, InputCollector,
+		InputSink, Invert, Repeat, RepeatTiming, ResolvedAction, SeatHandle, Sphere, TickPolicy, TriggerMode, TriggerReference,
+		Types, Value, ValueMapping,
 		devices::device::DeviceClassHandle,
 		mapping::trigger::TriggerDescription,
 		utils::{register_gamepad_device_class, register_keyboard_device_class, register_pointer_device_class},
@@ -77,10 +80,9 @@ impl Fixture {
 			.record(SeatHandle::stub(), device, TriggerReference::Name(name), value.into(), None);
 	}
 
-	/// Records a platform key repeat of a keyboard key.
-	fn repeat(&mut self, name: &'static str) {
-		self.collector
-			.record_repeat(SeatHandle::stub(), self.keyboard, TriggerReference::Name(name), None);
+	/// Sets the time of the next pulls, in milliseconds since the start.
+	fn at(&mut self, milliseconds: u64) {
+		self.collector.set_time(Duration::from_millis(milliseconds));
 	}
 
 	fn value(&self, name: &'static str) -> Value {
@@ -481,54 +483,179 @@ fn a_repeated_down_record_does_not_start_a_second_interaction() {
 	assert!(fixture.pull(&mut game, pass).is_empty());
 }
 
+/// Returns the actions in `resolved` that repeated.
+fn repeats(resolved: &[ResolvedAction]) -> Vec<&ResolvedAction> {
+	resolved
+		.iter()
+		.filter(|action| action.phase == ActionPhase::Repeated)
+		.collect()
+}
+
 #[test]
-fn a_key_repeat_reaches_only_the_actions_that_ask_for_repeats() {
+fn a_held_value_repeats_after_the_delay_at_the_interval_only_for_actions_that_ask() {
 	let mut fixture = Fixture::new();
 	let mut game = fixture.sink();
 	let once = game.button("Keyboard.Down", TickPolicy::OnChange);
-	let stepping = game.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat);
+	let stepping = game.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat(Repeat::default()));
 
-	// A repeat of a key that isn't down, such as of a press the seat lost when it was reset, starts nothing.
-	fixture.repeat("Keyboard.Down");
-	assert!(fixture.pull(&mut game, pass).is_empty());
-	assert_eq!(fixture.value("Keyboard.Down"), Value::Bool(false));
-
+	fixture.at(0);
 	fixture.record("Keyboard.Down", true);
 	assert_eq!(fixture.pull(&mut game, pass).len(), 2, "the press reaches both");
 	game.published();
 
-	fixture.repeat("Keyboard.Down");
-	fixture.repeat("Keyboard.Down");
-	let repeats = fixture.pull(&mut game, pass);
-	assert_eq!(repeats.len(), 2, "one emission per repeat: {repeats:?}");
-	assert!(repeats.iter().all(|repeat| repeat.handle == Some(stepping)
-		&& repeat.phase == ActionPhase::Repeated
-		&& repeat.value == Value::Bool(true)));
-	let published = game.published();
-	assert_eq!(published.len(), 2);
-	assert!(published.iter().all(|event| event.phase() == ActionPhase::Repeated));
+	// Without timing of its own, the keyboard class repeats after 0.5 seconds, then every 0.1 seconds.
+	fixture.at(499);
+	assert!(fixture.pull(&mut game, pass).is_empty());
+	fixture.at(500);
+	let first = fixture.pull(&mut game, pass);
+	assert_eq!(first.len(), 1);
+	assert!(
+		first[0].handle == Some(stepping) && first[0].phase == ActionPhase::Repeated && first[0].value == Value::Bool(true)
+	);
+	assert!(game.published().iter().all(|event| event.phase() == ActionPhase::Repeated));
+	fixture.at(599);
+	assert!(fixture.pull(&mut game, pass).is_empty());
+	fixture.at(600);
+	assert_eq!(repeats(&fixture.pull(&mut game, pass)).len(), 1);
+
+	// A late tick repeats once, and the next interval counts from it.
+	fixture.at(1000);
+	assert_eq!(
+		repeats(&fixture.pull(&mut game, pass)).len(),
+		1,
+		"intervals that pass between ticks don't add up"
+	);
+	fixture.at(1099);
+	assert!(fixture.pull(&mut game, pass).is_empty());
+
+	// A platform key repeat is a down on a down control: it changes nothing and doesn't restart the timing.
+	fixture.record("Keyboard.Down", true);
+	fixture.at(1100);
+	assert_eq!(repeats(&fixture.pull(&mut game, pass)).len(), 1);
 
 	fixture.record("Keyboard.Down", false);
 	let released = fixture.pull(&mut game, pass);
 	assert_eq!(released.len(), 2, "the release reaches both");
 	assert!(released.iter().any(|action| action.handle == Some(once)));
+	fixture.at(5000);
+	assert!(fixture.pull(&mut game, pass).is_empty(), "a released value doesn't repeat");
 }
 
 #[test]
-fn a_key_repeat_stays_with_the_sink_that_captured_the_press() {
+fn an_exponential_repeat_speeds_up_to_its_shortest_interval() {
+	let mut fixture = Fixture::new();
+	let mut game = fixture.sink();
+	game.button(
+		"Keyboard.Down",
+		TickPolicy::OnChangeAndRepeat(Repeat::Exponential(ExponentialRepeat {
+			delay: Some(Duration::from_millis(200)),
+			first_interval: Some(Duration::from_millis(100)),
+			factor: Some(0.5),
+			shortest_interval: Some(Duration::from_millis(20)),
+		})),
+	);
+	fixture.at(0);
+	fixture.record("Keyboard.Down", true);
+	fixture.pull(&mut game, pass);
+
+	// Ticks every millisecond find each repeat at the delay, then at 100, 50, 25, and the shortest 20 ms apart.
+	let mut times = Vec::new();
+	for now in 1..=450 {
+		fixture.at(now);
+		if !repeats(&fixture.pull(&mut game, pass)).is_empty() {
+			times.push(now);
+		}
+	}
+	assert_eq!(times, [200, 300, 350, 375, 395, 415, 435]);
+}
+
+#[test]
+fn a_device_class_sets_the_timing_an_action_leaves_unset() {
+	let mut fixture = Fixture::new();
+	let mut game = fixture.sink();
+	game.button(
+		"Keyboard.Down",
+		TickPolicy::OnChangeAndRepeat(Repeat::Constant(ConstantRepeat {
+			delay: None,
+			interval: Some(Duration::from_millis(40)),
+		})),
+	);
+	fixture.collector.set_repeat(
+		fixture.keyboard_class,
+		Some(RepeatTiming {
+			delay: Duration::from_millis(250),
+			interval: Duration::from_millis(1000),
+		}),
+	);
+	fixture.at(0);
+	fixture.record("Keyboard.Down", true);
+	fixture.pull(&mut game, pass);
+
+	let mut times = Vec::new();
+	for now in 1..=340 {
+		fixture.at(now);
+		if !repeats(&fixture.pull(&mut game, pass)).is_empty() {
+			times.push(now);
+		}
+	}
+	assert_eq!(times, [250, 290, 330], "the class's delay, then the action's own interval");
+
+	// A class whose repeating is off repeats only what the action times itself.
+	fixture.collector.set_repeat(fixture.keyboard_class, Some(RepeatTiming::OFF));
+	fixture.record("Keyboard.Down", false);
+	fixture.pull(&mut game, pass);
+	fixture.record("Keyboard.Down", true);
+	fixture.pull(&mut game, pass);
+	fixture.at(100_000);
+	assert!(fixture.pull(&mut game, pass).is_empty(), "the class's delay never passes");
+}
+
+#[test]
+fn a_change_of_value_restarts_the_repeat_delay() {
+	let mut fixture = Fixture::new();
+	let mut game = fixture.sink();
+	game.actions.create(
+		Action::new("Action", &[ActionBindingDescription::new("Pointer.Position")], Types::Vector2)
+			.tick_policy(TickPolicy::OnChangeAndRepeat(Repeat::default())),
+	);
+	fixture.at(0);
+	fixture.record("Pointer.Position", Axis2::new(1.0, 0.0));
+	fixture.pull(&mut game, pass);
+	fixture.at(400);
+	fixture.record("Pointer.Position", Axis2::new(0.0, 1.0));
+	fixture.pull(&mut game, pass);
+	fixture.at(500);
+	assert!(
+		repeats(&fixture.pull(&mut game, pass)).is_empty(),
+		"the change at 400 ms restarted the delay"
+	);
+	fixture.at(900);
+	assert_eq!(
+		repeats(&fixture.pull(&mut game, pass))[0].value,
+		Value::Vector2(Axis2::new(0.0, 1.0))
+	);
+}
+
+#[test]
+fn a_repeat_stays_with_the_sink_that_captured_the_press_and_stops_on_cancel() {
 	let mut fixture = Fixture::new();
 	let mut ui = fixture.sink();
 	let mut game = fixture.sink();
-	let list = ui.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat);
-	game.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat);
+	let list = ui.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat(Repeat::default()));
+	game.button("Keyboard.Down", TickPolicy::OnChangeAndRepeat(Repeat::default()));
 
+	fixture.at(0);
 	fixture.record("Keyboard.Down", true);
 	fixture.pull(&mut ui, handles(list));
 	fixture.pull(&mut game, pass);
 
-	fixture.repeat("Keyboard.Down");
-	assert_eq!(fixture.pull(&mut ui, handles(list)).len(), 1);
+	fixture.at(500);
+	assert_eq!(fixture.pull(&mut ui, pass).len(), 1);
 	assert!(fixture.pull(&mut game, pass).is_empty(), "the press's sink keeps its repeats");
+
+	ui.sink.cancel_seat(SeatHandle::stub());
+	fixture.at(1000);
+	assert!(fixture.pull(&mut ui, pass).is_empty(), "a cancelled action stops repeating");
 }
 
 #[test]
@@ -1275,7 +1402,8 @@ fn saved_bindings_read_back_as_the_same_document() {
 			"Move": ["Keyboard.Down", { "source": "Keyboard.W", "value": [0, 0, 1] }],
 			"Select": [{ "source": "Pointer.Position", "triggered_by": "Pointer.LeftButton", "on": "drag" }],
 			"Crouch": [{ "source": "Keyboard.Space", "on": "toggle" }],
-			"Look": [{ "source": "Pointer.Position", "dead_zone": [0.25, 0.75], "actuation": [0.75, 0.25], "curve": 2.0, "invert": ["y"] }]
+			"Look": [{ "source": "Pointer.Position", "dead_zone": [0.25, 0.75], "actuation": [0.75, 0.25], "curve": 2.0, "invert": ["y"] }],
+			"Jump": [{ "source": "Pointer.Position", "field": [90.0, 45.0] }, { "source": "Pointer.Position", "field": [270.0, 22.5, 10.0] }]
 		} }"#,
 	)
 	.unwrap();
@@ -1323,6 +1451,14 @@ fn bindings_documents_reject_unknown_members() {
 		(
 			r#"{ "actions": { "Move": [{ "source": "Gamepad.LeftStick", "invert": ["z"] }] } }"#,
 			"`invert`",
+		),
+		(
+			r#"{ "actions": { "Up": [{ "source": "Gamepad.LeftStick", "field": [90, 0] }] } }"#,
+			"`field`",
+		),
+		(
+			r#"{ "actions": { "Up": [{ "source": "Gamepad.LeftStick", "field": [90, 45, 45] }] } }"#,
+			"`field`",
 		),
 	] {
 		let error = Bindings::from_json(source).unwrap_err();
@@ -1784,4 +1920,120 @@ fn a_device_class_keeps_its_triggers_dead_zone_apart_from_its_sticks() {
 		gamepad(&mut fixture, &mut sink, device, "Gamepad.RightTrigger", Value::Float(0.15)),
 		[Value::Float(0.0)]
 	);
+}
+
+/// Creates four Boolean actions, each pressed by the left stick pointing into one 45 degree field with `margin`, in the
+/// order right, up, left, down.
+fn stick_directions(sink: &mut Sink, margin: f32) -> [Handle; 4] {
+	[0.0, 90.0, 180.0, 270.0].map(|center| {
+		let field = AngularField::new(center, 45.0).unwrap().margin(margin).unwrap();
+		sink.actions.create(Action::new(
+			"Direction",
+			&[ActionBindingDescription::new("Gamepad.LeftStick").mapped(ValueMapping::from(false).field(field))],
+			Types::Boolean,
+		))
+	})
+}
+
+/// Records the left stick at (`x`, `y`) and returns which of `directions` changed, and to what.
+fn point(
+	fixture: &mut Fixture,
+	sink: &mut Sink,
+	device: DeviceHandle,
+	directions: [Handle; 4],
+	x: f32,
+	y: f32,
+) -> Vec<(usize, bool)> {
+	fixture.collector.record(
+		SeatHandle::stub(),
+		device,
+		TriggerReference::Name("Gamepad.LeftStick"),
+		Circle::new(x, y).into(),
+		None,
+	);
+	fixture
+		.pull(sink, pass)
+		.into_iter()
+		.map(|action| {
+			let index = directions.iter().position(|handle| action.handle == Some(*handle)).unwrap();
+			(index, action.value == Value::Bool(true))
+		})
+		.collect()
+}
+
+#[test]
+fn four_angular_fields_turn_a_stick_into_four_directions() {
+	let mut fixture = Fixture::new();
+	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
+	let device = fixture.collector.create_device(&gamepad_class);
+	let mut sink = fixture.sink();
+	let directions = stick_directions(&mut sink, 0.0);
+	let (right, up, left, down) = (0, 1, 2, 3);
+
+	assert!(
+		point(&mut fixture, &mut sink, device, directions, 0.0, 0.5).is_empty(),
+		"short of the press point"
+	);
+	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.1, 0.9), [(up, true)]);
+	assert!(
+		point(&mut fixture, &mut sink, device, directions, 0.0, 1.0).is_empty(),
+		"a held field publishes only edges"
+	);
+	// Crossing into another field releases one and presses the other; the dominant axis decides.
+	assert_eq!(
+		point(&mut fixture, &mut sink, device, directions, -0.9, 0.3),
+		[(up, false), (left, true)]
+	);
+	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.0, 0.0), [(left, false)]);
+	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.2, -0.8), [(down, true)]);
+	assert_eq!(
+		point(&mut fixture, &mut sink, device, directions, 0.4, 0.0),
+		[(down, false)],
+		"below the release point"
+	);
+	// A value exactly on the border between two fields presses neither.
+	assert!(point(&mut fixture, &mut sink, device, directions, 0.7, 0.7).is_empty());
+	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.9, 0.0), [(right, true)]);
+}
+
+#[test]
+fn an_angular_margin_keeps_a_stick_on_a_border_from_switching_fields_back_and_forth() {
+	let mut fixture = Fixture::new();
+	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
+	let device = fixture.collector.create_device(&gamepad_class);
+	let mut sink = fixture.sink();
+	let directions = stick_directions(&mut sink, 10.0);
+	let (right, up) = (0, 1);
+	let at = |degrees: f32| (degrees.to_radians().cos(), degrees.to_radians().sin());
+
+	let mut turn = |degrees: f32| {
+		let (x, y) = at(degrees);
+		point(&mut fixture, &mut sink, device, directions, x, y)
+	};
+
+	// A released field presses only 10 degrees inside its 45 degree half-width.
+	assert!(turn(50.0).is_empty(), "40 degrees from up's center");
+	assert_eq!(turn(56.0), [(up, true)]);
+	// A pressed field holds to its border, then the stick crosses into right's margin, which presses neither.
+	assert!(turn(46.0).is_empty());
+	assert_eq!(turn(40.0), [(up, false)]);
+	assert!(turn(46.0).is_empty(), "wobbling back over the border doesn't press up again");
+	assert_eq!(turn(33.0), [(right, true)]);
+}
+
+#[test]
+fn an_angular_field_needs_a_half_width_up_to_180_and_a_margin_of_zero_or_more() {
+	assert_eq!(
+		AngularField::new(-90.0, 45.0).map(AngularField::bounds),
+		Ok((270.0, 45.0, 0.0))
+	);
+	assert!(AngularField::new(0.0, 180.0).is_ok());
+	for (center, half_width) in [(0.0, 0.0), (0.0, 181.0), (f32::NAN, 45.0), (0.0, f32::NAN)] {
+		assert!(AngularField::new(center, half_width).is_err(), "{center}, {half_width}");
+	}
+	let field = AngularField::new(0.0, 45.0).unwrap();
+	assert!(field.margin(44.0).is_ok());
+	for margin in [-1.0, 45.0, f32::NAN] {
+		assert!(field.margin(margin).is_err(), "{margin}");
+	}
 }

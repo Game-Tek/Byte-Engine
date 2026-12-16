@@ -7,6 +7,7 @@ pub mod action;
 pub(super) mod axis;
 pub(super) mod bindings;
 pub(super) mod gesture;
+pub mod repeat;
 pub(super) mod resolve;
 pub mod trigger;
 use super::ValueMapping;

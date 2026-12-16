@@ -317,6 +317,12 @@ impl wayland_client::Dispatch<wl_keyboard::WlKeyboard, ()> for AppData {
 					delay: Duration::from_millis(u64::try_from(delay).unwrap_or(0)),
 					rate: u32::try_from(rate).unwrap_or(0),
 				};
+				// Applications pace their own repeats, such as a held D-pad's, at the same settings.
+				this.preferences.key_repeat = Some(crate::platform::window::KeyboardRepeat {
+					delay: this.key_repeat.delay,
+					interval: (this.key_repeat.rate != 0).then(|| Duration::from_secs(1) / this.key_repeat.rate),
+				});
+				this.events.push_back(Event::App(AppEvents::Preferences(this.preferences)));
 			}
 			wl_keyboard::Event::Modifiers {
 				mods_depressed,

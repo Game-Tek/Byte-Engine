@@ -11,7 +11,13 @@ fn gamepad_analog_settings_keep_each_dead_zone_in_order_and_the_curve_above_zero
 			name,
 			&ConfigurationValue::Float(value),
 		)
-		.map(|(analog, _)| (analog.stick_dead_zone.bounds(), analog.trigger_dead_zone.bounds(), analog.curve))
+		.map(|(analog, _)| {
+			(
+				analog.stick_dead_zone.bounds(),
+				analog.trigger_dead_zone.bounds(),
+				analog.curve,
+			)
+		})
 	};
 	let narrow = GamepadAnalog {
 		stick_dead_zone: input::DeadZone::new(0.1, 0.5).unwrap(),
@@ -57,9 +63,18 @@ fn gamepad_actuation_settings_keep_the_release_point_below_the_press_point() {
 
 	assert_eq!(set(GamepadAnalog::DEFAULT, "actuation.press", 0.75), Ok((0.75, 0.45)));
 	assert_eq!(set(GamepadAnalog::DEFAULT, "actuation.release", 0.25), Ok((0.55, 0.25)));
-	assert!(set(GamepadAnalog::DEFAULT, "actuation.press", 0.4).is_err(), "a press point below the release one");
-	assert!(set(GamepadAnalog::DEFAULT, "actuation.release", 0.55).is_err(), "a release point at the press one");
-	assert!(set(GamepadAnalog::DEFAULT, "actuation.press", 1.5).is_err(), "a press point above 1");
+	assert!(
+		set(GamepadAnalog::DEFAULT, "actuation.press", 0.4).is_err(),
+		"a press point below the release one"
+	);
+	assert!(
+		set(GamepadAnalog::DEFAULT, "actuation.release", 0.55).is_err(),
+		"a release point at the press one"
+	);
+	assert!(
+		set(GamepadAnalog::DEFAULT, "actuation.press", 1.5).is_err(),
+		"a press point above 1"
+	);
 }
 
 #[test]

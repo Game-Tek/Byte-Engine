@@ -500,7 +500,11 @@ impl GraphicsApplication {
 		queue_startup_parameters(application.parameters(), &configuration, RENDER_PASS_CONFIGURATION);
 		queue_startup_parameters(application.parameters(), &configuration, DEBUG_VIEW_CONFIGURATION);
 		let ui_scale = configuration.register(UI_CONFIGURATION);
-		ui_scale.declare(crate::ui::geometry::scale::SETTINGS.iter().map(|setting| setting.parameter(1.0)));
+		ui_scale.declare(
+			crate::ui::geometry::scale::SETTINGS
+				.iter()
+				.map(|setting| setting.parameter(1.0)),
+		);
 		queue_startup_parameters(application.parameters(), &configuration, UI_CONFIGURATION);
 		let gamepad_analog = configuration.register(GAMEPAD_CONFIGURATION);
 		gamepad_analog.declare(
@@ -1040,7 +1044,11 @@ impl GraphicsApplication {
 	///
 	/// Every capture of every request is read from this one frame. Transports encode the readbacks on their own
 	/// threads, so encoding never delays the next frame.
-	fn render_frame(&mut self, requests: Vec<crate::inspector::screenshot::ScreenshotRequest>, time: crate::simulation::time::Time) -> u64 {
+	fn render_frame(
+		&mut self,
+		requests: Vec<crate::inspector::screenshot::ScreenshotRequest>,
+		time: crate::simulation::time::Time,
+	) -> u64 {
 		let _span = debug_span!("GraphicsApplication::render_frame").entered();
 		let captures = requests
 			.iter()
@@ -1692,10 +1700,7 @@ struct GamepadAnalog {
 impl GamepadAnalog {
 	/// Sticks rest at zero inside 0.15, triggers keep their whole travel, and the response is straight.
 	const DEFAULT: Self = Self {
-		stick_dead_zone: input::DeadZone {
-			inner: 0.15,
-			outer: 1.0,
-		},
+		stick_dead_zone: input::DeadZone { inner: 0.15, outer: 1.0 },
 		trigger_dead_zone: input::DeadZone::OFF,
 		curve: 1.0,
 		actuation: input::Actuation::DEFAULT,
@@ -1713,7 +1718,10 @@ const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 		value: |analog| crate::configuration::Read::Number(f64::from(analog.stick_dead_zone.bounds().0)),
 		apply: |analog, read| {
 			let stick_dead_zone = dead_zone_inner(analog.stick_dead_zone, read.number(), "stick-dead-zone")?;
-			Ok(GamepadAnalog { stick_dead_zone, ..analog })
+			Ok(GamepadAnalog {
+				stick_dead_zone,
+				..analog
+			})
 		},
 	},
 	crate::configuration::Setting {
@@ -1722,7 +1730,10 @@ const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 		value: |analog| crate::configuration::Read::Number(f64::from(analog.stick_dead_zone.bounds().1)),
 		apply: |analog, read| {
 			let stick_dead_zone = dead_zone_outer(analog.stick_dead_zone, read.number(), "stick-dead-zone")?;
-			Ok(GamepadAnalog { stick_dead_zone, ..analog })
+			Ok(GamepadAnalog {
+				stick_dead_zone,
+				..analog
+			})
 		},
 	},
 	crate::configuration::Setting {
@@ -1985,14 +1996,15 @@ use super::{Parameter, application::BaseApplication};
 use crate::{
 	audio::generator::Generator,
 	configuration::{Configuration, resolve_application_path},
+	core::metrics::TickClock,
 	core::{
 		EntityHandle,
-		messaging::channel::{Channel, DefaultChannel},
+		execution::thread::Thread,
 		factory::{CreateMessage, Creator, Factory},
+		messaging::channel::{Channel, DefaultChannel},
 		messaging::listener::{DefaultListener, Listener},
 		messaging::message::DeleteMessage,
 		messaging::message_bus::{MessageBus, MessageScope},
-		execution::thread::Thread,
 	},
 	input::Action,
 	inspector::{
@@ -2000,17 +2012,16 @@ use crate::{
 		DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, DefaultInspector, POINT_LIGHT_UPDATE_MESSAGE_TYPE,
 		TRANSFORMATION_UPDATE_MESSAGE_TYPE, http::HttpInspectorServer,
 	},
-	core::metrics::TickClock,
 	rendering::{
 		pipelines::{
 			simple::SimplePipelineManager,
 			visibility::{RENDER_PARAMETERS, VisibilityPipelineManager, VisibilityPipelineSettings},
 		},
 		render_passes::{
-			camera_effects::bloom::{Bloom, BloomPassSettings},
-			tone_mapping::lut::{LutGrading, LutWorkflow},
-			sky::{AtmosphereSky, AtmosphereSkyRenderPassSettings},
 			anti_aliasing::smaa::Smaa,
+			camera_effects::bloom::{Bloom, BloomPassSettings},
+			sky::{AtmosphereSky, AtmosphereSkyRenderPassSettings},
+			tone_mapping::lut::{LutGrading, LutWorkflow},
 		},
 	},
 	simulation::space::transform::TransformationUpdate,

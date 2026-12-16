@@ -365,9 +365,14 @@ impl GraphicsApplication {
 	/// [`GraphicsApplication::setup_lens_flare_render_pass`], [`GraphicsApplication::setup_bloom_render_pass`], and tone mapping, so light glows over the blurred
 	/// image. Later passes consume its remapped `main` output. Use `render.pass.motion-blur` to enable or bypass it at
 	/// runtime, and `render.motion-blur.taps` to change the most taps per pixel; both also take a startup parameter.
-	pub fn setup_motion_blur_render_pass(&mut self, settings: rendering::render_passes::camera_effects::motion_blur::MotionBlurPassSettings) {
-		let motion_blur =
-			rendering::render_passes::camera_effects::motion_blur::MotionBlur::new(settings, self.configure("render.motion-blur."));
+	pub fn setup_motion_blur_render_pass(
+		&mut self,
+		settings: rendering::render_passes::camera_effects::motion_blur::MotionBlurPassSettings,
+	) {
+		let motion_blur = rendering::render_passes::camera_effects::motion_blur::MotionBlur::new(
+			settings,
+			self.configure("render.motion-blur."),
+		);
 		self.renderer.add_render_pass(motion_blur, rendering::SinkScope::All);
 	}
 
@@ -378,7 +383,10 @@ impl GraphicsApplication {
 	/// [`GraphicsApplication::setup_bloom_render_pass`] and tone mapping, so the ghosts glow with the rest of the scene.
 	/// Later passes consume its remapped `main` output. Use `render.pass.lens-flare` to enable or
 	/// bypass it at runtime.
-	pub fn setup_lens_flare_render_pass(&mut self, settings: rendering::render_passes::camera_effects::lens_flare::LensFlarePassSettings) {
+	pub fn setup_lens_flare_render_pass(
+		&mut self,
+		settings: rendering::render_passes::camera_effects::lens_flare::LensFlarePassSettings,
+	) {
 		self.renderer.add_render_pass(
 			rendering::render_passes::camera_effects::lens_flare::LensFlare { settings },
 			rendering::SinkScope::All,
@@ -391,11 +399,13 @@ impl GraphicsApplication {
 	/// size, and how it follows brightness. Call it after tone mapping, color grading, and [`GraphicsApplication::setup_smaa_render_pass`], so
 	/// none of them smooths the grain away, and before [`GraphicsApplication::setup_ui_render_pass`], so the UI stays clean. Use
 	/// `render.pass.film-grain` to enable or bypass it at runtime.
-	pub fn setup_film_grain_render_pass(&mut self, settings: rendering::render_passes::camera_effects::film_grain::FilmGrainPassSettings) {
+	pub fn setup_film_grain_render_pass(
+		&mut self,
+		settings: rendering::render_passes::camera_effects::film_grain::FilmGrainPassSettings,
+	) {
 		use rendering::render_passes::camera_effects::film_grain::{FilmGrain, FilmGrainPass};
 
-		self.renderer
-			.add_pixel_step(FilmGrainPass::PIPELINE, FilmGrain { settings });
+		self.renderer.add_pixel_step(FilmGrainPass::PIPELINE, FilmGrain { settings });
 	}
 
 	/// Installs exposure, white balance, tone curve, split tone, and saturation correction for every render sink.
@@ -459,7 +469,10 @@ impl GraphicsApplication {
 	/// [`crate::rendering::render_passes::tone_mapping::lut::PreparedLut::load`] on application-owned asynchronous work before calling
 	/// this setup function. Call this after scene-linear effects, in place of a tone mapper. Later passes consume its
 	/// remapped `main` output.
-	pub fn setup_baked_color_grading_render_pass(&mut self, lut: crate::rendering::render_passes::tone_mapping::lut::PreparedLut) {
+	pub fn setup_baked_color_grading_render_pass(
+		&mut self,
+		lut: crate::rendering::render_passes::tone_mapping::lut::PreparedLut,
+	) {
 		// A baked table has no partial strength: its input and output are in different encodings.
 		let settings = crate::rendering::render_passes::tone_mapping::lut::LutPassSettings { strength: 1.0 };
 		self.setup_lut_workflow_render_pass(lut, LutWorkflow::Baked, settings);

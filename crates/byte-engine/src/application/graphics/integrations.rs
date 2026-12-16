@@ -21,8 +21,8 @@ use utils::RGBA;
 use super::GraphicsApplication;
 #[cfg(feature = "dmx")]
 use crate::core::{
-	messaging::listener::{DefaultListener, Listener as _},
 	execution::thread::{Events, Thread},
+	messaging::listener::{DefaultListener, Listener as _},
 };
 use crate::input;
 

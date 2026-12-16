@@ -100,12 +100,11 @@ impl GraphicsApplication {
 
 			// The resource manager's host thread builds the asset manager over the store it keeps, so the manager that is
 			// already shared starts baking without anyone handing the store over.
-			self.resource_manager
-				.install_assets(sources, move |asset_manager| {
-					asset_manager.set_excluded_assets(excluded);
-					configure(asset_manager, &parameters);
-					asset_manager.set_bake_reporter(reporter);
-				});
+			self.resource_manager.install_assets(sources, move |asset_manager| {
+				asset_manager.set_excluded_assets(excluded);
+				configure(asset_manager, &parameters);
+				asset_manager.set_bake_reporter(reporter);
+			});
 		}
 	}
 
@@ -370,7 +369,8 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 	asset_manager.add_asset_handler(crate::animation::matching::MotionDatabaseAssetHandler);
 	// Debug builds draw thumbnails of images, materials, and meshes for tools; release bakes never store them.
 	#[cfg(debug_assertions)]
-	asset_manager.add_asset_handler(resource_management::asset::handler::implementations::thumbnail::ThumbnailAssetHandler::default());
+	asset_manager
+		.add_asset_handler(resource_management::asset::handler::implementations::thumbnail::ThumbnailAssetHandler::default());
 	// Only a project that builds baked GI in traces lightmaps, which needs a GPU that traces rays.
 	if features.baked_gi {
 		asset_manager.add_asset_handler(crate::gameplay::level::lightmap::LightmapAssetHandler);
@@ -398,27 +398,27 @@ use resource_management::{
 	asset::{
 		handler::implementations::{
 			audio::audio_graph::AudioGraphAssetHandler,
-			shaders::bema::{BEMAAssetHandler, WORLD_DOMAIN, shader_variants_resources},
-			shaders::besl::BESLShaderAssetHandler,
+			audio::ogg::OGGAssetHandler,
+			audio::wav::WAVAssetHandler,
 			environment::EnvironmentMapAssetHandler,
-			images::exr::EXRAssetHandler,
-			models::fbx::FBXAssetHandler,
-			images::flipbook::{FlipbookAssetHandler, VideoFlipbookAssetHandler},
 			font::FontAssetHandler,
-			shaders::fusion::FusionAssetHandler,
-			models::gltf::GLTFAssetHandler,
+			images::exr::EXRAssetHandler,
+			images::flipbook::{FlipbookAssetHandler, VideoFlipbookAssetHandler},
 			images::ies::IESAssetHandler,
 			images::image::ImageAssetHandler,
-			models::level::LevelAssetHandler,
 			images::lut::LUTAssetHandler,
-			audio::ogg::OGGAssetHandler,
-			shaders::particles::ParticleSystemAssetHandler,
-			shaders::pipeline::PipelineAssetHandler,
-			models::prefab::PrefabAssetHandler,
 			images::svg::SvgAssetHandler,
+			models::fbx::FBXAssetHandler,
+			models::gltf::GLTFAssetHandler,
+			models::level::LevelAssetHandler,
+			models::prefab::PrefabAssetHandler,
 			models::terrain::TerrainAssetHandler,
 			sequence::{SequenceAssetHandler, SetupAssetHandler},
-			audio::wav::WAVAssetHandler,
+			shaders::bema::{BEMAAssetHandler, WORLD_DOMAIN, shader_variants_resources},
+			shaders::besl::BESLShaderAssetHandler,
+			shaders::fusion::FusionAssetHandler,
+			shaders::particles::ParticleSystemAssetHandler,
+			shaders::pipeline::PipelineAssetHandler,
 		},
 		manager::AssetManager,
 	},
@@ -474,12 +474,18 @@ fn sample_pool_config(parameter: &resource_management::parameters::Parameter) ->
 
 /// Returns the layout the `audio.speakers` parameter asks for, or `None` to follow the device: for `auto`, and for an
 /// unknown value, which the log reports.
-fn speaker_layout(parameter: &resource_management::parameters::Parameter) -> Option<ahi::audio_hardware_interface::ChannelLayout> {
+fn speaker_layout(
+	parameter: &resource_management::parameters::Parameter,
+) -> Option<ahi::audio_hardware_interface::ChannelLayout> {
 	if parameter.value() == "auto" {
 		return None;
 	}
 	parameter
 		.parse()
-		.inspect_err(|error| log::warn!("{error} Audio follows the device's speakers instead. Set `audio.speakers` to `auto`, `mono`, `stereo`, or `5.1`."))
+		.inspect_err(|error| {
+			log::warn!(
+				"{error} Audio follows the device's speakers instead. Set `audio.speakers` to `auto`, `mono`, `stereo`, or `5.1`."
+			)
+		})
 		.ok()
 }

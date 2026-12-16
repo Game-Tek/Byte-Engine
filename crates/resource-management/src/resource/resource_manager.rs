@@ -420,7 +420,8 @@ impl ResourceManager {
 	///
 	/// With `refreshes`, a request answers as soon as the store holds a record of the resource. The resource is made
 	/// current in the background, and a [`ResourceUpdate`] names it once a newer record is stored. A resource the store
-	/// doesn't hold yet, or whose stored record no longer solves, still waits for its bake. Without `refreshes`, or
+	/// doesn't hold yet, whose stored record no longer solves, or that was baked under a setting whose value changed
+	/// since, still waits for its bake. Without `refreshes`, or
 	/// without asset management, the requests are the same as [`Self::request`]'s.
 	///
 	/// See [debug asset loading](/docs/use/resources/debug-loading#keep-running-while-assets-bake) for when a system
@@ -715,7 +716,8 @@ pub(crate) async fn serve(
 /// Reads `id` for a request, after `workers` made it current, and tracks it for hot reload.
 ///
 /// With `refresh`, a stored record answers at once and `workers` make it current in the background; the hot-reload
-/// check publishes it when the bake stores a newer record than the one answered here.
+/// check publishes it when the bake stores a newer record than the one answered here. A record baked under settings
+/// the application no longer runs with waits for its bake instead.
 #[cfg_attr(not(debug_assertions), expect(unused_variables))]
 async fn request_resource(
 	reads: &dyn DynReadStorageBackend,
@@ -729,8 +731,12 @@ async fn request_resource(
 			.await
 			.ok_or_else(|| RequestError::Missing { id: id.to_owned() });
 	};
+	// A record baked under settings the application no longer runs with may not work with it, so it waits for its bake.
 	#[cfg(debug_assertions)]
-	if refresh && let Some((stored, reader)) = reads.read(ResourceId::new(id)).await {
+	if refresh
+		&& let Some((stored, reader)) = reads.read(ResourceId::new(id)).await
+		&& workers.manager().baked_under_current_settings(id)
+	{
 		// Tracking records the version the requester now holds, so the check below publishes any newer one.
 		workers.manager().track_resource(stored.id(), stored.baked_at());
 		workers.refresh(id);
@@ -957,6 +963,44 @@ mod debug_tests {
 				)
 				.await
 				.map(drop)
+		}
+	}
+
+	/// The `TransformedPipelineHandler` struct bakes `pipeline.test` from `shader.test`, whose bytes are the
+	/// `transform` setting, as the renderer's pipelines are baked from shaders its program transform adapted.
+	#[derive(Default)]
+	struct TransformedPipelineHandler {
+		pipelines: AtomicUsize,
+		shaders: AtomicUsize,
+	}
+
+	impl AssetHandler for TransformedPipelineHandler {
+		fn can_handle(&self, extension: &str) -> bool {
+			extension == "test"
+		}
+
+		async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
+			let bytes = if id.as_ref() == "pipeline.test" {
+				self.pipelines.fetch_add(1, Ordering::SeqCst);
+				context.bake_dependency::<Shader>("shader.test").await?;
+				Vec::new()
+			} else {
+				self.shaders.fetch_add(1, Ordering::SeqCst);
+				context.setting("transform").to_le_bytes().to_vec()
+			};
+			let shader = Shader {
+				id: id.to_string(),
+				stage: ShaderTypes::Compute,
+				interface: ShaderInterface {
+					varyings: Vec::new(),
+					workgroup_size: None,
+					sets: Vec::new(),
+					ray_payload: None,
+					tile: None,
+				},
+				artifact: ShaderArtifact::Spirv,
+			};
+			context.store(ProcessedAsset::new(id, shader), &bytes).await.map(drop)
 		}
 	}
 
@@ -1239,6 +1283,47 @@ mod debug_tests {
 				.load(Ordering::SeqCst))
 			.await,
 			2
+		);
+	}
+
+	/// A setting describes how the application runs, so a pipeline whose shader was adapted under another value may
+	/// not work with the renderer that requests it. A refreshing request for it waits for the pipeline to be baked
+	/// again from the re-baked shader, instead of answering with the stored pipeline.
+	#[r#async::test]
+	async fn refreshing_requests_wait_for_a_resource_baked_under_a_changed_setting() {
+		let manager = |storage: (_, _), transform: u64| {
+			let mut manager = AssetManager::from_boxed(storage.0, storage.1);
+			manager.add_asset_handler(TransformedPipelineHandler::default());
+			manager.declare_setting("transform", transform);
+			manager
+		};
+		let sources = AssetTestStorageBackend::new();
+		sources.add_file("pipeline.test", b"");
+		sources.add_file("shader.test", b"");
+
+		let first = manager((Box::new(sources), Box::new(MemoryStorageBackend::new())), 1);
+		first.bake_if_stale("pipeline.test").await.unwrap();
+
+		let next = manager(first.into_storage(), 2);
+		let (served, pipelines) = next.with_workers(async |workers| {
+			let (served, _) = super::request_resource(next.resource_storage(), Some(workers), "pipeline.test", true)
+				.await
+				.unwrap();
+			// Counted before the workers finish whatever the request left running in the background.
+			let handler = next.handler_as::<TransformedPipelineHandler>();
+			(served, handler.pipelines.load(Ordering::SeqCst))
+		});
+
+		assert_eq!(pipelines, 1, "the request should wait for the pipeline's bake");
+		let (stored, _) = next.resource_storage().read(ResourceId::new("pipeline.test")).await.unwrap();
+		assert_eq!(
+			served.baked_at(),
+			stored.baked_at(),
+			"the request should answer with the fresh pipeline"
+		);
+		assert_eq!(
+			next.handler_as::<TransformedPipelineHandler>().shaders.load(Ordering::SeqCst),
+			1
 		);
 	}
 

@@ -639,7 +639,7 @@ async fn stale_sources_names_only_the_changed_and_removed_sources() {
 
 /// The `ScriptedAssetHandler` struct bakes `.script` sources whose lines say what the bake does, so a test builds
 /// any bake graph from source files: `dep <id>` bakes a dependency, `try <id>` bakes one and carries on when it
-/// fails, `link <id>` links a resource, `setting <name>` reads a setting, `query` gathers every stored
+/// fails, `link <id>` links a resource, `setting <name>` stores a setting's fingerprint, `query` gathers every stored
 /// `TestVariant`, `list <pattern>` lists sources, `load <id>` reads a stored resource through the bake's resource
 /// manager, `out <fragment>` stores another resource, `variant` stores the requested resource as a `TestVariant`,
 /// `payload <text>` sets the stored bytes, `wait <milliseconds>` sleeps, and `fail` fails the bake. A line that
@@ -695,7 +695,8 @@ impl AssetHandler for ScriptedAssetHandler {
 					context.link(argument);
 				}
 				"setting" => {
-					context.setting(argument);
+					// The setting shapes the stored bytes, as a shader transform shapes the program it compiles.
+					payload.push_str(&context.setting(argument).to_string());
 				}
 				"query" => {
 					let ids = context
@@ -952,6 +953,28 @@ async fn a_changed_setting_rebakes_only_the_resources_that_read_it() {
 	assert_eq!(run(1).await, (1, 1));
 	assert_eq!(run(1).await, (0, 0), "the same setting should leave both current");
 	assert_eq!(run(2).await, (1, 0), "only the reader should bake again");
+}
+
+/// A dependency whose setting changed may already be re-baking in the background, as a hot-reload check does, when a
+/// root request checks what is baked from it. The request waits for that re-bake and finds its parent stale, instead of
+/// reading the dependency the store still holds and finding the parent current.
+#[cfg(debug_assertions)]
+#[r#async::test]
+async fn a_root_request_waits_for_a_background_rebake_of_a_dependency_whose_setting_changed() {
+	let first = Scripted::configured(|manager| manager.declare_setting("transform", 1));
+	first.sources().add_file("pipeline.script", b"dep shader.script");
+	// Slow enough that the background re-bake still runs when the root request checks the pipeline.
+	first.sources().add_file("shader.script", b"setting transform\nwait 300");
+	first.manager.bake_if_stale("pipeline.script").await.unwrap();
+
+	let next = first.next(|manager| manager.declare_setting("transform", 2));
+	next.manager.with_workers(async |workers| {
+		workers.refresh("shader.script");
+		workers.bake_if_stale("pipeline.script").await.unwrap();
+	});
+
+	assert_eq!(next.bakes("shader.script"), 1, "the changed setting re-bakes the shader once");
+	assert_eq!(next.bakes("pipeline.script"), 1, "the pipeline is baked from the re-baked shader");
 }
 
 #[r#async::test]

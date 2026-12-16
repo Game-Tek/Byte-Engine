@@ -94,7 +94,9 @@ render-target or depth-stencil view of the range.
 
 A change to the updates must keep:
 
-- Cascades 0 and 1 of every sun drawing every frame, ahead of the budget.
+- Reserve cascades 0 and 1 of every sun only when the whole set fits.
+  Otherwise all cascades compete for updates. Even a new map must wait
+  until the budget and carried credit cover its cost.
 - A map's drawn view and its layer moving together: a map sampled with a view
   other than the one it was drawn with shows shadows in the wrong place.
 - Only the drawn layers cleared in a run's render pass.
@@ -102,6 +104,19 @@ A change to the updates must keep:
   VM test `cascades_that_do_not_draw_keep_their_drawn_view_in_the_besl_vm`
   checks the shader's side, and the `shadow_updates` tests the scheduler and
   states.
+
+### Diagnose missed shadow updates
+
+Debug builds warn when a skipped map shows sustained evidence of visible
+error. Compare the reported light and layer with the scene before raising
+the budget. The check samples a few joint positions and mesh centers in the
+first sink. It can miss an unsampled caster or flag motion hidden by another
+object. The estimate does not measure shadow edges on the GPU.
+
+A map that has never drawn gets one nominal update round to initialize if
+it can earn credit. The warning then uses projected light coverage and a
+visible sample in its frustum. For a cached map, the warning uses the motion
+of a sample since the last draw, projected through the current camera.
 
 ## Shadow views draw coarser detail levels
 

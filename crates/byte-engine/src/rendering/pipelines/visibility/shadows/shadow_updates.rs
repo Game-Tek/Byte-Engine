@@ -6,6 +6,11 @@
 //! draw. Next, write the views it keeps into the views buffer and draw the returned [`ShadowDraw`]s with
 //! [`super::super::render_pass::ShadowMaps::prepare`].
 
+#[cfg(debug_assertions)]
+mod diagnostics;
+#[cfg(debug_assertions)]
+pub(crate) use diagnostics::Probes;
+
 use smallvec::SmallVec;
 
 use super::super::layout::{
@@ -17,8 +22,8 @@ use super::shadow_selection::{
 	LightShadow, LocalShadowKind, ShadowLayout, ShadowLightSelection, ShadowSlot, slot_of, sun_cascade_view,
 };
 
-/// The cascades of every shadowed sun that draw every frame, counted against the budget first.
-pub(crate) const ALWAYS_DRAWN_CASCADES: usize = 2;
+/// Near cascades reserved first when the frame budget covers the full set.
+pub(crate) const RESERVED_CASCADES: usize = 2;
 /// The texels a frame draws unless the application sets `render.shadow-maps.update-texels`: two and a half cascades of
 /// one sun at 2,048 texels per side. Cascades 0 and 1 take two of them every frame, so cascades 2 and 3 share the half
 /// that's left: one of them draws every other frame, and each one every fourth frame.
@@ -28,14 +33,14 @@ pub(crate) const ALWAYS_DRAWN_CASCADES: usize = 2;
 /// fourth frame took 13 % to 19 % off the frame. A still scene under a still camera looks the same, since a map that
 /// doesn't draw keeps what it holds; a moving caster's shadow in a far cascade follows it four times less often.
 pub(crate) const DEFAULT_SHADOW_UPDATE_TEXELS: u64 = 10_485_760;
-/// The most maps that compete for one frame's budget: two cascades per sun, every cone map, and every point cube face.
-pub(crate) const MAX_UPDATE_CANDIDATES: usize = (SHADOW_CASCADE_COUNT - ALWAYS_DRAWN_CASCADES) * MAX_DIRECTIONAL_SHADOW_COUNT
+/// The most maps that compete for one frame's budget: all cascades per sun, every cone map, and every point cube face.
+pub(crate) const MAX_UPDATE_CANDIDATES: usize = SHADOW_CASCADE_COUNT * MAX_DIRECTIONAL_SHADOW_COUNT
 	+ MAX_CONE_SHADOW_COUNT
 	+ MAX_POINT_SHADOW_COUNT * POINT_SHADOW_FACE_COUNT;
 /// The inline capacity of a frame's candidates and draws: the smallest size `SmallVec` supports that holds every
 /// cascade, cone map, and point cube face.
 const SHADOW_MAPS_INLINE: usize = 128;
-const _: () = assert!(MAX_UPDATE_CANDIDATES + ALWAYS_DRAWN_CASCADES * MAX_DIRECTIONAL_SHADOW_COUNT <= SHADOW_MAPS_INLINE);
+const _: () = assert!(MAX_UPDATE_CANDIDATES <= SHADOW_MAPS_INLINE);
 
 /// The `UpdateTier` enum ranks a map's need to draw before its age and importance do. Earlier tiers draw first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,17 +64,14 @@ pub(crate) struct UpdateCandidate {
 	pub(crate) texels: u64,
 }
 
-/// Returns, one entry per candidate, whether it draws this frame within `budget` texels.
+/// Returns which candidates draw and the unspent texels available for carryover.
 ///
 /// Candidates are taken by tier, then by age times importance, highest first; equal ones keep their order. Each one
-/// draws while its texels fit what's left of the budget, and one that doesn't fit is skipped. When none fits, the first
-/// draws anyway if it has never been drawn, or if `budget_grows` is false: no later frame would have more to spend on
-/// it, so only drawing past the budget gets every map drawn eventually.
-pub(crate) fn schedule_updates(
+/// draws only if it fits. No candidate can borrow from future frames.
+fn schedule_updates(
 	candidates: &[UpdateCandidate],
 	budget: u64,
-	budget_grows: bool,
-) -> SmallVec<[bool; SHADOW_MAPS_INLINE]> {
+) -> (SmallVec<[bool; SHADOW_MAPS_INLINE]>, u64) {
 	let mut drawn = SmallVec::from_elem(false, candidates.len());
 	let priority = |candidate: &UpdateCandidate| candidate.age as f32 * candidate.importance;
 	let mut order = (0..candidates.len()).collect::<SmallVec<[usize; SHADOW_MAPS_INLINE]>>();
@@ -85,13 +87,7 @@ pub(crate) fn schedule_updates(
 			drawn[index] = true;
 		}
 	}
-	if let Some(&first) = order.first()
-		&& !drawn.contains(&true)
-		&& (!budget_grows || candidates[first].tier == UpdateTier::NotDrawn)
-	{
-		drawn[first] = true;
-	}
-	drawn
+	(drawn, remaining)
 }
 
 /// The `ShadowImage` enum names the image one shadow map lives in.
@@ -119,6 +115,8 @@ pub(crate) type ShadowDraws = SmallVec<[ShadowDraw; SHADOW_MAPS_INLINE]>;
 /// [`ShadowLightSelection`] it was made for.
 #[derive(Default)]
 pub(crate) struct ShadowViews {
+	#[cfg(debug_assertions)]
+	pub(crate) probes: Probes,
 	/// Each shadowed sun's cascades as the CPU fitted them, by sun slot.
 	pub(crate) cascades: SmallVec<[[ShaderViewData; SHADOW_CASCADE_COUNT]; MAX_DIRECTIONAL_SHADOW_COUNT]>,
 	pub(crate) cones: SmallVec<[ShaderViewData; MAX_CONE_SHADOW_COUNT]>,
@@ -147,6 +145,8 @@ pub(crate) fn drawn_cascade_view(drawn: &ShaderViewData, far: f32) -> ShaderView
 /// The `MapState` struct is what one map was last drawn with.
 #[derive(Clone, Copy, Default)]
 struct MapState {
+	#[cfg(debug_assertions)]
+	history: diagnostics::History,
 	/// The view the map was drawn from, or `None` when it holds nothing.
 	drawn: Option<ShaderViewData>,
 	/// Frames since the map was drawn, or since it was placed when it was never drawn.
@@ -259,6 +259,8 @@ impl Unit {
 /// the frame records the draws, so a frame that doesn't record leaves every map as it was.
 #[derive(Clone, Default)]
 pub(crate) struct ShadowMapStates {
+	#[cfg(debug_assertions)]
+	warning: diagnostics::Warning,
 	suns: [SunState; MAX_DIRECTIONAL_SHADOW_COUNT],
 	/// The cones of the last selection, in its order.
 	cones: SmallVec<[(ShadowSlot, MapState); MAX_CONE_SHADOW_COUNT]>,
@@ -304,12 +306,19 @@ impl ShadowMapStates {
 			cascade_suns <= layout.suns,
 			"The shadow images hold fewer suns than the selection."
 		);
+		// When the reservation itself cannot fit, rotate all cascades instead of overspending
+		// or permanently favoring the first sun.
+		let reserved = if cascade_texels * (cascade_suns * RESERVED_CASCADES) as u64 <= budget {
+			RESERVED_CASCADES
+		} else {
+			0
+		};
 		let always_drawn = (0..cascade_suns)
-			.flat_map(|slot| (0..ALWAYS_DRAWN_CASCADES).map(move |index| cascade(slot, index)))
+			.flat_map(|slot| (0..reserved).map(move |index| cascade(slot, index)))
 			.collect::<SmallVec<[Unit; SHADOW_MAPS_INLINE]>>();
 		// Every competing map with its importance and texels.
 		let competing = (0..cascade_suns)
-			.flat_map(|slot| (ALWAYS_DRAWN_CASCADES..SHADOW_CASCADE_COUNT).map(move |index| cascade(slot, index)))
+			.flat_map(|slot| (reserved..SHADOW_CASCADE_COUNT).map(move |index| cascade(slot, index)))
 			.map(|unit| (unit, sink_pixels, cascade_texels))
 			.chain(
 				selection
@@ -330,21 +339,22 @@ impl ShadowMapStates {
 		let always_drawn_texels = cascade_texels * always_drawn.len() as u64;
 		let frame_share = budget.saturating_sub(always_drawn_texels);
 		let available = frame_share.saturating_add(self.carried_texels);
-		let drawn = schedule_updates(&candidates, available, frame_share > 0);
-		// A candidate drawn past the budget spends everything, so nothing carries over from that frame.
-		let spent = candidates
-			.iter()
-			.zip(&drawn)
-			.filter(|(_, drawn)| **drawn)
-			.map(|(candidate, _)| candidate.texels)
-			.sum::<u64>();
+		let (drawn, remaining) = schedule_updates(&candidates, available);
 		let largest = candidates.iter().map(|candidate| candidate.texels).max().unwrap_or(0);
-		self.carried_texels = available.saturating_sub(spent).min(largest);
+		self.carried_texels = remaining.min(largest);
+
+		#[cfg(debug_assertions)]
+		self.check_starvation(selection, views, &competing, &drawn, frame_share);
 
 		let mut draws = ShadowDraws::new();
 		let competing = competing.iter().map(|(unit, ..)| *unit).zip(drawn);
 		for (unit, drawn) in always_drawn.iter().map(|unit| (*unit, true)).chain(competing) {
-			self.state_mut(unit).commit(unit.view(views), drawn);
+			let state = self.state_mut(unit);
+			#[cfg(debug_assertions)]
+			if drawn {
+				state.history.capture(&views.probes);
+			}
+			state.commit(unit.view(views), drawn);
 			if drawn {
 				draws.push(unit.draw(selection));
 			}
@@ -470,7 +480,7 @@ mod tests {
 	}
 
 	fn schedule(candidates: &[UpdateCandidate], budget: u64) -> Vec<bool> {
-		schedule_updates(candidates, budget, false).to_vec()
+		schedule_updates(candidates, budget).0.to_vec()
 	}
 
 	use crate::rendering::lighting::lights::{ConeLight, LightColor, PhotometricIntensity};
@@ -540,6 +550,8 @@ mod tests {
 
 	fn views(cones: &[f32], suns: usize) -> ShadowViews {
 		ShadowViews {
+			#[cfg(debug_assertions)]
+			probes: Default::default(),
 			cascades: (0..suns)
 				.map(|_| std::array::from_fn(|cascade| view(100.0 + cascade as f32)))
 				.collect(),
@@ -609,8 +621,7 @@ mod tests {
 		);
 	}
 
-	/// Draws two maps of size class `size_class`, then updates with `next` and no budget, so only its first candidate
-	/// draws. Returns how many of `next`'s maps hold a drawn view.
+	/// Draws two maps of size class `size_class`, then updates with `next` and no budget. Returns how many of `next`'s maps hold a drawn view.
 	fn drawn_after(next: &ShadowLightSelection<'_>, size_class: usize) -> usize {
 		let (light, transform) = (cone(), Transform::default());
 		let first = selection(&light, &transform, 2, size_class, 0);
@@ -634,13 +645,13 @@ mod tests {
 		);
 		assert_eq!(
 			drawn_after(&selection(&light, &transform, 2, 1, 0), 0),
-			1,
-			"Maps in a new size class start over, so only the one that drew holds a view."
+			0,
+			"Maps in a new size class start over."
 		);
 		assert_eq!(
 			drawn_after(&selection(&light, &transform, 3, 0, 0), 0),
-			1,
-			"The image grew to three layers, so every map in it starts over and only the one that drew holds a view."
+			0,
+			"The image grew to three layers, so every map in it starts over."
 		);
 	}
 
@@ -685,8 +696,19 @@ mod tests {
 			.collect::<Vec<_>>();
 
 		assert_eq!(cascades[..2], [0, 1]);
-		// Nothing is left, so only the first candidate draws past the budget: one cascade or the cone.
-		assert_eq!(draws.len(), 3);
+		assert_eq!(draws.len(), 2);
+	}
+
+	#[test]
+	fn an_unaffordable_near_set_shares_the_budget_without_overdrawing() {
+		let (light, transform) = (cone(), Transform::default());
+		let selection = selection(&light, &transform, 0, 0, 1);
+		let mut states = ShadowMapStates::default();
+		for layer in 0..4 {
+			let draws = states.update(&selection, layout_of(&selection), &views(&[], 1), 1.0, 64, 64 * 64);
+			assert_eq!(draws.len(), 1);
+			assert_eq!(draws[0].layer, layer);
+		}
 	}
 
 	#[test]
@@ -716,21 +738,13 @@ mod tests {
 			)));
 		}
 
-		// Neither far cascade holds a map at first, so each draws at once; from then on one draws every other frame,
-		// and each every fourth.
-		assert_eq!(frames[..2], [vec![2], vec![3]]);
-		let steady = &frames[2..];
-		assert!(
-			steady.iter().step_by(2).all(Vec::is_empty) && steady.iter().skip(1).step_by(2).all(|far| far.len() == 1),
-			"The half cascade left each frame should add up to one far cascade every other frame: {steady:?}"
-		);
-		let drawn_once_each = steady.iter().skip(1).step_by(2).flatten().copied().collect::<Vec<_>>();
-		assert_eq!(drawn_once_each, [2, 3, 2, 3]);
+		// Even the first draw must wait for enough credit.
+		assert_eq!(frames, [vec![], vec![2], vec![], vec![3], vec![], vec![2], vec![], vec![3], vec![], vec![2]]);
 	}
 
 	/// Verifies the update order: earlier tiers draw before older or more important maps, age times importance orders the
-	/// maps within a tier, a map that does not fit is skipped while smaller ones after it still draw, and the first map
-	/// draws when nothing fits. A drawn map waits for a growing budget, but a new map draws at once.
+	/// maps within a tier, a map that does not fit is skipped while smaller ones after it still draw, and nothing draws
+	/// when no map fits.
 	#[test]
 	fn maps_draw_by_tier_then_age_times_importance_within_the_budget() {
 		use UpdateTier::{Current, NotDrawn, ViewChanged};
@@ -771,7 +785,7 @@ mod tests {
 			(
 				&[candidate(Current, 1, 1.0, 16), candidate(NotDrawn, 0, 1.0, 32)],
 				0,
-				&[false, true],
+				&[false, false],
 			),
 			(&[], 0, &[]),
 		];
@@ -779,7 +793,7 @@ mod tests {
 			assert_eq!(schedule(candidates, budget), drawn, "{budget} texels");
 		}
 
-		assert_eq!(schedule_updates(&[candidate(Current, 1, 1.0, 16)], 8, true).to_vec(), [false]);
-		assert_eq!(schedule_updates(&[candidate(NotDrawn, 0, 1.0, 16)], 8, true).to_vec(), [true]);
+		assert_eq!(schedule(&[candidate(Current, 1, 1.0, 16)], 8), [false]);
+		assert_eq!(schedule(&[candidate(NotDrawn, 0, 1.0, 16)], 8), [false]);
 	}
 }

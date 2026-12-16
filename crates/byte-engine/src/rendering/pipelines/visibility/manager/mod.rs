@@ -103,7 +103,7 @@ use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocat
 use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::rendering::{
 	Environment, Lightmap, PipelineManagerClient, RenderableMesh, RenderableTerrain, Resource, SetBinder, SetMaterialParameter,
-	ShownTransforms, Sink, UpdatePose, View,
+	ShownTransforms, Sink, UpdatePose,
 };
 use crate::simulation::space::Transform;
 
@@ -1992,13 +1992,46 @@ impl VisibilityPipelineManager {
 		(rewritten, moved)
 	}
 
+	/// Keep a fixed correspondence between samples across frames without scanning the scene or a whole palette.
+	#[cfg(debug_assertions)]
+	fn shadow_probes(&self, sink: &Sink) -> super::shadows::shadow_updates::Probes {
+		use super::shadows::shadow_updates::Probes;
+
+		let mut probes = Probes {
+			camera: sink.camera_view().view_projection().into(),
+			half_extent: [sink.extent().width() as f32 * 0.5, sink.extent().height() as f32 * 0.5],
+			..Default::default()
+		};
+		let visible = |slot: usize| {
+			let entity = self.scene.scene_mesh_instances.get_slot(slot)?;
+			(!self.instance_kept.get(slot)?.is_hidden()).then(|| (entity, self.instance_records[slot].model()))
+		};
+		let (joints, centers) = probes.samples.split_at_mut(6);
+		for (samples, deferred) in joints.chunks_exact_mut(3).zip(&self.deformed) {
+			let Some((entity, model)) = visible(deferred.slot as usize) else { continue };
+			let Some(pose) = self.scene.skinning_poses.get(&entity.handle).filter(|pose| !pose.is_empty()) else {
+				continue;
+			};
+			for (i, sample) in samples.iter_mut().enumerate() {
+				let [x, y, z] = pose[(pose.len() - 1) * (i + 1) / 3].columns()[3];
+				*sample = Some((entity.handle, WorldSphere::new(&model, [x, y, z, 0.0]).center()));
+			}
+		}
+		for (slot, sample) in centers.iter_mut().enumerate() {
+			if let Some((entity, model)) = visible(slot) {
+				*sample = Some((entity.handle, WorldSphere::new(&model, entity.bounding_sphere).center()));
+			}
+		}
+		probes
+	}
+
 	/// Returns each shadowed sun's cascades, fitted to the camera frustum, by sun slot, and the view every map of
 	/// `shadows` would be drawn from this frame. A sun under a virtual shadow map has no cascades.
 	///
 	/// `ies_scales` holds each light's IES intensity scale by light index.
 	fn shadow_views(
 		&self,
-		main_view: View,
+		sink: &Sink,
 		shadows: &ShadowLightSelection<'_>,
 		ies_scales: &[(f32, Option<IesProfileTexture>)],
 	) -> (SunCascades, ShadowViews) {
@@ -2007,7 +2040,7 @@ impl VisibilityPipelineManager {
 			.iter()
 			.map(|sun| {
 				csm::make_cascade_frames(
-					main_view,
+					sink.view(),
 					sun.direction,
 					SHADOW_CASCADE_COUNT,
 					self.settings.directional_shadow_map_resolution,
@@ -2019,6 +2052,8 @@ impl VisibilityPipelineManager {
 			})
 			.collect();
 		let views = ShadowViews {
+			#[cfg(debug_assertions)]
+			probes: self.shadow_probes(sink),
 			cascades: cascades
 				.iter()
 				.map(|frames| {

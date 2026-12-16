@@ -41,23 +41,35 @@ pub struct ScreenCoverage {
 }
 
 impl ScreenCoverage {
-	/// Adds a rectangle the overlay paints fully opaque. Past [`MAX_COVERAGE_REGIONS`] it is dropped, which only shades
-	/// more of the scene.
-	pub fn with_opaque(mut self, bounds: [f32; 4]) -> Self {
+	/// Appends a rectangle the overlay paints fully opaque in place. Past [`MAX_COVERAGE_REGIONS`] it is dropped, which
+	/// only shades more of the scene.
+	pub fn push_opaque(&mut self, bounds: [f32; 4]) {
 		if self.opaque_count < MAX_COVERAGE_REGIONS {
 			self.opaque[self.opaque_count] = bounds;
 			self.opaque_count += 1;
 		}
+	}
+
+	/// Appends a rectangle where the overlay shows the scene only through a backdrop blur in place. Past
+	/// [`MAX_COVERAGE_REGIONS`] it is dropped, which only shades more of the scene finely.
+	pub fn push_blurred(&mut self, bounds: [f32; 4]) {
+		if self.blurred_count < MAX_COVERAGE_REGIONS {
+			self.blurred[self.blurred_count] = bounds;
+			self.blurred_count += 1;
+		}
+	}
+
+	/// Adds a rectangle the overlay paints fully opaque. Past [`MAX_COVERAGE_REGIONS`] it is dropped, which only shades
+	/// more of the scene.
+	pub fn with_opaque(mut self, bounds: [f32; 4]) -> Self {
+		self.push_opaque(bounds);
 		self
 	}
 
 	/// Adds a rectangle where the overlay shows the scene only through a backdrop blur. Past [`MAX_COVERAGE_REGIONS`]
 	/// it is dropped, which only shades more of the scene finely.
 	pub fn with_blurred(mut self, bounds: [f32; 4]) -> Self {
-		if self.blurred_count < MAX_COVERAGE_REGIONS {
-			self.blurred[self.blurred_count] = bounds;
-			self.blurred_count += 1;
-		}
+		self.push_blurred(bounds);
 		self
 	}
 
@@ -71,10 +83,20 @@ impl ScreenCoverage {
 		&self.blurred[..self.blurred_count]
 	}
 
+	/// Appends `other`'s rectangles after this coverage's own, as many as fit.
+	pub fn extend(&mut self, other: &Self) {
+		for &bounds in other.opaque() {
+			self.push_opaque(bounds);
+		}
+		for &bounds in other.blurred() {
+			self.push_blurred(bounds);
+		}
+	}
+
 	/// Returns this coverage with `other`'s rectangles after its own, as many as fit.
-	pub fn union(self, other: Self) -> Self {
-		let with_opaque = other.opaque().iter().fold(self, |coverage, bounds| coverage.with_opaque(*bounds));
-		other.blurred().iter().fold(with_opaque, |coverage, bounds| coverage.with_blurred(*bounds))
+	pub fn union(mut self, other: Self) -> Self {
+		self.extend(&other);
+		self
 	}
 }
 

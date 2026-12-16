@@ -48,12 +48,7 @@ fn element_coverage(element: &RenderElement) -> (Option<Geometry>, Option<Geomet
 	let display = Geometry::new(placement.position, placement.size);
 	// Only an unturned rectangle keeps an axis-aligned interior; a sector or trapezoid has none of the box's corners.
 	let solid_shape = placement.rotation.is_none() && element.sector.is_none() && element.trapezoid.is_none();
-	let radii = fitted_radii(
-		element.corner_radii.map(|radius| radius * uniform_scale(scale)),
-		display.width(),
-		display.height(),
-	);
-	let corners = radii.map(|radius| [radius, radius]);
+	let mut corners: Option<[[f32; 2]; 4]> = None;
 	let mut solid: Option<Geometry> = None;
 	let mut blur = None;
 	let mut blur_seen = false;
@@ -80,6 +75,19 @@ fn element_coverage(element: &RenderElement) -> (Option<Geometry>, Option<Geomet
 		if !solid_shape || !paints_opaque(&layer.color) {
 			continue;
 		}
+		let corners = *corners.get_or_insert_with(|| {
+			if element.corner_radii == [0.0; 4] {
+				[[0.0; 2]; 4]
+			} else {
+				let scale = uniform_scale(scale);
+				fitted_radii(
+					element.corner_radii.map(|radius| radius * scale),
+					display.width(),
+					display.height(),
+				)
+				.map(|radius| [radius, radius])
+			}
+		});
 		let candidate = opaque_interior(display, feather, corners, placement.clip, placement.clip_mask);
 		if candidate.is_some_and(|candidate| solid.is_none_or(|solid| area(candidate) > area(solid))) {
 			solid = candidate;
@@ -98,11 +106,14 @@ fn opaque_interior(
 	mask: Option<ClipMask>,
 ) -> Option<Geometry> {
 	let own = bands(display, feather, corners);
-	// Without a mask, one unbounded band keeps the element's own bands as they are.
-	let masked = match mask {
-		Some(mask) => bands(mask.geometry, mask.feather, mask.corners),
-		None => [Some(display), None],
+	let Some(mask) = mask else {
+		return own
+			.into_iter()
+			.flatten()
+			.filter_map(|band| clipped(band, clip))
+			.max_by(|a, b| area(*a).total_cmp(&area(*b)));
 	};
+	let masked = bands(mask.geometry, mask.feather, mask.corners);
 	own.into_iter()
 		.flatten()
 		.flat_map(|band| masked.into_iter().flatten().filter_map(move |limit| band.intersect(limit)))
@@ -120,6 +131,9 @@ fn bands(rect: Geometry, feather: EdgeFeather, corners: [[f32; 2]; 4]) -> [Optio
 	let Some(rect) = inset(rect, feather) else {
 		return [None, None];
 	};
+	if corners == [[0.0; 2]; 4] {
+		return [Some(rect), None];
+	}
 	let [top_left, top_right, bottom_right, bottom_left] = corners;
 	let wide = from_edges(
 		rect.x(),

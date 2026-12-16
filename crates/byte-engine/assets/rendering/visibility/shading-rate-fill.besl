@@ -10,21 +10,7 @@ use ::byte_engine::rendering::visibility::layouts::shading_rate::*;
 
 main: fn (input: StageInput, shading_rate: ShadingRate, fill: ShadingRateFill) -> void {
 	let pixel: vec2u = input.thread_id;
-	let extent: vec2u = image_size(shading_rate.visibility);
-	when pixel.x >= extent.x || pixel.y >= extent.y {
-		true => {
-			return;
-		}
-		false => {}
-	}
-	let visibility_id: u32 = image_load_u32(shading_rate.visibility, pixel);
-	when visibility_id == VISIBILITY_EMPTY {
-		true => {
-			return;
-		}
-		false => {}
-	}
-	let tile: vec2u = vec2u(pixel.x / SHADING_RATE_TILE, pixel.y / SHADING_RATE_TILE);
+	let tile: vec2u = vec2u(pixel.x >> 3, pixel.y >> 3);
 	let tiles: vec2u = image_size(shading_rate.rates);
 	// A partial tile at the right or bottom edge has no texel and shades at full rate.
 	when tile.x >= tiles.x || tile.y >= tiles.y {
@@ -33,18 +19,39 @@ main: fn (input: StageInput, shading_rate: ShadingRate, fill: ShadingRateFill) -
 		}
 		false => {}
 	}
+	// Check the tile's rate before reading the full-resolution visibility image: full-rate tiles exit whole.
 	let texel: u32 = image_load_u32(shading_rate.rates, tile);
+	when texel == 0 {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let extent: vec2u = image_size(shading_rate.visibility);
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
+	}
 	when texel == SHADING_RATE_COVERED {
 		true => {
-			write(fill.lit_map, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-			write(fill.diffuse_radiance_map, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-			write(fill.subsurface_diffuse, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-			write(fill.subsurface_shape, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-			write(fill.subsurface_albedo, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			when image_load_u32(shading_rate.visibility, pixel) == VISIBILITY_EMPTY {
+				true => {
+					return;
+				}
+				false => {}
+			}
+			let zero: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+			write(fill.lit_map, pixel, zero);
+			write(fill.diffuse_radiance_map, pixel, zero);
+			write(fill.subsurface_diffuse, pixel, zero);
+			write(fill.subsurface_shape, pixel, zero);
+			write(fill.subsurface_albedo, pixel, zero);
 			when shading_rate.shading_rate_parameters.copies_motion != 0 {
 				true => {
-					write(fill.velocity_map, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
-					write(fill.reactive_map, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+					write(fill.velocity_map, pixel, zero);
+					write(fill.reactive_map, pixel, zero);
 				}
 				false => {}
 			}
@@ -53,8 +60,16 @@ main: fn (input: StageInput, shading_rate: ShadingRate, fill: ShadingRateFill) -
 		false => {}
 	}
 	let anchor: vec2u = shading_rate_anchor(texel, pixel, extent);
-	// A pixel that is its own anchor, or shows another triangle than its anchor, was shaded.
-	when (anchor.x == pixel.x && anchor.y == pixel.y) || image_load_u32(shading_rate.visibility, anchor) != visibility_id {
+	// A pixel that is its own anchor was shaded, so it needs no visibility reads.
+	when anchor.x == pixel.x && anchor.y == pixel.y {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let visibility_id: u32 = image_load_u32(shading_rate.visibility, pixel);
+	// A background pixel, or one showing another triangle than its anchor, was not skipped.
+	when visibility_id == VISIBILITY_EMPTY || image_load_u32(shading_rate.visibility, anchor) != visibility_id {
 		true => {
 			return;
 		}

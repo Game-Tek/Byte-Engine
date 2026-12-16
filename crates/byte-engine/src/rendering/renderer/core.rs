@@ -161,7 +161,12 @@ struct SinkCamera {
 #[derive(Clone, Copy)]
 enum SinkFrame {
 	/// The frame renders into this acquired swapchain image and presents it, from this pose when it's an XR view's.
-	Acquired(ghi::PresentKey, Extent, ghi::SwapchainHandle, Option<ghi::platform::xr::ViewPose>),
+	Acquired(
+		ghi::PresentKey,
+		Extent,
+		ghi::SwapchainHandle,
+		Option<ghi::platform::xr::ViewPose>,
+	),
 	/// No part of the window can be seen, so the frame skips it without acquiring, unless a screenshot captures it.
 	Hidden,
 	/// The window had no usable swapchain image, so the frame skips it.
@@ -634,7 +639,10 @@ impl Renderer {
 			.and_then(|parameter| parameter.parse::<usize>().ok())
 			.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| (count.get() / 2).clamp(1, 4)));
 		let (pipeline_compilation_client, pipeline_compilation_manager, pipeline_compilation_servers) =
-			crate::rendering::pipelines::pipeline_compilation::PipelineManager::new(&mut context, pipeline_compilation_server_count);
+			crate::rendering::pipelines::pipeline_compilation::PipelineManager::new(
+				&mut context,
+				pipeline_compilation_server_count,
+			);
 
 		let graphics_queue_handle = device.graphics_queue();
 
@@ -1035,8 +1043,11 @@ impl Renderer {
 			.collect::<Vec<_>>();
 
 		let mut queue = self.context.queue(self.graphics_queue_handle);
-		let frame =
-			ghi::submission::queue::FrameRequest::new_in(self.started_frame_count, self.render_finished_synchronizer, &frame_allocator);
+		let frame = ghi::submission::queue::FrameRequest::new_in(
+			self.started_frame_count,
+			self.render_finished_synchronizer,
+			&frame_allocator,
+		);
 
 		self.started_frame_count += 1;
 
@@ -1120,35 +1131,49 @@ impl Renderer {
 							.with_sun(lighting.sun_light.as_ref().map(|(handle, light)| Sun::new(light, &shown(*handle))))
 							.with_fog(lighting.fog);
 						let registrations = &self.registrations;
-						let sink_nodes = self.pass_nodes.iter().filter(|node| node.sink == *sink_id);
-						let hints = sink_nodes.clone().map(|node| node.hints(registrations));
-						let samples_lens = hints.clone().any(|hints| hints.samples_lens);
-						let jitters_view = hints.clone().any(|hints| hints.jitters_view);
+						let mut samples_lens = false;
+						let mut jitters_view = false;
 						// The narrowest bounds of every pass that blurs by the lens, so shading never coarsens past any of them.
-						let lens_blur = hints.clone().filter_map(|hints| hints.lens_blur).reduce(|[low, high], [other_low, other_high]| {
-							[low.min(other_low), high.min(other_high)]
-						});
+						let mut lens_blur: Option<[f32; 2]> = None;
 						// The weakest smear of every pass that blurs by motion, for the same reason.
-						let motion_blur = hints.clone().filter_map(|hints| hints.motion_blur).reduce(|reach, other| {
-							crate::rendering::MotionBlurReach {
-								shutter: reach.shutter.min(other.shutter),
-								max_radius: reach.max_radius.min(other.max_radius),
-							}
-						});
+						let mut motion_blur: Option<crate::rendering::MotionBlurReach> = None;
 						// Every overlay hides its share of the scene, in pass order while the rectangles fit.
-						let coverage = hints
-							.clone()
-							.fold(crate::rendering::ScreenCoverage::default(), |coverage, hints| {
-								coverage.union(hints.coverage)
-							});
+						let mut coverage = crate::rendering::ScreenCoverage::default();
 						// Scene pipelines write only the targets an enabled pass reads.
-						let read_targets = sink_nodes
-							.filter(|node| node.state(registrations) == RenderPassState::Enabled)
-							.fold(crate::rendering::TargetSet::default(), |targets, node| targets.union(node.reads));
-						let sink = sink.with_read_targets(read_targets).with_lens_blur(lens_blur).with_motion_blur(motion_blur).with_coverage(coverage);
+						let mut read_targets = crate::rendering::TargetSet::default();
 						// The scene renders at the scale the enabled upscaling pass asks for; any other pass asks for 1.
-						let render_scale = hints.map(|hints| hints.render_scale).fold(1.0f32, f32::min);
-						let sink = sink.with_render_scale(render_scale);
+						let mut render_scale = 1.0f32;
+						for node in self.pass_nodes.iter().filter(|node| node.sink == *sink_id) {
+							let hints = node.hints(registrations);
+							samples_lens |= hints.samples_lens;
+							jitters_view |= hints.jitters_view;
+							if let Some([other_low, other_high]) = hints.lens_blur {
+								lens_blur = Some(match lens_blur {
+									Some([low, high]) => [low.min(other_low), high.min(other_high)],
+									None => [other_low, other_high],
+								});
+							}
+							if let Some(other) = hints.motion_blur {
+								motion_blur = Some(match motion_blur {
+									Some(reach) => crate::rendering::MotionBlurReach {
+										shutter: reach.shutter.min(other.shutter),
+										max_radius: reach.max_radius.min(other.max_radius),
+									},
+									None => other,
+								});
+							}
+							coverage.extend(&hints.coverage);
+							render_scale = render_scale.min(hints.render_scale);
+							if node.state(registrations) == RenderPassState::Enabled {
+								read_targets = read_targets.union(node.reads);
+							}
+						}
+						let sink = sink
+							.with_read_targets(read_targets)
+							.with_lens_blur(lens_blur)
+							.with_motion_blur(motion_blur)
+							.with_coverage(coverage)
+							.with_render_scale(render_scale);
 						let sink = if samples_lens {
 							sink.with_lens_sample(lens_sample(self.started_frame_count))
 						} else {
@@ -2005,8 +2030,8 @@ pub(crate) enum RendererScreenshotError {
 use std::{collections::VecDeque, sync::Arc};
 
 use ghi::{
-	submission::command_buffer::{CommandBufferRecording, CommonCommandBufferMode as _},
 	context::{Context as _, ContextCreate as _},
+	submission::command_buffer::{CommandBufferRecording, CommonCommandBufferMode as _},
 	submission::frame::Frame as _,
 	submission::queue::{Queue as _, QueueExecution as _},
 };
@@ -2020,7 +2045,9 @@ use super::configuration::{apply_render_pass_configuration, declare_render_passe
 use crate::rendering::targets::render_targets::{FirstUse, RenderNode, RenderTargets, SinkExtents};
 use crate::rendering::{
 	PendingUpdates,
-	debug::debug_views::{DebugViewCatalog, DebugViewRegistry, DebugViewSettings, PendingDebugView, apply_debug_view_configuration},
+	debug::debug_views::{
+		DebugViewCatalog, DebugViewRegistry, DebugViewSettings, PendingDebugView, apply_debug_view_configuration,
+	},
 	render_passes::debug_view::DebugViewPresentPass,
 };
 use crate::rendering::{
@@ -2034,8 +2061,8 @@ use crate::rendering::{
 };
 use crate::{
 	configuration::ConfigurationPort,
-	core::{EntityHandle, handle::Handle, messaging::message_bus::MessageScope},
 	core::metrics::{MetricId, MetricKind, Metrics},
+	core::{EntityHandle, handle::Handle, messaging::message_bus::MessageScope},
 	rendering::{
 		Camera, DirectionalLight, ExponentialHeightFog, PipelineManagerServer, RenderImage, SceneId, ShownTransforms, Sink,
 		Sun, View, XrDisplay, make_perspective_view_from_camera,
@@ -2045,7 +2072,7 @@ use crate::{
 	},
 };
 
+mod graph;
 #[cfg(test)]
 mod tests;
 mod windows;
-mod graph;

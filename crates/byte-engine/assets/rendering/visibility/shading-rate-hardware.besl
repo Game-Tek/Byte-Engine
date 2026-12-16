@@ -20,35 +20,34 @@ main: fn (input: StageInput, shading_rate: ShadingRate, hardware: ShadingRateHar
 	// Log2 of the block's width and height, which start at the device's coarsest and only grow finer.
 	let rate_x: u32 = (coarsest >> 2) & 3;
 	let rate_y: u32 = coarsest & 3;
-	// A device tile of 8 pixels holds one rate tile, and one of 16 holds 2 × 2. The span is read in each loop header,
-	// so a bake without variable rate shading leaves the loops out whole.
-	for (let row: u32 = 0; row < shading_rate.shading_rate_parameters.hardware_tile / SHADING_RATE_TILE; row = row + 1) {
-		for (let column: u32 = 0; column < shading_rate.shading_rate_parameters.hardware_tile / SHADING_RATE_TILE; column = column + 1) {
-			let span: u32 = shading_rate.shading_rate_parameters.hardware_tile / SHADING_RATE_TILE;
-			let tile: vec2u = vec2u(texel.x * span + column, texel.y * span + row);
-			// Only tiles that hold pixels of the render count.
-			when tile.x * SHADING_RATE_TILE < extent.x && tile.y * SHADING_RATE_TILE < extent.y {
+	// A device tile of 8 pixels holds one rate tile, and one of 16 holds 2 × 2.
+	let span: u32 = shading_rate.shading_rate_parameters.hardware_tile >> 3;
+	let base_tile: vec2u = vec2u(texel.x * span, texel.y * span);
+	for (let row: u32 = 0; row < span; row = row + 1) {
+		for (let column: u32 = 0; column < span; column = column + 1) {
+			let tile: vec2u = vec2u(base_tile.x + column, base_tile.y + row);
+			when tile.x < tiles.x && tile.y < tiles.y {
 				true => {
-					when tile.x < tiles.x && tile.y < tiles.y {
+					let rate: u32 = image_load_u32(shading_rate.rates, tile);
+					// A covered tile needs no shading, so it counts as the coarsest rate and lowers nothing.
+					when rate != SHADING_RATE_COVERED {
 						true => {
-							let rate: u32 = image_load_u32(shading_rate.rates, tile);
-							// A covered tile needs no shading, so it counts as the coarsest rate and lowers nothing.
-							when rate != SHADING_RATE_COVERED {
-								true => {
-									rate_x = min(rate_x, rate & 3);
-									rate_y = min(rate_y, (rate >> 2) & 3);
-								}
-								false => {}
-							}
+							rate_x = min(rate_x, rate & 3);
+							rate_y = min(rate_y, (rate >> 2) & 3);
 						}
-						false => {
-							// A partial tile at the right or bottom edge has no texel and shades at full rate.
+						false => {}
+					}
+				}
+				false => {
+					// A partial tile at the right or bottom edge has no texel and shades at full rate.
+					when tile.x * SHADING_RATE_TILE < extent.x && tile.y * SHADING_RATE_TILE < extent.y {
+						true => {
 							rate_x = 0;
 							rate_y = 0;
 						}
+						false => {}
 					}
 				}
-				false => {}
 			}
 		}
 	}

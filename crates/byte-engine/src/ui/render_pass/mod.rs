@@ -3,20 +3,20 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 use ghi::{
+	context::{Context as _, ContextCreate as _},
 	submission::command_buffer::{
 		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
 		CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode,
 	},
-	context::{Context as _, ContextCreate as _},
 	submission::frame::Frame as _,
 };
 use utils::{Extent, RGBA, hash::HashMap};
 
 use super::{
 	geometry::Geometry,
+	geometry::transform::Rotation,
 	layout::{ClipMask, engine},
 	style::{Color, EdgeFeather, LayerKind, SHADOW_EXTENT_SIGMAS, Shadow},
-	geometry::transform::Rotation,
 };
 use crate::{
 	core::Entity,
@@ -47,18 +47,17 @@ mod snapshot;
 mod text;
 mod uploads;
 
-
 #[cfg(all(test, feature = "ui-render-bench"))]
 mod benchmarks;
 
-use cache::*;
 use blur::*;
+use cache::*;
 use damage::*;
 use data::*;
-use snapshot::update_from_render;
 use fill::*;
 use geometry::*;
 use slug::*;
+use snapshot::update_from_render;
 use text::*;
 use uploads::*;
 
@@ -287,10 +286,8 @@ pub struct AdoptedRender {
 	damage_rects: Vec<Geometry>,
 	/// The layout-unit rectangle that holds everything the adopted render paints; see [`engine::Render::painted`].
 	painted: Option<Geometry>,
-	/// What the adopted render covers of the scene under it, in layout units; see [`engine::Render::opaque`] and
-	/// [`engine::Render::blurred`].
-	opaque: engine::CoverageRects,
-	blurred: engine::CoverageRects,
+	/// What the adopted render covers of the scene under it, as fractions of the frame; computed once on adoption.
+	coverage: crate::rendering::ScreenCoverage,
 }
 
 impl Clone for AdoptedRender {
@@ -303,8 +300,7 @@ impl Clone for AdoptedRender {
 			damage_base: self.damage_base,
 			damage_rects: self.damage_rects.clone(),
 			painted: self.painted,
-			opaque: self.opaque.clone(),
-			blurred: self.blurred.clone(),
+			coverage: self.coverage,
 		}
 	}
 	/// Reuses every list and entry buffer, so a sink taking a same-shaped render allocates nothing.
@@ -316,8 +312,7 @@ impl Clone for AdoptedRender {
 		self.damage_base = source.damage_base;
 		self.damage_rects.clone_from(&source.damage_rects);
 		self.painted = source.painted;
-		self.opaque.clone_from(&source.opaque);
-		self.blurred.clone_from(&source.blurred);
+		self.coverage = source.coverage;
 	}
 }
 
@@ -336,10 +331,23 @@ impl AdoptedRender {
 		update_from_render(render, &mut self.data);
 		self.revision = Some(render.revision());
 		self.painted = render.painted();
-		self.opaque.clear();
-		self.opaque.extend_from_slice(render.opaque());
-		self.blurred.clear();
-		self.blurred.extend_from_slice(render.blurred());
+		let [width, height] = [self.data.layout_size[0].max(1.0), self.data.layout_size[1].max(1.0)];
+		let fractions = |rect: &Geometry| {
+			[
+				rect.x() / width,
+				rect.y() / height,
+				rect.right() / width,
+				rect.bottom() / height,
+			]
+		};
+		let mut coverage = crate::rendering::ScreenCoverage::default();
+		for rect in render.opaque() {
+			coverage.push_opaque(fractions(rect));
+		}
+		for rect in render.blurred() {
+			coverage.push_blurred(fractions(rect));
+		}
+		self.coverage = coverage;
 		self.damage_rects.clear();
 		self.damage_base = render.damage().map(|(base, rects)| {
 			self.damage_rects.extend_from_slice(rects);
@@ -360,15 +368,7 @@ impl AdoptedRender {
 	/// The UI pass hints it through [`crate::rendering::render_pass::PassHints::coverage`], so variable rate shading
 	/// skips or coarsens the scene there at whatever extent the scene renders.
 	pub(crate) fn coverage(&self) -> crate::rendering::ScreenCoverage {
-		let [width, height] = [self.data.layout_size[0].max(1.0), self.data.layout_size[1].max(1.0)];
-		let fractions = |rect: &Geometry| {
-			[rect.x() as f32 / width, rect.y() as f32 / height, rect.right() as f32 / width, rect.bottom() as f32 / height]
-		};
-		let coverage = self
-			.opaque
-			.iter()
-			.fold(crate::rendering::ScreenCoverage::default(), |coverage, rect| coverage.with_opaque(fractions(rect)));
-		self.blurred.iter().fold(coverage, |coverage, rect| coverage.with_blurred(fractions(rect)))
+		self.coverage
 	}
 }
 
@@ -429,7 +429,11 @@ impl UiRenderPass {
 		let layer_name: &'static str = format!("{name} layer").leak();
 		// A layer presented on its own clears to opaque black. Every composited layer clears to transparent black.
 		let layer_is_frame = scene.is_none() && !render_pass_builder.is_terminal();
-		let clear_color = if layer_is_frame { RGBA::new(0.0, 0.0, 0.0, 1.0) } else { RGBA::transparent() };
+		let clear_color = if layer_is_frame {
+			RGBA::new(0.0, 0.0, 0.0, 1.0)
+		} else {
+			RGBA::transparent()
+		};
 		let main_attachment = render_pass_builder.create_persistent_render_target(
 			ghi::resources::image::Builder::new(MAIN_ATTACHMENT_FORMAT, ghi::Uses::RenderTarget | ghi::Uses::Image)
 				.name(layer_name)
@@ -462,9 +466,12 @@ impl UiRenderPass {
 		// Every texture binding of the ubershader needs a texture, so unused ones share this one.
 		let unused_texture: ghi::BaseImageHandle = context
 			.build_image(
-				ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image | ghi::Uses::TransferDestination)
-					.name("UI Unused Texture")
-					.extent(Extent::square(1)),
+				ghi::resources::image::Builder::new(
+					ghi::Formats::RGBA8UNORM,
+					ghi::Uses::Image | ghi::Uses::TransferDestination,
+				)
+				.name("UI Unused Texture")
+				.extent(Extent::square(1)),
 			)
 			.into();
 		let layout = SetLayout::from_layer(UI_LAYER, ENGINE_MODULES);
@@ -522,9 +529,12 @@ impl UiRenderPass {
 				// Linear coverage sampling preserves fractional translation and residual bucket scaling.
 				let image: ghi::BaseImageHandle = context
 					.build_image(
-						ghi::resources::image::Builder::new(UI_GLYPH_ATLAS_FORMAT, ghi::Uses::Image | ghi::Uses::TransferDestination)
-							.name("UI Glyph Atlas")
-							.extent(atlas.extent()),
+						ghi::resources::image::Builder::new(
+							UI_GLYPH_ATLAS_FORMAT,
+							ghi::Uses::Image | ghi::Uses::TransferDestination,
+						)
+						.name("UI Glyph Atlas")
+						.extent(atlas.extent()),
 					)
 					.into();
 				let sampler = context.build_sampler(
@@ -654,7 +664,8 @@ impl UiRenderPass {
 			_ => {
 				let output = render_pass_builder
 					.create_main_render_target(
-						ghi::resources::image::Builder::new(MAIN_ATTACHMENT_FORMAT, ghi::Uses::Storage | ghi::Uses::Image).name(name),
+						ghi::resources::image::Builder::new(MAIN_ATTACHMENT_FORMAT, ghi::Uses::Storage | ghi::Uses::Image)
+							.name(name),
 					)
 					.into();
 				let context = render_pass_builder.context();
@@ -791,9 +802,12 @@ impl UiRenderPass {
 			(None, _) => UiImageBinding::Owned(self.spare_image_textures.pop().unwrap_or_else(|| {
 				frame
 					.build_image(
-						ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image | ghi::Uses::TransferDestination)
-							.name("UI Image")
-							.extent(Extent::rectangle(extent.0, extent.1)),
+						ghi::resources::image::Builder::new(
+							ghi::Formats::RGBA8UNORM,
+							ghi::Uses::Image | ghi::Uses::TransferDestination,
+						)
+						.name("UI Image")
+						.extent(Extent::rectangle(extent.0, extent.1)),
 					)
 					.into()
 			})),

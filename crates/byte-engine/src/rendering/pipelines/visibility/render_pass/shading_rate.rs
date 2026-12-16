@@ -367,28 +367,43 @@ fn shading_rate_parameters(
 	copies_motion: bool,
 	hardware: Option<ghi::ShadingRateSupport>,
 ) -> ShadingRateParameters {
-	let previous = history.map_or(sink.view(), |history| history.view);
-	let (numerator, denominator_offset) = previous.depth_unprojection();
-	// The lens blur bounds are in output pixels; the stage measures in render pixels.
+	let (world_from_clip, previous_view_projection, previous_depth_unproject, exposure_ratio) = match history {
+		Some(history) => {
+			let (numerator, denominator_offset) = history.view.depth_unprojection();
+			(
+				math::inverse(sink.jittered_view().view_projection()).into(),
+				history.view.view_projection().into(),
+				[numerator, denominator_offset],
+				exposure / history.exposure,
+			)
+		}
+		None => (ghi::pod::Mat4f::default(), ghi::pod::Mat4f::default(), [0.0; 2], 1.0),
+	};
+	// The lens and motion blur bounds are in output pixels; the stage measures in render pixels.
 	let render_scale = sink.render_extent().width() as f32 / sink.extent().width().max(1) as f32;
-	let [bias, scale] = sink.circle_of_confusion();
 	let lens_blur = sink.lens_blur();
-	let [low, high] = lens_blur.unwrap_or_default();
+	let (circle_of_confusion, lens_blur_bounds) = match lens_blur {
+		Some([low, high]) => {
+			let [bias, scale] = sink.circle_of_confusion();
+			([bias * render_scale, scale * render_scale], [low * render_scale, high * render_scale])
+		}
+		None => ([0.0; 2], [0.0; 2]),
+	};
 	// The motion blur pass reaches its radius to either end of a blur, in output pixels.
 	let [shutter_fraction, max_radius] = sink.motion_blur().unwrap_or_default();
 	let (opaque_tiles, opaque_count) = coverage_tiles(sink.coverage().opaque(), sink.render_extent(), true);
 	let (blurred_tiles, blurred_count) = coverage_tiles(sink.coverage().blurred(), sink.render_extent(), false);
 	ShadingRateParameters {
-		world_from_clip: math::inverse(sink.jittered_view().view_projection()).into(),
-		previous_view_projection: previous.view_projection().into(),
+		world_from_clip,
+		previous_view_projection,
 		jitter: sink.jitter(),
-		previous_depth_unproject: [numerator, denominator_offset],
-		circle_of_confusion: [bias * render_scale, scale * render_scale],
-		lens_blur_bounds: [low * render_scale, high * render_scale],
+		previous_depth_unproject,
+		circle_of_confusion,
+		lens_blur_bounds,
 		motion_blur: [shutter_fraction, 2.0 * max_radius * render_scale],
 		sensitivity: settings.sensitivity,
 		environment_luminance: settings.environment_luminance,
-		exposure_ratio: history.map_or(1.0, |history| exposure / history.exposure),
+		exposure_ratio,
 		history_valid: history.is_some() as u32,
 		previous_transforms_valid: history.is_some() as u32,
 		lens_blur: lens_blur.is_some() as u32,

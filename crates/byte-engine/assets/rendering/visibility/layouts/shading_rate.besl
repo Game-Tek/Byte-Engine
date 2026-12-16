@@ -66,18 +66,20 @@ ShadingRateParameters: struct {
 // A caller compares the anchor's visibility ID with the pixel's: the pixel takes the anchor's shading only where both
 // show one triangle, as hardware variable rate shading shades one sample per coarse pixel and primitive.
 shading_rate_anchor: fn (texel: u32, coord: vec2u, extent: vec2u) -> vec2u {
-	when texel == SHADING_RATE_COVERED {
+	when texel == 0 || texel == SHADING_RATE_COVERED {
 		true => {
 			return coord;
 		}
 		false => {}
 	}
-	let rate_x: u32 = 1 << (texel & 3);
-	let rate_y: u32 = 1 << ((texel >> 2) & 3);
+	let shift_x: u32 = texel & 3;
+	let shift_y: u32 = (texel >> 2) & 3;
+	let mask_x: u32 = (1 << shift_x) - 1;
+	let mask_y: u32 = (1 << shift_y) - 1;
 	// The rate stage keeps the anchor's place in the block below each rate, so no reader needs the frame count.
 	let anchor: vec2u = vec2u(
-		coord.x - coord.x % rate_x + ((texel >> 4) & 3) % rate_x,
-		coord.y - coord.y % rate_y + ((texel >> 6) & 3) % rate_y
+		((coord.x >> shift_x) << shift_x) | (((texel >> 4) & 3) & mask_x),
+		((coord.y >> shift_y) << shift_y) | (((texel >> 6) & 3) & mask_y)
 	);
 	when anchor.x >= extent.x || anchor.y >= extent.y {
 		true => {

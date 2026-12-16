@@ -734,6 +734,7 @@ impl CommandBufferRecording<'_> {
 		attachment_image_layout(
 			image.uses,
 			attachment.format.unwrap_or(image.format_),
+			attachment.role(),
 			attachment.layout,
 			attachment.read_only,
 		)
@@ -791,12 +792,34 @@ impl CommandBufferRecording<'_> {
 			width: extent.width(),
 			height: extent.height(),
 		});
-		// Each attachment's format decides whether it is the depth attachment.
+		// Each attachment's role decides where rendering binds it.
 		let mut color_attachments = SmallVec::<[_; 8]>::new();
 		let mut depth_attachment = vk::RenderingAttachmentInfo::default();
+		let mut shading_rate_attachment = None;
 		for attachment in attachments {
 			let image = self.get_image(self.get_attachment_image_handle(attachment));
-			let format = attachment.format.unwrap_or(image.format_);
+			attachment.check_format(attachment.format.unwrap_or(image.format_));
+			if attachment.role() == graphics_hardware_interface::AttachmentRole::ShadingRate {
+				// The image's extent is final only once rendering begins, after earlier commands resized it.
+				graphics_hardware_interface::AttachmentInformation::check_shading_rate_image(
+					self.device.shading_rate,
+					*extent,
+					image.extent,
+					image.uses,
+				);
+				// The check above found the device takes a shading-rate attachment.
+				let tile_size = self.device.shading_rate.map_or(0, |support| support.tile_size);
+				shading_rate_attachment = Some(
+					vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
+						.image_view(Self::attachment_image_view(attachment, image))
+						.image_layout(self.attachment_layout(attachment))
+						.shading_rate_attachment_texel_size(vk::Extent2D {
+							width: tile_size,
+							height: tile_size,
+						}),
+				);
+				continue;
+			}
 			// A read-only depth attachment must use STORE_OP_NONE in Vulkan to avoid writing or discarding prior depth contents.
 			let store_op = if attachment.read_only {
 				vk::AttachmentStoreOp::NONE
@@ -809,7 +832,7 @@ impl CommandBufferRecording<'_> {
 				.load_op(to_load_operation(attachment.load))
 				.store_op(store_op)
 				.clear_value(to_clear_value(attachment.clear_value()));
-			if format.is_depth() {
+			if attachment.role() == graphics_hardware_interface::AttachmentRole::Depth {
 				depth_attachment = info;
 				continue;
 			}
@@ -820,13 +843,19 @@ impl CommandBufferRecording<'_> {
 			}
 			color_attachments.push(info);
 		}
-		let rendering_info = vk::RenderingInfoKHR::default()
+		let mut rendering_info = vk::RenderingInfoKHR::default()
 			.color_attachments(&color_attachments)
 			.depth_attachment(&depth_attachment)
 			.render_area(render_area)
 			.layer_count(graphics_hardware_interface::AttachmentInformation::render_pass_layer_count(
 				attachments,
 			));
+		// The rates apply only inside this rendering instance, so the next pass starts at full rate without any reset.
+		if let Some(shading_rate_attachment) = shading_rate_attachment.as_mut() {
+			use ash::vk::TaggedStructure as _;
+
+			rendering_info = rendering_info.push(shading_rate_attachment);
+		}
 		unsafe {
 			self.device
 				.cmd_begin_rendering(self.get_command_buffer().command_buffer, &rendering_info);

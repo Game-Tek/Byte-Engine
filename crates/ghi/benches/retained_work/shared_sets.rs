@@ -111,7 +111,7 @@ fn render(bencher: Bencher, pipelines: usize, table: Table) {
 				frame.write(&[write(index as usize % 2, (index / 2) as u32 % pipelines.len() as u32)]);
 
 				execution.record(command, |recording| {
-					let attachments = [AttachmentInformation::new(
+					let attachments = [AttachmentInformation::color(
 						target,
 						Layouts::RenderTarget,
 						ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),

@@ -560,8 +560,8 @@ fn record_draw(
 ) -> [ghi::TextureCopyHandle; 3] {
 	let extent = targets.extent;
 	let attachments = [
-		ghi::AttachmentInformation::new(targets.visibility, ghi::Layouts::RenderTarget, VISIBILITY_CLEAR, ghi::StoreOp::Store),
-		ghi::AttachmentInformation::new(
+		ghi::AttachmentInformation::color(targets.visibility, ghi::Layouts::RenderTarget, VISIBILITY_CLEAR, ghi::StoreOp::Store),
+		ghi::AttachmentInformation::depth(
 			targets.depth,
 			ghi::Layouts::RenderTarget,
 			ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)),
@@ -591,10 +591,10 @@ fn record_draw(
 	// a texel no surface covers.
 	let clear = ghi::LoadOp::Clear(ghi::ClearValue::Color(utils::RGBA::transparent()));
 	let attachments = [
-		ghi::AttachmentInformation::new(targets.surfaces[0], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
-		ghi::AttachmentInformation::new(targets.surfaces[1], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
-		ghi::AttachmentInformation::new(targets.surfaces[2], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
-		ghi::AttachmentInformation::new(targets.depth, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Discard)
+		ghi::AttachmentInformation::color(targets.surfaces[0], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
+		ghi::AttachmentInformation::color(targets.surfaces[1], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
+		ghi::AttachmentInformation::color(targets.surfaces[2], ghi::Layouts::RenderTarget, clear, ghi::StoreOp::Store),
+		ghi::AttachmentInformation::depth(targets.depth, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Discard)
 			.format(ghi::Formats::Depth32)
 			.read_only(),
 	];

@@ -1381,7 +1381,7 @@ fn record_present(
 				return;
 			};
 			// The blend stage reads and writes `main` where it lies, so the scene is neither copied nor written anew.
-			let attachments = [ghi::AttachmentInformation::new(
+			let attachments = [ghi::AttachmentInformation::color(
 				main,
 				ghi::Layouts::RenderTarget,
 				ghi::LoadOp::Load,
@@ -1555,7 +1555,7 @@ impl UiRenderPass {
 					frame_allocator,
 					move |command_buffer| {
 						// A pass with no draws is the attachment's own clear.
-						let attachments = [ghi::AttachmentInformation::new(
+						let attachments = [ghi::AttachmentInformation::color(
 							layer,
 							ghi::Layouts::RenderTarget,
 							ghi::LoadOp::Clear(ghi::ClearValue::Color(RGBA::new(0.0, 0.0, 0.0, 1.0))),
@@ -1733,7 +1733,7 @@ impl UiRenderPass {
 														blur_origin: [0.0; 2],
 													};
 													let scissor = blur.backdrop.relative_to(window);
-													let attachments = [ghi::AttachmentInformation::new(
+													let attachments = [ghi::AttachmentInformation::color(
 														blur_backdrop,
 														ghi::Layouts::RenderTarget,
 														ghi::LoadOp::Load,
@@ -1797,7 +1797,7 @@ impl UiRenderPass {
 							// Each draw is its own pass because the blur before it reads the layer from compute.
 							// The first one always runs, since it clears the damage.
 							let clears = index == 0;
-							let attachments = [ghi::AttachmentInformation::new(
+							let attachments = [ghi::AttachmentInformation::color(
 								layer,
 								ghi::Layouts::RenderTarget,
 								if clears && redraws_everything {

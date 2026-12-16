@@ -765,12 +765,12 @@ impl PipelineManager for ParticleManager {
 			});
 		}
 		let attach = |image: ghi::ImageOrSwapchain| {
-			ghi::AttachmentInformation::new(image, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Store)
+			ghi::AttachmentInformation::color(image, ghi::Layouts::RenderTarget, ghi::LoadOp::Load, ghi::StoreOp::Store)
 		};
 		self.sink_targets.push(SinkTargets {
 			sink_id,
 			attachments: [attach(color.into()), attach(ghi::ImageOrSwapchain::Image(depth))],
-			read_only_depth: ghi::AttachmentInformation::new(
+			read_only_depth: ghi::AttachmentInformation::depth(
 				ghi::ImageOrSwapchain::Image(depth),
 				ghi::Layouts::RenderTarget,
 				ghi::LoadOp::Load,

@@ -453,7 +453,8 @@ impl CommandBufferRecording<'_> {
 				&rpd,
 				&mut color_index,
 				&image.texture,
-				image.description.format,
+				// A clear batch attaches images, not render-pass attachments, so their format decides the slot.
+				image.description.format.is_depth(),
 				*clear_value,
 				mtl::MTLLoadAction::Clear,
 				mtl::MTLStoreAction::Store,

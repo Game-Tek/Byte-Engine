@@ -70,6 +70,10 @@ impl CommandBufferRecording<'_> {
 
 		let render_target_array_length =
 			graphics_hardware_interface::AttachmentInformation::render_pass_layer_count(attachments);
+		assert!(
+			graphics_hardware_interface::AttachmentInformation::shading_rate_attachment(attachments).is_none(),
+			"Metal render pass received a shading-rate attachment. The most likely cause is attaching a rate image without checking Context::shading_rate_support, which is None on Metal. Shade raster passes at full rate on Metal."
+		);
 		let layered = attachments.first().is_some_and(|attachment| attachment.is_layered());
 		let attachments = attachments
 			.iter()
@@ -119,12 +123,10 @@ impl CommandBufferRecording<'_> {
 		let mut has_read_only_depth = false;
 		let mut color_formats = SmallVec::<[crate::Formats; 8]>::new();
 		for (attachment, surface, view) in &attachments {
-			assert!(
-				!attachment.read_only || surface.format.is_depth(),
-				"Invalid read-only Metal attachment. The most likely cause is marking a color attachment read_only; only depth attachments support read_only."
-			);
+			attachment.check_format(surface.format);
+			let depth = attachment.role() == graphics_hardware_interface::AttachmentRole::Depth;
 			has_read_only_depth |= attachment.read_only;
-			if !surface.format.is_depth() {
+			if !depth {
 				color_formats.push(surface.format);
 			}
 			let target = view.as_ref().unwrap_or(&surface.texture);
@@ -138,7 +140,7 @@ impl CommandBufferRecording<'_> {
 				&rpd,
 				&mut color_index,
 				target,
-				surface.format,
+				depth,
 				attachment.clear_value(),
 				utils::load_action(attachment.load),
 				utils::store_action(attachment.store),
@@ -737,13 +739,17 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 				surface.format,
 				tile.outputs[index],
 			);
+			assert!(
+				output.role() == graphics_hardware_interface::AttachmentRole::Color,
+				"Metal start_tile_pass output {index} isn't a color attachment. The most likely cause is a depth or shading-rate attachment passed as a tile output. Attach every output with AttachmentInformation::color."
+			);
 			self.retain_surface_drawable(surface.resource);
 			// Tile pipelines have at most eight outputs, all of them color.
 			attach(
 				&rpd,
 				&mut color_index,
 				&surface.texture,
-				surface.format,
+				false,
 				output.clear_value(),
 				utils::load_action(output.load),
 				utils::store_action(output.store),

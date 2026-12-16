@@ -95,6 +95,9 @@ pub struct Device {
 	image_group_heaps: Vec<SmallVec<[ID3D12Heap; 2]>>,
 	/// Whether the device was created with the ray tracing feature on a GPU with DXR tier 1.1.
 	ray_tracing_supported: bool,
+	/// How render passes read a shading-rate attachment, or `None` unless the device was created with the variable
+	/// rate shading feature on a GPU with variable rate shading tier 2.
+	shading_rate: Option<crate::ShadingRateSupport>,
 	acceleration_structures: crate::backends::dx12::acceleration_structures::AccelerationStructures,
 	shader_binding_tables: Vec<crate::backends::dx12::ray_tracing::ShaderBindingTable>,
 }
@@ -415,6 +418,12 @@ impl TextureBarrierState {
 		D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
 		D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
 	);
+	/// A render pass's screen-space shading-rate image, which the rasterizer reads before pixel shading.
+	pub(crate) const SHADING_RATE_SOURCE: Self = Self::new(
+		d3d12::D3D12_BARRIER_SYNC_PIXEL_SHADING,
+		d3d12::D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+		d3d12::D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
+	);
 	/// Simultaneous read-only depth testing and shader sampling during a render pass.
 	pub(crate) const DEPTH_READ: Self = Self::new(
 		D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
@@ -593,6 +602,8 @@ struct RenderTargetAttachment {
 	clear: Option<ClearValue>,
 	/// Whether a depth attachment is bound read-only (`D3D12_DSV_FLAG_READ_ONLY_DEPTH`).
 	read_only: bool,
+	/// Whether the attachment is the pass's depth attachment, which binds through a DSV.
+	depth: bool,
 }
 
 /// The `Buffer` struct keeps one logical DX12 buffer: the storage of each of its copies, which GPU work and the CPU
@@ -1565,6 +1576,10 @@ impl crate::context::Context for Device {
 
 	fn supports_ray_tracing(&self) -> bool {
 		self.ray_tracing_supported
+	}
+
+	fn shading_rate_support(&self) -> Option<crate::ShadingRateSupport> {
+		self.shading_rate
 	}
 
 	/// Presentation creates UNORM back buffers, as `presentation.rs` builds them.

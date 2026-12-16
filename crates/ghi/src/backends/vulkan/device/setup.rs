@@ -24,6 +24,7 @@ impl Device {
 			descriptor_heap_properties: device.descriptor_heap_properties,
 			pipeline_binaries: device.pipeline_binaries.clone(),
 			ray_tracing: device.ray_tracing.clone(),
+			shading_rate: device.shading_rate,
 			shaders: Vec::new(),
 			ray_tracing_libraries: Default::default(),
 		}
@@ -302,6 +303,23 @@ impl InnerDevice {
 				ash::khr::calibrated_timestamps::NAME.as_ptr(),
 			]);
 		}
+		// Variable rate shading is optional too: a GPU without attachment rates still creates the device, whose contexts
+		// then report no shading-rate support.
+		let shading_rate = settings
+			.variable_rate_shading
+			.then(|| shading_rate_support(vk_entry, vk_instance, physical_device, available))
+			.flatten();
+		if shading_rate.is_some() {
+			device_extension_names.push(ash::khr::fragment_shading_rate::NAME.as_ptr());
+		}
+		let settings = crate::device::Features {
+			variable_rate_shading: shading_rate.is_some(),
+			..settings
+		};
+		// Draws take their rate from the pipeline and the attachment only; per-primitive rates stay off.
+		let mut shading_rate_features = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
+			.pipeline_fragment_shading_rate(true)
+			.attachment_fragment_shading_rate(true);
 		let mut present_timing_features = vk::PhysicalDevicePresentTimingFeaturesEXT::default().present_timing(true);
 		let mut present_id_features = vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
 		let mut present_wait_features = vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
@@ -333,6 +351,9 @@ impl InnerDevice {
 		}
 		if present_timing {
 			device_create_info = device_create_info.push(&mut present_timing_features);
+		}
+		if shading_rate.is_some() {
+			device_create_info = device_create_info.push(&mut shading_rate_features);
 		}
 
 		// An XR runtime adds the device extensions it needs to the ones above.
@@ -410,6 +431,7 @@ impl InnerDevice {
 					),
 				})
 			}),
+			shading_rate,
 			present_wait: present_wait.then(|| ash::khr::present_wait2::Device::load(vk_instance, &device)),
 			present_timing: present_timing.then(|| super::PresentTiming {
 				timing: ash::ext::present_timing::Device::load(vk_instance, &device),
@@ -539,6 +561,67 @@ fn pipeline_binary_properties(
 
 	(features.pipeline_binaries == vk::TRUE && properties.pipeline_binary_prefers_internal_cache == vk::FALSE)
 		.then_some(properties)
+}
+
+/// Returns how render passes on `physical_device` read a shading-rate attachment, or `None` when they can't.
+///
+/// The device needs `VK_KHR_fragment_shading_rate` with pipeline and attachment rates, and an attachment texel size of 8
+/// or 16, preferring 8. The coarsest rate is the largest single-sample fragment size of at most 4 × 4 the device lists.
+fn shading_rate_support(
+	vk_entry: &ash::Entry,
+	vk_instance: &ash::Instance,
+	physical_device: vk::PhysicalDevice,
+	available_extensions: &[vk::ExtensionProperties],
+) -> Option<crate::ShadingRateSupport> {
+	if !supports(
+		vk_instance,
+		physical_device,
+		available_extensions,
+		&[ash::khr::fragment_shading_rate::NAME],
+		|features: &vk::PhysicalDeviceFragmentShadingRateFeaturesKHR| {
+			features.pipeline_fragment_shading_rate == vk::TRUE && features.attachment_fragment_shading_rate == vk::TRUE
+		},
+	) {
+		return None;
+	}
+
+	let mut properties = vk::PhysicalDeviceFragmentShadingRatePropertiesKHR::default();
+	let mut device_properties = vk::PhysicalDeviceProperties2::default().push(&mut properties);
+	unsafe { vk_instance.get_physical_device_properties2(physical_device, &mut device_properties) };
+	let (min, max) = (
+		properties.min_fragment_shading_rate_attachment_texel_size,
+		properties.max_fragment_shading_rate_attachment_texel_size,
+	);
+	// Texel sizes are powers of two, and a square one always meets the aspect-ratio limit.
+	let tile_size = [8u32, 16]
+		.into_iter()
+		.find(|&size| min.width.max(min.height) <= size && size <= max.width.min(max.height))?;
+
+	// The supported rates come as a list the size of which is queried first. The device is being created, so this
+	// allocation happens once.
+	let functions = ash::khr::fragment_shading_rate::Instance::load(vk_entry, vk_instance);
+	let get_rates = functions.fp().get_physical_device_fragment_shading_rates_khr;
+	let mut count = 0;
+	unsafe { get_rates(physical_device, &mut count, std::ptr::null_mut()) }
+		.result()
+		.ok()?;
+	let mut rates = vec![vk::PhysicalDeviceFragmentShadingRateKHR::default(); count as usize];
+	unsafe { get_rates(physical_device, &mut count, rates.as_mut_ptr()) }
+		.result()
+		.ok()?;
+	let coarsest = rates[..count as usize]
+		.iter()
+		.filter(|rate| rate.sample_counts.contains(vk::SampleCountFlags::TYPE_1))
+		.map(|rate| rate.fragment_size)
+		.filter(|size| size.width <= 4 && size.height <= 4)
+		.max_by_key(|size| size.width * size.height)?;
+	// The rate encoding is the attachment's own: log2 width in bits 2 and 3, log2 height in bits 0 and 1.
+	let coarsest_rate = (coarsest.width.trailing_zeros() << 2 | coarsest.height.trailing_zeros()) as u8;
+
+	Some(crate::ShadingRateSupport {
+		tile_size,
+		coarsest_rate,
+	})
 }
 
 /// Returns whether the device offers every one of `extensions` and its feature structure `T` reports `supported`.

@@ -26,6 +26,9 @@ pub struct Device {
 	pub(super) pipeline_binaries: Option<std::sync::Arc<PipelineBinaries>>,
 	/// `None` unless the device traces rays. See [`RayTracing`].
 	pub(super) ray_tracing: Option<std::sync::Arc<RayTracing>>,
+	/// `None` unless render passes take a shading-rate attachment, in which case every raster pipeline is created to
+	/// draw in such a pass.
+	pub(super) shading_rate: Option<crate::ShadingRateSupport>,
 	pub(super) shaders: Vec<crate::backends::vulkan::Shader>,
 	/// The closest hits and ray generation shaders this factory compiled for its ray tracing pipelines, so a pipeline
 	/// built again with more hit groups compiles only the new ones.
@@ -101,6 +104,9 @@ pub struct InnerDevice {
 	/// `None` unless the device traces rays. See [`RayTracing`]. It sits behind a pointer, so the device state every
 	/// command reads stays as compact as it is without ray tracing.
 	pub(crate) ray_tracing: Option<std::sync::Arc<RayTracing>>,
+	/// `None` unless the device was created with [`crate::device::Features::variable_rate_shading`] and the GPU reads
+	/// pipeline and attachment rates through `VK_KHR_fragment_shading_rate` at a texel size of 8 or 16.
+	pub(crate) shading_rate: Option<crate::ShadingRateSupport>,
 	/// `None` unless the driver supports `VK_KHR_present_wait2`. Swapchains whose surface supports it wait for the
 	/// display at acquisition; see [`crate::backends::vulkan::swapchain::DisplayFeedback`].
 	pub(super) present_wait: Option<ash::khr::present_wait2::Device>,

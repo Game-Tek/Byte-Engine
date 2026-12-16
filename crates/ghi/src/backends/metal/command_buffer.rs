@@ -226,18 +226,18 @@ pub(super) fn texture_view(
 	view
 }
 
-/// Attaches `texture` to the next attachment of a render pass `descriptor`: the depth attachment for a depth format,
-/// and otherwise color attachment `*color_index`, which it advances. `clear` is the value a clearing `load` writes.
+/// Attaches `texture` to the next attachment of a render pass `descriptor`: the depth attachment when `depth`, and
+/// otherwise color attachment `*color_index`, which it advances. `clear` is the value a clearing `load` writes.
 pub(super) fn attach(
 	descriptor: &mtl::MTL4RenderPassDescriptor,
 	color_index: &mut usize,
 	texture: &ProtocolObject<dyn mtl::MTLTexture>,
-	format: crate::Formats,
+	depth: bool,
 	clear: crate::ClearValue,
 	load: mtl::MTLLoadAction,
 	store: mtl::MTLStoreAction,
 ) {
-	let attachment: Retained<mtl::MTLRenderPassAttachmentDescriptor> = if format.is_depth() {
+	let attachment: Retained<mtl::MTLRenderPassAttachmentDescriptor> = if depth {
 		let depth = descriptor.depthAttachment();
 		depth.setClearDepth(utils::clear_depth(clear));
 		Retained::into_super(depth)

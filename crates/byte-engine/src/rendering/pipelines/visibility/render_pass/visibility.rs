@@ -69,8 +69,8 @@ impl VisibilityPass {
 			(VISIBILITY_CLEAR, ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)))
 		};
 		let attachments = [
-			ghi::AttachmentInformation::new(self.visibility, ghi::Layouts::RenderTarget, load_visibility, ghi::StoreOp::Store),
-			ghi::AttachmentInformation::new(self.depth, ghi::Layouts::RenderTarget, load_depth, ghi::StoreOp::Store),
+			ghi::AttachmentInformation::color(self.visibility, ghi::Layouts::RenderTarget, load_visibility, ghi::StoreOp::Store),
+			ghi::AttachmentInformation::depth(self.depth, ghi::Layouts::RenderTarget, load_depth, ghi::StoreOp::Store),
 		];
 
 		c.start_region(|label| {

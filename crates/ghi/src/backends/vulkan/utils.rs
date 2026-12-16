@@ -76,25 +76,29 @@ pub(super) fn texture_format_and_resource_use_to_image_layout(
 	}
 }
 
-/// Returns the layout a render pass attachment of an image with `uses` and `format` takes in `layout`.
+/// Returns the layout a render pass attachment with `role`, of an image with `uses` and `format`, takes in `layout`.
 ///
 /// A read-only depth attachment stays in `DEPTH_STENCIL_READ_ONLY_OPTIMAL` so draws can depth-test and sample it
 /// simultaneously without a layout transition. A color attachment that later draws of the pass read back through input
 /// attachments stays in the local-read layout for the whole pass: dynamic rendering reads input attachments only in it,
 /// and no layout transition may run inside rendering. The input attachment descriptors that read it name the same layout.
+/// A shading-rate attachment takes the one layout the rasterizer reads rates in.
 pub(super) fn attachment_image_layout(
 	uses: Uses,
 	format: crate::Formats,
+	role: crate::AttachmentRole,
 	layout: Layouts,
 	read_only: bool,
 ) -> vk::ImageLayout {
-	if read_only {
+	if role == crate::AttachmentRole::ShadingRate {
+		vk::ImageLayout::FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR
+	} else if read_only {
 		assert!(
-			format.is_depth(),
+			role == crate::AttachmentRole::Depth,
 			"Invalid read-only Vulkan attachment. The most likely cause is marking a color attachment read_only; only depth attachments support read_only."
 		);
 		vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-	} else if layout == Layouts::RenderTarget && !format.is_depth() && uses.contains(Uses::InputAttachment) {
+	} else if layout == Layouts::RenderTarget && role == crate::AttachmentRole::Color && uses.contains(Uses::InputAttachment) {
 		vk::ImageLayout::RENDERING_LOCAL_READ
 	} else {
 		texture_format_and_resource_use_to_image_layout(format, layout, None)
@@ -433,6 +437,7 @@ pub(super) fn into_vk_image_usage_flags(uses: Uses, format: crate::Formats) -> v
 			(Uses::Storage, Flags::STORAGE),
 			(Uses::TransferSource, Flags::TRANSFER_SRC),
 			(Uses::TransferDestination, Flags::TRANSFER_DST),
+			(Uses::ShadingRate, Flags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR),
 		],
 		|flag| uses.intersects(flag),
 	);
@@ -609,6 +614,7 @@ mod tests {
 			attachment_image_layout(
 				crate::Uses::DepthStencil | crate::Uses::Image,
 				crate::Formats::Depth32,
+				crate::AttachmentRole::Depth,
 				crate::Layouts::RenderTarget,
 				true,
 			),
@@ -622,6 +628,7 @@ mod tests {
 		let _ = attachment_image_layout(
 			crate::Uses::RenderTarget,
 			crate::Formats::RGBA8UNORM,
+			crate::AttachmentRole::Color,
 			crate::Layouts::RenderTarget,
 			true,
 		);

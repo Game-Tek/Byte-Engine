@@ -47,11 +47,11 @@ pub(crate) use crate::submission::frame_resources::*;
 #[cfg(target_os = "windows")]
 pub(crate) use crate::graphics_hardware_interface::PipelineLayoutHandle;
 pub use crate::graphics_hardware_interface::{
-	AttachmentInformation, BaseBufferHandle, BaseImageHandle, BottomLevelAccelerationStructureHandle, BufferHandle, ClearValue,
-	CommandBufferHandle, CounterHandle, DescriptorSetHandle, DispatchExtent, FrameKey, ImageGroupHandle, ImageHandle,
-	ImageOrSwapchain, LoadOp, MeshHandle, PipelineHandle, PresentKey, PresentationModes, QueueHandle, QueueSelection, RGBAu8,
-	SamplerHandle, ShaderBindingTableHandle, ShaderHandle, StoreOp, SwapchainHandle, SynchronizerHandle, TextureCopyHandle,
-	TextureViewTypes, TopLevelAccelerationStructureHandle,
+	AttachmentInformation, AttachmentRole, BaseBufferHandle, BaseImageHandle, BottomLevelAccelerationStructureHandle,
+	BufferHandle, ClearValue, CommandBufferHandle, CounterHandle, DescriptorSetHandle, DispatchExtent, FrameKey,
+	ImageGroupHandle, ImageHandle, ImageOrSwapchain, LoadOp, MeshHandle, PipelineHandle, PresentKey, PresentationModes,
+	QueueHandle, QueueSelection, RGBAu8, SamplerHandle, ShaderBindingTableHandle, ShaderHandle, ShadingRateSupport, StoreOp,
+	SwapchainHandle, SynchronizerHandle, TextureCopyHandle, TextureViewTypes, TopLevelAccelerationStructureHandle,
 };
 pub(crate) use crate::graphics_hardware_interface::{MasterHandle, PrivateHandle};
 

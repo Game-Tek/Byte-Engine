@@ -350,13 +350,13 @@ impl GPUThumbnailProcessor {
 		let (output, depth) = (self.raster_output, self.depth);
 		let copy = self.gpu.context.record(self.queue, Some("Draw mesh thumbnail"), |recording| {
 			let attachments = [
-				ghi::AttachmentInformation::new(
+				ghi::AttachmentInformation::color(
 					output,
 					ghi::Layouts::RenderTarget,
 					ghi::LoadOp::Clear(ghi::ClearValue::Color(utils::RGBA::new(0.0, 0.0, 0.0, 0.0))),
 					ghi::StoreOp::Store,
 				),
-				ghi::AttachmentInformation::new(
+				ghi::AttachmentInformation::depth(
 					depth,
 					ghi::Layouts::RenderTarget,
 					ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)),

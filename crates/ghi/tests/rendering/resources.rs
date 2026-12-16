@@ -57,7 +57,7 @@ pub(super) fn resize_layers(device: &mut impl ghi::context::Context, queue_handl
 			frame_index as u64,
 			frame | frame | frame.resize_image_layers(render_target.into(), extent, std::num::NonZeroU32::new(layers).unwrap()),
 			|recording| {
-				let attachments = [AttachmentInformation::new(
+				let attachments = [AttachmentInformation::color(
 					render_target,
 					Layouts::RenderTarget,
 					ghi::LoadOp::Clear(clear_color(RED)),

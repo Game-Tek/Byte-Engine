@@ -150,7 +150,7 @@ impl From<SwapchainHandle> for ImageOrSwapchain {
 
 /// The `LoadOp` enum selects what a render pass does with an attachment's contents when it starts.
 ///
-/// Pass it to [`AttachmentInformation::new`].
+/// Pass it to [`AttachmentInformation::color`] or [`AttachmentInformation::depth`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LoadOp {
 	/// Keeps the contents the attachment had before the pass.
@@ -172,11 +172,44 @@ pub enum StoreOp {
 	Discard,
 }
 
+/// The `AttachmentRole` enum names what a render pass does with one of its attachments, so backends bind each one by
+/// what the caller meant instead of guessing it from the image's format.
+///
+/// Pick it through the [`AttachmentInformation`] constructor for that role. See
+/// [Attachment roles](/docs/reference/ghi#attachment-roles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentRole {
+	/// A render target the pass's draws write, in the order pipelines list their color attachments.
+	Color,
+	/// The pass's depth attachment, which draws test against and may write.
+	Depth,
+	/// The image of per-tile shading rates the pass reads; see [`AttachmentInformation::shading_rate`].
+	ShadingRate,
+}
+
+/// The `ShadingRateSupport` struct tells the renderer how a context's render passes read a shading-rate attachment,
+/// so it can size the rate image it writes and keep its rates within what the device shades at.
+///
+/// Read it from [`crate::context::Context::shading_rate_support`]. See
+/// [Shading-rate attachments](/docs/reference/ghi#shading-rate-attachments).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadingRateSupport {
+	/// The side, in pixels, of the square tile one texel of the rate image covers: 8 or 16.
+	pub tile_size: u32,
+	/// The coarsest rate the device shades at, in the rate encoding (log2 width in bits 2 and 3, log2 height in bits 0
+	/// and 1): `0xA` for 4 × 4, or `0x5` for 2 × 2.
+	pub coarsest_rate: u8,
+}
+
 #[derive(Clone, Copy)]
 /// The `AttachmentInformation` struct configures one render-pass attachment.
+///
+/// Create it with the constructor for its role: [`Self::color`], [`Self::depth`], or [`Self::shading_rate`].
 pub struct AttachmentInformation {
 	/// The image view of the attachment.
 	pub(crate) target: ImageOrSwapchain,
+	/// What the render pass does with the attachment.
+	pub(crate) role: AttachmentRole,
 	/// The attachment format, or `None` to use the target image's format.
 	pub(crate) format: Option<Formats>,
 	/// The layout of the attachment.
@@ -197,13 +230,43 @@ pub struct AttachmentInformation {
 }
 
 impl AttachmentInformation {
-	/// Creates one attachment that targets a single image layer.
+	/// Creates a color attachment, a render target the pass's draws write, that targets a single image layer.
 	///
 	/// Call [`Self::layer`] to select one array layer or [`Self::layers`] to let
 	/// the raster shader select among several layers.
-	pub fn new(target: impl Into<ImageOrSwapchain>, layout: Layouts, load: LoadOp, store: StoreOp) -> Self {
+	pub fn color(target: impl Into<ImageOrSwapchain>, layout: Layouts, load: LoadOp, store: StoreOp) -> Self {
+		Self::with_role(target.into(), AttachmentRole::Color, layout, load, store)
+	}
+
+	/// Creates the pass's depth attachment, which draws test against, that targets a single image layer.
+	///
+	/// Call [`Self::read_only`] when draws sample it while testing against it.
+	pub fn depth(target: impl Into<ImageOrSwapchain>, layout: Layouts, load: LoadOp, store: StoreOp) -> Self {
+		Self::with_role(target.into(), AttachmentRole::Depth, layout, load, store)
+	}
+
+	/// Creates the pass's shading-rate attachment: a `U8` image with [`crate::Uses::ShadingRate`] whose texels set how
+	/// coarsely each tile of the pass's pixels shades.
+	///
+	/// Check [`crate::context::Context::shading_rate_support`] first, and size the image to cover the pass with tiles
+	/// of the reported size. The pass only reads it, so it takes no load or store operation. See
+	/// [Shading-rate attachments](/docs/reference/ghi#shading-rate-attachments).
+	pub fn shading_rate(image: impl Into<BaseImageHandle>) -> Self {
+		// The pass keeps the rates GPU commands wrote before it, which is what loading and storing them means to the
+		// barrier tracking every backend shares.
+		Self::with_role(
+			ImageOrSwapchain::Image(image.into()),
+			AttachmentRole::ShadingRate,
+			Layouts::Read,
+			LoadOp::Load,
+			StoreOp::Store,
+		)
+	}
+
+	fn with_role(target: ImageOrSwapchain, role: AttachmentRole, layout: Layouts, load: LoadOp, store: StoreOp) -> Self {
 		Self {
-			target: target.into(),
+			target,
+			role,
 			format: None,
 			layout,
 			load,
@@ -213,6 +276,64 @@ impl AttachmentInformation {
 			layer_count: None,
 			read_only: false,
 		}
+	}
+
+	/// Returns what the render pass does with the attachment.
+	pub const fn role(&self) -> AttachmentRole {
+		self.role
+	}
+
+	/// Panics unless `format`, the format the attachment's image or view resolved to, fits the attachment's role.
+	pub(crate) fn check_format(&self, format: crate::Formats) {
+		let fits = match self.role {
+			AttachmentRole::Color => !format.is_depth(),
+			AttachmentRole::Depth => format.is_depth(),
+			AttachmentRole::ShadingRate => format == crate::Formats::U8,
+		};
+		assert!(
+			fits,
+			"Render-pass attachment format does not fit its role. The most likely cause is a depth image attached with AttachmentInformation::color, a color image attached with AttachmentInformation::depth, or a shading-rate image that isn't U8. role={:?}, format={format:?}",
+			self.role,
+		);
+	}
+
+	/// Panics unless a shading-rate image with `uses` and `image` extent can drive a render pass of `pass` extent on a
+	/// context whose `support` is the shading-rate support it reports.
+	///
+	/// The image needs the shading-rate use and one texel per `support.tile_size` tile of the pass, rounding up.
+	#[cfg_attr(target_os = "macos", allow(dead_code, reason = "Metal takes no shading-rate attachment."))]
+	pub(crate) fn check_shading_rate_image(
+		support: Option<ShadingRateSupport>,
+		pass: Extent,
+		image: Extent,
+		uses: crate::Uses,
+	) {
+		let support = support.expect(
+			"Render pass received a shading-rate attachment on a context without shading-rate support. The most likely cause is attaching a rate image without checking Context::shading_rate_support, which is None when the device was created without Features::variable_rate_shading or its GPU reads no rate images.",
+		);
+		assert!(
+			uses.contains(crate::Uses::ShadingRate),
+			"Shading-rate attachment image lacks the shading-rate use. The most likely cause is that the rate image was created without Uses::ShadingRate."
+		);
+		let tiles = [
+			pass.width().div_ceil(support.tile_size),
+			pass.height().div_ceil(support.tile_size),
+		];
+		assert!(
+			image.width() >= tiles[0] && image.height() >= tiles[1],
+			"Shading-rate attachment image covers fewer tiles than the render pass. The most likely cause is a rate image sized for another tile size or pass extent; size it to the pass extent divided by ShadingRateSupport::tile_size, rounding up. image={image:?}, tiles={tiles:?}"
+		);
+	}
+
+	/// Returns the pass's shading-rate attachment, if it has one.
+	#[cfg_attr(
+		target_os = "windows",
+		allow(dead_code, reason = "DX12 binds the attachment while it binds the others.")
+	)]
+	pub(crate) fn shading_rate_attachment(attachments: &[Self]) -> Option<&Self> {
+		attachments
+			.iter()
+			.find(|attachment| attachment.role == AttachmentRole::ShadingRate)
 	}
 
 	/// Reports whether the render pass reads the attachment's existing contents.
@@ -243,6 +364,10 @@ impl AttachmentInformation {
 	/// [`StoreOp::Discard`]. Every pipeline bound in the pass must disable depth writes
 	/// ([`crate::resources::pipelines::raster::Builder::depth_write`]).
 	pub fn read_only(mut self) -> Self {
+		assert!(
+			self.role == AttachmentRole::Depth,
+			"Invalid read-only attachment. The most likely cause is marking a color or shading-rate attachment read_only; only the depth attachment supports read_only."
+		);
 		assert!(
 			self.load == LoadOp::Load && self.store == StoreOp::Discard,
 			"Invalid read-only depth attachment. The most likely cause is attaching a read-only depth image with a clear, discard load, or store. Pass LoadOp::Load and StoreOp::Discard."
@@ -300,13 +425,31 @@ impl AttachmentInformation {
 		self.layer_count.map_or(1, std::num::NonZeroU32::get)
 	}
 
-	/// Returns the pass-wide layer count after checking that all attachments agree.
+	/// Returns the pass-wide layer count after checking that the attachments form one render pass: they agree on the
+	/// layer count, the pass has at most one depth and one shading-rate attachment, and a pass with a shading-rate
+	/// attachment isn't layered.
+	///
+	/// Every backend calls it when a render pass starts.
 	pub(crate) fn render_pass_layer_count(attachments: &[Self]) -> u32 {
 		let layer_count = attachments.first().and_then(|attachment| attachment.layer_count);
 
 		assert!(
 			attachments.iter().all(|attachment| attachment.layer_count == layer_count),
 			"Render-pass attachments use different layer counts. The most likely cause is that layered rendering was enabled on only some attachments."
+		);
+		let count = |role| attachments.iter().filter(|attachment| attachment.role == role).count();
+		assert!(
+			count(AttachmentRole::Depth) <= 1,
+			"Render pass has more than one depth attachment. The most likely cause is that two images were attached with AttachmentInformation::depth."
+		);
+		let shading_rate = count(AttachmentRole::ShadingRate);
+		assert!(
+			shading_rate <= 1,
+			"Render pass has more than one shading-rate attachment. The most likely cause is that two images were attached with AttachmentInformation::shading_rate."
+		);
+		assert!(
+			shading_rate == 0 || layer_count.is_none(),
+			"Layered render pass has a shading-rate attachment. The most likely cause is that a shading-rate image was attached to a pass whose attachments call AttachmentInformation::layers; shading-rate passes render one layer."
 		);
 		layer_count.map_or(1, std::num::NonZeroU32::get)
 	}

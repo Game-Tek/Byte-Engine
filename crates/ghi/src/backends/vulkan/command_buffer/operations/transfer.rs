@@ -18,6 +18,12 @@ impl CommandBufferRecording<'_> {
 			!self.active_rendering && self.render_pass.is_none(),
 			"A Vulkan render pass is already active. The most likely cause is that start_render_pass was called twice without end_render_pass.",
 		);
+		graphics_hardware_interface::AttachmentInformation::render_pass_layer_count(attachments);
+		assert!(
+			self.device.shading_rate.is_some()
+				|| graphics_hardware_interface::AttachmentInformation::shading_rate_attachment(attachments).is_none(),
+			"Vulkan render pass received a shading-rate attachment on a device without variable rate shading. The most likely cause is attaching a rate image without checking Context::shading_rate_support, which is None when the device was created without Features::variable_rate_shading or its GPU lacks VK_KHR_fragment_shading_rate attachments.",
+		);
 		for attachment in attachments {
 			// A pass that clears or discards an attachment gives an image-group member new contents.
 			if let (graphics_hardware_interface::ImageOrSwapchain::Image(image), false) =
@@ -47,7 +53,12 @@ impl CommandBufferRecording<'_> {
 				// A read-only depth attachment stays in DEPTH_STENCIL_READ_ONLY_OPTIMAL with both depth-test and
 				// shader-sampled read accesses so shaders can sample it alongside hardware depth testing without a transition.
 				let layout = self.attachment_layout(attachment);
-				if attachment.read_only {
+				if attachment.role() == graphics_hardware_interface::AttachmentRole::ShadingRate {
+					// The rasterizer reads the rates before any fragment shades, in their own layout and stage.
+					consumption.layout = layout;
+					consumption.stages = vk::PipelineStageFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR;
+					consumption.access = vk::AccessFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR;
+				} else if attachment.read_only {
 					consumption.layout = layout;
 					consumption.stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
 						| vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS

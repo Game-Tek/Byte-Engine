@@ -200,6 +200,39 @@ impl Device {
 		Err(Self::NAMED_GPU_UNAVAILABLE)
 	}
 
+	/// Reports how render passes read a shading-rate attachment when the device was created with the variable rate
+	/// shading feature and its GPU has variable rate shading tier 2, which screen-space rate images need.
+	///
+	/// The tile is the device's own, 8 or 16 pixels. The coarsest rate is 4 × 4 where the device supports the
+	/// additional shading rates, and 2 × 2 otherwise.
+	pub(crate) fn device_shading_rate_support(
+		device: &ID3D12Device10,
+		settings: Features,
+	) -> Option<crate::ShadingRateSupport> {
+		if !settings.variable_rate_shading {
+			return None;
+		}
+		let options = Self::feature_support(
+			device,
+			d3d12::D3D12_FEATURE_D3D12_OPTIONS6,
+			d3d12::D3D12_FEATURE_DATA_D3D12_OPTIONS6::default(),
+		)?;
+		let tile_size = options.ShadingRateImageTileSize;
+		if options.VariableShadingRateTier.0 < d3d12::D3D12_VARIABLE_SHADING_RATE_TIER_2.0 || !matches!(tile_size, 8 | 16) {
+			return None;
+		}
+		// The rate encoding is D3D12_SHADING_RATE's own: 4 × 4 is 0xA and 2 × 2 is 0x5.
+		let coarsest_rate = if options.AdditionalShadingRatesSupported.as_bool() {
+			d3d12::D3D12_SHADING_RATE_4X4.0 as u8
+		} else {
+			d3d12::D3D12_SHADING_RATE_2X2.0 as u8
+		};
+		Some(crate::ShadingRateSupport {
+			tile_size,
+			coarsest_rate,
+		})
+	}
+
 	/// Fills one D3D12 feature-support structure, or returns `None` when the runtime rejects the query.
 	pub(crate) fn feature_support<T>(device: &ID3D12Device10, feature: d3d12::D3D12_FEATURE, mut data: T) -> Option<T> {
 		// SAFETY: `data` is a live structure of the size that this feature query writes.
@@ -302,6 +335,7 @@ impl Device {
 		.map(|heap_type| unsafe { device.GetDescriptorHandleIncrementSize(heap_type) });
 		let shader_visible_heaps = Self::create_shader_visible_heaps(&device, resource_heap_capacity);
 		let ray_tracing_supported = Self::device_supports_ray_tracing(&device, settings);
+		let shading_rate = Self::device_shading_rate_support(&device, settings);
 		let format_support = Self::query_format_supports(&device);
 		Self {
 			device,
@@ -359,6 +393,7 @@ impl Device {
 			buffer_states: HashMap::default(),
 			image_states: HashMap::default(),
 			ray_tracing_supported,
+			shading_rate,
 			acceleration_structures: Default::default(),
 			shader_binding_tables: Vec::new(),
 			#[cfg(feature = "xr")]

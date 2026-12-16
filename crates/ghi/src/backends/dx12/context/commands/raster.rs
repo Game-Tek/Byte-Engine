@@ -327,10 +327,12 @@ impl Device {
 		}
 	}
 
-	/// Binds native DX12 render target views for color attachments in a render pass.
+	/// Binds native DX12 render target views for the color and depth attachments of a render pass of `extent`, and
+	/// sets its shading-rate attachment as the screen-space rate image.
 	pub(crate) fn bind_render_targets_native(
 		&mut self,
 		command_buffer_handle: CommandBufferHandle,
+		extent: Extent,
 		attachments: &[AttachmentInformation],
 		sequence_index: u8,
 	) {
@@ -346,17 +348,23 @@ impl Device {
 		}
 
 		let mut targets = SmallVec::<[RenderTargetAttachment; 8]>::new();
+		let mut shading_rate_image = None;
 		for attachment in attachments {
 			let format = self.attachment_format(attachment);
-			assert!(
-				!attachment.read_only || format.is_depth(),
-				"Invalid read-only DX12 attachment. The most likely cause is marking a color attachment read_only; only depth attachments support read_only."
-			);
+			attachment.check_format(format);
 			let Some((image_handle, resource)) =
 				self.attachment_render_target_resource(command_buffer_handle, attachment, sequence_index)
 			else {
 				continue;
 			};
+			if attachment.role() == crate::AttachmentRole::ShadingRate {
+				// The shading-rate constructor only takes images, so the attachment always has an image handle.
+				let image_handle = image_handle.expect("A shading-rate attachment targets an image.");
+				let image = &self.images[image_handle.index() as usize];
+				AttachmentInformation::check_shading_rate_image(self.shading_rate, extent, image.extent, image.uses);
+				shading_rate_image = Some((image_handle, resource));
+				continue;
+			}
 			let array_layers = image_handle.map_or(1, |image_handle| self.images[image_handle.index() as usize].array_layers);
 			let (first_layer, layer_count) = attachment.layer_selection();
 			targets.push(RenderTargetAttachment {
@@ -368,9 +376,10 @@ impl Device {
 				layer_count,
 				clear: Self::attachment_clear(attachment),
 				read_only: attachment.read_only,
+				depth: attachment.role() == crate::AttachmentRole::Depth,
 			});
 		}
-		if targets.is_empty() {
+		if targets.is_empty() && shading_rate_image.is_none() {
 			return;
 		}
 		// Integer images clear through a UAV; every other color target clears as a float render target.
@@ -384,9 +393,9 @@ impl Device {
 		// Barrier call. Integer render targets transition through UAV for their clear.
 		let mut attachment_barriers = EnhancedBarrierBatch::default();
 		for target in &targets {
-			let (state, writes) = if target.format.is_depth() && target.read_only {
+			let (state, writes) = if target.depth && target.read_only {
 				(TextureBarrierState::DEPTH_READ, false)
-			} else if target.format.is_depth() {
+			} else if target.depth {
 				(TextureBarrierState::DEPTH_WRITE, true)
 			} else if integer_clear(target).is_some() {
 				(TextureBarrierState::unordered_access(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW), true)
@@ -402,7 +411,29 @@ impl Device {
 				}
 			}
 		}
+		// The rasterizer reads the rate image at draw time, which validates its state, so it moves with the targets.
+		if let Some((image_handle, resource)) = &shading_rate_image {
+			self.transition_tracked_image_into(
+				*image_handle,
+				resource,
+				TextureBarrierState::SHADING_RATE_SOURCE,
+				false,
+				&mut attachment_barriers,
+			);
+		}
 		attachment_barriers.submit(&command_list);
+		if let Some((_, resource)) = &shading_rate_image {
+			// The pipeline's 1 × 1 base rate passes through the per-primitive stage, which draws never set, and the
+			// image's rate overrides it. `end_render_pass_native` restores full-rate shading.
+			let combiners = [
+				d3d12::D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+				d3d12::D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+			];
+			unsafe {
+				command_list.RSSetShadingRate(d3d12::D3D12_SHADING_RATE_1X1, Some(combiners.as_ptr()));
+				command_list.RSSetShadingRateImage(resource);
+			}
+		}
 
 		let mut handles = SmallVec::<[D3D12_CPU_DESCRIPTOR_HANDLE; 8]>::new();
 		let mut depth_handle = None;
@@ -418,7 +449,7 @@ impl Device {
 				target.read_only,
 			);
 			match (target.clear, integer_clear(target)) {
-				(Some(clear), _) if target.format.is_depth() => unsafe {
+				(Some(clear), _) if target.depth => unsafe {
 					command_list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, Self::clear_depth_value(clear), 0, None);
 				},
 				(Some(clear), Some(image_handle)) => {
@@ -436,7 +467,7 @@ impl Device {
 				},
 				(None, _) => {}
 			}
-			if target.format.is_depth() {
+			if target.depth {
 				depth_handle = Some(handle);
 			} else {
 				handles.push(handle);
@@ -476,6 +507,11 @@ impl Device {
 		let mut handles = SmallVec::<[D3D12_CPU_DESCRIPTOR_HANDLE; 8]>::new();
 		let mut depth_handle = None;
 		for (index, attachment) in attachments.iter().enumerate() {
+			// The shading-rate image stays set as the rate image; only render targets are bound again.
+			if attachment.role() == crate::AttachmentRole::ShadingRate {
+				continue;
+			}
+			let depth = attachment.role() == crate::AttachmentRole::Depth;
 			let format = self.attachment_format(attachment);
 			// The pass bound only the attachments with a resource, so the rebind skips the same ones.
 			let Some((image_handle, resource)) =
@@ -496,7 +532,7 @@ impl Device {
 					layer_count,
 					attachment.read_only,
 				);
-				if format.is_depth() {
+				if depth {
 					depth_handle = Some(handle);
 				} else {
 					handles.push(handle);
@@ -505,7 +541,7 @@ impl Device {
 			}
 			let image_handle = image_handle.filter(|&image_handle| {
 				let image = &self.images[image_handle.index() as usize];
-				image.uses.intersects(Uses::InputAttachment) && !format.is_depth()
+				image.uses.intersects(Uses::InputAttachment) && !depth
 			});
 			let Some(image_handle) = image_handle else {
 				panic!(
@@ -564,6 +600,12 @@ impl Device {
 
 		unsafe {
 			command_list.OMSetRenderTargets(0, None, false, None);
+			// Rate state outlives the pass in a command list, so the next pass, and any with no shading-rate
+			// attachment, starts at full rate again. Clearing it when no pass set it is harmless.
+			if self.shading_rate.is_some() {
+				command_list.RSSetShadingRateImage(None::<&ID3D12Resource>);
+				command_list.RSSetShadingRate(d3d12::D3D12_SHADING_RATE_1X1, None);
+			}
 		}
 	}
 

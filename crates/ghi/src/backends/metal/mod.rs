@@ -138,6 +138,8 @@ pub(crate) mod utils {
 			usage |= mtl::MTLTextureUsage::RenderTarget;
 		}
 
+		// The shading-rate use adds nothing: Metal contexts take no shading-rate attachment, so such an image is only
+		// read and written by shaders, through the uses above.
 		usage
 	}
 

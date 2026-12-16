@@ -1,0 +1,62 @@
+// Turns the histogram into the adapted EV100 and its exposure scale, then clears the histogram for the next frame.
+//
+// The target is the mean EV100 of the samples between the low and high percentiles: each bin counts only the share of
+// its samples that falls between them. The adapted EV100 moves toward it exponentially, faster toward a brighter
+// target than a darker one, as eyes do. One lane walks the 64 bins; the work is too small to share.
+
+use ::byte_engine::rendering::auto_exposure::layouts::meter::*;
+
+parameters: descriptor<{ type: AutoExposureParameters, binding: 0, access: read, memory: constant }>;
+histogram: descriptor<{ type: AutoExposureHistogram, binding: 1, access: read_write, memory: device }>;
+state: descriptor<{ type: AutoExposureState, binding: 2, access: read_write, memory: device }>;
+
+main: fn (input: StageInput) -> void {
+	let total: u32 = 0;
+	for (let bin: u32 = 0; bin < AUTO_EXPOSURE_BINS; bin = bin + 1) {
+		total = total + atomic_load(histogram.bins[bin]);
+	}
+	let low: f32 = f32(total) * parameters.low_fraction;
+	let high: f32 = f32(total) * parameters.high_fraction;
+
+	let below: f32 = 0.0;
+	let weighted_ev: f32 = 0.0;
+	let weight: f32 = 0.0;
+	for (let bin: u32 = 0; bin < AUTO_EXPOSURE_BINS; bin = bin + 1) {
+		let count: f32 = f32(atomic_exchange(histogram.bins[bin], 0));
+		// The share of this bin's samples between the percentiles.
+		let taken: f32 = max(min(below + count, high) - max(below, low), 0.0);
+		weighted_ev = weighted_ev + taken * (parameters.first_bin_ev + f32(bin) * parameters.bin_width);
+		weight = weight + taken;
+		below = below + count;
+	}
+
+	let previous: f32 = state.ev;
+	let adapted: bool = state.valid == 1 && parameters.reset == 0;
+	let target: f32 = previous;
+	when weight > 0.0 {
+		true => {
+			target = weighted_ev / weight;
+		}
+		false => {}
+	}
+	target = clamp(target, parameters.min_ev, parameters.max_ev);
+
+	let ev: f32 = target;
+	when adapted {
+		true => {
+			let rate: f32 = parameters.rate_down;
+			when target > previous {
+				true => {
+					rate = parameters.rate_up;
+				}
+				false => {}
+			}
+			ev = previous + (target - previous) * rate;
+		}
+		false => {}
+	}
+	state.ev = ev;
+	state.exposure_scale = parameters.compensation_scale / exp2(ev);
+	state.valid = 1;
+	state.generation = parameters.generation;
+}

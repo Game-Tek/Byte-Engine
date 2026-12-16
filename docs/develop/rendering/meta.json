@@ -13,6 +13,7 @@
 		"vulkan-presentation",
 		"dx12-presentation",
 		"xr-presentation",
+		"auto-exposure",
 		"color-correction",
 		"color-grading",
 		"pass-fusion",

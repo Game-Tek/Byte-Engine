@@ -179,6 +179,14 @@ pub struct PassHints {
 	///
 	/// [`Sink::with_coverage`]: crate::rendering::Sink::with_coverage
 	pub coverage: crate::rendering::ScreenCoverage,
+	/// The exposure scale the pass metered for the sink, which replaces the camera's while the camera adapts its
+	/// exposure; see [`Sink::auto_exposure`](crate::rendering::Sink::auto_exposure) and
+	/// [`Sink::exposure_scale`](crate::rendering::Sink::exposure_scale).
+	///
+	/// Scene pipelines and every pass of the sink write and read scene light with it. A camera that keeps its own
+	/// exposure ignores it. When more than one enabled pass sets it, the last one in graph order wins. A pass that
+	/// meters the scene, as auto exposure does, sets it.
+	pub metered_exposure: Option<f32>,
 }
 
 impl Default for PassHints {
@@ -191,6 +199,7 @@ impl Default for PassHints {
 			lens_blur: None,
 			motion_blur: None,
 			coverage: crate::rendering::ScreenCoverage::default(),
+			metered_exposure: None,
 		}
 	}
 }

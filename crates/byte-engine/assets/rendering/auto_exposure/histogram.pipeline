@@ -1,0 +1,1 @@
+{"name":"Auto Exposure Histogram","kind":{"type":"compute","shader":"byte_engine/rendering/auto_exposure/histogram.besl"}}

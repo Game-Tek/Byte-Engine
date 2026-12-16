@@ -1,6 +1,6 @@
 ---
 title: Light a scene
-description: Create directional, point, and cone lights in physical units, then set the exposure, environment, and fog to match.
+description: Create directional, point, and cone lights in physical units, then set or adapt the exposure, environment, and fog to match.
 icon: Sun
 ---
 
@@ -331,6 +331,52 @@ floating-point channels reach about 65,000.
 Later passes, such as bloom and tone mapping, receive exposed light. Scenes drawn with other
 pipelines ignore exposure. The camera's f-number doesn't change it.
 
+## Adapt exposure automatically
+
+When a camera moves between places that differ a lot in brightness, such as from a dark interior into sunlight, let
+the renderer set its exposure. First, install the auto exposure meter once, before you create the first window,
+after the passes that write scene light and before color correction and tone mapping:
+
+```rust
+app.setup_exponential_height_fog_render_pass();
+app.setup_auto_exposure_render_pass();
+app.setup_bloom_render_pass(BloomPassSettings::default());
+app.setup_agx_tonemap_render_pass();
+```
+
+Then turn it on for each camera that should adapt. Cameras without it keep the exposure you set:
+
+```rust
+use byte_engine::rendering::{AutoExposure, Camera};
+
+let player_camera = Camera::new().with_auto_exposure(Some(AutoExposure::default()));
+// A security camera keeps its fixed exposure.
+let security_camera = Camera::new().with_exposure(-5.0);
+```
+
+The meter measures what the camera sees and moves its exposure toward it over a second or so, faster toward bright
+light than toward dark, the way your eyes adapt. While the camera adapts, the meter's exposure replaces the camera's
+own, which then applies only for the first few frames. To keep a scene darker or brighter than the meter chooses,
+set `compensation` in stops:
+
+```rust
+let camera = Camera::new().with_auto_exposure(Some(AutoExposure {
+	compensation: -0.5,
+	min_ev100: 2.0,
+	max_ev100: 16.0,
+	..Default::default()
+}));
+```
+
+- `min_ev100` and `max_ev100` limit how far the exposure adapts. A night scene below `min_ev100` stays dark.
+- `low_percent` and `high_percent` choose which part of the picture's brightness the meter averages, so dark corners
+  and small bright lights, such as the sun, don't swing the exposure.
+- `speed_up` and `speed_down` set how fast the exposure follows a brighter or a darker scene.
+
+To stop adapting, create the camera again with `with_auto_exposure(None)`. Set the `render.pass.auto-exposure`
+parameter to `bypassed` to turn the meter off for every camera while the application runs. The exact metering rules
+are in [Auto exposure](/docs/reference/rendering#auto-exposure) in the rendering reference.
+
 ## Calibrate the environment map
 
 A scene with the atmosphere sky and no `Environment` takes its sky light from the sky itself, in the
@@ -649,6 +695,8 @@ clear. Use `with_max_opacity` to keep a trace of distant surfaces visible throug
 - [`ConeLight`](/docs/api/latest/byte_engine/rendering)
 - [`IesProfile`](/docs/api/latest/byte_engine/rendering)
 - [`Camera`](/docs/api/latest/byte_engine/rendering)
+- [`GraphicsApplication::setup_auto_exposure_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_auto_exposure_render_pass)
+- [`AutoExposure`](/docs/api/latest/byte_engine/rendering/AutoExposure)
 - [`Environment`](/docs/api/latest/byte_engine/rendering)
 - [`Lightmap`](/docs/api/latest/byte_engine/rendering)
 - [`LightmapAssetHandler`](/docs/api/latest/byte_engine/gameplay/level/lightmap/LightmapAssetHandler)

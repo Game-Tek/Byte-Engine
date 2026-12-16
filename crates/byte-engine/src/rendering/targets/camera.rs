@@ -17,6 +17,9 @@ pub struct Camera {
 	focus_distance: f32,
 	sensor_height: f32,
 	exposure: f32,
+	/// How the camera adapts its exposure to the light it sees, or `None` to keep `exposure`; see
+	/// [`Self::with_auto_exposure`].
+	auto_exposure: Option<AutoExposure>,
 	/// The detail level every mesh draws at, or `None` to select levels by distance; see [`Self::with_detail_level`].
 	detail_level: Option<u32>,
 }
@@ -33,6 +36,7 @@ impl Camera {
 			focus_distance: 10.0,
 			sensor_height: 0.024,
 			exposure: 0.0,
+			auto_exposure: None,
 			detail_level: None,
 		}
 	}
@@ -185,6 +189,37 @@ impl Camera {
 		self.exposure = stops;
 	}
 
+	/// Returns how the camera adapts its exposure, or `None` while it keeps its own. See [`Self::with_auto_exposure`].
+	pub fn auto_exposure(&self) -> Option<AutoExposure> {
+		self.auto_exposure
+	}
+
+	/// Adapts the camera's exposure to the light it sees with `auto_exposure`, or keeps [`Self::exposure`] for
+	/// `None`. See [`Self::set_auto_exposure`].
+	pub fn with_auto_exposure(mut self, auto_exposure: Option<AutoExposure>) -> Self {
+		self.set_auto_exposure(auto_exposure);
+		self
+	}
+
+	/// Makes the camera meter the light it sees and adapt its exposure to it over time, the way an eye adapts, or keeps
+	/// its own exposure for `None`, the default.
+	///
+	/// While it adapts, the metered exposure replaces [`Self::exposure`], which applies again for the first few frames
+	/// the camera is shown and whenever metering stops. The meter is a render pass: install it once with
+	/// `crate::application::graphics::GraphicsApplication::setup_auto_exposure_render_pass`, and it meters every sink
+	/// whose camera sets this. Without it, the camera keeps its own exposure. See
+	/// [Auto exposure](/docs/reference/rendering#auto-exposure).
+	///
+	/// # Panics
+	///
+	/// Panics when `auto_exposure` breaks a rule [`AutoExposure::validate`] checks.
+	pub fn set_auto_exposure(&mut self, auto_exposure: Option<AutoExposure>) {
+		if let Some(Err(error)) = auto_exposure.as_ref().map(AutoExposure::validate) {
+			panic!("{error}");
+		}
+		self.auto_exposure = auto_exposure;
+	}
+
 	/// Returns the detail level the camera draws meshes at, or `None` while it selects them by distance. See
 	/// [`Self::with_detail_level`].
 	pub fn detail_level(&self) -> Option<u32> {
@@ -204,6 +239,116 @@ impl Camera {
 impl Default for Camera {
 	fn default() -> Self {
 		Self::new()
+	}
+}
+
+/// The `AutoExposure` struct says how a camera adapts its exposure to the light it sees: the range it may move
+/// through, which part of the picture it meters, and how fast it follows.
+///
+/// Give it to a camera with [`Camera::with_auto_exposure`]. Every EV100 is the exposure value at ISO 100: a camera at
+/// EV100 `e` takes `-(e + log2(1.2))` stops, as [`Camera::set_exposure`] describes. A moonlit night is about EV100 -2,
+/// an interior 5 to 8, and a sunny day 15.
+#[derive(Clone, Copy, Debug, PartialEq, facet::Facet, serde::Deserialize, serde::Serialize)]
+#[facet(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
+pub struct AutoExposure {
+	/// The darkest scene, in EV100, the camera adapts to. Darker scenes show darker than mid grey.
+	#[facet(default = -10.0f32)]
+	pub min_ev100: f32,
+	/// The brightest scene, in EV100, the camera adapts to. Brighter scenes show brighter than mid grey.
+	#[facet(default = 20.0f32)]
+	pub max_ev100: f32,
+	/// The EV100 at the lower edge of the meter's histogram. Darker samples count as this dark.
+	#[facet(default = -10.0f32)]
+	pub histogram_min_ev100: f32,
+	/// The EV100 at the upper edge of the meter's histogram. Brighter samples count as this bright.
+	#[facet(default = 20.0f32)]
+	pub histogram_max_ev100: f32,
+	/// The percentage of the darkest samples the meter leaves out, so black corners and shadows don't brighten the
+	/// picture.
+	#[facet(default = 10.0f32)]
+	pub low_percent: f32,
+	/// The percentage, from the darkest, at which the meter stops counting samples, so a small bright light such as
+	/// the sun doesn't darken the picture.
+	#[facet(default = 90.0f32)]
+	pub high_percent: f32,
+	/// How fast, per second, the exposure follows a brighter scene. Higher is faster; 0 holds it.
+	#[facet(default = 3.0f32)]
+	pub speed_up: f32,
+	/// How fast, per second, the exposure follows a darker scene. Eyes adapt to dark more slowly than to light.
+	#[facet(default = 1.0f32)]
+	pub speed_down: f32,
+	/// Stops added to the metered exposure. `1` shows the scene twice as bright.
+	#[facet(default)]
+	pub compensation: f32,
+}
+
+impl Default for AutoExposure {
+	/// Unreal Engine's eye adaptation defaults: the full range from starlight to direct sun, the middle 80 % of the
+	/// samples, and faster adaptation to light than to dark.
+	fn default() -> Self {
+		Self {
+			min_ev100: -10.0,
+			max_ev100: 20.0,
+			histogram_min_ev100: -10.0,
+			histogram_max_ev100: 20.0,
+			low_percent: 10.0,
+			high_percent: 90.0,
+			speed_up: 3.0,
+			speed_down: 1.0,
+			compensation: 0.0,
+		}
+	}
+}
+
+impl AutoExposure {
+	/// Checks the settings against the rules the meter needs, and returns the error to report for the first one
+	/// broken.
+	pub fn validate(&self) -> Result<(), String> {
+		let values = [
+			self.min_ev100,
+			self.max_ev100,
+			self.histogram_min_ev100,
+			self.histogram_max_ev100,
+			self.low_percent,
+			self.high_percent,
+			self.speed_up,
+			self.speed_down,
+			self.compensation,
+		];
+		let checks: [(&str, bool, &str); 5] = [
+			(
+				"values",
+				values.iter().all(|value| value.is_finite()),
+				"finite numbers in every field",
+			),
+			(
+				"EV100 limits",
+				self.min_ev100 <= self.max_ev100,
+				"a min_ev100 at or below max_ev100",
+			),
+			(
+				"histogram range",
+				self.histogram_min_ev100 < self.histogram_max_ev100,
+				"a histogram_min_ev100 below histogram_max_ev100",
+			),
+			(
+				"percentiles",
+				0.0 <= self.low_percent && self.low_percent < self.high_percent && self.high_percent <= 100.0,
+				"a low_percent below high_percent, both within 0 to 100",
+			),
+			(
+				"speeds",
+				self.speed_up >= 0.0 && self.speed_down >= 0.0,
+				"speed_up and speed_down of 0 or more",
+			),
+		];
+		match checks.into_iter().find(|(_, valid, _)| !valid) {
+			Some((name, _, fix)) => Err(format!(
+				"Auto exposure {name} are invalid in {self:?}. The most likely cause is a setting outside the range the meter defines. Set AutoExposure to {fix}."
+			)),
+			None => Ok(()),
+		}
 	}
 }
 
@@ -238,6 +383,8 @@ pub(crate) struct SerializableCamera {
 	sensor_height: f32,
 	#[facet(default)]
 	exposure: f32,
+	#[facet(default)]
+	auto_exposure: Option<AutoExposure>,
 	#[facet(default)]
 	detail_level: Option<u32>,
 }
@@ -280,6 +427,9 @@ impl TryFrom<SerializableCamera> for Camera {
 		if !(value.exposure.is_finite() && value.exposure.abs() <= 64.0) {
 			return Err(invalid("exposure", "a number of stops within ±64"));
 		}
+		if let Some(auto_exposure) = &value.auto_exposure {
+			auto_exposure.validate()?;
+		}
 		Ok(Camera {
 			fov: Degrees::new(value.fov),
 			near: value.near,
@@ -288,6 +438,7 @@ impl TryFrom<SerializableCamera> for Camera {
 			focus_distance: value.focus_distance,
 			sensor_height: value.sensor_height,
 			exposure: value.exposure,
+			auto_exposure: value.auto_exposure,
 			detail_level: value.detail_level,
 		})
 	}
@@ -303,6 +454,7 @@ impl From<&Camera> for SerializableCamera {
 			focus_distance: camera.focus_distance,
 			sensor_height: camera.sensor_height,
 			exposure: camera.exposure,
+			auto_exposure: camera.auto_exposure,
 			detail_level: camera.detail_level,
 		}
 	}
@@ -329,6 +481,10 @@ mod tests {
 		let camera = Camera::new()
 			.with_f_number(1.8)
 			.with_exposure(-2.0)
+			.with_auto_exposure(Some(AutoExposure {
+				compensation: 0.5,
+				..Default::default()
+			}))
 			.with_clip_planes(0.5, 300.0);
 		let json = serde_json::to_value(&camera).unwrap();
 		assert_eq!(json["f_number"], 1.8f32);
@@ -340,6 +496,17 @@ mod tests {
 		assert_eq!(camera.f_number(), f32::INFINITY);
 		assert_eq!((camera.near(), camera.far()), (0.1, 100.0));
 		assert!(serde_json::to_value(&camera).unwrap()["f_number"].is_null());
+		assert_eq!(camera.auto_exposure(), None);
+
+		// An auto exposure object names only what it changes too.
+		let camera: Camera = serde_json::from_str(r#"{ "auto_exposure": { "speed_up": 5 } }"#).unwrap();
+		assert_eq!(
+			camera.auto_exposure(),
+			Some(AutoExposure {
+				speed_up: 5.0,
+				..Default::default()
+			})
+		);
 	}
 
 	#[test]
@@ -353,6 +520,10 @@ mod tests {
 			r#"{ "focus_distance": -1 }"#,
 			r#"{ "sensor_height": 0 }"#,
 			r#"{ "exposure": 65 }"#,
+			r#"{ "auto_exposure": { "low_percent": 90, "high_percent": 10 } }"#,
+			r#"{ "auto_exposure": { "min_ev100": 5, "max_ev100": 2 } }"#,
+			r#"{ "auto_exposure": { "speed_down": -1 } }"#,
+			r#"{ "auto_exposure": { "key": 1 } }"#,
 			r#"{ "aspect_ratio": 1.5 }"#,
 		] {
 			assert!(serde_json::from_str::<Camera>(payload).is_err(), "{payload}");

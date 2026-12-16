@@ -69,7 +69,7 @@ pub use scene::shown_transforms::ShownTransforms;
 pub(crate) use shaders::material_parameter::MaterialParameterTarget;
 pub use shaders::material_parameter::SetMaterialParameter;
 pub use shaders::set_layout::{SetBinder, SetLayout};
-pub use targets::camera::{Camera, CameraUpdate};
+pub use targets::camera::{AutoExposure, Camera, CameraUpdate};
 pub use targets::render_image::{RenderImage, RenderImageReady, SetRenderImageExtent};
 pub use targets::render_targets::{Placement, RenderTargets, TargetId, TargetSet};
 pub use targets::screen_query::{ScreenSceneHit, ScreenSceneQuery};

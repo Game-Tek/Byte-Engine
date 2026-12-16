@@ -1,0 +1,48 @@
+// The buffers the auto exposure passes share. `histogram.besl` counts the samples of each EV100 bin into
+// `AutoExposureHistogram`, and `adapt.besl` turns the counts into the adapted exposure in `AutoExposureState`, then
+// clears them for the next frame. The CPU computes every term that is the same for each sample or bin.
+
+// The number of histogram bins, as `auto_exposure.rs` spells `HISTOGRAM_BINS`.
+AUTO_EXPOSURE_BINS: const u32 = 64;
+
+AutoExposureParameters: struct {
+	// One over the exposure scale this frame wrote scene light with, which turns `main` back into cd/m².
+	inverse_exposure: f32,
+	// A sample's bin is `log2(L) * bin_scale + bin_offset`, so EV100 = log2(L * 8) maps the histogram range to 0..64.
+	bin_scale: f32,
+	bin_offset: f32,
+	// The EV100 at the center of bin 0, and the EV100 width of a bin.
+	first_bin_ev: f32,
+	bin_width: f32,
+	// The low and high percentiles, as fractions from 0 to 1.
+	low_fraction: f32,
+	high_fraction: f32,
+	min_ev: f32,
+	max_ev: f32,
+	// `1 - exp(-dt * speed)` for a brighter target and for a darker one.
+	rate_up: f32,
+	rate_down: f32,
+	// `2^compensation / 1.2`, so the exposure scale is `compensation_scale / 2^ev`.
+	compensation_scale: f32,
+	// 1 on a sink's first frame or a cut, when the adapted EV100 snaps to the target.
+	reset: u32,
+	// The meter's run since it was created or last bypassed, which the state carries back to the CPU so it ignores
+	// readbacks from an earlier run.
+	generation: u32,
+}
+
+AutoExposureHistogram: struct {
+	bins: atomicu32[64],
+}
+
+// What the meter keeps between frames on the GPU, which the CPU reads back a few frames later.
+AutoExposureState: struct {
+	// The adapted EV100.
+	ev: f32,
+	// The exposure scale the adapted EV100 gives.
+	exposure_scale: f32,
+	// 1 once `ev` holds an adapted value.
+	valid: u32,
+	// The `generation` of the frame that wrote this state.
+	generation: u32,
+}

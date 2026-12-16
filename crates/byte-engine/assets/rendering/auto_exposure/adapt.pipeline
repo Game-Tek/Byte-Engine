@@ -1,0 +1,1 @@
+{"name":"Auto Exposure Adapt","kind":{"type":"compute","shader":"byte_engine/rendering/auto_exposure/adapt.besl"}}

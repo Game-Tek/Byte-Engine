@@ -170,7 +170,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let (cascades, shadow_views) = debug_span!("Visibility::shadow_views").in_scope(|| {
 			sinks
 				.first()
-				.map(|sink| self.shadow_views(sink.view(), &shadows, &ies_scales))
+				.map(|sink| self.shadow_views(sink, &shadows, &ies_scales))
 				.unwrap_or_default()
 		});
 		let sink_pixels = sinks
@@ -515,6 +515,8 @@ impl PipelineManager for VisibilityPipelineManager {
 			);
 		}
 		if frame_work_recorded {
+			#[cfg(debug_assertions)]
+			shadow_states.warn_if_starved(self.settings.shadow_update_texels);
 			self.shadow_states = shadow_states;
 			if let Some((levels, _)) = virtual_shadows {
 				self.virtual_shadow_levels = Some(levels);

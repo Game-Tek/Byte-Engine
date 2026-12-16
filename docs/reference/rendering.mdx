@@ -796,11 +796,10 @@ With virtual shadow maps, directional lights have no cascades to update:
 their pages stay cached instead, and every update is a cone map or a point cube
 face.
 
-Every frame draws cascades 0 and 1 of every shadowed directional light. Their
-texels count against the budget first, even when they exceed it. Every other
-update is a candidate: cascades 2 and 3, cone maps, and point cube faces. The
-candidates share what's left of the budget, plus the budget that earlier frames
-carried over.
+Each frame reserves space for cascades 0 and 1 of every shadowed directional
+light if the budget covers the full set. Otherwise all cascades compete for
+updates. Unreserved cascades, cone maps and point cube faces share the
+remaining budget plus unused texels carried over from earlier frames.
 
 Candidates are ordered in three tiers:
 
@@ -822,9 +821,8 @@ once enough has carried over. With the default budget and one shadowed
 directional light, half a cascade is left each frame, so one of cascades 2 and 3
 draws every other frame, and each one every fourth frame.
 
-When no candidate fits, the first one draws anyway, past the budget, if it
-hasn't been drawn yet, or if cascades 0 and 1 take the whole budget, so that
-nothing carries over. A frame that draws past the budget carries nothing over.
+When no candidate fits, none draws, even on the first frame. If the reserved
+cascades use the entire budget every frame, other maps cannot earn new credit.
 
 Until a map has been drawn, its light is lit without that shadow. A map that
 isn't drawn this frame keeps the view it was drawn with, and receivers sample

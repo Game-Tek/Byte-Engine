@@ -255,7 +255,6 @@ impl PipelineManager for VisibilityPipelineManager {
 			draws: shadow_draws,
 		};
 		drop(shadows);
-		self.scene.render_info.has_local_lights = self.scene.has_local_lights();
 		// Skinned and displaced instances move their vertices only when visible in at least one active view. Their
 		// bounds change with them, so the virtual shadow map's pages over them are drawn again.
 		let (rewritten, moved) = self.deform_instances(frame, &active_views);
@@ -467,6 +466,13 @@ impl PipelineManager for VisibilityPipelineManager {
 					.map(|(_, query)| query.point())
 					.collect::<SmallVec<[[u32; 2]; 16]>>();
 				let query_stages = render_pass.prepare_screen_queries(frame, &points);
+				let local_lights_scissor = if self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
+					let lighting_data = frame.map(self.scene.lighting_data);
+					let local_lights = &lighting_data.lights[lighting_data.directional_count as usize..lighting_data.count as usize];
+					super::super::render_pass::local_lights_scissor(local_lights, &sink.view(), sink.extent(), exposure)
+				} else {
+					None
+				};
 				let command = render_pass.prepare(
 					frame,
 					sink,
@@ -477,6 +483,7 @@ impl PipelineManager for VisibilityPipelineManager {
 					&shadow_work,
 					history,
 					exposure,
+					local_lights_scissor,
 					indirect_diffuse,
 					surfels,
 					probes,

@@ -468,7 +468,8 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let world_space_normal: vec3f = transform_normal(model[0], model[1], model[2], model_space_normal);
 	let world_space_vertex_normal: vec3f = normalize(world_space_normal);
 	let N: vec3f = world_space_vertex_normal;
-	let camera_position: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
+	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
+	let camera_position: vec3f = inverse_view[3];
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	// Only double-sided materials rasterize back faces, so only they need the check.
 	when (mesh_instance.level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0 {
@@ -1204,11 +1205,17 @@ material_evaluation_suffix_direct: fn () -> void {
 		let L: vec3f = vec3f(0.0, 0.0, 0.0) - material_evaluation.lighting_data.lights[light_index].position;
 		// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
 		// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
-		let blinds: f32 = f32(u32(material_evaluation.lighting_data.lights[light_index].blinds));
-		let blinds_weight: f32 = 1.0 - blinds * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
-		when blinds_weight <= 0.0 {
+		let blinds_weight: f32 = 1.0;
+		let blinds: u32 = u32(material_evaluation.lighting_data.lights[light_index].blinds);
+		when blinds != 0 {
 			true => {
-				continue;
+				blinds_weight = 1.0 - f32(blinds) * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
+				when blinds_weight <= 0.0 {
+					true => {
+						continue;
+					}
+					false => {}
+				}
 			}
 			false => {}
 		}
@@ -1377,11 +1384,17 @@ material_evaluation_local_lights: fn () -> void {
 
 					// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
 					// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
-					let blinds: f32 = f32(u32(material_evaluation.lighting_data.lights[light_index].blinds));
-					let blinds_weight: f32 = 1.0 - blinds * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
-					when blinds_weight <= 0.0 {
+					let blinds_weight: f32 = 1.0;
+					let blinds: u32 = u32(material_evaluation.lighting_data.lights[light_index].blinds);
+					when blinds != 0 {
 						true => {
-							continue;
+							blinds_weight = 1.0 - f32(blinds) * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
+							when blinds_weight <= 0.0 {
+								true => {
+									continue;
+								}
+								false => {}
+							}
 						}
 						false => {}
 					}
@@ -1606,7 +1619,8 @@ material_evaluation_suffix_final: fn () -> void {
 					);
 					let bent_x: f32 = encoded_bent_normal.x * 2.0 - 1.0;
 					let bent_y: f32 = encoded_bent_normal.y * 2.0 - 1.0;
-					let view_up: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 1.0, 0.0, 0.0);
+					let bent_inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
+					let view_up: vec3f = bent_inverse_view[1];
 					let frame_t: vec3f = normalize(cross(view_up, V));
 					let frame_b: vec3f = cross(V, frame_t);
 					bent_normal = normalize(

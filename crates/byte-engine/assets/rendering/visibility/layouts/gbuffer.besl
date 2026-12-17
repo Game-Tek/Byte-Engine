@@ -9,7 +9,9 @@ GBuffer: layer {
 	surface_geometry: descriptor<{ type: InputAttachment<r32ui>, binding: 3, access: read, attachment: 3 }>;
 	surface_indirect: descriptor<{ type: InputAttachment<r32ui>, binding: 4, access: read, attachment: 4 }>;
 	surface_scattering: descriptor<{ type: InputAttachment, binding: 5, access: read, attachment: 5 }>;
+	// Local lights' pre-exposed diffuse radiance, written by the local-lights pass before primary lighting reads it.
+	local_diffuse: descriptor<{ type: InputAttachment, binding: 6, access: read, attachment: 7 }>;
 	// The scene's reverse-Z depth, which the visibility pass wrote before the render pass began. It isn't an
 	// attachment, so it takes no tile memory; the lighting shader reads it at its own pixel.
-	visibility_depth: descriptor<{ type: Texture2D, binding: 6, access: read }>;
+	visibility_depth: descriptor<{ type: Texture2D, binding: 7, access: read }>;
 }

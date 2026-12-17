@@ -34,23 +34,44 @@ pub(crate) const SURFACE_PIPELINE: &str = "byte_engine/rendering/visibility/defe
 /// depth test passes only where no surface was drawn, the pixels every other draw of the pass skips.
 const BACKGROUND_PIPELINES: [&str; 1] = ["deferred-background"];
 
-/// Creates a sink's G-buffer: one transient image per attachment, which the deferred render pass alone uses.
-pub(crate) fn create_gbuffer_targets(
-	render_pass_builder: &mut RenderPassBuilder<'_>,
-) -> [ghi::BaseImageHandle; GBUFFER_ATTACHMENTS] {
-	GBUFFER.map(|(name, _, format)| {
+/// The attachment index of `Lit` in the deferred render pass, right after the G-buffer attachments.
+const LIT_ATTACHMENT: usize = GBUFFER_ATTACHMENTS;
+
+/// The attachment index of the transient local-lights diffuse target in the deferred render pass.
+const LOCAL_DIFFUSE_ATTACHMENT: usize = GBUFFER_ATTACHMENTS + 1;
+
+/// The `DeferredTargets` struct holds the transient images created for one sink's deferred render pass: the G-buffer
+/// attachments written by surface shaders and the local-diffuse attachment written by the local-lights pass.
+#[derive(Clone, Copy)]
+pub(crate) struct DeferredTargets {
+	pub(crate) gbuffer: [ghi::BaseImageHandle; GBUFFER_ATTACHMENTS],
+	pub(crate) local_diffuse: ghi::BaseImageHandle,
+}
+
+/// Creates a sink's deferred transient attachments: the G-buffer and the local-lights diffuse target, which the
+/// deferred render pass alone uses.
+pub(crate) fn create_gbuffer_targets(render_pass_builder: &mut RenderPassBuilder<'_>) -> DeferredTargets {
+	let gbuffer = GBUFFER.map(|(name, _, format)| {
 		render_pass_builder
 			.create_transient_render_target(ghi::resources::image::Builder::new(format, ghi::Uses::empty()).name(name))
 			.into()
-	})
+	});
+	let local_diffuse = render_pass_builder
+		.create_transient_render_target(
+			ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::empty())
+				.name("Deferred Local Diffuse"),
+		)
+		.into();
+	DeferredTargets { gbuffer, local_diffuse }
 }
 
 /// The `DeferredEvaluation` struct holds what a sink's deferred render pass draws with besides material evaluation's
-/// own sets and pipelines: its G-buffer and the set the lighting shader reads it and the scene's depth through.
+/// own sets and pipelines: its G-buffer, transient local-diffuse target, and the set the lighting shaders read them
+/// and the scene's depth through.
 ///
 /// [`super::materials::MaterialEvaluationPass`] records the pass in the opaque phase of a deferred bake.
 pub(super) struct DeferredEvaluation {
-	gbuffer: [ghi::BaseImageHandle; GBUFFER_ATTACHMENTS],
+	targets: DeferredTargets,
 	lit: ghi::BaseImageHandle,
 	depth: ghi::BaseImageHandle,
 	gbuffer_descriptor_set: ghi::DescriptorSetHandle,
@@ -61,32 +82,33 @@ pub(super) struct DeferredEvaluation {
 /// The `DeferredHandles` struct copies the GPU handles [`DeferredEvaluation`] needs during command recording.
 #[derive(Clone, Copy)]
 pub(super) struct DeferredHandles {
-	gbuffer: [ghi::BaseImageHandle; GBUFFER_ATTACHMENTS],
+	targets: DeferredTargets,
 	lit: ghi::BaseImageHandle,
 	depth: ghi::BaseImageHandle,
 	gbuffer_descriptor_set: ghi::DescriptorSetHandle,
 }
 
 impl DeferredEvaluation {
-	/// Binds `gbuffer`, from [`create_gbuffer_targets`], and `depth`, the scene's reverse-Z depth, in a new `GBuffer`
+	/// Binds `targets`, from [`create_gbuffer_targets`], and `depth`, the scene's reverse-Z depth, in a new `GBuffer`
 	/// set, and keeps `lit` as the color attachment for deferred lighting.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
-		gbuffer: [ghi::BaseImageHandle; GBUFFER_ATTACHMENTS],
+		targets: DeferredTargets,
 		lit: ghi::ImageHandle,
 		depth: ghi::ImageHandle,
 	) -> Self {
 		let point_sampler = context.build_sampler(super::point_sampler());
 		let gbuffer_descriptor_set = set_layouts::create_set(context, set_layouts::GBUFFER, "G-Buffer Descriptor Set", |set| {
-			let mut writes = [set.sampled("visibility_depth", depth, point_sampler); GBUFFER_ATTACHMENTS + 1];
-			for (write, (attachment, (_, name, _))) in writes.iter_mut().zip(gbuffer.into_iter().zip(GBUFFER)) {
+			let mut writes = [set.sampled("visibility_depth", depth, point_sampler); GBUFFER_ATTACHMENTS + 2];
+			for (write, (attachment, (_, name, _))) in writes.iter_mut().zip(targets.gbuffer.into_iter().zip(GBUFFER)) {
 				*write = set.image(name, attachment);
 			}
+			writes[GBUFFER_ATTACHMENTS] = set.image("local_diffuse", targets.local_diffuse);
 			writes
 		});
 		Self {
-			gbuffer,
+			targets,
 			lit: lit.into(),
 			depth: depth.into(),
 			gbuffer_descriptor_set,
@@ -105,7 +127,7 @@ impl DeferredEvaluation {
 	/// Returns a `Copy` snapshot of the handles needed while recording commands.
 	pub(super) fn handles(&self) -> DeferredHandles {
 		DeferredHandles {
-			gbuffer: self.gbuffer,
+			targets: self.targets,
 			lit: self.lit,
 			depth: self.depth,
 			gbuffer_descriptor_set: self.gbuffer_descriptor_set,
@@ -115,9 +137,13 @@ impl DeferredEvaluation {
 
 impl DeferredHandles {
 	/// Records the deferred render pass over `extent`: attaches the transient G-buffer, `Lit` as color attachment 6
-	/// (cleared to zero so sky pixels need no shader write), and the scene's reverse-Z depth buffer read-only so
-	/// hardware Early-Z (`depth_compare = NotEqual` against `z = 0.0`) rejects all sky pixels across every surface
-	/// draw and the lighting draw. `background`, in a frame that writes motion, draws last and runs only at those sky
+	/// (cleared to zero so sky pixels need no shader write), the transient local-diffuse target as color attachment 7
+	/// (cleared to zero so frames or pixels without local lights contribute zero), and the scene's reverse-Z depth
+	/// buffer read-only so hardware Early-Z (`depth_compare = NotEqual` against `z = 0.0`) rejects all sky pixels
+	/// across every surface draw and both lighting draws. When `local_lighting` is present, it runs first under its
+	/// screen-space scissor rect, writing local specular into `Lit` and local diffuse into attachment 7; the primary
+	/// `lighting_pipeline` then reads attachment 7 into `diffuse` (feeding subsurface scattering and SSGI race-free)
+	/// and additively blends into `Lit`. `background`, in a frame that writes motion, draws last and runs only at sky
 	/// pixels.
 	pub(super) fn record(
 		&self,
@@ -125,7 +151,7 @@ impl DeferredHandles {
 		extent: utils::Extent,
 		surfaces: impl IntoIterator<Item = ghi::PipelineHandle>,
 		lighting_pipeline: ghi::PipelineHandle,
-		local_lighting_pipeline: Option<ghi::PipelineHandle>,
+		local_lighting: Option<(ghi::PipelineHandle, ([u32; 2], utils::Extent))>,
 		background: Option<ghi::PipelineHandle>,
 		descriptor_sets: [ghi::DescriptorSetHandle; 4],
 		push_constant: super::super::layout::shader_data::MaterialEvaluationPushConstant,
@@ -142,21 +168,28 @@ impl DeferredHandles {
 			ghi::StoreOp::Discard,
 		)
 		.format(ghi::Formats::Depth32)
-		.read_only(); GBUFFER_ATTACHMENTS + 2];
+		.read_only(); GBUFFER_ATTACHMENTS + 3];
 		for index in 0..GBUFFER_ATTACHMENTS {
 			attachments[index] = ghi::AttachmentInformation::color(
-				self.gbuffer[index],
+				self.targets.gbuffer[index],
 				ghi::Layouts::RenderTarget,
 				ghi::LoadOp::Discard,
 				ghi::StoreOp::Discard,
 			)
 			.format(GBUFFER[index].2);
 		}
-		attachments[GBUFFER_ATTACHMENTS] = ghi::AttachmentInformation::color(
+		attachments[LIT_ATTACHMENT] = ghi::AttachmentInformation::color(
 			self.lit,
 			ghi::Layouts::RenderTarget,
 			ghi::LoadOp::Clear(ghi::ClearValue::Color(utils::RGBA::black())),
 			ghi::StoreOp::Store,
+		)
+		.format(crate::rendering::SCENE_COLOR_FORMAT);
+		attachments[LOCAL_DIFFUSE_ATTACHMENT] = ghi::AttachmentInformation::color(
+			self.targets.local_diffuse,
+			ghi::Layouts::RenderTarget,
+			ghi::LoadOp::Clear(ghi::ClearValue::Color(utils::RGBA::black())),
+			ghi::StoreOp::Discard,
 		)
 		.format(crate::rendering::SCENE_COLOR_FORMAT);
 		let render_pass = c.start_render_pass(extent, &attachments);
@@ -169,16 +202,19 @@ impl DeferredHandles {
 		render_pass.read_attachments(&[0, 1, 2, 3, 4, 5]);
 		let [scene, visibility, evaluation, shadows] = descriptor_sets;
 		let lighting_sets = [scene, visibility, evaluation, shadows, self.gbuffer_descriptor_set];
-		let bound = render_pass.bind_raster_pipeline(lighting_pipeline);
-		bound.bind_descriptor_sets(&lighting_sets);
-		bound.write_push_constant(0, push_constant);
-		bound.draw(3, 1, 0, 0);
-		if let Some(local_pipeline) = local_lighting_pipeline {
+		if let Some((local_pipeline, (origin, scissor_extent))) = local_lighting {
+			render_pass.set_scissor(origin, scissor_extent);
 			let bound = render_pass.bind_raster_pipeline(local_pipeline);
 			bound.bind_descriptor_sets(&lighting_sets);
 			bound.write_push_constant(0, push_constant);
 			bound.draw(3, 1, 0, 0);
+			render_pass.set_scissor([0, 0], extent);
+			render_pass.read_attachments(&[LOCAL_DIFFUSE_ATTACHMENT as u8]);
 		}
+		let bound = render_pass.bind_raster_pipeline(lighting_pipeline);
+		bound.bind_descriptor_sets(&lighting_sets);
+		bound.write_push_constant(0, push_constant);
+		bound.draw(3, 1, 0, 0);
 		if let Some(background) = background {
 			let bound = render_pass.bind_raster_pipeline(background);
 			bound.bind_descriptor_sets(&descriptor_sets);
@@ -186,5 +222,162 @@ impl DeferredHandles {
 			bound.draw(3, 1, 0, 0);
 		}
 		render_pass.end_render_pass();
+	}
+}
+
+/// Projects a view-space sphere's cross-section onto one NDC axis (`x` or `y`), returning conservative `[min, max]`
+/// normalized device coordinates. Returns `[-1.0, 1.0]` whenever the sphere touches or crosses `near` or encloses the
+/// eye.
+fn sphere_axis_ndc_bounds(c_axis: f32, c_z: f32, radius: f32, near: f32, proj_scale: f32) -> [f32; 2] {
+	if c_z - radius <= near {
+		return [-1.0, 1.0];
+	}
+	let len_sq = c_axis * c_axis + c_z * c_z;
+	let r_sq = radius * radius;
+	if len_sq <= r_sq {
+		return [-1.0, 1.0];
+	}
+	let t = (len_sq - r_sq).sqrt();
+	let min_x = t * c_axis - radius * c_z;
+	let min_z = t * c_z + radius * c_axis;
+	let max_x = t * c_axis + radius * c_z;
+	let max_z = t * c_z - radius * c_axis;
+	let min_ndc = if min_z > 0.0 { (min_x / min_z) * proj_scale } else { -1.0 };
+	let max_ndc = if max_z > 0.0 { (max_x / max_z) * proj_scale } else { 1.0 };
+	[min_ndc, max_ndc]
+}
+
+/// Returns the tightest screen-space pixel scissor rectangle covering all local lights in `local_lights` that
+/// intersect `view`'s frustum at `exposure`, or `None` when no local light can reach any pixel of `extent`.
+///
+/// Uses the same reach and narrow-cone bounding-sphere rules as `light-clusters.besl` so the hardware scissor never
+/// clips a pixel that the clustered light shader would shade.
+pub(crate) fn local_lights_scissor(
+	local_lights: &[super::super::layout::shader_data::LightData],
+	view: &crate::rendering::View,
+	extent: utils::Extent,
+	exposure: f32,
+) -> Option<([u32; 2], utils::Extent)> {
+	use maths_rs::{Vec3f, Vec4f};
+
+	if local_lights.is_empty() || extent.width() == 0 || extent.height() == 0 {
+		return None;
+	}
+	let reach_scale = exposure.max(0.0).sqrt();
+	if reach_scale <= 0.0 || !reach_scale.is_finite() {
+		return None;
+	}
+	let view_matrix = view.view();
+	let projection = view.projection();
+	let proj_x = projection[0];
+	let proj_y = projection[5];
+	let near = view.near();
+	let far = view.far();
+	let width = extent.width() as f32;
+	let height = extent.height() as f32;
+
+	let mut union_min_x = extent.width();
+	let mut union_min_y = extent.height();
+	let mut union_max_x = 0u32;
+	let mut union_max_y = 0u32;
+
+	for light in local_lights {
+		let mut radius = light.reach * reach_scale;
+		if radius <= 0.0 || !radius.is_finite() {
+			continue;
+		}
+		let mut center = Vec3f::new(light.position.x, light.position.y, light.position.z);
+		// Narrow cones fit in the sphere through the apex and cap rim, matching `light-clusters.besl`.
+		if light.light_type == 1 {
+			let outer_cosine = light.cone_cosines[1];
+			let squared_cosine = outer_cosine * outer_cosine;
+			if outer_cosine > 0.0 && squared_cosine > 0.5 {
+				radius /= 2.0 * squared_cosine;
+				center += Vec3f::new(light.direction.x, light.direction.y, light.direction.z) * radius;
+			}
+		}
+		let view_center = view_matrix * Vec4f::new(center.x, center.y, center.z, 1.0);
+		if view_center.z + radius <= near || view_center.z - radius >= far {
+			continue;
+		}
+		let [min_ndc_x, max_ndc_x] = sphere_axis_ndc_bounds(view_center.x, view_center.z, radius, near, proj_x);
+		let [min_ndc_y, max_ndc_y] = sphere_axis_ndc_bounds(view_center.y, view_center.z, radius, near, proj_y);
+		let px0 = ((min_ndc_x * 0.5 + 0.5) * width).floor().clamp(0.0, width) as u32;
+		let px1 = ((max_ndc_x * 0.5 + 0.5) * width).ceil().clamp(0.0, width) as u32;
+		// Top of image is ndc_y = +1, bottom is ndc_y = -1.
+		let py0 = ((0.5 - max_ndc_y * 0.5) * height).floor().clamp(0.0, height) as u32;
+		let py1 = ((0.5 - min_ndc_y * 0.5) * height).ceil().clamp(0.0, height) as u32;
+		if px0 < px1 && py0 < py1 {
+			union_min_x = union_min_x.min(px0);
+			union_min_y = union_min_y.min(py0);
+			union_max_x = union_max_x.max(px1);
+			union_max_y = union_max_y.max(py1);
+			if union_min_x == 0 && union_min_y == 0 && union_max_x == extent.width() && union_max_y == extent.height() {
+				break;
+			}
+		}
+	}
+
+	(union_min_x < union_max_x && union_min_y < union_max_y).then(|| {
+		(
+			[union_min_x, union_min_y],
+			utils::Extent::rectangle(union_max_x - union_min_x, union_max_y - union_min_y),
+		)
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::rendering::pipelines::visibility::layout::shader_data::LightData;
+
+	fn test_view() -> crate::rendering::View {
+		crate::rendering::View::new_perspective(
+			math::Degrees::new(90.0),
+			1.0,
+			0.1,
+			100.0,
+			math::Point::origin(),
+			math::UnitVector::z_axis(),
+		)
+	}
+
+	fn point_light(position: [f32; 3], reach: f32) -> LightData {
+		LightData {
+			position: ghi::pod::Vec3f::new(position[0], position[1], position[2]),
+			light_type: 0,
+			reach,
+			..LightData::default()
+		}
+	}
+
+	#[test]
+	fn local_lights_scissor_culls_offscreen_and_bounds_visible_spheres() {
+		let view = test_view();
+		let extent = utils::Extent::rectangle(1000, 1000);
+
+		assert_eq!(local_lights_scissor(&[], &view, extent, 1.0), None);
+		// Behind the camera.
+		assert_eq!(
+			local_lights_scissor(&[point_light([0.0, 0.0, -5.0], 2.0)], &view, extent, 1.0),
+			None
+		);
+		// Far off to the right of a 90-degree frustum (at z = 10, right edge is x = 10).
+		assert_eq!(
+			local_lights_scissor(&[point_light([25.0, 0.0, 10.0], 2.0)], &view, extent, 1.0),
+			None
+		);
+		// Centered small sphere at z = 10, radius = 2 projects to ~[-0.204, 0.204] in NDC (~[397..603] px).
+		let (origin, scissor) = local_lights_scissor(&[point_light([0.0, 0.0, 10.0], 2.0)], &view, extent, 1.0)
+			.expect("centered visible light should produce a scissor rect");
+		assert!(origin[0] > 350 && origin[0] < 410, "origin x = {}", origin[0]);
+		assert!(origin[1] > 350 && origin[1] < 410, "origin y = {}", origin[1]);
+		assert!(scissor.width() > 190 && scissor.width() < 230, "width = {}", scissor.width());
+		assert!(scissor.height() > 190 && scissor.height() < 230, "height = {}", scissor.height());
+		// Camera inside the light's sphere covers the full extent.
+		assert_eq!(
+			local_lights_scissor(&[point_light([0.0, 0.0, 0.5], 5.0)], &view, extent, 1.0),
+			Some(([0, 0], extent))
+		);
 	}
 }

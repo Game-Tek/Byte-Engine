@@ -89,20 +89,21 @@ gbuffer_unpack_shared_exponent: fn (packed: u32) -> vec3f {
 }
 "#;
 
-/// Returns how far the surface moves from `position` to the pixel whose normalized device coordinates are `neighbor`:
-/// where that pixel's ray crosses the plane through `position` with normal `plane_normal`, after Igehy, "Tracing Ray
-/// Differentials" (1999). The ray runs from the neighbor's point on the near plane, at depth 1, through its point at
-/// `depth`, so the same code serves perspective and orthographic views.
+/// Returns how far the surface moves from `position` to a neighboring pixel whose unprojected homogeneous coordinates
+/// are `homogeneous_position + step_column` at `depth` and `homogeneous_position + step_column + near_delta` on the
+/// near plane: where that pixel's ray crosses the plane through `position` with normal `plane_normal`, after Igehy,
+/// "Tracing Ray Differentials" (1999). Stepping from the already-unprojected `homogeneous_position` avoids redundant
+/// matrix multiplies while serving perspective and orthographic views alike.
 pub(crate) const GBUFFER_POSITION_DERIVATIVE_SOURCE: &str = r#"
 gbuffer_position_derivative: fn (
-	inverse_view_projection: mat4f,
-	neighbor: vec2f,
-	depth: f32,
+	homogeneous_position: vec4f,
+	step_column: vec4f,
+	near_delta: vec4f,
 	position: vec3f,
 	plane_normal: vec3f
 ) -> vec3f {
-	let near: vec4f = inverse_view_projection * vec4f(neighbor.x, neighbor.y, 1.0, 1.0);
-	let far: vec4f = inverse_view_projection * vec4f(neighbor.x, neighbor.y, depth, 1.0);
+	let far: vec4f = homogeneous_position + step_column;
+	let near: vec4f = far + near_delta;
 	let origin: vec3f = vec3f(near.x, near.y, near.z) / near.w;
 	let ray: vec3f = vec3f(far.x, far.y, far.z) / far.w - origin;
 	// A ray along the plane never crosses it. The floor keeps a grazing triangle's derivative large but finite.
@@ -334,6 +335,7 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	let image_extent: vec2u = image_size(visibility_buffer.visibility);
 	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
 	let exposure: f32 = material_evaluation.lighting_data.exposure;
+	let inverse_exposure: f32 = 1.0 / exposure;
 
 	let surface_albedo: vec4f = load(gbuffer.surface_albedo);
 	let albedo: vec4f16 = vec4f16(vec4f(surface_albedo.x, surface_albedo.y, surface_albedo.z, 1.0));
@@ -342,7 +344,7 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 	let normal: vec3f16 = vec3f16(gbuffer_unpack_normal(packed_normal));
 	let roughness: f16 = f16(gbuffer_unpack_share(packed_normal));
 	let surface_emission: vec4f = load(gbuffer.surface_emission);
-	let emission: vec3f = vec3f(surface_emission.x, surface_emission.y, surface_emission.z) / exposure;
+	let emission: vec3f = vec3f(surface_emission.x, surface_emission.y, surface_emission.z) * inverse_exposure;
 	let packed_geometry: u32 = load(gbuffer.surface_geometry).x;
 	let geometric_normal: vec3f = gbuffer_unpack_normal(packed_geometry);
 	let occlusion: f16 = f16(gbuffer_unpack_share(packed_geometry));
@@ -356,7 +358,8 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 		/ homogeneous_position.w;
 	// The view projection maps the position to the pixel's coordinates over w, so w is the inverse of the unprojected one.
 	let perspective_w: f32 = 1.0 / homogeneous_position.w;
-	let camera_position: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
+	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
+	let camera_position: vec3f = inverse_view[3];
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	let V_material: vec3f16 = vec3f16(V);
 
@@ -374,7 +377,7 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 			let environment_code: u32 = scattering_code & 127;
 			when environment_code != 127 {
 				true => {
-					let light: vec3f = gbuffer_unpack_shared_exponent(load(gbuffer.surface_indirect).x) / exposure;
+					let light: vec3f = gbuffer_unpack_shared_exponent(load(gbuffer.surface_indirect).x) * inverse_exposure;
 					lightmap_light = vec4f(light.x, light.y, light.z, f32(environment_code) / 126.0);
 				}
 				false => {}
@@ -403,14 +406,52 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 }
 "#;
 
-/// Starts the additive deferred local-lights shader: unpacks the G-buffer fields needed by clustered point and cone
-/// lights, rebuilds world position and screen-space position derivatives for local shadow filters, and seeds the BRDF
-/// constants and accumulators before [`super::material::MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE`].
+/// Adds the on-tile local-lights diffuse contribution into `diffuse` before `MATERIAL_EVALUATION_SUFFIX_FINAL_SOURCE`
+/// writes `subsurface_diffuse`, `diffuse_radiance_map`, and `Lit`, so subsurface scattering and SSGI both see local
+/// lights without storage-image read-modify-write hazards.
+pub(crate) const MATERIAL_LIGHTING_LOCAL_COMBINE_SOURCE: &str = r#"
+material_lighting_local_combine: fn () -> void {
+	when material_evaluation.lighting_data.light_count > material_evaluation.lighting_data.directional_light_count {
+		true => {
+			let local_diffuse_texel: vec4f = load(gbuffer.local_diffuse);
+			diffuse = diffuse + vec3f(local_diffuse_texel.x, local_diffuse_texel.y, local_diffuse_texel.z) * inverse_exposure;
+		}
+		false => {}
+	}
+}
+"#;
+
+/// Starts the deferred local-lights shader: checks whether the pixel's cluster holds any local light before unpacking
+/// the G-buffer or setting up BRDF constants, discarding empty clusters so they touch neither tile attachments nor
+/// G-buffer memory. Lit clusters unpack the G-buffer, rebuild world position and screen-space position derivatives for
+/// local shadow filters, and seed the BRDF constants before [`super::material::MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE`].
 pub(crate) const MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE: &str = r#"
-material_lighting_local_prefix: fn (input: StageInput) -> void {
+material_lighting_local_prefix: fn (input: StageInput) -> void | () {
 	let pixel_coordinates: vec2u = input.pixel;
 	let image_extent: vec2u = image_size(visibility_buffer.visibility);
 	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
+	let perspective_w: f32 = material_evaluation.half_resolution_view.depth_unproject_numerator
+		/ (depth + material_evaluation.half_resolution_view.depth_unproject_denominator_offset);
+	let precheck_light_count: u32 = material_evaluation.lighting_data.light_count;
+	let precheck_directional_count: u32 = material_evaluation.lighting_data.directional_light_count;
+	let precheck_cluster_base: u32 = light_cluster_of_pixel(
+		pixel_coordinates,
+		image_extent,
+		perspective_w,
+		material_evaluation.light_cluster_parameters.near,
+		material_evaluation.light_cluster_parameters.depth_slice_scale
+	) * 32;
+	let precheck_word_count: u32 = (precheck_light_count + 31) >> 5;
+	let any_cluster_light: u32 = 0;
+	for (let precheck_word: u32 = precheck_directional_count >> 5; precheck_word < precheck_word_count; precheck_word = precheck_word + 1) {
+		any_cluster_light = any_cluster_light | material_evaluation.light_cluster_masks.words[precheck_cluster_base + precheck_word];
+	}
+	when any_cluster_light == 0 {
+		true => {
+			return ();
+		}
+		false => {}
+	}
 
 	let surface_albedo: vec4f = load(gbuffer.surface_albedo);
 	let albedo_rgb: vec3f16 = vec3f16(vec3f(surface_albedo.x, surface_albedo.y, surface_albedo.z));
@@ -426,17 +467,24 @@ material_lighting_local_prefix: fn (input: StageInput) -> void {
 	let homogeneous_position: vec4f = inverse_view_projection * vec4f(nc.x, nc.y, depth, 1.0);
 	let world_space_vertex_position: vec3f = vec3f(homogeneous_position.x, homogeneous_position.y, homogeneous_position.z)
 		/ homogeneous_position.w;
-	let perspective_w: f32 = 1.0 / homogeneous_position.w;
-	let camera_position: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
+	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
+	let camera_position: vec3f = inverse_view[3];
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	let V_material: vec3f16 = vec3f16(V);
 
+	let near_delta: vec4f = inverse_view_projection[2] * (1.0 - depth);
 	let position_derivative_x: vec3f = gbuffer_position_derivative(
-		inverse_view_projection, vec2f(nc.x + 2.0 / f32(image_extent.x), nc.y), depth, world_space_vertex_position,
+		homogeneous_position,
+		inverse_view_projection[0] * (2.0 / f32(image_extent.x)),
+		near_delta,
+		world_space_vertex_position,
 		geometric_normal
 	);
 	let position_derivative_y: vec3f = gbuffer_position_derivative(
-		inverse_view_projection, vec2f(nc.x, nc.y + 2.0 / f32(image_extent.y)), depth, world_space_vertex_position,
+		homogeneous_position,
+		inverse_view_projection[1] * (2.0 / f32(image_extent.y)),
+		near_delta,
+		world_space_vertex_position,
 		geometric_normal
 	);
 
@@ -472,20 +520,16 @@ material_lighting_local_prefix: fn (input: StageInput) -> void {
 }
 "#;
 
-/// Finishes the additive deferred local-lights shader: adds local diffuse light into `subsurface_diffuse` and
-/// `diffuse_radiance_map` where needed, and outputs pre-exposed local radiance to `lit_output` for hardware additive
-/// blending into `Lit`.
+/// Finishes the deferred local-lights shader: writes pre-exposed local specular radiance to `lit_output` (attachment 6)
+/// and pre-exposed local diffuse radiance to `local_diffuse_output` (attachment 7) so the primary deferred lighting pass
+/// folds local diffuse into subsurface scattering, SSGI, and `Lit` in one race-free pass.
 pub(crate) const MATERIAL_LIGHTING_LOCAL_OUTPUT_SOURCE: &str = r#"
 material_lighting_local_output: fn () -> void {
 	let exposure: f32 = material_evaluation.lighting_data.exposure;
-	when subsurface_scatters {
-		true => {
-			diffuse = diffuse * vec3f(diffuse_albedo_rgb);
-		}
-		false => {}
-	}
-	let lit: vec3f = (diffuse + specular) * exposure;
-	lit_output = vec4f(lit.x, lit.y, lit.z, 0.0);
+	let exposed_specular: vec3f = specular * exposure;
+	let exposed_diffuse: vec3f = diffuse * exposure;
+	lit_output = vec4f(exposed_specular.x, exposed_specular.y, exposed_specular.z, 0.0);
+	local_diffuse_output = vec4f(exposed_diffuse.x, exposed_diffuse.y, exposed_diffuse.z, 0.0);
 }
 "#;
 

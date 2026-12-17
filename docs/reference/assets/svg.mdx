@@ -1,5 +1,5 @@
 ---
-title: SVG vector images
+title: Vector images
 description: Look up which parts of SVG Byte Engine bakes into vector images, what each becomes, and what fails the bake.
 icon: PenTool
 ---
@@ -17,7 +17,7 @@ drawing differently. To draw one in your application, follow
 | --- | --- |
 | Box | The SVG's `width` and `height`, or its `viewBox` size without them. A `viewBox` scales the drawing into the box. Layers are in the box's units, with the origin at its top-left corner. |
 | Layers | One per drawn shape, from back to front, in the order the file draws them. |
-| Optical shift | Where the image looks centered, measured over its layers as [Optical shift](/docs/reference/gui#optical-shift) defines, or none when they cover no area. |
+| Optical shift | Where the image looks centered, measured over its layers as [Optical shift](/docs/reference/gui/layout#optical-shift) defines, or none when they cover no area. |
 
 Each layer is:
 

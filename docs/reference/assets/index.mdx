@@ -1,5 +1,5 @@
 ---
-title: Asset formats
+title: Asset types
 description: Look up the source formats Byte Engine bakes, how asset IDs and fragments name them, and the fields of each hand-written format.
 icon: Boxes
 ---
@@ -100,11 +100,11 @@ The standard graphics setup bakes these formats:
 - `.flipbook` image sequences with a playback rate
 - PNG and JPEG [spritesheets](#spritesheets), which bake into flipbooks
 - `.mov` and `.mp4` videos, which bake into [flipbooks](#video-files)
-- `.particles` [GPU particle systems](/docs/reference/particles), which bake into generated shaders and pipelines
-- `.terrain.bead` [terrains](/docs/reference/terrain), which bake a height map into a tree of node meshes
+- `.particles` [GPU particle systems](/docs/reference/assets/particles), which bake into generated shaders and pipelines
+- `.terrain.bead` [terrains](/docs/reference/assets/terrain), which bake a height map into a tree of node meshes
 - LUT assets
 - TrueType and OpenType fonts
-- [SVG vector images](/docs/reference/svg)
+- [Vector images](/docs/reference/assets/svg)
 - WAV and OGG audio
 - standalone `.besl` shaders with `.besl.bead` stage metadata
 
@@ -510,7 +510,7 @@ world environment.
 ## Lightmaps
 
 A standalone `.lightmap.bead` file bakes the indirect diffuse light of a
-[level](/docs/reference/levels) into one or more square images, its pages, by
+[level](/docs/reference/assets/levels) into one or more square images, its pages, by
 path tracing its meshes and lights on the GPU. It's a JSON5 object with these
 fields:
 
@@ -750,7 +750,7 @@ every other field is ignored.
 | `parent` | The parent material's asset ID, a [template](#binding-templates). Required without `select`, and ignored with it. |
 | `select` | A non-empty array of rules `{ requires, parent, alpha_mode, alpha_cutoff, double_sided }`. `requires` is an optional array of variable names, and `parent` is a template. |
 | `variables` | Optional. An object keyed by the parent's parameter names, whose values are templates, arrays of templates, numbers, or arrays of numbers. |
-| `alpha_mode`, `alpha_cutoff`, `double_sided` | Optional, with the values a [`.bema` variant](/docs/reference/bema#variant-files) accepts. A field left out keeps the parent's value. |
+| `alpha_mode`, `alpha_cutoff`, `double_sided` | Optional, with the values a [`.bema` variant](/docs/reference/assets/bema#variant-files) accepts. A field left out keeps the parent's value. |
 
 #### Binding templates
 
@@ -1026,7 +1026,7 @@ Meshes without authored UVs receive a zero-filled UV stream because the visibili
 Polygon corners of one mesh whose position, normal, tangent, bitangent, UV, and color are exactly equal, and in a skinned mesh share a control point, become one vertex. Corners that differ in any of them, as along a UV or normal seam, stay separate vertices.
 
 An FBX model's sidecar binds its materials to variants as [Material bindings](#material-bindings) specifies.
-Without a binding, the importer generates a material variant whose [surface](/docs/reference/bemx) inputs come from the FBX material:
+Without a binding, the importer generates a material variant whose [surface](/docs/reference/assets/bemx) inputs come from the FBX material:
 
 | Surface input | FBX value | FBX texture |
 | --- | --- | --- |

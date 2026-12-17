@@ -1,5 +1,5 @@
 ---
-title: .level files
+title: Levels
 description: Look up the fields of a .level file, the component kinds the engine registers, what spawning a level publishes, and the limits a level stays within.
 icon: Map
 ---
@@ -31,13 +31,13 @@ Baking rejects any other field.
 | `id` | Optional. A non-empty name, unique in the file, that other entities use to refer to this one. |
 | `parent` | Optional. The `id` of the entity this one belongs to. Deleting the parent deletes it. Without a parent, it belongs to the level. |
 | `components` | Optional. An object from kind name to that kind's payload. A kind appears at most once per entity. |
-| `prefab` | Optional. Makes the entity an instance of a prefab, which spawns the prefab's entities under it. See [instances](/docs/reference/prefabs#instances). |
+| `prefab` | Optional. Makes the entity an instance of a prefab, which spawns the prefab's entities under it. See [instances](/docs/reference/assets/prefabs#instances). |
 
 Baking rejects any other field. A parent only groups entities for deletion: it
 never moves its children. Every `transform` is relative to the spawn's
 placement, which is the identity unless the application sets one, so a level
 spawned without a placement holds world transforms. See
-[transforms](/docs/reference/prefabs#transforms).
+[transforms](/docs/reference/assets/prefabs#transforms).
 
 ## Entity references
 
@@ -76,7 +76,7 @@ these:
 | `point_light` | `color`, `intensity`, and optionally `shadow_near`, `shadow_far`, and [`blinds`](/docs/reference/rendering/lighting#blinds). | A point light. |
 | `cone_light` | `color`, `intensity`, `inner_angle` and `outer_angle` as half angles in radians from the transform's +Z, and optionally `shadow_near`, `shadow_far`, and [`blinds`](/docs/reference/rendering/lighting#blinds). | A cone light. |
 | `lightmap` | A [resource reference](#resource-references) to a [lightmap](/docs/reference/assets#lightmaps) baked from this level. | A lightmap, which lights the meshes of the same spawn; see [lightmaps](#lightmaps). |
-| `terrain` | A [resource reference](#resource-references) to a [terrain](/docs/reference/terrain) asset. | A renderable terrain; see [terrains](/docs/reference/rendering/visibility#terrains). |
+| `terrain` | A [resource reference](#resource-references) to a [terrain](/docs/reference/assets/terrain) asset. | A renderable terrain; see [terrains](/docs/reference/rendering/visibility#terrains). |
 | `body` | `type`, `shape`, and optionally `mass`, `velocity`, `elasticity`, `friction`, and `rotates`. | A [physics body](/docs/reference/physics). |
 | `navigation_area` | `walkable` or `obstacle`, holding `half_extents` as `[x, z]` in meters. | A [navigation area](/docs/reference/navigation). |
 | `waypoint` | An empty object, `{}`. | A [waypoint](#waypoints). |
@@ -138,7 +138,7 @@ The engine's kinds reject fields they don't define. An application kind accepts 
 
 | Step | Behavior |
 | --- | --- |
-| Load | The level and every prefab its instances reach are loaded before anything spawns; see [prefab spawning](/docs/reference/prefabs#spawning). |
+| Load | The level and every prefab its instances reach are loaded before anything spawns; see [prefab spawning](/docs/reference/assets/prefabs#spawning). |
 | Kinds | Every kind the level and its prefabs name must be registered with the spawner, or nothing spawns. |
 | Handles | One run of consecutive handles: the level's root first, then each entity in baked order, then the entities of each instance's prefab, in baked order of the instances. Each prefab's entities are followed at once by those of the prefabs its own instances place, so everything one instance spawns takes consecutive handles. |
 | Decode | Every payload is decoded and turned into its component before anything is published. A failure publishes nothing and names the entity, the kind, and the cause. |

@@ -41,7 +41,7 @@ This page is the specification. Where the engine follows a published method it u
 | `projection` | `"hemi_octahedral"` \| `"octahedral"` | `"hemi_octahedral"` | Hemi-octahedral covers only the upper hemisphere. Use it for objects that stand on the ground; it spends every frame on views the camera can reach. Octahedral covers the whole sphere; use it for objects seen from below. |
 | `frames` | power of two, 2 to 64 | `16` | Frames per atlas axis. The atlas holds `frames × frames` views. |
 | `resolution` | power of two | `2048` | Atlas side in texels. Each frame is `resolution / frames` texels wide, and at least 16. |
-| `alpha_cutoff` | `0..1` | `0.5` | Blended coverage below this is left out, as a `Mask` material's [cutoff](/docs/reference/bema#alpha-modes). |
+| `alpha_cutoff` | `0..1` | `0.5` | Blended coverage below this is left out, as a `Mask` material's [cutoff](/docs/reference/assets/bema#alpha-modes). |
 | `switch_size` | `(0, 1]` | `0.1` | Projected diameter, as a fraction of the view's shorter side, below which the impostor takes over from the mesh. |
 | `material` | asset ID | `byte_engine/rendering/impostor.bema` | The [Impostor domain](/docs/reference/rendering/visibility/impostors#impostor-domain) material the impostor's variant specializes. |
 

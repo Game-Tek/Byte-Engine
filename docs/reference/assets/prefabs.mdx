@@ -1,11 +1,11 @@
 ---
-title: .prefab files
+title: Prefabs
 description: Look up the fields of a .prefab file, how parameters and instances resolve, and what spawning a prefab publishes.
-icon: Boxes
+icon: Copy
 ---
 
 A `.prefab` file is a reusable group of entities. It has the same entities as a
-[`.level` file](/docs/reference/levels), plus parameters: named values that each
+[`.level` file](/docs/reference/assets/levels), plus parameters: named values that each
 instance can set. A level or another prefab places a prefab with an
 [instance](#instances), and an application can spawn one directly at a
 placement. Behavior comes from the kinds the prefab's entities hold, as
@@ -21,7 +21,7 @@ engine's `schemas/prefab.schema.json`, relative to your file.
 | --- | --- |
 | `$schema` | Optional. Ignored by baking. |
 | `parameters` | Optional. An object from parameter name to its default value. |
-| `entities` | The entities of the prefab, as a level's [entities](/docs/reference/levels#entities) are written. |
+| `entities` | The entities of the prefab, as a level's [entities](/docs/reference/assets/levels#entities) are written. |
 
 Baking rejects any other field.
 
@@ -71,7 +71,7 @@ transform, the placement `P` combined with the payload `L`:
 
 A non-uniform scale on an instance combined with a rotated child keeps each axis's
 scale and doesn't shear. An entity without a `transform`, such as a
-[cluster mesh](/docs/reference/levels#merged-placements)'s, isn't moved by a placement.
+[cluster mesh](/docs/reference/assets/levels#merged-placements)'s, isn't moved by a placement.
 
 ## Spawning
 
@@ -87,7 +87,7 @@ Spawning a level or a prefab first loads it, then publishes it.
 | Publish | The root, then scene membership for the loaded entities and then each instance's entities, so parents publish before children. Then each kind's components, for the loaded entities and then for each instance, in the handle order above. |
 | Unload | Deleting the root deletes every entity of the spawn, prefab entities included. |
 
-All other spawning rules are the [level's](/docs/reference/levels#spawning).
+All other spawning rules are the [level's](/docs/reference/assets/levels#spawning).
 
 ## Baking
 
@@ -95,7 +95,7 @@ All other spawning rules are the [level's](/docs/reference/levels#spawning).
 | --- | --- |
 | Class | `Prefab`. |
 | Instances | A level or prefab stores each instance's `resource` and `parameters`. The prefab is a [link](/docs/reference/resource-management#links): baking the level starts its bake and doesn't wait for it, and changing the prefab doesn't bake the level again; the next spawn uses the prefab's latest bake. |
-| Resource references | A prefab's payloads, parameter defaults, and instance parameters name resources with [resource references](/docs/reference/levels#resource-references), which the prefab links as a level does. |
+| Resource references | A prefab's payloads, parameter defaults, and instance parameters name resources with [resource references](/docs/reference/assets/levels#resource-references), which the prefab links as a level does. |
 | Rejected | Everything a level rejects, plus the parameter rules above and an instance without a `resource`. |
 
 ## Limits
@@ -104,7 +104,7 @@ All other spawning rules are the [level's](/docs/reference/levels#spawning).
 | --- | --- |
 | Nesting | 16 instances deep, counted from the loaded level or prefab. |
 | Handles | One for the root and one for each entity of every expanded prefab. |
-| Messages | One for each entity's scene membership and one for each component, of every expanded prefab, as for a [level](/docs/reference/levels#limits). |
+| Messages | One for each entity's scene membership and one for each component, of every expanded prefab, as for a [level](/docs/reference/assets/levels#limits). |
 
 ## Rust API
 

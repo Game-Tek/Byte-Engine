@@ -1,11 +1,11 @@
 ---
-title: .bema files
+title: Materials
 description: Look up the fields of a .bema material or variant file, the values they accept, and the resources that baking one produces.
 icon: SwatchBook
 ---
 
 A `.bema` file declares a material or a material variant in JSON5. A material
-names the [BEMX graph](/docs/reference/bemx) that computes its surface, a render
+names the [BEMX graph](/docs/reference/assets/bemx) that computes its surface, a render
 domain, and named parameters. A variant names a parent material and supplies a
 value for each of its parameters. `.bema` is a
 declaration format, not runtime data: at runtime, applications use the
@@ -19,13 +19,13 @@ ignores any other, such as a material-level `type`:
 
 | Field | Value |
 | --- | --- |
-| `domain` | Required. The renderer that draws the material: `World` for the scene, `UI` for a user interface fill, or `Impostor` for an [impostor](/docs/reference/rendering/visibility/impostors#impostor-domain). The domain selects how the graph becomes a shader; see [Domains](/docs/reference/bemx#domains). A domain with no installed generator fails the bake. |
+| `domain` | Required. The renderer that draws the material: `World` for the scene, `UI` for a user interface fill, or `Impostor` for an [impostor](/docs/reference/rendering/visibility/impostors#impostor-domain). The domain selects how the graph becomes a shader; see [Domains](/docs/reference/assets/bemx#domains). A domain with no installed generator fails the bake. |
 | `graph` | Required. The asset ID of the `.bemx` file that describes the material's surface. |
 | `variables` | Required. The material's parameters, in order. Each is an object with `name`, `data_type`, `value`, and optionally `type`. The graph's `parameter` and `image` nodes read them by name. |
 | `alpha_mode` | How the graph's `opacity` covers the surface: `"Opaque"`, `"Mask"`, or `"Blend"`. Default `"Opaque"`. See [Alpha modes](#alpha-modes). |
 | `alpha_cutoff` | A number from 0 to 1, read only when `alpha_mode` is `"Mask"`. Default 0.5. |
 | `double_sided` | `true` draws both faces of the surface; `false`, the default, draws only front faces. |
-| `displacement_bound` | The longest offset, in meters, that the graph's [`displacement`](/docs/reference/bemx#surface) moves a vertex by. Required when the graph sets `displacement`, and not allowed otherwise. The renderer grows each instance's bounds by it, so a vertex that moves further can be culled while it's on screen. |
+| `displacement_bound` | The longest offset, in meters, that the graph's [`displacement`](/docs/reference/assets/bemx#surface) moves a vertex by. Required when the graph sets `displacement`, and not allowed otherwise. The renderer grows each instance's bounds by it, so a vertex that moves further can be culled while it's on screen. |
 
 A variable's `type` says how its value reaches the shader:
 
@@ -47,13 +47,13 @@ Any other `type`, or a dynamic `Texture2D`, fails the bake.
 ## Alpha modes
 
 `alpha_mode` says what the `opacity` input of the material's
-[surface](/docs/reference/bemx#surface) does:
+[surface](/docs/reference/assets/bemx#surface) does:
 
 | `alpha_mode` | Meaning |
 | --- | --- |
 | `Opaque` | The surface covers every pixel it's drawn on. `opacity` isn't read. |
 | `Mask` | The surface covers a pixel where `opacity` is at least `alpha_cutoff`, and nothing where it's less. Covered pixels shade as opaque. Under temporal antialiasing, pixels near the cutoff are covered on some frames; see the [masked cutoff](/docs/reference/rendering/visibility/materials#materials). |
-| `Blend` | The surface draws in the transparent phase, blended over what's behind it with `opacity` as its alpha. Its graph can read the opaque scene behind it through the [`scenecolor` and `sceneposition`](/docs/reference/bemx#values-and-geometry) nodes. |
+| `Blend` | The surface draws in the transparent phase, blended over what's behind it with `opacity` as its alpha. Its graph can read the opaque scene behind it through the [`scenecolor` and `sceneposition`](/docs/reference/assets/bemx#values-and-geometry) nodes. |
 
 `alpha_cutoff` without `"Mask"` has no effect. Any other `alpha_mode`, an
 `alpha_cutoff` that isn't a number from 0 to 1, or a `double_sided` that isn't a

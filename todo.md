@@ -198,7 +198,7 @@
 
 - Release streamed meshes while ray tracing. `SceneAccelerationStructures` builds a BLAS per mesh and never releases one, so `VisibilityPipelineManager::stream_terrains` (`crates/byte-engine/src/rendering/pipelines/visibility/manager/mod.rs`) releases no terrain node mesh while the pipeline traces rays, and a long flight over a large terrain keeps every node it visited. Destroy a mesh's BLAS once no frame in flight reads it, reuse its hit records, and then drop the early return.
 - Pass terrain entities' material parameters to their node renderables. `SetMaterialParameter` on a `RenderableTerrain` entity reaches no node, since each node draws from a handle of its own; forward the entity's parameters to every node instance as `TerrainStreams` adds it, and update the terrain rules in `docs/reference/rendering.mdx#terrains`.
-- Give terrains height queries for physics and gameplay, such as placing RTS units on the ground. The `Terrain` resource keeps no heights; store the height field as a payload stream, or a coarser copy of it, and specify how a query interpolates it in `docs/reference/terrain.mdx`.
+- Give terrains height queries for physics and gameplay, such as placing RTS units on the ground. The `Terrain` resource keeps no heights; store the height field as a payload stream, or a coarser copy of it, and specify how a query interpolates it in `docs/reference/assets/terrain.mdx`.
 - Give terrain node meshes lightmap UVs when the bake builds lightmaps in. Each node could use its terrain-wide `UV` scaled to the node's square, since the surface never overlaps itself.
 
 - Give skinned primitives detail levels once animation-safe bounds exist. `MeshProcessorSession` keeps them at full detail because simplification error is measured in the bind pose and the instance sphere is the rest pose, so the renderer could not tell when a coarser level is safe.
@@ -404,7 +404,7 @@ Cmd+E explores the game's resources: material graphs open on the canvas and text
 ## Subsurface scattering (deferred)
 
 - Bake local thickness offline so meshes get transmission through ears and nostrils without an authored map: cast rays inward from each vertex or texel at mesh bake, or bake inverted ambient occlusion (Barré-Brisebois and Bouchard, GDC 2011), and expose it to BEMX graphs as a `thickness` source. Deferred on 2026-11-13 in favor of the authored `thickness` input.
-- Convert MaterialX `standard_surface` subsurface inputs to BEMX: `subsurface_radius × subsurface_scale` to `subsurface_radius`, gated by `subsurface` weight. `docs/reference/materialx.mdx` still lists them as not converted.
+- Convert MaterialX `standard_surface` subsurface inputs to BEMX: `subsurface_radius × subsurface_scale` to `subsurface_radius`, gated by `subsurface` weight. `docs/reference/assets/materialx.mdx` still lists them as not converted.
 - Dispatch the subsurface pass only over subsurface pixels, through the material pixel lists or tiles marked during material evaluation, instead of over the whole screen, and skip it in frames that draw no subsurface material.
 - Shade subsurface materials in surfel and probe GI hits; `material_hit_body` only reads albedo and emission.
 

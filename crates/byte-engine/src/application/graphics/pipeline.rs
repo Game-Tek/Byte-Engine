@@ -233,7 +233,7 @@ impl GraphicsApplication {
 	///
 	/// Every pass blurs moving elements along their motion. The `render.ui-motion-blur.` settings, shared by all passes,
 	/// set the shutter, the longest blur, and the samples per pixel, and `render.ui-motion-blur.taps` set to 1 turns it
-	/// off; see [Motion blur](/docs/reference/gui#motion-blur).
+	/// off; see [Motion blur](/docs/reference/gui/rendering#motion-blur).
 	pub fn setup_ui_render_pass(
 		&mut self,
 		window: Option<crate::core::handle::Handle>,

@@ -4,7 +4,7 @@
 //! the terrain at one level of detail. Start at [`Terrain::root`], and load a node's [`Terrain::children`] where its
 //! [`TerrainNode::error`] is too large for the camera, so only the nodes the camera needs are resident.
 //!
-//! The rules the bake follows are specified in the [terrain reference](/docs/reference/terrain).
+//! The rules the bake follows are specified in the [terrain reference](/docs/reference/assets/terrain).
 
 /// The `Terrain` struct lets a renderer or streamer find the node meshes that cover a terrain at the detail each part
 /// of it needs, without loading any of them first.

@@ -98,7 +98,7 @@ impl EntityRef {
 ///
 /// Use it as a field of a payload type passed to [`Spawner::register_with`] wherever the kind takes a resource ID, and
 /// request the resource with [`Self::id`] in the system that uses it. A level writes it as
-/// `{ "$resource": "<resource ID>" }`. See [resource references](/docs/reference/levels#resource-references).
+/// `{ "$resource": "<resource ID>" }`. See [resource references](/docs/reference/assets/levels#resource-references).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceRef {
@@ -182,7 +182,7 @@ impl Loaded {
 	///
 	/// Use it to trace a handle a query found back to what the level's file placed, such as the entity an editor's
 	/// click lands on. It follows the handle order [`Spawner::spawn`] gives; see
-	/// [spawning](/docs/reference/levels#spawning).
+	/// [spawning](/docs/reference/assets/levels#spawning).
 	pub fn placer(&self, entity: u32) -> Option<u32> {
 		let root = &self.templates.first()?.level;
 		if entity < root.entities {

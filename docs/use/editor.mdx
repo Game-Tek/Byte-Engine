@@ -104,7 +104,7 @@ says Cmd+K.
    time it opens, it opens there again.
 
    To jump to a spot of a large level, press Cmd+G and pick one of its waypoints; the camera goes to the view the
-   waypoint marks. A level marks views with the `waypoint` kind; see [waypoints](/docs/reference/levels#waypoints). To
+   waypoint marks. A level marks views with the `waypoint` kind; see [waypoints](/docs/reference/assets/levels#waypoints). To
    mark the view you're looking at, press Cmd+K and pick **Save view as waypoint**, which places a waypoint named
    after how many the scene has. Like the meshes you place, it stays in the running scene only, so write the views you
    want to keep into your `.level` file.
@@ -222,11 +222,11 @@ says Cmd+K.
    loaded into the running game.
 
 9. To start a new material, press Cmd+K, pick **New material**, and pick its folder as for a level. The editor
-   writes a [root material](/docs/reference/bema#material-files) with no parameters, `untitled.bema`, and its graph,
+   writes a [root material](/docs/reference/assets/bema#material-files) with no parameters, `untitled.bema`, and its graph,
    `untitled.bemx`, which holds only a surface node, and opens the graph so you can build the surface.
 
    To start a variant, pick **New variant**, then the root material it specializes, then its folder. The editor
-   writes a [variant](/docs/reference/bema#variant-files), such as `paint variant.bema`, that gives every parameter
+   writes a [variant](/docs/reference/assets/bema#variant-files), such as `paint variant.bema`, that gives every parameter
    the material's own value, so it looks like the material until you change one. While a material's graph is open,
    the palette lists **New variant** rows first, one for each root material that uses the graph, so you can skip
    picking the material. The new variant opens to change its parameters.

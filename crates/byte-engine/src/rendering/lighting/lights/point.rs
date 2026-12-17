@@ -4,7 +4,7 @@ use super::{LightColor, LocalEmission, PhotometricError, PhotometricIntensity, s
 ///
 /// Use the associated [`crate::simulation::space::Transform`] to place the light and orient an optional IES profile. It keeps
 /// the color and intensity it was authored with, which facet and serde read and write as a level's
-/// [`point_light` kind](/docs/reference/levels#lights) and the inspector's `PointLightUpdate` payload. To change it
+/// [`point_light` kind](/docs/reference/assets/levels#lights) and the inspector's `PointLightUpdate` payload. To change it
 /// later, create it again under its own handle.
 #[derive(Debug, Clone, PartialEq, facet::Facet)]
 #[facet(opaque, proxy = SerializablePointLight)]

@@ -255,12 +255,12 @@ capture anything from it.
 ## Let players rebind controls
 
 Every action has a name, such as `Jump`, and the bindings you declare in code
-are its defaults. A player's changes live apart from your code, in a bindings
-document that replaces only the actions the player changed. Your application
-decides where that document is stored: the engine reads and writes the text
+are its defaults. A player's changes live apart from your code, in player bindings
+that replace only the actions the player changed. Your application
+decides where they're stored: the engine reads and writes the text
 but doesn't choose a location for you.
 
-1. At startup, read the player's document and apply it to the sink that owns
+1. At startup, read the player bindings and apply them to the sink that owns
    the actions. Actions the world declares later still pick up their
    replacement.
 
@@ -276,8 +276,8 @@ but doesn't choose a location for you.
    ```
 
    `Bindings::path` returns the `input.bindings` parameter, or `bindings.json`
-   in the application directory. A missing file reads as an empty document, so
-   a first run uses the defaults. When the document names a trigger the
+   in the application directory. A missing file reads as empty player bindings, so
+   a first run uses the defaults. When they name a trigger the
    application doesn't register, `apply` changes nothing and the error names
    the action and the binding.
 
@@ -311,18 +311,18 @@ but doesn't choose a location for you.
 
    Call `actions.reset(input, "Jump")` to give the action back its defaults.
 
-4. Save the document the sink returns. It holds only what the player changed.
+4. Save the player bindings the sink returns. It holds only what the player changed.
 
    ```rust
    let (input, actions) = app.actions_mut();
    actions.bindings(input).write(&Bindings::path(&app))?;
    ```
 
-To keep the document in your own settings storage instead of a file, store the
-text from `Bindings::to_json` and read it back with `Bindings::from_json`. The
-document's members are listed in the [input bindings reference](/docs/reference/input-bindings).
+To keep the player bindings in your own settings storage instead of a file, store the
+text from `Bindings::to_json` and read it back with `Bindings::from_json`. Their
+members are listed in the [player bindings reference](/docs/reference/input/bindings).
 
-With several sinks, apply the same document to each one. A sink ignores
+With several sinks, apply the same player bindings to each one. A sink ignores
 the actions it doesn't declare, and `bindings` on each sink returns only that
 sink's replacements, so merge them before you save.
 
@@ -389,7 +389,7 @@ The low-frequency motor gives a heavy rumble, such as an explosion. The
 high-frequency motor gives a light buzz, such as footsteps on gravel. Outputs
 you never set keep what the controller shows on its own. Every output name,
 its value type, the controllers that take it, and the pulse and seat rules are
-in [device outputs](/docs/reference/input#device-outputs).
+in [device outputs](/docs/reference/input/outputs).
 
 ## Fire once per trigger pull
 
@@ -419,7 +419,7 @@ let trigger = ActionBindingDescription::new("Gamepad.RightTrigger")
 
 To change every gamepad trigger at once, such as from a settings screen, set
 `input.gamepad.actuation.press` and `input.gamepad.actuation.release`. The
-points and defaults are in [Actuation](/docs/reference/input#actuation).
+points and defaults are in [Actuation](/docs/reference/input/value-mapping#actuation).
 
 ## Move through a menu with a stick
 
@@ -444,14 +444,14 @@ let up = Action::new(
 
 Angles grow counter-clockwise from right, so right is 0, up 90, left 180, and
 down 270. The stick presses once it's pushed past the binding's
-[actuation](/docs/reference/input#actuation) press point. To keep a stick
+[actuation](/docs/reference/input/value-mapping#actuation) press point. To keep a stick
 resting on the border between two directions from switching back and forth,
 give the field a margin, such as `up_field.margin(10.0)?`. With the
 `OnChangeAndRepeat` tick policy below, the stick repeats like the D-pad.
 
 The field rules are in
-[Angular fields](/docs/reference/input#angular-fields), and a bindings
-document sets them with the `field` member.
+[Angular fields](/docs/reference/input/value-mapping#angular-fields), and player
+bindings set them with the `field` member.
 
 ## Repeat an action while a control is held
 
@@ -489,7 +489,7 @@ class.
 
 If you drive your own collector, call `InputCollector::set_time` once per tick
 before your sinks pull. `GraphicsApplication` does it for you. The modes and
-their defaults are in [Repeat](/docs/reference/input#repeat).
+their defaults are in [Repeat](/docs/reference/input/actions#repeat).
 
 ## Practical guidance
 

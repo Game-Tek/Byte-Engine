@@ -128,7 +128,7 @@ pub enum Events {
 	/// A keyboard key changed state, or a held key repeated.
 	///
 	/// `repeat` marks another press of a key that is still held, at the delay and rate the platform's keyboard settings
-	/// set; a repeat is always `pressed`. See [Key repeat](/docs/reference/input#key-repeat).
+	/// set; a repeat is always `pressed`. See [Key repeat](/docs/reference/input/actions#key-repeat).
 	Key {
 		seat: Seat,
 		pressed: bool,

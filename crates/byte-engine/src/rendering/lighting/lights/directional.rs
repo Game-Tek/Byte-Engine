@@ -2,7 +2,7 @@
 ///
 /// Use the associated [`crate::simulation::space::Transform`] to orient sources such as the sun. It keeps the color and
 /// intensity it was authored with, which facet and serde read and write as a level's
-/// [`directional_light` kind](/docs/reference/levels#lights) and the inspector's `DirectionalLightUpdate` payload. To
+/// [`directional_light` kind](/docs/reference/assets/levels#lights) and the inspector's `DirectionalLightUpdate` payload. To
 /// change it later, create it again under its own handle.
 #[derive(Debug, Clone, PartialEq, facet::Facet)]
 #[facet(opaque, proxy = SerializableDirectionalLight)]

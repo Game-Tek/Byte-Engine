@@ -2,7 +2,7 @@
 //!
 //! This layer only decides values. Sending them to hardware belongs to the gamepad and XR layers, which receive what
 //! [`DeviceOutputs::resolve`] emits. The rules it keeps are in
-//! [device outputs](/docs/reference/input#device-outputs).
+//! [device outputs](/docs/reference/input/outputs).
 
 use std::time::{Duration, Instant};
 

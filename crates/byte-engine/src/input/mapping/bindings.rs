@@ -1,4 +1,4 @@
-//! Players' replacement bindings, as a document an application reads, edits, and saves.
+//! Player bindings: the replacement bindings a player chose, as JSON an application reads, edits, and saves.
 //!
 //! A [`Bindings`] value is plain data: action names mapped to the triggers that
 //! replace their defaults. It doesn't know where it is stored. Convert it with
@@ -7,7 +7,7 @@
 //! to [`InputSink::apply`](super::super::InputSink::apply), and take a sink's current
 //! replacements back with [`InputSink::bindings`](super::super::InputSink::bindings).
 //!
-//! See [Input bindings](/docs/reference/input-bindings) for the document format.
+//! See [Player bindings](/docs/reference/input/bindings) for the JSON format.
 
 use std::alloc::Allocator;
 use std::collections::BTreeMap;
@@ -35,7 +35,7 @@ pub struct Bindings {
 	pub actions: BTreeMap<String, Vec<Binding>>,
 }
 
-/// The `Binding` struct is one replacement binding in a [`Bindings`] document, with triggers named as text.
+/// The `Binding` struct is one replacement binding in [`Bindings`], with triggers named as text.
 ///
 /// It mirrors [`ActionBindingDescription`], which a sink builds from it once the
 /// trigger names resolve against an [`InputCollector`].
@@ -93,7 +93,7 @@ impl Binding {
 }
 
 impl Bindings {
-	/// Parses a bindings document.
+	/// Parses player bindings from JSON text.
 	///
 	/// Trigger names aren't checked here, because they depend on the triggers an
 	/// application registers; [`InputSink::apply`](super::super::InputSink::apply)
@@ -101,7 +101,7 @@ impl Bindings {
 	///
 	/// # Errors
 	///
-	/// Returns a message naming the action and binding when the text isn't a valid bindings document.
+	/// Returns a message naming the action and binding when the text isn't valid player bindings JSON.
 	pub fn from_json(source: &str) -> Result<Self, String> {
 		let document: Json = serde_json::from_str(source).map_err(|error| {
 			format!(
@@ -109,12 +109,12 @@ impl Bindings {
 			)
 		})?;
 		let Json::Object(document) = document else {
-			return Err(invalid("The document", "an object with an `actions` member"));
+			return Err(invalid("The player bindings", "an object with an `actions` member"));
 		};
 		let mut bindings = Self::default();
 		for (key, value) in document {
 			if key != "actions" {
-				return Err(invalid(&format!("Member '{key}'"), "absent; the document only has `actions`"));
+				return Err(invalid(&format!("Member '{key}'"), "absent; player bindings only have `actions`"));
 			}
 			let Json::Object(actions) = value else {
 				return Err(invalid("`actions`", "an object of action names"));
@@ -136,7 +136,7 @@ impl Bindings {
 		Ok(bindings)
 	}
 
-	/// Writes this document as indented JSON text, writing a binding that only has a source as a string.
+	/// Writes these player bindings as indented JSON text, writing a binding that only has a source as a string.
 	pub fn to_json(&self) -> String {
 		let actions = self
 			.actions
@@ -148,13 +148,13 @@ impl Bindings {
 		serde_json::to_string_pretty(&Json::Object(document)).expect("JSON values always serialize")
 	}
 
-	/// Reads a bindings file, or returns an empty document when the file doesn't exist.
+	/// Reads a bindings file, or returns empty player bindings when the file doesn't exist.
 	///
 	/// Find the application's file with [`Self::path`].
 	///
 	/// # Errors
 	///
-	/// Returns a message when the file exists but can't be read or isn't a valid document.
+	/// Returns a message when the file exists but can't be read or isn't valid player bindings JSON.
 	pub fn read(path: &Path) -> Result<Self, String> {
 		match std::fs::read_to_string(path) {
 			Ok(source) => Self::from_json(&source).map_err(|error| format!("{error} File: '{}'.", path.display())),
@@ -166,10 +166,10 @@ impl Bindings {
 		}
 	}
 
-	/// Replaces a bindings file with this document.
+	/// Replaces a bindings file with these player bindings.
 	///
-	/// The document goes to a file beside `path` first and then takes its place,
-	/// so an interrupted write never leaves part of a document behind.
+	/// The JSON goes to a file beside `path` first and then takes its place,
+	/// so an interrupted write never leaves part of the JSON behind.
 	///
 	/// # Errors
 	///
@@ -193,7 +193,7 @@ impl Bindings {
 	}
 }
 
-/// Describes a document member whose JSON type is wrong.
+/// Describes a player bindings member whose JSON type is wrong.
 fn invalid(member: &str, expected: &str) -> String {
 	format!(
 		"{member} in the input bindings has the wrong form. It must be {expected}. Correct it as the input bindings reference describes."
@@ -384,7 +384,7 @@ fn write_binding(binding: &Binding) -> Json {
 	Json::Object(object)
 }
 
-/// Writes a mapping value; types a document can't hold become the number a Float action reads from them.
+/// Writes a mapping value; types player bindings can't hold become the number a Float action reads from them.
 fn write_value(value: Value) -> Json {
 	let numbers = |elements: &[f32]| Json::Array(elements.iter().map(|&number| Json::from(number)).collect());
 	match value {
@@ -396,7 +396,7 @@ fn write_value(value: Value) -> Json {
 		Value::Vector2(value) => numbers(&[value.x, value.y]),
 		Value::Vector3(value) => numbers(&[value.x, value.y, value.z]),
 		Value::Quaternion(value) => numbers(&[value.x, value.y, value.z, value.w]),
-		// A document has no bounded vectors; the Vector2 or Vector3 they read back as resolves the same way.
+		// Player bindings have no bounded vectors; the Vector2 or Vector3 they read back as resolves the same way.
 		Value::Circle(value) => numbers(&[value.x(), value.y()]),
 		Value::Sphere(value) => numbers(&[value.x(), value.y(), value.z()]),
 	}

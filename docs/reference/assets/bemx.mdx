@@ -1,5 +1,5 @@
 ---
-title: BEMX graphs
+title: Material graphs
 description: Look up the BEMX value types, every node kind with its inputs and defaults, the surface it ends in, and the fields of a .bemx file.
 icon: Workflow
 ---
@@ -185,7 +185,7 @@ Every graph ends in one `surface` node. An input left out takes its default.
 | `displacement` | `vector3`, meters, in world space | Doesn't move |
 
 `opacity` means what the material's
-[alpha mode](/docs/reference/bema#alpha-modes) says:
+[alpha mode](/docs/reference/assets/bema#alpha-modes) says:
 
 | Alpha mode | `opacity` |
 | --- | --- |
@@ -258,7 +258,7 @@ shape; set the `normal` input when the moved shape needs to shade otherwise.
 
 A graph whose `displacement` reads any other node fails to bake. A material
 whose graph sets `displacement` needs a
-[`displacement_bound`](/docs/reference/bema#material-files), the longest
+[`displacement_bound`](/docs/reference/assets/bema#material-files), the longest
 offset the graph can compute, and fails to bake without one. To animate a
 surface this way, follow [Animate vertices](/docs/use/resources/displacement).
 
@@ -286,7 +286,7 @@ parameter is static or dynamic.
 
 ## Domains
 
-A material's [`domain`](/docs/reference/bema#material-files) names the renderer
+A material's [`domain`](/docs/reference/assets/bema#material-files) names the renderer
 that draws it. The domain decides which inputs a graph can read, which surface
 inputs count, and the shader stage the graph becomes.
 

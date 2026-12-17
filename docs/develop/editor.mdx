@@ -57,7 +57,7 @@ pushes a `Layer::Gym` (`editor/gym.rs`) in the palette's place.
   is traced back to the gym entity that placed it: `Loaded::placer` turns the
   handle's offset from the root into a spawn index, which is the entity itself
   or the instance whose prefab spawned it, at any depth. This follows the
-  handle order in [spawning](/docs/reference/levels#spawning). `bake_level`
+  handle order in [spawning](/docs/reference/assets/levels#spawning). `bake_level`
   then returns each spawn index's position in the file, so the editor reads
   that entity's source.
 - **Placing.** A mesh entity carries its whole `mesh` payload, and a prefab

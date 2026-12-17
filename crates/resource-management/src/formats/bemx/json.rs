@@ -23,7 +23,7 @@
 //! # Ok::<(), bemx::json::ParseError>(())
 //! ```
 //!
-//! The [BEMX reference](/docs/reference/bemx) lists every node kind with its inputs and defaults.
+//! The [BEMX reference](/docs/reference/assets/bemx) lists every node kind with its inputs and defaults.
 
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};

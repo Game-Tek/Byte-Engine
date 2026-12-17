@@ -2,7 +2,7 @@
 ///
 /// Pair a color with [`PhotometricIntensity`], then pass both values to a light constructor such as
 /// [`super::DirectionalLight::new`]. RGB magnitude does not control brightness because colors are normalized to unit luminance.
-/// Facet and serde read and write it as a light's `color` in a [level](/docs/reference/levels#lights).
+/// Facet and serde read and write it as a light's `color` in a [level](/docs/reference/assets/levels#lights).
 #[derive(Clone, Copy, Debug, PartialEq, facet::Facet, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 #[facet(rename_all = "snake_case")]
@@ -44,7 +44,7 @@ impl From<(f32, f32, f32)> for LightColor {
 /// You can use every photometric variant with every light shape. See the
 /// [lighting reference](/docs/reference/rendering/lighting)
 /// to choose the quantity and its reference values. Facet and serde read and write it as a light's `intensity` in a
-/// [level](/docs/reference/levels#lights), where each distance and area is 1 unless given.
+/// [level](/docs/reference/assets/levels#lights), where each distance and area is 1 unless given.
 #[derive(Clone, Debug, PartialEq, facet::Facet, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 #[facet(rename_all = "snake_case")]

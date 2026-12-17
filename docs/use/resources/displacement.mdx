@@ -8,7 +8,7 @@ Use displacement when a surface should move without an animation rig, such as
 grass and leaves in the wind or a flag on a pole. The material's graph
 computes an offset for each vertex every frame, and everything that draws the
 surface, shadows included, sees the moved vertices. Every node this page uses
-is in the [BEMX graphs](/docs/reference/bemx) reference.
+is in the [material graphs](/docs/reference/assets/bemx) reference.
 
 You need a way to tell a vertex's base from its tip, so the graph can keep the
 base still: texture coordinates that run from base to tip, as this page uses,
@@ -125,9 +125,9 @@ GI and probe GI trace pass through them.
 
 ## Related
 
-- [BEMX graphs: surface](/docs/reference/bemx#surface) lists what
+- [BEMX graphs: surface](/docs/reference/assets/bemx#surface) lists what
   `displacement` can read.
-- [Material files](/docs/reference/bema#material-files) specifies
+- [Material files](/docs/reference/assets/bema#material-files) specifies
   `displacement_bound`.
 - [The visibility pipeline](/docs/reference/rendering/visibility)
   specifies how displaced instances are culled and shadowed.

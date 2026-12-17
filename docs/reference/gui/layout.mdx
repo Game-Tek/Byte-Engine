@@ -1,0 +1,217 @@
+---
+title: Layout
+description: Look up how UI elements are sized and placed in flows, stacked in depth, and clipped.
+icon: RulerPen
+---
+
+## Sizing
+
+| Rule | Value |
+| --- | --- |
+| Relative | A numerator over a denominator of the available space. Full is 1 over 1 and the default. |
+| Absolute | A number of layout units, whatever the available space. |
+| Available space | The parent's resolved size for a flow child; the evaluation size for a root and for an absolute-depth container. |
+| Fit | A container's logical size on that axis is the extent of its flow children. See [Fit](#fit). |
+| Fill | On the parent flow's main axis, an equal share of the space its siblings leave; on the other axis, the same as full. See [Fill](#fill). |
+| Minimum and maximum | None. |
+| Transforms | Never change a measured size or a flow placement. |
+
+### Fit
+
+A fit axis takes the extent of the container's flow children, measured in a
+content pass before the container is placed.
+
+| Rule | Value |
+| --- | --- |
+| Accepted on | A container's width and height. An image, curve, or path, and any display size, don't accept it. |
+| Space offered to the children | On a fit axis, the space offered to the fit container, so a relative child there is a share of that space; on the other axis, the resolved size. The content pass and placement offer the same space. |
+| Parent size the flow sees in the content pass | 0 on each fit axis and the resolved size on the others, so a centered flow packs its children from the cursor. |
+| Extent | The largest child offset plus the child's size on that axis, measured from the container's position, plus the padding on the far side. Gaps after the last child don't count. Every container measures the same edge in placement; see [Content extent](#content-extent). |
+| Children left out | Children with an absolute position or an absolute depth. |
+| No flow children | The padding on both sides. |
+| Placement | After the content pass, children are placed against the resolved size, like in any container. |
+
+### Content extent
+
+Every element has a content extent beside its logical size: how far its flow
+children reach, which tells whether they overflow it.
+
+| Rule | Value |
+| --- | --- |
+| Container | On each axis, the largest child offset plus the child's size, measured from the container's position, plus the padding on the far side. Gaps after the last child don't count. |
+| Measured in | Placement, against the container's resolved size, so a centered flow counts its children where they're placed. |
+| Children left out | Children with an absolute position or an absolute depth. |
+| No flow children | The padding on both sides. |
+| Fit axis | The logical size. |
+| Text, image, curve, and path | The logical size. |
+| Overflow | The content extent less the logical size on each axis, at least 0. |
+| Transforms and display size | Never change it, so moving a child with a transform, such as to scroll it, leaves the content extent as it was. |
+
+### Fill
+
+A fill axis takes what's left of the parent's flow after its siblings, like a
+flexbox item with a grow factor of 1.
+
+| Rule | Value |
+| --- | --- |
+| Accepted on | Any width and height. A display size counts it as full. |
+| Main axis | Each axis on which the parent's flow moves its cursor past a 1 by 1 child placed at the cursor's start. A row's main axis is across and a column's is down; a grid has both, and a flow that never moves its cursor, such as center, has none. |
+| Free space | The parent size the flow sees on that axis, less the extent of the flow children with every fill child counted as 0 on that axis, at least 0. Gaps between children count; gaps after the last child don't. |
+| Share | The free space divided equally among the flow children that fill on that axis. |
+| Off the main axis | Fill counts as full. |
+| Children left out | Children with an absolute position or an absolute depth don't count toward the free space, and fill counts as full for them. |
+| Fit parent | On a fit axis the parent's flow sees 0, so its fill children get nothing on that axis. |
+| Root | The viewport has no flow, so a root's fill axes count as full. |
+
+### Padding
+
+Padding keeps a container's flow children away from its edges.
+
+| Rule | Value |
+| --- | --- |
+| Flow cursor | Starts at the container's position moved right by the padding across and down by the padding down. |
+| Parent size the flow sees | The container's size less the padding on both sides of each axis, at least 0. |
+| Space offered to the flow children | The same size less the padding on both sides, at least 0. On a fit axis, the space offered to the container less the padding. |
+| Fit | The padding on both sides counts toward the extent. |
+| Absolute positions and absolute depths | Not affected: an absolutely positioned child is still placed against the container's whole box. |
+
+### Display size
+
+A container has two sizes. The logical size, set by its width and height, is
+the one the sizing rules above resolve. The display size is the box the
+container is seen as.
+
+| Rule | Logical size | Display size |
+| --- | --- | --- |
+| Resolves against | The available space | The container's own logical size, so full matches it |
+| Fit | Accepted | Not accepted; full already matches a fit logical size |
+| Measurement, flow placement, and the space children are offered | Used | Never used |
+| Painting, sector shape, and render damage | Not used | Used |
+| Clip and mask for descendants | Not used | Used |
+| Hit testing | Used | Not used |
+| Transform origin | A fraction of this size | Not used |
+| Anchor | | The logical box's top-left corner |
+
+An edit that changes only the display size, like a transform edit, doesn't
+replay layout. Only containers have a display size; every other kind is seen
+at its logical size.
+
+## Flows
+
+A flow function places each child from a cursor that starts at the parent's
+own position, and returns the child's offset and the next cursor. A flow is a
+pure function of what it receives and the values it captured: given the same
+input it returns the same offset and cursor, so its placement is reused until
+something it depends on changes.
+
+| Flow | Child offset | Next cursor |
+| --- | --- | --- |
+| Row | The cursor | Moved right by the child's width |
+| Column | The cursor | Moved down by the child's height |
+| Grid, the default | The cursor | Moved right by the width and down by the height |
+| Row with a gap | The cursor | Moved right by the width plus the gap |
+| Column with a gap | The cursor | Moved down by the height plus the gap |
+| Centered row | Centered vertically in the parent | Moved right by the width |
+| Centered row with a gap | Centered vertically in the parent | Moved right by the width plus the gap |
+| Centered column | Centered horizontally in the parent | Moved down by the height |
+| Center | Centered both ways | Unchanged, so every child is centered |
+
+A root is an element with no parent: one declared directly in a mount, or one
+whose parent was removed without it. Every root is laid out, as a child of the
+viewport that has no flow and the evaluation size. A root with an absolute
+position is anchored to the viewport; any other root sits at the viewport's
+top-left corner, so roots can overlap and never move each other.
+
+Children aren't clamped: a child, placed by its parent's flow or by an absolute
+position, follows its parent to negative coordinates, such as a canvas panned
+past the viewport's top-left corner. An absolute-depth container is placed
+after the ordinary children without advancing the cursor, and is measured against the
+evaluation size.
+
+Placement is replayed only when the tree, the evaluation size, or a property
+that places an element changes. A built-in flow changes when its kind or its
+gap does. Setting any other flow is a change, even to the same closure,
+because the values a closure captured can't be compared.
+
+### Visual center
+
+A flow also receives each child's visual center: the point in the child's box
+that looks like its middle, in layout units from the box's top-left corner.
+Every centering flow, including a centered end row on its vertical axis,
+centers on that point.
+
+| Child | Visual center |
+| --- | --- |
+| A container with a visual center | That point: fractions of the box's width and height from its top-left corner |
+| A vector image's box | The middle of the box, moved by the image's optical shift mapped from view box units onto the box |
+| Anything else | The middle of the box |
+
+On each centered axis, the child offset is the box's centered offset, never less
+than 0 so a child larger than the parent starts at the parent's edge, then
+moved by the box's middle minus the visual center. Changing a container's
+visual center replays placement.
+
+### Optical shift
+
+A vector image's optical shift is measured over the area its layers cover, once:
+when an SVG asset bakes, or when the image is built from layers at runtime.
+
+| Rule | Value |
+| --- | --- |
+| Covered area | Every point any layer fills under its fill rule, counted once, however many layers or contours cover it, for either winding direction and for contours that cross |
+| Curves | Count as polylines that stay within 1/1024 of the layers' larger extent |
+| Ignored | Paints, opacity, and blurs |
+| Optical center | Halfway from the midpoint of the covered area's bounds to its centroid |
+| Optical shift | The optical center minus that midpoint, in view box units |
+| No area | No optical shift; the image centers by its box |
+
+### Absolute positions
+
+An absolute position names one anchor for each axis. Each anchor pairs a point
+on the parent's box with the same point on the container's box, then moves the
+container by a distance in layout units:
+
+| Anchor | Pairs | A positive distance moves the container |
+| --- | --- | --- |
+| Start | The parent's left or top edge with the container's left or top edge | Right or down |
+| Center | The parent's center with the container's center | Right or down |
+| End | The parent's right or bottom edge with the container's right or bottom edge | Left or up, into the parent |
+
+The parent's box is its laid-out size; a root's parent box is the viewport at
+the evaluation size, so a root anchored to the end or the center follows the
+evaluation size. A non-finite distance counts as 0. An absolute position given
+as a plain x and y is a start anchor on both axes.
+
+## Depth
+
+Depth decides what paints over what, and what a pointer hits first. It's local
+to each container. A relative depth orders a child among its siblings: a
+container paints first, then its children from the lowest depth to the highest,
+and children at the same depth in the order they were declared. A child that
+isn't a container counts as relative depth 1. Roots order among themselves the
+same way, as siblings under the viewport, so of two roots at the same depth the
+one declared later paints over the other.
+
+A container and everything inside it paint as one block. No depth set inside a
+component can put one of its elements over or under another component, so a
+widget can use whatever depths it likes for its own overlays.
+
+An absolute depth is for layers that must cover the rest of the UI, such as a
+modal or a toast. The container leaves its parent and paints above all ordinary
+content, wherever it's declared. Absolute layers stack from the lowest value
+to the highest and in tree order among equals. A layer declared inside another
+one paints over it, so a dialog opened from a modal covers that modal. An
+absolute layer starts from an unbounded clip and no mask, but keeps the
+inherited transform scale.
+
+## Clipping and masks
+
+| Rule | Value |
+| --- | --- |
+| Clip | A clipping container clips its descendants to its border's inner edge, intersected with the inherited clip: its display rectangle inset on each side by the widest stroke on that side. Clip off makes descendants inherit the ancestor's clip and mask. |
+| Fully clipped element | Dropped from rendering and from hit testing. |
+| Mask | Made for a clipping container's descendants when a layer has a feather, or when an inner corner is rounded. It carries the inset geometry, the first feather, the inner corners, and the corner exponent. Otherwise the parent's mask is inherited. |
+| Inner corner | The corner of a border's inner edge, as CSS draws it: elliptical, with the outer radius minus the left or right width across and minus the top or bottom width down, each at least 0. |
+| Rotation | Clips and masks are unrotated; the rotation applies at draw time. |
+| Feather | Widths per edge in layout units. Negative or non-finite widths count as 0. A container layer with a feather fades its own paint from fully transparent at the box's edge to fully opaque that far inside it, following the corner radii and corner exponent, on top of any inherited mask. |
+| Backdrop blur | A radius clamped to `[0, 64]`; the standard deviation is 1.69 times the square root of the radius. Only the first fill layer with a positive radius blurs, it doesn't paint, and it draws after the element's other layers. |

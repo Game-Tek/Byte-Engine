@@ -9,7 +9,7 @@ files, or diagnose a document that Byte Engine refuses. Read the
 [asset processing](/docs/develop/resource-management/assets) page first if you
 are adding a new source format rather than working with MaterialX. The
 shading models and elements Byte Engine reads are listed in the
-[MaterialX reference](/docs/reference/materialx).
+[MaterialX reference](/docs/reference/assets/materialx).
 
 Byte Engine reads
 [MaterialX](https://materialx.org) version 1.39. A document arrives as a
@@ -108,7 +108,7 @@ and its extra outputs are unknown.
 ## Convert a material into a material graph
 
 `materialx::bemx::convert` takes the resolved graph and gives back the
-[Byte Engine Material Expression (BEMX)](/docs/reference/bemx) graph that
+[Byte Engine Material Expression (BEMX)](/docs/reference/assets/bemx) graph that
 shades one of its materials, together with the images that graph samples:
 
 ```rust
@@ -171,7 +171,7 @@ that caused it, so report it next to the document name and fix the markup.
 
 The material reached something BEMX has no equivalent for. The error names
 the node and its category. See
-[the shading models Byte Engine supports](/docs/reference/materialx#shading-models) for
+[the shading models Byte Engine supports](/docs/reference/assets/materialx#shading-models) for
 what to rebuild it on.
 
 ### A node reads a value of the wrong type

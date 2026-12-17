@@ -57,7 +57,7 @@ pub enum OutputTarget {
 /// Send it on the `GraphicsApplication::messages` channel. Output names follow trigger names, such as
 /// `Gamepad.LowFrequencyRumble`. A value set with [`for_duration`](Self::for_duration) is a pulse that returns to
 /// the held value when it lapses; any other value is held until it's set again. The last value set in a tick wins.
-/// See [device outputs](/docs/reference/input#device-outputs) for every name, its value type, the controllers that
+/// See [device outputs](/docs/reference/input/outputs) for every name, its value type, the controllers that
 /// take it, and the pulse and seat rules.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SetDeviceOutput {

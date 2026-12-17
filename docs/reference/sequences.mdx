@@ -14,7 +14,7 @@ specifies the two files, the player, and the engine's track kinds. To play a
 cutscene, see [Play a cutscene with a sequence](/docs/use/sequences). Handles,
 messages, and deletion are in [World and messages](/docs/reference/world), the
 time unit in [Time and ticks](/docs/reference/time), and the entity format a
-setup spawns in [Prefabs](/docs/reference/prefabs).
+setup spawns in [Prefabs](/docs/reference/assets/prefabs).
 
 ## Files
 
@@ -30,7 +30,7 @@ file. Every time is in seconds from the sequence's start.
 | `$schema` | Optional. Ignored by baking. |
 | `duration` | Seconds, above zero. The sequence ends when its time reaches it. |
 | `slots` | Optional. The names of the entities the player binds, each non-empty and unique. A name can't hold `/`. |
-| `setups` | Optional. An object from setup name to a [setup](#setups): a [resource reference](/docs/reference/levels#resource-references) to a `.setup` file, or a setup object written in place. |
+| `setups` | Optional. An object from setup name to a [setup](#setups): a [resource reference](/docs/reference/assets/levels#resource-references) to a `.setup` file, or a setup object written in place. |
 | `cameras` | Optional. An object from camera name to a [sequence camera](#sequence-cameras). |
 | `shots` | Optional. The [shots](#shots), in time order. |
 | `markers` | Optional. The [markers](#markers). |
@@ -48,7 +48,7 @@ lights of a shot, the props on a table, a dimmer sun.
 | Field | Meaning |
 | --- | --- |
 | `$schema` | Optional, in a `.setup` file only. Ignored by baking. |
-| `prefab` | Optional. A [resource reference](/docs/reference/levels#resource-references) to the prefab the setup spawns. |
+| `prefab` | Optional. A [resource reference](/docs/reference/assets/levels#resource-references) to the prefab the setup spawns. |
 | `transform` | Optional. Where the prefab spawns, as a level's `transform` payload. The identity by default. |
 | `parameters` | Optional. An object from the prefab's parameter names to their values. |
 | `overrides` | Optional. The [overrides](#overrides) the setup applies. |
@@ -127,7 +127,7 @@ camera of the form `setup/id` whose setup the shot doesn't activate. A
 `setup/id` whose setup has no prefab, or whose prefab doesn't define `id`,
 fails the player when it starts.
 
-Every [resource reference](/docs/reference/levels#resource-references) a
+Every [resource reference](/docs/reference/assets/levels#resource-references) a
 sequence or setup holds, at any depth, is a
 [link](/docs/reference/resource-management#links), so baking the file starts
 the bakes of the resources it names. Baking rejects a malformed resource

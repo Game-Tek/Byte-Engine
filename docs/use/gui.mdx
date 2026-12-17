@@ -192,7 +192,7 @@ To draw an icon or another picture made of shapes sharp at any size, put its
 `.svg` file in your assets and load it with `load_vector`. The bake keeps the
 shapes, colors, gradients, and glass blurs the UI can draw, and fails with an
 error that says what to change when a file uses something it can't; the
-[SVG reference](/docs/reference/svg) lists what it keeps. Draw the image with
+[SVG reference](/docs/reference/assets/svg) lists what it keeps. Draw the image with
 `draw_vector`:
 
 ```rust
@@ -209,7 +209,7 @@ let mut icon = draw_vector(&mut button, "icon", &play, 24.0, []).await;
 
 A centering flow lines the image up by where it looks centered, not by its
 box, so a play triangle sits toward its flat side. The bake measures that point
-once; see [Visual center](/docs/reference/gui#visual-center).
+once; see [Visual center](/docs/reference/gui/layout#visual-center).
 
 To build an image in code, give `Vector::new` its view box and its layers. A
 layer without a paint of its own takes the colors you pass to `draw_vector`,
@@ -293,7 +293,7 @@ and coverage of each pixel.
 
 Each material draws with its own pipeline, so painting with one costs a draw
 call that a color or a gradient doesn't. Keep materials to the few elements that
-need them. The [UI domain](/docs/reference/bemx#ui-domain) lists what a graph
+need them. The [UI domain](/docs/reference/assets/bemx#ui-domain) lists what a graph
 can read. The editor's node graph grid, `byte_engine/editor/graph-grid.bema`, is
 a complete example.
 
@@ -422,9 +422,9 @@ tile lands on the card above it.
 A layer with focusable containers always keeps one focused: a click elsewhere
 doesn't take its focus, and when the focused tile is removed or stops being
 focusable, such as when a tab switch hides it, the nearest tile takes over.
-See [Kept focus](/docs/reference/gui#kept-focus) for which tile takes over,
-[Directional moves](/docs/reference/gui#directional-moves) for how the engine
-picks the next container, and [Accept](/docs/reference/gui#accept) for when
+See [Kept focus](/docs/reference/gui/focus#kept-focus) for which tile takes over,
+[Directional moves](/docs/reference/gui/focus#directional-moves) for how the engine
+picks the next container, and [Accept](/docs/reference/gui/focus#accept) for when
 Enter actuates.
 
 ## Show a button sinking as it's pressed
@@ -451,7 +451,7 @@ loop {
 Here `sink` is an [animation handle](#animate-an-element) that scales or offsets
 the button. A press and release faster than one frame never shows as pressed,
 so keep any feedback the release needs on `Events::Actuated`. See
-[Pressed state](/docs/reference/gui#pressed-state) for when a press starts and
+[Pressed state](/docs/reference/gui/interaction#pressed-state) for when a press starts and
 ends.
 
 ## Read and change engine state
@@ -751,7 +751,7 @@ engine.set_text_scale(app.text_scale());
 
 Motion blur follows the setting without any code. Leave room for larger text:
 give labels containers that fit their content or fill the space left, instead
-of fixed sizes. The rules are in [Reduced motion](/docs/reference/gui#reduced-motion)
+of fixed sizes. The rules are in [Reduced motion](/docs/reference/gui/animation#reduced-motion)
 and [Text scale](/docs/reference/gui#text-scale).
 
 ## Give a child the space its siblings leave
@@ -1216,7 +1216,7 @@ if let Some(pointer) = engine.take_pointer_change() {
 `pointers` is a channel from `app.messages().channel()`, and `window` is the
 handle you created the window with. `take_pointer_change` returns a shape only
 after it changes, so you don't track the last shape yourself. See
-[Pointer shape](/docs/reference/gui#pointer-shape) for which element decides the
+[Pointer shape](/docs/reference/gui/interaction#pointer-shape) for which element decides the
 shape, and [pointer shapes](/docs/reference/rendering#pointer-shapes) for how
 each platform draws them.
 

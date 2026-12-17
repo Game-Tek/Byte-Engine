@@ -69,7 +69,7 @@ A value is text that the reader converts:
 | `inspector.address` | IPv4 or IPv6 address | Both loopback addresses | The only address the HTTP inspector serves on. Set `0.0.0.0` or `::` to reach it from another machine. The inspector has no authentication, so an address that isn't loopback logs a warning. |
 | `inspector.port` | Port number | 6680 | The HTTP inspector's port on each of its addresses. When the default is in use, the inspector serves on a free port the system picks and logs it as a warning; a port you set that's in use stops startup. |
 | `physics.step-lanes` | `bodies:lanes` pairs separated by commas, each lane count at least 1 | 2 lanes from 512 bodies and up to 4 from 4,000, never more than the fastest cores' threads | How many lanes a physics step runs on, by body count. `0:1` keeps every step on the calling thread. See [Physics](/docs/reference/physics). |
-| `input.bindings` | Path | `bindings.json` under the application directory | The file the application reads and writes its [input bindings](/docs/reference/input-bindings) at. Read only when the application loads or saves its bindings. |
+| `input.bindings` | Path | `bindings.json` under the application directory | The file the application reads and writes its [input bindings](/docs/reference/input/bindings) at. Read only when the application loads or saves its bindings. |
 | `artnet.bind-address` | IPv4 address; invalid keeps the default | `0.0.0.0` | The Art-Net worker's bind address, with the `dmx` feature. |
 | `artnet.poll-target` | IPv4 address; invalid keeps the default | `255.255.255.255` | Where Art-Net polls and output go. |
 
@@ -172,15 +172,15 @@ first scene to apply it or turn it down.
 | Name | Accepts | Default | Effect |
 | --- | --- | --- | --- |
 | `ui.scale` | Finite number above 0 | 1 | Multiplies the display scale every UI lays out with; see [Scale](/docs/reference/gui#scale). |
-| `input.gamepad.stick-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.stick-dead-zone.outer` | 0.15 | The inner bound of the gamepad sticks' [dead zone](/docs/reference/input#dead-zones), for every stick binding without its own. |
+| `input.gamepad.stick-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.stick-dead-zone.outer` | 0.15 | The inner bound of the gamepad sticks' [dead zone](/docs/reference/input/value-mapping#dead-zones), for every stick binding without its own. |
 | `input.gamepad.stick-dead-zone.outer` | Number above `input.gamepad.stick-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad sticks' dead zone. |
 | `input.gamepad.trigger-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.trigger-dead-zone.outer` | 0 | The inner bound of the gamepad triggers' dead zone, for every trigger binding without its own. |
 | `input.gamepad.trigger-dead-zone.outer` | Number above `input.gamepad.trigger-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad triggers' dead zone. |
-| `input.gamepad.response-curve` | Number above 0 | 1 | The exponent of the gamepad's [response curve](/docs/reference/input#response-curves), for every gamepad binding without its own. |
-| `input.gamepad.actuation.press` | Number above `input.gamepad.actuation.release`, at most 1 | 0.55 | The magnitude at which a gamepad trigger presses a Boolean action; see [Actuation](/docs/reference/input#actuation). It applies to every gamepad binding without its own. |
+| `input.gamepad.response-curve` | Number above 0 | 1 | The exponent of the gamepad's [response curve](/docs/reference/input/value-mapping#response-curves), for every gamepad binding without its own. |
+| `input.gamepad.actuation.press` | Number above `input.gamepad.actuation.release`, at most 1 | 0.55 | The magnitude at which a gamepad trigger presses a Boolean action; see [Actuation](/docs/reference/input/value-mapping#actuation). It applies to every gamepad binding without its own. |
 | `input.gamepad.actuation.release` | Number from 0 up to, not including, `input.gamepad.actuation.press` | 0.45 | The magnitude at which a pressed gamepad trigger releases its Boolean action. |
 | `accessibility.text-scale` | A number above 0, or `system` in any letter case | `system` | Multiplies the font size of every UI text. `system` follows the operating system's text scale preference, and is 1 where the platform doesn't report one. See [Text scale](/docs/reference/gui#text-scale). |
-| `accessibility.motion` | `system`, `full`, or `reduced`, in any letter case | `system` | The player's motion preference. `reduced` makes UI animations reach their targets without moving and turns off UI and scene motion blur. `system` follows the operating system's reduce motion preference. See [Reduced motion](/docs/reference/gui#reduced-motion). |
+| `accessibility.motion` | `system`, `full`, or `reduced`, in any letter case | `system` | The player's motion preference. `reduced` makes UI animations reach their targets without moving and turns off UI and scene motion blur. `system` follows the operating system's reduce motion preference. See [Reduced motion](/docs/reference/gui/animation#reduced-motion). |
 | `render.pass.<name>` | `enabled` or `bypassed` | `enabled` | Switches a render pass between its prepare and bypass paths. An update for a pass not installed yet waits for it. |
 | `render.gi.enabled` | Strict boolean | `false` | Whether a global illumination technique lights indirect diffuse light. Off, the environment lights it alone. |
 | `render.gi.technique` | `ssgi`, `surfels`, `probes`, or `baked`, in any letter case | The first built in of `ssgi`, `probes`, `surfels`, and `baked` | The technique that lights indirect diffuse light. A technique left out of the bake is rejected. |
@@ -206,7 +206,7 @@ first scene to apply it or turn it down.
 | `render.taa.feedback-max` | 0 through 1, at least `render.taa.feedback-min` | 0.97 | The history's greatest weight. Higher is smoother and slower to follow change. |
 | `render.taa.variance-gamma` | Finite number above 0 | 1 | How many standard deviations of the neighborhood the history may stray from its mean. |
 | `render.motion-blur.taps` | 1 through 32 | 8 | Motion blur sample taps. |
-| `render.ui-motion-blur.taps` | 1 through 32 | 8 | The most samples a moving UI primitive takes; 1 draws the UI without motion blur. See [Motion blur](/docs/reference/gui#motion-blur). |
+| `render.ui-motion-blur.taps` | 1 through 32 | 8 | The most samples a moving UI primitive takes; 1 draws the UI without motion blur. See [Motion blur](/docs/reference/gui/rendering#motion-blur). |
 | `render.sky.haze` | Finite number, zero or more | The sky's `haze` setting, 0.05 by default | The atmosphere sky's haze, as the aerosol optical depth looking straight up from the ground. More haze brightens and whitens the sky. |
 | `render.bloom.pixel-weights` | Strict boolean | `false` | Whether bloom weighs each pixel of a 2 × 2 block by its brightness before averaging the block. Off, each block is one bilinear read: cheaper, but a cluster of bright pixels glows more. |
 

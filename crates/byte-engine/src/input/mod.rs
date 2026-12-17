@@ -349,7 +349,7 @@ pub enum TickPolicy {
 	/// Emits events when a trigger value changes, and again while the value is held, paced by the [`Repeat`] mode,
 	/// with the phase [`ActionPhase::Repeated`]. Use it for actions that step through something while a control is
 	/// held, such as deleting text or moving through a list; `OnChangeAndRepeat(Repeat::default())` suits most. See
-	/// [Repeat](/docs/reference/input#repeat).
+	/// [Repeat](/docs/reference/input/actions#repeat).
 	OnChangeAndRepeat(Repeat),
 	/// Emits events every frame while the action's resolved value is non-default
 	/// (e.g. while a key is held, while a stick is displaced from center).
@@ -461,7 +461,7 @@ pub struct ValueMapping {
 /// The `Invert` struct names the axes a binding flips, such as a look stick's vertical axis for a player who expects
 /// pushing up to look down.
 ///
-/// Give it to a binding with [`ValueMapping::invert`]. See [Axis inversion](/docs/reference/input#axis-inversion).
+/// Give it to a binding with [`ValueMapping::invert`]. See [Axis inversion](/docs/reference/input/value-mapping#axis-inversion).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Invert {
 	/// Whether a Float's value, or a Vector2's or Circle's `x`, changes sign.
@@ -491,7 +491,7 @@ pub(crate) struct ClassDefaults {
 /// full value, for players whose controllers drift or whose hands can't push a stick all the way.
 ///
 /// Give one to a binding with [`ValueMapping::dead_zone`], or to every stick or every analog trigger of a device class
-/// with [`InputCollector::set_vector_dead_zone`] or [`InputCollector::set_float_dead_zone`]. See [Dead zones](/docs/reference/input#dead-zones).
+/// with [`InputCollector::set_vector_dead_zone`] or [`InputCollector::set_float_dead_zone`]. See [Dead zones](/docs/reference/input/value-mapping#dead-zones).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DeadZone {
 	/// The magnitude at and below which a value is zero.
@@ -537,7 +537,7 @@ impl DeadZone {
 ///
 /// Give one to each binding with [`ValueMapping::field`]: four fields of half-width 45 make four directions, and
 /// eight of half-width 22.5 make eight. How far the stick must be pushed comes from the binding's [`Actuation`]. See
-/// [Angular fields](/docs/reference/input#angular-fields).
+/// [Angular fields](/docs/reference/input/value-mapping#angular-fields).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AngularField {
 	/// The angle the field points at, in degrees counter-clockwise from right, in `[0, 360)`.
@@ -607,7 +607,7 @@ impl AngularField {
 /// trigger that fires, so noise near rest and movement while held don't press it again.
 ///
 /// Give one to a binding with [`ValueMapping::actuation`], or to every trigger of a device class with
-/// [`InputCollector::set_actuation`]. See [Actuation](/docs/reference/input#actuation).
+/// [`InputCollector::set_actuation`]. See [Actuation](/docs/reference/input/value-mapping#actuation).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Actuation {
 	/// The magnitude at and above which a released action becomes `true`.
@@ -679,7 +679,7 @@ impl ValueMapping {
 	}
 
 	/// Flips the axes `invert` names, such as `y` for a look stick. See
-	/// [Axis inversion](/docs/reference/input#axis-inversion).
+	/// [Axis inversion](/docs/reference/input/value-mapping#axis-inversion).
 	pub fn invert(mut self, invert: Invert) -> Self {
 		self.invert = invert;
 		self
@@ -693,14 +693,14 @@ impl ValueMapping {
 	}
 
 	/// Gives this binding its own press and release points in place of its device class's, such as a lighter pull
-	/// for a trigger that fires. See [Actuation](/docs/reference/input#actuation).
+	/// for a trigger that fires. See [Actuation](/docs/reference/input/value-mapping#actuation).
 	pub fn actuation(mut self, actuation: Actuation) -> Self {
 		self.actuation = Some(actuation);
 		self
 	}
 
 	/// Makes a Vector2 or Circle source, such as a stick, press a Boolean action while it points into `field`, such as
-	/// up for a menu. See [Angular fields](/docs/reference/input#angular-fields).
+	/// up for a menu. See [Angular fields](/docs/reference/input/value-mapping#angular-fields).
 	pub fn field(mut self, field: AngularField) -> Self {
 		self.field = Some(field);
 		self

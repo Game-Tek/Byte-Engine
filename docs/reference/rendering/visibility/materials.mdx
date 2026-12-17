@@ -6,20 +6,20 @@ icon: SwatchBook
 
 The visibility pipeline shades each pixel once, after it knows which triangle
 covers it. This page specifies which materials it accepts and how it shades them.
-The materials themselves are defined by [BEMA](/docs/reference/bema) and
-[BEMX](/docs/reference/bemx).
+The materials themselves are defined by [BEMA](/docs/reference/assets/bema) and
+[BEMX](/docs/reference/assets/bemx).
 
 ## Materials
 
 The pipeline accepts a material whose render model is `Visibility` with the
 `MaterialEvaluation` pass, which is what every `.bema` file and imported model
 bakes to. Its surface code is generated from the material's
-[BEMX graph](/docs/reference/bemx): into the material's own evaluation shader
+[BEMX graph](/docs/reference/assets/bemx): into the material's own evaluation shader
 in `pipelines` mode, and into the shader of its phase and kind in `uber` mode.
 
 | Rule | Value |
 | --- | --- |
-| Alpha mode | Opaque, masked with a cutoff, or blended; see [alpha modes](/docs/reference/bema#alpha-modes). Blended materials draw in the transparent phase. |
+| Alpha mode | Opaque, masked with a cutoff, or blended; see [alpha modes](/docs/reference/assets/bema#alpha-modes). Blended materials draw in the transparent phase. |
 | Masked coverage | The masked visibility and shadow passes evaluate each masked material's `opacity` in one coverage shader per pass kind, which holds one arm per distinct program and set of static values, in both evaluation modes. A masked material is drawn once both coverage shaders hold its arm, with the same development and release rules as uber `Coverage`. |
 | Masked cutoff | The masked visibility pass covers a pixel when s ≥ n, for s = (o − t) / max(fwidth(o), 0.0001) + 0.5, the material's `opacity` o and `alpha_cutoff` t. The noise n is the first channel of the [blue noise](/docs/reference/rendering#blue-noise), at the slice of the scene's first sink, while that sink is [jittered](/docs/reference/rendering#jitter), and 0.5 otherwise, which covers exactly the pixels where o ≥ t. Under jitter, a pixel within about one pixel's change of opacity of the cutoff is covered on a share of frames that grows with s, so the temporal blend shows partial coverage. The masked shadow passes always cover where o ≥ t. |
 | Double-sided | Draws without back-face culling, in the visibility and shadow passes. |
@@ -99,7 +99,7 @@ channel holds its mantissa times 2 raised to the exponent minus 24. Values above
 65,408 clamp to it, and values below zero clamp to zero.
 
 The evaluation shader writes the graph's surface into these properties. A surface
-input the graph leaves out takes its [BEMX default](/docs/reference/bemx#surface),
+input the graph leaves out takes its [BEMX default](/docs/reference/assets/bemx#surface),
 and a graph without a normal keeps the geometric one:
 
 | Property | Type | Default |
@@ -120,7 +120,7 @@ environment and screen-space light use the roughness as written.
 The surface's world-space normal is converted to the tangent frame. A BEMX
 `image` node samples its texture at its coordinates with the level of detail
 their change across the pixel selects: the derivatives the pipeline computed
-for the vertex UV, or the [measured change](/docs/reference/bemx#values-and-geometry)
+for the vertex UV, or the [measured change](/docs/reference/assets/bemx#values-and-geometry)
 of coordinates the graph computes. A closest-hit shader sizes both from the
 ray's footprint. Writing a normal or reading the tangent or bitangent makes the
 pipeline build the tangent frame for that material, and sampling a texture at
@@ -164,7 +164,7 @@ opaque surface covers.
 | Quarter-rate factor b<sub>Q</sub>(v) | 2.13 × (1 / (1 + (0.55 v)<sup>2.41</sup>))<sup>0.49</sup>. |
 | Axis rate | Along x: 1 when b<sub>H</sub>(v<sub>x</sub>) E<sub>x</sub> ≥ τ, 4 when b<sub>Q</sub>(v<sub>x</sub>) E<sub>x</sub> < τ, and 2 otherwise. The same along y. When both axes take 4, y takes 2. |
 | Full rate | A tile takes rate 1 on both axes when it holds a disoccluded surface pixel or no surface pixel. Every tile also takes it on a frame without history: the first frame, after the sink's extents change, and after a frame without the stage. |
-| Overlay coverage | The rectangles that the enabled passes drawing over the sink's scene paint fully opaque, and the ones where they show the scene only through a backdrop blur, as [UI render output](/docs/reference/gui#render-output) reports them: at most 8 of each in all, the first passes' first. A pass that draws in place of the scene covers nothing. |
+| Overlay coverage | The rectangles that the enabled passes drawing over the sink's scene paint fully opaque, and the ones where they show the scene only through a backdrop blur, as [UI render output](/docs/reference/gui/rendering#render-output) reports them: at most 8 of each in all, the first passes' first. A pass that draws in place of the scene covers nothing. |
 | Covered tile | A tile wholly inside one opaque rectangle, scaled to the render extent. It takes 255, whatever the rules above give it. |
 | Blurred tile | A tile that isn't covered and overlaps a blurred rectangle, scaled to the render extent. It takes rate 4 along x and 2 along y, whatever the rules above give it. |
 
@@ -288,7 +288,7 @@ mirror shows what it reflects at a fixed point behind it:
 ## Translucent materials
 
 A material whose graph sets the BEMX
-[`translucency`](/docs/reference/bemx#surface) input is translucent, whatever
+[`translucency`](/docs/reference/assets/bemx#surface) input is translucent, whatever
 value the input computes. Its evaluation shader lights the surface from both
 sides. No other material's shader holds that code: in `pipelines` mode each
 material has its own shader, and in `uber` mode translucent materials have a
@@ -314,7 +314,7 @@ channel, of `base_color` times the share of light that crosses the thickness
 ## Subsurface scattering
 
 A material whose graph sets BEMX
-[`subsurface_radius`](/docs/reference/bemx#surface) is a subsurface material
+[`subsurface_radius`](/docs/reference/assets/bemx#surface) is a subsurface material
 when `render.subsurface.enabled` was `true` at startup. Otherwise, and in the
 transparent phase, it shades as if it didn't scatter.
 

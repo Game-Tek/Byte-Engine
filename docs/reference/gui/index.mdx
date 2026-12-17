@@ -1,0 +1,262 @@
+---
+title: UI
+description: Look up the UI units, the element kinds and their properties, retained identity, collections, reactive values, and how to find an element.
+icon: PanelTop
+---
+
+The UI module is a retained primitive layer with an asynchronous interaction
+model. This page specifies the elements and the rules that keep their identity
+across frames. The pages beside it specify
+[layout](/docs/reference/gui/layout), [styles](/docs/reference/gui/styles),
+[interaction](/docs/reference/gui/interaction),
+[focus](/docs/reference/gui/focus), [animation](/docs/reference/gui/animation),
+and [rendering](/docs/reference/gui/rendering). To build an interface, follow
+[Build a user interface](/docs/use/gui).
+
+## Units and coordinates
+
+| Quantity | Unit |
+| --- | --- |
+| Layout space | The size passed to each evaluation, in logical pixels, with the origin at the top left and y pointing down. |
+| Pointer input | Normalized window coordinates from −1 to 1 with y pointing up, converted to layout units. Positions outside the viewport stay outside. |
+| Scroll deltas, drag offsets, drag positions | Layout units. |
+| Angles | Radians, clockwise on screen, with zero pointing right. |
+| Pixels | The viewport size divided by the layout size, per axis. Radii scale by the smaller factor. |
+
+### Scale
+
+A window's layout size is its size in pixels divided by its UI scale, rounded
+to the nearest whole unit and at least 1 each way. A UI drawn at that size keeps
+the same physical size on every display, and a larger window shows more of the
+layout space instead of a larger UI.
+
+| Factor | Value |
+| --- | --- |
+| UI scale | The display scale times `ui.scale`. |
+| Display scale | The display's pixels per point, as the window reports it: macOS's backing scale factor, Wayland's buffer scale, the window's DPI divided by 96 on Windows, and 1 on X11. It changes as the window moves between displays. |
+| `ui.scale` | A runtime setting, 1 by default, that makes every UI larger above 1 and smaller below it. See [runtime settings](/docs/reference/parameters#runtime-settings). |
+
+### Text scale
+
+The engine's text scale multiplies the font size of every text, so a player can
+read text larger without the rest of the UI growing. It's 1 until the host sets
+it. The application's `accessibility.text-scale` setting gives it: the number
+the player chose, or, under `system`, the operating system's
+[text scale](/docs/reference/ghi#presentation-preferences) preference, and 1
+where the platform doesn't report one.
+
+| Rule | Value |
+| --- | --- |
+| Font size | Every text lays out and draws at its font size times the text scale. |
+| Wrapping | A wrapping text breaks its lines against the width it's offered, at the scaled font size. |
+| Change | A new text scale applies from the next evaluation, which measures and draws every text again. |
+| Value | A number above 0. |
+
+## Elements
+
+Every element kind accepts these properties:
+
+| Property | Type | Default | Notes |
+| --- | --- | --- | --- |
+| Style | One layer, an array of layers, or a style | None for a container; one white fill layer for every other kind | Replaces all layers. A single layer can also be pushed on top. A container paints nothing until it has a layer. |
+| Transform | A transform | Identity | |
+| Opacity | Number | 1 | Clamped to `[0, 1]`; a non-finite value counts as 1. Multiplies through ancestors. |
+
+A declaration's setup runs only when it creates the element. An element that
+already exists keeps its properties until an edit changes them.
+
+### Container
+
+| Property | Type | Default | Notes |
+| --- | --- | --- | --- |
+| Width, height | Sizing | Full | The logical size. See [Sizing](/docs/reference/gui/layout#sizing). |
+| Display width, display height | Sizing against the logical size | Full, which matches the logical size | The display size. See [Display size](/docs/reference/gui/layout#display-size). |
+| Corner radii | Layout units per corner: top left, top right, bottom right, bottom left | 0 for each | One radius sets all four. Negative or non-finite counts as 0. Where two radii on one side add up to more than that side's length, all four scale down by the same factor until they fit, as CSS does. |
+| Corner exponent | Number | 2 | Superellipse exponent, clamped to `[1, 8]`; non-finite or below 1 counts as 2. |
+| Sector | Optional sector | None | Described after this table. |
+| Trapezoid | Optional trapezoid | None | Described after this table. |
+| Depth | Relative or absolute integer | Relative 1 | |
+| Position | Flow, or an absolute anchor per axis | Flow | An absolute position places the container against its parent's box and doesn't advance the flow cursor. See [Absolute positions](/docs/reference/gui/layout#absolute-positions). |
+| Clip | Boolean | True | |
+| Hit testable | Boolean | False | Turn it on for a container that takes pointer input, such as a button, a drag source, or a drop target. Pointer input passes through a container that's off to whatever is under it. Children keep their own policy. |
+| Focusable | Boolean | False | Turn it on for a container a directional move can focus, such as a menu tile or a button. A layer with a placed focusable container keeps a focused element; see [Kept focus](/docs/reference/gui/focus#kept-focus). It doesn't affect requests or hits. Children keep their own policy. See [Directional moves](/docs/reference/gui/focus#directional-moves). |
+| Draggable | Boolean | False | Turn it on for a container a press can drag, such as a slider's thumb, a card a player moves, or a canvas that pans. A press on any other surface never becomes a drag, so it stays a click wherever the pointer moves. It doesn't affect hits. Children keep their own policy. See [Press, click, and drag](/docs/reference/gui/interaction#press-click-and-drag). |
+| Focus on hover | Boolean | False | Turn it on for a container that takes focus when the pointer moves over it, such as a menu tile that a mouse and a gamepad both drive. See [Focus on hover](/docs/reference/gui/focus#focus-on-hover). Children keep their own policy. |
+| Padding | Layout units across and down | 0 and 0 | Room inside the edges before the flow children: the first number on the left and right, the second on the top and bottom. Negative counts as 0. See [Padding](/docs/reference/gui/layout#padding). |
+| Flow | A flow function | Grid | See [Flows](/docs/reference/gui/layout#flows). |
+| Visual center | Optional fractions of the width and height | None, the middle | The point centering flows line up. See [Visual center](/docs/reference/gui/layout#visual-center). |
+
+A sector turns the container into an annular sector centered in it, with the
+outer radius at half the shorter side:
+
+| Field | Value |
+| --- | --- |
+| Start | Angle in radians: 0 points right, and angles grow clockwise on screen. |
+| Sweep | Angle in radians, clockwise from the start. A full turn or more is a ring. |
+| Inner | Hole radius as a fraction of the outer radius, from 0 for a pie slice to 1. |
+| Inset | Layout units pulled inward from both straight edges. |
+
+Painting and hits follow the sector. A clipping sector still masks descendants
+to its rectangle and corner radii.
+
+A trapezoid slants two opposing edges inward while keeping the other two
+parallel:
+
+| Field | Value |
+| --- | --- |
+| First, second | Per-side `Slant` in layout units or degrees: left and right when horizontal, or top and bottom when vertical. Positive pulls the top corner inward (horizontal) or left corner inward (vertical); negative pulls the opposite corner inward. Angular slants resolve against the box's perpendicular dimension (`height * tan(deg)` or `width * tan(deg)`). Where two insets on one parallel edge add up to more than that edge's length, all four scale down by the same factor until they fit. |
+| Vertical | Boolean. When false, the top and bottom edges stay horizontal and the left and right edges slant; when true, the left and right edges stay vertical and the top and bottom edges slant. |
+
+Painting and hits follow the trapezoid. A clipping trapezoid still masks
+descendants to its rectangle and corner radii.
+
+### Text and text field
+
+| Property | Type | Default | Notes |
+| --- | --- | --- | --- |
+| Content | Text | The declared content | Rewritten in place. |
+| Font size | Number | 16 | Measurement uses at least 1. |
+| Editable | Boolean | False for text, true for a text field | Fixed by the declaration. An editable text is always hit testable and receives backward deletes while focused. |
+| Wrap | Boolean | False | Breaks lines to fit the offered width. A text field never wraps. See [Wrapping](#wrapping). |
+
+Text has no width or height; its size comes from its content and font size.
+A newline starts a new line. With a font, the width is the widest line's summed
+glyph advances times the font size, and the height is the larger of ascent
+minus descent and the font size, plus the line height for each further line.
+Without a font, each character counts 0.6 times the font size wide and each
+line 1.2 times the font size tall. The text color is the first layer's plain
+color, else white; gradient and material layers don't apply to text. Text with
+no content, zero alpha, or zero size isn't drawn. The drawn font size follows
+the smaller inherited scale factor.
+
+#### Wrapping
+
+| Rule | Value |
+| --- | --- |
+| Width | The width offered to the text, whatever its lines take. |
+| Height | As for any text, from the number of lines the breaks make. |
+| Breaks | Greedy: each line takes as many whole words as fit the width, and the next word starts a new line. A newline always breaks. |
+| Word | A run of characters other than spaces and newlines. |
+| Spaces | A space a line breaks at isn't drawn and takes no width. Other spaces count like any character. |
+| Word wider than the width | Takes a line of its own and runs past the width. It's never broken. |
+| Scale | Breaks are measured in multiples of the font size, so a text breaks at the same places at every drawn scale. |
+
+### Image
+
+| Property | Type | Default | Notes |
+| --- | --- | --- | --- |
+| Width, height | Sizing | The pixel size | |
+| Pixels | RGBA bytes with a width and height | The declared pixels | The byte count must be width times height times 4. |
+
+Images are never hit testable, and only opacity applies to them; style layers
+are ignored.
+
+### Curve
+
+A curve starts at full size with no segments.
+
+| Property | Type | Default | Notes |
+| --- | --- | --- | --- |
+| Width, height | Sizing | Full | |
+| Segments | Lines, quadratics, and cubics | None | Points in layout units from the element's origin. An outline sets the size too. |
+| Hit width | Optional layout units | None | Kept only when finite and positive, before the inherited scale. |
+
+Only stroke layers draw a curve. Strokes extend outward and scale with the
+smaller inherited scale factor; points scale with both. Editing segments
+repaints without replaying layout.
+
+### Path
+
+A path starts at full size with no contours. Every run of joined segments is
+one contour, and contours are always closed.
+
+| Property | Type | Default | Notes |
+| --- | --- | --- | --- |
+| Width, height | Sizing | Full | |
+| Segments | As for a curve | None | |
+| View box | Optional width and height | None | With a view box, points are path units mapped onto the box; without, layout units. |
+| Fill rule | Non-zero or even-odd | Non-zero | Even-odd is exact for contours that don't cross. |
+
+Paths are never hit testable. Fill layers paint; the first fill with a backdrop
+blur blurs the backdrop under the outline instead; stroke layers and inset
+shadows aren't drawn; outer shadows are.
+
+## Identity
+
+| Rule | Value |
+| --- | --- |
+| Key | A hash of a name, or of a name and a list index. A formatted name and the same owned string hash alike; a name with an index differs from the plain name. |
+| ID | A hash of the parent path and the key, with no tree lookup, so the same key under the same parent always names the same element. |
+| Root | Path 0, which no slot can have. The root scope is never removed. |
+| Duplicate key in one frame | Logged and ignored. |
+| Unknown parent | Logged and ignored. |
+| Redeclared element | Keeps its element and properties; setup doesn't run. |
+| Component | Runs as a task under the declaring context's path, belongs to the enclosing mount, and ends when that mount or the element it was declared under is removed. |
+| Mount | Starts a scope on first poll and removes it when the component returns or the future is dropped. |
+| Scope removal | Follows declaration paths, never the current visual parent. |
+| Reparent and adopt | Move an element as the last child, keeping its ID, path, and properties. Refused for unknown IDs, self, or a cycle. |
+| Edit | Compares every value before and after, so an edit that writes the values already present changes nothing. A kind mismatch is logged and skipped. |
+| Write order | Declarations, edits, removals, reparents, and focus requests and releases apply on first poll in await order, and the next layout and later components in the same evaluation see them. |
+
+## Collections
+
+A collection declares one component per item of a list read from the
+application context, and keeps those components matched to the list as it
+changes.
+
+| Rule | Value |
+| --- | --- |
+| Key | For each, a hash of the item itself, so its type must be hashable. For each by, a hash of what the key function returns for the item, which is called once per item on every read. |
+| List | A slice the application context holds, borrowed on each read. |
+| Read | Like a polled value: the list is read again after the application context is written, and the collection changes only when the sequence of keys does. A read allocates nothing; an item is cloned only when its key is new. See [Reactive values](#reactive-values). |
+| New key | Declares the item's component, given the item, in a scope of its own under the collection. |
+| Missing key | Removes the item's scope: its component's task and every element declared in it. |
+| Kept key | Keeps its component, its elements, and their properties. The component isn't given the item again; for each by, a component that shows changing data reads it by key. |
+| Order | The elements an item's component declares directly under the collection's element keep the order of the items among that element's children, as they're declared and whenever the order changes. The element's other children keep their places. |
+| Equal keys | One item per key: a later item with a key already in the list is logged and skipped. For each, equal items are one item. |
+| Per element | One collection per element; a second one is a duplicate key. |
+| Removal | Removing the collection's element, or the scope that declared it, ends the collection and every item. |
+
+## Reactive values
+
+A reactive value is a component's view of one value that changes outside it.
+It has a source, which says how a change is noticed, and keeps the last value
+it handed out.
+
+| Source | A change is noticed | Asks for ticks |
+| --- | --- | --- |
+| Watch | When a writer updates the watch, from any thread. | No; a write wakes the waiting task. |
+| Polled | When a read of the application context differs from the kept value, compared with equality. | No. Reads happen in evaluations that run anyway. Only a write left unread asks for one. |
+
+| Rule | Value |
+| --- | --- |
+| First wait | Resolves on its first poll with the current value, whether or not the value ever changed. |
+| Later waits | Resolve once the value changed since the last one handed out, with the newest value. |
+| Coalescing | Changes between two waits resolve one wait, with the newest value. No change is queued. |
+| Unchanged writes | A watch update always counts as a change. A polled read equal to the kept value doesn't. |
+| Polled reads | Run in an evaluation after the ready tasks and before layout, only when the application context was written since the last reads. A task whose value changed runs at once; if it writes the context, the reads run again, at most 8 rounds per evaluation. |
+| Writes | Lending the application context mutably, to the host or to a component's application context read, counts as a write, whether or not a value changed. |
+| Writes after reads | A write after the reads of an evaluation leaves them due. While a task waits on a polled value, the next tick is then now. |
+| Timing | A polled value that depends on time doesn't change by itself. Wait on a timer for it. |
+
+A watch holds one value and a version that each update advances. A
+subscriber starts with nothing seen, so its first wait resolves at once.
+
+## Finding an element
+
+An element is found by its key path: the keys of every slot from the root
+context down to it, components included, in declaration order. Its ID follows
+from the path alone; see [Identity](#identity).
+
+| Rule | Value |
+| --- | --- |
+| Result | The element's transformed logical and display rectangles from the last evaluated frame, as a geometry read reports them. |
+| Not found | Nothing, when no element at that path was laid out in the last evaluated frame. |
+| Empty path | Nothing; the root context names no element. |
+
+## Rust API
+
+- [`ui` module](/docs/api/latest/byte_engine/ui)
+- [`Engine`](/docs/api/latest/byte_engine/ui)
+- [`UiRenderPass`](/docs/api/latest/byte_engine/ui)
+- [`GraphicsApplication::setup_ui_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_ui_render_pass)

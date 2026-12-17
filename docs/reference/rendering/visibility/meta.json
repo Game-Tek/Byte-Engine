@@ -1,5 +1,5 @@
 {
 	"title": "Visibility pipeline",
 	"icon": "Layers",
-	"pages": ["index", "lights-and-shadows", "materials", "indirect-light", "impostors"]
+	"pages": ["lights-and-shadows", "materials", "indirect-light", "impostors"]
 }

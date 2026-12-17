@@ -25,7 +25,7 @@ its own pages: the [visibility pipeline](/docs/reference/rendering/visibility). 
 | View | Projection and view matrices with near, far, vertical field of view, and aspect ratio, perspective or orthographic. |
 | Renderable mesh | An entity's geometry: a baked mesh by ID, a generated mesh, a sphere, or a box. A generated mesh may name its material; otherwise it takes the pipeline's default. |
 | Environment | A baked environment map, optionally scaled to deliver a given illuminance. The newest one lights the scene, for a scene pipeline that lights with environments; see [environment lighting](/docs/reference/rendering/visibility#environment-lighting). |
-| Fog, lights, particle emitters | Specified with their own pages: [Light a scene](/docs/use/lighting), [lighting](/docs/reference/rendering/lighting), [particles](/docs/reference/particles). The newest fog wins. |
+| Fog, lights, particle emitters | Specified with their own pages: [Light a scene](/docs/use/lighting), [lighting](/docs/reference/rendering/lighting), [particles](/docs/reference/assets/particles). The newest fog wins. |
 | Debug mesh | A retained wireframe sphere, box, capsule, segment, or circle with a color, tested against scene depth or drawn over it. |
 
 ### Mesh geometry
@@ -43,7 +43,7 @@ terms for mesh geometry.
 | Meshlet triangles | A meshlet's triangles, as three indices per triangle into the meshlet's vertex indices. |
 | Flat triangles | A primitive's full detail as a plain triangle list, three indices into the primitive's vertices per triangle. |
 | Mesh instance | One primitive of a renderable mesh placed in a scene, with its transform, material, and the detail level it draws. |
-| Cluster mesh | A mesh a level bake makes from many placements of one mesh; see [merged placements](/docs/reference/levels#merged-placements). |
+| Cluster mesh | A mesh a level bake makes from many placements of one mesh; see [merged placements](/docs/reference/assets/levels#merged-placements). |
 
 Scene color is linear HDR in the packed `RGBu11u11u10` format. Tone-mapping
 passes write 16-bit float display color. A sink's final target, the window's
@@ -442,7 +442,7 @@ distance in pixels from p to a tap s, and z for the linear view depth in
 | Tap weight | front(p, s) × cone(d, l<sub>s</sub>) + front(s, p) × cone(d, l<sub>p</sub>) + 2 × cylinder(d, l<sub>s</sub>) × cylinder(d, l<sub>p</sub>). |
 | Result | (c<sub>p</sub> / l<sub>p</sub> + Σ w<sub>s</sub> c<sub>s</sub>) / (1 / l<sub>p</sub> + Σ w<sub>s</sub>), over the taps s with weights w<sub>s</sub>, in scene-linear light with each channel held to 65,504. Alpha is p's own. |
 | Closed shutter | An f of 0 leaves `main` unchanged. |
-| Reduced motion | While `accessibility.motion` is `reduced`, the shutter time is 0, so f is 0. See [Reduced motion](/docs/reference/gui#reduced-motion). |
+| Reduced motion | While `accessibility.motion` is `reduced`, the shutter time is 0, so f is 0. See [Reduced motion](/docs/reference/gui/animation#reduced-motion). |
 
 The pass offers three debug views: `velocity`, v divided by R in red and
 green, mapped from −1 to 1 onto 0 to 1; `blur-length`, \|v\| divided by R in

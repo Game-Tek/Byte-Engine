@@ -432,7 +432,7 @@ pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool, Focused>;
 /// while the pointer or the Enter key holds it and rises however the press ends.
 ///
 /// Get one from [`Context::press_change`] and await it beside [`ContainerContext::on`] for
-/// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui#pressed-state).
+/// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui/interaction#pressed-state).
 pub type PressChangeFuture<C = ()> = ChangeFuture<C, bool, Pressed>;
 
 impl<C, T, K> ChangeFuture<C, T, K> {

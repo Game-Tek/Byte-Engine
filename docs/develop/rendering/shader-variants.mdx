@@ -36,7 +36,7 @@ flag only for state that changes while the pipeline stays the same.
 
 When the program alone shows that it never needs a feature, don't generate that
 feature's code. The `ProgramGenerator` builds a material's program from its
-[BEMX graph](/docs/reference/bemx), so it knows every value the graph reads
+[BEMX graph](/docs/reference/assets/bemx), so it knows every value the graph reads
 before it writes any code, and splices in only what the graph uses.
 
 Material evaluation does this with `MaterialReconstructionFeatures`. While the

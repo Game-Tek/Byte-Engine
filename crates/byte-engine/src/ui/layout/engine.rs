@@ -1725,6 +1725,8 @@ fn tree_move(
 			.map(|published| published.geometry.logical)
 	};
 	let mut branch = *tree.element_indices.get(&source)?;
+	// Entries are walked in line with the focused element's own box, not the branch's.
+	let origin = boxed(branch)?;
 	loop {
 		let parent = tree.parent(branch);
 		// Above the topmost parent the level is the set of roots, which compaction keeps in declaration order.
@@ -1736,7 +1738,7 @@ fn tree_move(
 			// Each child's entry needs a walk of its own, so this stays linear in the subtrees a level holds.
 			let children = level
 				.filter(|&child| child != branch)
-				.filter_map(|child| Some((entry(tree, placed, layer, child, walk)?, boxed(child)?)));
+				.filter_map(|child| Some((entry(tree, placed, layer, child, (direction, origin), walk)?, boxed(child)?)));
 			if let Some(chosen) = navigation::nearest(direction, from, children) {
 				return Some(chosen);
 			}
@@ -1746,14 +1748,21 @@ fn tree_move(
 }
 
 /// Returns the first focusable container in `layer` that a breadth-first walk of the subtree at `root` reaches, `root`
-/// first, skipping subtrees the last layout didn't place.
+/// first, skipping subtrees the last layout didn't place. At each parent the walk visits only the children in line
+/// with `origin`'s box for a move in its direction, when any is; otherwise all of them.
 fn entry(
 	tree: &RetainedTree,
 	placed: &utils::hash::HashMap<Id, runtime::Published>,
 	layer: Option<Id>,
 	root: usize,
+	(direction, origin): (Direction, Geometry),
 	walk: &mut VecDeque<usize>,
 ) -> Option<Id> {
+	let in_line = |child: &usize| {
+		placed
+			.get(&tree.elements[*child].id)
+			.is_some_and(|published| navigation::in_line(direction, origin, published.geometry.logical))
+	};
 	walk.clear();
 	walk.push_back(root);
 	while let Some(index) = walk.pop_front() {
@@ -1764,7 +1773,10 @@ fn entry(
 		if tree.is_focusable(id) && tree.layer_of(id) == layer {
 			return Some(id);
 		}
-		walk.extend(tree.children[index].iter().copied());
+		let children = &tree.children[index];
+		// Two passes over the children rather than a buffer, so the walk stays allocation free.
+		let narrowed = children.iter().any(in_line);
+		walk.extend(children.iter().copied().filter(|child| !narrowed || in_line(child)));
 	}
 	None
 }

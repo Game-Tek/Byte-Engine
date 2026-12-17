@@ -129,6 +129,12 @@ fn beats(source: Bounds, a: Bounds, b: Bounds, horizontal: bool) -> bool {
 	weighted_distance(source, a) < weighted_distance(source, b)
 }
 
+/// Reports whether `candidate` is in the beam of `source` for a move in `direction`: it overlaps the source on the
+/// axis across the move. See [Tree order](/docs/reference/gui#tree-order).
+pub(crate) fn in_line(direction: Direction, source: Geometry, candidate: Geometry) -> bool {
+	in_beam(Bounds::facing(source, direction), Bounds::facing(candidate, direction))
+}
+
 /// Reports whether `a` wins over `b` because `a` sits in the source's beam and `b` doesn't.
 fn beam_beats(source: Bounds, a: Bounds, b: Bounds, horizontal: bool) -> bool {
 	if !in_beam(source, a) || in_beam(source, b) {

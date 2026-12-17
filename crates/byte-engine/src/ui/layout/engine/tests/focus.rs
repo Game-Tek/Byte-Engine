@@ -617,10 +617,10 @@ async fn flowed_tile(parent: &mut EvaluationContext<Vec<&'static str>>, name: &'
 		.await;
 }
 
-/// A move that leaves a row enters the next row at its first tile, whatever lies straight ahead, and a move inside a
-/// row goes to its neighbour.
+/// A move that leaves a row enters the next row at its first tile in line with the focused one, whatever lies straight
+/// ahead, and a move inside a row goes to its neighbour.
 #[test]
-pub(super) fn a_move_into_another_row_enters_it_at_its_first_tile() {
+pub(super) fn a_move_into_another_row_enters_it_at_its_first_tile_in_line() {
 	let frame_allocator = bumpalo::Bump::new();
 	let mut engine = Engine::with_context(Vec::<&'static str>::new());
 	engine.mount(async move |ctx| {
@@ -665,8 +665,14 @@ pub(super) fn a_move_into_another_row_enters_it_at_its_first_tile() {
 	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("leagues"));
 	assert_eq!(
 		moved(&mut engine, Direction::Up, &frame_allocator),
-		Some("feature"),
-		"the row above's first tile, not the news straight above"
+		Some("news"),
+		"the row above's tile in line with the leagues"
 	);
-	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("news"));
+	assert_eq!(moved(&mut engine, Direction::Down, &frame_allocator), Some("leagues"));
+	assert_eq!(moved(&mut engine, Direction::Left, &frame_allocator), Some("options"));
+	assert_eq!(
+		moved(&mut engine, Direction::Up, &frame_allocator),
+		Some("feature"),
+		"the options sit under the feature's right end"
+	);
 }

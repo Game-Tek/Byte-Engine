@@ -533,12 +533,14 @@ layout placed, and sees the focus the moves before it left.
 
 A move climbs the element tree from the source and settles at the nearest level
 that has somewhere to go in its direction, so content grouped in one container,
-such as a row of cards, is entered as a whole.
+such as a row of cards, is entered as a whole: at its first element in line with
+the source.
 
 | Step | Rule |
 | --- | --- |
 | Level | Starts at the source's parent; the source's branch is the source. Each next level is the parent of the one before, and the branch is the child of that level that holds the source. Above the topmost parent, the level is the set of roots, and the branch is the root that holds the source. |
-| Entry | A child's entry is the first candidate a breadth-first walk of the child's subtree reaches, starting with the child itself: shallower elements before deeper ones, and children of one parent in their order in the tree. A child the last layout didn't place, and its subtree, are skipped. A child with no entry takes no part in the move. |
+| Entry | A child's entry is the first candidate a breadth-first walk of the child's subtree reaches, starting with the child itself: shallower elements before deeper ones, and children of one parent in their order in the tree. Where some of a parent's placed children are in line with the source, the walk visits only those; where none is, it visits them all. A child the last layout didn't place, and its subtree, are skipped. A child with no entry takes no part in the move. |
+| In line | A box is in line with the source when it's in the beam of the source's own box, the element focus is leaving, by the rule in [Best in direction](#best-in-direction). |
 | Choice | Among the level's other children that have an entry, the best one in the direction of the move, by the rules below, compares the branch's box with each child's box. |
 | Result | When a child wins, the move focuses its entry. When none does, the move tries the next level. Past the roots, focus stays where it is. |
 

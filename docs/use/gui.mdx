@@ -382,7 +382,9 @@ way in the focused element's layer, so a modal keeps the moves inside it.
 
 Group tiles that belong together in one container, such as a row of cards in a
 flow. A move inside the group goes to the neighbour that way, and a move into
-the group from outside lands on its first tile, whatever lies straight ahead.
+the group from outside lands on its first tile in line with the one focus is
+leaving: down from a wide card lands on the first tile under it, and up from a
+tile lands on the card above it.
 
 1. Turn on `focusable(true)` for each button or tile. The engine focuses the
    first one in layout order, so request focus only for a screen that starts

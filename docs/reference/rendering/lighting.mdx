@@ -1,6 +1,6 @@
 ---
 title: Lighting
-description: Look up the light shapes, their physical units and conversions, how far a light reaches, and the shadow and light limits.
+description: Look up the light shapes, their physical units and conversions, how far a light reaches, its shadow range, and the fog and sky light every scene pipeline shares.
 icon: Sun
 ---
 
@@ -98,29 +98,22 @@ Blinds apply to the direct light that surfaces receive and to the light that
 [height fog](#height-fog-lighting) scatters toward the camera. Global
 illumination, baked lightmaps, and the atmosphere sky's sun ignore them.
 
-## Light reach and limits
+## Light reach
 
 A point or cone light reaches as far as its exposed illuminance stays above 1/1024 lux. On a white surface, that
 much light shows as about one step of an 8-bit display, so lights keep their inverse-square falloff without a
 visible edge. A brighter light, or a brighter camera exposure, reaches farther. Directional lights reach everything.
 
-A scene can hold up to 1,024 lights. If it holds more, the renderer logs a warning and leaves out the lights past
-that limit.
+A scene pipeline may hold only so many lights; see the visibility pipeline's
+[limits](/docs/reference/rendering/visibility#limits).
 
-## Shadow maps
-
-A point light casts shadows through one cube map and a cone light through one
-perspective shadow map. A cone with an outer half angle of 90° or more remains
-a valid light but can't use one perspective shadow map.
+## Shadow range
 
 A local light's shadow reaches from 0.1 m to where its exposure-weighted peak
 illuminance falls below 0.125 lux. A light can replace either end of that range.
 
-The visibility pipeline specifies which lights get shadow maps, how large they
-are, and how often they're drawn, under
-[shadow maps](/docs/reference/rendering#shadow-maps), and how directional lights
-can use virtual shadow maps instead of cascades, under
-[virtual shadow maps](/docs/reference/rendering#virtual-shadow-maps).
+How a scene pipeline turns a light into shadows is its own; see the visibility
+pipeline's [lights and shadows](/docs/reference/rendering/visibility/lights-and-shadows).
 
 ## Height fog lighting
 
@@ -134,28 +127,9 @@ gathers the light its fog scatters toward the camera, single scattering only:
 | Sky light | The ambient illuminance E gives every point of fog a radiance of albedo × E / π from every direction, unshadowed. |
 | Phase | Henyey-Greenstein with the fog's anisotropy g, at the scattering angle: the angle between the direction the light travels and the direction from the fog toward the camera. Looking straight at a light gives an angle of 0. |
 | Light toward the fog | A light reaches a point of fog undimmed by the fog between them. |
-| Lights | Every light in the scene's light table, up to its limit. Directional lights light every point of fog. Point and cone lights light fog within their reach, at their peak intensity in every direction: IES profiles don't apply, the inverse-square falloff and a cone's angular falloff do. Each light's [blinds](#blinds) weigh its light by the cosine of the scattering angle, its facing at that point of fog. |
-| Fog volume | A point or cone light lights the fog only where its reach overlaps a layer's box or, for a layer without one, lies below the height where the layer's density falls under 0.0001 per meter. |
-| Shadows | A light with a shadow map shadows each sample of fog. A directional or cone light's sample blends the depth comparisons of the four texels around its position bilinearly; a point light's sample compares the one texel its direction selects. |
-| Directional shadow distance | A directional light's shadow reaches the far end of its last cascade, along the camera's view axis. Fog past it, and fog that no cascade holds, is lit. A sample takes the first cascade, from the one its depth falls in, that holds it. With virtual shadow maps, fog gets no sun shadow. |
-| Local shadow range | A cone or point light shadows fog between its shadow's near and far planes. Fog outside that range is lit. |
 
-### Light samples
-
-| Setting | Default | Rule |
-| --- | --- | --- |
-| Light samples n | 16 | 1 through 64 per view ray, for each directional light with a shadow map and each point or cone light whose lit part of the fog the ray crosses. |
-
-| Light | Placement |
-| --- | --- |
-| Directional, unshadowed | No samples: its light is the opacity × phase × albedo × illuminance. |
-| Directional, shadowed | Over the shadowed length L, the shorter of d and the shadow distance, sample k of n lies at L × ((k + ξ) / n)², for k from 0. It weighs T at its segment's start less T at its end, the segment running from L × (k / n)² to L × ((k + 1) / n)². Past L, the fog is lit and weighs T(L) − T(d). |
-| Point or cone | Over the part of the ray within the light's reach, and for a cone with an outer half angle below 80° within its cone, sample k of n lies at equal steps of the angle the ray subtends at the light, at (k + ξ) / n of the way. |
-
-ξ is the first channel of the engine's [blue noise](/docs/reference/rendering#blue-noise) at the
-march pixel.
-
-Where nothing shadows a light, the shadowed and unshadowed placements give the same light.
+With the visibility pipeline, the scene's lights and their shadows also light the
+fog; see [height fog lighting](/docs/reference/rendering/visibility/lights-and-shadows#height-fog-lighting).
 
 ### Resolution
 
@@ -163,7 +137,7 @@ Where nothing shadows a light, the shadowed and unshadowed placements give the s
 | --- | --- |
 | March | Half the sink's resolution. A march pixel takes the nearest of the four sink pixels it covers when its row and column add up to an even number, and the farthest otherwise. |
 | Upsample | Each sink pixel blends the four nearest march pixels by their bilinear weight times 1 / (0.01 + 16 × \|log₂(1 + d) − log₂(1 + dᵢ)\|), where dᵢ is a march pixel's distance. |
-| Pipelines | The visibility pipeline lights the fog this way. With another scene pipeline, only the sky and the newest directional light light the fog, unshadowed. |
+| Pipelines | With a scene pipeline that doesn't light fog itself, only the sky and the newest directional light light the fog, unshadowed. |
 
 ## Sky and calibration
 

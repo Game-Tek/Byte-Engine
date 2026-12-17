@@ -6,7 +6,7 @@ icon: Sun
 
 Read this page before you change which lights get shadow maps, how large those
 maps are, or how often they're drawn. What an application can rely on is
-specified under [shadow maps](/docs/reference/rendering#shadow-maps) in the
+specified under [shadow maps](/docs/reference/rendering/visibility/lights-and-shadows#shadow-maps) in the
 visibility pipeline reference. Directional lights can instead cast shadows
 through [virtual shadow maps](/docs/develop/rendering/visibility/virtual-shadow-maps),
 which reuse this page's sun slots, penumbra filter, and small-caster cull.
@@ -18,7 +18,7 @@ depth faces, and each selected cone light renders one perspective view into a
 16-bit depth map. Every shadow map comes out of one budget,
 `render.shadow-maps.budget-mb`, 128 MiB by default: the sun's four cascades
 cost 32 MiB at 2,048 texels per side, and a cone or point light costs what its
-size class costs. The [shadow map reference](/docs/reference/rendering#shadow-maps) lists the
+size class costs. The [shadow map reference](/docs/reference/rendering/visibility/lights-and-shadows#shadow-maps) lists the
 classes and their costs.
 
 Selection runs with the first sink each frame. The first directional light is
@@ -61,7 +61,7 @@ A change to the size classes must keep:
 ## Shadow maps update on a budget
 
 A map isn't drawn again every frame. The
-[shadow map updates](/docs/reference/rendering#shadow-map-updates) rules decide
+[shadow map updates](/docs/reference/rendering/visibility/lights-and-shadows#shadow-map-updates) rules decide
 which maps draw, and three pieces carry them out:
 
 - **Slots.** `ShadowLightSelection::select` takes last frame's `ShadowSlots` and keeps
@@ -137,7 +137,7 @@ lower the allowance before you add a bias.
 Drawing a shadow caster costs about the same at any size, because the shadow
 pass is bound by the meshlets it emits, not by the texels it fills. The coarse
 cascades hold thousands of small instances, such as grass clumps, that each
-cover a few texels. The [casters](/docs/reference/rendering#the-visibility-pipeline)
+cover a few texels. The [casters](/docs/reference/rendering/visibility/lights-and-shadows#directional-shadows)
 rule drops them: the task shader skips an instance whose bounding sphere spans
 fewer than `MIN_CASTER_TEXELS` texels of a directional cascade.
 
@@ -178,7 +178,7 @@ A change to the cull must keep:
 A sun's penumbra is as wide as its occluder is far above the receiver, times
 the tangent of the sun's angular radius: about 55 millimeters on each side for
 Sponza's roof edge, 12 meters above the courtyard floor. The
-[penumbra rules](/docs/reference/rendering#the-visibility-pipeline) filter it
+[penumbra rules](/docs/reference/rendering/visibility/lights-and-shadows#directional-shadows) filter it
 with a tent that reads every texel within 2 to 8 texels of the receiver. The
 sun visibility resolve reads them in blocks of 4x4 texels, from one block at a
 radius of 2 to 4x4 blocks at 8, and issues each block's four gathers before it
@@ -290,7 +290,7 @@ the map. `directional_shadow_occluder_distance` gathers the 4 × 4 max-depth
 cells around the receiver, and when no cell rises above the receiver's plane by
 more than 4 texels of its slope, the receiver is lit and the resolve reads
 nothing else: the
-[proven receivers](/docs/reference/rendering#the-visibility-pipeline) rule.
+[proven receivers](/docs/reference/rendering/visibility/lights-and-shadows#directional-shadows) rule.
 Only when the search finds an occluder does the resolve probe the min-depth
 pyramid for a fully shadowed receiver, and only past that does the penumbra
 filter run. The search is the blocker search of percentage-closer soft shadows
@@ -409,7 +409,7 @@ A change to the resolve must keep:
 
 ## Contact shadows trace only what can show
 
-The [contact shadow](/docs/reference/rendering#contact-shadows) trace runs for
+The [contact shadow](/docs/reference/rendering/visibility/lights-and-shadows#contact-shadows) trace runs for
 every opaque pixel, so its fixed cost matters more than its worst case. Four
 choices keep it low:
 

@@ -214,7 +214,7 @@ viewer then lights it with diffuse light of that color. `base_color` plus
 doesn't limit the sum, and a larger one gives off more light than arrives.
 A graph that sets `translucency`, even to zero, is a translucent material,
 which the renderer
-[evaluates apart](/docs/reference/rendering#translucent-materials) from the
+[evaluates apart](/docs/reference/rendering/visibility/materials#translucent-materials) from the
 others. Ray tracing hits leave it out.
 
 `subsurface_radius` makes the surface scatter light beneath it, as skin, wax,
@@ -233,7 +233,7 @@ the face a light reaches to the face the viewer sees, such as the width of an
 ear. Light on the far side of the surface passes through it, attenuated over
 that distance by the same profile that spreads the light sideways. Setting it
 makes the graph a
-[translucent material](/docs/reference/rendering#translucent-materials). A graph
+[translucent material](/docs/reference/rendering/visibility/materials#translucent-materials). A graph
 that sets `thickness` without `subsurface_radius`, or together with
 `translucency`, fails to bake.
 
@@ -263,7 +263,7 @@ offset the graph can compute, and fails to bake without one. To animate a
 surface this way, follow [Animate vertices](/docs/use/resources/displacement).
 
 How the renderer shades these inputs is in
-[Rendering](/docs/reference/rendering#materials).
+[Rendering](/docs/reference/rendering/visibility/materials#materials).
 
 ## Parameters
 
@@ -294,7 +294,7 @@ inputs count, and the shader stage the graph becomes.
 | --- | --- | --- |
 | `World` | Meshes in the scene, and every material a glTF or FBX file describes | Compute |
 | `UI` | Fill layers of user interface containers | Fragment |
-| `Impostor` | [Impostor](/docs/reference/impostors#impostor-domain) primitives, from blended atlas frames | Fragment and compute |
+| `Impostor` | [Impostor](/docs/reference/rendering/visibility/impostors#impostor-domain) primitives, from blended atlas frames | Fragment and compute |
 
 ### World domain
 

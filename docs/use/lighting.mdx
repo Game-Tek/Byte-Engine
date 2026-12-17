@@ -12,7 +12,7 @@ distant sources, `PointLight` for bulbs and other omnidirectional sources, and
 `ConeLight` for spotlights. Point and cone lights can also use a baked IES
 profile when you need a measured angular intensity distribution. The units each
 shape takes, how Byte Engine converts them, and the limits on light reach and
-count are in the [lighting reference](/docs/reference/lighting).
+count are in the [lighting reference](/docs/reference/rendering/lighting).
 
 One world-space distance unit is one meter. Keep your scene at that scale so inverse-square
 attenuation and distance-based conversions remain meaningful.
@@ -52,7 +52,7 @@ negative, or not finite. A Kelvin value must be from 1,000 K through 40,000 K.
 
 Give a sun the lux and color it has on the ground, where a light meter would read it: about
 100,000 lux at 5,500 to 6,000 K at noon, and far less and warmer near sunset. The
-[atmosphere sky](/docs/reference/lighting#sky-and-calibration) works out the sunlight above the air
+[atmosphere sky](/docs/reference/rendering/lighting#sky-and-calibration) works out the sunlight above the air
 from that, so lower and warm the light as the sun sets. A low sun left at noon values gives a sky
 that's too bright and too blue.
 
@@ -283,7 +283,7 @@ Every shadow-casting light shares one memory budget, 128 MiB by default. Set
 `render.shadow-maps.budget-mb` at application startup to change it. The sun
 takes its share first, then local lights in order of how much of the screen
 they cover, and the lights that don't fit stay lit without shadows. The
-[shadow map reference](/docs/reference/rendering#shadow-maps) gives the costs and
+[shadow map reference](/docs/reference/rendering/visibility/lights-and-shadows#shadow-maps) gives the costs and
 the order.
 
 One directional light casts shadows by default, and the baked shaders hold the
@@ -298,7 +298,7 @@ changed. Set `render.directional-shadows.technique` to `virtual` at application
 startup, and `render.directional-shadows.pool-pages` to the pages of 64 KiB the
 sun may hold, 4,096 by default. Only the first directional light casts a shadow
 this way, and transparent surfaces and fog are lit by it without a shadow. The
-[virtual shadow map reference](/docs/reference/rendering#virtual-shadow-maps)
+[virtual shadow map reference](/docs/reference/rendering/visibility/lights-and-shadows#virtual-shadow-maps)
 gives the rules.
 
 ## Make a rim light
@@ -335,7 +335,7 @@ once the light is 90° or more off the view direction. Values between keep part
 of the light at every angle. Point and directional lights take blinds too, and
 the light they scatter in height fog follows the same rule. Global illumination
 and baked lightmaps ignore blinds. The
-[blinds reference](/docs/reference/lighting#blinds) gives the exact weight.
+[blinds reference](/docs/reference/rendering/lighting#blinds) gives the exact weight.
 
 In a level file, add `blinds` to a light's payload, such as
 `cone_light: { ..., blinds: 1 }`.

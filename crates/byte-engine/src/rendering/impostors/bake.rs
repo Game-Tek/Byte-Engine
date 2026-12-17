@@ -5,7 +5,7 @@
 //! The meshes, materials, and textures load through the lightmap bake's [`BakeLoad`]. The draws run the renderer's own
 //! `meshlet-task`, visibility, and coverage shaders, dispatched directly instead of from GPU-built work ranges, and the
 //! [`IMPOSTOR_BAKE_SHADER`]. The model's bake assembles the coverage and bake shaders from the mesh's own materials
-//! and hands them over in the [`ImpostorRequest`]. Only the views and the readback are the bake's own. The [impostors reference](/docs/reference/impostors#bake) specifies the steps.
+//! and hands them over in the [`ImpostorRequest`]. Only the views and the readback are the bake's own. The [impostors reference](/docs/reference/rendering/impostors#bake) specifies the steps.
 
 use std::time::Duration;
 
@@ -688,7 +688,7 @@ impl FrameTargets {
 	}
 }
 
-/// Returns one orthographic view per frame, row after row, as the [impostors reference](/docs/reference/impostors#bake)
+/// Returns one orthographic view per frame, row after row, as the [impostors reference](/docs/reference/rendering/impostors#bake)
 /// places them: looking toward the bake sphere's center from the frame's direction, spanning its diameter, with near and
 /// far planes a radius in front of and behind the center.
 fn frame_views(request: &ImpostorRequest) -> Vec<ShaderViewData> {

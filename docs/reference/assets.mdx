@@ -216,7 +216,7 @@ level uses the primitive's own vertices. Each level records an error: the
 estimated largest distance, in model units, between it and full detail. The
 renderer draws the coarsest level whose error covers at most a pixel, and
 keeps only the levels that some instance needs; the
-[detail level rules](/docs/reference/rendering#the-visibility-pipeline) define
+[detail level rules](/docs/reference/rendering/visibility#detail-levels) define
 which. Skinned primitives keep full detail only.
 
 A level holds at most 4,096 meshlets of 64 vertices and 124 triangles. A primitive that needs more for any level fails to bake. That happens when its triangles share few vertices, so each meshlet runs out of vertices first.
@@ -544,7 +544,7 @@ one.
 | Guide groups | Texels share a guide when they lie in the same cube of world space four texels wide at the image's density, their normals' largest components lie along the same axis with the same sign, and their normals lie within about 25 degrees of the group's first texel's. A group holds at most 32 texels. |
 | Guides | A texel's first `floor(samples / 8)` paths leave in cosine-weighted directions. Their light, as luminance, sums into the guide of the texel's group over 8 × 8 equal cells of the square that cosine-weighted directions map from. Each cell then takes the mean of its sum and those of the cells around it among its 8 neighbors. The guide's density is a quarter spread evenly over the square, plus three quarters spread in proportion to those means, or evenly when they're all zero. The texel's later paths leave in the directions the density picks. |
 | Guided light | A path whose first direction follows a guide divides its light by the guide's density at that direction, relative to the even density, so every path's light estimates the same irradiance. |
-| Hit surfaces | As for [surfel GI](/docs/reference/rendering#surfel-gi): a path hits each mesh's opaque primitives at full detail, and the hit's material reports its albedo and emission through its closest-hit shader. A material without one reports black. |
+| Hit surfaces | As for [surfel GI](/docs/reference/rendering/visibility/indirect-light#surfel-gi): a path hits each mesh's opaque primitives at full detail, and the hit's material reports its albedo and emission through its closest-hit shader. A material without one reports black. |
 | Path light | A miss brings back the environment's light from its direction, times the environment's scale. A front-face hit brings back its emission, plus its albedo times the light of each sun that it faces and that no geometry hides, and of each point and cone light it faces, within the light's reach, that no geometry hides, lit as material evaluation lights a surface but without the light's IES profile. Each hit multiplies the light of the hits after it by its albedo. |
 | Stored light | Each texel stores the mean of its paths' light: irradiance over π, in nits, in RGB, and in alpha the cosine-weighted share of its directions whose first ray reaches the environment, estimated from its paths as their light is, all as half floats. The texel's own direct light from the scene's lights isn't in it; the renderer draws that. |
 | Back faces | A texel where more than a tenth of its directions, estimated as for the stored alpha, first hit a back face holds no light. |
@@ -715,7 +715,7 @@ Only these handlers read sidecars:
 | --- | --- | --- |
 | glTF, GLB, FBX | `default_resource` | `mesh` or `animation`, which the bare ID bakes as. Skeletons always need the `#skeleton` fragment. |
 | glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
-| glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/impostors#asset-description) settings. Unknown keys fail the bake. |
+| glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/rendering/impostors#asset-description) settings. Unknown keys fail the bake. |
 | glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |
 | `.mov`, `.mp4` | `flipbook` | The [video settings](#video-files) for the flipbook. Unknown keys fail the bake. |
 | PNG, JPEG, EXR | `image` | The [image settings](#image-settings) for the image. Unknown keys fail the bake. |
@@ -924,7 +924,7 @@ in a resource ID names which one. The same fragments work in debug baking and in
 | `images/<texture id>` | No | Yes | The texture with that ID. |
 | `materials/<material>.variant` | Yes | Yes | One generated material's variant, its material, its shaders, and the images it samples, without the mesh. |
 | `materials/<material>.material` | Yes | Yes | The same bake, requested by its material. |
-| `impostor` | Yes | Yes | The mesh's [impostor](/docs/reference/impostors#resources) variant, baked with the mesh. |
+| `impostor` | Yes | Yes | The mesh's [impostor](/docs/reference/rendering/impostors#resources) variant, baked with the mesh. |
 | `impostor/<layer>` | Yes | Yes | One impostor atlas layer: `albedo`, `normal_depth`, or `surface`, baked with the mesh. |
 
 `<material>` is the name the container's mesh gives its generated material:

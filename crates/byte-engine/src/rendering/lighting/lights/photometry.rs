@@ -42,7 +42,7 @@ impl From<(f32, f32, f32)> for LightColor {
 /// measured IES profile for a point or cone light.
 ///
 /// You can use every photometric variant with every light shape. See the
-/// [lighting reference](/docs/reference/lighting)
+/// [lighting reference](/docs/reference/rendering/lighting)
 /// to choose the quantity and its reference values. Facet and serde read and write it as a light's `intensity` in a
 /// [level](/docs/reference/levels#lights), where each distance and area is 1 unless given.
 #[derive(Clone, Debug, PartialEq, facet::Facet, serde::Serialize, serde::Deserialize)]

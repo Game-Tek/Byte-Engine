@@ -139,7 +139,7 @@ CORTAO, the second ambient occlusion technique, works the other way around:
 BELD leaves it out unless `config.json` sets `render.cortao.enabled` to
 `true`. With it in, BELD bakes the `cortao-prepass` and `cortao` pipelines,
 and `render.ambient-occlusion.technique` can select `cortao`. See
-[ambient occlusion](/docs/reference/rendering#ambient-occlusion) for what each
+[ambient occlusion](/docs/reference/rendering/visibility/indirect-light#ambient-occlusion) for what each
 technique computes.
 
 Ray-traced surfel global illumination works the other way around: BELD leaves
@@ -181,7 +181,7 @@ The uber shaders have no asset of their own: BELD bakes them last, from every
 material in the resource store, and skips them when no material changed. After
 you change the mode, run `beld bake` again: each mode bakes its materials for
 the way it shades them. See
-[materials](/docs/reference/rendering#materials) for what each mode does.
+[materials](/docs/reference/rendering/visibility/materials#materials) for what each mode does.
 
 ## Bake only what your application uses
 

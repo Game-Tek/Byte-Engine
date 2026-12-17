@@ -6,7 +6,7 @@ icon: Boxes
 
 Read this page before you change the mesh dispatch work items, the task
 shader, its payload, or any mesh shader. What an application can rely on is
-specified under [the visibility pipeline](/docs/reference/rendering#the-visibility-pipeline)
+specified under [the visibility pipeline](/docs/reference/rendering/visibility)
 in the rendering reference.
 
 ## Why small meshlets are packed
@@ -114,7 +114,7 @@ work items are sized for it. A shadow map's texels are often far larger than
 the camera's pixels at the same place, so drawing that level into every
 cascade emits meshlets no texel shows, and the cost grows with the screen's
 resolution. Each shadow view draws a coarser level instead, by the
-[shadows rule](/docs/reference/rendering#the-visibility-pipeline). Selecting a
+[shadows rule](/docs/reference/rendering/visibility/lights-and-shadows#directional-shadows). Selecting a
 level for each view from the error it shows in that view is Nanite's approach
 (Karis, Stubbe, and Wihlidal, *A Deep Dive into Nanite Virtualized Geometry*,
 SIGGRAPH 2021), with the projected error of Luebke and others' *Level of

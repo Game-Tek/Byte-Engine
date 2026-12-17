@@ -1,0 +1,217 @@
+---
+title: Lights and shadows
+description: Look up how the visibility pipeline shadows directional, cone, and point lights, how it budgets and updates shadow maps, its virtual shadow maps and contact shadows, and the lights height fog takes from it.
+icon: Sun
+---
+
+The visibility pipeline lights a scene with the lights the
+[lighting reference](/docs/reference/rendering/lighting) defines, up to its
+[light limits](/docs/reference/rendering/visibility#limits). This page specifies how it shadows them.
+
+## Directional shadows
+
+`render.directional-shadows.technique` selects how directional lights cast
+shadows: `cascades`, the default, follows the rules below, and `virtual`
+follows [virtual shadow maps](#virtual-shadow-maps).
+
+| Directional shadow rule | Value |
+| --- | --- |
+| Cascades | Four, splitting the range from the camera to `render.directional-shadows.distance` by the split blend between logarithmic and even. |
+| Fitting | With receivers fitting, each cascade shrinks to the surfaces the camera sees, after two small depth passes. With frustum fitting, it covers the whole slice without them. |
+| Stability | Each cascade is the smallest light-space square around its slice, padded by 17 texels, rounded in 8 steps per doubling, and snapped to a world-fixed texel grid. Casters start 100 m toward the light. |
+| Casters | A cascade draws an instance only when its bounding sphere is at least 32 of the cascade's texels across. An instance is measured by its primitive's caster radius: the radius of its bounding sphere, or for a [cluster mesh](/docs/reference/levels#merged-placements) the radius of its largest copy, not the sphere around all of them. Posed skinned instances always draw. Cone and point maps draw instances of every size. |
+| Holding a receiver | A cascade holds a receiver that lies inside its square, at least 10 texels from its edge, and inside its depth range, from where its casters start to its far side, give or take one depth step of 1/65535. With receivers fitting, a cascade's far side is the surface farthest from the light that the camera sees in that cascade's slice, so a cascade often doesn't hold a receiver of another slice. |
+| Beyond the last cascade | No sun shadow. |
+| Receiver | The surface point, moved off its triangle along the triangle's normal on the sun's side by sin θ texels of the cascade it's tested in, where θ is the angle between that normal and the direction toward the sun. |
+| Receiver plane | Each filter tap compares the stored depth with the depth of the receiver's triangle plane at the tap's texel center, moved toward the sun by 1.5 depth steps of 1/65535 per cascade, from cascade 0 at 1.5 to cascade 3 at 6. Where the sun is within about 3° of the plane, the plane's depth changes across the map as it would at that angle, a slope of 20. |
+| Proven receivers | A receiver's occluders are searched in the 4 × 4 cells of 8 × 8 texels around it. The receiver is lit, with no texel of the map read, when no cell's nearest depth rises above the receiver's plane at the cell's center by more than the plane's depth change over 4 texels along each map axis, added. It's shadowed when every cell's farthest depth lies above the plane's highest point within those 4 texels. An occluder that rises less than that above the plane in every cell, one whose shadow would be about 4 texels long or shorter, such as a curb, therefore casts no shadow-map shadow on the receiver; [contact shadows](#contact-shadows) cover the first `render.contact-shadows.distance` of it. |
+| Penumbra width | On each side of an occluder's edge, the occluder's distance above the receiver along the light times the tangent of the light's angular radius. |
+| Penumbra cascade | Among the cascades from the receiver's own up to the one after the cascade its occluders are searched in that hold the receiver, the one where the penumbra's width w, in its texels, makes the larger of 2 / w and w / 6 least; the lower-numbered one where two tie. A penumbra of no width counts as 0.1 millimeters. |
+| Penumbra filter | A tent over every texel whose center lies within the radius of the receiver on both axes. The radius is the penumbra's width in the penumbra cascade's texels, at least 2 and at most 8. Each texel weighs the radius less its center's distance from the receiver, on each axis, and the weights are normalized to sum to 1. |
+| Cascade fade | The candidates split at a width of √12 texels, where 2 / w and w / 6 are equal: those narrower and those at least that wide. Where the best candidate of the other side than the penumbra cascade's has less than 1.5 times the penumbra cascade's larger of 2 / w and w / 6, the result mixes the two cascades' results. The penumbra cascade's share is that ratio less 0.5: half where the two are equal, all of it at 1.5. Candidates on the penumbra cascade's own side never mix with it. |
+| Blended receivers | A blended surface is a receiver like an opaque one: the same search, proofs, penumbra filter, and cascade fade, at the surface the [transparent phase](/docs/reference/rendering/visibility/materials#transparent-phase) draws. It gets no [contact shadow](#contact-shadows). |
+
+## Local shadow maps
+
+A point light casts shadows through one cube map and a cone light through one
+perspective shadow map. A cone with an outer half angle of 90° or more remains
+a valid light but can't use one perspective shadow map. A local light's shadow
+reaches across its [shadow range](/docs/reference/rendering/lighting#shadow-range).
+
+## Shadow maps
+
+Every shadow-casting light draws from one memory budget,
+`render.shadow-maps.budget-mb`, 128 MiB by default. With virtual shadow maps,
+directional lights take nothing from it: their pages come from their own
+[page pool](#virtual-shadow-maps).
+
+| Light | Shadow map | Cost |
+| --- | --- | --- |
+| The first directional light, with cascades | Four cascades of 2,048 texels per side by default, 16-bit depth | 32 MiB at the default resolution |
+| A cone light | One map of its size class, 16-bit depth | 32 KiB to 8 MiB |
+| A point light | A cube map of six faces of its size class, 16-bit depth | 192 KiB to 48 MiB |
+
+A cone map or point cube face takes one of five sizes, its size class:
+
+| Size class | Texels per side | Cone map | Point cube map |
+| --- | --- | --- | --- |
+| 0 | 128 | 32 KiB | 192 KiB |
+| 1 | 256 | 128 KiB | 768 KiB |
+| 2 | 512 | 512 KiB | 3 MiB |
+| 3 | 1,024 | 2 MiB | 12 MiB |
+| 4 | 2,048 | 8 MiB | 48 MiB |
+
+A light's span is its shadow range's projected diameter, in pixels, in the sink
+where it looks largest. A light whose range contains a sink's camera spans that
+sink's larger side. A cone light needs the span in texels per side, and a point
+light half the span. The light takes the smallest class with at least that many texels, up to class 4. A light
+moves to a larger class as soon as it needs one, and to a smaller class only once
+it needs fewer than three quarters of that class's texels.
+
+The first directional light is placed first, then cone and point lights in
+order of the screen area they cover, each at the cost of its size class, then
+any other directional lights. A light that doesn't fit stays lit without
+shadows, with one warning in the log. At most `render.lights.directional.max` directional lights, 1 by default and 4 at most, 16 cone lights, and 16 point lights hold shadow maps at once. With virtual shadow maps, one directional light does.
+
+## Shadow map updates
+
+A shadow map isn't drawn again every frame. Each frame draws a set of updates
+chosen within an update budget, `render.shadow-maps.update-texels`, 10,485,760
+texels by default: two and a half cascades at 2,048 texels per side. One update
+draws one of these:
+
+| Update | Texels |
+| --- | --- |
+| One cascade of a directional light | The cascade resolution squared, 4,194,304 at 2,048 texels per side |
+| One cone map | Its size class's texels per side squared |
+| One face of a point light's cube map | Its size class's texels per side squared |
+
+With virtual shadow maps, directional lights have no cascades to update:
+their pages stay cached instead, and every update is a cone map or a point cube
+face.
+
+Each frame reserves space for cascades 0 and 1 of every shadowed directional
+light if the budget covers the full set. Otherwise all cascades compete for
+updates. Unreserved cascades, cone maps and point cube faces share the
+remaining budget plus unused texels carried over from earlier frames.
+
+Candidates are ordered in three tiers:
+
+1. Maps that haven't been drawn yet.
+2. Maps whose view changed since they were drawn: the light moved, turned, or
+   changed its shadow range, or, for a cascade, the camera or the sun moved it.
+3. Every other map.
+
+Within a tier, candidates are ordered by age times importance, highest first.
+Age is the number of frames since the map was drawn. Importance is the largest
+number of sink pixels the light's shadow range covers in any sink, and for a
+cascade, the pixel count of the largest sink. Candidates draw in that order
+while their texels fit in what's left of the budget. A candidate that doesn't
+fit is skipped, and later candidates can still draw.
+
+The texels the candidates leave unspent carry over to the next frame, up to the
+texels of the largest candidate. A candidate that doesn't fit this frame draws
+once enough has carried over. With the default budget and one shadowed
+directional light, half a cascade is left each frame, so one of cascades 2 and 3
+draws every other frame, and each one every fourth frame.
+
+When no candidate fits, none draws, even on the first frame. If the reserved
+cascades use the entire budget every frame, other maps can't earn new credit.
+
+Until a map has been drawn, its light is lit without that shadow. A map that
+isn't drawn this frame keeps the view it was drawn with, and receivers sample
+it with that view. A receiver that a cascade's drawn view doesn't hold uses the
+next coarser cascade that holds it, and gets no shadow from that light when none
+does. A new map, a map in a new size class, and every map of an image that
+changed size count as not yet drawn.
+
+A light keeps its map, at the same place in its class's image, for as long as it
+stays selected in the same size class. A light that changes class gets a new
+map. The image of each class grows when the class needs more maps than it holds,
+and shrinks only when the budget needs its memory. An image that changes size
+loses every map it holds.
+
+## Virtual shadow maps
+
+With `render.directional-shadows.technique` set to `virtual`, the first
+directional light casts shadows through a virtual shadow map, and other
+directional lights cast none. Its shadow is a clipmap of 16 levels around the
+first sink's camera. Each level is a map of 4,096 × 4,096 texels, split into
+32 × 32 pages of 128 × 128 texels. Only the pages that receivers need hold
+depth, in memory taken from one page pool, and a page keeps its depth across
+frames until something changes it.
+
+| Virtual shadow map rule | Value |
+| --- | --- |
+| Levels | 16. Level l spans `render.directional-shadows.first-level-size` × 2<sup>l</sup> meters per side, 4 m by default, and its texels measure that span over 4,096. |
+| Placement | Each level looks along the direction the light travels. It's centered on the first sink's camera across the light, snapped to whole pages, and its depth range reaches 1,000 m toward the light and 1,000 m away from it, from the camera's position along the light. |
+| Depth | 32-bit, larger toward the light: depth in 0 through 1 times 4,294,967,040, truncated. |
+| Reach | A receiver farther than `render.directional-shadows.distance` from the camera gets no sun shadow and needs no pages. |
+| Receiver level | ceil(log<sub>2</sub>(d × b / (0.4375 × s))), held between 0 and 15, where d is the receiver's distance from the camera, s the first level's size, and b `render.directional-shadows.level-bias`. |
+| Needed pages | Each opaque receiver of the first sink needs, in its level and in the next two coarser levels up to level 15, every page holding a texel within 16 texels of the receiver on both axes. |
+| Page pool | `render.directional-shadows.pool-pages` pages, 4,096 by default, at 64 KiB each. A needed page without depth takes a free page, then a page no receiver needed this frame. When none is left, it stays without depth this frame and is needed again the next. |
+| Cached pages | A page keeps its depth until its level moves so that the page leaves the level's square; the light's direction changes, which empties every page; an instance whose bounding sphere, before or after, reaches into the page appears, disappears, moves, changes the detail level it draws, or becomes drawable; or another page takes its memory. A deformed instance empties every page its bounding sphere reaches into in each frame it's drawn, since its vertices may move every frame. A page without depth is drawn again in the frame a receiver needs it. |
+| Depth across moves | A page's depth holds while the camera moves along the light: receivers compare against it from where its level stood along the light when the page was drawn. |
+| Casters | Opaque and masked instances, at least 32 of the level's texels across. Masked instances cast as if opaque. |
+| Holding a receiver | A level holds a receiver that lies at least 26 texels inside its square, so everything the sampler reads lies inside it, within its depth range, and whose needed pages in that level all hold depth. |
+| Receiver's level | The first level, from the one the receiver level rule gives up to two coarser, that holds the receiver. When none does, the receiver gets no sun shadow. |
+| Search level | The first level, from the receiver's, where the penumbra of an occluder 2 m above the receiver spans at most 12 of its texels and that holds the receiver; otherwise the receiver's level. |
+| Receiver, penumbra width, penumbra filter | As for cascades, with the level in the cascade's place. |
+| Receiver plane | As for cascades, but moved toward the sun by 5 mm plus half a texel of the level. |
+| Penumbra level | Among the receiver's level and the next two coarser levels that hold the receiver, the one where the penumbra's width w, in its texels, makes the larger of 2 / w and w / 6 least; the lower-numbered one where two tie. A penumbra of no width counts as 0.1 millimeters. |
+| Level fade | As the cascade fade, between the penumbra level and the best candidate on the other side of √12 texels. |
+| Blocker search and probes | Read cells of 8 × 8 texels within 12 texels of the receiver, each holding its texels' depth nearest and farthest from the light. The receiver is fully shadowed when every cell's farthest depth lies above its plane's highest point over the cells, and fully lit when no cell's nearest depth reaches its plane's lowest point. Otherwise the occluders' height is the mean of the nearest depths of the cells that rise above the plane at their centers. |
+| Transparent receivers, fog | No sun shadow. |
+
+## Contact shadows
+
+Contact shadows darken where visible geometry blocks a short ray toward a
+shadowed sun, which the shadow map is too coarse to resolve, such as under a
+foot on a floor. `render.contact-shadows.enabled` turns them on, and
+`render.contact-shadows.distance` sets the ray's reach.
+
+| Rule | Value |
+| --- | --- |
+| Rays | One per pixel of every opaque surface and each shadowed sun the surface faces and its shadow map doesn't fully shadow, from the pixel's depth toward the sun, at most the reach in world units and 64 pixels on screen. |
+| Facing | A surface faces a sun when the sun lies on the camera's side of the plane through the pixel's depth and its neighbors' depths. A surface that faces away casts no ray and gets no contact shadow from that sun. |
+| Samples | One per pixel the ray crosses on screen, at least 1 and at most 6, evenly spaced along the ray and moved by the march offset. A ray shorter than 0.75 pixels on screen takes none and is clear. |
+| Blocking | A ray is blocked where it passes more than 0.2 % of the pixel's depth, and less than 5 cm plus 2 % of its own depth, behind the depth of another surface. Blocks past half the reach count less, down to none at its end. |
+| Crossing | At the first blocked sample after a clear one, one bisection between the two finds where the ray crossed behind the surface. That point's depth sets the 5 cm plus 2 % limit and where along the reach the block counts less. |
+| March offset on frame k | Interleaved gradient noise at the pixel p + 5.588238 × j on both axes, where j is the [blue noise](/docs/reference/rendering#blue-noise) slice for frame k. |
+| Result | The sun's shadow-map visibility times the pixel's own contact visibility, with no filter across pixels. |
+
+## Height fog lighting
+
+The visibility pipeline lights [height fog](/docs/reference/rendering/lighting#height-fog-lighting)
+with its own lights and shadow maps, on top of the sky light every scene pipeline
+gives it:
+
+| Term | Rule |
+| --- | --- |
+| Lights | Every light in the scene's light table, up to its limit. Directional lights light every point of fog. Point and cone lights light fog within their reach, at their peak intensity in every direction: IES profiles don't apply, the inverse-square falloff and a cone's angular falloff do. Each light's [blinds](/docs/reference/rendering/lighting#blinds) weigh its light by the cosine of the scattering angle, its facing at that point of fog. |
+| Fog volume | A point or cone light lights the fog only where its reach overlaps a layer's box or, for a layer without one, lies below the height where the layer's density falls under 0.0001 per meter. |
+| Shadows | A light with a shadow map shadows each sample of fog. A directional or cone light's sample blends the depth comparisons of the four texels around its position bilinearly; a point light's sample compares the one texel its direction selects. |
+| Directional shadow distance | A directional light's shadow reaches the far end of its last cascade, along the camera's view axis. Fog past it, and fog that no cascade holds, is lit. A sample takes the first cascade, from the one its depth falls in, that holds it. With virtual shadow maps, fog gets no sun shadow. |
+| Local shadow range | A cone or point light shadows fog between its shadow's near and far planes. Fog outside that range is lit. |
+
+### Light samples
+
+| Setting | Default | Rule |
+| --- | --- | --- |
+| Light samples n | 16 | 1 through 64 per view ray, for each directional light with a shadow map and each point or cone light whose lit part of the fog the ray crosses. |
+
+| Light | Placement |
+| --- | --- |
+| Directional, unshadowed | No samples: its light is the opacity × phase × albedo × illuminance. |
+| Directional, shadowed | Over the shadowed length L, the shorter of d and the shadow distance, sample k of n lies at L × ((k + ξ) / n)², for k from 0. It weighs T at its segment's start less T at its end, the segment running from L × (k / n)² to L × ((k + 1) / n)². Past L, the fog is lit and weighs T(L) − T(d). |
+| Point or cone | Over the part of the ray within the light's reach, and for a cone with an outer half angle below 80° within its cone, sample k of n lies at equal steps of the angle the ray subtends at the light, at (k + ξ) / n of the way. |
+
+ξ is the first channel of the engine's [blue noise](/docs/reference/rendering#blue-noise) at the
+march pixel.
+
+Where nothing shadows a light, the shadowed and unshadowed placements give the same light.
+
+## Rust API
+
+- [`rendering::pipelines::visibility`](/docs/api/latest/byte_engine/rendering/pipelines/visibility)
+- [`rendering::lighting`](/docs/api/latest/byte_engine/rendering/lighting)

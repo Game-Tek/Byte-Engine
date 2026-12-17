@@ -212,7 +212,7 @@ shared across instances. The transition tests live in
 The visibility pipeline loads each mesh's detail levels from coarse to fine as
 instances want them, so memory follows what the camera needs rather than the
 size of every loaded mesh. The
-[detail level rules](/docs/reference/rendering#the-visibility-pipeline) define
+[detail level rules](/docs/reference/rendering/visibility#detail-levels) define
 the behavior; this section explains how it's built.
 
 - A mesh lives in two blocks of the geometry buffers. The base block holds each
@@ -278,7 +278,7 @@ The residency decisions are tested in `rendering::pipelines::visibility::residen
 The visibility pipeline draws a [baked terrain](/docs/reference/terrain) by
 choosing which of its nodes to draw each frame, and draws each chosen node as
 an ordinary renderable of the node's mesh. The
-[terrain rules](/docs/reference/rendering#terrains) define the behavior; this
+[terrain rules](/docs/reference/rendering/visibility#terrains) define the behavior; this
 section explains how it's built.
 
 - `TerrainCuts` holds the selection as pure state, one entry for each node of
@@ -327,7 +327,7 @@ The selection and streaming rules are tested in
 
 Material textures in the visibility pipeline load their coarse mips first, so
 the materials that sample them draw before their full mip chains arrive. The
-[texture readiness rules](/docs/reference/rendering#the-visibility-pipeline)
+[texture readiness rules](/docs/reference/rendering/visibility#residency)
 define the behavior; this section explains how it's built.
 
 The scene set holds three texture arrays, which `TextureArray` names:

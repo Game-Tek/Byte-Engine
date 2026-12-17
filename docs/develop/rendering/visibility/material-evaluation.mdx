@@ -9,7 +9,7 @@ visibility generator builds for it, the material prepasses, how a bake
 assembles the uber shaders, how the masked passes test opacity, or how images
 sample at computed coordinates.
 What each mode accepts and draws is specified under
-[materials](/docs/reference/rendering#materials) in the rendering reference,
+[materials](/docs/reference/rendering/visibility/materials#materials) in the rendering reference,
 and how a project picks a mode is in
 [Choose how materials are evaluated](/docs/use/resources/bake#choose-how-materials-are-evaluated).
 
@@ -397,7 +397,7 @@ first, 32-byte layout measured the L1 eviction rate at 94 to 100, against 31 in
 
 These packings are the engine's own choices, not part of the published method.
 The layout is in the
-[deferred G-buffer](/docs/reference/rendering#deferred-g-buffer) reference.
+[deferred G-buffer](/docs/reference/rendering/visibility/materials#deferred-g-buffer) reference.
 
 `shader_generator/sources/material.rs` keeps one lighting function. The
 monolithic evaluation shaders call it after the material body, and the
@@ -405,7 +405,7 @@ deferred lighting shader calls it after reading the G-buffer.
 
 ## Decals blend before the G-buffer
 
-[Decals](/docs/reference/rendering#decals) are clustered decals, as Sousa,
+[Decals](/docs/reference/rendering/visibility/materials#decals) are clustered decals, as Sousa,
 Kasyan, and Schulz describe for id Tech 6 in "The devil is in the details"
 (SIGGRAPH 2016):
 

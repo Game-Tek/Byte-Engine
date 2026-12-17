@@ -112,18 +112,18 @@ four names, and `render.lights.directional.max` and
 
 | Name | Default | Effect |
 | --- | --- | --- |
-| `render.gtao.enabled` | `true` | GTAO and its pipeline, which makes `gtao` a `render.ambient-occlusion.technique` value. With `render.cortao.enabled` also `false`, material shaders hold no ambient occlusion and the shared denoise pipelines are left out. See [ambient occlusion](/docs/reference/rendering#ambient-occlusion). |
+| `render.gtao.enabled` | `true` | GTAO and its pipeline, which makes `gtao` a `render.ambient-occlusion.technique` value. With `render.cortao.enabled` also `false`, material shaders hold no ambient occlusion and the shared denoise pipelines are left out. See [ambient occlusion](/docs/reference/rendering/visibility/indirect-light#ambient-occlusion). |
 | `render.cortao.enabled` | `false` | CORTAO and its pipelines, which makes `cortao` a `render.ambient-occlusion.technique` value. |
 | `render.ssgi.enabled` | `true` | Screen-space global illumination and its pipelines, which makes `ssgi` a `render.gi.technique` value. |
-| `render.surfel-gi.enabled` | `false` | Ray-traced surfel global illumination, its pipelines, and its ray tracing shaders, which makes `surfels` a `render.gi.technique` value. See [indirect diffuse light](/docs/reference/rendering#indirect-diffuse-light). |
-| `render.probe-gi.enabled` | `false` | Ray-traced probe global illumination, its pipelines, and its ray tracing shaders, which makes `probes` a `render.gi.technique` value. See [probe GI](/docs/reference/rendering#probe-gi). |
-| `render.baked-gi.enabled` | `false` | [Lightmap UVs](/docs/reference/assets#lightmap-uvs) in mesh bakes, closest-hit shaders for the [lightmap bake](/docs/reference/assets#lightmaps), and lightmap reads in material shaders, which makes `baked` a `render.gi.technique` value. See [lightmaps](/docs/reference/rendering#lightmaps). |
+| `render.surfel-gi.enabled` | `false` | Ray-traced surfel global illumination, its pipelines, and its ray tracing shaders, which makes `surfels` a `render.gi.technique` value. See [indirect diffuse light](/docs/reference/rendering/visibility/indirect-light#indirect-diffuse-light). |
+| `render.probe-gi.enabled` | `false` | Ray-traced probe global illumination, its pipelines, and its ray tracing shaders, which makes `probes` a `render.gi.technique` value. See [probe GI](/docs/reference/rendering/visibility/indirect-light#probe-gi). |
+| `render.baked-gi.enabled` | `false` | [Lightmap UVs](/docs/reference/assets#lightmap-uvs) in mesh bakes, closest-hit shaders for the [lightmap bake](/docs/reference/assets#lightmaps), and lightmap reads in material shaders, which makes `baked` a `render.gi.technique` value. See [lightmaps](/docs/reference/rendering/visibility/indirect-light#lightmaps). |
 | `render.contact-shadows.enabled` | `true` | The contact-shadow trace pipeline. |
-| `render.lights.directional.max` | `1` | How many directional lights cast shadows, 1 through 4. At 1, the sun visibility resolve and the contact-shadow trace hold the code for one sun; a higher count adds the code for the suns after the first. Any other value stops the application at startup. See [shadow maps](/docs/reference/rendering#shadow-maps). |
-| `render.subsurface.enabled` | `false` | Subsurface scattering in material shaders, its targets, its pipeline, and its pass. See [subsurface scattering](/docs/reference/rendering#subsurface-scattering). |
-| `render.material-evaluation` | `pipelines` | How material evaluation runs: `pipelines`, `pipeline-tiles`, `uber`, or `deferred`. Any other value stops the application at startup. See [materials](/docs/reference/rendering#materials). |
-| `render.material-tiles.threshold` | `32` | Under `pipeline-tiles`, how many of an 8 × 8-pixel tile's 64 pixels a pipeline must cover for its list to hold the tile, 1 through 64. The other modes ignore it. Any other value stops the application at startup. See [materials](/docs/reference/rendering#materials). |
-| `render.shading-rate.enabled` | `false` | [Variable rate shading](/docs/reference/rendering#variable-rate-shading) of the opaque phase: the rate and fill pipelines, the rate test in the material prepasses and evaluation shaders, and the transform store every frame. |
+| `render.lights.directional.max` | `1` | How many directional lights cast shadows, 1 through 4. At 1, the sun visibility resolve and the contact-shadow trace hold the code for one sun; a higher count adds the code for the suns after the first. Any other value stops the application at startup. See [shadow maps](/docs/reference/rendering/visibility/lights-and-shadows#shadow-maps). |
+| `render.subsurface.enabled` | `false` | Subsurface scattering in material shaders, its targets, its pipeline, and its pass. See [subsurface scattering](/docs/reference/rendering/visibility/materials#subsurface-scattering). |
+| `render.material-evaluation` | `pipelines` | How material evaluation runs: `pipelines`, `pipeline-tiles`, `uber`, or `deferred`. Any other value stops the application at startup. See [materials](/docs/reference/rendering/visibility/materials#materials). |
+| `render.material-tiles.threshold` | `32` | Under `pipeline-tiles`, how many of an 8 × 8-pixel tile's 64 pixels a pipeline must cover for its list to hold the tile, 1 through 64. The other modes ignore it. Any other value stops the application at startup. See [materials](/docs/reference/rendering/visibility/materials#materials). |
+| `render.shading-rate.enabled` | `false` | [Variable rate shading](/docs/reference/rendering/visibility/materials#variable-rate-shading) of the opaque phase: the rate and fill pipelines, the rate test in the material prepasses and evaluation shaders, and the transform store every frame. |
 
 ## Visibility pipeline
 
@@ -132,10 +132,10 @@ Every value here is validated, and a bad one stops startup.
 | Name | Type | Default | Effect |
 | --- | --- | --- | --- |
 | `render.shadow-maps.budget-mb` | Positive MiB | 128 | Shadow-map memory shared by every shadow-casting light. |
-| `render.shadow-maps.update-texels` | Positive texels | 10,485,760 | Shadow-map texels drawn each frame; what a frame leaves unspent carries over to the next. See [shadow map updates](/docs/reference/rendering#shadow-map-updates). |
+| `render.shadow-maps.update-texels` | Positive texels | 10,485,760 | Shadow-map texels drawn each frame; what a frame leaves unspent carries over to the next. See [shadow map updates](/docs/reference/rendering/visibility/lights-and-shadows#shadow-map-updates). |
 | `render.geometry.vertex-capacity` | Positive count | 262,144 | Scene-wide resident mesh vertices. |
 | `render.geometry.vertex-index-capacity` | Positive count | 524,288 | Meshlet-local vertex indices. With `render.geometry.meshlet-vertices` on, each also takes a 16-byte meshlet vertex. |
-| `render.geometry.meshlet-vertices` | `true` or `false` | `true` | Keeps every meshlet's vertex positions, UVs, and normals in the meshlet's own order, which the visibility pipeline [draws from](/docs/reference/rendering#the-visibility-pipeline). `false` saves that memory and draws from the indexed vertices. |
+| `render.geometry.meshlet-vertices` | `true` or `false` | `true` | Keeps every meshlet's vertex positions, UVs, and normals in the meshlet's own order, which the visibility pipeline [draws from](/docs/reference/rendering/visibility#meshlet-drawing). `false` saves that memory and draws from the indexed vertices. |
 | `render.geometry.triangle-capacity` | Positive count | 524,288 | Triangles. |
 | `render.geometry.meshlet-capacity` | Positive count | 8,192 | Meshlets. |
 | `render.geometry.level-capacity` | 1 through 16,777,216 | 4,096 | Resident detail levels: one per level of a primitive whose geometry is loaded. |
@@ -144,7 +144,7 @@ Every value here is validated, and a bad one stops startup.
 | `render.instances.capacity` | 1 through 33,554,432 | 1,024 | Instances one frame draws, one per primitive of a renderable mesh. A primitive past it isn't drawn, with one warning. |
 | `render.instances.meshlet-group-capacity` | 1 through 524,288 | 131,072 | Groups of meshlets that one frame culls. An instance takes one per 32 meshlets of the level it draws, or one per meshlet when the level has 8 meshlets or fewer. An instance past it isn't drawn, with one warning. |
 | `render.instances.rebuild-lanes` | Positive count | The performance cores | The most lanes that rebuild the frame's instances; `1` rebuilds them on the render thread. A lane takes at least 8,192 primitives. |
-| `render.directional-shadows.technique` | `cascades` or `virtual` | `cascades` | How directional lights cast shadows: through [cascades](/docs/reference/rendering#the-visibility-pipeline) or [virtual shadow maps](/docs/reference/rendering#virtual-shadow-maps). |
+| `render.directional-shadows.technique` | `cascades` or `virtual` | `cascades` | How directional lights cast shadows: through [cascades](/docs/reference/rendering/visibility/lights-and-shadows#directional-shadows) or [virtual shadow maps](/docs/reference/rendering/visibility/lights-and-shadows#virtual-shadow-maps). |
 | `render.directional-shadows.distance` | Positive meters | 100 | How far directional shadows reach: the cascades' range, or, with virtual shadow maps, the farthest receiver from the camera they shadow. |
 | `render.directional-shadows.split-blend` | 0 through 1 | 0.8 | The share of logarithmic versus even cascade splits. |
 | `render.directional-shadows.fitting` | `receivers` or `frustum` | `receivers` | What each cascade covers. |
@@ -184,7 +184,7 @@ first scene to apply it or turn it down.
 | `render.pass.<name>` | `enabled` or `bypassed` | `enabled` | Switches a render pass between its prepare and bypass paths. An update for a pass not installed yet waits for it. |
 | `render.gi.enabled` | Strict boolean | `false` | Whether a global illumination technique lights indirect diffuse light. Off, the environment lights it alone. |
 | `render.gi.technique` | `ssgi`, `surfels`, `probes`, or `baked`, in any letter case | The first built in of `ssgi`, `probes`, `surfels`, and `baked` | The technique that lights indirect diffuse light. A technique left out of the bake is rejected. |
-| `render.ambient-occlusion.enabled` | Strict boolean | `true` | Whether a technique evaluates [ambient occlusion](/docs/reference/rendering#ambient-occlusion). Off, material evaluation takes occlusion from the indirect diffuse source alone, or applies none. |
+| `render.ambient-occlusion.enabled` | Strict boolean | `true` | Whether a technique evaluates [ambient occlusion](/docs/reference/rendering/visibility/indirect-light#ambient-occlusion). Off, material evaluation takes occlusion from the indirect diffuse source alone, or applies none. |
 | `render.ambient-occlusion.technique` | `gtao` or `cortao`, in any letter case | `gtao` when it's built in, otherwise `cortao` | The technique that evaluates ambient occlusion. A technique left out of the bake is rejected. |
 | `render.gtao.radius` | Finite number, zero or more | 1 | GTAO's search radius in world units. |
 | `render.gtao.samples-per-ray` | 1 through 32 | 4 | GTAO's samples along each ray. |
@@ -192,9 +192,9 @@ first scene to apply it or turn it down.
 | `render.cortao.radius` | Finite number, zero or more | 1 | CORTAO's search radius in world units. |
 | `render.cortao.samples` | 4 through 32 | 16 | CORTAO's depth samples for each pixel. |
 | `render.contact-shadows.distance` | Finite number, zero or more | 0.1 | The reach of each contact-shadow ray in world units. |
-| `render.reflections.max-roughness` | 0 through 1 | 0.5 | The roughness from which a surface reflects only the environment; screen-space [reflections](/docs/reference/rendering#reflections) fade out over the 0.2 of roughness below it. Higher traces more pixels and costs more. |
-| `render.reflections.max-steps` | 1 through 64 | 32 | The most depth reads a [screen-space reflection](/docs/reference/rendering#reflections) ray takes. A ray that needs more finds nothing and keeps the environment. More finds long, grazing reflections and costs more on glossy surfaces. |
-| `render.shading-rate.sensitivity` | Finite number, zero or more | 0.05 | The sensitivity t of [variable rate shading](/docs/reference/rendering#variable-rate-shading): how much error, relative to a tile's luma, a coarser rate may add. 0 shades every pixel. Ignored without `render.shading-rate.enabled`. |
+| `render.reflections.max-roughness` | 0 through 1 | 0.5 | The roughness from which a surface reflects only the environment; screen-space [reflections](/docs/reference/rendering/visibility/indirect-light#reflections) fade out over the 0.2 of roughness below it. Higher traces more pixels and costs more. |
+| `render.reflections.max-steps` | 1 through 64 | 32 | The most depth reads a [screen-space reflection](/docs/reference/rendering/visibility/indirect-light#reflections) ray takes. A ray that needs more finds nothing and keeps the environment. More finds long, grazing reflections and costs more on glossy surfaces. |
+| `render.shading-rate.sensitivity` | Finite number, zero or more | 0.05 | The sensitivity t of [variable rate shading](/docs/reference/rendering/visibility/materials#variable-rate-shading): how much error, relative to a tile's luma, a coarser rate may add. 0 shades every pixel. Ignored without `render.shading-rate.enabled`. |
 | `render.shading-rate.environment-luminance` | Finite number, zero or more | 0.05 | The environment luminance l of variable rate shading, which raises the threshold in dark tiles. |
 | `render.lod.bias` | Finite number, zero or more | 1 | Scales the on-screen error allowed when selecting a detail level. |
 | `render.lod.small-radius` | Finite fraction of the viewport's shorter side, zero or more | 0.015 | The viewport-relative radius at which an instance's allowed error doubles under the smooth `1 + small-radius / screen-radius` weighting. Zero disables small-instance scaling. |

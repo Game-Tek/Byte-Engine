@@ -1,0 +1,345 @@
+---
+title: Materials
+description: Look up the materials the visibility pipeline accepts, how its evaluation modes shade them, its deferred G-buffer, variable rate shading, decals, and the transparent phase.
+icon: SwatchBook
+---
+
+The visibility pipeline shades each pixel once, after it knows which triangle
+covers it. This page specifies which materials it accepts and how it shades them.
+The materials themselves are defined by [BEMA](/docs/reference/bema) and
+[BEMX](/docs/reference/bemx).
+
+## Materials
+
+The pipeline accepts a material whose render model is `Visibility` with the
+`MaterialEvaluation` pass, which is what every `.bema` file and imported model
+bakes to. Its surface code is generated from the material's
+[BEMX graph](/docs/reference/bemx): into the material's own evaluation shader
+in `pipelines` mode, and into the shader of its phase and kind in `uber` mode.
+
+| Rule | Value |
+| --- | --- |
+| Alpha mode | Opaque, masked with a cutoff, or blended; see [alpha modes](/docs/reference/bema#alpha-modes). Blended materials draw in the transparent phase. |
+| Masked coverage | The masked visibility and shadow passes evaluate each masked material's `opacity` in one coverage shader per pass kind, which holds one arm per distinct program and set of static values, in both evaluation modes. A masked material is drawn once both coverage shaders hold its arm, with the same development and release rules as uber `Coverage`. |
+| Masked cutoff | The masked visibility pass covers a pixel when s ≥ n, for s = (o − t) / max(fwidth(o), 0.0001) + 0.5, the material's `opacity` o and `alpha_cutoff` t. The noise n is the first channel of the [blue noise](/docs/reference/rendering#blue-noise), at the slice of the scene's first sink, while that sink is [jittered](/docs/reference/rendering#jitter), and 0.5 otherwise, which covers exactly the pixels where o ≥ t. Under jitter, a pixel within about one pixel's change of opacity of the cutoff is covered on a share of frames that grows with s, so the temporal blend shows partial coverage. The masked shadow passes always cover where o ≥ t. |
+| Double-sided | Draws without back-face culling, in the visibility and shadow passes. |
+| Mirrored | An instance whose [transform mirrors it](/docs/reference/world#transforms) culls the same faces as when it isn't mirrored, in the visibility and shadow passes. |
+| Texture detail | Under [jitter](/docs/reference/rendering#jitter), material texture reads select their level with a bias of log₂ s − 1, for the [render scale](/docs/reference/rendering#render-scale) s. |
+| Variables | Programs that differ only in textures or dynamic values share one pipeline and one dispatch; each distinct set of static scalar and vector values takes its own. Texture variables take slots in declaration order, up to 16. Dynamic values number at most 16384 in all, counting every loaded material's and every entity's own. |
+| Layers | Every material evaluation shader takes the scene, visibility buffer, material evaluation, and directional shadows layers, and every closest-hit shader the scene and ray-traced scene layers. |
+
+`render.material-evaluation` chooses how the opaque phase's material evaluation
+runs; every mode draws the [transparent phase](#transparent-phase) the same
+way. Every mode shades every pixel with the same surface and lighting, up to
+the precision of the deferred G-buffer, except the pixels
+[variable rate shading](#variable-rate-shading) fills:
+
+| Mode | Shaders | Work per phase |
+| --- | --- | --- |
+| `pipelines` | One evaluation shader per material program, specialized per set of static values | The material prepasses list each pipeline's pixels, then each pipeline shades its list. |
+| `pipeline-tiles` | One evaluation shader per material program, as in `pipelines`, baked for tile lists and their threshold | The material prepasses list, for each pipeline, the 8 × 8-pixel tiles that pass the tile threshold below and its pixels of the other tiles, then each pipeline shades its pixels of its tiles and its other pixels. |
+| `uber` | One shader per phase and kind that holds every material variant of that phase and kind in the bake as one arm | One pass over the sink in 8 × 8-pixel tiles for each shader the frame uses, without material prepasses. |
+| `deferred` | In the opaque phase, the two `uber` opaque shaders as surface shaders, and one lighting shader. | One render pass over the sink: each surface shader writes the [G-buffer](#deferred-g-buffer) of its materials' pixels, then the lighting shader lights every pixel from it. |
+
+| Uber rule | Value |
+| --- | --- |
+| Kinds | Each phase has two shaders: one for [translucent materials](#translucent-materials) and one for the rest. A material has an arm in exactly one of the four. Every mode bakes the transparent phase's two; `uber` and `deferred` also bake the opaque phase's. |
+| Arms | One per distinct program, set of static values, phase, and kind. Variants that differ only in textures or dynamic values share an arm. |
+| Coverage | A material is drawn once the published shader of its phase and kind holds its arm. A development build bakes the shader again when a material baked after it arrives, because the stored materials are an input of the shader; a release build logs one error for each material missing from the bake and doesn't draw it. |
+| Background | The opaque pass of the materials that aren't translucent writes zero to `Lit`, and to `Diffuse Radiance` when the project builds SSGI in, at every pixel no opaque surface covers. It runs every frame. |
+| Unused shaders | A shader other than the one that writes the background runs only in a frame that draws an instance whose material has an arm in it. |
+| Baked shaders | Material resources keep their graph instead of an evaluation shader. Every bake assembles the four shaders last, from every material variant in the store, and skips a shader whose materials didn't change; they have no asset of their own. Changing the mode makes every material stale, so the next bake processes them. |
+
+| Pipeline list rule | Value |
+| --- | --- |
+| Order | The prepasses walk the sink in blocks of 64 × 64 pixels, row by row from the top left. Inside a block, they walk its 8 × 8-pixel tiles in Morton order: the bits of a tile's index alternate between its column and its row, the column's first. Each pipeline's list follows that order: among the four tiles of a 16 × 16-pixel quad, the pipeline's listed tiles follow it, and so do its other pixels, tile by tile. Pixels of one tile, and quads the prepasses reach at once, may land in any order among themselves. |
+| Tile threshold | Under `pipeline-tiles`, a pipeline's list holds a tile when the pipeline covers at least `render.material-tiles.threshold` of the tile's 64 pixels, and holds each of the pipeline's pixels in its other tiles on its own. At 1, the list holds every tile that holds any of the pipeline's pixels and no pixel on its own; at 64, only the tiles the pipeline covers whole. |
+| Shading | The opaque phase shades each pixel a pipeline covers once, through its tile or on its own, whatever the threshold. |
+| Bake | Each mode bakes its own material shaders and prepasses, so switching between `pipelines` and `pipeline-tiles`, or changing the threshold under `pipeline-tiles`, makes every material stale. |
+
+### Deferred G-buffer
+
+In `deferred` mode the opaque phase's render pass holds these color
+attachments. Each is a transient image: its values never leave the pass. The
+lighting shader writes `Lit` and the other images of material evaluation as
+the `uber` shaders do.
+
+| Attachment | Format | Holds |
+| --- | --- | --- |
+| 0 | `RGBA8sRGB` | `albedo` in red, green, and blue; `metalness` in alpha |
+| 1 | `U32` | The shading normal, [octahedral](#octahedral-normals) in bits 0–23; `roughness` in bits 24–31 |
+| 2 | `RGBu11u11u10` | `emission` times the exposure |
+| 3 | `U32` | The triangle's geometric normal, octahedral in bits 0–23; `occlusion` in bits 24–31 |
+| 4 | `U32` | In a frame lit by SSGI, the interpolated vertex normal, octahedral in bits 0–23. In a frame lit by [lightmaps](/docs/reference/rendering/visibility/indirect-light#lightmaps), a lit instance's lightmap light times the exposure, in [shared-exponent form](#shared-exponent-light). Unwritten in other frames |
+| 5 | `RGBA8UNORM` | `translucency`, with BEMX `thickness` already applied, in red, green, and blue. Alpha holds an 8-bit code: bit 7 is set where the pixel [scatters below its surface](#subsurface-scattering); bits 0–6 hold the lightmap's environment visibility times 126, rounded, or 127 where no lightmap lights the pixel |
+
+| Deferred rule | Value |
+| --- | --- |
+| Quantization | Each 8-bit value rounds to the nearest of 256 steps across its range, in `U32` attachments too. |
+| Size | 24 bytes a pixel. |
+| Position | The lighting shader rebuilds each pixel's position from the scene's depth image, which isn't an attachment of the pass, and the view. |
+| Background | Where no opaque surface covers a pixel, its depth is 0, and the lighting shader writes zero to `Lit`, and to `Diffuse Radiance` when the project builds SSGI in. |
+| Subsurface images | The surface shaders write a subsurface material's shape and albedo; the lighting shader writes its diffuse light. |
+| Shaders | The surface shaders follow the `uber` rules for opaque shaders: arms, coverage, unused shaders, and baked shaders. The bake assembles the lighting shader with them. |
+| Prepasses | Neither phase runs material prepasses. |
+
+### Octahedral normals
+
+An octahedral normal maps a unit vector to two coordinates in `[-1, 1]`, after
+Cigolle et al., "A Survey of Efficient Representations for Independent Unit
+Vectors" (2014). Each coordinate is stored as a 12-bit unsigned normalized
+value: bits 0–11 hold the first and bits 12–23 the second.
+
+### Shared-exponent light
+
+Attachment 4 holds lightmap light as `RGB9E5`, the format of the
+`EXT_texture_shared_exponent` OpenGL extension: three 9-bit mantissas in bits
+0–8, 9–17, and 18–26, and a 5-bit exponent with a bias of 15 in bits 27–31. A
+channel holds its mantissa times 2 raised to the exponent minus 24. Values above
+65,408 clamp to it, and values below zero clamp to zero.
+
+The evaluation shader writes the graph's surface into these properties. A surface
+input the graph leaves out takes its [BEMX default](/docs/reference/bemx#surface),
+and a graph without a normal keeps the geometric one:
+
+| Property | Type | Default |
+| --- | --- | --- |
+| `albedo` | Four half floats: the base colour, then the opacity, which is alpha in the transparent phase | 0.8, 0.8, 0.8, 1 |
+| `normal` | Three half floats in tangent space | 0, 0, 1, meaning no normal map |
+| `metalness` | Half float | 0 |
+| `roughness` | Half float | 0.5 |
+| `occlusion` | Half float, multiplying indirect diffuse light | 1 |
+| `emission` | Three half floats, added to the diffuse light | 0, 0, 0 |
+| `translucency` | Three half floats, in translucent materials only | 0, 0, 0 |
+| `subsurface_radius` | Three half floats, meters, in subsurface materials only | 0, 0, 0 |
+
+Lights reflect off a surface as if its roughness were at least 0.045, so the
+highlight of a smoother surface, such as calm water, stays finite. Reflected
+environment and screen-space light use the roughness as written.
+
+The surface's world-space normal is converted to the tangent frame. A BEMX
+`image` node samples its texture at its coordinates with the level of detail
+their change across the pixel selects: the derivatives the pipeline computed
+for the vertex UV, or the [measured change](/docs/reference/bemx#values-and-geometry)
+of coordinates the graph computes. A closest-hit shader sizes both from the
+ray's footprint. Writing a normal or reading the tangent or bitangent makes the
+pipeline build the tangent frame for that material, and sampling a texture at
+the vertex UV or reading texture coordinates makes it reconstruct the UV.
+
+A BEMX `time` node reads the frame clock's elapsed time in seconds, the clock
+every pipeline manager receives for the frame. Every pass of a frame reads the
+same time.
+
+## Variable rate shading
+
+While `render.shading-rate.enabled` was `true` at startup, the opaque phase
+shades parts of the sink at a coarser rate where the difference wouldn't
+show: flat regions, surfaces that a later pass blurs by motion or by the lens,
+and surfaces an overlay such as the UI hides or blurs. Each frame, the `shading-rate` stage picks a rate for every 8 × 8
+tile of the sink, and material evaluation shades one pixel of each coarse
+block for every triangle in it. The `shading-rate-fill` stage then copies
+that pixel's results to the rest of the block.
+
+The rate follows Yang et al., "Visually Lossless Content and Motion Adaptive
+Shading in Games" (2019), with its constants except the sensitivity t, whose
+default is 0.05 rather than the paper's 0.15. In these terms, a tile is 8 × 8
+pixels of the render extent, counted from the top-left corner, and its pixels
+are the ones inside the sink. Of those, its surface pixels are the ones an
+opaque surface covers.
+
+| Term | Definition |
+| --- | --- |
+| Rate | A block size per axis: 1, 2, or 4 pixels. A tile never takes 4 on both axes. |
+| Motion | A surface pixel's motion from the previous frame to this one, in render pixels, as `Velocity` defines it, built from this frame's depth, the instance's current transform, and the transform the previous frame drew it with. A deformed mesh moves by its instance's transform alone. |
+| Previous position | The pixel's center less its motion. |
+| Disoccluded | The previous position lies outside the sink, or is disoccluded as the [engine resolve](/docs/reference/rendering#engine-resolve) defines it, at render scale 1. |
+| Luma I | 0.299 R + 0.587 G + 0.114 B of the previous frame's `Lit` at the pixel that holds the previous position, times this frame's exposure scale over the previous frame's. |
+| Error E<sub>x</sub>, E<sub>y</sub> | √(Σ ((I<sub>a</sub> − I<sub>b</sub>) / 2)² / N) over every pair of horizontally (E<sub>x</sub>) or vertically (E<sub>y</sub>) adjacent surface pixels a and b of the tile, for the tile's N surface pixels. |
+| Background luma I<sub>avg</sub> | The mean luma of the tile's surface pixels. |
+| Threshold τ | t × (I<sub>avg</sub> + l), for the sensitivity t, `render.shading-rate.sensitivity`, and the environment luminance l, `render.shading-rate.environment-luminance`. |
+| Speed v<sub>x</sub>, v<sub>y</sub> | The smallest horizontal and vertical motion blur width among the tile's surface pixels, then each raised to the lens blur width where that's larger. |
+| Motion blur width | 0, unless an enabled pass of the sink blurs by motion, such as [motion blur](/docs/reference/rendering#motion-blur), and its shutter fraction f is above 0. Then, per axis, the absolute motion times f, with the motion first shortened to length 2R times the [render scale](/docs/reference/rendering#render-scale) for the pass's maximum blur radius R. That's the full length of the pass's blur. Yang et al.'s speed is the motion itself; counting only the blur a pass draws is the engine's own construction. |
+| Lens blur width | 0, unless an enabled pass of the sink blurs by the lens, such as [depth of field](/docs/reference/rendering#depth-of-field). Then it's 0.866 times the smallest absolute blur diameter that pass gives the tile's surface pixels, times the [render scale](/docs/reference/rendering#render-scale). That's the width of the box with the same variance as the blur's disc along one axis. This is the engine's own construction, not part of the paper. |
+| Half-rate factor b<sub>H</sub>(v) | (1 / (1 + (1.05 v)<sup>3.10</sup>))<sup>0.35</sup>. |
+| Quarter-rate factor b<sub>Q</sub>(v) | 2.13 × (1 / (1 + (0.55 v)<sup>2.41</sup>))<sup>0.49</sup>. |
+| Axis rate | Along x: 1 when b<sub>H</sub>(v<sub>x</sub>) E<sub>x</sub> ≥ τ, 4 when b<sub>Q</sub>(v<sub>x</sub>) E<sub>x</sub> < τ, and 2 otherwise. The same along y. When both axes take 4, y takes 2. |
+| Full rate | A tile takes rate 1 on both axes when it holds a disoccluded surface pixel or no surface pixel. Every tile also takes it on a frame without history: the first frame, after the sink's extents change, and after a frame without the stage. |
+| Overlay coverage | The rectangles that the enabled passes drawing over the sink's scene paint fully opaque, and the ones where they show the scene only through a backdrop blur, as [UI render output](/docs/reference/gui#render-output) reports them: at most 8 of each in all, the first passes' first. A pass that draws in place of the scene covers nothing. |
+| Covered tile | A tile wholly inside one opaque rectangle, scaled to the render extent. It takes 255, whatever the rules above give it. |
+| Blurred tile | A tile that isn't covered and overlaps a blurred rectangle, scaled to the render extent. It takes rate 4 along x and 2 along y, whatever the rules above give it. |
+
+The rate image, `Shading Rate`, holds one 32-bit unsigned texel per whole
+tile: log₂ of the horizontal rate in bits 0–1, log₂ of the vertical rate in
+bits 2–3, and the anchor's column and row in its block in bits 4–5 and 6–7.
+The other bits are 0. A covered tile's texel is 255. The image's size is the render extent divided
+by 8, rounded down, so a partial tile at the right or bottom edge has no texel
+and takes rate 1 on both axes.
+
+| Shading rule | Value |
+| --- | --- |
+| Block | The rx × ry pixels of a tile, counted from the tile's corner, that share x / rx and y / ry, rounded down, for the tile's rates rx and ry. |
+| Anchor | The block's pixel at (k mod rx, (k div rx) mod ry) from its corner, for the frame count k, so over frames every pixel of a block takes a turn. The rotation is the engine's own construction. |
+| Covered pixel | A surface pixel of a covered tile. Material evaluation skips it, and `shading-rate-fill` writes 0 to it in every image the opaque phase writes: `Lit`, `Velocity`, `Reactive`, `Diffuse Radiance`, and the subsurface images. |
+| Shaded pixel | A surface pixel of a tile that isn't covered that's its block's anchor, whose anchor lies outside the sink, or whose anchor shows a different triangle in `Visibility`. This is the rule hardware variable rate shading applies: one sample per coarse pixel and primitive. |
+| Filled pixel | Any other surface pixel of a tile that isn't covered. Material evaluation skips it, and `shading-rate-fill` copies `Lit` to it from its anchor, along with every other image the opaque phase wrote at the anchor this frame: `Velocity`, `Reactive`, `Diffuse Radiance`, and the subsurface images. |
+| Modes | `pipelines`, `pipeline-tiles`, and `uber` shade only shaded pixels. The material prepasses list only shaded pixels, and a tile counts toward the tile threshold by its shaded pixels. `deferred` shades every pixel, covered ones included. |
+| Sensitivity 0 | Every tile takes rate 1, so every surface pixel is shaded. |
+
+`render.shading-rate.enabled` also makes the sink keep each instance's
+transform every frame, as the `velocity` stage does while a pass reads
+`Velocity`.
+
+When the device reports [shading-rate
+support](/docs/reference/ghi#shading-rate-attachments) for tile T, the
+`shading-rate` stage also writes `Hardware Shading Rate`, an image in the form
+a [shading-rate attachment](/docs/reference/ghi#shading-rate-attachments)
+takes. No raster draw reads it: every raster draw shades at 1 × 1, including
+`deferred` evaluation and the transparent phase.
+
+| Hardware rate | Value |
+| --- | --- |
+| Image | One `U8` texel per T × T pixels of the render extent, ⌈width ÷ T⌉ × ⌈height ÷ T⌉ texels, counted from the top-left corner. |
+| Rate | Per axis, the finest rate among the rate texels of the tiles the device tile overlaps, and no coarser than the device's coarsest rate. A covered tile counts as the device's coarsest rate, and a pixel in no tile counts as 1. A 4 × 1 or 1 × 4 block then takes 2 × 1 or 1 × 2, since the attachment holds neither. |
+| Encoding | As the attachment takes it: log₂ of the horizontal rate in bits 2–3 and log₂ of the vertical rate in bits 0–1. |
+
+## Decals
+
+A decal is a box that changes the surface of every opaque pixel inside it before
+the pixel is lit. Only `deferred` [material evaluation](#materials) draws
+decals; the other modes draw the scene without them and log one warning while a
+decal exists.
+
+The box is the cube from −0.5 to 0.5 on each axis of the decal's local space,
+placed by its [transform](/docs/reference/world#transforms): the scale is the
+box's size. A decal projects along its local −Z axis onto the surfaces in the
+box. A pixel's decal coordinates p are its world position in that local space,
+and it reads the decal's images at u = p.x + 0.5 and v = 0.5 − p.y, so the top
+of an image lies toward +Y. Images repeat outside their bounds, as material
+textures do, so give a decal's images transparent edges.
+
+| Field | Accepts | Default |
+| --- | --- | --- |
+| Albedo image | An image resource. Red, green, and blue are the base colour; alpha is the coverage | Required |
+| Normal image | An image resource holding a tangent-space normal, as glTF normal maps do: red along +X, green along +Y, blue along +Z | None, which keeps the surface's normal |
+| Roughness | A number from 0 to 1 | 0.5 |
+
+For each decal that holds a pixel, the coverage is a = α × f. Here α is the
+albedo image's alpha, and f = clamp((c − 0.2) × 4, 0, 1) for c, the cosine
+between the triangle's geometric normal and the decal's +Z axis. Surfaces that
+face away from the decal or that it meets at a grazing angle take none of it.
+With a = 0 the pixel keeps its surface:
+
+| Property | After the decal |
+| --- | --- |
+| `albedo` | mix(albedo, decal albedo, a), in linear colour. Alpha, the opacity, is unchanged |
+| `roughness` | mix(roughness, decal roughness, a) |
+| `normal` | normalize(mix(normal, n, a)), where n is the decal's normal image turned into world space by the decal's +X and +Y axes laid onto the surface. Unchanged without a normal image |
+| Every other property | Unchanged |
+
+| Decal rule | Value |
+| --- | --- |
+| Order | Decals apply in the order they were created; a later decal applies over an earlier one. A decal created again under its handle keeps its place. |
+| Limit | 256 decals in a scene. The ones created after the first 256 that remain aren't drawn, and one warning is logged. |
+| Images | A decal draws once its albedo image, and its normal image if it has one, are resident. Its images take slots among the 1,024 material textures. |
+| Level of detail | A decal image is sampled at the level its coordinates' change across the pixel selects, like a BEMX `image` node. |
+| Phase | Decals change opaque pixels only. Blended materials and the background take none. |
+| Clusters | Each sink's view splits into the light clusters' 16 columns, 8 rows, and 24 depth slices, and each cluster lists the decals whose boxes overlap it. A pixel reads only the decals of its cluster. |
+
+## Transparent phase
+
+The transparent phase draws the blended surfaces over `Lit` after the opaque
+phase and the scene background, in every material evaluation mode.
+
+| Rule | Value |
+| --- | --- |
+| Layer | One blended layer: at each pixel, the nearest blended surface the opaque scene doesn't hide. Blended surfaces behind it aren't drawn there. |
+| Hidden | A blended surface is hidden where the opaque depth is nearer, under the same depth test as the opaque layer's. |
+| Shading | Each pixel of the layer is shaded once, by the transparent shader of its material's kind, from the surface the rasterizer interpolates across the triangle: position, normal, and texture coordinates. Derivatives are the differences between the pixels of a 2 × 2 quad. |
+| Shaders | The transparent phase's two `uber` shaders, in every mode, under the uber rules for arms and coverage. |
+| Culling | Blended instances cull and choose their detail level as the camera's visibility pass does, and draw with back-face culling. |
+| Compositing | Premultiplied source-over: `Lit` becomes the surface's light times its alpha α, plus `Lit` times 1 − α. |
+| Reactive | Each pixel of the layer writes min(α, 0.9) to `Reactive`. |
+
+A blended surface reflects as an opaque one does, but its screen-space
+reflection is traced once for each 2 × 2-pixel block, from the block's
+top-left pixel, and only where the layer covers that pixel:
+
+| Reflection rule | Value |
+| --- | --- |
+| Ray | The mirror ray, roughness, and specular weight of the block's top-left pixel, from the blended surface there. |
+| Trace | The [screen-space reflection](/docs/reference/rendering/visibility/indirect-light#reflections) rules, at half resolution. |
+| Environment | Where the trace finds nothing, the prefiltered environment, by the same weights as an opaque pixel. |
+| History | Each traced block blends this frame's light with the light it showed in the previous frame, by the rules below, and the blend is the block's light. |
+| Result | The blended light, read bilinearly between traced blocks, is added to `Lit` at each pixel of a traced block where the opaque depth isn't nearer than the block's blended surface. |
+
+The history follows the reflected image rather than the surface, since a
+mirror shows what it reflects at a fixed point behind it:
+
+| History rule | Value |
+| --- | --- |
+| Virtual point | The point the block's reflection appears at: along the camera's ray through the block's blended surface, past that surface by the distance the reflection ray traveled to its hit. A block whose reflection found no hit shows the environment, which lies infinitely far along that camera ray. |
+| Previous position | Where the previous frame's view showed the virtual point. |
+| Previous light | The previous frame's blended light at the previous position, read bilinearly over the traced blocks there and converted to this frame's exposure. |
+| Neighborhood | The mean μ and standard deviation σ of each channel of this frame's traced light over the 3 × 3 blocks around the block, counting the traced ones. |
+| Clipped previous light | The previous light moved along the line toward μ until each channel lies within μ − σ to μ + σ. Light already inside is unchanged. |
+| Blend | 0.9 times the clipped previous light plus 0.1 times this frame's light. |
+| No history | The blend is this frame's light alone where the previous frame has no data for the sink, as for an opaque pixel's [reflection](/docs/reference/rendering/visibility/indirect-light#reflections), where the previous position lies outside the screen, or where no traced block of the previous frame lies under it. |
+
+## Translucent materials
+
+A material whose graph sets the BEMX
+[`translucency`](/docs/reference/bemx#surface) input is translucent, whatever
+value the input computes. Its evaluation shader lights the surface from both
+sides. No other material's shader holds that code: in `pipelines` mode each
+material has its own shader, and in `uber` mode translucent materials have a
+shader of their own in each phase.
+
+The far side of a surface is the side its shading normal points away from. A
+double-sided surface's normal points to the viewer's side.
+
+| Light | On a translucent surface |
+| --- | --- |
+| A light on the near side | Lights the surface as it does any other. |
+| A light on the far side | Adds diffuse light and no specular light. The diffuse light is the near side's, with `translucency` in place of the base color and the angle the light makes with the far side in place of the angle with the near side. |
+| Shadows | A light on the far side is shadowed by what lies between it and the surface, as a light on the near side is. The surface doesn't shadow itself. |
+| Environment | The surface adds the environment's irradiance on its far side, weighted as indirect diffuse light is, with `translucency` in place of the base color, whichever source lights the near side. |
+| Other indirect diffuse light | Screen-space and ray-traced indirect light and lightmaps light the near side only. |
+| Ray tracing | Rays that hit the surface read no `translucency`. |
+
+A graph that sets BEMX `thickness` is translucent with a `translucency`, in each
+channel, of `base_color` times the share of light that crosses the thickness
+`t` under that channel's [scattering profile](#subsurface-scattering):
+`¼·e^(−t/d) + ¾·e^(−t/(3d))`.
+
+## Subsurface scattering
+
+A material whose graph sets BEMX
+[`subsurface_radius`](/docs/reference/bemx#surface) is a subsurface material
+when `render.subsurface.enabled` was `true` at startup. Otherwise, and in the
+transparent phase, it shades as if it didn't scatter.
+
+Light spreads under the surface along Christensen and Burley's normalized
+diffusion profile. For a channel with albedo `A`, the `base_color` channel, and
+mean free path `ℓ`, the `subsurface_radius` channel, the light that leaves the
+surface a distance `r` from where it entered is:
+
+| Term | Value |
+| --- | --- |
+| Shape | `s = 1.85 − A + 7·|A − 0.8|³` |
+| Scale | `d = ℓ / s` |
+| Profile | `R(r) = (e^(−r/d) + e^(−r/(3d))) / (8π·d·r)`, which integrates to one over the plane |
+
+| Rule | Value |
+| --- | --- |
+| Scattered light | The diffuse light the surface receives: indirect, environment, and direct light, and the light crossing a translucent surface. Emission, specular light, reflections, and transmission don't scatter. |
+| Color | The scattered light is weighted by the square root of `base_color` where it enters and again where it leaves, so each pixel's diffuse light is `√A` times the profile-weighted average of `√A` times the light received around it. |
+| Neighbors | Light spreads between pixels of subsurface materials only. Pixels of other materials, and the background, neither give nor take scattered light. |
+| Distance | `r` is the distance in view space between the two surface points, depth included, so light crosses a step in depth only as far as the profile allows. |
+| Samples | The pass reads 32 points around each pixel. While the sink is [jittered](/docs/reference/rendering#jitter), each pixel turns the pattern by 2π times the first channel of the [blue noise](/docs/reference/rendering#blue-noise); otherwise the pattern is the same every frame. The pattern spreads them where the profile of the channel with the largest `d` is largest, out to the radius that holds 99.7 % of its light. |
+| Radius of zero | A pixel whose largest `d` covers less than one pixel keeps its own diffuse light. |
+| Normalization | Each pixel's result is divided by the sum of its samples' weights, so a surface lit evenly keeps its brightness. |
+| Ray tracing | Rays that hit the surface read no `subsurface_radius`; GI shades the surface as if it didn't scatter. |
+
+## Rust API
+
+- [`rendering::pipelines::visibility`](/docs/api/latest/byte_engine/rendering/pipelines/visibility)

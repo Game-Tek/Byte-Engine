@@ -77,6 +77,7 @@ already exists keeps its properties until an edit changes them.
 | Clip | Boolean | True | |
 | Hit testable | Boolean | False | Turn it on for a container that takes pointer input, such as a button, a drag source, or a drop target. Pointer input passes through a container that's off to whatever is under it. Children keep their own policy. |
 | Focusable | Boolean | False | Turn it on for a container a directional move can focus, such as a menu tile or a button. A layer with a placed focusable container keeps a focused element; see [Kept focus](#kept-focus). It doesn't affect requests or hits. Children keep their own policy. See [Directional moves](#directional-moves). |
+| Draggable | Boolean | False | Turn it on for a container a press can drag, such as a slider's thumb, a card a player moves, or a canvas that pans. A press on any other surface never becomes a drag, so it stays a click wherever the pointer moves. It doesn't affect hits. Children keep their own policy. See [Press, click, and drag](#press-click-and-drag). |
 | Focus on hover | Boolean | False | Turn it on for a container that takes focus when the pointer moves over it, such as a menu tile that a mouse and a gamepad both drive. See [Focus on hover](#focus-on-hover). Children keep their own policy. |
 | Padding | Layout units across and down | 0 and 0 | Room inside the edges before the flow children: the first number on the left and right, the second on the top and bottom. Negative counts as 0. See [Padding](#padding). |
 | Flow | A flow function | Grid | See [Flows](#flows). |
@@ -663,7 +664,7 @@ the gesture was a click or a drag, as a DOM `click` follows `pointerdown` and
 | Rule | Value |
 | --- | --- |
 | Capture | One at a time. |
-| Activation | Once the pointer has moved 6 layout units from the press point. A gesture stays active if it returns, so it never actuates. |
+| Activation | Only when the held source is draggable, once the pointer has moved 6 layout units from the press point. A gesture stays active if it returns, so it never actuates. A gesture on any other source never activates: wherever the pointer moves, its release actuates the source when it lands on it, and yields no drop. |
 | Clicks per evaluation | Each press and release pair actuates once, however many arrive between two evaluations. They route with hover and scrolls, after layout. |
 
 ## Pressed state
@@ -676,7 +677,7 @@ component last knew.
 
 | Rule | Value |
 | --- | --- |
-| Pointer | The held source is pressed while its gesture isn't active and the pointer hits it in the last evaluated frame. It lets go while the pointer is off it, and is pressed again when the pointer comes back. |
+| Pointer | The held source is pressed while its gesture isn't active and the pointer hits it in the last evaluated frame. It lets go while the pointer is off it, and is pressed again when the pointer comes back. Only a draggable source's gesture activates, so any other source stays pressed as far as the pointer moves over it. |
 | Enter | The accept target is pressed while it's the element keys reach; see [Accept](#accept). |
 | Elements | At most two at once: one by the pointer and one by Enter. Both may be the same element. |
 | Updates | Once per evaluation, after kept focus applies. A press that begins and ends between two evaluations never shows as pressed, and only actuates. |

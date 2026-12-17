@@ -336,6 +336,9 @@ pub struct Container {
 	/// Whether a directional focus move can choose the container; see [`crate::ui::Engine::move_focus`]. It changes
 	/// neither layout nor drawing, so it stays out of [`ContainerProperties`].
 	pub(crate) focusable: bool,
+	/// Whether a press on the container can become a drag; see [`crate::ui::Engine::pointer_pressed`]. Like
+	/// `focusable`, it changes neither layout nor drawing.
+	pub(crate) draggable: bool,
 	/// The room kept inside the left and right edges, then inside the top and bottom ones, before the flow children.
 	pub padding: Size,
 	/// Set through the container properties' `flow`, which also counts the write in `flow_writes`.
@@ -421,6 +424,7 @@ impl Default for Container {
 			clip: true,
 			hit_testable: false,
 			focusable: false,
+			draggable: false,
 			padding: Size::new(0, 0),
 			flow: utils::InlineCopyFn::<FlowInput, FlowOutput>::new(flow::grid),
 			flow_writes: 0,

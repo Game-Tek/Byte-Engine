@@ -8,7 +8,7 @@ pub(super) fn drag_observer() -> Engine<Vec<Option<DragCapture>>> {
 	engine.mount(async move |ctx| {
 		let mut root = ctx.element("root").container(|c| c).await;
 		root.element("source")
-			.container(|c| c.absolute_position(0, 0).size(20.into()).hit_testable(true))
+			.container(|c| c.absolute_position(0, 0).size(20.into()).hit_testable(true).draggable(true))
 			.await;
 		loop {
 			let drag = ctx.drag().await;
@@ -68,8 +68,8 @@ pub(super) fn cancel_restores_the_source_and_discards_queued_input() {
 	assert_eq!(observed[3], None);
 }
 
-/// Mounts two 40 by 40 buttons side by side, `left` at x 0 and `right` at x 44, inside a `bar` component, and
-/// counts each one's clicks.
+/// Mounts two 40 by 40 buttons side by side, `left` at x 0, which can be dragged, and `right` at x 44, which can't,
+/// inside a `bar` component, and counts each one's clicks.
 pub(super) fn click_counter() -> Engine<[u32; 2]> {
 	let mut engine = Engine::with_context([0u32; 2]);
 	engine.mount(async move |ctx| {
@@ -77,7 +77,7 @@ pub(super) fn click_counter() -> Engine<[u32; 2]> {
 			.component(async move |ctx| {
 				let mut left = ctx
 					.element("left")
-					.container(|c| c.absolute_position(0, 0).size(40.into()).hit_testable(true))
+					.container(|c| c.absolute_position(0, 0).size(40.into()).hit_testable(true).draggable(true))
 					.await;
 				let mut right = ctx
 					.element("right")
@@ -277,6 +277,8 @@ pub(super) fn texts_measure_to_their_wrap_width_and_text_scale() {
 	);
 }
 
+/// A release actuates the pressed surface when it lands there: for a draggable surface only short of a drag, and for
+/// any other surface however far the pointer moved.
 #[test]
 pub(super) fn a_release_actuates_the_pressed_surface_only_when_it_lands_there_short_of_a_drag() {
 	let frame_allocator = bumpalo::Bump::new();
@@ -301,6 +303,21 @@ pub(super) fn a_release_actuates_the_pressed_surface_only_when_it_lands_there_sh
 	assert!(engine.pointer_released(left).is_some(), "the returning gesture drops");
 	engine.evaluate(Size::new(128, 128), &frame_allocator);
 	assert_eq!(*engine.ctx(), [2, 0]);
+
+	// A press on a surface that can't be dragged stays a click past the threshold, and away from it and back.
+	engine.pointer_pressed(window(50.0, 5.0));
+	assert!(engine.pointer_moved(window(50.0, 35.0)));
+	assert!(engine.pointer_released(window(50.0, 35.0)).is_none(), "a click drops nothing");
+	engine.pointer_pressed(window(50.0, 5.0));
+	engine.pointer_moved(window(100.0, 100.0));
+	engine.pointer_released(window(60.0, 20.0));
+	engine.evaluate(Size::new(128, 128), &frame_allocator);
+	assert_eq!(*engine.ctx(), [2, 2]);
+	// One released elsewhere clicks nothing.
+	engine.pointer_pressed(window(50.0, 5.0));
+	engine.pointer_released(window(20.0, 20.0));
+	engine.evaluate(Size::new(128, 128), &frame_allocator);
+	assert_eq!(*engine.ctx(), [2, 2]);
 
 	// A press on empty space is left to the host.
 	assert!(!engine.pointer_pressed(window(100.0, 100.0)));
@@ -362,7 +379,7 @@ pub(super) fn drag_board() -> Engine<DragLog> {
 			.await;
 		let mut source = root
 			.element("source")
-			.container(|c| c.absolute_position(0, 0).size(20.into()).hit_testable(true))
+			.container(|c| c.absolute_position(0, 0).size(20.into()).hit_testable(true).draggable(true))
 			.await;
 		let ids = (target.id(), inner.id(), source.id());
 		ctx.with(|log| log.ids = Some(ids)).await;
@@ -478,7 +495,7 @@ pub(super) fn drag_motion_reaches_the_source_once_per_evaluation_in_its_parents_
 			.await;
 		let mut source = layer
 			.element("source")
-			.container(|c| c.absolute_position(0, 0).size(10.into()).hit_testable(true))
+			.container(|c| c.absolute_position(0, 0).size(10.into()).hit_testable(true).draggable(true))
 			.await;
 		loop {
 			let event = source.on(Events::Dragged).await;

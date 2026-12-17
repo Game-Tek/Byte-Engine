@@ -482,12 +482,14 @@ pub(super) fn enter_actuates_the_element_focused_from_press_to_release() {
 	assert_eq!(evaluate(&mut engine), ["left", "right"]);
 }
 
-/// Mounts a focusable, hit-testable 60 by 60 container named `name` at `x` under `parent`, which appends `marks.0` to
-/// the context each time it's pressed and `marks.1` each time it lets go.
+/// Mounts a focusable, hit-testable 60 by 60 container named `name` at `x` under `parent`, which a press can drag when
+/// `draggable` is on, and which appends `marks.0` to the context each time it's pressed and `marks.1` each time it
+/// lets go.
 async fn pressed_tile(
 	parent: &mut EvaluationContext<Vec<&'static str>>,
 	name: &'static str,
 	x: u32,
+	draggable: bool,
 	marks: (&'static str, &'static str),
 ) {
 	parent
@@ -495,7 +497,13 @@ async fn pressed_tile(
 		.component(async move |ctx| {
 			let tile = ctx
 				.element("tile")
-				.container(|c| c.absolute_position(x, 0).size(60.into()).hit_testable(true).focusable(true))
+				.container(|c| {
+					c.absolute_position(x, 0)
+						.size(60.into())
+						.hit_testable(true)
+						.focusable(true)
+						.draggable(draggable)
+				})
 				.await;
 			let mut pressed = false;
 			loop {
@@ -516,8 +524,8 @@ pub(super) fn an_element_is_pressed_while_a_release_would_actuate_it() {
 	let mut engine = Engine::with_context(Vec::<&'static str>::new());
 	engine.mount(async move |ctx| {
 		let mut frame = ctx.element("frame").container(|c| c).await;
-		pressed_tile(&mut frame, "left", 0, ("left+", "left-")).await;
-		pressed_tile(&mut frame, "right", 64, ("right+", "right-")).await;
+		pressed_tile(&mut frame, "left", 0, true, ("left+", "left-")).await;
+		pressed_tile(&mut frame, "right", 64, false, ("right+", "right-")).await;
 	});
 	let step = |engine: &mut Engine<Vec<&'static str>>| {
 		let _ = engine.evaluate(Size::new(128, 128), &frame_allocator);
@@ -554,7 +562,7 @@ pub(super) fn an_element_is_pressed_while_a_release_would_actuate_it() {
 	engine.pointer_released(window(57.0, 30.0));
 	assert_eq!(step(&mut engine), ["left-"]);
 
-	// A drag lets go for good, even over the tile.
+	// A drag of a draggable tile lets go for good, even over the tile.
 	engine.pointer_pressed(window(30.0, 30.0));
 	assert_eq!(step(&mut engine), ["left+"]);
 	engine.pointer_moved(window(30.0, 50.0));
@@ -562,6 +570,14 @@ pub(super) fn an_element_is_pressed_while_a_release_would_actuate_it() {
 	engine.pointer_moved(window(30.0, 30.0));
 	assert!(step(&mut engine).is_empty());
 	engine.pointer_released(window(30.0, 30.0));
+
+	// A tile that can't be dragged stays pressed however far the pointer moves over it.
+	engine.pointer_pressed(window(90.0, 5.0));
+	assert_eq!(step(&mut engine), ["right+"]);
+	engine.pointer_moved(window(90.0, 55.0));
+	assert!(step(&mut engine).is_empty());
+	engine.pointer_released(window(90.0, 55.0));
+	assert_eq!(step(&mut engine), ["right-"]);
 
 	// A press and release between two evaluations never shows as pressed.
 	engine.pointer_pressed(window(90.0, 30.0));

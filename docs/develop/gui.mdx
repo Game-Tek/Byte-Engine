@@ -411,8 +411,13 @@ Pointer input reaches the engine through one path: `Engine::pointer_moved`,
 `Engine::pointer_pressed`, `Engine::pointer_released`, and `Engine::cancel`, in
 `ui/layout/engine.rs`. Every press that hits a surface is held by `Drag` in
 `ui/drag.rs`, and the release decides what the press was, as a DOM `click`
-follows `pointerdown` and `pointerup` on one element. A release short of the
-drag threshold, over the held source, is a click, and a release past it drops the source. Hosts
+follows `pointerdown` and `pointerup` on one element. Only a source with the
+`draggable` flag can activate a drag: `Engine::pointer_pressed` reads the flag
+from the tree, like `focusable`, and `Drag` latches activation only for it. A
+release over any other held source is a click however far the pointer moved, so
+a hand's tremor never swallows a button press. A draggable source's release
+short of the drag threshold, over it, is a click, and a release past it drops
+the source. Hosts
 feed one position action bound with `dragged_by`, so a click and a drag can't
 disagree about where the press landed.
 
@@ -431,6 +436,8 @@ publishes to `Runtime::geometry`. It walks no tree and allocates nothing.
 ### Rules a change must keep
 
 - A press hit-tests the last evaluated frame and never waits for layout.
+- Only a draggable source's gesture activates; any other release over the held
+  source clicks.
 - A gesture that crossed the drag threshold never actuates, even when it returns.
 - A click routes with hover and scrolls, after layout, never from the release.
 - An id is a pure function of its key path, so `Engine::find` agrees with the

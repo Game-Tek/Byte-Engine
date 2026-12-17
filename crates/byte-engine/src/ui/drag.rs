@@ -22,6 +22,8 @@ pub(super) struct Drag {
 #[derive(Clone, Copy)]
 struct Held {
 	capture: DragCapture,
+	/// Whether the source can be dragged; a gesture on any other source never activates and stays a click.
+	draggable: bool,
 	/// The captured position the source was last told about through [`super::Events::Dragged`].
 	reported: Option<UiPoint>,
 }
@@ -69,8 +71,9 @@ impl Drag {
 		}
 	}
 
-	/// Captures a source until release or cancellation; a held gesture refuses another.
-	pub(super) fn press(&mut self, source: Id, position: UiPoint) -> bool {
+	/// Captures a source until release or cancellation; a held gesture refuses another. Only a `draggable` source's
+	/// gesture can activate.
+	pub(super) fn press(&mut self, source: Id, position: UiPoint, draggable: bool) -> bool {
 		if self.held.is_some() {
 			return false;
 		}
@@ -82,6 +85,7 @@ impl Drag {
 				dragging: false,
 				over: None,
 			},
+			draggable,
 			reported: None,
 		});
 		true
@@ -113,14 +117,15 @@ impl Drag {
 	///
 	/// Once activated, a drag stays active even if it returns to its press position.
 	pub(super) fn move_to(&mut self, position: UiPoint) -> bool {
-		let Some(capture) = self.held.as_mut().map(|held| &mut held.capture) else {
+		let Some(held) = self.held.as_mut() else {
 			return false;
 		};
+		let capture = &mut held.capture;
 		capture.position = position;
 		let x = position.x - capture.origin.x;
 		let y = position.y - capture.origin.y;
 		// Latch activation so returning over the source does not turn a drag into a click.
-		capture.dragging |= x * x + y * y >= self.threshold_squared;
+		capture.dragging |= held.draggable && x * x + y * y >= self.threshold_squared;
 		true
 	}
 

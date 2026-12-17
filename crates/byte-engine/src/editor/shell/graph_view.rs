@@ -151,6 +151,8 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 		})
 		.await;
 	let mut canvas = base(&mut root).await;
+	// A press on the canvas pans the graph, so it must turn into a drag.
+	canvas.update_container(|c| c.draggable(true)).await;
 	let (title, id) = ctx
 		.with(|shell: &mut Shell| {
 			let graph = shell
@@ -807,6 +809,7 @@ async fn wire_handle(ctx: &mut EvaluationContext<Shell>, grip: PendingWire, half
 				.height(SOCKET.into())
 				.clip(false)
 				.hit_testable(true)
+				.draggable(true)
 				.style([solid(hex(0x000000, 0.0))])
 		})
 		.await;

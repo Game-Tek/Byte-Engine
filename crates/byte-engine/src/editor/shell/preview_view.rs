@@ -31,6 +31,8 @@ async fn picture(ctx: &mut EvaluationContext<Shell>) {
 				.height(height.into())
 				.flow(flow::center)
 				.hit_testable(true)
+				// A press orbits the preview, so it must turn into a drag.
+				.draggable(true)
 		})
 		.await;
 	// The renderer names the preview's image once it made it.

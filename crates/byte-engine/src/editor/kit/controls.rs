@@ -164,7 +164,7 @@ impl<C: 'static> StepSlider<C> {
 		let width = Self::width(count);
 		// The slider takes presses, so a drag on it never reaches what's behind it.
 		let mut pill = panel(parent, key, 0.85, move |c| {
-			setup(c.width(width.into()).height(HEIGHT.into()).clip(true))
+			setup(c.width(width.into()).height(HEIGHT.into()).clip(true).draggable(true))
 		})
 		.await;
 		let (first, last) = (stop_x(0), stop_x(count - 1));

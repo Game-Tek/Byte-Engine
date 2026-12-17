@@ -1360,6 +1360,7 @@ mod board {
 						.corner_radius(8.0)
 						.transform(placed_at(CARD_INSET, 0.0))
 						.hit_testable(true)
+						.draggable(true)
 						.style(panel(0.16, 0.18, 0.22))
 				})
 				.await;

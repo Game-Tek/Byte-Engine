@@ -254,6 +254,16 @@ impl Properties<'_, Container> {
 		self
 	}
 
+	/// Selects whether a press on this container can become a drag, such as a slider's thumb, a card a player moves,
+	/// or a canvas that pans. Containers start with it off, so a press on a button stays a click however far the
+	/// pointer moves over it. Children keep their own policy. Next, await [`crate::ui::Events::Dragged`] for the
+	/// motion and [`crate::ui::Events::DragEnded`] for the end. See
+	/// [Press, click, and drag](/docs/reference/gui#press-click-and-drag).
+	pub fn draggable(self, enabled: bool) -> Self {
+		self.target.draggable = enabled;
+		self
+	}
+
 	/// Shows `pointer` while the pointer is over this container or a descendant that sets none, or while the container
 	/// is held, such as a two-headed arrow over a splitter that stays while it is dragged. `None` takes the parent's
 	/// shape again. The host sends the shape to the window; see [`crate::ui::Engine::take_pointer_change`].

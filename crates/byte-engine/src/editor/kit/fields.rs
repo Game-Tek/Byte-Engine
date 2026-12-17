@@ -51,6 +51,8 @@ impl<C: 'static> Field<C> {
 					.padding(8.0, 0.0)
 					.flow(flow::centered_row_with_gap(6))
 					.hit_testable(true)
+					// A press scrubs the value sideways, so it must turn into a drag.
+					.draggable(true)
 					.pointer(Pointer::Text)
 					.style(theme::field(framed, false));
 				setup(c)

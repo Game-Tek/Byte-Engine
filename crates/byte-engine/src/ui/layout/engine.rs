@@ -1523,7 +1523,9 @@ impl<C: 'static> Engine<C> {
 
 	/// Presses the pointer at normalized window coordinates, and holds the surface it lands on until the release.
 	///
-	/// The surface comes from the last evaluated frame and receives [`Events::Grabbed`]. Returns `false` when the UI
+	/// The surface comes from the last evaluated frame and receives [`Events::Grabbed`]. Only a surface with
+	/// [`Properties::draggable`](crate::ui::Properties::draggable) on can turn the press into a drag;
+	/// on any other, the press stays a click however far the pointer moves. Returns `false` when the UI
 	/// didn't take the press: it hit nothing, no frame was evaluated yet, or another source is held; give such a press
 	/// to what's behind the UI. Either way, the press takes focus from the layer it landed in; see
 	/// [Focus](/docs/reference/gui#focus). Next, forward motion through [`Self::pointer_moved`] and the release
@@ -1537,8 +1539,9 @@ impl<C: 'static> Engine<C> {
 		let (Some(source), Some(point)) = (source, self.layout_point(position)) else {
 			return false;
 		};
+		let draggable = self.core.tree.is_draggable(source);
 		let runtime = &mut self.core.runtime;
-		if !runtime.drag.press(source, point) {
+		if !runtime.drag.press(source, point, draggable) {
 			return false;
 		}
 		runtime.push_event(bare_event(source, Events::Grabbed));

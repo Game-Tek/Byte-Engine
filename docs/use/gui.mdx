@@ -1049,9 +1049,10 @@ match phase {
 `Engine::pointer_pressed` holds the surface under the pointer until the release
 and returns whether it found one, so a press on empty space can go to the game
 instead. The release decides what the press was: a release on the pressed
-surface, before the pointer traveled the drag threshold, is a click, which the
-surface hears as `Events::Actuated`. A press that traveled the threshold is a
-drag, and never clicks, even when it comes back.
+surface is a click, which the surface hears as `Events::Actuated`, however far
+the pointer moved. Only a surface with `draggable(true)` can be dragged: a
+press on it that travels the drag threshold is a drag, and never clicks, even
+when it comes back.
 
 Capture the gesture in your UI's sink before gameplay processes the same
 input, and continue forwarding motion and release outside the source.
@@ -1083,8 +1084,11 @@ geometry.
 ## Drag a UI item onto an application target
 
 Forward the pointer as [Send the pointer to the interface](#send-the-pointer-to-the-interface)
-shows. A press that travels past the drag threshold drags the surface it
-pressed, and `Engine::pointer_released` returns the drop.
+shows, and turn on `draggable(true)` beside `hit_testable(true)` on the surface
+to drag. A press on it that travels past the drag threshold drags it, and
+`Engine::pointer_released` returns the drop. A press on a surface without
+`draggable` stays a click, so buttons don't need to be told apart from drag
+sources.
 
 The grabbed surface receives the gesture as events, so it can react on its own.
 It gets `Events::Grabbed` on press. Once the pointer travels past the drag
@@ -1194,7 +1198,7 @@ use byte_engine::rendering::Pointer;
 
 let splitter = ctx
     .element("splitter")
-    .container(|c| c.width(4.into()).hit_testable(true).pointer(Pointer::ResizeColumn))
+    .container(|c| c.width(4.into()).hit_testable(true).draggable(true).pointer(Pointer::ResizeColumn))
     .await;
 ```
 

@@ -505,6 +505,13 @@ impl RetainedTree {
 		)
 	}
 
+	/// Reports whether `id` is a container a press can drag now, read from the tree like [`Self::is_focusable`].
+	pub(super) fn is_draggable(&self, id: Id) -> bool {
+		self.element_indices.get(&id).is_some_and(
+			|&index| matches!(&self.elements[index].primitive, Primitives::Container(container) if container.draggable),
+		)
+	}
+
 	/// Returns the nearest hit-testable visual ancestor of `id`, such as the well around a text field: the surface a
 	/// press on the element's surroundings lands on, which keeps the element's focus.
 	pub(super) fn holder_of(&self, id: Id) -> Option<Id> {

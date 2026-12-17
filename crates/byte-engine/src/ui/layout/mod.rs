@@ -493,14 +493,8 @@ impl Measure<'_, '_> {
 		if fills == [0, 0] {
 			return [None; 2];
 		}
-		// The flow's main axes are the ones it moves its cursor along past a unit child.
-		let past = container.flow.call(FlowInput::new(
-			inner,
-			Offset::new(0.0, 0.0),
-			Size::new(1.0, 1.0),
-			Offset::new(0.5, 0.5),
-		));
-		let main = [past.next_cursor().x() != 0.0, past.next_cursor().y() != 0.0];
+		let past = crate::ui::flow::probe(&container.flow, inner);
+		let main = [past.x() != 0.0, past.y() != 0.0];
 		let filled = [main[0] && fills[0] > 0, main[1] && fills[1] > 0];
 		if filled == [false, false] {
 			return [None; 2];

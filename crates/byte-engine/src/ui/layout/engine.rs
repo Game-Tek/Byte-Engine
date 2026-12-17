@@ -38,6 +38,11 @@ pub struct Engine<C = ()> {
 	/// Each layer's last placed focused element, its box center, and whether it was a focusable container, which
 	/// kept focus hands over from; see [Kept focus](/docs/reference/gui#kept-focus).
 	focus_memory: Vec<FocusMemory>,
+	/// Each layer's focused element as the last reveal saw it, so only focus that's new scrolls into view. See
+	/// [Reveal](/docs/reference/gui#reveal).
+	revealed: Vec<runtime::Focus>,
+	/// The boxes of the element keys reach after the last evaluation, so a focus box change wakes its waits.
+	focus_box: Option<ElementGeometry>,
 	/// Reused by kept focus to list the layers that have a placed focusable container.
 	focus_layers: Vec<Option<Id>>,
 	/// Reused by directional moves for their breadth-first walks.
@@ -259,6 +264,8 @@ impl<C: 'static> Engine<C> {
 			text_edits: VecDeque::new(),
 			focus_moves: VecDeque::new(),
 			focus_memory: Vec::new(),
+			revealed: Vec::new(),
+			focus_box: None,
 			focus_layers: Vec::new(),
 			focus_walk: VecDeque::new(),
 			accepts: VecDeque::new(),
@@ -332,6 +339,7 @@ impl<C: 'static> Engine<C> {
 			|| runtime.needs_tick()
 			|| self.placement_motion.moving()
 			|| runtime.scroll.moving()
+			|| runtime.focus != self.revealed
 			|| (self.core.written && runtime.has_readers()) {
 			return Some(std::time::Instant::now());
 		}
@@ -430,7 +438,9 @@ impl<C: 'static> Engine<C> {
 		self.route_accepts();
 		self.route_focused_input();
 		self.keep_focus();
+		self.reveal_focus();
 		self.update_pressed();
+		self.follow_focus_box();
 
 		poll_ready_tasks(&mut self.core);
 		let retained = self
@@ -932,6 +942,34 @@ impl<C: 'static> Engine<C> {
 			if let Some(chosen) = chosen {
 				runtime.request_focus(chosen, layer);
 			}
+		}
+	}
+
+	/// Scrolls each layer's newly focused element into view, in the containers with a scroll that hold it. See
+	/// [Reveal](/docs/reference/gui#reveal).
+	fn reveal_focus(&mut self) {
+		let runtime = &mut self.core.runtime;
+		if runtime.focus == self.revealed {
+			return;
+		}
+		let layout = scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+		for focus in &runtime.focus {
+			if !self.revealed.contains(focus) {
+				runtime.scroll.reveal(&self.core.tree, &layout, focus.element);
+			}
+		}
+		self.revealed.clear();
+		self.revealed.extend_from_slice(&runtime.focus);
+	}
+
+	/// Wakes focus box waits when the boxes of the element keys reach changed since the last evaluation. See
+	/// [Focus](/docs/reference/gui#focus).
+	fn follow_focus_box(&mut self) {
+		let runtime = &mut self.core.runtime;
+		let focus_box = runtime.focus_box();
+		if focus_box != self.focus_box {
+			self.focus_box = focus_box;
+			runtime.wake_state_waits();
 		}
 	}
 
@@ -1850,16 +1888,72 @@ fn tree_move(
 			None => &mut (0..tree.elements.len()).filter(|&index| tree.parent(index).is_none()),
 		};
 		if let Some(from) = boxed(branch) {
-			// Each child's entry needs a walk of its own, so this stays linear in the subtrees a level holds.
-			let children = level
-				.filter(|&child| child != branch)
-				.filter_map(|child| Some((entry(tree, placed, layer, child, (direction, origin), walk)?, boxed(child)?)));
-			if let Some(chosen) = navigation::nearest(direction, from, children) {
-				return Some(chosen);
+			let sequence = parent.and_then(|parent| sequence_order(tree, placed, parent, direction));
+			let chosen = match (parent, sequence) {
+				(Some(parent), Some((forward, wraps))) => {
+					// A sequence walks its children in order, wherever they're drawn or clipped.
+					let children = &tree.children[parent];
+					let at = children.iter().position(|&child| child == branch)?;
+					let (before, after) = (&children[..at], &children[at + 1..]);
+					let mut walked = |children: &mut dyn Iterator<Item = &usize>| {
+						children
+							.filter(|&&child| crate::ui::layout::in_flow(&tree.elements[child]))
+							.find_map(|&child| entry(tree, placed, layer, child, (direction, origin), walk))
+					};
+					let (ahead, wrapped): (&mut dyn Iterator<Item = &usize>, &mut dyn Iterator<Item = &usize>) = if forward {
+						(&mut after.iter(), &mut before.iter())
+					} else {
+						(&mut before.iter().rev(), &mut after.iter().rev())
+					};
+					walked(ahead).or_else(|| if wraps { walked(wrapped) } else { None })
+				}
+				_ => {
+					// Each child's entry needs a walk of its own, so this stays linear in the subtrees a level holds.
+					let children = level.filter(|&child| child != branch).filter_map(|child| {
+						Some((entry(tree, placed, layer, child, (direction, origin), walk)?, boxed(child)?))
+					});
+					navigation::nearest(direction, from, children)
+				}
+			};
+			if chosen.is_some() {
+				return chosen;
 			}
 		}
 		branch = parent?;
 	}
+}
+
+/// Returns, for a move in `direction` at a level whose parent is the container at `parent`, whether the move walks its
+/// children forward and whether it wraps past the ends, or `None` when that container isn't a sequence along the
+/// move's axis. See [Sequences](/docs/reference/gui#sequences).
+fn sequence_order(
+	tree: &RetainedTree,
+	placed: &utils::hash::HashMap<Id, runtime::Published>,
+	parent: usize,
+	direction: Direction,
+) -> Option<(bool, bool)> {
+	let Primitives::Container(container) = &tree.elements[parent].primitive else {
+		return None;
+	};
+	let size = placed.get(&tree.elements[parent].id)?.extent.size;
+	let inner = Size::new(
+		(size.x() - container.padding.x() * 2.0).max(0.0),
+		(size.y() - container.padding.y() * 2.0).max(0.0),
+	);
+	let cursor = crate::ui::flow::probe(&container.flow, inner);
+	let axis = match (cursor.x() != 0.0, cursor.y() != 0.0) {
+		(true, false) => 0,
+		(false, true) => 1,
+		_ => return None,
+	};
+	let (along, positive) = match direction {
+		Direction::Left => (0, false),
+		Direction::Right => (0, true),
+		Direction::Up => (1, false),
+		Direction::Down => (1, true),
+	};
+	let flow_positive = if axis == 0 { cursor.x() > 0.0 } else { cursor.y() > 0.0 };
+	(along == axis).then_some((positive == flow_positive, container.focus_wraps))
 }
 
 /// Returns the first focusable container in `layer` that a breadth-first walk of the subtree at `root` reaches, `root`

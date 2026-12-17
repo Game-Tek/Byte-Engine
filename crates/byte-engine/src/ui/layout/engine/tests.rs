@@ -23,6 +23,7 @@ mod placement_motion;
 mod pointer_and_drag;
 mod rendering;
 mod scopes;
+mod flow_navigation;
 mod scrolling;
 
 use damage::*;

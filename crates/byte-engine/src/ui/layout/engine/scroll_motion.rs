@@ -21,6 +21,9 @@ use crate::{
 const SNAP_WAIT_MILLISECONDS: f32 = 100.0;
 /// A fling stops once the distance it has left is under this many layout units.
 const FLING_REST: f32 = 0.5;
+/// How far, in layout units, a box may reach past the visible part and still count as shown, so float error in a
+/// layout never makes a snap point fail to show the box it lines up.
+const SHOW_TOLERANCE: f32 = 1e-3;
 
 /// The `ScrollLayout` struct is what scrolling reads from the last layout: each element's place and size, and the
 /// transforms that turn pointer motion into a container's units.
@@ -153,6 +156,61 @@ impl ScrollMotion {
 	/// Asks the container `id` to head to `offset`, which the next step keeps within its range.
 	pub(super) fn scroll_to(&mut self, id: Id, offset: Offset) {
 		self.states.entry(id).or_insert_with(State::new).requested = Some(offset);
+	}
+
+	/// Scrolls each container with a scroll among `target`'s ancestors, innermost first, so `target`'s box from the
+	/// last layout shows, as focus that lands on it asks. See [Reveal](/docs/reference/gui#reveal).
+	pub(super) fn reveal(&mut self, tree: &RetainedTree, layout: &ScrollLayout, target: Id) {
+		let Some(element) = tree
+			.index_of_id(target)
+			.and_then(|index| layout.placement.get(*layout.indices.get(index)?))
+		else {
+			return;
+		};
+		let held = self.gesture.as_ref().map(|gesture| gesture.owner);
+		let length = [element.size.x(), element.size.y()];
+		// How far the containers already revealed, inside the one at hand, move the box.
+		let mut moved = [0.0; 2];
+		for ancestor in tree.ancestors(target).skip(1) {
+			let Some((index, range)) = range_of(tree, layout, ancestor) else {
+				continue;
+			};
+			let container = layout.placement[layout.indices[index]].position;
+			let padding = padding_of(tree, index);
+			let state = self.states.entry(ancestor).or_insert_with(State::new);
+			let position = state.requested.map_or_else(|| state.position(), lanes);
+			// The box's start as an offset into the container's content.
+			let start = [
+				element.position.x() - container.x() - moved[0],
+				element.position.y() - container.y() - moved[1],
+			];
+			let edge = within(
+				&range,
+				[0, 1].map(|axis| nearest_edge(start[axis], length[axis], position[axis], range.dimension[axis], padding[axis])),
+			);
+			let to = if range.scroll.snap {
+				// A snap point that shows the whole box, nearest the edge; otherwise the one that starts the box.
+				let shows = |point: &[f32; 2]| {
+					(0..2).all(|axis| {
+						start[axis] >= point[axis] + padding[axis] - SHOW_TOLERANCE
+							&& start[axis] + length[axis]
+								<= point[axis] + range.dimension[axis] - padding[axis] + SHOW_TOLERANCE
+					})
+				};
+				nearest(snap_points(tree, layout, index, &range).filter(shows), edge).unwrap_or_else(|| {
+					let aligned = [0, 1].map(|axis| start[axis] - padding[axis]);
+					nearest_snap(tree, layout, index, &range, aligned)
+				})
+			} else {
+				edge
+			};
+			// A container a gesture holds stays where the pointer has it.
+			let to = if Some(ancestor) == held { position } else { to };
+			if to != position {
+				state.requested = Some(offset(to));
+			}
+			moved = [0, 1].map(|axis| moved[axis] + to[axis]);
+		}
 	}
 
 	/// Returns the innermost container with a scroll, among `source` and its ancestors, whose scroll is moving, so a
@@ -437,28 +495,68 @@ fn release_state(
 	state.drawn.launch(offset(destination), offset(position), offset(speed.map(|speed| speed * 1000.0)));
 }
 
-/// Returns the snap point nearest `to` of the container at `index`: each flow child's offset less the leading padding,
-/// kept within the range. A container with no placed flow children snaps to `to` kept within the range.
+/// Returns the snap point nearest `to` of the container at `index`. A container with no placed flow children snaps
+/// to `to` kept within the range.
 fn nearest_snap(tree: &RetainedTree, layout: &ScrollLayout, index: usize, range: &Range, to: [f32; 2]) -> [f32; 2] {
-	let within = |point: [f32; 2]| [0, 1].map(|axis| point[axis].clamp(0.0, range.end[axis]));
+	nearest(snap_points(tree, layout, index, range), to).unwrap_or_else(|| within(range, to))
+}
+
+/// Returns the snap points of the container at `index`: each placed flow child's offset less the leading padding, kept
+/// within the range.
+fn snap_points<'a>(
+	tree: &'a RetainedTree,
+	layout: &'a ScrollLayout,
+	index: usize,
+	range: &'a Range,
+) -> impl Iterator<Item = [f32; 2]> + 'a {
 	let owner = layout.placement[layout.indices[index]].position;
-	let padding = match &tree.elements[index].primitive {
-		Primitives::Container(container) => [container.padding.x(), container.padding.y()],
-		_ => [0.0; 2],
-	};
-	let distance = |point: [f32; 2]| (0..2).map(|axis| (point[axis] - to[axis]).powi(2)).sum::<f32>();
+	let padding = padding_of(tree, index);
 	tree.children[index]
 		.iter()
 		.filter(|&&child| crate::ui::layout::in_flow(&tree.elements[child]))
 		.filter_map(|&child| layout.placement.get(*layout.indices.get(child)?))
-		.map(|child| {
-			within([
-				child.position.x() - owner.x() - padding[0],
-				child.position.y() - owner.y() - padding[1],
-			])
+		.map(move |child| {
+			within(
+				range,
+				[
+					child.position.x() - owner.x() - padding[0],
+					child.position.y() - owner.y() - padding[1],
+				],
+			)
 		})
-		.min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
-		.unwrap_or_else(|| within(to))
+}
+
+/// Returns the point of `points` nearest `to`; of two that tie, the first.
+fn nearest(points: impl Iterator<Item = [f32; 2]>, to: [f32; 2]) -> Option<[f32; 2]> {
+	let distance = |point: &[f32; 2]| (0..2).map(|axis| (point[axis] - to[axis]).powi(2)).sum::<f32>();
+	points.min_by(|a, b| distance(a).total_cmp(&distance(b)))
+}
+
+/// Keeps `point` within the range.
+fn within(range: &Range, point: [f32; 2]) -> [f32; 2] {
+	[0, 1].map(|axis| point[axis].clamp(0.0, range.end[axis]))
+}
+
+/// The padding of the container at `index` on each axis, which it keeps on both sides.
+fn padding_of(tree: &RetainedTree, index: usize) -> [f32; 2] {
+	match &tree.elements[index].primitive {
+		Primitives::Container(container) => [container.padding.x(), container.padding.y()],
+		_ => [0.0; 2],
+	}
+}
+
+/// Returns the position that shows a box starting at `start` and `length` long, on one axis of a container `dimension`
+/// long with `padding` on each side, scrolled to `position`: the position it has when the box shows, and otherwise
+/// the one that lines the box up with the nearer edge of the visible part, or with its start when the box is longer.
+fn nearest_edge(start: f32, length: f32, position: f32, dimension: f32, padding: f32) -> f32 {
+	let (low, high) = (position + padding, position + dimension - padding);
+	if start < low || length > high - low {
+		start - padding
+	} else if start + length > high {
+		start + length + padding - dimension
+	} else {
+		position
+	}
 }
 
 /// Returns the tree index of the scrolling container `id` and what the last layout says about it, or `None` when it

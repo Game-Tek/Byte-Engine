@@ -626,6 +626,15 @@ its first tile in line with the source. Every child needs its own walk, so a mov
 subtrees of the levels it climbs; the walks share one queue, `focus_walk`, so a
 move allocates nothing once the queue has grown.
 
+A level whose parent's flow has exactly one main axis is a sequence, and a move
+along that axis walks the parent's children in tree order instead of comparing
+boxes (`sequence_order`). The main axis comes from `flow::probe`, the same probe
+`Measure::fill_shares` uses, so fill and focus agree on what a row is. Order, not
+geometry, is the point: a clipped card, a card scrolled out of view, and a card
+still gliding to its place under a placement spring are all the next one. The
+container's `focus_wraps` flag, like `focusable`, changes neither layout nor
+drawing and stays out of `ContainerProperties`.
+
 `Engine::keep_focus` runs last, after keys route, so input queued this
 evaluation still reaches the element it was meant for. It releases focused
 elements the layout didn't place, then gives each layer that has a placed
@@ -644,6 +653,21 @@ if it's still focused. Accept reuses the click's event, so components wait on
 one event for the pointer, the keyboard, and the gamepad. The engine knows no
 gamepad buttons: the host maps its accept control to Enter, which keeps the
 engine's input surface to keys, the pointer, and moves.
+
+`Engine::reveal_focus` runs right after `keep_focus`. It compares
+`Runtime::focus` with `Engine::revealed`, the focus the last reveal saw, and for
+each layer's newly focused element calls `ScrollMotion::reveal`, which sets a
+scroll-to request on each scrolling ancestor, innermost first. The request
+applies in the next frame's scroll step, so a reveal moves like `scroll_to`: the
+drawn content springs, and a fling stops. Comparing against the last revealed
+focus, rather than hooking each way focus changes, covers requests, moves, and
+kept focus at once; `Engine::next_tick` asks for a frame while the two differ,
+so a request applied after the reveal still scrolls in the next evaluation.
+
+`Engine::follow_focus_box` runs at the end of the focus phase and wakes the
+state waits when the boxes of the element keys reach changed. A
+`FocusBoxChangeFuture` shares `UiTask::state_wait`, so a focus ring costs one
+comparison per evaluation and wakes only when the box moved.
 
 The pressed state is derived, not tracked: `Engine::update_pressed` runs once
 per evaluation after `keep_focus` and publishes two elements to
@@ -672,6 +696,11 @@ signal. That's why the state is a wait and not a pair of events.
   release, once per press however often the key repeats, and moves queued with
   it apply first.
 - An element is pressed exactly while a release would actuate it.
+- A move along a sequence's main axis goes to the next or previous child in
+  tree order that has an entry, whatever its box, and wraps only when the
+  container has focus wraps.
+- Focus that lands inside a container with a scroll ends with the element's
+  logical box in the visible part, unless a gesture holds that container.
 
 The focus tests in `ui/layout/engine/tests/focus.rs`, such as
 `a_press_elsewhere_in_a_layer_takes_its_focus_and_a_press_on_the_holder_keeps_it`
@@ -683,7 +712,9 @@ these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_lin
 `an_element_is_pressed_while_a_release_would_actuate_it` guards the pressed
 state.
 `kept_focus_hands_focus_to_the_nearest_focusable_container` and
-`a_press_keeps_a_focusable_containers_focus` guard kept focus.
+`a_press_keeps_a_focusable_containers_focus` guard kept focus. The tests in
+`ui/layout/engine/tests/flow_navigation.rs` guard sequences, wrapping, reveal,
+and the focus box.
 
 ## Drawing
 

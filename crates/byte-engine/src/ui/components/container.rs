@@ -352,6 +352,10 @@ pub struct Container {
 	/// layout nor drawing until a placement changes, so it stays out of `ContainerProperties`. See
 	/// [Placement motion](/docs/reference/gui#placement-motion).
 	pub(crate) placement: Option<crate::ui::Spring>,
+	/// Whether a directional move past the last child of this sequence comes back at the first, and the other way. It
+	/// changes neither layout nor drawing, so it stays out of `ContainerProperties`. See
+	/// [Sequences](/docs/reference/gui#sequences).
+	pub(crate) focus_wraps: bool,
 	/// How the player and components scroll the flow children, or `None` for content that stays put. A scroll makes
 	/// the container hit testable; see [Scrolling](/docs/reference/gui#scrolling).
 	pub(crate) scroll: Option<crate::ui::Scroll>,
@@ -443,6 +447,7 @@ impl Default for Container {
 			flow_writes: 0,
 			visual_center: None,
 			placement: None,
+			focus_wraps: false,
 			scroll: None,
 			pointer: None,
 		}

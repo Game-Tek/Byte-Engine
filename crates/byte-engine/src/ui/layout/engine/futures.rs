@@ -397,6 +397,20 @@ impl Follows<crate::ui::Values<crate::ui::Offset>, Scrolled> for Runtime {
 	}
 }
 
+/// The `FocusBox` type is the kind a [`FocusBoxChangeFuture`] follows: the boxes of the element keys reach.
+#[doc(hidden)]
+pub enum FocusBox {}
+
+impl Follows<Option<ElementGeometry>, FocusBox> for Runtime {
+	fn current(&self, _: Id) -> Option<Option<ElementGeometry>> {
+		Some(self.focus_box())
+	}
+
+	fn wait(&mut self, task: TaskId, _: Id, _: Option<ElementGeometry>, poll: u64) {
+		self.wait_for_state(task, poll);
+	}
+}
+
 impl Follows<bool, Focused> for Runtime {
 	fn current(&self, target: Id) -> Option<bool> {
 		Some(self.holds_focus(target))
@@ -448,6 +462,12 @@ pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool, Focused>;
 /// Get one from [`Context::press_change`] and await it beside [`ContainerContext::on`] for
 /// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui#pressed-state).
 pub type PressChangeFuture<C = ()> = ChangeFuture<C, bool, Pressed>;
+
+/// The `FocusBoxChangeFuture` type lets a component follow where the element keys reach is, such as a focus ring that
+/// glides from one tile to the next.
+///
+/// Get one from [`Context::focus_box_change`] and await it in a loop. See [Focus](/docs/reference/gui#focus).
+pub type FocusBoxChangeFuture<C = ()> = ChangeFuture<C, Option<ElementGeometry>, FocusBox>;
 
 /// The `ScrollChangeFuture` type lets a component follow a container's scroll, such as a scroll bar that tracks a
 /// list or a header that fades as the content moves under it.

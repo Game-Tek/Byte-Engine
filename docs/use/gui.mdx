@@ -427,6 +427,59 @@ See [Kept focus](/docs/reference/gui#kept-focus) for which tile takes over,
 picks the next container, and [Accept](/docs/reference/gui#accept) for when
 Enter actuates.
 
+### Walk a row of cards and keep the focused one in view
+
+A row or a column is a sequence: left and right in a row, or up and down in a
+column, walk its children in order, even ones the container clips or scrolls
+out of view. To build a carousel a gamepad drives, put the cards in a row that
+scrolls, and the engine scrolls the focused card into view.
+
+1. Give the row a scroll, and turn on `focus_wraps` if the last card should lead
+   back to the first:
+
+   ```rust
+   let mut shelf = ctx
+   	.element("levels")
+   	.container(|c| {
+   		c.width(Sizing::fill())
+   			.height(Sizing::pixels(260))
+   			.clip(true)
+   			.flow(flow::centered_row_with_gap(24))
+   			.scroll(Scroll::x().snap())
+   			.focus_wraps(true)
+   	})
+   	.await;
+   ```
+
+2. Make each card focusable and draw its focused state from `focus_change`.
+   The cards need no scroll code: focus that lands on a card outside the row
+   scrolls the row by as little as shows it, or with `snap()`, to a snap point
+   that shows it.
+
+3. To draw a focus ring that glides from card to card, await
+   `focus_box_change` in a loop and send each box to an animation that moves
+   the ring:
+
+   ```rust
+   let ring_id = ring.id();
+   let glide = ring
+   	.animation(Animation::new(Offset::new(0, 0), Spring::default()), move |frame, values| {
+   		let at = values.current;
+   		frame.update_container(ring_id, |c| c.absolute_position(at.x(), at.y()));
+   	})
+   	.await;
+   let mut known = None;
+   loop {
+   	known = ring.focus_box_change(known).await;
+   	if let Some(focused) = known {
+   		glide.set_target(Offset::new(focused.logical.x(), focused.logical.y())).await;
+   	}
+   }
+   ```
+
+See [Sequences](/docs/reference/gui#sequences) for which containers are
+sequences and [Reveal](/docs/reference/gui#reveal) for where a reveal stops.
+
 ## Show a button sinking as it's pressed
 
 To make a button react the moment a player presses it, before the release

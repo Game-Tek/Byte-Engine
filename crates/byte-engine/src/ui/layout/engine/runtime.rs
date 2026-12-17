@@ -644,6 +644,14 @@ impl Runtime {
 		self.focus.iter().any(|focus| focus.element == target)
 	}
 
+	/// Returns the boxes of the element keys reach, as a geometry read reports them, or `None` when no layer has a
+	/// placed focused element.
+	pub(super) fn focus_box(&self) -> Option<ElementGeometry> {
+		self.focused()
+			.and_then(|id| self.geometry.get(&id))
+			.map(|published| published.geometry)
+	}
+
 	/// Returns the element keys and text input reach: the focused element of the highest-painting layer among the
 	/// elements the last layout placed.
 	pub(super) fn focused(&self) -> Option<Id> {

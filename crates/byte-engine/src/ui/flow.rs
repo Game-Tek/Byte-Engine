@@ -200,6 +200,19 @@ impl FlowOutput {
 	}
 }
 
+/// Returns where `flow` moves its cursor past a 1 by 1 child placed at the cursor's start, in a parent of
+/// `parent_size`. The axes it moves along are the flow's main axes, which [Fill](/docs/reference/gui#fill) shares free
+/// space along and [Sequences](/docs/reference/gui#sequences) walk focus along.
+pub(crate) fn probe(flow: &utils::InlineCopyFn<FlowInput, FlowOutput>, parent_size: Size) -> Offset {
+	flow.call(FlowInput::new(
+		parent_size,
+		Offset::new(0.0, 0.0),
+		Size::new(1.0, 1.0),
+		Offset::new(0.5, 0.5),
+	))
+	.next_cursor()
+}
+
 pub fn row(input: FlowInput) -> FlowOutput {
 	let offset = input.cursor;
 	let size = input.child_size;

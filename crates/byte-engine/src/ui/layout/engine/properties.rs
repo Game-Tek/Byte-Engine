@@ -254,6 +254,14 @@ impl Properties<'_, Container> {
 		self
 	}
 
+	/// Selects whether a directional move past the last child of this container comes back at its first, and the
+	/// other way, such as a carousel or a menu that loops. It applies when the container's flow is a sequence, such as
+	/// a row or a column; containers start with it off. See [Sequences](/docs/reference/gui#sequences).
+	pub fn focus_wraps(self, enabled: bool) -> Self {
+		self.target.focus_wraps = enabled;
+		self
+	}
+
 	/// Selects whether a press on this container can become a drag, such as a slider's thumb, a card a player moves,
 	/// or a canvas that pans. Containers start with it off, so a press on a button stays a click however far the
 	/// pointer moves over it. Children keep their own policy. Next, await [`crate::ui::Events::Dragged`] for the

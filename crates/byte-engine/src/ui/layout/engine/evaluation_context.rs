@@ -283,6 +283,10 @@ impl<C: 'static> Context<C> for EvaluationContext<C> {
 		ChangeFuture::new(self.id, known)
 	}
 
+	fn focus_box_change(&self, known: Option<ElementGeometry>) -> FocusBoxChangeFuture<C> {
+		ChangeFuture::new(self.id, known)
+	}
+
 	fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()> {
 		Self::change(UiCommand::ScrollTo { target: self.id, offset })
 	}
@@ -600,6 +604,12 @@ pub trait Context<C: 'static = ()>: Sized {
 	/// scroll stands at 0. A scroll bar awaits it in a loop to follow its list. See
 	/// [Scrolling](/docs/reference/gui#scrolling).
 	fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C>;
+
+	/// Resolves with the boxes of the element keys reach, as [`Self::geometry`] reports them, or `None` when no layer
+	/// has a placed focused element, once that differs from `known`, what the component last knew. A focus ring awaits
+	/// it in a loop and springs to the new box, whether focus moved or the focused element scrolled or glided. See
+	/// [Focus](/docs/reference/gui#focus).
+	fn focus_box_change(&self, known: Option<ElementGeometry>) -> FocusBoxChangeFuture<C>;
 
 	/// Heads this container's scroll to `offset`, kept within its range, such as a "back to top" button. The content
 	/// springs there from where it's drawn, bending a fling in progress. Await it. See

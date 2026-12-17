@@ -54,7 +54,7 @@ pub use layout::{
 	engine::{
 		AnimationFrame, AnimationHandle, ContainerContext, Context, ElementContext, ElementKind, ElementSlot, Engine,
 		EvaluationContext, ExtentChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, PressChangeFuture,
-		ScrollChangeFuture,
+		FocusBoxChangeFuture, ScrollChangeFuture,
 		Properties, Render, RenderRevision, Runtime, Setup, UiEvent, UiKeyEvent, UiTextEditEvent,
 		reactive::{Next, Polled, Reactive, Source},
 		timer::WaitFuture,

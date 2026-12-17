@@ -275,6 +275,10 @@ impl<C: 'static> Context<C> for EvaluationContext<C> {
 		ChangeFuture::new(self.id, known)
 	}
 
+	fn press_change(&self, known: bool) -> PressChangeFuture<C> {
+		ChangeFuture::new(self.id, known)
+	}
+
 	fn remove(&mut self) -> impl Future<Output = ()> {
 		EvaluationContext::remove(self)
 	}
@@ -576,6 +580,12 @@ pub trait Context<C: 'static = ()>: Sized {
 	/// component last knew. A text field being typed into awaits `focus_change(true)` to end the typing when a press
 	/// elsewhere in its layer, a release, or its removal takes the focus away.
 	fn focus_change(&self, known: bool) -> FocusChangeFuture<C>;
+
+	/// Resolves with whether this element is pressed, once that differs from `known`, what the component last knew: a
+	/// release by the pointer or the Enter key would actuate it now. A button awaits it to sink on the press and rise
+	/// however the press ends, and awaits [`Events::Actuated`](crate::ui::Events::Actuated) for what the press does.
+	/// See [Pressed state](/docs/reference/gui#pressed-state).
+	fn press_change(&self, known: bool) -> PressChangeFuture<C>;
 
 	/// Removes everything declared under this context, including the component
 	/// itself when awaited from one. See [`EvaluationContext::remove`].

@@ -33,9 +33,10 @@ pub(crate) struct UiTask {
 	/// The poll that last registered a wait on a polled value, which [`poll_reads`] wakes after context writes.
 	/// A task needs one entry however many polled values it waits on, since one poll reads them all.
 	pub(super) read_wait: Option<u64>,
-	/// The poll that last registered a wait on an element's focus, which [`Runtime::wake_focus_waits`] wakes after
-	/// any focus change; see [`super::FocusChangeFuture`].
-	pub(super) focus_wait: Option<u64>,
+	/// The poll that last registered a wait on an element's focus or pressed state, which
+	/// [`Runtime::wake_state_waits`] wakes after any change of either; see [`super::FocusChangeFuture`] and
+	/// [`super::PressChangeFuture`].
+	pub(super) state_wait: Option<u64>,
 }
 
 impl UiTask {
@@ -48,7 +49,7 @@ impl UiTask {
 		self.timer_waits.clear();
 		self.extent_waits.clear();
 		self.read_wait = None;
-		self.focus_wait = None;
+		self.state_wait = None;
 	}
 
 	/// Drops every wait the poll numbered `poll` did not register again.
@@ -63,7 +64,7 @@ impl UiTask {
 		self.timer_waits.retain(|wait| wait.polled == poll);
 		self.extent_waits.retain(|wait| wait.polled == poll);
 		self.read_wait = self.read_wait.filter(|polled| *polled == poll);
-		self.focus_wait = self.focus_wait.filter(|polled| *polled == poll);
+		self.state_wait = self.state_wait.filter(|polled| *polled == poll);
 	}
 }
 
@@ -279,6 +280,8 @@ pub struct Runtime {
 	next_frame_token: u64,
 	/// Each layer's focused element, at most one per layer; see [`Focus`].
 	pub(super) focus: Vec<Focus>,
+	/// The element the pointer presses and the one Enter presses; see [`Self::set_pressed`].
+	pub(super) pressed: [Option<Id>; 2],
 	/// Keyed by id, which is already a well-mixed hash, so the fast hasher is enough.
 	pub(super) geometry: utils::hash::HashMap<Id, Published>,
 	pub(super) pointer: PointerState,
@@ -402,6 +405,7 @@ impl Runtime {
 			next_scope: ScopeId::ROOT.0,
 			next_frame_token: 0,
 			focus: Vec::new(),
+			pressed: [None; 2],
 			geometry: utils::hash::HashMap::default(),
 			pointer: PointerState::default(),
 			drag: Drag::new(DRAG_THRESHOLD),
@@ -602,7 +606,7 @@ impl Runtime {
 	pub(super) fn request_focus(&mut self, target: Id, layer: Option<Id>) {
 		self.focus.retain(|focus| focus.layer != layer && focus.element != target);
 		self.focus.push(Focus { layer, element: target });
-		self.wake_focus_waits();
+		self.wake_state_waits();
 	}
 
 	/// Leaves `target`'s layer without a focused element, if `target` was it.
@@ -610,7 +614,7 @@ impl Runtime {
 		let before = self.focus.len();
 		self.focus.retain(|focus| focus.element != target);
 		if self.focus.len() != before {
-			self.wake_focus_waits();
+			self.wake_state_waits();
 		}
 	}
 
@@ -620,7 +624,7 @@ impl Runtime {
 		let geometry = &self.geometry;
 		self.focus.retain(|focus| geometry.contains_key(&focus.element));
 		if self.focus.len() != before {
-			self.wake_focus_waits();
+			self.wake_state_waits();
 		}
 	}
 
@@ -656,17 +660,26 @@ impl Runtime {
 			.map(|(_, element)| element)
 	}
 
-	/// Registers the current poll of `task` as waiting for any element's focus to change.
-	pub(super) fn wait_for_focus(&mut self, task: TaskId, poll: u64) {
+	/// Registers the current poll of `task` as waiting for any element's focus or pressed state to change.
+	pub(super) fn wait_for_state(&mut self, task: TaskId, poll: u64) {
 		if let Some(task) = self.tasks.get_mut(task) {
-			task.focus_wait = Some(poll);
+			task.state_wait = Some(poll);
 		}
 	}
 
-	/// Wakes every task that waits on an element's focus, so its next poll checks it again. Focus changes are rare, so
-	/// waking every waiter is cheaper than tracking which element each one waits on.
-	fn wake_focus_waits(&mut self) {
-		self.tasks.wake_each(|task| task.focus_wait.is_some());
+	/// Wakes every task that waits on an element's focus or pressed state, so its next poll checks it again. Both
+	/// change rarely, so waking every waiter is cheaper than tracking which element each one waits on.
+	fn wake_state_waits(&mut self) {
+		self.tasks.wake_each(|task| task.state_wait.is_some());
+	}
+
+	/// Replaces the pressed elements, one by the pointer and one by Enter, waking state waits when they changed. See
+	/// [Pressed state](/docs/reference/gui#pressed-state).
+	pub(super) fn set_pressed(&mut self, pressed: [Option<Id>; 2]) {
+		if self.pressed != pressed {
+			self.pressed = pressed;
+			self.wake_state_waits();
+		}
 	}
 
 	/// Replaces the published geometry with `elements`, the transformed layout; see [`Published::of`].
@@ -689,7 +702,7 @@ impl Runtime {
 		let before = self.focus.len();
 		self.focus.retain(|focus| !targets.contains(&focus.element));
 		if self.focus.len() != before {
-			self.wake_focus_waits();
+			self.wake_state_waits();
 		}
 		// Delete known keys instead of searching the removal list for every live entry.
 		for id in targets {

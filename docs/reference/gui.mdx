@@ -490,7 +490,8 @@ frame waits wake; ready tasks run; if the application context was written,
 polled values are read again and the tasks whose value changed run; layout
 runs; hover, click, and scroll events route; hover focus applies;
 directional moves apply; Enter accepts route; the focused element's keys and text
-edits route; kept focus applies; ready tasks run again.
+edits route; kept focus applies; the pressed state updates; ready tasks run
+again.
 
 ## Focus
 
@@ -664,6 +665,23 @@ the gesture was a click or a drag, as a DOM `click` follows `pointerdown` and
 | Capture | One at a time. |
 | Activation | Once the pointer has moved 6 layout units from the press point. A gesture stays active if it returns, so it never actuates. |
 | Clicks per evaluation | Each press and release pair actuates once, however many arrive between two evaluations. They route with hover and scrolls, after layout. |
+
+## Pressed state
+
+An element is pressed while a release would actuate it, so a component can show
+a press as it starts, such as a button that sinks under the finger, and let go
+of it however the press ends. A component follows the state with a press-change
+wait, which resolves with the element's state once it differs from the one the
+component last knew.
+
+| Rule | Value |
+| --- | --- |
+| Pointer | The held source is pressed while its gesture isn't active and the pointer hits it in the last evaluated frame. It lets go while the pointer is off it, and is pressed again when the pointer comes back. |
+| Enter | The accept target is pressed while it's the element keys reach; see [Accept](#accept). |
+| Elements | At most two at once: one by the pointer and one by Enter. Both may be the same element. |
+| Updates | Once per evaluation, after kept focus applies. A press that begins and ends between two evaluations never shows as pressed, and only actuates. |
+| Ends | Release, cancel, an active drag, the focus moving away, and the element leaving the layout each end a press without a separate signal; the state just turns false. Actuated, when a release produces it, arrives in the same evaluation the state turns false. |
+| Waits | A wait on an element that isn't laid out resolves with false once it knew true, and stays pending once it knew false. |
 
 ## Finding an element
 

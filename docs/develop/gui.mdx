@@ -495,8 +495,10 @@ unless the press hit that element, an element inside it, or
 `RetainedTree::holder_of` it, the nearest hit-testable ancestor, such as a text
 field's well. A component learns that its
 element lost focus through `FocusChangeFuture`, which registers
-`UiTask::focus_wait`; every focus change wakes all such tasks, since focus
+`UiTask::state_wait`; every focus change wakes all such tasks, since focus
 changes are rare and the woken future checks its own element.
+`PressChangeFuture` shares that wait: `ChangeFuture`'s kind parameter tells the
+two `bool` states apart.
 
 A directional move comes from the host through `Engine::move_focus`, which
 queues it; `Engine::route_focus_moves` applies the queue after layout and before
@@ -536,6 +538,15 @@ one event for the pointer, the keyboard, and the gamepad. The engine knows no
 gamepad buttons: the host maps its accept control to Enter, which keeps the
 engine's input surface to keys, the pointer, and moves.
 
+The pressed state is derived, not tracked: `Engine::update_pressed` runs once
+per evaluation after `keep_focus` and publishes two elements to
+`Runtime::set_pressed`. One is the accept target while it's still focused. The
+other is the held pointer source while its gesture isn't a drag and the pointer
+still hits it, which `route_input_events` works out with the hit test it already
+does. Every way a press ends, such as a release, a cancel, a drag, a focus move,
+or a removal, falsifies one of those conditions, so no ending needs its own
+signal. That's why the state is a wait and not a pair of events.
+
 ### Rules a change must keep
 
 - Each layer keeps its own focused element, and a press or request in one layer
@@ -553,6 +564,7 @@ engine's input surface to keys, the pointer, and moves.
 - An Enter accept actuates only the element focused from its press to its
   release, once per press however often the key repeats, and moves queued with
   it apply first.
+- An element is pressed exactly while a release would actuate it.
 
 The focus tests in `ui/layout/engine/tests/focus.rs`, such as
 `a_press_elsewhere_in_a_layer_takes_its_focus_and_a_press_on_the_holder_keeps_it`
@@ -560,7 +572,9 @@ and `a_press_on_another_layer_or_on_nothing_takes_only_that_layers_focus`, guard
 these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_line`
 `directional_moves_stay_in_the_focused_layer`, and
 `a_move_into_another_row_enters_it_at_its_first_tile_in_line` guard the moves, and
-`enter_actuates_the_element_focused_from_press_to_release` guards accepts.
+`enter_actuates_the_element_focused_from_press_to_release` guards accepts, and
+`an_element_is_pressed_while_a_release_would_actuate_it` guards the pressed
+state.
 `kept_focus_hands_focus_to_the_nearest_focusable_container` and
 `a_press_keeps_a_focusable_containers_focus` guard kept focus.
 

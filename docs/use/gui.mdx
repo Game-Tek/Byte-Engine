@@ -427,6 +427,33 @@ See [Kept focus](/docs/reference/gui#kept-focus) for which tile takes over,
 picks the next container, and [Accept](/docs/reference/gui#accept) for when
 Enter actuates.
 
+## Show a button sinking as it's pressed
+
+To make a button react the moment a player presses it, before the release
+actuates it, follow its pressed state with `press_change`. The state is true
+while a release would actuate the element: Enter is held on it, or the pointer
+holds it and is still over it. It turns false however the press ends, so the
+button always comes back up.
+
+```rust
+let mut pressed = false;
+loop {
+	select! {
+		now = tile.press_change(pressed) => {
+			pressed = now;
+			sink.set_target(if pressed { 1.0 } else { 0.0 }).await;
+		},
+		_ = tile.on(Events::Actuated) => { /* open it */ },
+	}
+}
+```
+
+Here `sink` is an [animation handle](#animate-an-element) that scales or offsets
+the button. A press and release faster than one frame never shows as pressed,
+so keep any feedback the release needs on `Events::Actuated`. See
+[Pressed state](/docs/reference/gui#pressed-state) for when a press starts and
+ends.
+
 ## Read and change engine state
 
 A component never holds the engine. Every change it makes is a future: declaring

@@ -47,6 +47,8 @@ pub struct Engine<C = ()> {
 	accepts: VecDeque<bool>,
 	/// The element the routed accept press marked, which its release actuates while it keeps focus.
 	accept_target: Option<Id>,
+	/// The held source while a release would click it, from the last time input routed; see [`Self::update_pressed`].
+	pointer_press: Option<Id>,
 	/// Whether input arrived since the last evaluation, which the next one delivers; see [`Self::next_tick`].
 	input: bool,
 	text_system: TextSystem,
@@ -258,6 +260,7 @@ impl<C: 'static> Engine<C> {
 			focus_walk: VecDeque::new(),
 			accepts: VecDeque::new(),
 			accept_target: None,
+			pointer_press: None,
 			input: false,
 			text_system: TextSystem::new(),
 			text_scale: 1.0,
@@ -418,6 +421,7 @@ impl<C: 'static> Engine<C> {
 		self.route_accepts();
 		self.route_focused_input();
 		self.keep_focus();
+		self.update_pressed();
 
 		poll_ready_tasks(&mut self.core);
 		let retained = self
@@ -691,6 +695,15 @@ impl<C: 'static> Engine<C> {
 			.expect("UI layout was not retained. Evaluation did not prepare its snapshot.");
 		let snapshot = snapshot_of(retained);
 		let hovered = snapshot.hit(position, held);
+		// The held source is pressed while a release here would click it: before activation, and over it.
+		self.pointer_press = self
+			.core
+			.runtime
+			.drag
+			.capture()
+			.filter(|capture| !capture.dragging)
+			.map(|capture| capture.source)
+			.filter(|&source| snapshot.hit(position, None) == Some(source));
 		// Every scroll this frame lands on the same position.
 		let target = if self.scrolls.is_empty() {
 			None
@@ -947,6 +960,14 @@ impl<C: 'static> Engine<C> {
 				None => self.focus_memory.push(remembered),
 			}
 		}
+	}
+
+	/// Publishes which elements a release would actuate now, by the pointer and by Enter, after focus settled. See
+	/// [Pressed state](/docs/reference/gui#pressed-state).
+	fn update_pressed(&mut self) {
+		let runtime = &mut self.core.runtime;
+		let enter = self.accept_target.filter(|&target| runtime.focused() == Some(target));
+		runtime.set_pressed([self.pointer_press, enter]);
 	}
 
 	/// Actuates the element each Enter press marked when its release finds it still focused, as a click actuates

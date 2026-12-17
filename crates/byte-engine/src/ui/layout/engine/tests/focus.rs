@@ -482,6 +482,93 @@ pub(super) fn enter_actuates_the_element_focused_from_press_to_release() {
 	assert_eq!(evaluate(&mut engine), ["left", "right"]);
 }
 
+/// Mounts a focusable, hit-testable 60 by 60 container named `name` at `x` under `parent`, which appends `marks.0` to
+/// the context each time it's pressed and `marks.1` each time it lets go.
+async fn pressed_tile(
+	parent: &mut EvaluationContext<Vec<&'static str>>,
+	name: &'static str,
+	x: u32,
+	marks: (&'static str, &'static str),
+) {
+	parent
+		.element(name)
+		.component(async move |ctx| {
+			let tile = ctx
+				.element("tile")
+				.container(|c| c.absolute_position(x, 0).size(60.into()).hit_testable(true).focusable(true))
+				.await;
+			let mut pressed = false;
+			loop {
+				pressed = tile.press_change(pressed).await;
+				let mark = if pressed { marks.0 } else { marks.1 };
+				ctx.with(move |log: &mut Vec<&'static str>| log.push(mark)).await;
+			}
+		})
+		.await;
+}
+
+/// An element is pressed while a release would actuate it: by Enter while it keeps the focus, and by the pointer
+/// while it's over the element short of a drag. The state lets go however the press ends and comes back when the
+/// focus or the pointer does.
+#[test]
+pub(super) fn an_element_is_pressed_while_a_release_would_actuate_it() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<&'static str>::new());
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		pressed_tile(&mut frame, "left", 0, ("left+", "left-")).await;
+		pressed_tile(&mut frame, "right", 64, ("right+", "right-")).await;
+	});
+	let step = |engine: &mut Engine<Vec<&'static str>>| {
+		let _ = engine.evaluate(Size::new(128, 128), &frame_allocator);
+		std::mem::take(engine.ctx_mut())
+	};
+	// Kept focus starts on the left tile.
+	assert!(step(&mut engine).is_empty());
+
+	// Enter presses the focused tile until its release.
+	engine.update_key_state(Key::Enter, true);
+	assert_eq!(step(&mut engine), ["left+"]);
+	engine.update_key_state(Key::Enter, false);
+	assert_eq!(step(&mut engine), ["left-"]);
+
+	// Focus moving away lets go, and coming back while Enter is held presses again.
+	engine.update_key_state(Key::Enter, true);
+	assert_eq!(step(&mut engine), ["left+"]);
+	engine.move_focus(Direction::Right);
+	assert_eq!(step(&mut engine), ["left-"], "the right tile was never pressed");
+	engine.move_focus(Direction::Left);
+	assert_eq!(step(&mut engine), ["left+"]);
+	engine.cancel();
+	assert_eq!(step(&mut engine), ["left-"], "a cancel lets go");
+	engine.update_key_state(Key::Enter, false);
+
+	// The pointer presses the tile under it, lets go while it's off the tile short of a drag, and presses again on
+	// its return.
+	engine.pointer_pressed(window(57.0, 30.0));
+	assert_eq!(step(&mut engine), ["left+"]);
+	engine.pointer_moved(window(62.0, 30.0));
+	assert_eq!(step(&mut engine), ["left-"]);
+	engine.pointer_moved(window(57.0, 30.0));
+	assert_eq!(step(&mut engine), ["left+"]);
+	engine.pointer_released(window(57.0, 30.0));
+	assert_eq!(step(&mut engine), ["left-"]);
+
+	// A drag lets go for good, even over the tile.
+	engine.pointer_pressed(window(30.0, 30.0));
+	assert_eq!(step(&mut engine), ["left+"]);
+	engine.pointer_moved(window(30.0, 50.0));
+	assert_eq!(step(&mut engine), ["left-"]);
+	engine.pointer_moved(window(30.0, 30.0));
+	assert!(step(&mut engine).is_empty());
+	engine.pointer_released(window(30.0, 30.0));
+
+	// A press and release between two evaluations never shows as pressed.
+	engine.pointer_pressed(window(90.0, 30.0));
+	engine.pointer_released(window(90.0, 30.0));
+	assert!(step(&mut engine).is_empty());
+}
+
 /// What a [`keyed_tile`] does when it hears Escape, which reaches it only while it's focused.
 #[derive(Clone, Copy)]
 enum OnEscape {

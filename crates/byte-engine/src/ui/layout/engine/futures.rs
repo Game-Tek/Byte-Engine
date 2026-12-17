@@ -352,9 +352,10 @@ where
 	}
 }
 
-/// The `Follows` trait names what layout or focus decides about an element that a component can wait to change, as the
-/// runtime that decides it answers for each kind of value; see [`ChangeFuture`].
-pub trait Follows<T: Copy + PartialEq + 'static> {
+/// The `Follows` trait names what layout or input decides about an element that a component can wait to change, as the
+/// runtime that decides it answers for each kind of value; see [`ChangeFuture`]. `K` tells apart kinds that share a
+/// value type, such as focus and the pressed state.
+pub trait Follows<T: Copy + PartialEq + 'static, K = T> {
 	/// Returns the value for `target` now, or `None` while it has none, such as an element that isn't laid out.
 	#[doc(hidden)]
 	fn current(&self, target: Id) -> Option<T>;
@@ -374,24 +375,42 @@ impl Follows<LayoutExtent> for Runtime {
 	}
 }
 
-impl Follows<bool> for Runtime {
+/// The `Focused` type is the kind a [`FocusChangeFuture`] follows: whether an element holds its layer's focus.
+#[doc(hidden)]
+pub enum Focused {}
+
+/// The `Pressed` type is the kind a [`PressChangeFuture`] follows: whether a release would actuate an element.
+#[doc(hidden)]
+pub enum Pressed {}
+
+impl Follows<bool, Focused> for Runtime {
 	fn current(&self, target: Id) -> Option<bool> {
 		Some(self.holds_focus(target))
 	}
 
 	fn wait(&mut self, task: TaskId, _: Id, _: bool, poll: u64) {
-		self.wait_for_focus(task, poll);
+		self.wait_for_state(task, poll);
+	}
+}
+
+impl Follows<bool, Pressed> for Runtime {
+	fn current(&self, target: Id) -> Option<bool> {
+		Some(self.pressed.contains(&Some(target)))
+	}
+
+	fn wait(&mut self, task: TaskId, _: Id, _: bool, poll: u64) {
+		self.wait_for_state(task, poll);
 	}
 }
 
 /// The `ChangeFuture` struct resolves with what the engine decided about an element once it differs from the value the
 /// component last knew. It checks on every poll and after every change, so a change before the first poll resolves it
 /// at once.
-pub struct ChangeFuture<C, T> {
+pub struct ChangeFuture<C, T, K = T> {
 	pub(super) target: Id,
 	pub(super) known: T,
 	pub(super) complete: bool,
-	pub(super) ctx: PhantomData<fn() -> C>,
+	pub(super) ctx: PhantomData<fn() -> (C, K)>,
 }
 
 /// The `ExtentChangeFuture` type lets a component follow what layout decides about an element's size, such as the
@@ -407,9 +426,16 @@ pub type ExtentChangeFuture<C = ()> = ChangeFuture<C, LayoutExtent>;
 /// that ends typing once a press elsewhere takes it, without checking the pointer every frame.
 ///
 /// Get one from [`Context::focus_change`] and await it beside the field's inputs.
-pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool>;
+pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool, Focused>;
 
-impl<C, T> ChangeFuture<C, T> {
+/// The `PressChangeFuture` type lets a component follow whether its element is pressed, such as a button that sinks
+/// while the pointer or the Enter key holds it and rises however the press ends.
+///
+/// Get one from [`Context::press_change`] and await it beside [`ContainerContext::on`] for
+/// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui#pressed-state).
+pub type PressChangeFuture<C = ()> = ChangeFuture<C, bool, Pressed>;
+
+impl<C, T, K> ChangeFuture<C, T, K> {
 	pub(super) fn new(target: Id, known: T) -> Self {
 		Self {
 			target,
@@ -420,11 +446,11 @@ impl<C, T> ChangeFuture<C, T> {
 	}
 }
 
-impl<C, T> Unpin for ChangeFuture<C, T> {}
+impl<C, T, K> Unpin for ChangeFuture<C, T, K> {}
 
-impl<C: 'static, T: Copy + PartialEq + 'static> Future for ChangeFuture<C, T>
+impl<C: 'static, T: Copy + PartialEq + 'static, K> Future for ChangeFuture<C, T, K>
 where
-	Runtime: Follows<T>,
+	Runtime: Follows<T, K>,
 {
 	type Output = T;
 
@@ -434,20 +460,20 @@ where
 		}
 		let access = lent_state::<UiPoll<C>>(cx);
 		let (task, poll) = access.current();
-		if let Some(current) = Follows::<T>::current(&access.runtime, self.target)
+		if let Some(current) = Follows::<T, K>::current(&access.runtime, self.target)
 			&& current != self.known
 		{
 			self.complete = true;
 			return Poll::Ready(current);
 		}
-		Follows::<T>::wait(&mut access.runtime, task, self.target, self.known, poll);
+		Follows::<T, K>::wait(&mut access.runtime, task, self.target, self.known, poll);
 		Poll::Pending
 	}
 }
 
-impl<C: 'static, T: Copy + PartialEq + 'static> FusedFuture for ChangeFuture<C, T>
+impl<C: 'static, T: Copy + PartialEq + 'static, K> FusedFuture for ChangeFuture<C, T, K>
 where
-	Runtime: Follows<T>,
+	Runtime: Follows<T, K>,
 {
 	fn is_terminated(&self) -> bool {
 		self.complete

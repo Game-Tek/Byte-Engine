@@ -166,6 +166,10 @@ pub enum Events {
 		time: u64,
 	},
 	/// A mouse wheel or touch surface scrolled, as `device` sees it.
+	///
+	/// Both axes are in points, the window's logical pixels, on every platform and device: a touch surface reports the
+	/// distance it moved, and a wheel the distance its notches or lines scroll; see [`notch_points`]. A positive `dy`
+	/// scrolls up, so content that follows it moves down.
 	Scroll {
 		seat: Seat,
 		device: PointingDevice,
@@ -174,6 +178,18 @@ pub enum Events {
 		/// The time at which the event occurred.
 		time: u64,
 	},
+}
+
+/// Points one line of wheel scrolling moves where a platform counts lines: Chromium's 100/3, so the Windows default of
+/// three lines a notch scrolls 100 points.
+pub const POINTS_PER_LINE: f32 = 100.0 / 3.0;
+/// Lines one wheel notch scrolls where the system sets no other count: the Windows default.
+pub const LINES_PER_NOTCH: f32 = 3.0;
+
+/// Returns the points `notches` of a wheel turn scroll at `lines` lines a notch, for a platform that reports a wheel by
+/// its notches, so a wheel and a touch surface report the same unit in [`Events::Scroll`].
+pub fn notch_points(notches: f32, lines: f32) -> f32 {
+	notches * lines * POINTS_PER_LINE
 }
 
 /// The `PointingDevice` enum tells apart the two views every platform reports of one mouse, so applications can use
@@ -237,4 +253,16 @@ pub enum Pointer {
 	ResizeColumn,
 	/// An up-down arrow, over an edge or splitter that resizes vertically.
 	ResizeRow,
+}
+
+#[cfg(test)]
+mod scroll_tests {
+	use super::*;
+
+	/// A notch at the Windows default of three lines scrolls Chromium's 100 points.
+	#[test]
+	fn a_default_notch_scrolls_100_points() {
+		assert!((notch_points(1.0, LINES_PER_NOTCH) - 100.0).abs() < 1e-4);
+		assert!((notch_points(-0.5, 6.0) + 100.0).abs() < 1e-4);
+	}
 }

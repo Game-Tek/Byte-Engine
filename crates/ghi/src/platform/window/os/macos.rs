@@ -190,6 +190,9 @@ impl AppWaker {
 	}
 }
 
+/// Points one AppKit scroll line moves for a wheel without precise deltas: Chromium's `kScrollbarPixelsPerCocoaTick`.
+const POINTS_PER_COCOA_LINE: f32 = 40.0;
+
 /// Marks the application-defined events that only exist to end a waiting poll.
 const WAKE_EVENT_SUBTYPE: i16 = 0x4245;
 
@@ -922,8 +925,11 @@ impl App {
 							}
 						}
 						NSEventType::ScrollWheel => {
-							let dx = event.scrollingDeltaX() as f32;
-							let dy = event.scrollingDeltaY() as f32;
+							// A trackpad or a Magic Mouse reports points; a line-based wheel reports lines, which scroll
+							// Chromium's 40 points each.
+							let scale = if event.hasPreciseScrollingDeltas() { 1.0 } else { POINTS_PER_COCOA_LINE };
+							let dx = event.scrollingDeltaX() as f32 * scale;
+							let dy = event.scrollingDeltaY() as f32 * scale;
 
 							// Game Controller wheels report unreliably, so both devices scroll by AppKit's events.
 							if dx != 0.0 || dy != 0.0 {

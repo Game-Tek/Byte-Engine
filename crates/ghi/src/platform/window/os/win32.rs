@@ -31,7 +31,8 @@ use windows::{
 				RI_KEY_BREAK, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
 				RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL,
 				RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-				SetCursor, SetWindowLongPtrW, SetWindowPos, ShowCursor, TranslateMessage, UnregisterClassW, WHEEL_DELTA,
+				SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowCursor,
+				SystemParametersInfoW, TranslateMessage, UnregisterClassW, WHEEL_DELTA,
 				WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
 				WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
 				WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
@@ -799,13 +800,13 @@ fn translate_raw_input(record: &RAWINPUT, state: &mut CallbackState, window: Win
 				},
 			);
 		}
-		// The wheel's turn is a signed count of `WHEEL_DELTA` notches.
-		let notches = data as i16 as f32 / WHEEL_DELTA as f32;
+		// The wheel's turn is a signed count of `WHEEL_DELTA` notches, which scroll the system's lines a notch.
+		let points = wheel_points(data as i16);
 		if flags & RI_MOUSE_WHEEL != 0 {
-			state.push(window, scroll(PointingDevice::Mouse, 0.0, notches));
+			state.push(window, scroll(PointingDevice::Mouse, 0.0, points));
 		}
 		if flags & RI_MOUSE_HWHEEL != 0 {
-			state.push(window, scroll(PointingDevice::Mouse, notches, 0.0));
+			state.push(window, scroll(PointingDevice::Mouse, points, 0.0));
 		}
 		true
 	} else if record.header.dwType == RIM_TYPEKEYBOARD.0 {
@@ -846,6 +847,30 @@ fn hold(held: &mut [u64; 4], key: u16, pressed: bool) -> bool {
 		held[word] &= !bit;
 	}
 	pressed && was
+}
+
+/// The wheel setting that scrolls a page a notch instead of lines: WinUser.h's `WHEEL_PAGESCROLL`, which the
+/// `windows` crate doesn't define.
+const WHEEL_PAGESCROLL: u32 = u32::MAX;
+
+/// Returns the points a wheel turn of `delta`, in `WHEEL_DELTA` units, scrolls at the system's lines a notch, as Chromium
+/// reads them. A page-at-a-time setting, which no point distance expresses, scrolls the default lines instead.
+fn wheel_points(delta: i16) -> f32 {
+	let mut lines = 0u32;
+	// SAFETY: `lines` outlives the call, and SPI_GETWHEELSCROLLLINES writes one `u32` through the pointer.
+	let read = unsafe {
+		SystemParametersInfoW(
+			SPI_GETWHEELSCROLLLINES,
+			0,
+			Some((&raw mut lines).cast()),
+			SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+		)
+	};
+	let lines = match read {
+		Ok(()) if lines != 0 && lines != WHEEL_PAGESCROLL => lines as f32,
+		_ => crate::platform::window::LINES_PER_NOTCH,
+	};
+	crate::platform::window::notch_points(f32::from(delta) / WHEEL_DELTA as f32, lines)
 }
 
 fn scroll(device: PointingDevice, dx: f32, dy: f32) -> Events {
@@ -1086,11 +1111,11 @@ fn handle_event(
 		// The high word holds the wheel's signed turn in `WHEEL_DELTA` notches; positive turns away from the user, or
 		// to the right.
 		WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-			let notches = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
+			let points = wheel_points(((wparam.0 >> 16) & 0xFFFF) as i16);
 			if msg == WM_MOUSEWHEEL {
-				scroll(PointingDevice::Pointer, 0.0, notches)
+				scroll(PointingDevice::Pointer, 0.0, points)
 			} else {
-				scroll(PointingDevice::Pointer, notches, 0.0)
+				scroll(PointingDevice::Pointer, points, 0.0)
 			}
 		}
 		// Raw keyboard input reports keys through `WM_INPUT` instead, so these fall through to default handling.

@@ -523,9 +523,13 @@ impl AppData {
 		let Some(id) = self.pointer_window() else {
 			return;
 		};
-		// A wheel scrolls one unit per notch; anything else scrolls its distance in surface units.
+		// A wheel scrolls the default lines a notch, as Windows does; anything else scrolls its distance in surface
+		// units, which are points.
 		let [dx, dy] = [0, 1].map(|axis| match scroll.notches[axis] {
-			Some(notches) => notches as f32 / 120.0,
+			Some(notches) => crate::platform::window::notch_points(
+				notches as f32 / 120.0,
+				crate::platform::window::LINES_PER_NOTCH,
+			),
 			None => scroll.distance[axis] as f32,
 		});
 		if dx == 0.0 && dy == 0.0 {

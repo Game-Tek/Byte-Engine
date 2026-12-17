@@ -6,7 +6,12 @@ use utils::hash::{HashMap, HashSet};
 
 use super::{Id, IdedElement, LayoutElement};
 use crate::ui::{
-	components::{container::ContainerProperties, curve::CurveSegment, path::FillRule, text::TextSettings},
+	components::{
+		container::{Container, ContainerProperties},
+		curve::CurveSegment,
+		path::FillRule,
+		text::TextSettings,
+	},
 	flow,
 	primitive::Primitives,
 	style::{ConcreteLayer, EdgeFeather},
@@ -497,19 +502,18 @@ impl RetainedTree {
 			.map(|index| self.elements[index].id)
 	}
 
-	/// Reports whether `id` is a container a directional move or kept focus can give focus to now. The flag changes
-	/// neither layout nor drawing, so it's read from the tree rather than the last layout.
-	pub(super) fn is_focusable(&self, id: Id) -> bool {
-		self.element_indices.get(&id).is_some_and(
-			|&index| matches!(&self.elements[index].primitive, Primitives::Container(container) if container.focusable),
-		)
+	/// Returns `id`'s container as declared now, for flags that change neither layout nor drawing, such as
+	/// `focusable` and `draggable`, which are read from the tree rather than the last layout.
+	pub(super) fn container(&self, id: Id) -> Option<&Container> {
+		match &self.element(id)?.primitive {
+			Primitives::Container(container) => Some(container),
+			_ => None,
+		}
 	}
 
-	/// Reports whether `id` is a container a press can drag now, read from the tree like [`Self::is_focusable`].
-	pub(super) fn is_draggable(&self, id: Id) -> bool {
-		self.element_indices.get(&id).is_some_and(
-			|&index| matches!(&self.elements[index].primitive, Primitives::Container(container) if container.draggable),
-		)
+	/// Reports whether `id` is a container a directional move or kept focus can give focus to now.
+	pub(super) fn is_focusable(&self, id: Id) -> bool {
+		self.container(id).is_some_and(|container| container.focusable)
 	}
 
 	/// Returns the nearest hit-testable visual ancestor of `id`, such as the well around a text field: the surface a

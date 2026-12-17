@@ -1,13 +1,14 @@
 ---
-title: Graphics hardware interface
-description: Look up the GHI's objects and their lifecycle rules, its resource kinds, how buffers and images declare host access and copies, its enumerations, the plain-data layout rules, its ray-tracing structures and pipelines, what each backend supports today, and its limits.
+title: Use the graphics hardware interface
+description: Work with the GPU directly through the GHI, with its objects and their lifecycle rules, resources, host access and copies, plain-data layout, ray tracing, backend support, and limits.
 icon: Computer
 ---
 
-The graphics hardware interface (GHI) is the crate through which the renderer
-talks to Vulkan on Linux, Metal on macOS, and Direct3D 12 on Windows. This
-page specifies its objects, resources, and enumerations, the layout of the
-data it shares with shaders, and the state of each backend. How the loader
+The graphics hardware interface (GHI) is the crate through which the renderer,
+and your application when it works with the GPU directly, talks to Vulkan on
+Linux, Metal on macOS, and Direct3D 12 on Windows. This page covers its
+objects, resources, and enumerations, the layout of the data it shares with
+shaders, and the state of each backend. How the loader
 and renderer share a device is in the
 [loading timeline](/docs/develop/rendering/loading) design note.
 
@@ -513,3 +514,26 @@ The sets' own samplers come after index 47.
 | Ray tracing | A structure created without ray tracing support; a bottom-level structure without geometry, or a top-level structure for zero instances; geometry whose buffers lack the acceleration structure build use, whose ranges pass a buffer's end, or whose offsets, stride, or index format break the triangle geometry rules; a destroyed handle; a second bottom-level build of a structure, unless the recording that held the first was dropped before it executed; a top-level build outside a frame, with more instances than the structure holds, or with an instance whose bottom-level structure has no recorded build; on Vulkan, a second build of one top-level copy in a frame, or a trace that launches more invocations than the device allows; a custom index or hit group offset of 2^24 or more; a ray tracing pipeline without a ray generation shader or a hit group, with a shader of another stage, or with a closest-hit shader that declares a set the ray generation shader doesn't declare at the same position; a shader binding table write that names a hit group the pipeline doesn't have; a trace with a table that was never written, or that was written for another pipeline than the one bound. |
 | Render passes | An attachment whose role doesn't match its format; a read-only attachment that isn't the depth attachment; more than one depth or shading-rate attachment; a shading-rate attachment on a context that reports no shading-rate support, in a layered pass, or whose image lacks the shading-rate use, isn't `U8`, or covers fewer tiles than the pass. |
 | Dialogs | The dialog kind isn't supported on this platform; a color dialog is already open where only one may be; the operating system refused to show the dialog. |
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `cache.path` | Path, relative to the working directory | `cache` under the application directory in a debug build; otherwise the user's cache directory for the application | The directory the application writes what it can always rebuild, such as the pipeline cache and the DX12 shader cache. The user's cache directory is `~/Library/Caches/<application>` on macOS, `%LOCALAPPDATA%\<application>\cache` on Windows, and `$XDG_CACHE_HOME/<application>` or `~/.cache/<application>` elsewhere, where `<application>` is the name the application starts with. It's created when first written. |
+| `render.debug` | Lenient boolean | `true` in debug builds | Graphics API validation. When the instance can't be created with validation, the engine logs a warning and retries with every debug option off. |
+| `render.debug.dump` | Lenient boolean | `false` | API call dump. |
+| `render.debug.extended` | Lenient boolean | `false` | GPU-assisted validation. |
+| `render.debug.labels` | Lenient boolean | The value of `render.debug` | Object labels and command debug groups. |
+| `render.ghi.features.counters` | Lenient boolean | `true` on debug builds, `false` on release builds | GPU timing counters. While off, no `frame`, `scene`, `pass`, or `stage` GPU metric reports a time. |
+| `render.ghi.features.mesh-shading` | Lenient boolean | `true` | Requests mesh shading from the device. |
+| `render.ghi.features.ray-tracing` | Lenient boolean | `true` when `render.surfel-gi.enabled` or `render.probe-gi.enabled` is | Requests ray tracing from the device. The Metal and Vulkan backends trace rays on a GPU that supports it; elsewhere the device reports none. |
+| `render.ghi.features.xr` | Lenient boolean | `false` | Creates the device through the XR runtime, so an [XR display](/docs/reference/xr) can open. Without a runtime or a headset, the device is created without one and one warning is logged. |
+| `render.pipeline-cache.path` | Path | `pipelines.cache` in the `cache.path` directory | A pipeline cache file. A relative path is relative to the `cache.path` directory. A missing file is fine; pipelines compiled during the run are appended when the renderer closes. |
+| `render.pipeline-cache.enabled` | Lenient boolean | `true` | Whether the application keeps the pipeline cache. When `false`, `render.pipeline-cache.path` is ignored and the driver manages its cache. |
+| `render.swapchain.images` | Positive count; invalid or 0 is ignored | The backend's choice | The swapchain image count each window requests. |
+| `render.pipeline-compilation.threads` | Count; invalid is ignored | Half the available parallelism, clamped to 1 through 4 | Pipeline compilation threads. |
+| `render.display-link` | Lenient boolean | `false` | Samples the time the display shows each Vulkan window's frame; see [display cadence](/docs/reference/time#tick-time). A Vulkan window waits for the display whenever the driver supports present waits, and reports the time only when the surface reports presentation timings. Metal ignores it: a Metal window always waits for the display before its tick simulates and always reports that time. DX12 and `unattended` runs ignore it. |
+
+On Windows, the `BYTE_ENGINE_D3D12_SDK_PATH` environment variable overrides the Direct3D 12 Agility SDK path.

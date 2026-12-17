@@ -1,5 +1,5 @@
 //! Reads the accessibility display settings and reports them as [`AppEvents::Preferences`]. See
-//! [Presentation preferences](/docs/reference/ghi#presentation-preferences).
+//! [Presentation preferences](/docs/use/ghi#presentation-preferences).
 
 use std::ptr::NonNull;
 

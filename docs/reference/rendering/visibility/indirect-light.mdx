@@ -204,6 +204,54 @@ what its texels hold. A spawned level's `lightmap` kind makes it resident.
 Lightmaps record no stages: material evaluation reads them inside its
 `material-evaluation` stage.
 
+## Parameters
+
+### Render features
+
+Read at startup and by BELD; see [render features](/docs/reference/parameters#render-features).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.gtao.enabled` | Strict boolean | `true` | GTAO and its pipeline, which makes `gtao` a `render.ambient-occlusion.technique` value. With `render.cortao.enabled` also `false`, material shaders hold no ambient occlusion and the shared denoise pipelines are left out. See [ambient occlusion](#ambient-occlusion). |
+| `render.cortao.enabled` | Strict boolean | `false` | CORTAO and its pipelines, which makes `cortao` a `render.ambient-occlusion.technique` value. |
+| `render.ssgi.enabled` | Strict boolean | `true` | Screen-space global illumination and its pipelines, which makes `ssgi` a `render.gi.technique` value. |
+| `render.surfel-gi.enabled` | Strict boolean | `false` | Ray-traced surfel global illumination, its pipelines, and its ray tracing shaders, which makes `surfels` a `render.gi.technique` value. See [indirect diffuse light](#indirect-diffuse-light). |
+| `render.probe-gi.enabled` | Strict boolean | `false` | Ray-traced probe global illumination, its pipelines, and its ray tracing shaders, which makes `probes` a `render.gi.technique` value. See [probe GI](#probe-gi). |
+| `render.baked-gi.enabled` | Strict boolean | `false` | [Lightmap UVs](/docs/reference/assets#lightmap-uvs) in mesh bakes, closest-hit shaders for the [lightmap bake](/docs/reference/assets#lightmaps), and lightmap reads in material shaders, which makes `baked` a `render.gi.technique` value. See [lightmaps](#lightmaps). |
+
+### Startup parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+A value outside what a parameter here accepts stops startup.
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.surfel-gi.surfel-capacity` | A power of two from 1,024 through 16,777,216 | 32,768 | The most surfels alive at once. |
+| `render.surfel-gi.ray-budget` | A multiple of 1,024 from 1,024 through 1,048,576 | 16,384 | The most rays surfels trace each frame. |
+| `render.probe-gi.ray-budget` | A multiple of 128 from 128 through 1,048,576 | 65,536 | The rays probes trace each frame, 128 for each probe updated. |
+| `render.probe-gi.spacing` | Meters from 0.05 through 100 | 1 | How far apart the probes of the finest cascade stand. Each coarser cascade doubles it. |
+
+### Runtime settings
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.gi.enabled` | Strict boolean | `false` | Whether a global illumination technique lights indirect diffuse light. Off, the environment lights it alone. |
+| `render.gi.technique` | `ssgi`, `surfels`, `probes`, or `baked`, in any letter case | The first built in of `ssgi`, `probes`, `surfels`, and `baked` | The technique that lights indirect diffuse light. A technique left out of the bake is rejected. |
+| `render.ambient-occlusion.enabled` | Strict boolean | `true` | Whether a technique evaluates [ambient occlusion](#ambient-occlusion). Off, material evaluation takes occlusion from the indirect diffuse source alone, or applies none. |
+| `render.ambient-occlusion.technique` | `gtao` or `cortao`, in any letter case | `gtao` when it's built in, otherwise `cortao` | The technique that evaluates ambient occlusion. A technique left out of the bake is rejected. |
+| `render.gtao.radius` | Finite number, zero or more | 1 | GTAO's search radius in world units. |
+| `render.gtao.samples-per-ray` | 1 through 32 | 4 | GTAO's samples along each ray. |
+| `render.gtao.radial-rays` | An even number from 2 through 32 | 6 | GTAO's ray directions. |
+| `render.cortao.radius` | Finite number, zero or more | 1 | CORTAO's search radius in world units. |
+| `render.cortao.samples` | 4 through 32 | 16 | CORTAO's depth samples for each pixel. |
+| `render.reflections.max-roughness` | 0 through 1 | 0.5 | The roughness from which a surface reflects only the environment; screen-space [reflections](#reflections) fade out over the 0.2 of roughness below it. Higher traces more pixels and costs more. |
+| `render.reflections.max-steps` | 1 through 64 | 32 | The most depth reads a [screen-space reflection](#reflections) ray takes. A ray that needs more finds nothing and keeps the environment. More finds long, grazing reflections and costs more on glossy surfaces. |
+
+The render features above, the surfel capacity, the ray budgets, and the probe spacing keep their startup values: a runtime update to another value is rejected.
+
 ## Rust API
 
 - [`rendering::pipelines::visibility`](/docs/api/latest/byte_engine/rendering/pipelines/visibility)

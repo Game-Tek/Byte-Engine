@@ -1,14 +1,14 @@
 ---
-title: Startup parameters
-description: Look up where startup parameters come from, how config.json, BE_ variables, and --name=value arguments set them, and every parameter the engine reads with its type, default, and effect.
+title: Parameters
+description: Look up where parameters come from, how config.json, BE_ variables, and --name=value arguments set them, how values are read, and how render features and runtime settings differ.
 icon: Settings
 ---
 
 An application starts with a list of named text parameters. This page
-specifies where they come from, how names and values are parsed, and every
-parameter the engine reads. BELD resolves the same sources except process
-arguments and reads the render feature flags, the resource roots, and the
-excluded assets from the result; see
+specifies where they come from, how names and values are parsed, and the three
+kinds of parameter. Each system lists the parameters it reads on its own
+reference page; see [Where parameters are listed](#where-parameters-are-listed).
+BELD resolves the same sources except process arguments; see
 [Bake application resources](/docs/use/resources/bake#leave-render-features-out-of-the-bake)
 and [Find resources nothing uses](/docs/use/resources/beld#find-resources-nothing-uses).
 
@@ -40,184 +40,64 @@ A value is text that the reader converts:
 | Reader | Accepts |
 | --- | --- |
 | Boolean | `true`, `TRUE`, or `1` for true; `false`, `FALSE`, or `0` for false. A lenient reader counts any other text as false. A strict reader stops startup. |
-| Number | The type's own syntax. Unless the table says the value is ignored, an unparsable value stops startup with an error that names the parameter. |
-| Runtime setting | Delivered as a configuration event. A boolean accepts only `true` or `false`. A value that fails to parse is reported as not set through the inspector and doesn't stop startup. The same names can be changed later through the inspector. |
+| Number | The type's own syntax. Unless the parameter's entry says an invalid value is ignored, an unparsable value stops startup with an error that names the parameter. |
+| Runtime setting | Delivered as a configuration event. A boolean accepts only `true` or `false`. A value that fails to parse is reported as not set through the inspector and doesn't stop startup. |
+| Path | Relative to the working directory, unless the parameter's entry says otherwise. |
 
-## Application
+## Kinds
 
-| Name | Type | Default | Effect |
-| --- | --- | --- | --- |
-| `log.level` | A filter in `RUST_LOG` syntax: a level such as `debug`, or directives such as `info,byte_engine::simulation::physics=trace` | `RUST_LOG` when set, otherwise only errors print | Sets which log records print. |
-| `trace` | Presence only; the value is ignored | Absent | Prints every tracing span and event at debug level or above to standard output. |
-| `messages.capacity` | Bytes | 67,108,864 | The message bus storage. |
-| `resources.path` | Path, relative to the working directory | `resources` under the application directory | Where the resource store lives. BELD's default `--destination`. |
-| `resources.roots` | Array of glob patterns | None | The resources the application loads by ID. Read by BELD only: a full bake bakes only these and what they need, and `query` and `browse` find resources nothing needs. See [Roots](/docs/api/beld#roots). |
-| `assets.exclude` | Array of glob patterns | None | The assets that are never baked, by BELD or by a debug build. See [Excluded assets](/docs/reference/assets#excluded-assets). |
-| `assets.path` | Path, relative to the working directory | `assets` under the application directory | The source asset directory for on-demand baking. Debug builds only. BELD's default `--source`. |
-| `assets.mounts.<name>.path` | Path, relative to the working directory | None | Defines the asset [mount](/docs/reference/assets#mounts) `<name>`, so asset IDs that start with `<name>:` read from this directory. `<name>` follows the mount name rules; `app` is taken. A missing directory reads as missing files. Debug builds and BELD only. |
-| `assets.mounts.<name>.discover` | Lenient boolean | `false` | Whether a full bake and source listings include the mount's files, and whether the watcher watches everything below it instead of only its own files. |
-| `cache.path` | Path, relative to the working directory | `cache` under the application directory in a debug build; otherwise the user's cache directory for the application | The directory the application writes what it can always rebuild, such as the pipeline cache and the DX12 shader cache. The user's cache directory is `~/Library/Caches/<application>` on macOS, `%LOCALAPPDATA%\<application>\cache` on Windows, and `$XDG_CACHE_HOME/<application>` or `~/.cache/<application>` elsewhere, where `<application>` is the name the application starts with. It's created when first written. |
-| `max-frame-rate` | Positive frames per second; invalid is ignored | None, uncapped | The minimum interval between presented frames. |
-| `simulation-rate` | Positive steps per second; invalid is ignored | None; the stepped loop uses 60 | The fixed simulation step. See [Time and ticks](/docs/reference/time). |
-| `render-on-demand` | Lenient boolean | `false` | Renders only when something changed and waits in the window system while idle. |
-| `unattended` | Positive frames per second; required when the parameter is given, and anything else stops startup | None, an attended run | Runs for no one at the desktop at that rate. Windows open without being shown or taking focus, every tick renders every window, and time advances by one frame period per tick. Ignores `max-frame-rate` and `render-on-demand`. See [Unattended runs](/docs/reference/time#unattended-runs). |
-| `kill-after` | Tick count | None | Closes the application after that many ticks, without waiting while idle. Debug builds only; a release build ignores it. |
-| `metrics-out` | Path | None | Writes the metrics when the application closes: every retained tick as NDJSON when the extension is `ndjson`, otherwise the summary as JSON. |
-| `debug.streams` | `log`, `stdout`, `stderr`, or a path | None, so no stream opens | Where every entity data stream writes its records. See [Debug data streams](/docs/reference/debug-data-streams). |
-| `debug.streams.changes-only` | Lenient boolean | `false` | Writes a data stream record only when the system's key for it changed. |
-| `console.enabled` | Lenient boolean | `true` | Shows the log with a command line under it in the terminal that started the application. The [console](/docs/reference/console) starts only when standard input and standard output are both terminals. Set `false` when the application reads standard input or writes standard output itself. |
-| `inspector.address` | IPv4 or IPv6 address | Both loopback addresses | The only address the HTTP inspector serves on. Set `0.0.0.0` or `::` to reach it from another machine. The inspector has no authentication, so an address that isn't loopback logs a warning. |
-| `inspector.port` | Port number | 6680 | The HTTP inspector's port on each of its addresses. When the default is in use, the inspector serves on a free port the system picks and logs it as a warning; a port you set that's in use stops startup. |
-| `physics.step-lanes` | `bodies:lanes` pairs separated by commas, each lane count at least 1 | 2 lanes from 512 bodies and up to 4 from 4,000, never more than the fastest cores' threads | How many lanes a physics step runs on, by body count. `0:1` keeps every step on the calling thread. See [Physics](/docs/reference/physics). |
-| `input.bindings` | Path | `bindings.json` under the application directory | The file the application reads and writes its [input bindings](/docs/reference/input/bindings) at. Read only when the application loads or saves its bindings. |
-| `artnet.bind-address` | IPv4 address; invalid keeps the default | `0.0.0.0` | The Art-Net worker's bind address, with the `dmx` feature. |
-| `artnet.poll-target` | IPv4 address; invalid keeps the default | `255.255.255.255` | Where Art-Net polls and output go. |
-
-## Graphics device
-
-Booleans here are lenient.
-
-| Name | Default | Effect |
+| Kind | Read | A bad value |
 | --- | --- | --- |
-| `render.debug` | `true` in debug builds | Graphics API validation. When the instance can't be created with validation, the engine logs a warning and retries with every debug option off. |
-| `render.debug.dump` | `false` | API call dump. |
-| `render.debug.extended` | `false` | GPU-assisted validation. |
-| `render.debug.labels` | The value of `render.debug` | Object labels and command debug groups. |
-| `render.ghi.features.counters` | `true` on debug builds, `false` on release builds | GPU timing counters. While off, no `frame`, `scene`, `pass`, or `stage` GPU metric reports a time. |
-| `render.ghi.features.mesh-shading` | `true` | Requests mesh shading from the device. |
-| `render.ghi.features.ray-tracing` | `true` when `render.surfel-gi.enabled` or `render.probe-gi.enabled` is | Requests ray tracing from the device. The Metal and Vulkan backends trace rays on a GPU that supports it; elsewhere the device reports none. |
-| `render.ghi.features.xr` | `false` | Creates the device through the XR runtime, so an [XR display](/docs/reference/xr) can open. Without a runtime or a headset, the device is created without one and one warning is logged. |
-| `render.pipeline-cache.path` | `pipelines.cache` in the `cache.path` directory | A pipeline cache file. A relative path is relative to the `cache.path` directory. A missing file is fine; pipelines compiled during the run are appended when the renderer closes. |
-| `render.pipeline-cache.enabled` | Lenient boolean; `true` | Whether the application keeps the pipeline cache. When `false`, `render.pipeline-cache.path` is ignored and the driver manages its cache. |
-| `render.display-link` | `false` | Samples the time the display shows each Vulkan window's frame; see [display cadence](/docs/reference/time#tick-time). A Vulkan window waits for the display whenever the driver supports present waits, and reports the time only when the surface reports presentation timings. Metal ignores it: a Metal window always waits for the display before its tick simulates and always reports that time. DX12 and `unattended` runs ignore it. |
+| Startup parameter | Once, when the system that reads it starts. | Stops startup, unless the parameter's entry says it's ignored. |
+| Render feature | At startup, and by BELD when it bakes. | Stops startup. |
+| Runtime setting | At startup, and again each time it changes while the application runs. | Is reported, and the setting keeps its value. |
 
-## Renderer and loader
+### Render features
 
-| Name | Type | Default | Effect |
-| --- | --- | --- | --- |
-| `render.startup.defer-sink-setup` | Lenient boolean | `false` | Presents the first window frame before building the sink render pipelines. |
-| `render.fusion` | Lenient boolean | `true` | Records runs of pixel steps with the fusions in the resource store. While `false`, every step records on its own. See [pixel steps and fusion](/docs/reference/rendering#pixel-steps-and-fusion). |
-| `render.swapchain.images` | Positive count; invalid or 0 is ignored | The backend's choice | The swapchain image count each window requests. |
-| `render.pipeline-compilation.threads` | Count; invalid is ignored | Half the available parallelism, clamped to 1 through 4 | Pipeline compilation threads. |
-| `render.loading.batch-window` | Milliseconds, finite and zero or more; invalid is ignored | 4 | How long an upload batch collects requests. See the [loading timeline](/docs/develop/rendering/loading). |
+A render feature decides what the bake builds into the shaders and what the
+runtime creates. BELD and the application read it from the same
+[sources](#sources), so they agree. A feature left out of the bake stays off
+whatever a runtime setting asks. A render feature is a strict boolean unless
+its entry says otherwise.
 
-## Render features
+### Runtime settings
 
-These are read at startup and by BELD, from the same [sources](#sources). They
-decide what the bake builds into the shaders and what the runtime creates; a
-feature left out of the bake stays off whatever a runtime setting asks. Every
-one is a strict boolean except `render.material-evaluation`, which takes one of
-four names, and `render.lights.directional.max` and
-`render.material-tiles.threshold`, which take counts.
+A runtime setting arrives as a configuration event, so a bad value is reported
+rather than fatal. The inspector's
+[configuration route](/docs/reference/inspector#configuration) and the
+[console's](/docs/reference/console) `set` command change it while the
+application runs.
 
-| Name | Default | Effect |
-| --- | --- | --- |
-| `render.gtao.enabled` | `true` | GTAO and its pipeline, which makes `gtao` a `render.ambient-occlusion.technique` value. With `render.cortao.enabled` also `false`, material shaders hold no ambient occlusion and the shared denoise pipelines are left out. See [ambient occlusion](/docs/reference/rendering/visibility/indirect-light#ambient-occlusion). |
-| `render.cortao.enabled` | `false` | CORTAO and its pipelines, which makes `cortao` a `render.ambient-occlusion.technique` value. |
-| `render.ssgi.enabled` | `true` | Screen-space global illumination and its pipelines, which makes `ssgi` a `render.gi.technique` value. |
-| `render.surfel-gi.enabled` | `false` | Ray-traced surfel global illumination, its pipelines, and its ray tracing shaders, which makes `surfels` a `render.gi.technique` value. See [indirect diffuse light](/docs/reference/rendering/visibility/indirect-light#indirect-diffuse-light). |
-| `render.probe-gi.enabled` | `false` | Ray-traced probe global illumination, its pipelines, and its ray tracing shaders, which makes `probes` a `render.gi.technique` value. See [probe GI](/docs/reference/rendering/visibility/indirect-light#probe-gi). |
-| `render.baked-gi.enabled` | `false` | [Lightmap UVs](/docs/reference/assets#lightmap-uvs) in mesh bakes, closest-hit shaders for the [lightmap bake](/docs/reference/assets#lightmaps), and lightmap reads in material shaders, which makes `baked` a `render.gi.technique` value. See [lightmaps](/docs/reference/rendering/visibility/indirect-light#lightmaps). |
-| `render.contact-shadows.enabled` | `true` | The contact-shadow trace pipeline. |
-| `render.lights.directional.max` | `1` | How many directional lights cast shadows, 1 through 4. At 1, the sun visibility resolve and the contact-shadow trace hold the code for one sun; a higher count adds the code for the suns after the first. Any other value stops the application at startup. See [shadow maps](/docs/reference/rendering/visibility/lights-and-shadows#shadow-maps). |
-| `render.subsurface.enabled` | `false` | Subsurface scattering in material shaders, its targets, its pipeline, and its pass. See [subsurface scattering](/docs/reference/rendering/visibility/materials#subsurface-scattering). |
-| `render.material-evaluation` | `pipelines` | How material evaluation runs: `pipelines`, `pipeline-tiles`, `uber`, or `deferred`. Any other value stops the application at startup. See [materials](/docs/reference/rendering/visibility/materials#materials). |
-| `render.material-tiles.threshold` | `32` | Under `pipeline-tiles`, how many of an 8 × 8-pixel tile's 64 pixels a pipeline must cover for its list to hold the tile, 1 through 64. The other modes ignore it. Any other value stops the application at startup. See [materials](/docs/reference/rendering/visibility/materials#materials). |
-| `render.shading-rate.enabled` | `false` | [Variable rate shading](/docs/reference/rendering/visibility/materials#variable-rate-shading) of the opaque phase: the rate and fill pipelines, the rate test in the material prepasses and evaluation shaders, and the transform store every frame. |
+A setting applies to every scene that has it, such as the settings of each
+scene's visibility pipeline: each scene takes an update, a listing names the
+setting once, and the update's event reports the first scene to apply it or
+turn it down.
 
-## Visibility pipeline
+## Where parameters are listed
 
-Every value here is validated, and a bad one stops startup.
+Each page lists its parameters under its own Parameters heading:
 
-| Name | Type | Default | Effect |
-| --- | --- | --- | --- |
-| `render.shadow-maps.budget-mb` | Positive MiB | 128 | Shadow-map memory shared by every shadow-casting light. |
-| `render.shadow-maps.update-texels` | Positive texels | 10,485,760 | Shadow-map texels drawn each frame; what a frame leaves unspent carries over to the next. See [shadow map updates](/docs/reference/rendering/visibility/lights-and-shadows#shadow-map-updates). |
-| `render.geometry.vertex-capacity` | Positive count | 262,144 | Scene-wide resident mesh vertices. |
-| `render.geometry.vertex-index-capacity` | Positive count | 524,288 | Meshlet-local vertex indices. With `render.geometry.meshlet-vertices` on, each also takes a 16-byte meshlet vertex. |
-| `render.geometry.meshlet-vertices` | `true` or `false` | `true` | Keeps every meshlet's vertex positions, UVs, and normals in the meshlet's own order, which the visibility pipeline [draws from](/docs/reference/rendering/visibility#meshlet-drawing). `false` saves that memory and draws from the indexed vertices. |
-| `render.geometry.triangle-capacity` | Positive count | 524,288 | Triangles. |
-| `render.geometry.meshlet-capacity` | Positive count | 8,192 | Meshlets. |
-| `render.geometry.level-capacity` | 1 through 16,777,216 | 4,096 | Resident detail levels: one per level of a primitive whose geometry is loaded. |
-| `render.geometry.deformed-vertex-capacity` | Non-negative count | 262,144 (or `vertex-capacity / 4`) | Posed and displaced instance vertices, paired with `previous_vertex_deltas`. |
-| `render.geometry.skinning-vertex-capacity` | Positive count | 262,144 | Bind-pose vertices for GPU skinning. |
-| `render.instances.capacity` | 1 through 33,554,432 | 1,024 | Instances one frame draws, one per primitive of a renderable mesh. A primitive past it isn't drawn, with one warning. |
-| `render.instances.meshlet-group-capacity` | 1 through 524,288 | 131,072 | Groups of meshlets that one frame culls. An instance takes one per 32 meshlets of the level it draws, or one per meshlet when the level has 8 meshlets or fewer. An instance past it isn't drawn, with one warning. |
-| `render.instances.rebuild-lanes` | Positive count | The performance cores | The most lanes that rebuild the frame's instances; `1` rebuilds them on the render thread. A lane takes at least 8,192 primitives. |
-| `render.directional-shadows.technique` | `cascades` or `virtual` | `cascades` | How directional lights cast shadows: through [cascades](/docs/reference/rendering/visibility/lights-and-shadows#directional-shadows) or [virtual shadow maps](/docs/reference/rendering/visibility/lights-and-shadows#virtual-shadow-maps). |
-| `render.directional-shadows.distance` | Positive meters | 100 | How far directional shadows reach: the cascades' range, or, with virtual shadow maps, the farthest receiver from the camera they shadow. |
-| `render.directional-shadows.split-blend` | 0 through 1 | 0.8 | The share of logarithmic versus even cascade splits. |
-| `render.directional-shadows.fitting` | `receivers` or `frustum` | `receivers` | What each cascade covers. |
-| `render.directional-shadows.resolution` | A positive multiple of 32 | 2,048 | Cascade texels per side. |
-| `render.directional-shadows.first-level-size` | Positive meters | 4 | With virtual shadow maps, the side of the finest level; each coarser level doubles it. |
-| `render.directional-shadows.level-bias` | Positive | 1 | With virtual shadow maps, scales the distance the receiver level rule measures: above 1 picks coarser levels, below 1 finer ones. |
-| `render.directional-shadows.pool-pages` | 1 through 16,384 | 4,096 | With virtual shadow maps, the pages that hold depth at once, 64 KiB each. |
-| `render.surfel-gi.surfel-capacity` | A power of two from 1,024 through 16,777,216 | 32,768 | The most surfels alive at once. |
-| `render.surfel-gi.ray-budget` | A multiple of 1,024 from 1,024 through 1,048,576 | 16,384 | The most rays surfels trace each frame. |
-| `render.probe-gi.ray-budget` | A multiple of 128 from 128 through 1,048,576 | 65,536 | The rays probes trace each frame, 128 for each probe updated. |
-| `render.probe-gi.spacing` | Meters from 0.05 through 100 | 1 | How far apart the probes of the finest cascade stand. Each coarser cascade doubles it. |
-
-## Runtime settings
-
-These arrive as runtime settings, so a bad value is reported rather than
-fatal, and the inspector's [configuration route](/docs/reference/inspector#configuration)
-or the [console's](/docs/reference/console) `set` command can change them
-while the application runs.
-
-A setting applies to every scene that has it, such as the
-`render.ambient-occlusion.` and `render.lod.` settings of each scene's visibility pipeline: each scene takes an
-update, a listing names the setting once, and the update's event reports the
-first scene to apply it or turn it down.
-
-| Name | Accepts | Default | Effect |
-| --- | --- | --- | --- |
-| `ui.scale` | Finite number above 0 | 1 | Multiplies the display scale every UI lays out with; see [Scale](/docs/reference/gui#scale). |
-| `input.gamepad.stick-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.stick-dead-zone.outer` | 0.15 | The inner bound of the gamepad sticks' [dead zone](/docs/reference/input/value-mapping#dead-zones), for every stick binding without its own. |
-| `input.gamepad.stick-dead-zone.outer` | Number above `input.gamepad.stick-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad sticks' dead zone. |
-| `input.gamepad.trigger-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.trigger-dead-zone.outer` | 0 | The inner bound of the gamepad triggers' dead zone, for every trigger binding without its own. |
-| `input.gamepad.trigger-dead-zone.outer` | Number above `input.gamepad.trigger-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad triggers' dead zone. |
-| `input.gamepad.response-curve` | Number above 0 | 1 | The exponent of the gamepad's [response curve](/docs/reference/input/value-mapping#response-curves), for every gamepad binding without its own. |
-| `input.gamepad.actuation.press` | Number above `input.gamepad.actuation.release`, at most 1 | 0.55 | The magnitude at which a gamepad trigger presses a Boolean action; see [Actuation](/docs/reference/input/value-mapping#actuation). It applies to every gamepad binding without its own. |
-| `input.gamepad.actuation.release` | Number from 0 up to, not including, `input.gamepad.actuation.press` | 0.45 | The magnitude at which a pressed gamepad trigger releases its Boolean action. |
-| `accessibility.text-scale` | A number above 0, or `system` in any letter case | `system` | Multiplies the font size of every UI text. `system` follows the operating system's text scale preference, and is 1 where the platform doesn't report one. See [Text scale](/docs/reference/gui#text-scale). |
-| `accessibility.motion` | `system`, `full`, or `reduced`, in any letter case | `system` | The player's motion preference. `reduced` makes UI animations reach their targets without moving and turns off UI and scene motion blur. `system` follows the operating system's reduce motion preference. See [Reduced motion](/docs/reference/gui/animation#reduced-motion). |
-| `render.pass.<name>` | `enabled` or `bypassed` | `enabled` | Switches a render pass between its prepare and bypass paths. An update for a pass not installed yet waits for it. |
-| `render.gi.enabled` | Strict boolean | `false` | Whether a global illumination technique lights indirect diffuse light. Off, the environment lights it alone. |
-| `render.gi.technique` | `ssgi`, `surfels`, `probes`, or `baked`, in any letter case | The first built in of `ssgi`, `probes`, `surfels`, and `baked` | The technique that lights indirect diffuse light. A technique left out of the bake is rejected. |
-| `render.ambient-occlusion.enabled` | Strict boolean | `true` | Whether a technique evaluates [ambient occlusion](/docs/reference/rendering/visibility/indirect-light#ambient-occlusion). Off, material evaluation takes occlusion from the indirect diffuse source alone, or applies none. |
-| `render.ambient-occlusion.technique` | `gtao` or `cortao`, in any letter case | `gtao` when it's built in, otherwise `cortao` | The technique that evaluates ambient occlusion. A technique left out of the bake is rejected. |
-| `render.gtao.radius` | Finite number, zero or more | 1 | GTAO's search radius in world units. |
-| `render.gtao.samples-per-ray` | 1 through 32 | 4 | GTAO's samples along each ray. |
-| `render.gtao.radial-rays` | An even number from 2 through 32 | 6 | GTAO's ray directions. |
-| `render.cortao.radius` | Finite number, zero or more | 1 | CORTAO's search radius in world units. |
-| `render.cortao.samples` | 4 through 32 | 16 | CORTAO's depth samples for each pixel. |
-| `render.contact-shadows.distance` | Finite number, zero or more | 0.1 | The reach of each contact-shadow ray in world units. |
-| `render.reflections.max-roughness` | 0 through 1 | 0.5 | The roughness from which a surface reflects only the environment; screen-space [reflections](/docs/reference/rendering/visibility/indirect-light#reflections) fade out over the 0.2 of roughness below it. Higher traces more pixels and costs more. |
-| `render.reflections.max-steps` | 1 through 64 | 32 | The most depth reads a [screen-space reflection](/docs/reference/rendering/visibility/indirect-light#reflections) ray takes. A ray that needs more finds nothing and keeps the environment. More finds long, grazing reflections and costs more on glossy surfaces. |
-| `render.shading-rate.sensitivity` | Finite number, zero or more | 0.05 | The sensitivity t of [variable rate shading](/docs/reference/rendering/visibility/materials#variable-rate-shading): how much error, relative to a tile's luma, a coarser rate may add. 0 shades every pixel. Ignored without `render.shading-rate.enabled`. |
-| `render.shading-rate.environment-luminance` | Finite number, zero or more | 0.05 | The environment luminance l of variable rate shading, which raises the threshold in dark tiles. |
-| `render.lod.bias` | Finite number, zero or more | 1 | Scales the on-screen error allowed when selecting a detail level. |
-| `render.lod.small-radius` | Finite fraction of the viewport's shorter side, zero or more | 0.015 | The viewport-relative radius at which an instance's allowed error doubles under the smooth `1 + small-radius / screen-radius` weighting. Zero disables small-instance scaling. |
-| `render.lod.force` | A level number, or `off` | `off` | Draws one detail level for every mesh. |
-| `render.lod.count-meshlets` | Strict boolean | `false` | Counts the meshlets each view draws and logs the counts every 256 frames: the camera's, the shadow views' total, and each shadow view that drew any. Counting slows drawing. |
-| `render.taa.scale` | Finite number above 0, at most 1 | 1 | The [render scale](/docs/reference/rendering#render-scale): the fraction of the window's pixel size the scene renders at when an enabled pass upscales. Held to the range the upscaling technique supports: 0.5 through 1 for `engine`, and the device's range for `metalfx`. |
-| `render.taa.technique` | `engine` or `metalfx`, in any letter case | `engine` | How [temporal antialiasing](/docs/reference/rendering#temporal-antialiasing) blends frames. Both upscale by `render.taa.scale`. Where the device lacks `metalfx`, the pass uses `engine`. |
-| `render.taa.feedback-min` | 0 through 1, at most `render.taa.feedback-max` | 0.88 | The history's least weight in the [temporal antialiasing](/docs/reference/rendering#temporal-antialiasing) blend. |
-| `render.taa.feedback-max` | 0 through 1, at least `render.taa.feedback-min` | 0.97 | The history's greatest weight. Higher is smoother and slower to follow change. |
-| `render.taa.variance-gamma` | Finite number above 0 | 1 | How many standard deviations of the neighborhood the history may stray from its mean. |
-| `render.motion-blur.taps` | 1 through 32 | 8 | Motion blur sample taps. |
-| `render.ui-motion-blur.taps` | 1 through 32 | 8 | The most samples a moving UI primitive takes; 1 draws the UI without motion blur. See [Motion blur](/docs/reference/gui/rendering#motion-blur). |
-| `render.sky.haze` | Finite number, zero or more | The sky's `haze` setting, 0.05 by default | The atmosphere sky's haze, as the aerosol optical depth looking straight up from the ground. More haze brightens and whitens the sky. |
-| `render.bloom.pixel-weights` | Strict boolean | `false` | Whether bloom weighs each pixel of a 2 × 2 block by its brightness before averaging the block. Off, each block is one bilinear read: cheaper, but a cluster of bright pixels glows more. |
-
-The `enabled` name of contact shadows doubles as a runtime setting with the
-same meaning. `render.gtao.enabled`, `render.cortao.enabled`,
-`render.ssgi.enabled`, `render.surfel-gi.enabled`, `render.probe-gi.enabled`, the surfel capacity, the ray budgets, and the probe
-spacing keep their startup values: a runtime update to another value is
-rejected. Pass names a default
-setup can install are `bloom`, `motion-blur`, `smaa`, `taa`, `lens-flare`,
-`exponential-height-fog`, `atmosphere sky` (with a space), the name of each
-UI pass, and `debug-meshes`; a pass exists only when its setup function ran.
+- [Console](/docs/reference/console#parameters)
+- [World and messages](/docs/reference/world#parameters)
+- [Time and ticks](/docs/reference/time#parameters)
+- [Inspector and metrics](/docs/reference/inspector#parameters)
+- [Debug data streams](/docs/reference/debug-data-streams#parameters)
+- [Graphics hardware interface](/docs/use/ghi#parameters)
+- [Rendering](/docs/reference/rendering#parameters)
+- [Lighting](/docs/reference/rendering/lighting#parameters)
+- [Visibility pipeline](/docs/reference/rendering/visibility#parameters)
+- [Lights and shadows](/docs/reference/rendering/visibility/lights-and-shadows#parameters)
+- [Materials](/docs/reference/rendering/visibility/materials#parameters)
+- [Indirect light](/docs/reference/rendering/visibility/indirect-light#parameters)
+- [Input value mapping](/docs/reference/input/value-mapping#parameters)
+- [Player bindings](/docs/reference/input/bindings#parameters)
+- [Device outputs](/docs/reference/input/outputs#parameters)
+- [UI](/docs/reference/gui#parameters)
+- [UI animation](/docs/reference/gui/animation#parameters)
+- [UI rendering](/docs/reference/gui/rendering#parameters)
+- [Physics](/docs/reference/physics#parameters)
+- [Resource store](/docs/reference/resource-store#parameters)
+- [Asset types](/docs/reference/assets#parameters)
 
 ## Other process inputs
 
@@ -225,9 +105,6 @@ UI pass, and `debug-meshes`; a pass exists only when its setup function ran.
 | --- | --- |
 | `RUST_LOG` | Sets `log.level`, as an environment source. |
 | `CARGO_MANIFEST_DIR` | In a debug build, the application directory that `config.json`, `resources`, `assets`, `cache`, and the `app` [mount](/docs/reference/assets#mounts) resolve against. |
-| `BYTE_ENGINE_D3D12_SDK_PATH` | Overrides the Direct3D 12 Agility SDK path on Windows. |
-
-There are no `audio.*` parameters; set gain in each audio graph.
 
 ## Rust API
 

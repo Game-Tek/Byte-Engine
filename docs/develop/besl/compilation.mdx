@@ -370,7 +370,7 @@ Each backend reads the sampler in its own way:
   heap. The GLSL and HLSL generators read a fixed sampler at the literal index
   `besl::SamplerState::fixed_index` returns, and the texture's set holds no
   sampler for it. The GHI writes the table in the same order; the
-  [fixed sampler table](/docs/reference/ghi#descriptor-sets) is the contract
+  [fixed sampler table](/docs/use/ghi#descriptor-sets) is the contract
   between them.
 - Metal compiles it into the shader: the MSL generator declares a program-scope
   `constexpr sampler`, and leaves the sampler out of the argument buffer and

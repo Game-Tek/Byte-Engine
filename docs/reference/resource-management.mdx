@@ -148,7 +148,7 @@ Everything that shapes a bake and isn't a file or a resource is a setting.
 | Setting | Read by | Covers |
 | --- | --- | --- |
 | `handler:<type>` | Every bake of that handler. | The handler's options, such as lightmap UVs for models or the merge threshold for levels. |
-| `program-generator` | Every bake that generates a material program. | The generator's code, the [render features](/docs/reference/parameters) it was built with, and whether the build is a debug build. |
+| `program-generator` | Every bake that generates a material program. | The generator's code, the [render features](/docs/reference/parameters#render-features) it was built with, and whether the build is a debug build. |
 | `program-transform` | Every bake of a standalone shader. | The same, for the transform standalone shaders go through. |
 | `shader-code` | Every bake that links a shader. | The BESL code that links and lowers shaders. |
 | `shader-compiler` | Every bake that compiles a shader. | The platform shader toolchain, its version, and the flags it runs with. |

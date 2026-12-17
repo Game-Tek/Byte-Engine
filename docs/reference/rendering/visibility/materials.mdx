@@ -190,9 +190,9 @@ transform every frame, as the `velocity` stage does while a pass reads
 `Velocity`.
 
 When the device reports [shading-rate
-support](/docs/reference/ghi#shading-rate-attachments) for tile T, the
+support](/docs/use/ghi#shading-rate-attachments) for tile T, the
 `shading-rate` stage also writes `Hardware Shading Rate`, an image in the form
-a [shading-rate attachment](/docs/reference/ghi#shading-rate-attachments)
+a [shading-rate attachment](/docs/use/ghi#shading-rate-attachments)
 takes. No raster draw reads it: every raster draw shades at 1 × 1, including
 `deferred` evaluation and the transparent phase.
 
@@ -339,6 +339,28 @@ surface a distance `r` from where it entered is:
 | Radius of zero | A pixel whose largest `d` covers less than one pixel keeps its own diffuse light. |
 | Normalization | Each pixel's result is divided by the sum of its samples' weights, so a surface lit evenly keeps its brightness. |
 | Ray tracing | Rays that hit the surface read no `subsurface_radius`; GI shades the surface as if it didn't scatter. |
+
+## Parameters
+
+### Render features
+
+Read at startup and by BELD; see [render features](/docs/reference/parameters#render-features).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.subsurface.enabled` | Strict boolean | `false` | Subsurface scattering in material shaders, its targets, its pipeline, and its pass. See [subsurface scattering](#subsurface-scattering). |
+| `render.material-evaluation` | `pipelines`, `pipeline-tiles`, `uber`, or `deferred`; anything else stops startup | `pipelines` | How material evaluation runs: `pipelines`, `pipeline-tiles`, `uber`, or `deferred`. See [materials](#materials). |
+| `render.material-tiles.threshold` | 1 through 64; anything else stops startup | `32` | Under `pipeline-tiles`, how many of an 8 × 8-pixel tile's 64 pixels a pipeline must cover for its list to hold the tile, 1 through 64. The other modes ignore it. See [materials](#materials). |
+| `render.shading-rate.enabled` | Strict boolean | `false` | [Variable rate shading](#variable-rate-shading) of the opaque phase: the rate and fill pipelines, the rate test in the material prepasses and evaluation shaders, and the transform store every frame. |
+
+### Runtime settings
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.shading-rate.sensitivity` | Finite number, zero or more | 0.05 | The sensitivity t of [variable rate shading](#variable-rate-shading): how much error, relative to a tile's luma, a coarser rate may add. 0 shades every pixel. Ignored without `render.shading-rate.enabled`. |
+| `render.shading-rate.environment-luminance` | Finite number, zero or more | 0.05 | The environment luminance l of variable rate shading, which raises the threshold in dark tiles. |
 
 ## Rust API
 

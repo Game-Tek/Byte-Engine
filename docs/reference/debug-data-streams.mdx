@@ -40,3 +40,12 @@ share the one destination.
 | `name` | String | The name the application gave the stream when it opened it. |
 | `stream` | String | The system that wrote the record, which selects the shape of `data`. |
 | `data` | Object | The system's record, which the Reference page of each system that writes one specifies. |
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `debug.streams` | `log`, `stdout`, `stderr`, or a path | None, so no stream opens | Where every entity data stream writes its records. See [Debug data streams](/docs/reference/debug-data-streams). |
+| `debug.streams.changes-only` | Lenient boolean | `false` | Writes a data stream record only when the system's key for it changed. |

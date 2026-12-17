@@ -85,3 +85,11 @@ guarantees:
   snap to whole pixels, so horizontal strokes stay crisp.
 - Clipping and feather masks apply to text exactly as they do to rectangles.
 - Fonts with cubic outlines are supported, to within 1/4096 of an em.
+
+## Parameters
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.ui-motion-blur.taps` | 1 through 32 | 8 | The most samples a moving UI primitive takes; 1 draws the UI without motion blur. See [Motion blur](#motion-blur). |

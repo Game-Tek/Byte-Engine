@@ -150,7 +150,7 @@ current value and edits any containers by id.
 The engine's motion preference is `full` or `reduced`; `full` until the host
 sets it. The application's `accessibility.motion` setting gives it: `full` or
 `reduced` as the player chose, or, under `system`, `reduced` while the
-operating system's [reduce motion](/docs/reference/ghi#presentation-preferences)
+operating system's [reduce motion](/docs/use/ghi#presentation-preferences)
 preference is on and `full` otherwise, including when the platform doesn't
 report it. Under `reduced`, animations reach their targets without moving
 through the values between.
@@ -162,3 +162,11 @@ through the values between.
 | Callbacks and waits | Called and resolved as under `full`, so a component behaves the same under either preference. |
 | Change | A new preference applies from the next frame. An animation partway to its target finishes there. |
 | Motion blur | Off, as with a zero shutter, for the UI and the scene; see [Motion blur](/docs/reference/gui/rendering#motion-blur) and the scene's [motion blur](/docs/reference/rendering#motion-blur). The settings keep their values for when the preference is `full` again. |
+
+## Parameters
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `accessibility.motion` | `system`, `full`, or `reduced`, in any letter case | `system` | The player's motion preference. `reduced` makes UI animations reach their targets without moving and turns off UI and scene motion blur. `system` follows the operating system's reduce motion preference. See [Reduced motion](#reduced-motion). |

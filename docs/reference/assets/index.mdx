@@ -45,7 +45,7 @@ These mounts are defined:
 | Mount | Directory | Discovered | Watched |
 | --- | --- | --- | --- |
 | `app` | The application directory: the Cargo package directory in a debug build, otherwise the executable's directory. For BELD, its package directory. | No | Its own files, not its subdirectories |
-| A name under `assets.mounts` | The `path` of that entry. See [Parameters](/docs/reference/parameters#application). | When the entry's `discover` is `true` | Everything below it when discovered, otherwise its own files |
+| A name under `assets.mounts` | The `path` of that entry. See [Parameters](#parameters). | When the entry's `discover` is `true` | Everything below it when discovered, otherwise its own files |
 
 A discovered mount takes part in a full bake and in source listings, as the
 asset directory does, and its files keep their mount name in their IDs. A mount
@@ -56,7 +56,7 @@ watched file when that file changes.
 
 ## Excluded assets
 
-The `assets.exclude` [parameter](/docs/reference/parameters#application)
+The `assets.exclude` [parameter](#parameters)
 is an array of glob patterns. An asset whose ID matches a pattern is never
 baked, by BELD or by a development build of the application.
 
@@ -609,8 +609,8 @@ specifies their fields.
 ## Motion databases
 
 A standalone `.motion.bead` file builds a
-[motion database](/docs/reference/animation#motion-databases), which
-[matched states](/docs/reference/animation#matched-states) search. It's a JSON5
+[motion database](/docs/reference/animation/motion-databases), which
+[matched states](/docs/reference/animation/graphs#matched-states) search. It's a JSON5
 object with these fields:
 
 | Field | Default | Value |
@@ -636,7 +636,7 @@ The `clips` entries name the database's clips:
 
 A `loops` entry names the database's clips whose asset IDs it equals, as an ID,
 or matches, as a pattern of the same syntax. A clip that a `loops` entry names
-[loops](/docs/reference/animation#frames) in the database.
+[loops](/docs/reference/animation/motion-databases#frames) in the database.
 
 ### Ground root settings
 
@@ -984,7 +984,7 @@ without a root bone stores none, and its clips store no displacement.
 
 A model's `events` setting lists named moments of the file's one animation,
 such as the frames where each foot lands. The clip stores them as its
-[events](/docs/reference/animation#events), whichever fragment or default
+[events](/docs/reference/animation/animators#events), whichever fragment or default
 selects it.
 
 | Key | Value |
@@ -1061,3 +1061,14 @@ FBX animation stacks are baked through the format's pivot, layer, and rotation-o
 - `character.fbx#animation` selects the first animation stack.
 - `character.fbx#animations/0` selects a stack by zero-based index.
 - `character.fbx#animations/Walk` selects a stack by exact name.
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `assets.exclude` | Array of glob patterns | None | The assets that are never baked, by BELD or by a debug build. See [Excluded assets](#excluded-assets). |
+| `assets.path` | Path, relative to the working directory | `assets` under the application directory | The source asset directory for on-demand baking. Debug builds only. BELD's default `--source`. |
+| `assets.mounts.<name>.path` | Path, relative to the working directory | None | Defines the asset [mount](#mounts) `<name>`, so asset IDs that start with `<name>:` read from this directory. `<name>` follows the mount name rules; `app` is taken. A missing directory reads as missing files. Debug builds and BELD only. |
+| `assets.mounts.<name>.discover` | Lenient boolean | `false` | Whether a full bake and source listings include the mount's files, and whether the watcher watches everything below it instead of only its own files. |

@@ -211,6 +211,46 @@ march pixel.
 
 Where nothing shadows a light, the shadowed and unshadowed placements give the same light.
 
+## Parameters
+
+### Render features
+
+Read at startup and by BELD; see [render features](/docs/reference/parameters#render-features).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.contact-shadows.enabled` | Strict boolean | `true` | The contact-shadow trace pipeline. |
+| `render.lights.directional.max` | 1 through 4; anything else stops startup | `1` | How many directional lights cast shadows, 1 through 4. At 1, the sun visibility resolve and the contact-shadow trace hold the code for one sun; a higher count adds the code for the suns after the first. See [shadow maps](#shadow-maps). |
+
+### Startup parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+A value outside what a parameter here accepts stops startup.
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.shadow-maps.budget-mb` | Positive MiB | 128 | Shadow-map memory shared by every shadow-casting light. |
+| `render.shadow-maps.update-texels` | Positive texels | 10,485,760 | Shadow-map texels drawn each frame; what a frame leaves unspent carries over to the next. See [shadow map updates](#shadow-map-updates). |
+| `render.directional-shadows.technique` | `cascades` or `virtual` | `cascades` | How directional lights cast shadows: through [cascades](#directional-shadows) or [virtual shadow maps](#virtual-shadow-maps). |
+| `render.directional-shadows.distance` | Positive meters | 100 | How far directional shadows reach: the cascades' range, or, with virtual shadow maps, the farthest receiver from the camera they shadow. |
+| `render.directional-shadows.split-blend` | 0 through 1 | 0.8 | The share of logarithmic versus even cascade splits. |
+| `render.directional-shadows.fitting` | `receivers` or `frustum` | `receivers` | What each cascade covers. |
+| `render.directional-shadows.resolution` | A positive multiple of 32 | 2,048 | Cascade texels per side. |
+| `render.directional-shadows.first-level-size` | Positive meters | 4 | With virtual shadow maps, the side of the finest level; each coarser level doubles it. |
+| `render.directional-shadows.level-bias` | Positive | 1 | With virtual shadow maps, scales the distance the receiver level rule measures: above 1 picks coarser levels, below 1 finer ones. |
+| `render.directional-shadows.pool-pages` | 1 through 16,384 | 4,096 | With virtual shadow maps, the pages that hold depth at once, 64 KiB each. |
+
+### Runtime settings
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.contact-shadows.distance` | Finite number, zero or more | 0.1 | The reach of each contact-shadow ray in world units. |
+
+`render.contact-shadows.enabled` also works as a runtime setting, with the same meaning.
+
 ## Rust API
 
 - [`rendering::pipelines::visibility`](/docs/api/latest/byte_engine/rendering/pipelines/visibility)

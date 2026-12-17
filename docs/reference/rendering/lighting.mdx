@@ -194,6 +194,14 @@ heading; its `skip_below_horizon` setting leaves the directions below the horizo
 	supported.
 </Callout>
 
+## Parameters
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.sky.haze` | Finite number, zero or more | The sky's `haze` setting, 0.05 by default | The atmosphere sky's haze, as the aerosol optical depth looking straight up from the ground. More haze brightens and whitens the sky. |
+
 ## Rust API
 
 - [`DirectionalLight`](/docs/api/latest/byte_engine/rendering)

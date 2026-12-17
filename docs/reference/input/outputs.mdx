@@ -40,3 +40,14 @@ The controllers that accept each output:
 | Wrong value type | The value is ignored, and the engine logs one warning for each device and output name. |
 | Write access | A controller the engine can only read takes no outputs, and the engine logs one warning for it. This happens on Linux when the device node grants only read access, and on Windows when the controller's driver offers no output reports. |
 | Disconnection | Values set on a device that disconnected are discarded. A controller that connects again starts with no outputs set. |
+
+## Parameters
+
+With the `dmx` feature, an application can start an Art-Net worker that sends RGBA values to Digital Multiplex (DMX) lighting fixtures. These parameters set where it listens and sends.
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `artnet.bind-address` | IPv4 address; invalid keeps the default | `0.0.0.0` | The Art-Net worker's bind address, with the `dmx` feature. |
+| `artnet.poll-target` | IPv4 address; invalid keeps the default | `255.255.255.255` | Where Art-Net polls and output go. |

@@ -667,6 +667,35 @@ through the slices are blue noise in time.
 | Read | At the pixel modulo 64, as (value + 0.5) / 256. |
 | Slice on frame k | k mod 32 while the sink is [jittered](#jitter); 0 otherwise. Depth of field always reads slice 0. A pass that reads another slice names it where it's specified. |
 
+## Parameters
+
+### Startup parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.startup.defer-sink-setup` | Lenient boolean | `false` | Presents the first window frame before building the sink render pipelines. |
+| `render.fusion` | Lenient boolean | `true` | Records runs of pixel steps with the fusions in the resource store. While `false`, every step records on its own. See [pixel steps and fusion](#pixel-steps-and-fusion). |
+| `render.loading.batch-window` | Milliseconds, finite and zero or more; invalid is ignored | 4 | How long an upload batch collects requests. See the [loading timeline](/docs/develop/rendering/loading). |
+
+### Runtime settings
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.pass.<name>` | `enabled` or `bypassed` | `enabled` | Switches a render pass between its prepare and bypass paths. An update for a pass not installed yet waits for it. |
+| `render.taa.scale` | Finite number above 0, at most 1 | 1 | The [render scale](#render-scale): the fraction of the window's pixel size the scene renders at when an enabled pass upscales. Held to the range the upscaling technique supports: 0.5 through 1 for `engine`, and the device's range for `metalfx`. |
+| `render.taa.technique` | `engine` or `metalfx`, in any letter case | `engine` | How [temporal antialiasing](#temporal-antialiasing) blends frames. Both upscale by `render.taa.scale`. Where the device lacks `metalfx`, the pass uses `engine`. |
+| `render.taa.feedback-min` | 0 through 1, at most `render.taa.feedback-max` | 0.88 | The history's least weight in the [temporal antialiasing](#temporal-antialiasing) blend. |
+| `render.taa.feedback-max` | 0 through 1, at least `render.taa.feedback-min` | 0.97 | The history's greatest weight. Higher is smoother and slower to follow change. |
+| `render.taa.variance-gamma` | Finite number above 0 | 1 | How many standard deviations of the neighborhood the history may stray from its mean. |
+| `render.motion-blur.taps` | 1 through 32 | 8 | Motion blur sample taps. |
+| `render.bloom.pixel-weights` | Strict boolean | `false` | Whether bloom weighs each pixel of a 2 × 2 block by its brightness before averaging the block. Off, each block is one bilinear read: cheaper, but a cluster of bright pixels glows more. |
+
+Pass names a default setup can install are `bloom`, `motion-blur`, `smaa`, `taa`, `lens-flare`, `exponential-height-fog`, `atmosphere sky` (with a space), the name of each UI pass, and `debug-meshes`; a pass exists only when its setup function ran. An update for a pass not installed yet waits for it.
+
 ## Rust API
 
 - [`rendering` module](/docs/api/latest/byte_engine/rendering)

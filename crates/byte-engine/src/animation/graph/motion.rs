@@ -448,7 +448,7 @@ pub(super) enum ClipTime {
 	/// Every occurrence of the event in the clip; a clip without the event never reaches it.
 	Event(crate::animation::AnimationEventId),
 	/// Where the route's source stands between its events, placed between the same events of this clip; see the
-	/// [animation reference](/docs/reference/animation#sync).
+	/// [animation reference](/docs/reference/animation/graphs#sync).
 	Synced,
 }
 

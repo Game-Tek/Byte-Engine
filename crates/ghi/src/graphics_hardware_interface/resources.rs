@@ -176,7 +176,7 @@ pub enum StoreOp {
 /// what the caller meant instead of guessing it from the image's format.
 ///
 /// Pick it through the [`AttachmentInformation`] constructor for that role. See
-/// [Attachment roles](/docs/reference/ghi#attachment-roles).
+/// [Attachment roles](/docs/use/ghi#attachment-roles).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachmentRole {
 	/// A render target the pass's draws write, in the order pipelines list their color attachments.
@@ -191,7 +191,7 @@ pub enum AttachmentRole {
 /// so it can size the rate image it writes and keep its rates within what the device shades at.
 ///
 /// Read it from [`crate::context::Context::shading_rate_support`]. See
-/// [Shading-rate attachments](/docs/reference/ghi#shading-rate-attachments).
+/// [Shading-rate attachments](/docs/use/ghi#shading-rate-attachments).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShadingRateSupport {
 	/// The side, in pixels, of the square tile one texel of the rate image covers: 8 or 16.
@@ -250,7 +250,7 @@ impl AttachmentInformation {
 	///
 	/// Check [`crate::context::Context::shading_rate_support`] first, and size the image to cover the pass with tiles
 	/// of the reported size. The pass only reads it, so it takes no load or store operation. See
-	/// [Shading-rate attachments](/docs/reference/ghi#shading-rate-attachments).
+	/// [Shading-rate attachments](/docs/use/ghi#shading-rate-attachments).
 	pub fn shading_rate(image: impl Into<BaseImageHandle>) -> Self {
 		// The pass keeps the rates GPU commands wrote before it, which is what loading and storing them means to the
 		// barrier tracking every backend shares.

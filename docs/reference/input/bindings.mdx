@@ -95,9 +95,17 @@ same player bindings to each one, and each sink ignores the actions it doesn't d
 
 ## Location
 
-The `input.bindings` [startup parameter](/docs/reference/parameters#application)
+The `input.bindings` [startup parameter](#parameters)
 names the file an application reads and writes its player bindings at. Its value is a
 path used as given; without it, the file is `bindings.json` in the directory
 `config.json` is found in. When the file is missing, reading it gives empty
 player bindings. Writing replaces the whole file at once, so a reader
 never sees part of a write.
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `input.bindings` | Path | `bindings.json` under the application directory | The file the application reads and writes its [input bindings](/docs/reference/input/bindings) at. Read only when the application loads or saves its bindings. |

@@ -4,8 +4,9 @@
   "sideEffects": false,
   "type": "module",
   "scripts": {
-    "build": "bun run check:style && bun run generate:api && bun run build:site && bun run check:links",
+    "build": "bun run check:style && bun run check:length && bun run generate:api && bun run build:site && bun run check:links",
     "build:site": "vite build",
+    "check:length": "bun ../scripts/check-doc-length.mjs",
     "check:links": "bun ../scripts/check-doc-links.mjs",
     "check:style": "vale sync && vale ../docs",
     "deploy": "wrangler deploy",

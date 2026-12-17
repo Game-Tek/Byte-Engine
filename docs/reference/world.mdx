@@ -118,7 +118,7 @@ would move the entity hold back while it's driven.
 | Released | Publishing the component with no driver releases the entity. Deleting the driver doesn't release it. |
 | Physics | A driven body follows its transformation updates exactly; see [driven bodies](/docs/reference/physics#driven-bodies). |
 | Navigation | A driven agent's steering is zero; see [steering](/docs/reference/navigation#steering). |
-| Animation | A driven animator's root motion update is the identity; its graph and pose keep playing. See [sequenced poses](/docs/reference/animation#sequenced-poses). |
+| Animation | A driven animator's root motion update is the identity; its graph and pose keep playing. See [sequenced poses](/docs/reference/animation/animators#sequenced-poses). |
 
 ## Anchors
 
@@ -128,13 +128,13 @@ world scope with a source, a target, and an offset.
 
 | Field | Value |
 | --- | --- |
-| Source | What the target follows: an entity's handle, or a [bone](/docs/reference/animation#bone-anchors) of an animated entity. |
+| Source | What the target follows: an entity's handle, or a [bone](/docs/reference/animation/animators#bone-anchors) of an animated entity. |
 | Target | The handle of the entity that follows. |
 | Offset | The target's transform relative to the source. The identity by default. |
 
 | Rule | Behavior |
 | --- | --- |
-| Systems | The system that understands an anchor's source kind adopts it: the anchor system adopts entity sources, the [animation system](/docs/reference/animation#bone-anchors) bone sources. An anchor no running system understands does nothing. |
+| Systems | The system that understands an anchor's source kind adopts it: the anchor system adopts entity sources, the [animation system](/docs/reference/animation/animators#bone-anchors) bone sources. An anchor no running system understands does nothing. |
 | Entity source | The anchor system posts one parented transformation update when it adopts the anchor, with the source as the parent and the offset as the local transform, and again when the anchor is created again under its handle. |
 | Removal | Deleting the anchor posts an unparent update for its target, which then stays where it was last shown until its next transformation update. |
 | Source or target deleted | The anchor stops posting. A target whose source was deleted stays where it was last shown. Neither deletion deletes the anchor's other side. |
@@ -163,6 +163,14 @@ entities under one scene.
 | Cascade | Once per step, before systems retire deleted entities, the scene graph links new scene nodes and, for every posted deletion, publishes a deletion for each nested member, children before parents. The root isn't published again; an unknown root publishes nothing. |
 | Physics | Flushing deletions removes the bodies and constraints of every deletion since the last flush. |
 | Rendering | Managers drop their mirrored state. |
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `messages.capacity` | Bytes | 67,108,864 | The message bus storage. |
 
 ## Rust API
 

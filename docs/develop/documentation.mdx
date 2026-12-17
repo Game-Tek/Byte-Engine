@@ -138,16 +138,35 @@ Link this site from Rust in one of two forms, so the links follow
   `online_docs_url("use/resources/bake")`, or a `*_DOCS_PATH` constant that
   holds that path.
 
+### Split a long page
+
+Keep every page under 1,500 lines. A longer page almost always covers more than
+one topic, and `check:length` fails the build on it. Split it before it gets
+there, as soon as its sections answer different questions:
+
+1. Make a folder with the page's name, and move the page into it as
+   `index.mdx`. The folder's name in the sidebar opens this page, so keep the
+   overview and the shared definitions there.
+2. Move each topic into its own page in the folder, and title it by its
+   subject alone: the folder already names the section, so a page under Input
+   is *Actions*, not *Input actions*. Name a format by what it holds, such as
+   *Materials*, and give its file extension inside the page.
+3. List the topic pages in the folder's `meta.json`, and leave `index` out of
+   that list so the overview doesn't appear twice.
+4. Point every link to a moved heading at its new page, in `docs` and in Rust
+   doc comments and `online_docs_url` paths.
+
 To link a heading inside a tab, give the `<Tab>` an `id` and link that `id`.
 The site prerenders only the first tab's headings, and opening the link
 selects the tab.
 
 ## Check the result
 
-Lint the pages, then build the site from `docs-site` and check every link:
+Lint the pages and check their length, then build the site from `docs-site` and check every link:
 
 ```bash
 bun run check:style
+bun run check:length
 bun run build
 ```
 
@@ -156,6 +175,9 @@ the engine's own rules in `docs-site/styles/ByteEngine`. Errors fail the build.
 Warnings print, so read them before you commit. Add an engine term that Vale
 flags as a misspelling or an unexplained acronym to
 `docs-site/styles/config/vocabularies/ByteEngine/accept.txt`.
+
+`check:length` fails when a page in `docs` is longer than 1,500 lines; see
+[Split a long page](#split-a-long-page).
 
 `check:links` also reads every Rust file under `crates`. It fails on a docs
 link that names a missing page or heading, and on a production URL written

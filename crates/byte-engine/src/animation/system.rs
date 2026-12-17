@@ -195,7 +195,7 @@ impl Message for RootMotionUpdate {}
 /// the scope's `channel::<AnimationEvent>()` and read the events right after [`AnimationSystem::step`], next to the
 /// [`RootMotionUpdate`] of the same animator; compare [`Self::event`] with an [`AnimationEventId`] built from the
 /// name. Which clip fires during blends and transitions is in the
-/// [animation reference](/docs/reference/animation#events).
+/// [animation reference](/docs/reference/animation/animators#events).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnimationEvent {
 	handle: Handle,

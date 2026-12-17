@@ -5,7 +5,7 @@ icon: Settings
 ---
 
 Every headed application serves an HTTP inspector on loopback while it runs,
-or on the address `inspector.address` names; see [Parameters](/docs/reference/parameters).
+or on the address `inspector.address` names; see [Parameters](#parameters).
 Its routes, parameters, and status codes are specified by the
 [HTTP API](/docs/api/inspector/summarizeMetrics) in the API section; this page
 specifies what the data means. To read metrics while measuring a change,
@@ -261,6 +261,16 @@ event name and its data.
 | Rendering on demand | A request wakes the loop so a frame renders. |
 | Unattended runs | Every tick renders every window, shown or not, so a capture lands on the next tick. See [Unattended runs](/docs/reference/time#unattended-runs). |
 | Response headers | The frame, sink, format, width, height, and, for raw captures, the bytes per row. |
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `metrics-out` | Path | None | Writes the metrics when the application closes: every retained tick as NDJSON when the extension is `ndjson`, otherwise the summary as JSON. |
+| `inspector.address` | IPv4 or IPv6 address | Both loopback addresses | The only address the HTTP inspector serves on. Set `0.0.0.0` or `::` to reach it from another machine. The inspector has no authentication, so an address that isn't loopback logs a warning. |
+| `inspector.port` | Port number | 6680 | The HTTP inspector's port on each of its addresses. When the default is in use, the inspector serves on a free port the system picks and logs it as a warning; a port you set that's in use stops startup. |
 
 ## Rust API
 

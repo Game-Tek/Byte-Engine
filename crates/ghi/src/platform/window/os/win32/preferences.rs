@@ -1,5 +1,5 @@
 //! Reads the accessibility settings Windows keeps and reports them as [`AppEvents::Preferences`]. See
-//! [Presentation preferences](/docs/reference/ghi#presentation-preferences).
+//! [Presentation preferences](/docs/use/ghi#presentation-preferences).
 //!
 //! The app reports them once when it starts, and each window reports them again when it receives `WM_SETTINGCHANGE`.
 //! The settings change rarely, so they're read afresh each time instead of watched.

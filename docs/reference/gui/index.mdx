@@ -34,7 +34,7 @@ layout space instead of a larger UI.
 | --- | --- |
 | UI scale | The display scale times `ui.scale`. |
 | Display scale | The display's pixels per point, as the window reports it: macOS's backing scale factor, Wayland's buffer scale, the window's DPI divided by 96 on Windows, and 1 on X11. It changes as the window moves between displays. |
-| `ui.scale` | A runtime setting, 1 by default, that makes every UI larger above 1 and smaller below it. See [runtime settings](/docs/reference/parameters#runtime-settings). |
+| `ui.scale` | A runtime setting, 1 by default, that makes every UI larger above 1 and smaller below it. See [runtime settings](#parameters). |
 
 ### Text scale
 
@@ -42,7 +42,7 @@ The engine's text scale multiplies the font size of every text, so a player can
 read text larger without the rest of the UI growing. It's 1 until the host sets
 it. The application's `accessibility.text-scale` setting gives it: the number
 the player chose, or, under `system`, the operating system's
-[text scale](/docs/reference/ghi#presentation-preferences) preference, and 1
+[text scale](/docs/use/ghi#presentation-preferences) preference, and 1
 where the platform doesn't report one.
 
 | Rule | Value |
@@ -253,6 +253,15 @@ from the path alone; see [Identity](#identity).
 | Result | The element's transformed logical and display rectangles from the last evaluated frame, as a geometry read reports them. |
 | Not found | Nothing, when no element at that path was laid out in the last evaluated frame. |
 | Empty path | Nothing; the root context names no element. |
+
+## Parameters
+
+Changeable while the application runs; see [runtime settings](#parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `ui.scale` | Finite number above 0 | 1 | Multiplies the display scale every UI lays out with; see [Scale](#scale). |
+| `accessibility.text-scale` | A number above 0, or `system` in any letter case | `system` | Multiplies the font size of every UI text. `system` follows the operating system's text scale preference, and is 1 where the platform doesn't report one. See [Text scale](#text-scale). |
 
 ## Rust API
 

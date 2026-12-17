@@ -18,8 +18,8 @@ and [handlers](#handlers). To add one, follow
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `-s`, `--source <path>` | The [`assets.path` parameter](/docs/reference/parameters#application), otherwise `assets` in the package directory | The source asset directory. |
-| `-d`, `--destination <path>` | The [`resources.path` parameter](/docs/reference/parameters#application), otherwise `resources` in the package directory | The resource store directory. |
+| `-s`, `--source <path>` | The [`assets.path` parameter](/docs/reference/assets#parameters), otherwise `assets` in the package directory | The source asset directory. |
+| `-d`, `--destination <path>` | The [`resources.path` parameter](/docs/reference/resource-store#parameters), otherwise `resources` in the package directory | The resource store directory. |
 | `--color auto`, `always`, or `never` | `auto` | Terminal color; see [Color](#color). |
 | `--storage-mode files` or `packed` | A new store uses files; an existing store keeps its mode | The persistence mode. A value that differs from an existing store's mode is an error. |
 | `--config <path>` | `config.json` in the package directory | The project's [configuration file](/docs/reference/parameters#sources), which the application also reads. It overrides the application's own parameters, and `BE_` environment variables override it, as at startup. `bake` reads the render feature flags and the [excluded assets](/docs/reference/assets#excluded-assets) from the result, and `query` and `browse` read the [roots](#roots). A missing file sets nothing. |

@@ -1642,7 +1642,7 @@ impl VisibilityPipelineManager {
 				};
 				format!(
 					"{technique} can't light frames on this device. The most likely cause is that the device doesn't trace rays: only the Metal backend does, and only when `{RENDER_PARAMETERS}.ghi.features.ray-tracing` is on. SSGI lights indirect diffuse light in its place while it is built in; run on a Mac with Apple silicon, or set `{RENDER_PARAMETERS}.ghi.features.ray-tracing` to `true` in `config.json` and restart. See {}.",
-					crate::online_docs_url("reference/parameters#graphics-device")
+					crate::online_docs_url("use/ghi#parameters")
 				)
 			},
 		);

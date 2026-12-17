@@ -55,7 +55,7 @@ sign.
 | --- | --- |
 | Binding | A binding's own dead zone applies when it sets one. Inner 0 and outer 1 leave its values unchanged. |
 | Device class | A binding without its own dead zone takes its source's device class dead zone for the value's kind: one for Float values, such as triggers, and one for Vector2 and Circle values, such as sticks. Each is none unless the application sets it. |
-| Gamepad | Sticks take a dead zone from 0.15 to 1, and triggers none, so a resting stick reads zero and a trigger keeps its whole travel for [actuation](#actuation). The `input.gamepad.stick-dead-zone.` and `input.gamepad.trigger-dead-zone.` [runtime settings](/docs/reference/parameters#runtime-settings) change them. |
+| Gamepad | Sticks take a dead zone from 0.15 to 1, and triggers none, so a resting stick reads zero and a trigger keeps its whole travel for [actuation](#actuation). The `input.gamepad.stick-dead-zone.` and `input.gamepad.trigger-dead-zone.` [runtime settings](#parameters) change them. |
 | Other values | Boolean, Vector3, Sphere, and every other value pass through unchanged. |
 
 ## Response curves
@@ -73,7 +73,7 @@ keeps its sign.
 | Rule | Value |
 | --- | --- |
 | Binding | A binding's own exponent applies when it sets one. |
-| Device class | A binding without its own exponent takes its source's device class exponent, which is 1 unless the application sets one. The `input.gamepad.response-curve` [runtime setting](/docs/reference/parameters#runtime-settings) sets the gamepad's. |
+| Device class | A binding without its own exponent takes its source's device class exponent, which is 1 unless the application sets one. The `input.gamepad.response-curve` [runtime setting](#parameters) sets the gamepad's. |
 
 ## Axis inversion
 
@@ -104,7 +104,7 @@ Float's magnitude after the [dead zone](#dead-zones) and the
 | Rule | Value |
 | --- | --- |
 | Binding | A binding's own actuation applies when it sets one. |
-| Device class | A binding without its own actuation takes its source's device class actuation. The `input.gamepad.actuation.press` and `input.gamepad.actuation.release` [runtime settings](/docs/reference/parameters#runtime-settings) set the gamepad's. |
+| Device class | A binding without its own actuation takes its source's device class actuation. The `input.gamepad.actuation.press` and `input.gamepad.actuation.release` [runtime settings](#parameters) set the gamepad's. |
 | Default | Press at 0.55 and release at 0.45, when neither the binding nor the device class sets one. |
 | Edges only | A Boolean action publishes a value only when it changes for that seat and device. Holding a trigger, or moving it while held, publishes nothing more; the action presses again only after it releases. Each record of a [transient](/docs/reference/input#triggers) trigger still publishes, since every one is a press of its own. Toggles switch on every press. |
 | Other values | Boolean sources keep their value. Actuation doesn't apply to Float actions. |
@@ -145,3 +145,17 @@ a player who can't hold a button down.
 | Release | Changes nothing. |
 | Holding | The action holds the toggled value for its seat and device as a held key does, so its tick policy repeats it. |
 | Cancel | Ending a seat's or a device's held input, such as when the window loses focus, returns a toggled action to its default value. |
+
+## Parameters
+
+Changeable while the application runs; see [runtime settings](#parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `input.gamepad.stick-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.stick-dead-zone.outer` | 0.15 | The inner bound of the gamepad sticks' [dead zone](#dead-zones), for every stick binding without its own. |
+| `input.gamepad.stick-dead-zone.outer` | Number above `input.gamepad.stick-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad sticks' dead zone. |
+| `input.gamepad.trigger-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.trigger-dead-zone.outer` | 0 | The inner bound of the gamepad triggers' dead zone, for every trigger binding without its own. |
+| `input.gamepad.trigger-dead-zone.outer` | Number above `input.gamepad.trigger-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad triggers' dead zone. |
+| `input.gamepad.response-curve` | Number above 0 | 1 | The exponent of the gamepad's [response curve](#response-curves), for every gamepad binding without its own. |
+| `input.gamepad.actuation.press` | Number above `input.gamepad.actuation.release`, at most 1 | 0.55 | The magnitude at which a gamepad trigger presses a Boolean action; see [Actuation](#actuation). It applies to every gamepad binding without its own. |
+| `input.gamepad.actuation.release` | Number from 0 up to, not including, `input.gamepad.actuation.press` | 0.45 | The magnitude at which a pressed gamepad trigger releases its Boolean action. |

@@ -11,7 +11,7 @@ is specified under
 [reflections](/docs/reference/rendering/visibility/indirect-light#reflections) in the rendering
 reference.
 
-## Two techniques, one denoise
+## Passes
 
 One technique evaluates each frame, GTAO or CORTAO, as
 `render.ambient-occlusion.technique` picks among those the project builds in.
@@ -60,7 +60,7 @@ so at a grazing surface it can lean away from the camera. The two channels
 can't hold that part: such a bent normal reads back mirrored onto the camera's
 side. The cone-cone fit is wide there, so nothing was done about it.
 
-## GTAO finds horizons, not maximum cosines
+## GTAO horizon search
 
 The evaluation follows Jimenez and others' "Practical Realtime Strategies for
 Accurate Indirect Occlusion" (2016), with the falloff, arc cosine, and bent

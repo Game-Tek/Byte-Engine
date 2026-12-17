@@ -30,7 +30,7 @@ same display time.
 Simulation systems such as physics and navigation keep their own listeners.
 They need the latest sample, not the transform a frame shows a step behind.
 
-## Samples carry stamps, not step numbers
+## Sample stamps
 
 A sample is a transform read in a simulation step, stamped with that step's
 end time. A handle's segment starts at its stamp less one step, from wherever

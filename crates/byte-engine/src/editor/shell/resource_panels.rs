@@ -7,35 +7,26 @@
 //! fits the room between them; [`fits`] decides, [`Shell::drawer_open`] carries the decision, and [`hold`] moves the
 //! drawers by it. What the base shows stays centered in the open room, [`open_room`].
 
-use super::{CORNER, DRAWER_TUCK, INSET, MUTED, PROPERTIES_WIDTH, SIDEBAR_WIDTH, SQUIRCLE, Shell, TEXT, hex, panel, solid};
-use crate::editor::views::drawer;
+use super::{PROPERTIES_WIDTH, SIDEBAR_WIDTH, Shell};
+use crate::editor::kit::theme::{INSET, TextRole, hex, solid};
+use crate::editor::kit;
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, Position, Transform};
-use crate::ui::{AnimationHandle, Easing};
 use crate::ui::{Context, ElementContext};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
-/// How much further than its width a drawer moves to hide, so its shadow hides too.
-const SHADOW_ROOM: f32 = 32.0;
 /// The height of the drawer's title row.
 const TITLE_HEIGHT: f32 = 22.0;
 
-/// The `Side` enum is the window edge a drawer runs against, which indexes [`Shell::drawers`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Side {
-	Left = 0,
-	Right = 1,
-}
+/// Which side of the window a drawer runs against, which indexes [`Shell::drawers`].
+pub(super) use kit::Side;
 
-impl Side {
-	/// How wide the side's drawer is: the left as wide as the scene drawer, the right as the properties panel.
-	const fn width(self) -> f32 {
-		match self {
-			Self::Left => SIDEBAR_WIDTH,
-			Self::Right => PROPERTIES_WIDTH,
-		}
+/// How wide the drawer on `side` is: the left as wide as the scene drawer, the right as the properties panel.
+const fn side_width(side: Side) -> f32 {
+	match side {
+		Side::Left => SIDEBAR_WIDTH,
+		Side::Right => PROPERTIES_WIDTH,
 	}
 }
 
@@ -70,18 +61,16 @@ pub(super) async fn base(ctx: &mut EvaluationContext<Shell>) -> EvaluationContex
 		.await
 }
 
-/// The `Drawer` struct is a preview window's side panel, declared over the base, with the motion that moves it in and
-/// out, so a view can keep it following [`Shell::drawer_open`] while it shows, with [`hold`].
+/// The `Drawer` struct is a preview window's side panel, a [`kit::Drawer`] titled with the resource's name, declared
+/// over the base, so a view can keep it following [`Shell::drawer_open`] while it shows, with [`hold`].
 pub(super) struct Drawer {
-	frame: EvaluationContext<Shell>,
+	pub(super) slide: kit::Drawer<Shell>,
 	/// The column the view fills in, under the title.
 	pub(super) content: EvaluationContext<Shell>,
 	/// The column's width.
 	pub(super) width: f32,
 	/// The column's height under the title, for a view that fits what it lists to it.
 	pub(super) room: f32,
-	/// How much of the drawer shows, from 0, hidden, to 1, in place, which the engine moves the drawer by.
-	pub(super) shown: AnimationHandle<Shell, f32, Easing>,
 }
 
 impl Drawer {
@@ -89,45 +78,17 @@ impl Drawer {
 	/// last drawers of the window left off, so one declared again as the window resizes doesn't move. It records its
 	/// width in [`Shell::drawers`], which the room between the drawers is measured by.
 	pub(super) async fn declare(ctx: &mut EvaluationContext<Shell>, side: Side, name: &str, detail: &str) -> Self {
+		let width = side_width(side);
 		let (viewport, shown, open) = ctx
 			.with(move |shell: &mut Shell| {
-				shell.drawers[side as usize] = side.width();
+				shell.drawers[side as usize] = width;
 				(shell.viewport, shell.drawer_shown, shell.drawer_open)
 			})
 			.await;
-		let width = side.width() - INSET * 2.0;
 		// The drawer spans the window's height, at least enough for its insets and title.
 		let height = viewport.y().max(INSET * 2.0 + TITLE_HEIGHT);
-		// The panel runs past the window's edge, so only the corners facing the open room show rounded, and its content
-		// starts past the part tucked behind a left edge.
-		let (anchor, lead) = match side {
-			Side::Left => (Anchor::Start(-DRAWER_TUCK), DRAWER_TUCK),
-			Side::Right => (Anchor::End(-DRAWER_TUCK), 0.0),
-		};
-		let mut frame = ctx
-			.element(("drawer", side as usize))
-			.container(|c| {
-				c.position(Position::anchored(anchor, Anchor::Start(0.0)))
-					.width((side.width() + DRAWER_TUCK).into())
-					.height(height.into())
-					.transform(drawer_transform(side, shown))
-					.corner_radius(CORNER)
-					.corner_exponent(SQUIRCLE)
-					.clip(false)
-					// The panel takes presses, so a click on it never reaches the base behind it.
-					.hit_testable(true)
-					.style(panel(1.0))
-			})
-			.await;
-		let mut content = frame
-			.element("content")
-			.container(|c| {
-				c.absolute_position(lead + INSET, INSET)
-					.width(width.into())
-					.height((height - INSET * 2.0).into())
-					.flow(flow::column_with_gap(6))
-			})
-			.await;
+		let (slide, mut content) = kit::Drawer::declare(ctx, ("drawer", side as usize), side, width, height.into(), shown).await;
+		let width = width - INSET * 2.0;
 		let mut title = content
 			.element("title")
 			.container(|c| {
@@ -137,42 +98,25 @@ impl Drawer {
 					.flow(flow::centered_row_with_gap(8))
 			})
 			.await;
-		title
-			.element("name")
-			.text(name, |t| t.font_size(13.0).style([solid(TEXT)]))
-			.await;
-		title
-			.element("detail")
-			.text(detail, |t| t.font_size(11.0).style([solid(MUTED)]))
-			.await;
-		let id = frame.id();
-		let shown = ctx
-			.animation(drawer::shown(shown), move |frame, v| {
-				frame.update_container(id, |c| c.transform(drawer_transform(side, v.current)))
-			})
-			.await;
-		shown
-			.update(|shown| drawer::head(shown, open, drawer::ENTER, drawer::EXIT))
-			.await;
+		kit::label(&mut title, "name", name, TextRole::Title).await;
+		kit::label(&mut title, "detail", detail, TextRole::Detail).await;
+		slide.follow(open).await;
 		Self {
-			frame,
+			slide,
 			content,
 			width,
 			// The column's gap separates the title from what's under it.
 			room: height - INSET * 2.0 - TITLE_HEIGHT - 6.0,
-			shown,
 		}
 	}
 
 	/// Turns the drawer toward `open` from wherever it stands; the engine moves it from there.
 	pub(super) async fn follow(&self, open: bool) {
-		self.shown
-			.update(|shown| drawer::head(shown, open, drawer::ENTER, drawer::EXIT))
-			.await;
+		self.slide.follow(open).await;
 	}
 
-	pub(super) async fn remove(mut self) {
-		self.frame.remove().await;
+	pub(super) async fn remove(self) {
+		self.slide.remove().await;
 	}
 }
 
@@ -197,18 +141,9 @@ pub(super) async fn hold(ctx: &mut EvaluationContext<Shell>, drawers: &[Drawer],
 		}
 		select! {
 			_ = state.next() => {},
-			shown = drawers[0].shown.moved() => ctx.with(move |shell: &mut Shell| shell.drawer_shown = shown).await,
+			shown = drawers[0].slide.shown.moved() => ctx.with(move |shell: &mut Shell| shell.drawer_shown = shown).await,
 		}
 	}
-}
-
-/// The transform that shows `shown` of the drawer on `side`, from 0, hidden past the window's edge, to 1, in place.
-fn drawer_transform(side: Side, shown: f32) -> Transform {
-	let hidden = (1.0 - shown) * (side.width() + SHADOW_ROOM);
-	Transform::identity().translate_x(match side {
-		Side::Left => -hidden,
-		Side::Right => hidden,
-	})
 }
 
 #[cfg(test)]

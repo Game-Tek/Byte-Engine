@@ -19,14 +19,14 @@ use std::rc::Rc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{CONTENT_WIDTH, Shell, TEXT, TOOL_HEIGHT, raised, solid};
+use super::{CONTENT_WIDTH, Shell, TOOL_HEIGHT};
 use crate::core::handle::Handle;
+use crate::editor::kit::{self, theme::TextRole};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::primitive::Events;
-use crate::ui::{ContainerContext, Context, ElementContext};
+use crate::ui::{Context, ElementContext};
 use crate::ui::{Polled, Reactive};
-use crate::utils::r#async::{FusedFuture, FutureExt as _, select};
+use crate::utils::r#async::FusedFuture;
 
 /// Starts a panel's function in the block's slot, for the selected entity.
 pub(crate) type Mount = Rc<dyn Fn(&mut EvaluationContext<Shell>, Handle) -> Pin<Box<dyn Future<Output = ()> + '_>>>;
@@ -118,27 +118,13 @@ impl<'a> Panel<'a> {
 	/// Adds a button that spans the panel, labeled `label`. Wait for its clicks with [`Button::clicked`].
 	pub async fn button(&mut self, label: &str) -> Button {
 		let key = self.next_key();
-		let mut element = self
-			.ctx
-			.element(("button", key))
-			.container(|c| {
-				c.width(CONTENT_WIDTH.into())
-					.height(TOOL_HEIGHT.into())
-					.corner_radius(7.0)
-					.flow(flow::center)
-					.hit_testable(true)
-					.pointer(crate::rendering::Pointer::Hand)
-					.style(raised(false))
-			})
-			.await;
-		element
-			.element("label")
-			.text(label, |t| t.font_size(13.0).style([solid(TEXT)]))
-			.await;
-		Button { element }
+		let button = kit::Button::declare(self.ctx, ("button", key), kit::Look::Raised, kit::Face::Label(label), |c| {
+			c.width(CONTENT_WIDTH.into()).height(TOOL_HEIGHT.into())
+		})
+		.await;
+		Button { button }
 	}
 
-	/// Adds a line of text that spans the panel. Change it with [`Label::set`].
 	pub async fn label(&mut self, text: &str) -> Label {
 		let key = self.next_key();
 		let mut line = self
@@ -146,10 +132,7 @@ impl<'a> Panel<'a> {
 			.element(("label", key))
 			.container(|c| c.width(CONTENT_WIDTH.into()).height(18.into()).flow(flow::centered_row))
 			.await;
-		let text = line
-			.element("text")
-			.text(text, |t| t.font_size(12.0).style([solid(TEXT)]))
-			.await;
+		let text = kit::label(&mut line, "text", text, TextRole::Body).await;
 		Label { text }
 	}
 
@@ -161,27 +144,14 @@ impl<'a> Panel<'a> {
 
 /// The `Button` struct is a button a [`Panel`] added, which a panel's loop waits on for clicks.
 pub struct Button {
-	element: EvaluationContext<Shell>,
+	button: kit::Button<Shell>,
 }
 
 impl Button {
 	/// Waits for the next click, lighting the button while the pointer is over it. It can wait in a `select!` beside
 	/// [`crate::ui::Context::render`].
 	pub fn clicked(&mut self) -> impl FusedFuture<Output = ()> + '_ {
-		async move {
-			loop {
-				select! {
-					_ = self.element.on(Events::Actuated) => return,
-					_ = self.element.on(Events::PointerEntered) => self.light(true).await,
-					_ = self.element.on(Events::PointerExited) => self.light(false).await,
-				}
-			}
-		}
-		.fuse()
-	}
-
-	async fn light(&mut self, hovered: bool) {
-		self.element.update_container(|c| c.style(raised(hovered))).await;
+		self.button.clicked()
 	}
 }
 

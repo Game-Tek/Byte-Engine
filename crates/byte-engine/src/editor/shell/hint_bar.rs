@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use super::{CORNER, MARGIN, SQUIRCLE, Shell, TEXT, TOOLBAR_MUTED, panel, raised, solid};
+use super::{Shell};
+use crate::editor::kit;
+use crate::editor::kit::theme::{CORNER, GLASS_MUTED, MARGIN, SQUIRCLE, panel, solid};
 use crate::editor::interaction::bindings::{self, Binding, Held, Situation};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Anchor, Position, Sizing, flow};
@@ -19,9 +21,8 @@ const HEIGHT: f32 = 32.0;
 const PADDING: f32 = 12.0;
 /// The room between two hints.
 const HINT_GAP: f32 = 16.0;
-/// A keycap's height, and the room on each side of its text.
+/// A keycap's height.
 const CAP_HEIGHT: f32 = 20.0;
-const CAP_PADDING: f32 = 6.0;
 /// The room between two keycaps of one hint, and between the last and what the hint does.
 const CAP_GAP: f32 = 3.0;
 const LABEL_GAP: f32 = 6.0;
@@ -107,23 +108,10 @@ async fn declare(bar: &mut EvaluationContext<Shell>, index: usize, binding: &Bin
 		.container(|c| c.size(Sizing::fit()).flow(flow::centered_row_with_gap(CAP_GAP)))
 		.await;
 	for (index, key) in binding.key_labels().enumerate() {
-		keys.element(("key", index))
-			.container(|c| {
-				c.width(Sizing::fit())
-					.height(CAP_HEIGHT.into())
-					.padding(CAP_PADDING, 0.0)
-					.corner_radius(5.0)
-					.corner_exponent(SQUIRCLE)
-					.flow(flow::centered_row)
-					.style(raised(false))
-			})
-			.await
-			.element("text")
-			.text(key, |t| t.font_size(KEY_SIZE).style([solid(TEXT)]))
-			.await;
+		kit::keycap(&mut keys, ("key", index), key, CAP_HEIGHT, KEY_SIZE).await;
 	}
 	row.element("label")
-		.text(binding.label, |t| t.font_size(LABEL_SIZE).style([solid(TOOLBAR_MUTED)]))
+		.text(binding.label, |t| t.font_size(LABEL_SIZE).style([solid(GLASS_MUTED)]))
 		.await;
 	row
 }

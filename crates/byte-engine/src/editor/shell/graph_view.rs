@@ -14,12 +14,10 @@
 use resource_management::formats::bemx::Type;
 use serde_json::Value as Json;
 
-use super::VALUE_FONT;
 use super::resource_panels::{BASE_COLOR, base};
-use super::{
-	ACCENT, AXIS_COLORS, CORNER, MARGIN, MUTED, SQUIRCLE, Shell, TEXT, hairline, hex, panel, read_typed, row_style, solid,
-	top_highlight, typing_style, vertical,
-};
+use super::{Shell, find_icon, typing};
+use crate::editor::kit;
+use crate::editor::kit::theme::{self, ACCENT, AXIS_COLORS, CORNER, MARGIN, MUTED, SQUIRCLE, TEXT, VALUE_FONT, hairline, hex, panel, solid, top_highlight, vertical};
 use crate::editor::views::graph::{
 	Graph, HEADER_HEIGHT, NODE_WIDTH, PLUG_REACH, PendingWire, ROW_HEIGHT, Row, Source, Wire, distance,
 };
@@ -195,7 +193,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 				.corner_exponent(SQUIRCLE)
 				.flow(flow::center)
 				.hit_testable(true)
-				.style(row_style(false, false))
+				.style(theme::row(false, false))
 		})
 		.await;
 	let mut save_label = save
@@ -286,7 +284,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 			_ = pose.moved() => cable.mark_moved(),
 			_ = state.next() => {},
 		}
-		save.update_container(|c| c.style(row_style(false, save_hovered))).await;
+		save.update_container(|c| c.style(theme::row(false, save_hovered))).await;
 		// Another branch can win before the first read resolves; the next pass shows the state then.
 		let Some(&(open, shape, status_revision, now, pending)) = state.latest() else {
 			continue;
@@ -569,54 +567,47 @@ async fn draw_world(
 /// The value of row `row` of node `node`, as a field: dragging across a number changes it by [`SCRUB_STEP`] a graph unit,
 /// and a click without dragging takes typed text. It shows the value again whenever the graph's values change.
 async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize) {
-	let mut well = ctx
-		.element("well")
-		.container(|c| {
-			c.width((NODE_WIDTH * 0.52).into())
-				.height((ROW_HEIGHT * 0.8).into())
-				.corner_radius(4.0)
-				.corner_exponent(SQUIRCLE)
-				.clip(true)
-				.padding(8.0, 0.0)
-				.flow(flow::centered_row_with_gap(4))
-				.hit_testable(true)
-				.style(row_style(false, false))
-		})
-		.await;
+	// A part of the node's surface rather than a well of its own, sized to the canvas's grid.
+	let mut well = kit::Field::declare(ctx, "well", NODE_WIDTH * 0.52, false, |c| {
+		c.height((ROW_HEIGHT * 0.8).into())
+			.corner_radius(4.0)
+			.flow(flow::centered_row_with_gap(4))
+	})
+	.await;
 	let mut value = well
+		.well
 		.element("value")
 		.text("", |t| t.font_size(11.0).font(VALUE_FONT).style([solid(TEXT)]))
 		.await;
 
 	// The number when the pointer pressed, which a drag measures from; `None` for a value that isn't one number.
 	let mut start: Option<Option<f64>> = None;
-	let mut dragged = false;
-	let mut hovered = false;
-	let mut shown_hover = false;
 	let mut shown = None;
 	let mut revision = ctx.proactive(|shell: &Shell| shell.layers.graph().map(|graph| graph.revision));
 	loop {
-		select! {
-			_ = well.on(Events::Grabbed) => {
+		let event = select! {
+			event = well.scrub() => Some(event),
+			_ = revision.next() => None,
+		};
+		match event {
+			Some(kit::Scrub::Pressed) => {
 				start = Some(ctx.with(move |shell: &mut Shell| {
 					let graph = shell.layers.graph()?;
 					graph.number(node, graph.nodes.get(node)?.rows.get(row)?.field())
 				}).await);
-				dragged = false;
-			},
-			event = well.on(Events::Dragged) => {
-				dragged = true;
-				if let (Some(Some(start)), Some(delta)) = (start, event.delta) {
+			}
+			Some(kit::Scrub::Dragged(across)) => {
+				if let Some(Some(start)) = start {
 					// Two decimals, as the canvas shows numbers.
-					let number = ((start + f64::from(delta.x) * SCRUB_STEP) * 100.0).round() / 100.0;
+					let number = ((start + f64::from(across) * SCRUB_STEP) * 100.0).round() / 100.0;
 					ctx.with(move |shell: &mut Shell| edit(shell, node, row, |_, _| Ok(Some(Json::from(number))))).await;
 				}
-			},
-			_ = well.on(Events::DragEnded) => {
-				if !dragged && start.is_some() {
+			}
+			Some(kit::Scrub::Released) => start = None,
+			Some(kit::Scrub::Clicked) => {
+				if start.take().is_some() {
 					value.update_text(|t| t.content("")).await;
-					let styles = [typing_style(false), row_style(false, false)];
-					if let Some(typed) = read_typed(ctx, &mut well, styles, 11.0, "").await {
+					if let Some(typed) = well.type_text("", typing).await {
 						ctx.with(move |shell: &mut Shell| {
 							edit(shell, node, row, |graph, field| graph.parse(node, field, &typed));
 						})
@@ -624,11 +615,8 @@ async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize
 					}
 					shown = None;
 				}
-				start = None;
-			},
-			_ = well.on(Events::PointerEntered) => hovered = true,
-			_ = well.on(Events::PointerExited) => hovered = false,
-			_ = revision.next() => {},
+			}
+			None => {}
 		}
 		// The value is shown again only when the graph's values changed.
 		let revision = revision.latest().copied().flatten();
@@ -642,10 +630,6 @@ async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize
 				.await
 				.unwrap_or_default();
 			value.update_text(|t| t.content(&text).style([solid(color)])).await;
-		}
-		if hovered != shown_hover {
-			shown_hover = hovered;
-			well.update_container(|c| c.style(row_style(false, hovered))).await;
 		}
 	}
 }
@@ -1173,39 +1157,21 @@ async fn wires_of(ctx: &mut EvaluationContext<Shell>) -> Vec<Wire> {
 
 /// A node's × in its header's right corner, which removes the node from the graph.
 async fn remove_button(ctx: &mut EvaluationContext<Shell>, node: usize) {
-	let mut button = ctx
-		.element("well")
-		.container(|c| {
-			c.width(20.into())
-				.height(20.into())
-				.corner_radius(5.0)
-				.corner_exponent(SQUIRCLE)
-				.flow(flow::center)
-				.hit_testable(true)
-				.style(row_style(false, false))
-		})
-		.await;
-	super::icon_view(&mut button, icons::REMOVE_NODE, 11.0, [solid(MUTED)])
+	let icon = find_icon(ctx, icons::REMOVE_NODE)
 		.await
 		.expect("The editor draws its own icon to remove a node.");
+	let mut button = kit::Button::declare(ctx, "well", kit::Look::Quiet(MUTED), kit::Face::Icon(&icon, 11.0), |c| {
+		c.width(20.into()).height(20.into())
+	}).await;
 	loop {
-		select! {
-			_ = button.on(Events::Actuated) => {
-				ctx.with(move |shell: &mut Shell| {
-					change(shell, |graph| {
-						graph.remove(node);
-						Ok(())
-					});
-				})
-				.await;
-			},
-			_ = button.on(Events::PointerEntered) => {
-				button.update_container(|c| c.style(row_style(false, true))).await;
-			},
-			_ = button.on(Events::PointerExited) => {
-				button.update_container(|c| c.style(row_style(false, false))).await;
-			},
-		}
+		button.clicked().await;
+		ctx.with(move |shell: &mut Shell| {
+			change(shell, |graph| {
+				graph.remove(node);
+				Ok(())
+			});
+		})
+		.await;
 	}
 }
 

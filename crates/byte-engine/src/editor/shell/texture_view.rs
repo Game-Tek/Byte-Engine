@@ -11,14 +11,10 @@ use resource_management::asset::{ImageSetting, ResolvedImageSettings};
 use resource_management::processing::processors::image::{Semantic, gamma_from_semantic};
 use resource_management::types::Gamma;
 
-use super::VALUE_FONT;
 use super::resource_panels::{Drawer, Side, base};
-use super::{
-	FIELD_HEIGHT, MUTED, Shell, TEXT, block, cap, channel, fits, labelled_line, open_room, read_typed, setting_style, solid,
-	typing_style, value_well,
-};
-use crate::editor::views::drawer::arriving;
-use crate::ui::Animation;
+use super::{Shell, fits, open_room, typing};
+use crate::editor::kit::{self, theme::TextRole};
+use crate::editor::kit::theme::{FIELD_HEIGHT, MUTED, TEXT, VALUE_FONT, solid};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
@@ -27,12 +23,6 @@ use crate::utils::r#async::select;
 
 /// The width of a property's control at the end of its row: a switch, a field, or a value.
 const CONTROL_WIDTH: f32 = 110.0;
-/// A switch's width and height.
-const SWITCH: [f32; 2] = [34.0, 18.0];
-/// The gap between a switch's knob and the edge of its channel.
-const KNOB_GAP: f32 = 2.0;
-/// How long a switch's knob takes to slide across, in seconds.
-const SLIDE: f32 = 0.16;
 /// The height of the line under the properties that says where they're saved.
 const FOOTER_HEIGHT: f32 = 16.0;
 /// How much one scroll step zooms the picture in, as a factor of its size.
@@ -114,7 +104,7 @@ async fn show_texture(ctx: &mut EvaluationContext<Shell>, base: &mut EvaluationC
 			ctx.with(move |shell: &mut Shell| shell.drawer_open = wanted).await;
 		}
 		drawer.follow(wanted).await;
-		let shown = drawer.shown.current().await;
+		let shown = drawer.slide.shown.current().await;
 		// Centered in the room the drawers leave, which widens as they slide away.
 		let room = open_room(window, shown, drawers);
 		let at = [(room[0] + room[1] - size[0]) * 0.5, (height - size[1]) * 0.5];
@@ -137,7 +127,7 @@ async fn show_texture(ctx: &mut EvaluationContext<Shell>, base: &mut EvaluationC
 				}
 			},
 			// The picture follows the drawer as it slides, and so does what else centers in the room it leaves.
-			shown = drawer.shown.moved() => ctx.with(move |shell: &mut Shell| shell.drawer_shown = shown).await,
+			shown = drawer.slide.shown.moved() => ctx.with(move |shell: &mut Shell| shell.drawer_shown = shown).await,
 		}
 	}
 }
@@ -266,7 +256,7 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.await;
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &size).await;
 	let width = drawer.width;
-	let (mut rows, _) = block(&mut drawer.content, "texture", "Texture").await;
+	let (mut rows, _) = kit::block(&mut drawer.content, "texture", "Texture", width).await;
 	for property in Property::ALL {
 		rows.element(property.label())
 			.component(async move |ctx| property_row(ctx, property, width).await)
@@ -282,7 +272,7 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 
 /// One property's row: its label, and its value, its switch, or, for the coverage, a field that takes a typed cutoff.
 async fn property_row(ctx: &mut EvaluationContext<Shell>, property: Property, width: f32) {
-	let mut line = labelled_line(ctx, property.label(), width, width - CONTROL_WIDTH).await;
+	let mut line = kit::labelled_row(ctx, property.label(), width, width - CONTROL_WIDTH).await;
 	let mut control = line
 		.element("control")
 		.container(|c| c.width(CONTROL_WIDTH.into()).height(FIELD_HEIGHT.into()))
@@ -297,33 +287,12 @@ async fn property_row(ctx: &mut EvaluationContext<Shell>, property: Property, wi
 	}
 }
 
-/// A switch at the end of the row, made like a physical one: a domed knob in a channel cut into the panel, which slides
-/// across as the setting turns over, filling the channel with the accent behind it while the setting is on. A click
-/// turns the setting over.
+/// A switch at the end of the row, which a click turns the setting over with.
 async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>, property: Property) {
-	let knob = SWITCH[1] - KNOB_GAP * 2.0;
-	let travel = SWITCH[0] - knob - KNOB_GAP * 2.0;
-	let mut track = control
-		.element("switch")
-		.container(|c| {
-			c.absolute_position(CONTROL_WIDTH - SWITCH[0], (FIELD_HEIGHT - SWITCH[1]) * 0.5)
-				.width(SWITCH[0].into())
-				.height(SWITCH[1].into())
-				.corner_radius(SWITCH[1] * 0.5)
-				.hit_testable(true)
-				.style(channel(0.0))
-		})
-		.await;
-	let handle = track
-		.element("knob")
-		.container(|c| {
-			c.absolute_position(KNOB_GAP, KNOB_GAP)
-				.width(knob.into())
-				.height(knob.into())
-				.corner_radius(knob * 0.5)
-				.style(cap())
-		})
-		.await;
+	let mut switch = kit::Switch::declare(control, "switch", |c| {
+		c.absolute_position(CONTROL_WIDTH - kit::SWITCH[0], (FIELD_HEIGHT - kit::SWITCH[1]) * 0.5)
+	})
+	.await;
 	let mut on = ctx.proactive(move |shell: &Shell| {
 		shell
 			.layers
@@ -332,55 +301,43 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 			.and_then(|settings| property.switched(&settings))
 			.unwrap_or(false)
 	});
-	on.next().await;
-	// Where the knob stands, from 0 off to 1 on, which slides the knob and fills the channel behind it. It starts on its
-	// side once the setting is read.
-	let (track_id, handle_id) = (track.id(), handle.id());
-	let motion = ctx
-		.animation(Animation::new(0.0, arriving(SLIDE)), move |frame, v| {
-			frame.update_container(track_id, |c| c.style(channel(v.current)));
-			frame.update_container(handle_id, |c| c.absolute_position(KNOB_GAP + travel * v.current, KNOB_GAP));
-		})
-		.await;
-	motion.snap(if on.latest() == Some(&true) { 1.0 } else { 0.0 }).await;
 	loop {
-		select! {
-			_ = track.on(Events::Actuated) => {
+		// The click is handled after the wait, which holds the switch.
+		let now = select! {
+			_ = switch.clicked() => None,
+			on = on.next() => Some(*on),
+		};
+		match now {
+			None => {
 				ctx.with(move |shell: &mut Shell| {
 					let on = shell.layers.texture().and_then(|texture| texture.settings).and_then(|settings| property.switched(&settings));
 					shell.texture_edit = on.and_then(|on| property.toggled(on));
 				})
 				.await;
-			},
-			// A turned-over setting slides the knob from wherever it stands.
-			on = on.next() => motion.set_target(if *on { 1.0 } else { 0.0 }).await,
+			}
+			Some(on) => switch.set_on(on).await,
 		}
 	}
 }
 
 /// The coverage's field: a well that shows the cutoff, or `off`, and takes a typed one when clicked.
 async fn coverage_field(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>) {
-	let (mut field, mut value) = value_well(control, CONTROL_WIDTH).await;
+	let mut field = kit::Field::declare(control, "well", CONTROL_WIDTH, true, |c| c).await;
+	let mut value = kit::label(&mut field.well, "value", "", TextRole::Value).await;
 	let mut shown = None;
 	let mut current = ctx.proactive(|shell: &Shell| shell.layers.texture().and_then(|texture| texture.settings));
 	loop {
-		select! {
-			_ = current.next() => {},
-			_ = field.on(Events::Actuated) => {
-				value.update_text(|t| t.content("")).await;
-				let styles = [typing_style(true), setting_style(true, false)];
-				// Text that isn't `off` or a cutoff from 0 to 1 changes nothing.
-				if let Some(setting) = read_typed(ctx, &mut field, styles, 12.0, "").await.as_deref().and_then(parse_coverage) {
-					ctx.with(move |shell: &mut Shell| shell.texture_edit = Some(setting)).await;
-				}
-				shown = None;
-			},
-			_ = field.on(Events::PointerEntered) => {
-				field.update_container(|c| c.style(setting_style(true, true))).await;
-			},
-			_ = field.on(Events::PointerExited) => {
-				field.update_container(|c| c.style(setting_style(true, false))).await;
-			},
+		let clicked = select! {
+			_ = current.next() => false,
+			_ = field.clicked() => true,
+		};
+		if clicked {
+			value.update_text(|t| t.content("")).await;
+			// Text that isn't `off` or a cutoff from 0 to 1 changes nothing.
+			if let Some(setting) = field.type_text("", typing).await.as_deref().and_then(parse_coverage) {
+				ctx.with(move |shell: &mut Shell| shell.texture_edit = Some(setting)).await;
+			}
+			shown = None;
 		}
 		let current = current.latest().copied().flatten();
 		if shown != Some(current) {

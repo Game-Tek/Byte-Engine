@@ -6,12 +6,13 @@
 
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
-use super::{MUTED, Shell, block, labelled_line, read_typed, setting_style, solid, typing_style, value_well};
+use super::{Shell, typing};
+use crate::editor::kit::{self, theme::TextRole};
+use crate::editor::kit::theme::{MUTED, solid};
 use crate::editor::views::variant::{self, Kind};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::primitive::Events;
-use crate::ui::{ContainerContext, Context, ElementContext};
+use crate::ui::{Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// How much of a parameter's row its field takes; the name takes the rest.
@@ -54,7 +55,7 @@ async fn parameters_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.await;
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &parent).await;
 	let width = drawer.width;
-	let (mut rows, _) = block(&mut drawer.content, "parameters", "Parameters").await;
+	let (mut rows, _) = kit::block(&mut drawer.content, "parameters", "Parameters", width).await;
 	for index in 0..count {
 		rows.element(("parameter", index))
 			.component(async move |ctx| parameter_row(ctx, index, width).await)
@@ -84,35 +85,28 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 		return;
 	};
 	let field_width = (width * FIELD_SHARE).floor();
-	let mut line = labelled_line(ctx, &name, width, width - field_width).await;
-	let (mut field, mut value) = value_well(&mut line, field_width).await;
+	let mut line = kit::labelled_row(ctx, &name, width, width - field_width).await;
+	let mut field = kit::Field::declare(&mut line, "well", field_width, true, |c| c).await;
+	let mut value = kit::label(&mut field.well, "value", "", TextRole::Value).await;
 	let mut shown = None;
 	let mut current = ctx.proactive(move |shell: &Shell| Some(shell.layers.variant()?.parameters.get(index)?.value.clone()));
 	loop {
-		select! {
-			_ = current.next() => {},
-			_ = field.on(Events::Actuated) => {
-				// A texture is picked from the palette, by name, rather than typed.
-				if kind == Kind::Texture {
-					let scope = crate::editor::views::palette::Scope::Textures(name.clone());
-					ctx.with(move |shell: &mut Shell| shell.ask_palette = Some(scope)).await;
-					continue;
-				}
-				value.update_text(|t| t.content("")).await;
-				let styles = [typing_style(true), setting_style(true, false)];
-				// Text that doesn't read as the parameter's kind changes nothing.
-				if let Some(typed) = read_typed(ctx, &mut field, styles, 12.0, "").await.as_deref().and_then(|typed| kind.parse(typed)) {
-					let name = name.clone();
-					ctx.with(move |shell: &mut Shell| shell.variant_edit = Some((name, typed))).await;
-				}
-				shown = None;
-			},
-			_ = field.on(Events::PointerEntered) => {
-				field.update_container(|c| c.style(setting_style(true, true))).await;
-			},
-			_ = field.on(Events::PointerExited) => {
-				field.update_container(|c| c.style(setting_style(true, false))).await;
-			},
+		let clicked = select! {
+			_ = current.next() => false,
+			_ = field.clicked() => true,
+		};
+		// A texture is picked from the palette, by name, rather than typed.
+		if clicked && kind == Kind::Texture {
+			let scope = crate::editor::views::palette::Scope::Textures(name.clone());
+			ctx.with(move |shell: &mut Shell| shell.ask_palette = Some(scope)).await;
+		} else if clicked {
+			value.update_text(|t| t.content("")).await;
+			// Text that doesn't read as the parameter's kind changes nothing.
+			if let Some(typed) = field.type_text("", typing).await.as_deref().and_then(|typed| kind.parse(typed)) {
+				let name = name.clone();
+				ctx.with(move |shell: &mut Shell| shell.variant_edit = Some((name, typed))).await;
+			}
+			shown = None;
 		}
 		let current = current.latest().cloned().flatten();
 		if shown != Some(current.clone()) {

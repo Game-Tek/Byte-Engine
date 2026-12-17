@@ -93,6 +93,9 @@ pub struct Engine<C = ()> {
 	settle_motion: bool,
 	/// Frame time evaluated since the retained render was built, which its successor's motion spans.
 	motion_interval: crate::simulation::time::MediaTime,
+	/// The springs that move children of containers with a placement spring; see
+	/// [Placement motion](/docs/reference/gui#placement-motion).
+	placement_motion: placement_motion::PlacementMotion,
 }
 
 /// The `RetainedLayout` struct keeps the last computed layout so unchanged trees skip evaluation.
@@ -187,6 +190,8 @@ mod evaluation_context;
 mod futures;
 #[cfg(test)]
 mod invalidation_tests;
+mod placement_motion;
+mod scroll_motion;
 mod poll;
 pub(super) mod properties;
 pub mod reactive;
@@ -292,6 +297,7 @@ impl<C: 'static> Engine<C> {
 			moved_generation: 1,
 			settle_motion: false,
 			motion_interval: crate::simulation::time::MediaTime::ZERO,
+			placement_motion: placement_motion::PlacementMotion::default(),
 		}
 	}
 
@@ -320,7 +326,13 @@ impl<C: 'static> Engine<C> {
 			.is_none_or(|retained| retained.tree.any != self.core.tree.revisions.any);
 		// Moving elements need one more render to draw still.
 		let settling = !self.moving.is_empty();
-		if self.input || unlaid || settling || runtime.needs_tick() || (self.core.written && runtime.has_readers()) {
+		if self.input
+			|| unlaid
+			|| settling
+			|| runtime.needs_tick()
+			|| self.placement_motion.moving()
+			|| runtime.scroll.moving()
+			|| (self.core.written && runtime.has_readers()) {
 			return Some(std::time::Instant::now());
 		}
 		runtime.next_deadline()
@@ -430,8 +442,33 @@ impl<C: 'static> Engine<C> {
 
 	// Flows are pure, so placement replays only when the tree's placement inputs or the size change.
 	fn build_layout(&mut self, size: Size, frame_allocator: &bumpalo::Bump) {
+		// Scroll deltas land on the container under the pointer in the frame the player saw.
+		let over = if self.scrolls.is_empty() {
+			None
+		} else {
+			self.retained_layout
+				.as_ref()
+				.and_then(|retained| snapshot_of(retained).hit(self.cursor_position, None))
+		};
 		let tree = &mut self.core.tree;
-		let revisions = tree.revisions;
+		// Scrolls move before layout, from the last layout's ranges, so this frame draws where they stand. See
+		// [Scrolling](/docs/reference/gui#scrolling).
+		let runtime = &mut self.core.runtime;
+		let (elapsed, motion) = (runtime.frame_time, runtime.motion);
+		let pointer = runtime.drag.capture().map(|capture| capture.position);
+		let layout = scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+		let input = scroll_motion::ScrollInput {
+			pointer,
+			deltas: &self.scrolls,
+			over,
+		};
+		if runtime.scroll.step(tree, &layout, input, elapsed, motion) {
+			runtime.wake_state_waits();
+		}
+		// Placement springs move before layout, as visual edits, so a replayed layout retargets them from this frame's
+		// place. See [Placement motion](/docs/reference/gui#placement-motion).
+		self.placement_motion.step(tree, elapsed, motion);
+		let mut revisions = tree.revisions;
 		let unchanged = self
 			.retained_layout
 			.as_ref()
@@ -504,6 +541,17 @@ impl<C: 'static> Engine<C> {
 				for (offset, element) in self.placement.iter().enumerate() {
 					self.placement_indices[element.index] = offset;
 				}
+				// The new places head each placement spring somewhere new; the shifts they leave are visual edits the
+				// pass below draws, so the revisions this layout is retained with include them.
+				self.placement_motion
+					.retarget(tree, &self.placement, &self.placement_indices);
+				// A new layout can shrink a scroll's range, so each position is kept within it before the pass below.
+				let layout =
+					scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+				if self.core.runtime.scroll.fit(tree, &layout) {
+					self.core.runtime.wake_state_waits();
+				}
+				revisions = tree.revisions;
 				for index in 0..tree.elements.len() {
 					if tree.parent(index).is_none() {
 						update_visual_subtree(
@@ -586,6 +634,7 @@ impl<C: 'static> Engine<C> {
 						if previous.position != element.position
 							|| previous.size != element.size
 							|| previous.display_size != element.display_size
+							|| previous.display_offset != element.display_offset
 							|| previous.content != element.content
 						{
 							let published = runtime::Published::of(element, &self.placement, &self.placement_indices);
@@ -960,10 +1009,11 @@ impl<C: 'static> Engine<C> {
 			.expect("UI layout was not retained. Evaluation did not prepare its snapshot.");
 		let position = self.cursor_position;
 		// The held source is pressed while a release here would click it: before activation, and over it.
+		let scrolling = runtime.drag.scrolling();
 		let pointer = runtime
 			.drag
 			.capture()
-			.filter(|capture| !capture.dragging)
+			.filter(|capture| !capture.dragging && !scrolling)
 			.map(|capture| capture.source)
 			.filter(|&source| snapshot_of(retained).hit(position, None) == Some(source));
 		let enter = self.accept_target.filter(|&target| runtime.focused() == Some(target));
@@ -1165,7 +1215,7 @@ impl<C: 'static> Engine<C> {
 				self.dirty_stamps[index] = stamp;
 				let offset = self.placement_indices[index];
 				let element = layout_elements[offset];
-				let now_visible = self.visual_state[index].clip.apply(element.display_geometry()).is_some();
+				let now_visible = self.visual_state[index].paint_clip().apply(element.display_geometry()).is_some();
 				let slot = self.depth_order.binary_search(&(element.position.z(), offset as u32)).ok();
 				if slot.is_some() != now_visible {
 					flipped = true;
@@ -1186,7 +1236,7 @@ impl<C: 'static> Engine<C> {
 				.extend(layout_elements.iter().enumerate().filter_map(|(offset, element)| {
 					let visible = tree
 						.index_of(element)
-						.is_some_and(|index| self.visual_state[index].clip.apply(element.display_geometry()).is_some());
+						.is_some_and(|index| self.visual_state[index].paint_clip().apply(element.display_geometry()).is_some());
 					visible.then(|| (element.position.z(), offset as u32))
 				}));
 			self.depth_order.sort_unstable();
@@ -1217,13 +1267,13 @@ impl<C: 'static> Engine<C> {
 				continue;
 			}
 			let state = self.visual_state[index];
-			let clip = state.clip.as_rect();
-			let clip_mask = state.mask;
+			let clip = state.paint_clip().as_rect();
+			let clip_mask = state.paint_mask();
 			let rotation = self
 				.transforms
 				.get(index)
-				.map(|transform| transform.rotation)
-				.filter(|rotation| !rotation.is_identity());
+				.filter(|transform| !transform.rotation.is_identity())
+				.map(|transform| transform.display_rotation());
 			let opacity = effective_opacity(index, tree, &mut self.visual_state);
 			let style = &retained_element.style;
 			// Curves stroke outward from their path; rectangles stroke inward.
@@ -1301,7 +1351,7 @@ impl<C: 'static> Engine<C> {
 			next_footprints[index] = Some(footprint);
 			let placement = RenderPlacement {
 				id: retained_element.serial,
-				position: element.position,
+				position: element.display_geometry().position,
 				size: element.display_size,
 				clip,
 				clip_mask,
@@ -1518,7 +1568,33 @@ impl<C: 'static> Engine<C> {
 		let Some(point) = self.layout_point(position) else {
 			return false;
 		};
-		self.core.runtime.drag.move_to(point)
+		let held = self.core.runtime.drag.move_to(point);
+		self.begin_scroll_gesture();
+		held
+	}
+
+	/// Turns the held press into a scroll once the pointer has moved past the drag threshold, when the source or one of
+	/// its ancestors scrolls along the axis the pointer moved further along. The innermost such container takes it.
+	/// See [Scrolling](/docs/reference/gui#scrolling).
+	fn begin_scroll_gesture(&mut self) {
+		let runtime = &mut self.core.runtime;
+		let Some((x, y)) = runtime.drag.may_scroll() else {
+			return;
+		};
+		let capture = runtime.drag.capture().expect("a gesture that may scroll is held");
+		let axis = usize::from(y.abs() > x.abs());
+		let owner = scroll_motion::innermost_scroll(&self.core.tree, capture.source, |_, scroll| scroll.axes[axis]);
+		if let Some(owner) = owner {
+			self.start_scroll(owner, capture.position);
+		}
+	}
+
+	/// Turns the held gesture into one that scrolls `owner` from the pointer at `point`.
+	fn start_scroll(&mut self, owner: Id, point: UiPoint) {
+		let layout = scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+		let runtime = &mut self.core.runtime;
+		runtime.scroll.begin(owner, point, &self.core.tree, &layout);
+		runtime.drag.start_scrolling();
 	}
 
 	/// Presses the pointer at normalized window coordinates, and holds the surface it lands on until the release.
@@ -1545,6 +1621,11 @@ impl<C: 'static> Engine<C> {
 			return false;
 		}
 		runtime.push_event(bare_event(source, Events::Grabbed));
+		// A press on moving content stops it where it's drawn and scrolls it from here, so it never actuates the
+		// surface it stopped on.
+		if let Some(owner) = runtime.scroll.moving_owner(&self.core.tree, source) {
+			self.start_scroll(owner, point);
+		}
 		true
 	}
 
@@ -1562,9 +1643,16 @@ impl<C: 'static> Engine<C> {
 		self.input = true;
 		let point = self.layout_point(position)?;
 		let held = self.core.runtime.drag.capture()?.source;
+		// A release alone can move the pointer far enough to start a scroll.
+		self.core.runtime.drag.move_to(point);
+		self.begin_scroll_gesture();
+		let scrolling = self.core.runtime.drag.scrolling();
 		let dropped = self.core.runtime.drag.release(point);
+		if scrolling {
+			self.core.runtime.scroll.release(point);
+		}
 		// A click counts only where it was pressed, as a DOM click needs its press and release on one element.
-		if dropped.is_none() && self.hit(position) == Some(held) {
+		if dropped.is_none() && !scrolling && self.hit(position) == Some(held) {
 			self.clicks.push(held);
 		}
 		// The target is any surface under the release point other than the source, in the frame the caller measured
@@ -1647,6 +1735,9 @@ impl<C: 'static> Engine<C> {
 		self.accepts.clear();
 		self.accept_target = None;
 		let runtime = &mut self.core.runtime;
+		if runtime.drag.scrolling() {
+			runtime.scroll.cancel();
+		}
 		let source = runtime.drag.cancel()?;
 		runtime.push_event(bare_event(source, Events::DragEnded));
 		self.input = true;
@@ -2121,7 +2212,7 @@ use super::{
 	ClipMask, ElementGeometry, ElementKey, Geometry, IdedElement, LayoutElement, LayoutExtent, RenderCurveElement,
 	RenderElement, RenderImageElement, RenderPathElement, RenderPlacement, RenderTextElement,
 	element::Id,
-	flow::{Location, Location3, Size},
+	flow::{Location, Location3, Offset, Size},
 	layout_elements,
 	navigation::{self, Direction},
 	retained_tree::{ROOT_PATH, RetainedTree, TreeRevisions},

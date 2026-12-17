@@ -332,8 +332,45 @@ reads the wall clock until `Engine::advance_clock` is called, then counts only
 what the host advanced. Runs read the frame time, so a test steps any frame of a
 run; timers keep the wall clock.
 
+### Placement motion
+
+A container's placement spring moves its children without any component's
+help, so the engine owns that motion: `PlacementMotion` in
+`ui/layout/engine/placement_motion.rs` keeps one `Animation<Offset, Spring>` per
+child, keyed by the child's id so a reorder that moves the child to another
+tree index keeps its motion. The animation's value is the child's offset from
+its container; its target is where the last layout placed it.
+
+1. `Engine::build_layout` first calls `PlacementMotion::step`, which moves every
+   lane that isn't settled by `Runtime::frame_time` through `runtime::advance`,
+   so reduced motion snaps it, and writes each child's shift, the current offset
+   minus the target, into `IdedElement::placement_shift` through
+   `RetainedTree::update_element`. That edit counts as a visual change, like a
+   transform edit, so it replays only the visual pass.
+2. When layout replays, `PlacementMotion::retarget` runs between placement and
+   the visual pass: it heads each child's lane at its new offset, keeping its
+   value and speed, and writes the shift. The frame that places a child
+   therefore draws it where it stood. Lanes the pass didn't visit belong to
+   children that left their container, so it drops them and zeroes their shift.
+3. `Affine2` carries the shift beside the transform. `compose` scales a local
+   shift by the parent's linear part, so shifts add up through a subtree and
+   follow a zoom, and `display_rotation` moves the turn's pivot by it.
+   `update_visual_subtree` writes it to `LayoutElement::display_offset`, which
+   `display_geometry` adds and `position` never does.
+
+Hit testing must not see the shift, but descendant clips feed both hit testing
+and painting. `VisualState` therefore keeps clips and masks where they'd be
+without the shift, built from `LayoutElement::unshifted_display_geometry`, and
+records the shift of the container that made them, `clip_shift`. Painting reads
+them through `paint_clip` and `paint_mask`, which move them by that shift.
+
 ### Rules a change must keep
 
+- A placement shift moves only what's drawn: `LayoutElement::position`, hits,
+  focus moves, and kept focus never include it.
+- Clips and masks in `VisualState` stay in the unshifted space; only
+  `paint_clip` and `paint_mask` move them.
+- The frame that places a child somewhere new draws it where it stood.
 - All motion state lives in `Animation`. The engine reaches a handle's animation
   only through the handle's slot, and never keeps it past the handle.
 - A run's start and first frame land in one edit, and a settling frame and its
@@ -348,8 +385,9 @@ run; timers keep the wall clock.
 
 The tests in `ui/animation.rs` guard the motions and retargeting,
 `animation_run_tests` in `ui/layout/engine/futures.rs` guards runs, interruption,
-and the frame clock, and the tests in `ui/layout/engine/animations.rs` guard
-handles.
+and the frame clock, the tests in `ui/layout/engine/animations.rs` guard
+handles, and `ui/layout/engine/tests/placement_motion.rs` guards placement
+springs.
 
 ## Reactive values
 
@@ -449,6 +487,68 @@ publishes to `Runtime::geometry`. It walks no tree and allocates nothing.
 `press_activates_after_the_threshold_and_release_yields_the_drop_once`, in
 `ui/layout/engine/tests/pointer_and_drag.rs` and
 `ui/layout/engine/tests/hover.rs`, guard these rules.
+
+## Scrolling
+
+A container with a scroll moves its flow children with no help from a
+component, so the engine owns its position: `ScrollMotion` in
+`ui/layout/engine/scroll_motion.rs`, a field of `Runtime` so that
+`ScrollChangeFuture` reads it as `PressChangeFuture` reads the pressed state.
+The physics are pure functions in `ui/scroll.rs`, each a published method with
+its own constants: UIKit's per-millisecond fling decay and its projection, its
+rubber band, and Android's least-squares velocity tracker. `ScrollMotion` only
+decides which input moves which container, and in what order.
+
+Each scroll has two values per axis. The position is a translation of the flow
+children, so hits, focus, and geometry follow it like a transform. The drawn
+position is a spring lane that heads to the position after a jump: a snap, a
+`scroll_to`, a release past an end, or a fling that reaches an end. A drag and a
+fling move both together, so the content never lags the pointer.
+
+1. `Engine::build_layout` first calls `ScrollMotion::step` with the held
+   pointer, the frame's scroll deltas, and the surface under the pointer in the
+   last evaluated frame. It moves the held gesture's content, lands each delta,
+   then moves each other scroll by `Runtime::frame_time`: a request, a fling, a
+   snap wait, and the drawn spring, in that order. It writes the position to
+   `IdedElement::scroll_offset` and the drawn position, less the position, to
+   `IdedElement::scroll_shift`, through `RetainedTree::update_element`. Both are
+   visual edits, so a scroll replays only the visual pass.
+2. When layout replays, `ScrollMotion::fit` keeps each position within the new
+   range and forgets the scroll of containers that left the layout or lost
+   their scroll, zeroing what it wrote.
+3. `update_visual_subtree` composes `Affine2::scroll` between a scrolling
+   container and each child that `clipping::in_flow` accepts. The scroll
+   offset becomes the translation; the scroll shift becomes the shift a
+   placement spring uses, so painting, clips, and masks treat both the same way.
+
+A gesture becomes a scroll in `Engine::begin_scroll_gesture`, which every
+pointer move and release calls. Once `Drag::may_scroll` reports motion past the
+drag threshold on a source that isn't draggable, it looks for the innermost
+container with a scroll along the axis the pointer moved further along, starts
+the gesture, and latches `Drag::start_scrolling`. That latch is what keeps the
+release from actuating and the source from showing as pressed. A press on
+moving content starts the gesture at once, in `Engine::pointer_pressed`.
+
+Pointer motion reaches the velocity tracker once per evaluation, timed by the
+frame clock, not by the host's event times. Hosts don't send event times, and a
+test that advances the clock by hand gets the same speed every run.
+
+### Rules a change must keep
+
+- Scrolling never replays layout and never changes a content extent.
+- Only flow children scroll; an absolute position or an absolute depth stays.
+- Hits follow the position; only drawing follows the drawn position.
+- A gesture that starts scrolling never actuates and never drops.
+- A drag and a fling move the drawn position with the position; only a jump
+  springs.
+- Every constant of the physics is the published one, and the two this design
+  adds are named as its own: a fling stops under half a layout unit from its
+  projected end, and a snap waits 100 ms after the last scroll delta.
+
+The tests in `ui/scroll.rs` guard the physics against the published formulas,
+and `ui/layout/engine/tests/scrolling.rs` guards deltas, drags, flings, the
+rubber band, snapping, a press on moving content, `scroll_to`, and reduced
+motion.
 
 ## Collections
 

@@ -730,6 +730,71 @@ let position = ctx
     .await;
 ```
 
+### Let items glide into a new place
+
+When a list reorders, or makes room for a new item, give its container a
+placement spring. Each child then moves to where the flow puts it instead of
+jumping there, and no item animates itself.
+
+```rust
+let list = ctx
+    .element("inventory")
+    .container(|c| {
+        c.width(Sizing::fill())
+            .flow(flow::column_with_gap(8))
+            .placement(Spring::default().stiffness(300.0).damping(24.0))
+    })
+    .await;
+```
+
+Clicks, focus moves, and geometry reads use where the flow placed each child
+at once, so a player who acts while items glide reaches the item they meant.
+Pass `None` to make the children jump again. See
+[Placement motion](/docs/reference/gui#placement-motion).
+
+### Let players scroll a long list
+
+When the content is longer than its container, such as an inventory or a row
+of level cards, give the container a scroll. Players can then turn the wheel,
+drag the content, and fling it, and it stops with an elastic edge. Clip the
+container so the content outside it stays hidden.
+
+```rust
+let shelf = ctx
+    .element("levels")
+    .container(|c| {
+        c.width(Sizing::fill())
+            .height(260.into())
+            .clip(true)
+            .flow(flow::row_with_gap(24))
+            .scroll(Scroll::x().snap())
+    })
+    .await;
+```
+
+With `snap`, the content always comes to rest with a whole card at the start.
+Leave it out for content that can stop anywhere, such as a long list of text.
+
+To follow the scroll, such as to move a scroll bar, await `scroll_change` in a
+loop. Its `target` is where the content is headed, and its `current` is where
+it's drawn:
+
+```rust
+let mut known = Values {
+    target: Offset::new(0, 0),
+    current: Offset::new(0, 0),
+};
+loop {
+    known = shelf.scroll_change(known).await;
+    // Place the scroll bar from known.current.
+}
+```
+
+To scroll from code, such as a "back to top" button, await
+`shelf.scroll_to(Offset::new(0, 0))`. Children with an absolute position don't
+scroll, so a scroll bar placed absolutely in the same container stays where you
+put it. See [Scrolling](/docs/reference/gui#scrolling).
+
 ## Follow a player's accessibility settings
 
 Some players get sick from movement on screen, and some need larger text. Your

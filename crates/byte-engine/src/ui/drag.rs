@@ -21,11 +21,44 @@ pub(super) struct Drag {
 /// source already heard about.
 #[derive(Clone, Copy)]
 struct Held {
+	/// The capture, whose `dragging` [`Drag::capture`] fills from `phase`.
 	capture: DragCapture,
-	/// Whether the source can be dragged; a gesture on any other source never activates and stays a click.
-	draggable: bool,
+	phase: Phase,
 	/// The captured position the source was last told about through [`super::Events::Dragged`].
 	reported: Option<UiPoint>,
+}
+
+/// What a held gesture has become.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+	/// A press that a release would click. Only a `draggable` source's press can become a drag.
+	Press { draggable: bool },
+	/// The pointer crossed the threshold on a draggable source; returning to the press point keeps it a drag.
+	Dragging,
+	/// The gesture scrolls a container, so it never actuates, drags, or drops. See
+	/// [Scrolling](/docs/reference/gui#scrolling).
+	Scrolling,
+}
+
+impl Held {
+	fn capture(&self) -> DragCapture {
+		DragCapture {
+			dragging: self.phase == Phase::Dragging,
+			..self.capture
+		}
+	}
+
+	/// Whether the pointer is at least the threshold away from the press point.
+	fn past(&self, threshold_squared: f32) -> bool {
+		let (x, y) = self.moved();
+		x * x + y * y >= threshold_squared
+	}
+
+	/// How far the pointer moved from the press point.
+	fn moved(&self) -> (f32, f32) {
+		let capture = &self.capture;
+		(capture.position.x - capture.origin.x, capture.position.y - capture.origin.y)
+	}
 }
 
 /// The `DragCapture` struct supports rendering feedback for the captured source.
@@ -85,14 +118,33 @@ impl Drag {
 				dragging: false,
 				over: None,
 			},
-			draggable,
+			phase: Phase::Press { draggable },
 			reported: None,
 		});
 		true
 	}
 
 	pub(super) fn capture(&self) -> Option<DragCapture> {
-		self.held.map(|held| held.capture)
+		self.held.map(|held| held.capture())
+	}
+
+	/// Returns how far the pointer has moved from the press point, once that's past the threshold, while the held
+	/// gesture is a press on a source that isn't draggable, which only a scroll can take over.
+	pub(super) fn may_scroll(&self) -> Option<(f32, f32)> {
+		let held = self.held.as_ref().filter(|held| held.phase == Phase::Press { draggable: false })?;
+		held.past(self.threshold_squared).then(|| held.moved())
+	}
+
+	/// Turns the held gesture into a scroll, so its release neither actuates nor drops.
+	pub(super) fn start_scrolling(&mut self) {
+		if let Some(held) = self.held.as_mut() {
+			held.phase = Phase::Scrolling;
+		}
+	}
+
+	/// Whether the held gesture scrolls a container.
+	pub(super) fn scrolling(&self) -> bool {
+		self.held.is_some_and(|held| held.phase == Phase::Scrolling)
 	}
 
 	/// Records the surface under the captured pointer for the frame just evaluated.
@@ -105,12 +157,12 @@ impl Drag {
 	/// Returns the active drag when its source has not heard about its latest position yet, and marks that position
 	/// as heard.
 	pub(super) fn report_motion(&mut self) -> Option<DragCapture> {
-		let held = self.held.as_mut().filter(|held| held.capture.dragging)?;
+		let held = self.held.as_mut().filter(|held| held.phase == Phase::Dragging)?;
 		if held.reported == Some(held.capture.position) {
 			return None;
 		}
 		held.reported = Some(held.capture.position);
-		Some(held.capture)
+		Some(held.capture())
 	}
 
 	/// Updates the captured pointer and reports whether a gesture is held.
@@ -120,12 +172,11 @@ impl Drag {
 		let Some(held) = self.held.as_mut() else {
 			return false;
 		};
-		let capture = &mut held.capture;
-		capture.position = position;
-		let x = position.x - capture.origin.x;
-		let y = position.y - capture.origin.y;
-		// Latch activation so returning over the source does not turn a drag into a click.
-		capture.dragging |= held.draggable && x * x + y * y >= self.threshold_squared;
+		held.capture.position = position;
+		// The phase latches, so returning over the source does not turn a drag into a click.
+		if held.phase == (Phase::Press { draggable: true }) && held.past(self.threshold_squared) {
+			held.phase = Phase::Dragging;
+		}
 		true
 	}
 
@@ -137,7 +188,7 @@ impl Drag {
 		if !self.move_to(position) {
 			return None;
 		}
-		let capture = self.held.take()?.capture;
+		let capture = self.held.take()?.capture();
 		capture.dragging.then_some(DragDrop {
 			source: capture.source,
 			position: capture.position,

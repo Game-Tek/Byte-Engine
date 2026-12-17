@@ -1,0 +1,488 @@
+//! The scroll position of every container with a scroll, and the input that moves it; see
+//! [Scrolling](/docs/reference/gui#scrolling).
+//!
+//! This module turns scroll deltas, a scrolling gesture, flings, springs, and component requests into each
+//! container's position and drawn position, and writes them into the tree as visual edits. The physics are the pure
+//! functions of [`crate::ui::scroll`]; the visual pass applies what this module writes.
+
+use super::*;
+use crate::{
+	accessibility::MotionPreference,
+	simulation::time::MediaTime,
+	ui::{
+		Animatable, Animation, Scroll, Spring, UiPoint, UiVector, Values,
+		flow::Offset,
+		layout::visual_transform::Affine2,
+		scroll::{VelocityTracker, band, decay, projection, unband_place},
+	},
+};
+
+/// How long a container with snap waits after the last scroll delta before it snaps.
+const SNAP_WAIT_MILLISECONDS: f32 = 100.0;
+/// A fling stops once the distance it has left is under this many layout units.
+const FLING_REST: f32 = 0.5;
+
+/// The `ScrollLayout` struct is what scrolling reads from the last layout: each element's place and size, and the
+/// transforms that turn pointer motion into a container's units.
+pub(super) struct ScrollLayout<'a> {
+	/// The elements the last layout placed, before visual transforms.
+	placement: &'a [LayoutElement],
+	/// Each tree index's offset into `placement`, or `usize::MAX` when it wasn't placed.
+	indices: &'a [usize],
+	/// Each tree index's transform from the last visual pass.
+	transforms: &'a [Affine2],
+}
+
+impl<'a> ScrollLayout<'a> {
+	pub(super) fn new(placement: &'a [LayoutElement], indices: &'a [usize], transforms: &'a [Affine2]) -> Self {
+		Self {
+			placement,
+			indices,
+			transforms,
+		}
+	}
+}
+
+/// The `ScrollInput` struct is the pointer input one step applies.
+pub(super) struct ScrollInput<'a> {
+	/// Where the held pointer is, in layout units, while a gesture is held.
+	pub(super) pointer: Option<UiPoint>,
+	/// The scroll deltas queued since the last step.
+	pub(super) deltas: &'a [UiVector],
+	/// The element under the pointer, which deltas scroll.
+	pub(super) over: Option<Id>,
+}
+
+/// The `ScrollMotion` struct owns the scroll of every container that was scrolled, keyed by id, and the gesture that
+/// scrolls one of them, so the runtime answers scroll-change waits and the engine applies input in one place.
+#[derive(Default)]
+pub(in crate::ui::layout) struct ScrollMotion {
+	states: HashMap<Id, State>,
+	gesture: Option<Gesture>,
+	/// Milliseconds of frame time since the engine started, which pointer samples and snap waits are timed by.
+	clock: f32,
+}
+
+/// One container's scroll. A container with a scroll and no state stands at 0.
+struct State {
+	/// The position, which hits follow, as the target, and where the content is drawn, a spring heading to the
+	/// position after a jump, as the current value.
+	drawn: Animation<Offset, Spring>,
+	/// A fling's speed on each axis, in layout units per millisecond, or 0.
+	speed: [f32; 2],
+	/// When the last scroll delta landed, while a snap waits for the deltas to stop.
+	snap_after: Option<f32>,
+	/// The offset a component asked for, applied at the next step.
+	requested: Option<Offset>,
+}
+
+impl State {
+	fn new() -> Self {
+		Self {
+			drawn: Animation::new(Offset::new(0, 0), Spring::default()),
+			speed: [0.0; 2],
+			snap_after: None,
+			requested: None,
+		}
+	}
+
+	/// The position on each axis.
+	fn position(&self) -> [f32; 2] {
+		lanes(self.drawn.target())
+	}
+
+	/// Puts the position at `position` and draws the content there, at rest, as a gesture or a delta moves it.
+	fn place(&mut self, position: [f32; 2]) {
+		self.drawn.snap(offset(position));
+	}
+
+	/// Whether the content flings or its drawn position springs.
+	fn in_motion(&self) -> bool {
+		self.speed != [0.0; 2] || !self.drawn.is_settled()
+	}
+}
+
+/// The pointer gesture that scrolls one container.
+struct Gesture {
+	owner: Id,
+	/// Where the pointer was when the gesture started scrolling, in layout units.
+	origin: UiPoint,
+	/// The position the content had then, before any rubber band, so content grabbed past an end continues from where
+	/// it was drawn.
+	from: [f32; 2],
+	tracker: VelocityTracker,
+	/// How the gesture ended, once it did.
+	release: Option<Release>,
+}
+
+/// How a scrolling gesture ends.
+#[derive(Clone, Copy)]
+enum Release {
+	/// The pointer was let go here, and the content flings at its speed.
+	At(UiPoint),
+	/// The gesture was cancelled: the content stays where it stands, with no speed.
+	Cancel,
+}
+
+/// What the last layout says about one scrolling container.
+#[derive(Clone, Copy)]
+struct Range {
+	scroll: Scroll,
+	/// The largest position on each axis, 0 on an axis the scroll doesn't include.
+	end: [f32; 2],
+	/// The logical size, which the rubber band stretches against.
+	dimension: [f32; 2],
+}
+
+impl ScrollMotion {
+	/// Reports whether a scroll flings, springs, waits to snap or for a request, or has a release to apply, so the
+	/// engine asks for another frame.
+	pub(super) fn moving(&self) -> bool {
+		self.gesture.as_ref().is_some_and(|gesture| gesture.release.is_some())
+			|| self
+				.states
+				.values()
+				.any(|state| state.requested.is_some() || state.snap_after.is_some() || state.in_motion())
+	}
+
+	/// Returns the position and drawn position of the container `id`, as a scroll-change wait reads them.
+	pub(super) fn values(&self, id: Id) -> Values<Offset> {
+		self.states.get(&id).map_or_else(Values::default, |state| state.drawn.values())
+	}
+
+	/// Asks the container `id` to head to `offset`, which the next step keeps within its range.
+	pub(super) fn scroll_to(&mut self, id: Id, offset: Offset) {
+		self.states.entry(id).or_insert_with(State::new).requested = Some(offset);
+	}
+
+	/// Returns the innermost container with a scroll, among `source` and its ancestors, whose scroll is moving, so a
+	/// press on moving content can stop it.
+	pub(super) fn moving_owner(&self, tree: &RetainedTree, source: Id) -> Option<Id> {
+		innermost_scroll(tree, source, |id, _| self.states.get(&id).is_some_and(State::in_motion))
+	}
+
+	/// Starts a gesture that scrolls `owner` from the pointer at `origin`. The content stops where it's drawn and
+	/// follows the pointer from there.
+	pub(super) fn begin(&mut self, owner: Id, origin: UiPoint, tree: &RetainedTree, layout: &ScrollLayout) {
+		let range = range_of(tree, layout, owner).map(|(_, range)| range);
+		let state = self.states.entry(owner).or_insert_with(State::new);
+		let drawn = lanes(state.drawn.current());
+		state.place(drawn);
+		state.speed = [0.0; 2];
+		state.snap_after = None;
+		state.requested = None;
+		let from =
+			[0, 1].map(|axis| range.map_or(drawn[axis], |range| unband_place(drawn[axis], range.end[axis], range.dimension[axis])));
+		let mut tracker = VelocityTracker::new();
+		tracker.push(self.clock, origin.x, origin.y);
+		self.gesture = Some(Gesture {
+			owner,
+			origin,
+			from,
+			tracker,
+			release: None,
+		});
+	}
+
+	/// Ends the gesture with the pointer let go at `point`; the next step flings, snaps, or springs back.
+	pub(super) fn release(&mut self, point: UiPoint) {
+		if let Some(gesture) = self.gesture.as_mut() {
+			gesture.release = Some(Release::At(point));
+		}
+	}
+
+	/// Ends the gesture without a speed, as a cancel does; the content stays, or springs back past an end.
+	pub(super) fn cancel(&mut self) {
+		if let Some(gesture) = self.gesture.as_mut() {
+			gesture.release = Some(Release::Cancel);
+		}
+	}
+
+	/// Moves every scroll by one frame of `elapsed`: the held gesture follows `pointer`, each delta in `deltas` lands
+	/// on the container under `over` that can take it, and flings, springs, snaps, and requests advance. Writes each
+	/// position into the tree and returns whether any scroll-change wait may see a new value.
+	pub(super) fn step(
+		&mut self,
+		tree: &mut RetainedTree,
+		layout: &ScrollLayout,
+		input: ScrollInput,
+		elapsed: MediaTime,
+		motion: MotionPreference,
+	) -> bool {
+		let ScrollInput { pointer, deltas, over } = input;
+		let milliseconds = elapsed.as_seconds_f32() * 1000.0;
+		self.clock += milliseconds;
+		// An idle frame, the common one, touches no state.
+		if self.gesture.is_none() && deltas.is_empty() && !self.moving() {
+			return false;
+		}
+		self.step_gesture(tree, layout, pointer);
+		for &delta in deltas {
+			self.land_delta(tree, layout, over, delta);
+		}
+		let held = self.gesture.as_ref().map(|gesture| gesture.owner);
+		let frame = Frame {
+			clock: self.clock,
+			elapsed,
+			motion,
+		};
+		for (&id, state) in self.states.iter_mut() {
+			if Some(id) == held {
+				continue;
+			}
+			let Some((index, range)) = range_of(tree, layout, id) else {
+				continue;
+			};
+			advance(state, &range, frame, |to| nearest_snap(tree, layout, index, &range, to));
+		}
+		self.publish(tree)
+	}
+
+	/// Moves the gesture's content to follow the pointer, or applies its release.
+	fn step_gesture(&mut self, tree: &RetainedTree, layout: &ScrollLayout, pointer: Option<UiPoint>) {
+		let Some(gesture) = self.gesture.as_mut() else {
+			return;
+		};
+		let Some((index, range)) = range_of(tree, layout, gesture.owner) else {
+			// The container left the layout or lost its scroll, so nothing is left to scroll.
+			self.gesture = None;
+			return;
+		};
+		// A cancel carries no pointer: the content ends where it stands.
+		let point = match gesture.release {
+			Some(Release::At(point)) => Some(point),
+			Some(Release::Cancel) => None,
+			None if pointer.is_some() => pointer,
+			None => return,
+		};
+		let transform = layout.transforms.get(index).copied().unwrap_or_else(Affine2::identity);
+		let state = self.states.entry(gesture.owner).or_insert_with(State::new);
+		if let Some(point) = point {
+			gesture.tracker.push(self.clock, point.x, point.y);
+			let moved = transform.local_offset(point.x - gesture.origin.x, point.y - gesture.origin.y);
+			let moved = [moved.0, moved.1];
+			let mut position = state.position();
+			for axis in 0..2 {
+				if range.scroll.axes[axis] {
+					position[axis] = band(gesture.from[axis] - moved[axis], range.end[axis], range.dimension[axis]);
+				}
+			}
+			state.place(position);
+		}
+		let Some(release) = gesture.release else {
+			return;
+		};
+		let velocity = match release {
+			Release::At(_) => gesture.tracker.velocity(),
+			Release::Cancel => [0.0; 2],
+		};
+		// The content follows the pointer, so it moves the other way the position grows.
+		let velocity = transform.local_offset(velocity[0], velocity[1]);
+		let speed = [-velocity.0, -velocity.1];
+		self.gesture = None;
+		release_state(state, &range, tree, layout, index, speed);
+	}
+
+	/// Moves the content of the innermost container with a scroll, among `over` and its ancestors, that can still
+	/// move toward `delta`. The position stays within the range, and a fling or a spring stops there.
+	fn land_delta(&mut self, tree: &RetainedTree, layout: &ScrollLayout, over: Option<Id>, delta: UiVector) {
+		let delta = [delta.x, delta.y];
+		let Some(over) = over else {
+			return;
+		};
+		// An axis the scroll doesn't include has an end of 0, so it never takes a delta.
+		let owner = tree.ancestors(over).find_map(|id| {
+			let (_, range) = range_of(tree, layout, id)?;
+			let position = self.states.get(&id).map_or([0.0; 2], State::position);
+			let takes = (0..2).any(|axis| {
+				(delta[axis] > 0.0 && position[axis] > 0.0) || (delta[axis] < 0.0 && position[axis] < range.end[axis])
+			});
+			takes.then_some((id, range))
+		});
+		let Some((id, range)) = owner else {
+			return;
+		};
+		let clock = self.clock;
+		let state = self.states.entry(id).or_insert_with(State::new);
+		let position = state.position();
+		state.place([0, 1].map(|axis| (position[axis] - delta[axis]).clamp(0.0, range.end[axis])));
+		state.speed = [0.0; 2];
+		if range.scroll.snap {
+			state.snap_after = Some(clock);
+		}
+	}
+
+	/// Keeps every position within the range the last layout gave it, and forgets the scroll of every container that
+	/// left the layout or lost its scroll. Returns whether any scroll-change wait may see a new value.
+	pub(super) fn fit(&mut self, tree: &mut RetainedTree, layout: &ScrollLayout) -> bool {
+		let held = self.gesture.as_ref().map(|gesture| gesture.owner);
+		self.states.retain(|&id, state| {
+			let Some((_, range)) = range_of(tree, layout, id) else {
+				// A container still in the tree draws its children in place again.
+				tree.set_motion(id, |motion| motion.scroll = Values::default());
+				return false;
+			};
+			if Some(id) != held {
+				let position = state.position();
+				// The drawn content heads to the kept position from where it stands.
+				state.drawn
+					.set_target(offset([0, 1].map(|axis| position[axis].clamp(0.0, range.end[axis]))));
+			}
+			true
+		});
+		if held.is_some_and(|held| !self.states.contains_key(&held)) {
+			self.gesture = None;
+		}
+		self.publish(tree)
+	}
+
+	/// Writes each scroll into the tree, returning whether any of them changed. A forgotten scroll publishes 0, which a
+	/// wait already sees through [`Self::values`].
+	fn publish(&self, tree: &mut RetainedTree) -> bool {
+		let mut changed = false;
+		for (&id, state) in &self.states {
+			changed |= tree.set_motion(id, |motion| motion.scroll = state.drawn.values());
+		}
+		changed
+	}
+}
+
+/// Returns the innermost of `source` and its ancestors whose scroll `accepts`, as a gesture or a press picks the
+/// container it scrolls.
+pub(super) fn innermost_scroll(tree: &RetainedTree, source: Id, accepts: impl Fn(Id, Scroll) -> bool) -> Option<Id> {
+	tree.ancestors(source)
+		.find(|&id| tree.container(id).and_then(|container| container.scroll).is_some_and(|scroll| accepts(id, scroll)))
+}
+
+/// The `Frame` struct is the time one step moves every scroll by.
+#[derive(Clone, Copy)]
+struct Frame {
+	/// Milliseconds since the engine started, at the end of this frame.
+	clock: f32,
+	elapsed: MediaTime,
+	motion: MotionPreference,
+}
+
+/// Moves one container's scroll that no gesture holds by one `frame`: a request, a fling, a snap wait, and the drawn
+/// spring, in that order. `snap` returns the snap point nearest a position.
+fn advance(state: &mut State, range: &Range, frame: Frame, snap: impl FnOnce([f32; 2]) -> [f32; 2]) {
+	// A spring's retarget is a no-op, so setting the same spring each frame keeps the content's motion.
+	state.drawn.set_motion(range.scroll.spring);
+	if let Some(requested) = state.requested.take() {
+		// A fling's speed carries into the spring, so the content bends toward the request.
+		let fling = offset(state.speed.map(|speed| speed * 1000.0));
+		let target = [0, 1].map(|axis| requested.lane(axis).clamp(0.0, range.end[axis]));
+		state.drawn.launch(offset(target), state.drawn.current(), state.drawn.velocity() + fling);
+		state.speed = [0.0; 2];
+		state.snap_after = None;
+	}
+	if state.speed != [0.0; 2] {
+		let milliseconds = frame.elapsed.as_seconds_f32() * 1000.0;
+		let mut position = state.position();
+		let mut current = lanes(state.drawn.current());
+		let mut velocity = lanes(state.drawn.velocity());
+		for axis in 0..2 {
+			let speed = state.speed[axis];
+			if speed == 0.0 {
+				continue;
+			}
+			let (distance, kept) = decay(speed, range.scroll.deceleration, milliseconds);
+			let next = position[axis] + distance;
+			let edge = next.clamp(0.0, range.end[axis]);
+			position[axis] = edge;
+			current[axis] = edge;
+			if edge != next {
+				// The position stops at the end and the drawn content runs on past it, then springs back.
+				velocity[axis] = kept * 1000.0;
+				state.speed[axis] = 0.0;
+			} else {
+				velocity[axis] = 0.0;
+				let rests = projection(kept, range.scroll.deceleration).abs() < FLING_REST;
+				state.speed[axis] = if rests { 0.0 } else { kept };
+			}
+		}
+		state.drawn.launch(offset(position), offset(current), offset(velocity));
+	}
+	if state.snap_after.is_some_and(|after| frame.clock - after >= SNAP_WAIT_MILLISECONDS) {
+		state.snap_after = None;
+		state.drawn.set_target(offset(snap(state.position())));
+	}
+	super::runtime::advance(&mut state.drawn, frame.elapsed, frame.motion);
+}
+
+/// Ends a gesture on a container: past an end the position moves to it, with snap it moves to the snap point nearest
+/// the projected end, and otherwise the content flings at `speed`. The drawn content springs to a moved position,
+/// starting at `speed`.
+fn release_state(
+	state: &mut State,
+	range: &Range,
+	tree: &RetainedTree,
+	layout: &ScrollLayout,
+	index: usize,
+	speed: [f32; 2],
+) {
+	let position = state.position();
+	let past = (0..2).any(|axis| position[axis] < 0.0 || position[axis] > range.end[axis]);
+	let speed = [0, 1].map(|axis| if range.scroll.axes[axis] { speed[axis] } else { 0.0 });
+	if !past && !range.scroll.snap {
+		state.speed = speed;
+		return;
+	}
+	let destination = if past {
+		[0, 1].map(|axis| position[axis].clamp(0.0, range.end[axis]))
+	} else {
+		let projected = [0, 1].map(|axis| position[axis] + projection(speed[axis], range.scroll.deceleration));
+		nearest_snap(tree, layout, index, range, projected)
+	};
+	state.drawn.launch(offset(destination), offset(position), offset(speed.map(|speed| speed * 1000.0)));
+}
+
+/// Returns the snap point nearest `to` of the container at `index`: each flow child's offset less the leading padding,
+/// kept within the range. A container with no placed flow children snaps to `to` kept within the range.
+fn nearest_snap(tree: &RetainedTree, layout: &ScrollLayout, index: usize, range: &Range, to: [f32; 2]) -> [f32; 2] {
+	let within = |point: [f32; 2]| [0, 1].map(|axis| point[axis].clamp(0.0, range.end[axis]));
+	let owner = layout.placement[layout.indices[index]].position;
+	let padding = match &tree.elements[index].primitive {
+		Primitives::Container(container) => [container.padding.x(), container.padding.y()],
+		_ => [0.0; 2],
+	};
+	let distance = |point: [f32; 2]| (0..2).map(|axis| (point[axis] - to[axis]).powi(2)).sum::<f32>();
+	tree.children[index]
+		.iter()
+		.filter(|&&child| crate::ui::layout::in_flow(&tree.elements[child]))
+		.filter_map(|&child| layout.placement.get(*layout.indices.get(child)?))
+		.map(|child| {
+			within([
+				child.position.x() - owner.x() - padding[0],
+				child.position.y() - owner.y() - padding[1],
+			])
+		})
+		.min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+		.unwrap_or_else(|| within(to))
+}
+
+/// Returns the tree index of the scrolling container `id` and what the last layout says about it, or `None` when it
+/// has no scroll or wasn't placed.
+fn range_of(tree: &RetainedTree, layout: &ScrollLayout, id: Id) -> Option<(usize, Range)> {
+	let index = tree.index_of_id(id)?;
+	let Primitives::Container(container) = &tree.elements[index].primitive else {
+		return None;
+	};
+	let scroll = container.scroll?;
+	let element = layout.placement.get(*layout.indices.get(index)?)?;
+	let overflow = [element.content.x() - element.size.x(), element.content.y() - element.size.y()];
+	let range = Range {
+		scroll,
+		end: [0, 1].map(|axis| if scroll.axes[axis] { overflow[axis].max(0.0) } else { 0.0 }),
+		dimension: [element.size.x(), element.size.y()],
+	};
+	Some((index, range))
+}
+
+fn offset(lanes: [f32; 2]) -> Offset {
+	Offset::new(lanes[0], lanes[1])
+}
+
+fn lanes(offset: Offset) -> [f32; 2] {
+	[offset.x(), offset.y()]
+}

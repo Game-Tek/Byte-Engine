@@ -313,6 +313,25 @@ impl Properties<'_, Container> {
 		self
 	}
 
+	/// Moves the children to where the flow places them with `spring`, such as list items that slide into a new order
+	/// or make room for a new item, instead of jumping there. `None` makes them jump again. Hits, focus moves, and
+	/// geometry reads use where the flow placed a child at once; only the drawing glides. See
+	/// [Placement motion](/docs/reference/gui#placement-motion).
+	pub fn placement(self, spring: impl Into<Option<crate::ui::Spring>>) -> Self {
+		self.target.placement = spring.into();
+		self
+	}
+
+	/// Lets the player and components scroll the flow children along `scroll`'s axes, such as a list longer than its
+	/// panel: the wheel, a drag, and a fling move them, with momentum and an elastic edge. `None` keeps them in place
+	/// and forgets the position. A scroll makes the container hit testable. Next, follow the position with
+	/// [`Context::scroll_change`](crate::ui::Context::scroll_change). See
+	/// [Scrolling](/docs/reference/gui#scrolling).
+	pub fn scroll(self, scroll: impl Into<Option<crate::ui::Scroll>>) -> Self {
+		self.target.scroll = scroll.into();
+		self
+	}
+
 	/// Makes centering flows line up `center` instead of the middle of the box: a point given as fractions of the
 	/// width and height from the top-left corner, such as the optical center of the icon the container holds. `None`
 	/// lines up the middle again. [`crate::ui::draw_vector`] sets it from a vector image's optical shift. See

@@ -81,6 +81,8 @@ already exists keeps its properties until an edit changes them.
 | Focus on hover | Boolean | False | Turn it on for a container that takes focus when the pointer moves over it, such as a menu tile that a mouse and a gamepad both drive. See [Focus on hover](#focus-on-hover). Children keep their own policy. |
 | Padding | Layout units across and down | 0 and 0 | Room inside the edges before the flow children: the first number on the left and right, the second on the top and bottom. Negative counts as 0. See [Padding](#padding). |
 | Flow | A flow function | Grid | See [Flows](#flows). |
+| Placement | Optional spring | None, so children jump | How the children move to where the flow places them. See [Placement motion](#placement-motion). |
+| Scroll | Optional scroll | None | Lets the player and components scroll the flow children. See [Scrolling](#scrolling). |
 | Visual center | Optional fractions of the width and height | None, the middle | The point centering flows line up. See [Visual center](#visual-center). |
 
 A sector turns the container into an annular sector centered in it, with the
@@ -307,6 +309,77 @@ that places an element changes. A built-in flow changes when its kind or its
 gap does. Setting any other flow is a change, even to the same closure,
 because the values a closure captured can't be compared.
 
+### Placement motion
+
+A container with a placement spring moves its children to where its flow
+places them instead of jumping there, such as items of a list that make room
+for a new one or slide into a new order. Each child's place is its offset from
+the container's top-left corner, and the child is drawn that far from where the
+flow placed it.
+
+| Term | Definition |
+| --- | --- |
+| Target | The child's offset from the container, as the last layout placed it. |
+| Current | Where the child's offset stands: a [spring](#motions) with two lanes, x and y, that moves toward the target. |
+| Shift | The current offset minus the target, in the container's layout units. |
+
+| Rule | Value |
+| --- | --- |
+| A new target | When a layout places a child at a new offset, the child's spring heads there from where it stands, keeping its speed, so a move that's interrupted bends toward the new place. The frame that places it draws it where it stood. |
+| A new child | Starts at rest at its target: a child the container didn't have in the last layout appears in place. |
+| Each frame | Before layout, every spring that isn't settled moves by the [frame time](#frame-clock). |
+| Settled | The spring is settled as an animation's is; the child is then drawn where the flow placed it. |
+| Removed or changed | A child that leaves the container, and every child of a container whose spring becomes none, stops at its target. Setting a different spring moves each child on from where it stands, keeping its speed. Setting the same spring changes nothing. |
+| Layout | A shift never replays layout, never moves the flow cursor, and never changes the content extent. |
+| Hits, focus, and geometry | Hit testing, directional moves, kept focus, and the logical box a geometry read reports use the target. Only drawing follows the shift. |
+| Drawing | The shift moves the child and its whole subtree on the screen, scaled by the inherited scale and not turned by any rotation: its painting, its rotation's pivot, its render damage, its motion blur, the display box a geometry read reports, and the clip and mask it gives its descendants. Hit testing clips by that clip and mask without the shift. |
+| Nesting | Shifts add up: a child of a moving child moves with it, plus its own shift when its parent has a placement spring too. |
+| Frames | The engine's next tick is now while any spring isn't settled. |
+| Reduced motion | Each spring stands at its target in the next frame. |
+
+### Scrolling
+
+A container with a scroll moves its flow children across its box, such as a
+list longer than its panel or a row of cards wider than the screen. The engine
+owns how far the content is scrolled: the wheel, a drag, a fling, and
+components move it, with momentum and an elastic edge.
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| Axes | Across, down, or both | | The axes the content scrolls along. |
+| Deceleration | Number in `(0, 1)` | 0.998 | The share of its speed a fling keeps each millisecond. UIKit's normal rate is 0.998 and its fast rate 0.99. A value outside the range counts as 0.998. |
+| Snap | Boolean | False | Rest only where a child's leading edge meets the leading padding. See the snap rules below. |
+| Spring | Spring | Mass 1, stiffness 130.5, damping 18.85 | How the drawn content heads to a new position after a jump. The default is SwiftUI's default spring: a response of 0.55 s and a damping fraction of 0.825. |
+
+| Term | Definition |
+| --- | --- |
+| Position | How far the content is scrolled on each axis. The flow children are moved left and up by it. |
+| Range | From 0 to the [overflow](#content-extent) on each scroll axis, and 0 on an axis the scroll doesn't include. |
+| Drawn position | Where the content is drawn. It equals the position, except while a spring brings it to the position after a jump. |
+| Speed | How fast a fling moves the position, in layout units per millisecond. |
+| Snap points | For each flow child, its offset from the container less the leading padding on each scroll axis, kept within the range. |
+
+| Rule | Value |
+| --- | --- |
+| What moves | The flow children and their subtrees. Children with an absolute position or an absolute depth stay, such as a scroll bar drawn over the content. The container's own box, clip, and content extent don't move. |
+| Layout | Scrolling never replays layout and never moves the flow cursor. |
+| Hits, focus, and geometry | Use the position, as a translation of each flow child does. Only drawing follows the drawn position, and the difference moves painting as a [placement shift](#placement-motion) does. |
+| Hit testable | A container with a scroll is hit testable whatever its own setting, so a press or a scroll on empty room between its children still reaches it. |
+| Scroll delta | Lands on the innermost container with a scroll, among the surface under the cursor and its ancestors, that can still move toward the delta on one of its axes. The content moves by the delta in layout space, so a positive y moves it down. The position stays within the range, and a fling or a spring stops there. The delta also routes as a Scrolled event, as it does for any element. |
+| Drag | Once the pointer has moved 6 layout units from the press point, a gesture whose held source isn't draggable scrolls the innermost container with a scroll, among the source and its ancestors, whose axes include the axis the pointer moved further along. The content then follows the pointer from where the gesture started scrolling, in the container's units. A gesture that finds no such container stays a click. |
+| Past the range | While a drag holds the content past an end of the range by `x`, the position is the end plus `(1 − 1 / (x × 0.55 / d + 1)) × d`, where `d` is the container's logical size on that axis: UIKit's rubber band. |
+| Speed at release | A least-squares quadratic fit, on each axis, of the pointer's place sampled once per evaluation at the [frame clock](#frame-clock), over the samples from the last 100 ms, at most 20 and the release included, taken as the fit's slope at the release: Android's velocity tracker. One sample gives no speed. |
+| Release | Past the range, the position moves to the nearest end and the drawn position springs there, starting at the release speed. With snap, the position moves to the snap point nearest the projected end, and the drawn position springs there in the same way. Otherwise the content flings at the release speed. |
+| Fling | Each frame of `t` milliseconds moves the position by `v × r × (1 − rᵗ) / (1 − r)` and leaves the speed at `v × rᵗ`, where `v` is the speed and `r` the deceleration. A fling's projected end is the position plus `v × r / (1 − r)`. It stops once that distance left is under half a layout unit. |
+| An end during a fling | The position stops at the end, and the drawn position springs back to it, starting at the fling's speed, so the content runs past the end and returns. |
+| A press on moving content | A press whose source is in a container whose scroll is moving, a fling or a spring, stops that scroll where it's drawn, and the gesture scrolls it from the press: the source isn't pressed, and the release doesn't actuate it. |
+| Snap after scroll deltas | A container with snap springs to the snap point nearest its position once no scroll delta has reached it for 100 ms. |
+| Scroll to | A component heads the position to an offset kept within the range. The drawn position springs there from where it's drawn, keeping its speed, and a fling stops. |
+| Layout changes | The position stays within the new range. A container that loses its scroll, and every container that leaves the layout, forgets its position. |
+| Reads | A scroll-change wait resolves with the position as the target and the drawn position as the current value, once either differs from the values the component last knew. An element without a scroll stands at 0. |
+| Frames | The engine's next tick is now while a fling, a spring, or a snap after scroll deltas is pending. |
+| Reduced motion | The drawn position stands at the position each frame, so a jump, a snap, and an end's return are instant. A fling still glides, since it carries on the player's own motion. |
+
 ### Visual center
 
 A flow also receives each child's visual center: the point in the child's box
@@ -488,8 +561,8 @@ keeps polling it. Removing an element drops its waits and queued inputs.
 Within one evaluation: a changed size cancels any drag; the pointer syncs;
 drag and drop events route; the frame counter advances and due timers and
 frame waits wake; ready tasks run; if the application context was written,
-polled values are read again and the tasks whose value changed run; layout
-runs; hover, click, and scroll events route; hover focus applies;
+polled values are read again and the tasks whose value changed run;
+[placement](#placement-motion) springs and [scrolls](#scrolling) move; layout runs; hover, click, and scroll events route; hover focus applies;
 directional moves apply; Enter accepts route; the focused element's keys and text
 edits route; kept focus applies; the pressed state updates; ready tasks run
 again.
@@ -659,12 +732,12 @@ the gesture was a click or a drag, as a DOM `click` follows `pointerdown` and
 | Move | Moves the pointer, which hover follows from the next evaluation. While a source is held, it also moves the capture. Reports whether a source is held. |
 | Press | Moves the pointer to the press position and marks it pressed. Hit-tests the last evaluated frame: the frontmost hit-testable surface becomes the held source and gets Grabbed. Reports whether the UI took the press: a press that hits nothing, comes before the first evaluation, or comes while a source is held takes nothing, and the host can give it to what's behind the UI. Either way, the press applies the focus press rule at once; see [Focus](#focus). |
 | Release | Moves the capture to the release position first, so a release alone can activate a drag, and clears the pressed mark. Before activation, a release whose position hits the held source in the last evaluated frame actuates it; one that lands elsewhere does nothing. After activation, it yields a drop. The source then hears that the drag ended. |
-| Cancel | Clears the pressed mark, the held source without a drop, queued clicks and scrolls, key states, key presses, and text edits, and tells a held source the drag ended. A changed evaluation size cancels first. |
+| Cancel | Clears the pressed mark, the held source without a drop, queued clicks and scrolls, key states, key presses, and text edits, and tells a held source the drag ended. A [scroll](#scrolling) the gesture moved ends as a release with no speed does. A changed evaluation size cancels first. |
 
 | Rule | Value |
 | --- | --- |
 | Capture | One at a time. |
-| Activation | Only when the held source is draggable, once the pointer has moved 6 layout units from the press point. A gesture stays active if it returns, so it never actuates. A gesture on any other source never activates: wherever the pointer moves, its release actuates the source when it lands on it, and yields no drop. |
+| Activation | Only when the held source is draggable, once the pointer has moved 6 layout units from the press point. A gesture stays active if it returns, so it never actuates. A gesture on any other source never activates: wherever the pointer moves, its release actuates the source when it lands on it, and yields no drop, unless the gesture starts [scrolling](#scrolling), which never actuates. |
 | Clicks per evaluation | Each press and release pair actuates once, however many arrive between two evaluations. They route with hover and scrolls, after layout. |
 
 ## Pressed state
@@ -681,7 +754,7 @@ component last knew.
 | Enter | The accept target is pressed while it's the element keys reach; see [Accept](#accept). |
 | Elements | At most two at once: one by the pointer and one by Enter. Both may be the same element. |
 | Updates | Once per evaluation, after kept focus applies. A press that begins and ends between two evaluations never shows as pressed, and only actuates. |
-| Ends | Release, cancel, an active drag, the focus moving away, and the element leaving the layout each end a press without a separate signal; the state just turns false. Actuated, when a release produces it, arrives in the same evaluation the state turns false. |
+| Ends | Release, cancel, an active drag, a gesture that starts [scrolling](#scrolling), the focus moving away, and the element leaving the layout each end a press without a separate signal; the state just turns false. Actuated, when a release produces it, arrives in the same evaluation the state turns false. |
 | Waits | A wait on an element that isn't laid out resolves with false once it knew true, and stays pending once it knew false. |
 
 ## Finding an element
@@ -711,6 +784,8 @@ while any of these holds; else the earliest timer deadline, else never:
 | --- | --- |
 | Frame wait | A task waits for a frame, which includes every running animation. |
 | Moving animation | An animation handle's animation isn't settled, or was changed since the engine last drew it. |
+| Moving placement | A child's [placement](#placement-motion) spring isn't settled. |
+| Moving scroll | A [scroll](#scrolling) flings, springs, or waits to snap. |
 | Woken task | A task was woken and waits to be polled. |
 | Unread write | A task waits on a polled value and the application context was written since the last reads. |
 | Input | Input arrived since the last evaluation: a pointer move, a press or release, a cancel, a scroll, a key, or a text edit. |
@@ -721,7 +796,8 @@ A wait on a polled value never asks for a tick by itself. See
 tick comes, as long as it still evaluates when the viewport's size changes. Reads of geometry, pointer, drag, and application state complete on
 the first poll. A geometry read reports two transformed rectangles from the
 last evaluated frame: the logical one, which hits use, and the display one,
-which is painted. Both are the same unless a container's display size differs.
+which is painted. Both are the same unless a container's display size differs,
+or a [placement motion](#placement-motion) shifts the display box.
 
 The extent an extent-change wait compares is the one layout resolved,
 before visual transforms, so neither a transform nor a display size edit

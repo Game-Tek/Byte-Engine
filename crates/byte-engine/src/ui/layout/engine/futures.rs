@@ -383,6 +383,20 @@ pub enum Focused {}
 #[doc(hidden)]
 pub enum Pressed {}
 
+/// The `Scrolled` type is the kind a [`ScrollChangeFuture`] follows: where a container's scroll stands.
+#[doc(hidden)]
+pub enum Scrolled {}
+
+impl Follows<crate::ui::Values<crate::ui::Offset>, Scrolled> for Runtime {
+	fn current(&self, target: Id) -> Option<crate::ui::Values<crate::ui::Offset>> {
+		Some(self.scroll.values(target))
+	}
+
+	fn wait(&mut self, task: TaskId, _: Id, _: crate::ui::Values<crate::ui::Offset>, poll: u64) {
+		self.wait_for_state(task, poll);
+	}
+}
+
 impl Follows<bool, Focused> for Runtime {
 	fn current(&self, target: Id) -> Option<bool> {
 		Some(self.holds_focus(target))
@@ -434,6 +448,13 @@ pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool, Focused>;
 /// Get one from [`Context::press_change`] and await it beside [`ContainerContext::on`] for
 /// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui#pressed-state).
 pub type PressChangeFuture<C = ()> = ChangeFuture<C, bool, Pressed>;
+
+/// The `ScrollChangeFuture` type lets a component follow a container's scroll, such as a scroll bar that tracks a
+/// list or a header that fades as the content moves under it.
+///
+/// Get one from [`Context::scroll_change`] and await it in a loop. Its target is the position, which hits follow, and
+/// its current value is where the content is drawn. See [Scrolling](/docs/reference/gui#scrolling).
+pub type ScrollChangeFuture<C = ()> = ChangeFuture<C, crate::ui::Values<crate::ui::Offset>, Scrolled>;
 
 impl<C, T, K> ChangeFuture<C, T, K> {
 	pub(super) fn new(target: Id, known: T) -> Self {

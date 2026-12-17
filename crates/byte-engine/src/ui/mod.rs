@@ -26,6 +26,7 @@ pub mod layout;
 pub mod material;
 pub mod primitive;
 pub mod render_pass;
+pub mod scroll;
 pub mod style;
 pub mod watch;
 
@@ -53,6 +54,7 @@ pub use layout::{
 	engine::{
 		AnimationFrame, AnimationHandle, ContainerContext, Context, ElementContext, ElementKind, ElementSlot, Engine,
 		EvaluationContext, ExtentChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, PressChangeFuture,
+		ScrollChangeFuture,
 		Properties, Render, RenderRevision, Runtime, Setup, UiEvent, UiKeyEvent, UiTextEditEvent,
 		reactive::{Next, Polled, Reactive, Source},
 		timer::WaitFuture,
@@ -61,5 +63,6 @@ pub use layout::{
 };
 pub use primitive::{Events, Key, Primitives, TextEdit};
 pub use render_pass::UiRenderPass;
+pub use scroll::Scroll;
 pub use style::{Color, ConcreteLayer, ConcreteStyle, EdgeFeather, LayerKind, LinearGradient, Material, MaterialValue, Shadow};
 pub use watch::{Subscriber, Watch};

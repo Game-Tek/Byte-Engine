@@ -1,4 +1,4 @@
-use super::{LayoutElement, Location3, Size};
+use super::{LayoutElement, Location3, Offset, Size};
 use crate::ui::{Transform, geometry::transform::Rotation};
 
 /// Keeps a subtree's unrotated placement apart from its turn, so bounds stay axis aligned.
@@ -12,6 +12,10 @@ pub(super) struct Affine2 {
 	ty: f32,
 	/// The turn from this unrotated space to the screen.
 	pub(super) rotation: Rotation,
+	/// How far the subtree is drawn from its placement on the screen, the sum of every placement shift above and at
+	/// it, each scaled by the scale above it. It moves painting only, never bounds or hits; see
+	/// [Placement motion](/docs/reference/gui#placement-motion).
+	pub(super) shift: (f32, f32),
 }
 
 impl Affine2 {
@@ -24,10 +28,25 @@ impl Affine2 {
 			tx: 0.0,
 			ty: 0.0,
 			rotation: Rotation::IDENTITY,
+			shift: (0.0, 0.0),
 		}
 	}
 
-	pub(super) fn from_transform(transform: Transform, element: &LayoutElement) -> Self {
+	/// Moves a scrolling container's flow children left and up by the scroll's target, which hits and drawing follow,
+	/// and draws them at its current value, which only drawing follows; see
+	/// [Scrolling](/docs/reference/gui#scrolling).
+	pub(super) fn scroll(scroll: crate::ui::Values<Offset>) -> Self {
+		let shift = scroll.current - scroll.target;
+		Self {
+			tx: -sanitize_offset(scroll.target.x()),
+			ty: -sanitize_offset(scroll.target.y()),
+			shift: (-sanitize_offset(shift.x()), -sanitize_offset(shift.y())),
+			..Self::identity()
+		}
+	}
+
+	/// Places `element` with its own `transform` and placement `shift`, in layout space, to compose onto its parent's.
+	pub(super) fn from_transform(transform: Transform, element: &LayoutElement, shift: Offset) -> Self {
 		// Resolve the pivot in layout space before composing inherited transforms.
 		let origin_x = element.position.x() + element.size.x() * sanitize_origin(transform.origin.x);
 		let origin_y = element.position.y() + element.size.y() * sanitize_origin(transform.origin.y);
@@ -47,6 +66,7 @@ impl Affine2 {
 				origin_x + sanitize_offset(transform.translate_x),
 				origin_y + sanitize_offset(transform.translate_y),
 			),
+			shift: (sanitize_offset(shift.x()), sanitize_offset(shift.y())),
 		}
 	}
 
@@ -70,6 +90,21 @@ impl Affine2 {
 					y: self.d * y + self.ty - (sin * self.tx + cos * self.ty),
 				})
 			},
+			// A local shift is in the parent's layout units, so the parent's scale applies; turns never apply to it.
+			shift: (
+				self.shift.0 + self.a * rhs.shift.0 + self.c * rhs.shift.1,
+				self.shift.1 + self.b * rhs.shift.0 + self.d * rhs.shift.1,
+			),
+		}
+	}
+
+	/// The turn the subtree is drawn with: this one, with its pivot moved by the shift, so a shifted subtree turns
+	/// about the point it's drawn at.
+	pub(super) fn display_rotation(self) -> Rotation {
+		Rotation {
+			x: self.rotation.x + self.shift.0,
+			y: self.rotation.y + self.shift.1,
+			..self.rotation
 		}
 	}
 
@@ -242,12 +277,13 @@ mod tests {
 			size: Size::new(100, 40),
 			display_size: Size::new(100, 40),
 			content: Size::new(100, 40),
+			display_offset: Offset::new(0, 0),
 			hit_testable: false,
 		};
 		let physical_positions = (0..=10)
 			.map(|step| {
 				let transform = Transform::identity().translate_x(step as f32 * 0.1);
-				let (position, _) = Affine2::from_transform(transform, &element).transform_rect(element.position, element.size);
+				let (position, _) = Affine2::from_transform(transform, &element, Offset::new(0, 0)).transform_rect(element.position, element.size);
 				position.x() * 2.0
 			})
 			.collect::<Vec<_>>();

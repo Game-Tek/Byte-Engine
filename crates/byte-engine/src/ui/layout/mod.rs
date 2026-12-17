@@ -46,12 +46,21 @@ pub(crate) struct LayoutElement {
 	/// How far the element's flow children reach, before transforms; the logical size for a leaf and on a fit axis.
 	/// See [Content extent](/docs/reference/gui#content-extent).
 	pub(crate) content: Size,
+	/// How far the display box is drawn from [`Self::position`] on the screen, while a placement spring moves the
+	/// element; see [Placement motion](/docs/reference/gui#placement-motion).
+	pub(crate) display_offset: Offset,
 	pub(crate) hit_testable: bool,
 }
 
 impl LayoutElement {
 	/// The box the element is seen as, which painting, descendant clipping, and damage use.
 	pub(crate) fn display_geometry(&self) -> Geometry {
+		Geometry::new(self.position, self.display_size).translated(self.display_offset)
+	}
+
+	/// The display box where it stands without its placement shift, at the logical box's top-left corner, which
+	/// hit testing clips descendants by.
+	pub(crate) fn unshifted_display_geometry(&self) -> Geometry {
 		Geometry::new(self.position, self.display_size)
 	}
 
@@ -230,7 +239,22 @@ pub struct IdedElement {
 	pub(crate) transform: Transform,
 	/// The element's own opacity, which multiplies its ancestors'.
 	pub(crate) opacity: f32,
+	/// The motion the engine moves the element with; components never write it.
+	pub(crate) motion: EngineMotion,
 	pub(crate) primitive: Primitives,
+}
+
+/// The `EngineMotion` struct is the motion the engine moves an element with, which only the visual pass applies, so a
+/// change to it never replays layout.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct EngineMotion {
+	/// How far the element is drawn from where its parent's flow placed it, in the parent's layout units, while its
+	/// parent's placement spring moves it there; see [Placement motion](/docs/reference/gui#placement-motion).
+	pub(crate) placement_shift: Offset,
+	/// A scrolling container's scroll: the target is how far its flow children are moved left and up, which hits and
+	/// drawing follow, and the current value is where they're drawn while a spring brings them there; see
+	/// [Scrolling](/docs/reference/gui#scrolling).
+	pub(crate) scroll: crate::ui::Values<Offset>,
 }
 
 impl IdedElement {
@@ -249,6 +273,7 @@ impl IdedElement {
 			style,
 			transform: Transform::default(),
 			opacity: 1.0,
+			motion: EngineMotion::default(),
 			primitive,
 		}
 	}
@@ -316,7 +341,7 @@ fn on_fit_axes(container: &Container, size: Size, fit: Size) -> Size {
 }
 
 /// Whether `element` takes part in its parent's flow: everything but containers with an absolute position or depth.
-fn in_flow(element: &IdedElement) -> bool {
+pub(crate) fn in_flow(element: &IdedElement) -> bool {
 	match &element.primitive {
 		Primitives::Container(container) => {
 			!matches!(container.depth, Depth::Absolute(_)) && !matches!(container.position, Position::Absolute { .. })
@@ -558,6 +583,7 @@ fn layout_elements<'a>(
 			display_size: size,
 			// A container replaces it once its children are placed.
 			content: size,
+			display_offset: Offset::new(0, 0),
 			hit_testable: element.primitive.hit_testable(),
 		});
 		let Primitives::Container(container) = &element.primitive else {

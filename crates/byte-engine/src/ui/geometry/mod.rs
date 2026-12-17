@@ -142,6 +142,14 @@ impl Geometry {
 		Self::new(Location3::new(left, top, self.z()), Size::new(right - left, bottom - top))
 	}
 
+	/// Moves the rectangle by `offset`, keeping its size and depth.
+	pub fn translated(self, offset: crate::ui::Offset) -> Self {
+		Self::new(
+			Location3::new(self.x() + offset.x(), self.y() + offset.y(), self.z()),
+			self.size,
+		)
+	}
+
 	/// Grows every edge by `outset` layout units.
 	pub fn expanded(self, outset: f32) -> Self {
 		Self::new(

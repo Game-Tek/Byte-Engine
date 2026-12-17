@@ -295,6 +295,8 @@ pub struct Runtime {
 	/// The animations components hold handles to, which each frame ticks; see `tick_animations`. A handle's
 	/// drop removes its animation through [`UiCommand::RemoveAnimation`].
 	pub(super) animations: StableVec<Animated>,
+	/// The scroll of every container that was scrolled; see [Scrolling](/docs/reference/gui#scrolling).
+	pub(super) scroll: super::scroll_motion::ScrollMotion,
 }
 
 /// The `Focus` struct is the element one layer gives keys and typed text, so each modal or overlay keeps its own while
@@ -414,6 +416,7 @@ impl Runtime {
 			clock: FrameClock::Wall(None),
 			motion: crate::accessibility::MotionPreference::Full,
 			animations: StableVec::new(),
+			scroll: Default::default(),
 		}
 	}
 
@@ -669,7 +672,7 @@ impl Runtime {
 
 	/// Wakes every task that waits on an element's focus or pressed state, so its next poll checks it again. Both
 	/// change rarely, so waking every waiter is cheaper than tracking which element each one waits on.
-	fn wake_state_waits(&mut self) {
+	pub(super) fn wake_state_waits(&mut self) {
 		self.tasks.wake_each(|task| task.state_wait.is_some());
 	}
 

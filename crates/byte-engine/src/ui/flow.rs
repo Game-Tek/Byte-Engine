@@ -1,7 +1,7 @@
 use std::ops::Add;
 
 /// The `Offset` struct stores signed screen-space movement during UI layout.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Offset(f32, f32);
 
 /// The `Location` struct stores an absolute two-dimensional UI position.
@@ -59,6 +59,14 @@ impl Add for Offset {
 
 	fn add(self, rhs: Self) -> Self::Output {
 		Self(self.0 + rhs.0, self.1 + rhs.1)
+	}
+}
+
+impl std::ops::Sub for Offset {
+	type Output = Self;
+
+	fn sub(self, rhs: Self) -> Self::Output {
+		Self(self.0 - rhs.0, self.1 - rhs.1)
 	}
 }
 

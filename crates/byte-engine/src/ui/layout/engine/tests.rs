@@ -19,9 +19,11 @@ mod damage;
 mod focus;
 mod hover;
 mod placement;
+mod placement_motion;
 mod pointer_and_drag;
 mod rendering;
 mod scopes;
+mod scrolling;
 
 use damage::*;
 use pointer_and_drag::*;

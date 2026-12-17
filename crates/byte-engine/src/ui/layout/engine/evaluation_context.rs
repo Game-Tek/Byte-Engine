@@ -279,6 +279,14 @@ impl<C: 'static> Context<C> for EvaluationContext<C> {
 		ChangeFuture::new(self.id, known)
 	}
 
+	fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C> {
+		ChangeFuture::new(self.id, known)
+	}
+
+	fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()> {
+		Self::change(UiCommand::ScrollTo { target: self.id, offset })
+	}
+
 	fn remove(&mut self) -> impl Future<Output = ()> {
 		EvaluationContext::remove(self)
 	}
@@ -586,6 +594,17 @@ pub trait Context<C: 'static = ()>: Sized {
 	/// however the press ends, and awaits [`Events::Actuated`](crate::ui::Events::Actuated) for what the press does.
 	/// See [Pressed state](/docs/reference/gui#pressed-state).
 	fn press_change(&self, known: bool) -> PressChangeFuture<C>;
+
+	/// Resolves with this container's scroll once it differs from `known`, what the component last knew: the position
+	/// as the target, which hits follow, and where the content is drawn as the current value. A container without a
+	/// scroll stands at 0. A scroll bar awaits it in a loop to follow its list. See
+	/// [Scrolling](/docs/reference/gui#scrolling).
+	fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C>;
+
+	/// Heads this container's scroll to `offset`, kept within its range, such as a "back to top" button. The content
+	/// springs there from where it's drawn, bending a fling in progress. Await it. See
+	/// [Scrolling](/docs/reference/gui#scrolling).
+	fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()>;
 
 	/// Removes everything declared under this context, including the component
 	/// itself when awaited from one. See [`EvaluationContext::remove`].

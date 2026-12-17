@@ -11,12 +11,19 @@ pub(super) enum EffectiveClip {
 }
 
 /// The `VisualState` struct carries inherited appearance in retained element order.
+///
+/// Clips and masks are where they'd be without placement shifts, which is where hit testing needs them. Painting moves
+/// them by the shift of the container that made them; see [`Self::paint_clip`] and
+/// [Placement motion](/docs/reference/gui#placement-motion).
 #[derive(Clone, Copy)]
 pub(super) struct VisualState {
 	pub(super) clip: EffectiveClip,
 	descendant_clip: EffectiveClip,
-	pub(super) mask: Option<ClipMask>,
+	mask: Option<ClipMask>,
 	descendant_mask: Option<ClipMask>,
+	/// The placement shift of the container that made `clip` and `mask`, which painting moves them by.
+	clip_shift: Offset,
+	descendant_clip_shift: Offset,
 	opacity: Option<f32>,
 	/// The product of every ancestor's and this element's visual scale, so curve
 	/// points and glyph sizes follow a zoomed subtree the way its rectangles do.
@@ -30,11 +37,32 @@ impl Default for VisualState {
 			descendant_clip: EffectiveClip::Unbounded,
 			mask: None,
 			descendant_mask: None,
+			clip_shift: Offset::new(0, 0),
+			descendant_clip_shift: Offset::new(0, 0),
 			opacity: None,
 			scale: [1.0, 1.0],
 		}
 	}
 }
+
+impl VisualState {
+	/// The clip the element is painted with: its clip moved by the placement shift of the container that made it.
+	pub(super) fn paint_clip(&self) -> EffectiveClip {
+		match self.clip {
+			EffectiveClip::Rect(geometry) => EffectiveClip::Rect(geometry.translated(self.clip_shift)),
+			other => other,
+		}
+	}
+
+	/// The mask the element is painted with, moved as [`Self::paint_clip`] is.
+	pub(super) fn paint_mask(&self) -> Option<ClipMask> {
+		self.mask.map(|mask| ClipMask {
+			geometry: mask.geometry.translated(self.clip_shift),
+			..mask
+		})
+	}
+}
+
 
 impl EffectiveClip {
 	pub(super) fn apply(self, geometry: Geometry) -> Option<Geometry> {
@@ -89,11 +117,14 @@ pub(super) fn inherited_visual_state(
 	}
 	let clip = inherited.descendant_clip;
 	let mask = inherited.descendant_mask;
+	let clip_shift = inherited.descendant_clip_shift;
 	let mut state = VisualState {
 		clip,
 		descendant_clip: clip,
 		mask,
 		descendant_mask: mask,
+		clip_shift,
+		descendant_clip_shift: clip_shift,
 		opacity: None,
 		scale,
 	};
@@ -104,7 +135,8 @@ pub(super) fn inherited_visual_state(
 		// already follows the inherited scale, and the border, corners, and feather follow it as the paint does.
 		let [top, right, bottom, left] = border_widths(node.style.layers());
 		let border = [top * scale[1], right * scale[0], bottom * scale[1], left * scale[0]];
-		let outer = element.display_geometry();
+		// Clips stay where they'd be without the placement shift, for hit testing; painting moves them by it.
+		let outer = element.unshifted_display_geometry();
 		let geometry = inset(outer, border);
 		let uniform = crate::ui::style::uniform_scale(scale);
 		let radii = fitted_radii(
@@ -113,7 +145,9 @@ pub(super) fn inherited_visual_state(
 			outer.height(),
 		);
 		let corners = inner_corners(radii, border);
+		// The inherited clip moves by its own maker's shift, so it's compared with this one where both are painted.
 		state.descendant_clip = clip.clip_descendants(geometry);
+		state.descendant_clip_shift = element.display_offset;
 		// A rounded container masks its descendants even without a feather; the rectangle clip cannot round.
 		let own_feather = crate::ui::style::first_layer_feather(node.style.layers()).map(|feather| feather.scaled(scale));
 		let rounded = corners.iter().flatten().any(|radius| *radius > 0.0);
@@ -240,6 +274,7 @@ pub(super) fn clipped_hit_elements<'a>(
 			// The hit index reads only the logical box.
 			display_size: entry.size,
 			content: entry.size,
+			display_offset: crate::ui::flow::Offset::new(0, 0),
 			hit_testable: element.hit_testable,
 		});
 	}
@@ -416,9 +451,17 @@ pub(super) fn update_visual_subtree(
 		dirty.push(index);
 		let local = placement[offset];
 		let node = &tree.elements[index];
-		let parent = tree.parent(index).map_or_else(Affine2::identity, |parent| resolved[parent]);
+		let parent = tree.parent(index).map_or_else(Affine2::identity, |parent| {
+			let owner = &tree.elements[parent];
+			// A scrolling parent moves its flow children, never the ones it places absolutely.
+			if owner.motion.scroll != crate::ui::Values::default() && crate::ui::layout::in_flow(node) {
+				resolved[parent].compose(Affine2::scroll(owner.motion.scroll))
+			} else {
+				resolved[parent]
+			}
+		});
 		// The transform origin follows the logical size, so animating the display size never moves the pivot.
-		let transform = parent.compose(Affine2::from_transform(node.transform, &local));
+		let transform = parent.compose(Affine2::from_transform(node.transform, &local, node.motion.placement_shift));
 		let display = match &node.primitive {
 			Primitives::Container(container) => {
 				super::super::box_size(container.display_width, container.display_height, local.size)
@@ -441,6 +484,7 @@ pub(super) fn update_visual_subtree(
 		elements[offset].position = position;
 		elements[offset].size = size;
 		elements[offset].display_size = display_size;
+		elements[offset].display_offset = Offset::new(transform.shift.0, transform.shift.1);
 		resolved[index] = transform;
 		work.extend(tree.children[index].iter().rev().copied());
 	}

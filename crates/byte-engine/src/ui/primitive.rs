@@ -80,7 +80,7 @@ impl Primitives {
 	/// are one once they have a hit width.
 	pub(crate) fn hit_testable(&self) -> bool {
 		match self {
-			Primitives::Container(container) => container.hit_testable,
+			Primitives::Container(container) => container.takes_hits(),
 			Primitives::Text(text) => text.editable,
 			Primitives::Curve(curve) => curve.hit_width().is_some(),
 			Primitives::Path(_) | Primitives::Image(_) => false,

@@ -348,6 +348,13 @@ pub struct Container {
 	/// The point of the box that looks like its middle, as fractions of its width and height from its top-left corner,
 	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui#visual-center).
 	pub visual_center: Option<[f32; 2]>,
+	/// The spring that moves the children to where the flow places them, or `None` to jump there. It changes neither
+	/// layout nor drawing until a placement changes, so it stays out of `ContainerProperties`. See
+	/// [Placement motion](/docs/reference/gui#placement-motion).
+	pub(crate) placement: Option<crate::ui::Spring>,
+	/// How the player and components scroll the flow children, or `None` for content that stays put. A scroll makes
+	/// the container hit testable; see [Scrolling](/docs/reference/gui#scrolling).
+	pub(crate) scroll: Option<crate::ui::Scroll>,
 	/// The system pointer shape over the container and its descendants that set none, or `None` to take its parent's.
 	/// It changes neither layout nor drawing, so it stays out of `ContainerProperties`.
 	pub pointer: Option<crate::rendering::Pointer>,
@@ -388,11 +395,17 @@ impl Container {
 			depth: self.depth,
 			position: self.position,
 			clip: self.clip,
-			hit_testable: self.hit_testable,
+			hit_testable: self.takes_hits(),
 			padding: self.padding,
 			flow: self.flow_identity(),
 			visual_center: self.visual_center,
 		}
+	}
+
+	/// Whether hits stop at the container: when it's hit testable, or when it scrolls, so a press or a scroll on the
+	/// room between its children still reaches it.
+	pub(crate) fn takes_hits(&self) -> bool {
+		self.hit_testable || self.scroll.is_some()
 	}
 
 	/// Identifies the flow, so edits that leave it alone keep the retained placement.
@@ -429,6 +442,8 @@ impl Default for Container {
 			flow: utils::InlineCopyFn::<FlowInput, FlowOutput>::new(flow::grid),
 			flow_writes: 0,
 			visual_center: None,
+			placement: None,
+			scroll: None,
 			pointer: None,
 		}
 	}

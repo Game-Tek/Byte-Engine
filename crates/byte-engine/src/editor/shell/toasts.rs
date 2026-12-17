@@ -1,7 +1,9 @@
 //! Draws the toast stack in the window's bottom-right corner: one card per toast, easing toward the place
 //! [`Toasts::placement`](crate::editor::views::toasts::Toasts::placement) gives it.
 
-use super::{CORNER, MARGIN, MUTED, SQUIRCLE, Shell, TEXT, hex, icon_view, panel, row_style, solid};
+use super::{Shell, find_icon};
+use crate::editor::kit;
+use crate::editor::kit::theme::{CORNER, MARGIN, MUTED, SQUIRCLE, TEXT, hex, panel, solid};
 use crate::editor::views::icons;
 use crate::editor::views::toasts::WIDTH;
 use crate::ui::animation::{Animation, Smoothing};
@@ -112,9 +114,10 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 				.flow(flow::center)
 		})
 		.await;
-	icon_view(&mut holder, badge, 18.0, [solid(color)])
+	let badge = find_icon(&holder, badge)
 		.await
 		.expect("The editor draws its own badge for every toast level.");
+	kit::icon(&mut holder, &badge, 18.0, color).await;
 	// The title over the detail, between the icon and the count, each wrapping to as many lines as it needs; the card
 	// grows to hold them.
 	card.element("indent")
@@ -147,22 +150,13 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 		.await
 		.text("", |t| t.font_size(11.0).style([solid(MUTED)]))
 		.await;
-	let mut close = card
-		.element("close")
-		.container(|c| {
-			c.absolute_position(WIDTH - 32.0, 10.0)
-				.width(22.into())
-				.height(22.into())
-				.corner_radius(6.0)
-				.corner_exponent(SQUIRCLE)
-				.flow(flow::center)
-				.hit_testable(true)
-				.style(row_style(false, false))
-		})
-		.await;
-	let mut cross = icon_view(&mut close, icons::CLOSE_TOAST, 12.0, [solid(MUTED)])
+	let cross = find_icon(&card, icons::CLOSE_TOAST)
 		.await
 		.expect("The editor draws its own icon to close a toast.");
+	let mut close = kit::Button::declare(&mut card, "close", kit::Look::Quiet(TEXT), kit::Face::Icon(&cross, 12.0), |c| {
+		c.width(22.into()).height(22.into()).absolute_position(WIDTH - 32.0, 10.0)
+	})
+	.await;
 
 	// The card's offset, scale, and opacity, chasing its placement, which moves as the stack spreads and toasts leave.
 	// The engine moves the card while it chases.
@@ -184,9 +178,8 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 			},
 		)
 		.await;
-	let (mut hovered, mut close_hovered) = (false, false);
+	let mut hovered = false;
 	let mut shown_count = 1;
-	let mut shown_close = false;
 	// The toast's placement, which the stack changes as the toasts age, and how many times it was posted.
 	let mut state = ctx.proactive(move |shell: &Shell| {
 		let count = shell.toasts.list().iter().find(|toast| toast.id == id)?.count;
@@ -198,13 +191,11 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 	let mut told_extent = LayoutExtent::default();
 	loop {
 		select! {
-			_ = close.on(Events::Actuated) => {
+			_ = close.clicked() => {
 				ctx.with(move |shell: &mut Shell| shell.toasts.dismiss(id)).await;
 			},
 			_ = card.on(Events::PointerEntered) => hovered = true,
 			_ = card.on(Events::PointerExited) => hovered = false,
-			_ = close.on(Events::PointerEntered) => close_hovered = true,
-			_ = close.on(Events::PointerExited) => close_hovered = false,
 			_ = state.next() => {},
 			extent = card.extent_change(told_extent) => {
 				told_extent = extent;
@@ -217,8 +208,8 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 				.await;
 			},
 		}
-		// The close button is over the card, so the pointer on it still holds the stack open.
-		let over = hovered || close_hovered;
+		// Hover reaches the card through the close button over it, so the pointer on it still holds the stack open.
+		let over = hovered;
 		if over != told_over {
 			told_over = over;
 			ctx.with(move |shell: &mut Shell| {
@@ -236,14 +227,6 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 		if repeats != shown_count {
 			shown_count = repeats;
 			count.update_text(move |t| t.content(format_args!("{repeats}×"))).await;
-		}
-		if close_hovered != shown_close {
-			shown_close = close_hovered;
-			close
-				.update_container(move |c| c.style(row_style(false, close_hovered)))
-				.await;
-			let tint = if close_hovered { TEXT } else { MUTED };
-			cross.tint(tint).await;
 		}
 	}
 }

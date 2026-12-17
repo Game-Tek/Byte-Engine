@@ -1,11 +1,41 @@
 ---
 title: Editor design
-description: Understand how the editor's gym browser spawns and picks before you change it.
+description: Understand how the editor's panels are put together from its kit, and how its gym browser spawns and picks, before you change them.
 icon: PencilRuler
 ---
 
-Read this page before you change how the editor browses a gym. To use the
-editor from an application, follow [Add the editor](/docs/use/editor).
+Read this page before you change the editor's panels or how it browses a gym.
+To use the editor from an application, follow [Add the editor](/docs/use/editor).
+
+## Kit
+
+Every editor panel is put together from the kit (`editor/kit`): primitive
+components such as panels, headers, buttons, fields, switches, sliders, and
+drawers. One `Button` serves every pressable surface, from a toolbar tool to a
+list's row, in the `Look` it's declared with. Add a new reusable piece there rather than in a view.
+
+- **Any context.** A kit component works under any application context, not
+  only `Shell`, and never imports it. What the application's state means stays
+  in the view that declares the component.
+- **Handles.** A component is declared under its parent and returned as a
+  handle. The view's loop waits on the handle for what the user does, such as
+  `Button::clicked` or `Field::scrub`, while the handle keeps its own look
+  under the pointer. The view tells the handle what to show, such as
+  `Button::set_chosen`. The wait holds the handle, so a loop returns from its
+  `select!` first and acts on the handle after.
+- **Uniform look.** The UI engine has no inherited styles, so the look is kept
+  by convention in `kit/theme.rs`: design tokens, such as colors, radii, and
+  sizes, and style recipes, such as `raised(hovered)`. A component picks a
+  recipe by role and state and never takes raw colors; copy picks a
+  `TextRole`. The theme is fixed at compile time.
+- **Typing.** A field that reads typed text calls a `Typing` hook as the typing
+  starts and ends, so the application can stand its own shortcuts down. The
+  editor's hook pushes `Layer::Typing`, so Escape cancels the typing instead of
+  closing a layer.
+- **Icons.** The icon registry is `Shell` state, so a view looks an icon up
+  with `find_icon` and hands the kit the `Vector`.
+
+The toast stack isn't in the kit yet; see "Editor kit" in `todo.md`.
 
 ## Gyms
 

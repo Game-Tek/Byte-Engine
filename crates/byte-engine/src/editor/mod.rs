@@ -39,6 +39,7 @@ mod choosing;
 mod create;
 mod gym;
 mod interaction;
+mod kit;
 mod scene;
 mod shell;
 mod thumbnails;
@@ -192,7 +193,7 @@ pub struct Editor {
 	window_cameras: DefaultChannel<SetWindowCamera>,
 	/// Where resource windows preview meshes and materials, apart from the game's world.
 	stage: views::preview::Stage,
-	/// The fonts the game gave [`install`], with the values font under [`shell::VALUE_FONT`], which every resource
+	/// The fonts the game gave [`install`], with the values font under [`kit::theme::VALUE_FONT`], which every resource
 	/// window draws with too; cloning shares the files.
 	// Shared, not owned: every resource window's text systems read these files; see `ui::Fonts`.
 	fonts: Vec<(&'static str, Arc<[u8]>)>,
@@ -201,11 +202,11 @@ pub struct Editor {
 }
 
 /// The fonts the editor draws with: the game's `fonts`, and the second of them, or else the first, again under
-/// [`shell::VALUE_FONT`], which the panels ask for to draw values.
+/// [`kit::theme::VALUE_FONT`], which the panels ask for to draw values.
 fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
 	let mut typefaces = fonts.to_vec();
 	if let Some((_, values)) = fonts.get(1).or(fonts.first()) {
-		typefaces.push((shell::VALUE_FONT, values.clone()));
+		typefaces.push((kit::theme::VALUE_FONT, values.clone()));
 	}
 	typefaces
 }

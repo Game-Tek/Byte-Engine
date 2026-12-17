@@ -1,9 +1,6 @@
 //! The editor's window chrome: a floating toolbar, the scene overview on the left, and the properties of the
-//! selection on the right, with the game showing through the space between them.
-//!
-//! The look is a dark, tactile take on Linear: raised surfaces lit from above (a vertical gradient, a one-pixel
-//! highlight along the top edge, a dark hairline around the edge, and a soft drop shadow), sunken wells for values,
-//! and Byte Engine's green as the accent for the selection.
+//! selection on the right, with the game showing through the space between them. The panels are put together from
+//! the editor's [kit](crate::editor::kit), in its look.
 
 #![expect(
 	clippy::disallowed_types,
@@ -30,19 +27,20 @@ pub(crate) use resource_panels::{fits, open_room};
 
 use crate::core::handle::Handle;
 use crate::editor::interaction::gizmo::Tool;
+use crate::editor::kit::theme::{
+	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, DANGER, FIELD_HEIGHT, HEADER_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP,
+	ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
+};
+use crate::editor::kit::{self, theme};
 use crate::editor::scene::SceneEntity;
 use crate::editor::views::drawer;
 use crate::editor::views::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
 use crate::editor::views::icons;
 use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette;
-use crate::ui::animation::Smoothing;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
-use crate::ui::{
-	Anchor, AnimationHandle, ConcreteLayer, LayoutExtent, LinearGradient, Position, Size, Sizing, Transform, UiPoint, Vector,
-	VectorView, draw_vector, flow,
-};
+use crate::ui::{Anchor, LayoutExtent, Position, Size, Sizing, Transform, UiPoint, Vector, flow};
 use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
@@ -236,18 +234,8 @@ impl Shell {
 	}
 }
 
-/// The gap between the panels and the window's edges.
-const MARGIN: f32 = 10.0;
-/// The gap between a panel's edge and its content. The drawers keep it in an inset child, since their content also
-/// starts past the part tucked behind the window's edge, which even padding on both sides can't express.
-const INSET: f32 = 8.0;
 /// The width of the scene drawer that shows, against the window's left edge.
 const SIDEBAR_WIDTH: f32 = 260.0;
-/// How far the drawer reaches past the window's left edge, which hides its left corners, so only the corners facing
-/// the scene are round.
-const DRAWER_TUCK: f32 = 24.0;
-/// How far left the drawer moves to hide, its shadow included.
-const DRAWER_HIDDEN: f32 = SIDEBAR_WIDTH + 32.0;
 const PROPERTIES_WIDTH: f32 = 300.0;
 /// The width of what a properties block holds, inside the panel's insets.
 pub(crate) const CONTENT_WIDTH: f32 = PROPERTIES_WIDTH - INSET * 2.0;
@@ -255,37 +243,14 @@ pub(crate) const CONTENT_WIDTH: f32 = PROPERTIES_WIDTH - INSET * 2.0;
 const BLOCK_GAP: f32 = 12.0;
 /// The width of the name before each row of the transform block.
 const ROW_LABEL_WIDTH: f32 = 54.0;
-/// The colors of the X, Y, and Z axes, as the gizmo draws them: red, Byte Engine green, and blue.
-const AXIS_COLORS: [RGBA; 3] = [hex(0xF2545C, 1.0), hex(0x40D866, 1.0), hex(0x4D8CFF, 1.0)];
 const TOOL_WIDTH: f32 = 64.0;
 pub(crate) const TOOL_HEIGHT: f32 = 26.0;
 const TOOLBAR_HEIGHT: f32 = 40.0;
-const HEADER_HEIGHT: f32 = 28.0;
-const ROW_HEIGHT: f32 = 26.0;
-const FIELD_HEIGHT: f32 = 26.0;
-const CORNER: f32 = 10.0;
-/// A squircle's exponent, for the softer corners Linear's surfaces have.
-const SQUIRCLE: f32 = 3.0;
-
-/// The font name values draw with, such as numbers and asset IDs, which [`crate::editor::install`] gives the font the
-/// game chose for them.
-pub(crate) const VALUE_FONT: &str = "editor-values";
-
-pub(crate) const TEXT: RGBA = hex(0xE6E6E9, 1.0);
-const MUTED: RGBA = hex(0x8A8F98, 1.0);
-/// Muted text on the toolbar, lighter than [`MUTED`] since the game's frame shows through the toolbar's glass.
-const TOOLBAR_MUTED: RGBA = hex(0xB9BCC4, 1.0);
-/// Byte Engine's green, the docs site's `--be-green`, for the selection; [`ACCENT_RGB`] tints with it.
-const ACCENT: RGBA = hex(ACCENT_RGB, 1.0);
-const ACCENT_RGB: u32 = 0x41D866;
-/// The accent lit from above, where a raised tile in it catches the light.
-const ACCENT_LIGHT: RGBA = hex(0x80E599, 1.0);
-const ROW_GAP: u32 = 2;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	let (sidebar, mut content) = sidebar(root).await;
-	let (mut outline, slide, mut empty) = scene_list(&mut content).await;
+	let (mut outline, mut empty) = scene_list(&mut content).await;
 	let mut fields = properties(root).await;
 	root.element("toolbar").component(async |ctx| toolbar(ctx).await).await;
 
@@ -297,15 +262,9 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		.component(async |ctx| hint_bar::hint_bar(ctx).await)
 		.await;
 
-	let mut outline_shown = false;
 	let mut shown_selection = None;
 	// The editor starts closed, with the drawer hidden; the engine moves it whenever the editor opens or closes.
-	let sidebar_id = sidebar.id();
-	let drawer_shown = root
-		.animation(drawer::shown(0.0), move |frame, v| {
-			frame.update_container(sidebar_id, |c| c.transform(drawer_transform(v.current)))
-		})
-		.await;
+	let drawer_shown = &sidebar.shown;
 	let mut gone = true;
 	// The loop wakes only when what it shows changes: whether the editor is open, the scene, or the selection, with the
 	// panel's settings block and the game's panels it has.
@@ -344,9 +303,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 					continue;
 				};
 				// A drawer turned back partway starts from where it stands.
-				drawer_shown
-					.update(|shown| drawer::head(shown, open, drawer::ENTER, drawer::EXIT))
-					.await;
+				sidebar.follow(open).await;
 				if open && gone {
 					gone = false;
 					root.with(|shell: &mut Shell| shell.drawer_gone = false).await;
@@ -358,7 +315,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 				};
 				empty.update_text(|t| t.content(message)).await;
 				let offset = row.map(|row| row as f32 * (ROW_HEIGHT + ROW_GAP as f32));
-				follow(&mut outline, &slide, &mut outline_shown, offset).await;
+				outline.follow(offset).await;
 				// The panel follows the selection, its name as the list does, and its settings block; the fields
 				// follow their values on their own.
 				let selection = selection.map(|selection| (selection, revision));
@@ -391,43 +348,12 @@ pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 	std::future::pending::<()>().await;
 }
 
-/// The transform that shows `shown` of the drawer, from 0, hidden past the window's left edge, to 1, in place.
-fn drawer_transform(shown: f32) -> Transform {
-	Transform::identity().translate_x((shown - 1.0) * DRAWER_HIDDEN)
-}
-
-/// The scene drawer, against the window's left edge and as tall as the window, and its header; [`list`] fills in the
-/// rows under them.
-async fn sidebar(root: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
-	let mut sidebar = root
-		.element("sidebar")
-		.container(|c| {
-			c.position(Position::anchored(Anchor::Start(-DRAWER_TUCK), Anchor::Start(0.0)))
-				.width((SIDEBAR_WIDTH + DRAWER_TUCK).into())
-				.height(Sizing::full())
-				// The padding offers the content the height inside the insets.
-				.padding(0.0, INSET)
-				.transform(drawer_transform(0.0))
-				.corner_radius(CORNER)
-				.corner_exponent(SQUIRCLE)
-				.clip(false)
-				// The panel takes presses, so a click on it never reaches the game view behind it.
-				.hit_testable(true)
-				.style(panel(1.0))
-		})
-		.await;
+/// The scene drawer, against the window's left edge and as tall as the window, hidden, and its header; [`scene_list`]
+/// fills in the rows under them.
+async fn sidebar(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, EvaluationContext<Shell>) {
+	let (sidebar, mut content) = kit::Drawer::declare(root, "sidebar", kit::Side::Left, SIDEBAR_WIDTH, Sizing::full(), 0.0).await;
 	let width = SIDEBAR_WIDTH - INSET * 2.0;
-	// The content starts past the part tucked behind the window's edge.
-	let mut content = sidebar
-		.element("content")
-		.container(|c| {
-			c.absolute_position(DRAWER_TUCK + INSET, INSET)
-				.width(width.into())
-				.height(Sizing::full())
-				.flow(flow::column_with_gap(6))
-		})
-		.await;
-	header(&mut content, "Scene", width).await;
+	kit::header(&mut content, "Scene", width).await;
 	content
 		.element("search")
 		.component(async move |ctx| search_field(ctx, width).await)
@@ -436,9 +362,9 @@ async fn sidebar(root: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shel
 }
 
 /// Declares the scene list under the sidebar's `content`: one row per entity the search shows, kept in step with the
-/// scene by [`EvaluationContext::each`]. Returns the outline that marks the selected row, with its motion, and the
-/// message that shows while the list is empty.
-async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>, Slide, EvaluationContext<Shell>) {
+/// scene by [`EvaluationContext::each`]. Returns the highlight that marks the selected row, and the message that shows
+/// while the list is empty.
+async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<Shell>, EvaluationContext<Shell>) {
 	let width = SIDEBAR_WIDTH - INSET * 2.0;
 	let mut list = content
 		.element("list")
@@ -451,9 +377,9 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 				.flow(flow::column_with_gap(ROW_GAP))
 		})
 		.await;
-	let (outline, slide) = highlight(&mut list, Position::absolute(0, 0), width, ROW_HEIGHT).await;
+	let outline = kit::Highlight::declare(&mut list, Position::absolute(0, 0), width, ROW_HEIGHT).await;
 	// Out of the list's flow, so it takes no row's place.
-	let empty = list
+	let mut empty_line = list
 		.element("empty")
 		.container(|c| {
 			c.absolute_position(0, 0)
@@ -461,83 +387,68 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 				.height(ROW_HEIGHT.into())
 				.flow(flow::centered_row)
 		})
-		.await
-		.text("", |t| t.font_size(12.0).style([solid(MUTED)]))
 		.await;
+	let empty = kit::label(&mut empty_line, "text", "", TextRole::Label).await;
 	list.each(
 		|shell: &Shell| &shell.shown,
 		async move |ctx, handle| row(ctx, handle, width).await,
 	)
 	.await;
-	(outline, slide, empty)
+	(outline, empty)
 }
 
-/// The search field over the scene list: a sunken well whose text is [`Shell::search`], with a hint while it's empty.
+/// The search field over the scene list, whose text is [`Shell::search`].
 ///
 /// It takes the keyboard's focus only once it's clicked, so until then the keys fly the editor's camera. Enter, Escape,
 /// or a press outside the well gives them back and keeps the search.
 async fn search_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	const HINT: &str = "Search by name, or type:Camera";
-	let mut field = ctx
-		.element("well")
-		.container(|c| {
-			c.width(width.into())
-				.height(FIELD_HEIGHT.into())
-				.corner_radius(6.0)
-				.corner_exponent(SQUIRCLE)
-				.padding(8.0, 0.0)
-				.flow(flow::centered_row)
-				.hit_testable(true)
-				.pointer(crate::rendering::Pointer::Text)
-				.style(well())
-		})
-		.await;
-	let mut input = field
-		.element("input")
-		.text_field("", |t| t.font_size(12.0).style([solid(TEXT)]))
-		.await;
-	let mut hint = field
-		.element("hint")
-		.text(HINT, |t| t.font_size(12.0).style([solid(MUTED)]))
-		.await;
+	let mut field = kit::SearchField::declare(ctx, "well", [width, FIELD_HEIGHT], 8.0, 12.0, HINT).await;
 	// A click on the well, or the `/` key through the shell, starts the typing.
 	let mut asked = ctx.proactive(|shell: &Shell| shell.search_scene);
 
 	loop {
 		select! {
-			_ = field.on(Events::Actuated) => {},
+			_ = field.well.on(Events::Actuated) => {},
 			wanted = asked.next() => if !*wanted { continue },
 		}
-		// While the search takes text, it keeps the keys, and Escape stops the typing instead of closing the editor.
 		ctx.with(|shell: &mut Shell| {
 			shell.search_scene = false;
-			shell.layers.push(Layer::Typing);
+			typing(shell, true);
 		})
 		.await;
-		field.update_container(|c| c.style(typing_style(true))).await;
-		input.request_focus().await;
+		field.set_typing(true).await;
+		field.input.request_focus().await;
 		loop {
 			select! {
-				edit = input.on_text_edit() => {
+				edit = field.input.on_text_edit() => {
 					let search = ctx
 						.with(move |shell: &mut Shell| {
 							edit.edit.apply_to(&mut shell.search);
 							shell.search.clone()
 						})
 						.await;
-					input.update_text(|t| t.content(&search)).await;
-					hint.update_text(|t| t.content(if search.is_empty() { HINT } else { "" })).await;
+					field.show(&search).await;
 				},
-				_ = input.on_key(Key::Enter) => break,
-				_ = input.on_key(Key::Escape) => break,
+				_ = field.input.on_key(Key::Enter) => break,
+				_ = field.input.on_key(Key::Escape) => break,
 				// A press outside the well takes the focus, which ends the typing.
-				_ = input.focus_change(true) => break,
+				_ = field.input.focus_change(true) => break,
 			}
 		}
-		input.release_focus().await;
-		ctx.with(|shell: &mut Shell| shell.layers.close(|layer| matches!(layer, Layer::Typing)))
-			.await;
-		field.update_container(|c| c.style(well())).await;
+		field.input.release_focus().await;
+		ctx.with(|shell: &mut Shell| typing(shell, false)).await;
+		field.set_typing(false).await;
+	}
+}
+
+/// Stands the editor's shortcuts down while a field takes typed text, so Escape stops the typing instead of popping a
+/// layer; a [`kit::Typing`] hook.
+pub(crate) fn typing(shell: &mut Shell, on: bool) {
+	if on {
+		shell.layers.push(Layer::Typing);
+	} else {
+		shell.layers.close(|layer| matches!(layer, Layer::Typing));
 	}
 }
 
@@ -563,48 +474,22 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	let width = palette::WIDTH - palette::INSET * 2.0;
 	// The panel grows with its results, and the shell keeps the height it grows to in `Shell::palette_height`.
 	let mut height = palette::FIELD_HEIGHT + palette::INSET * 2.0;
-	let mut frame = ctx
-		.element("frame")
-		.container(|c| {
-			c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(palette::TOP)))
-				.width(palette::WIDTH.into())
-				.height(Sizing::fit())
-				.padding(palette::INSET, palette::INSET)
-				.flow(flow::column_with_gap(palette::GAP as u32))
-				.corner_radius(CORNER)
-				.corner_exponent(SQUIRCLE)
-				.clip(false)
-				.hit_testable(true)
-				.opacity(0.0)
-				.transform(look(0.0))
-				.style(panel(1.0))
-		})
-		.await;
-	let mut well = frame
-		.element("well")
-		.container(|c| {
-			c.width(width.into())
-				.height(palette::FIELD_HEIGHT.into())
-				.corner_radius(7.0)
-				.corner_exponent(SQUIRCLE)
-				.padding(10.0, 0.0)
-				.flow(flow::centered_row)
-				.style(well())
-		})
-		.await;
-	let mut input = well
-		.element("input")
-		.text_field("", |t| t.font_size(14.0).style([solid(TEXT)]))
-		.await;
-	let mut hint = well
-		.element("hint")
-		// The scope's prompt fills in with the first results.
-		.text("", |t| t.font_size(14.0).style([solid(MUTED)]))
-		.await;
+	let mut frame = kit::panel(ctx, "frame", 1.0, |c| {
+		c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(palette::TOP)))
+			.width(palette::WIDTH.into())
+			.height(Sizing::fit())
+			.padding(palette::INSET, palette::INSET)
+			.flow(flow::column_with_gap(palette::GAP as u32))
+			.opacity(0.0)
+			.transform(look(0.0))
+	})
+	.await;
+	// The scope's prompt fills in the hint with the first results.
+	let mut field = kit::SearchField::declare(&mut frame, "well", [width, palette::FIELD_HEIGHT], 10.0, 14.0, "").await;
 	// One highlight behind the rows slides to the highlighted one. It's declared before the rows, so they draw over
 	// it, and it moves by its transform, so following the highlight never lays the panel out again.
 	let rows_top = palette::INSET + palette::FIELD_HEIGHT + palette::GAP;
-	let (mut highlight_frame, slide) = highlight(
+	let mut marker = kit::Highlight::declare(
 		&mut frame,
 		Position::absolute(palette::INSET, rows_top),
 		width,
@@ -621,9 +506,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	arrival
 		.update(|arrival| drawer::head(arrival, true, palette::ENTER, palette::EXIT))
 		.await;
-	// Whether the highlight shows, so it appears where it belongs instead of sliding in from the first row.
-	let mut highlight_shown = false;
-	input.request_focus().await;
+	field.input.request_focus().await;
 	ctx.with(move |shell: &mut Shell| shell.palette_height = height).await;
 	// The frame's extent the shell was last told.
 	let mut known = LayoutExtent::default();
@@ -663,9 +546,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			let Some(((results, highlight, search, prompt), thumbnails)) = shown_now else {
 				break;
 			};
-			input.update_text(|t| t.content(&search)).await;
-			hint.update_text(|t| t.content(if search.is_empty() { prompt } else { "" }))
-				.await;
+			field.set_hint(prompt, &search).await;
 			if let Some(mut previous) = rows.take() {
 				previous.remove().await;
 			}
@@ -681,11 +562,11 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				rows = Some(list);
 			}
 			let offset = (!results.is_empty()).then_some(highlight as f32 * palette::ROW_HEIGHT);
-			follow(&mut highlight_frame, &slide, &mut highlight_shown, offset).await;
+			marker.follow(offset).await;
 		}
 		select! {
 			_ = state.next() => {},
-			edit = input.on_text_edit() => {
+			edit = field.input.on_text_edit() => {
 				let text = ctx
 					.with(move |shell: &mut Shell| {
 						// The field holds the value of a setting being typed, or the palette's search otherwise.
@@ -699,11 +580,11 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 					.await;
 				// A text field shows only what it's given, so it's given what was typed.
 				if let Some(text) = text {
-					input.update_text(|t| t.content(&text)).await;
+					field.show(&text).await;
 				}
 			},
 			// The palette keeps the keyboard while it's open, so a press elsewhere that takes the focus gives it back.
-			_ = input.focus_change(true) => input.request_focus().await,
+			_ = field.input.focus_change(true) => field.input.request_focus().await,
 			extent = frame.extent_change(known) => {
 				known = extent;
 				height = extent.size.y();
@@ -717,60 +598,6 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		.await;
 	arrival.settled().await;
 	frame
-}
-
-/// Declares a list's highlight under `parent` at `position`, where its first row starts: a selected row's look, hidden
-/// until [`follow`] shows it. Declared before the rows, it draws under them.
-async fn highlight(
-	parent: &mut EvaluationContext<Shell>,
-	position: Position,
-	width: f32,
-	height: f32,
-) -> (EvaluationContext<Shell>, Slide) {
-	let highlight = parent
-		.element("highlight")
-		.container(|c| {
-			c.position(position)
-				.width(width.into())
-				.height(height.into())
-				.corner_radius(6.0)
-				.corner_exponent(SQUIRCLE)
-				.opacity(0.0)
-				.style(row_style(true, false))
-		})
-		.await;
-	let id = highlight.id();
-	let slide = parent
-		.animation(
-			// On the curve the camera glides on as it frames an entity, so a highlight and the camera arrive together.
-			crate::ui::Animation::new(0.0, drawer::following()),
-			move |frame, v| frame.update_container(id, |c| c.transform(Transform::identity().translate_y(v.current))),
-		)
-		.await;
-	(highlight, slide)
-}
-
-/// How far a list's highlight stands below the list's first row, which the engine slides it by; see [`highlight`].
-type Slide = AnimationHandle<Shell, f32, Smoothing>;
-
-/// Sends a list's highlight `offset` down from its first row, or hides it for `None`. A highlight that wasn't showing
-/// appears in place; one that was slides there through `slide`. It moves by its transform, so following the highlight
-/// never lays the list out again.
-async fn follow(highlight: &mut EvaluationContext<Shell>, slide: &Slide, shown: &mut bool, offset: Option<f32>) {
-	match (offset, *shown) {
-		(None, _) => {
-			highlight.update_container(|c| c.opacity(0.0)).await;
-			*shown = false;
-		}
-		(Some(offset), false) => {
-			slide.snap(offset).await;
-			highlight
-				.update_container(|c| c.opacity(1.0).transform(Transform::identity().translate_y(offset)))
-				.await;
-			*shown = true;
-		}
-		(Some(offset), true) => slide.set_target(offset).await,
-	}
 }
 
 /// The transform that places the palette's panel while `shown` of it shows: it drops in from a little above and grows
@@ -856,27 +683,8 @@ async fn palette_row(
 
 /// Draws the icon of what choosing an entry of `kind` does, or a tinted square when the editor has no icon for it.
 async fn row_icon(parent: &mut EvaluationContext<Shell>, kind: palette::Kind) {
-	let [top, bottom] = kind_tint(kind);
-	if icon_view(
-		parent,
-		kind.icon(),
-		12.0,
-		[ConcreteLayer::default().color(vertical(top, bottom))],
-	)
-	.await
-	.is_none()
-	{
-		parent
-			.element("icon")
-			.container(|c| {
-				c.width(12.into())
-					.height(12.into())
-					.corner_radius(3.0)
-					.corner_exponent(SQUIRCLE)
-					.style(tinted_icon(top, bottom))
-			})
-			.await;
-	}
+	let icon = find_icon(parent, kind.icon()).await;
+	kit::badge(parent, icon.as_ref(), 12.0, kind_tint(kind)).await;
 }
 
 /// The gradient a palette entry's icon takes, so each kind reads at a glance: meshes and the scene's entities in the
@@ -904,60 +712,28 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 	}
 }
 
-/// One entity's row: it selects the entity when clicked, lifts under the pointer, and follows the entity's name.
+/// One entity's row: it selects the entity when clicked, lifts under the pointer, and follows the entity's name. The
+/// list's highlight marks the selected row.
 async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
-	let mut frame = ctx
-		.element("row")
-		.container(|c| {
-			c.width(width.into())
-				.height(ROW_HEIGHT.into())
-				.corner_radius(6.0)
-				.corner_exponent(SQUIRCLE)
-				.clip(false)
-				.padding(10.0, 0.0)
-				.flow(flow::centered_row_with_gap(8))
-				.hit_testable(true)
-				.pointer(crate::rendering::Pointer::Hand)
-				.style(row_style(false, false))
-		})
-		.await;
-	if icon_view(
-		&mut frame,
-		icons::ENTITY,
-		12.0,
-		[ConcreteLayer::default().color(vertical(ACCENT_LIGHT, ACCENT))],
-	)
-	.await
-	.is_none()
-	{
-		frame
-			.element("icon")
-			.container(|c| {
-				c.width(12.into())
-					.height(12.into())
-					.corner_radius(3.0)
-					.corner_exponent(SQUIRCLE)
-					.style(tinted_icon(ACCENT_LIGHT, ACCENT))
-			})
-			.await;
-	}
-	let mut label = frame
-		.element("label")
-		.text("", |t| t.font_size(12.5).style([solid(TEXT)]))
-		.await;
-	let mut kind = frame
-		.element("kind")
-		.text("", |t| t.font_size(11.0).style([solid(MUTED)]))
-		.await;
+	let mut row = kit::Button::declare(ctx, "row", kit::Look::Quiet(TEXT), kit::Face::Empty, |c| {
+		c.width(width.into())
+			.height(ROW_HEIGHT.into())
+			.clip(false)
+			.padding(10.0, 0.0)
+			.flow(flow::centered_row_with_gap(8))
+	})
+	.await;
+	let icon = find_icon(ctx, icons::ENTITY).await;
+	kit::badge(&mut row.element, icon.as_ref(), 12.0, [ACCENT_LIGHT, ACCENT]).await;
+	let mut label = kit::label(&mut row.element, "label", "", TextRole::Body).await;
+	let mut kind = kit::label(&mut row.element, "kind", "", TextRole::Detail).await;
 	// The scene's revision, which a rename advances, so the row reads its names only when they may have changed.
 	let mut revision = ctx.proactive(|shell: &Shell| shell.scene_revision);
 
-	// The list's outline marks the selected row, so a row only lifts under the pointer.
 	loop {
-		let hovered = select! {
-			_ = frame.on(Events::Actuated) => {
+		select! {
+			_ = row.clicked() => {
 				ctx.with(move |shell: &mut Shell| shell.selected = Some(handle)).await;
-				continue;
 			},
 			_ = revision.next() => {
 				let names = ctx
@@ -971,12 +747,8 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
 					// The type shows beside the name only when it says something the name doesn't.
 					kind.update_text(|t| t.content(if type_name != name { type_name.as_str() } else { "" })).await;
 				}
-				continue;
 			},
-			_ = frame.on(Events::PointerEntered) => true,
-			_ = frame.on(Events::PointerExited) => false,
-		};
-		frame.update_container(|c| c.style(row_style(false, hovered))).await;
+		}
 	}
 }
 
@@ -1118,28 +890,21 @@ impl Fields {
 /// The properties panel: a block for each part of the selected entity, the entity itself with its name, its
 /// transform, and its camera's or light's settings.
 async fn properties(root: &mut EvaluationContext<Shell>) -> Fields {
-	let mut panel_element = root
-		.element("properties")
-		.container(|c| {
-			c.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
-				.width(PROPERTIES_WIDTH.into())
-				// As tall as the blocks the selection has, inset like the other panels' content but with the wider
-				// gap that sets the blocks apart.
-				.height(Sizing::fit())
-				.padding(INSET, INSET)
-				.flow(flow::column_with_gap(BLOCK_GAP as u32))
-				.corner_radius(CORNER)
-				.corner_exponent(SQUIRCLE)
-				.clip(false)
-				.hit_testable(true)
-				.style(panel(1.0))
-		})
-		.await;
+	let mut panel_element = kit::panel(root, "properties", 1.0, |c| {
+		c.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
+			.width(PROPERTIES_WIDTH.into())
+			// As tall as the blocks the selection has, inset like the other panels' content but with the wider gap
+			// that sets the blocks apart.
+			.height(Sizing::fit())
+			.padding(INSET, INSET)
+			.flow(flow::column_with_gap(BLOCK_GAP as u32))
+	})
+	.await;
 	let width = PROPERTIES_WIDTH - INSET * 2.0;
 
 	// The entity block is the one every selection has, so its header holds the trash button; the other blocks come
 	// and go with the parts the entity has.
-	let (mut entity_block, mut entity_header) = block(&mut panel_element, "entity", "Entity").await;
+	let (mut entity_block, mut entity_header) = kit::block(&mut panel_element, "entity", "Entity", CONTENT_WIDTH).await;
 	entity_block
 		.element("name")
 		.component(async move |ctx| name_field(ctx, width).await)
@@ -1160,7 +925,7 @@ async fn properties(root: &mut EvaluationContext<Shell>) -> Fields {
 /// The transform block: a row of three fields for each of the position, rotation, and scale.
 async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 	let width = PROPERTIES_WIDTH - INSET * 2.0;
-	let (mut transform_block, _) = block(blocks, "transform", "Transform").await;
+	let (mut transform_block, _) = kit::block(blocks, "transform", "Transform", width).await;
 	// Each row is one sunken well split three ways by two one-pixel dividers.
 	let vector_width = width - ROW_LABEL_WIDTH - 6.0;
 	let field_width = (vector_width - 2.0) / 3.0;
@@ -1173,26 +938,26 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 					.flow(flow::centered_row_with_gap(6))
 			})
 			.await;
-		line.element("label")
+		let mut name = line
+			.element("label")
 			.container(|c| {
 				c.width(ROW_LABEL_WIDTH.into())
 					.height(FIELD_HEIGHT.into())
 					.flow(flow::centered_row)
 			})
-			.await
-			.text(*label, |t| t.font_size(11.0).style([solid(MUTED)]))
 			.await;
+		kit::label(&mut name, "text", *label, TextRole::Detail).await;
 		let mut vector = line
 			.element("vector")
 			.container(|c| {
 				c.width(vector_width.into())
 					.height(FIELD_HEIGHT.into())
-					.corner_radius(6.0)
+					.corner_radius(CONTROL_CORNER)
 					.corner_exponent(SQUIRCLE)
 					// The parts' fills stop at the well's rounded corners.
 					.clip(true)
 					.flow(flow::centered_row)
-					.style(well())
+					.style(theme::well())
 			})
 			.await;
 		for (index, setting) in settings.iter().enumerate() {
@@ -1211,27 +976,11 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 	transform_block
 }
 
-/// A block of the properties panel under a header that names it, as tall as the rows the caller adds; returns the
-/// block, to which the caller adds the rows, and the header.
-async fn block(
-	parent: &mut EvaluationContext<Shell>,
-	key: &str,
-	title: &str,
-) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
-	let width = PROPERTIES_WIDTH - INSET * 2.0;
-	let mut block = parent
-		.element(key)
-		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column_with_gap(6)))
-		.await;
-	let header = header(&mut block, title, width).await;
-	(block, header)
-}
-
 /// A camera's or light's settings block: the part's settings two to a row.
 async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> EvaluationContext<Shell> {
 	let width = PROPERTIES_WIDTH - INSET * 2.0;
 	let key = part.key();
-	let (mut block, _) = block(blocks, &key, part.title).await;
+	let (mut block, _) = kit::block(blocks, key.as_str(), part.title, width).await;
 	let field_width = (width - 6.0) / 2.0;
 	let mut line = None;
 	for (index, setting) in part.settings().enumerate() {
@@ -1264,7 +1013,7 @@ async fn panel_block(
 	mount: panels::Mount,
 ) -> EvaluationContext<Shell> {
 	let key = format!("panel {index} {}", entity.id());
-	let (mut block, _) = block(blocks, &key, title).await;
+	let (mut block, _) = kit::block(blocks, key.as_str(), title, CONTENT_WIDTH).await;
 	let mut column = block
 		.element("column")
 		.container(|c| {
@@ -1284,77 +1033,42 @@ async fn panel_block(
 /// the pointer.
 async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	const SIZE: f32 = 24.0;
-	let mut button = ctx
-		.element("button")
-		.container(|c| {
-			c.absolute_position(width - SIZE, (HEADER_HEIGHT - SIZE) * 0.5)
-				.width(SIZE.into())
-				.height(SIZE.into())
-				.corner_radius(6.0)
-				.corner_exponent(SQUIRCLE)
-				.flow(flow::center)
-				.hit_testable(true)
-				.pointer(crate::rendering::Pointer::Hand)
-				.style(row_style(false, false))
-		})
-		.await;
-	let mut icon = icon_view(&mut button, icons::DELETE_ENTITY, 14.0, [solid(MUTED)])
+	let icon = find_icon(ctx, icons::DELETE_ENTITY)
 		.await
 		.expect("The editor draws its own icon to delete an entity.");
-
-	let mut hovered = false;
-	let mut shown = None;
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(DANGER), kit::Face::Icon(&icon, 14.0), |c| {
+		c.width(SIZE.into())
+			.height(SIZE.into())
+			.absolute_position(width - SIZE, (HEADER_HEIGHT - SIZE) * 0.5)
+	})
+	.await;
 	let mut selected = ctx.proactive(|shell: &Shell| shell.selection().is_some());
 	loop {
-		select! {
-			_ = button.on(Events::Actuated) => {
-				ctx.with(|shell: &mut Shell| shell.delete_selection()).await;
-			},
-			_ = button.on(Events::PointerEntered) => hovered = true,
-			_ = button.on(Events::PointerExited) => hovered = false,
-			_ = selected.next() => {},
-		}
-		let selected = selected.latest().copied().unwrap_or_default();
-		let look = (selected, hovered && selected);
-		if shown != Some(look) {
-			shown = Some(look);
-			let color = match look {
-				(false, _) => hex(0x8A8F98, 0.35),
-				(true, true) => AXIS_COLORS[0],
-				(true, false) => MUTED,
-			};
-			button.update_container(|c| c.style(row_style(false, look.1))).await;
-			icon.tint(color).await;
+		// The click is handled after the wait, which holds the button.
+		let selected = select! {
+			_ = button.clicked() => None,
+			selected = selected.next() => Some(*selected),
+		};
+		match selected {
+			None => ctx.with(|shell: &mut Shell| shell.delete_selection()).await,
+			Some(selected) => button.set_on(selected).await,
 		}
 	}
 }
 
-/// Draws the icon for `purpose` under `parent`, `size` units wide, its plain layers filled with `fill`, and returns it
-/// to recolor; `None` when no icon goes there, so the place draws its own tile. See [`crate::editor::views::icons`].
-pub(crate) async fn icon_view<const N: usize>(
-	parent: &mut EvaluationContext<Shell>,
-	purpose: &'static str,
-	size: f32,
-	fill: [ConcreteLayer; N],
-) -> Option<VectorView<Shell>> {
-	// Copy out only the one icon, since the shell can't stay borrowed across the draw.
-	let icon = parent
-		.with(|shell: &mut Shell| icons::find(&shell.icons, purpose).cloned())
-		.await?;
-	Some(draw_vector(parent, "icon", &icon, size, fill).await)
+/// The editor's icon for `purpose`, or `None` when it has none, so the place draws its own; see
+/// [`crate::editor::views::icons`].
+pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static str) -> Option<Vector> {
+	// Copy out only the one icon, since the shell can't stay borrowed across a declaration.
+	ctx.with(move |shell: &mut Shell| icons::find(&shell.icons, purpose).cloned()).await
 }
 
 /// The selected entity's name, in a well that takes a new name when clicked, starting from what it shows: the name, or
 /// the type of an entity without one. A dash shows without a selection; an empty name changes nothing, since a name
 /// can't be empty.
 async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let mut well = field_well(ctx, width, true).await;
-	let mut text = well
-		.element("name")
-		.text("–", |t| t.font_size(12.0).style([solid(TEXT)]))
-		.await;
-	let mut hovered = false;
-	let mut shown_hover = false;
+	let mut field = kit::Field::declare(ctx, "well", width, true, |c| c).await;
+	let mut text = kit::label(&mut field.well, "name", "–", TextRole::Body).await;
 	let mut shown = None;
 	// What the well shows and typing starts from, and the name it replaces.
 	let mut current = ctx.proactive(|shell: &Shell| {
@@ -1363,88 +1077,78 @@ async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			.map(|entity| (entity.label().to_owned(), entity.name.clone()))
 	});
 	loop {
-		select! {
-			_ = well.on(Events::Actuated) => {
-				let Some((label, name)) = current.latest().cloned().flatten() else {
-					continue;
-				};
-				text.update_text(|t| t.content("")).await;
-				let styles = [typing_style(true), setting_style(true, false)];
-				let typed = read_typed(ctx, &mut well, styles, 12.0, &label).await;
-				if let Some(typed) = typed.map(|typed| typed.trim().to_owned()).filter(|typed| !typed.is_empty() && *typed != name) {
-					ctx.with(move |shell: &mut Shell| shell.edit_selection(Change::Name(typed))).await;
-				}
-				shown = None;
-			},
-			_ = well.on(Events::PointerEntered) => hovered = true,
-			_ = well.on(Events::PointerExited) => hovered = false,
-			_ = current.next() => {},
+		let clicked = select! {
+			_ = field.clicked() => true,
+			_ = current.next() => false,
+		};
+		if clicked {
+			let Some((label, name)) = current.latest().cloned().flatten() else {
+				continue;
+			};
+			text.update_text(|t| t.content("")).await;
+			let typed = field.type_text(&label, typing).await;
+			if let Some(typed) = typed.map(|typed| typed.trim().to_owned()).filter(|typed| !typed.is_empty() && *typed != name) {
+				ctx.with(move |shell: &mut Shell| shell.edit_selection(Change::Name(typed))).await;
+			}
+			shown = None;
 		}
 		let label = current.latest().cloned().flatten().map(|(label, _)| label);
 		if shown != Some(label.clone()) {
 			text.update_text(|t| t.content(label.as_deref().unwrap_or("–"))).await;
 			shown = Some(label);
 		}
-		if hovered != shown_hover {
-			shown_hover = hovered;
-			well.update_container(|c| c.style(setting_style(true, hovered))).await;
-		}
 	}
 }
 
-/// One setting's field for the selected entity: a well that scrubs the setting while the pointer drags across it, and
-/// takes a typed value when clicked without dragging. A transform axis's label takes the axis's color.
+/// One setting's field for the selected entity: it scrubs the setting while the pointer drags across it, and takes a
+/// typed value when clicked without dragging. A transform axis's label takes the axis's color.
 ///
 /// A `framed` field is a well of its own; an unframed one is a part of a well its parent draws, such as one axis of a
 /// vector.
 async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32, framed: bool) {
-	let mut well = field_well(ctx, width, framed).await;
+	let mut field = kit::Field::declare(ctx, "well", width, framed, |c| c).await;
 	let label_color = setting.axis().map_or(MUTED, |axis| AXIS_COLORS[axis]);
-	well.element("label")
-		.text(setting.label, |t| t.font_size(11.0).style([solid(label_color)]))
+	field
+		.well
+		.element("label")
+		.text(setting.label, |t| kit::text_style(TextRole::Detail)(t).style([solid(label_color)]))
 		.await;
-	let mut value = well
-		.element("value")
-		.text("–", |t| t.font_size(12.0).font(VALUE_FONT).style([solid(TEXT)]))
-		.await;
+	let mut value = kit::label(&mut field.well, "value", "–", TextRole::Value).await;
 
 	// The selection when the pointer pressed, which a scrub measures from, and the setting's value then.
 	let mut pressed: Option<(SceneEntity, Option<f32>)> = None;
-	let mut dragged = false;
-	let mut hovered = false;
-	let mut shown_hover = false;
 	// The value shown, `None` before the first frame; the inner `None` is no selection or an unset value.
 	let mut shown: Option<Option<Option<f32>>> = None;
 	let mut text = String::new();
 	let mut current = ctx.proactive(move |shell: &Shell| shell.selection().map(|entity| setting.value(entity)));
 	loop {
-		select! {
-			_ = well.on(Events::Grabbed) => {
+		let event = select! {
+			event = field.scrub() => Some(event),
+			_ = current.next() => None,
+		};
+		match event {
+			Some(kit::Scrub::Pressed) => {
 				pressed = ctx
 					.with(move |shell: &mut Shell| shell.selection().map(|entity| (entity.clone(), setting.value(entity))))
 					.await;
-				dragged = false;
-			},
-			event = well.on(Events::Dragged) => {
-				dragged = true;
-				if let (Some((entity, start)), Some(delta)) = (&pressed, event.delta) {
-					// A value the entity refuses, such as a near plane past the far one, leaves it as it was.
-					if let Some(change) = setting.with(entity, Some(setting.scrubbed(*start, delta.x))) {
-						ctx.with(move |shell: &mut Shell| shell.edit_selection(change)).await;
-					}
+			}
+			Some(kit::Scrub::Dragged(across)) => {
+				// A value the entity refuses, such as a near plane past the far one, leaves it as it was.
+				if let Some((entity, start)) = &pressed
+					&& let Some(change) = setting.with(entity, Some(setting.scrubbed(*start, across)))
+				{
+					ctx.with(move |shell: &mut Shell| shell.edit_selection(change)).await;
 				}
-			},
-			_ = well.on(Events::DragEnded) => {
-				if !dragged && pressed.is_some() {
+			}
+			Some(kit::Scrub::Released) => pressed = None,
+			Some(kit::Scrub::Clicked) => {
+				if pressed.take().is_some() {
 					value.update_text(|t| t.content("")).await;
-					type_setting(ctx, &mut well, setting, framed).await;
+					type_setting(ctx, &mut field, setting).await;
 					shown = None;
 				}
-				pressed = None;
-			},
-			_ = well.on(Events::PointerEntered) => hovered = true,
-			_ = well.on(Events::PointerExited) => hovered = false,
-			_ = current.next() => {},
+			}
+			None => {}
 		}
 		// The value is formatted only when it changed.
 		let current = current.latest().copied().flatten();
@@ -1456,26 +1160,13 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 			}
 			value.update_text(|t| t.content(&text)).await;
 		}
-		if hovered != shown_hover {
-			shown_hover = hovered;
-			well.update_container(|c| c.style(setting_style(framed, hovered))).await;
-		}
 	}
 }
 
-/// Takes a typed value for `setting` in the field's `well`. Text that isn't a number, or a value the selection
+/// Takes a typed value for `setting` in the setting's `field`. Text that isn't a number, or a value the selection
 /// refuses, changes nothing.
-async fn type_setting(
-	ctx: &mut EvaluationContext<Shell>,
-	well: &mut EvaluationContext<Shell>,
-	setting: &'static Setting,
-	framed: bool,
-) {
-	let styles = [typing_style(framed), setting_style(framed, false)];
-	let Some(value) = read_typed(ctx, well, styles, 12.0, "")
-		.await
-		.and_then(|typed| setting.parse(&typed))
-	else {
+async fn type_setting(ctx: &mut EvaluationContext<Shell>, field: &mut kit::Field<Shell>, setting: &'static Setting) {
+	let Some(value) = field.type_text("", typing).await.and_then(|typed| setting.parse(&typed)) else {
 		return;
 	};
 	ctx.with(move |shell: &mut Shell| {
@@ -1486,125 +1177,22 @@ async fn type_setting(
 	.await;
 }
 
-/// Declares a `width` wide line with `label`, muted, in its first `label_width`, and returns the line, so the caller
-/// adds the line's control after the label.
-async fn labelled_line(
-	ctx: &mut EvaluationContext<Shell>,
-	label: &str,
-	width: f32,
-	label_width: f32,
-) -> EvaluationContext<Shell> {
-	let mut line = ctx
-		.element("line")
-		.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()).flow(flow::centered_row))
-		.await;
-	line.element("label")
-		.container(|c| {
-			c.width(label_width.into())
-				.height(FIELD_HEIGHT.into())
-				.padding(2.0, 0.0)
-				.flow(flow::centered_row)
-		})
-		.await
-		.element("text")
-		.text(label, |t| t.font_size(12.0).style([solid(MUTED)]))
-		.await;
-	line
-}
-
-/// Declares a `width` wide well in `parent` that takes typed text when clicked, as a field's row: a `framed` well is
-/// rounded and shaded on its own, an unframed one is part of a well its parent draws.
-async fn field_well(parent: &mut EvaluationContext<Shell>, width: f32, framed: bool) -> EvaluationContext<Shell> {
-	parent
-		.element("well")
-		.container(|c| {
-			c.width(width.into())
-				.height(FIELD_HEIGHT.into())
-				.corner_radius(if framed { 6.0 } else { 0.0 })
-				.corner_exponent(SQUIRCLE)
-				.clip(true)
-				.padding(8.0, 0.0)
-				.flow(flow::centered_row_with_gap(6))
-				.hit_testable(true)
-				.pointer(crate::rendering::Pointer::Text)
-				.style(setting_style(framed, false))
-		})
-		.await
-}
-
-/// Declares a `width` wide [`field_well`] in `parent` that takes a typed value when clicked, and returns it with the text in
-/// it, which starts empty.
-async fn value_well(parent: &mut EvaluationContext<Shell>, width: f32) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
-	let mut well = field_well(parent, width, true).await;
-	let value = well
-		.element("value")
-		.text("", |t| t.font_size(12.0).font(VALUE_FONT).style([solid(TEXT)]))
-		.await;
-	(well, value)
-}
-
-/// Reads text typed into `well`, starting from `initial`, which takes the keyboard's focus until Enter returns the
-/// text, or Escape or a press outside the well returns `None`. The well wears the first of `styles` while it takes text, and the second after.
-async fn read_typed(
-	ctx: &mut EvaluationContext<Shell>,
-	well: &mut EvaluationContext<Shell>,
-	styles: [[ConcreteLayer; 3]; 2],
-	font_size: f32,
-	initial: &str,
-) -> Option<String> {
-	let [typing, rest] = styles;
-	// While text is typed, the field takes Enter and Escape, so Escape cancels the typing instead of popping a layer.
-	ctx.with(|shell: &mut Shell| shell.layers.push(Layer::Typing)).await;
-	well.update_container(|c| c.style(typing)).await;
-	let mut input = well
-		.element("input")
-		.text_field(initial, |t| t.font_size(font_size).style([solid(TEXT)]))
-		.await;
-	input.request_focus().await;
-	let mut typed = initial.to_owned();
-	let apply = loop {
-		select! {
-			edit = input.on_text_edit() => {
-				edit.edit.apply_to(&mut typed);
-				input.update_text(|t| t.content(&typed)).await;
-			},
-			_ = input.on_key(Key::Enter) => break true,
-			_ = input.on_key(Key::Escape) => break false,
-			// A press outside the well takes the focus, which cancels the typing.
-			_ = input.focus_change(true) => break false,
-		}
-	};
-	// Removing the field takes its focus with it.
-	input.remove().await;
-	ctx.with(|shell: &mut Shell| shell.layers.close(|layer| matches!(layer, Layer::Typing)))
-		.await;
-	well.update_container(|c| c.style(rest)).await;
-	apply.then_some(typed)
-}
-
 /// The floating toolbar over the game view: the gizmo's tools, the chosen one pressed. It shows only while an entity is
 /// selected, since the tools act on the selection: it slides down into place as one is selected, and back up and out
 /// once none is, as a drawer does; see [`drawer::head`].
 async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
-	let mut toolbar = ctx
-		.element("toolbar")
-		.container(|c| {
-			c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(MARGIN)))
-				// As wide as its tools, with the same room beside them as above and below.
-				.width(Sizing::fit())
-				.height(TOOLBAR_HEIGHT.into())
-				.padding((TOOLBAR_HEIGHT - TOOL_HEIGHT) * 0.5, 0.0)
-				.corner_radius(CORNER)
-				.corner_exponent(SQUIRCLE)
-				.clip(false)
-				.flow(flow::centered_row_with_gap(4))
-				.hit_testable(true)
-				// Translucent and blurred, so the game shows through it.
-				.style(panel(0.72))
-				.transform(toolbar_transform(0.0))
-				.opacity(0.0)
-		})
-		.await;
+	let mut toolbar = kit::panel(ctx, "toolbar", 0.72, |c| {
+		c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(MARGIN)))
+			// As wide as its tools, with the same room beside them as above and below.
+			.width(Sizing::fit())
+			.height(TOOLBAR_HEIGHT.into())
+			.padding((TOOLBAR_HEIGHT - TOOL_HEIGHT) * 0.5, 0.0)
+			.flow(flow::centered_row_with_gap(4))
+			// Translucent and blurred, so the game shows through it.
+			.transform(toolbar_transform(0.0))
+			.opacity(0.0)
+	})
+	.await;
 	for tool in Tool::ALL {
 		toolbar
 			.element(tool.label())
@@ -1635,244 +1223,24 @@ fn toolbar_transform(shown: f32) -> Transform {
 	Transform::identity().translate_y((shown - 1.0) * (MARGIN + TOOLBAR_HEIGHT + 16.0))
 }
 
-/// One of the toolbar's tool buttons: pressed while its tool is chosen, lifted faintly under the pointer, and choosing
-/// its tool when clicked.
+/// One of the toolbar's tool buttons: pressed while its tool is chosen, and choosing its tool when clicked.
 async fn tool_button(ctx: &mut EvaluationContext<Shell>, tool: Tool) {
-	let mut button = ctx
-		.element("button")
-		.container(|c| {
-			c.width(TOOL_WIDTH.into())
-				.height(TOOL_HEIGHT.into())
-				.corner_radius(7.0)
-				.corner_exponent(SQUIRCLE)
-				.flow(flow::center)
-				.hit_testable(true)
-				.pointer(crate::rendering::Pointer::Hand)
-				.style(tool_style(false, false))
-		})
-		.await;
-	let mut label = button
-		.element("label")
-		.text(tool.label(), |t| t.font_size(13.0).style([solid(TOOLBAR_MUTED)]))
-		.await;
-
-	let mut hovered = false;
-	let mut shown = None;
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label(tool.label()), |c| {
+		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
 	let mut chosen = ctx.proactive(move |shell: &Shell| shell.tool == tool);
 	loop {
-		select! {
-			_ = button.on(Events::Actuated) => {
-				ctx.with(move |shell: &mut Shell| shell.tool = tool).await;
-			},
-			_ = button.on(Events::PointerEntered) => hovered = true,
-			_ = button.on(Events::PointerExited) => hovered = false,
-			_ = chosen.next() => {},
-		}
-		let chosen = chosen.latest().copied().unwrap_or_default();
-		if shown != Some((chosen, hovered)) {
-			shown = Some((chosen, hovered));
-			button.update_container(|c| c.style(tool_style(chosen, hovered))).await;
-			let color = if chosen || hovered { TEXT } else { TOOLBAR_MUTED };
-			label.update_text(|t| t.style([solid(color)])).await;
+		// The click is handled after the wait, which holds the button.
+		let now = select! {
+			_ = button.clicked() => None,
+			chosen = chosen.next() => Some(*chosen),
+		};
+		match now {
+			None => ctx.with(move |shell: &mut Shell| shell.tool = tool).await,
+			Some(now) => button.set_chosen(now).await,
 		}
 	}
-}
-
-/// A panel's title over a hairline that separates it from the content; returns the title's row, which can hold a
-/// button at its end.
-async fn header(parent: &mut EvaluationContext<Shell>, title: &str, width: f32) -> EvaluationContext<Shell> {
-	let mut header = parent
-		.element("header")
-		.container(|c| c.width(width.into()).height(HEADER_HEIGHT.into()).flow(flow::centered_row))
-		.await;
-	header
-		.element("title")
-		.text(title, |t| t.font_size(13.0).style([solid(TEXT)]))
-		.await;
-	// An engraved line: a dark hairline over a lighter one, like a groove cut into the surface.
-	parent
-		.element("rule")
-		.container(|c| {
-			c.width(width.into()).height(2.into()).style([
-				solid(hex(0x000000, 0.5)),
-				ConcreteLayer::default()
-					.color(hex(0xFFFFFF, 0.05).into())
-					.inset_shadow([0.0, -1.0], 0.0),
-			])
-		})
-		.await;
-	header
-}
-
-/// A raised surface lit from above, with its fill at `alpha`; below 1 it also blurs what is behind.
-fn panel(alpha: f32) -> [ConcreteLayer; 4] {
-	[
-		ConcreteLayer::default()
-			.color(hex(0x000000, 0.35).into())
-			.drop_shadow([0.0, 6.0], 12.0),
-		ConcreteLayer::default()
-			.color(vertical(hex(0x26272D, alpha), hex(0x1E1F24, alpha)))
-			.backdrop_blur(if alpha < 1.0 { 16.0 } else { 0.0 }),
-		top_highlight(0.06),
-		hairline(0.5),
-	]
-}
-
-/// A control pushed into the surface: darker, lit from below, with the shadow inside.
-fn pressed() -> [ConcreteLayer; 3] {
-	[
-		ConcreteLayer::default().color(vertical(hex(0x1A1B1F, 1.0), hex(0x222328, 1.0))),
-		ConcreteLayer::default()
-			.color(hex(0x000000, 0.55).into())
-			.inset_shadow([0.0, 1.0], 2.0),
-		hairline(0.6),
-	]
-}
-
-/// A setting's field: a sunken well of its own when `framed`, otherwise clear over its parent's well; lifted faintly
-/// under the pointer to show it can be dragged.
-fn setting_style(framed: bool, hovered: bool) -> [ConcreteLayer; 3] {
-	if !framed {
-		return row_style(false, hovered);
-	}
-	let [fill, shadow, edge] = well();
-	if hovered {
-		[solid(hex(0x1D1E22, 1.0)), shadow, edge]
-	} else {
-		[fill, shadow, edge]
-	}
-}
-
-/// A setting's field while it takes typed text: a well of its own ringed in the accent color, or, as part of its
-/// parent's well, tinted with it, since the parent's rounded edge would clip a ring.
-fn typing_style(framed: bool) -> [ConcreteLayer; 3] {
-	if !framed {
-		return [solid(hex(ACCENT_RGB, 0.22)), top_highlight(0.0), hairline(0.0)];
-	}
-	let [fill, shadow, _] = well();
-	[fill, shadow, ConcreteLayer::default().color(ACCENT.into()).stroke(1.0)]
-}
-
-/// A tool button: pressed while chosen, otherwise clear with a faint lift under the pointer.
-fn tool_style(chosen: bool, hovered: bool) -> [ConcreteLayer; 3] {
-	if chosen { pressed() } else { row_style(false, hovered) }
-}
-
-/// A surface raised above the panel it sits on, lit from above and edged in a dark hairline, so it reads as a key or
-/// a button to press: a keycap in the hint bar, an application panel's button. It brightens under the pointer.
-pub(crate) fn raised(hovered: bool) -> [ConcreteLayer; 3] {
-	let [top, bottom] = if hovered { [0x45464E, 0x34353C] } else { [0x3A3B42, 0x2C2D33] };
-	[
-		ConcreteLayer::default().color(vertical(hex(top, 1.0), hex(bottom, 1.0))),
-		top_highlight(0.1),
-		hairline(0.6),
-	]
-}
-
-/// A scene row: clear at rest, a faint lift under the pointer, and, while selected, tinted with the accent and edged
-/// in it, as the docs site marks what's active, so the light text stays readable over the brand's own green.
-fn row_style(selected: bool, hovered: bool) -> [ConcreteLayer; 3] {
-	if selected {
-		[
-			ConcreteLayer::default().color(vertical(hex(ACCENT_RGB, 0.22), hex(ACCENT_RGB, 0.14))),
-			top_highlight(0.08),
-			ConcreteLayer::default().color(hex(ACCENT_RGB, 0.55).into()).stroke(1.0),
-		]
-	} else {
-		// A transparent fill keeps the row a surface the pointer can reach while it paints nothing.
-		let fill = if hovered { hex(0xFFFFFF, 0.05) } else { hex(0xFFFFFF, 0.0) };
-		[solid(fill), top_highlight(if hovered { 0.04 } else { 0.0 }), hairline(0.0)]
-	}
-}
-
-/// A small raised tile lit from `top` to `bottom`.
-fn tinted_icon(top: RGBA, bottom: RGBA) -> [ConcreteLayer; 3] {
-	[
-		ConcreteLayer::default().color(vertical(top, bottom)),
-		top_highlight(0.25),
-		hairline(0.45),
-	]
-}
-
-/// A recessed well for a value.
-fn well() -> [ConcreteLayer; 3] {
-	[
-		solid(hex(0x16171A, 1.0)),
-		ConcreteLayer::default()
-			.color(hex(0x000000, 0.5).into())
-			.inset_shadow([0.0, 1.0], 1.5),
-		hairline(0.55),
-	]
-}
-
-/// A channel cut into the panel, as a switch or a slider runs in: dark and shadowed from above, with light catching its bottom lip, and
-/// filled with the accent as far as `on`, from 0 off to 1 on.
-fn channel(on: f32) -> [ConcreteLayer; 5] {
-	[
-		solid(hex(0x0E0F11, 1.0)),
-		// The accent fill, darker toward the top, where the channel's lip shades it.
-		ConcreteLayer::default().color(vertical(hex(darker(ACCENT_RGB), on), hex(ACCENT_RGB, on))),
-		// The channel's depth: a shadow cast down from its upper edge.
-		ConcreteLayer::default()
-			.color(hex(0x000000, 0.75).into())
-			.inset_shadow([0.0, 2.0], 2.5),
-		// The light the panel's surface catches on the channel's lower lip.
-		ConcreteLayer::default()
-			.color(hex(0xFFFFFF, 0.08).into())
-			.inset_shadow([0.0, -1.0], 0.0),
-		hairline(0.7),
-	]
-}
-
-/// A knob, as a switch or a slider moves: a dome lit from above, bright at its crown and shaded toward its base, that casts a
-/// soft shadow into the channel under it.
-fn cap() -> [ConcreteLayer; 4] {
-	[
-		ConcreteLayer::default()
-			.color(hex(0x000000, 0.6).into())
-			.drop_shadow([0.0, 1.5], 1.5),
-		ConcreteLayer::default().color(vertical(hex(0xF7F7F9, 1.0), hex(0xA9ADB6, 1.0))),
-		top_highlight(0.9),
-		hairline(0.45),
-	]
-}
-
-/// The `0xRRGGBB` color `rgb` at two thirds of its brightness.
-fn darker(rgb: u32) -> u32 {
-	let channel = |shift: u32| ((rgb >> shift) & 0xFF) * 2 / 3;
-	channel(16) << 16 | channel(8) << 8 | channel(0)
-}
-
-/// A one-pixel light line along the top edge, as if the surface caught light from above.
-fn top_highlight(alpha: f32) -> ConcreteLayer {
-	// An inset shadow moved down by one pixel paints only the strip its hole leaves uncovered: the top edge.
-	ConcreteLayer::default()
-		.color(hex(0xFFFFFF, alpha).into())
-		.inset_shadow([0.0, 1.0], 0.0)
-}
-
-/// A dark one-pixel line around the edge; strokes paint inside the shape, so it stays crisp.
-fn hairline(alpha: f32) -> ConcreteLayer {
-	ConcreteLayer::default().color(hex(0x000000, alpha).into()).stroke(1.0)
-}
-
-/// A top-to-bottom gradient over the whole element, whatever its height.
-fn vertical(top: RGBA, bottom: RGBA) -> crate::ui::Color {
-	LinearGradient::relative([0.0, 0.0], [0.0, 1.0], top, bottom).into()
-}
-
-pub(crate) fn solid(color: RGBA) -> ConcreteLayer {
-	ConcreteLayer::default().color(color.into())
-}
-
-/// Converts a `0xRRGGBB` color, as design tools write it, and an alpha.
-const fn hex(rgb: u32, alpha: f32) -> RGBA {
-	RGBA::new(
-		((rgb >> 16) & 0xFF) as f32 / 255.0,
-		((rgb >> 8) & 0xFF) as f32 / 255.0,
-		(rgb & 0xFF) as f32 / 255.0,
-		alpha,
-	)
 }
 
 #[cfg(test)]

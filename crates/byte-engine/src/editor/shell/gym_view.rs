@@ -6,22 +6,17 @@
 //! green and asks the editor to carry the pick into the scene through [`Shell::place_gym`], as Enter does. Its place
 //! comes from [`gym::panel`] and [`gym::picture`], which the editor maps clicks with too. See [`crate::editor::gym`].
 
-use super::{ACCENT, CORNER, MUTED, SQUIRCLE, Shell, TEXT, hairline, hex, panel, solid, top_highlight, vertical, well};
+use super::Shell;
+use crate::editor::kit;
+use crate::editor::kit::theme::{CORNER, SQUIRCLE, TEXT, panel, solid};
 use crate::editor::gym;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::primitive::Events;
-use crate::ui::{ConcreteLayer, flow};
-use crate::ui::{ContainerContext, Context, ElementContext};
+use crate::ui::flow;
+use crate::ui::{Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// The Place button's width, enough for a picked asset's name.
 const PLACE_WIDTH: f32 = 200.0;
-/// The text on Byte Engine's green, dark so it reads over the bright fill.
-const ON_ACCENT: u32 = 0x0B2413;
-/// Byte Engine's green in shade, where the Place button's fill ends at its bottom edge.
-const ACCENT_SHADE: u32 = 0x2FA650;
-/// The shade the fill ends at under the pointer, closer to the green, so the button brightens without passing it.
-const ACCENT_SHADE_HOVERED: u32 = 0x39BF5C;
 
 /// Shows the gym's panel while a gym is the top layer, declaring it again when the window resizes.
 pub(super) async fn gym_view(ctx: &mut EvaluationContext<Shell>) {
@@ -76,22 +71,11 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 		.element("text")
 		.text(&file, |t| t.font_size(13.0).style([solid(TEXT)]))
 		.await;
-	let mut place = header
-		.element("place")
-		.container(|c| {
-			c.width(PLACE_WIDTH.into())
-				.height(gym::CAPTION.into())
-				.corner_radius(6.0)
-				.corner_exponent(SQUIRCLE)
-				.flow(flow::center)
-				.hit_testable(true)
-				.style(place_style(false, false))
-		})
-		.await;
-	let mut label = place
-		.element("label")
-		.text("Select an object", |t| t.font_size(13.0).style([solid(MUTED)]))
-		.await;
+	let mut place = kit::Button::declare(&mut header, "place", kit::Look::Accent, kit::Face::Label("Select an object"), |c| {
+		c.width(PLACE_WIDTH.into()).height(gym::CAPTION.into())
+	})
+	.await;
+	place.set_on(false).await;
 	let mut picture = frame
 		.element("picture")
 		.container(|c| {
@@ -102,8 +86,7 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 				.clip(true)
 		})
 		.await;
-	let mut hovered = false;
-	let mut shown_button = (None, false);
+	let mut shown_pick = None;
 	let mut shown_image = None;
 	let mut state = ctx.proactive(|shell: &Shell| {
 		let gym = shell.layers.gym()?;
@@ -111,15 +94,9 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 		Some((picked, shell.gym_image, shell.viewport))
 	});
 	loop {
+		// An off button takes the click, so it doesn't pick behind it, but places nothing.
 		select! {
-			_ = place.on(Events::Actuated) => {
-				// An off button takes the click, so it doesn't pick behind it, but places nothing.
-				if shown_button.0.is_some() {
-					ctx.with(|shell: &mut Shell| shell.place_gym = true).await;
-				}
-			},
-			_ = place.on(Events::PointerEntered) => hovered = true,
-			_ = place.on(Events::PointerExited) => hovered = false,
+			_ = place.clicked() => ctx.with(|shell: &mut Shell| shell.place_gym = true).await,
 			_ = state.next() => {},
 		}
 		// Another branch can win before the first read resolves; the next pass shows the state then.
@@ -132,15 +109,14 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 		if now != size {
 			break;
 		}
-		if (picked.clone(), hovered) != shown_button {
-			let on = picked.is_some();
-			place.update_container(|c| c.style(place_style(on, hovered))).await;
-			let (text, color) = match &picked {
-				Some(name) => (format!("Place {name}"), hex(ON_ACCENT, 1.0)),
-				None => ("Select an object".to_owned(), MUTED),
+		if picked != shown_pick {
+			place.set_on(picked.is_some()).await;
+			let text = match &picked {
+				Some(name) => format!("Place {name}"),
+				None => "Select an object".to_owned(),
 			};
-			label.update_text(|t| t.content(&text).style([solid(color)])).await;
-			shown_button = (picked, hovered);
+			place.set_label(&text).await;
+			shown_pick = picked;
 		}
 		if let Some(image) = image
 			&& shown_image != Some(image)
@@ -156,17 +132,3 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 	frame
 }
 
-/// The Place button: a sunken well while there's nothing to place, and once there is, a key in Byte Engine's green at
-/// its top, shading down to its bottom, and shading less under the pointer.
-fn place_style(on: bool, hovered: bool) -> [ConcreteLayer; 3] {
-	if !on {
-		return well();
-	}
-	let bottom = hex(if hovered { ACCENT_SHADE_HOVERED } else { ACCENT_SHADE }, 1.0);
-	[
-		ConcreteLayer::default().color(vertical(ACCENT, bottom)),
-		// No highlight: nothing on the button is lighter than the green.
-		top_highlight(0.0),
-		hairline(0.6),
-	]
-}

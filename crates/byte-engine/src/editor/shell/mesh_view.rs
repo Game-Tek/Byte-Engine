@@ -8,11 +8,12 @@
 use resource_management::resources::geometry::mesh::{Mesh, Primitive};
 use resource_management::types::{IndexStreamTypes, Stream, Streams};
 
-use super::VALUE_FONT;
 use super::level_slider::level_slider;
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
-use super::{CORNER, FIELD_HEIGHT, MUTED, ROW_GAP, SQUIRCLE, Shell, TEXT, block, hairline, hex, solid, top_highlight};
+use super::Shell;
+use crate::editor::kit;
+use crate::editor::kit::theme::{CORNER, FIELD_HEIGHT, MUTED, ROW_GAP, SQUIRCLE, TEXT, VALUE_FONT, hairline, hex, solid, top_highlight};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
@@ -122,7 +123,7 @@ async fn summary_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	let width = drawer.width;
 	let (size, totals) = facts.split_at(3);
 	for (key, title, facts) in [("size", "Size", size), ("totals", "Mesh", totals)] {
-		let (mut rows, _) = block(&mut drawer.content, key, title).await;
+		let (mut rows, _) = kit::block(&mut drawer.content, key, title, width).await;
 		for (label, value) in facts {
 			let mut line = rows
 				.element(*label)

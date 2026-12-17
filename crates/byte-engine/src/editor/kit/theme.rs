@@ -1,0 +1,279 @@
+//! The editor's look, as design tokens and style recipes that every kit component and editor view draws with.
+//!
+//! The look is a dark, tactile take on Linear: raised surfaces lit from above (a vertical gradient, a one-pixel
+//! highlight along the top edge, a dark hairline around the edge, and a soft drop shadow), sunken wells for values,
+//! and Byte Engine's green as the accent for the selection.
+//!
+//! The UI engine has no inherited styles, so the look stays uniform by convention: a component picks its layers from
+//! a recipe here by role and state, such as [`raised`] with whether it's hovered, and never takes raw colors. The
+//! tokens are constants, so the theme is fixed at compile time.
+
+use crate::ui::{Color, ConcreteLayer, LinearGradient};
+use crate::utils::RGBA;
+
+/// The gap between the panels and the window's edges.
+pub(crate) const MARGIN: f32 = 10.0;
+/// The gap between a panel's edge and its content.
+pub(crate) const INSET: f32 = 8.0;
+/// A panel's corner radius.
+pub(crate) const CORNER: f32 = 10.0;
+/// The corner radius of a control inside a panel, such as a field, a row, or a button.
+pub(crate) const CONTROL_CORNER: f32 = 6.0;
+/// A squircle's exponent, for the softer corners Linear's surfaces have.
+pub(crate) const SQUIRCLE: f32 = 3.0;
+/// The height of a panel's title row.
+pub(crate) const HEADER_HEIGHT: f32 = 28.0;
+/// The height of a list's row.
+pub(crate) const ROW_HEIGHT: f32 = 26.0;
+/// The gap between a list's rows.
+pub(crate) const ROW_GAP: u32 = 2;
+/// The height of a field's well.
+pub(crate) const FIELD_HEIGHT: f32 = 26.0;
+
+/// The font name values draw with, such as numbers and asset IDs, which [`crate::editor::install`] gives the font the
+/// game chose for them.
+pub(crate) const VALUE_FONT: &str = "editor-values";
+
+pub(crate) const TEXT: RGBA = hex(0xE6E6E9, 1.0);
+pub(crate) const MUTED: RGBA = hex(0x8A8F98, 1.0);
+/// Muted text over glass, lighter than [`MUTED`] since the game's frame shows through it.
+pub(crate) const GLASS_MUTED: RGBA = hex(0xB9BCC4, 1.0);
+/// Byte Engine's green, the docs site's `--be-green`, for the selection; [`ACCENT_RGB`] tints with it.
+pub(crate) const ACCENT: RGBA = hex(ACCENT_RGB, 1.0);
+pub(crate) const ACCENT_RGB: u32 = 0x41D866;
+/// The accent lit from above, where a raised tile in it catches the light.
+pub(crate) const ACCENT_LIGHT: RGBA = hex(0x80E599, 1.0);
+/// The colors of the X, Y, and Z axes, as the gizmo draws them: red, Byte Engine green, and blue.
+pub(crate) const AXIS_COLORS: [RGBA; 3] = [hex(0xF2545C, 1.0), hex(0x40D866, 1.0), hex(0x4D8CFF, 1.0)];
+/// The color of what destroys, such as a delete button under the pointer.
+pub(crate) const DANGER: RGBA = AXIS_COLORS[0];
+
+/// The color of copy on a key in the accent, dark so it reads over the green.
+pub(crate) const ON_ACCENT: RGBA = hex(0x0B2413, 1.0);
+
+/// The `TextRole` enum is the part a piece of copy plays in a panel, so every panel's copy reads alike: a component
+/// picks a role instead of a size and a color. Pass it to [`crate::editor::kit::label`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextRole {
+	/// A panel's, a block's, or a button's title.
+	Title,
+	/// Ordinary copy, such as a row's name or a field's text.
+	Body,
+	/// A name that introduces a value beside it, such as a property's label.
+	Label,
+	/// Copy that says less than the copy beside it, such as a row's type or an axis's letter.
+	Detail,
+	/// A value, such as a number or an asset ID, in the values font.
+	Value,
+}
+
+impl TextRole {
+	/// The font size, color, and font the role draws with.
+	pub(crate) const fn look(self) -> (f32, RGBA, Option<&'static str>) {
+		match self {
+			TextRole::Title => (13.0, TEXT, None),
+			TextRole::Body => (12.0, TEXT, None),
+			TextRole::Label => (12.0, MUTED, None),
+			TextRole::Detail => (11.0, MUTED, None),
+			TextRole::Value => (12.0, TEXT, Some(VALUE_FONT)),
+		}
+	}
+}
+
+/// A raised surface lit from above, with its fill at `alpha`; below 1 it also blurs what is behind.
+pub(crate) fn panel(alpha: f32) -> [ConcreteLayer; 4] {
+	[
+		ConcreteLayer::default()
+			.color(hex(0x000000, 0.35).into())
+			.drop_shadow([0.0, 6.0], 12.0),
+		ConcreteLayer::default()
+			.color(vertical(hex(0x26272D, alpha), hex(0x1E1F24, alpha)))
+			.backdrop_blur(if alpha < 1.0 { 16.0 } else { 0.0 }),
+		top_highlight(0.06),
+		hairline(0.5),
+	]
+}
+
+/// A control pushed into the surface: darker, lit from below, with the shadow inside.
+fn pressed() -> [ConcreteLayer; 3] {
+	[
+		ConcreteLayer::default().color(vertical(hex(0x1A1B1F, 1.0), hex(0x222328, 1.0))),
+		ConcreteLayer::default()
+			.color(hex(0x000000, 0.55).into())
+			.inset_shadow([0.0, 1.0], 2.0),
+		hairline(0.6),
+	]
+}
+
+/// A field: a sunken well of its own when `framed`, otherwise clear over its parent's well; lifted faintly under the
+/// pointer to show it takes input.
+pub(crate) fn field(framed: bool, hovered: bool) -> [ConcreteLayer; 3] {
+	if !framed {
+		return row(false, hovered);
+	}
+	let [fill, shadow, edge] = well();
+	if hovered {
+		[solid(hex(0x1D1E22, 1.0)), shadow, edge]
+	} else {
+		[fill, shadow, edge]
+	}
+}
+
+/// A field while it takes typed text: a well of its own ringed in the accent color, or, as part of its parent's well,
+/// tinted with it, since the parent's rounded edge would clip a ring.
+pub(crate) fn typing(framed: bool) -> [ConcreteLayer; 3] {
+	if !framed {
+		return [solid(hex(ACCENT_RGB, 0.22)), top_highlight(0.0), hairline(0.0)];
+	}
+	let [fill, shadow, _] = well();
+	[fill, shadow, ConcreteLayer::default().color(ACCENT.into()).stroke(1.0)]
+}
+
+/// A toggle: pressed while chosen, otherwise clear with a faint lift under the pointer.
+pub(crate) fn toggle(chosen: bool, hovered: bool) -> [ConcreteLayer; 3] {
+	if chosen { pressed() } else { row(false, hovered) }
+}
+
+/// A surface raised above the panel it sits on, lit from above and edged in a dark hairline, so it reads as a key or
+/// a button to press. It brightens under the pointer.
+pub(crate) fn raised(hovered: bool) -> [ConcreteLayer; 3] {
+	let [top, bottom] = if hovered { [0x45464E, 0x34353C] } else { [0x3A3B42, 0x2C2D33] };
+	[
+		ConcreteLayer::default().color(vertical(hex(top, 1.0), hex(bottom, 1.0))),
+		top_highlight(0.1),
+		hairline(0.6),
+	]
+}
+
+/// A key in Byte Engine's green, for the one action a panel exists for: a sunken well while it can't be taken, and
+/// once it can, green at its top, shading down to its bottom, and shading less under the pointer.
+pub(crate) fn accent_key(on: bool, hovered: bool) -> [ConcreteLayer; 3] {
+	if !on {
+		return well();
+	}
+	// The green in shade, where the fill ends at the bottom edge; closer to the green under the pointer, so the key
+	// brightens without passing it.
+	let bottom = hex(if hovered { 0x39BF5C } else { 0x2FA650 }, 1.0);
+	[
+		ConcreteLayer::default().color(vertical(ACCENT, bottom)),
+		// No highlight: nothing on the key is lighter than the green.
+		top_highlight(0.0),
+		hairline(0.6),
+	]
+}
+
+/// A row: clear at rest, a faint lift under the pointer, and, while selected, tinted with the accent and edged in it,
+/// as the docs site marks what's active, so the light text stays readable over the brand's own green.
+pub(crate) fn row(selected: bool, hovered: bool) -> [ConcreteLayer; 3] {
+	if selected {
+		[
+			ConcreteLayer::default().color(vertical(hex(ACCENT_RGB, 0.22), hex(ACCENT_RGB, 0.14))),
+			top_highlight(0.08),
+			ConcreteLayer::default().color(hex(ACCENT_RGB, 0.55).into()).stroke(1.0),
+		]
+	} else {
+		// A transparent fill keeps the row a surface the pointer can reach while it paints nothing.
+		let fill = if hovered { hex(0xFFFFFF, 0.05) } else { hex(0xFFFFFF, 0.0) };
+		[solid(fill), top_highlight(if hovered { 0.04 } else { 0.0 }), hairline(0.0)]
+	}
+}
+
+/// A small raised tile lit from `top` to `bottom`.
+pub(crate) fn tinted_tile(top: RGBA, bottom: RGBA) -> [ConcreteLayer; 3] {
+	[
+		ConcreteLayer::default().color(vertical(top, bottom)),
+		top_highlight(0.25),
+		hairline(0.45),
+	]
+}
+
+/// A recessed well for a value.
+pub(crate) fn well() -> [ConcreteLayer; 3] {
+	[
+		solid(hex(0x16171A, 1.0)),
+		ConcreteLayer::default()
+			.color(hex(0x000000, 0.5).into())
+			.inset_shadow([0.0, 1.0], 1.5),
+		hairline(0.55),
+	]
+}
+
+/// An engraved line: a dark hairline over a lighter one, like a groove cut into the surface.
+pub(crate) fn groove() -> [ConcreteLayer; 2] {
+	[
+		solid(hex(0x000000, 0.5)),
+		ConcreteLayer::default()
+			.color(hex(0xFFFFFF, 0.05).into())
+			.inset_shadow([0.0, -1.0], 0.0),
+	]
+}
+
+/// A channel cut into the panel, as a switch or a slider runs in: dark and shadowed from above, with light catching its
+/// bottom lip, and filled with the accent as far as `on`, from 0 off to 1 on.
+pub(crate) fn channel(on: f32) -> [ConcreteLayer; 5] {
+	[
+		solid(hex(0x0E0F11, 1.0)),
+		// The accent fill, darker toward the top, where the channel's lip shades it.
+		ConcreteLayer::default().color(vertical(hex(darker(ACCENT_RGB), on), hex(ACCENT_RGB, on))),
+		// The channel's depth: a shadow cast down from its upper edge.
+		ConcreteLayer::default()
+			.color(hex(0x000000, 0.75).into())
+			.inset_shadow([0.0, 2.0], 2.5),
+		// The light the panel's surface catches on the channel's lower lip.
+		ConcreteLayer::default()
+			.color(hex(0xFFFFFF, 0.08).into())
+			.inset_shadow([0.0, -1.0], 0.0),
+		hairline(0.7),
+	]
+}
+
+/// A knob, as a switch or a slider moves: a dome lit from above, bright at its crown and shaded toward its base, that
+/// casts a soft shadow into the channel under it.
+pub(crate) fn cap() -> [ConcreteLayer; 4] {
+	[
+		ConcreteLayer::default()
+			.color(hex(0x000000, 0.6).into())
+			.drop_shadow([0.0, 1.5], 1.5),
+		ConcreteLayer::default().color(vertical(hex(0xF7F7F9, 1.0), hex(0xA9ADB6, 1.0))),
+		top_highlight(0.9),
+		hairline(0.45),
+	]
+}
+
+/// The `0xRRGGBB` color `rgb` at two thirds of its brightness.
+pub(crate) fn darker(rgb: u32) -> u32 {
+	let channel = |shift: u32| ((rgb >> shift) & 0xFF) * 2 / 3;
+	channel(16) << 16 | channel(8) << 8 | channel(0)
+}
+
+/// A one-pixel light line along the top edge, as if the surface caught light from above.
+pub(crate) fn top_highlight(alpha: f32) -> ConcreteLayer {
+	// An inset shadow moved down by one pixel paints only the strip its hole leaves uncovered: the top edge.
+	ConcreteLayer::default()
+		.color(hex(0xFFFFFF, alpha).into())
+		.inset_shadow([0.0, 1.0], 0.0)
+}
+
+/// A dark one-pixel line around the edge; strokes paint inside the shape, so it stays crisp.
+pub(crate) fn hairline(alpha: f32) -> ConcreteLayer {
+	ConcreteLayer::default().color(hex(0x000000, alpha).into()).stroke(1.0)
+}
+
+/// A top-to-bottom gradient over the whole element, whatever its height.
+pub(crate) fn vertical(top: RGBA, bottom: RGBA) -> Color {
+	LinearGradient::relative([0.0, 0.0], [0.0, 1.0], top, bottom).into()
+}
+
+pub(crate) fn solid(color: RGBA) -> ConcreteLayer {
+	ConcreteLayer::default().color(color.into())
+}
+
+/// Converts a `0xRRGGBB` color, as design tools write it, and an alpha.
+pub(crate) const fn hex(rgb: u32, alpha: f32) -> RGBA {
+	RGBA::new(
+		((rgb >> 16) & 0xFF) as f32 / 255.0,
+		((rgb >> 8) & 0xFF) as f32 / 255.0,
+		(rgb & 0xFF) as f32 / 255.0,
+		alpha,
+	)
+}

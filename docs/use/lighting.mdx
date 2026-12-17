@@ -20,27 +20,31 @@ attenuation and distance-based conversions remain meaningful.
 ## Create a light
 
 Choose a color, choose an intensity, and create the light. Then create it on the application's world scope,
-`GraphicsApplication::world`, so the active rendering pipeline can use it.
+`GraphicsApplication::world`, so the active rendering pipeline can use it. Give it a `Transform` in the same
+creation: the transform's position places a point or cone light, and its orientation points the light along
+its forward axis.
 
 ```rust
 use byte_engine::{
-    core::{Creator as _, messaging::message_bus::MessageScope},
-    math::Vector3,
+    core::Creator as _,
+    math::Vector,
     rendering::{DirectionalLight, LightColor, PhotometricIntensity},
+    simulation::space::Transform,
 };
 
-let world = MessageScope::standalone("world");
 let sunlight = DirectionalLight::new(
-    Vector3::new(0.2, -1.0, 0.3),
-    LightColor::TemperatureKelvin(5_778.0),
+    LightColor::kelvin(5_778.0),
     PhotometricIntensity::Illuminance {
         lux: 100_000.0,
         measurement_distance_m: 1.0,
     },
 )?;
+// The sun shines down and a little to the side.
+let direction = Vector::new(0.2, -1.0, 0.3).normalized().unwrap();
 
-world.create(sunlight);
-# Ok::<(), byte_engine::rendering::PhotometricError>(())
+app.world()
+    .create(sunlight)
+    .with(Transform::from_rotation(direction.into()));
 ```
 
 Light constructors return `PhotometricError` when a color, magnitude, distance, or area is zero,
@@ -54,14 +58,14 @@ that's too bright and too blue.
 
 ## Choose a color
 
-Use `LightColor::TemperatureKelvin` for a blackbody-style illuminant such as daylight, a tungsten
+Use `LightColor::kelvin` for a blackbody-style illuminant such as daylight, a tungsten
 lamp, or a warm practical light. Byte Engine converts the temperature through CIE chromaticity to
 linear sRGB.
 
-Use `LightColor::LinearSrgb` for an authored color:
+Use `LightColor::linear_srgb` for an authored color:
 
 ```rust
-let color = LightColor::LinearSrgb(Vector3::new(1.0, 0.15, 0.02));
+let color = LightColor::linear_srgb(1.0, 0.15, 0.02);
 ```
 
 The RGB values describe chromaticity, not brightness. Byte Engine normalizes the color to unit
@@ -160,34 +164,51 @@ Point and cone lights use the uniform-emitter approximation `I = L × A`. Direct
 The following point light emits 800 lumens uniformly:
 
 ```rust
-use byte_engine::rendering::{LightColor, PhotometricIntensity, PointLight};
+use byte_engine::{
+    core::Creator as _,
+    math::Point,
+    rendering::{LightColor, PhotometricIntensity, PointLight},
+    simulation::space::Transform,
+};
 
 let bulb = PointLight::new(
-    Vector3::new(0.0, 2.4, 0.0),
-    LightColor::TemperatureKelvin(2_700.0),
+    LightColor::kelvin(2_700.0),
     PhotometricIntensity::LuminousFlux {
         lumens: 800.0,
         directional_beam_area_m2: 1.0,
     },
 )?;
+
+app.world()
+    .create(bulb)
+    .with(Transform::from_position(Point::new(0.0, 2.4, 0.0)));
 ```
 
 The following cone light emits 1,600 lumens through a soft 20° to 30° half-angle range:
 
 ```rust
-use byte_engine::rendering::{ConeLight, LightColor, PhotometricIntensity};
+use byte_engine::{
+    core::Creator as _,
+    math::{Degrees, Point, Vector},
+    rendering::{ConeLight, LightColor, PhotometricIntensity},
+    simulation::space::Transform,
+};
 
 let spotlight = ConeLight::new(
-    Vector3::new(0.0, 3.0, 0.0),
-    Vector3::new(0.0, -1.0, 0.0),
-    LightColor::TemperatureKelvin(3_200.0),
+    LightColor::kelvin(3_200.0),
     PhotometricIntensity::LuminousFlux {
         lumens: 1_600.0,
         directional_beam_area_m2: 1.0,
     },
-    20.0_f32.to_radians(),
-    30.0_f32.to_radians(),
+    Degrees::new(20.0).to_radians(),
+    Degrees::new(30.0).to_radians(),
 )?;
+// Hang the spotlight 3 m up, pointing straight down.
+let down = Vector::new(0.0, -1.0, 0.0).normalized().unwrap();
+
+app.world()
+    .create(spotlight)
+    .with(Transform::from_position(Point::new(0.0, 3.0, 0.0)).rotation(down.into()));
 ```
 
 Cone angles are half angles measured from the light direction. The renderer
@@ -202,11 +223,12 @@ shadow map.
 ## Use an IES profile
 
 Use an IES profile when you have a fixture's measured `.ies` file and want its real angular intensity
-pattern. Bake the source into your resource database, then pass its resource ID to `PointLight::new_ies`
-or `ConeLight::new_ies`.
+pattern. Bake the source into your resource database, then pass its resource ID as the `profile` of a
+`PhotometricIntensity::Ies` intensity to `PointLight::new` or `ConeLight::new`.
 
 The IES file supplies the peak candela and the relative intensity in every direction. `LightColor`
-only tints that measured light. Don't pass a separate `PhotometricIntensity` value. Set `dimmer` to a
+only tints that measured light, and the `Ies` intensity takes the place of a lux, candela, lumen, or
+nit value. Set `dimmer` to a
 linear fraction from `0.0` for off through `1.0` for the profile's measured output. For example, `0.01`
 runs the measured fixture at 1% output. The renderer applies the same dimmed intensity to shading,
 automatic shadow coverage, and shadow priority.
@@ -215,7 +237,7 @@ The renderer uses a dimmed unit-luminance fallback while the profile uploads asy
 resource is missing or isn't a usable baked IES image, the visibility pipeline logs an error and the
 fallback remains active.
 
-Use an `Orientation` to place the profile:
+Use the orientation of the light's `Transform` to place the profile:
 
 - Local `+Z` is the emission axis.
 - Local `+X` is the IES C0 plane.
@@ -226,21 +248,27 @@ asymmetric profile. Use `orientation_from_direction` only when a canonical zero-
 
 ```rust
 use byte_engine::{
+    core::Creator as _,
     math::{Orientation, Point},
-    rendering::{LightColor, PointLight},
+    rendering::{LightColor, PhotometricIntensity, PointLight},
+    simulation::space::Transform,
 };
 
-let office_fixture = PointLight::new_ies(
-    Point::new(0.0, 2.4, 0.0),
-    Orientation::identity(),
-    LightColor::Kelvin(4_000.0),
-    0.5,
-    "lights/office.ies",
+let office_fixture = PointLight::new(
+    LightColor::kelvin(4_000.0),
+    PhotometricIntensity::Ies {
+        profile: "lights/office.ies".into(),
+        dimmer: 0.5,
+    },
 )?;
+
+app.world().create(office_fixture).with(
+    Transform::from_position(Point::new(0.0, 2.4, 0.0)).rotation(Orientation::identity()),
+);
 ```
 
-For a cone fixture, use `ConeLight::new_ies` with the same position, orientation, color, dimmer, and
-resource ID, followed by its inner and outer half angles. After the profile reaches the GPU, its dimmed
+For a cone fixture, pass the same color and `Ies` intensity to `ConeLight::new`, followed by its inner and
+outer half angles, and place it with a transform the same way. After the profile reaches the GPU, its dimmed
 calibrated peak candela also controls automatic shadow coverage and local-shadow priority.
 
 ## Control local-light shadows
@@ -281,16 +309,19 @@ should disappear instead of lighting the subject from the front. Give the light
 blinds to get that behavior:
 
 ```rust
-use byte_engine::rendering::{ConeLight, LightColor, PhotometricIntensity};
+use byte_engine::{
+    math::Degrees,
+    rendering::{ConeLight, LightColor, PhotometricIntensity},
+};
 
 let rim = ConeLight::new(
-    LightColor::Kelvin(6_500.0),
+    LightColor::kelvin(6_500.0),
     PhotometricIntensity::LuminousIntensity {
         candela: 2_000.0,
         reference_distance_m: 1.0,
     },
-    20.0_f32.to_radians(),
-    35.0_f32.to_radians(),
+    Degrees::new(20.0).to_radians(),
+    Degrees::new(35.0).to_radians(),
 )?
 .with_blinds(1.0)?;
 ```
@@ -690,20 +721,20 @@ clear. Use `with_max_opacity` to keep a trace of distant surfaces visible throug
 
 ## Rust API
 
-- [`DirectionalLight`](/docs/api/latest/byte_engine/rendering)
-- [`PointLight`](/docs/api/latest/byte_engine/rendering)
-- [`ConeLight`](/docs/api/latest/byte_engine/rendering)
-- [`IesProfile`](/docs/api/latest/byte_engine/rendering)
-- [`Camera`](/docs/api/latest/byte_engine/rendering)
+- [`DirectionalLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/directional/DirectionalLight)
+- [`PointLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/point/PointLight)
+- [`ConeLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/cone/ConeLight)
+- [`IesProfile`](/docs/api/latest/byte_engine/rendering/IesProfile)
+- [`Camera`](/docs/api/latest/byte_engine/rendering/targets/camera/Camera)
 - [`GraphicsApplication::setup_auto_exposure_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_auto_exposure_render_pass)
-- [`AutoExposure`](/docs/api/latest/byte_engine/rendering/AutoExposure)
-- [`Environment`](/docs/api/latest/byte_engine/rendering)
-- [`Lightmap`](/docs/api/latest/byte_engine/rendering)
+- [`AutoExposure`](/docs/api/latest/byte_engine/rendering/targets/camera/AutoExposure)
+- [`Environment`](/docs/api/latest/byte_engine/rendering/Environment)
+- [`Lightmap`](/docs/api/latest/byte_engine/rendering/Lightmap)
 - [`LightmapAssetHandler`](/docs/api/latest/byte_engine/gameplay/level/lightmap/LightmapAssetHandler)
-- [`ExponentialHeightFog`](/docs/api/latest/byte_engine/rendering)
-- [`FogLayer`](/docs/api/latest/byte_engine/rendering)
-- [`LightColor`](/docs/api/latest/byte_engine/rendering)
-- [`PhotometricIntensity`](/docs/api/latest/byte_engine/rendering)
+- [`ExponentialHeightFog`](/docs/api/latest/byte_engine/rendering/ExponentialHeightFog)
+- [`FogLayer`](/docs/api/latest/byte_engine/rendering/FogLayer)
+- [`LightColor`](/docs/api/latest/byte_engine/rendering/LightColor)
+- [`PhotometricIntensity`](/docs/api/latest/byte_engine/rendering/PhotometricIntensity)
 
 After you create a light, create it on the world scope with
-[`Creator::create`](/docs/api/latest/byte_engine/core).
+[`Creator::create`](/docs/api/latest/byte_engine/core/factory/Creator#method.create).

@@ -46,19 +46,19 @@ merging on accept that for the runtime savings.
 The work is split into layers so that each one can change alone. Every file
 named here is under `crates/resource-management/src`.
 
-1. `repeated_placements`, in `asset/handler/implementations/level.rs`, finds
+1. `repeated_placements`, in `asset/handler/implementations/models/level.rs`, finds
    the groups to merge from the parsed entities. It's a pure function: it reads
    `mesh` and `transform` payloads and nothing else.
-2. `cluster_capacity`, in the same file, bakes the group's mesh as a
+2. `merge_group`, in the same file, bakes the group's mesh as a
    dependency and reads its primitives' vertex and meshlet counts.
-   `copies_that_fit`, in `processors/mesh/clusters.rs`, turns those into the
+   `copies_that_fit`, in `processing/processors/mesh/clusters.rs`, turns those into the
    number of copies one primitive holds.
-3. `cluster_placements`, in `processors/mesh/clusters.rs`, splits a group's
+3. `cluster_placements`, in `processing/processors/mesh/clusters.rs`, splits a group's
    positions into compact groups of neighbors. It halves the placements along
    the longest axis of their positions until a half fits. It knows nothing
    about meshes, so any crate can cluster placements with it, the runtime
    included.
-4. `ClusterPrimitive`, in `processors/mesh/repeat.rs`, is a
+4. `ClusterPrimitive`, in `processing/processors/mesh/repeat.rs`, is a
    `MeshPrimitiveSource` over one primitive's full-detail geometry and a
    cluster's placements: it yields every attribute once per placement,
    transformed, and swaps two corners of each triangle of a mirrored copy.

@@ -281,7 +281,7 @@ Every task of a runtime names the runtime's state type in its `Tasks`, since
 
 Make a loop of its own for work that runs while the game stands still, such as
 a cutscene, and activate it while that work runs. Only the active loop moves,
-so every task that waits on the game loop stops where it is: characters stop
+so every task that waits on the game loop stops in place: characters stop
 reading their controls, the camera stops following, and NPCs stop deciding.
 Tasks that wait on the cutscene's loop keep ticking:
 

@@ -44,7 +44,7 @@ place. The **Browse gym** command lists the `.level` sources, and picking one
 pushes a `Layer::Gym` (`editor/gym.rs`) in the palette's place.
 
 - **Stage, not world.** The editor spawns the gym onto its preview stage
-  (`editor/preview.rs`) through `DefaultInspector::spawn_level_in`, with the
+  (`editor/views/preview.rs`) through `DefaultInspector::spawn_level_in`, with the
   stage's message scope, so no game system follows its components. The gym
   owns one stage slot, whose camera the editor's `Fly` moves. Closing the gym
   deletes the spawn's root, which deletes everything the spawn added, and frees

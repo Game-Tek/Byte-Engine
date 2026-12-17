@@ -123,7 +123,7 @@ the pass.
 
 ### Attachment roles
 
-Every attachment of a render pass declares its role when it is created, and
+Every attachment of a render pass declares its role when it's created, and
 the backends bind it by that role, never by its format.
 
 | Role | Definition |
@@ -147,7 +147,7 @@ where the image holds detail.
 | Image | A 2D `U8` image with the shading-rate use, one layer, and one mip. Shaders may also write it as a storage image, but never while a pass reads it as its shading-rate attachment. It has at least ⌈pass width ÷ tile⌉ × ⌈pass height ÷ tile⌉ texels; texel (*x*, *y*) holds the rate of the pixels from (*x* · tile, *y* · tile) up to, but not including, ((*x* + 1) · tile, (*y* + 1) · tile). |
 | Tile | Square, in pixels: 8 when the device takes it, otherwise 16. Every pass of the context uses the reported size. |
 | Rate encoding | A *w* × *h* pixel block is log2 *w* in bits 2 and 3 and log2 *h* in bits 0 and 1, for *w* and *h* of 1, 2, or 4: `0x0` 1 × 1, `0x1` 1 × 2, `0x4` 2 × 1, `0x5` 2 × 2, `0x6` 2 × 4, `0x9` 4 × 2, and `0xA` 4 × 4. |
-| Rates the device lacks | A rate the device doesn't support shades at a supported rate that is no wider and no taller. The coarsest rate the context reports is the largest it supports. |
+| Rates the device lacks | A rate the device doesn't support shades at a supported rate no wider and no taller. The coarsest rate the context reports is the largest it supports. |
 | `skip` | `0xFF`, which marks a tile that needs no shading, such as one under opaque UI. A pass that reads it shades the tile at the coarsest rate: a shading-rate attachment lowers how often fragments shade but never removes them. Leaving the tile's pixels out is the renderer's own work, such as a depth or stencil test. |
 | Combination | The attachment's rate replaces the pipeline's rate, which is 1 × 1; draws don't set rates of their own. A pass without a shading-rate attachment shades every pixel at 1 × 1. |
 | Layers | A pass with a shading-rate attachment isn't [layered](#objects): its attachments select one layer each. |

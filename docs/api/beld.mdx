@@ -451,7 +451,7 @@ extensions its application registers handlers for.
 
 | Extension | Resource |
 | --- | --- |
-| `bema` | Material or variant |
+| `bema`, `uber`, `variants` | Material or variant |
 | `fbx` | Mesh, skeleton, animation, materials, images |
 | `gltf`, `glb` | Mesh, skeleton, animation, materials, images |
 | `png` | Image |
@@ -462,10 +462,20 @@ extensions its application registers handlers for.
 | `terrain.bead` | Terrain, and a mesh for each of its nodes |
 | `pipeline` | Pipeline |
 | `flipbook` | Flipbook |
+| `mov`, `mp4` | Flipbook, from a video's frames |
+| `fusion` | Fused post-processing steps |
 | `level` | Level |
+| `prefab` | Prefab |
 | `particles` | Particle system and its pipelines and shaders |
 | `lut`, `cube` | LUT |
 | `wav`, `ogg` | Audio |
+| `audiograph` | Audio graph |
+| `sequence` | Sequence |
+| `setup` | Sequence setup |
+| `ttf`, `otf` | Font |
+| `svg` | Vector image |
+| `motion.bead` | Motion database |
+| `lightmap.bead` | Lightmap, only when baked global illumination is on |
 | `besl`, with a `.besl.bead` sidecar | Shader |
 
-Extensions match regardless of case for FBX, EXR, IES, environment maps, and terrains.
+Extensions match regardless of case for FBX, EXR, IES, environment maps, terrains, motion databases, and lightmaps.

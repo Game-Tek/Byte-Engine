@@ -251,6 +251,8 @@ The basic lightmap bake (`crates/byte-engine/src/rendering/lightmaps`) leaves th
 
 - Reduce MaterialX scattering closures onto a BEMX `Surface`, so a `<surface>` node built from `oren_nayar_diffuse_bsdf`, `dielectric_bsdf`, `conductor_bsdf`, `layer` and `mix` converts instead of reporting an unsupported shading model. This is most of the MaterialX pbrlib test suite and the pbrlib-native way to write a surface.
 - Add BEMX nodes for the MaterialX procedural and colour-conversion nodes the standard library defines with source code rather than node graphs, and map them in `materialx::bemx`: `noise2d`, `noise3d`, `fractal3d`, `cellnoise2d`, `worleynoise2d`, `flake2d`, `flake3d`, `hsvtorgb`, `rgbtohsv` and `blackbody`.
+- Give platform input seats real handles. The window, gamepad, and action-cancel paths record every input with `SeatHandle::stub()` (`crates/byte-engine/src/input/devices/gamepad.rs`, `crates/byte-engine/src/application/graphics/mod.rs`), so local multiplayer can't tell players apart.
+- Cross-fade level-of-detail takeovers with a dither (Brucks 2018) instead of a hard switch; impostor takeovers switch hard today (`docs/reference/impostors.mdx`).
 
 # P2 - BESL architecture
 

@@ -232,9 +232,7 @@ provides the retail runtime for Shader Model 6.9 and Enhanced Barriers. The
 [DXC 1.9.2607.13 package](https://www.nuget.org/packages/Microsoft.Direct3D.DXC/1.9.2607.13)
 provides the matching retail shader compiler. Byte Engine also targets the
 stable [DirectStorage 1.3.0 package](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.3.0).
-Don't substitute a preview Agility SDK, preview DXC, or DirectStorage runtime
-without updating the graphics hardware interface (GHI) contract and rerunning
-its native DX12 tests.
+Use exactly these versions.
 
 These runtimes are redistributable under Microsoft's terms, not Byte Engine's
 MIT license. Review and comply with the license files in every package before
@@ -350,32 +348,6 @@ installed. Startup verifies the Agility SDK, Shader Model 6.9, native 16-bit and
 64-bit shader operations, wave operations, and Enhanced Barriers. Also exercise
 a file-to-buffer or file-to-image load because startup might not create a
 DirectStorage queue.
-
-<Callout type="info" title="Run the native DX12 tests">
-	Cargo doesn't copy app-local runtimes beside hashed test executables. Point
-	the engine at the Agility SDK directory, add DXC and DirectStorage to `PATH`
-	for the test process, then restore the previous values:
-
-```powershell
-$agilityDirectory = Resolve-Path `
-  ".packages\Microsoft.Direct3D.D3D12\build\native\bin\x64"
-$dxcDirectory = Resolve-Path `
-  ".packages\Microsoft.Direct3D.DXC\build\native\bin\x64"
-$directStorageDirectory = Resolve-Path `
-  ".packages\Microsoft.Direct3D.DirectStorage\native\bin\x64"
-$savedProcessPath = $env:PATH
-$savedAgilityPath = $env:BYTE_ENGINE_D3D12_SDK_PATH
-
-try {
-	$env:BYTE_ENGINE_D3D12_SDK_PATH = "$agilityDirectory\"
-	$env:PATH = "$dxcDirectory;$directStorageDirectory;$savedProcessPath"
-	cargo nextest run -p byte-engine-ghi dx12
-} finally {
-	$env:PATH = $savedProcessPath
-	$env:BYTE_ENGINE_D3D12_SDK_PATH = $savedAgilityPath
-}
-```
-</Callout>
 
 	</Tab>
 </Tabs>

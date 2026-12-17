@@ -182,15 +182,10 @@ The default test run covers these rules:
 | Test | What it checks |
 |---|---|
 | `needed_requests_start_before_queued_background_requests` | A needed request starts on a needed lane while background requests queue, and a free general lane takes a needed request before a background one. |
-| `background_loads_never_exceed_the_background_lane_count` | A backlog of background requests never runs on more lanes than the general lanes, and all of it loads. |
+| `background_loads_never_exceed_the_background_lane_count` | A backlog of background requests never runs on more lanes than the general lanes, and all of it loads. On a pool of one lane, background requests load when no needed request waits. |
 | `needed_bursts_use_every_lane` | A burst of needed requests runs on every lane at once. |
-| `background_requests_drain_without_needed_work` | Background requests load when no needed request waits, on a pool of one lane. |
 | `dependencies_queue_by_their_own_priority` | A lane's dependency takes its own priority, not the priority of the load that requested it. |
 | `dropping_the_client_stops_needed_and_general_lanes` | Every lane of both kinds stops once the client is dropped. |
-
-`a_split_without_a_general_lane_panics` and
-`a_split_without_a_needed_lane_panics` check that `spawn` rejects a split that
-would starve one priority.
 
 ## How visibility instances wait for meshes
 
@@ -519,7 +514,7 @@ cargo nextest run --ignore-default-filter -p byte-engine-ghi --test rendering
 | `exported_image_keeps_contents_and_mips` | An image filled in one context keeps its contents and mip count in another. |
 | `imported_buffer_receives_copies` | A context sees the copies another context made into its shared buffer. |
 | `imported_private_buffer_keeps_copies_made_before_its_owner_records` | Sharing a buffer zero-fills it first, so that fill can't erase another context's copies. |
-| `workload_is_complete_when_record_returns` | Everything a workload wrote, readbacks included, is ready when `record` returns. |
+| `transferred_mapping_feeds_every_later_copy` | Bytes written through a transferred mapping reach every later copy, and everything a workload wrote is ready when `record` returns. |
 
 The default test run also covers
 `full_arena_reports_exhaustion_until_a_lease_returns`, which checks the signal

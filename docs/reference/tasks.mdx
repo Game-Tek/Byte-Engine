@@ -27,7 +27,7 @@ plays on its own loop.
 | Advance | The application's simulation callback advances the runtime once per simulation step, by the step's delta, before it polls. An advance moves only the active loop: it adds the delta to that loop's time and wakes only the waits on that loop. |
 | Inactive loop | Its time stands still. Its waits don't resolve and keep what they have left: a sleep the same time left, a tick and an interval the time they had counted. The time a loop spent inactive never counts toward a wait. |
 | Activation | A task makes a loop active, and the switch reports the loop that was active before. The newly active loop moves from the next advance on. Activating the active loop changes nothing. |
-| Reading | Every task reads the same time of a loop between two of its advances. Inside a task, reading it is a wait that resolves at once. |
+| Reading | Every task reads the same time of a loop between two of its advances. Inside a task, reading it waits and resolves at once. |
 | Pause | An advance by a zero delta counts as a tick of the active loop but doesn't move its time. |
 | Other waits | Message, state, and spawn waits belong to no loop: they resolve whichever loop is active. A task that must stop with a loop waits on that loop before it acts. |
 

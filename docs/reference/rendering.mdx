@@ -186,7 +186,7 @@ animation steps once per frame.
 | At rest | Past the end of its segment, a handle stays at its latest sample until its next update. |
 | Parented | A handle whose latest update is a parented transformation update is shown at its parent's shown transform composed with its local transform, in the same frame as its parent. A parent with no transform yet counts as the identity. |
 | Parented local | A parented handle's local transform isn't blended between samples, like poses: each frame shows the latest one read, so a target anchored to a bone matches the skinned mesh drawn under the same parent. |
-| Parent chains | A parent that is itself parented is resolved first, so a chain of parents moves together in the same frame. |
+| Parent chains | A parent that's itself parented is resolved first, so a chain of parents moves together in the same frame. |
 | Unparenting | An unparent update, or a transformation update for the handle, ends its parenting. An unparent update leaves it at rest where it was last shown. |
 | Parent deleted | A handle whose parent is deleted stays at rest where it was last shown. |
 
@@ -858,7 +858,7 @@ directional light, half a cascade is left each frame, so one of cascades 2 and 3
 draws every other frame, and each one every fourth frame.
 
 When no candidate fits, none draws, even on the first frame. If the reserved
-cascades use the entire budget every frame, other maps cannot earn new credit.
+cascades use the entire budget every frame, other maps can't earn new credit.
 
 Until a map has been drawn, its light is lit without that shadow. A map that
 isn't drawn this frame keeps the view it was drawn with, and receivers sample
@@ -1319,9 +1319,9 @@ the width of the reflection's cone where the ray hits:
 | Weight | The reflection replaces the environment's by its confidence, times a fade that falls from 1 to 0 over the 0.2 of roughness below `render.reflections.max-roughness`. |
 | Cone | The reflection's cone has a full angle of `acos(0.244^(α² / (2 − α²)))`, where `α` is the roughness squared: Uludag's aperture of a Phong lobe whose exponent is the Blinn-Phong equivalent of `α`, `2 / α² − 2`. Along the ray's screen path, at a distance `h` from its start, the cone covers the circle inscribed in the isosceles triangle of height `h` and base `2 · h · tan(angle / 2)`, a radius of `h · k · (√(k² + 4) − k) / 4`, where `k` is `2 · tan(angle / 2)`. |
 | Reach | 32 world units, and half the screen's width or height past each of its edges, where the depth and light repeat mirrored. Hits fade out over the last quarter of the reach and the outer half of the mirrored band. |
-| Search | The ray walks the min depth pyramid, AMD FidelityFX SSSR's hierarchical march. The pyramid holds the nearest depth of each cell, in mips from half the sink's resolution down to one texel; a mip's last column and row also cover the column and row of the mip above that halving an odd side leaves over. A ray that leaves a cell still in front of its nearest depth climbs one mip, up to the last. Where the ray reaches the nearest depth of a cell no wider than its cone's circle there, it hits that depth, at that mip; a mirror ray reaches mip zero before it hits. A ray that needs more reads than `render.reflections.max-steps`, 32 by default, finds nothing and keeps the environment. |
+| Search | The ray walks the min depth pyramid, the hierarchical march of AMD FidelityFX Stochastic Screen Space Reflections (SSSR). The pyramid holds the nearest depth of each cell, in mips from half the sink's resolution down to one texel; a mip's last column and row also cover the column and row of the mip above that halving an odd side leaves over. A ray that leaves a cell still in front of its nearest depth climbs one mip, up to the last. Where the ray reaches the nearest depth of a cell no wider than its cone's circle there, it hits that depth, at that mip; a mirror ray reaches mip zero before it hits. A ray that needs more reads than `render.reflections.max-steps`, 32 by default, finds nothing and keeps the environment. |
 | Thickness | A ray more than `0.05 + 0.02 · z` world units behind the depth it crosses, where `z` is that depth, passes behind the surface and keeps searching. |
-| History | A hit the previous frame did not see, or saw at a depth more than `5 % · 2^m` away, where `m` is the min depth pyramid mip it hit at, finds nothing. |
+| History | A hit the previous frame didn't see, or saw at a depth more than `5 % · 2^m` away, where `m` is the min depth pyramid mip it hit at, finds nothing. |
 | Light | The hit's light is the previous frame's at the level `log2(r)`, where `r` is the cone's radius at the hit in pixels of the lit image, and at least 1. Level 0 is the lit image, read at the pixel whose depth matches the hit. Levels 1 through 6 are the reflection light pyramid, each half the size of the level above, built by Jimenez's 13-tap downsample: the inner 2 × 2 block weighs one half and the four outer ones one eighth each. Between levels 0 and 1, the light blends linearly; from level 1, it's read with trilinear filtering, held to level 6. |
 
 ### Indirect diffuse light
@@ -1528,7 +1528,7 @@ its cost alone: it can include time other dispatches ran alongside it.
 | `Shading Rate` | One 32-bit unsigned texel per whole 8 × 8 tile of the render extent, only when `render.shading-rate.enabled` is `true`: the tile's [shading rate](#variable-rate-shading), written by `shading-rate` and valid only within its frame. |
 | `Hardware Shading Rate` | One 8-bit texel per device tile of the render extent, only when `render.shading-rate.enabled` is `true` and the device reports shading-rate support: the [hardware rate](#variable-rate-shading), written by `shading-rate` and valid only within its frame. |
 | `Backdrop Color` | The opaque scene's light as it stood before the transparent phase, which `scenecolor` reads bilinearly, at half size: each texel holds the mean of the 2 × 2 `Lit` pixels it covers. `sceneposition` reads `Depth`, which the transparent phase leaves as it was. |
-| `Visibility` | One 32-bit ID per pixel that names the triangle drawn there through the frame's culling groups, or `0xFFFFFFFF` where nothing was drawn. It holds the opaque layer, except in a frame that takes [screen scene queries](#screen-scene-queries): there the transparent phase replaces it with the blended layer's IDs, and `0xFFFFFFFF` where the layer covers nothing. It is valid only within the frame that drew it. |
+| `Visibility` | One 32-bit ID per pixel that names the triangle drawn there through the frame's culling groups, or `0xFFFFFFFF` where nothing was drawn. It holds the opaque layer, except in a frame that takes [screen scene queries](#screen-scene-queries): there the transparent phase replaces it with the blended layer's IDs, and `0xFFFFFFFF` where the layer covers nothing. It's valid only within the frame that drew it. |
 | `Sun Visibility`, `Contact Shadow Trace` | Sun visibility per shadow slot, and, with [contact shadows](#contact-shadows), the shadow-map visibility the contact-shadow trace multiplies its rays into, both full size. Each has one 8-bit channel per sun the bake shadows: `R8` for one, `RG8` for two, `RGBA8` for three or four. |
 | `SSGI Raw`, `Indirect Diffuse Normals`, `Indirect Diffuse History` | Half-size indirect lighting and its history. |
 | `Diffuse Radiance` | Full-size diffuse light that opaque surfaces leave for the next frame's SSGI rays. It exists only when `render.ssgi.enabled` is `true`. |

@@ -195,7 +195,7 @@ E = 0.002 * R / switch_size
 At `render.lod.bias` 1 and without the small-instance allowance, the allowed error at distance `d` is `0.001 * 2 * d * tan(fov / 2)` along the view's shorter side. So the impostor takes over where `R / (d * tan(fov / 2)) = switch_size`: where the sphere's projected diameter is `switch_size` of that side.
 `d` is measured to the sphere's nearest point, as for every level. The bias and the small-instance allowance move the switch as they move every other level.
 
-**Transition.** The switch is hard, as for every takeover. A dithered cross-fade (Brucks 2018) is planned for all takeovers.
+**Transition.** The switch is hard, as for every takeover.
 
 ## Runtime rendering
 

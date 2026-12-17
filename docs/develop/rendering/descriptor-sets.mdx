@@ -43,7 +43,7 @@ Each set is one argument buffer, written once per frame copy. The MSL
 generator declares set `n` as an entry-point parameter at `[[buffer(16 + n)]]`
 and gives its arguments IDs from 0 in binding order, so an array's elements
 take consecutive IDs. A set the shader takes but doesn't read keeps its
-position. `build_pipeline_layout` in `ghi/src/metal/pipeline.rs` binds only the
+position. `build_pipeline_layout` in `ghi/src/backends/metal/pipeline.rs` binds only the
 sets a stage reads.
 
 ## How Vulkan binds a set
@@ -76,7 +76,7 @@ offset, and a ray query that traverses a structure loses the device.
 Stages number their sets locally, and two stages can take one layer at
 different positions. Specialization constant `1984 + s` holds the pipeline set
 of the stage's set `s`, so both stages read the same push data. The GLSL
-generator and `ghi/src/vulkan/descriptor_heap.rs` each define this interface once and
+generator and `ghi/src/backends/vulkan/descriptor_heap.rs` each define this interface once and
 point to each other; a change to one must change the other.
 
 glslang can't pass a heap element to a function, so the generator lowers a
@@ -141,10 +141,10 @@ signature holds no tables and no static samplers.
 - The MSL, GLSL, and HLSL generator tests in
   `crates/resource-management/src/shader/besl/backends` check the declarations
   each generator emits for layered sets, arrays, and fixed samplers.
-- `ghi/src/shader.rs` tests check that a layout requires dense numbering.
-- `ghi/src/vulkan/descriptor_heap.rs` tests check set merging across stages,
+- `ghi/src/resources/shader.rs` tests check that a layout requires dense numbering.
+- `ghi/src/backends/vulkan/descriptor_heap.rs` tests check set merging across stages,
   specialization indices, and the fixed sampler order.
-- `ghi/src/dx12/mod.rs` tests check heap leases, retained rewrites, and that
+- `ghi/src/backends/dx12/mod.rs` tests check heap leases, retained rewrites, and that
   each set position receives the bases of the set bound for its layout.
 - `bound_buffer_struct_members_read_at_their_offsets` in
   `crates/ghi/tests/rendering` reads struct members past a matrix and inside an

@@ -27,9 +27,9 @@ Fusion has a bake half, in `resource-management`, and a renderer half, in `byte-
 | Part | Where | Role |
 | --- | --- | --- |
 | Pixel chain generator | `shader/pixel_chain.rs` | Writes the wrapper source that attaches each step's shader as the module `step_<i>`, reads `main` through `source`, calls each step's `pixel` in order, and writes `result`. With more than one step, step `i` runs only while bit `i` of the push constant `steps` is set. It renames each `pixel` to `step_<i>_pixel`, because backends emit functions by their own names. |
-| BESL handler | `asset/handler/implementations/besl.rs` | Bakes a shader that declares `pixel` as a chain of one step, so a step's own pipeline is an ordinary `tile` pipeline. `load_pixel_chain` reads the chain's modules: beside each step's shader, or from the asset root. |
-| Fusion handler | `asset/handler/implementations/fusion.rs` | Bakes each step pipeline, checks the steps' tiles, generates the chain, and stores `<id>#shader` and a `Pipeline` of kind `fused`. A request for either ID bakes both. |
-| `kind` property | `resources/pipeline.rs` | Indexes every pipeline by kind, so the renderer queries the fused ones without reading every pipeline. |
+| BESL handler | `asset/handler/implementations/shaders/besl.rs` | Bakes a shader that declares `pixel` as a chain of one step, so a step's own pipeline is an ordinary `tile` pipeline. `load_pixel_chain` reads the chain's modules: beside each step's shader, or from the asset root. |
+| Fusion handler | `asset/handler/implementations/shaders/fusion.rs` | Bakes each step pipeline, checks the steps' tiles, generates the chain, and stores `<id>#shader` and a `Pipeline` of kind `fused`. A request for either ID bakes both. |
+| `kind` property | `resources/shading/pipeline.rs` | Indexes every pipeline by kind, so the renderer queries the fused ones without reading every pipeline. |
 | Registrations | `renderer/core.rs` | Keeps passes and steps in one ordered list. A step registers with its own pipeline ID, so the plan needs no step instance. |
 | Catalog | `render_pass/pixel_steps.rs`, `load_fusions` | When the first window opens, a thread of its own bakes stale `.fusion` sources in development builds and queries the store. Sinks wait in `pending_sink_initializations` until it answers. |
 | Plan | `render_pass/pixel_steps.rs`, `plan` | A pure function from the registrations' pipelines and the fusions to the passes every sink records. |
@@ -67,9 +67,8 @@ application whose store holds it, with no registration call.
 | `pixel_chain::tests` | The generator links steps with and without layers and rejects every rule the reference lists. |
 | `fusion::tests` | A fusion bakes a fused pipeline that the `kind` query finds, a request for its shader bakes the whole fusion, a lone pixel shader bakes with a generated `main`, and invalid fusions fail. |
 | `pixel_steps::tests` planner tests | Longest match, a pass ending a run, unmatched steps running alone, and order. |
-| `a_fused_chain_matches_its_steps_run_one_after_another` | The fused correction, LUT, and ACES chain writes what the three steps write one after another, in the BESL virtual machine. |
-| `a_cleared_step_bit_leaves_that_step_out` | A cleared bit skips its step, and a mask of 0 leaves the color unchanged. |
-| `every_shipped_fusion_lowers_to_the_platform_shader_language` | Every `.fusion` the engine ships lowers to the platform's shading language. |
+| `a_fused_chain_matches_its_steps_run_one_after_another` | The fused correction, LUT, and ACES chain writes what the three steps write one after another, in the BESL virtual machine. A cleared bit skips its step, and a mask of 0 leaves the color unchanged. |
+| `every_engine_fusion_links_and_flattens_to_one_set` | Every `.fusion` the engine ships links as one program, so its steps declare no name twice between them. |
 
 Each step's own shader tests run it through `link_pixel_chain`, as its bake does. To compare a fused frame with
 unfused steps, run with `render.fusion=false`.

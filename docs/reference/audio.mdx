@@ -15,9 +15,9 @@ audio worker and the sample pool. To play a file, follow
 
 | Property | Value |
 | --- | --- |
-| Layouts | Mono, stereo, and 5.1. A 5.1 frame is in WAVE speaker order: front left, front right, front center, LFE, side left, side right. |
+| Layouts | Mono, stereo, and 5.1. A 5.1 frame is in Waveform Audio File Format (WAVE) speaker order: front left, front right, front center, Low-Frequency Effects (LFE), side left, side right. |
 | Choosing a layout | The `audio.speakers` startup parameter: `auto` (the default), `mono`, `stereo`, or `5.1`. Another value is reported in the log and treated as `auto`. |
-| `auto` | Follows the device's channel count: 1 plays mono, 2 to 5 play stereo, 6 or more play 5.1. ALSA devices behind PipeWire or PulseAudio don't report a fixed count, so `auto` plays stereo there; set `audio.speakers=5.1` to play 5.1 through them. |
+| `auto` | Follows the device's channel count: 1 plays mono, 2 to 5 play stereo, 6 or more play 5.1. Advanced Linux Sound Architecture (ALSA) devices behind PipeWire or PulseAudio don't report a fixed count, so `auto` plays stereo there; set `audio.speakers=5.1` to play 5.1 through them. |
 | Device request | 48 kHz, 16-bit, in the chosen layout. The device may answer with a 16-bit or 32-bit float stream and another sample rate; the mix runs at the rate the device opened with. CoreAudio and WASAPI convert any layout to the device's speakers; an ALSA device whose channel range doesn't include the chosen layout plays in its own layout instead. |
 | Mixing | Every playback adds into one 32-bit float buffer of speaker frames per device period, then the buffer converts to the stream format. |
 | LFE | Nothing plays on the LFE channel. |
@@ -112,7 +112,7 @@ equal average of its channels.
 | Front | The front's `angle` is centered on the microphone's +Z. A source at lateral offset `x` and depth `z` is panned by the direction of `(e, z)`, where `e = sign(x) · max(|x| − max(z, 0) · tan(angle / 2), 0)` is how far it lies outside the angle. A source inside the angle is heard straight ahead, and one outside it turns toward the side it lies on, reaching the side when it's level with the microphone. Behind the microphone, every source pans by its own azimuth. The front changes only the direction: distance is measured from the microphone. An angle of 0 pans every source by its own azimuth. |
 | Mono | Distance only. |
 | Stereo | Equal-power panning on the lateral position `p`, the sine of the azimuth: with `θ = (p + 1) · π / 4`, left is `cos θ` and right is `sin θ`. A source straight ahead or behind plays at about 0.707 on each side. |
-| 5.1 | Two-dimensional vector base amplitude panning (Pulkki, 1997) over the five full-range speakers at the ITU-R BS.775 angles: center at 0°, front left and right at ±30°, side left and right at ±110°. The source plays on the pair of adjacent speakers around its azimuth, normalized so the gains' squares add to one. |
+| 5.1 | Two-dimensional vector base amplitude panning (Pulkki, 1997) over the five full-range speakers at the International Telecommunication Union (ITU) BS.775 angles: center at 0°, front left and right at ±30°, side left and right at ±110°. The source plays on the pair of adjacent speakers around its azimuth, normalized so the gains' squares add to one. |
 | Movement | A new position reaches the playback at the next device period, its gains ramping linearly across it. |
 
 ## Volumes
@@ -300,6 +300,6 @@ amount of memory.
 - [`audio::graph`](/docs/api/latest/byte_engine/audio/graph)
 - [`audio::graph::fns`](/docs/api/latest/byte_engine/audio/graph/fns)
 - [`AudioGraphAsset`](/docs/api/latest/byte_engine/audio/graph/AudioGraphAsset)
-- [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
-- [`AudioOutput`](/docs/api/latest/byte_engine/audio/AudioOutput)
-- [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)
+- [`AudioChannel`](/docs/api/latest/byte_engine/audio/channel/AudioChannel)
+- [`AudioOutput`](/docs/api/latest/byte_engine/audio/output/AudioOutput)
+- [`Microphone`](/docs/api/latest/byte_engine/audio/microphone/Microphone)

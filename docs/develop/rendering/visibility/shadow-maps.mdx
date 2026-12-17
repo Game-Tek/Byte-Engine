@@ -48,7 +48,7 @@ class and then layer, so consecutive layers of a class have consecutive views.
 
 A change to the size classes must keep:
 
-- The class count and the smallest class's 128 texels, which `material-evaluation.besl`
+- The class count and the smallest class's 128 texels, which `layouts/material_evaluation.besl`
   and the point-shadow call in material evaluation spell out. A build guard in
   `shader_generator.rs` fails when they drift.
 - Views in class and layer order, which the shadow pass relies on to draw a run
@@ -111,7 +111,7 @@ Debug builds warn when a skipped map shows sustained evidence of visible
 error. Compare the reported light and layer with the scene before raising
 the budget. The check samples a few joint positions and mesh centers in the
 first sink. It can miss an unsampled caster or flag motion hidden by another
-object. The estimate does not measure shadow edges on the GPU.
+object. The estimate doesn't measure shadow edges on the GPU.
 
 A map that has never drawn gets one nominal update round to initialize if
 it can earn credit. The warning then uses projected light coverage and a
@@ -148,7 +148,7 @@ For an ordinary mesh the two are the same. A
 many copies, so its primitive holds the radius of its largest copy. Without
 that, a cluster of grass always passed the test and drew every clump into every
 cascade: on the slate quarry that took the shadow pass from
-4.6 ms to 15.5 ms. `task_main_skips_a_wide_level_whose_copies_are_narrower_than_the_minimum_extent`
+4.6 ms to 15.5 ms. `task_main_skips_casters_narrower_than_the_minimum_extent`
 guards it.
 
 The shadow pass hands the limit to the task shader as the push constant
@@ -317,7 +317,7 @@ so its shadow still reaches its foot. Contact shadows cover the first
 Both pyramids keep mips past their 8-texel first level, down to 32 × 32-texel
 cells by default. `DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL` and
 `DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL`, the log2 of each level's cell side,
-set them; they live in `render_pass/shadows.rs` and
+set them; they live in `render_pass/lighting/shadows.rs` and
 `layouts/shadow_depth_pyramid.besl`, which must match. One dispatch of
 `directional-shadow-depth-pyramid` writes every level: each 8 × 8 workgroup
 reduces a 32 × 32-texel tile into its first-level cells and the coarser cells
@@ -361,14 +361,14 @@ A change to the proof must keep:
 
 The sun visibility resolve runs one thread per 2 × 2 quad. A quad whose four
 depths lie within 0.5 % of each other takes one cascade choice, one blocker
-search, and one penumbra estimate for all four pixels; any other quad resolves
+search, and one penumbra estimate for all 4 pixels; any other quad resolves
 its pixels one after another, each with the whole chain. Ground seen at a
 grazing angle fails the 0.5 % test from about 10 meters out, though it's flat.
 Accepting every quad whose reversed depth is affine across it and the pixel on
 each side, the test a plane passes, left the image the same on the quarry and
 cost more than it saved: the resolve took 1.29 ms against 1.27 ms (2026-12-04).
 There, water and detailed rock cover most of the screen, so few quads are flat
-ground. Measure a change to the test on a view that is mostly ground.
+ground. Measure a change to the test on a view of mostly ground.
 
 ## The first sun resolves outside the loop
 
@@ -403,7 +403,7 @@ A change to the resolve must keep:
   `a_project_that_shadows_one_sun_bakes_no_later_suns` checks both shaders.
 - No sun in a shadow slot the baked shaders can't resolve. `ShadowBudget::suns`
   carries the project's count into `ShadowLightSelection::select`, and
-  `suns_past_the_projects_count_cast_no_shadows` guards it.
+  `lights_claim_the_budget_in_order` guards it.
 - Nothing kept live across the filter that can be worked out again for less
   than a spill costs. Measure the spilled bytes, not the instructions.
 

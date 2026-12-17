@@ -360,7 +360,7 @@ void closest_hit(inout Call call) {
 
 - **Every library exports one renamed entry point.** Each library exports its
   `besl_main` under a name of its own, `besl_ray_generation` or
-  `besl_closest_hit_i`, and nothing else, so the helpers that every generated
+  `besl_closest_hit_<n>`, and nothing else, so the helpers that every generated
   shader defines don't collide in the state object.
 - **Closest hits are callable shaders.** No shader calls `TraceRay`, so a
   pipeline's maximum recursion depth is 0, and its payload and attribute sizes

@@ -47,7 +47,7 @@ The sun's shadow is 16 levels, each a virtual map of 4,096 × 4,096 texels that
 doubles the side of the one before it. Each level is cut into 32 × 32 pages of
 128 × 128 texels. These GPU buffers hold the state, all in
 `layouts/virtual_shadows.besl` and owned by `VirtualShadowMaps` in
-`render_pass/virtual_shadows.rs`:
+`render_pass/lighting/virtual_shadows.rs`:
 
 - **Page table:** 16,384 `u32` entries, 32 × 32 per level. An entry holds the
   physical page in bits 0 to 15, and the flags `ALLOCATED` (bit 31),

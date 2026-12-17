@@ -198,7 +198,7 @@ deleting it stops it.
 | Start | The start fires the markers at time 0. |
 | Seek | A seek fires nothing. |
 | Skip | A skip fires the required markers after the player's time, in time order, then nothing else. |
-| Identifier | A marker update carries the 64-bit FNV-1a hash of the marker's name's UTF-8 bytes, so code that hashes the same name gets the same identifier. |
+| Identifier | A marker update carries the 64-bit Fowler-Noll-Vo (FNV) 1a hash of the marker's name's UTF-8 bytes, so code that hashes the same name gets the same identifier. |
 
 ### Controls
 
@@ -244,7 +244,7 @@ started, shot, markers, held, stopped.
 | Active | A setup is active while the current shot names it or a `setup` track section covers the time. |
 | Activate | Spawns the setup's prefab under the player at its transform with its parameters, then applies its overrides in file order. |
 | Deactivate | Deletes everything the setup spawned. Values its overrides set keep their last value. |
-| Continuity | A setup active before and after a step stays as it is: a cut between two shots that name it spawns nothing. |
+| Continuity | A setup active before and after a step stays unchanged: a cut between two shots that name it spawns nothing. |
 | Seek | A seek deactivates the setups no longer active, then activates the ones newly active. |
 | Order | In one step, deactivations come before activations, then overrides, then tracks, so a track drives over an override in the same step. |
 
@@ -315,5 +315,5 @@ A section's root displacement doesn't move the target: place the target with a `
 - [`sequence::SequencePlayer`](/docs/api/latest/byte_engine/sequence/SequencePlayer)
 - [`sequence::SequenceControl`](/docs/api/latest/byte_engine/sequence/SequenceControl)
 - [`sequence::TrackKinds`](/docs/api/latest/byte_engine/sequence/TrackKinds)
-- [`sequence::play`](/docs/api/latest/byte_engine/sequence/play)
-- [`simulation::space::Driven`](/docs/api/latest/byte_engine/simulation/space/Driven)
+- [`sequence::play`](/docs/api/latest/byte_engine/sequence#fn.play)
+- [`simulation::space::Driven`](/docs/api/latest/byte_engine/simulation/space/driven/Driven)

@@ -368,7 +368,7 @@ A route leads from a source state to a target state.
 | From any state | A route every state can take, considered after the state's own routes and its space's routes. |
 
 A route through a one-shot can carry a hand-over turn: an angle in radians
-about +Y, by the right-hand rule. It suits a one-shot that turns the body in its
+about +Y, by the right-handed rule. It suits a one-shot that turns the body in its
 pose into a target whose pose faces where the one-shot started, like a turn in
 place into an idle. When the one-shot completes and hands over to its target,
 the entity takes over the turn through [root motion](#root-motion), so the pose
@@ -530,7 +530,7 @@ An animator fires a clip's [events](#skeletons-and-clips) as its playback
 passes them, and posts each in an [event update](#updates). Firing never changes
 the pose, the root motion, or the routes.
 
-An event update identifies an event by the 64-bit FNV-1a hash of its name's
+An event update identifies an event by the 64-bit Fowler-Noll-Vo (FNV) 1a hash of its name's
 UTF-8 bytes, so code that hashes the same name gets the same identifier.
 
 An event at time `t` sits at phase `t / duration` of its clip; on a looping clip,
@@ -870,7 +870,7 @@ the [asset formats reference](/docs/reference/assets#flipbooks).
 - [`animation::skeletal`](/docs/api/latest/byte_engine/animation/skeletal)
 - [`animation::blend`](/docs/api/latest/byte_engine/animation/blend)
 - [`animation::inertialization`](/docs/api/latest/byte_engine/animation/inertialization)
-- [`animation::RootMotionDelta`](/docs/api/latest/byte_engine/animation/RootMotionDelta)
-- [`animation::AnimationEventId`](/docs/api/latest/byte_engine/animation/AnimationEventId)
+- [`animation::RootMotionDelta`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resources/geometry/animation/struct.RootMotionDelta.html)
+- [`animation::AnimationEventId`](/docs/api/latest/byte_engine/animation/event/AnimationEventId)
 - [`animation::graph`](/docs/api/latest/byte_engine/animation/graph)
 - [`animation::packed`](/docs/api/latest/byte_engine/animation/packed)

@@ -81,7 +81,7 @@ from growing across ticks that no manager sees.
 - In a manager, apply `changed` on every prepared frame, including frames that
   draw nothing, and place new entities with `get`.
 
-The spec tests in `rendering/shown_transforms.rs` guard the reference rules:
+The spec tests in `rendering/scene/shown_transforms.rs` guard the reference rules:
 blending a source that publishes every step, sources that publish every fourth
 step at every phase, placements, the span limit after a rest, a second sample in
 one step, and first updates and deletions.

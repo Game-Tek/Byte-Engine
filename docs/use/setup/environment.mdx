@@ -32,8 +32,7 @@ Install Rust with `rustup`:
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-The repository pins its nightly toolchain in `rust-toolchain.toml`, so Cargo
-downloads and uses the correct version when you build inside the checkout.
+[Pin the Rust toolchain](/docs/use/setup/project#pin-the-rust-toolchain) in your project so Cargo downloads and uses the version Byte Engine needs.
 
 ### Install Xcode
 
@@ -94,8 +93,7 @@ Install Rust with `rustup`:
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-The repository pins its nightly toolchain in `rust-toolchain.toml`, so Cargo
-downloads and uses the correct version when you build inside the checkout.
+[Pin the Rust toolchain](/docs/use/setup/project#pin-the-rust-toolchain) in your project so Cargo downloads and uses the version Byte Engine needs.
 
 ### Install system packages
 
@@ -147,9 +145,7 @@ before you build Byte Engine on Windows.
 ### Install Rust
 
 Download and run the Windows installer from [rustup.rs](https://rustup.rs/),
-then accept the default installation options. The repository pins its nightly
-toolchain in `rust-toolchain.toml`, so Cargo downloads and uses the correct
-version when you build inside the checkout.
+then accept the default installation options. [Pin the Rust toolchain](/docs/use/setup/project#pin-the-rust-toolchain) in your project so Cargo downloads and uses the version Byte Engine needs.
 
 ### Install Visual Studio Build Tools
 
@@ -165,7 +161,7 @@ Direct3D 12, and DXGI APIs from the Windows SDK.
 	[Agility SDK loader](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/).
 	Agility SDK, DXC, and DirectStorage are app-local
 	redistributables, not system-wide development prerequisites. Before you run
-	native DX12 tests or distribute an application, follow the
+	or distribute an application, follow the
 	[Windows bundle steps](/docs/use/build#build-and-bundle-for-windows) to stage
 	the matching runtimes.
 </Callout>

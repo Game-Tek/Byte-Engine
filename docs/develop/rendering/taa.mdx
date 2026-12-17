@@ -4,7 +4,7 @@ description: Learn how jitter, velocity, the reactive mask, and the temporal ant
 icon: Layers
 ---
 
-Read this page before you change the `taa` pass, `render_passes/taa.rs`, the `taa/` shaders, the motion writers in
+Read this page before you change the `taa` pass, `render_passes/anti_aliasing/taa.rs`, the `taa/` shaders, the motion writers in
 `pipelines/visibility/render_pass/velocity.rs`, jitter in `sink.rs` and `renderer/core.rs`, or the engine's blue
 noise. What these produce is specified under [Jitter](/docs/reference/rendering#jitter),
 [Temporal antialiasing](/docs/reference/rendering#temporal-antialiasing),
@@ -229,11 +229,11 @@ offset per frame, which a low-discrepancy sequence covers most evenly.
 - `lookup_textures.rs` checks the blue noise's value counts, its spatial and temporal spectra, and, among the ignored
   tests, that the committed texture matches its generator. Regenerate it with
   `cargo nextest run -p byte-engine --cargo-profile release --run-ignored only write_blue_noise`.
-- `render_passes/taa.rs` tests the resolve's stages in the BESL VM at full and half scale, the technique fallback, the
+- `render_passes/anti_aliasing/taa.rs` tests the resolve's stages in the BESL VM at full and half scale, the technique fallback, the
   scale ranges, and the MetalFX conventions.
 - `masked_coverage_ramps_over_one_pixel_around_the_cutoff_in_the_besl_vm` checks the masked cutoff's ramp and its
   fixed threshold.
-- `sink.rs` and `renderer/targets.rs` test which extent each node and target follows, and which image a target with
+- `sink.rs` and `targets/render_targets.rs` test which extent each node and target follows, and which image a target with
   a stand-in is.
 - The GHI `rendering` test `a_still_frame_upscales_to_its_own_color` runs MetalFX on the engine's formats. Run it with
   `cargo nextest run -p byte-engine-ghi --test rendering --ignore-default-filter upscale`.

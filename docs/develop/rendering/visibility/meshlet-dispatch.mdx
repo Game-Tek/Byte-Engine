@@ -179,7 +179,7 @@ The counts add up over every meshlet pass of the frame, so the camera's count
 takes in its early, late, and transparent passes. Counting costs an atomic add
 for each kept meshlet, so turn it off before you time a frame. A frame that
 doesn't count pays one branch for each kept meshlet.
-`task_main_counts_the_meshlets_each_view_keeps_only_when_the_frame_asks`
+`task_main_emits_and_counts_one_meshlet_copy_per_view_that_sees_it`
 guards both.
 
 ## Meshlet vertices
@@ -189,7 +189,7 @@ index, then the position that index names. With
 `GeometryCapacity::meshlet_vertices` on, which is the default, the loader also
 writes each meshlet's vertices in the meshlet's own order, as one 12-byte
 `ShaderMeshletVertex` for each vertex index: the position (14 bits per axis
-within the level's AABB), the octahedral normal (11 bits per axis), and the
+within the level's Axis-Aligned Bounding Box (AABB)), the octahedral normal (11 bits per axis), and the
 half-float UV. A mesh thread then reads its vertex directly, and a meshlet's
 vertices lie in a row.
 
@@ -278,18 +278,16 @@ indexed vertices for a meshlet without the mark and for a posed instance.
   `instance_rebuild.rs`, compare a followed instance table with a rebuilt
   one.
 - The `visibility/tests` modules run the shaders in the BESL VM.
-  `a_shadow_view_with_coarse_texels_draws_a_coarser_levels_meshlets`,
-  `a_shadow_view_with_fine_texels_draws_the_cameras_level`,
-  `skinned_instances_forced_levels_and_camera_views_draw_the_instances_own_level`,
+  `shadow_views_draw_the_coarsest_level_their_texels_hide`,
   `each_view_of_a_batch_draws_the_level_its_own_texels_show`, and
   `a_perspective_shadow_view_draws_coarser_levels_farther_from_its_light`
   cover the level a view picks, and
-  `shadow_mesh_stages_draw_the_level_the_task_stage_chose_for_the_view` that
-  the mesh stages draw it.
+  `mesh_stages_emit_the_triangle_and_metadata_of_their_view` that the mesh
+  stages draw it.
   `task_main_groups_small_meshlets_into_full_mesh_grids` and
   `task_main_culls_the_meshlet_each_shared_lane_names` cover the task shader's
   grouping and shared lanes, and
-  `visibility_mesh_main_draws_every_meshlet_of_its_group` covers a grid that
+  `visibility_mesh_main_draws_every_triangle_of_its_group` covers a grid that
   draws two meshlets.
   `visibility_ids_decode_to_the_meshlet_every_kind_of_workgroup_drew` covers
   the visibility ID's round trip.

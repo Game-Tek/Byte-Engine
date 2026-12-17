@@ -33,7 +33,7 @@ order the material declares them:
 Each frame, the manager writes the block an instance reads into the high half
 of its instance record's `material` word, so material evaluation reads
 `material_parameters[(mesh.material >> 16) + k]` for the `k`-th dynamic
-parameter. `MaterialParameters` in `visibility/material_parameters.rs` hands out
+parameter. `MaterialParameters` in `visibility/materials/material_parameters.rs` hands out
 the blocks with the visibility `RangeAllocator`.
 
 ## Uploads carry only changes

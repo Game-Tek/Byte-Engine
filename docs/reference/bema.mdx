@@ -81,6 +81,6 @@ Any other `data_type`, or a value of the wrong form, fails the bake.
   resolved values.
 - A `Shader` resource generated from the graph by the generator of the
   material's domain, with the material's ID and a `#shader` fragment: a compute
-  shader for `World`, a fragment shader for `UI`. A graph that reads a
+  shader for `World`, a fragment shader for `UI`, and fragment and compute shaders for `Impostor`. A graph that reads a
   parameter the material doesn't declare with a matching type fails the bake.
 - A dependent `Image` resource for each image a `Texture2D` parameter names.

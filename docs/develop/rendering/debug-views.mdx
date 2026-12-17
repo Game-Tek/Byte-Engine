@@ -43,7 +43,7 @@ Scene(0..n)  →  Pass(0..m)  →  Presentation  →  DebugView
 post-scene pass writes the swapchain. While views are shown it tiles their slots into the sink's swapchain, over
 whatever the frame drew. While none is shown it records nothing and costs nothing.
 
-The code lives in `rendering/debug_views.rs` (the handle, the registry, the catalog, and the configuration),
+The code lives in `rendering/debug/debug_views.rs` (the handle, the registry, the catalog, and the configuration),
 `render_passes/debug_view.rs` (the tiling pass), and `assets/rendering/debug-view/present.besl`.
 
 ## The Rust API

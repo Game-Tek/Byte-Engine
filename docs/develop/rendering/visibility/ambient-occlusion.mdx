@@ -26,8 +26,8 @@ them, before material evaluation:
 | Upscale | `ambient-occlusion-upscale.besl` | `Ambient Occlusion`, full size |
 
 A change must keep that seam: a technique owns only its evaluation, in
-`render_pass/gtao.rs` or `render_pass/cortao.rs`, and
-`render_pass/ambient_occlusion.rs` owns the images, the technique choice, and
+`render_pass/indirect/ambient_occlusion/gtao.rs` or `render_pass/indirect/ambient_occlusion/cortao.rs`, and
+`render_pass/indirect/ambient_occlusion.rs` owns the images, the technique choice, and
 the denoise. Material evaluation reads one result behind one flag, the
 `ambient_occlusion` member of its push constant, and never asks which
 technique ran. That member is also the name the bake strips material code by,
@@ -273,10 +273,10 @@ shaders:
 - `cortao_prepass_packs_depth_and_keeps_one_texel_of_each_block_per_level`:
   the packed depth's precision and the mip chain.
 
-The tests in `render_pass/cortao.rs` check the two lookup tables, the sample
+The tests in `render_pass/indirect/ambient_occlusion/cortao.rs` check the two lookup tables, the sample
 spiral, and the projection constants, and those in
-`render_pass/ambient_occlusion.rs` the technique choice.
+`render_pass/indirect/ambient_occlusion.rs` the technique choice.
 
-`cone_specular_occlusion_keeps_the_lobe_share_inside_the_visibility_cone_in_the_besl_vm`
+`reflection_and_traced_light_occlusion_in_the_besl_vm`
 in `shader_generator/tests/surface_lighting.rs` checks the specular occlusion helper's limits
 and its cap ratio.

@@ -508,6 +508,14 @@ implements Android's `FocusFinder` rules with their constants (13 for the
 weighted major axis), so leave the engine to choose the source, the candidates,
 and the layer.
 
+The engine's `tree_move` chooses them by climbing the tree: at each level it
+compares the branch that holds the source with the level's other children, each
+standing in for the first focusable container a breadth-first walk of it
+reaches (`entry`). That's what makes a container of tiles enter at its first
+tile. Every child needs its own walk, so a move costs time linear in the
+subtrees of the levels it climbs; the walks share one queue, `focus_walk`, so a
+move allocates nothing once the queue has grown.
+
 `Engine::keep_focus` runs last, after keys route, so input queued this
 evaluation still reaches the element it was meant for. It releases focused
 elements the layout didn't place, then gives each layer that has a placed
@@ -535,6 +543,8 @@ engine's input surface to keys, the pointer, and moves.
 - A focus wait never asks for a tick by itself.
 - A directional move never leaves the source's layer, and with nothing focused
   it starts in the frontmost layer that has a focusable container.
+- A directional move settles at the lowest tree level that has a child in its
+  direction, and focuses that child's breadth-first entry.
 - A layer with a placed focusable container ends every evaluation with a placed
   focused element. A focused element that was never a focusable container,
   such as a text field, keeps its focus.
@@ -546,7 +556,8 @@ The focus tests in `ui/layout/engine/tests/focus.rs`, such as
 `a_press_elsewhere_in_a_layer_takes_its_focus_and_a_press_on_the_holder_keeps_it`
 and `a_press_on_another_layer_or_on_nothing_takes_only_that_layers_focus`, guard
 these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_line`
-and `directional_moves_stay_in_the_focused_layer` guard the moves, and
+`directional_moves_stay_in_the_focused_layer`, and
+`a_move_into_another_row_enters_it_at_its_first_tile` guard the moves, and
 `enter_actuates_the_element_focused_from_press_to_release` guards accepts.
 `kept_focus_hands_focus_to_the_nearest_focusable_container` and
 `a_press_keeps_a_focusable_containers_focus` guard kept focus.

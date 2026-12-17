@@ -40,6 +40,8 @@ pub struct Engine<C = ()> {
 	focus_memory: Vec<FocusMemory>,
 	/// Reused by kept focus to list the layers that have a placed focusable container.
 	focus_layers: Vec<Option<Id>>,
+	/// Reused by directional moves for their breadth-first walks.
+	focus_walk: VecDeque<usize>,
 	/// Enter presses (`true`) and releases (`false`) queued since the last evaluation, which accept the focused
 	/// element; see [Accept](/docs/reference/gui#accept).
 	accepts: VecDeque<bool>,
@@ -253,6 +255,7 @@ impl<C: 'static> Engine<C> {
 			focus_moves: VecDeque::new(),
 			focus_memory: Vec::new(),
 			focus_layers: Vec::new(),
+			focus_walk: VecDeque::new(),
 			accepts: VecDeque::new(),
 			accept_target: None,
 			input: false,
@@ -872,13 +875,7 @@ impl<C: 'static> Engine<C> {
 				.filter(focusable)
 				.filter(|element| tree.layer_of(element.id) == layer);
 			let chosen = match source {
-				Some((id, from)) => navigation::nearest(
-					direction,
-					from,
-					in_layer
-						.filter(|element| element.id != id)
-						.map(|element| (element.id, element.geometry().logical)),
-				),
+				Some((id, _)) => tree_move(tree, &runtime.geometry, layer, id, direction, &mut self.focus_walk),
 				// With no source, the move focuses the layer's first focusable container, whatever its direction.
 				None => in_layer.next().map(|element| element.id),
 			};
@@ -1709,6 +1706,67 @@ fn write_entry<T: Placed>(
 		Some(previous) => *previous = entry,
 		None => list.push(entry),
 	}
+}
+
+/// Returns where a move from `source` in `direction` lands: it climbs the tree from `source`, and at each level compares
+/// the branch holding `source` with the level's other children that have an entry, and focuses the winner's entry.
+/// See [Tree order](/docs/reference/gui#tree-order).
+fn tree_move(
+	tree: &RetainedTree,
+	placed: &utils::hash::HashMap<Id, runtime::Published>,
+	layer: Option<Id>,
+	source: Id,
+	direction: Direction,
+	walk: &mut VecDeque<usize>,
+) -> Option<Id> {
+	let boxed = |index: usize| {
+		placed
+			.get(&tree.elements[index].id)
+			.map(|published| published.geometry.logical)
+	};
+	let mut branch = *tree.element_indices.get(&source)?;
+	loop {
+		let parent = tree.parent(branch);
+		// Above the topmost parent the level is the set of roots, which compaction keeps in declaration order.
+		let level: &mut dyn Iterator<Item = usize> = match parent {
+			Some(parent) => &mut tree.children[parent].iter().copied(),
+			None => &mut (0..tree.elements.len()).filter(|&index| tree.parent(index).is_none()),
+		};
+		if let Some(from) = boxed(branch) {
+			// Each child's entry needs a walk of its own, so this stays linear in the subtrees a level holds.
+			let children = level
+				.filter(|&child| child != branch)
+				.filter_map(|child| Some((entry(tree, placed, layer, child, walk)?, boxed(child)?)));
+			if let Some(chosen) = navigation::nearest(direction, from, children) {
+				return Some(chosen);
+			}
+		}
+		branch = parent?;
+	}
+}
+
+/// Returns the first focusable container in `layer` that a breadth-first walk of the subtree at `root` reaches, `root`
+/// first, skipping subtrees the last layout didn't place.
+fn entry(
+	tree: &RetainedTree,
+	placed: &utils::hash::HashMap<Id, runtime::Published>,
+	layer: Option<Id>,
+	root: usize,
+	walk: &mut VecDeque<usize>,
+) -> Option<Id> {
+	walk.clear();
+	walk.push_back(root);
+	while let Some(index) = walk.pop_front() {
+		let id = tree.elements[index].id;
+		if !placed.contains_key(&id) {
+			continue;
+		}
+		if tree.is_focusable(id) && tree.layer_of(id) == layer {
+			return Some(id);
+		}
+		walk.extend(tree.children[index].iter().copied());
+	}
+	None
 }
 
 /// The `FocusMemory` struct is what kept focus remembers of a layer's last placed focused element, so it can hand focus

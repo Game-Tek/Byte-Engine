@@ -523,14 +523,32 @@ layout placed, and sees the focus the moves before it left.
 | Rule | Value |
 | --- | --- |
 | Source | The element keys reach: the focused element of the highest-painting layer that has one, among the elements the last layout placed. Any element kind can be the source. |
-| Candidates | The focusable containers the last layout placed in the source's layer, other than the source. Opacity, clipping, and hit testing don't remove a candidate. |
+| Candidates | The focusable containers the last layout placed in the source's layer, other than the source. Opacity, clipping, and hit testing don't remove a candidate. Which of them a move can reach follows the element tree; see [Tree order](#tree-order). |
 | Boxes | The logical box from the last evaluated frame, with visual transforms, as a geometry read reports it. Down is the direction of growing y; right is the direction of growing x. |
 | No source | The move focuses the first focusable container in layout order in the frontmost layer that has one, whatever the direction. The frontmost layer is that of the focusable container with the highest depth rank, then the later layout index. |
 | No candidate | Focus stays where it is. Moves don't wrap around. |
 | Result | The chosen container becomes its layer's focused element, as a request makes it, and focus change waits resolve. |
 
-The chosen container is the best candidate in the direction of the move. The
-rules below name, for each direction, the source's leading edge (the top edge
+#### Tree order
+
+A move climbs the element tree from the source and settles at the nearest level
+that has somewhere to go in its direction, so content grouped in one container,
+such as a row of cards, is entered as a whole.
+
+| Step | Rule |
+| --- | --- |
+| Level | Starts at the source's parent; the source's branch is the source. Each next level is the parent of the one before, and the branch is the child of that level that holds the source. Above the topmost parent, the level is the set of roots, and the branch is the root that holds the source. |
+| Entry | A child's entry is the first candidate a breadth-first walk of the child's subtree reaches, starting with the child itself: shallower elements before deeper ones, and children of one parent in their order in the tree. A child the last layout didn't place, and its subtree, are skipped. A child with no entry takes no part in the move. |
+| Choice | Among the level's other children that have an entry, the best one in the direction of the move, by the rules below, compares the branch's box with each child's box. |
+| Result | When a child wins, the move focuses its entry. When none does, the move tries the next level. Past the roots, focus stays where it is. |
+
+A child's order in the tree is the order its parent declared it in, or a
+collection's rank order. For a flow, that's the order the flow places it in.
+
+#### Best in direction
+
+In these rules, the source is the branch's box and a candidate is a child's box,
+at the level a move compares. The rules name, for each direction, the source's leading edge (the top edge
 for up, the bottom edge for down, the left edge for left, the right edge for
 right) and a candidate's facing edge, the opposite one. The major axis is the
 move's axis and the minor axis the other one.
@@ -553,7 +571,7 @@ order:
 2. Neither the first rule nor its mirror, with A and B swapped, decides, and
    A's weighted distance is less than B's.
 
-Of candidates neither beats, the first in layout order wins.
+Of children neither beats, the first in tree order wins.
 
 ### Kept focus
 

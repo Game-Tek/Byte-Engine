@@ -597,3 +597,76 @@ pub(super) fn a_press_keeps_a_focusable_containers_focus() {
 	}
 	assert_eq!(*engine.ctx(), ["tile"], "focus never left, so it was never gained again");
 }
+
+/// Mounts a focusable container named `name`, `width` by `height`, that a flow places under `parent`, which appends
+/// its name to the context each time it gains focus.
+async fn flowed_tile(parent: &mut EvaluationContext<Vec<&'static str>>, name: &'static str, width: u32, height: u32) {
+	parent
+		.element(name)
+		.component(async move |ctx| {
+			let tile = ctx
+				.element("tile")
+				.container(|c| c.width(Sizing::pixels(width)).height(Sizing::pixels(height)).focusable(true))
+				.await;
+			loop {
+				tile.focus_change(false).await;
+				ctx.with(move |log: &mut Vec<&'static str>| log.push(name)).await;
+				tile.focus_change(true).await;
+			}
+		})
+		.await;
+}
+
+/// A move that leaves a row enters the next row at its first tile, whatever lies straight ahead, and a move inside a
+/// row goes to its neighbour.
+#[test]
+pub(super) fn a_move_into_another_row_enters_it_at_its_first_tile() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<&'static str>::new());
+	engine.mount(async move |ctx| {
+		let mut column = ctx
+			.element("column")
+			.container(|c| c.flow(crate::ui::flow::column_with_gap(20)))
+			.await;
+		let mut top = column
+			.element("top")
+			.container(|c| {
+				c.width(Sizing::fit())
+					.height(Sizing::fit())
+					.flow(crate::ui::flow::row_with_gap(20))
+			})
+			.await;
+		// The feature's middle is straight above the calendar, and the news is straight above the leagues.
+		flowed_tile(&mut top, "feature", 640, 200).await;
+		flowed_tile(&mut top, "news", 200, 200).await;
+		let mut bottom = column
+			.element("bottom")
+			.container(|c| {
+				c.width(Sizing::fit())
+					.height(Sizing::fit())
+					.flow(crate::ui::flow::row_with_gap(20))
+			})
+			.await;
+		for name in ["mail", "calendar", "options", "leagues"] {
+			flowed_tile(&mut bottom, name, 200, 100).await;
+		}
+		std::future::pending::<()>().await;
+	});
+	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
+	assert_eq!(*engine.ctx(), ["feature"], "kept focus: the first");
+
+	assert_eq!(
+		moved(&mut engine, Direction::Down, &frame_allocator),
+		Some("mail"),
+		"the next row's first tile, not the one under the feature's middle"
+	);
+	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("calendar"));
+	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("options"));
+	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("leagues"));
+	assert_eq!(
+		moved(&mut engine, Direction::Up, &frame_allocator),
+		Some("feature"),
+		"the row above's first tile, not the news straight above"
+	);
+	assert_eq!(moved(&mut engine, Direction::Right, &frame_allocator), Some("news"));
+}

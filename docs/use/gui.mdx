@@ -380,6 +380,10 @@ keys, mark each container they can reach as focusable, and send the engine a
 direction for each press. The engine picks the nearest focusable container that
 way in the focused element's layer, so a modal keeps the moves inside it.
 
+Group tiles that belong together in one container, such as a row of cards in a
+flow. A move inside the group goes to the neighbour that way, and a move into
+the group from outside lands on its first tile, whatever lies straight ahead.
+
 1. Turn on `focusable(true)` for each button or tile. The engine focuses the
    first one in layout order, so request focus only for a screen that starts
    somewhere else.

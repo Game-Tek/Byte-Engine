@@ -213,7 +213,7 @@ Every copy of a cluster belongs to one mesh, so the copies change
 | Threshold | A group merges when it has more placements than the threshold the application sets. A smaller group keeps its entities. |
 | Clusters | A merged group splits into clusters of placements that lie near each other. A cluster holds at most as many placements as copies of the mesh fit one primitive: 65,536 vertices, and 4,096 meshlets at full [detail](/docs/reference/assets#detail-levels), for the primitive of the mesh that fits the fewest. |
 | Cluster mesh | A `Mesh` resource with the ID of the level followed by `#cluster/` and the cluster's number, counting from 0 in file order, as in `levels/meadow.level#cluster/3`. It has one primitive for each primitive of the merged mesh, with that primitive's material, holding the primitive's full-detail triangles once at each placement, with positions, normals, and tangents transformed. Mirrored placements keep their triangles facing out. |
-| Cluster settings | A cluster mesh bakes with the `lods` and `lightmap_uvs` settings of the mesh it merges. Its coarser [detail levels](/docs/reference/assets#detail-levels) are simplified from the whole cluster, so a coarse level may join or drop copies. Authored levels of the merged mesh aren't kept. |
+| Cluster settings | A cluster mesh bakes with the `lods`, `lightmap_uvs`, and `precision` settings of the mesh it merges. Its coarser [detail levels](/docs/reference/assets#detail-levels) are simplified from the whole cluster, so a coarse level may join or drop copies. Authored levels of the merged mesh aren't kept. |
 | Caster radius | Each primitive of a cluster mesh records the radius of its largest copy as its caster radius, which the [shadow casters](/docs/reference/rendering/visibility/lights-and-shadows#directional-shadows) rule measures. |
 | Result | One entity for each cluster, in the place of the group's first entity in the file, with the group's `parent`, no `transform`, and a `mesh` with the `resource` source naming its cluster mesh. The group's own entities aren't stored. |
 | Excluded transforms | A placement whose `transform` the kind rejects, or whose `scale` has a zero, keeps its entity. |
@@ -289,6 +289,7 @@ measured from what the proxy is made from:
 | Materials | A proxy draws with the materials of its placements, with at least one primitive for each that still has triangles. |
 | Primitives | Split as any model's are when they exceed the [primitive limits](/docs/reference/assets#primitive-limits). |
 | Detail levels | Generated from the proxy as for any model, with the default `lods` settings. Their errors are measured from the proxy. |
+| Precision | The level's [`precision`](/docs/reference/assets#precision) settings. |
 | Caster radius | Each primitive records the radius of its largest placement, as a [cluster mesh](#merged-placements) does of its largest copy. |
 | Lightmap UVs | None. |
 | Missing meshes | A mesh that doesn't bake is left out, and the bake logs a warning that names it. A proxy left without any mesh fails its bake. |

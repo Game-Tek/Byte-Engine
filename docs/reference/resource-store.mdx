@@ -44,7 +44,7 @@ half of the free space. A packed store that meets it logs a warning once.
 | Encoding | Name | Content |
 | --- | --- | --- |
 | Raw | `raw` | The bytes as authored. |
-| CPU LZ4 | `cpu-lz4` | A block table followed by one block per segment of the decoded payload, as defined in [CPU LZ4 layout](#cpu-lz4-layout). |
+| CPU | `cpu` | A block table followed by one block per segment of the decoded payload, as defined in [CPU layout](#cpu-layout). |
 | Metal I/O LZ4 | `metal-io-lz4` | A Metal I/O container that only the GPU loads, for textures on macOS in files mode. |
 | DirectStorage GDeflate | `dstorage-gdeflate` | A block table followed by GDeflate or raw bands of each mip, as defined in [DirectStorage GDeflate layout](#directstorage-gdeflate-layout). Only the GPU loads it, for textures on Windows in files mode. |
 
@@ -58,10 +58,25 @@ compressed when every rule holds:
 | Probe | Segments of 128 KiB or more are probed first: four 16 KiB windows spread across the segment must save more than 6.25 percent, or the segment stays raw without compressing the rest of it. |
 | Result | The compressed segment is kept only when it saves more than 12.5 percent. |
 
-A segment that fails a rule is stored raw inside the `cpu-lz4` payload. When no
+A segment is compressed with LZ4, unless it's an [array stream](#array-streams),
+which is array coded first. An array-coded segment that fails the result rule is
+tried again with LZ4.
+
+A segment that fails a rule is stored raw inside the `cpu` payload. When no
 segment is compressed, the whole resource is stored as `raw` instead.
 
-### CPU LZ4 layout
+### Array streams
+
+A stream can record an element size, which makes it an array of like elements,
+such as positions or normals.
+
+| Rule | Value |
+| --- | --- |
+| Element size | A multiple of 4 bytes, up to 256. The stream's size is a multiple of it. |
+| Array coding | The bitstream of meshoptimizer's vertex codec. It's lossless: the decoded bytes are the authored ones. |
+| Probe | None. An array stream of 1 KiB or more is always coded. |
+
+### CPU layout
 
 | Term | Definition |
 | --- | --- |
@@ -69,18 +84,19 @@ segment is compressed, the whole resource is stored as `raw` instead.
 | Segment | The decoded bytes between two consecutive distinct boundaries. A payload without streams is one segment. A stream that overlaps no other stream is exactly one segment, and bytes outside every stream form segments of their own. |
 | Block | The stored form of one segment. |
 
-A `cpu-lz4` payload holds these parts in order, with no padding:
+A `cpu` payload holds these parts in order, with no padding:
 
 | Part | Size | Content |
 | --- | --- | --- |
 | Block count | 4 bytes | The number of blocks, N, as a little-endian unsigned integer. |
-| Block table | 16 × N bytes | One entry per block, in decoded order: the decoded size, then the stored size, each a little-endian 64-bit unsigned integer. |
+| Block table | 24 × N bytes | One entry per block, in decoded order: the decoded size, the stored size, then the element size, each a little-endian 64-bit unsigned integer. |
 | Blocks | Sum of the stored sizes | Each block's stored bytes, in table order. |
 
 | Rule | Value |
 | --- | --- |
 | Raw block | A block whose stored size equals its decoded size holds the segment's bytes as authored. |
-| LZ4 block | Any other block is one LZ4 block, without a frame, that expands to exactly its decoded size. |
+| LZ4 block | Any other block whose element size is 0 is one LZ4 block, without a frame, that expands to exactly its decoded size. |
+| Array block | Any other block whose element size isn't 0 is one array-coded segment of decoded size / element size elements. |
 | Decoded size | The blocks' decoded sizes add up to the resource's `size`. |
 | Stored size | The block count, the table, and the blocks add up to the resource's `stored_size`. |
 
@@ -140,7 +156,7 @@ Every resource records:
 | `id`, `class` | The public ID and the class name. |
 | `hash`, `size`, `stored_size`, `encoding` | The payload's identity, decoded size, stored size, and encoding. |
 | `resource` | The class's typed model. |
-| `streams` | Optional named byte ranges inside the decoded payload. |
+| `streams` | Optional named byte ranges inside the decoded payload, each with an optional element size. |
 | `queryable_properties` | String properties the query index covers. |
 | `baked_at` | Nanoseconds since the Unix epoch. |
 
@@ -224,7 +240,7 @@ incompatible and leaves the directory unchanged in every build.
 | `Flipbook` | Frames per second and the frame image, whose layers are the frames and whose layer count is the frame count. | None | None | Its frame image. |
 | `Material` | Double-sidedness, alpha mode, coverage, shaders, render model, parameters; an image parameter holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its shaders; parameter images are linked, not loaded with it. |
 | `Variant` | Parent material, variable values, alpha mode; an image value holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its material; images are linked, not loaded with it. |
-| `Mesh` | Optional skeleton, skin bindings, vertex components, streams, material variants by reference, primitives. | Packed vertex, index, and meshlet data, grouped by detail level. | `level[N].` streams per detail level, listed after this table. | Its skeleton; materials are listed but not loaded with the mesh. |
+| `Mesh` | Optional skeleton, skin bindings, vertex components, position step, streams, material variants by reference, primitives. | Packed vertex, index, and meshlet data, grouped by detail level. | `level[N].` streams per detail level, listed after this table. | Its skeleton; materials are listed but not loaded with the mesh. |
 | `Skeleton` | Nodes with optional names, parents, and rest transforms. | None | None | None |
 | `Animation` | Optional name, skeleton, duration, optional frame rate, per-node curves. | None; curves live in the metadata. | None | Its skeleton. |
 | `Lightmap` | The spawn index of the level entity that holds the `lightmap` kind, the image by reference, and, for each primitive with a rectangle, its entity's spawn index, its primitive index, and its rectangle as a scale and an offset that map lightmap UVs into the image. | None | None | Its image. |
@@ -263,20 +279,22 @@ of these names:
 
 | Stream | Element | Holds |
 | --- | --- | --- |
-| `Vertex.Position`, `Vertex.Normal`, `Vertex.BiTangent` | Three floats | The vertices that level N adds, for every primitive. |
+| `Vertex.Position` | Three signed 32-bit integers | The vertices that level N adds, for every primitive. A coordinate is the integer times the mesh's position step. |
+| `Vertex.Normal` | Two unsigned 16-bit integers, or three floats | Same. Integers hold an [octahedral normal](#octahedral-normals). Floats hold the normal itself, for a mesh baked with [`precision.normals = full`](/docs/reference/assets#precision). |
+| `Vertex.BiTangent` | Three floats | Same. |
 | `Vertex.UV` | Two floats | Same. |
 | `Vertex.LightmapUV` | Two floats | Same, for unskinned primitives with [lightmap UVs](/docs/reference/assets#lightmap-uvs): coordinates from 0 through 1 at which no two triangles overlap. |
 | `Vertex.Tangent`, `Vertex.Color`, `Vertex.Weights` | Four floats | Same. |
 | `Vertex.Joints` | Four 16-bit integers | Same. |
-| `VertexIndices` | 16-bit integer | Level N's meshlet vertices, as indexes into the primitive's vertices. |
+| `VertexIndices` | Unsigned 16-bit integer | Level N's meshlet vertices, as [index distances](#index-distances) that name the primitive's vertices. |
 | `MeshletTriangles` | 8-bit integer | Level N's triangle corners, as indexes into their meshlet's vertices. |
-| `Meshlets` | Meshlet record | Level N's meshlets. |
-| `FlatTriangles` | 16-bit integer | Level 0 only: full detail as a plain triangle list, three indexes into the primitive's vertices per triangle. |
-| `LevelPositions` | Three floats | Generated levels of primitives that [preserve area](/docs/reference/assets#preserved-area): the positions of the level's first V vertices, which the level draws in place of their `Vertex.Position`. |
+| `Meshlets` | [Meshlet record](#meshlet-records) | Level N's meshlets. |
+| `LevelPositions` | Three signed 32-bit integers | Generated levels of primitives that [preserve area](/docs/reference/assets#preserved-area): the positions of the level's first V vertices, stored as `Vertex.Position` is, which the level draws in place of it. |
 
 Each stream lists its primitives in order, and a primitive with nothing at a
 level has nothing in that level's streams. A meshlet holds at most 64 vertices
-and 124 triangles.
+and 124 triangles. The `Vertex.`, `LevelPositions`, and `Meshlets` streams are
+[array streams](#array-streams) of their elements.
 
 | Mesh rule | Value |
 | --- | --- |
@@ -284,11 +302,51 @@ and 124 triangles.
 | Detail level | An error, a meshlet count, and a vertex count. |
 | Detail level errors | The first level's error is 0, and errors never decrease. |
 | Meshlet counts | Each level's meshlet count is the count of that primitive's meshlets in the level's `Meshlets` stream. |
-| Vertex order | Vertices are ordered by the coarsest level that uses them, coarsest first. A level's vertex count V is the number of vertices that level or any coarser level uses, and every index the level's meshlets name is below V. |
+| Position step | A power of two, in model units. [Precision](/docs/reference/assets#precision) defines which. |
+| Vertex order | Vertices are ordered by the coarsest level that uses them, coarsest first, and within that level by where its `VertexIndices` first name them. A level's vertex count V is the number of vertices that level or any coarser level uses, and every index the level's meshlets name is below V. |
 | Vertex streams | A primitive's first V vertices for level N are its vertices in the `level[L]` vertex streams for every level L from the coarsest down to N, in that order. Vertex counts never increase from one level to the next coarser one, and the first level's vertex count is the primitive's vertex count. |
 | Level positions | A level 1 or coarser can have a `LevelPositions` stream. Where it has one, the stream holds the level's vertex count V of positions, and only that level draws them. |
+| Triangle order | A level's triangles are those of its meshlets, in stream order. |
 | Skinned primitives | Have exactly one detail level. |
 | Skins | Need a skeleton, hold at most 65,536 entries, and name nodes inside it. A skinned primitive carries joints and weights for every vertex. |
+
+#### Octahedral normals
+
+| Rule | Value |
+| --- | --- |
+| Encode | Divide the normal (x, y, z) by \|x\| + \|y\| + \|z\|. When z is negative, replace (x, y) with ((1 − \|y\|) × sign(x), (1 − \|x\|) × sign(y)), where the sign of 0 is 1. Each of x and y is then stored as the nearest integer to (value + 1) / 2 × 65,535. |
+| No direction | A normal of length 0 is stored as (32,768, 32,768). |
+
+#### Index distances
+
+A level's `VertexIndices` of one primitive store how far each vertex lies below
+the next vertex that hasn't been named yet, which keeps the numbers small.
+
+| Rule | Value |
+| --- | --- |
+| Next vertex | Starts at the vertex count of the next coarser level, or at 0 in the coarsest level. |
+| Stored value | The next vertex minus the named vertex, as an unsigned 16-bit integer. It wraps, so decoding subtracts it from the next vertex and keeps the low 16 bits. |
+| Advance | After a stored value of 0, the next vertex goes up by one. |
+
+#### Meshlet records
+
+A record is 16 bytes, little endian. The level's box is the smallest box around
+the positions the level draws.
+
+| Bytes | Content |
+| --- | --- |
+| 0 | Vertex count. |
+| 1 | Triangle count. |
+| 2 to 4 | The normal cone's axis, as three signed bytes over 127. |
+| 5 | The normal cone's cutoff, as a signed byte over 127. A value of 127 means the meshlet has no cone. |
+| 6 to 11 | The bounding sphere's center, as three unsigned 16-bit integers: each is the share of the level's box along its axis, over 65,535. |
+| 12 to 13 | The bounding sphere's radius, as an unsigned 16-bit integer: the share of the level's box's diagonal, over 65,535. |
+| 14 to 15 | Zero. |
+
+| Rule | Value |
+| --- | --- |
+| Sphere | The decoded sphere contains every vertex the meshlet draws. |
+| Cone | Rounding only widens the cone, so culling with it never hides a triangle the exact cone shows. |
 
 Container fragments name the resources a model file produces, such as `#skeleton`, `#images/<index>`, and
 `#materials/<material>.variant`; [container fragments](/docs/reference/assets#container-fragments) lists them.

@@ -290,6 +290,32 @@ every model below it.
 | Coarser levels | The places the levels before them leave: simplified from the last authored level as [Detail levels](#detail-levels) specifies, each with that level's error added to its own. |
 | Baking | The level files are read as sources of the model and don't need to be baked themselves, so [excluded assets](#excluded-assets) can hold them. |
 
+## Precision
+
+Baked meshes round positions and normals, which makes them smaller on disk. A
+model's BEAD file sets how much with a `precision` object:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `position_step` | `0.0005` | The largest distance between neighboring positions a coordinate can take, in meters, above zero. |
+| `normals` | `octahedral` | `octahedral` stores a normal as two 16-bit integers, which turns it by less than 0.01°. `full` stores it as three 32-bit floats, as authored. |
+
+Every key is optional.
+
+| Rule | Value |
+| --- | --- |
+| Step | The largest power of two that's at most `position_step` and at most the mesh's largest extent at full detail over 65,536. An extent of 0 sets no limit. A mesh whose coordinates don't fit 32-bit integers at that step takes the smallest power of two at which they do. |
+| Grid | Coordinates are whole multiples of the step, counted from the model's origin. All the primitives and detail levels of a mesh share the step, so vertices at one position stay at one position. |
+| Rounding | Each coordinate moves to the nearest multiple, so by at most half the step. |
+| Between meshes | A position that two meshes share stays shared when their steps are the same, which holds for meshes of 32 meters or more at the default. Otherwise the two lie within half of each step of each other. |
+| Bounds | Boxes and spheres are measured after rounding. |
+| Other attributes | Tangents, texture coordinates, colors, and weights are stored as authored. |
+| Generated meshes | [Cluster meshes](/docs/reference/assets/levels#merged-placements) take the settings of the mesh they merge, [proxies](/docs/reference/assets/levels#cells) those of their level, and [terrain](/docs/reference/assets/terrain) nodes the defaults. |
+
+The [resource store](/docs/reference/resource-store#resource-classes) defines
+the stored form. A renderer can round further when it loads a mesh; see
+[meshlet drawing](/docs/reference/rendering/visibility#meshlet-drawing).
+
 ## Lightmap UVs
 
 When the bake builds lightmaps in, with `render.baked-gi.enabled = true`,
@@ -730,6 +756,7 @@ Only these handlers read sidecars:
 | --- | --- | --- |
 | glTF, GLB, FBX | `default_resource` | `mesh` or `animation`, which the bare ID bakes as. Skeletons always need the `#skeleton` fragment. |
 | glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
+| glTF, GLB, FBX, `.level`, `.usd`, `.usda`, `.usdc` | `precision` | The rounding settings listed under [Precision](#precision). Unknown keys fail the bake. |
 | glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/rendering/impostors#asset-description) settings. Unknown keys fail the bake. |
 | glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |
 | `.level`, `.usd`, `.usda`, `.usdc` | `cells` | The settings that cut a level into [cells](/docs/reference/assets/levels#cells). Unknown keys fail the bake. |

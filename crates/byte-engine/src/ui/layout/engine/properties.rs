@@ -271,6 +271,15 @@ impl Properties<'_, Container> {
 		self
 	}
 
+	/// Selects whether this container, a control that's on or off such as a switch or a tool button that stays
+	/// pressed, is on now, so a screen reader reads its state. `None`, the default, is a control that isn't either.
+	/// Change it with [`crate::ui::EvaluationContext::update_container`] as the state changes. See
+	/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	pub fn toggled(self, toggled: impl Into<Option<bool>>) -> Self {
+		self.target.toggled = toggled.into();
+		self
+	}
+
 	/// Sets the name a screen reader reads for this container, such as a button's action or a list's title. An empty
 	/// label is none, which containers start with; a button without one takes its name from the text inside it. See
 	/// [Accessibility tree](/docs/reference/gui#accessibility-tree).

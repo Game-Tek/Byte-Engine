@@ -302,3 +302,39 @@ fn scroll_actions_move_the_scroll() {
 	);
 	assert_eq!(scroll_y(&mut engine, &mut held, list), 50.0);
 }
+
+/// A switch reports its toggled state, and an edit to it alone sends the switch again with the new state.
+#[test]
+fn a_toggled_state_is_reported_and_follows_edits() {
+	let mut engine = Engine::new();
+	engine.mount(async move |ctx| {
+		let mut switch = ctx
+			.element("switch")
+			.container(|c| {
+				c.width(40.into())
+					.height(20.into())
+					.hit_testable(true)
+					.role(Role::Switch)
+					.label("Mipmaps")
+					.toggled(false)
+			})
+			.await;
+		let mut on = false;
+		loop {
+			let _ = switch.on(Events::Actuated).await;
+			on = !on;
+			switch.update_container(move |c| c.toggled(on)).await;
+		}
+	});
+	settle(&mut engine);
+	let mut held = Held::default();
+	held.apply(engine.accessibility_update(Affine::IDENTITY).expect("the first update"));
+	let switch = held.find(labeled("Mipmaps"));
+	assert_eq!(held.node(switch).toggled(), Some(accesskit::Toggled::False));
+
+	act(&mut engine, switch, Action::Click, None);
+	settle(&mut engine);
+	let update = engine.accessibility_update(Affine::IDENTITY).expect("the state changed");
+	assert_eq!(update.nodes.len(), 1, "only the switch");
+	assert_eq!(update.nodes[0].1.toggled(), Some(accesskit::Toggled::True));
+}

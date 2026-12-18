@@ -79,6 +79,8 @@ impl<C: 'static> Button<C> {
 						.hit_testable(true)
 						// A labelled button takes its name from its text; the caller labels an icon's in `setup`.
 						.role(crate::ui::Role::Button)
+						// A toggle reads as on or off, which `restyle` keeps current.
+						.toggled((look == Look::Toggle).then_some(false))
 						.pointer(Pointer::Hand)
 						.style(layers),
 				)
@@ -148,7 +150,8 @@ impl<C: 'static> Button<C> {
 
 	async fn restyle(&mut self) {
 		let (layers, color) = style(self.look, self.on, self.chosen, self.hovered);
-		self.element.update_container(|c| c.style(layers)).await;
+		let toggled = (self.look == Look::Toggle).then_some(self.chosen);
+		self.element.update_container(|c| c.style(layers).toggled(toggled)).await;
 		match &mut self.face {
 			Shown::Label(text) => text.update_text(|t| t.style([solid(color)])).await,
 			Shown::Icon(icon) => icon.tint(color).await,

@@ -45,6 +45,7 @@ impl<C: 'static> Switch<C> {
 						.hit_testable(true)
 						// The caller names the setting in `setup`.
 						.role(crate::ui::Role::Switch)
+						.toggled(false)
 						.pointer(crate::rendering::Pointer::Hand)
 						.style(channel(0.0)),
 				)
@@ -86,6 +87,7 @@ impl<C: 'static> Switch<C> {
 	/// Shows the setting `on`: the first time in place, then sliding from wherever the knob stands.
 	pub(crate) async fn set_on(&mut self, on: bool) {
 		let target = if on { 1.0 } else { 0.0 };
+		self.track.update_container(|c| c.toggled(on)).await;
 		if self.placed {
 			self.motion.set_target(target).await;
 		} else {

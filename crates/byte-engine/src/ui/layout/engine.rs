@@ -944,8 +944,15 @@ impl<C: 'static> Engine<C> {
 				// With no source, the move focuses the layer's first focusable container, whatever its direction.
 				None => in_layer.next().map(|element| element.id),
 			};
-			if let Some(chosen) = chosen {
-				runtime.request_focus(chosen, layer);
+			match (chosen, source) {
+				(Some(chosen), _) => runtime.request_focus(chosen, layer),
+				// A move from a source that goes nowhere tells the source and its ancestors, as a bubbling event.
+				(None, Some((id, _))) => {
+					for target in tree.ancestors(id) {
+						runtime.push_event(bare_event(target, Events::FocusBlocked));
+					}
+				}
+				(None, None) => {}
 			}
 		}
 	}
@@ -1579,7 +1586,8 @@ impl<C: 'static> Engine<C> {
 	/// Moves focus to the nearest focusable container in `direction`, such as for a D-pad press or an arrow key.
 	///
 	/// The move applies in the next [`Self::evaluate`], against the boxes its layout places, and leaves focus where
-	/// it is when nothing lies that way. With nothing focused, it focuses the first focusable container instead.
+	/// it is when nothing lies that way, sending [`Events::FocusBlocked`] to the focused element and its ancestors.
+	/// With nothing focused, it focuses the first focusable container instead.
 	/// Mark the containers it can reach with [`Properties::focusable`](crate::ui::Properties::focusable). See
 	/// [Directional moves](/docs/reference/gui/focus#directional-moves).
 	pub fn move_focus(&mut self, direction: Direction) {

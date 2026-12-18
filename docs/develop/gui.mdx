@@ -687,6 +687,8 @@ signal. That's why the state is a wait and not a pair of events.
 - A directional move settles at the lowest tree level that has a child in its
   direction, and focuses that child's breadth-first entry, walking only the
   children in line with the source where there are any.
+- A directional move from a source that leaves focus in place sends
+  `Events::FocusBlocked` to the source and each ancestor, once per move.
 - A layer with a placed focusable container ends every evaluation with a placed
   focused element. A focused element that was never a focusable container,
   such as a text field, keeps its focus.
@@ -705,6 +707,7 @@ The focus tests in `ui/layout/engine/tests/focus.rs`, such as
 these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_line`
 `directional_moves_stay_in_the_focused_layer`, and
 `a_move_into_another_row_enters_it_at_its_first_tile_in_line` guard the moves, and
+`a_move_with_nowhere_to_go_sends_focus_blocked_up_the_tree` guards blocked moves, and
 `enter_actuates_the_element_focused_from_press_to_release` guards accepts, and
 `an_element_is_pressed_while_a_release_would_actuate_it` guards the pressed
 state.

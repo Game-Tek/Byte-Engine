@@ -14,6 +14,7 @@
 pub(super) mod frustum;
 pub(super) mod lod;
 pub(super) mod mesh_dispatch;
+pub(super) mod mesh_uses;
 mod prepare;
 /// The impostor bake lays out its work header as the renderer does.
 pub(crate) use mesh_dispatch::{CHUNK_BITS, MAX_WORK_ITEMS_PER_INSTANCE, WORK_RANGES};

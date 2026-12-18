@@ -74,6 +74,21 @@ A displaced instance's bounding sphere grows by its material's
 `displacement_bound`, in meters, rounded up to a millimeter, wherever the rules
 below test the sphere against a view or a page.
 
+## Mesh residency
+
+Creating the first renderable of a mesh loads the mesh, and every renderable of
+the same mesh shares it.
+
+| Mesh residency rule | Value |
+| --- | --- |
+| Use | A renderable uses its mesh from its creation until its deletion, whether or not it's in view. A [terrain](#terrains) uses the mesh of each node it wants. |
+| Release | A mesh is released after 120 frames in which nothing used it. Its geometry becomes free once no frame in flight reads it. |
+| Loading | A mesh that's still loading isn't released. It's released 120 frames or more after its last use, once it's resident and its finer detail levels aren't loading. |
+| Preloading | A mesh a [`Resource`](/docs/api/latest/byte_engine/rendering/resources/resource/Resource) message loaded stays resident until something uses it, and then follows the rules above. |
+| Loading again | A released mesh loads again when something uses it. |
+| Ray tracing | While the pipeline traces rays, no mesh is released. |
+| What stays | Releasing a mesh doesn't release its materials or their textures. |
+
 ## Detail levels
 
 | Detail level rule | Value |
@@ -125,7 +140,7 @@ camera, as detail levels do.
 | Covered | A node is covered when its mesh is resident, or when it has children and every child is covered. Nothing draws until the root is covered. |
 | Drawn | From the root, a covered node draws its children by this rule when it's refined and every child is covered, or when its mesh isn't resident; otherwise it draws itself. So a node keeps drawing until its children can replace it, and finer nodes keep drawing until a coarser node that replaces them is resident. |
 | Drawn balance | While a drawn node borders, on the other side of an edge, a node of its own level whose child along that edge draws its own children, and that child's mesh is resident, the child draws itself instead. Seams whose closing meshes aren't resident yet can show gaps until they load. |
-| Release | A node's mesh is released after 120 frames in which no terrain of that resource wanted or drew it, unless it's the root, or a renderable still draws it. A released mesh loads again when it's wanted. While the pipeline traces rays, no terrain node mesh is released. |
+| Release | A node's mesh is released as any [mesh](#mesh-residency) is. A terrain uses the mesh of every node it wants or draws, so the root's mesh stays while a terrain of that resource exists. |
 | Node renderables | Each drawn node is a renderable of its own, with the detail levels, culling, shadows, and ray tracing of any renderable. Material parameters set on the terrain entity don't reach them, and they have no lightmap. |
 | Transform | A change to the terrain entity's transform moves every node it draws. Deleting the entity removes them. |
 

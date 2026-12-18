@@ -3,13 +3,20 @@
 use smallvec::SmallVec;
 use utils::{StableVecHandle, hash::HashMap};
 
+use super::mesh_uses::MeshUses;
 use crate::core::handle::Handle;
 use crate::rendering::scene::renderable::mesh::MeshKey;
 
 /// The `RenderableState` enum retains only the state an instance currently owns.
 enum RenderableState {
-	Waiting { mesh: MeshKey, index: usize },
-	Resident(SmallVec<[StableVecHandle; 1]>),
+	Waiting {
+		mesh: MeshKey,
+		index: usize,
+	},
+	Resident {
+		mesh: MeshKey,
+		primitives: SmallVec<[StableVecHandle; 1]>,
+	},
 }
 
 /// The `Renderables` struct owns each instance's lifecycle and indexes waiters by their shared mesh.
@@ -20,6 +27,8 @@ enum RenderableState {
 pub(crate) struct Renderables {
 	instances: HashMap<Handle, RenderableState>,
 	waiting: HashMap<MeshKey, Vec<Handle>>,
+	/// How many instances, waiting or resident, use each mesh. Whatever else needs a mesh to stay counts here too.
+	pub(crate) uses: MeshUses,
 }
 
 impl Renderables {
@@ -35,16 +44,20 @@ impl Renderables {
 			"Remove an instance before replacing it."
 		);
 		waiting.push(handle);
+		self.uses.add(mesh);
 	}
 
-	/// Inserts an instance whose mesh is already resident, before registering its primitives.
-	pub(crate) fn insert_resident(&mut self, handle: Handle) {
+	/// Inserts an instance whose mesh, `mesh`, is already resident, before registering its primitives.
+	pub(crate) fn insert_resident(&mut self, handle: Handle, mesh: MeshKey) {
+		let state = RenderableState::Resident {
+			mesh,
+			primitives: SmallVec::new(),
+		};
 		assert!(
-			self.instances
-				.insert(handle, RenderableState::Resident(SmallVec::new()))
-				.is_none(),
+			self.instances.insert(handle, state).is_none(),
 			"Remove an instance before replacing it."
 		);
+		self.uses.add(mesh);
 	}
 
 	/// Makes this mesh's waiting instances resident and returns the handles whose primitives must be registered.
@@ -56,7 +69,10 @@ impl Renderables {
 				.get_mut(handle)
 				.expect("A mesh waiter must have an instance record.");
 			assert!(matches!(state, RenderableState::Waiting { mesh: key, .. } if *key == mesh));
-			*state = RenderableState::Resident(SmallVec::new());
+			*state = RenderableState::Resident {
+				mesh,
+				primitives: SmallVec::new(),
+			};
 		}
 		waiting
 	}
@@ -68,7 +84,7 @@ impl Renderables {
 
 	/// Records one primitive slot owned by a resident instance.
 	pub(crate) fn add_primitive(&mut self, handle: Handle, slot: StableVecHandle) {
-		let Some(RenderableState::Resident(primitives)) = self.instances.get_mut(&handle) else {
+		let Some(RenderableState::Resident { primitives, .. }) = self.instances.get_mut(&handle) else {
 			panic!("Only a resident instance can own primitive slots.");
 		};
 		primitives.push(slot);
@@ -77,7 +93,7 @@ impl Renderables {
 	/// Returns the primitive slots an instance currently owns, or none while it waits or after deletion.
 	pub(crate) fn primitives(&self, handle: Handle) -> &[StableVecHandle] {
 		match self.instances.get(&handle) {
-			Some(RenderableState::Resident(primitives)) => primitives,
+			Some(RenderableState::Resident { primitives, .. }) => primitives,
 			_ => &[],
 		}
 	}
@@ -85,7 +101,10 @@ impl Renderables {
 	/// Removes an instance and returns its owned primitive slots for release. An unknown handle owns nothing.
 	pub(crate) fn remove(&mut self, handle: Handle) -> Option<SmallVec<[StableVecHandle; 1]>> {
 		match self.instances.remove(&handle)? {
-			RenderableState::Resident(primitives) => Some(primitives),
+			RenderableState::Resident { mesh, primitives } => {
+				self.uses.remove(mesh);
+				Some(primitives)
+			}
 			RenderableState::Waiting { mesh, index } => {
 				let waiting = self
 					.waiting
@@ -101,6 +120,7 @@ impl Renderables {
 				if waiting.is_empty() {
 					self.waiting.remove(&mesh);
 				}
+				self.uses.remove(mesh);
 				Some(SmallVec::new())
 			}
 		}
@@ -134,6 +154,19 @@ mod tests {
 	}
 
 	#[test]
+	fn a_mesh_goes_unused_only_once_every_instance_of_it_is_removed() {
+		let mut instances = Renderables::default();
+		let [waiting, resident] = std::array::from_fn(|_| Handle::new());
+		instances.wait(waiting, FIRST);
+		instances.mesh_ready(FIRST);
+		instances.insert_resident(resident, FIRST);
+		instances.remove(waiting).unwrap();
+		assert_eq!(instances.uses.expired(1_000), None);
+		instances.remove(resident).unwrap();
+		assert_eq!(instances.uses.expired(2_000), Some(FIRST));
+	}
+
+	#[test]
 	fn replacing_a_waiter_cannot_be_revived_by_its_old_mesh() {
 		let mut instances = Renderables::default();
 		let [a, b, c] = std::array::from_fn(|_| Handle::new());
@@ -154,7 +187,7 @@ mod tests {
 		let handle = Handle::new();
 		let mut slots = StableVec::<()>::default();
 		let owned = [slots.push(()), slots.push(())];
-		instances.insert_resident(handle);
+		instances.insert_resident(handle, FIRST);
 		for slot in owned {
 			instances.add_primitive(handle, slot);
 		}
@@ -182,7 +215,7 @@ mod tests {
 		let [a, b, resident] = std::array::from_fn(|_| Handle::new());
 		instances.wait(a, FIRST);
 		instances.wait(b, SECOND);
-		instances.insert_resident(resident);
+		instances.insert_resident(resident, SECOND);
 		let mut dropped = 0;
 		while let Some(handle) = instances.waiter(FIRST) {
 			instances.remove(handle).unwrap();

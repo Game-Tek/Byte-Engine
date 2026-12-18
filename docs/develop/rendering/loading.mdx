@@ -207,6 +207,41 @@ draw readiness through the availability graph, and mesh detail residency stays
 shared across instances. The transition tests live in
 `rendering::pipelines::visibility::renderables`.
 
+## How unused meshes are released
+
+[Mesh residency](/docs/reference/rendering/visibility#mesh-residency) defines when a mesh
+goes. `MeshUses` decides it, for every mesh and from one count:
+
+- `Renderables` owns the count, because every instance enters and leaves through
+  it. An instance uses its mesh while it waits as much as while it draws.
+  Terrains add a use for each node they want, so a node they refine stays
+  loaded without an instance.
+- A mesh that loses its last use joins a queue with the frame of that use. The
+  queue is in frame order, so each frame looks only at its front. Don't scan the
+  resident meshes or the scene's instances for unused ones: a streamed world
+  holds hundreds of thousands of both.
+- A mesh used again before its time leaves its entry in the queue. The entry's
+  frame no longer matches the mesh's, so it's skipped when it comes up.
+- The manager releases an expired mesh through
+  `VisibilityLoaderClient::release_mesh`, which retires its base and finer
+  blocks, and `MeshResidencies::release`, which stops following its primitives
+  until it loads again. A mesh that's still loading starts its wait over
+  instead.
+- A released mesh stays requested in the loader's client, so the loader sends
+  its next request as a reload.
+
+A change here must keep these true:
+
+- A mesh is released only when nothing uses it and no load of it or of its
+  finer levels is in flight.
+- A mesh nothing has used yet is never released, so preloading works.
+- No mesh is released while the pipeline traces rays, because acceleration
+  structures can't release a mesh's bottom-level structure yet.
+
+The release decisions are tested in
+`rendering::pipelines::visibility::geometry::mesh_uses`, and slot release in
+`rendering::pipelines::visibility::residency`.
+
 ## How mesh detail levels stream
 
 The visibility pipeline loads each mesh's detail levels from coarse to fine as
@@ -216,8 +251,8 @@ size of every loaded mesh. The
 the behavior; this section explains how it's built.
 
 - A mesh lives in two blocks of the geometry buffers. The base block holds each
-  primitive's coarsest level. It loads with the mesh, never moves, and is never
-  released, so rays hit it and acceleration structures are built once per mesh.
+  primitive's coarsest level. It loads with the mesh, never moves, and leaves only
+  with it, so rays hit it and acceleration structures are built once per mesh.
   A primitive's coarsest level is its own last level, not a level number the
   mesh shares, so a primitive with few levels doesn't pull the others' full
   detail into the base.
@@ -262,7 +297,7 @@ A change here must keep these true:
 
 - An instance never draws a level that isn't resident.
 - A block is released only after the frames that read it finish on the GPU.
-- A resident mesh's base block is never released.
+- A mesh's base block is released only with the mesh.
 - A mesh has at most one load of finer levels in flight.
 - A level record lives and retires with the meshlets it names, so a record an
   instance can name always names resident geometry.
@@ -292,36 +327,28 @@ section explains how it's built.
   so each node's allowed error is one clamp and one distance against its box.
   The error comes from the same detail settings as mesh detail levels.
 - `TerrainStreams` keeps one entry per terrain resource, with every node mesh
-  any of its terrains needed and the frame it was last needed, and one entry
-  per terrain entity, with its cuts and an instance handle for each node it
+  any of its terrains wants, and one entry per terrain entity, with its cuts and an instance handle for each node it
   draws. `select` turns changes in the drawn cut into `TerrainChange` values,
   which the manager applies as renderables to add and instances to remove.
   Node instances draw from new handles at the terrain entity's transform, so
   culling, detail levels, shadows, and ray tracing need nothing of their own.
 - Node meshes load through `VisibilityLoaderClient::request_mesh`, as any
-  renderable mesh. A node mesh idle for 120 frames is released through
-  `VisibilityLoaderClient::release_mesh`, which retires its base and finer
-  blocks, and `MeshResidencies::release`, which resets its primitives' slots in
-  place, so scene mesh instances and other meshes keep their slots. A released mesh
-  stays requested in the loader's client, so the loader sends its next request
-  as a reload.
+  renderable mesh. `select` reports when a node's mesh starts and stops being
+  wanted, and the manager counts that as a use, so node meshes are
+  [released](#how-unused-meshes-are-released) as any mesh is.
 
 A change here must keep these true:
 
 - A terrain never shows a hole while nodes load: a node draws until children
   that replace it are resident, and finer nodes draw until a coarser node that
   replaces them is resident.
-- A node mesh is released only when no scene mesh instance draws it and no load of
-  its finer levels is in flight, and the root's mesh is never released.
-- No node mesh is released while the pipeline traces rays, because
-  acceleration structures can't release a mesh's bottom-level structure yet.
-- Releasing slots takes the highest first, since each release moves the last
-  tracked mesh into the freed slot.
+- Every node mesh `select` asks for is given back exactly once, when no terrain
+  wants it or when its tree is replaced. Otherwise it's never released, or
+  released while it's wanted.
 
 The selection and streaming rules are tested in
-`rendering::pipelines::visibility::terrain`, the terrain-space allowed error in
-`rendering::pipelines::visibility::lod`, and slot release in
-`rendering::pipelines::visibility::residency`.
+`rendering::pipelines::visibility::terrain`, and the terrain-space allowed error in
+`rendering::pipelines::visibility::lod`.
 
 ## How texture mips load
 

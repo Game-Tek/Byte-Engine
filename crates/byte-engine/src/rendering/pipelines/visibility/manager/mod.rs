@@ -1407,7 +1407,7 @@ impl VisibilityPipelineManager {
 		let source = renderable.source().clone();
 		let mesh_key = self.loader.request_mesh(source);
 		if self.loader.mesh(mesh_key).is_some() {
-			self.scene.renderables.insert_resident(handle);
+			self.scene.renderables.insert_resident(handle, mesh_key);
 			self.add_renderable(handle, mesh_key, model_of(handle, transforms));
 		} else {
 			self.scene.renderables.wait(handle, mesh_key);
@@ -1518,7 +1518,7 @@ impl VisibilityPipelineManager {
 	}
 
 	/// Selects every terrain's nodes for frame `frame` from `lod_view`'s camera, adds and removes their instances,
-	/// requests the node meshes they want, and releases the node meshes no terrain needed for a while.
+	/// and requests the node meshes they want.
 	fn stream_terrains(&mut self, frame: u64, lod_view: Option<LodView>, transforms: &ShownTransforms) {
 		let Some(lod_view) = lod_view else {
 			return;
@@ -1533,32 +1533,30 @@ impl VisibilityPipelineManager {
 			|key| loader.mesh(key).is_some(),
 			&mut changes,
 		);
+		// A wanted node uses its mesh without an instance, since it may be refined or still loading.
 		for source in requests.drain(..) {
-			self.loader.request_mesh(source);
+			let mesh = self.loader.request_mesh(source);
+			self.scene.renderables.uses.add(mesh);
 		}
 		self.terrain_requests = requests;
 		self.apply_terrain_changes(&mut changes, transforms);
 		self.terrain_changes = changes;
+	}
 
-		// Rays hit a mesh through acceleration structures that stay built while the mesh is resident, so meshes that
-		// rays may hit stay.
-		if self.acceleration_structures.is_some() {
-			return;
-		}
-		let mut idle = self.terrains.idle_meshes(frame).collect::<SmallVec<[(usize, MeshKey); 16]>>();
-		// Each release moves the last requested mesh into its slot, so slots go from the highest down.
-		idle.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
-		for (slot, key) in idle {
-			// A mesh that isn't resident yet, that a renderable still draws, or whose finer levels are loading, stays
-			// until a later frame.
-			if self.loader.mesh(key).is_none()
-				|| self.scene.scene_mesh_instances.iter().any(|entity| entity.mesh == key)
-				|| !self.mesh_residencies.release(key)
-			{
+	/// Releases every mesh nothing used for a while before frame `frame`.
+	fn release_unused_meshes(&mut self, frame: u64) {
+		while let Some(mesh) = self.scene.renderables.uses.expired(frame) {
+			// Rays hit a mesh through acceleration structures that stay built while the mesh is resident, so meshes that
+			// rays may hit stay.
+			if self.acceleration_structures.is_some() {
 				continue;
 			}
-			self.loader.release_mesh(key);
-			self.terrains.released(slot);
+			// A mesh that's still loading, or whose finer levels are, waits again.
+			if self.loader.mesh(mesh).is_none() || !self.mesh_residencies.release(mesh) {
+				self.scene.renderables.uses.wait(mesh);
+				continue;
+			}
+			self.loader.release_mesh(mesh);
 		}
 	}
 
@@ -1567,11 +1565,12 @@ impl VisibilityPipelineManager {
 		for change in changes.drain(..) {
 			match change {
 				TerrainChange::Remove(instance) => self.remove_mesh_instance(instance),
+				TerrainChange::GiveBack(mesh) => self.scene.renderables.uses.remove(mesh),
 				TerrainChange::Add { terrain, instance, mesh } => {
 					if self.loader.mesh(mesh).is_none() {
 						continue;
 					}
-					self.scene.renderables.insert_resident(instance);
+					self.scene.renderables.insert_resident(instance, mesh);
 					self.add_renderable(instance, mesh, model_of(terrain, transforms));
 				}
 			}

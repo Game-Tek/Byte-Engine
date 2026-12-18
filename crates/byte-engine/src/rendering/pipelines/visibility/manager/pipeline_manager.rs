@@ -98,6 +98,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let lod_view = sinks.first().map(|sink| LodView::new(sink, self.lod.settings()));
 		// Terrains place this frame's node instances before the frame lists its instances.
 		self.stream_terrains(frame.key().frame_index(), lod_view, transforms);
+		self.release_unused_meshes(frame.key().frame_index());
 		// A camera that only moved, zoomed, or changed size leaves most instances as they are, so they are followed,
 		// not rebuilt. A forced level or a switch of projection picks every level anew.
 		let moved = lod_view != self.instances_lod_view;

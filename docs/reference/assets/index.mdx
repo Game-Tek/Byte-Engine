@@ -727,6 +727,7 @@ Only these handlers read sidecars:
 | glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
 | glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/rendering/impostors#asset-description) settings. Unknown keys fail the bake. |
 | glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |
+| `.level`, `.usd`, `.usda`, `.usdc` | `cells` | The settings that cut a level into [cells](/docs/reference/assets/levels#cells). Unknown keys fail the bake. |
 | `.mov`, `.mp4` | `flipbook` | The [video settings](#video-files) for the flipbook. Unknown keys fail the bake. |
 | PNG, JPEG, EXR | `image` | The [image settings](#image-settings) for the image. Unknown keys fail the bake. |
 | PNG, JPEG | `spritesheet` | The grid that makes the image a [spritesheet](#spritesheets), which bakes as a flipbook. Unknown keys fail the bake. |

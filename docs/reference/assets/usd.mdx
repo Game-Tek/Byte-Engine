@@ -23,6 +23,8 @@ referenced asset draws one mesh resource. To bake and spawn a stage, follow
 | ID | Class | Holds |
 | --- | --- | --- |
 | `<stage>` | `Level` | One entity for each [placed mesh](#placed-meshes) of the stage `<stage>` composes. |
+| `<stage>#cells/<column>/<row>` | `Level` | The placed meshes of one [cell](#cells). |
+| `<stage>#proxies/<column>/<row>` | `Mesh` | The proxy of one [cell](#cells). |
 | `<layer>#mesh<path>` | `Mesh` | The [geometry](#geometry) of the mesh spec at `<path>` in the layer `<layer>`, as in `props/crate.usd#mesh/world/crate`. `<path>` is the spec's absolute path, variant selections included, such as `/world/crate{lod=full}geo`. |
 | `<layer>#materials/display_color_<rrggbb>.variant` | `Variant` | A [display color material](#materials) whose base color is the hexadecimal `<rrggbb>`. |
 
@@ -68,6 +70,18 @@ Each placed mesh becomes one entity of the level, in traversal order, with no
 | --- | --- |
 | `transform` | The prim's [world transform](#transforms). |
 | `mesh` | A `resource` source naming `<layer>#mesh<path>`, the layer and spec path that author the prim's strongest `points` opinion. |
+
+## Cells
+
+A stage whose settings hold a `cells` object bakes into [cells](/docs/reference/assets/levels#cells), as any level
+does. The settings are those of the root layer, such as `caldera.usda.bead` for
+`caldera.usda`, and every length in them is in engine meters, whatever the
+stage's `metersPerUnit` is.
+
+| Rule | Behavior |
+| --- | --- |
+| Placements | Every [placed mesh](#placed-meshes) is a placement. |
+| Bounds | A mesh's bounds are those of its `points`, so cutting a stage bakes none of its meshes. A mesh that later doesn't bake is in its cell all the same. |
 
 ## Transforms
 

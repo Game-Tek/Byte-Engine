@@ -287,15 +287,13 @@ impl DefaultInspector {
 		})
 	}
 
-	/// Runs `operation` on the application's resource manager on a thread and runtime of its own, and waits for it.
+	/// Runs `operation` on the application's resource manager, on the calling thread under a runtime of its own, and
+	/// waits for it.
 	///
-	/// The store reads files asynchronously, so its operations run off any runtime the caller may already be driving.
-	/// `failure` begins the errors that keep it from running at all.
-	fn on_store<'s, T: Send, F>(
-		&'s self,
-		failure: &str,
-		operation: impl FnOnce(&'s ResourceManager) -> F + Send,
-	) -> Result<T, String>
+	/// The store reads files asynchronously, so the operation needs a runtime. A caller that already drives one, such
+	/// as a task on another runtime, holds up that runtime's other tasks until this returns. `failure` begins the errors
+	/// that keep it from running at all.
+	fn on_store<'s, T, F>(&'s self, failure: &str, operation: impl FnOnce(&'s ResourceManager) -> F) -> Result<T, String>
 	where
 		F: Future<Output = Result<T, String>>,
 	{
@@ -304,19 +302,12 @@ impl DefaultInspector {
 				"{failure} The most likely cause is that the application has no resource manager. Use the inspector of a graphics application."
 			)
 		})?;
-		std::thread::scope(|scope| {
-			scope
-				.spawn(|| {
-					let runtime = compio::runtime::Runtime::new().map_err(|error| {
-						format!(
-							"{failure} The most likely cause is that the system ran out of file descriptors or threads: {error}. Close other applications and try again."
-						)
-					})?;
-					runtime.block_on(operation(store))
-				})
-				.join()
-				.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-		})
+		let runtime = compio::runtime::Runtime::new().map_err(|error| {
+			format!(
+				"{failure} The most likely cause is that the process ran out of file handles, since each runtime opens one for its event queue: {error}. Close other applications, or raise the open file limit, such as with `ulimit -n 10240`."
+			)
+		})?;
+		runtime.block_on(operation(store))
 	}
 }
 

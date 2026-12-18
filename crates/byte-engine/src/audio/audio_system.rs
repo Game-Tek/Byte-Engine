@@ -99,18 +99,21 @@ impl VoiceSlot {
 
 impl DefaultAudioSystem {
 	/// Opens the default audio device in `layout`, or in the device's own layout when it's `None`, and preallocates
-	/// its playback and mix storage. Without a device it mixes into a silent output at the same pace.
+	/// its playback and mix storage. Without a device, or when not `audible`, it mixes into a silent output at the same
+	/// pace, so playbacks keep their timing but nothing reaches the speakers.
 	///
 	/// Applications normally call
-	/// `crate::application::graphics::GraphicsApplication::setup_default_audio` instead. Custom audio
-	/// workers can add sources next and repeatedly call [`Self::render_available`].
-	pub fn new(layout: Option<ChannelLayout>) -> Self {
+	/// `crate::application::graphics::GraphicsApplication::setup_default_audio` instead, which passes `audible = false`
+	/// for unattended runs. Custom audio workers can add sources next and repeatedly call [`Self::render_available`].
+	pub fn new(layout: Option<ChannelLayout>, audible: bool) -> Self {
 		let params = match layout {
 			Some(layout) => HardwareParameters::new().layout(layout),
 			None => HardwareParameters::new(),
 		};
-		let output = match Device::new(params) {
-			Ok(device) => Output::Device(device),
+		let device = if audible { Device::new(params).map(Some) } else { Ok(None) };
+		let output = match device {
+			Ok(Some(device)) => Output::Device(device),
+			Ok(None) => Output::Silent(Silent::new(params).expect("A silent output opens with any parameters.")),
 			Err(error) => {
 				log::warn!(
 					"Audio output could not open, so sounds play silently. The most likely cause is that the machine has no audio device or the default one is busy: {error} Connect or enable an audio device and restart the application."
@@ -228,7 +231,7 @@ impl DefaultAudioSystem {
 	pub(crate) fn set_output_device(&mut self, device: Option<&str>) {
 		let Output::Device(output) = &mut self.output else {
 			log::warn!(
-				"Audio output device was not changed. The most likely cause is that audio already plays silently after losing its device; restart the application to hear audio again."
+				"Audio output device was not changed, because audio plays silently. The most likely cause is an unattended run, or a device lost earlier. Restart the application without `unattended` to hear audio again."
 			);
 			return;
 		};

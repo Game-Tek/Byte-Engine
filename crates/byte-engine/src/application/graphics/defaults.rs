@@ -133,6 +133,7 @@ impl GraphicsApplication {
 	/// router that hands it every scene's playbacks.
 	///
 	/// The output layout comes from the `audio.speakers` parameter: `auto` (the default), `mono`, `stereo`, or `5.1`.
+	/// An unattended run (the `unattended` parameter) opens no device and mixes silently.
 	/// Next, submit a [`crate::audio::generator::Generator`] through
 	/// [`GraphicsApplication::generator_factory`] to make it available to the audio
 	/// worker, or publish an [`crate::audio::graph::AudioGraph`] or an [`crate::audio::graph::AudioGraphAsset`] on a scene, with a
@@ -141,6 +142,8 @@ impl GraphicsApplication {
 		use resource_management::parameters::Parameters as _;
 
 		let layout = self.parameters().get_parameter("audio.speakers").and_then(speaker_layout);
+		// No one listens to an unattended run, so it never plays on the machine's speakers.
+		let audible = self.unattended.is_none();
 		let (mut router, link) = AudioRouter::new(self.world());
 		// Scenes created before audio was set up are heard too; `create_scene` adds the later ones.
 		for scene in &self.scenes[1..] {
@@ -163,7 +166,7 @@ impl GraphicsApplication {
 			let mut generators_listener = self.generator_factory.listener();
 
 			move |mut receiver| {
-				let mut audio_system = DefaultAudioSystem::new(layout);
+				let mut audio_system = DefaultAudioSystem::new(layout, audible);
 
 				let _span = debug_span!("Render audio").entered();
 

@@ -268,20 +268,22 @@ impl Walk {
 		let instancer = self.transform(prim, space)?;
 
 		// The meshes of each prototype, searched once for all of its copies.
-		let mut prototypes = vec![None; copies.prototypes.len()];
+		let mut found: Vec<Option<Vec<Part>>> = vec![None; copies.prototypes.len()];
 		self.scattering.push(prim.path().clone());
 		let mut missing = 0usize;
 		for (index, transform) in copies.placed {
-			let prototype = usize::try_from(index).ok().filter(|&index| index < prototypes.len());
-			let Some((index, root)) = prototype.and_then(|index| Some((index, copies.prototypes[index].as_ref()?))) else {
+			// A negative index becomes one past every prototype.
+			let index = index as usize;
+			let Some(Some(root)) = copies.prototypes.get(index) else {
 				missing += 1;
 				continue;
 			};
-			if prototypes[index].is_none() {
-				prototypes[index] = Some(self.prototype(root, purpose)?);
-			}
+			let meshes = match &mut found[index] {
+				Some(meshes) => meshes,
+				unsearched => unsearched.insert(self.prototype(root, purpose)?),
+			};
 			let copy = transform * instancer;
-			parts.extend(prototypes[index].iter().flatten().map(|part: &Part| Part {
+			parts.extend(meshes.iter().map(|part| Part {
 				mesh: part.mesh,
 				transform: part.transform * copy,
 			}));
@@ -337,14 +339,9 @@ impl Copies {
 		}
 		let scales = instancer.scales_at(READ_TIME)?.unwrap_or_default();
 		let precise = instancer.orientationsf_at(READ_TIME)?.filter(|values| !values.is_empty());
-		let orientations: Vec<gf::Quatd> = match precise {
-			Some(values) => values.into_iter().map(|value| <[f64; 4]>::from(value).into()).collect(),
-			None => instancer
-				.orientations_at(READ_TIME)?
-				.unwrap_or_default()
-				.into_iter()
-				.map(|value| <[f64; 4]>::from(value).into())
-				.collect(),
+		let orientations = match precise {
+			Some(values) => quaternions(values),
+			None => quaternions(instancer.orientations_at(READ_TIME)?.unwrap_or_default()),
 		};
 		// The instancer's own method also moves copies by their velocities from their first sample to the time asked
 		// for, which is infinitely far from the earliest time.
@@ -376,6 +373,11 @@ impl Copies {
 			placed: shown.zip(transforms).collect(),
 		}))
 	}
+}
+
+/// Returns `values`, quaternions of any precision, in double precision.
+fn quaternions<Q: Into<[f64; 4]>>(values: Vec<Q>) -> Vec<gf::Quatd> {
+	values.into_iter().map(|value| value.into().into()).collect()
 }
 
 /// Returns the message for `prim`, which doesn't compose because of `error`.

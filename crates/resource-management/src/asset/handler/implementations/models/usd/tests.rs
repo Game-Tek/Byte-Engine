@@ -419,6 +419,6 @@ async fn copies_an_instancer_cannot_place_are_left_out() {
     }"#;
 	assert_eq!(
 		bake_scattered(prims).await,
-		[("stone".to_string(), [1.0, 0.0, 0.0]), ("stone".to_string(), [7.0, 0.0, 0.0]),]
+		[("stone".to_string(), [1.0, 0.0, 0.0]), ("stone".to_string(), [7.0, 0.0, 0.0])]
 	);
 }

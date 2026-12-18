@@ -498,7 +498,9 @@ them between batches.
 
 ## Follow the staging rules
 
-All lanes share one 32 MB staging arena that the loader owns.
+All lanes share one 256 MiB staging arena that the loader owns. A mesh loads every
+stream it needs in one lease, so the arena has to hold the largest mesh an
+application draws. The ground of one Caldera terrain tile needs more than 32 MiB.
 
 - Put all an upload's bytes in one lease, and hand the lease to the loader
   before you allocate another. If lanes hold unsubmitted leases while they wait

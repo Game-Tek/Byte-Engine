@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Meshes with up to 256 MiB of data for the detail levels they load together now draw, where the limit was 32 MiB. The buffer they upload through is larger, so an application that loads large meshes can use up to 224 MiB more memory.
 - OpenUSD stages place the copies a `PointInstancer` scatters, such as plants over a terrain. Each copy is an ordinary placement, so cells and their proxies hold it like any other. See [scattered copies](docs/reference/assets/usd.mdx#scattered-copies).
 - Checking assets is much faster when `assets/byte_engine` is a link. Every check of a file behind a link listed each directory on its path.
 - A level too large to keep loaded can bake into cells. Put `cells: { size: 32 }` in the settings file of a `.level` or an OpenUSD stage, and the bake sorts its meshes into squares of that size, each a `segment` with a proxy mesh the bake makes from what the square holds. Neighboring squares nest in larger ones that swap at twice the distance, so a large world needs few proxies. See [cells](docs/reference/assets/levels.mdx#cells).

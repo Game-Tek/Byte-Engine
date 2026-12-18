@@ -41,7 +41,10 @@ const IO_FILE_CACHE_IDLE_TIMEOUT: Duration = Duration::from_millis(100);
 /// Maximum number of idle native I/O file handles retained between progressive mip loads.
 const MAX_CACHED_IO_FILES: usize = 160;
 /// The staging capacity that every lane of every pipeline shares.
-const STAGING_BYTE_COUNT: usize = 32 * 1024 * 1024;
+///
+/// It bounds one upload: a mesh loads the streams of every level it needs in one lease, so this must hold the largest
+/// mesh an application draws, such as the ground of a large terrain.
+const STAGING_BYTE_COUNT: usize = 256 * 1024 * 1024;
 
 /// The `Loader` struct owns the loading timeline: its context, its copy queue, and the staging memory lanes share.
 ///

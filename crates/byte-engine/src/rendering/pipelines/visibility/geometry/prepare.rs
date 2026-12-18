@@ -390,7 +390,8 @@ impl PreparedMesh {
 async fn allocate_staging(upload_staging: &Arc<UploadStagingArena>, byte_count: usize) -> Option<StagingLease> {
 	upload_staging.allocate(byte_count, STAGING_ALIGNMENT).await.or_else(|| {
 		log::error!(
-			"Prepared mesh exceeds the GPU upload arena. The most likely cause is that the mesh is larger than the configured upload capacity."
+			"A mesh upload of {} MiB doesn't fit the staging arena, so the detail it carries doesn't load. The most likely cause is a single mesh with millions of vertices. Split the mesh into smaller ones.",
+			byte_count.div_ceil(1024 * 1024)
 		);
 		None
 	})

@@ -4,9 +4,12 @@
   "sideEffects": false,
   "type": "module",
   "scripts": {
-    "build": "bun run check:style && bun run generate:api && bun run build:site && bun run check:links",
+    "build": "bun run check:style && bun run check:length && bun run check:shader-languages && bun run check:config-values && bun run generate:api && bun run build:site && bun run check:links",
     "build:site": "vite build",
+    "check:config-values": "bun ../scripts/check-doc-config-values.mjs",
+    "check:length": "bun ../scripts/check-doc-length.mjs",
     "check:links": "bun ../scripts/check-doc-links.mjs",
+    "check:shader-languages": "bun ../scripts/check-doc-shader-languages.mjs",
     "check:style": "vale sync && vale ../docs",
     "deploy": "wrangler deploy",
     "dev": "vite dev",

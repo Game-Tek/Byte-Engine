@@ -36,7 +36,7 @@
 //! parameter and a [`Node::Image`] samples a texture parameter, both by name. The `.bema` material that uses the
 //! graph declares those parameters with their values, so variants share one graph and one shader.
 //!
-//! The [BEMX reference](/docs/reference/bemx) defines every node and the JSON form.
+//! The [BEMX reference](/docs/reference/assets/bemx) defines every node and the JSON form.
 
 pub mod besl;
 pub(crate) mod gltf;
@@ -54,7 +54,7 @@ pub use graph::{
 pub const DEFAULT_LUMINANCE_WEIGHTS: [f32; 3] = [0.272_228_7, 0.674_081_8, 0.053_589_5];
 
 /// The documentation page that defines BEMX nodes and their JSON form.
-pub(crate) const BEMX_DOCS_PATH: &str = "reference/bemx";
+pub(crate) const BEMX_DOCS_PATH: &str = "reference/assets/bemx";
 
 /// The most values a MaterialX switch node chooses between.
 pub const SWITCH_INPUTS: usize = 10;

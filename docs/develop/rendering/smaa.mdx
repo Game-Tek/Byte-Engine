@@ -4,7 +4,7 @@ description: Learn how the SMAA pass finds edges and blends them in two tile pas
 icon: Scan
 ---
 
-Read this page before you change the `smaa` pass, `render_passes/smaa.rs`, or its shaders in `smaa/`. What the pass
+Read this page before you change the `smaa` pass, `render_passes/anti_aliasing/smaa.rs`, or its shaders in `smaa/`. What the pass
 renders is specified under [Pass settings](/docs/reference/rendering#pass-settings) in the rendering reference.
 
 ## How the pass is built
@@ -83,14 +83,11 @@ frames.
 
 ## Tests
 
-The tests in `render_passes/smaa.rs` run both shaders in the BESL VM.
+The tests in `render_passes/anti_aliasing/smaa.rs` run both shaders in the BESL VM.
 
 - `smaa_edge_besl_vm_rejects_constant_regions_and_keeps_dominant_edges` checks the edge threshold, the local contrast
-  adaptation, and the RG8 edge layout.
-- `smaa_edge_besl_vm_finds_hue_edges_of_equal_luma` checks that edge detection compares color.
+  adaptation, the RG8 edge layout, and that edge detection compares color.
 - `smaa_edge_besl_vm_lowers_the_threshold_only_at_depth_edges` checks predication, with and without `depth`, and that
   background pixels don't form a depth edge.
-- `smaa_fused_resolve_besl_vm_matches_across_tile_borders` checks that a tile's look-ahead weights match the ones the
-  next tile computes for itself.
 - `smaa_fused_resolve_besl_vm_resolves_transposed_rectangles_transposed` checks that a rectangle and its transpose
   resolve to transposed images, which fails when a corner pixel drops its west weights.

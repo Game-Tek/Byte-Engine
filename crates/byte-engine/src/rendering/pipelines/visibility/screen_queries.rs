@@ -3,7 +3,7 @@
 //!
 //! This module only tracks queries. The GPU reads happen in the sink's
 //! `ScreenQueryPass`, and the pipeline manager moves results between the two. The rules are specified under
-//! [Screen scene queries](/docs/reference/rendering#screen-scene-queries).
+//! [Screen scene queries](/docs/reference/rendering/visibility#screen-scene-queries).
 
 use std::collections::VecDeque;
 

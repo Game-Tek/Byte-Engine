@@ -99,7 +99,7 @@ fn warn_undrawn_material(layer: &ConcreteLayer, undrawn: impl Fn(&LayerKind) -> 
 	if matches!(layer.color, Color::Material(_)) && undrawn(&layer.kind) {
 		log::warn!(
 			"A UI layer paints with a material, but it isn't a container's fill, so it isn't drawn. The most likely cause is a material given to a stroke, a shadow, a curve, or a path. Paint those with a color or a gradient, and give the material to a container's fill layer. See {}.",
-			crate::online_docs_url("reference/bemx#ui-domain")
+			crate::online_docs_url("reference/assets/bemx#ui-domain")
 		);
 	}
 }
@@ -248,9 +248,54 @@ impl Properties<'_, Container> {
 	/// between. Containers start with it off. Children keep their own policy. Next, have the host call
 	/// [`crate::ui::Engine::move_focus`] for each direction pressed, and await
 	/// [`crate::ui::Context::focus_change`] to draw the focused state. See
-	/// [Directional moves](/docs/reference/gui#directional-moves).
+	/// [Directional moves](/docs/reference/gui/focus#directional-moves).
 	pub fn focusable(self, enabled: bool) -> Self {
 		self.target.focusable = enabled;
+		self
+	}
+
+	/// Selects whether a directional move past the last child of this container comes back at its first, and the
+	/// other way, such as a carousel or a menu that loops. It applies when the container's flow is a sequence, such as
+	/// a row or a column; containers start with it off. See [Sequences](/docs/reference/gui/focus#sequences).
+	pub fn focus_wraps(self, enabled: bool) -> Self {
+		self.target.focus_wraps = enabled;
+		self
+	}
+
+	/// Selects what this container is to a screen reader, such as [`crate::ui::Role::Button`] or
+	/// [`crate::ui::Role::List`]. `None`, the default, makes it a group, and leaves a container without a label, focus,
+	/// or scroll out of the tree. Give it a name with [`Self::label`]. See
+	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	pub fn role(self, role: impl Into<Option<crate::ui::Role>>) -> Self {
+		self.target.role = role.into();
+		self
+	}
+
+	/// Selects whether this container, a control that's on or off such as a switch or a tool button that stays
+	/// pressed, is on now, so a screen reader reads its state. `None`, the default, is a control that isn't either.
+	/// Change it with [`crate::ui::EvaluationContext::update_container`] as the state changes. See
+	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	pub fn toggled(self, toggled: impl Into<Option<bool>>) -> Self {
+		self.target.toggled = toggled.into();
+		self
+	}
+
+	/// Sets the name a screen reader reads for this container, such as a button's action or a list's title. An empty
+	/// label is none, which containers start with; a button without one takes its name from the text inside it. See
+	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	pub fn label(self, label: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+		let label = label.into();
+		self.target.label = (!label.is_empty()).then_some(label);
+		self
+	}
+
+	/// Sets what this container, a control that holds a setting such as a slider or a picker, is set to now, in the
+	/// words a screen reader reads, such as `High`. An empty value is none, which containers start with. Change it with
+	/// [`crate::ui::EvaluationContext::update_container`] as the setting changes. See
+	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	pub fn value(self, value: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+		let value = value.into();
+		self.target.value = (!value.is_empty()).then_some(value);
 		self
 	}
 
@@ -258,7 +303,7 @@ impl Properties<'_, Container> {
 	/// or a canvas that pans. Containers start with it off, so a press on a button stays a click however far the
 	/// pointer moves over it. Children keep their own policy. Next, await [`crate::ui::Events::Dragged`] for the
 	/// motion and [`crate::ui::Events::DragEnded`] for the end. See
-	/// [Press, click, and drag](/docs/reference/gui#press-click-and-drag).
+	/// [Press, click, and drag](/docs/reference/gui/interaction#press-click-and-drag).
 	pub fn draggable(self, enabled: bool) -> Self {
 		self.target.draggable = enabled;
 		self
@@ -313,10 +358,29 @@ impl Properties<'_, Container> {
 		self
 	}
 
+	/// Moves the children to where the flow places them with `spring`, such as list items that slide into a new order
+	/// or make room for a new item, instead of jumping there. `None` makes them jump again. Hits, focus moves, and
+	/// geometry reads use where the flow placed a child at once; only the drawing glides. See
+	/// [Placement motion](/docs/reference/gui/layout#placement-motion).
+	pub fn placement(self, spring: impl Into<Option<crate::ui::Spring>>) -> Self {
+		self.target.placement = spring.into();
+		self
+	}
+
+	/// Lets the player and components scroll the flow children along `scroll`'s axes, such as a list longer than its
+	/// panel: the wheel, a drag, and a fling move them, with momentum and an elastic edge. `None` keeps them in place
+	/// and forgets the position. A scroll makes the container hit testable. Next, follow the position with
+	/// [`Context::scroll_change`](crate::ui::Context::scroll_change). See
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
+	pub fn scroll(self, scroll: impl Into<Option<crate::ui::Scroll>>) -> Self {
+		self.target.scroll = scroll.into();
+		self
+	}
+
 	/// Makes centering flows line up `center` instead of the middle of the box: a point given as fractions of the
 	/// width and height from the top-left corner, such as the optical center of the icon the container holds. `None`
 	/// lines up the middle again. [`crate::ui::draw_vector`] sets it from a vector image's optical shift. See
-	/// [Visual center](/docs/reference/gui#visual-center).
+	/// [Visual center](/docs/reference/gui/layout#visual-center).
 	pub fn visual_center(self, center: impl Into<Option<[f32; 2]>>) -> Self {
 		self.target.visual_center = center.into().filter(|[x, y]| x.is_finite() && y.is_finite());
 		self

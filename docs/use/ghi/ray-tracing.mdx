@@ -1,0 +1,150 @@
+---
+title: Trace rays
+description: Build bottom-level and top-level acceleration structures from your triangles, create a ray tracing pipeline and its shader binding table, and launch rays in a frame.
+icon: Sparkles
+---
+
+Trace rays when a shader needs to know what a ray hits, such as for shadows,
+reflections, or global illumination. Rays find hits in a top-level structure,
+whose instances place bottom-level structures of triangles in the world. A ray
+generation shader launches over a grid, and each hit runs the closest-hit
+shader its record maps to.
+
+## Check for ray tracing
+
+Create the device with `Features::ray_tracing`, then check
+`Context::supports_ray_tracing`. It's `true` only when the GPU supports ray
+tracing too, which on Direct3D 12 means DirectX Raytracing (DXR) tier 1.1. Use a
+technique without rays when it's `false`.
+
+## Describe your triangles
+
+Each `TriangleGeometry` is indexed triangles read from buffers you already
+filled. Both buffers need the acceleration structure build use.
+
+```rust
+use ghi::{BufferStridedRange, DataTypes, resources::rt};
+
+let geometry = rt::TriangleGeometry {
+	// Three `f32` per vertex, 12 bytes apart.
+	positions: BufferStridedRange::new(positions.into(), 0, 12, vertex_count * 12),
+	indices: indices.into(),
+	index_format: DataTypes::U16,
+	triangle_count,
+};
+```
+
+Positions start at a multiple of 4 bytes, with a stride of at least 12 bytes in
+steps of 4. Indices are 16-bit or 32-bit, start at a multiple of their size, and
+each names a vertex of the position range. Every triangle is opaque.
+
+## Create the structures
+
+Create one bottom-level structure for each mesh, with one geometry for each of
+its primitives; the order numbers them from 0. Create a top-level structure for
+the most instances a frame places.
+
+```rust
+use ghi::ContextCreate as _;
+
+let chair = context.create_bottom_level_acceleration_structure(Some("Chair"), &[geometry]);
+let scene = context.create_top_level_acceleration_structure(Some("Scene"), 1024);
+```
+
+A structure stays available to every trace until you destroy it. Destroying it
+stops its handle at once, while frames recorded before still trace it.
+
+## Create the pipeline and its table
+
+Create a ray tracing pipeline from a ray generation shader and one or more hit
+groups, each one closest-hit shader, numbered from 0 in order. Then write a
+shader binding table: record *i* runs the hit group that entry *i* names.
+
+```rust
+use ghi::{ShaderParameter, ShaderTypes, resources::pipelines::ray_tracing};
+
+let pipeline = context.create_ray_tracing_pipeline(ray_tracing::Builder::new(
+	&[],
+	ShaderParameter::new(&ray_generation, ShaderTypes::RayGen),
+	&[ShaderParameter::new(&closest_hit, ShaderTypes::ClosestHit)],
+));
+let table = context.create_shader_binding_table(Some("Records"));
+context.write_shader_binding_table(table, pipeline, &[0]);
+```
+
+| Rule | Definition |
+| --- | --- |
+| Descriptor sets | The ray generation shader binds every set it declares. A closest-hit shader declares the first of those sets, in the same order, or fewer. |
+| Push constants | Shared by the ray generation shader and every closest-hit shader. |
+| Payload | Each closest-hit shader takes the payload the ray generation shader passes; nothing checks that their types agree. |
+| Calls | Only the ray generation shader runs hit groups. |
+| Invocations | Ray tracing shaders share no workgroup memory, don't synchronize with each other, and use no subgroup operations. |
+
+Writing the table again replaces its records for traces recorded after the
+write. Every record a hit reports must be below the table's record count.
+
+## Bind the top-level structure
+
+Write the top-level structure into the descriptor set the ray generation shader
+reads:
+
+```rust
+use ghi::{Context as _, DescriptorWrite, ResourceSlot};
+
+context.write(&[DescriptorWrite::acceleration_structure(set, ResourceSlot::new(0), scene)]);
+```
+
+## Build and trace in a frame
+
+In each frame:
+
+1. Build every new bottom-level structure once. The build takes effect when its
+   recording executes, and the structure then compacts itself within a few
+   frames, keeping its handle.
+2. Build this frame's copy of the top-level structure from the frame's instances.
+3. Bind the pipeline and its sets, and trace over the launch size.
+
+```rust
+use ghi::submission::command_buffer::{
+	BoundPipelineLayoutMode as _, BoundRayTracingPipelineMode as _, CommandBufferRecording as _,
+	CommonCommandBufferMode as _,
+};
+use utils::Extent;
+
+let instances = [rt::Instance {
+	transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 5.0]],
+	custom_index: 0,
+	mask: 0xFF,
+	hit_group_offset: 0,
+	bottom_level: chair,
+}];
+recording.build_bottom_level_acceleration_structures(&new_structures);
+recording.build_top_level_acceleration_structure(scene, &instances);
+let bound = recording.bind_ray_tracing_pipeline(pipeline);
+bound.bind_descriptor_sets(&[set]);
+bound.trace_rays(table, Extent::rectangle(width, height));
+```
+
+| Instance field | Definition |
+| --- | --- |
+| `transform` | Three rows of four floats that map object space to world space, applied to the object position extended with a fourth component of 1. |
+| `custom_index` | A value below 2^24 that hits on the instance report. |
+| `mask` | A ray hits the instance only when the ray's mask and this mask share a bit. |
+| `hit_group_offset` | A value below 2^24 that a hit adds to its geometry index to give its record. |
+| `bottom_level` | The structure the instance places. Record its build before the top-level build, in the same recording or an earlier one. |
+
+A ray reports the nearest triangle it hits within its interval, with its
+record, the instance's custom index, the geometry index, and the triangle's
+index in its geometry.
+
+A trace runs one invocation for each point of the launch size. A height or
+depth of 0 counts as 1, and a width of 0 runs none.
+
+## Rust API
+
+- [`rt` module](https://docs.rs/byte-engine-ghi/latest/ghi/resources/rt/index.html)
+- [`ContextCreate::create_bottom_level_acceleration_structure`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.ContextCreate.html#tymethod.create_bottom_level_acceleration_structure)
+- [`ray_tracing::Builder`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/pipelines/ray_tracing/struct.Builder.html)
+- [`ContextCreate::write_shader_binding_table`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.ContextCreate.html#tymethod.write_shader_binding_table)
+- [`CommandBufferRecording::build_top_level_acceleration_structure`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/command_buffer/trait.CommandBufferRecording.html#tymethod.build_top_level_acceleration_structure)
+- [`BoundRayTracingPipelineMode::trace_rays`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/command_buffer/trait.BoundRayTracingPipelineMode.html#tymethod.trace_rays)

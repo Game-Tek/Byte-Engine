@@ -1,5 +1,5 @@
 //! Accessibility: the player's preferences that change how the engine presents a game. See
-//! [Reduced motion](/docs/reference/gui#reduced-motion) and [Text scale](/docs/reference/gui#text-scale).
+//! [Reduced motion](/docs/reference/gui/animation#reduced-motion) and [Text scale](/docs/reference/gui#text-scale).
 //!
 //! The application keeps each preference under the `accessibility.` settings, follows the operating system's
 //! [`ghi::platform::window::Preferences`] where the player didn't choose, and hands the result to the systems it changes:

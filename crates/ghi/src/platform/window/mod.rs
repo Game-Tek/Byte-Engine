@@ -13,6 +13,7 @@ pub(crate) mod key_repeat;
 pub(crate) mod os;
 
 pub use self::app::{App, AppWaker};
+pub use accesskit;
 pub use self::dialog::{Button, Buttons, Dialog, DialogError, DialogId, DialogResult, FileFilter, MessageLevel};
 pub use self::os::Handles;
 
@@ -49,6 +50,21 @@ pub enum Event {
 	App(AppEvents),
 	/// The event targets one window. Input targets the window with focus.
 	Window { window: WindowId, event: Events },
+	/// Assistive technology, such as a screen reader, reached the window's accessibility tree. See
+	/// [Accessibility](/docs/use/ghi/screen-readers).
+	Accessibility { window: WindowId, event: AccessibilityEvents },
+}
+
+/// The `AccessibilityEvents` enum is what assistive technology asks of a window, so the application that owns the
+/// window's interface can answer it. Read it from [`Event::Accessibility`]; see
+/// [Accessibility](/docs/use/ghi/screen-readers).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccessibilityEvents {
+	/// Assistive technology started reading the window. Answer with a full tree through [`App::update_accessibility`],
+	/// then send each change after it.
+	Activated,
+	/// Assistive technology asked for an action, such as a click or a scroll, on a node of the window's tree.
+	Action(accesskit::ActionRequest),
 }
 
 /// An event that belongs to the application as a whole.
@@ -59,7 +75,7 @@ pub enum AppEvents {
 	/// A dialog from [`App::open_dialog`] sent a result. See [`DialogResult`] for the order results arrive in.
 	Dialog { id: DialogId, result: DialogResult },
 	/// The operating system's presentation preferences: once in the first poll, then after each change. See
-	/// [Presentation preferences](/docs/reference/ghi#presentation-preferences).
+	/// [Presentation preferences](/docs/use/ghi/preferences).
 	Preferences(Preferences),
 }
 
@@ -82,7 +98,7 @@ pub struct Preferences {
 /// The `KeyboardRepeat` struct carries the delay and interval the user set for held keys to repeat at, so an
 /// application can step through lists at the pace the rest of the desktop uses.
 ///
-/// Read it from [`Preferences::key_repeat`]. See [Presentation preferences](/docs/reference/ghi#presentation-preferences).
+/// Read it from [`Preferences::key_repeat`]. See [Presentation preferences](/docs/use/ghi/preferences).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardRepeat {
 	/// How long a key is held before it first repeats.
@@ -128,7 +144,7 @@ pub enum Events {
 	/// A keyboard key changed state, or a held key repeated.
 	///
 	/// `repeat` marks another press of a key that is still held, at the delay and rate the platform's keyboard settings
-	/// set; a repeat is always `pressed`. See [Key repeat](/docs/reference/input#key-repeat).
+	/// set; a repeat is always `pressed`. See [Key repeat](/docs/reference/input/actions#key-repeat).
 	Key {
 		seat: Seat,
 		pressed: bool,
@@ -166,6 +182,10 @@ pub enum Events {
 		time: u64,
 	},
 	/// A mouse wheel or touch surface scrolled, as `device` sees it.
+	///
+	/// Both axes are in points, the window's logical pixels, on every platform and device: a touch surface reports the
+	/// distance it moved, and a wheel the distance its notches or lines scroll; see [`notch_points`]. A positive `dy`
+	/// scrolls up, so content that follows it moves down.
 	Scroll {
 		seat: Seat,
 		device: PointingDevice,
@@ -174,6 +194,18 @@ pub enum Events {
 		/// The time at which the event occurred.
 		time: u64,
 	},
+}
+
+/// Points one line of wheel scrolling moves where a platform counts lines: Chromium's 100/3, so the Windows default of
+/// three lines a notch scrolls 100 points.
+pub const POINTS_PER_LINE: f32 = 100.0 / 3.0;
+/// Lines one wheel notch scrolls where the system sets no other count: the Windows default.
+pub const LINES_PER_NOTCH: f32 = 3.0;
+
+/// Returns the points `notches` of a wheel turn scroll at `lines` lines a notch, for a platform that reports a wheel by
+/// its notches, so a wheel and a touch surface report the same unit in [`Events::Scroll`].
+pub fn notch_points(notches: f32, lines: f32) -> f32 {
+	notches * lines * POINTS_PER_LINE
 }
 
 /// The `PointingDevice` enum tells apart the two views every platform reports of one mouse, so applications can use
@@ -237,4 +269,16 @@ pub enum Pointer {
 	ResizeColumn,
 	/// An up-down arrow, over an edge or splitter that resizes vertically.
 	ResizeRow,
+}
+
+#[cfg(test)]
+mod scroll_tests {
+	use super::*;
+
+	/// A notch at the Windows default of three lines scrolls Chromium's 100 points.
+	#[test]
+	fn a_default_notch_scrolls_100_points() {
+		assert!((notch_points(1.0, LINES_PER_NOTCH) - 100.0).abs() < 1e-4);
+		assert!((notch_points(-0.5, 6.0) + 100.0).abs() < 1e-4);
+	}
 }

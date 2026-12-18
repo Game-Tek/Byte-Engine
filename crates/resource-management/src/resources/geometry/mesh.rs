@@ -33,7 +33,7 @@ pub struct Primitive {
 	pub replaced_at: Option<f32>,
 	/// The radius a renderer measures the primitive by when it decides whether a shadow caster is too small to draw,
 	/// or `None` for the radius of [`Self::bounding_sphere`]. A primitive that repeats a mesh, as a level's
-	/// [cluster mesh](/docs/reference/levels#merged-placements) does, holds the radius of its largest copy, since its
+	/// [cluster mesh](/docs/reference/assets/levels#merged-placements) does, holds the radius of its largest copy, since its
 	/// sphere spans every copy.
 	pub caster_radius: Option<f32>,
 }

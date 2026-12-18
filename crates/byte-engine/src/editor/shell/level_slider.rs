@@ -33,7 +33,10 @@ pub(super) async fn level_slider(ctx: &mut EvaluationContext<Shell>, levels: usi
 		0 => "Auto".to_owned(),
 		index => (index - 1).to_string(),
 	};
-	let mut slider = kit::StepSlider::declare(ctx, "pill", count, label, chosen, |c| c.absolute_position(0.0, TOP)).await;
+	let mut slider = kit::StepSlider::declare(ctx, "pill", count, label, chosen, |c| {
+		c.absolute_position(0.0, TOP).label("Detail level")
+	})
+	.await;
 	// The slider's left edge as last drawn.
 	let mut drawn_left = None;
 	// The slider stands centered in the room the drawers leave, which follows the window and the drawers.

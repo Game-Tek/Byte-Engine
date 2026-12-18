@@ -1,0 +1,184 @@
+---
+title: Input
+description: Look up the device, trigger, seat, and pointer model that input starts from.
+icon: Gamepad2
+---
+
+Byte Engine records physical input as device-trigger values in one input
+collector. Input sinks resolve those values into actions such as `Move`,
+`Lookaround`, `RightHand`, `View`, or `Exit`, and your application listens for
+action events instead of checking raw keys and buttons. This page defines the
+devices and triggers that input comes from. The pages beside it define
+[actions](/docs/reference/input/actions),
+[value mapping](/docs/reference/input/value-mapping),
+[player bindings](/docs/reference/input/bindings), and
+[device outputs](/docs/reference/input/outputs). To declare actions, read their
+events, and give each consumer its own sink, follow
+[Respond to input](/docs/use/input).
+
+## Device classes
+
+A device class describes the input layout for a category of hardware.
+The standard setup registers classes such as `Pointer`, `Mouse`, `Keyboard`, and `Gamepad`.
+
+Each class has triggers:
+
+- `Pointer.Position`, `Pointer.Movement`, `Pointer.LeftButton`, `Pointer.Scroll`
+- `Mouse.Movement`, `Mouse.LeftButton`, `Mouse.Scroll`
+- `Keyboard.W`, `Keyboard.Space`, `Keyboard.Period`, `Keyboard.Backspace`, `Keyboard.Character`
+- `Gamepad.LeftStick`, `Gamepad.RightStick`, `Gamepad.X`, `Gamepad.RightTrigger`
+
+An open [XR display](/docs/reference/xr#devices) adds `Headset`, `LeftHand`,
+and `RightHand`, such as `Headset.Orientation` and `RightHand.Trigger`.
+
+Each device class declares its named inputs and the value type that each input
+produces.
+
+`Keyboard.LeftMeta` and `Keyboard.RightMeta` are the keys beside the space bar
+that the system keeps for its own shortcuts: Command on macOS, the Windows key
+on Windows, and Super on Linux. The system may take some combinations with
+them, such as Command and the space bar on macOS, before the application sees
+them.
+
+`Keyboard.LeftShortcut` and `Keyboard.RightShortcut` are the keys that start
+the platform's shortcuts: Command on macOS, and Control on Linux and Windows.
+They aren't keys of their own. Each press, repeat, and release of that physical
+key also reports as the matching shortcut input, right after it, so the press
+reaches both `Keyboard.LeftControl` and `Keyboard.LeftShortcut` on Linux. Bind
+shortcuts to them, so users on each platform press the key they use in other
+applications. Show them by the platform's name, Cmd on macOS and Ctrl
+elsewhere.
+
+A keyboard key names a physical position, not the character printed on it: the
+key right of Caps Lock is `Keyboard.A` on every layout, including those whose
+letters aren't Latin, and with any modifier held. The text a key types follows
+the layout and reaches `Keyboard.Character`.
+
+## Devices
+
+A device is a concrete instance of a class.
+One keyboard and two gamepads are three devices, even though the gamepads share one device class.
+
+The default graphics setup creates one pointer, one mouse, one keyboard, and one gamepad device after registering the standard classes.
+Custom integrations can register their own classes and create devices directly through `InputCollector`.
+
+### Device connections
+
+The application publishes a message when a device connects and when it
+disconnects, so an application can tell which hardware a player uses, such as
+to show the matching button glyphs.
+
+| Rule | Value |
+| --- | --- |
+| Connected | Published once per device: for the standard devices when the default setup creates them, and for each controller when it's detected. It carries the device, its class, and its properties. |
+| Disconnected | Published once when a detected controller goes away. It carries the device. The standard devices never disconnect. |
+
+A device's properties are name and value pairs. Names are open, so a new kind
+of device adds properties without changing the message. A device reports only
+the properties it knows.
+
+| Property | Value | Devices |
+| --- | --- | --- |
+| `family` | `Xbox`, `DualShock 4`, `DualSense`, or `Joystick` | Detected controllers |
+| `name` | The product name the hardware reports | Detected controllers that report one |
+| `vendor` | The USB vendor ID, as four lowercase hexadecimal digits, such as `045e` | Detected controllers |
+| `product` | The USB product ID, as four lowercase hexadecimal digits | Detected controllers |
+
+The default setup's own gamepad device has no properties: it stands for every
+controller before one connects.
+
+## Seats
+
+A seat identifies the player or user context associated with input.
+
+Seats let the same type of physical input belong to different users.
+Input state is stored by seat, device, and trigger, so local multiplayer, split-screen, remote control, or editor/game focus can be represented without changing the action model.
+
+## Triggers
+
+A trigger is a named value on a device class.
+It can be boolean, float, unicode, vector, circle, sphere, quaternion, color, or another supported input value type.
+
+## Vector values
+
+Each vector type has a bounded variant for values that can't leave the unit
+circle or sphere, such as a gamepad stick. A bounded value says that its length
+never exceeds 1, so code that reads it needs no clamp of its own.
+
+| Type | Components | Length | Example |
+| --- | --- | --- | --- |
+| Vector2 | `x`, `y` | Any | `Pointer.Position`, `Mouse.Movement` |
+| Circle | `x`, `y` | At most 1 | `Gamepad.LeftStick`, `Gamepad.RightStick` |
+| Vector3 | `x`, `y`, `z` | Any | `Headset.Position` |
+| Sphere | `x`, `y`, `z` | At most 1 | A 3D direction or a bounded 3D control |
+
+A Circle or Sphere made from components whose length exceeds 1 is scaled along
+its own direction to length 1. A shorter one keeps its components.
+
+Window events are translated into trigger records.
+For example, a key press becomes a boolean value for `Keyboard.W`, mouse motion becomes a `Vector2` value for `Mouse.Movement`, and typed text becomes a unicode value for `Keyboard.Character`. Only text a key types reaches `Keyboard.Character`: control characters, such as those Enter and Backspace type, and the private-use characters a platform reports for keys that type no text, such as the arrows and function keys on macOS, don't. On macOS and Linux, a key pressed while Control or `Keyboard.LeftMeta` or `Keyboard.RightMeta` is held types nothing, so shortcuts don't type. A dead key types nothing on its own and joins the next key into one character, such as `´` then `e` into `é`. One physical event can become records on more than one device: a mouse click becomes both `Pointer.LeftButton` and `Mouse.LeftButton`.
+
+The collector queues records until the sinks pull them. When the tick ends, it
+keeps the latest value for each seat, device, and trigger.
+
+## Pointer and mouse
+
+The `Pointer` and `Mouse` classes report the same mouse two ways. `Pointer`
+reports the system cursor, as the platform moves it with pointer acceleration;
+bind it for interfaces and anything the cursor points at. `Mouse` reports the
+physical mouse before pointer acceleration; bind it for camera control and
+aiming.
+
+| Trigger | Value |
+| --- | --- |
+| `Pointer.Position` | Where the cursor is: the window's left and bottom edges at `-1`, its center at `0`, and its right and top edges at `1`. Positions outside the window extend past these values. |
+| `Pointer.Movement` | How far the cursor moved since the previous record, after pointer acceleration. |
+| `Mouse.Movement` | How far the mouse moved since the previous record, before pointer acceleration. |
+| `LeftButton`, `RightButton`, `MiddleButton` | Whether the button is held. Both classes report every press and release. |
+| `Scroll` | How far the content scrolls since the previous record, in points, on every platform and device. A positive value scrolls up. See [Scroll distance](#scroll-distance). |
+
+Both movements are `Vector2` values: `x` grows to the right and `y` grows
+upward. Each record is one movement, and a tick can hold many. The size of a
+movement doesn't depend on the window's size.
+
+| Platform | `Pointer` source and units | `Mouse` source and units |
+| --- | --- | --- |
+| macOS | AppKit events; movement in points | Game Controller mouse input; movement in mouse counts. While no Game Controller mouse is connected, AppKit events, as `Pointer` reports them. Scroll always comes from AppKit. |
+| Windows | Window messages; movement in pixels | Raw input; movement in mouse counts |
+| Linux (Wayland) | Pointer events; movement in relative-pointer units | Pointer events; movement in unaccelerated relative-pointer units; scroll as `Pointer` reports it |
+
+### Scroll distance
+
+A touch surface and a wheel report scroll in the same unit, so one binding
+treats both alike. The distances a wheel scrolls are Chromium's.
+
+| Device | Points per record |
+| --- | --- |
+| Touch surface, and a macOS mouse with precise deltas | The distance it moved. |
+| macOS wheel without precise deltas | 40 a line AppKit reports. |
+| Windows wheel | 100/3 a line, at the lines a notch the system sets, so 100 a notch by default. A setting that scrolls a page a notch counts as 3 lines. |
+| Wayland wheel | 100 a notch: 3 lines of 100/3, the Windows default. |
+
+## Cursor capture
+
+A window with cursor capture holds the cursor while it's captured, so the
+mouse can move without end, and `Mouse.Movement` keeps reporting motion. A
+window gets cursor capture when it's created, or later through a
+[feature change](/docs/reference/rendering#windows).
+
+| Rule | Value |
+| --- | --- |
+| Engages | While the window has focus and no mouse button is held. On Wayland, the pointer must also be over the window. |
+| While captured | The cursor is hidden and held at the window's center. `Pointer.Position` isn't recorded. `Pointer.Movement` keeps reporting motion on macOS and Wayland, and isn't recorded on Windows. |
+| Releases | When the window loses focus, is minimized, or closes, or when a feature change removes its cursor capture. The cursor shows again at the window's center. |
+| One at a time | At most one window holds the cursor. |
+| Background windows | A window that runs unattended never captures the cursor. |
+
+## Rust API
+
+- [`input` module](/docs/api/latest/byte_engine/input)
+- [`InputCollector`](/docs/api/latest/byte_engine/input/InputCollector)
+- [`InputSink`](/docs/api/latest/byte_engine/input/InputSink)
+- [`Action`](/docs/api/latest/byte_engine/input)
+- [`ActionEvent`](/docs/api/latest/byte_engine/input/ActionEvent)
+- [`process_default_window_input`](/docs/api/latest/byte_engine/application/graphics#fn.process_default_window_input)

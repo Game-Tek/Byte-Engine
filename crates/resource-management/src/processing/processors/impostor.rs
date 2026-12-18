@@ -1,7 +1,7 @@
 //! Octahedral impostors: the settings a model asks for, the mapping between view directions and atlas frames, and the
 //! proxy box an impostor primitive draws with.
 //!
-//! The [impostors reference](/docs/reference/impostors) specifies every formula here. The bake and the runtime frame
+//! The [impostors reference](/docs/reference/rendering/impostors) specifies every formula here. The bake and the runtime frame
 //! blend both follow these functions, so a frame is drawn from the direction it was baked from.
 
 use math::{Point, Vector};
@@ -149,7 +149,7 @@ fn sign(value: f32) -> f32 {
 }
 
 /// Maps octahedral coordinates in `[0, 1]²` to a unit direction in mesh space, with +Y up, as the
-/// [impostors reference](/docs/reference/impostors) specifies. Hemi-octahedral coordinates cover only the upper hemisphere.
+/// [impostors reference](/docs/reference/rendering/impostors) specifies. Hemi-octahedral coordinates cover only the upper hemisphere.
 pub fn decode(projection: ImpostorProjection, coordinates: [f32; 2]) -> [f32; 3] {
 	let e = [coordinates[0] * 2.0 - 1.0, coordinates[1] * 2.0 - 1.0];
 	let direction = match projection {

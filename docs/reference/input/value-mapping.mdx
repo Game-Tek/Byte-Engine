@@ -1,0 +1,161 @@
+---
+title: Value mapping
+description: Look up how a binding converts a trigger value into an action value, with dead zones, response curves, inversion, actuation, angular fields, and toggles.
+icon: RulerPen
+---
+
+A binding maps its trigger's value into its [action's](/docs/reference/input/actions)
+output type. Byte Engine doesn't support a general cast between every input
+value type. The following table lists the conversions that action bindings
+support:
+
+| Trigger value | Supported action values | Conversion |
+| --- | --- | --- |
+| Boolean | Boolean, Float, Vector2, Circle, Vector3, Sphere | A Boolean value passes through unchanged. For a Float action, the binding supplies the scalar value used while the trigger is active. For a Vector2 or Circle action, Byte Engine adds the mapped Vector2 or Circle direction from each active Boolean binding, then normalizes the result. For a Vector3 or Sphere action, it does the same with Vector3 or Sphere directions. |
+| Unicode | Unicode | The character passes through unchanged. |
+| Float | Boolean, Float | A Boolean action presses and releases at the binding's [actuation](#actuation) points. A Float value passes through unchanged. |
+| Integer | None | Action bindings don't convert integer trigger values. |
+| Vector2 or Circle | Boolean, Vector2, Circle, Vector3, Sphere | A Boolean action presses and releases inside the binding's [angular field](#angular-fields); without a field, the binding doesn't convert. The components pass through unchanged otherwise. A Vector3 or Sphere action can use `Function::Sphere` to map the two components to a 3D direction and apply the binding's mapped Vector3 transformation. |
+| Vector3 or Sphere | Vector2, Circle, Vector3, Sphere | Converting to Vector2 or Circle keeps `x` and `y` and drops `z`. The components pass through unchanged otherwise. |
+| Quaternion | Quaternion | A Quaternion value passes through unchanged. Dead zones, response curves, and inversion don't apply to it. |
+| RGBA | None | Action bindings don't convert color trigger values. |
+
+A Circle or Sphere action then bounds the result as a [vector value](/docs/reference/input#vector-values)
+does, so a Vector2 trigger at `(1, 1)` reaches a Circle action at length 1.
+
+These rules apply when a sink resolves device triggers through action
+bindings. An `ActionEvent` published directly, for example by the inspector,
+must carry a value whose type already matches the action type.
+
+For movement, boolean key triggers can map to direction vectors.
+When multiple movement keys are active, the input resolver combines the active mappings and normalizes the result.
+This is why diagonal keyboard movement can be represented as one stable movement vector instead of separate key checks.
+
+For lookaround, `Function::Sphere` can map a 2D input into a 3D direction.
+Your application receives a direction-like action value without needing to know
+whether it came from mouse position or a stick.
+
+## Dead zones
+
+A dead zone keeps a resting stick or trigger from moving anything, and lets a
+worn one still reach its full value. It applies to a binding's Float,
+Vector2, and Circle source values, before they convert to the action's type, so an analog
+trigger bound to a Boolean action also stays `false` inside it. It's the
+scaled radial dead zone: a stick keeps its direction, and a Float keeps its
+sign.
+
+| Term | Definition |
+| --- | --- |
+| Magnitude m | A Float's absolute value, or a Vector2's or Circle's length. |
+| Inner | The magnitude at and below which the value is zero. From 0, inclusive, to 1. |
+| Outer | The magnitude at and above which the value has magnitude 1. Above the inner bound, up to 1. |
+| Result | Zero when m is at most the inner bound. Otherwise the value times min((m − inner) / (outer − inner), 1) / m. |
+
+| Rule | Value |
+| --- | --- |
+| Binding | A binding's own dead zone applies when it sets one. Inner 0 and outer 1 leave its values unchanged. |
+| Device class | A binding without its own dead zone takes its source's device class dead zone for the value's kind: one for Float values, such as triggers, and one for Vector2 and Circle values, such as sticks. Each is none unless the application sets it. |
+| Gamepad | Sticks take a dead zone from 0.15 to 1, and triggers none, so a resting stick reads zero and a trigger keeps its whole travel for [actuation](#actuation). The `input.gamepad.stick-dead-zone.` and `input.gamepad.trigger-dead-zone.` [runtime settings](#parameters) change them. |
+| Other values | Boolean, Vector3, Sphere, and every other value pass through unchanged. |
+
+## Response curves
+
+A response curve bends how a stick or trigger answers between rest and full,
+such as for finer aim near the center. It applies to the same values as a
+[dead zone](#dead-zones), after it: a stick keeps its direction, and a Float
+keeps its sign.
+
+| Term | Definition |
+| --- | --- |
+| Exponent e | A number above 0. Above 1 is finer near rest, below 1 is quicker off rest, and 1 is a straight line. |
+| Result | The value times m<sup>e</sup> / m, where m is its magnitude after the dead zone. Zero stays zero. |
+
+| Rule | Value |
+| --- | --- |
+| Binding | A binding's own exponent applies when it sets one. |
+| Device class | A binding without its own exponent takes its source's device class exponent, which is 1 unless the application sets one. The `input.gamepad.response-curve` [runtime setting](#parameters) sets the gamepad's. |
+
+## Axis inversion
+
+A binding can invert its value's axes, such as a look stick's vertical axis for
+a player who expects pushing up to look down. It applies to the same values as
+a dead zone, after the response curve. Inversion belongs to a binding alone:
+there's no device class inversion, since inverting every stick would invert
+movement too.
+
+| Axis | Inverted |
+| --- | --- |
+| x | A Float's value, or a Vector2's or Circle's `x`, changes sign. |
+| y | A Vector2's or Circle's `y` changes sign. A Float has no `y`. |
+
+## Actuation
+
+Actuation turns an analog trigger into one press per pull, for a Float bound to
+a Boolean action, such as a gamepad's right trigger that fires. It reads the
+Float's magnitude after the [dead zone](#dead-zones) and the
+[response curve](#response-curves).
+
+| Term | Definition |
+| --- | --- |
+| Press point | The magnitude at and above which a released action becomes `true`. Above the release point, up to 1. |
+| Release point | The magnitude at and below which a pressed action becomes `false`. From 0, inclusive, up to the press point. |
+| Between the points | The action keeps its value, so a trigger held near one point doesn't press and release over and over. |
+
+| Rule | Value |
+| --- | --- |
+| Binding | A binding's own actuation applies when it sets one. |
+| Device class | A binding without its own actuation takes its source's device class actuation. The `input.gamepad.actuation.press` and `input.gamepad.actuation.release` [runtime settings](#parameters) set the gamepad's. |
+| Default | Press at 0.55 and release at 0.45, when neither the binding nor the device class sets one. |
+| Edges only | A Boolean action publishes a value only when it changes for that seat and device. Holding a trigger, or moving it while held, publishes nothing more; the action presses again only after it releases. Each record of a [transient](/docs/reference/input#triggers) trigger still publishes, since every one is a press of its own. Toggles switch on every press. |
+| Other values | Boolean sources keep their value. Actuation doesn't apply to Float actions. |
+
+## Angular fields
+
+An angular field turns a stick, or any Vector2 or Circle source, into a
+Boolean action that holds while the stick points one way, such as up in a
+menu. Bind four fields to four actions to make a stick a D-pad, or eight for
+eight ways. Fields belong to bindings, so they can overlap or leave gaps.
+
+| Term | Definition |
+| --- | --- |
+| Angle | The direction of the value after the [dead zone](#dead-zones), the [response curve](#response-curves), and [inversion](#axis-inversion), in degrees counter-clockwise from the positive `x` axis, with `y` growing upward: 0 is right, 90 up, 180 left, and 270 down. |
+| Center | The angle the field points at. Any number of degrees; it wraps to one turn. |
+| Half-width | How far the field reaches on either side of its center. Above 0, up to 180. 45 makes four fields that tile the circle. |
+| Margin | How far inside its half-width a released field needs the value before it presses. From 0, inclusive, up to less than the half-width. Default 0. |
+| Angular distance | The smaller of the two angles between the value's angle and the center, from 0 to 180. |
+| Magnitude | The value's length after the dead zone, the response curve, and inversion. |
+
+| Rule | Value |
+| --- | --- |
+| Press | A released action becomes `true` when the magnitude is at or above the binding's [actuation](#actuation) press point and the angular distance is less than the half-width minus the margin, or that difference is 180. A value exactly on the border between two fields of half-width 45 presses neither. |
+| Release | A pressed action becomes `false` when the magnitude is at or below the actuation release point, or the angular distance is greater than the half-width. |
+| Otherwise | The action keeps its value, as between the actuation points. |
+| Edges only | As with [actuation](#actuation), the action publishes a value only when it changes for that seat and device. |
+| Default margin | 0, so four fields of half-width 45 pick the stick's dominant axis, as Unity's UI input module turns a move vector into one direction. Give a margin to keep a stick held near a border from switching fields back and forth: a field it left presses again only once the stick turns the margin back into it. Since fields that tile the circle meet at their half-widths, a margin never presses two of them at once. |
+
+## Toggles
+
+A toggle binding turns an action on with one press and off with the next, for
+a player who can't hold a button down.
+
+| Rule | Value |
+| --- | --- |
+| Button | The binding's `triggered_by` button, or without one its own source, which must then be a Boolean trigger. |
+| Press | An action holding its default value takes the value the press gives, as a press binding samples it. An action holding any other value returns to its default value. |
+| Release | Changes nothing. |
+| Holding | The action holds the toggled value for its seat and device as a held key does, so its tick policy repeats it. |
+| Cancel | Ending a seat's or a device's held input, such as when the window loses focus, returns a toggled action to its default value. |
+
+## Parameters
+
+Changeable while the application runs; see [runtime settings](#parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `input.gamepad.stick-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.stick-dead-zone.outer` | 0.15 | The inner bound of the gamepad sticks' [dead zone](#dead-zones), for every stick binding without its own. |
+| `input.gamepad.stick-dead-zone.outer` | Number above `input.gamepad.stick-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad sticks' dead zone. |
+| `input.gamepad.trigger-dead-zone.inner` | Number from 0 up to, not including, `input.gamepad.trigger-dead-zone.outer` | 0 | The inner bound of the gamepad triggers' dead zone, for every trigger binding without its own. |
+| `input.gamepad.trigger-dead-zone.outer` | Number above `input.gamepad.trigger-dead-zone.inner`, at most 1 | 1 | The outer bound of the gamepad triggers' dead zone. |
+| `input.gamepad.response-curve` | Number above 0 | 1 | The exponent of the gamepad's [response curve](#response-curves), for every gamepad binding without its own. |
+| `input.gamepad.actuation.press` | Number above `input.gamepad.actuation.release`, at most 1 | 0.55 | The magnitude at which a gamepad trigger presses a Boolean action; see [Actuation](#actuation). It applies to every gamepad binding without its own. |
+| `input.gamepad.actuation.release` | Number from 0 up to, not including, `input.gamepad.actuation.press` | 0.45 | The magnitude at which a pressed gamepad trigger releases its Boolean action. |

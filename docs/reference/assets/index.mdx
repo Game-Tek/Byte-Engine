@@ -1,0 +1,1059 @@
+---
+title: Asset types
+description: Look up the source formats Byte Engine bakes, how asset IDs and fragments name them, and the fields of each hand-written format.
+icon: Boxes
+---
+
+An asset is a source file that Byte Engine bakes into one or more resources.
+This page lists the formats the standard setup accepts, how their IDs and
+fragments are written, and the fields of the formats you write by hand. To
+write those files, follow [Author assets](/docs/use/resources/author). To add a
+format or change a handler, read
+[Asset processing](/docs/develop/resource-management/assets).
+
+## Asset IDs
+
+Asset IDs are written as resource-style paths.
+Asset IDs are case-sensitive on every platform: each directory and file name in an ID must match the file's spelling
+exactly. On a case-insensitive file system, such as the default ones on macOS and Windows, an ID that differs from a
+file only in case still names no file, so it fails to read and counts as missing.
+The file extension is part of the ID when selecting an asset handler, and a fragment can identify a sub-asset when a container format exposes many resources.
+For example, a glTF asset can produce mesh, skeleton, animation, material, image, and generated shader resources.
+An ID can start with a [mount](#mounts) name and a colon, such as `app:config.json`, to name a file outside the
+asset directory.
+
+## Mounts
+
+A mount names a directory that asset IDs can read from besides the asset
+directory. An ID that starts with a mount name followed by `:` names the file at
+the rest of the ID below that mount's directory. Any other ID names a file below
+the asset directory, which `assets.path` sets.
+
+| Rule | Effect |
+| --- | --- |
+| Name | A mount name is one or more ASCII letters, digits, `-`, or `_`, and is case-sensitive. The text before the first `:` of an ID is a mount name only when it's such a name and the `:` isn't followed by `//`, so `https://example.com/a.png` names no mount. |
+| Asset directory | The asset directory has no mount name. An ID that starts with `assets:` names a mount called `assets`, which the engine doesn't define, so it fails to read. |
+| Unknown mount | An ID that names a mount no one defined fails to read, and the source counts as missing. |
+| Escape | A path that leaves the mount's directory, such as one with a `..` part, fails to read. |
+| Relative paths | A path that a container asset references, such as a glTF buffer or a BESL include, resolves against the container's directory in the container's mount. A referenced path that names a mount itself is used as written. |
+| Sidecars | The [sidecars](#sidecars) and `.bead` directory defaults of a source come from its own mount, from the mount's directory down to the source's directory. |
+| Exclusion | An [excluded asset](#excluded-assets) pattern matches the whole ID, mount name included. A pattern without a mount name, such as `textures/*`, matches only IDs in the asset directory. |
+| Freshness | A bake that reads a file in a mount records it as a `source` input like any other file, so changing the file makes the resource [stale](/docs/reference/resource-management#freshness). |
+
+These mounts are defined:
+
+| Mount | Directory | Discovered | Watched |
+| --- | --- | --- | --- |
+| `app` | The application directory: the Cargo package directory in a debug build, otherwise the executable's directory. For BELD, its package directory. | No | Its own files, not its subdirectories |
+| A name under `assets.mounts` | The `path` of that entry. See [Parameters](#parameters). | When the entry's `discover` is `true` | Everything below it when discovered, otherwise its own files |
+
+A discovered mount takes part in a full bake and in source listings, as the
+asset directory does, and its files keep their mount name in their IDs. A mount
+that isn't discovered is read only when a bake asks for one of its files, so
+the project's `config.json` is `app:config.json` without the rest of the
+application directory being baked. A debug build bakes again what read a
+watched file when that file changes.
+
+## Excluded assets
+
+The `assets.exclude` [parameter](#parameters)
+is an array of glob patterns. An asset whose ID matches a pattern is never
+baked, by BELD or by a development build of the application.
+
+| Rule | Effect |
+| --- | --- |
+| Match | A pattern matches the whole ID requested for a bake, ignoring case: `*` matches any run of characters, including `/` and `#`, and `?` matches one character. A source file's ID is its path below the source directory, so `textures/wip/*` matches every file under `textures/wip`. |
+| Discovery | A full bake skips every discovered asset that matches. An asset that also matches a [root](/docs/api/beld#roots) pattern stops the bake before anything bakes. |
+| Requested ID | A bake request for a matching ID fails with an error that names the asset as excluded, whether BELD, an application, or another asset made it, and even when the store already has a resource for the ID. |
+| Dependency | An asset that needs an excluded asset fails to bake, with the same error for the excluded asset. |
+| Stored resources | Excluding an asset doesn't remove a resource baked before. A release build, which never bakes, still loads it. |
+| No patterns | Without `assets.exclude`, or with an empty array, nothing is excluded. |
+
+## Post-processes
+
+A post-process derives extra data for one class of resource, such as
+`Animation`, after any handler bakes it and before the store writes it. The
+application installs post-processes in its baking configuration, so a debug run
+and a BELD bake apply the same ones. The engine installs none by default.
+
+| Rule | Behavior |
+| --- | --- |
+| Scope | A post-process sees every resource of its class that a bake stores: the requested resource, the other resources the bake stores, such as a model's `#skeleton`, and every part of a container. Whichever source format the resource comes from, it applies the same way. |
+| Order | The post-processes of a class run in the order they were installed. Each sees what the ones before it changed. |
+| Metadata | A post-process changes the resource's metadata, never its binary payload. |
+| Failure | A post-process that fails fails the bake, and the resource isn't stored. |
+| Freshness | Every resource records the post-processes of its class as an input. Installing, removing, or reconfiguring a post-process of a class makes every resource of that class stale. |
+
+## Source formats
+
+The standard graphics setup bakes these formats:
+
+- PNG, JPEG, and EXR images
+- `.environment.bead` environment maps
+- `.motion.bead` motion databases of skeletal animation clips
+- glTF and GLB meshes, embedded images, skeletons, and skeletal animation clips
+- FBX meshes, skeletons, and skeletal animation clips
+- `.bema` materials and variants
+- `.bemx` material graphs, which `.bema` materials name
+- `.pipeline` GPU pipeline descriptions
+- `.fusion` lists of pixel step pipelines that bake into one fused pipeline
+- `.flipbook` image sequences with a playback rate
+- PNG and JPEG [spritesheets](#spritesheets), which bake into flipbooks
+- `.mov` and `.mp4` videos, which bake into [flipbooks](#video-files)
+- `.particles` [GPU particle systems](/docs/reference/assets/particles), which bake into generated shaders and pipelines
+- `.terrain.bead` [terrains](/docs/reference/assets/terrain), which bake a height map into a tree of node meshes
+- LUT assets
+- TrueType and OpenType fonts
+- [Vector images](/docs/reference/assets/svg)
+- WAV and OGG audio
+- standalone `.besl` shaders with `.besl.bead` stage metadata
+
+## JSON5
+
+Byte Engine expects JSON5 wherever an asset format or sidecar uses JSON. Write
+comments and trailing commas in `.bead`, `.bema`, `.bemx`, and JSON glTF asset files.
+JSON5 also supports unquoted object keys, single-quoted strings, and other
+authoring conveniences.
+
+Use ordinary JSON when you need compatibility with a tool that doesn't support
+JSON5. Otherwise, use comments to explain non-obvious asset settings and keep
+trailing commas so later edits produce smaller diffs. Read the
+[JSON5 specification](https://spec.json5.org/) for the complete syntax.
+
+## Flipbooks
+
+A flipbook is a sequence of frames played at a fixed rate. It bakes from a
+`.flipbook` image list, a spritesheet image, or a video file. Every source produces a
+`Flipbook` resource that holds the frame rate, the frame count, and one layered
+image, `<ID>#frames`, with one layer per frame in playback order.
+
+### Image lists
+
+A `.flipbook` file is a JSON5 object with these fields:
+
+| Field | Value |
+| --- | --- |
+| `frames_per_second` | The playback rate, above 0. |
+| `images` | The image asset IDs, in playback order. At least one. |
+
+Every listed image must be a PNG or JPEG file with the same width and height,
+or the flipbook fails to bake. The frames keep their size and are stored like
+[video frames](#video-files): premultiplied, in `BC7SRGB`, with a full mip chain.
+The images' own sidecars don't apply.
+
+### Spritesheets
+
+A spritesheet is one PNG or JPEG image that holds every frame as a cell of a
+grid. An image whose [sidecar](#sidecars) has a `spritesheet` key bakes as a
+flipbook instead of an image, so its bare ID names the `Flipbook` and its
+frames are `<ID>#frames`. The key holds these settings:
+
+| Setting | Value | Default |
+| --- | --- | --- |
+| `columns` | The number of cells across the image, at least 1. | Required |
+| `rows` | The number of cells down the image, at least 1. | Required |
+| `frames_per_second` | The playback rate, above 0. | Required |
+| `count` | The number of frames to keep, from 1 to `columns × rows`, for a sheet whose last row isn't full. | `columns × rows` |
+
+Unknown keys fail the bake. The image's width must divide evenly by `columns`
+and its height by `rows`, or the bake fails; each cell is one frame of that
+size. Frames are read left to right, then top to bottom, so frame `i` is the
+cell in column `i mod columns` of row `i / columns`, counted from the top-left
+cell. The frames keep their size and are stored like [video
+frames](#video-files): premultiplied, in `BC7SRGB`, with a full mip chain. The
+sidecar's `image` key doesn't apply.
+
+### Video files
+
+A `.mov` or `.mp4` file bakes as a flipbook. The codecs it can use depend on the
+platform that bakes it:
+
+| Platform | Codecs | Alpha |
+| --- | --- | --- |
+| Every platform | PNG | Kept |
+| macOS | ProRes 4444, ProRes 422, High Efficiency Video Coding (HEVC), H.264 | ProRes 4444 and HEVC with alpha keep it |
+| Windows | H.264, HEVC | Never kept; every frame is opaque |
+
+A PNG video stores each frame as a whole PNG image, which the engine decodes
+itself, losslessly. Other codecs decode with the baking platform's media
+framework, so Linux bakes only PNG videos.
+
+A video whose codec the baking platform can't decode fails to bake with an error
+that names the codec. The first video track is used; audio and other tracks are
+ignored. The `flipbook` key of the video's [sidecar](#sidecars) holds these
+settings:
+
+| Setting | Value | Default |
+| --- | --- | --- |
+| `start` | The first frame to keep, counted from 0. | 0 |
+| `end` | The frame after the last frame to keep. Past the last frame, it means the last frame. | The whole clip |
+| `frames_per_second` | The rate to resample the kept frames to, above 0. Output frame `i` is the source frame at time `i / frames_per_second` from `start`, the nearest one at or before that time. | The video's nominal rate, rounded to the nearest whole frame |
+| `max_extent` | The largest width and height of a frame, in pixels, from 4 to 4096. | 512 |
+
+Unknown keys fail the bake. A range that keeps no frame fails the bake.
+
+Every frame is scaled down, keeping its aspect ratio, until neither side is
+larger than `max_extent`, then each side is rounded up to a multiple of 4.
+Frames are never scaled up. Color is stored with its alpha premultiplied, in
+`BC7SRGB` with a full mip chain.
+
+Frame colors are read as the file encodes them and stored as sRGB. Rec. 709
+shares sRGB's primaries, so a video tagged Rec. 709 or sRGB keeps its colors. A
+video tagged with another color space, or with none, can shift saturated
+colors.
+
+## Detail levels
+
+Mesh processing simplifies every rigid primitive into coarser detail levels,
+each with about half the triangles of the one before, until a level stops
+getting smaller, fits in about two meshlets, or reaches the level limit. Every
+level uses the primitive's own vertices. Each level records an error: the
+estimated largest distance, in model units, between it and full detail. The
+renderer draws the coarsest level whose error covers at most a pixel, and
+keeps only the levels that some instance needs; the
+[detail level rules](/docs/reference/rendering/visibility#detail-levels) define
+which. Skinned primitives keep full detail only.
+
+A level holds at most 4,096 meshlets of 64 vertices and 124 triangles. A primitive that needs more for any level fails to bake. That happens when its triangles share few vertices, so each meshlet runs out of vertices first.
+
+A model's BEAD file tunes its levels with a `lods` object:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false` keeps full detail only. |
+| `max_levels` | `8` | Levels per primitive, counting full detail, from 1 to 8. |
+| `max_error` | `0.25` | The largest error of a level, as a fraction of the primitive's largest extent. |
+| `lock_borders` | `false` | `true` keeps open borders in place. |
+| `preserve_area` | The material's | `true` scales the pieces of each coarser level back to their full-detail area; `false` doesn't. Left out, primitives whose material has the `Mask` alpha mode preserve area and the others don't; see [Preserved area](#preserved-area). |
+| `authored` | None | A pattern that names the files holding an FBX model's own coarser levels; see [Authored detail levels](#authored-detail-levels). glTF and GLB models that set it fail to bake. |
+
+Every key is optional. Set `lock_borders` to `true` when a model's primitives meet along a border, as when one surface is split by material, and gaps show between them at a distance. Each primitive is simplified on its own, so neighbors at different levels can otherwise pull apart by up to the sum of their errors. Locked borders simplify less.
+
+### Preserved area
+
+Simplification collapses the edges of small pieces inward, so a leaf card loses
+area at every coarser level and foliage thins out with distance. A primitive
+that preserves area keeps each piece's area in the levels the bake generates
+instead. [Authored levels](#authored-detail-levels) keep the positions they're
+modeled with.
+
+| Rule | Value |
+| --- | --- |
+| Piece | A set of triangles connected through shared corners. Corners at the same position count as shared, so seams in UVs or normals don't split a piece. |
+| Area | The sum of a piece's triangle areas in one level. |
+| Kept area | A piece's area in the finest level that has triangles of it: full detail for every piece the model has, and the authored level for a piece that first appears in an [authored level](#authored-detail-levels). |
+| Generated level | A coarser level the bake simplifies: every coarser level of a model without authored levels, and the gap levels and coarser levels of one with them. |
+| Scale | At each generated level, every piece that still has triangles is scaled about the area-weighted center of its triangles in that level by the square root of its kept area over its area in that level, clamped from 1 to 1.5. A piece the simplifier removed stays removed. |
+| Positions | Each generated level stores the positions of its own vertices, as the [resource store](/docs/reference/resource-store#resource-classes) defines. Normals, UVs, and every other vertex attribute stay those of full detail, since uniform scaling doesn't change them. |
+| Error | Each generated level's error grows by the farthest any of its vertices moved, and still never decreases from one level to the next. |
+| Skinned primitives | Have no coarser levels, so they never preserve area. |
+
+### Authored detail levels
+
+An FBX model can use coarser levels modeled by hand, stored in files next to it, such as `fern_LOD1.fbx` and
+`fern_LOD2.fbx` for `fern_LOD0.fbx`. Its `lods.authored` pattern names them, so one directory `.bead` file covers
+every model below it.
+
+| Rule | Value |
+| --- | --- |
+| Pattern | Text with placeholders, such as `{name}_LOD{level}`. `{level}` is a decimal number and appears exactly once. Every other placeholder, `{` and a name of letters, digits, and underscores, then `}`, matches any text that isn't empty. Two placeholders can't touch. |
+| Match | The pattern must match the model's file name without its extension. A model whose name doesn't match has no authored levels. |
+| Level files | The model's directory and extension, with the pattern's placeholders as the model's name filled them and each of the `max_levels` − 1 level numbers above the model's. A number keeps the model's zero padding, so `LOD01` is followed by `LOD02`. A level file's number less the model's is the detail level it takes. |
+| Missing files | A level number without a file is a gap, which the bake fills. Adding the file later rebakes the model. |
+| Chain end | The first level file that holds other than one mesh instance or other vertex streams than the model. A model that holds other than one mesh instance uses none. |
+| Other materials | A level file whose material names differ from those of the level before it, as a billboard's do, starts primitives of its own: one for each of its materials, bound like the model's materials by name. Later level files with those names are their coarser levels. These primitives take over from every primitive of the levels before them. |
+| Takeover | The primitives that take over are drawn only where their error is within what the renderer allows, and the primitives they replace only where it isn't, so one set shows at a time. Their error is the level file's, measured against the model at full detail and at least the error of the last level before it. Every level of the new primitives adds it to its own. All the primitives on both sides share one bounding sphere, around all of them. |
+| Count | Each primitive holds at most `max_levels` levels, counting full detail. Primitives that other materials take over from hold the levels before the level file that takes over. |
+| Primitive | Each material's triangles in a level file become that level of the primitive with the same material, and its vertices are added to the primitive's. A level whose vertices don't fit in the 65,536 a primitive holds, a material that doesn't fit in one primitive at full detail, a skinned model, and a bake with lightmap UVs fall back to simplified levels, with a warning in the model's trace. |
+| Error | Measured against full detail: the farthest a vertex of either lies from the other's triangles. A level's error is at least the error of the level before it. |
+| Gap levels | Each level number without a file before an authored level: levels simplified from the level before the gap as [Detail levels](#detail-levels) specifies, each with that level's error added to its own. Consecutive authored levels have no gap between them, so the bake adds none. A gap level is kept while its error is less than the authored level's and the authored level has at most 75% of its triangles; the first that isn't ends the gap, and the levels after it take the places it leaves. |
+| Coarser levels | The places the levels before them leave: simplified from the last authored level as [Detail levels](#detail-levels) specifies, each with that level's error added to its own. |
+| Baking | The level files are read as sources of the model and don't need to be baked themselves, so [excluded assets](#excluded-assets) can hold them. |
+
+## Lightmap UVs
+
+When the bake builds lightmaps in, with `render.baked-gi.enabled = true`,
+mesh processing gives every unskinned primitive of a glTF, GLB, or FBX model a
+second set of texture coordinates, the `Vertex.LightmapUV` stream, in which no
+two charts overlap. A [lightmap](#lightmaps) stores light at these
+coordinates. A bake without lightmaps leaves the stream out. The coordinates are
+generated, as this section defines, unless the BEAD file's `source` is
+`texture`.
+
+### Charts
+
+| Term | Definition |
+| --- | --- |
+| Welded vertex | Vertices with equal positions are one welded vertex. |
+| Adjacent faces | Two triangles with area that share an edge between the same two welded vertices, in opposite directions, and that no third triangle shares. An edge with no such partner is a boundary edge. |
+| Planar region | A largest set of adjacent faces, connected through adjacency, whose unit normals differ by at most 0.001 in every component. A region joins a chart whole. |
+| Chart normal | The sum of the chart's face normals, each weighted by its face's area, normalized. A chart of one region takes that region's normal. |
+| Chart plane | The plane through the origin perpendicular to the chart normal. A chart's orthographic projection maps each vertex to its position in that plane. |
+| Valid projection | A projection of a chart in which every triangle with area keeps a nonzero signed area of one sign, either all positive or all negative, and no two of the chart's boundary edges cross other than at a shared vertex. |
+| Boundary length | The summed length of a chart's edges that are boundary edges or are shared with a face outside the chart. |
+| Normal deviation | For a region and a chart, `min(1 − n_r · n_c, 1)`, where n_r is the region's normal and n_c the chart normal. |
+| Roundness | For a region and a chart, `1 − (B² / A) / (B'² / A')`, where B and A are the chart's boundary length and area, and B' and A' are what they become with the region added. |
+| Straightness | For a region and a chart, `min((l_out − l_in) / (l_out + l_in), 0)`, where l_in is the length of the region's edges shared with the chart and l_out the length of its other edges that border another region or the mesh boundary. |
+| Cost | For a region and a chart: infinite when the normal deviation is 0.707 or more; otherwise `2 × deviation + 0.01 × roundness + 6 × straightness`. |
+| Candidate | A region adjacent to a chart, not in any chart, and not rejected by that chart before. |
+
+| Rule | Value |
+| --- | --- |
+| Add | A chart adds a candidate when its orthographic projection with the candidate's faces stays a valid projection. Otherwise the chart rejects the candidate and never considers it again. The chart normal is recomputed after each add. |
+| Seeds | While any face is in no chart, a new chart starts from the region of the unassigned face with the largest area, the lowest index first among equals, and adds its cheapest candidate, one at a time, while that candidate's cost is at most 1. |
+| Relocation | Each chart's seed becomes the face of the chart whose center lies nearest the mean of its faces' centers, the lowest index first among equals. Every chart then holds only its seed's region again. |
+| Growth | Of every chart's cheapest candidate, the cheapest overall, the lowest chart index first among equals, joins its chart while its cost is at most 2. |
+| Holes | Faces still in no chart start new charts as in Seeds. |
+| Merge | After holes are filled, from the last chart to the first, a chart A absorbs an adjacent chart B, also taken from the last, when their normals' dot product is at least 0.5, the merged chart's projection is valid, and any of these holds: B has one face, A more than one, and B's area is at most a tenth of A's; B has two faces and shares at least two edges with A; B shares its whole boundary length with A; the shared length is more than 0.2 times A's boundary length on edges it shares with other charts; or the shared length is more than 0.75 times B's boundary length. Merging repeats from the last chart until no chart absorbs another. |
+| Triangles without area | Take no part in seeding, growth, or merging. Each joins the chart of its first adjacent triangle in edge order through a shared edge between welded vertices, or forms a chart of its own. |
+
+### Parameterization
+
+| Term | Definition |
+| --- | --- |
+| Stretch | For a chart's map from 3D to the plane, Sander et al.'s L2 stretch: the square root of the area-weighted mean over its triangles of `(σ₁² + σ₂²) / 2`, where σ₁ and σ₂ are the singular values of each triangle's map, times the square root of the chart's planar area over its surface area. The maximum stretch is the largest σ₂, times the same factor. |
+| Conformal map | The least squares conformal map of Lévy et al. (2002) of the chart's triangles, with the two chart vertices farthest apart in its orthographic projection pinned at their orthographic coordinates. |
+
+| Rule | Value |
+| --- | --- |
+| Orthographic | A chart whose orthographic projection has a stretch of at most 1.1 and a maximum stretch of at most 1.25 keeps it. |
+| Conformal | Any other chart takes its conformal map when that map is a valid projection, and keeps its orthographic projection otherwise. |
+| Scale | Each chart's map is scaled uniformly so its planar area equals its surface area, then rotated so the smallest rectangle around its points lies along the axes. |
+| Vertices | A welded vertex in two charts splits into one vertex per chart. Every other stream of a split vertex keeps its value. |
+
+### Packing
+
+| Term | Definition |
+| --- | --- |
+| Density | Texels per unit of a chart's scaled map. |
+| Covered texels | At a density, the texels of a `resolution` × `resolution` square that any of a chart's triangles overlaps, edges included. |
+| Footprint | A chart's covered texels and every texel that touches one of them, diagonals included. |
+
+| Rule | Value |
+| --- | --- |
+| Order | Charts are placed one after another, the largest area of the rectangle around its map first, the lowest chart index first among equals. |
+| Placement | Each chart takes the first position, by row then column of its rectangle's corner in whole texels, at which its footprint lies inside the square and shares no texel with the footprint of a chart already placed. It tries its map as is and turned a quarter turn, and keeps the one whose rectangle reaches the less far from the square's origin along its larger axis, as is among equals. |
+| Density | The first density is the one at which the charts' summed planar area equals the square's area. When a chart finds no position, every chart is placed again at 0.9 times the density. |
+| Rows | When the charts don't fit after 32 densities, they lie in rows inside one square instead, tallest chart first, keeping their maps and scaled together until the square spans 0 through 1, with gaps of two texels at `resolution` where they fit and smaller ones otherwise, and the bake warns. |
+| Coordinates | A vertex's lightmap UV is its position in the square, in texels, divided by `resolution`. |
+
+| Rule | Value |
+| --- | --- |
+| Overlap | The covered texels of different charts lie at least two texels apart and at least one texel from the square's edges, except in rows. A chart's own triangles never overlap. |
+| Detail levels | Every level indexes the same vertices, so each level's triangles keep the coordinates they had at full detail. |
+| Vertex limit | A primitive holds at most 65,536 vertices after the splits, or its bake fails. |
+| Skinned primitives | Have no `Vertex.LightmapUV` stream. |
+
+A model's BEAD file tunes the stream with a `lightmap_uvs` object:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false` leaves the stream out, so lightmaps skip the model. |
+| `source` | `"generated"` | `"generated"` builds the [charts](#charts), [maps](#parameterization), and [packing](#packing) of this section. `"texture"` copies each primitive's texture UVs unchanged and splits no vertex; they must map every surface once, without overlaps. A primitive without texture UVs, or whose texture UVs leave the square from 0 through 1, gets generated ones instead, and the bake warns. |
+| `resolution` | `64` | The texels per side of the square generated charts pack into, from 16 through 4,096. Set it near the texels a lightmap gives the primitive. |
+
+## Standalone images
+
+A standalone image file bakes into one image resource, unless its sidecar makes
+it a [spritesheet](#spritesheets). The file's extension selects its decoder:
+
+| Extension | Accepted samples | Gamma |
+| --- | --- | --- |
+| `.png` | Grayscale, grayscale with alpha, RGB, or RGBA at 8 or 16 bits; palette and lower bit depths expand to 8 bits | The texture's role, unless the role is sRGB and the file's color metadata names linear or sRGB |
+| `.jpg`, `.jpeg` | 8-bit grayscale or color; color is stored as RGB | The texture's role |
+
+The texture's role follows the [texture conventions](/docs/reference/conventions#color):
+albedo is sRGB, and data textures, such as normal and roughness maps, are
+linear. A file that a decoder can't read fails the bake. The
+[image settings](#image-settings) apply the same way to every format.
+
+## Image settings
+
+An image's semantic says what its texels mean. It sets the image's color space
+and its default settings. A glTF or GLB model assigns each image the semantic
+of the material input that samples it, and falls back to the image's file name
+when no input does. A standalone image, and an image a model only names, gets
+its semantic from its file name.
+
+### Semantics from file names
+
+The file name without its extension splits into words at every character that
+isn't a letter or a digit, and the last words are compared with each row below
+in order, ignoring case. The first row whose words end the name gives the
+semantic, so `rock_4K_BaseColor.jpg`, `rock_4K_Basecolor.jpg`, and
+`rock_Base_Color.png` are all albedo maps. Words in the middle of a name, and
+words joined to other letters, as in `NormalityChecker.png`, don't count. A
+name that matches no row is `other`.
+
+| Last words | Semantic |
+| --- | --- |
+| `base color`, `basecolor`, `albedo`, `diffuse` | albedo |
+| `normal` | normal |
+| `metallic` | metallic |
+| `roughness` | roughness |
+| `gloss` | gloss |
+| `specular` | specular |
+| `emissive` | emissive |
+| `height`, `bump` | height |
+| `displacement` | displacement |
+| `opacity` | opacity |
+| `ao` | ambient occlusion |
+| `cavity` | cavity |
+| `translucency` | translucency |
+| `fuzz`, `sheen` | sheen |
+
+### Semantic defaults
+
+| Semantic | Holds | Color space | Compressed by default |
+| --- | --- | --- | --- |
+| albedo | Surface color | sRGB | BC7 |
+| emissive | Emitted color | sRGB | BC7 |
+| specular | Specular reflectance color | sRGB | BC7 |
+| translucency | Color of light passing through the surface | sRGB | BC7 |
+| sheen | Color of the fuzz layer on cloth and foliage | sRGB | BC7 |
+| normal | Tangent-space normal | Linear | BC5 |
+| metallic | Metalness | Linear | BC7 |
+| roughness | Roughness | Linear | BC7 |
+| gloss | Glossiness: one minus roughness | Linear | BC7 |
+| ambient occlusion | Light that reaches the surface | Linear | BC7 |
+| cavity | Small-scale occlusion in creases | Linear | BC7 |
+| opacity | Coverage | Linear | BC7 |
+| height | Height of the surface | Linear | No |
+| displacement | Offset of the surface | Linear | No |
+| metallic-roughness | glTF metalness in blue and roughness in green | Linear | No, packed into two channels |
+| other | Unknown, such as UI art | sRGB | No |
+
+Height and displacement maps stay uncompressed because they move geometry or
+shading, where block-compression error shows as visible steps. An `other` image
+keeps its exact colors. A gloss map holds the inverse of a roughness map; a
+material that samples it computes roughness as one minus the sampled value.
+
+### Settings
+
+Every image gets a full mip chain by default, and the semantics above choose
+whether it's block-compressed: normal maps to BC5, other compressed images to
+BC7. An image's BEAD file can change either step with an object of these keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mips` | `true` | `false` stores only the authored size, with no smaller levels. |
+| `compression` | From the image's semantic | Whether the image is block-compressed. |
+| `coverage` | `0.5` for opacity maps, `false` for other images | The alpha cutoff, from 0 to 1, whose coverage every smaller level keeps, as [coverage](#coverage) defines; `false` averages the levels without scaling them. |
+| `cpu_readable` | `false` | `true` keeps the stored texels readable by the application. A resource store that encodes images for GPU-only reading, such as one with Metal I/O compression, stores this image without that encoding. |
+
+Every key is optional, and a key left out keeps its default. Packed
+metallic-roughness maps and half-float images, such as EXR, are never
+block-compressed, so `compression` has no effect on them. A standalone PNG,
+JPEG, or EXR reads the object from its `image` key, in a sidecar named after the
+whole file name, such as `rock_albedo.jpg.bead`. A glTF, GLB, or FBX model reads it
+from its `images` key and applies it to every image the model contains.
+
+Turn `mips` off for images drawn at their authored size, such as UI art, and
+`compression` off for images whose exact colors matter more than their memory. Turn `cpu_readable` on for images the application reads
+itself, such as UI art it crops or tints.
+
+### Coverage
+
+An alpha-tested material keeps a texel where its opacity is at or above the
+material's `alpha_cutoff`. A level's coverage is the share of its texels whose
+opacity channel, as stored, is at or above the image's `coverage` cutoff. An
+opacity map holds opacity in its first channel; any other image holds it in its
+alpha channel.
+
+With a cutoff, each level below the authored size multiplies its opacity
+channel by one factor, chosen so the level's coverage comes as close as its
+texels allow to the authored size's coverage. A texel that reaches the cutoff
+before the factor applies reaches it after, and one that doesn't, doesn't.
+Results above 1 store 1. The other channels, and the authored size, keep their
+values.
+
+| Case | Result |
+| --- | --- |
+| Cutoff of 0 | Every texel passes; the levels keep their values. |
+| Authored size with no passing texel | No level has a passing texel. |
+| Texel of opacity 0 | It never passes, whatever the factor. |
+| Half-float image, such as EXR | The levels keep their values. |
+| `mips` set to `false` | No smaller levels exist, so the cutoff has no effect. |
+
+The cutoff matches a material's only when it equals that material's
+`alpha_cutoff`.
+
+## Environment maps
+
+A standalone `.environment.bead` file generates image-based lighting from a
+high-precision source image. It's a JSON5 object with these fields:
+
+| Field | Value |
+| --- | --- |
+| `$schema` | Optional. `byte_engine/schemas/environment.bead.schema.json`, for editor completion. |
+| `source` | The ID of the source image, relative to the application's `assets/` directory. The image doesn't need to be a supported standalone image asset. |
+
+Use a full-sphere, 2:1 latitude-longitude image with at least 16-bit integer or
+floating-point precision. The environment decoder accepts EXR, Radiance HDR,
+16-bit PNG, high-precision TIFF and PNM, and farbfeld sources. It rejects 8-bit
+images so quantization doesn't become baked lighting or reflections. The
+decoder converts supported nonlinear source metadata to linear light before it
+generates the lighting maps. Author TIFF and PNM sources in linear light because
+their decoders don't expose reliable transfer metadata. Untagged PNG and
+farbfeld sources are interpreted as sRGB.
+
+Baking the environment asset retains the source image and adds a diffuse
+irradiance cubemap and eight roughness-prefiltered specular levels. The
+visibility renderer loads the complete set when the asset is selected as the
+world environment.
+
+## Lightmaps
+
+A standalone `.lightmap.bead` file bakes the indirect diffuse light of a
+[level](/docs/reference/assets/levels) into one or more square images, its pages, by
+path tracing its meshes and lights on the GPU. It's a JSON5 object with these
+fields:
+
+| Field | Default | Value |
+| --- | --- | --- |
+| `$schema` | None | `byte_engine/schemas/lightmap.bead.schema.json`, for editor completion. |
+| `level` | Required | The ID of the `.level` asset whose meshes and lights the lightmap holds. |
+| `environment` | None | The ID of an [environment map](#environment-maps) whose sky lights the paths that leave the scene. Without it, they bring back no light. |
+| `illuminance` | None | Lux, finite and zero or more. Scales the environment to deliver it to an upward-facing surface, as the world environment's illuminance does. Without it, the map's own values are used. |
+| `texel_density` | `8` | Texels per meter of surface, finite and positive. |
+| `samples` | `256` | Paths traced from each texel, from 1 through 65,536. |
+| `bounces` | `3` | The most surfaces a path hits, from 1 through 16. |
+| `max_extent` | `2048` | A page's largest side in texels: a power of two from 256 through 8,192. |
+
+Baking the lightmap bakes the level, then every mesh, material, image, and
+environment the level and the lightmap name, and reads those resources, so it
+holds the meshes the renderer draws. A change to any of them bakes the lightmap
+again. It produces a `Lightmap` resource and its pages, `<id>#page0`,
+`<id>#page1`, and on. Baking needs a GPU that traces rays, and fails without
+one.
+
+| Rule | Value |
+| --- | --- |
+| Holder | The level names the lightmap's ID in the `lightmap` kind of exactly one entity, or the bake fails. |
+| Primitives | Every primitive of every `mesh` entity whose material is opaque and that has a `Vertex.LightmapUV` stream gets a rectangle of a page, and the rest get none. Generated meshes have the stream. Each rectangle maps the square of the primitive's [lightmap UVs](#lightmap-uvs). The bake warns once for each mesh with opaque primitives that have no stream. |
+| Rectangle size | A square of side `ceil(sqrt(A / U) × texel_density)` texels, at least 16, where A is the primitive's surface area in meters after its entity's transform and U is the area its triangles cover in the lightmap UV square. A rectangle wider than `max_extent` minus 2 texels takes that side instead, and the bake warns. |
+| Placement | Rectangles lie in rows, largest first, two texels apart and one texel from their page's edges. A row ends when the next rectangle doesn't fit its width, and a page ends when the next row doesn't fit its height. Every page is `max_extent` texels wide except the last, which is the smallest square of power-of-two side that holds its rectangles. |
+| Pages | At most 15. When the rectangles need more, every side shrinks by the same factor until they fit, and the bake warns. |
+| Texels | A texel holds light when a triangle covers its center: at that point. A texel that a triangle crosses and none covers at its center holds light at the triangle's point nearest its center. |
+| Paths | Each path leaves the texel's point from a quarter of a texel's width above the triangle, along its face's normal, and ends after `bounces` hits, when it misses, or when it hits a back face. Its first direction follows the texel's guide, and every later one is cosine weighted around the hit's normal. From its second hit, a path continues with a probability of its albedo's largest channel, and a path that continues divides its light by that probability. |
+| Guide groups | Texels share a guide when they lie in the same cube of world space four texels wide at the image's density, their normals' largest components lie along the same axis with the same sign, and their normals lie within about 25 degrees of the group's first texel's. A group holds at most 32 texels. |
+| Guides | A texel's first `floor(samples / 8)` paths leave in cosine-weighted directions. Their light, as luminance, sums into the guide of the texel's group over 8 × 8 equal cells of the square that cosine-weighted directions map from. Each cell then takes the mean of its sum and those of the cells around it among its 8 neighbors. The guide's density is a quarter spread evenly over the square, plus three quarters spread in proportion to those means, or evenly when they're all zero. The texel's later paths leave in the directions the density picks. |
+| Guided light | A path whose first direction follows a guide divides its light by the guide's density at that direction, relative to the even density, so every path's light estimates the same irradiance. |
+| Hit surfaces | As for [surfel GI](/docs/reference/rendering/visibility/indirect-light#surfel-gi): a path hits each mesh's opaque primitives at full detail, and the hit's material reports its albedo and emission through its closest-hit shader. A material without one reports black. |
+| Path light | A miss brings back the environment's light from its direction, times the environment's scale. A front-face hit brings back its emission, plus its albedo times the light of each sun that it faces and that no geometry hides, and of each point and cone light it faces, within the light's reach, that no geometry hides, lit as material evaluation lights a surface but without the light's IES profile. Each hit multiplies the light of the hits after it by its albedo. |
+| Stored light | Each texel stores the mean of its paths' light: irradiance over π, in nits, in RGB, and in alpha the cosine-weighted share of its directions whose first ray reaches the environment, estimated from its paths as their light is, all as half floats. The texel's own direct light from the scene's lights isn't in it; the renderer draws that. |
+| Back faces | A texel where more than a tenth of its directions, estimated as for the stored alpha, first hit a back face holds no light. |
+| Dilation | Eight passes in turn give each texel that holds no light the mean of the texels around it that do, among its 8 neighbors, alpha included. A texel still without light after them is black, with alpha zero. |
+
+## Thumbnails
+
+Debug builds can bake a small picture of any baked image, material, material
+variant, or mesh, so tools can show what a resource looks like without running
+the renderer. Release builds don't bake thumbnails, and a request for one finds
+no handler.
+
+A thumbnail's ID is its source's ID with `.thumbnail` added to the end of the
+file part, before any [fragment](#container-fragments):
+`textures/wood.png.thumbnail` for `textures/wood.png`, and
+`models/crate.gltf.thumbnail#Crate` for `models/crate.gltf#Crate`. Requesting
+the ID bakes the source and everything its picture reads first, so a change to
+any of them bakes the thumbnail again. In debug builds, BELD's full bake bakes
+the thumbnail of every stored image, material, variant, and mesh last, after the
+assembled shaders. Lazy runtime bakes never bake thumbnails on their own.
+
+Each one is a `Thumbnail` resource with these fields, and its pixels in one
+`pixels` stream:
+
+| Field | Value |
+| --- | --- |
+| `source` | The ID of the resource it shows. Queries find a thumbnail by it: `Thumbnail` where `source` is the resource's ID. |
+| `extent` | `[128, 128]`. |
+
+The pixels are one BC7 level, sRGB encoded: 32 by 32 blocks of 16 bytes, in
+rows of blocks from the top, 16,384 bytes in all. The pictures are opaque, but
+BC7 may decode a texel's alpha slightly below 255. The stream is stored as it
+is, with no further compression.
+
+Thumbnails render on the GPU. A bake without a GPU that can create the device
+fails the thumbnail with a warning, and never fails the source's bake; there is
+no CPU fallback.
+
+| Rule | Value |
+| --- | --- |
+| Background | A checkerboard of 16-pixel squares, its top-left square sRGB gray `0.3` and the others alternating with `0.2`. Whatever isn't opaque lets it through. |
+| Image level | The smallest stored mip level whose longer side is at least 128 pixels, or the base level when none is. Layer 0 only, which is the +X face of a cubemap. |
+| Image placement | Scaled to fit 128 pixels on its longer side, keeping its aspect ratio, centered, and sampled bilinearly. |
+| Image color | An image with sRGB gamma shows as stored. A linear one-, three-, or four-channel image of integer texels shows its values unchanged, a one-channel image in gray. A two-channel image shows as a tangent-space normal map: its channels are x and y from −1 to 1, z is `sqrt(max(0, 1 − x² − y²))`, and the pixel shows `n × 0.5 + 0.5`. A floating-point image shows each channel `c` as `c / (1 + c)`, then sRGB encoded, a one-channel image in gray. Alpha mixes over the background, for images with four channels. |
+| Material sphere | A sphere of radius 1 seen orthographically along −Z, with +Y up, 120 pixels across and centered. Material variants show with their variables' values and materials with their parameters' own. A pixel's position and geometric normal are the sphere's at the point, its view direction is +Z, its texture coordinates are `u = atan2(n.x, n.z) / 2π + 0.5` and `v = acos(n.y) / π`, its tangent points along increasing `u`, its bitangent is `n × tangent`, its time is zero, and its screen position is its pixel center over 128. Images sample the level an image's own thumbnail shows. A graph that reads the scene behind the surface can't be shown, and fails the thumbnail. |
+| Material light | One directional light toward `normalize(−1, 1, 1)` delivering an irradiance of π, and an ambient light of `0.15 × occlusion × base color × (1 − metalness)`. The surface reflects it with a Lambertian diffuse lobe of `base color × (1 − metalness) / π` and a specular microfacet lobe with `α = roughness²`: the Trowbridge-Reitz (GGX) normal distribution (Walter et al. 2007), the height-correlated Smith visibility term (Heitz 2014), and Schlick's Fresnel approximation (Schlick 1994) with `F0 = mix(0.04, base color, metalness)`. Emission adds on top. Transmission, translucency, subsurface, and displacement don't show. Each channel `c` of the result shows as `c / (1 + c)`, sRGB encoded, mixed over the background by the surface's opacity. |
+| Mesh view | Orthographic, looking along `(cos p · sin y, sin p, cos p · cos y)` with `y = π + 0.6` and `p = −0.35`, the editor preview's view, with +Y up. The sphere around the mesh's [bounding box](https://docs.rs/byte-engine-resource-management/latest/resource_management/resources/geometry/mesh/struct.Mesh.html#method.bounding_box) spans 120 pixels, centered. Node transforms and skins aren't applied. |
+| Mesh drawing | Every primitive's full-detail triangles, from its `FlatTriangles` stream, nearest surface in front, both faces. A primitive without a `Vertex.Normal` stream fails the thumbnail. |
+| Mesh shading | Gray, unlit by materials: `0.8 × (0.5 × dot(n, l) + 0.5)²`, sRGB encoded, where `n` is the interpolated normal turned toward the viewer and `l` is `normalize(−1, 1, 1)` in view space, where x points right, y up, and z toward the viewer. |
+
+## Sequences and setups
+
+A `.sequence` file bakes into a sequence and a `.setup` file into a setup.
+Both are JSON5; the [sequences reference](/docs/reference/sequences#files)
+specifies their fields.
+
+| Rule | Behavior |
+| --- | --- |
+| References | Every `$resource` a sequence or setup holds, at any depth, such as a clip, a prefab, a setup, or an audio graph, bakes with it. |
+| Checks | Baking rejects a file whose names, shots, markers, holds, or track targets break the [sequence rules](/docs/reference/sequences#files). Track payloads are checked by their kinds when a player starts. |
+
+## Motion databases
+
+A standalone `.motion.bead` file builds a
+[motion database](/docs/reference/animation/motion-databases), which
+[matched states](/docs/reference/animation/graphs#matched-states) search. It's a JSON5
+object with these fields:
+
+| Field | Default | Value |
+| --- | --- | --- |
+| `$schema` | None | `byte_engine/schemas/motion.bead.schema.json`, for editor completion. |
+| `clips` | Required | An array of clip asset IDs and patterns, with at least one entry. |
+| `loops` | `[]` | An array of clip asset IDs and patterns naming the clips of `clips` that loop. |
+| `root` | Required | The [ground root settings](#ground-root-settings). |
+| `sample_rate` | `30` | The frames per second the database samples its clips at. Finite and positive. |
+| `nodes` | `{}` | The [node feature weights](#node-feature-weights), by node name. |
+| `trajectory` | Every key's default | The [trajectory settings](#trajectory-settings). |
+| `search` | Every key's default | The [search settings](#search-settings). |
+| `halflife` | Every key's default | The [halflife settings](#halflife-settings). |
+
+The `clips` entries name the database's clips:
+
+| Entry | Names |
+| --- | --- |
+| ID | An entry without `*` or `?` names one clip by asset ID, fragment included, as in `character.fbx#animations/Walk`. |
+| Pattern | An entry with `*` or `?` matches the IDs of source files, with the syntax of [excluded assets](#excluded-assets). Each match names the file's default resource, which must be an animation clip. Matches follow one another in ascending ID order. A source file that starts or stops matching makes the database [stale](/docs/reference/resource-management#freshness). |
+| Order | Clips follow the order of their entries. A clip that several entries name keeps the place of the first. |
+| Later sources | A pattern matches the sources there are when the database bakes. A matching source added later joins the database the next time the database bakes. |
+
+A `loops` entry names the database's clips whose asset IDs it equals, as an ID,
+or matches, as a pattern of the same syntax. A clip that a `loops` entry names
+[loops](/docs/reference/animation/motion-databases#frames) in the database.
+
+### Ground root settings
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `node` | Required | The name of the node the ground root projects, usually the hips. |
+| `facing` | The `node` | The name of the node whose yaw the ground root faces. Name a node that faces where the body faces, like the head, when the root node twists toward the travel, as the hips do in many strafes. |
+| `position_smoothing` | `0.1` | The standard deviation, in seconds, of the Gaussian that smooths the ground root's position. Zero leaves it as sampled. |
+| `facing_smoothing` | `0.25` | The standard deviation, in seconds, of the Gaussian that smooths the ground root's yaw. Zero leaves it as sampled. |
+
+### Node feature weights
+
+Each key of `nodes` is a node name, and its value is an object of these keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `position` | `0` | The weight of the node's position feature. |
+| `velocity` | `0` | The weight of the node's velocity feature. |
+
+### Trajectory settings
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `times` | `[0.333, 0.667, 1.0]` | The times ahead of a frame, in seconds, that the trajectory features sample. Finite, positive, and strictly ascending, with at least one. |
+| `position` | `1` | The weight of the trajectory position feature. |
+| `direction` | `1.5` | The weight of the trajectory direction feature. |
+
+### Search settings
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `interval` | `0.1` | Seconds between searches while a matched state plays. Finite and positive. |
+| `exclusion` | `0.333` | Seconds from the playing time within which frames of the playing clip aren't candidates. Finite and zero or more. |
+| `blend` | `0.2` | Seconds a switch to a found frame inertializes over. Finite and zero or more. |
+
+### Halflife settings
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `velocity` | `0.27` | The halflife, in seconds, of the spring that moves the predicted velocity toward the requested one and predicts the trajectory's position from it. Finite and positive. |
+| `facing` | `0.27` | The halflife, in seconds, of the spring that predicts the trajectory's direction. Finite and positive. |
+
+Every weight is finite and zero or more. Every key is optional unless the
+tables say it's required, and any other key fails the bake. The bake also fails
+when:
+
+- `clips` is empty, an entry matches nothing, or an entry names a resource that
+  isn't an animation clip.
+- A `loops` entry names none of the database's clips.
+- The root node, the facing node, or a node of `nodes` is missing from a clip's
+  skeleton, or appears in it more than once.
+- A node of `nodes` has no positive weight.
+- The features have no dimensions, or more than 64.
+- No frame is pickable.
+
+Baking a motion database bakes every clip it names and produces a
+`MotionDatabase` resource that names them in order.
+
+## Sidecars
+
+A sidecar is a JSON5 file named after the asset with `.bead` appended, next
+to it. A missing sidecar means defaults; one that can't be read fails the
+bake.
+
+A file named `.bead` in a directory holds directory defaults: sidecar keys for
+every asset in that directory and the directories below it. An asset's settings
+are the `.bead` files from the asset root down to its own directory, then its
+sidecar, each merged over the ones before it. Objects merge key by key, and any
+other value replaces the one before it. A directory default that can't be read
+fails the bake of every asset that reads sidecars below it. Directory defaults
+don't make an asset discoverable the way an adjacent `.besl.bead` does.
+
+Only these handlers read sidecars:
+
+| Asset | Key | Value |
+| --- | --- | --- |
+| glTF, GLB, FBX | `default_resource` | `mesh` or `animation`, which the bare ID bakes as. Skeletons always need the `#skeleton` fragment. |
+| glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
+| glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/rendering/impostors#asset-description) settings. Unknown keys fail the bake. |
+| glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |
+| `.mov`, `.mp4` | `flipbook` | The [video settings](#video-files) for the flipbook. Unknown keys fail the bake. |
+| PNG, JPEG, EXR | `image` | The [image settings](#image-settings) for the image. Unknown keys fail the bake. |
+| PNG, JPEG | `spritesheet` | The grid that makes the image a [spritesheet](#spritesheets), which bakes as a flipbook. Unknown keys fail the bake. |
+| `.lut`, `.cube` | `lut` | The request to bake the table through a pixel shader, as listed under [Color lookup tables](#color-lookup-tables). Unknown keys fail the bake. |
+| glTF, GLB, FBX | `asset.<material name>` | The variant to use for that material: an authored `.bema` variant or one written in the sidecar, as listed under [Material bindings](#material-bindings). |
+| FBX | `skeleton` | The ID of the skeleton to bake against, instead of the file's own. |
+| glTF, GLB, FBX | `root_bone` | The name of the skeleton node whose travel moves the owning object, as listed under [Root bone](#root-bone). |
+| BESL | `stage`, `tile`, `workgroup`, `maximum_mesh_threadgroups`, `maximum_vertices`, `maximum_primitives` | The stage metadata specified in the [BESL interface](/docs/reference/besl/interface#standalone-stage-metadata). The sidecar is required. |
+
+### Material bindings
+
+`asset` in a glTF, GLB, or FBX model's settings binds the model's materials to
+variants. It's read after the directory defaults and the sidecar merge, so a
+directory `.bead` can bind every model below it. A sidecar's entry merges field
+by field over its directory's entry of the same key. A `null` key, field, or
+variable counts as left out, which lets a deeper file drop one it inherits,
+such as `select`.
+
+| Key | Binds |
+| --- | --- |
+| The material's name | That material. Unnamed FBX materials use the name `default`. |
+| `"*"` | Every material of the model without a key of its own, unnamed glTF and FBX materials included. A named key is used on its own, never merged with `"*"`. |
+
+A material without a key, and without `"*"`, is generated from the model. A
+binding is either `{ asset }`, the ID of an authored `.bema` variant that bakes
+as a dependency, or an inline variant with these fields. With `asset` present,
+every other field is ignored.
+
+| Field | Value |
+| --- | --- |
+| `parent` | The parent material's asset ID, a [template](#binding-templates). Required without `select`, and ignored with it. |
+| `select` | A non-empty array of rules `{ requires, parent, alpha_mode, alpha_cutoff, double_sided }`. `requires` is an optional array of variable names, and `parent` is a template. |
+| `variables` | Optional. An object keyed by the parent's parameter names, whose values are templates, arrays of templates, numbers, or arrays of numbers. |
+| `alpha_mode`, `alpha_cutoff`, `double_sided` | Optional, with the values a [`.bema` variant](/docs/reference/assets/bema#variant-files) accepts. A field left out keeps the parent's value. |
+
+#### Binding templates
+
+`parent`, `select[].parent`, and every string in `variables` are level 1
+templates of the URI Template standard, Request for Comments (RFC) 6570: each
+`{name}` is replaced by the variable's value, unchanged and without URI
+escaping. Only these variables exist:
+
+| Variable | Value |
+| --- | --- |
+| `{dir}` | The name of the directory that holds the model, such as `xb5ebhf`; empty for a model at the asset root. |
+| `{stem}` | The model's file name without its last extension, such as `xb5ebhf_LOD0`. |
+| `{material}` | The material's name; `default` for an unnamed FBX material, and `material_<index>` or `material_default` for an unnamed glTF material. |
+
+After expansion, a value that starts with `./` is relative to the model's
+directory. Any other value is an asset ID from the asset root.
+
+#### Resolution
+
+1. Each variable resolves. A number or an array of numbers resolves to itself.
+   A template, or an array of templates, resolves to the first whose source
+   asset exists. When none exists, the variable is unresolved, which isn't an
+   error.
+2. Without `select`, the parent is `parent`. With it, the parent comes from the
+   first rule whose `requires` variables all resolved; a rule without
+   `requires` always matches. The rule's coverage fields replace the block's,
+   field by field.
+3. Each of the parent's parameters takes its variable's value. A parameter
+   whose variable is unresolved or absent keeps the parent's value, static or
+   dynamic. Variables the parent doesn't declare are ignored.
+4. Values resolve with the parent parameter's `data_type`, as in a variant
+   file. A string is always an asset ID, never a named color: it bakes as an
+   image for a `Texture2D` parameter, so write colors as arrays of numbers.
+
+The bake fails when:
+
+- A binding or a rule isn't an object, or has a field not listed here.
+- A template has an unknown variable, an operator such as `{+dir}`, or an
+  unmatched `{` or `}`.
+- A `variables` value mixes strings and numbers.
+- No `select` rule matches.
+- A resolved asset ID is given to a parameter that isn't `Texture2D`.
+
+An inline variant is stored as the model's resource
+`<model ID>#materials/<material>.variant`, with `<material>` named as under
+[Container fragments](#container-fragments). It refers to its parent `Material`,
+which every model that names that parent shares. The model's bake depends on
+every candidate it checked: on each file it chose, and on the absence of each
+earlier candidate, so creating one rebakes the model.
+
+Every hand-written format has a JSON schema under the engine's
+`assets/schemas` directory: `bema.schema.json`, `bemx.schema.json`, `besl.bead.schema.json`,
+`environment.bead.schema.json`, `fusion.schema.json`, `image.bead.schema.json` for the image
+sidecar, `lut.bead.schema.json` for the LUT sidecar, `model.bead.schema.json` for the model sidecar,
+`motion.bead.schema.json`,
+`particles.schema.json`, and `terrain.bead.schema.json`.
+
+## Pipelines
+
+A `.pipeline` file is strict JSON describing one GPU pipeline. Its `name` is
+free text and its `type` selects the fields:
+
+| `type` | Fields | Defaults |
+| --- | --- | --- |
+| `compute` | `shader`, the shader's asset ID; `push_constants`, a list of ranges with `offset` and `size`. | No push constants. |
+| `raster` | `shaders`, a list of shader IDs; `push_constants`; `vertex_elements`, each with `name`, `format`, and `binding`; `attachments`, each with `format`, an optional `layer`, `blend`, and `writes`; `face_winding`; `cull_mode`; `fill_mode`; `depth_write`. | `clockwise`, `back`, `solid`, depth writes on, and each attachment written. |
+| `tile` | `shader`, the ID of a `Tile` stage shader; `push_constants`. | No push constants. |
+
+| Field | Values |
+| --- | --- |
+| Vertex and attachment `format` | `float`, `float2`, `float3`, `float4`, `u16`, `u32`, `rgba8_unorm`, `rgba8_srgb`, `rgba16_unorm`, `rgba16_float`, `rg16_float`, `rg11b10_float`, `depth16`, `depth32` |
+| `blend` | `none`, `alpha`, `premultiplied` |
+| `writes` | `true`, or `false` for an attachment the pipeline's draws leave as earlier draws of the render pass wrote it |
+| `face_winding` | `clockwise`, `counter_clockwise` |
+| `cull_mode` | `none`, `front`, `back` |
+| `fill_mode` | `solid`, `wireframe` |
+
+Baking a pipeline bakes each named shader. A `.pipeline` file can't have the
+`fused` type, which only a [fusion](#fusions) bakes.
+
+## Fusions
+
+A `.fusion` file is strict JSON that names pixel step pipelines to run as one
+pass. The renderer finds fusions in the resource store and uses each one for
+the runs of steps it matches; see
+[pixel steps and fusion](/docs/reference/rendering#pixel-steps-and-fusion).
+
+| Field | Value |
+| --- | --- |
+| `name` | Free text. |
+| `steps` | Two to eight `.pipeline` asset IDs, in the order the steps run. |
+| `$schema` | Optional, ignored by baking. |
+
+A fusion fails to bake when:
+
+- `steps` has fewer than two or more than eight entries.
+- A step isn't a `tile` pipeline, or its shader isn't a
+  [pixel shader](/docs/reference/besl/interface#pixel-shaders).
+- The steps' shaders don't share one `tile` size and `workgroup`.
+- Two steps' layers declare a descriptor of the same name, as two steps that
+  take the same layer do.
+- Two steps' shaders declare the same name, other than their `pixel`
+  functions and the modules from the asset root they share.
+- The fused shader binds more than four descriptor sets: one for each step
+  that takes a layer, one for the incoming color, and, where tile shaders run
+  as compute shaders, one for the output.
+
+Baking a fusion bakes each step pipeline, then stores the fused shader as
+`<fusion ID>#shader` and a `Pipeline` resource of kind `fused` at the fusion's
+ID. The fused pipeline has one 4-byte push constant, whose bit *i* is set when
+step *i* runs this frame.
+
+## Color lookup tables
+
+A `.lut` or `.cube` file is a text table with `TITLE`, `LUT_1D_SIZE` or
+`LUT_3D_SIZE`, optional `DOMAIN_MIN` and `DOMAIN_MAX`, and comments starting
+with `#`. It bakes to a one- or three-dimensional LUT whose entry count is the
+size or the size cubed.
+
+A three-dimensional file whose [sidecar](#sidecars) holds `lut` bakes to a
+baked table instead: a table that holds the result of a pixel shader, with the
+file as the shader's look.
+
+| Key | Default | Value |
+| --- | --- | --- |
+| `lut.through` | Required | The ID of a [pixel shader](/docs/reference/besl/interface#pixel-shaders) that takes the `Lut` layer of `byte_engine/rendering/layouts/lut.besl`, such as `byte_engine/rendering/color-grading/aces2.besl`. |
+| `lut.size` | `65` | The baked table's entries per side, from 2 through 256. |
+
+| Property | Value |
+| --- | --- |
+| Kind | Three-dimensional, with `lut.size` cubed entries. |
+| Lattice | Each axis is one channel of scene-linear sRGB with a D65 white, passed through the ACEScct curve, in equal steps from the curve's value at 0 to its value at 65,504. The first axis is red, and red changes fastest in the stored order. |
+| Domain | The lattice's ends, 0.0729055 and 1.4679963, on every axis. |
+| Entry | The color the shader writes when its input is the lattice color, at a look strength of 1. The file's own entries and domain are what the shader reads as its LUT. |
+| Precision | An entry equals the shader's result for its lattice color, as 32-bit floats. The table makes no promise for colors between lattice colors. |
+| Rebake | A change to the file, its sidecar, the shader, a module the shader names, or the engine's BESL code. |
+| Failure | A one-dimensional file, a `through` that names no pixel shader taking the `Lut` layer, a `size` outside its range, or a key other than `through` and `size` fails the bake. |
+
+The [`baked-color-grading`](/docs/reference/rendering#baked-color-grading)
+pass reads a baked table.
+
+## Fonts
+
+A `.ttf` or `.otf` file bakes into one `Font` resource whose payload is the
+file's bytes, unchanged. A file that doesn't parse as a TrueType or OpenType
+font fails the bake. A font collection, such as a `.ttc` file, isn't accepted.
+
+## Container fragments
+
+A glTF, GLB, or FBX file is a container: one source file that bakes into several resources. The fragment after `#`
+in a resource ID names which one. The same fragments work in debug baking and in BELD.
+
+| Fragment | glTF and GLB | FBX | Resource |
+| --- | --- | --- | --- |
+| None | `character.glb` | `character.fbx` | The container's default resource, described under [Skeletal models](#skeletal-models). |
+| `skeleton` | Yes | Yes | The transform hierarchy. |
+| `animation` | Yes | Yes | The first animation clip. |
+| `animations/<index>` | Yes | Yes | The clip at that zero-based index. |
+| `animations/<name>` | Yes | Yes | The clip with that exact name. |
+| `images/<index>` | Yes | No | The image at that zero-based index. |
+| `images/<texture id>` | No | Yes | The texture with that ID. |
+| `materials/<material>.variant` | Yes | Yes | One generated material's variant, its material, its shaders, and the images it samples, without the mesh. |
+| `materials/<material>.material` | Yes | Yes | The same bake, requested by its material. |
+| `impostor` | Yes | Yes | The mesh's [impostor](/docs/reference/rendering/impostors#resources) variant, baked with the mesh. |
+| `impostor/<layer>` | Yes | Yes | One impostor atlas layer: `albedo`, `normal_depth`, or `surface`, baked with the mesh. |
+
+`<material>` is the name the container's mesh gives its generated material:
+
+| Container | `<material>` |
+| --- | --- |
+| glTF and GLB | The material's sanitized name, with each character other than a letter, digit, `_`, or `-` replaced by `_`; `material_<index>` for an unnamed material; `material_default` for primitives without one. |
+| FBX | `<index>_<sanitized name>`, where `<index>` is the material's index in the file; `<index>_material` for an unnamed material; `default_material` for polygons without one. |
+
+A material that a sidecar binds to an inline variant keeps its `materials/<material>.variant` ID, which then bakes the inline variant. A material bound to an authored `.bema` variant with `{ asset }` has no `materials/` resource; bake the variant's own ID.
+A `materials/` fragment that matches no generated material fails to bake.
+
+## Skeletal models
+
+glTF, GLB, and FBX use one import-neutral skeletal representation.
+A `Skeleton` stores transform nodes in parent-before-child order and preserves each node's rest-local translation, rotation, and scale.
+An `Animation` stores sparse translation, rotation, and scale curves against those dense node indices and references the skeleton it was authored for.
+Missing curves deliberately fall back to the skeleton's rest pose, which gives
+CPU animation sampling and blending a stable pose.
+
+A mesh with skins or node animation references the same skeleton, and each primitive retains its dense transform-node index.
+This lets an animation graph apply rigid node motion without reconstructing
+source-file node ownership.
+Skinned meshes additionally store one skin binding per imported mesh instance.
+Each binding maps the palette-local indices in the `Vertex.Joints` stream to skeleton nodes and pairs them with adjusted inverse-bind matrices.
+The adjusted matrices account for the bind-pose transform already flattened into imported vertices, so a CPU-generated global pose can write a GPU palette as `global_joint * adjusted_inverse_bind` without reopening the source file.
+Rigid primitives have no skin binding, and mixed rigid/skinned source files retain primitive-local joint and weight stream offsets.
+FBX vertices without authored cluster weights use a mesh-node fallback palette entry, so they continue following animated mesh ancestors instead of freezing in bind space.
+
+Each clip and the skeleton is its own resource, named by a [container fragment](#container-fragments).
+
+Without a fragment, FBX and glTF containers use a content-only default that's identical in debug baking and BELD:
+
+- A container with any mesh bakes as `Mesh`.
+- A container without meshes and with exactly one animation bakes as `Animation` and stores its dependency as `#skeleton`.
+- Containers with neither an uncontested mesh nor a single animation require an explicit fragment.
+
+A sibling BEAD manifest can override the first two choices with `"default_resource": "mesh"` or
+`"default_resource": "animation"`. An animation override still requires exactly one clip. Skeleton resources never
+become the unfragmented default and must always be requested through `#skeleton`.
+
+### Root bone
+
+A model's `root_bone` setting names the node of its skeleton whose travel moves
+the owning object, usually the node the rig authors locomotion on. The name
+must match exactly one node of the skeleton the file generates; a name that
+matches none or more than one fails the bake, as does a value that isn't a
+string.
+
+The skeleton stores the node as its root bone, and every clip baked against
+that skeleton stores the root bone's [root displacement](/docs/reference/animation#root-displacement).
+An FBX clip that bakes against another file's skeleton through `skeleton`
+measures that skeleton's root bone, which its own sidecar declares. A skeleton
+without a root bone stores none, and its clips store no displacement.
+
+### Clip events
+
+A model's `events` setting lists named moments of the file's one animation,
+such as the frames where each foot lands. The clip stores them as its
+[events](/docs/reference/animation/animators#events), whichever fragment or default
+selects it.
+
+| Key | Value |
+| --- | --- |
+| `name` | Required. A non-empty string. Names are open: the engine gives none of them a meaning. |
+| `frame` | A frame number, zero or more, counted at the clip's frame rate. |
+| `seconds` | A time in seconds, zero or more. |
+
+Each event has exactly one of `frame` and `seconds`. The clip stores every
+event's time in seconds, sorted by time; events at the same time keep the order
+the list gives. Two events may share a name and a time.
+
+The bake fails when:
+
+| Cause | Example |
+| --- | --- |
+| `events` isn't a list, or an entry isn't an object with a `name` and one time | `events: { name: "step" }` |
+| A time is negative, not finite, or past the clip's duration | `frame: 90` on a 60-frame clip |
+| A `frame` names a clip without a frame rate | A glTF clip, which records none |
+| A clip bakes from a file with more than one animation | A file with a walk and a run |
+
+Baking a mesh or a skeleton ignores `events`.
+
+The importers normalize weights to a fixed four-influence vertex format.
+FBX matrix-linear and rigid skins are supported. Files that require multiple layered skin deformers or dual-quaternion skinning are rejected instead of being approximated silently.
+glTF morph-weight channels aren't part of the skeletal clip representation and a selected clip containing them is rejected explicitly.
+Animated rigid or skinned mesh nodes must have an invertible bind transform because their vertices are stored in flattened bind space.
+The importers reject zero-scale bind transforms rather than irreversibly discarding geometry that a later animation would make visible.
+
+The visibility renderer accepts complete global poses and uploads their derived
+skin palettes. Sampling, blending, and the animation graph that produce those
+poses are specified in the [animation reference](/docs/reference/animation).
+
+## FBX
+
+An FBX asset ID that defaults to a mesh bakes every polygon-mesh instance into one `Mesh` resource.
+The importer normalizes axes and authored units, triangulates polygon faces, preserves material parts, transforms instance geometry, and emits position, normal, tangent-frame, color, UV, joint, and weight streams when the source provides them.
+Meshes without authored UVs receive a zero-filled UV stream because the visibility renderer requires that stream even for untextured materials.
+Polygon corners of one mesh whose position, normal, tangent, bitangent, UV, and color are exactly equal, and in a skinned mesh share a control point, become one vertex. Corners that differ in any of them, as along a UV or normal seam, stay separate vertices.
+
+An FBX model's sidecar binds its materials to variants as [Material bindings](#material-bindings) specifies.
+Without a binding, the importer generates a material variant whose [surface](/docs/reference/assets/bemx) inputs come from the FBX material:
+
+| Surface input | FBX value | FBX texture |
+| --- | --- | --- |
+| `base_color` | Base color, or diffuse color for Lambert and Phong, times the base or diffuse factor | Base color or diffuse map, red, green, and blue, multiplied with the value |
+| `opacity` | Base color alpha times the opacity; without an opacity, one minus the transparency or transmission factor | Base color or diffuse map alpha, and the opacity map's red channel, both multiplied with the value |
+| `metalness` | Metalness, 0 by default | Metalness map's red channel, multiplied with the value, read only for PBR shading models |
+| `roughness` | Roughness, which Phong derives from shininess, 1 by default | Roughness map's red channel, multiplied with the value, read only for PBR shading models |
+| `normal` | None | Normal map, tangent space, scale 1. Bump and height maps aren't read. |
+| `occlusion` | None | Ambient occlusion map's red channel |
+| `emission` | Emission color times the emission factor | Emission map, multiplied with the value |
+
+Lambert and Phong materials keep no metalness or roughness maps, so their metalness and roughness are always the value.
+Legacy transparent-color maps aren't read, because exporters disagree on whether white means opaque or transparent.
+
+The material's alpha mode follows from its opacity:
+
+| Condition | Alpha mode |
+| --- | --- |
+| The material has an opacity map | Masked, with a cutoff of 0.5 |
+| Otherwise, opacity before textures is below 0.999 | Blended |
+| Otherwise | Opaque |
+
+A material is double-sided when its shading model marks it so.
+
+Each texture bakes as an image named by its `#images/<index>` fragment, with the semantic of the surface input that samples it, never a semantic guessed from its file name.
+Base color maps bake as albedo and emission maps as emissive, both sRGB; opacity, normal, metalness, roughness, and occlusion maps bake as their own linear semantics.
+A texture that several inputs sample bakes once, with the first semantic in this order: albedo, emissive, opacity, normal, occlusion, metalness, roughness.
+A texture no generated material samples bakes as albedo.
+
+FBX animation stacks are baked through the format's pivot, layer, and rotation-order rules before becoming engine curves:
+
+- `character.fbx#animation` selects the first animation stack.
+- `character.fbx#animations/0` selects a stack by zero-based index.
+- `character.fbx#animations/Walk` selects a stack by exact name.
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `assets.exclude` | Array of glob patterns | None | The assets that are never baked, by BELD or by a debug build. See [Excluded assets](#excluded-assets). |
+| `assets.path` | Path, relative to the working directory | `assets` under the application directory | The source asset directory for on-demand baking. Debug builds only. BELD's default `--source`. |
+| `assets.mounts.<name>.path` | Path, relative to the working directory | None | Defines the asset [mount](#mounts) `<name>`, so asset IDs that start with `<name>:` read from this directory. `<name>` follows the mount name rules; `app` is taken. A missing directory reads as missing files. Debug builds and BELD only. |
+| `assets.mounts.<name>.discover` | Lenient boolean | `false` | Whether a full bake and source listings include the mount's files, and whether the watcher watches everything below it instead of only its own files. |

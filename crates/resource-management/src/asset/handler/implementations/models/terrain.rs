@@ -486,8 +486,8 @@ mod tests {
 	}
 }
 
-const ASSET_DOCS_PATH: &str = "reference/terrain#terrain-assets";
-const HEIGHT_MAP_DOCS_PATH: &str = "reference/terrain#height-maps";
-const NODE_TREE_DOCS_PATH: &str = "reference/terrain#node-tree";
-const RESOURCES_DOCS_PATH: &str = "reference/terrain#resources";
+const ASSET_DOCS_PATH: &str = "reference/assets/terrain#terrain-assets";
+const HEIGHT_MAP_DOCS_PATH: &str = "reference/assets/terrain#height-maps";
+const NODE_TREE_DOCS_PATH: &str = "reference/assets/terrain#node-tree";
+const RESOURCES_DOCS_PATH: &str = "reference/assets/terrain#resources";
 

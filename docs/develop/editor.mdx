@@ -44,7 +44,7 @@ place. The **Browse gym** command lists the `.level` sources, and picking one
 pushes a `Layer::Gym` (`editor/gym.rs`) in the palette's place.
 
 - **Stage, not world.** The editor spawns the gym onto its preview stage
-  (`editor/preview.rs`) through `DefaultInspector::spawn_level_in`, with the
+  (`editor/views/preview.rs`) through `DefaultInspector::spawn_level_in`, with the
   stage's message scope, so no game system follows its components. The gym
   owns one stage slot, whose camera the editor's `Fly` moves. Closing the gym
   deletes the spawn's root, which deletes everything the spawn added, and frees
@@ -57,7 +57,7 @@ pushes a `Layer::Gym` (`editor/gym.rs`) in the palette's place.
   is traced back to the gym entity that placed it: `Loaded::placer` turns the
   handle's offset from the root into a spawn index, which is the entity itself
   or the instance whose prefab spawned it, at any depth. This follows the
-  handle order in [spawning](/docs/reference/levels#spawning). `bake_level`
+  handle order in [spawning](/docs/reference/assets/levels#spawning). `bake_level`
   then returns each spawn index's position in the file, so the editor reads
   that entity's source.
 - **Placing.** A mesh entity carries its whole `mesh` payload, and a prefab

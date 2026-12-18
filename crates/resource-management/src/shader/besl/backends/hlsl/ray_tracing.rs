@@ -2,7 +2,7 @@
 //! for DXR.
 //!
 //! The lowering follows the contract the GLSL lowering and the Vulkan backend share, which the ray tracing design note
-//! (`docs/develop/rendering/ray-tracing.mdx`) describes. A ray generation shader is a `raygeneration` shader that finds
+//! (`docs/develop/ghi/ray-tracing.mdx`) describes. A ray generation shader is a `raygeneration` shader that finds
 //! hits with inline ray queries and runs closest hits with `CallShader`, and a closest hit is a `callable` shader. The
 //! two exchange [`CALL_STRUCT`]: the payload and the hit it is shaded for. Resources need no plumbing, because every
 //! shader of a DXR pipeline reads the descriptor heaps through the same global root signature.

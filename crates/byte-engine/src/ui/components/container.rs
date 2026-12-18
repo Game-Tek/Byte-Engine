@@ -346,8 +346,31 @@ pub struct Container {
 	/// How many times `flow` was set, which tells custom flows apart. See [`flow::FlowIdentity`].
 	pub(crate) flow_writes: u32,
 	/// The point of the box that looks like its middle, as fractions of its width and height from its top-left corner,
-	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui#visual-center).
+	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui/layout#visual-center).
 	pub visual_center: Option<[f32; 2]>,
+	/// The spring that moves the children to where the flow places them, or `None` to jump there. It changes neither
+	/// layout nor drawing until a placement changes, so it stays out of `ContainerProperties`. See
+	/// [Placement motion](/docs/reference/gui/layout#placement-motion).
+	pub(crate) placement: Option<crate::ui::Spring>,
+	/// Whether a directional move past the last child of this sequence comes back at the first, and the other way. It
+	/// changes neither layout nor drawing, so it stays out of `ContainerProperties`. See
+	/// [Sequences](/docs/reference/gui/focus#sequences).
+	pub(crate) focus_wraps: bool,
+	/// How the player and components scroll the flow children, or `None` for content that stays put. A scroll makes
+	/// the container hit testable; see [Scrolling](/docs/reference/gui/layout#scrolling).
+	pub(crate) scroll: Option<crate::ui::Scroll>,
+	/// What the container is to a screen reader, or `None` for a group. It changes neither layout nor drawing, so it
+	/// stays out of `ContainerProperties`. See [Accessibility tree](/docs/reference/gui/accessibility).
+	pub(crate) role: Option<accesskit::Role>,
+	/// The name a screen reader reads for the container, or `None` for none. Like `role`, it changes neither layout
+	/// nor drawing.
+	pub(crate) label: Option<std::borrow::Cow<'static, str>>,
+	/// Whether a control that's on or off is on now, or `None` for a control that isn't either. Like `role`, it changes
+	/// neither layout nor drawing.
+	pub(crate) toggled: Option<bool>,
+	/// What a control that holds a setting is set to now, as a screen reader reads it, or `None` for none. Like
+	/// `role`, it changes neither layout nor drawing.
+	pub(crate) value: Option<std::borrow::Cow<'static, str>>,
 	/// The system pointer shape over the container and its descendants that set none, or `None` to take its parent's.
 	/// It changes neither layout nor drawing, so it stays out of `ContainerProperties`.
 	pub pointer: Option<crate::rendering::Pointer>,
@@ -388,11 +411,17 @@ impl Container {
 			depth: self.depth,
 			position: self.position,
 			clip: self.clip,
-			hit_testable: self.hit_testable,
+			hit_testable: self.takes_hits(),
 			padding: self.padding,
 			flow: self.flow_identity(),
 			visual_center: self.visual_center,
 		}
+	}
+
+	/// Whether hits stop at the container: when it's hit testable, or when it scrolls, so a press or a scroll on the
+	/// room between its children still reaches it.
+	pub(crate) fn takes_hits(&self) -> bool {
+		self.hit_testable || self.scroll.is_some()
 	}
 
 	/// Identifies the flow, so edits that leave it alone keep the retained placement.
@@ -429,6 +458,13 @@ impl Default for Container {
 			flow: utils::InlineCopyFn::<FlowInput, FlowOutput>::new(flow::grid),
 			flow_writes: 0,
 			visual_center: None,
+			placement: None,
+			focus_wraps: false,
+			scroll: None,
+			role: None,
+			label: None,
+			toggled: None,
+			value: None,
 			pointer: None,
 		}
 	}

@@ -1,5 +1,5 @@
 //! How a held action repeats: its mode, and the device class timing a mode falls back to. See
-//! [Repeat](/docs/reference/input#repeat).
+//! [Repeat](/docs/reference/input/actions#repeat).
 
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use std::time::Duration;
 ///
 /// Give it to [`TickPolicy::OnChangeAndRepeat`](super::super::TickPolicy::OnChangeAndRepeat). `Repeat::default()`
 /// repeats at a constant pace with the device class's timing, which suits most menus; use
-/// [`Repeat::Exponential`] to speed up through long lists. See [Repeat modes](/docs/reference/input#repeat-modes).
+/// [`Repeat::Exponential`] to speed up through long lists. See [Repeat modes](/docs/reference/input/actions#repeat-modes).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Repeat {
 	/// Repeats at one steady interval.

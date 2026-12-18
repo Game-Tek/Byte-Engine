@@ -262,7 +262,7 @@ mod tests {
 
 	#[test]
 	fn fixed_samplers_follow_the_documented_index() {
-		// The fixed sampler at each sampler heap index is the one `docs/reference/ghi.mdx` lays out.
+		// The fixed sampler at each sampler heap index is the one `docs/use/ghi.mdx` lays out.
 		let sampler = crate::resources::sampler::StaticSampler::fixed(1 + 2 + 4 * 2 + 12 * 2);
 		assert_eq!(sampler.filtering_mode, crate::FilteringModes::Linear);
 		assert_eq!(sampler.mip_map_mode, crate::FilteringModes::Linear);

@@ -7,11 +7,11 @@ icon: CircleDashed
 Read this page before you change an ambient occlusion technique's shaders, the
 denoise they share, or how material evaluation occludes reflections. What an application can rely on
 is specified under
-[ambient occlusion](/docs/reference/rendering#ambient-occlusion) and
-[reflections](/docs/reference/rendering#reflections) in the rendering
+[ambient occlusion](/docs/reference/rendering/visibility/indirect-light#ambient-occlusion) and
+[reflections](/docs/reference/rendering/visibility/indirect-light#reflections) in the rendering
 reference.
 
-## Two techniques, one denoise
+## Passes
 
 One technique evaluates each frame, GTAO or CORTAO, as
 `render.ambient-occlusion.technique` picks among those the project builds in.
@@ -26,8 +26,8 @@ them, before material evaluation:
 | Upscale | `ambient-occlusion-upscale.besl` | `Ambient Occlusion`, full size |
 
 A change must keep that seam: a technique owns only its evaluation, in
-`render_pass/gtao.rs` or `render_pass/cortao.rs`, and
-`render_pass/ambient_occlusion.rs` owns the images, the technique choice, and
+`render_pass/indirect/ambient_occlusion/gtao.rs` or `render_pass/indirect/ambient_occlusion/cortao.rs`, and
+`render_pass/indirect/ambient_occlusion.rs` owns the images, the technique choice, and
 the denoise. Material evaluation reads one result behind one flag, the
 `ambient_occlusion` member of its push constant, and never asks which
 technique ran. That member is also the name the bake strips material code by,
@@ -60,7 +60,7 @@ so at a grazing surface it can lean away from the camera. The two channels
 can't hold that part: such a bent normal reads back mirrored onto the camera's
 side. The cone-cone fit is wide there, so nothing was done about it.
 
-## GTAO finds horizons, not maximum cosines
+## GTAO horizon search
 
 The evaluation follows Jimenez and others' "Practical Realtime Strategies for
 Accurate Indirect Occlusion" (2016), with the falloff, arc cosine, and bent
@@ -273,10 +273,10 @@ shaders:
 - `cortao_prepass_packs_depth_and_keeps_one_texel_of_each_block_per_level`:
   the packed depth's precision and the mip chain.
 
-The tests in `render_pass/cortao.rs` check the two lookup tables, the sample
+The tests in `render_pass/indirect/ambient_occlusion/cortao.rs` check the two lookup tables, the sample
 spiral, and the projection constants, and those in
-`render_pass/ambient_occlusion.rs` the technique choice.
+`render_pass/indirect/ambient_occlusion.rs` the technique choice.
 
-`cone_specular_occlusion_keeps_the_lobe_share_inside_the_visibility_cone_in_the_besl_vm`
+`reflection_and_traced_light_occlusion_in_the_besl_vm`
 in `shader_generator/tests/surface_lighting.rs` checks the specular occlusion helper's limits
 and its cap ratio.

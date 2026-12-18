@@ -86,7 +86,8 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 	};
 	let field_width = (width * FIELD_SHARE).floor();
 	let mut line = kit::labelled_row(ctx, &name, width, width - field_width).await;
-	let mut field = kit::Field::declare(&mut line, "well", field_width, true, |c| c).await;
+	let label = name.clone();
+	let mut field = kit::Field::declare(&mut line, "well", field_width, true, move |c| c.label(label)).await;
 	let mut value = kit::label(&mut field.well, "value", "", TextRole::Value).await;
 	let mut shown = None;
 	let mut current = ctx.proactive(move |shell: &Shell| Some(shell.layers.variant()?.parameters.get(index)?.value.clone()));

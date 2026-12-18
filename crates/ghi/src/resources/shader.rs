@@ -362,6 +362,8 @@ impl DescriptorSetLayout {
 
 	/// Returns a value that is equal for two layouts exactly when a set created from one can be bound where a
 	/// shader declares the other.
+	/// Returns the value that names this layout's resources: equal layouts have equal identities and are
+	/// interchangeable, so a set created from one serves pipelines that declare the other.
 	pub fn identity(&self) -> u64 {
 		self.inner.identity
 	}

@@ -239,7 +239,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 
 	/// Returns every replacement this sink holds, as a document to save.
 	///
-	/// Actions that use their defaults are left out, so the document only holds
+	/// Actions that use their defaults are left out, so the player bindings only hold
 	/// what the player changed. Write it with [`Bindings::write`] or
 	/// [`Bindings::to_json`].
 	pub fn bindings<E: Allocator + Clone>(&self, collector: &InputCollector<E>) -> Bindings {
@@ -476,7 +476,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 	///
 	/// `WhileActive` and `Always` actions repeat every tick. `OnChangeAndRepeat` actions repeat when their mode's
 	/// delay or interval has passed at `now`, with the phase [`ActionPhase::Repeated`]; see
-	/// [Repeat](/docs/reference/input#repeat). A repeat has no record, so it captures nothing.
+	/// [Repeat](/docs/reference/input/actions#repeat). A repeat has no record, so it captures nothing.
 	fn repeat(&mut self, classes: &[ClassDefaults], now: Duration, decide: &mut impl FnMut(&ResolvedAction) -> Capture) {
 		for (id, action) in self.actions.iter_mut().enumerate() {
 			let Mode::Direct(policy) = action.mode else {

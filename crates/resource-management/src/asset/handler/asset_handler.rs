@@ -791,7 +791,7 @@ impl<'a> BakeContext<'a> {
 			self.error(format_args!(
 				"Material domain '{domain}' has no program generator. The most likely cause is a misspelt `domain`, or an asset manager configured without that renderer's generator. Set `domain` to one of [{}], or install a generator with `AssetManager::set_program_generator`, as `configure_default_baking` does. See {}.",
 				domains.join(", "),
-				crate::online_docs_url("reference/bema")
+				crate::online_docs_url("reference/assets/bema")
 			));
 			LoadErrors::FailedToProcess
 		})

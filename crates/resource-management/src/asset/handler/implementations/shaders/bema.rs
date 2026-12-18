@@ -536,7 +536,7 @@ fn surface_coverage(asset: &Value, alpha_mode: AlphaMode, double_sided: bool) ->
 /// vertex by, or zero for a graph that doesn't. A field the file leaves out keeps `inherited`, a variant's parent's
 /// bound, and a root material that displaces must write it.
 fn displacement_bound(asset: &Value, displaces: bool, inherited: Option<f32>) -> Result<f32, String> {
-	let docs = crate::online_docs_url("reference/bema#material-files");
+	let docs = crate::online_docs_url("reference/assets/bema#material-files");
 	match (asset.get("displacement_bound"), displaces) {
 		(None, false) => Ok(0.0),
 		(None, true) => inherited.ok_or_else(|| {
@@ -1329,7 +1329,7 @@ fn vector<const N: usize>(value: &Value) -> Result<[f32; N], String> {
 	Ok(std::array::from_fn(|index| components[index] as f32))
 }
 
-const BEMA_DOCS_PATH: &str = "reference/bema";
+const BEMA_DOCS_PATH: &str = "reference/assets/bema";
 
 /// The material domain of the scene renderer, which every material a glTF or FBX file describes belongs to.
 pub const WORLD_DOMAIN: &str = "World";

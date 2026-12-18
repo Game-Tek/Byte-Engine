@@ -26,9 +26,11 @@ pub mod layout;
 pub mod material;
 pub mod primitive;
 pub mod render_pass;
+pub mod scroll;
 pub mod style;
 pub mod watch;
 
+pub use accesskit::{self, Role};
 pub use animation::{
 	Animatable, Animation, Easing, EasingState, Ending, Motion, Smoothing, Spring, SpringState, Values, back_out, ease_in,
 	ease_in_out, ease_out, ease_out_cubic, ease_out_quart, emphasized_out,
@@ -53,6 +55,7 @@ pub use layout::{
 	engine::{
 		AnimationFrame, AnimationHandle, ContainerContext, Context, ElementContext, ElementKind, ElementSlot, Engine,
 		EvaluationContext, ExtentChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, PressChangeFuture,
+		FocusBoxChangeFuture, ScrollChangeFuture,
 		Properties, Render, RenderRevision, Runtime, Setup, UiEvent, UiKeyEvent, UiTextEditEvent,
 		reactive::{Next, Polled, Reactive, Source},
 		timer::WaitFuture,
@@ -61,5 +64,6 @@ pub use layout::{
 };
 pub use primitive::{Events, Key, Primitives, TextEdit};
 pub use render_pass::UiRenderPass;
+pub use scroll::Scroll;
 pub use style::{Color, ConcreteLayer, ConcreteStyle, EdgeFeather, LayerKind, LinearGradient, Material, MaterialValue, Shadow};
 pub use watch::{Subscriber, Watch};

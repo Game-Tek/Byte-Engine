@@ -8,7 +8,7 @@
 /// - `Movement`: The cursor's movement after pointer acceleration, as a 2D vector with `y` growing upward. Each
 ///   record is one impulse. See [`ghi::platform::window::PointingDevice::Pointer`] for the units.
 /// - `LeftButton`, `RightButton`, `MiddleButton`: Whether the button is held, as a Boolean value.
-/// - `Scroll`: How far the wheel turned, as a float. Each record is one impulse.
+/// - `Scroll`: How far the content scrolls, in points, as a float; positive scrolls up. Each record is one impulse.
 pub fn register_pointer_device_class<A: Allocator + Clone>(registry: &mut InputCollector<A>) -> DeviceClassHandle {
 	let pointer_device_class_handle = registry.register_device_class("Pointer");
 	registry.register_trigger(
@@ -29,7 +29,7 @@ pub fn register_pointer_device_class<A: Allocator + Clone>(registry: &mut InputC
 /// - `Movement`: The mouse's movement before pointer acceleration, as a 2D vector with `y` growing upward. Each record
 ///   is one impulse. See [`ghi::platform::window::PointingDevice::Mouse`] for the units.
 /// - `LeftButton`, `RightButton`, `MiddleButton`: Whether the button is held, as a Boolean value.
-/// - `Scroll`: How far the wheel turned, as a float. Each record is one impulse.
+/// - `Scroll`: How far the content scrolls, in points, as a float; positive scrolls up. Each record is one impulse.
 pub fn register_mouse_device_class<A: Allocator + Clone>(registry: &mut InputCollector<A>) -> DeviceClassHandle {
 	let mouse_device_class_handle = registry.register_device_class("Mouse");
 	register_mouse_triggers(registry, &mouse_device_class_handle);

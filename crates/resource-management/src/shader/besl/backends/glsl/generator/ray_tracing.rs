@@ -2,7 +2,7 @@
 //! for Vulkan.
 //!
 //! The lowering follows the contract between the Vulkan GHI backend and the shaders it links, which the ray tracing
-//! design note (`docs/develop/rendering/ray-tracing.mdx`) describes. A ray generation shader is a `raygen` shader
+//! design note (`docs/develop/ghi/ray-tracing.mdx`) describes. A ray generation shader is a `raygen` shader
 //! that finds hits with ray queries and runs closest hits with `executeCallableEXT`, and a closest hit is a `callable`
 //! shader. The two exchange [`CALL_DATA`]: the payload and the hit it is shaded for. Resources need no plumbing,
 //! because every stage of a pipeline reaches the same descriptor bindings.

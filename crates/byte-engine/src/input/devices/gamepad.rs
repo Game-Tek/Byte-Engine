@@ -95,7 +95,7 @@ const MAX_OUTPUT_REPORT_SIZE: usize = 78;
 const XBOX_ONE_RUMBLE_REFRESH: Duration = Duration::from_secs(1);
 
 /// The output names a gamepad accepts, as `SetDeviceOutput` names them. See
-/// [device outputs](/docs/reference/input#device-outputs).
+/// [device outputs](/docs/reference/input/outputs).
 const LOW_FREQUENCY_RUMBLE: &str = "Gamepad.LowFrequencyRumble";
 const HIGH_FREQUENCY_RUMBLE: &str = "Gamepad.HighFrequencyRumble";
 const LIGHT: &str = "Gamepad.Light";
@@ -308,7 +308,7 @@ impl GamepadSystem {
 		self.warned_outputs.push((device_handle, name));
 		warn!(
 			"{warning} (device {device_handle:?}, output {name:?}). See {}.",
-			crate::online_docs_url("reference/input#device-outputs")
+			crate::online_docs_url("reference/input/outputs")
 		);
 	}
 

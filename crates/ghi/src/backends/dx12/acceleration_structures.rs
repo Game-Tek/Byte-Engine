@@ -1,7 +1,7 @@
 //! Holds a DX12 context's acceleration structures, and the scratch memory their builds use.
 //!
 //! The context creates, destroys, builds, and compacts structures in `context/acceleration_structures.rs`. The design
-//! follows the Vulkan backend's, which the ray tracing design note (`docs/develop/rendering/ray-tracing.mdx`)
+//! follows the Vulkan backend's, which the ray tracing design note (`docs/develop/ghi/ray-tracing.mdx`)
 //! describes: bottom-level structures are built once and compacted once their build completes, and each top-level
 //! structure has one copy for each frame in flight, which the frame's sequence rebuilds from instances the CPU writes.
 

@@ -36,7 +36,7 @@
 /// - `debug.streams.changes-only`: Writes a data stream record only when the system's key for it changed, leaving out records where only progress like a phase moved. The default is `false`.
 /// - `max-frame-rate`: Caps presentation at this many frames per second; frames land on even refreshes. The default is uncapped.
 /// - `simulation-rate`: Steps simulation this many times per second, independent of how often frames are presented. [`Self::tick_stepped_with`] paces its steps on it and defaults to `60`. [`Self::tick_with`] simulates once per frame and panics when this rate disagrees with the rate frames are presented at.
-/// - `unattended`: Runs the application for no one at the desktop, such as an agent debugging it through the inspector, at this many frames per second. Windows open without being shown or taking focus, every tick renders every window whether or not it can be seen, the loop paces itself to the rate, and the clock advances by exactly one frame period per tick, so runs repeat. The rate is required; `max-frame-rate` and `render-on-demand` are ignored. The default is `None`, an attended run.
+/// - `unattended`: Runs the application for no one at the desktop, such as an agent debugging it through the inspector, at this many frames per second. Windows open without being shown or taking focus, every tick renders every window whether or not it can be seen, audio plays silently, the loop paces itself to the rate, and the clock advances by exactly one frame period per tick, so runs repeat. The rate is required; `max-frame-rate` and `render-on-demand` are ignored. The default is `None`, an attended run.
 /// - `render-on-demand`: Renders only when something changed instead of on every tick. Window changes, UI renders, and screenshot requests ask for frames; call [`Renderer::request_redraw`] after changing the scene. Idle ticks keep running at the refresh rate of the fastest display showing a window, or the `max-frame-rate` pace when that is slower, so events are still handled. Once the frame is shown and no UI component waits for a frame, the loop waits in the window system until an event, a UI timer, or a [`crate::core::execution::waker::LoopWaker`] wakes it; call [`crate::core::execution::waker::LoopWaker::wake`] from threads that change state the loop must see. The default is `false`.
 /// - `assets.path`: Selects the debug-build asset directory. Relative overrides use the current working directory. In development, the default is `assets` under `CARGO_MANIFEST_DIR` when available, then beside the executable.
 /// - `assets.mounts.<name>.path` and `assets.mounts.<name>.discover`: Define an [asset mount](/docs/reference/assets#mounts) whose IDs start with `<name>:`. The `app` mount, which reads from the application directory, is always defined. Debug builds only.
@@ -144,6 +144,8 @@ pub struct GraphicsApplication {
 	window_features: DefaultListener<rendering::SetWindowFeatures>,
 	/// Pointer shape changes for open windows, which the renderer applies before each frame.
 	window_pointers: DefaultListener<rendering::SetWindowPointer>,
+	/// Accessibility tree updates for open windows, which the renderer hands to their platform adapters.
+	window_accessibility: DefaultListener<rendering::SetWindowAccessibility>,
 	device_outputs: DefaultListener<input::SetDeviceOutput>,
 	/// Camera changes for open windows, which the renderer applies before each frame.
 	window_cameras: DefaultListener<rendering::SetWindowCamera>,
@@ -302,6 +304,8 @@ struct Services {
 	window_factory_listener: DefaultListener<CreateMessage<Window>>,
 	window_features: DefaultListener<rendering::SetWindowFeatures>,
 	window_pointers: DefaultListener<rendering::SetWindowPointer>,
+	/// Accessibility tree updates for open windows, which the renderer hands to their platform adapters.
+	window_accessibility: DefaultListener<rendering::SetWindowAccessibility>,
 	device_outputs: DefaultListener<input::SetDeviceOutput>,
 	window_cameras: DefaultListener<rendering::SetWindowCamera>,
 	window_closes: DefaultListener<rendering::CloseWindow>,
@@ -400,6 +404,7 @@ impl GraphicsApplication {
 						let window_factory_listener = window_factory.listener();
 						let window_features = messages.channel().listener();
 						let window_pointers = messages.channel().listener();
+						let window_accessibility = messages.channel().listener();
 						let device_outputs = messages.channel().listener();
 						let window_cameras = messages.channel().listener();
 						let window_closes = messages.channel().listener();
@@ -422,6 +427,7 @@ impl GraphicsApplication {
 							window_factory_listener,
 							window_features,
 							window_pointers,
+							window_accessibility,
 							device_outputs,
 							window_cameras,
 							window_closes,
@@ -570,6 +576,7 @@ impl GraphicsApplication {
 			window_factory: (services.window_factory, services.window_factory_listener),
 			window_features: services.window_features,
 			window_pointers: services.window_pointers,
+			window_accessibility: services.window_accessibility,
 			device_outputs: services.device_outputs,
 			window_cameras: services.window_cameras,
 			window_closes: services.window_closes,
@@ -797,6 +804,9 @@ impl GraphicsApplication {
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Quit) => close = true,
 				// Dialog results only matter to whoever opened the dialog, which reads them from the window events.
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Dialog { .. }) => {}
+				// Assistive technology's requests only matter to the interface that owns the window, which reads them from the
+				// window events.
+				ghi::platform::window::Event::Accessibility { .. } => {}
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Preferences(preferences)) => {
 					self.system_preferences = *preferences;
 					if let Some(keyboard) = self.keyboard_device_class_handle {
@@ -1000,6 +1010,10 @@ impl GraphicsApplication {
 		}
 		while let Some(change) = self.window_pointers.read() {
 			self.renderer.set_window_pointer(change.window(), change.pointer());
+		}
+		while let Some(change) = self.window_accessibility.read() {
+			let (window, update) = change.into_parts();
+			self.renderer.set_window_accessibility(window, update);
 		}
 		while let Some(close) = self.window_closes.read() {
 			self.close_window(close.window());
@@ -1605,7 +1619,7 @@ impl GraphicsApplication {
 	///
 	/// Pass it to [`crate::ui::layout::engine::Engine::set_motion`] each frame, beside the size from
 	/// [`Self::layout_size`], so a UI follows the setting as it changes. Motion blur follows it on its own. See
-	/// [Reduced motion](/docs/reference/gui#reduced-motion).
+	/// [Reduced motion](/docs/reference/gui/animation#reduced-motion).
 	pub fn motion(&self) -> crate::accessibility::MotionPreference {
 		self.renderer.motion()
 	}
@@ -1726,8 +1740,8 @@ impl GamepadAnalog {
 
 /// The gamepad's stick and trigger dead zone bounds and actuation points, each checked against its pair so they stay
 /// valid, and its
-/// response curve. See [Dead zones](/docs/reference/input#dead-zones),
-/// [Response curves](/docs/reference/input#response-curves), and [Actuation](/docs/reference/input#actuation).
+/// response curve. See [Dead zones](/docs/reference/input/value-mapping#dead-zones),
+/// [Response curves](/docs/reference/input/value-mapping#response-curves), and [Actuation](/docs/reference/input/value-mapping#actuation).
 const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 	crate::configuration::Setting {
 		name: "stick-dead-zone.inner",
@@ -2070,7 +2084,7 @@ pub use integrations::process_default_window_input;
 pub use integrations::{process_default_xr_input, register_xr_input};
 
 /// The repeat timing of keyboard actions: the operating system's keyboard settings, or none when it reports none.
-/// See [Repeat modes](/docs/reference/input#repeat-modes).
+/// See [Repeat modes](/docs/reference/input/actions#repeat-modes).
 fn keyboard_repeat(preferences: &ghi::platform::window::Preferences) -> Option<input::RepeatTiming> {
 	let repeat = preferences.key_repeat?;
 	Some(match repeat.interval {

@@ -1,7 +1,7 @@
 use std::ops::Add;
 
 /// The `Offset` struct stores signed screen-space movement during UI layout.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Offset(f32, f32);
 
 /// The `Location` struct stores an absolute two-dimensional UI position.
@@ -21,7 +21,7 @@ pub struct Size(f32, f32);
 ///
 /// A flow that centers its children should center [`Self::child_center`] rather than the middle of the child's box, as
 /// the built-in centering flows do, so vector icons look centered; see
-/// [Visual center](/docs/reference/gui#visual-center).
+/// [Visual center](/docs/reference/gui/layout#visual-center).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct FlowInput {
 	parent_size: Size,
@@ -59,6 +59,14 @@ impl Add for Offset {
 
 	fn add(self, rhs: Self) -> Self::Output {
 		Self(self.0 + rhs.0, self.1 + rhs.1)
+	}
+}
+
+impl std::ops::Sub for Offset {
+	type Output = Self;
+
+	fn sub(self, rhs: Self) -> Self::Output {
+		Self(self.0 - rhs.0, self.1 - rhs.1)
 	}
 }
 
@@ -192,6 +200,19 @@ impl FlowOutput {
 	}
 }
 
+/// Returns where `flow` moves its cursor past a 1 by 1 child placed at the cursor's start, in a parent of
+/// `parent_size`. The axes it moves along are the flow's main axes, which [Fill](/docs/reference/gui/layout#fill) shares free
+/// space along and [Sequences](/docs/reference/gui/focus#sequences) walk focus along.
+pub(crate) fn probe(flow: &utils::InlineCopyFn<FlowInput, FlowOutput>, parent_size: Size) -> Offset {
+	flow.call(FlowInput::new(
+		parent_size,
+		Offset::new(0.0, 0.0),
+		Size::new(1.0, 1.0),
+		Offset::new(0.5, 0.5),
+	))
+	.next_cursor()
+}
+
 pub fn row(input: FlowInput) -> FlowOutput {
 	let offset = input.cursor;
 	let size = input.child_size;
@@ -301,7 +322,7 @@ pub fn center(input: FlowInput) -> FlowOutput {
 pub trait FlowFunction = Fn(FlowInput) -> FlowOutput + Copy;
 
 /// The `FlowIdentity` enum lets the retained tree tell whether an edit changed a container's flow, so unchanged
-/// placement is reused. See [Flows](/docs/reference/gui#flows).
+/// placement is reused. See [Flows](/docs/reference/gui/layout#flows).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FlowIdentity {
 	/// A built-in flow and the output that exposes its captured gap.

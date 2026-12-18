@@ -1,0 +1,257 @@
+---
+title: Indirect light
+description: Look up how the visibility pipeline computes ambient occlusion, reflections, and indirect diffuse light from SSGI, surfel GI, probe GI, and lightmaps.
+icon: Sparkles
+---
+
+The visibility pipeline adds the light that bounces off other surfaces with the
+techniques on this page. Each one reads the [targets](/docs/reference/rendering/visibility#stages-and-targets)
+the pipeline records.
+
+## Ambient occlusion
+
+An ambient occlusion technique estimates two values for each opaque pixel from
+the depth around it: its visibility, the cosine-weighted fraction of the
+hemisphere around its normal that nearby geometry leaves open, and its bent
+normal, the mean direction of that open part.
+
+| Rule | Value |
+| --- | --- |
+| Technique | `render.ambient-occlusion.technique` names the technique: `gtao` or `cortao`, among those the project builds in. One technique runs each frame, or none while `render.ambient-occlusion.enabled = false`. |
+| Resolution | The technique evaluates at half the sink's size, and both values are filtered at that size. Material evaluation reads the visibility at full size, and the bent normal filtered from the half-size image. |
+| Bent normal range | The stored bent normal lies within a quarter turn of the view vector. A bent normal that leans farther away is mirrored across the plane that faces the view vector. |
+| Frames | Each pixel's random values change from frame to frame only while the sink is [jittered](/docs/reference/rendering#jitter). |
+| Sky | Pixels with no geometry have a visibility of 1, and the view vector as bent normal. |
+
+### GTAO
+
+GTAO is Jimenez and others' ground-truth ambient occlusion. It finds the
+horizons around each pixel along slices through the view direction.
+
+| Rule | Value |
+| --- | --- |
+| Slices | `render.gtao.radial-rays` directions split into half as many slices. Each slice is the plane through the view direction and one screen direction. Each pixel turns its slices by its own angle, up to the spacing between them, and offsets its samples along each side by its own fraction of a step; both come from the [blue noise](/docs/reference/rendering#blue-noise) at the half-size image's pixel. |
+| Horizons | Each slice finds the highest horizon on either side of the pixel among `render.gtao.samples-per-ray` depth samples per side, within `render.gtao.radius` world units. A sample's horizon fades to the lowest one, the surface's own tangent, over the outer 61.5 % of the radius. A horizon never drops below the tangent. |
+| Visibility | The slices' horizon arcs, integrated against the cosine around the normal and averaged, weighted by the length of the normal's projection onto each slice. |
+| Bent normal | The slices' arcs integrated against their direction, summed with the same weights and normalized. It lies within a quarter turn of the view vector, since every slice's visible arc holds the view vector. At a pixel where GTAO finds no surface normal in the depth, the bent normal is the view vector. |
+| Small radius | As the radius shrinks below 4 half-size pixels, the occlusion and the bent normal's tilt away from the normal fade to none. |
+
+### CORTAO
+
+CORTAO is Isheden's circular occluder ray-traced ambient occlusion. It turns
+the depth around each pixel into circular occluders and counts the rays of the
+pixel's hemisphere that they leave open.
+
+| Rule | Value |
+| --- | --- |
+| Rays | 16 directions around the pixel's normal, each of which stands for the same cosine-weighted share of the hemisphere. Each pixel turns them about its normal by its own angle. |
+| Search sphere | A sphere around the pixel of `render.cortao.radius` world units, or of the radius whose outline spans 0.2 of the sink's height on screen, whichever is smaller. |
+| Samples | `render.cortao.samples` depth samples on a spiral over the circle the search sphere's outline covers on screen. Sample `i` of `n`, counted from 0, lies between `(i / n)^1.75` and `((i + 1) / n)^1.75` of the circle's radius, at 2.4 radians times `i` around it. Each pixel turns the spiral by its own angle, runs it clockwise or counterclockwise, and places every sample at its own fraction between the two radii. |
+| Occluders | A sample inside the search sphere and above the plane of the pixel's surface is a circular occluder. Its radius is the search radius times the square root of the share of the circle's area its sample stands for, enlarged by `1 / √cos θ`, at most 2 times, where `θ` is the angle between the sample's normal and the view vector. An occluder whose surface faces the pixel is moved one radius into that surface. |
+| Visibility | The fraction of the 16 rays that lie within no occluder's angular size, as seen from the pixel. |
+| Bent normal | The mean direction of the rays that lie within no occluder. With every ray inside an occluder, it's the pixel's normal. |
+| Normals | CORTAO finds each pixel's normal in the depth around it. At a pixel where it finds none, the surface faces the camera. |
+
+## Reflections
+
+An opaque pixel reflects the environment and, below the roughness
+`render.reflections.max-roughness`, 0.5 by default, the screen around it. Light a screen-space reflection finds carries its own
+occlusion. Two terms, multiplied together, dim the environment's reflection:
+
+| Term | Value |
+| --- | --- |
+| Specular occlusion | From a roughness of 0.4, Lagarde and de Rousiers' fit `clamp((N·V + v)^(2^(−16α − 1)) − 1 + v, 0, 1)`, where `v` is the pixel's environment visibility, as [indirect diffuse light](#indirect-diffuse-light) defines it, and `α` the roughness squared. Below 0.4, the fraction of the reflection's lobe that falls inside the visibility cone, Jimenez and others' cone-cone approximation. The visibility cone is centered on the pixel's bent normal and has a cosine of `√(1 − v)`. The reflection's lobe is a cone around the mirror direction with a cosine of `2^(−3.32193·α²)`, where `α` is the roughness squared, at least 0.01. The fraction is the cones' intersection, by the smoothstep fit of their solid angles, divided by the lobe's solid angle. Without ambient occlusion, the bent normal is the shading normal. |
+| Horizon occlusion | `clamp(1 + 1.3 · dot(R, Ng), 0, 1)²`, Russell's fit, where `R` is the mirror direction of the shading normal and `Ng` the geometric normal. A shading normal that tilts the mirror direction toward or below the surface, as a normal map does near creases and silhouettes, fades the reflection to nothing at 0.77 below the surface's plane. |
+
+A mirror direction that points below the geometric surface finds no
+screen-space reflection, only the faded environment.
+
+A screen-space reflection is one mirror ray per pixel, traced through this
+frame's half-resolution depth and lit by the previous frame's image, blurred to
+the width of the reflection's cone where the ray hits:
+
+| Rule | Value |
+| --- | --- |
+| Weight | The reflection replaces the environment's by its confidence, times a fade that falls from 1 to 0 over the 0.2 of roughness below `render.reflections.max-roughness`. |
+| Cone | The reflection's cone has a full angle of `acos(0.244^(α² / (2 − α²)))`, where `α` is the roughness squared: Uludag's aperture of a Phong lobe whose exponent is the Blinn-Phong equivalent of `α`, `2 / α² − 2`. Along the ray's screen path, at a distance `h` from its start, the cone covers the circle inscribed in the isosceles triangle of height `h` and base `2 · h · tan(angle / 2)`, a radius of `h · k · (√(k² + 4) − k) / 4`, where `k` is `2 · tan(angle / 2)`. |
+| Reach | 32 world units, and half the screen's width or height past each of its edges, where the depth and light repeat mirrored. Hits fade out over the last quarter of the reach and the outer half of the mirrored band. |
+| Search | The ray walks the min depth pyramid, the hierarchical march of AMD FidelityFX Stochastic Screen Space Reflections (SSSR). The pyramid holds the nearest depth of each cell, in mips from half the sink's resolution down to one texel; a mip's last column and row also cover the column and row of the mip above that halving an odd side leaves over. A ray that leaves a cell still in front of its nearest depth climbs one mip, up to the last. Where the ray reaches the nearest depth of a cell no wider than its cone's circle there, it hits that depth, at that mip; a mirror ray reaches mip zero before it hits. A ray that needs more reads than `render.reflections.max-steps`, 32 by default, finds nothing and keeps the environment. |
+| Thickness | A ray more than `0.05 + 0.02 · z` world units behind the depth it crosses, where `z` is that depth, passes behind the surface and keeps searching. |
+| History | A hit the previous frame didn't see, or saw at a depth more than `5 % · 2^m` away, where `m` is the min depth pyramid mip it hit at, finds nothing. |
+| Light | The hit's light is the previous frame's at the level `log2(r)`, where `r` is the cone's radius at the hit in pixels of the lit image, and at least 1. Level 0 is the lit image, read at the pixel whose depth matches the hit. Levels 1 through 6 are the reflection light pyramid, each half the size of the level above, built by Jimenez's 13-tap downsample: the inner 2 × 2 block weighs one half and the four outer ones one eighth each. Between levels 0 and 1, the light blends linearly; from level 1, it's read with trilinear filtering, held to level 6. |
+
+## Indirect diffuse light
+
+One source lights the indirect diffuse light of a frame's opaque surfaces:
+
+| Source | Lights the frame when |
+| --- | --- |
+| Surfel GI | `render.gi.enabled = true`, `render.gi.technique = surfels`, the device traces rays, and the surfel GI pipelines have compiled, the one that shades its rays included. |
+| Probe GI | `render.gi.enabled = true`, `render.gi.technique = probes`, the device traces rays, and the probe GI pipelines have compiled, the one that shades its rays included. |
+| Lightmaps | `render.gi.enabled = true`, `render.gi.technique = baked`, and `render.baked-gi.enabled = true` at startup. Each opaque pixel of an instance that a resident lightmap lights reads it; every other pixel is lit as under None. |
+| SSGI | `render.gi.enabled = true`, `render.ssgi.enabled = true` at startup, and either `render.gi.technique = ssgi`, or it's `surfels` or `probes` and that technique doesn't light the frame. |
+| None | None of them does. The environment alone lights indirect diffuse light, darkened by ambient occlusion when it runs. |
+
+| Rule | Value |
+| --- | --- |
+| Images | The source writes `Indirect Diffuse History` and `Indirect Diffuse Normals`, which material evaluation reads. Material evaluation writes `Diffuse Radiance`, which SSGI rays read in the next frame, only in a frame that SSGI lights. |
+| SSGI noise | SSGI reads [blue noise](/docs/reference/rendering#blue-noise) slice k mod 32 on frame k, whether or not the sink is jittered. |
+| SSGI history | SSGI reads its history only after a frame it lit at the same sink size. Its first frame after a frame it didn't light starts without history. |
+| Environment light | Material evaluation adds the environment's irradiance around each opaque pixel's normal, times the environment's intensity and the pixel's environment visibility: the smaller of one minus the source's hit fraction and ambient occlusion's visibility, each when it ran. Under surfel GI or probe GI, and at a pixel a lightmap lights, it adds none: their light holds the environment's light their rays reached. The environment visibility also dims the environment's reflections. |
+| Small-scale occlusion | Under surfel GI or probe GI, and at a pixel a lightmap lights, the source's light already holds the occlusion its rays found: the share of them that reached the environment, one minus the hit fraction, or a lightmap's alpha. When ambient occlusion runs, material evaluation multiplies the source's light at each opaque pixel by ambient occlusion's visibility divided by that share, at most one. Ambient occlusion darkens the light only where it finds more occlusion than the source did, and never where no ray reached the environment. |
+| Surfels | At most `render.surfel-gi.surfel-capacity` surfels live at once, and they trace at most `render.surfel-gi.ray-budget` rays a frame. |
+| Probes | Probes trace at most `render.probe-gi.ray-budget` rays a frame, 128 for each probe they update. |
+| Baked shaders | Material shaders keep the indirect diffuse read while any source is built in, the diffuse radiance write while SSGI is, and the lightmap read while lightmaps are. Materials have closest-hit shaders while surfel GI, probe GI, or lightmaps are built in. |
+
+## Surfel GI
+
+Surfel GI keeps surfels: small world-space discs on the surfaces the camera
+sees. A grid around the first sink's camera lists the surfels that overlap each
+of its cells, and every sink that surfel GI lights reads the surfels listed
+around each of its pixels.
+
+| Term | Definition |
+| --- | --- |
+| Surfel | A disc with a world-space position, a normal, and a radius, held in one slot of a pool of `render.surfel-gi.surfel-capacity` slots. |
+| Radius | 0.24 meters, times the surfel's distance from the first sink's camera divided by 3.2 meters when that ratio is above one. |
+| Grid | 8 cascades of 32 × 32 × 32 cells, centered on the first sink's camera and snapped to whole cells of cascade 0. A cell of cascade `c` measures 0.2 × 2<sup>c</sup> meters, and a position falls in the finest cascade that covers it. |
+| Disc distance | A point's distance from a surfel's center, times one plus twice the point's distance from the surfel's plane in meters. |
+| Cell list | The surfels whose disc distance to some point of the cell can be below 1.25 times their radius. A surfel near a cascade boundary is listed in both cascades. A surfel is listed in at most 32 cells: the cells it reaches fall into 8 shells by how near their nearest point lies, as a share of 1.25 times its radius, and it's listed in the nearest shells whose cells number at most 32 together. A list starts with the surfels whose disc distance to the cell's center is below 0.625 times their radius, then lists the rest; the order within each part can change from frame to frame. |
+| Coverage | The sum, over the surfels listed in a pixel's cell, of a weight that falls smoothly from one at the surfel's center to zero at a disc distance of 1.25 times its radius, times the cosine between the surfel's and the pixel's normals. |
+| Bounce | Zero for a surfel a pixel spawned, and one for a surfel a ray's hit spawned. |
+
+| Rule | Value |
+| --- | --- |
+| Spawn | Each 16 × 16-pixel tile of each sink spawns at most one surfel in each frame its pixels gather, at its least covered pixel. A pixel is a candidate when its coverage is below 0.1, its second-largest weight below 0.4, its cell lists fewer than 48 surfels, and a random draw passes with a probability that grows with its view depth. The new surfel takes the pixel's position and normal. When surfels whose trust is one and that face within 26 degrees of the pixel's normal light the pixel, the new surfel starts with the light of the one with the largest weight, worth 32 rays. |
+| Hit spawns | A front-face hit on a surface whose albedo isn't black asks for a surfel when the sum of the weights times the visibilities of the surfels it reads is below 0.1, its cell lists fewer than 48 surfels, and the surfel whose ray found it has a bounce of zero: the first such hit in each cell a frame, and at most 64 hits a frame. Each request spawns a surfel with a bounce of one at the hit's position and normal, without light, while the surfels with a bounce of one make up less than a quarter of the live surfels, as the frame's grid counted them, and the slots in use less than three quarters of the pool. |
+| Votes | In each frame it gathers, a pixel votes 5 for every surfel of its own cell that faces it within 37 degrees while the cell lists at most 48 surfels, and 2 for the surfel with the largest weight in its blend when that weight is above 0.05; when that weight is more than half of the blend's, the pixel votes 50 plus 50 times that share instead. A ray's hit votes for the surfel around it whose light reaches it most: 50 times that light's pre-exposed luminance, at most 50, when the luminance is above 0.01. A surfel keeps the strongest vote it got since the last frame. |
+| Despawn | Each tile kills at most one surfel in each frame its pixels gather: the heaviest at its most covered pixel, when that pixel's coverage passes 3.5 and its second-largest weight passes 0.9. Both thresholds fall to 3.0 and 0.8 as the cell fills from 36 toward 48 surfels. |
+| Aging | Each frame, a surfel ages by one frame plus its cell's rent, less its vote, and never gets younger. The rent is one frame for every 10 surfels the cell lists beyond 48, plus the square of those extra surfels over 32 once the cell lists more than 96. |
+| Recycle | A surfel 500 frames old goes back to the pool. |
+| Validation | Every 8 frames, each surfel traces a ray along its normal that crosses its plane, from 0.25 times its radius above the point its rays leave from to as far below its center. A hit marks the surfel supported, and a supported surfel whose ray finds no surface dies. |
+| Burial | A surfel that received 32 rays and whose rays hit back faces more than half the time lately dies. Its share moves toward each update's share of back-face hits by the update's rays over the update's rays plus 16. |
+| Rays | Each frame, a surfel with a bounce of zero asks for 32 rays until it has received 512, then 16 while its estimate's inconsistency is above 0.3, and 4 otherwise; a surfel with a bounce of one asks for 4. Requests for 32 or 16 rays form the priority class, the rest the regular class. Each class traces a window of its asked rays that starts where its last window ended, so the surfels in it take turns: the priority class up to three quarters of `render.surfel-gi.ray-budget`, or more while the regular class asks for less than the rest, and the regular class the rest of the budget. |
+| Ray paths | A ray leaves from 0.01 times the surfel's radius above its center, but at least 0.5 millimeters and at most 1 centimeter, and reaches 10 kilometers. Its direction comes from the surfel's guide for a share of the rays that grows from 0 to 0.5 over the surfel's first 192 rays once the guide holds light, and from the cosine-weighted distribution otherwise. A guided direction is random. Cosine-weighted directions follow the R2 low-discrepancy sequence, rotated per surfel, at the point the surfel's received rays have reached. |
+| Guide | Each surfel splits its hemisphere into 8 × 8 cells of equal solid angle, through the concentric map of the unit square onto the disk and the disk's equal-area lift onto the hemisphere. Each ray moves the four cells around its direction, by their bilinear shares, 2% of the way toward the pre-exposed luminance of the light it brought back times the cosine of its direction. A guided ray picks a cell in proportion to the cell's share of the guide, then a uniformly random direction inside the cell. |
+| Radial depth | Each surfel splits its hemisphere into 4 × 4 cells of its octahedral projection, turned 45 degrees to fill the unit square, each holding the first four moments of the distance its rays went there. A ray counts its distance up to twice the surfel's radius, and a miss counts as twice the radius. It moves its cell 5% of the way toward its own moments when it ends nearer than the cell's mean, and 1% otherwise; a cell no ray reached yet takes the first ray's moments. |
+| Hit surfaces | A ray hits the [ray-traced scene](/docs/reference/rendering/visibility#ray-traced-scene). The hit's material reports its diffuse albedo, the base color times one minus the metalness, and its emission, with texture levels that cover a cone widening by 0.31 radians along the ray. A material reports black until its closest-hit shader has compiled, and when its bake has none. The back of a single-sided surface reports black. |
+| Ray light | A miss brings back the environment's light from its direction: the environment's specular level prefiltered for roughness 2/7, times the environment's intensity. A back-face hit brings back its emission. A front-face hit brings back its emission, plus its albedo times what reaches it: each sun that it faces and that no geometry hides; each point and cone light it faces, within the light's reach, that no geometry hides, lit as material evaluation lights a surface but without the light's IES profile; and the light of the first 16 surfels its cell lists, as they were the frame before, each weighted by its weight, its visibility from the hit, and its trust, over the sum of their weights times their visibilities, but at least 0.1. A hit that no surfel around it sees gets the scene's lights alone. |
+| Estimate | Each surfel estimates the average light its rays bring back, as irradiance over π, and the fraction of its cosine-weighted rays that hit, with the multiscale mean estimator. Toward the light, each ray counts with the cosine-weighted density of its direction over the density it was drawn from. Toward the hit fraction, each ray drawn from the cosine-weighted distribution counts once, and a ray drawn from the guide doesn't count; a frame whose rays all came from the guide leaves the hit fraction as it was. The estimate holds rays: each update adds its rays, and what it held fades by e<sup>−f/240</sup> over the f frames since its last update. Until the surfel has received 128 rays, an update's rays weigh evenly with the rays the estimate holds. Afterward, an update's average counts at most 0.1 plus eight deviations above the recent mean, in pre-exposed units, and the estimate moves toward it at the estimator's rate, but at least by the update's rays over the rays the estimate then holds. |
+| Trust | A surfel's weight in lookups is the rays it received, plus the 32 of a parent whose light it started with, over 128, up to one. |
+| Visibility | A point's visibility from a surfel, for a pixel or a ray's hit, bounds the share of the surfel's rays toward the point that end before it: the Hamburger four-moment bound of moment shadow mapping on the radial depth around the direction toward the point, read bilinearly between cells, with its shadow strengthened 1.2 times. Visibilities up to a bleed then count as zero, and the rest stretch over zero to one. The bleed is 0.2, plus 0.15 times the deviation of the cell's distances over their root mean square, plus 0.25 times that ratio times one minus the cosine between the direction and the surfel's normal. A point is fully visible when Cantelli's inequality puts at most 0.1% of the blended distances before it. It's also fully visible when every cell a ray reached would leave it fully visible alone, by that rule or because the four-moment bound finds no shadow at its distance. A point below a surfel's plane takes the direction on its horizon. |
+| Gathering | The half-resolution pixels of each 16 × 16-pixel tile gather an estimate in every other frame: the frames whose index has the parity of the tile's column plus its row, counted in tiles. A pixel also gathers in any frame where its history, or the history of a pixel in the same GPU subgroup, holds a confidence below 4. |
+| Pixel estimate | In each frame it gathers, each half-resolution pixel reads the first 64 surfels its cell lists. Its estimate blends their light and hit fractions, each weighted by its weight, its visibility, and its trust, over the sum of those products. Its confidence is that sum over the sum of the weights times the visibilities, or over one when that sum is less. A pixel hidden from every surfel that would light it takes no light and a hit fraction of one, with the confidence of the surfels that hide it, counted the same way. A pixel no surfel lights has neither estimate nor confidence. |
+| Pixel history | Each pixel keeps a history of its light, its confidence, and the variance of its luminance. The previous frame's history comes from where the previous camera saw the pixel's surface: the four texels around that point, each where the previous frame's depth lies within 5% of the point's, weighted by its bilinear share times its normal's agreement, as for SSGI's history. An estimate more than 3 deviations from the history's luminance cuts the history's confidence, down to one at 8 deviations, as far as the estimate's confidence goes; the deviation counts the history's own, plus 0.05 times its luminance, plus 0.001. The history's confidence is then at most 16, and the pixel blends its estimate into it by their confidences. A pixel that doesn't gather keeps its history. |
+| Pixel light | Material evaluation reads each pixel's history averaged with neighbors on a golden-angle spiral, after toning each light down by one over one plus its largest channel and back up after. A pixel reads 2<sup>4(1 − c)²</sup> taps, its own included, but from 2 to 8, within sqrt(16² + (2² − 16²) c) texels, where c is its confidence up to one. Each neighbor weighs by its confidence, a falloff along the spiral, its normal's agreement, and its distance from the pixel's tangent plane. Where the summed weights fall short of one, the light of the neighbors at a similar depth on any surface fills the rest. Where no tap of the spiral has any, the nearest of six rings around the pixel, of 32, 64, 128, 256, 512, and 1,024 texels with 8 taps each, that holds a tap with confidence fills it, each tap weighted by its confidence times its depth similarity plus 0.001. Where no ring holds any, the pixel takes no light and a hit fraction of one. |
+| Limits | The grid lists each surfel in at most 32 cells, a pixel reads at most 64 surfels of its cell, and a ray's hit at most 16. A full pool spawns nothing until a slot is recycled. A sink spawns in at most 129,600 tiles, the tiles of a 7,680 × 4,320 sink; in a larger sink, the tiles past them spawn nothing. Rays' hits ask for at most 64 surfels a frame. |
+
+The first sink records the frame-wide surfel stages, `surfel-grid`,
+`surfel-trace`, `surfel-validate`, and `surfel-integrate`, after its light
+clusters and before it draws the scene; every sink that surfel GI lights
+resolves, spawns, and reconstructs its surfels' light inside its `screen-space`
+stage.
+
+## Probe GI
+
+Probe GI keeps a volume of irradiance probes around the first sink's camera,
+in the manner of dynamic diffuse global illumination. Each probe records
+the light that reaches it from every direction and how far its rays went, and
+every sink that probe GI lights reads the probes around each of its pixels.
+
+| Term | Definition |
+| --- | --- |
+| Cascade | One of 4 windows of 24 × 12 × 24 probes along x, y, and z. Cascade `c` places its probes `render.probe-gi.spacing` × 2<sup>c</sup> meters apart, on the grid points from the first sink's camera's grid point less 11, 5, and 11 probes. |
+| Probe | A grid point of a cascade, plus an offset of at most 0.45 times the cascade's spacing on each axis, held in one of 27,648 slots. Each cascade's grid point keeps the same slot while the window moves, wrapping around the window. |
+| Irradiance map | 6 × 6 texels of the probe's octahedral projection, inside a one-texel border that repeats the texels across the octahedron's edges. Each holds irradiance over π, in nits, in RGB and the hit fraction in alpha, in half floats. |
+| Distance map | 14 × 14 texels in the same projection and border, each holding the mean and mean square of the distance rays went near its direction, in half floats. |
+| State | Unset, until the probe's first update since its window reached it; buried, when more than 25% of its rays hit back faces; active, when a front face one of its rays hit lies within one spacing of its grid point on every axis, or a pixel read it in the last 8 frames; idle otherwise. |
+
+| Rule | Value |
+| --- | --- |
+| Schedule | Each frame updates the `render.probe-gi.ray-budget` / 128 probes of highest priority. Unset probes come first, those a pixel read in the last 8 frames ahead of the rest, then finer cascades first. Every other probe ranks by the frames since its last update times its importance, in steps of a quarter of a doubling: the importance is 8 when it's active and a pixel read it in the last 8 frames, 1 when it's active otherwise, and 0.125 when it's idle or buried. Probes of the same rank take turns in an order that changes every frame. |
+| Rays | Each update traces 128 rays from the probe, up to 10 kilometers, along a spherical Fibonacci pattern that a random rotation turns every frame. |
+| Hit surfaces | As for [surfel GI](#surfel-gi): a ray hits the [ray-traced scene](/docs/reference/rendering/visibility#ray-traced-scene), and the hit's material reports its albedo and emission. |
+| Ray light | A miss brings back the environment's light from its direction: the environment's specular level prefiltered for roughness 2/7, times the environment's intensity. A back-face hit brings back no light. A front-face hit brings back its emission, plus its albedo times what reaches it: each sun that it faces and that no geometry hides; each point and cone light it faces, within the light's reach, that no geometry hides, lit as material evaluation lights a surface but without the light's IES profile; and 0.95 times the probes' light at the hit as the last update left it. That light comes from the finest cascade whose window holds the hit, and the hit gets the scene's lights alone when no probe of it lights there. A ray's light is at most 30,000 nits in each channel. |
+| Blend | Each irradiance texel averages the rays' light, weighed by the cosine to its direction, and the share of them that hit. Each distance texel averages the rays' distances and their squares, weighed by that cosine to the power 50; a back-face hit counts a fifth of its distance, and every distance at most twice the spacing. A texel keeps 0.97 of what it held, and n / (n + 1) while its probe has n of its first 32 updates. A probe whose rays' mean luminance and whose irradiance map's mean luminance differ by ten times or more, each counted as at least 0.01 nits, starts over: the update replaces both maps and counts as its first. |
+| Relocation | A probe whose rays hit back faces more than 25% of the time moves through the nearest back face, past it by a tenth of the spacing. Otherwise, a probe nearer than a fifth of the spacing to a front face moves away from it to that distance. A move that would take the offset past 0.45 of the spacing on any axis doesn't happen, and a move longer than a tenth of the spacing starts the probe's averages over. |
+| Pixel light | Each half-resolution pixel rebuilds its surface from the linear depth pyramid. Its point moves off the surface by 0.225 times the spacing along 0.2 times its normal plus 0.8 times the direction toward the camera. Each active probe of the eight around it weighs the product of its trilinear share; ((c + 1) / 2)² + 0.2, where c is the cosine between the normal and the direction toward the probe; and the cube of Chebyshev's bound on the probe's distances toward the point, but at least 0.05. A weight under 0.2 is crushed to its cube over 0.04. The finest cascade whose window holds the point with one probe to spare lights it; within two probes of that margin, and for the trilinear share of unset probes, the next cascade lights the rest. A pixel no cascade lights takes the environment's irradiance around its normal, times the environment's intensity, and a hit fraction of zero. |
+| Marks | Every other pixel of every other row marks the eight probes around it in the cascade that lights it, and in the next one too where the two blend. |
+
+The first sink records the frame-wide probe stages, `probe-schedule`,
+`probe-trace`, and `probe-update`, after the surfel stages and before it draws
+the scene; every sink that probe GI lights reads the probes and marks them
+inside its `screen-space` stage.
+
+## Lightmaps
+
+A lightmap holds the indirect diffuse light of a level's static meshes, which
+BELD bakes from the level; [lightmaps](/docs/reference/assets#lightmaps) define
+what its texels hold. A spawned level's `lightmap` kind makes it resident.
+
+| Term | Definition |
+| --- | --- |
+| Lit instance | An instance of a primitive that the resident lightmap gives a rectangle, on an entity of the spawn whose `lightmap` kind names it, once the lightmap and every one of its pages are loaded. |
+| Lightmap UV | The pixel's [lightmap UVs](/docs/reference/assets#lightmap-uvs), interpolated as its texture coordinates are, times the rectangle's scale, plus its offset, in the page that holds the rectangle. |
+
+| Rule | Value |
+| --- | --- |
+| Pixel light | Each opaque pixel of a lit instance reads its page's full-size level at its lightmap UV, with bilinear filtering and clamped edges, at full resolution. Its light isn't pre-exposed. |
+| Hit fraction | One minus the lightmap's alpha at the pixel's lightmap UV. The lightmap's light replaces the environment's diffuse light, and the hit fraction occludes the environment's reflections as it does for the other sources. |
+| Movement | A lit instance keeps reading its rectangle when its entity moves. Bake the lightmap again after moving what it lights. |
+| Deformed instances | Are never lit instances. |
+| Residency | One lightmap is resident at a time: a newer `lightmap` component replaces it once every page of the newer one loads, and deleting its entity removes it. A lightmap that's replaced or removed frees its page slots; each slot keeps its page's image until another page takes the slot. |
+
+Lightmaps record no stages: material evaluation reads them inside its
+`material-evaluation` stage.
+
+## Parameters
+
+### Render features
+
+Read at startup and by BELD; see [render features](/docs/reference/parameters#render-features).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.gtao.enabled` | Strict boolean | `true` | GTAO and its pipeline, which makes `gtao` a `render.ambient-occlusion.technique` value. With `render.cortao.enabled` also `false`, material shaders hold no ambient occlusion and the shared denoise pipelines are left out. See [ambient occlusion](#ambient-occlusion). |
+| `render.cortao.enabled` | Strict boolean | `false` | CORTAO and its pipelines, which makes `cortao` a `render.ambient-occlusion.technique` value. |
+| `render.ssgi.enabled` | Strict boolean | `true` | Screen-space global illumination and its pipelines, which makes `ssgi` a `render.gi.technique` value. |
+| `render.surfel-gi.enabled` | Strict boolean | `false` | Ray-traced surfel global illumination, its pipelines, and its ray tracing shaders, which makes `surfels` a `render.gi.technique` value. See [indirect diffuse light](#indirect-diffuse-light). |
+| `render.probe-gi.enabled` | Strict boolean | `false` | Ray-traced probe global illumination, its pipelines, and its ray tracing shaders, which makes `probes` a `render.gi.technique` value. See [probe GI](#probe-gi). |
+| `render.baked-gi.enabled` | Strict boolean | `false` | [Lightmap UVs](/docs/reference/assets#lightmap-uvs) in mesh bakes, closest-hit shaders for the [lightmap bake](/docs/reference/assets#lightmaps), and lightmap reads in material shaders, which makes `baked` a `render.gi.technique` value. See [lightmaps](#lightmaps). |
+
+### Startup parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+A value outside what a parameter here accepts stops startup.
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.surfel-gi.surfel-capacity` | A power of two from 1,024 through 16,777,216 | 32,768 | The most surfels alive at once. |
+| `render.surfel-gi.ray-budget` | A multiple of 1,024 from 1,024 through 1,048,576 | 16,384 | The most rays surfels trace each frame. |
+| `render.probe-gi.ray-budget` | A multiple of 128 from 128 through 1,048,576 | 65,536 | The rays probes trace each frame, 128 for each probe updated. |
+| `render.probe-gi.spacing` | Meters from 0.05 through 100 | 1 | How far apart the probes of the finest cascade stand. Each coarser cascade doubles it. |
+
+### Runtime settings
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.gi.enabled` | Strict boolean | `false` | Whether a global illumination technique lights indirect diffuse light. Off, the environment lights it alone. |
+| `render.gi.technique` | `ssgi`, `surfels`, `probes`, or `baked`, in any letter case | The first built in of `ssgi`, `probes`, `surfels`, and `baked` | The technique that lights indirect diffuse light. A technique left out of the bake is rejected. |
+| `render.ambient-occlusion.enabled` | Strict boolean | `true` | Whether a technique evaluates [ambient occlusion](#ambient-occlusion). Off, material evaluation takes occlusion from the indirect diffuse source alone, or applies none. |
+| `render.ambient-occlusion.technique` | `gtao` or `cortao`, in any letter case | `gtao` when it's built in, otherwise `cortao` | The technique that evaluates ambient occlusion. A technique left out of the bake is rejected. |
+| `render.gtao.radius` | Finite number, zero or more | 1 | GTAO's search radius in world units. |
+| `render.gtao.samples-per-ray` | 1 through 32 | 4 | GTAO's samples along each ray. |
+| `render.gtao.radial-rays` | An even number from 2 through 32 | 6 | GTAO's ray directions. |
+| `render.cortao.radius` | Finite number, zero or more | 1 | CORTAO's search radius in world units. |
+| `render.cortao.samples` | 4 through 32 | 16 | CORTAO's depth samples for each pixel. |
+| `render.reflections.max-roughness` | 0 through 1 | 0.5 | The roughness from which a surface reflects only the environment; screen-space [reflections](#reflections) fade out over the 0.2 of roughness below it. Higher traces more pixels and costs more. |
+| `render.reflections.max-steps` | 1 through 64 | 32 | The most depth reads a [screen-space reflection](#reflections) ray takes. A ray that needs more finds nothing and keeps the environment. More finds long, grazing reflections and costs more on glossy surfaces. |
+
+The render features above, the surfel capacity, the ray budgets, and the probe spacing keep their startup values: a runtime update to another value is rejected.
+
+## Rust API
+
+- [`rendering::pipelines::visibility`](/docs/api/latest/byte_engine/rendering/pipelines/visibility)

@@ -363,7 +363,7 @@ impl AdoptedRender {
 
 	/// Returns what the adopted UI hides of the scene under it: the rectangles it paints fully opaque and the ones
 	/// where the scene shows only through a backdrop blur, as fractions of the frame; see
-	/// [Render output](/docs/reference/gui#render-output).
+	/// [Render output](/docs/reference/gui/rendering#render-output).
 	///
 	/// The UI pass hints it through [`crate::rendering::render_pass::PassHints::coverage`], so variable rate shading
 	/// skips or coarsens the scene there at whatever extent the scene renders.
@@ -1641,7 +1641,7 @@ impl UiRenderPass {
 	}
 
 	/// Prepares the frame that draws the adopted UI over the sink's `main`, blurring moving elements with
-	/// `motion_blur`, as the [UI reference](/docs/reference/gui#motion-blur) specifies, or drawing them still with `None`.
+	/// `motion_blur`, as the [UI reference](/docs/reference/gui/rendering#motion-blur) specifies, or drawing them still with `None`.
 	// Keep ordered UI step recording in one function so clears, blur barriers, and painter order cannot diverge.
 	#[allow(clippy::too_many_lines)]
 	pub(crate) fn prepare_ui<'a>(

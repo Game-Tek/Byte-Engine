@@ -1,0 +1,79 @@
+---
+title: Read results back
+description: Copy what GPU commands wrote to the CPU, from an image through a texture transfer or from a buffer the CPU reads, in a frame or after a workload.
+icon: Download
+---
+
+Read results back when the CPU needs what the GPU computed, such as a
+screenshot, a picked object, or a histogram. Read an image through a texture
+transfer, and a buffer through host read access.
+
+## Read an image
+
+1. Give the image the transfer-source use.
+2. Record `transfer_texture` after the commands that write the image. It
+   returns a handle for that transfer.
+3. Once the recording's work completes, pass the handle to
+   `Context::get_image_data`. It waits for the work if it hasn't completed, and
+   returns the pixels with their layout.
+
+```rust
+use ghi::{Context as _, submission::command_buffer::CommandBufferRecording as _};
+
+let transfer = context.record(graphics_queue, Some("Screenshot"), |recording| {
+	// ...commands that write `image`...
+	recording.transfer_texture(image.into()).expect("The image can't be read back.")
+});
+let readback = context.get_image_data(transfer).expect("The transfer can't be read.");
+for row in readback.bytes.chunks(readback.bytes_per_row) {
+	// Each row starts `bytes_per_row` bytes after the one before.
+}
+```
+
+A transfer reads the base mip of one layer of a color image, in any format but
+RGB8, RGB16, or a depth format. Read rows at `bytes_per_row`, never at a pitch
+you derive from the extent. Reading consumes the handle, and a handle belongs
+to the context that recorded it.
+
+In a frame, `transfer_texture_with_frame` reads another frame's copy of an
+image with a copy per frame, such as `-1` for the previous frame's.
+
+## Read a buffer in every frame
+
+For results you read every frame, build the buffer with read host access and a
+copy per frame. In each frame, `Frame::read` returns the copy that the frame
+which completed when this frame started wrote:
+
+```rust
+use ghi::{ContextCreate as _, Copies, Frame as _, HostAccess, Uses, resources::buffer};
+
+let counts = context.build_buffer::<[u32; 256]>(
+	buffer::Builder::new(Uses::Storage)
+		.name("Histogram")
+		.host_access(HostAccess::Read)
+		.copies(Copies::PerFrame),
+);
+
+// In each frame, before recording:
+if let Some(histogram) = execution.frame().unwrap().read(counts) {
+	// What a completed frame wrote.
+}
+```
+
+`Frame::read` returns `None` while the first frame of each sequence records,
+since no earlier frame of that sequence wrote the buffer yet.
+
+## Read a buffer after a workload
+
+A workload returns once the GPU finished it, so a buffer with read host access
+and one copy holds the results when `Context::record` returns. Map it with
+`Context::map_unsynchronized`, which is `unsafe`: don't map it while submitted
+work still writes it, or map it twice.
+
+## Rust API
+
+- [`CommandBufferRecording::transfer_texture`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/command_buffer/trait.CommandBufferRecording.html#tymethod.transfer_texture)
+- [`Context::get_image_data`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.Context.html#tymethod.get_image_data)
+- [`TextureReadback`](https://docs.rs/byte-engine-ghi/latest/ghi/context/struct.TextureReadback.html)
+- [`Frame::read`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/frame/trait.Frame.html#tymethod.read)
+- [`Context::map_unsynchronized`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.Context.html#tymethod.map_unsynchronized)

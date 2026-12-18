@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use smallvec::SmallVec;
 use utils::hash::{HashMap, HashSet};
 
-use super::{Id, IdedElement, LayoutElement};
+use super::{EngineMotion, Id, IdedElement, LayoutElement};
 use crate::ui::{
 	components::{
 		container::{Container, ContainerProperties},
@@ -74,7 +74,7 @@ fn placement_inputs(primitive: &Primitives) -> PlacementInputs {
 			height: container.height,
 			depth: container.depth,
 			position: container.position,
-			hit_testable: container.hit_testable,
+			hit_testable: container.takes_hits(),
 			flow: container.flow_identity(),
 			visual_center: container.visual_center,
 		},
@@ -152,6 +152,21 @@ fn property_inputs(primitive: &Primitives) -> PropertyInputs {
 	}
 }
 
+/// Captures what the accessibility tree reads of a primitive that no revision class follows: a container's role, one
+/// hash of its label and value, whether it's focusable, and its toggled state. See
+/// [Accessibility tree](/docs/reference/gui/accessibility).
+fn semantic_inputs(primitive: &Primitives) -> Option<(Option<accesskit::Role>, u64, bool, Option<bool>)> {
+	let Primitives::Container(container) = primitive else {
+		return None;
+	};
+	let texts = {
+		use std::hash::BuildHasher as _;
+		std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+			.hash_one((container.label.as_deref(), container.value.as_deref()))
+	};
+	Some((container.role, texts, container.focusable, container.toggled))
+}
+
 /// Returns the curve segments of a primitive, which are compared by content.
 fn curve_segments(primitive: &Primitives) -> &[CurveSegment] {
 	match primitive {
@@ -171,6 +186,17 @@ fn text_measurement_inputs(primitive: &Primitives) -> Option<(&str, f32, Option<
 // Clip inheritance depends on these container properties, independently of paint color.
 /// The inputs whose change rebuilds clipping and hit geometry. Shapes belong here: they reshape what the
 /// pointer can hit without moving the element.
+/// Lists the element at `index` in `changes`, the roots the next visual pass replays, once however often it's edited;
+/// `changed` flags the listed indices.
+fn mark_visual(changed: &mut Vec<bool>, changes: &mut Vec<usize>, index: usize) {
+	if index >= changed.len() {
+		changed.resize(index + 1, false);
+	}
+	if !std::mem::replace(&mut changed[index], true) {
+		changes.push(index);
+	}
+}
+
 fn clip_inputs(
 	element: &IdedElement,
 ) -> Option<(
@@ -275,6 +301,9 @@ pub(super) struct RetainedTree {
 	pub(super) text_changes: Vec<usize>,
 	/// Reused to compare text edits without allocating for visual-only updates.
 	text_before: String,
+	/// Counts the edits that changed only what the accessibility tree reads of an element, such as a role or a label,
+	/// which no revision class follows; see [`semantic_inputs`].
+	pub(super) semantics: u64,
 	/// Reused to compare style layers and curve segments across an edit.
 	style_before: Vec<ConcreteLayer>,
 	segments_before: Vec<CurveSegment>,
@@ -562,6 +591,7 @@ impl RetainedTree {
 		let clip = clip_inputs(element);
 		let opacity = element.opacity;
 		let properties = property_inputs(&element.primitive);
+		let semantics = semantic_inputs(&element.primitive);
 		self.style_before.clear();
 		self.style_before.extend_from_slice(element.style.layers());
 		self.segments_before.clear();
@@ -572,6 +602,9 @@ impl RetainedTree {
 		self.revisions.advance();
 		element.revision = self.revisions.any;
 		let updated = update(element, &mut self.spares);
+		if semantics != semantic_inputs(&element.primitive) {
+			self.semantics += 1;
+		}
 		// An edit that wrote the values already present changes nothing, so every revision stays put and consumers
 		// keep their retained renders.
 		if properties == property_inputs(&element.primitive)
@@ -586,16 +619,9 @@ impl RetainedTree {
 			element.revision = old_element_revision;
 			return Some(updated);
 		}
-		// A transform and a display size only change the visual box, so both replay the visual pass alone.
-		let visual = transform != element.transform || display != display_inputs(&element.primitive);
-		if visual {
-			if index >= self.visual_changed.len() {
-				self.visual_changed.resize(index + 1, false);
-			}
-			// Each root is listed once however often it is edited before the next evaluation.
-			if !std::mem::replace(&mut self.visual_changed[index], true) {
-				self.visual_changes.push(index);
-			}
+		// A transform and a display size only change the visual box, so each replays the visual pass alone.
+		if transform != element.transform || display != display_inputs(&element.primitive) {
+			mark_visual(&mut self.visual_changed, &mut self.visual_changes, index);
 		}
 		if placement == placement_inputs(&element.primitive) {
 			self.revisions.placement = before.placement;
@@ -614,6 +640,30 @@ impl RetainedTree {
 			}
 		}
 		Some(updated)
+	}
+
+	/// Edits the motion the engine moves the element `id` with, which replays the visual pass alone, and returns whether
+	/// it changed. Writing the motion it has, or editing an element the tree doesn't hold, is no edit.
+	pub(super) fn set_motion(&mut self, id: Id, edit: impl FnOnce(&mut EngineMotion)) -> bool {
+		let Some(&index) = self.element_indices.get(&id) else {
+			return false;
+		};
+		let element = &mut self.elements[index];
+		let motion = element.motion;
+		edit(&mut element.motion);
+		if element.motion == motion {
+			return false;
+		}
+		// Only the element's own revision and the any revision move: placement, clips, and appearance stay as they are.
+		let before = self.revisions;
+		self.revisions.advance();
+		element.revision = self.revisions.any;
+		self.revisions = TreeRevisions {
+			any: self.revisions.any,
+			..before
+		};
+		mark_visual(&mut self.visual_changed, &mut self.visual_changes, index);
+		true
 	}
 
 	/// Marks every text changed, as editing each one's font size would, so the next layout measures them again and the
@@ -722,6 +772,11 @@ impl RetainedTree {
 			children.swap(new, old);
 		}
 		parents.truncate(elements.len());
+	}
+
+	/// Returns the tree index of the element `id`, or `None` when the tree holds no such element.
+	pub(super) fn index_of_id(&self, id: Id) -> Option<usize> {
+		self.element_indices.get(&id).copied()
 	}
 
 	/// Resolves a laid-out element to its tree index without hashing.

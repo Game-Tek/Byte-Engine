@@ -44,14 +44,23 @@ pub(crate) struct LayoutElement {
 	/// It equals [`Self::size`] for every element but a container with a display size; see [`Container::display_width`].
 	pub(crate) display_size: Size,
 	/// How far the element's flow children reach, before transforms; the logical size for a leaf and on a fit axis.
-	/// See [Content extent](/docs/reference/gui#content-extent).
+	/// See [Content extent](/docs/reference/gui/layout#content-extent).
 	pub(crate) content: Size,
+	/// How far the display box is drawn from [`Self::position`] on the screen, while a placement spring moves the
+	/// element; see [Placement motion](/docs/reference/gui/layout#placement-motion).
+	pub(crate) display_offset: Offset,
 	pub(crate) hit_testable: bool,
 }
 
 impl LayoutElement {
 	/// The box the element is seen as, which painting, descendant clipping, and damage use.
 	pub(crate) fn display_geometry(&self) -> Geometry {
+		Geometry::new(self.position, self.display_size).translated(self.display_offset)
+	}
+
+	/// The display box where it stands without its placement shift, at the logical box's top-left corner, which
+	/// hit testing clips descendants by.
+	pub(crate) fn unshifted_display_geometry(&self) -> Geometry {
 		Geometry::new(self.position, self.display_size)
 	}
 
@@ -89,7 +98,7 @@ pub struct LayoutExtent {
 	/// The logical size layout resolved, which the parent's flow placed.
 	pub size: Size,
 	/// How far the flow children reach, plus the far padding. See
-	/// [Content extent](/docs/reference/gui#content-extent).
+	/// [Content extent](/docs/reference/gui/layout#content-extent).
 	pub content: Size,
 }
 
@@ -230,7 +239,22 @@ pub struct IdedElement {
 	pub(crate) transform: Transform,
 	/// The element's own opacity, which multiplies its ancestors'.
 	pub(crate) opacity: f32,
+	/// The motion the engine moves the element with; components never write it.
+	pub(crate) motion: EngineMotion,
 	pub(crate) primitive: Primitives,
+}
+
+/// The `EngineMotion` struct is the motion the engine moves an element with, which only the visual pass applies, so a
+/// change to it never replays layout.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct EngineMotion {
+	/// How far the element is drawn from where its parent's flow placed it, in the parent's layout units, while its
+	/// parent's placement spring moves it there; see [Placement motion](/docs/reference/gui/layout#placement-motion).
+	pub(crate) placement_shift: Offset,
+	/// A scrolling container's scroll: the target is how far its flow children are moved left and up, which hits and
+	/// drawing follow, and the current value is where they're drawn while a spring brings them there; see
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
+	pub(crate) scroll: crate::ui::Values<Offset>,
 }
 
 impl IdedElement {
@@ -249,6 +273,7 @@ impl IdedElement {
 			style,
 			transform: Transform::default(),
 			opacity: 1.0,
+			motion: EngineMotion::default(),
 			primitive,
 		}
 	}
@@ -316,7 +341,7 @@ fn on_fit_axes(container: &Container, size: Size, fit: Size) -> Size {
 }
 
 /// Whether `element` takes part in its parent's flow: everything but containers with an absolute position or depth.
-fn in_flow(element: &IdedElement) -> bool {
+pub(crate) fn in_flow(element: &IdedElement) -> bool {
 	match &element.primitive {
 		Primitives::Container(container) => {
 			!matches!(container.depth, Depth::Absolute(_)) && !matches!(container.position, Position::Absolute { .. })
@@ -454,7 +479,7 @@ impl Measure<'_, '_> {
 
 	/// Returns each axis's share of free space for the fill children of the container at `index`, or `None` on an axis
 	/// that isn't the flow's main axis or that no flow child fills. `inner` is the parent size the flow sees and
-	/// `offered` the space it offers its children. See [Fill](/docs/reference/gui#fill).
+	/// `offered` the space it offers its children. See [Fill](/docs/reference/gui/layout#fill).
 	fn fill_shares(&mut self, index: usize, container: &Container, inner: Size, offered: Size) -> [Option<f32>; 2] {
 		let tree = self.tree;
 		let mut fills = [0u32; 2];
@@ -468,14 +493,8 @@ impl Measure<'_, '_> {
 		if fills == [0, 0] {
 			return [None; 2];
 		}
-		// The flow's main axes are the ones it moves its cursor along past a unit child.
-		let past = container.flow.call(FlowInput::new(
-			inner,
-			Offset::new(0.0, 0.0),
-			Size::new(1.0, 1.0),
-			Offset::new(0.5, 0.5),
-		));
-		let main = [past.next_cursor().x() != 0.0, past.next_cursor().y() != 0.0];
+		let past = crate::ui::flow::probe(&container.flow, inner);
+		let main = [past.x() != 0.0, past.y() != 0.0];
 		let filled = [main[0] && fills[0] > 0, main[1] && fills[1] > 0];
 		if filled == [false, false] {
 			return [None; 2];
@@ -498,7 +517,7 @@ impl Measure<'_, '_> {
 	}
 
 	/// Returns the point of the element at `index`'s box, laid out at `size`, that a centering flow lines up: a
-	/// container's visual center, or the middle of the box. See [Visual center](/docs/reference/gui#visual-center).
+	/// container's visual center, or the middle of the box. See [Visual center](/docs/reference/gui/layout#visual-center).
 	fn visual_center(&self, index: usize, size: Size) -> Offset {
 		let [x, y] = match &self.tree.elements[index].primitive {
 			Primitives::Container(container) => container.visual_center.unwrap_or([0.5, 0.5]),
@@ -558,6 +577,7 @@ fn layout_elements<'a>(
 			display_size: size,
 			// A container replaces it once its children are placed.
 			content: size,
+			display_offset: Offset::new(0, 0),
 			hit_testable: element.primitive.hit_testable(),
 		});
 		let Primitives::Container(container) = &element.primitive else {

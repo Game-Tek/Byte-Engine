@@ -2,7 +2,7 @@
 //!
 //! The reader in [`super::json`] accepts exactly the fields this table lists for a kind, and tools that edit graphs,
 //! such as an editor's node canvas, draw a node's sockets and settings from it. The
-//! [BEMX reference](/docs/reference/bemx) specifies what each kind computes.
+//! [BEMX reference](/docs/reference/assets/bemx) specifies what each kind computes.
 
 use super::{COMBINE_INPUTS, NUMBERED_INPUTS, SWITCH_INPUTS};
 

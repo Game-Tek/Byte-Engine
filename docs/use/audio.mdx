@@ -90,7 +90,7 @@ Set the front angle to the camera's horizontal field of view. Players expect wha
 sound from the sides, so a front that matches the view sounds most natural.
 </Callout>
 
-The front changes only where a sound pans, never how loud it is: distance is still measured from the microphone.
+The front changes only where a sound pans, never its loudness: distance is still measured from the microphone.
 See [the front](/docs/reference/audio#spatialization) for the exact rule.
 
 Then publish the sound with a transform, in the same tick:
@@ -174,8 +174,12 @@ Volumes are linear factors: `0` mutes and `1` plays as authored. `master` scales
 
 ## Choose the speakers
 
-Audio follows the device's speakers: mono, stereo, or 5.1. To force one, pass `--audio.speakers=stereo` or set
-`audio.speakers` in `config.json` to `mono`, `stereo`, or `5.1`.
+Audio follows the device's speakers: mono, stereo, or 5.1. To force one, set this
+[parameter](/docs/reference/parameters#notation) to `mono`, `stereo`, or `5.1`:
+
+```
+audio.speakers = stereo
+```
 
 ## Choose the output device
 
@@ -197,8 +201,8 @@ the [audio reference](/docs/reference/audio#output-devices) lists the rules and 
 
 - [`AudioGraphAsset`](/docs/api/latest/byte_engine/audio/graph/AudioGraphAsset)
 - [`audio::graph::fns`](/docs/api/latest/byte_engine/audio/graph/fns)
-- [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
-- [`AudioOutput`](/docs/api/latest/byte_engine/audio/AudioOutput)
-- [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)
-- [`SoundVolume`](/docs/api/latest/byte_engine/audio/SoundVolume)
-- [`Speaker`](/docs/api/latest/byte_engine/audio/Speaker)
+- [`AudioChannel`](/docs/api/latest/byte_engine/audio/channel/AudioChannel)
+- [`AudioOutput`](/docs/api/latest/byte_engine/audio/output/AudioOutput)
+- [`Microphone`](/docs/api/latest/byte_engine/audio/microphone/Microphone)
+- [`SoundVolume`](/docs/api/latest/byte_engine/audio/sound_volume/SoundVolume)
+- [`Speaker`](/docs/api/latest/byte_engine/audio/speaker/Speaker)

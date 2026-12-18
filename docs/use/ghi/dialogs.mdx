@@ -1,0 +1,103 @@
+---
+title: Open a system dialog
+description: Open the operating system's file, color, and message dialogs without blocking your application, and match their results by dialog ID.
+icon: MessagesSquare
+---
+
+Open a system dialog when the user picks a file to open or save, picks a color,
+or answers a message. The operating system draws the dialog, so it looks and
+behaves like every other application's. Opening one never blocks: you get a
+dialog ID at once, and the dialog's results arrive later as events that carry
+that ID.
+
+## Listen for window events
+
+Subscribe to the application's window events before you open the dialog. They
+carry the dialog's results next to the windows' input.
+
+```rust
+use ghi::platform::window::{AppEvents, DialogResult, Event};
+
+let mut window_events = app.messages().channel::<Event>().listener();
+```
+
+## Open the dialog
+
+Open the dialog through the renderer. The main window owns it, so it opens
+attached to that window where the platform supports that.
+
+```rust
+use ghi::platform::window::{Dialog, FileFilter};
+
+let pick_level = app
+	.renderer_mut()
+	.open_dialog(&Dialog::Open {
+		title: "Open a level",
+		directory: None,
+		filters: &[FileFilter { name: "Levels", extensions: &["level"] }],
+		multiple: false,
+		folders: false,
+	})
+	.expect("This platform can't open the dialog.");
+```
+
+| Dialog | Request | Final result |
+| --- | --- | --- |
+| `Dialog::Open` | A title, a starting folder, file filters, whether to pick more than one item, and whether to pick folders instead of files | `DialogResult::Files`, with at least one path |
+| `Dialog::Save` | A title, a starting folder, a suggested file name, and file filters | `DialogResult::Files`, with one path |
+| `Dialog::Color` | A starting color and whether the user may change alpha | `DialogResult::Color` with `done` set, as sRGB-encoded red, green, blue, and alpha from 0 to 1 |
+| `Dialog::Message` | A level, a title, a text, and a button set | `DialogResult::Button` |
+
+With no file filters, every file is accepted. A filter's extensions leave out
+the leading period.
+
+## Handle the results
+
+Read the events in your tick and match the dialog's ID:
+
+```rust
+while let Some(event) = window_events.read() {
+	let Event::App(AppEvents::Dialog { id, result }) = event else {
+		continue;
+	};
+	if id != pick_level {
+		continue;
+	}
+	match result {
+		DialogResult::Files(paths) => open_level(&paths[0]),
+		DialogResult::Cancelled => {}
+		DialogResult::Failed(error) => log::warn!("The level picker closed: {error}"),
+		_ => {}
+	}
+}
+```
+
+A dialog sends zero or more color changes, with `done` unset, then exactly one
+final result: paths, a button, a color with `done` set, a cancellation, or a
+failure, when the operating system couldn't show or read the dialog after it
+opened. Nothing arrives for that ID after its final result.
+
+## Know what each platform does
+
+| Behavior | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| Open and Save | Native panels; a sheet on the parent | Native dialogs owned by the parent | The desktop portal's file chooser, on its own even with a parent |
+| Color | Live color changes while the panel is open; the last color when it closes | One final color when the user presses OK | The portal's screen color picker; one final color, without alpha |
+| Message | Native alert; a sheet on the parent, or on the focused window without one. With no window at all, opening it waits until the user answers. | Native message box owned by the parent | Not supported |
+| Color dialogs open at once | One | Any number | Any number |
+
+Opening a dialog fails with `DialogError::Unsupported` where the platform has
+no dialog of that kind, and with `DialogError::Busy` where only one may be open
+and one is. A color dialog that hides alpha, and the Linux color picker, keep
+the alpha of the starting color.
+
+Outside a Byte Engine application, open dialogs with `App::open_dialog`, and
+read their results from `App::poll`.
+
+## Rust API
+
+- [`Renderer::open_dialog`](/docs/api/latest/byte_engine/rendering/Renderer-struct#method.open_dialog)
+- [`Dialog`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/dialog/enum.Dialog.html)
+- [`DialogResult`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/dialog/enum.DialogResult.html)
+- [`DialogError`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/dialog/enum.DialogError.html)
+- [`App::open_dialog`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/app/struct.App.html#method.open_dialog)

@@ -426,7 +426,7 @@ impl AssetManager {
 		self.program_transform = Some(Box::new(transform));
 	}
 
-	/// Installs the baker that draws the [impostor](/docs/reference/impostors) of every model whose BEAD file asks for
+	/// Installs the baker that draws the [impostor](/docs/reference/rendering/impostors) of every model whose BEAD file asks for
 	/// one. Without one, such a model fails to bake.
 	pub fn set_impostor_baker<B: crate::asset::impostor::ImpostorBaker + 'static>(&mut self, baker: B) {
 		self.declare_setting(crate::asset::impostor::IMPOSTOR_BAKER_SETTING, baker.identity());

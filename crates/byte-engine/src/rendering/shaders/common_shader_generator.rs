@@ -159,8 +159,8 @@ mod tests {
 	use super::common_shader_module;
 	use crate::rendering::shaders::shader_vm_test::{compile, run_at};
 
-	/// Every standalone visibility shader still links when any one feature is left out, so taking out a feature's
-	/// statements never leaves a statement reading something they declared.
+	/// Every standalone visibility shader a bake compiles still links when any one feature is left out, so taking out a
+	/// feature's statements never leaves a statement reading something they declared.
 	#[test]
 	fn every_visibility_shader_links_with_each_feature_left_out() {
 		let builtins = besl::Builtins::new();
@@ -212,6 +212,10 @@ mod tests {
 			let generator = crate::rendering::pipelines::visibility::CommonShaderGenerator::with_features(features);
 
 			for shader in &shaders {
+				// A bake never compiles a shader that only a left-out feature runs, so it needn't link without it.
+				if features.excludes(&format!("byte_engine/rendering/visibility/{shader}")) {
+					continue;
+				}
 				let source = crate::rendering::shaders::shader_vm_test::asset_source(&format!("visibility/{shader}"));
 				let root = crate::rendering::shaders::shader_vm_test::with_engine_modules(&source);
 				if let Err(error) = besl::lex(&builtins, generator.transform(root)) {

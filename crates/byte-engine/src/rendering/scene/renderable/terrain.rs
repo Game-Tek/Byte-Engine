@@ -14,7 +14,7 @@ use std::sync::Arc;
 ///
 /// Create one through [`crate::core::messaging::message_bus::MessageScope::factory`] after installing the visibility pipeline,
 /// and give its entity a transform. The pipeline loads and draws the nodes the camera needs, as the
-/// [terrain rules](/docs/reference/rendering#terrains) specify. Bake the terrain first, as
+/// [terrain rules](/docs/reference/rendering/visibility#terrains) specify. Bake the terrain first, as
 /// [Bake a terrain](/docs/use/resources/terrain) shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderableTerrain {

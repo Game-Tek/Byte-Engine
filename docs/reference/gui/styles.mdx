@@ -1,0 +1,78 @@
+---
+title: Styles
+description: Look up how style layers resolve a UI element's properties, and how transforms move it.
+icon: SwatchBook
+---
+
+## Style layers
+
+A style is an ordered list of layers that paint in order; a drop shadow goes
+before the fill it sits under. A style with no layers is invisible.
+
+| Layer field | Value | Default |
+| --- | --- | --- |
+| Color | A plain color, a two-stop linear gradient, or a material | White |
+| Kind | Fill, stroke with a width per side, or shadow | Fill |
+| Feather | Edge widths | None |
+| Backdrop blur radius | Number | 0 |
+
+A container's fill, stroke, and backdrop blur layers fade by their own feather;
+a shadow layer ignores it, and so does every layer of a curve, a path, or text.
+A stroke has a width for each side: top, right, bottom, left. One width sets
+all four, and a non-finite or negative width counts as 0. A stroke whose widths
+are all 0 is skipped. Containers stroke inward: the stroke fills the area
+between the box's edge and its inner edge, which each side's width moves in
+and whose corners are the inner corners described in
+[Clipping and masks](/docs/reference/gui/layout#clipping-and-masks). Curves stroke outward with their
+largest width. A gradient runs between two points; pixels
+before the first point take the start color and pixels past the second take the
+end color. A material colors each pixel with a `UI` domain material, which the
+[BEMX reference](/docs/reference/assets/bemx#ui-domain) specifies. Only a container's
+fill takes a material; any other layer that names one isn't drawn. A material
+fill draws still, without motion blur, and draws nothing until its material is
+read and its shader is compiled.
+
+| Gradient points | A point is | Follows a resize |
+| --- | --- | --- |
+| Absolute | A position in the element's own units from its origin: path units for a path with a view box, layout units otherwise | No |
+| Relative | A fraction of the element's box from its origin: 0 is the left or top edge and 1 the right or bottom edge. The box is a container's display box, a curve's own size, and a path's view box, or its own size without one. Fractions outside 0 to 1 reach past the box. | Yes |
+
+| Shadow field | Value |
+| --- | --- |
+| Offset | Layout units. Non-finite counts as 0. |
+| Sigma | Gaussian standard deviation, half a CSS blur radius. Negative or non-finite counts as 0. |
+| Spread | Layout units; negative shrinks. |
+| Inset | Darkens inside around a hole instead of outside. |
+
+A shadow takes the element's corner radii, grown by the spread for an outer
+shadow and shrunk by it for an inset one, each at least 0. Shadows never change
+layout or hit testing. An outer shadow reaches the larger
+offset component plus the spread plus three sigma.
+
+An inset shadow's hole has the element's corner exponent. With a sigma under
+half a pixel, the hole's edge is as sharp as the element's own, so along an edge
+that the offset doesn't move, such as the sides of a shadow offset straight
+down, the shadow paints nothing.
+
+## Transforms
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| Translation | 0, 0 | Layout units, applied after scaling. |
+| Scale | 1, 1 | Around the origin. Non-finite counts as 1 and negative as 0. |
+| Rotation | 0 | Radians clockwise. Visual only: bounds, clips, and hits keep the unrotated placement. |
+| Origin | 0.5, 0.5 | A fraction of the logical size; values outside `[0, 1]` are allowed. |
+
+A child's transform composes with its ancestors' from its untransformed
+placement. The inherited scale is the product of the ancestors' scales, and
+every length an element draws with follows it, through absolute-depth layers
+too, so a zoomed subtree looks the same at any scale:
+
+| Length | Follows |
+| --- | --- |
+| Curve points, unboxed paths | Each axis's scale |
+| Stroke widths, shadow offsets, feathers, trapezoid insets | Each axis's scale: top and bottom the vertical one, left and right the horizontal one (trapezoid insets follow their parallel axis) |
+| Corner radii, shadow sigmas and spreads, backdrop blur radii, sector insets, curve stroke widths, glyph sizes | The smaller of the two scales |
+
+Clips inset by the scaled stroke widths, and masks round by the scaled corner
+radii. A transform edit moves the subtree in place without replaying layout.

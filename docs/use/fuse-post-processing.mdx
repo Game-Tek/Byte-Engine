@@ -139,7 +139,7 @@ Each step keeps its own `render.pass.<name>` switch.
 ## Check the fusion
 
 - The inspector's metrics show one `pass.color-correction+tint+agx` time in place of three pass times.
-- Set `render.fusion=false` to record every step on its own and compare the frames. A fused chain keeps full float
+- Set `render.fusion = false` to record every step on its own and compare the frames. A fused chain keeps full float
   precision between steps, so it can differ from the unfused one in the last bits.
 - A fusion that doesn't bake leaves its steps unfused. Its bake trace names the rule it broke.
 

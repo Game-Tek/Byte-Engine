@@ -1,0 +1,8 @@
+extends: existence
+message: "Rename the heading '%s': name what the section covers instead of contrasting slogans."
+level: error
+scope: heading
+nonword: true
+tokens:
+  - '\w+, not \w+'
+  - '\b(?:Two|Three|Four|Five|Several|Many) \w+(?: \w+)?, one \w+'

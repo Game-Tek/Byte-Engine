@@ -1,0 +1,5 @@
+{
+	"title": "Graphics hardware interface",
+	"icon": "Cpu",
+	"pages": ["ray-tracing", "descriptor-sets", "metal-presentation", "vulkan-presentation", "dx12-presentation", "xr-presentation"]
+}

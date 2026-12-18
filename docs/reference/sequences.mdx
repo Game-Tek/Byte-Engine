@@ -14,7 +14,7 @@ specifies the two files, the player, and the engine's track kinds. To play a
 cutscene, see [Play a cutscene with a sequence](/docs/use/sequences). Handles,
 messages, and deletion are in [World and messages](/docs/reference/world), the
 time unit in [Time and ticks](/docs/reference/time), and the entity format a
-setup spawns in [Prefabs](/docs/reference/prefabs).
+setup spawns in [Prefabs](/docs/reference/assets/prefabs).
 
 ## Files
 
@@ -30,7 +30,7 @@ file. Every time is in seconds from the sequence's start.
 | `$schema` | Optional. Ignored by baking. |
 | `duration` | Seconds, above zero. The sequence ends when its time reaches it. |
 | `slots` | Optional. The names of the entities the player binds, each non-empty and unique. A name can't hold `/`. |
-| `setups` | Optional. An object from setup name to a [setup](#setups): a [resource reference](/docs/reference/levels#resource-references) to a `.setup` file, or a setup object written in place. |
+| `setups` | Optional. An object from setup name to a [setup](#setups): a [resource reference](/docs/reference/assets/levels#resource-references) to a `.setup` file, or a setup object written in place. |
 | `cameras` | Optional. An object from camera name to a [sequence camera](#sequence-cameras). |
 | `shots` | Optional. The [shots](#shots), in time order. |
 | `markers` | Optional. The [markers](#markers). |
@@ -48,7 +48,7 @@ lights of a shot, the props on a table, a dimmer sun.
 | Field | Meaning |
 | --- | --- |
 | `$schema` | Optional, in a `.setup` file only. Ignored by baking. |
-| `prefab` | Optional. A [resource reference](/docs/reference/levels#resource-references) to the prefab the setup spawns. |
+| `prefab` | Optional. A [resource reference](/docs/reference/assets/levels#resource-references) to the prefab the setup spawns. |
 | `transform` | Optional. Where the prefab spawns, as a level's `transform` payload. The identity by default. |
 | `parameters` | Optional. An object from the prefab's parameter names to their values. |
 | `overrides` | Optional. The [overrides](#overrides) the setup applies. |
@@ -127,7 +127,7 @@ camera of the form `setup/id` whose setup the shot doesn't activate. A
 `setup/id` whose setup has no prefab, or whose prefab doesn't define `id`,
 fails the player when it starts.
 
-Every [resource reference](/docs/reference/levels#resource-references) a
+Every [resource reference](/docs/reference/assets/levels#resource-references) a
 sequence or setup holds, at any depth, is a
 [link](/docs/reference/resource-management#links), so baking the file starts
 the bakes of the resources it names. Baking rejects a malformed resource
@@ -198,7 +198,7 @@ deleting it stops it.
 | Start | The start fires the markers at time 0. |
 | Seek | A seek fires nothing. |
 | Skip | A skip fires the required markers after the player's time, in time order, then nothing else. |
-| Identifier | A marker update carries the 64-bit FNV-1a hash of the marker's name's UTF-8 bytes, so code that hashes the same name gets the same identifier. |
+| Identifier | A marker update carries the 64-bit Fowler-Noll-Vo (FNV) 1a hash of the marker's name's UTF-8 bytes, so code that hashes the same name gets the same identifier. |
 
 ### Controls
 
@@ -244,7 +244,7 @@ started, shot, markers, held, stopped.
 | Active | A setup is active while the current shot names it or a `setup` track section covers the time. |
 | Activate | Spawns the setup's prefab under the player at its transform with its parameters, then applies its overrides in file order. |
 | Deactivate | Deletes everything the setup spawned. Values its overrides set keep their last value. |
-| Continuity | A setup active before and after a step stays as it is: a cut between two shots that name it spawns nothing. |
+| Continuity | A setup active before and after a step stays unchanged: a cut between two shots that name it spawns nothing. |
 | Seek | A seek deactivates the setups no longer active, then activates the ones newly active. |
 | Order | In one step, deactivations come before activations, then overrides, then tracks, so a track drives over an override in the same step. |
 
@@ -258,7 +258,7 @@ entity bound to a slot other than `window`.
 | --- | --- |
 | Physics | The entity's body follows the transforms the player publishes; see [driven bodies](/docs/reference/physics#driven-bodies). |
 | Navigation | The entity's steering is zero. |
-| Animation | Its animator plays the player's animation sections over its graph; see [sequenced poses](/docs/reference/animation#sequenced-poses). |
+| Animation | Its animator plays the player's animation sections over its graph; see [sequenced poses](/docs/reference/animation/animators#sequenced-poses). |
 | Release | A player that stops publishes the component with no driver on each entity it possessed, or naming another playing player that also binds the entity. |
 
 ## Track kinds
@@ -315,5 +315,5 @@ A section's root displacement doesn't move the target: place the target with a `
 - [`sequence::SequencePlayer`](/docs/api/latest/byte_engine/sequence/SequencePlayer)
 - [`sequence::SequenceControl`](/docs/api/latest/byte_engine/sequence/SequenceControl)
 - [`sequence::TrackKinds`](/docs/api/latest/byte_engine/sequence/TrackKinds)
-- [`sequence::play`](/docs/api/latest/byte_engine/sequence/play)
-- [`simulation::space::Driven`](/docs/api/latest/byte_engine/simulation/space/Driven)
+- [`sequence::play`](/docs/api/latest/byte_engine/sequence#fn.play)
+- [`simulation::space::Driven`](/docs/api/latest/byte_engine/simulation/space/driven/Driven)

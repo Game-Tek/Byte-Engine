@@ -1,0 +1,82 @@
+---
+title: Answer screen readers from a window
+description: Give a window's interface to a screen reader as an AccessKit tree, keep it current, and carry out the actions the screen reader asks for.
+icon: Accessibility
+---
+
+Answer screen readers so players who can't see the screen can still use your
+interface. A window talks to assistive technology, such as VoiceOver, through an
+[AccessKit](https://accesskit.dev) adapter. Your application owns the tree that
+describes the window, and the window's events tell you when a screen reader
+starts reading it and what it asks for.
+
+## Listen for accessibility events
+
+Subscribe to the application's window events. They carry what assistive
+technology asks of each window next to the windows' input.
+
+```rust
+use ghi::platform::window::{AccessibilityEvents, Event};
+
+let mut window_events = app.messages().channel::<Event>().listener();
+```
+
+| Event | When it arrives | What to do |
+| --- | --- | --- |
+| `AccessibilityEvents::Activated` | Assistive technology started reading the window. | Send a full tree, then each change after it. |
+| `AccessibilityEvents::Action` | Assistive technology asked for an action, such as a click or a scroll, on a node of the window's tree. | Carry out the action on the node. |
+
+## Send the tree
+
+Read the events in your tick. When a screen reader starts reading a window,
+send it a full tree. After that, send each change as it happens. The UI engine
+builds both: a full tree with `accessibility_tree`, and the changes since the
+last call with `accessibility_update`. Pass the transform from layout units to
+the window's pixels, such as the window's scale.
+
+```rust
+use accesskit::Affine;
+
+let to_pixels = Affine::scale(scale_factor);
+while let Some(event) = window_events.read() {
+	let Event::Accessibility { window, event } = event else {
+		continue;
+	};
+	match event {
+		AccessibilityEvents::Activated => {
+			reading = true;
+			app.update_accessibility(window, ui.accessibility_tree(to_pixels));
+		}
+		AccessibilityEvents::Action(request) => ui.accessibility_action(request),
+	}
+}
+// Each frame, after the UI evaluates.
+if reading {
+	if let Some(update) = ui.accessibility_update(to_pixels) {
+		app.update_accessibility(main_window, update);
+	}
+}
+```
+
+An update you send before the window's first `Activated` event is dropped, so
+start sending only once a screen reader reads the window. The engine builds a
+tree only when you ask for one, so a window nobody reads pays nothing for it.
+
+## Know what each platform does
+
+| Platform | Adapter | Focus |
+| --- | --- | --- |
+| macOS | The window answers VoiceOver and other assistive technology. | The adapter reports whether the window has keyboard focus, from the window's own focus. |
+| Windows | None yet. Updates are dropped, and neither event arrives. | |
+| Linux | None yet. Updates are dropped, and neither event arrives. | |
+
+To see what the UI engine puts in the tree, read the
+[accessibility tree](/docs/reference/gui/accessibility) reference.
+
+## Rust API
+
+- [`App::update_accessibility`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/app/struct.App.html#method.update_accessibility)
+- [`AccessibilityEvents`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/enum.AccessibilityEvents.html)
+- [`Engine::accessibility_tree`](/docs/api/latest/byte_engine/ui/Engine-struct#method.accessibility_tree)
+- [`Engine::accessibility_update`](/docs/api/latest/byte_engine/ui/Engine-struct#method.accessibility_update)
+- [`Engine::accessibility_action`](/docs/api/latest/byte_engine/ui/Engine-struct#method.accessibility_action)

@@ -1,0 +1,242 @@
+---
+title: Graphs
+description: Look up what an animation graph guarantees, with its states, spaces, matched states, routes, and how a graph is built.
+icon: Workflow
+---
+
+A graph is a state machine built in code. Its states can be grouped into
+[spaces](#spaces) that share one blend position. Any number of
+[animators](/docs/reference/animation/animators) can play one graph, and each keeps its own playback.
+
+### States
+
+| State | Holds | Playback |
+| --- | --- | --- |
+| Clip | One clip, looping or played once. | |
+| Round robin | One or more clips, in order. | Plays one clip at a time, as a clip state. Each time the animator enters the state, it plays the next clip, starting with the first and wrapping after the last. |
+| Linear blend | Clips at scalar positions, as a 1D blend space. | Its space's position picks the weights. |
+| Planar blend | Clips at 2D positions, as a 2D blend space with explicit or fan triangulation. | Its space's position picks the weights. |
+| Matched | A [motion database](/docs/reference/animation/motion-databases). | Plays one clip of the database at a time, from the frame a search finds, as [Matched states](#matched-states) specifies. |
+
+Every clip in a blend or a round robin shares one playback mode. A blend's
+duration is the weighted sum of its clips' durations, so all its clips share one
+phase.
+
+Each animator keeps its own turn for each round robin, so animators that play one
+graph don't advance each other's turns. Entering a round robin takes a turn
+whether the animator enters it through a route, a hand-over, or a redirect. A
+blend position never changes which clip a round robin plays, and a route point on
+a round robin names one of its clips, as on a blend.
+
+### Spaces
+
+A space is a named group of states that share one blend position. A linear
+space's position is a scalar; a planar space's position is a 2D point.
+
+| Rule | Behavior |
+| --- | --- |
+| Membership | A state belongs to at most one space. A clip state may belong to one, and a matched state belongs to none. A blend state always belongs to one: a blend state built outside a space forms a space of its own, named after the state, that holds only it. |
+| Kind | Every blend state of a linear space is a linear blend, and every blend state of a planar space is a planar blend. |
+| Samples | Each blend state of a space has its own clips and positions. Two blends of one space need not share positions or a clip count. |
+| Position | Each animator keeps one position for each space. A request for a state of the space that carries a position sets it. Before any request sets it, the position is the origin. |
+| Weights | A blend weighs its clips at its space's position every step, whether it loops or plays once, until a blend played once finishes and holds its last pose. |
+| Nesting | A space can't hold another space. |
+| Other spaces | A space's position never changes the weights of another space's blends. |
+
+### Matched states
+
+A matched state plays the clips of its [motion database](/docs/reference/animation/motion-databases)
+one at a time, from frames it finds by searching the database for the least
+[cost](/docs/reference/animation/motion-databases#features) against a query built from the animator's pose and its
+requested motion.
+
+| Rule | Behavior |
+| --- | --- |
+| Playback | The playing clip plays at its own speed: a looping clip loops, and any other clip plays once. One clip is sampled per step, and the found clip too in a step that switches. |
+| Routes | Routes from a matched state start at once. A matched state has no wait or entry points. |
+| Blends | A route into or out of a matched state inertializes from the pose the animator posted last and its velocity, toward the destination with its root motion removed unless the destination is matched. |
+| Residency | An animator enters a matched state once its database and every clip it names are resident. Prefetch requests them all. While the state plays, it needs its database and its playing clip, and holds as an [other clip not resident](/docs/reference/animation/animators#playback) does without them. |
+
+#### Requested motion
+
+| Rule | Behavior |
+| --- | --- |
+| Velocity | Two numbers, X and Z, in object-space units per second, in the entity's object space. |
+| Facing | A yaw about +Y in radians, from the direction the entity faces. It wraps to the range from −π, excluded, to π. |
+| Holding | Each animator holds one velocity and one facing, which every matched state of its graph follows. A request for a matched state that carries them sets them, also when that state is playing; a request without them leaves them. Before any request sets them, both are zero. |
+| Turning | Each step turns the held velocity and facing about +Y the other way by the step's root motion rotation, so they keep their direction while the entity turns by root motion. |
+| Predicted velocity | Each animator keeps a predicted velocity and a predicted acceleration, X and Z, in the entity's object space, which a search's trajectory starts from. The step that enters a matched state sets the predicted velocity to that step's root motion translation divided by its delta, turned about +Y the other way by its rotation, or to zero for a zero delta, and the acceleration to zero. Every later step that plays the state, on its own or as the destination of a route's blend, turns both like the held velocity and then moves them toward the held velocity over the step's delta d: with j the predicted velocity minus the held velocity, k the acceleration plus j × y, and y as for the trajectory position, the velocity becomes the held velocity plus e^(−y × d) × (j + k × d), and the acceleration e^(−y × d) × (a − k × y × d). A step that plays no matched state drops them. |
+
+#### Query
+
+A search compares every candidate frame with a query, a feature vector built
+from the animator, normalized with the database's means and deviations:
+
+| Query feature | Value |
+| --- | --- |
+| Node position | The node's position in the entity's object space, in the latest pose, before the look chain. |
+| Node velocity | The node's position in the latest pose, minus its position in the pose before it with the root motion between them undone, divided by the time between them. |
+| Trajectory position | At each trajectory time t: v × t + j ÷ y + k ÷ y² − e^(−y × t) × (k ÷ y² + (j + k × t) ÷ y), as its X and Z. |
+| Trajectory direction | At each trajectory time t: -Z turned about +Y by f + e^(−y × t) × (w × t − f × (1 + y × t)), as its X and Z. |
+
+The latest pose is the step's own when a step searches after it advances, the
+pose the source reached when a hand-over enters the state, and the pose posted
+last when a step enters the state at its start. The pose before the latest is
+the one posted before that, and the root motion and time between them are the
+step's, the part of the step before the hand-over, or the last step's.
+
+In the trajectory features, v is the held velocity and f the held facing, both
+turned by the root motion between the poses. p and a are the
+[predicted velocity](#requested-motion) and acceleration as the searching step
+leaves them; a search on entering the state takes the starting velocity for p
+and zero for a. The starting velocity is the root motion's translation divided
+by the time between the poses, turned about +Y the other way by its rotation,
+and w, the starting turn rate, is its rotation about +Y divided by that time;
+both are zero before the animator's first step. j is p minus v, and k is a plus
+j × y. y is 2 × ln 2 divided by the database's velocity halflife for the
+position, and by its facing halflife for the direction.
+
+Until the animator has produced two poses, the cost leaves out the node
+features.
+
+#### Search
+
+| Rule | Behavior |
+| --- | --- |
+| Candidates | Every pickable frame of a resident clip of the database, except frames of the playing clip less than the database's exclusion time from the playing time, measured the shorter way around a looping clip. A search lists the clips the pool doesn't hold as missing. |
+| Playing frame | The frame of the playing clip nearest the playing time; of two frames equally near, the earlier. Past a looping clip's last frame, its first frame counts as a frame at its duration. |
+| Bar | The playing frame's cost when that frame is pickable and resident. A search on entering the state, or with any other playing frame, has no bar. |
+| Result | The candidate with the least cost, when that cost is less than the bar. Of equal costs, the lowest frame number wins. |
+| Entering | Entering the state searches, and the state starts its found clip at the found frame's time instead of the clip's start. |
+| Interval | A step in which the state plays on its own and that brings its time since its last search to at least the database's search interval searches, after it advances the playing clip. The time a route blends into the state counts. |
+| End of the pickable frames | A step in which the state plays on its own and that advances a playing clip that plays once past its last pickable frame searches, whatever the interval. A looping clip wraps instead. |
+| Searches per step | At most one. A search restarts the interval. |
+| Switch | A found frame plays from the end of the step that found it: the inertializer carries the pose from the pose and velocity the animator posted last into the found clip at the found time, over the database's blend time. The step's root motion is the movement of the clip that played before the switch. |
+| No result | The playing clip plays on. A clip that reaches its end holds its last pose. |
+
+#### Visual pose
+
+The visual pose of a matched state is its sampled pose placed relative to the
+ground root at the playing time, so the ground root sits at the object origin,
+facing -Z:
+
+| Node | Local transform |
+| --- | --- |
+| The database's root node | The transform whose object-space transform is the root node's sampled one with the inverse of the ground root's transform applied, under its ancestors at rest. |
+| An ancestor of the root node | Its rest transform. |
+| Every other node | Its sampled transform. |
+
+The root motion node keeps these values on every channel.
+
+### Routes
+
+A route leads from a source state to a target state.
+
+| Route | Behavior |
+| --- | --- |
+| Direct, taken when the source settles | Waits until the source has reached its wait point, or its end for a clip played once, then inertializes into the target over the route's duration. A zero duration switches at once. |
+| Direct, taken anytime | Also cuts short a blend into the source or a one-shot leading to it. |
+| Through a one-shot clip | Plays a clip once between source and target, then inertializes into the target over the exit duration. The one-shot either must complete or may be interrupted, as [Routes resolve](#route-order) describes. |
+| Through a one-shot blend | Plays a blend of clips once between source and target, like a one-shot clip. The blend belongs to the target's space, or to the source's when the target belongs to no space or to a space of the other kind. It weighs its clips at that space's position and follows the position while it plays, so a start re-aimed by a new request heads where the request points. |
+| From a space | A route every state of a space can take, considered after the state's own routes. |
+| From any state | A route every state can take, considered after the state's own routes and its space's routes. |
+
+A route through a one-shot can carry a hand-over turn: an angle in radians
+about +Y, by the right-handed rule. It suits a one-shot that turns the body in its
+pose into a target whose pose faces where the one-shot started, like a turn in
+place into an idle. When the one-shot completes and hands over to its target,
+the entity takes over the turn through [root motion](/docs/reference/animation#root-motion), so the pose
+and the entity together keep the body where the one-shot left it. A one-shot cut
+short by another route hands over no turn.
+
+A route through a one-shot plays a state of its own, named after the route's
+source and target, as in `Walk -> Stop`. The second one-shot between the same
+source and target, in the order the graph is built, is named `Walk -> Stop 2`;
+each later one takes the next number.
+
+A wait point is a frame on the source clip, frames on one or more clips of a
+blend, a time, or an event. When a route names frames on several clips of a
+blend, it waits for the frames of the named clip that weighs the most; between
+clips of equal weight, the first named wins. Frames count at the clip's
+authored frame rate; a clip without a frame rate never reaches a frame point.
+An event point names every occurrence of an [event](/docs/reference/animation/animators#events) in each of the
+source's clips: the route waits for the next occurrence in the clip that weighs
+the most among those that have the event, by the same rule. A clip without the
+event never reaches the point.
+
+A route can also enter the target at a frame instead of its start. When it
+names frames on several clips of a blend, the named clip that weighs the most
+where the target starts picks the frame, by the same rule.
+
+<a id="sync"></a>
+A route can instead enter the target in sync with the source, so the two line
+up at their events, like the same foot landing. Events are the sync points: any
+event name can be one. The source's position is taken from its clip that
+weighs the most, the one that [fires](/docs/reference/animation/animators#events) its events, when the route
+starts:
+
+| Position | When |
+| --- | --- |
+| Between `p` and `n`, a fraction `f` of the way | The source's last event at or before its phase is `p` and its next one after is `n`. On a looping clip, the events wrap around its end. |
+| `s` seconds after `p` | A clip played once is past its last event `p`. |
+| `s` seconds before `n` | A clip played once hasn't reached its first event `n`. |
+
+The target starts in the clip that weighs the most among those that can place
+the position, by the same rule as frames:
+
+| Rule | Behavior |
+| --- | --- |
+| Pair | A looping target, between `p` and `n`: the target's first event `p` whose next event is `n`, wrapping around its end. It starts a fraction `f` of the way from that `p` to that `n`. |
+| Lead-in | A target played once, between `p` and `n` or before `n`: it starts `s` seconds before its first `n`, where `s` is how long the source takes to reach its `n`, or at its start when that time is before it. So a one-shot keeps as much of its beginning as it can. |
+| One event | After `p`, or without the pair or the `n` the rules above need: the target starts `s` seconds after its first `p`, where `s` is how long the source played since its `p`. Failing that, a looping target starts `s` seconds before its first `n`, wrapping around its end. |
+| Fallback | When no clip can place the position, the target starts at the route's entry frame, or at its start. |
+
+On a route that plays a one-shot, entering in sync applies where the target
+starts once the one-shot hands over, like entering at a frame. The one-shot
+itself can start in sync with the route's source, like a stop that picks up on
+the foot the walk just landed on.
+
+<a id="route-order"></a>
+Routes resolve in this order. A persistent state ignores a request for itself,
+then takes the first of its own routes to the requested state, then its space's
+routes, then any-state routes. A one-shot takes its own routes first. While a
+one-shot that may be interrupted plays, a request other than its completion may
+take the anytime routes of the completion state or its space, or any-state
+routes. While a one-shot that must complete plays, such a request may take only
+any-state routes; otherwise the request holds and the one-shot plays to its end.
+Once a one-shot finishes, it takes its completion route, and the request that
+held resolves from the completion state. A blend in progress can only be
+redirected along anytime routes, of its destination state or that state's
+space, and any-state routes, and never toward a one-shot.
+
+A route can be a fitted alternative: one of several routes from a state to the
+same destination, each fitting the source clips it names wait points in. A
+route fits a clip by an event point only when the clip has the event. When
+the first route from the state to the requested destination is a fitted
+alternative, the alternatives compete:
+
+| Rule | Behavior |
+| --- | --- |
+| Eligibility | An alternative is eligible when it fits every source clip that contributes more than 0.001 weight and that any alternative fits. Clips that no alternative fits don't restrict the choice. |
+| Choice | The eligible alternative whose next wait point comes first wins. Equal times keep the order the graph is built in. |
+| Blending in | While the source blends in, fitted alternatives wait for it to settle instead of falling back to a route from its space. |
+| One-shots | While a one-shot plays, a request resolved from its completion state's alternatives takes the first one without waiting, since their frames name moments of a state that isn't playing. |
+
+### Building a graph
+
+Building validates the graph and reports the first problem:
+
+| Error | Cause |
+| --- | --- |
+| `EmptyStateName`, `DuplicateStateName` | A state has no name, or two share one. |
+| `EmptySpaceName`, `DuplicateSpaceName` | A space has no name, or two share one. |
+| `EmptyResourceId` | A clip or a matched state's database has no resource ID. |
+| `MatchedStateInSpace` | A matched state is built in a space. |
+| `RoutePointOnMatchedState` | A route names a wait or entry point on a matched state. |
+| `TransitionStateMustPlayOnce` | A one-shot transition clip, or a clip of a one-shot transition blend, loops. |
+| `NegativeTransitionDuration` | A route or exit duration is negative. |
+| `InvalidBlend`, `MixedBlendPlayback` | A blend space is invalid, or the clips of a blend or a round robin mix looping and once. |
+| `EmptyRoundRobin` | A round robin has no clips. |
+| `SpaceKindMismatch` | A blend state's kind differs from its space's. |
+| `BlendOutsideSpace` | A one-shot transition blend's source and target belong to no space of its kind. |
+| `RoutePointClipMissing`, `RoutePointNeedsClip` | A wait or entry point names a clip its state lacks, or a point on a blend names no clip. |

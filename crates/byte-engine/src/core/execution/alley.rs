@@ -11,6 +11,14 @@
 /// [`ConcreteLane::each`] and [`ConcreteLane::broadcast`]. Sections cost far less than dispatches, which wake
 /// threads, and a dispatch allocates nothing for its sections, so prefer one dispatch that runs a whole algorithm
 /// over many small dispatches. Call [`Self::execute`] or [`Self::execute_phased`] to dispatch work.
+///
+/// Every lane must run the same sections in the same order, with the same kind, value type, key, and claim limit.
+/// Lanes that differ fail the dispatch where they meet: at the end of an `each` section or stage, or at a broadcast.
+/// A panic in a lane also fails it. A failed dispatch returns once every lane and the caller finished, with the
+/// panic of the lane that failed it first, and the alley stays usable.
+///
+/// A section's value is at most 64 bytes, aligned to at most 64 bytes, and a dispatch keeps the values of at most 32
+/// sections; sections whose value has no size don't count. A claim runs on at most 65,535 lanes.
 pub struct Alley {
 	pool: LanePool,
 	/// Where the lanes of a dispatch meet. It lives as long as the alley, so a dispatch allocates nothing for it. Its
@@ -1584,9 +1592,13 @@ impl Alley {
 	/// Use it for work that doesn't share one function, such as startup that opens storage on one worker and builds
 	/// services on another while the caller creates a thread-bound graphics device. Job `i` runs on worker `i`; when
 	/// there are more jobs than workers, a worker runs every job whose index it reaches by stepping the worker count.
-	/// Neither caller work nor its result needs to be `Send`. Every job and the caller finish before a captured panic
-	/// is returned, so their borrowed inputs remain valid. The alley can then run another [`Self::join`] or a
-	/// collective [`Self::execute`] dispatch.
+	/// A join takes one to four jobs, and runs each once. Neither caller work nor its result needs to be `Send`. A
+	/// join has no lanes, so its jobs meet in no section.
+	///
+	/// A panic in a job or in the caller fails the join, and jobs after a failed job on the same worker don't run.
+	/// Every job and the caller finish before the join returns the panic, a worker's before the caller's, so their
+	/// borrowed inputs remain valid. The alley can then run another [`Self::join`] or a collective [`Self::execute`]
+	/// dispatch.
 	///
 	/// ```ignore
 	/// let ((storage, services), device) = alley.join((open_storage, build_services), create_device)?;

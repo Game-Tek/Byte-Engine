@@ -1,0 +1,352 @@
+---
+title: Animators
+description: Look up how animators play graphs, with requests, playback, events, updates, queries, the data stream, pose layers, bone anchors, sequenced poses, and errors.
+icon: Film
+---
+
+An animator plays one graph for one entity. The animation system steps every
+animator of the world scope it's created on, and posts each animator's pose and
+root motion to the world.
+
+### Creating and removing
+
+An animator is created through the world's animator factory under the handle of
+the entity it poses, usually a skinned renderable.
+
+| Field | Value |
+| --- | --- |
+| Graph | The graph to play. Any number of animators can play one graph. |
+| Root motion | Optional. The settings in [Root motion](/docs/reference/animation#root-motion). |
+| Pose layers | Optional. Authored on the graph; see [Pose layers](#pose-layers). |
+
+| Rule | Behavior |
+| --- | --- |
+| System | The application creates one animation system on a world scope, with the clip pool it plays from, and steps it once per frame from its own tick. The system belongs to the animators of that scope. |
+| Adoption | The system adopts animators created after the system, at the start of its next step. It never adopts one created before it. |
+| Replacement | An animator created again under the same handle replaces the previous one and starts over at its graph's initial state. |
+| Removal | A deletion of the handle removes the animator at the start of the next step. Nothing more is posted for that handle. |
+| Canonical skeleton | The skeleton of the first clip of the graph's initial state, or of its database's first clip when the initial state is matched. Every animator of a graph shares it. Every clip an animator samples maps onto it, and the root motion and look chain node names resolve against it once it's resident. |
+| Rejection | An animator whose settings don't resolve against the canonical skeleton is rejected. The system reports the error and posts nothing for the handle. |
+
+### Requests
+
+A request is a targeted message on an animator's handle. It names a state
+and whether a position change is inertialized. A request for a blend state can
+also carry a position of its space's kind, and a request for a matched state a
+[velocity and a facing](/docs/reference/animation/graphs#requested-motion).
+
+| Rule | Behavior |
+| --- | --- |
+| Latest wins | A step applies the last request posted for each handle since the previous step. |
+| Persistence | A request holds until another replaces it. Before its first request, an animator plays its graph's initial state. |
+| Other graph | A request for a state of another graph is discarded and reported as `StateFromDifferentGraph`. The previous request holds. |
+| No animator | A request for a handle without an animator is discarded. |
+
+### Playback
+
+Each step advances every animator by the step's delta toward its latest
+request, through the routes of its graph.
+
+| Rule | Behavior |
+| --- | --- |
+| Phase | Advances by the delta divided by the clip's duration. A looping clip wraps; a clip played once stops at its end. A clip of zero duration stays at its start. |
+| Clips sampled per step | At most three per motion: the triangle of a planar blend, the pair of a linear blend, or one clip, which for a round robin is the clip of its current turn and for a matched state its playing clip. Only positive weights are sampled. |
+| Transition | The destination is sampled at its start phase, or a matched state at its found frame, both motions advance, and the inertializer carries the pose until the route's duration elapses. |
+| Hand-over at a wait point or a one-shot's end | The time left in the step plays on the next state in the same step. |
+| Redirect | A blend in progress can be redirected along an anytime route once the animator has posted a pose, from the pose and velocity it posted last. |
+| Position change on a blend | An inertialized request blends the playing blend from its current weights to the new ones, from the pose posted last. A blend played once blends this way while it has at least the request's duration left to play, and moves its weights at once otherwise, so its end is never held back by the blend. A request without a position leaves every blend's weights as they are. While a blend to a new position plays, later requests move only the position it heads to; the weights it left stay until it ends, so its root motion ramps across the blend. |
+| Prefetch | Entering a state requests the clips of every state its own routes and its space's routes can reach; a matched state's clips are its database and every clip the database names. A round robin needs all its clips resident before the animator enters it, and a matched state its database and every clip. |
+| Initial clip not resident | The animator posts nothing. |
+| Other clip not resident | The animator holds and posts its previous pose, with an identity root motion delta. |
+
+### Events
+
+An animator fires a clip's [events](/docs/reference/animation#skeletons-and-clips) as its playback
+passes them, and posts each in an [event update](#updates). Firing never changes
+the pose, the root motion, or the routes.
+
+An event update identifies an event by the 64-bit Fowler-Noll-Vo (FNV) 1a hash of its name's
+UTF-8 bytes, so code that hashes the same name gets the same identifier.
+
+An event at time `t` sits at phase `t / duration` of its clip; on a looping clip,
+an event at the clip's duration sits at phase 0. A clip of zero duration fires
+nothing.
+
+| Rule | Behavior |
+| --- | --- |
+| Crossing | An advance from phase `a` to phase `b` fires the events whose phase is after `a` and at or before `b`, in time order. |
+| Start | A motion's first advance also fires the events at the phase it starts from: its start, or the frame a route enters it at. |
+| Wraps | A looping motion that wraps fires each event once per crossing, so an advance across several cycles fires each event once for each cycle it crosses, in playback order. |
+| End | A clip played once fires the events at its end when it reaches its end, and nothing after. |
+| Blends | Only the clip that weighs the most fires; between clips of equal weight, the first in the state's order wins. This is the rule [wait points](/docs/reference/animation/graphs#routes) follow. |
+| Sync | Events also place a route's [sync](/docs/reference/animation/graphs#sync) entry, whether or not anything listens for them. |
+| Transitions | Of the two motions a transition advances, only the one that weighs more fires: the source until half the transition's duration has elapsed, the destination from then on. |
+| Hand-over | The motion that hands over fires up to the hand-over, and the next state fires for the rest of the step, so one step can post events of both. |
+| Matched states | The playing clip fires as it plays. Switching to a frame a search found fires nothing, neither the events skipped nor those at the found frame. |
+| Held | An animator that holds its pose while a clip loads fires nothing. |
+| Weight | Each event carries the weight of the clip that fired it, from 0 to 1, times its side's weight during a transition. |
+
+An animator fires at most 8 events per step. When an advance passes more, it
+fires the first 8 in playback order and reports the overflow once.
+
+The system steps once per frame, with the frame's delta. A step adopts new
+animators and removes deleted ones; applies the latest requests and look
+targets; admits the clips that finished loading; then evaluates every animator:
+it takes its routes, phases, hand-overs, and searches for the delta, samples, blends, and
+inertializes its pose, extracts its root motion, applies its look chain, builds
+its global pose, and posts its updates. Evaluation only reads the clip pool, so
+an animator that needs a clip the pool doesn't hold lists it, and once every
+animator is evaluated, the pool requests the listed clips.
+
+| Rule | Behavior |
+| --- | --- |
+| Lanes | A step spreads its animators over the alley's lanes in balanced shares: one lane for each 16 animators, and never more lanes than the processor's fastest cores have hardware threads. Fewer than 32 animators stay on the calling thread. |
+| Missing clips | The pool requests a clip that an animator needs but the pool lacks after the step, so the next step is the earliest that can play it. |
+| Independence | An animator's pose, root motion, and state don't depend on the lane count or on the other animators, whatever graphs they play. |
+| Completion | Every update of a step is posted before the step returns. |
+| Order | Animators post in no particular order. |
+
+### Updates
+
+Every step posts a pose update and a root motion update for every animator
+whose initial clip is resident, and an event update for each event it
+[fired](#events).
+
+| Update | Route | Carries |
+| --- | --- | --- |
+| Pose update | The world's pose route, in headed builds only. | The global transform of every canonical skeleton node, in node order, after the look chain: an affine matrix of three rows and four columns, scale applied first, then rotation, then translation. |
+| Root motion update | The world's root motion route. | The step's root motion delta, in the entity's object space, and the state playing after the step. An animator without root motion settings, or on a [driven](/docs/reference/world#driven-entities) entity, carries the identity delta. |
+| Event update | The world's animation event route. | The event's name identifier, the state whose clip fired it, and its [weight](#events). An animator's event updates follow its root motion update, in the order it fired them. |
+| Parented transformation update | The world's parented transform route. | One per [bone anchor](#bone-anchors), after every animator's updates. |
+
+The system never moves an entity: applying root motion to a transform is up to
+the code that owns the entity.
+
+| Rule | Behavior |
+| --- | --- |
+| Same tick | A step posts its updates before it returns, so code that steps the system and then reads the root motion route in the same tick moves the entity by the delta of the pose that frame draws. Reading the route a tick later shows the pose one frame ahead of the transform. |
+| Order of a tick | Post requests and look targets, step the system, apply the root motion updates to transforms, then step the systems that read transforms, such as physics. |
+| Fixed-step simulation | The system steps with the frame, since poses are drawn every frame; a fixed-step physics then reads the transform root motion last moved at its next step. |
+
+### Queries
+
+Between steps, the system answers these for each animator, as of the last step:
+
+| Query | Answer |
+| --- | --- |
+| Playing state | The state playing, or none before the initial clip is resident. |
+| Waiting for | The requested state whose route waits for the playing state to reach one of its wait points, or none. A new request cancels the wait. |
+| Time until a route | How long the playing state plays on before its route to a given state starts: zero for a route that doesn't wait, and the time to the nearest wait point for one that does. None when the playing state has no route to that state, a one-shot has played past every wait point, the animator is blending, or the initial clip isn't resident. |
+
+The system answers them through the animator's player, which it lends out
+between steps; the queries are the player's.
+
+### Data stream
+
+An animator given a [debug data stream (DDS)](/docs/reference/debug-data-streams) writes one
+record to it each time it advances, after the advance, with `stream` set to
+`animation`. An animator without a stream writes nothing. Times in `data` are
+seconds. A clip is named by its resource ID's file name, without its directory
+or extension; when the ID's fragment picks a clip by name or index, as in
+`#animations/Walk`, a `#` and that name or index follow, as in `character#Walk`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `status` | `loading`, `ready`, or `rejected` | Whether the animator waits for its initial clip, plays, or never plays because it was [rejected](#errors). |
+| `error` | String or null | Why the animator was rejected; null otherwise. |
+| `missing` | Array of strings | The clips the advance needed but the pool didn't hold, by resource ID. The pool requests them. |
+| `request` | Request | The latest [request](#requests). |
+| `motion` | Motion or null | The state playing, or the state a blend moves to. Null until the initial clip plays. |
+| `transition` | Transition or null | The blend in progress; null when one state plays alone. |
+| `pending` | Pending or null | A route the animator selected but hasn't started; null when there's none. |
+| `match` | Match or null | The last search of the matched state playing; null when no matched state plays. |
+| `root_motion` | Root motion | The motion the advance extracted for the entity to apply. |
+| `look` | Look or null | What the [look chain](#look-chain) measured and turned in the advance; null without a look chain or while it's released. |
+
+A request:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `state` | String | The requested state's name. |
+| `position` | Null, number, or array of two numbers | The requested blend position: null for none, a number on a line, or a point on a plane. |
+| `velocity` | Null or array of two numbers | The requested velocity of a matched state, X then Z; null for none. |
+| `facing` | Null or number | The requested facing of a matched state; null for none. |
+| `inertialization` | Number | How long the request blends to its position; zero changes the weights at once. |
+
+A motion:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `state` | String | The state's name. |
+| `playback` | `loop` or `once` | Whether the state's clips repeat or hold their last pose. |
+| `phase` | Number | Progress through the clips, from 0 at their start to 1 at their end. |
+| `time` | Number | The phase in seconds: the phase times the duration. |
+| `duration` | Number | One cycle: the clips' durations weighed by how much each plays. |
+| `clips` | Array of clip weights | The clips that contribute to the pose, at most three. Their weights sum to one. |
+
+A clip weight:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `clip` | String | The clip's resource ID. |
+| `weight` | Number | How much the clip contributes, above 0 and at most 1. |
+
+A transition:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `from` | Motion | The state the blend leaves, which keeps playing until the blend ends. |
+| `route` | Route | Why the blend started. |
+| `elapsed` | Number | How far the blend has progressed. |
+| `duration` | Number | How long the blend takes. |
+
+A pending route:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `requested` | String | The state the application requested. |
+| `target` | String | The state the route enters first, which is `requested` or a one-shot state on the way to it. |
+| `blend` | Number or null | How long the route blends from the playing state; null starts the target with nothing to blend from. |
+| `route` | Route | Where the route came from. |
+| `wait` | Wait or null | The moment of the playing state the route waits for; null when the route doesn't wait for one, which starts it as soon as its target's clips load. |
+
+A route:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `kind` | `state`, `space`, `any-state`, `completion`, `position`, or `initial` | Which list the route came from: the routes of a state, of a space, or of every state; a one-shot's completion; a position change of the playing blend, which takes no route; or the start of the initial state. |
+| `owner` | String or null | The state or space whose routes held it, or the one-shot that completes. A one-shot that takes its completion state's routes names that state. Null for `any-state`, `position`, and `initial`. |
+
+A wait:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `clip` | String | The named clip whose wait points the route follows: the one that weighs the most, as [Routes](/docs/reference/animation/graphs#routes) specifies. |
+| `weight` | Number | That clip's weight in the playing state, which is 0 for a clip that doesn't play. |
+| `point` | Point or null | The wait point of that clip the playing state reaches next; null when it reaches none, like a one-shot past all of them. A point is `{"frame": n}`, `{"seconds": s}`, or `{"event": name}`, as authored. |
+| `starts_in` | Number or null | How long the playing state plays before it reaches `point`; null with it. |
+
+A match:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `searched` | Boolean | Whether the advance searched. |
+| `bar` | Number or null | The [bar](/docs/reference/animation/graphs#search) of the last search; null when it had none. |
+| `found` | Frame or null | The frame the last search found; null when no candidate beat the bar. |
+| `cost` | Number or null | The found frame's cost; null with it. |
+| `trajectory` | Array of trajectory samples | The last search's query trajectory, one sample for each trajectory time. |
+
+A frame:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `clip` | String | The frame's clip. |
+| `time` | Number | The frame's time in its clip. |
+
+A trajectory sample, in the entity's object space:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `time` | Number | The trajectory time. |
+| `position` | Array of two numbers | The trajectory position, X then Z. |
+| `direction` | Array of two numbers | The trajectory direction, X then Z. |
+
+Root motion:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `translation` | Array of three numbers | The translation, in the skeleton root's parent space. |
+| `rotation` | Array of four numbers | The rotation quaternion, as x, y, z, w. |
+
+A look, in radians about +Y in the entity's object space:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `target` | Number | The target's yaw the advance looked toward, after any hand-over turn. |
+| `body` | Number | The body node's animated yaw. |
+| `end` | Number | The end node's animated yaw before the chain turns it. |
+| `clamped` | Number | The target's yaw clamped around `body`. |
+| `eased` | Number | The eased yaw the chain looks along. |
+| `turn` | Number | How far the chain turns the end node: `eased` minus `end`. |
+
+The key, which [changes-only](/docs/reference/debug-data-streams#destination) streams
+compare, is `status`, `missing`, the request's `state`, the motion's `state`
+and `clips`, the transition's `from` state and `route`, and the pending route's
+`requested`, `target`, `route`, and wait `clip`. Phases, times, the request's
+position, velocity, and facing, a blend's `elapsed`, the wait's `point` and
+`starts_in`, the match, root motion, and the look aren't part of it.
+
+### Pose layers
+
+A pose layer applies a masked additive or override transform on top of the
+graph's evaluated local pose, in authored order, before the global pose is
+built.
+
+| Setting | Value |
+| --- | --- |
+| Name | Non-empty and unique within the graph. |
+| Mask | `BoneMask::all()`, explicit `(node, weight)` pairs, or subtrees. Each weight must be finite and in `0.0..=1.0`; later entries override earlier ones for the same node. Each named node must exist exactly once in the canonical skeleton. |
+| Blend | `LayerBlend::Additive` (default) composes a delta transform scaled by effective weight; `LayerBlend::Override` blends toward the target transform by effective weight. |
+| Space | `PoseSpace::Local` (default) interprets the transform in each node's parent-bone space; `PoseSpace::Object` interprets it in the skeleton's object (model) space. |
+
+A layer update (`AnimationLayerRequest`) is a targeted message on an animator's
+handle built from an `AnimationLayerId` (`rotation`, `translation`, `scale`,
+`transform`, or `clear`). The latest update for each layer holds until another
+replaces it; before the first update, a layer is inactive.
+
+| Rule | Behavior |
+| --- | --- |
+| Channels | Only channels present on the request are touched; a rotation-only `Override` layer leaves node translations and scales intact. |
+| Effective weight | For each masked node, `clamp(layer_weight * mask_weight, 0.0, 1.0)`. A layer with weight `0.0` (or cleared) is skipped. |
+| Order | Layers evaluate in the order authored on the graph. Within each layer, nodes evaluate in ascending skeleton index (parent-before-child) order so object-space rotations compose through descendants. |
+| Isolation | Layers write into a separate visual pose buffer; the graph's local pose, inertialization, motion matching, and root motion are never modified. |
+
+### Bone anchors
+
+A bone anchor is an [anchor](/docs/reference/world#anchors) whose source is a
+node of an animator's canonical skeleton: the animator's entity and a node
+name. Its target follows that node as the animator poses it, like a weapon held
+in a hand.
+
+| Rule | Behavior |
+| --- | --- |
+| Adoption | The animation system adopts bone anchors created on its world scope at the start of its next step, like animators. Creating one again under its handle replaces it. |
+| Node | The name resolves against the canonical skeleton of the animator on the source entity once that skeleton is resident, and again when a replaced animator plays another graph. It must name exactly one node. |
+| Posting | Every step posts a parented transformation update for each bone anchor whose animator posted a pose, after every animator's updates. The parent is the animator's entity, and the local transform is the node's global transform, decomposed into position, scale, and orientation, composed with the anchor's offset. Updates are posted in headless builds too. |
+| Shear | A node's global transform that shears, from non-uniform scale under rotation, loses its shear in the decomposition. |
+| No animator | An anchor whose source entity has no animator, or one that posted no pose yet, posts nothing. |
+| Removal | Deleting the anchor posts an unparent update for its target. Deleting the source or target entity stops the anchor without one. |
+
+### Sequenced poses
+
+A sequenced pose plays one clip over an animator's graph at a time that the
+sender owns, such as a [sequence's](/docs/reference/sequences#animation-sections)
+animation track. It's a targeted message on the animator's handle.
+
+| Message | Effect |
+| --- | --- |
+| Play | Names a clip of the animator's skeleton by resource ID, a time in seconds, and a weight, clamped to 0 through 1. The animator poses with that clip from now on. |
+| At | Moves the clip the last play named to a time and a weight, clamped to 0 through 1. An animator that no clip poses ignores it. |
+| Release | Hands the animator back to its graph. |
+
+| Rule | Behavior |
+| --- | --- |
+| Graph | The graph keeps playing underneath, with its requests, events, and root motion state, so releasing the animator resumes it where the graph is. |
+| Pose | The posted pose blends the graph's local pose with the clip's, sampled at the time clamped to the clip's length, by the weight, and builds the global pose from the blend. A weight of 1 posts the clip's pose alone; 0 posts the graph's. |
+| Mapping | The clip's tracks map to the canonical skeleton by node name. |
+| Loading | Until the clip is resident in the [clip pool](/docs/reference/animation#clip-pool), the animator posts its graph's pose, and the pool loads the clip. |
+| Root motion | A sequenced pose changes only the posted pose: the root motion update stays the graph's. While the animator's entity is [driven](/docs/reference/world#driven-entities), its root motion update is the identity, with or without a sequenced pose. |
+| Events | A sequenced clip fires no events. |
+| Layers | [Pose layers](#pose-layers) don't apply to a sequenced pose. |
+| Deletion | Deleting the animator's entity ends its sequenced pose. |
+
+### Errors
+
+| Error | Cause | Result |
+| --- | --- | --- |
+| `RootMotionNodeNotFound`, `DuplicateRootMotionNodeName` | The root motion node name is absent or ambiguous. | The animator is rejected. |
+| `LayerNodeNotFound`, `DuplicateLayerNodeName` | A pose layer mask node name is absent or ambiguous in the canonical skeleton. | The animator is rejected. |
+| `LayerFromDifferentGraph`, `InvalidLayerWeight` | A layer request names another graph's layer or a weight outside `0.0..=1.0`. | The request is discarded. |
+| `MatchNodeNotFound`, `DuplicateMatchNodeName` | A motion database's root or feature node name is absent from or ambiguous in the canonical skeleton. | The animator is rejected when it first enters the matched state. |
+| `BoneAnchorNodeNotFound`, `DuplicateBoneAnchorNodeName` | A bone anchor's node name is absent from or ambiguous in the canonical skeleton. | The anchor is rejected, reported once, and posts nothing until it's created again or its animator plays another graph. |
+| `StateFromDifferentGraph` | A request names a state of another graph. | The request is discarded. |

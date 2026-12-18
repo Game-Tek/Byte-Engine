@@ -46,7 +46,8 @@ impl SamplerState {
 	/// An anisotropic state, which filters linearly and averages, is at `36 + 3 × (anisotropy - 1) + address`.
 	///
 	/// Shader generators for heap-indexed platforms read the fixed sampler at this sampler heap index, where the
-	/// runtime writes it. See the [fixed sampler table](/docs/reference/ghi#descriptor-sets).
+	/// runtime writes it. See the
+	/// [fixed sampler table](/docs/develop/ghi/descriptor-sets#fixed-sampler-table).
 	pub fn fixed_index(&self) -> u32 {
 		if self.anisotropy != Anisotropy::Off {
 			return ISOTROPIC_SAMPLER_COUNT + 3 * (self.anisotropy as u32 - 1) + self.address as u32;

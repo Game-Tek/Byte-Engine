@@ -6,7 +6,7 @@ use serde::Deserialize;
 /// the relevant spots of a large level quickly.
 ///
 /// A level places one with the `waypoint` kind, next to a `transform` for the view and a [`Name`](super::Name) to list
-/// it by; see [waypoints](/docs/reference/levels#waypoints). It changes nothing in the game.
+/// it by; see [waypoints](/docs/reference/assets/levels#waypoints). It changes nothing in the game.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Waypoint {}

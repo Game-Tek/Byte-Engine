@@ -1,0 +1,177 @@
+---
+title: Light a scene
+description: Create directional, point, and cone lights in physical units, then set or adapt the exposure, environment, and fog to match.
+icon: Sun
+---
+
+Use physical light units when you want lighting that responds predictably to
+distance and material properties.
+
+Byte Engine has three light shapes: `DirectionalLight` for the sun and other
+distant sources, `PointLight` for bulbs and other omnidirectional sources, and
+`ConeLight` for spotlights. Point and cone lights can also use a baked IES
+profile when you need a measured angular intensity distribution. The units each
+shape takes, how Byte Engine converts them, and the limits on light reach and
+count are in the [lighting reference](/docs/reference/rendering/lighting).
+
+One world-space distance unit is one meter. Keep your scene at that scale so inverse-square
+attenuation and distance-based conversions remain meaningful.
+
+## Create a light
+
+Choose a color, choose an intensity, and create the light. Then create it on the application's world scope,
+`GraphicsApplication::world`, so the active rendering pipeline can use it. Give it a `Transform` in the same
+creation: the transform's position places a point or cone light, and its orientation points the light along
+its forward axis.
+
+```rust
+use byte_engine::{
+    core::Creator as _,
+    math::Vector,
+    rendering::{DirectionalLight, LightColor, PhotometricIntensity},
+    simulation::space::Transform,
+};
+
+let sunlight = DirectionalLight::new(
+    LightColor::kelvin(5_778.0),
+    PhotometricIntensity::Illuminance {
+        lux: 100_000.0,
+        measurement_distance_m: 1.0,
+    },
+)?;
+// The sun shines down and a little to the side.
+let direction = Vector::new(0.2, -1.0, 0.3).normalized().unwrap();
+
+app.world()
+    .create(sunlight)
+    .with(Transform::from_rotation(direction.into()));
+```
+
+Light constructors return `PhotometricError` when a color, magnitude, distance, or area is zero,
+negative, or not finite. A Kelvin value must be from 1,000 K through 40,000 K.
+
+Give a sun the lux and color it has on the ground, where a light meter would read it: about
+100,000 lux at 5,500 to 6,000 K at noon, and far less and warmer near sunset. The
+[atmosphere sky](/docs/reference/rendering/lighting#sky-and-calibration) works out the sunlight above the air
+from that, so lower and warm the light as the sun sets. A low sun left at noon values gives a sky
+that's too bright and too blue.
+
+## Choose a color
+
+Use `LightColor::kelvin` for a blackbody-style illuminant such as daylight, a tungsten
+lamp, or a warm practical light. Byte Engine converts the temperature through CIE chromaticity to
+linear sRGB.
+
+Use `LightColor::linear_srgb` for an authored color:
+
+```rust
+let color = LightColor::linear_srgb(1.0, 0.15, 0.02);
+```
+
+The RGB values describe chromaticity, not brightness. Byte Engine normalizes the color to unit
+photopic luminance. Set brightness with `PhotometricIntensity`; increasing the RGB values alone
+doesn't make the light brighter. RGB components must be nonnegative and the color must have
+nonzero luminance.
+
+## Choose an intensity
+
+You can use every `PhotometricIntensity` variant with every light shape. Include the reference
+distance or area carried by the variant so Byte Engine can make a deterministic conversion.
+
+### Lux
+
+Lux measures illuminance arriving at a surface. It's the most direct choice for a directional
+light. For a point or cone light, `measurement_distance_m` says where the requested illuminance
+must be reached.
+
+```rust
+let intensity = PhotometricIntensity::Illuminance {
+    lux: 500.0,
+    measurement_distance_m: 2.0,
+};
+```
+
+For local lights, Byte Engine converts lux to candela with `I = E × d²`. A light that produces
+500 lux at 2 meters therefore has an intensity of 2,000 candela. The measurement distance is
+validated but doesn't change an already directional illuminance field.
+
+### Candela
+
+Candela measures luminous intensity in one direction. It maps directly to point and cone lights.
+For a directional light, `reference_distance_m` defines the plane where the equivalent
+illuminance is measured.
+
+```rust
+let intensity = PhotometricIntensity::LuminousIntensity {
+    candela: 1_200.0,
+    reference_distance_m: 1.0,
+};
+```
+
+A directional light converts this value with `E = I / d²`. Local lights keep the candela value;
+their reference distance is validated but doesn't change it.
+
+### Lumens
+
+Lumens measure total luminous flux. A point light distributes its lumens uniformly over `4π`
+steradians, so Byte Engine uses `I = Φ / 4π`.
+
+A cone light distributes its lumens through its inner-to-outer soft cone. Byte Engine uses the
+same linear angular falloff on the CPU and GPU:
+
+```text
+cone factor = clamp((cosine − cos(outer)) / (cos(inner) − cos(outer)), 0, 1)
+```
+
+Its effective solid angle is:
+
+```text
+Ω = π × (2 − cos(inner half-angle) − cos(outer half-angle))
+I = Φ / Ω
+```
+
+For a directional light, supply the beam area at the reference plane and Byte Engine uses
+`E = Φ / A`.
+
+```rust
+let intensity = PhotometricIntensity::LuminousFlux {
+    lumens: 1_600.0,
+    directional_beam_area_m2: 4.0,
+};
+```
+
+`directional_beam_area_m2` is required and validated for every light. Point and cone lights don't
+use it because their emission shape already defines how the flux is distributed.
+
+### Nits
+
+Nits, or candela per square meter, measure luminance. Use this option when you know the luminance
+and projected area of the emitting surface.
+
+```rust
+let intensity = PhotometricIntensity::Luminance {
+    nits: 300.0,
+    projected_area_m2: 0.02,
+    reference_distance_m: 2.0,
+};
+```
+
+Point and cone lights use the uniform-emitter approximation `I = L × A`. Directional lights use
+`E = L × A / d²`. Analytic lights don't retain the physical emitter shape after this conversion.
+
+After you create a light, create it on the world scope with
+[`Creator::create`](/docs/api/latest/byte_engine/core/factory/Creator#method.create).
+
+## Next steps
+
+- [Add point and cone lights](/docs/use/lighting/local-lights), with IES profiles and rim lights.
+- [Control shadows](/docs/use/lighting/shadows).
+- [Set the exposure](/docs/use/lighting/exposure) and calibrate the environment map.
+- [Add global illumination](/docs/use/lighting/global-illumination).
+- [Add height fog](/docs/use/lighting/fog).
+
+## Rust API
+
+- [`DirectionalLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/directional/DirectionalLight)
+- [`LightColor`](/docs/api/latest/byte_engine/rendering/LightColor)
+- [`PhotometricIntensity`](/docs/api/latest/byte_engine/rendering/PhotometricIntensity)

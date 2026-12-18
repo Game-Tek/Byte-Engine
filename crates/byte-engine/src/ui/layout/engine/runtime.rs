@@ -295,6 +295,8 @@ pub struct Runtime {
 	/// The animations components hold handles to, which each frame ticks; see `tick_animations`. A handle's
 	/// drop removes its animation through [`UiCommand::RemoveAnimation`].
 	pub(super) animations: StableVec<Animated>,
+	/// The scroll of every container that was scrolled; see [Scrolling](/docs/reference/gui/layout#scrolling).
+	pub(super) scroll: super::scroll_motion::ScrollMotion,
 }
 
 /// The `Focus` struct is the element one layer gives keys and typed text, so each modal or overlay keeps its own while
@@ -414,6 +416,7 @@ impl Runtime {
 			clock: FrameClock::Wall(None),
 			motion: crate::accessibility::MotionPreference::Full,
 			animations: StableVec::new(),
+			scroll: Default::default(),
 		}
 	}
 
@@ -641,6 +644,14 @@ impl Runtime {
 		self.focus.iter().any(|focus| focus.element == target)
 	}
 
+	/// Returns the boxes of the element keys reach, as a geometry read reports them, or `None` when no layer has a
+	/// placed focused element.
+	pub(super) fn focus_box(&self) -> Option<ElementGeometry> {
+		self.focused()
+			.and_then(|id| self.geometry.get(&id))
+			.map(|published| published.geometry)
+	}
+
 	/// Returns the element keys and text input reach: the focused element of the highest-painting layer among the
 	/// elements the last layout placed.
 	pub(super) fn focused(&self) -> Option<Id> {
@@ -669,12 +680,12 @@ impl Runtime {
 
 	/// Wakes every task that waits on an element's focus or pressed state, so its next poll checks it again. Both
 	/// change rarely, so waking every waiter is cheaper than tracking which element each one waits on.
-	fn wake_state_waits(&mut self) {
+	pub(super) fn wake_state_waits(&mut self) {
 		self.tasks.wake_each(|task| task.state_wait.is_some());
 	}
 
 	/// Replaces the pressed elements, one by the pointer and one by Enter, waking state waits when they changed. See
-	/// [Pressed state](/docs/reference/gui#pressed-state).
+	/// [Pressed state](/docs/reference/gui/interaction#pressed-state).
 	pub(super) fn set_pressed(&mut self, pressed: [Option<Id>; 2]) {
 		if self.pressed != pressed {
 			self.pressed = pressed;

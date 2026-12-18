@@ -360,6 +360,10 @@ impl App {
 		self.data.apply_cursor();
 	}
 
+	/// Drops `update`: this platform has no accessibility adapter yet; see
+	/// [`crate::platform::window::App::update_accessibility`].
+	pub(crate) fn update_accessibility(&mut self, _window: WindowId, _update: accesskit::TreeUpdate) {}
+
 	/// Records the shape the cursor takes over `window`, and shows it at once when the pointer is over it; see
 	/// [`crate::platform::window::App::set_pointer`].
 	pub(crate) fn set_pointer(&mut self, window: WindowId, pointer: Pointer) {

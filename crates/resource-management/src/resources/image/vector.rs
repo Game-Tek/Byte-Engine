@@ -5,7 +5,7 @@
 /// The model holds the whole picture; the payload is empty. Bake one from an SVG file with
 /// [`crate::asset::handler::implementations::images::svg::SvgAssetHandler`], request it through
 /// [`crate::ResourceManager::request`], and give it to the UI to draw. See
-/// [SVG vector images](/docs/reference/svg) for what a bake keeps.
+/// [SVG vector images](/docs/reference/assets/svg) for what a bake keeps.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Vector {
 	/// The width and height of the box the layers are drawn in.
@@ -58,11 +58,11 @@ pub enum VectorPaint {
 super::super::impl_direct_resource!(Vector, "Vector");
 
 /// How far a flattened curve may stray from the true one, as a fraction of the outline's larger extent. See
-/// [Visual center](/docs/reference/gui#visual-center).
+/// [Visual center](/docs/reference/gui/layout#visual-center).
 pub const FLATTENING_TOLERANCE: f32 = 1.0 / 1024.0;
 
 /// How far the optical center moves from the midpoint of the bounds toward the area centroid. The specification fixes
-/// it at one half; see [Visual center](/docs/reference/gui#visual-center).
+/// it at one half; see [Visual center](/docs/reference/gui/layout#visual-center).
 const CENTROID_WEIGHT: f64 = 0.5;
 
 /// The `Ink` type holds a filled area as polygons that never overlap: outer boundaries run one way and holes the other,
@@ -73,7 +73,7 @@ pub(crate) type Ink = Vec<Vec<[f64; 2]>>;
 /// units, or `None` when they cover no area. Each layer is its outline and whether it fills by the even-odd rule.
 ///
 /// Bakes store it in [`Vector`]; the UI measures vector images built in code with it. Every covered point counts once,
-/// however many layers or contours cover it. See [Visual center](/docs/reference/gui#visual-center).
+/// however many layers or contours cover it. See [Visual center](/docs/reference/gui/layout#visual-center).
 pub fn optical_shift<'a>(layers: impl IntoIterator<Item = (&'a [VectorSegment], bool)>) -> Option<[f32; 2]> {
 	let layers: Vec<_> = layers.into_iter().collect();
 	let mut extent = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];

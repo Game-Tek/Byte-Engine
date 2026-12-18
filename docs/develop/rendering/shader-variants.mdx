@@ -36,7 +36,7 @@ flag only for state that changes while the pipeline stays the same.
 
 When the program alone shows that it never needs a feature, don't generate that
 feature's code. The `ProgramGenerator` builds a material's program from its
-[BEMX graph](/docs/reference/bemx), so it knows every value the graph reads
+[BEMX graph](/docs/reference/assets/bemx), so it knows every value the graph reads
 before it writes any code, and splices in only what the graph uses.
 
 Material evaluation does this with `MaterialReconstructionFeatures`. While the
@@ -73,7 +73,7 @@ creates the pipeline. One baked shader still serves every material.
 A material's static values work this way:
 
 1. The generator declares one constant for each value variable, at an id
-   reserved for the variable's position in `visibility/layout.rs`:
+   reserved for the variable's position in `visibility/layout/mod.rs`:
 
    ```rust
    Node::specialization(&parameter.name, bemx::besl::type_name(r#type), material_variable_specialization_id(index))
@@ -108,7 +108,7 @@ Keep these rules:
 
 - **Reserve every id in one place.** A scalar uses its id, and vector component
   `k` uses `id + k`. Give each specialization its own range next to the existing
-  ones in `visibility/layout.rs`, so the generator and the loader can't
+  ones in `visibility/layout/mod.rs`, so the generator and the loader can't
   disagree.
 - **Keep the number of distinct values small.** Each distinct combination
   compiles its own pipeline and splits materials into separate dispatches. Use
@@ -130,23 +130,24 @@ bake for Windows compiles one DXIL variant of each specialized shader for every
 set of values the material variants in the store give it, and the DX12 backend
 picks the variant whose values match the pipeline's. The
 [resource store](/docs/reference/resource-store#shader-variants) specifies what
-is stored, and the [GHI](/docs/reference/ghi#specialization) specifies how a
+is stored, and the [GHI](/docs/use/ghi/compute#specialize-a-shader) says how a
 variant is picked.
 
 The path works in four steps:
 
 1. `ProgramGenerator::specializations` lists the constants a material variant
    gives each shader stage. `VisibilityShaderGenerator` answers with
-   `evaluation_specializations`, the phase, the tile threshold, and the static
-   values, for material evaluation, and `hit_specializations`, the static
-   values, for the closest-hit shader.
+   `evaluation_specializations`, the tile threshold and the static values, for
+   material evaluation, and `hit_specializations`, the static values, for the
+   closest-hit shader.
 2. On Windows only, `shader_variants_resources` names the assembled resource
    `byte_engine/shader-variants.variants`, which a full bake bakes after every
    material. Its bake reads every `Variant` in the store, gathers the distinct
    sets of constants per shader, generates each shader's program again from its
-   material's stored program, and compiles it once per set, with a
-   `#define SPEC_CONSTANT_<id>` line for each value ahead of the HLSL. The
-   variants go through the bake's shader compiler, so they get the same DXC
+   material's stored program, and compiles it once per set, with each value
+   fixed at compile time; see
+   [Lower specialization values to HLSL](/docs/develop/besl/compilation#lower-specialization-values-to-hlsl).
+   The variants go through the bake's shader compiler, so they get the same DXC
    flags as the shader itself.
 3. The pipeline manager reads a shader's variants only when its artifact is
    DXIL, and passes them with the shader in `Sources::DXIL`.
@@ -172,7 +173,7 @@ When a DX12 run stops with a missing variant, the store was baked before the
 material values it now uses, or without the variants resource. Bake it again
 with `beld bake --force`.
 
-`evaluation_specializations_hold_the_phase_the_tile_threshold_and_the_static_values`
+`evaluation_specializations_hold_the_tile_threshold_and_the_static_values`
 guards the constants, and `shader_variants_gather_one_set_per_distinct_set_of_values`
 guards the gathering. No test guards the DX12 backend's variant selection.
 

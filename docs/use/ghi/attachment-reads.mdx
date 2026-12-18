@@ -1,0 +1,94 @@
+---
+title: Read what earlier draws wrote in the same pass
+description: Keep intermediate values, such as a G-buffer, in transient images that one render pass writes and then reads back at each pixel with an attachment read.
+icon: Layers
+---
+
+Use an attachment read when later draws of a render pass need what earlier
+draws wrote at the same pixel, such as a lighting draw that reads a G-buffer.
+The values never leave the pass, so a transient image can hold them, which on
+tile-based GPUs takes no memory at all.
+
+## Create transient images
+
+Give each intermediate image the render target, input attachment, and transient
+uses, and no other use. A transient image has one copy, and its values last
+only for the render pass that attaches it.
+
+```rust
+use ghi::{ContextCreate as _, Formats, Uses, resources::image};
+
+let normals = context.build_image(
+	image::Builder::new(Formats::RGBA16F, Uses::RenderTarget | Uses::InputAttachment | Uses::Transient)
+		.name("Normals")
+		.extent(extent),
+);
+```
+
+A transient image takes no memory on Metal, which keeps its values in tile
+memory, and lazily allocated memory on Vulkan where the device has it.
+Direct3D 12 gives it device memory.
+
+## Declare the attachments the reading pipeline keeps
+
+Every pipeline that draws in a pass lists the pass's color attachments, in the
+pass's order and formats. The pipeline that draws after the read marks the
+attachments it reads as unwritten, so they keep the earlier draws' values:
+
+```rust
+use ghi::resources::pipelines::raster::AttachmentDescriptor;
+
+let geometry_attachments = [AttachmentDescriptor::new(color_format), AttachmentDescriptor::new(Formats::RGBA16F)];
+let lighting_attachments = [
+	AttachmentDescriptor::new(color_format),
+	AttachmentDescriptor::new(Formats::RGBA16F).unwritten(),
+];
+```
+
+The lighting shader reads the image through an input attachment binding, of
+kind `ResourceKind::InputAttachment`, whose attachment index is the
+attachment's index in the pass. Write the image into that binding with
+`DescriptorWrite::image`.
+
+## Record the pass
+
+1. Attach each transient image with a clear or discard load and a discard store.
+2. Draw what writes the intermediate values.
+3. Call `read_attachments` with the indices of the attachments the later draws
+   read.
+4. Draw what reads them.
+
+```rust
+use ghi::{
+	AttachmentInformation, ClearValue, Layouts, LoadOp, StoreOp,
+	submission::command_buffer::{
+		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
+		RasterizationRenderPassMode as _,
+	},
+};
+use utils::RGBA;
+
+let attachments = [
+	AttachmentInformation::color(lit, Layouts::RenderTarget, LoadOp::Clear(ClearValue::Color(RGBA::black())), StoreOp::Store),
+	AttachmentInformation::color(normals, Layouts::RenderTarget, LoadOp::Discard, StoreOp::Discard),
+];
+let pass = recording.start_render_pass(extent, &attachments);
+pass.bind_raster_pipeline(geometry_pipeline).draw_mesh(&mesh);
+pass.read_attachments(&[1]);
+let lighting = pass.bind_raster_pipeline(lighting_pipeline);
+lighting.bind_descriptor_sets(&[normals_set]);
+lighting.draw(3, 1, 0, 0);
+pass.end_render_pass();
+```
+
+A draw after the read sees every value a draw before it wrote to the named
+attachments at the fragment's pixel. A pass can read any number of times, and a
+later read can name attachments an earlier read named. Depth attachments can't
+be read this way.
+
+## Rust API
+
+- [`Uses`](https://docs.rs/byte-engine-ghi/latest/ghi/types/struct.Uses.html)
+- [`AttachmentDescriptor`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/pipelines/raster/struct.AttachmentDescriptor.html)
+- [`RasterizationRenderPassMode::read_attachments`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/command_buffer/trait.RasterizationRenderPassMode.html#tymethod.read_attachments)
+- [`AttachmentInformation`](https://docs.rs/byte-engine-ghi/latest/ghi/struct.AttachmentInformation.html)

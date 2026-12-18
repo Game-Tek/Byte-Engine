@@ -86,16 +86,15 @@ Press Ctrl+C to close the application. The terminal returns to how it was, with 
 
 The console starts only when standard input and standard output are both terminals, so piped runs, test harnesses, CI,
 and agents never have it. When your application reads standard input or writes to standard output itself, turn the
-console off with the `console.enabled` parameter, in `config.json`, as `BE_CONSOLE__ENABLED=false`, or on the command
-line:
+console off with this [parameter](/docs/reference/parameters#notation):
 
-```bash
-cargo run -- --console.enabled=false
+```
+console.enabled = false
 ```
 
 ## Rust API
 
-- [`inspector::console::spawn`](/docs/api/latest/byte_engine/inspector/console): starts the console; the
+- [`inspector::console::spawn`](/docs/api/latest/byte_engine/inspector/console#fn.spawn): starts the console; the
   application calls it for you.
 - [`DefaultInspector::update_configuration`](/docs/api/latest/byte_engine/inspector/DefaultInspector): changes a
   runtime setting from your own code or tool.

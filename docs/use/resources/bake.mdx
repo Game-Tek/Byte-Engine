@@ -90,24 +90,22 @@ Shader payloads are target-native: BELD writes SPIR-V on Linux, DXIL on Windows,
 
 ## Leave render features out of the bake
 
-Use your project's `config.json` to leave optional render features out of
-both the baked shaders and the running application. You can leave out
-ground-truth ambient occlusion (GTAO), screen-space global illumination
-(SSGI), and contact shadows. Put the file in the
-application directory, next to `assets/` and `resources/`:
+Use render features to leave optional techniques out of both the baked
+shaders and the running application. You can leave out ground-truth ambient
+occlusion (GTAO), screen-space global illumination (SSGI), and contact
+shadows:
 
-```json
-{
-  "render": {
-    "gtao": { "enabled": false },
-    "ssgi": { "enabled": false },
-    "contact-shadows": { "enabled": false }
-  }
-}
+```
+render.gtao.enabled = false
+render.ssgi.enabled = false
+render.contact-shadows.enabled = false
 ```
 
+Set render features where BELD reads them too: in your application's code, in
+`config.json`, or in `BE_` environment variables, never only as command-line
+arguments, which BELD doesn't read; see [Sources](/docs/reference/parameters#sources).
 BELD reads `config.json` from its package directory, over the parameters your
-application passes in code. That is your application's package when Cargo runs
+application passes in code. That's your application's package when Cargo runs
 BELD, and the current directory otherwise, so run a prebuilt BELD from the
 application directory or pass `--config`:
 
@@ -136,65 +134,49 @@ passes. Turning a left-out feature on at runtime, or selecting a left-out
 instead.
 
 CORTAO, the second ambient occlusion technique, works the other way around:
-BELD leaves it out unless `config.json` sets `render.cortao.enabled` to
-`true`. With it in, BELD bakes the `cortao-prepass` and `cortao` pipelines,
+BELD leaves it out unless `render.cortao.enabled = true`. With it in, BELD bakes the `cortao-prepass` and `cortao` pipelines,
 and `render.ambient-occlusion.technique` can select `cortao`. See
-[ambient occlusion](/docs/reference/rendering#ambient-occlusion) for what each
+[ambient occlusion](/docs/reference/rendering/visibility/indirect-light#ambient-occlusion) for what each
 technique computes.
 
 Ray-traced surfel global illumination works the other way around: BELD leaves
-it out unless `config.json` sets `render.surfel-gi.enabled` to `true`. With it
+it out unless `render.surfel-gi.enabled = true`. With it
 in, BELD also bakes a closest-hit shader for every material, which surfel rays
 run where they hit the material, and the `surfel-*` pipelines and shaders. See
-[Light with ray-traced global illumination](/docs/use/lighting#light-with-ray-traced-global-illumination).
+[Light with ray-traced global illumination](/docs/use/lighting/global-illumination#light-with-ray-traced-global-illumination).
 
-A missing file keeps the features your application's parameters set. The
-application also loads every other value in `config.json` as a startup
-parameter, so `{"render": {"debug": true}}` sets `render.debug`. Environment
-variables override the file for both the application and BELD, and
-command-line arguments override it for the application.
-
-After you change a feature in `config.json` or in your application's
-parameters, run `beld bake` again. The features are part of what each shader's
+After you change a render feature, run `beld bake` again. The features are part of what each shader's
 bake records, so the bake processes the shaders built with the old setting and
 skips everything else.
 
 ## Choose how materials are evaluated
 
-Set `render.material-evaluation` in `config.json` to choose how the visibility
-pipeline shades materials. The default, `pipelines`, gives every material
+Set `render.material-evaluation` to choose how the visibility pipeline shades
+materials. The default, `pipelines`, gives every material
 program its own pipeline, and each pipeline shades a list of its pixels.
 `pipeline-tiles` uses the same pipelines, but each one shades a list of the
 8 × 8-pixel tiles where it covers at least `render.material-tiles.threshold`
 of the 64 pixels, 32 unless you set it, and its other pixels one by one. `uber` bakes one shader for each of the
 opaque and transparent phases, holding every material in the bake:
 
-```json
-{
-  "render": {
-    "material-evaluation": "uber"
-  }
-}
+```
+render.material-evaluation = uber
 ```
 
 The uber shaders have no asset of their own: BELD bakes them last, from every
 material in the resource store, and skips them when no material changed. After
 you change the mode, run `beld bake` again: each mode bakes its materials for
 the way it shades them. See
-[materials](/docs/reference/rendering#materials) for what each mode does.
+[materials](/docs/reference/rendering/visibility/materials#materials) for what each mode does.
 
 ## Bake only what your application uses
 
-Use `resources.roots` in your project's `config.json` to bake only the assets
+Use `resources.roots` to bake only the assets
 your application loads by ID, and everything they use. List them as glob
 patterns:
 
-```json
-{
-  "resources": {
-    "roots": ["scenes/*", "audio/music/*", "ui/fonts/*.ttf"]
-  }
-}
+```
+resources.roots = ["scenes/*", "audio/music/*", "ui/fonts/*.ttf"]
 ```
 
 When you run `beld bake` without IDs, BELD bakes the discovered assets that
@@ -220,16 +202,12 @@ select assets.
 
 ## Keep assets out of the bake
 
-Use `assets.exclude` in your project's `config.json` to keep work-in-progress
+Use `assets.exclude` to keep work-in-progress
 or source-only files out of every bake. List them as glob patterns, where `*`
 matches any run of characters, including `/`:
 
-```json
-{
-  "assets": {
-    "exclude": ["textures/wip/*", "*.blend1", "audio/raw/*"]
-  }
-}
+```
+assets.exclude = ["textures/wip/*", "*.blend1", "audio/raw/*"]
 ```
 
 BELD skips matching files when it bakes the whole source directory, and a

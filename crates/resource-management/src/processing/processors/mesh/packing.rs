@@ -537,7 +537,7 @@ impl MeshProcessorSession {
 
 	/// Pushes the proxy box of an impostor drawn with material slot `material_slot`, and makes it take over from every
 	/// primitive pushed before it once the mesh's projected diameter falls below `switch_size` of the view's shorter
-	/// side, as the [impostors reference](/docs/reference/impostors#detail-level) specifies.
+	/// side, as the [impostors reference](/docs/reference/rendering/visibility/impostors#detail-level) specifies.
 	///
 	/// Every primitive gets the bake sphere, which bounds them all at full detail, and the method returns it. Call it
 	/// once every other primitive is pushed, on a mesh without skins and without primitives that already take over

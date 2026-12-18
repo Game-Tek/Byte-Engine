@@ -6,7 +6,7 @@
 /// [`crate::simulation::space::Transform`]. The transform's scale is the box's size, and the decal projects along the
 /// box's local `-Z` axis, so point the transform's `+Z` axis out of the surface; [`math::orientation_from_direction`]
 /// turns a surface normal into that orientation. Delete the handle to remove the decal. Only `deferred` material
-/// evaluation draws decals; see the [decals reference](/docs/reference/rendering#decals) for how they blend.
+/// evaluation draws decals; see the [decals reference](/docs/reference/rendering/visibility/materials#decals) for how they blend.
 ///
 /// ```
 /// # use byte_engine::rendering::Decal;

@@ -1,0 +1,65 @@
+---
+title: Follow the user's presentation preferences
+description: Read the reduce motion, increase contrast, text scale, and key repeat preferences the operating system reports, and update your application when they change.
+icon: Eye
+---
+
+Follow the user's presentation preferences so your application respects the
+accessibility settings they chose for their whole desktop, such as less
+movement on screen or larger text. The operating system reports them once at
+startup and again after each change.
+
+Byte Engine already follows them where it can: UI animation follows
+[reduced motion](/docs/reference/gui/animation#reduced-motion), text follows
+the [text scale](/docs/reference/gui#text-scale), and held keys repeat at the
+user's pace. Read them yourself for the rest of your application, such as
+camera shake or contrast in your own shaders.
+
+## Read the preferences
+
+Subscribe to the application's window events, and match the preferences event
+in your tick:
+
+```rust
+use ghi::platform::window::{AppEvents, Event};
+
+let mut window_events = app.messages().channel::<Event>().listener();
+
+// In the tick:
+while let Some(event) = window_events.read() {
+	if let Event::App(AppEvents::Preferences(preferences)) = event {
+		camera_shake = !preferences.reduce_motion.unwrap_or(false);
+		high_contrast = preferences.increase_contrast.unwrap_or(false);
+	}
+}
+```
+
+The first poll's events include one report, and a new report follows each
+change to any preference. A report equal to the last one isn't sent. Each
+field is `None` where the platform doesn't report it, so choose your own
+default for it.
+
+| Field | Value |
+| --- | --- |
+| `reduce_motion` | Whether the user asked for less movement on screen. |
+| `increase_contrast` | Whether the user asked for stronger contrast. |
+| `text_scale` | How many times larger than the platform's default size the user wants text, such as 1.5. |
+| `key_repeat` | How long a key is held before it first repeats, and the time between later repeats, or `None` for that time when the user turned repeating off. |
+
+## Know where each preference comes from
+
+| Preference | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| Reduce motion | The Reduce motion display setting | Animations in Windows turned off | The settings portal's `reduced-motion` appearance key; without it, GNOME's animations turned off |
+| Increase contrast | The Increase contrast display setting | High contrast turned on | The settings portal's `contrast` appearance key; without it, GNOME's high contrast |
+| Text scale | Not reported | The Text size setting, from 100 to 225 percent | GNOME's text scaling factor |
+| Key repeat | The Keyboard settings' delay until repeat and key repeat rate | The keyboard's repeat delay, from 250 milliseconds to 1 second, and repeat rate, from about 2.5 to 30 repeats per second, with the steps between taken as even | The delay and rate the compositor sends; a rate of 0 is repeating turned off. Reported from the compositor's first keyboard settings, without the portal too |
+| Changes reported | When the display settings change; a key repeat change shows in the next report | When any window receives a settings change | When the settings portal signals a change, or the compositor sends new keyboard repeat settings. Without the portal, the first report is empty, and only keyboard repeat changes follow. |
+
+Outside a Byte Engine application, read the same event from `App::poll`.
+
+## Rust API
+
+- [`Preferences`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/struct.Preferences.html)
+- [`KeyboardRepeat`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/struct.KeyboardRepeat.html)
+- [`AppEvents`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/enum.AppEvents.html)

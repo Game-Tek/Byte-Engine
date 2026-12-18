@@ -569,6 +569,7 @@ mod tests {
 			size: Size::new(10.0, 10.0),
 			display_size: Size::new(10.0, 10.0),
 			content: Size::new(10.0, 10.0),
+			display_offset: crate::ui::flow::Offset::new(0, 0),
 			hit_testable: true,
 		};
 		for (x, y) in [(95.0, 0.0), (0.0, 95.0)] {

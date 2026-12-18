@@ -84,7 +84,7 @@ pub struct LocalEmission {
 	ies_profile: Option<IesProfile>,
 	shadow_near_override: Option<f32>,
 	shadow_far_override: Option<f32>,
-	/// The light's [blinds](/docs/reference/lighting#blinds) as an 8-bit unorm. Set it with the light's `with_blinds`.
+	/// The light's [blinds](/docs/reference/rendering/lighting#blinds) as an 8-bit unorm. Set it with the light's `with_blinds`.
 	pub(crate) blinds: u8,
 }
 
@@ -279,7 +279,7 @@ macro_rules! local_emission_builders {
 			/// see the light it gives.
 			///
 			/// Use `1.0` for a rim light that lights a subject only while the camera looks toward the light. The light
-			/// keeps the blinds to 1/255. See [blinds](/docs/reference/lighting#blinds) for the exact weight.
+			/// keeps the blinds to 1/255. See [blinds](/docs/reference/rendering/lighting#blinds) for the exact weight.
 			///
 			/// # Errors
 			///

@@ -229,7 +229,7 @@ impl Camera {
 	/// Draws every mesh at detail `level`, from 0, full detail, toward coarser ones, or by distance again for `None`,
 	/// such as to inspect a mesh's levels in a preview. It applies while the camera shows the first sink of its scene,
 	/// whose view selects levels, and takes precedence over the `render.lod.force` runtime setting. See
-	/// [detail level rules](/docs/reference/rendering#the-visibility-pipeline).
+	/// [detail level rules](/docs/reference/rendering/visibility#detail-levels).
 	pub fn with_detail_level(mut self, level: Option<u32>) -> Self {
 		self.detail_level = level;
 		self

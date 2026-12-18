@@ -1,5 +1,5 @@
 //! What a render's paint covers of whatever is drawn under it, as the
-//! [render output reference](/docs/reference/gui#render-output) specifies.
+//! [render output reference](/docs/reference/gui/rendering#render-output) specifies.
 
 use smallvec::SmallVec;
 

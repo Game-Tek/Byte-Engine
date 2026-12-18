@@ -1,0 +1,709 @@
+---
+title: Rendering
+description: Look up the objects a scene is made of, the camera, the pipeline and pass model, and every post-scene pass and its settings, whichever scene pipeline draws the scene.
+icon: Computer
+---
+
+The renderer draws each window and each render image from a scene pipeline
+followed by post-scene passes. This page specifies the objects an application creates, the camera,
+how pipelines and passes compose, and every pass the engine ships with. These
+hold whichever scene pipeline draws a scene. What one scene pipeline does
+itself, such as its limits, shadows, materials, and indirect light, is under
+its own pages: the [visibility pipeline](/docs/reference/rendering/visibility). The design notes behind it are under
+[Rendering](/docs/develop/rendering) in Contribute, and the lights are in the
+[lighting reference](/docs/reference/rendering/lighting).
+
+## Objects
+
+| Object | Role |
+| --- | --- |
+| Window | A named render surface with an extent, optional decorations, and optional [cursor capture](/docs/reference/input#cursor-capture), with one camera attached. Each window becomes one sink, numbered in creation order. |
+| Render image | An image the renderer draws a camera into instead of a window, with an extent in pixels, showing one scene. Each render image becomes one sink, numbered with the windows in creation order. |
+| Scene | What one message scope creates: the world, or a scene the application creates, such as a preview stage. Each scene has its own scene pipelines, sun, and fog. Every window shows the world. |
+| Camera | View settings created on the world with a transform, which the renderer follows. |
+| Sink | The per-frame destination the renderer builds from a window's or render image's extent and camera: the view, the extent, the exposure scale, the frame interval, and the player's motion preference. |
+| View | Projection and view matrices with near, far, vertical field of view, and aspect ratio, perspective or orthographic. |
+| Renderable mesh | An entity's geometry: a baked mesh by ID, a generated mesh, a sphere, or a box. A generated mesh may name its material; otherwise it takes the pipeline's default. |
+| Environment | A baked environment map, optionally scaled to deliver a given illuminance. The newest one lights the scene, for a scene pipeline that lights with environments; see [environment lighting](/docs/reference/rendering/visibility#environment-lighting). |
+| Fog, lights, particle emitters | Specified with their own pages: [Light a scene](/docs/use/lighting), [lighting](/docs/reference/rendering/lighting), [particles](/docs/reference/assets/particles). The newest fog wins. |
+| Debug mesh | A retained wireframe sphere, box, capsule, segment, or circle with a color, tested against scene depth or drawn over it. |
+
+### Mesh geometry
+
+Every layer of the engine, from the baked resource to the shaders, uses these
+terms for mesh geometry.
+
+| Term | Definition |
+| --- | --- |
+| Mesh | A baked `Mesh` resource: one or more primitives, the material variants they draw with, and an optional skeleton. |
+| Primitive | One part of a mesh drawn with one material: its vertices and 1 to 8 detail levels. The [resource store reference](/docs/reference/resource-store#resource-classes) defines its streams. |
+| Detail level | One level of detail of a primitive, numbered from 0 for full detail. Each holds its meshlets and an error. Code abbreviates it as LOD. |
+| Meshlet | A group of at most 64 vertices and 124 triangles of one detail level, culled and drawn as a unit. |
+| Vertex indices | A meshlet's vertices, as indices into its primitive's vertices. |
+| Meshlet triangles | A meshlet's triangles, as three indices per triangle into the meshlet's vertex indices. |
+| Flat triangles | A primitive's full detail as a plain triangle list, three indices into the primitive's vertices per triangle. |
+| Mesh instance | One primitive of a renderable mesh placed in a scene, with its transform, material, and the detail level it draws. |
+| Cluster mesh | A mesh a level bake makes from many placements of one mesh; see [merged placements](/docs/reference/assets/levels#merged-placements). |
+
+Scene color is linear HDR in the packed `RGBu11u11u10` format. Tone-mapping
+passes write 16-bit float display color. A sink's final target, the window's
+swapchain or the render image, is `BGRAu8` and stores display-encoded color as
+the last pass wrote it, without encoding it again.
+
+### Windows
+
+| Rule | Behavior |
+| --- | --- |
+| Extent | The extent a window asks for is in points on macOS and in surface units on Wayland, so a 1920 × 1080 window covers 3840 × 2160 pixels at scale 2. The sink's extent is in pixels. |
+| Size changes | The sink follows the window's size in pixels when the user resizes it or the display's scale changes. |
+| Keyboard focus | Every window can take keyboard focus, with or without decorations. Keys go to the focused window. |
+| Decorations on Wayland | A window with decorations asks the compositor to draw them. When the compositor draws none, as GNOME's doesn't, libdecor draws them, in the dark theme variant when the desktop prefers dark. Without libdecor, the window opens undecorated and one warning is logged. |
+| Text on Wayland | A key press that types a printable character reports it as `Keyboard.Character`. Holding a key doesn't repeat it. |
+| Render graph | A window with a camera records the passes registered for all sinks and those registered for windows, in the order they were registered, over its scene. A window without one records only the passes registered for it, in the order they were registered, over black; with none registered, it presents nothing. A window's passes must be registered before the frame after the window is created, and registering one later stops the application. |
+| Closing | The main window is the first one opened. Closing it, with its close button or a `CloseWindow` message naming it, quits the application. Closing any other window closes it alone: the renderer waits for the frames in flight, destroys its swapchain, and stops rendering it, and the other windows keep rendering. A `CloseWindow` message applies before the next frame; one naming no open window does nothing. |
+| Camera changes | A `SetWindowCamera` message on the application's message scope, naming the handle the window was created with and a camera, makes the window show that camera from the next frame on. It applies only to a window created with a camera; a message naming any other window, or no open window, is logged and left out. A camera that doesn't exist yet leaves the window without a scene until it does. |
+| Cuts | A cut is a sink's frame that shows another camera than its previous frame did, or the same camera at a [placement](#shown-transforms) that frame first shows. A cut starts every temporal history afresh: motion vectors, temporal antialiasing, upscaling, SSGI, and particle motion take the camera as still, as on a sink's first frame, and auto exposure snaps to its target. A frame after one the sink skipped is a cut too. |
+| Feature changes | A `SetWindowFeatures` message on the application's message scope, naming the handle the window was created with, applies before the next frame. Only cursor capture changes on an open window; a change to another feature is logged and left out, and so is a message naming no open window. |
+| Pointer changes | A `SetWindowPointer` message on the application's message scope, naming the handle the window was created with and a [pointer shape](#pointer-shapes), applies before the next frame. A message naming no open window is logged and left out. |
+
+#### Pointer shapes
+
+A window shows the pointer in one shape while the pointer is over its content.
+Every window starts with `Default`. A window that captures the cursor hides it
+whatever its shape. Each shape is one the operating system draws.
+
+| Shape | Meaning | macOS | Windows | Linux (Wayland) |
+| --- | --- | --- | --- | --- |
+| `Default` | The arrow | Arrow | Arrow | `default` |
+| `Hand` | A press activates what's here, such as a link | Pointing hand | Hand | `pointer` |
+| `Text` | Text to select or edit | I-beam | I-beam | `text` |
+| `Grab` | Something to drag | Open hand | Hand | `grab` |
+| `Grabbing` | A drag in progress | Closed hand | Four-headed arrow | `grabbing` |
+| `Crosshair` | Precise picking | Crosshair | Cross | `crosshair` |
+| `NotAllowed` | A press here does nothing | Not-allowed sign | Slashed circle | `not-allowed` |
+| `ResizeColumn` | An edge or splitter that resizes horizontally | Column resize | Left-right arrow | `col-resize` |
+| `ResizeRow` | An edge or splitter that resizes vertically | Row resize | Up-down arrow | `row-resize` |
+
+On Linux, a compositor without the cursor shape protocol keeps its own pointer
+image whatever the shape.
+
+## Camera
+
+| Field | Default | Rule |
+| --- | --- | --- |
+| Field of view | 45° | Vertical, in degrees, above 0 and below 180. |
+| Exposure | 0 stops | The exposure scale is 2 to the power of the stops, within ±64. While [auto exposure](#auto-exposure) meters a sink, the meter sets that sink's exposure scale instead. |
+| Auto exposure | None | None, or the [auto exposure settings](#auto-exposure) the camera adapts its exposure with. |
+| Near and far planes | 0.1 and 100 | In meters along the view direction, the near plane above 0 and below the far plane, the far plane finite. |
+| Projection | Perspective | Sinks always use a perspective view. The aspect ratio comes from the sink's extent. |
+| F-number | ∞ | Above 0. ∞ is a pinhole, which keeps every depth in focus. |
+| Focus distance | 10 m | Above 0. The depth that's in focus. |
+| Sensor height | 24 mm | Above 0. |
+| Detail level | None | A level number, 0 or more, or none. A scene pipeline with detail levels draws every instance at this level; see the visibility pipeline's [forced level](/docs/reference/rendering/visibility#detail-levels). |
+
+A camera created again under its own handle replaces every field of that
+camera from the next frame on. The inspector's
+[`CameraUpdate`](/docs/reference/inspector#entities-and-messages) message
+does this.
+
+The camera's position and orientation come from its shown transform. Up is
++Y, unless the view direction is within 1 percent of vertical, when +Z is used.
+
+### Lens
+
+The camera is a thin lens. Depth is the distance from the camera along its
+view direction.
+
+| Quantity | Definition |
+| --- | --- |
+| Focal length F | h / (2 tan(θ / 2)), for sensor height h and vertical field of view θ. |
+| Aperture diameter A | F / N, for f-number N. |
+| Focus distance S | The camera's focus distance, held to at least F + 1 mm. |
+| Circle of confusion c | The signed diameter, in pixels, of the disc that a point at depth z spreads over: c = A · F / (S − F) · (1 − S / z) · H / h, for a sink H pixels tall. It's 0 at the focus distance, positive behind it, and negative in front of it. |
+| Depth of the background | Where depth is 0, z is the far plane. |
+
+### Lens sampling
+
+While an enabled pass asks for lens samples, such as the depth-of-field
+reference, the sink's view moves each frame to a point of the camera's
+aperture. Scene pipelines and every post-scene pass of that sink see the moved
+view.
+
+| Rule | Value |
+| --- | --- |
+| Aperture | A disc perpendicular to the view direction, centered on the camera, with a diameter of A · S / (S − F). |
+| Sample on frame k | The point at √u of the disc's radius and at angle 2πv, for u = frac(0.5 + 0.7548776662 k) and v = frac(0.5 + 0.5698402910 k), where k counts the renderer's frames. |
+| Projection | Sheared so that every point at the focus distance shows where the camera's own view shows it. Depth is unchanged. |
+| Result | A point at depth z moves by c(z) pixels between opposite edges of the aperture. |
+
+### Jitter
+
+While an enabled pass asks for jitter, such as
+[temporal antialiasing](#temporal-antialiasing), the sink's view moves each
+frame by a fraction of a pixel. Scene pipelines and every post-scene pass of
+that sink see the moved view. Velocity and every reprojection between frames
+use the views without jitter.
+
+| Rule | Value |
+| --- | --- |
+| Phases | N = ⌈8 / s²⌉, for the sink's [render scale](#render-scale) s. 8 at full scale. |
+| Offset on frame k | (h₂(i) − 0.5, h₃(i) − 0.5) render pixels, for i = (k mod N) + 1, where h_b is the radical inverse of i in base b and k counts the renderer's frames. x grows right and y grows down. |
+| Projection | Translated so that every point shows the offset away from where the view without jitter shows it. Depth is unchanged. |
+| With lens sampling | Both apply: the jitter moves the lens-sampled view. |
+
+### Render scale
+
+A sink renders its scene below its own pixel size when an enabled pass
+upscales, such as [temporal antialiasing](#temporal-antialiasing). The
+`render.taa.scale` parameter sets the scale.
+
+| Term | Definition |
+| --- | --- |
+| Output extent | The sink's pixel size: its window's or render image's. |
+| Render scale s | `render.taa.scale`, held to the range the upscaling technique supports. 1 while no enabled pass upscales. |
+| Render extent | The output extent times s on each axis, rounded to the nearest pixel and at least 1. |
+| Before the upscaling pass | Scene pipelines, and the post-scene passes registered before it, render at the render extent. Their targets have that extent, divided by the target's own divisor. |
+| From the upscaling pass on | The upscaling pass writes `main` at the output extent. It and every later pass render at the output extent. |
+| Change | A change to s, or to the output extent, sizes the targets again on the next frame and resets every history. |
+
+At most one enabled pass of a sink upscales.
+
+## Shown transforms
+
+Every frame shows each entity's transform at the frame's
+[display time](/docs/reference/time#loops). Scene pipelines, lights, cameras,
+and particle emitters all follow the shown transform. Poses aren't blended;
+animation steps once per frame.
+
+| Term | Rule |
+| --- | --- |
+| Sample | A transformation update read during a simulation step. Its stamp is the end time of that step. |
+| Placement | A transformation update read outside a simulation step, or one that a place message names in the same step. It's shown at once and ends any motion in progress. |
+| Place message | Names a handle whose transformation update read in the same step is a placement, whichever of the two is read first. |
+| First update | A handle's first update is shown at once, sample or placement. |
+| Span | The time from the handle's previous stamp to the sample's stamp, at most 250 ms. A sample after a placement spans one step. |
+| Segment | Starts at the sample's stamp less one step, from the transform shown at that time, and reaches the sample one span later. Between the two, position and scale move linearly and orientation turns along the shorter arc. |
+| Same step | A later sample in the same step replaces the earlier one's target and keeps its segment. |
+| At rest | Past the end of its segment, a handle stays at its latest sample until its next update. |
+| Parented | A handle whose latest update is a parented transformation update is shown at its parent's shown transform composed with its local transform, in the same frame as its parent. A parent with no transform yet counts as the identity. |
+| Parented local | A parented handle's local transform isn't blended between samples, like poses: each frame shows the latest one read, so a target anchored to a bone matches the skinned mesh drawn under the same parent. |
+| Parent chains | A parent that's itself parented is resolved first, so a chain of parents moves together in the same frame. |
+| Unparenting | An unparent update, or a transformation update for the handle, ends its parenting. An unparent update leaves it at rest where it was last shown. |
+| Parent deleted | A handle whose parent is deleted stays at rest where it was last shown. |
+
+| Source | Result |
+| --- | --- |
+| Publishes every step | Shown between its two latest samples by the blend factor, one step behind. |
+| Publishes every _n_ steps | Moves without stopping between samples and is shown _n_ steps behind, as long as _n_ steps last at most 250 ms. |
+| Starts moving after a rest | Its first segment lasts up to 250 ms; the next sample's segment starts from wherever that one reached. |
+
+### Render images
+
+| Rule | Behavior |
+| --- | --- |
+| Creation | A `RenderImage` created on the application's message scope, with a scene, an extent in pixels, and a camera, opens before the next frame. The renderer then sends a `RenderImageReady` message on the application's message scope, naming the handle the render image was created with and the image. |
+| Image | `BGRAu8`, as large as the render image's extent. Passes can sample it, read and write it as a storage image, and copy from it. |
+| Render graph | A render image records its scene's pipelines and the passes registered for all sinks, but not those registered for windows, such as an interface drawn over the game. Its last pass writes the image. Creating the first render image closes the render graph, as creating the first window does. |
+| Frames | Every frame the renderer renders draws every render image, whether or not anything reads it, before it draws any window. A window's pass that reads a render image reads the picture of the same frame. |
+| Size changes | A `SetRenderImageExtent` message on the application's message scope, naming the handle the render image was created with and an extent in pixels, resizes the image from the next frame on. The image keeps its handle. A message naming no open render image is logged and left out. |
+| Removal | A `DeleteMessage` on the application's message scope naming the handle the render image was created with stops rendering it before the next frame and drops its passes. Its image and its render targets stay allocated until the renderer drops. |
+| Screenshots | A screenshot of a render image's sink with no pass named captures the image after the last pass. |
+
+### Scenes
+
+| Rule | Behavior |
+| --- | --- |
+| World | The world is the scene the application starts with. Every window shows it. |
+| Creation | Creating a scene gives a new message scope. Objects created on it, such as meshes, lights, fog, environments, cameras, and particle emitters, belong to that scene alone, and its scene pipelines never see the other scenes' objects. |
+| Scene pipelines | Each scene records the scene pipelines installed for it, in the order they were installed. A pipeline is installed for one scene, and installing it for another scene creates another instance with its own state. |
+| Sun and fog | The newest directional light and the newest fog created on a scene's scope light that scene's sinks. |
+| Cameras | A sink shows its scene from its camera's transform, whichever scope created the camera. |
+| Debug meshes | Debug meshes are the world's: a sink of another scene shows none. |
+| Shared state | Post-scene passes and the scene background are shared by every scene. Each scene generates its own sky environment, from its own sun, following its first sink. |
+
+## Pipelines and passes
+
+| Concept | Role |
+| --- | --- |
+| Scene pipeline | Owns one scene's state and per-sink resources and records one command per sink of its scene per frame. Several can be registered; the default setup registers the visibility pipeline and particles for the world. |
+| Render feature | One registration of a post-scene effect: what every sink's pass shares, such as settings. Registered for every sink, for every window with a camera, such as a UI, or for one window without a camera. |
+| Render pass | One sink's post-processing, built by its feature, that reads `main` and replaces it or draws over it. |
+| Pixel step | A render pass that computes each pixel of its replacement for `main` from the same pixel of the incoming `main`. The renderer records it, alone or [fused](#pixel-steps-and-fusion) with the steps next to it. |
+| Scene background | A feature whose pass the scene pipeline records after opaque and before transparent surfaces, such as the sky, and which may generate each scene's environment. A later registration replaces an earlier one. |
+| Pass state | Enabled or bypassed, held by each registration for every pass it built, set in code or by the `render.pass.<name>` parameter, which sets every registration with that name. A bypassed pass draws nothing, and later passes read the `main` it would have read. |
+| Idle pass | A pass that records nothing in a frame, because it's bypassed, has nothing to apply, or still waits for its pipeline. It leaves `main` unchanged. That costs nothing when its replacement for `main` has the format, extent, and uses of the `main` it reads, and one copy otherwise. |
+| Stand-in | A second image a pass declares for its replacement for `main`, built with more uses, such as storage. In a frame the pass writes through it, the replacement is that image. In every other frame the replacement is its own image, without those uses. A pass has one only where the device can place one image under two names, and the terminal pass has none. |
+| Overlay | A pass that draws over `main` instead of replacing it, such as a UI pass or the debug overlay. |
+
+| Rule | Value |
+| --- | --- |
+| Registration | Post-scene passes and the scene background are registered before the first window or render image. Passes for one window are registered before the frame after that window is created. |
+| Removal | Removing a window or render image drops every pass built for it. |
+| Order per sink | Every scene pipeline of the sink's scene in registration order, then every post-scene pass in registration order, then a copy to the sink's final target only when no post-scene pass replaces `main`. Overlays registered after the last pass that replaces `main` record after that pass or copy. |
+| Terminal pass | The last post-scene pass that replaces `main` writes the sink's final target: the window's swapchain or the render image. Overlays registered after it draw over the final target, inside the bounds of what they show. On a sink with no `main` before its overlays, the last overlay writes the final target instead. |
+| Targets | A pass declares named, sink-scoped targets: full-size, scaled by a divisor, persistent, or history targets whose previous frame can be read. Reading a target that nothing creates fails at setup. |
+| Clears | A node that records nothing has its first-use targets cleared; one that records has them discarded. A replacement for `main` is the exception: when its pass records nothing, it holds the `main` before it. |
+| Frame-wide work | Exposure, and the work a scene pipeline does once a frame for the whole scene, follow each scene's first sink. |
+| Sink cameras | Each sink draws and shades the scene from its own camera. A scene pipeline may draw only so many sinks of one scene; see the visibility pipeline's [limits](/docs/reference/rendering/visibility#limits). |
+| Swapchain | FIFO presentation with 2 frames in flight. On Vulkan, a swapchain has 3 images unless `render.swapchain.images` sets a count, and when the driver and surface support waiting for presents, a frame starts only after the display shows the frame presented 2 frames before it, or after 67 ms. |
+
+### Passes
+
+| Pass | Name | Writes | Place it |
+| --- | --- | --- | --- |
+| Simple scene pipeline | `PipelineManager` | `main`, `depth` | As the scene pipeline, for prototyping. |
+| Visibility scene pipeline | `VisibilityPipelineManager` | `main`, `depth`, visibility IDs | Before the deferred tasks thread starts. |
+| Particles | `ParticleManager` | `main` and, for lit particles, `depth` | After the scene pipeline, before the deferred tasks thread starts. Later passes that read `depth`, such as height fog and depth of field, see lit particles. |
+| Atmosphere sky | `atmosphere sky` | The scene color where depth is 0, in the top `screen_height` of the rows | As the scene background. Black when bypassed or without a directional light. |
+| Sky environment | `atmosphere sky` | The [sky environment](#sky-environment)'s cubes | Comes with the atmosphere sky, and is enabled or bypassed with it. Holds its last maps when bypassed. |
+| Height fog | `exponential-height-fog` | `Exponential Height Fog` | After the scene and particles, before lens flare, bloom, and tone mapping. |
+| Depth-of-field reference | `depth-of-field-reference` | `Depth of Field Reference`, and its mean as `Depth of Field Reference Red`, `Green`, and `Blue` | In place of depth of field. Its setup function installs it bypassed. |
+| Depth of field | `depth-of-field` | `Depth of Field`, and the unfiltered blur as `Depth of Field Gathered` | After scene light and fog, before motion blur, lens flare, bloom, and tone mapping. |
+| Motion blur | `motion-blur` | `Motion Blur` | After scene light and fog, before lens flare, bloom, and tone mapping. Reads `Velocity`. Needs the visibility pipeline. See [Motion blur](#motion-blur). |
+| Auto exposure | `auto-exposure` | Nothing; `main` passes through unchanged | After everything that writes scene light, before color correction and tone mapping. See [Auto exposure](#auto-exposure). |
+| Lens flare | `lens-flare` | `Lens Flare Output` | Before bloom and tone mapping. |
+| Bloom | `bloom` | `Bloom Output` | After everything that writes scene light, before tone mapping. |
+| Antialiasing | `smaa` | `SMAA Output`, `SMAA Edges` | After the `main` to filter, before sharp overlays. Reads `depth` when the sink has one; see [SMAA](#smaa). |
+| Temporal antialiasing | `taa` | `TAA Output`, `TAA History`, and, where the device has a vendor upscaler, `TAA Upscaled` | After the scene, particles, and height fog, before depth of field, motion blur, lens flare, bloom, and tone mapping. In place of SMAA, not with it. While enabled, it asks for [jitter](#jitter), reads `Velocity`, `Reactive`, and `Depth`, and, with the `metalfx` technique, upscales by the [render scale](#render-scale). Needs the visibility pipeline. |
+| AgX, ACES, Hable, and sRGB display | `agx`, `aces`, `hable`, `srgb-display` | Their named outputs | As the tone mapper, before creating a window. The sRGB display pass needs float input and suits SDR scenes without a tone mapper. |
+| Color correction | `color-correction` | `Color Correction` | After everything that writes scene light, before a LUT and tone mapping. |
+| Color grading | `lut`, `aces-color-grading`, `aces2-color-grading`, `dwg-color-grading`, `baked-color-grading` | Their named outputs | After scene-linear effects. `lut` goes before tone mapping; the ACES, ACES 2.0, and DaVinci passes end in display color, so they take the tone mapper's place, and so does the baked pass when its table was baked through one of their shaders. |
+| Film grain | `film-grain` | `Film Grain` | After tone mapping or color grading and antialiasing, before the UI. |
+| UI | The name its setup call gives it; one pass per call | `main` in place, and its persistent layer `<name> layer`; its own `<name>` only where it can't draw over `main` | Before the renders every sink must see are published. Each pass draws over the passes before it. |
+| Debug overlay | `debug-overlay` | `main` in place, and `debug-overlay layer` | After the passes it should cover. |
+| Debug meshes | `debug-meshes` | `Debug Meshes` | After tone mapping and the overlays it should cover, before the first window. |
+
+A pass's `scene.<name>` or `pass.<name>` metric and its `render.pass.<name>`
+parameter use the name in this table. Passes with more than one stage also report
+a `stage.<name>` metric for each stage they record in a frame:
+
+| Pass | Stages |
+| --- | --- |
+| Atmosphere sky | `sky-transmittance` and `sky-multiple-scattering` in frames that rebuild the atmosphere, `sky-view` in frames that rebuild the view, and `sky-composite` |
+| Sky environment | In frames that regenerate it: `sky-environment-transmittance` and `sky-environment-multiple-scattering` when the atmosphere changed, `sky-environment-view`, `sky-environment-capture`, and `sky-environment-prefilter` |
+| Depth of field | `depth-of-field-prepare`, `depth-of-field-gather`, `depth-of-field-filter` |
+| Auto exposure | `auto-exposure-histogram`, `auto-exposure-adapt` |
+| Lens flare | `lens-flare-extract`, `lens-flare-downsample`, `lens-flare-features`, `lens-flare-composite` |
+| Bloom | `bloom-extract`, `bloom-downsample` and `bloom-upsample` when the levels need them, `bloom-composite` |
+| Antialiasing | `smaa-edges`, `smaa-resolve` |
+
+The default setup installs the visibility pipeline, particles, and a 1920 by
+1080 window, and no post-scene pass, so the scene reaches the swapchain through
+the copy.
+
+### Sky environment
+
+The atmosphere sky also generates each scene's environment, which a scene pipeline can light with
+while the scene has no `Environment`; see [environment lighting](/docs/reference/rendering/visibility#environment-lighting). It holds the sky that scene's first sink's camera sees,
+under that scene's sun, in the layout of a baked environment:
+
+| Property | Value |
+| --- | --- |
+| Radiance | The sky's radiance in each direction: the sky-view light for each lux of sunlight, times the sun's illuminance, unexposed, in nits. Below the horizon, what the sky shows there: the sky at the horizon in the same heading for a full sky, or black when the sky skips below the horizon. Without the sun's disk, which the directional light carries. |
+| Specular cube | Six faces of 128 × 128 texels, RGBA16F, 8 levels. Level `l` holds the radiance prefiltered with the Trowbridge-Reitz (GGX) lobe of roughness `l / 7`, viewed along the texel's direction; level 0 holds the radiance. Each texel takes 64 samples. |
+| Irradiance cube | Six faces of 8 × 8 texels, RGBA16F, 1 level: the cosine-weighted mean radiance around the texel's direction, which is irradiance over π. Each texel takes 256 samples. |
+| Faces | +X, −X, +Y, −Y, +Z, −Z, oriented as a baked environment's. |
+| Intensity | 1. The sky is already in physical units, so no illuminance rescales it. |
+| Viewpoint | The first sink's camera height, rounded to the nearest meter. |
+| Regenerated | In full, before any of the frame's work that reads the environment, in each frame where the sun's direction or illuminance, the rounded height, or the haze changes. Other frames record nothing. |
+| Without a directional light | Black. |
+
+### Pixel steps and fusion
+
+Height fog, color correction, the color grading passes, the tone mappers, and
+sRGB display are pixel steps. Each step's pipeline is a `tile` pipeline whose
+shader is a [pixel shader](/docs/reference/besl/interface#pixel-shaders).
+
+| Term | Definition |
+| --- | --- |
+| Run | One or more pixel steps registered one after another, with no other post-scene pass between them, that record as one pass. |
+| Fusion | A pipeline of kind `fused`, baked from a [`.fusion` asset](/docs/reference/assets#fusions), that runs a list of step pipelines in one pass. |
+| Catalog | Every `Pipeline` resource of kind `fused` in the resource store. |
+| Active | A step is active in a frame when it's enabled and has something to apply. Height fog without a fog is inactive. |
+
+| Rule | Value |
+| --- | --- |
+| Catalog read | When the first window opens, the renderer reads the catalog once. Development builds first bake every `.fusion` source that's missing or stale. Sinks initialize after the catalog is read, and draw nothing before. |
+| Matching | Going through the steps in registration order, a run starts at each step that isn't in a run yet. It takes the longest fusion whose steps are the pipelines of that step and the steps after it, in order. With no such fusion, the step is a run of its own on its own pipeline. |
+| Fusion off | With `render.fusion = false`, every step is a run of its own. |
+| Output | A run writes one replacement for `main`, named like its last step's output and in its last step's output format. The run that ends the post-scene passes writes the sink's final target. The other steps' outputs don't exist. |
+| Precision | Inside a fused run, color passes from step to step as 32-bit floats. |
+| State | Each step keeps its own pass state and `render.pass.<name>` parameter. A run of one step that's bypassed or inactive is an idle pass. A fused run skips its bypassed and inactive steps, and when all of them are skipped, it's an idle pass. |
+| Pending | While a run's pipeline compiles, and after it fails, the run is an idle pass. |
+| Metric | A run of one step reports `pass.<step name>`. A fused run reports `pass.` followed by its steps' names joined by `+`, such as `pass.color-correction+aces2-color-grading`. |
+
+The engine ships these fusions:
+
+| Fusion | Steps |
+| --- | --- |
+| `byte_engine/rendering/fusions/correction-agx.fusion` | `color-correction`, `agx` |
+| `byte_engine/rendering/fusions/correction-aces.fusion` | `color-correction`, `aces` |
+| `byte_engine/rendering/fusions/correction-lut-agx.fusion` | `color-correction`, `lut`, `agx` |
+| `byte_engine/rendering/fusions/correction-lut-aces.fusion` | `color-correction`, `lut`, `aces` |
+| `byte_engine/rendering/fusions/correction-aces2-grading.fusion` | `color-correction`, `aces2-color-grading` |
+| `byte_engine/rendering/fusions/correction-baked-grading.fusion` | `color-correction`, `baked-color-grading` |
+| `byte_engine/rendering/fusions/lut-agx.fusion` | `lut`, `agx` |
+
+### Pass settings
+
+| Pass | Settings and defaults |
+| --- | --- |
+| Bloom | Scatter 0.06, tail exponent 2, halation 0 in every channel, halation radius 0.005 of the sink's height in every channel, maximum brightness 4,096, radius 1, 6 levels of 1 to 6. |
+| Depth-of-field reference | No settings. While enabled, it samples the lens. `main` becomes a running mean of the scene, restarted when the camera's own view, its lens, or the sink's extent changes: frame n since the restart weighs 1 / n for its first 1,024 frames, and 1 / 1,024 after that. The mean is held at 32-bit float per channel, after each color channel is held to 65,504; alpha is the current frame's. Moving objects don't restart it. |
+| Depth of field | The minimum and maximum blur diameters, in pixels, each unset by default; the lens is the camera's. See [Depth of field](#depth-of-field). The `circle-of-confusion` view shows −b / 32 in red and b / 32 in blue, each held to 0 to 1, and green 1 where \|b\| is under 1 pixel. |
+| Motion blur | Shutter 8,333 µs, maximum blur radius 32 pixels within 0 to 32, 8 taps of 1 to 32. See [Motion blur](#motion-blur). |
+| Lens flare | Threshold 1, soft knee 0.5, maximum brightness 64, intensity 0.05, 4 ghosts of 1 to 8, ghost spacing 0.35, halo width 0.45, halo intensity 0.5, chromatic distortion 0.004, a blue tint, squeeze 1. |
+| Height fog | A layer's height falloff 0.2 and base height 0; a fog's albedo white, maximum opacity 1, anisotropy 0.7 within 0 to 1, ambient illuminance 0 lux, 16 light samples within 1 to 64. See [height fog lighting](/docs/reference/rendering/lighting#height-fog-lighting). |
+| Atmosphere sky | Earth's radii and scale heights, Mie anisotropy 0.76, haze 0.05 and 0 or more, ozone strength 1, ground albedo 0.3, the sunlight entering the atmosphere limited to 16 times the light's illuminance per channel, the sun disk capped at 32,768 per channel, a full sky, and screen height 1 within 0 to 1. A full sky shows, in each direction below the horizon, the sky at the horizon in the same heading; straight down, which has no heading, shows the horizon toward +X. Skipping below the horizon leaves those directions the scene's clear color instead. The screen height is the fraction of the sink's rows, from the top and rounded up, that the sky covers: 1 is the full screen and 0.5 the upper half. Rows below it keep the scene's clear color, and the sky dispatches only the workgroups that cover its rows. |
+| Antialiasing | SMAA 1x Ultra, with the edges defined in [SMAA](#smaa): local contrast factor 2, 32 orthogonal and 16 diagonal search steps, corner rounding 0.25; not settable. |
+| Temporal antialiasing | Feedback minimum 0.88 and maximum 0.97, each within 0 to 1 with the minimum at most the maximum; variance gamma 1, above 0. See [temporal antialiasing](#temporal-antialiasing). |
+| Color correction | Exposure 0 EV, temperature 6,504 K within 1,000 to 15,000 K, tint 0 within −1 to 1, shadows 0 and highlights 0 within −1 to 1, contrast 1 above 0, split hue 0°, split amount 0 within 0 to 1, split balance 0 within −1 to 1, saturation 1 at 0 or above, density 0.5 within 0 to 1. The defaults leave the picture unchanged. |
+| Color grading | Look strength 1, within 0 to 1. Each channel is the input plus the strength times the LUT's change to it, in the encoding the LUT reads: scene-linear for `lut`, ACEScct for `aces-color-grading` and `aces2-color-grading`, DaVinci Intermediate for `dwg-color-grading`. The `baked-color-grading` pass accepts only a strength of 1; see [Baked color grading](#baked-color-grading). |
+| Film grain | Level 1, size 0.37, zone gains 0, 0.65, 0, −0.65, and −2 for the Black, Shadow, Mid, High, and White zones. |
+| Tone mapping, UI, debug meshes | No settings. |
+
+### ACES 2.0 output
+
+The `aces2-color-grading` pass renders its look with the ACES 2.0 output
+transform for one display.
+
+| Property | Value |
+| --- | --- |
+| Input | Scene-linear sRGB with a D65 white, converted to ACEScg with a D65-to-D60 adapted matrix, then to ACEScct for the LUT, then back to ACEScg. |
+| Accepted range | Each ACEScg channel is held within 0 to 1,024 before rendering. |
+| Display | Rec.709 primaries, a D65 white, and a 100-nit peak, encoded with the piecewise sRGB transfer function. |
+| Mid grey | ACEScg 0.18 in every channel shows at 10.013 nits, encoded 0.349. |
+| Highlights | Scene 1 encodes 0.707 and scene 16 encodes 0.975; only values past about 128 reach display white. |
+| Output range | Linear display color is clamped to 0 to 1 before encoding. |
+| Conformance | Each encoded channel the `aces2-color-grading` pass writes is within 0.002 of the Academy's `Output.Academy.Rec709-D65_100nit_in_Rec709-D65_sRGB-Piecewise` transform for ACES 2.0, which ACES 2.1 leaves unchanged for this display. A table baked through the pass's shader keeps this only at its lattice colors. |
+
+### Baked color grading
+
+The `baked-color-grading` pass replaces each pixel's color with the color a
+[baked table](/docs/reference/assets#color-lookup-tables) holds for it.
+
+| Property | Value |
+| --- | --- |
+| Input | Scene-linear sRGB with a D65 white, each channel passed through the ACEScct curve. |
+| Accepted range | Each encoded channel is held within the table's domain, so channels below 0 read as 0 and channels above 65,504 read as 65,504. |
+| Lookup | The table's color at the encoded color, interpolated linearly along each axis between the eight nearest lattice colors. |
+| Output | The table's color, unchanged, with the pixel's alpha. Its meaning is that of the shader the table was baked through. |
+| Strength | 1. The pass has no partial strength, because the table's input and output are in different encodings. |
+| Precision | At a lattice color, the color the table's shader writes. Between lattice colors, no bound is promised; the difference shrinks as the table's size grows. |
+
+### Depth of field
+
+The `depth-of-field` pass blurs each pixel p of `main` by the camera's lens.
+The terms use the circle of confusion c of the [lens](#lens), r for the
+distance in pixels from p to a point s of the image, and b<sub>p</sub> and
+b<sub>s</sub> for the blur diameters at p and s.
+
+| Term | Definition |
+| --- | --- |
+| Maximum blur diameter M | 64 pixels, or the pass's maximum when it has one, held to 1 to 64 pixels. |
+| Minimum blur diameter m | 0, or the pass's minimum when it has one, held to 0 to M. |
+| Blur diameter b | The sign of c times max(d, m), where d is \|c\| when \|c\| is at most M / 2, and otherwise M / 2 + M / 2 × tanh((\|c\| − M / 2) / (M / 2)), which stays below M. A c of 0 counts as positive. |
+| Reach of s | e = \|b<sub>s</sub>\| / 2. When b<sub>s</sub> > b<sub>p</sub>, s lies behind p, and e is at most \|b<sub>p</sub>\| / 2. |
+| Coverage | clamp(e − r + 0.5, 0, 1). |
+| Density | 1 / max(π b<sub>s</sub><sup>2</sup> / 4, 1). |
+| Gathered | The mean of the colors around p, each weighted by coverage × density, in scene-linear light with each channel held to 65,504. |
+| Ring share | The part of the gathered weight that points beyond 3.5 pixels of p carry. |
+| Result | The gathered color moved toward the mean of the 3 × 3 pixels around p, by p's ring share. In that mean each pixel weighs 1, 2, or 1 along each axis, times its own ring share. |
+| Sampling | Every pixel within 3.5 pixels of p is a point. Beyond, 16 points per ring stand for the ring's area, at rings whose bounds grow by 1.39 times from 3.5 pixels. Each pixel turns every ring by its own angle, up to a sixteenth of a turn, and places each ring's points at its own distance between the ring's bounds, spread evenly over the ring's area; both come from slice 0 of the [blue noise](#blue-noise), the same in every frame. Each ring is read from the image or an average of it whose texels are 2, 4, or 8 pixels wide, the widest no wider than the points' spacing. Each average takes 2 × 2 texels of the one before, weighing each by min(\|b\| / w, 1) for texels w pixels wide, or evenly where every weight is 0, and averages b the same way. Rings that no blur near p can reach are skipped. |
+| Pinhole | A lens whose c is 0 everywhere, such as one with an f-number of ∞, leaves `main` unchanged when m is 0, and blurs every pixel by m otherwise. |
+
+### Motion blur
+
+The `motion-blur` pass blurs each pixel p of `main` along the motion of the
+surfaces around it, as a shutter open for part of the frame would. It reads
+`main`, `Velocity`, and `Depth`, so camera turns, camera moves, moving meshes, and skinned
+meshes all blur. The pass runs after the upscaling pass, so `main` has the
+output extent while `Velocity` and `Depth` have the
+[render extent](#render-scale). The terms use pixels of `main`, d for the
+distance in pixels from p to a tap s, and z for the linear view depth in
+`Depth` at a pixel's render pixel, the far plane's distance where `Depth` is 0.
+
+| Term | Definition |
+| --- | --- |
+| Shutter fraction f | The shutter time over the sink's frame interval, held to 0 to 1; 0 when the frame interval is unknown. |
+| Render pixel | The pixel of `Velocity` and `Depth` that holds a pixel's center times the render extent over the output extent, on each axis. At render scale 1 it's the pixel itself. |
+| Motion | The render pixel's `Velocity` motion times the output extent over the render extent, on each axis, so it's in pixels of `main`. |
+| Maximum blur radius R | The pass's maximum, held to 0 to 32 pixels. |
+| Blur v | The pixel's motion times f / 2, shortened to length R when longer. It reaches from the pixel to either end of its blur. |
+| Blur length l | \|v\|, at least 0.5. |
+| Tile | Each 32 × 32 pixel square, counted from the top-left corner; the last row and column of tiles may be partial. |
+| Tile maximum | The longest v among the tile's pixels; the first of them when two are as long. |
+| Neighborhood blur N | The longest tile maximum among the 3 × 3 tiles around p's tile. Tiles past the image's edge count as the edge tiles. |
+| Pass-through | When \|N\| is less than 0.5, p keeps its color. |
+| Taps | For n taps, tap i, from 0 to n − 1, lies at p + N × t<sub>i</sub>, with t<sub>i</sub> = −1 + 2 (i + j + 1) / (n + 1). j is in −0.5 to 0.5, from interleaved gradient noise of p's coordinate, shifted each frame and repeating every 64 frames. A tap reads the pixel it falls in, and a tap past the image's edge reads the nearest edge pixel. |
+| In front | front(a, b) = clamp(1 − (z<sub>b</sub> − z<sub>a</sub>) / 0.1 m, 0, 1): how much b lies in front of a. |
+| Cone | cone(d, l) = clamp(1 − d / l, 0, 1). |
+| Cylinder | cylinder(d, l) = 1 − smoothstep(0.95 l, 1.05 l, d). |
+| Tap weight | front(p, s) × cone(d, l<sub>s</sub>) + front(s, p) × cone(d, l<sub>p</sub>) + 2 × cylinder(d, l<sub>s</sub>) × cylinder(d, l<sub>p</sub>). |
+| Result | (c<sub>p</sub> / l<sub>p</sub> + Σ w<sub>s</sub> c<sub>s</sub>) / (1 / l<sub>p</sub> + Σ w<sub>s</sub>), over the taps s with weights w<sub>s</sub>, in scene-linear light with each channel held to 65,504. Alpha is p's own. |
+| Closed shutter | An f of 0 leaves `main` unchanged. |
+| Reduced motion | While `accessibility.motion = reduced`, the shutter time is 0, so f is 0. See [Reduced motion](/docs/reference/gui/animation#reduced-motion). |
+
+The pass offers three debug views: `velocity`, v divided by R in red and
+green, mapped from −1 to 1 onto 0 to 1; `blur-length`, \|v\| divided by R in
+every channel; and `neighbor-max`, N mapped as `velocity` maps v.
+
+### Auto exposure
+
+Auto exposure meters the scene light of each sink whose camera has auto
+exposure settings, on the GPU, and moves the sink's exposure toward the light
+it sees, the way an eye adapts. A camera without them keeps its own exposure. Its terms follow the
+histogram eye adaptation of Unreal Engine and the exposure of Lagarde and de
+Rousiers, *Moving Frostbite to Physically Based Rendering* (2014).
+
+| Setting | Default | Rule |
+| --- | --- | --- |
+| Minimum and maximum EV100 | −10 and 20 | The darkest and brightest target. The minimum is at or below the maximum. |
+| Histogram range | EV100 −10 to 20 | The minimum is below the maximum. |
+| Low and high percentile | 10 % and 90 % | Within 0 to 100, the low below the high. |
+| Speed up and speed down | 3 and 1 per second | 0 or more. |
+| Compensation | 0 stops | Any finite number. |
+
+| Term | Definition |
+| --- | --- |
+| Sample | Every second pixel of `main` on each axis, from the top-left pixel. |
+| Luminance `L` | 0.2126 R + 0.7152 G + 0.0722 B of the sample, divided by the exposure scale the frame wrote scene light with, in cd/m². |
+| EV100 | log<sub>2</sub>(L × 100 / 12.5). |
+| Histogram | 64 bins of equal width in EV100 from the histogram minimum to the histogram maximum. A sample below the range counts in the first bin, and one at or above it in the last bin. A bin's EV100 is the EV100 at its center. |
+| Target | The mean EV100 of the samples between the low and the high percentile of the histogram, each bin weighted by how many of its samples lie between them, held to the minimum and maximum EV100. A frame with no samples keeps the previous adapted EV100 as its target. |
+| Adapted EV100 `e` | On a sink's first frame and on every [cut](#windows), the target. On every later frame, e + (target − e) × (1 − exp(−Δt × speed)), where Δt is the sink's frame interval in seconds, and speed is the speed up when the target is above e and the speed down otherwise. |
+| Exposure scale | 2<sup>compensation</sup> / (1.2 × 2<sup>e</sup>), the scale a camera at EV100 e has, as under [Camera](#camera). |
+
+| Rule | Value |
+| --- | --- |
+| Metered sinks | The pass meters a sink only in frames whose camera has auto exposure settings, with that camera's settings. A frame without them, or a bypassed pass, ends the sink's metering; the next frame it meters starts afresh, as on a sink's first frame. |
+| Sink exposure | While the pass meters a sink, its exposure scale is the last exposure scale of the sink's meter that a completed frame reported, usually 2 or 3 frames old. Before the first report, and in every frame the pass doesn't meter the sink, it's the camera's. |
+| Frame-wide work | Exposure still follows each scene's [first sink](#pipelines-and-passes). Every sink meters its own `main`. |
+| `main` | Unchanged. |
+
+### Color correction
+
+Color correction adjusts the scene-linear picture before tone mapping. It
+reads only each pixel's own color. Its steps run in the order of the table.
+
+| Step | Definition |
+| --- | --- |
+| Input | Scene-linear sRGB with a D65 white. Alpha passes through. |
+| Exposure | Every channel times 2<sup>exposure</sup>. |
+| White balance | A von Kries adaptation in CAT16 cone space from the white W(temperature, tint) to D65, with both whites at luminance 1, then scaled so a neutral grey keeps its luminance. |
+| White `W(T, t)` | The Planckian white of temperature T in CIE 1960 *uv*, from Krystek's 1985 approximation, moved by the *uv* offset that takes the 6,504 K Planckian white to D65, then 0.05 × t along the locus's unit normal toward the green side, which is higher *v*. W(6,504 K, 0) is D65. |
+| Working space | ACEScg, through the D65-to-D60 adapted matrix of the ACES passes. Channels below 0 are held to 0, then encoded as ACEScct. |
+| Lightness `L` | (max + min) / 2 of the three ACEScct channels. Each channel's offset is its value minus L. |
+| Tone position | u = (L − black) / (white − black), where black = 0.0729055 (ACEScct of 0) and white = 1.4679963 (ACEScct of 65,504); p = 0.2442012, u at ACEScct 0.4135884 of mid grey 0.18; t = 0.5908968, u at ACEScct 0.8972603 of 64. |
+| Shadows | For 0 < u < p, u becomes u + k u (1 − u / p)<sup>2</sup>, where k = 2 × shadows for shadows ≥ 0 and k = shadows below 0. |
+| Highlights | For p < u < t, with y = (u − p) / (t − p), u becomes u + 3 × highlights × (t − p) × y<sup>2</sup> (1 − y)<sup>2</sup>. |
+| Contrast | With u after shadows and highlights, for u ≤ p, f(u) = p (u / p)<sup>contrast</sup>; for p < u < 1, f(u) = 1 − (1 − p) ((1 − u) / (1 − p))<sup>contrast</sup>; at u ≥ 1, f(u) = u. L becomes black + (white − black) × f(u). Each channel keeps its offset from L. |
+| Split tone | Each channel c becomes c + n × (m<sub>h</sub> × H − m<sub>s</sub> × S) × D. The masks are m<sub>s</sub> = 16 y<sup>2</sup> (1 − y)<sup>2</sup> with y = (L − 0.0729055) / (0.4135884 − 0.0729055) between black and mid grey, and m<sub>h</sub> = 16 y<sup>2</sup> (1 − y)<sup>2</sup> with y = (L − 0.4135884) / (0.7831050 − 0.4135884) between mid grey and 16 (ACEScct 0.7831050); each is 0 outside its range. H = amount × min(1, 1 + balance) and S = amount × min(1, 1 − balance). The protection n = 1 / (1 + (C / 0.1)<sup>2</sup>), where C is the largest minus the smallest ACEScct channel. |
+| Split direction `D` | The ACEScct offsets log2(c<sub>i</sub> / 0.18) / 17.52 of the ACEScg color c that has mid grey's Oklab lightness, Oklab chroma 0.05, and Oklab hue h, less their mean weighted by ACEScg luminance (0.2722287, 0.6740818, 0.0536895). |
+| Saturation | L and the offsets are taken again from the split-toned channels. Each channel c becomes q + saturation × (c − q), around the pivot q = L + density × the largest offset. |
+| Output | ACEScct decoded to ACEScg, converted to linear sRGB with the inverse of the input matrix, and held to 0 and above. |
+
+| Term | Definition |
+| --- | --- |
+| Exposure | Stops, any value. +1 doubles the light, −1 halves it. It adds to the camera's exposure. |
+| Temperature | The color temperature, in kelvins, of the light that shows as neutral. A lower value turns the picture bluer, a higher one warmer. |
+| Tint | The white's distance from the Planckian locus, from −1 to 1. Positive values neutralize a greener light and turn the picture magenta; negative values turn it green. |
+| Shadows | From −1 to 1. Positive values brighten the shadows, steepening the curve just above black up to 3 times: at 1, a tone 4.5 stops below mid grey rises 1.7 stops. Negative values deepen them, until at −1 the curve is flat at black and the same tone falls 1.2 stops. Black, mid grey, and everything brighter stay in place. |
+| Highlights | From −1 to 1. Positive values brighten the tones from mid grey to 64, most at 4.25 stops above mid grey, which 1 raises by 1.6 stops; negative values pull them down by as much. The change fades out smoothly at both ends, so mid grey and everything past 64 stay in place. |
+| Split hue | The Oklab hue h, in degrees, that the highlights move toward. The shadows move toward the opposite hue. About 55 gives orange highlights and teal shadows. |
+| Split amount | From 0 to 1. At 1, a grey at the peak of either mask moves by about 0.05 in Oklab chroma, at the peaks 3 stops below and 3.25 stops above mid grey. Black, mid grey, and tones past 16 keep their color. The offsets sum to 0 under ACEScg luminance, so a tinted grey keeps its brightness to first order. |
+| Split balance | From −1 to 1. Negative values keep the shadow tint and weaken the highlight tint, down to none at −1; positive values do the opposite. |
+| Split protection | Built in. A grey takes the whole tint; a color whose ACEScct channels spread by 0.1 (about 1.75 stops) takes half, so skin and saturated colors keep their own hue. |
+| Contrast | The curve's slope at mid grey. Above 1 it darkens the shadows and brightens the highlights, rolling off toward black and toward 65,504 so nothing clips; below 1 it flattens them. Mid grey never moves. |
+| Saturation | 0 removes all color, 1 keeps it, and higher values strengthen it. A pixel whose channels are equal never changes. |
+| Density | Where saturation takes its light from. At 0 channels move around L, so stronger color is brighter in its main channel. At 1 they move around the largest channel, so stronger color only lowers the others, as more dye does in film, and weaker color raises them toward it. Values between blend the two pivots. |
+
+### Film grain
+
+Film grain imitates the grain of scanned film stock on the display-encoded
+picture. Each frame draws new grain. Grain changes the picture's density, so
+every channel of a pixel scales by the same factor, and dark and bright areas
+take the same relative grain.
+
+| Term | Definition |
+| --- | --- |
+| Result | Each color channel times e<sup>a × z(L) × g</sup>, held to 0 and above. Alpha passes through. At a level of 0 or below, or while bypassed, the picture passes through unchanged. |
+| Luma `L` | 0.2126 R + 0.7152 G + 0.0722 B of the display-encoded color, held between 0 and 1. |
+| Cells | The image divided into 4 × 4 pixel blocks from its top-left corner. |
+| Draw | The sum of four uniform draws minus 2, so mean 0 and variance 1/3. Each pixel has one per frame, and each cell has one per frame. |
+| Noise | White noise per pixel and frame, with mean 0 and variance 1/3, uncorrelated between pixels: the pixel's draw, minus the mean of the 16 pixel draws of its cell, plus a quarter of the cell's draw. The mean of a cell's noise is therefore a quarter of the cell's draw. The noise continues past the image's edges, so edge pixels take grain like any other. |
+| Narrow blur `N` | The noise blurred by a Gaussian of standard deviation σ = max(size × H / 2160, 0.05) pixels, where H is the sink's height, cut off at a radius of min(⌈2.5 σ⌉, 8) pixels, with weights that sum to 1. |
+| Cell value | The mean of the cell's noise. |
+| Wide blur `W` | The cell values blurred by a Gaussian of standard deviation √(max((8.4 σ)² − 3.92, 0)) / 4 cells, cut off at a radius of min(⌈2.5 × that⌉, 16) cells, then filtered bilinearly between cell centers at each pixel. Below 0.3 cells the blur is left out, and the cells are only filtered. |
+| Grain `g` | (N − 0.95 W) scaled to unit variance on a field of uniform color. |
+| Amplitude `a` | level × 0.08505 × r. The factor r is 1 for a sink 2,160 pixels tall or taller. For a shorter sink, it's the share of the grain's standard deviation that's left when a 2,160-pixel picture is downscaled to H pixels with a Hermite filter widened by 2,160 / H, a widening held to at most 11. Fine grain loses more than coarse grain. |
+| Zone weight `z` | Each zone's weight is max(0, 1 + gain), at luma 0 (Black), 0.13 (Shadow), 0.30 (Mid), 0.60 (High), and 1 (White). Between two zones the weight blends with a smooth step, 3t² − 2t³. Every weight is divided by the weight at luma 0.5, at least 0.05, so z is 1 at mid grey whatever the gains. |
+| Level | 1 makes grain on a 50 % grey card as strong as on scans of real 35 mm, 16 mm, and 8 mm stock. |
+| Size | The narrow blur's standard deviation in pixels of a 2,160-pixel-tall picture. About 0.4 matches 35 mm, 1.2 matches 16 mm, and 2.7 matches 8 mm. |
+| Gain | Any value. −1 or below removes the zone's grain, 0 keeps it as strong as at mid grey, and 3 makes it four times as strong. |
+
+### Bloom
+
+Bloom moves a share of every pixel's light into a faint, wide tail around it,
+and halation moves a share of each channel into a halo of a set radius. Neither
+adds light: a field of one brightness leaves bloom unchanged, and a highlight
+keeps the light it doesn't spread. There's no threshold, so every pixel spreads
+light, and the tail and halo show only where they're brighter than the pixels
+they fall on. Each channel's tail and halo come from that channel's light alone.
+
+| Term | Definition |
+| --- | --- |
+| Result | For each channel c, (1 − S<sub>c</sub>) × scene + the sum over levels k of w<sub>k,c</sub> × level k, in scene-linear light after exposure, held to 65,504. S<sub>c</sub> = s + h<sub>c</sub> is the sum of the channel's weights. Where every S<sub>c</sub> is 0, the scene passes through unchanged. |
+| Scatter `s` | The share of each pixel's light that moves into the tail, from 0 to 1, the same for every channel. |
+| Halation `h` | The share of each channel's light that moves into its halo, per red, green, and blue channel, from 0 to 1 − s. |
+| Levels | Level 0 is half the sink's resolution, and each later level is half the one before. Level k is the source blurred by a kernel of total weight 1 that reaches twice as far as level k − 1's, and one of its texels spans 2<sup>k + 1</sup> pixels. |
+| Level weight w<sub>k,c</sub> | s × r<sup>k</sup> / the sum of r<sup>j</sup> over every level j, plus h<sub>c</sub> × g<sub>k,c</sub> / the sum of g<sub>j,c</sub> over every level j. The tail's and the halo's weights each sum to 1 before their share scales them. |
+| Tail exponent `p` | Sets r = 2<sup>2 − p</sup>, so the tail falls off as about 1 / distance<sup>p</sup>. At 2, every level carries the same share; at 3, each level carries half the share of the one before. |
+| Halation radius | The halo's radius, per channel, as a share of the sink's height. It sets g<sub>k,c</sub> = e<sup>−2 (k − m)²</sup>, where m = log<sub>2</sub>(radius in pixels / 2), held between 0 and the last level: the halo centers on the level whose texels span its radius and reaches about half a level to either side. |
+| Source | Level 0 averages 2 × 2 blocks of the scene in groups of four, and within a group each block weighs 1 / (1 + M) by its average, where M is the largest channel. With pixel weights, every channel of every pixel is first held between 0 and the maximum brightness, and within a block each pixel weighs 1 / (1 + M) against the others. Without them, a block is the plain average of its pixels, held between 0 and the maximum brightness. Either way a single bright pixel can't flicker the tail, and where every pixel is alike the weights cancel; pixel weights also hold back a cluster of bright pixels inside one block. |
+| Pixel weights | Off by default. Set by `BloomPassSettings::pixel_weights` and the `render.bloom.pixel-weights` parameter. |
+
+Rendering on demand, set by the `render-on-demand` parameter, renders a frame
+only when a window, camera, or pass state changed, a pass asked for one, or a
+screenshot is pending. Scene changes don't count, so an application that moves
+cameras or objects requests a redraw itself.
+
+### SMAA
+
+SMAA finds the edges between each pixel and its west and north neighbors in
+`main`, then blends the pixels along each edge it finds.
+
+| Term | Definition |
+| --- | --- |
+| Perceptual color | Each channel c of `main` mapped to √(max(c, 0) / (1 + max(c, 0))). |
+| Contrast | Between a pair of pixels: the largest of the three channels' differences in perceptual color. |
+| Depth edge | A pair of pixels whose `depth` values a and b differ by more than 1 % of the larger: \|a − b\| > 0.01 max(a, b). A pair that shows no surface never makes one. |
+| Threshold | 0.03 between pixels on a depth edge, and 0.05 otherwise. Without `depth`, 0.05 everywhere. |
+| Edge | A pixel has an edge with its west or north neighbor when their contrast is at least the threshold and at least half the largest contrast among the pixel's four neighbors and the west neighbor's west and the north neighbor's north. |
+
+The depth edge test is the engine's own: the reference SMAA predicates on an
+absolute depth difference and raises the threshold away from depth edges, and
+the engine instead lowers it on them, so it finds every edge it found without
+`depth`.
+
+### Temporal antialiasing
+
+Temporal antialiasing replaces `main` with a running blend of the jittered
+frames, each reprojected to the current frame. The `render.taa.technique`
+parameter picks how it blends, and can change while running.
+
+| Technique | Blend | Render scale | Debug views |
+| --- | --- | --- | --- |
+| `engine` | The engine's own resolve, defined below. | `render.taa.scale`, held to 0.5 through 1. | The four below. |
+| `metalfx` | The MetalFX temporal scaler, on Metal devices that support it. | `render.taa.scale`, held to the device's supported range. | None. |
+
+When the device doesn't support the chosen technique, the pass logs a warning
+and resolves with `engine`, at the scale `engine` holds `render.taa.scale` to.
+
+#### MetalFX
+
+The `metalfx` technique reads `main`, `Depth`, `Velocity`, and `Reactive` at
+the render extent and writes `main` at the output extent. The scaler keeps its
+own history. It writes `TAA Upscaled`, a storage image and `TAA Output`'s
+[stand-in](#pipelines-and-passes): in a `metalfx` frame `TAA Output` is that
+image, and in an `engine` frame `TAA Output` is its own image, without storage
+use.
+
+| Input | Value |
+| --- | --- |
+| Color | `main`, pre-exposed scene color. Its pre-exposure is the sink's exposure scale divided by the exposure scale on the frame the scaler last reset. |
+| Depth | `Depth`, reversed: 1 at the near plane and 0 at the far plane. |
+| Motion | The red and green of `Velocity`, times −1 on each axis, so each vector points from the pixel to where it was in the previous frame, in render pixels. |
+| Reactive mask | `Reactive`. |
+| Jitter | The sink's [jitter](#jitter) offset, in render pixels, x right and y down. |
+| Reset | On the frames the `engine` technique resets, defined below, and on the first frame after the technique changes. |
+
+#### Engine resolve
+
+The `engine` technique reads `main`, `Velocity`, `Reactive`, and the current
+and previous `Depth` at the render extent, and its own history at the output extent, and
+writes `main` at the output extent. At [render scale](#render-scale) 1 the two
+extents are one, and each pixel is its own nearest sample. In this table, a
+pixel is an output pixel, a render pixel is a pixel of the render extent, s is
+the render scale, a color is pre-exposed scene color, and every color
+operation happens on weighted color, c / (1 + Y), in YCoCg, where Y is luma.
+
+| Term | Definition |
+| --- | --- |
+| Render position | The pixel's center times s on each axis: where the pixel lies in the render extent. |
+| Nearest sample | The render pixel whose sample lies nearest the render position. A render pixel's sample lies at its center less the frame's [jitter](#jitter), so the nearest sample is the render pixel that holds the render position plus the jitter, held inside the render extent. |
+| Current color | At render scale 1, the nearest sample's color. Below it, the colors of the nearest sample and the 8 render pixels around it, held inside the render extent, each in the blend's weighted YCoCg and weighed by exp(−2.29 d²) for the distance d, in pixels, from the pixel's center to that sample; the sum is divided by the sum of the weights. |
+| Sample weight β | 1 at render scale 1. Below it, exp(−2.29 d²), for the distance d, in pixels, from the pixel's center to the nearest sample. |
+| Linear depth | A `Depth` value d as positive view depth under the frame's own view: n f / ((f − n) d + n), for its near plane n and far plane f, so the far plane's distance where d is 0. |
+| Dilated pixel | The render pixel, among the 3 × 3 around the nearest sample, whose `Depth` is largest: the nearest surface. |
+| Dilated velocity | The dilated pixel's `Velocity`, divided by s, so it's in pixels. |
+| Surface's previous depth | The linear view depth, under the previous frame's view, of the point the dilated pixel's `Depth` places at its center under this frame's view, as if the point stood still; the previous frame's far plane distance where that `Depth` is 0. |
+| Previous position | The pixel's center less its dilated velocity. |
+| History sample | The history at the previous position, read with a 5-tap Catmull-Rom filter (B = 0, C = 0.5), times the ratio of this frame's exposure scale to the previous frame's. |
+| Off screen | The previous position lies outside the sink. |
+| Disoccluded | The farthest of the previous frame's `Depth`, as linear depths under that frame's view, at the 4 render pixels around the previous position times s, is less than 0.99 times the surface's previous depth. Something stood in front of the surface in the previous frame. A surface that moved away from the camera by more than 1 % of its depth since the previous frame also counts, since the test takes it as still. |
+| Neighborhood box | Over the 3 × 3 render pixels around the nearest sample: the mean μ and standard deviation σ of each channel. The box spans max(minimum, μ − γσ) to min(maximum, μ + γσ) per channel, for variance gamma γ. |
+| Clipped history | The history sample moved along the line toward the box's center until it lies within the box. A sample already inside is unchanged. |
+| Luma weight | w = (1 − \|Y<sub>c</sub> − Y<sub>h</sub>\| / max(Y<sub>c</sub>, Y<sub>h</sub>, 0.2))², for the current luma Y<sub>c</sub> and the clipped history's luma Y<sub>h</sub>. |
+| Feedback | lerp(maximum, lerp(minimum, maximum, w), clamp(\|v\| / 2, 0, 1)) for the dilated velocity's length \|v\| in pixels, so a still pixel takes the maximum whatever its luma weight; then lerp toward the minimum by clamp((\|v\| − 2) / 13, 0, 1), then at most n / (n + 1) for the history's frame count n, then times 1 − the nearest sample's `Reactive`. 0 when off screen, disoccluded, or reset. |
+| Result | lerp(clipped history, current, (1 − feedback) × β), unweighted back to scene color, and the current color when off screen, disoccluded, or reset. It's `main` from here on and the next frame's history. |
+| Frame count | 0 when the feedback is 0 for being off screen, disoccluded, or reset; otherwise the history's count plus 1, at most 255. The history keeps it. |
+| Reset | The first frame, the first frame after the sink's render or output extent changes, and the first frame after the pass was bypassed. |
+
+The pass offers four debug views: `velocity`, the dilated velocity divided by
+16 pixels in red and green, held to −1 to 1 and mapped to 0 to 1; `disocclusion`,
+red where off screen and green where disoccluded; `reactive`, `Reactive` in
+every channel; and `taa-frames`, the frame count divided by 32 in every channel.
+
+### Blue noise
+
+Passes that need a random value per pixel read the engine's spatiotemporal blue
+noise. Each slice is blue noise across the image, and each pixel's values
+through the slices are blue noise in time.
+
+| Property | Value |
+| --- | --- |
+| Size | 32 slices of 64 × 64 texels, two independent channels, 8 bits each. |
+| Read | At the pixel modulo 64, as (value + 0.5) / 256. |
+| Slice on frame k | k mod 32 while the sink is [jittered](#jitter); 0 otherwise. Depth of field always reads slice 0. A pass that reads another slice names it where it's specified. |
+
+## Parameters
+
+### Startup parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.startup.defer-sink-setup` | Lenient boolean | `false` | Presents the first window frame before building the sink render pipelines. |
+| `render.fusion` | Lenient boolean | `true` | Records runs of pixel steps with the fusions in the resource store. While `false`, every step records on its own. See [pixel steps and fusion](#pixel-steps-and-fusion). |
+| `render.loading.batch-window` | Milliseconds, finite and zero or more; invalid is ignored | 4 | How long an upload batch collects requests. See the [loading timeline](/docs/develop/rendering/loading). |
+| `render.debug-views.enabled` | Strict boolean | `true` in debug builds, `false` in release builds | A [render feature](/docs/reference/parameters#render-features): whether the build has debug views. While `false`, the shaders have no debug view code and the renderer keeps no debug targets. |
+| `render.debug.targets` | Whole number from 1 to 15 | 4 | How many debug targets each sink keeps, which is how many debug views it shows at once. Another value stops startup. |
+
+### Runtime settings
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `render.pass.<name>` | `enabled` or `bypassed` | `enabled` | Switches a render pass between its prepare and bypass paths. An update for a pass not installed yet waits for it. |
+| `render.debug.view.<pass>.<view>` | Strict boolean | `false` | Shows the named debug view of a pass in a free debug target of each sink, once the pass has registered it. Refused while every target is in use, or while `render.debug-views.enabled = false`. |
+| `render.taa.scale` | Finite number above 0, at most 1 | 1 | The [render scale](#render-scale): the fraction of the window's pixel size the scene renders at when an enabled pass upscales. Held to the range the upscaling technique supports: 0.5 through 1 for `engine`, and the device's range for `metalfx`. |
+| `render.taa.technique` | `engine` or `metalfx`, in any letter case | `engine` | How [temporal antialiasing](#temporal-antialiasing) blends frames. Both upscale by `render.taa.scale`. Where the device lacks `metalfx`, the pass uses `engine`. |
+| `render.taa.feedback-min` | 0 through 1, at most `render.taa.feedback-max` | 0.88 | The history's least weight in the [temporal antialiasing](#temporal-antialiasing) blend. |
+| `render.taa.feedback-max` | 0 through 1, at least `render.taa.feedback-min` | 0.97 | The history's greatest weight. Higher is smoother and slower to follow change. |
+| `render.taa.variance-gamma` | Finite number above 0 | 1 | How many standard deviations of the neighborhood the history may stray from its mean. |
+| `render.motion-blur.taps` | 1 through 32 | 8 | Motion blur sample taps. |
+| `render.bloom.pixel-weights` | Strict boolean | `false` | Whether bloom weighs each pixel of a 2 × 2 block by its brightness before averaging the block. Off, each block is one bilinear read: cheaper, but a cluster of bright pixels glows more. |
+
+Pass names a default setup can install are `bloom`, `motion-blur`, `smaa`, `taa`, `lens-flare`, `exponential-height-fog`, `atmosphere sky` (with a space), the name of each UI pass, and `debug-meshes`; a pass exists only when its setup function ran. An update for a pass not installed yet waits for it.
+
+## Rust API
+
+- [`rendering` module](/docs/api/latest/byte_engine/rendering)
+- [`rendering::camera`](/docs/api/latest/byte_engine/rendering/targets/camera)
+- [`rendering::screen_query`](/docs/api/latest/byte_engine/rendering/targets/screen_query)
+- [`rendering::sink`](/docs/api/latest/byte_engine/rendering/targets/sink)
+- [`rendering::view`](/docs/api/latest/byte_engine/rendering/targets/view)
+- [`application::graphics`](/docs/api/latest/byte_engine/application/graphics)

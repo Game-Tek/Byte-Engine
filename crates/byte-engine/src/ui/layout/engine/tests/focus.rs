@@ -377,6 +377,44 @@ pub(super) fn directional_moves_go_to_the_nearest_focusable_container_in_line() 
 	assert_eq!(engine.ctx().len(), before, "nothing above: focus stays");
 }
 
+/// A move that leaves focus where it is tells the focused element's ancestors once per move, while a move that goes
+/// somewhere doesn't.
+#[test]
+pub(super) fn a_move_with_nowhere_to_go_sends_focus_blocked_up_the_tree() {
+	let frame_allocator = bumpalo::Bump::new();
+	let mut engine = Engine::with_context(Vec::<&'static str>::new());
+	engine.mount(async move |ctx| {
+		let mut frame = ctx.element("frame").container(|c| c).await;
+		focusable_tile(&mut frame, "feature", [0, 0, 400, 200]).await;
+		focusable_tile(&mut frame, "news", [420, 0, 400, 200]).await;
+		loop {
+			frame.on(Events::FocusBlocked).await;
+			ctx.with(|log: &mut Vec<&'static str>| log.push("blocked")).await;
+		}
+	});
+	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
+
+	assert_eq!(engine.ctx().last().copied(), Some("feature"));
+	assert_eq!(
+		moved(&mut engine, Direction::Up, &frame_allocator),
+		Some("blocked"),
+		"nothing above"
+	);
+	assert_eq!(
+		moved(&mut engine, Direction::Right, &frame_allocator),
+		Some("news"),
+		"a move that lands"
+	);
+	engine.move_focus(Direction::Right);
+	engine.move_focus(Direction::Right);
+	let _ = engine.evaluate(Size::new(1000, 400), &frame_allocator);
+	assert_eq!(
+		engine.ctx()[engine.ctx().len() - 2..],
+		["blocked", "blocked"],
+		"one event per blocked move"
+	);
+}
+
 /// Moves stay inside the focused element's layer, which keys reach: the frontmost one with a focused element.
 #[test]
 pub(super) fn directional_moves_stay_in_the_focused_layer() {

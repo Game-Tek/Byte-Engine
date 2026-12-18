@@ -179,11 +179,11 @@ struct AppData {
 	events: VecDeque<Event>,
 }
 
-/// The `PendingScroll` struct gathers one `wl_pointer` frame's scroll, so a wheel reports its notches rather than its
-/// distance.
+/// The `PendingScroll` struct gathers one `wl_pointer` frame's scroll, so a wheel scrolls by its notches rather than
+/// the distance the compositor guessed.
 ///
-/// A wheel reports both a distance and notches in 120ths; the notches make one unit per notch, like macOS lines and
-/// Windows wheel deltas. Touchpads report only a distance, in surface units like macOS trackpad points.
+/// A wheel reports both a distance and notches in 120ths; each notch scrolls the default lines, as on Windows.
+/// Touchpads report only a distance, in surface units, which are points like macOS trackpad points.
 #[derive(Debug, Default)]
 struct PendingScroll {
 	/// The distance on each axis, horizontal then vertical, growing right and down.

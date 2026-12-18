@@ -2,7 +2,7 @@
 ///
 /// Use the associated [`crate::simulation::space::Transform`] to orient sources such as the sun. It keeps the color and
 /// intensity it was authored with, which facet and serde read and write as a level's
-/// [`directional_light` kind](/docs/reference/levels#lights) and the inspector's `DirectionalLightUpdate` payload. To
+/// [`directional_light` kind](/docs/reference/assets/levels#lights) and the inspector's `DirectionalLightUpdate` payload. To
 /// change it later, create it again under its own handle.
 #[derive(Debug, Clone, PartialEq, facet::Facet)]
 #[facet(opaque, proxy = SerializableDirectionalLight)]
@@ -15,7 +15,7 @@ pub struct DirectionalLight {
 	/// distance between an occluder and the surface it shades, and the size of the sun disk the atmosphere sky draws.
 	/// Set it with [`Self::with_angular_radius`].
 	pub(crate) angular_radius: Radians,
-	/// The light's [blinds](/docs/reference/lighting#blinds) as an 8-bit unorm. Set it with [`Self::with_blinds`].
+	/// The light's [blinds](/docs/reference/rendering/lighting#blinds) as an 8-bit unorm. Set it with [`Self::with_blinds`].
 	pub(crate) blinds: u8,
 }
 
@@ -100,7 +100,7 @@ impl DirectionalLight {
 	/// light it gives.
 	///
 	/// Use `1.0` for a backlight that lights a subject only while the camera looks toward it. The light keeps the blinds
-	/// to 1/255. See [blinds](/docs/reference/lighting#blinds) for the exact weight.
+	/// to 1/255. See [blinds](/docs/reference/rendering/lighting#blinds) for the exact weight.
 	///
 	/// # Errors
 	///

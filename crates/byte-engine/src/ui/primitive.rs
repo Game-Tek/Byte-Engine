@@ -33,6 +33,11 @@ pub enum Events {
 	/// the previous surface and then to each ancestor that no longer contains
 	/// the pointer, before any [`Self::PointerEntered`] of the same evaluation.
 	PointerExited,
+	/// A directional focus move found nowhere to go and left focus where it was, such as Down on the bottom row.
+	/// Delivered once per such move, repeats included, to the focused element and then to each ancestor, so a screen
+	/// can answer every blocked move in one place, such as with a short sound. See
+	/// [Directional moves](/docs/reference/gui/focus#directional-moves).
+	FocusBlocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,7 +85,7 @@ impl Primitives {
 	/// are one once they have a hit width.
 	pub(crate) fn hit_testable(&self) -> bool {
 		match self {
-			Primitives::Container(container) => container.hit_testable,
+			Primitives::Container(container) => container.takes_hits(),
 			Primitives::Text(text) => text.editable,
 			Primitives::Curve(curve) => curve.hit_width().is_some(),
 			Primitives::Path(_) | Primitives::Image(_) => false,

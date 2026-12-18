@@ -1,5 +1,5 @@
 //! The schedule of a held key's repeats, for platforms that leave repeating to the application, such as Wayland,
-//! where the compositor only sends the delay and rate. See [Key repeat](/docs/reference/input#key-repeat).
+//! where the compositor only sends the delay and rate. See [Key repeat](/docs/reference/input/actions#key-repeat).
 
 use std::time::Duration;
 

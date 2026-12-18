@@ -19,20 +19,18 @@ Choose a reference:
 Engine:
 
 - [Coordinates and units](/docs/reference/conventions): axes, handedness, clip space, units, rotations, matrices, and color spaces.
-- [Startup parameters](/docs/reference/parameters): every parameter the engine reads and how it's set.
+- [Parameters](/docs/reference/parameters): where parameters come from, how they're read, and where each system lists its own.
 - [World and messages](/docs/reference/world): scopes, channels, factories, handles, transforms, scenes, and deletion.
 - [Time and ticks](/docs/reference/time): the time unit, the tick order, and the simulation loops.
 - [Gameplay tasks](/docs/reference/tasks): the task clock, the waits, intervals, and the order tasks run in.
-- [Alley and lanes](/docs/reference/alley): dispatches, collective sections, which lane runs each one, and what lanes wait for.
-- [Graphics hardware interface](/docs/reference/ghi): the GHI's objects, resources, enumerations, and backend support.
 - [Inspector and metrics](/docs/reference/inspector): what the metrics measure, the inspector's messages, and screenshot selection.
 
 Systems:
 
 - [Rendering](/docs/reference/rendering): scene objects, the camera, pipelines and passes, and the visibility pipeline's contract.
-- [Impostors](/docs/reference/impostors): octahedral impostors, their bake, level-of-detail switching, and runtime rendering.
+- [Impostors](/docs/reference/rendering/impostors): octahedral impostors, their bake, level-of-detail switching, and runtime rendering.
 - [Input](/docs/reference/input): the device, trigger, seat, and action model.
-- [Lighting](/docs/reference/lighting): light shapes, physical units, reach, and limits.
+- [Lighting](/docs/reference/rendering/lighting): light shapes, physical units, reach, and limits.
 - [UI](/docs/reference/gui): elements, sizing, flows, styles, events, hit testing, identity, and renderer limits.
 - [Physics](/docs/reference/physics): bodies, shapes, constraints, contacts, sleep, queries, and stepping.
 - [Animation](/docs/reference/animation): skeletons, clips, sampling, blending, inertialization, root motion, and the animation graph.
@@ -44,11 +42,11 @@ Resources and formats:
 
 - [Resource management](/docs/reference/resource-management): assets, resources, and their lifecycle.
 - [Resource store](/docs/reference/resource-store): the files, encodings, metadata, queries, and resource classes of a store.
-- [Asset formats](/docs/reference/assets): the source formats Byte Engine bakes, their sidecars, and their settings.
-- [.bema files](/docs/reference/bema): material and variant declarations.
-- [BEMX graphs](/docs/reference/bemx): the node graphs that compute material surfaces.
-- [.particles files](/docs/reference/particles): particle system fields, modules, and shapes.
-- [MaterialX support](/docs/reference/materialx): the shading models and elements Byte Engine reads.
+- [Asset types](/docs/reference/assets): the source formats Byte Engine bakes, their sidecars, and their settings.
+- [Materials](/docs/reference/assets/bema): material and variant declarations.
+- [Material graphs](/docs/reference/assets/bemx): the node graphs that compute material surfaces.
+- [Particle systems](/docs/reference/assets/particles): particle system fields, modules, and shapes.
+- [MaterialX](/docs/reference/assets/materialx): the shading models and elements Byte Engine reads.
 
 Shaders:
 

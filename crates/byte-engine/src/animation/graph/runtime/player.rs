@@ -191,7 +191,7 @@ impl RuntimeMotion {
 	}
 
 	/// Returns where playback stands between the events of its [leading clip](Self::leading_clip), which a route
-	/// entering [in sync](/docs/reference/animation#sync) places its target at, or `None` when that clip has no events.
+	/// entering [in sync](/docs/reference/animation/graphs#sync) places its target at, or `None` when that clip has no events.
 	fn sync_position(&self, samples: &[ClipBinding]) -> Option<SyncPosition> {
 		let (clip, _) = self.leading_clip()?;
 		let marks = &samples[clip].events;
@@ -234,7 +234,7 @@ impl RuntimeMotion {
 	}
 
 	/// Returns the phase at which clip `clip` of this motion stands where `position` says, or `None` when the clip has
-	/// none of the position's events. See the [animation reference](/docs/reference/animation#sync) for the rules.
+	/// none of the position's events. See the [animation reference](/docs/reference/animation/graphs#sync) for the rules.
 	fn synced_phase(&self, samples: &[ClipBinding], clip: usize, position: SyncPosition) -> Option<f32> {
 		let marks = &samples[clip].events;
 		let looping = self.playback == AnimationPlayback::Loop;
@@ -351,7 +351,7 @@ impl RuntimeMotion {
 }
 
 /// The `SyncPosition` enum says where a motion stands between its events, so a route can start its target at the same
-/// place between the same events; see the [animation reference](/docs/reference/animation#sync).
+/// place between the same events; see the [animation reference](/docs/reference/animation/graphs#sync).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SyncPosition {
 	/// A `fraction` of the way from `previous` to `next`, `since` seconds after the one and `until` seconds before the

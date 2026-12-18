@@ -75,7 +75,7 @@ pub use targets::render_targets::{Placement, RenderTargets, TargetId, TargetSet}
 pub use targets::screen_query::{ScreenSceneHit, ScreenSceneQuery};
 pub use targets::sink::{MAX_COVERAGE_REGIONS, MotionBlurReach, ScreenCoverage, Sink};
 pub use targets::view::View;
-pub use targets::window::{CloseWindow, Features, Pointer, SetWindowCamera, SetWindowFeatures, SetWindowPointer, Window};
+pub use targets::window::{CloseWindow, Features, Pointer, SetWindowCamera, SetWindowAccessibility, SetWindowFeatures, SetWindowPointer, Window};
 pub use targets::xr_display::{SetXrCamera, XrDisplay};
 
 use crate::simulation::space::{Orientable, Positionable};

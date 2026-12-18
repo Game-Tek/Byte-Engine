@@ -1,0 +1,59 @@
+---
+title: Place interfaces
+description: Draw one interface over another, open an interface in a window of its own, and publish only the renders that changed.
+icon: PanelTop
+---
+
+## Draw one interface over another
+
+Give each interface its own engine, its own render factory, and its own UI pass
+when they come from different code, such as a game's heads-up display and a
+tool that installs itself over the game. Each pass draws over everything
+registered before it, so register the one that goes on top last:
+
+```rust
+let hud_renders = byte_engine::core::standalone::factory();
+app.setup_ui_render_pass(None, "hud", &hud_renders, &[]);
+let editor_renders = byte_engine::core::standalone::factory();
+app.setup_ui_render_pass(None, "editor", &editor_renders, &[]);
+```
+
+Give every pass a different name. The name is how you hide one at runtime: set
+`render.pass.editor = bypassed` to hide the editor and keep the heads-up
+display. A second pass with a name already in use stops the application at
+startup.
+
+## Open an interface in a window of its own
+
+To show an interface in its own operating system window, such as a tool beside
+the game, create the window without a camera and register a UI pass for that
+window alone, in the same tick:
+
+```rust
+let tool = app.window_factory().create(Window::new("Tool", Extent::rectangle(800, 600)));
+let tool_renders = byte_engine::core::standalone::factory();
+app.setup_ui_render_pass(Some(tool), "tool", &tool_renders, &[]);
+```
+
+The window shows only the passes registered for it, drawn over black. Give the
+interface its own engine, sized to the window, and publish its renders to
+`tool_renders`. Passes registered with `None` draw only in windows with a
+camera, so the game's own interface stays out of the tool's window. See
+[windows](/docs/reference/rendering#windows) for the rules.
+
+## Publish only changed renders
+
+Applications should publish a render only when `Render::revision` changes. The
+render source deduplicates repeated revisions anyway, so a republished unchanged
+render never makes a sink rebuild.
+
+Anything that must change pixels has to go through the tree: mutate elements
+through the evaluation context rather than by keeping visual state outside the
+engine. Placement, style, opacity, clipping, and transforms all live on retained
+elements, so the revision covers them. Changing the viewport size is the one
+input outside the tree, and both evaluation and rendering key on it.
+
+## Rust API
+
+- [`UiRenderPass`](/docs/api/latest/byte_engine/ui/render_pass/UiRenderPass)
+- [`GraphicsApplication::setup_ui_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_ui_render_pass)

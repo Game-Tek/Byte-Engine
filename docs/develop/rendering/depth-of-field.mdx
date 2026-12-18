@@ -5,7 +5,7 @@ icon: Aperture
 ---
 
 Read this page before you change the `depth-of-field` or `depth-of-field-reference` pass, their shaders in
-`assets/rendering/depth-of-field`, or the lens fields on `Camera` and `Sink`. What the passes render is specified under
+`assets/rendering/depth_of_field`, or the lens fields on `Camera` and `Sink`. What the passes render is specified under
 [Lens](/docs/reference/rendering#lens) and [Depth of field](/docs/reference/rendering#depth-of-field) in the rendering
 reference.
 
@@ -20,7 +20,7 @@ never shows either.
 
 ## How the pass is built
 
-The CPU work is in `render_passes/depth_of_field.rs`. It turns the sink's lens into the circle of confusion's bias and
+The CPU work is in `render_passes/camera_effects/depth_of_field.rs`. It turns the sink's lens into the circle of confusion's bias and
 scale over reverse-Z device depth, which is affine in it, and records three stages, each inside its own GPU counter:
 
 - **Prepare** (`prepare.besl`, 16 × 16 compute). Each pixel computes its blur diameter b once and writes color and b

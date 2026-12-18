@@ -293,7 +293,7 @@ pub struct LightData {
 	pub(crate) shadow_size_class: u32,
 	/// Nonzero for the sun whose shadow lies in the virtual shadow map's pages instead of cascades.
 	pub(crate) virtual_shadow: u32,
-	/// The light's [blinds](/docs/reference/lighting#blinds) as an 8-bit unorm: material evaluation and fog scale the
+	/// The light's [blinds](/docs/reference/rendering/lighting#blinds) as an 8-bit unorm: material evaluation and fog scale the
 	/// light by `1 - blinds * (1 - max(facing, 0))`, where `facing` is how straight the camera looks at it.
 	pub(crate) blinds: u8,
 	pub(crate) _padding_byte: u8,

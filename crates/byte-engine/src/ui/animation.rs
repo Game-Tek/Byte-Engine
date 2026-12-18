@@ -281,7 +281,7 @@ pub fn back_out(duration: f32, overshoot: f32) -> Easing {
 
 /// The `Spring` struct moves each lane as a damped spring, so a lane keeps its speed when its target changes and a
 /// motion you interrupt bends toward the new target instead of starting over.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
 	mass: f32,
 	stiffness: f32,
@@ -408,7 +408,7 @@ impl Motion for Smoothing {
 
 /// The `Values` struct is what an animation serves for one frame: where it's headed, for logical properties that
 /// place and lay out at once, and where it stands, for display properties that are only seen.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Values<V> {
 	pub target: V,
 	pub current: V,
@@ -517,6 +517,25 @@ impl<V: Animatable, M: Motion> Animation<V, M> {
 			self.snap(self.target);
 		}
 		self.current()
+	}
+}
+
+impl<V: Animatable> Animation<V, Spring> {
+	/// Heads the animation to `target` from `current`, already moving at `velocity` units per second, such as content
+	/// a fling hands to a spring.
+	pub(crate) fn launch(&mut self, target: V, current: V, velocity: V) {
+		self.target = target;
+		for (index, lane) in self.lanes.iter_mut().enumerate() {
+			*lane = SpringState {
+				value: current.lane(index),
+				velocity: velocity.lane(index),
+			};
+		}
+	}
+
+	/// How fast each lane moves, in units per second.
+	pub(crate) fn velocity(&self) -> V {
+		V::from_lanes(|index| self.lanes[index].velocity)
 	}
 }
 

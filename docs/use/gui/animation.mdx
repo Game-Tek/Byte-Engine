@@ -1,0 +1,216 @@
+---
+title: Animate an interface
+description: Animate element properties with springs and easings, and follow a player's reduced-motion and other accessibility settings.
+icon: Film
+---
+
+## Animate an element
+
+An animation is a value your component owns: where it's headed, where it
+stands, and how fast it's moving. A run applies it to one container, frame by
+frame, through callbacks you write. You decide which properties each value
+drives. For motion your loop heads somewhere new as things change, such as a
+drawer that follows whether it's open, hand the animation to the engine
+instead; see [Follow a changing target](#follow-a-changing-target).
+
+1. Create the animation with its starting value and a motion, such as a curve
+   from `ease_out` or a `Spring`.
+2. Set its target.
+3. Run it on a container. In `on_every_frame`, write the current value to the
+   properties that show it, then await the run.
+
+```rust
+let mut shown = Animation::new(0.0, ease_out(0.35));
+
+shown.set_target(1.0);
+toolbar
+    .animate(&mut shown)
+    .on_every_frame(|c, v| c.opacity(v.current).transform(Transform::identity().translate_y((v.current - 1.0) * 60.0)))
+    .await;
+```
+
+The run resolves once the animation settles. Call `on_start` for what should
+change once, as the run begins, and `on_end` for what should change once it's
+over.
+
+### Follow a changing target
+
+Give the animation to the engine with `animation`, and keep the handle it
+returns. The engine moves the animation on every frame until it settles, and
+calls your callback to draw each frame. Your loop only sets targets, so it
+needs no branch for the motion.
+
+1. Get the ids of the containers the value drives with `id`.
+2. Call `animation` with the animation and a callback that edits those
+   containers through `update_container`, then await it for the handle.
+3. Set the handle's target wherever your loop learns where it should go.
+
+```rust
+let id = drawer.id();
+let shown = ctx
+    .animation(Animation::new(0.0, ease_out(0.35)), move |frame, v| {
+        frame.update_container(id, |c| c.transform(Transform::identity().translate_x((v.current - 1.0) * 300.0)))
+    })
+    .await;
+
+let mut open = ctx.proactive(|app: &App| app.drawer_open);
+loop {
+    let open = *open.next().await;
+    // Turned around partway, it heads back from where it stands.
+    shown.set_target(if open { 1.0 } else { 0.0 }).await;
+}
+```
+
+The engine owns the animation, so the handle's methods are futures that reach
+it while your task runs: await `set_target`, `snap`, `target`, and `current`.
+Each resolves at once. To change the motion and the target together, await
+`update` with a closure that changes the animation. Dropping the handle stops
+the animation.
+
+To wait for the motion, await one of the handle's waits:
+
+- `settled()` resolves once the animation stands at its target, at once when it
+  already does. Await it to finish a motion before what follows, such as
+  removing a panel after it leaves.
+- `moved()` resolves after the next frame that draws the animation, with where
+  it stands, and stays pending while the animation is at rest. Wait on it in a
+  `select!` to follow the motion with something the callback can't edit, such
+  as your application's state.
+
+```rust
+select! {
+    _ = open.next() => {},
+    shown = shown.moved() => ctx.with(move |app: &mut App| app.drawer_shown = shown).await,
+}
+```
+
+### Interrupt an animation
+
+Drop a run to stop it, such as by losing a `select!`. The container keeps the
+values the run wrote last, and the animation keeps where it stands and how fast
+it moves. Set a new target and run it again, and the motion turns around from
+there: a spring keeps its speed, and a curve starts over from where it stands.
+
+```rust
+let mut shown = Animation::new(0.0, ease_out(0.35));
+loop {
+    shown.set_target(if open { 1.0 } else { 0.0 });
+    select! {
+        _ = toolbar.animate(&mut shown).on_every_frame(|c, v| c.opacity(v.current)) => {
+            open = toggled(ctx, open).await;
+        },
+        // Toggled again before the toolbar arrived: the next run starts where this one stopped.
+        changed = toggled(ctx, open) => open = changed,
+    }
+}
+```
+
+An `on_end` runs on an interruption too, with `Ending::Interrupted`, so it can
+put the container in a state it should never stay in mid-motion. It runs before
+any other change, so a run that starts in the same frame starts from what it
+left.
+
+```rust
+dial.animate(&mut pose)
+    .on_every_frame(|c, v| c.opacity(v.current))
+    .on_end(|c, _, ending| match ending {
+        Ending::Settled => c.position(PARKED),
+        Ending::Interrupted => c,
+    })
+    .await;
+```
+
+### Animate a container's size without reflowing
+
+Give the container its final size at once and animate only how big it looks.
+The width and height are the logical size: they place the container, give its
+children their space, and take pointer hits. The display width and height are
+the box it's painted at and clips its children to. A run serves both: the
+target for the logical size, and the current value for the display size.
+
+```rust
+let mut height = Animation::new(start, emphasized_out(0.25));
+height.set_target(end);
+panel
+    .animate(&mut height)
+    .on_start(|c, v| c.height(Sizing::pixels(v.target)))
+    .on_every_frame(|c, v| c.display_height(Sizing::pixels(v.current)))
+    .on_end(|c, _, _| c.display_height(Sizing::full()))
+    .await;
+```
+
+The display box grows from the container's top-left corner. Children never move
+while it animates, and a display edit doesn't rerun layout. Only containers
+have a display size.
+
+### Animate more than one value
+
+An animation's value can be a number, a fixed array of numbers, a `Size`, an
+`Offset`, a color, or a pair of these. Each number moves on its own, so a spring
+keeps a speed for each. To drive several elements from one value, give the
+animation to the engine with `animation`, and edit each element by its id in
+the callback.
+
+```rust
+let (knob_id, fill_id) = (knob.id(), fill.id());
+let position = ctx
+    .animation(Animation::new(0.0, ease_out(0.2)), move |frame, v| {
+        frame.update_container(knob_id, |c| c.absolute_position(v.current, 0.0));
+        frame.update_container(fill_id, |c| c.width(v.current.into()));
+    })
+    .await;
+```
+
+## Let items glide into a new place
+
+When a list reorders, or makes room for a new item, give its container a
+placement spring. Each child then moves to where the flow puts it instead of
+jumping there, and no item animates itself.
+
+```rust
+let list = ctx
+    .element("inventory")
+    .container(|c| {
+        c.width(Sizing::fill())
+            .flow(flow::column_with_gap(8))
+            .placement(Spring::default().stiffness(300.0).damping(24.0))
+    })
+    .await;
+```
+
+Clicks, focus moves, and geometry reads use where the flow placed each child
+at once, so a player who acts while items glide reaches the item they meant.
+Pass `None` to make the children jump again. See
+[Placement motion](/docs/reference/gui/layout#placement-motion).
+
+## Follow a player's accessibility settings
+
+Some players get sick from movement on screen, and some need larger text. Your
+interface follows both the player's operating system settings and the
+`accessibility.motion` and `accessibility.text-scale` settings, without changes
+to your components:
+
+- Under reduced motion, every animation reaches its target without moving, and
+  motion blur turns off. Callbacks still run and waits still resolve.
+- Under a text scale above 1, every text lays out and draws larger, and the
+  containers that fit it grow with it.
+
+Each frame, before you evaluate, pass both to your engine:
+
+```rust
+engine.set_motion(app.motion());
+engine.set_text_scale(app.text_scale());
+```
+
+Motion blur follows the setting without any code. Leave room for larger text:
+give labels containers that fit their content or fill the space left, instead
+of fixed sizes. The rules are in [Reduced motion](/docs/reference/gui/animation#reduced-motion)
+and [Text scale](/docs/reference/gui#text-scale).
+
+## Rust API
+
+- [`Animation`](/docs/api/latest/byte_engine/ui/animation/Animation)
+- [`AnimationHandle`](/docs/api/latest/byte_engine/ui/AnimationHandle)
+- [`Spring`](/docs/api/latest/byte_engine/ui/animation/Spring)
+- [`Easing`](/docs/api/latest/byte_engine/ui/animation/Easing)
+- [`Ending`](/docs/api/latest/byte_engine/ui/animation/Ending)

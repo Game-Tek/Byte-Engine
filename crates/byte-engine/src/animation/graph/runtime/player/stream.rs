@@ -1,5 +1,5 @@
 //! The animation record a player writes to its [`DebugDataStreamWriter`], as the
-//! [animation reference](/docs/reference/animation#data-stream) specifies.
+//! [animation reference](/docs/reference/animation/animators#data-stream) specifies.
 //!
 //! The record borrows the player's state, so writing one allocates nothing once the stream's line has grown.
 

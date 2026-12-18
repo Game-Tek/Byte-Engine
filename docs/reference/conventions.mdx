@@ -25,7 +25,7 @@ plane, and a capsule's axis is local Y.
 
 | Convention | Value |
 | --- | --- |
-| Field of view | Vertical, in degrees, 45 by default. The horizontal field is the vertical times the aspect ratio. |
+| Field of view | Vertical, in degrees, 45 by default. The horizontal field is `2 · atan(tan(vertical / 2) · aspect ratio)`. |
 | Aspect ratio | Width over height. |
 | Clip planes | The camera's near and far distances, 0.1 m and 100 m by default. |
 | Clip space | x from −1 at the left edge to 1 at the right, and y from −1 at the bottom to 1 at the top. |
@@ -44,7 +44,7 @@ plane, and a capsule's axis is local Y.
 | Mass | Kilograms. |
 | Color temperature | Kelvin, from 1,000 to 40,000. |
 | Illuminance | Lux, for directional lights. |
-| Luminous intensity | Candela, for point and cone lights; lumens for flux; nits for luminance. See [Lighting](/docs/reference/lighting). |
+| Luminous intensity | Candela, for point and cone lights; lumens for flux; nits for luminance. See [Lighting](/docs/reference/rendering/lighting). |
 | Exposure | Stops. |
 | Gravity | 16 m/s² downward in physics. |
 

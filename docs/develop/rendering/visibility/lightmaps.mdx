@@ -7,7 +7,7 @@ icon: Sun
 Read this page before you change the lightmap bake, its kernels, or how the
 visibility pipeline reads lightmaps. What a lightmap holds and how the renderer
 reads it are specified under [lightmaps](/docs/reference/assets#lightmaps) in
-the asset reference and [lightmaps](/docs/reference/rendering#lightmaps) in the
+the asset reference and [lightmaps](/docs/reference/rendering/visibility/indirect-light#lightmaps) in the
 rendering reference.
 
 The bake follows the GPU lightmappers of "Interactive Light Map and Irradiance
@@ -20,15 +20,16 @@ Guiding for Production Lightmap Baking" (Silvennoinen and Sloan, 2019).
 
 ## How the bake runs
 
-`rendering/lightmaps/bake.rs` holds `LightmapAssetHandler`, which BELD runs for
+`gameplay/level/lightmap.rs` holds `LightmapAssetHandler`, which BELD runs for
 each `.lightmap.bead` file. It bakes the level and every mesh, material,
 environment, and shader the trace reads, then hands the rest to a thread of its
-own, because the trace blocks on the GPU.
+own, because the trace blocks on the GPU. The steps' files are in
+`rendering/lighting/lightmaps/`.
 
 | Step | Code | What it does |
 | --- | --- | --- |
 | Level | `scene.rs` | Spawns the level into a world of its own with `Spawner::with_engine_kinds`, and collects its meshes, world transforms, lights, and the entity whose `lightmap` kind names the lightmap. |
-| Capacity | `gpu.rs`, `scene_capacity` | Sums the full detail of the level's distinct meshes from their metadata with `PreparedMesh::resource_counts`, before any loads, and sizes the geometry buffers to it. |
+| Capacity | `gpu.rs`, `mesh_capacity` | Sums the full detail of the level's distinct meshes from their metadata with `PreparedMesh::resource_counts`, before any loads, and sizes the geometry buffers to it. |
 | Loading | `gpu.rs`, `BakeLoad` | A `LoadPipeline` on the engine's loading timeline. It prepares each mesh's full detail with `prepare_mesh_source` and `PreparedLevels::Finest`, reads its triangles back for the texel raster, and places it with `place_mesh`. It loads materials with `describe_material`, textures with `load_texture`, and the environment with `load_environment_maps`. |
 | Atlas | `atlas.rs`, `gpu.rs`, `lay_out` | Sizes a square per opaque primitive with lightmap UVs from its area, and places the squares in rows across as many pages as they need. Only when they need more pages than a lightmap may have do they shrink. |
 | Texels | `texels.rs`, `gpu.rs`, `rasterize_page` | Rasterizes the triangles of one page's primitives into their squares on the CPU, and records each texel's point, normal, and offset. The steps from here to the store run once per page. |
@@ -99,5 +100,4 @@ sampling in about two-thirds of the trace time.
 
 To check a bake end to end, run the model viewer's level scene: bake
 `sponza.lightmap.bead` with `render.baked-gi.enabled` set, then start the viewer
-with `viewer.level` set to `sponza.level` and `render.gi.technique` set to
-`baked`.
+with `viewer.level = sponza.level` and `render.gi.technique = baked`.

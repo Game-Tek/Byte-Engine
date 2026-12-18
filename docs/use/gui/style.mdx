@@ -1,0 +1,275 @@
+---
+title: Style elements
+description: Draw text in your own fonts and vector images, and paint elements with gradients, your own shaders, rounded corners, borders, and faded edges.
+icon: SwatchBook
+---
+
+## Draw text with your own fonts
+
+Without fonts of its own, the UI draws text with a system font. To ship your
+own, put `.ttf` or `.otf` files in your assets directory, load each once at
+startup, and give the same list to the engine and to the render pass, so text
+is measured and drawn alike. Name each font by its asset ID; the first one is
+the default:
+
+```rust
+let runtime = build_single_threaded_async_runtime();
+let load = |id| {
+    runtime
+        .block_on(byte_engine::ui::load_font(app.resource_manager(), id))
+        .unwrap_or_else(|error| panic!("{error}"))
+};
+let fonts = [
+    ("Inter-Regular.ttf", load("Inter-Regular.ttf")),
+    ("Inter-SemiBold.ttf", load("Inter-SemiBold.ttf")),
+];
+app.setup_ui_render_pass(None, "ui", &ui_renders, &fonts);
+let mut engine = Engine::with_context(model).with_fonts(&fonts);
+```
+
+Text uses the default font unless it names another. Use a heavier font for a
+title, for example:
+
+```rust
+panel.element("title").text("Settings", |t| t.font("Inter-SemiBold.ttf").font_size(20.0)).await;
+```
+
+Each font bakes into a [`Font` resource](/docs/reference/assets#fonts) like any
+other asset, so a release build reads it from the resource store.
+
+## Draw vector images
+
+To draw an icon or another picture made of shapes sharp at any size, put its
+`.svg` file in your assets and load it with `load_vector`. The bake keeps the
+shapes, colors, gradients, and glass blurs the UI can draw, and fails with an
+error that says what to change when a file uses something it can't; the
+[SVG reference](/docs/reference/assets/svg) lists what it keeps. Draw the image with
+`draw_vector`:
+
+```rust
+use byte_engine::ui::{draw_vector, load_vector};
+
+let runtime = build_single_threaded_async_runtime();
+let play = runtime
+    .block_on(load_vector(app.resource_manager(), "icons/play.svg"))
+    .unwrap_or_else(|error| panic!("{error}"));
+
+// Inside a component: a 24 unit wide icon, as tall as its view box's shape.
+let mut icon = draw_vector(&mut button, "icon", &play, 24.0, []).await;
+```
+
+A centering flow lines the image up by where it looks centered, not by its
+box, so a play triangle sits toward its flat side. The bake measures that point
+once; see [Visual center](/docs/reference/gui/layout#visual-center).
+
+To build an image in code, give `Vector::new` its view box and its layers. A
+layer without a paint of its own takes the colors you pass to `draw_vector`,
+and `tint` on the returned view changes them later, such as when a button is
+under the pointer:
+
+```rust
+use byte_engine::ui::{CurvePath, FillRule, Vector, VectorLayer, draw_vector};
+
+let mut square = CurvePath::new(16.into(), 16.into());
+let corners = [(2.0, 2.0), (14.0, 2.0), (14.0, 14.0), (2.0, 14.0)];
+for (index, &corner) in corners.iter().enumerate() {
+    square.push_line(corner, corners[(index + 1) % corners.len()]);
+}
+let square = Vector::new([16.0, 16.0], vec![VectorLayer::plain(square.segments().to_vec(), FillRule::NonZero)]);
+
+let mut icon = draw_vector(&mut button, "icon", &square, 16.0, [ConcreteLayer::default().color(gray.into())]).await;
+icon.tint(white).await;
+```
+
+## Light a surface with a gradient
+
+To shade a panel or a button from one color to another, give a layer a
+`LinearGradient` as its color. Place its two points with `relative`, as
+fractions of the element's box, so the gradient keeps spanning the element
+when it resizes, such as a panel that fits its content:
+
+```rust
+use byte_engine::ui::{ConcreteLayer, LinearGradient};
+
+// Lighter at the top edge, darker at the bottom edge, at any height.
+let lit = LinearGradient::relative([0.0, 0.0], [0.0, 1.0], top, bottom);
+panel.update_container(|c| c.style([ConcreteLayer::default().color(lit.into())])).await;
+```
+
+Use `new` instead to place the points in the element's own units, such as a
+gradient that ends 12 units below the top edge whatever the element's height.
+
+## Paint an element with your own shader
+
+When a look needs more than a color or a gradient, such as a grid behind a node
+graph, paint the element's fill with a UI material. A UI material is a `.bema`
+material whose `domain` is `UI`, with a `.bemx` graph that computes the color
+and coverage of each pixel.
+
+1. Write the graph. Read where the pixel lies with `texcoord` or `position`,
+   and end in a `surface` that sets `base_color` and `opacity`:
+
+   ```json5
+   {
+   	nodes: [
+   		{ name: "tint", node: "parameter", parameter: "tint", type: "color3" },
+   		{ name: "uv", node: "texcoord" },
+   		{ name: "fade", node: "extract", in: "uv", index: 1 },
+   		{ name: "surface", node: "surface", base_color: "tint", opacity: "fade" },
+   	],
+   }
+   ```
+
+2. Write the material, with `domain` set to `UI` and `graph` set to the graph's
+   asset ID:
+
+   ```json
+   {
+   	"domain": "UI",
+   	"graph": "ui/fade.bemx",
+   	"variables": [{ "name": "tint", "data_type": "vec3f", "type": "Dynamic", "value": [1, 1, 1] }]
+   }
+   ```
+
+3. Give a fill layer a `Material` as its color, and set its parameters from
+   your application's state. Declare the style again with new values whenever
+   that state changes:
+
+   ```rust
+   use byte_engine::ui::{ConcreteLayer, Material};
+
+   let fade = Material::new("ui/fade.bema").set("tint", [0.3, 0.6, 1.0]);
+   panel.update_container(|c| c.style([ConcreteLayer::default().color(fade.into())])).await;
+   ```
+
+Each material draws with its own pipeline, so painting with one costs a draw
+call that a color or a gradient doesn't. Keep materials to the few elements that
+need them. The [UI domain](/docs/reference/assets/bemx#ui-domain) lists what a graph
+can read. The editor's node graph grid, `byte_engine/editor/graph-grid.bema`, is
+a complete example.
+
+## Round some corners and border some sides
+
+To round only some corners, such as a tab rounded on top, give the container
+`corner_radii` with a radius for each corner: top left, top right, bottom right,
+then bottom left. To draw a line on only some sides, such as a rule under a
+header, give a stroke layer `stroke_sides` with a width for each side: top,
+right, bottom, then left.
+
+```rust
+use byte_engine::ui::ConcreteLayer;
+
+// Rounded on top, with a rule along the bottom edge.
+let rule = ConcreteLayer::default().color(line.into()).stroke_sides([0.0, 0.0, 1.0, 0.0]);
+tab.update_container(|c| c.corner_radii([8.0, 8.0, 0.0, 0.0]).style([fill, rule])).await;
+```
+
+`corner_radius` and `stroke` set all four at once. Radii that overlap on a side
+shrink together until they fit, and a clipping container keeps its children
+inside its border's inner edge, whatever the sides' widths.
+
+## Fade a layer's edges
+
+To soften a panel so it fades into the scene instead of ending at a hard edge,
+give its layer a feather. The layer fades from transparent at the element's edge
+to its full color that many layout units inside it, on each edge you set.
+
+```rust
+use byte_engine::ui::ConcreteLayer;
+use byte_engine::utils::RGBA;
+
+// A dark band that fades out over its left 114 units.
+panel.update_container(|c| {
+	c.style([ConcreteLayer::default()
+		.color(RGBA::new(0.0, 0.0, 0.0, 0.55).into())
+		.feather_edges(0.0, 0.0, 0.0, 114.0)])
+})
+.await;
+```
+
+A feather fades a container's fill, stroke, and backdrop blur layers. When the
+container clips, its first feathered layer also fades its children, so content
+scrolled toward a faded edge fades with the background. To fade only the edges
+a list overflows, see
+[Fade a list's edges and draw a scrollbar when it overflows](#fade-a-lists-edges-and-draw-a-scrollbar-when-it-overflows).
+
+## Fade a list's edges and draw a scrollbar when it overflows
+
+To scroll a list that's taller than its frame, give the frame a fixed height
+and put the rows in one content container with a fit height. The frame clips
+the rows, and its extent tells you how far they overflow it, so you never
+compute the content's height yourself. Use the overflow to:
+
+- Clamp how far the content scrolls.
+- Fade only the edges that have more rows past them.
+- Size and place a scrollbar thumb.
+
+```rust
+use byte_engine::ui::{ConcreteLayer, EdgeFeather, LayoutExtent, Sizing, Transform, flow, primitive::Events};
+use byte_engine::utils::{RGBA, r#async::select};
+
+const FRAME_HEIGHT: f32 = 256.0;
+const FADE: f32 = 32.0;
+
+let mut frame = ctx
+    .element("frame")
+    .container(|c| c.width(240.into()).height(Sizing::pixels(FRAME_HEIGHT)).hit_testable(true))
+    .await;
+let mut content = frame
+    .element("content")
+    .container(|c| c.height(Sizing::fit()).clip(false).flow(flow::column))
+    .await;
+// Declare the rows under `content` here.
+let mut thumb = frame
+    .element("thumb")
+    .container(|c| c.width(Sizing::pixels(4.0)).height(Sizing::pixels(0.0)).absolute_position(234.0, 0.0))
+    .await;
+
+let mut extent = frame.extent_change(LayoutExtent::default()).await;
+let mut scroll = 0.0f32;
+loop {
+    let overflow = extent.overflow().y();
+    // The content can shrink under the scroll, so keep the scroll inside the new overflow.
+    scroll = scroll.clamp(0.0, overflow);
+    let fade = EdgeFeather::edges(scroll.min(FADE), 0.0, (overflow - scroll).min(FADE), 0.0);
+    frame
+        .update_container(|c| c.style([ConcreteLayer::default().color(RGBA::transparent().into()).feather(fade)]))
+        .await;
+    content.update_container(|c| c.transform(Transform::identity().translate_y(-scroll))).await;
+    // The thumb is as much of the track as the frame shows of the content.
+    let length = FRAME_HEIGHT * extent.size.y() / extent.content.y().max(extent.size.y());
+    let top = if overflow > 0.0 { (FRAME_HEIGHT - length) * scroll / overflow } else { 0.0 };
+    // A list that fits shows no thumb.
+    let shown = if overflow > 0.0 { 1.0 } else { 0.0 };
+    thumb
+        .update_container(|c| c.height(Sizing::pixels(length)).absolute_position(234.0, top).opacity(shown))
+        .await;
+
+    select! {
+        changed = frame.extent_change(extent) => extent = changed,
+        event = frame.on(Events::Scrolled) => {
+            if let Some(delta) = event.delta {
+                scroll -= delta.y * 32.0;
+            }
+        },
+    }
+}
+```
+
+The extent ignores transforms, so moving the content to scroll it never
+completes the wait; only a change to the rows or the frame's size does. The
+thumb has an absolute position, so it doesn't count toward the content it
+measures. A clipping frame's first feathered layer fades its children, so the
+invisible layer above fades the rows without painting a background. See
+[Fade a layer's edges](#fade-a-layers-edges).
+
+## Rust API
+
+- [`load_font`](/docs/api/latest/byte_engine/ui#fn.load_font)
+- [`Fonts`](/docs/api/latest/byte_engine/ui/Fonts)
+- [`load_vector`](/docs/api/latest/byte_engine/ui#fn.load_vector)
+- [`draw_vector`](/docs/api/latest/byte_engine/ui#fn.draw_vector)
+- [`Vector`](/docs/api/latest/byte_engine/ui/Vector)
+- [`LinearGradient`](/docs/api/latest/byte_engine/ui/style/LinearGradient)
+- [`Material`](/docs/api/latest/byte_engine/ui/style/Material)
+- [`EdgeFeather`](/docs/api/latest/byte_engine/ui/style/EdgeFeather)

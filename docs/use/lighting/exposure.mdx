@@ -1,0 +1,99 @@
+---
+title: Set the exposure
+description: Expose the camera for your scene's light, let it adapt as the light changes, and calibrate the environment map in the same units.
+icon: Aperture
+---
+
+## Set camera exposure
+
+Real-world light values are far brighter than a display can show, so pair them with a matching
+camera exposure. Exposure is measured in stops, and each stop halves or doubles the light that the
+camera shows. To use a photographic exposure value, convert it with `-(EV100 + log2(1.2))`:
+
+```rust
+use byte_engine::rendering::Camera;
+
+// A sunny day at EV100 15, the sunny-16 rule.
+let camera = Camera::new().with_exposure(-(15.0 + 1.2_f32.log2()));
+```
+
+Typical EV100 values are 15 for a sunny day, 12 to 13 for an overcast one, and 5 to 7 for a lit
+room at night. An exposure of `0.0` shows scene values unchanged.
+
+The physically based (PBR) visibility pipeline and the atmosphere sky apply the exposure as they write scene light,
+so a 100,000 lux sun on a glossy surface stays within the range of the scene image, whose
+floating-point channels reach about 65,000.
+Later passes, such as bloom and tone mapping, receive exposed light. Scenes drawn with other
+pipelines ignore exposure. The camera's f-number doesn't change it.
+
+## Adapt exposure automatically
+
+When a camera moves between places that differ a lot in brightness, such as from a dark interior into sunlight, let
+the renderer set its exposure. First, install the auto exposure meter once, before you create the first window,
+after the passes that write scene light and before color correction and tone mapping:
+
+```rust
+app.setup_exponential_height_fog_render_pass();
+app.setup_auto_exposure_render_pass();
+app.setup_bloom_render_pass(BloomPassSettings::default());
+app.setup_agx_tonemap_render_pass();
+```
+
+Then turn it on for each camera that should adapt. Cameras without it keep the exposure you set:
+
+```rust
+use byte_engine::rendering::{AutoExposure, Camera};
+
+let player_camera = Camera::new().with_auto_exposure(Some(AutoExposure::default()));
+// A security camera keeps its fixed exposure.
+let security_camera = Camera::new().with_exposure(-5.0);
+```
+
+The meter measures what the camera sees and moves its exposure toward it over a second or so, faster toward bright
+light than toward dark, the way your eyes adapt. While the camera adapts, the meter's exposure replaces the camera's
+own, which then applies only for the first few frames. To keep a scene darker or brighter than the meter chooses,
+set `compensation` in stops:
+
+```rust
+let camera = Camera::new().with_auto_exposure(Some(AutoExposure {
+	compensation: -0.5,
+	min_ev100: 2.0,
+	max_ev100: 16.0,
+	..Default::default()
+}));
+```
+
+- `min_ev100` and `max_ev100` limit how far the exposure adapts. A night scene below `min_ev100` stays dark.
+- `low_percent` and `high_percent` choose which part of the picture's brightness the meter averages, so dark corners
+  and small bright lights, such as the sun, don't swing the exposure.
+- `speed_up` and `speed_down` set how fast the exposure follows a brighter or a darker scene.
+
+To stop adapting, create the camera again with `with_auto_exposure(None)`. Set the `render.pass.auto-exposure`
+parameter to `bypassed` to turn the meter off for every camera while the application runs. The exact metering rules
+are in [Auto exposure](/docs/reference/rendering#auto-exposure) in the rendering reference.
+
+## Calibrate the environment map
+
+A scene with the atmosphere sky and no `Environment` takes its sky light from the sky itself, in the
+sky's own units, so it needs no calibration. Create an `Environment` when you want a baked map to
+light the scene instead.
+
+Environment maps store light in arbitrary units. Give the environment the illuminance it should
+deliver to an upward-facing surface, so it lights the scene in the same units as your lights:
+
+```rust
+use byte_engine::rendering::Environment;
+
+// Clear-sky light on the ground, next to a 100,000 lux sun.
+let environment = Environment::new("sky.environment.bead").with_illuminance(15_000.0);
+```
+
+A clear daytime sky delivers about 10,000 to 25,000 lux and an overcast one about 1,000 to
+10,000. Without `with_illuminance`, the map's own values are used unchanged.
+
+## Rust API
+
+- [`Camera`](/docs/api/latest/byte_engine/rendering/targets/camera/Camera)
+- [`GraphicsApplication::setup_auto_exposure_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_auto_exposure_render_pass)
+- [`AutoExposure`](/docs/api/latest/byte_engine/rendering/targets/camera/AutoExposure)
+- [`Environment`](/docs/api/latest/byte_engine/rendering/Environment)

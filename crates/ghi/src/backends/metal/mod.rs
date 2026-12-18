@@ -262,20 +262,12 @@ pub(crate) mod utils {
 	}
 
 	pub(crate) fn clear_color(clear: crate::ClearValue) -> mtl::MTLClearColor {
-		let (red, green, blue, alpha) = match clear {
-			crate::ClearValue::None => (0.0, 0.0, 0.0, 0.0),
-			crate::ClearValue::Color(color) => (color.r as f64, color.g as f64, color.b as f64, color.a as f64),
-			crate::ClearValue::Integer(r, g, b, a) => (r as f64, g as f64, b as f64, a as f64),
-			crate::ClearValue::Depth(depth) => (depth as f64, 0.0, 0.0, 0.0),
-		};
+		let [red, green, blue, alpha] = clear.to_rgba_f64();
 		mtl::MTLClearColor { red, green, blue, alpha }
 	}
 
 	pub(crate) fn clear_depth(clear: crate::ClearValue) -> std::os::raw::c_double {
-		match clear {
-			crate::ClearValue::Depth(depth) => depth as _,
-			_ => 0.0,
-		}
+		clear.depth_or(0.0) as _
 	}
 
 	pub(crate) fn winding(winding: crate::resources::pipelines::raster::FaceWinding) -> mtl::MTLWinding {

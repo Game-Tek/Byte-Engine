@@ -29,8 +29,7 @@ pub use storage_backend::redb::{
 	ResourceStoreOpenError, StorageUsage,
 };
 pub use storage_backend::{
-	DynReadStorageBackend, DynStorageBackend, DynWriteStorageBackend, MemoryStorageBackend, ReadStorageBackend,
-	ResourceTransaction, StorageBackend, WriteStorageBackend,
+	MemoryStorageBackend, ReadStorageBackend, ResourceTransaction, StorageBackend, WriteStorageBackend,
 };
 
 use crate::Model;

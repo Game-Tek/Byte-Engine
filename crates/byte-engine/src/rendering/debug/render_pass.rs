@@ -170,7 +170,11 @@ impl RenderPass<DebugSceneManager> for DebugMeshRenderPass {
 						let command_buffer = command_buffer.bind_raster_pipeline(pipeline);
 						for draw in draws {
 							command_buffer.write_push_constant(0, draw.push_constants);
-							command_buffer.draw_mesh(&draw.mesh);
+							command_buffer.bind_vertex_buffers(&[ghi::BufferDescriptor::from(draw.mesh.vertices)]);
+							command_buffer.bind_index_buffer(
+								&ghi::BufferDescriptor::from(draw.mesh.indices).index_type(ghi::DataTypes::U16),
+							);
+							command_buffer.draw_indexed(draw.mesh.index_count, 1, 0, 0, 0);
 						}
 						command_buffer.end_render_pass();
 					}
@@ -280,7 +284,7 @@ struct DebugPushConstants {
 /// The `PreparedDraw` struct keeps one frame-local mesh draw ready for command recording.
 #[derive(Clone, Copy)]
 struct PreparedDraw {
-	mesh: ghi::MeshHandle,
+	mesh: DebugMeshBuffers,
 	push_constants: DebugPushConstants,
 }
 
@@ -414,7 +418,7 @@ use maths_rs::{
 	mat::{MatScale as _, MatTranslate as _},
 };
 
-use super::scene_manager::MeshKind;
+use super::scene_manager::{DebugMeshBuffers, MeshKind};
 use crate::rendering::{
 	Sink,
 	debug::{DebugDepthMode, DebugSceneManager, DebugShape},

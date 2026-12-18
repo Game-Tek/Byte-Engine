@@ -913,7 +913,7 @@ impl ReDBStorageBackend {
 }
 
 impl ReadStorageBackend for ReDBStorageBackend {
-	fn list(&self) -> impl std::future::Future<Output = Result<Vec<SerializableResource>, String>> {
+	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>> {
 		r#async::future(async {
 			let read = self.begin_read().map_err(|error| resource_list_error(&error))?;
 			let table = read
@@ -934,14 +934,14 @@ impl ReadStorageBackend for ReDBStorageBackend {
 	fn read<'a>(
 		&'a self,
 		id: crate::ResourceId<'a>,
-	) -> impl std::future::Future<Output = Option<(SerializableResource, MultiResourceReader)>> + 'a {
-		self.read_resource(ResourceId::from(id.as_ref()))
+	) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>> {
+		Box::pin(self.read_resource(ResourceId::from(id.as_ref())))
 	}
 
 	fn query(
 		&self,
 		query: Query,
-	) -> impl std::future::Future<Output = Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>> {
+	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>> {
 		r#async::future(async move {
 			if query.limit == 0 {
 				return Ok(QueryPage {
@@ -1002,10 +1002,7 @@ impl ReadStorageBackend for ReDBStorageBackend {
 	}
 
 	#[cfg(debug_assertions)]
-	fn read_trace<'a>(
-		&'a self,
-		id: crate::ResourceId<'a>,
-	) -> impl std::future::Future<Output = Result<Vec<ResourceTraceItem>, String>> + 'a {
+	fn read_trace<'a>(&'a self, id: crate::ResourceId<'a>) -> BoxedFuture<'a, Result<Vec<ResourceTraceItem>, String>> {
 		r#async::future(async move {
 			let read = self
 				.begin_read()
@@ -1026,44 +1023,48 @@ impl ReadStorageBackend for ReDBStorageBackend {
 }
 
 impl WriteStorageBackend for ReDBStorageBackend {
-	async fn clear(&self) -> Result<(), String> {
-		let payload_paths = if self.storage_mode == ResourceStorageMode::Files {
-			discover_resource_payload_paths(self.base_path.clone()).await?
-		} else {
-			Vec::new()
-		};
+	fn clear(&self) -> BoxedFuture<'_, Result<(), String>> {
+		Box::pin(async {
+			let payload_paths = if self.storage_mode == ResourceStorageMode::Files {
+				discover_resource_payload_paths(self.base_path.clone()).await?
+			} else {
+				Vec::new()
+			};
 
-		self.clear_metadata()?;
+			self.clear_metadata()?;
 
-		for payload_path in payload_paths {
-			match compio::fs::remove_file(&payload_path).await {
-				Ok(()) => {}
-				Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-				Err(error) => {
-					return Err(format!(
-						"Failed to clear resource payload '{}'. The most likely cause is that the resource directory is not writable. Error: {error}",
-						payload_path.display()
-					));
+			for payload_path in payload_paths {
+				match compio::fs::remove_file(&payload_path).await {
+					Ok(()) => {}
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+					Err(error) => {
+						return Err(format!(
+							"Failed to clear resource payload '{}'. The most likely cause is that the resource directory is not writable. Error: {error}",
+							payload_path.display()
+						));
+					}
 				}
 			}
-		}
 
-		Ok(())
+			Ok(())
+		})
 	}
 
-	async fn delete<'a>(
+	fn delete<'a>(
 		&'a self,
 		id: crate::ResourceId<'a>,
 		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
-	) -> Result<bool, String> {
-		// The delete commits durably, which also makes every deferred commit before it durable.
-		self.sync_payloads().await?;
-		let (deleted, payload_path) = self.remove_resource_record(id, decide)?;
-		if let Some(payload_path) = payload_path {
-			let _ = remove_file(payload_path);
-		}
+	) -> BoxedFuture<'a, Result<bool, String>> {
+		Box::pin(async move {
+			// The delete commits durably, which also makes every deferred commit before it durable.
+			self.sync_payloads().await?;
+			let (deleted, payload_path) = self.remove_resource_record(id, decide)?;
+			if let Some(payload_path) = payload_path {
+				let _ = remove_file(payload_path);
+			}
 
-		Ok(deleted)
+			Ok(deleted)
+		})
 	}
 
 	fn cpu_compression_policy(&self, resource: &ProcessedAsset) -> ResourceCompressionPolicy {
@@ -1078,9 +1079,9 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		&'a self,
 		id: crate::ResourceId<'_>,
 		size: usize,
-	) -> impl Future<Output = Result<ResourceTransaction<'a>, ()>> + 'a {
+	) -> BoxedFuture<'a, Result<ResourceTransaction<'a>, ()>> {
 		let resource_id = ResourceId::from(id.as_ref());
-		async move {
+		Box::pin(async move {
 			let (writer, reservation) = match self.storage_mode {
 				ResourceStorageMode::Files => (self.reserve_staged_file(resource_id, size).await?, None),
 				ResourceStorageMode::Packed => {
@@ -1090,7 +1091,7 @@ impl WriteStorageBackend for ReDBStorageBackend {
 			};
 
 			Ok(ResourceTransaction::new(self, resource_id, reservation, writer))
-		}
+		})
 	}
 
 	fn settings_fingerprint(&self) -> u64 {
@@ -1172,18 +1173,20 @@ impl WriteStorageBackend for ReDBStorageBackend {
 	///
 	/// The payloads of those commits are synced first, so the flush never publishes a record whose payload could be
 	/// missing after a crash.
-	async fn persist(&self) -> Result<(), String> {
-		let RedbDatabase::Writable(db) = &self.db else {
-			return Ok(());
-		};
-		self.sync_payloads().await?;
-		let write = db.begin_write().map_err(|error| {
-			format!("Failed to persist baked resources. The resource database could not begin a write. Error: {error}")
-		})?;
-		write.commit().map_err(|error| {
-			format!(
-				"Failed to persist baked resources. The most likely cause is that the disk is full or unavailable. Error: {error}"
-			)
+	fn persist(&self) -> BoxedFuture<'_, Result<(), String>> {
+		Box::pin(async {
+			let RedbDatabase::Writable(db) = &self.db else {
+				return Ok(());
+			};
+			self.sync_payloads().await?;
+			let write = db.begin_write().map_err(|error| {
+				format!("Failed to persist baked resources. The resource database could not begin a write. Error: {error}")
+			})?;
+			write.commit().map_err(|error| {
+				format!(
+					"Failed to persist baked resources. The most likely cause is that the disk is full or unavailable. Error: {error}"
+				)
+			})
 		})
 	}
 }
@@ -1324,8 +1327,6 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 		Ok(resource)
 	}
 }
-
-impl StorageBackend for ReDBStorageBackend {}
 
 /// The `StorageUsage` struct describes the disk space a resource store occupies, so tools can find space that no
 /// resource uses.
@@ -1966,7 +1967,6 @@ async fn sync_payload(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 use std::{
-	future::Future,
 	io::Write as _,
 	path::Path,
 	sync::{
@@ -1982,7 +1982,7 @@ use self::packed_allocator::{PackedRange, PackedResourceAllocator};
 use super::transaction::ResourceReservation;
 use super::{
 	Query, QueryCursor, QueryError, QueryPage, ReadStorageBackend, ResourceTransaction, ResourceTransactionCommit,
-	ResourceWriteOutput, ResourceWriter, StagedResourceFile, StorageBackend, WriteStorageBackend,
+	ResourceWriteOutput, ResourceWriter, StagedResourceFile, WriteStorageBackend,
 };
 #[cfg(debug_assertions)]
 use crate::ResourceTraceItem;

@@ -636,17 +636,12 @@ fn build_ray_tracing_layout(shaders: &[Shader], builder: &crate::resources::pipe
 
 	for hit_group in builder.hit_groups {
 		let closest_hit = &shaders[hit_group.handle.index() as usize];
-		for (index, shader_set) in closest_hit.descriptor_sets.iter().enumerate() {
-			let set = sets
-				.get_mut(index)
-				.filter(|set| set.layout.identity() == shader_set.layout().identity())
-				.unwrap_or_else(|| {
-					panic!(
-						"Metal ray tracing pipeline creation failed because closest-hit shader {:?} declares descriptor set {index} as layout `{}`, which the ray generation shader doesn't declare at that position. The most likely cause is that the closest-hit shader declares its sets in another order than the ray generation shader, or declares a set the ray generation shader leaves out. Declare the ray generation shader's first sets in the closest-hit shader, in the same order.",
-						closest_hit.name,
-						shader_set.layout().name(),
-					)
-				});
+		crate::resources::shader::check_ray_tracing_set_prefix(
+			"Metal",
+			&ray_generation.descriptor_sets,
+			&closest_hit.descriptor_sets,
+		);
+		for (set, shader_set) in sets.iter_mut().zip(&closest_hit.descriptor_sets) {
 			add_used_resources(set, shader_set, crate::Stages::CLOSEST_HIT);
 		}
 	}
@@ -684,11 +679,7 @@ fn finish_pipeline_layout(
 			(hash ^ resource.resource_index as u64).wrapping_mul(0x0000_0100_0000_01b3) ^ resource.stages.bits().rotate_left(17)
 		});
 	}
-	let push_constant_size = push_constant_ranges
-		.iter()
-		.map(|range| range.offset as usize + range.size as usize)
-		.max()
-		.unwrap_or(0);
+	let push_constant_size = crate::resources::shader::push_constant_size(push_constant_ranges) as usize;
 
 	PipelineLayout {
 		sets,

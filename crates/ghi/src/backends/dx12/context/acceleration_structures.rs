@@ -186,7 +186,7 @@ impl Device {
 		let grown_size = match frame_sequence {
 			Some(sequence) => {
 				let arena = &self.acceleration_structures.scratch[sequence as usize];
-				(arena.remaining() < needed).then(|| arena.grown_size(needed))
+				(arena.remaining() < needed).then(|| arena.grown_size(needed, STRUCTURE_ALIGNMENT))
 			}
 			None => Some(needed),
 		};
@@ -217,7 +217,7 @@ impl Device {
 				)
 			})
 			.collect();
-		if let Some(resource) = arena.resource.clone() {
+		if let Some(resource) = arena.buffer.clone() {
 			self.retain_command_buffer_resource(command_buffer_handle, &resource);
 		}
 		addresses
@@ -529,7 +529,7 @@ impl Device {
 			.take_released_compaction_sources()
 			.collect::<SmallVec<[_; 4]>>();
 		for source in released {
-			self.retire_after_recorded_frames(source.resource);
+			self.retire_after_recorded_frames(source);
 		}
 	}
 

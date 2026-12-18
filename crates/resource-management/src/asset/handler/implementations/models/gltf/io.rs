@@ -5,7 +5,7 @@ use super::*;
 /// A GLB's BIN chunk stays borrowed from the source bytes, so baking a mesh or a clip does not copy embedded images.
 /// Skipped buffers are empty.
 pub(crate) async fn load_gltf_buffers<'a>(
-	asset_storage_backend: &dyn asset::DynStorageBackend,
+	asset_storage_backend: &dyn asset::StorageBackend,
 	source: ResourceId<'_>,
 	gltf: &gltf::Gltf,
 	mut binary_blob: Option<Cow<'a, [u8]>>,

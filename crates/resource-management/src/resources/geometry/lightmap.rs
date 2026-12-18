@@ -60,7 +60,7 @@ impl crate::StoredModel for LightmapModel {
 	fn solve_stored<'de>(
 		stored: crate::SerializableResource,
 		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
+		storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Lightmap>, SolveError>> {
 		crate::r#async::future(async move {
 			let LightmapModel {

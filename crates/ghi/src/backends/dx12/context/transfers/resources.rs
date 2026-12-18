@@ -562,15 +562,11 @@ impl Device {
 		clear: ClearValue,
 	) -> Option<D3D12_CLEAR_VALUE> {
 		if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && format.is_depth() {
-			let depth = match clear {
-				ClearValue::Depth(depth) => depth,
-				_ => 0.0,
-			};
 			return Some(D3D12_CLEAR_VALUE {
 				Format: Self::dxgi_format(format).expect("Depth formats require a DX12 DSV format."),
 				Anonymous: D3D12_CLEAR_VALUE_0 {
 					DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
-						Depth: depth,
+						Depth: clear.depth_or(0.0),
 						Stencil: 0,
 					},
 				},
@@ -581,7 +577,7 @@ impl Device {
 			return Some(D3D12_CLEAR_VALUE {
 				Format: Self::dxgi_format(format)?,
 				Anonymous: D3D12_CLEAR_VALUE_0 {
-					Color: Self::clear_color_f32(clear),
+					Color: clear.to_rgba_f32(),
 				},
 			});
 		}

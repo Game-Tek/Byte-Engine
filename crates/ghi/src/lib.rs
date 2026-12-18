@@ -49,7 +49,7 @@ pub(crate) use crate::graphics_hardware_interface::PipelineLayoutHandle;
 pub use crate::graphics_hardware_interface::{
 	AttachmentInformation, AttachmentRole, BaseBufferHandle, BaseImageHandle, BottomLevelAccelerationStructureHandle,
 	BufferHandle, ClearValue, CommandBufferHandle, CounterHandle, DescriptorSetHandle, DispatchExtent, FrameKey,
-	ImageGroupHandle, ImageHandle, ImageOrSwapchain, LoadOp, MeshHandle, PipelineHandle, PresentKey, PresentationModes,
+	ImageGroupHandle, ImageHandle, ImageOrSwapchain, LoadOp, PipelineHandle, PresentKey, PresentationModes,
 	QueueHandle, QueueSelection, RGBAu8, SamplerHandle, ShaderBindingTableHandle, ShaderHandle, ShadingRateSupport, StoreOp,
 	SwapchainHandle, SynchronizerHandle, TextureCopyHandle, TextureViewTypes, TopLevelAccelerationStructureHandle,
 };

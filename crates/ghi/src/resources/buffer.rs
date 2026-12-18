@@ -123,6 +123,17 @@ impl Mapping {
 		}
 	}
 
+	/// Creates an exclusive mapping capability from a validated typed buffer pointer.
+	///
+	/// # Safety
+	///
+	/// `pointer` must remain allocated and mapped for [`BufferContents::byte_count`] bytes until this capability is
+	/// discarded, with no concurrent CPU access.
+	pub(crate) unsafe fn from_typed<T: ?Sized + BufferContents>(pointer: *mut T) -> Self {
+		// SAFETY: Forwarded to `from_raw_parts` with the exact byte range `T` spans.
+		unsafe { Self::from_raw_parts(pointer.cast::<u8>(), T::byte_count(pointer)) }
+	}
+
 	/// Returns the mapped byte count.
 	pub fn byte_count(&self) -> usize {
 		self.byte_count

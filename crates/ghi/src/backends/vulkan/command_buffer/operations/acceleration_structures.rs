@@ -73,7 +73,7 @@ impl CommandBufferRecording<'_> {
 			let size = arena.grown_size(needed, alignment);
 			let buffer = self.device.create_scratch_buffer(size);
 			// Commands this recording or this frame recorded may still use the replaced buffer.
-			if let Some(replaced) = self.scratch_arena(sequence).replace(buffer) {
+			if let Some(replaced) = self.scratch_arena(sequence).replace(Some(buffer), buffer.address, buffer.size) {
 				match sequence {
 					Some(_) => self.device.retire_dedicated_buffer(replaced.buffer, replaced.allocation),
 					None => self.builds().retired_scratch.push(replaced),

@@ -4,7 +4,7 @@ use utils::Extent;
 use crate::{
 	AttachmentInformation, BaseBufferHandle, BaseImageHandle, BufferCopyDescriptor, BufferDescriptor, BufferHandle,
 	BufferImageCopyDescriptor, ClearValue, CounterHandle, DescriptorSetHandle, DispatchExtent, FrameKey, ImageOrSwapchain,
-	Layouts, MeshHandle, PipelineHandle, Pod, ShaderBindingTableHandle, TextureCopyHandle, TextureTransferError, resources::rt,
+	Layouts, PipelineHandle, Pod, ShaderBindingTableHandle, TextureCopyHandle, TextureTransferError, resources::rt,
 };
 
 /// Returns the byte range of record `entry_index` in an indirect buffer that holds `N` records of type `R`.
@@ -119,12 +119,19 @@ pub trait CommandBufferRecording: Sized {
 	/// bind the descriptor sets the pipeline declares and call [`BoundTilePipelineMode::dispatch_tiles`], which ends
 	/// the pass. Check [`crate::context::Context::supports_tile_functions`] first; backends without tile functions
 	/// panic.
+	#[allow(unreachable_code)]
 	fn start_tile_pass(
 		&mut self,
-		pipeline: PipelineHandle,
-		extent: Extent,
-		outputs: &[AttachmentInformation],
-	) -> &mut impl BoundTilePipelineMode;
+		_pipeline: PipelineHandle,
+		_extent: Extent,
+		_outputs: &[AttachmentInformation],
+	) -> &mut Self
+	where
+		Self: BoundTilePipelineMode,
+	{
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
+		self
+	}
 
 	/// Clears the provided images to their requested values.
 	fn clear_images(&mut self, textures: &[(BaseImageHandle, ClearValue)]);
@@ -259,16 +266,22 @@ pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 	/// so earlier raster draws can populate color attachments that the tile shader reads on-chip, and later draws can
 	/// follow in the same pass. Start the pass with [`CommandBufferRecording::start_tiled_render_pass`] and check
 	/// [`crate::context::Context::supports_tile_functions`] first; backends without tile functions panic.
+	#[allow(unreachable_code, unused_variables)]
 	fn bind_tile_pipeline(
 		&mut self,
 		pipeline_handle: PipelineHandle,
-	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode);
+	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode) {
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
+		self.bind_raster_pipeline(pipeline_handle)
+	}
 
 	/// Runs the bound tile pipeline once for every tile of the open render pass without ending the pass.
 	///
 	/// Call [`Self::bind_tile_pipeline`] and bind its descriptor sets first. Later draws or tile dispatches in the
 	/// same render pass see the imageblock values written here. Backends without tile functions panic.
-	fn dispatch_tile_threads(&mut self);
+	fn dispatch_tile_threads(&mut self) {
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
+	}
 
 	/// Binds vertex buffers for subsequent draw commands.
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[BufferDescriptor]);
@@ -314,9 +327,6 @@ pub trait BoundPipelineLayoutMode: CommonCommandBufferMode {
 
 /// The `BoundRasterizationPipelineMode` trait provides draw commands for a bound raster pipeline.
 pub trait BoundRasterizationPipelineMode: BoundPipelineLayoutMode + RasterizationRenderPassMode {
-	/// Draws a render system mesh.
-	fn draw_mesh(&mut self, mesh_handle: &MeshHandle);
-
 	/// Records a non-indexed draw call.
 	fn draw(&mut self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32);
 
@@ -363,7 +373,9 @@ pub trait BoundTilePipelineMode: BoundPipelineLayoutMode + CommandBufferRecordin
 	/// Runs the pass's tile function once for every tile of the pass's extent, then ends the pass.
 	///
 	/// Later commands see everything the tile function wrote to the pass's outputs.
-	fn dispatch_tiles(&mut self);
+	fn dispatch_tiles(&mut self) {
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
+	}
 }
 
 /// The `BoundRayTracingPipelineMode` trait launches the ray generation shader of a bound ray tracing pipeline.

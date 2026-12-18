@@ -3,12 +3,11 @@ use utils::Extent;
 use crate::resources::synchronizer::SynchronizerHandle as PrivateSynchronizerHandle;
 use crate::{
 	BaseBufferHandle, BottomLevelAccelerationStructureHandle, BufferHandle, CounterHandle, DescriptorSetHandle, Formats,
-	ImageHandle, MeshHandle, PipelineHandle, PresentationModes, QueueHandle, SamplerHandle, ShaderBindingTableHandle,
+	ImageHandle, PipelineHandle, PresentationModes, QueueHandle, SamplerHandle, ShaderBindingTableHandle,
 	ShaderHandle, ShaderTypes, SwapchainHandle, SynchronizerHandle, TextureCopyHandle, TopLevelAccelerationStructureHandle,
 	Uses, resources::buffer,
 	resources::buffer::BufferContents,
 	resources::descriptors, resources::image,
-	resources::pipelines::VertexElement,
 	resources::rt, resources::sampler,
 	resources::shader::{self, Sources},
 	platform::window,
@@ -607,16 +606,6 @@ pub trait Context: ContextCreate {
 
 /// The `ContextCreate` trait provides creation operations for resources owned by a GHI context.
 pub trait ContextCreate {
-	/// Uploads indexed mesh data and returns a reusable mesh handle.
-	fn add_mesh_from_vertices_and_indices(
-		&mut self,
-		vertex_count: u32,
-		index_count: u32,
-		vertices: &[u8],
-		indices: &[u8],
-		vertex_layout: &[VertexElement],
-	) -> MeshHandle;
-
 	/// Creates a shader and returns its handle.
 	///
 	/// # Errors
@@ -809,18 +798,6 @@ pub trait ContextCreate {
 /// ```
 macro_rules! delegate_context_create_to_device {
 	() => {
-		fn add_mesh_from_vertices_and_indices(
-			&mut self,
-			vertex_count: u32,
-			index_count: u32,
-			vertices: &[u8],
-			indices: &[u8],
-			vertex_layout: &[$crate::resources::pipelines::VertexElement],
-		) -> $crate::MeshHandle {
-			self.device
-				.add_mesh_from_vertices_and_indices(vertex_count, index_count, vertices, indices, vertex_layout)
-		}
-
 		fn create_shader(
 			&mut self,
 			name: Option<&str>,

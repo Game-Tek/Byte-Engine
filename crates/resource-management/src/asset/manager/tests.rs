@@ -650,7 +650,7 @@ struct Scripted {
 impl Scripted {
 	/// Builds a manager over `storage`, which an earlier manager may have baked into, after `configure`.
 	fn over(
-		(sources, resources): (Box<dyn DynStorageBackend>, Box<dyn DynResourceStorageBackend>),
+		(sources, resources): (Box<dyn StorageBackend>, Box<dyn ResourceStorageBackend>),
 		configure: impl FnOnce(&mut AssetManager),
 	) -> Self {
 		let mut manager = AssetManager::from_boxed(sources, resources);
@@ -1608,7 +1608,7 @@ impl PostProcess for Mark {
 
 /// Builds a manager with [`MarkedAssetHandler`] over `storage`, after `configure` installs post-processes.
 fn marked_over(
-	(sources, resources): (Box<dyn DynStorageBackend>, Box<dyn DynResourceStorageBackend>),
+	(sources, resources): (Box<dyn StorageBackend>, Box<dyn ResourceStorageBackend>),
 	configure: impl FnOnce(&mut AssetManager),
 ) -> AssetManager {
 	let mut manager = AssetManager::from_boxed(sources, resources);
@@ -1712,7 +1712,7 @@ async fn a_post_process_that_fails_fails_the_bake_and_stores_nothing() {
 
 #[r#async::test]
 async fn a_post_process_installed_or_reconfigured_makes_its_class_stale() {
-	let mut stores: Option<(Box<dyn DynStorageBackend>, Box<dyn DynResourceStorageBackend>)> = Some((
+	let mut stores: Option<(Box<dyn StorageBackend>, Box<dyn ResourceStorageBackend>)> = Some((
 		Box::new({
 			let sources = TestStorageBackend::new();
 			sources.add_file("source.marked", b"");

@@ -4,6 +4,7 @@
 )]
 use std::sync::Arc;
 
+use smallvec::SmallVec;
 use utils::Extent;
 
 use crate::{AccessPolicies, TextureViewTypes};
@@ -469,6 +470,118 @@ impl ShaderDescriptorSet {
 			.enumerate()
 			.filter(|(index, _)| self.used & (1 << index) != 0)
 	}
+}
+
+/// The `MergedPipelineSet` struct holds one deduplicated descriptor set across a pipeline's stages, with the union of
+/// the stages that read each of its resources.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) struct MergedPipelineSet {
+	pub(crate) layout: DescriptorSetLayout,
+	/// The stages that use each resource of the layout, by resource index. A resource no stage uses has none.
+	pub(crate) stages: SmallVec<[crate::Stages; 8]>,
+}
+
+impl MergedPipelineSet {
+	/// Returns whether any stage uses a resource of the set, which then has to be bound before shader work.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	pub(crate) fn used(&self) -> bool {
+		self.stages.iter().any(|stages| !stages.is_empty())
+	}
+}
+
+/// Merges `stage_sets` into deduplicated [`MergedPipelineSet`]s in first-seen order, unioning each resource's reading
+/// stages across all stages that declare the same layout identity.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn merge_pipeline_sets<'a>(
+	stage_sets: impl IntoIterator<Item = (crate::Stages, &'a [ShaderDescriptorSet])>,
+) -> SmallVec<[MergedPipelineSet; 4]> {
+	let mut sets = SmallVec::<[MergedPipelineSet; 4]>::new();
+	for (stage, shader_sets) in stage_sets {
+		for shader_set in shader_sets {
+			let identity = shader_set.layout().identity();
+			let position = match sets.iter().position(|set| set.layout.identity() == identity) {
+				Some(position) => position,
+				None => {
+					sets.push(MergedPipelineSet {
+						layout: shader_set.layout().clone(),
+						stages: SmallVec::from_elem(crate::Stages::empty(), shader_set.layout().resources().len()),
+					});
+					sets.len() - 1
+				}
+			};
+			for (index, _) in shader_set.used_resources() {
+				sets[position].stages[index] |= stage;
+			}
+		}
+	}
+	sets
+}
+
+/// Panics unless `closest_hit_sets` is a prefix of `ray_generation_sets` by layout identity, as every backend requires
+/// for ray tracing pipelines.
+pub(crate) fn check_ray_tracing_set_prefix(
+	backend: &str,
+	ray_generation_sets: &[ShaderDescriptorSet],
+	closest_hit_sets: &[ShaderDescriptorSet],
+) {
+	for (index, set) in closest_hit_sets.iter().enumerate() {
+		let matches = ray_generation_sets
+			.get(index)
+			.is_some_and(|declared| declared.layout().identity() == set.layout().identity());
+		assert!(
+			matches,
+			"{backend} ray tracing pipeline creation failed because a closest-hit shader declares descriptor set {index} as layout `{}`, which the ray generation shader doesn't declare at that position. The most likely cause is that the closest-hit shader declares its sets in another order than the ray generation shader, or declares a set the ray generation shader leaves out. Declare the ray generation shader's first sets in the closest-hit shader, in the same order.",
+			set.layout().name(),
+		);
+	}
+}
+
+/// Returns the byte extent covered by `ranges`, or zero when empty.
+pub(crate) fn push_constant_size(ranges: &[crate::resources::pipelines::PushConstantRange]) -> u32 {
+	ranges
+		.iter()
+		.map(|range| {
+			range.offset.checked_add(range.size).expect(
+				"Push constant range overflowed. The most likely cause is an invalid push constant range. Pass ranges whose offset and size fit in 32 bits.",
+			)
+		})
+		.max()
+		.unwrap_or(0)
+}
+
+/// Resolves the unique bound descriptor set in `bound` whose layout identity matches `layout`, or returns `None` when
+/// no bound set matches. Panics if more than one bound set matches `layout`.
+pub(crate) fn find_unique_bound_set<H: Copy>(
+	layout: &DescriptorSetLayout,
+	bound: &[H],
+	identity_of: impl Fn(H) -> u64,
+) -> Option<H> {
+	let identity = layout.identity();
+	let mut matches = bound.iter().copied().filter(|&set| identity_of(set) == identity);
+	let first = matches.next()?;
+	assert!(
+		matches.next().is_none(),
+		"Ambiguous descriptor sets for layout `{}`. The most likely cause is that two sets created from the same layout were bound for one pipeline. Bind one set per layout.",
+		layout.name(),
+	);
+	Some(first)
+}
+
+/// Resolves the unique bound descriptor set in `bound` whose layout identity matches `layout`, panicking when none or
+/// more than one matches.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn resolve_bound_set<H: Copy>(
+	layout: &DescriptorSetLayout,
+	bound: &[H],
+	identity_of: impl Fn(H) -> u64,
+) -> H {
+	find_unique_bound_set(layout, bound, identity_of).unwrap_or_else(|| {
+		panic!(
+			"Missing descriptor set for layout `{}`. The most likely cause is that no set created from this layout was bound for the pipeline, or that a shader was built from another version of the layout. Bind a set created from the layout the shader declares.",
+			layout.name(),
+		)
+	})
 }
 
 #[cfg(test)]

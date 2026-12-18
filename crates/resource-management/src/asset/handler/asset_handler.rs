@@ -164,7 +164,7 @@ impl LoadErrors {
 ///
 /// It records a source's version only after a successful read whose version matched on both sides of the read.
 pub(crate) struct TrackingStorageBackend<'a> {
-	pub(in crate::asset) inner: &'a dyn asset::DynStorageBackend,
+	pub(in crate::asset) inner: &'a dyn asset::StorageBackend,
 	/// The inputs the bake observed so far, kept sorted by key so they persist deterministically.
 	pub(in crate::asset) inputs: &'a Mutex<Vec<BakeInput>>,
 }
@@ -232,24 +232,23 @@ impl asset::StorageBackend for TrackingStorageBackend<'_> {
 		self.inner.directory_accessible(path)
 	}
 
-	async fn resolve<'a>(
+	fn resolve<'a>(
 		&'a self,
 		url: ResourceId<'a>,
 		allocator: &'a dyn Allocator,
-	) -> Result<AssetStorageBytes<'a>, asset::SourceError> {
-		self.tracked(url, || self.inner.resolve(url, allocator), |bytes| Some(bytes.as_slice()))
-			.await
+	) -> BoxedFuture<'a, Result<AssetStorageBytes<'a>, asset::SourceError>> {
+		Box::pin(async move {
+			self.tracked(url, || self.inner.resolve(url, allocator), |bytes| Some(bytes.as_slice()))
+				.await
+		})
 	}
 
-	async fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> Result<Option<BEADType>, asset::SourceError> {
+	fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, asset::SourceError>> {
 		// Track absence as well as content, so creating a sidecar or directory default invalidates the baked resource.
-		self.tracked(id, || self.inner.load_bead(id), |_| None).await
+		Box::pin(async move { self.tracked(id, || self.inner.load_bead(id), |_| None).await })
 	}
 
-	fn version<'a>(
-		&'a self,
-		url: ResourceId<'a>,
-	) -> impl std::future::Future<Output = Result<AssetVersion, asset::SourceError>> + 'a {
+	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, asset::SourceError>> {
 		self.inner.version(url)
 	}
 }
@@ -485,7 +484,7 @@ impl<'a> BakeContext<'a> {
 	/// Every stored resource the solve reads, such as the skeleton of a clip, is recorded as an input of this bake.
 	pub async fn solve<M: StoredModel>(&self, dependency: ReferenceModel<M>) -> Result<Reference<M::Resource>, LoadErrors> {
 		let storage = self.recording_storage();
-		let storage: &dyn resource::DynReadStorageBackend = &storage;
+		let storage: &dyn resource::ReadStorageBackend = &storage;
 		let (stored, reader) = storage.read(dependency.id()).await.ok_or(LoadErrors::FailedToProcess)?;
 		if stored.class() != M::get_class() {
 			return Err(LoadErrors::FailedToProcess);
@@ -515,7 +514,7 @@ impl<'a> BakeContext<'a> {
 		T::Model: StoredModel<Resource = T>,
 	{
 		let storage = self.recording_storage();
-		let storage: &dyn resource::DynReadStorageBackend = &storage;
+		let storage: &dyn resource::ReadStorageBackend = &storage;
 		let (stored, reader) = storage.read(ResourceId::new(id)).await.ok_or(LoadErrors::FailedToProcess)?;
 		T::Model::solve_stored(stored, reader, storage)
 			.await
@@ -759,7 +758,7 @@ impl<'a> BakeContext<'a> {
 		insert_sorted(&mut self.outputs.lock(), id);
 	}
 
-	pub(crate) fn asset_storage_backend(&self) -> &'a dyn asset::DynStorageBackend {
+	pub(crate) fn asset_storage_backend(&self) -> &'a dyn asset::StorageBackend {
 		self.asset_storage_backend
 	}
 
@@ -934,7 +933,7 @@ impl<'a> BakeContext<'a> {
 /// don't go through [`BakeContext::bake_dependency`], so this reader records them. It stores nothing: every write
 /// fails.
 struct RecordingStorage<'a> {
-	inner: &'a dyn resource::DynStorageBackend,
+	inner: &'a dyn resource::StorageBackend,
 	inputs: &'a Mutex<Vec<BakeInput>>,
 }
 
@@ -952,31 +951,38 @@ impl RecordingStorage<'_> {
 }
 
 impl resource::ReadStorageBackend for RecordingStorage<'_> {
-	fn list(&self) -> impl Future<Output = Result<Vec<SerializableResource>, String>> {
+	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>> {
 		self.inner.list()
 	}
 
-	async fn read<'a>(
+	fn read<'a>(
 		&'a self,
 		id: ResourceId<'a>,
-	) -> Option<(SerializableResource, resource::resource_handler::MultiResourceReader)> {
-		let read = self.inner.read(id).await?;
-		self.record(&read.0);
-		Some(read)
+	) -> BoxedFuture<'a, Option<(SerializableResource, resource::resource_handler::MultiResourceReader)>> {
+		Box::pin(async move {
+			let read = self.inner.read(id).await?;
+			self.record(&read.0);
+			Some(read)
+		})
 	}
 
-	async fn query(
+	fn query(
 		&self,
 		query: resource::storage_backend::Query,
-	) -> Result<
-		resource::storage_backend::QueryPage<(SerializableResource, resource::resource_handler::MultiResourceReader)>,
-		resource::storage_backend::QueryError,
+	) -> BoxedFuture<
+		'_,
+		Result<
+			resource::storage_backend::QueryPage<(SerializableResource, resource::resource_handler::MultiResourceReader)>,
+			resource::storage_backend::QueryError,
+		>,
 	> {
-		let page = self.inner.query(query).await?;
-		for (stored, _) in &page.items {
-			self.record(stored);
-		}
-		Ok(page)
+		Box::pin(async move {
+			let page = self.inner.query(query).await?;
+			for (stored, _) in &page.items {
+				self.record(stored);
+			}
+			Ok(page)
+		})
 	}
 
 	fn read_provenance(&self, id: ResourceId<'_>) -> Result<Option<crate::asset::Provenance>, String> {
@@ -985,29 +991,21 @@ impl resource::ReadStorageBackend for RecordingStorage<'_> {
 }
 
 impl resource::WriteStorageBackend for RecordingStorage<'_> {
-	async fn clear(&self) -> Result<(), String> {
-		Err(READ_ONLY_DURING_BAKE.to_string())
+	fn clear(&self) -> BoxedFuture<'_, Result<(), String>> {
+		Box::pin(async { Err(READ_ONLY_DURING_BAKE.to_string()) })
 	}
 
-	async fn delete<'a>(
+	fn delete<'a>(
 		&'a self,
 		_: ResourceId<'a>,
 		_: &'a mut dyn FnMut(&mut crate::asset::Provenance) -> bool,
-	) -> Result<bool, String> {
-		Err(READ_ONLY_DURING_BAKE.to_string())
+	) -> BoxedFuture<'a, Result<bool, String>> {
+		Box::pin(async { Err(READ_ONLY_DURING_BAKE.to_string()) })
 	}
 
-	#[expect(
-		clippy::manual_async_fn,
-		reason = "an `async fn` would capture the id's lifetime, which the trait's future must not outlive"
-	)]
-	fn begin_resource<'a>(
-		&'a self,
-		_: ResourceId<'_>,
-		_: usize,
-	) -> impl Future<Output = Result<resource::ResourceTransaction<'a>, ()>> + 'a {
+	fn begin_resource<'a>(&'a self, _: ResourceId<'_>, _: usize) -> BoxedFuture<'a, Result<resource::ResourceTransaction<'a>, ()>> {
 		// Storing goes through the bake context, which records what the bake stored.
-		async { Err(()) }
+		Box::pin(async { Err(()) })
 	}
 
 	fn update_provenance(
@@ -1018,8 +1016,6 @@ impl resource::WriteStorageBackend for RecordingStorage<'_> {
 		Err(READ_ONLY_DURING_BAKE.to_string())
 	}
 }
-
-impl resource::StorageBackend for RecordingStorage<'_> {}
 
 /// The error of a write through the reader a handler reads stored resources with.
 const READ_ONLY_DURING_BAKE: &str = "The resource store is read-only through a bake's reads. The most likely cause is a handler that stores or deletes through a resource manager it got from `BakeContext::with_resource_thread`. Store resources with `BakeContext::store`.";

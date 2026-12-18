@@ -89,7 +89,7 @@ impl ReadStorageBackend for MemoryStorageBackend {
 		Some(self)
 	}
 
-	fn list(&self) -> impl std::future::Future<Output = Result<Vec<SerializableResource>, String>> {
+	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>> {
 		crate::r#async::future(async {
 			self.resources
 				.lock()
@@ -105,10 +105,7 @@ impl ReadStorageBackend for MemoryStorageBackend {
 		})
 	}
 
-	fn read<'a>(
-		&'a self,
-		id: ResourceId<'a>,
-	) -> impl std::future::Future<Output = Option<(SerializableResource, MultiResourceReader)>> + 'a {
+	fn read<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>> {
 		crate::r#async::future(async move {
 			let (resource, data) = self.resources.lock().get(id.as_ref()).cloned()?;
 			let resource: SerializableResource = crate::from_slice(&resource).unwrap();
@@ -128,7 +125,7 @@ impl ReadStorageBackend for MemoryStorageBackend {
 	fn query(
 		&self,
 		query: Query,
-	) -> impl std::future::Future<Output = Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>> {
+	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>> {
 		crate::r#async::future(async move {
 			let mut ids = {
 				let after = query.cursor.as_ref().map(|cursor| cursor.token.as_slice());
@@ -170,54 +167,51 @@ impl ReadStorageBackend for MemoryStorageBackend {
 	}
 
 	#[cfg(debug_assertions)]
-	fn read_trace<'a>(
-		&'a self,
-		id: ResourceId<'a>,
-	) -> impl std::future::Future<Output = Result<Vec<crate::ResourceTraceItem>, String>> + 'a {
+	fn read_trace<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<Vec<crate::ResourceTraceItem>, String>> {
 		crate::r#async::future(async move { Ok(self.traces.lock().get(id.as_ref()).cloned().unwrap_or_default()) })
 	}
 }
 
 impl WriteStorageBackend for MemoryStorageBackend {
-	async fn clear(&self) -> Result<(), String> {
-		self.resources.lock().clear();
-		self.provenance.lock().clear();
-		#[cfg(debug_assertions)]
-		self.traces.lock().clear();
-		Ok(())
+	fn clear(&self) -> BoxedFuture<'_, Result<(), String>> {
+		Box::pin(async {
+			self.resources.lock().clear();
+			self.provenance.lock().clear();
+			#[cfg(debug_assertions)]
+			self.traces.lock().clear();
+			Ok(())
+		})
 	}
 
-	async fn delete<'a>(
+	fn delete<'a>(
 		&'a self,
 		id: ResourceId<'a>,
 		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
-	) -> Result<bool, String> {
-		// The records lock first, as when storing, and stay locked until the resource is gone.
-		let mut records = self.provenance.lock();
-		let mut delete = false;
-		update_record(&mut records, id.as_ref(), &mut |record| {
-			delete = decide(record);
-			true
-		});
-		if delete {
-			records.remove(id.as_ref());
-			self.resources.lock().remove(id.as_ref());
-			#[cfg(debug_assertions)]
-			self.traces.lock().remove(id.as_ref());
-		}
-		Ok(delete)
+	) -> BoxedFuture<'a, Result<bool, String>> {
+		Box::pin(async move {
+			// The records lock first, as when storing, and stay locked until the resource is gone.
+			let mut records = self.provenance.lock();
+			let mut delete = false;
+			update_record(&mut records, id.as_ref(), &mut |record| {
+				delete = decide(record);
+				true
+			});
+			if delete {
+				records.remove(id.as_ref());
+				self.resources.lock().remove(id.as_ref());
+				#[cfg(debug_assertions)]
+				self.traces.lock().remove(id.as_ref());
+			}
+			Ok(delete)
+		})
 	}
 
-	fn begin_resource<'a>(
-		&'a self,
-		id: ResourceId<'_>,
-		size: usize,
-	) -> impl Future<Output = Result<ResourceTransaction<'a>, ()>> + 'a {
+	fn begin_resource<'a>(&'a self, id: ResourceId<'_>, size: usize) -> BoxedFuture<'a, Result<ResourceTransaction<'a>, ()>> {
 		let resource_id = crate::resource::ResourceId::from(id.as_ref());
-		async move {
+		Box::pin(async move {
 			let writer = ResourceWriter::memory(size)?;
 			Ok(ResourceTransaction::new(self, resource_id, None, writer))
-		}
+		})
 	}
 
 	fn update_provenance(&self, id: ResourceId<'_>, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<(), String> {
@@ -272,8 +266,6 @@ impl ResourceTransactionCommit for MemoryStorageBackend {
 		Ok(container)
 	}
 }
-
-impl StorageBackend for MemoryStorageBackend {}
 
 /// Applies `update` to the record of `id` in `records`, starting from an empty one, and removes a record it leaves empty.
 fn update_record(records: &mut HashMap<String, Provenance>, id: &str, update: &mut dyn FnMut(&mut Provenance) -> bool) {

@@ -410,4 +410,105 @@ impl BufferImageCopyDescriptor {
 		self.destination_region = Some(region);
 		self
 	}
+
+	/// Validates `self` against the destination image's dimensions and source buffer's size, and returns the resolved
+	/// copy extent, origin, and byte pitches.
+	pub(crate) fn resolve(
+		&self,
+		backend: &str,
+		image_extent: Extent,
+		format: Formats,
+		mip_levels: u32,
+		array_layers: u32,
+		source_buffer_size: usize,
+	) -> ResolvedImageCopy {
+		let array_layers = array_layers.max(1);
+		assert!(
+			self.destination_mip_level < mip_levels,
+			"{backend} image copy names mip {} of an image with {mip_levels} mips. The most likely cause is upload metadata that doesn't match the image. Copy into a mip the image has.",
+			self.destination_mip_level,
+		);
+		let mip_extent = mip_extent(image_extent, self.destination_mip_level);
+		if let Some(region) = self.destination_region {
+			region.validate(mip_extent, format, array_layers);
+		}
+		let (extent, origin) = self.destination_region.map_or((mip_extent, [0, 0]), |region| {
+			(Extent::rectangle(region.size[0], region.size[1]), region.offset)
+		});
+		let layout = ImageCopyLayout::new(format, extent, 1).unwrap_or_else(|| {
+			panic!(
+				"{backend} image copy has no copy layout for {format:?}. The most likely cause is a format without a buffer layout, such as a depth format, or an extent too large for the host address space."
+			)
+		});
+		let row_pitch = if self.source_bytes_per_row == 0 {
+			layout.compact_bytes_per_row
+		} else {
+			self.source_bytes_per_row
+		};
+		assert!(
+			row_pitch >= layout.compact_bytes_per_row,
+			"{backend} texture source row pitch is too small. The most likely cause is that upload metadata omits bytes required by one image row.",
+		);
+		let minimum_image_pitch = row_pitch
+			.checked_mul(layout.row_count)
+			.expect("Image copy layout overflowed. The most likely cause is an invalid source row pitch.");
+		let image_pitch = if self.source_bytes_per_image == 0 {
+			minimum_image_pitch
+		} else {
+			self.source_bytes_per_image
+		};
+		assert!(
+			image_pitch >= minimum_image_pitch,
+			"{backend} texture source image pitch is too small. The most likely cause is that upload metadata omits rows required by one image or array layer.",
+		);
+		let depth = extent.depth().max(1) as usize;
+		let image_count = depth.checked_mul(array_layers as usize).expect(
+			"Image copy tracked range overflowed. The most likely cause is an invalid depth or array layer count.",
+		);
+		let bytes_per_layer = image_pitch.checked_mul(depth).expect(
+			"Image copy tracked range overflowed. The most likely cause is an invalid source pitch or image depth. Check the upload's bytes per image.",
+		);
+		let total_bytes = bytes_per_layer.checked_mul(array_layers as usize).expect(
+			"Image copy tracked range overflowed. The most likely cause is an invalid source pitch or array layer count. Check the image's array layers.",
+		);
+		// Every image but the last spans its full pitch; the last ends after its rows.
+		let required_bytes = image_count
+			.checked_sub(1)
+			.map_or(0, |last| last * image_pitch + minimum_image_pitch);
+		let required_end = self.source_offset.checked_add(required_bytes).expect(
+			"Image copy source bounds overflowed. The most likely cause is an out-of-range source offset. Pass an offset inside the staging buffer.",
+		);
+		assert!(
+			required_end <= source_buffer_size,
+			"{backend} image copy reads {required_bytes} bytes at offset {} of a {source_buffer_size}-byte buffer. The most likely cause is staging sized for another extent or layer count. Size the staging with ImageCopyLayout::padded_size.",
+			self.source_offset,
+		);
+		ResolvedImageCopy {
+			extent,
+			origin,
+			layout,
+			row_pitch,
+			image_pitch,
+			bytes_per_layer,
+			total_bytes,
+		}
+	}
+}
+
+/// The `ResolvedImageCopy` struct holds the validated extent, origin, and byte pitches of a
+/// [`BufferImageCopyDescriptor`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedImageCopy {
+	pub(crate) extent: Extent,
+	pub(crate) origin: [u32; 2],
+	#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+	pub(crate) layout: ImageCopyLayout,
+	#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+	pub(crate) row_pitch: usize,
+	#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+	pub(crate) image_pitch: usize,
+	#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+	pub(crate) bytes_per_layer: usize,
+	#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+	pub(crate) total_bytes: usize,
 }

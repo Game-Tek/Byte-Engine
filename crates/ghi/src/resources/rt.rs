@@ -8,7 +8,11 @@
 //! [`crate::resources::pipelines::ray_tracing::Builder`] pipeline, whose hit groups a shader binding table maps the hit records
 //! to.
 
-use crate::{BottomLevelAccelerationStructureHandle, BufferDescriptor, BufferStridedRange, DataTypes, Uses};
+use crate::graphics_hardware_interface::slots::Slots;
+use crate::{
+	BottomLevelAccelerationStructureHandle, BufferDescriptor, BufferStridedRange, DataTypes,
+	TopLevelAccelerationStructureHandle, Uses,
+};
 
 /// One more than the largest custom index or hit group offset an [`Instance`] can carry.
 ///
@@ -55,10 +59,7 @@ pub struct Instance {
 	pub bottom_level: BottomLevelAccelerationStructureHandle,
 }
 
-/// The `BuildState` enum follows a bottom-level structure through its one build, for backends whose recordings can run
-/// in another order than they were recorded in.
-// DX12 keeps its own two-state enum, because a later DX12 recording always runs after the one that built it.
-#[cfg(not(target_os = "windows"))]
+/// The `BuildState` enum follows a bottom-level structure through its one build.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BuildState {
 	/// No executed recording built the structure, so a recording may build it.
@@ -66,7 +67,189 @@ pub(crate) enum BuildState {
 	/// A recording that has not executed yet holds the structure's build.
 	Recorded,
 	/// The recording that built the structure executed.
+	#[cfg(not(target_os = "windows"))]
 	Built,
+}
+
+/// The smallest scratch buffer an arena creates, so a frame of small builds does not grow it build by build.
+pub(crate) const SMALLEST_SCRATCH_BUFFER: u64 = 1 << 20;
+
+/// The `ScratchArena` struct hands acceleration-structure builds the scratch memory they need, from one buffer that
+/// grows to the most its frame sequence needed.
+///
+/// A context keeps one arena per frame sequence and rewinds it once that sequence's previous frame completed. Builds
+/// in one frame take separate ranges, so they need no barrier between them.
+pub(crate) struct ScratchArena<B> {
+	pub(crate) buffer: Option<B>,
+	base: u64,
+	size: u64,
+	cursor: u64,
+}
+
+impl<B> Default for ScratchArena<B> {
+	fn default() -> Self {
+		Self {
+			buffer: None,
+			base: 0,
+			size: 0,
+			cursor: 0,
+		}
+	}
+}
+
+impl<B> ScratchArena<B> {
+	/// Rewinds the arena; the caller guarantees no command still uses its memory.
+	pub(crate) fn reset(&mut self) {
+		self.cursor = 0;
+	}
+
+	/// Returns how many bytes the buffer has left after the ranges handed out since the last reset.
+	#[cfg(any(not(target_os = "macos"), test))]
+	pub(crate) fn remaining(&self) -> u64 {
+		self.size - self.cursor
+	}
+
+	/// Returns the address of `size` bytes at `alignment` that one build may use, apart from every other range handed
+	/// out since the last reset, or `None` when the buffer has no room for them.
+	pub(crate) fn allocate(&mut self, size: u64, alignment: u64) -> Option<u64> {
+		if self.size == 0 {
+			return None;
+		}
+		// Scratch addresses must be aligned, not offsets, so the alignment applies to the address.
+		let address = (self.base + self.cursor).next_multiple_of(alignment);
+		let end = address - self.base + size.max(1);
+		if end > self.size {
+			return None;
+		}
+		self.cursor = end;
+		Some(address)
+	}
+
+	/// Returns the size a replacement buffer needs so that `size` bytes at `alignment` fit, doubling the current one.
+	pub(crate) fn grown_size(&self, size: u64, alignment: u64) -> u64 {
+		(self.size * 2)
+			.max(size.saturating_add(alignment))
+			.max(SMALLEST_SCRATCH_BUFFER)
+	}
+
+	/// Puts `buffer` of `size` bytes at `base` in place of the arena's buffer, rewound, and returns the buffer it
+	/// replaced.
+	pub(crate) fn replace(&mut self, buffer: Option<B>, base: u64, size: u64) -> Option<B> {
+		self.base = base;
+		self.size = size;
+		self.cursor = 0;
+		std::mem::replace(&mut self.buffer, buffer)
+	}
+}
+
+/// The `CompactionSource` struct pairs replaced bottom-level storage with the epoch in which compaction replaced it.
+struct CompactionSource<S> {
+	storage: S,
+	/// The epoch the replacement started. Top-level copies built in it or later name the replacement instead.
+	epoch: u64,
+}
+
+/// The `PendingCompaction` struct pairs an executed compaction size query with the completion token that tells when it
+/// is readable.
+pub(crate) struct PendingCompaction<Q, C> {
+	pub(crate) query: Q,
+	pub(crate) completion: C,
+}
+
+/// The `AccelerationStructureStore` struct holds a context's bottom-level and top-level acceleration structures by
+/// handle, together with the compaction epoch and replaced storage that older top-level copies may still reference.
+pub(crate) struct AccelerationStructureStore<B, T, S, P = (), C = ()> {
+	pub(crate) bottom_levels: Slots<B>,
+	pub(crate) top_levels: Slots<T>,
+	/// Counts the compactions that replaced a structure, which orders them against top-level builds.
+	pub(crate) epoch: u64,
+	compaction_sources: Vec<CompactionSource<S>>,
+	#[cfg_attr(target_os = "macos", allow(dead_code, reason = "Metal stores pending compactions separately for borrow splitting."))]
+	pub(crate) pending_compactions: Vec<P>,
+	#[cfg_attr(target_os = "macos", allow(dead_code, reason = "Metal stores compaction copies separately for borrow splitting."))]
+	pub(crate) ready_compactions: Vec<C>,
+}
+
+impl<B, T, S, P, C> Default for AccelerationStructureStore<B, T, S, P, C> {
+	fn default() -> Self {
+		Self {
+			bottom_levels: Slots::new(),
+			top_levels: Slots::new(),
+			epoch: 0,
+			compaction_sources: Vec::new(),
+			pending_compactions: Vec::new(),
+			ready_compactions: Vec::new(),
+		}
+	}
+}
+
+impl<B, T, S, P, C> AccelerationStructureStore<B, T, S, P, C> {
+	/// Returns the bottom-level structure `handle` names, or panics when it was destroyed.
+	pub(crate) fn bottom_level(&self, handle: BottomLevelAccelerationStructureHandle) -> &B {
+		self.bottom_levels
+			.get(handle.bits())
+			.unwrap_or_else(|| stale_handle("bottom-level"))
+	}
+
+	/// Returns the bottom-level structure `handle` names for a recording to change its build state, or panics when it
+	/// was destroyed.
+	pub(crate) fn bottom_level_mut(&mut self, handle: BottomLevelAccelerationStructureHandle) -> &mut B {
+		self.bottom_levels
+			.get_mut(handle.bits())
+			.unwrap_or_else(|| stale_handle("bottom-level"))
+	}
+
+	/// Returns the top-level structure `handle` names, or panics when it was destroyed.
+	pub(crate) fn top_level(&self, handle: TopLevelAccelerationStructureHandle) -> &T {
+		self.top_levels
+			.get(handle.bits())
+			.unwrap_or_else(|| stale_handle("top-level"))
+	}
+
+	/// Returns the top-level structure `handle` names for a recording to mark the frame that builds a copy, or panics
+	/// when it was destroyed.
+	#[cfg(not(target_os = "macos"))]
+	pub(crate) fn top_level_mut(&mut self, handle: TopLevelAccelerationStructureHandle) -> &mut T {
+		self.top_levels
+			.get_mut(handle.bits())
+			.unwrap_or_else(|| stale_handle("top-level"))
+	}
+
+	/// Advances the compaction epoch and records `storage` as replaced bottom-level storage to retain until every
+	/// top-level copy built before this epoch is built again.
+	pub(crate) fn record_compaction_source(&mut self, storage: S) {
+		self.epoch += 1;
+		self.compaction_sources.push(CompactionSource {
+			storage,
+			epoch: self.epoch,
+		});
+	}
+
+	/// Takes every replaced storage item no top-level copy names anymore, where `oldest_epoch` returns the oldest
+	/// executed build epoch of a top-level structure's copies.
+	pub(crate) fn take_released_compaction_sources<'a>(
+		&'a mut self,
+		oldest_epoch: impl Fn(&T) -> Option<u64>,
+	) -> impl Iterator<Item = S> + 'a {
+		let oldest = if self.compaction_sources.is_empty() {
+			0
+		} else {
+			self.top_levels
+				.values()
+				.filter_map(oldest_epoch)
+				.min()
+				.unwrap_or(u64::MAX)
+		};
+		self.compaction_sources
+			.extract_if(.., move |source| source.epoch <= oldest)
+			.map(|source| source.storage)
+	}
+
+	/// Drains all retained compaction sources, for teardown once the device is idle.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn drain_compaction_sources(&mut self) -> impl Iterator<Item = S> + '_ {
+		self.compaction_sources.drain(..).map(|source| source.storage)
+	}
 }
 
 /// Returns the bytes one index of `format` occupies: 2 for [`DataTypes::U16`], otherwise 4.
@@ -216,4 +399,45 @@ pub(crate) fn check_instance(backend: &str, instance: &Instance, bottom_level_bu
 		bottom_level_built,
 		"{backend} acceleration structure instance places a bottom-level structure that was never built. The most likely cause is that its build was not recorded before this top-level build. Record its build with build_bottom_level_acceleration_structures in this recording or an earlier one.",
 	);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn scratch_ranges_are_aligned_and_apart_until_the_arena_rewinds() {
+		let mut arena = ScratchArena::<()>::default();
+		assert_eq!(arena.allocate(16, 256), None);
+		assert_eq!(arena.grown_size(16, 256), SMALLEST_SCRATCH_BUFFER);
+		arena.replace(Some(()), 0x1000, 1024);
+		assert_eq!(arena.allocate(100, 256), Some(0x1000));
+		assert_eq!(arena.allocate(100, 256), Some(0x1100));
+		assert_eq!(arena.allocate(600, 256), None);
+		assert_eq!(arena.remaining(), 1024 - 0x164);
+		arena.reset();
+		assert_eq!(arena.allocate(600, 256), Some(0x1000));
+		assert_eq!(
+			arena.grown_size(4 * SMALLEST_SCRATCH_BUFFER, 256),
+			4 * SMALLEST_SCRATCH_BUFFER + 256
+		);
+	}
+
+	#[test]
+	fn compaction_sources_release_once_every_top_level_copy_passes_their_epoch() {
+		let mut store = AccelerationStructureStore::<(), Vec<Option<u64>>, u32>::default();
+		let tl = TopLevelAccelerationStructureHandle::from_bits(store.top_levels.insert(vec![Some(0), Some(0)]));
+		store.record_compaction_source(10);
+		assert_eq!(store.epoch, 1);
+		assert!(store.take_released_compaction_sources(|copies| copies.iter().flatten().copied().min()).next().is_none());
+
+		store.top_levels.get_mut(tl.bits()).unwrap()[0] = Some(1);
+		assert!(store.take_released_compaction_sources(|copies| copies.iter().flatten().copied().min()).next().is_none());
+
+		store.top_levels.get_mut(tl.bits()).unwrap()[1] = Some(1);
+		let released: Vec<_> = store
+			.take_released_compaction_sources(|copies| copies.iter().flatten().copied().min())
+			.collect();
+		assert_eq!(released, vec![10]);
+	}
 }

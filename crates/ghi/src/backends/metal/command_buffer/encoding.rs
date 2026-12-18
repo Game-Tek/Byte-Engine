@@ -15,18 +15,10 @@ impl CommandBufferRecording<'_> {
 			.sets
 			.iter()
 			.map(|set| {
-				self.bound_descriptor_sets
-					.iter()
-					.map(|(handle, _)| *handle)
-					.find(|handle| {
-						self.commit.descriptor_sets.resource(*handle).layout.identity() == set.layout.identity()
-					})
-					.unwrap_or_else(|| {
-						panic!(
-							"Missing descriptor set for layout `{}`. The most likely cause is that no set created from this layout was bound for the pipeline, or that a shader was built from another version of the layout.",
-							set.layout.name(),
-						)
-					})
+				crate::resources::shader::resolve_bound_set(&set.layout, &self.bound_descriptor_sets, |(handle, _)| {
+					self.commit.descriptor_sets.resource(handle).layout.identity()
+				})
+				.0
 			})
 			.collect()
 	}

@@ -8,22 +8,6 @@ impl crate::submission::command_buffer::RasterizationRenderPassMode for CommandB
 		self.record_pipeline_bind(vk::PipelineBindPoint::GRAPHICS, pipeline_handle)
 	}
 
-	#[allow(unreachable_code)]
-	fn bind_tile_pipeline(
-		&mut self,
-		_: graphics_hardware_interface::PipelineHandle,
-	) -> &mut (
-		impl crate::submission::command_buffer::BoundPipelineLayoutMode
-		+ crate::submission::command_buffer::RasterizationRenderPassMode
-	) {
-		crate::resources::pipelines::tile::unsupported("Vulkan");
-		self
-	}
-
-	fn dispatch_tile_threads(&mut self) {
-		crate::resources::pipelines::tile::unsupported("Vulkan");
-	}
-
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[crate::BufferDescriptor]) {
 		let handles = buffer_descriptors
 			.iter()
@@ -204,18 +188,6 @@ impl crate::submission::command_buffer::BoundPipelineLayoutMode for CommandBuffe
 }
 
 impl crate::submission::command_buffer::BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
-	fn draw_mesh(&mut self, mesh_handle: &graphics_hardware_interface::MeshHandle) {
-		let command_buffer = self.prepare_draw();
-		let mesh = &self.device.meshes[mesh_handle.index() as usize];
-		let index_data_offset = (mesh.vertex_count * mesh.vertex_size as u32).next_multiple_of(16) as u64;
-		unsafe {
-			self.device.cmd_bind_vertex_buffers(command_buffer, 0, &[mesh.buffer], &[0]);
-			self.device
-				.cmd_bind_index_buffer(command_buffer, mesh.buffer, index_data_offset, vk::IndexType::UINT16);
-			self.device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
-		}
-	}
-
 	fn dispatch_meshes(&mut self, x: u32, y: u32, z: u32) {
 		let command_buffer = self.prepare_draw();
 		unsafe {

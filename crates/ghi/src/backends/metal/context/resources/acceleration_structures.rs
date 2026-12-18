@@ -97,8 +97,8 @@ impl Context {
 				// A destroyed structure has nothing left to compact.
 				acceleration_structures
 					.bottom_levels
-					.get(pending.build.handle.bits())
-					.is_none() || synchronizers.resource_mut(pending.synchronizer).poll(queues)
+					.get(pending.query.handle.bits())
+					.is_none() || synchronizers.resource_mut(pending.completion).poll(queues)
 			})
 			.collect::<SmallVec<[_; 4]>>();
 		for pending in completed {
@@ -113,11 +113,11 @@ impl Context {
 	///
 	/// The copy runs in the next internal submission, which every later recording follows.
 	fn compact(&mut self, pending: PendingCompaction) {
-		let handle = pending.build.handle;
+		let handle = pending.query.handle;
 		let Some(bottom_level) = self.acceleration_structures.bottom_levels.get(handle.bits()) else {
 			return;
 		};
-		let size = pending.compacted_size();
+		let size = pending.query.compacted_size();
 		// A size of zero would mean the build wrote nothing, and a size that is not smaller saves nothing.
 		if size == 0 || size >= bottom_level.structure.size() {
 			return;

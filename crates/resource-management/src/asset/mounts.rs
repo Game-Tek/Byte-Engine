@@ -7,9 +7,10 @@ use std::{
 
 #[cfg(debug_assertions)]
 use super::storage_backend::WatchPath;
-use super::{AssetSource, AssetStorageBytes, AssetVersion, DynStorageBackend, FileStorageBackend, SourceError, StorageBackend};
+use super::{AssetSource, AssetStorageBytes, AssetVersion, FileStorageBackend, SourceError, StorageBackend};
 use crate::{
 	ResourceId,
+	r#async::BoxedFuture,
 	parameters::{Parameter, Parameters as _},
 	resource_id::is_mount_name,
 };
@@ -25,7 +26,7 @@ pub const APPLICATION_MOUNT: &str = "app";
 /// [`ResourceManager::install_assets`](crate::ResourceManager::install_assets) like any other source store. An ID
 /// without a mount name reads from the default store. See the [mounts reference](/docs/reference/assets#mounts).
 pub struct Mounts {
-	default: Box<dyn DynStorageBackend>,
+	default: Box<dyn StorageBackend>,
 	/// Few enough that a linear scan finds a mount faster than a map would.
 	mounts: Vec<Mount>,
 }
@@ -35,7 +36,7 @@ struct Mount {
 	name: String,
 	/// Whether a full bake and source listings include the mount's files.
 	discover: bool,
-	backend: Box<dyn DynStorageBackend>,
+	backend: Box<dyn StorageBackend>,
 }
 
 impl Mounts {
@@ -113,7 +114,7 @@ impl Mounts {
 
 	/// Returns the store `id` reads from and the ID within that store, or [`SourceError::Missing`] for a mount no one
 	/// defined.
-	fn route<'a>(&'a self, id: ResourceId<'a>) -> Result<(&'a dyn DynStorageBackend, ResourceId<'a>), SourceError> {
+	fn route<'a>(&'a self, id: ResourceId<'a>) -> Result<(&'a dyn StorageBackend, ResourceId<'a>), SourceError> {
 		let Some(name) = id.mount() else {
 			return Ok((self.default.as_ref(), id));
 		};
@@ -126,16 +127,18 @@ impl Mounts {
 }
 
 impl StorageBackend for Mounts {
-	async fn discover(&self) -> Result<Vec<AssetSource>, String> {
-		let mut sources = self.default.discover().await?;
-		for mount in self.mounts.iter().filter(|mount| mount.discover) {
-			// A discovered mount's files keep their mount name, so each ID still names one file.
-			sources.extend(mount.backend.discover().await?.into_iter().map(|source| {
-				let has_sidecar = source.has_sidecar();
-				AssetSource::new(format!("{}:{}", mount.name, source.id()), has_sidecar)
-			}));
-		}
-		Ok(sources)
+	fn discover(&self) -> BoxedFuture<'_, Result<Vec<AssetSource>, String>> {
+		Box::pin(async {
+			let mut sources = self.default.discover().await?;
+			for mount in self.mounts.iter().filter(|mount| mount.discover) {
+				// A discovered mount's files keep their mount name, so each ID still names one file.
+				sources.extend(mount.backend.discover().await?.into_iter().map(|source| {
+					let has_sidecar = source.has_sidecar();
+					AssetSource::new(format!("{}:{}", mount.name, source.id()), has_sidecar)
+				}));
+			}
+			Ok(sources)
+		})
 	}
 
 	#[cfg(debug_assertions)]
@@ -153,36 +156,44 @@ impl StorageBackend for Mounts {
 		self.default.directory_accessible(path)
 	}
 
-	async fn resolve<'a>(
+	fn resolve<'a>(
 		&'a self,
 		url: ResourceId<'a>,
 		allocator: &'a dyn Allocator,
-	) -> Result<AssetStorageBytes<'a>, SourceError> {
-		let (backend, id) = self.route(url)?;
-		backend.resolve(id, allocator).await
+	) -> BoxedFuture<'a, Result<AssetStorageBytes<'a>, SourceError>> {
+		Box::pin(async move {
+			let (backend, id) = self.route(url)?;
+			backend.resolve(id, allocator).await
+		})
 	}
 
-	async fn version<'a>(&'a self, url: ResourceId<'a>) -> Result<AssetVersion, SourceError> {
-		match self.route(url) {
-			Ok((backend, id)) => backend.version(id).await,
-			// A file in a mount no one defined is absent, so defining the mount later makes its readers stale.
-			Err(SourceError::Missing) => Ok(AssetVersion::missing()),
-			Err(error) => Err(error),
-		}
+	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, SourceError>> {
+		Box::pin(async move {
+			match self.route(url) {
+				Ok((backend, id)) => backend.version(id).await,
+				// A file in a mount no one defined is absent, so defining the mount later makes its readers stale.
+				Err(SourceError::Missing) => Ok(AssetVersion::missing()),
+				Err(error) => Err(error),
+			}
+		})
 	}
 
-	async fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> Result<u64, SourceError> {
-		let (backend, id) = self.route(url)?;
-		backend.content_hash(id).await
+	fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<u64, SourceError>> {
+		Box::pin(async move {
+			let (backend, id) = self.route(url)?;
+			backend.content_hash(id).await
+		})
 	}
 
-	async fn write<'a>(&'a self, id: &'a str, contents: &'a [u8]) -> Result<(), String> {
-		let (backend, routed) = self.route(ResourceId::new(id)).map_err(|_| {
-			format!(
-				"Source asset '{id}' could not be written. The most likely cause is that its mount isn't defined. Define it under `assets.mounts`, or write the asset under the asset directory."
-			)
-		})?;
-		backend.write(routed.as_str(), contents).await
+	fn write<'a>(&'a self, id: &'a str, contents: &'a [u8]) -> BoxedFuture<'a, Result<(), String>> {
+		Box::pin(async move {
+			let (backend, routed) = self.route(ResourceId::new(id)).map_err(|_| {
+				format!(
+					"Source asset '{id}' could not be written. The most likely cause is that its mount isn't defined. Define it under `assets.mounts`, or write the asset under the asset directory."
+				)
+			})?;
+			backend.write(routed.as_str(), contents).await
+		})
 	}
 }
 

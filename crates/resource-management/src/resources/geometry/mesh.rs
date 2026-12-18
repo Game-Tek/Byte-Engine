@@ -169,7 +169,7 @@ impl crate::StoredModel for MeshModel {
 	fn solve_stored<'de>(
 		gr: crate::SerializableResource,
 		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
+		storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Mesh>, SolveError>> {
 		crate::r#async::future(async move {
 			let MeshModel {

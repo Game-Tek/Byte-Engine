@@ -25,8 +25,8 @@ pub struct AssetManager {
 	pub(in crate::asset) interceptor: Option<Box<dyn BakeInterceptor>>,
 	/// The post-processes every stored resource of their class goes through, in installation order.
 	pub(in crate::asset) post_processes: Vec<Box<dyn DynPostProcess>>,
-	storage_backend: Box<dyn DynStorageBackend>,
-	pub(in crate::asset) resource_storage_backend: Box<dyn DynResourceStorageBackend>,
+	storage_backend: Box<dyn StorageBackend>,
+	pub(in crate::asset) resource_storage_backend: Box<dyn ResourceStorageBackend>,
 	/// The bake of each ID that runs now, which later requests for the ID wait on instead of baking it again.
 	in_flight_bakes: Mutex<HashMap<String, announcement::Announcement<Result<BakeOutcome, LoadMessages>>>>,
 	bake_memory_budget: Option<BakeMemoryBudget>,
@@ -187,8 +187,8 @@ impl AssetManager {
 
 	/// Creates an asset manager over stores another owner handed over, such as the ones [`Self::into_storage`] returns.
 	pub fn from_boxed(
-		storage_backend: Box<dyn DynStorageBackend>,
-		resource_storage_backend: Box<dyn DynResourceStorageBackend>,
+		storage_backend: Box<dyn StorageBackend>,
+		resource_storage_backend: Box<dyn ResourceStorageBackend>,
 	) -> AssetManager {
 		#[cfg(test)]
 		let worker_count = NonZeroUsize::new(2).unwrap();
@@ -235,12 +235,12 @@ impl AssetManager {
 	}
 
 	/// Gives back the source and resource stores, so another manager or reader takes them over.
-	pub fn into_storage(self) -> (Box<dyn DynStorageBackend>, Box<dyn DynResourceStorageBackend>) {
+	pub fn into_storage(self) -> (Box<dyn StorageBackend>, Box<dyn ResourceStorageBackend>) {
 		(self.storage_backend, self.resource_storage_backend)
 	}
 
 	/// Returns the store this manager bakes into, to read back what it baked, such as after a dry run.
-	pub fn resource_storage(&self) -> &dyn DynResourceStorageBackend {
+	pub fn resource_storage(&self) -> &dyn ResourceStorageBackend {
 		self.resource_storage_backend.as_ref()
 	}
 
@@ -1823,7 +1823,7 @@ enum InputCheck {
 /// [`ReadStorageBackend::read_provenance`](crate::resource::ReadStorageBackend::read_provenance), and the asset storage
 /// backend of the source directory it was baked from, such as a
 /// [`FileStorageBackend`](crate::asset::FileStorageBackend). The IDs keep the order of [`Provenance::inputs`].
-pub async fn stale_sources<'a>(provenance: &'a Provenance, storage_backend: &dyn DynStorageBackend) -> Vec<&'a str> {
+pub async fn stale_sources<'a>(provenance: &'a Provenance, storage_backend: &dyn StorageBackend) -> Vec<&'a str> {
 	use utils::r#async::StreamExt as _;
 
 	let checks = provenance
@@ -1843,7 +1843,7 @@ pub async fn stale_sources<'a>(provenance: &'a Provenance, storage_backend: &dyn
 /// Returns whether the source file `id` differs from the `recorded` version of it.
 ///
 /// The file's content is only read when its metadata changed and its size didn't.
-async fn source_changed(id: &str, recorded: &AssetVersion, storage_backend: &dyn DynStorageBackend) -> bool {
+async fn source_changed(id: &str, recorded: &AssetVersion, storage_backend: &dyn StorageBackend) -> bool {
 	let id = ResourceId::new(id);
 
 	let Ok(current) = storage_backend.version(id).await else {
@@ -1898,7 +1898,7 @@ use super::{
 use crate::{
 	Model, PostProcess, ProcessedAsset, ReferenceModel,
 	asset::{
-		self, DynStorageBackend, ResourceId,
+		self, ResourceId,
 		handler::{
 			DynAssetHandler, LoadErrors, PROGRAM_TRANSFORM_SETTING, SHADER_CODE_SETTING, SHADER_COMPILER_SETTING,
 			STORE_SETTING, program_generator_setting,
@@ -1911,6 +1911,6 @@ use crate::{
 	r#async::BoxedFuture,
 	online_docs_url,
 	processing::processors::image::ImageProcessor,
-	resource::{self, DynStorageBackend as DynResourceStorageBackend, StorageBackend as ResourceStorageBackend},
+	resource::{self, StorageBackend as ResourceStorageBackend},
 	shader::program::{PlatformShaderCompilerAdapter, ProgramGenerator, ProgramTransform, ShaderCompiler},
 };

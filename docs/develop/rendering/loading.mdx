@@ -207,6 +207,38 @@ draw readiness through the availability graph, and mesh detail residency stays
 shared across instances. The transition tests live in
 `rendering::pipelines::visibility::renderables`.
 
+## How draw ready queries are answered
+
+A [draw ready query](/docs/reference/rendering/visibility#draw-ready-queries) covers a
+run of handles, which can be tens of thousands long. `ReadyQueries` keeps one
+cursor for each query and moves it past every handle that's ready, so a frame
+stops at the first one that isn't, and a query looks at each handle once over
+its life. Nothing has to tell the query when a mesh, a material, or a texture
+arrives.
+
+- The query is read before the frame's new meshes. Its entities were created
+  first, so reading their meshes after it can't miss one.
+- `ResourceReadiness` also records which material and texture slots failed, so a
+  renderable that can never draw doesn't hold its query back.
+- A lane that fails to load a material or a texture requests
+  `VisibilityLoadRequest::Failed` with its slot, because only the lanes know the
+  slots. The load itself still fails as any other, so a later request tries
+  again.
+- Many materials share the uber, coverage, and displacement shaders. A loaded
+  material also counts as failed while one of them lacks it and isn't loading,
+  until a later bake of that shader holds it.
+
+A change here must keep these true:
+
+- A query is answered only in a frame that draws what it waited for, so whatever
+  the answer removes, such as a proxy, leaves no hole. Until the passes' own
+  pipelines compile, no sink records the scene, and no query is answered.
+- Every way a material or a texture can fail for good marks its slot. Otherwise,
+  one broken asset holds a query forever.
+
+The cursor is tested in `rendering::pipelines::visibility::ready_queries`, and
+failed slots in `rendering::pipelines::visibility::manager::readiness`.
+
 ## How unused meshes are released
 
 [Mesh residency](/docs/reference/rendering/visibility#mesh-residency) defines when a mesh

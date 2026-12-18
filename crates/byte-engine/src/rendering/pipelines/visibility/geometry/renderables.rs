@@ -90,6 +90,11 @@ impl Renderables {
 		primitives.push(slot);
 	}
 
+	/// Returns whether an instance still waits for its mesh. A handle without an instance doesn't.
+	pub(crate) fn is_waiting(&self, handle: Handle) -> bool {
+		matches!(self.instances.get(&handle), Some(RenderableState::Waiting { .. }))
+	}
+
 	/// Returns the primitive slots an instance currently owns, or none while it waits or after deletion.
 	pub(crate) fn primitives(&self, handle: Handle) -> &[StableVecHandle] {
 		match self.instances.get(&handle) {

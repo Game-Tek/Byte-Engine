@@ -7,6 +7,11 @@ impl PipelineManager for VisibilityPipelineManager {
 	/// Drains creation messages in dependency order: resources first so their loads start before any entity
 	/// needs them, then lights, meshes, and environments.
 	fn update(&mut self, transforms: &ShownTransforms) {
+		// Queries come first: the meshes one names were created before it, so once the query is read, reading the meshes
+		// below can't miss one, even while another thread creates them.
+		while let Some(message) = self.ready_query_listener.read() {
+			self.ready_queries.push(message.handle(), *message.data());
+		}
 		while let Some(message) = self.resource_listener.read() {
 			self.loader.request_resource(message.into_data());
 		}
@@ -541,6 +546,25 @@ impl PipelineManager for VisibilityPipelineManager {
 		self.recorded_sinks = recorded_sinks;
 		self.recorded_exposure = exposure;
 		self.recorded_indirect_diffuse = indirect_diffuse;
+		// No sink draws anything until the passes' own pipelines compiled, so nothing counts as drawn before that.
+		if !self.recorded_sinks.is_empty() {
+			let renderables = &self.scene.renderables;
+			let instances = &self.scene.scene_mesh_instances;
+			let readiness = &self.readiness;
+			self.ready_queries.answer(
+				|entity| {
+					!renderables.is_waiting(entity)
+						&& renderables
+							.primitives(entity)
+							.iter()
+							.filter_map(|&slot| instances.get(slot))
+							.all(|instance| readiness.is_renderable_settled(instance.materials))
+				},
+				|query| {
+					self.ready_answers.create(crate::rendering::DrawReady::new(query));
+				},
+			);
+		}
 		commands
 	}
 

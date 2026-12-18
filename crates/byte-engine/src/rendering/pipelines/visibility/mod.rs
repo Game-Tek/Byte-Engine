@@ -25,6 +25,7 @@ pub(crate) mod loader;
 pub(crate) mod manager;
 pub(crate) mod materials;
 pub(crate) mod ray_tracing;
+mod ready_queries;
 mod render_pass;
 pub(crate) mod scene;
 mod screen_queries;

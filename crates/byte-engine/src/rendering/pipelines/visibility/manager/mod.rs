@@ -52,7 +52,7 @@ use super::layout::{
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
-	MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
+	FailedSlot, MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
 	VisibilityLoaderClient, VisibilityLoaderEvent,
 };
 use super::materials::features::{
@@ -61,6 +61,7 @@ use super::materials::features::{
 };
 use super::materials::material_parameters::MaterialParameters;
 use super::ray_tracing::{HitShading, PROBE_SHADE_SHADER, SURFEL_SHADE_SHADER};
+use super::ready_queries::ReadyQueries;
 use super::render_pass::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings, CortaoTables,
 	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
@@ -487,6 +488,11 @@ impl PublishedArms {
 		self.loading = false;
 	}
 
+	/// Returns whether the shader lacks `arm` and isn't loading, so it won't hold it.
+	fn failed(&self, arm: Option<u32>) -> bool {
+		!self.loading && !self.holds(arm)
+	}
+
 	/// Returns whether the published shader holds `arm`: always for a material without one.
 	fn holds(&self, arm: Option<u32>) -> bool {
 		arm.is_none_or(|arm| self.keys.as_ref().is_some_and(|keys| keys.binary_search(&arm).is_ok()))
@@ -795,6 +801,11 @@ pub struct VisibilityPipelineManager {
 	screen_queries: ScreenQueries,
 	/// Where the answers to screen scene queries are created.
 	screen_query_hits: Factory<crate::rendering::ScreenSceneHit>,
+	/// The draw ready queries the world creates, which [`ReadyQueries`] keeps until their entities draw.
+	ready_query_listener: DefaultListener<CreateMessage<crate::rendering::DrawReadyQuery>>,
+	ready_queries: ReadyQueries,
+	/// Where the answers to draw ready queries are created.
+	ready_answers: Factory<crate::rendering::DrawReady>,
 	/// The lightmap the world names, and where each lit primitive lies in it once it loaded.
 	lightmaps: Lightmaps,
 	/// The page each slot of the scene set's `lightmaps` binds, so binding another page there deletes it.
@@ -1170,6 +1181,9 @@ impl VisibilityPipelineManager {
 			screen_query_listener: world.factory::<crate::rendering::ScreenSceneQuery>().listener(),
 			screen_queries: ScreenQueries::default(),
 			screen_query_hits: world.factory(),
+			ready_query_listener: world.factory::<crate::rendering::DrawReadyQuery>().listener(),
+			ready_queries: ReadyQueries::default(),
+			ready_answers: world.factory(),
 			lightmaps: Lightmaps::default(),
 			lightmap_pages: [None; MAX_LIGHTMAPS],
 			fog_listener: world.factory::<crate::rendering::ExponentialHeightFog>().listener(),

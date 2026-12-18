@@ -128,7 +128,7 @@ so a world can refine in as many steps as it needs.
 | Distance | The straight-line distance in world space from the camera of the first window to the nearest point of the placed bounds; zero inside them. |
 | Wanted | The level is wanted from the moment the distance is below `distance` until it's above 1.25 times `distance`. The gap keeps a camera that lingers at the edge from loading the level again and again. |
 | Loading | A wanted level is requested, then spawned under the segment's entity. The proxy keeps drawing meanwhile. |
-| Ready | A spawned level is ready once each of its meshes, and each proxy its own segments draw, is resident or failed to load. |
+| Ready | A spawned level is ready once every entity it spawned, and each proxy its own segments draw, is [ready to draw](/docs/reference/rendering/visibility#draw-ready-queries). |
 | Replacing | The proxy stops drawing when the level is ready. Until then both can draw, so the world never shows a hole. |
 | Leaving | When the level is no longer wanted, the proxy draws again. Once it's resident, the level's root is deleted, which deletes everything the level spawned. A level wanted again before that stays. |
 | Failure | A level that can't load or spawn logs an error, and the proxy keeps drawing. It's requested again the next time it becomes wanted. |

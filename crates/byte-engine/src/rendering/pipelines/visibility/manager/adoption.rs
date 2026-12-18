@@ -85,7 +85,7 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::CoverageShadersUnavailable { error } => {
 					self.coverage_arms.abandon();
-					instances_changed = true;
+					materials_changed = true;
 					error!("The coverage shaders of the masked passes are unavailable: {error}");
 				}
 				VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline } => {
@@ -96,7 +96,7 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::DisplacementShaderUnavailable { error } => {
 					self.displacement_arms.abandon();
-					instances_changed = true;
+					materials_changed = true;
 					error!("The displacement shader is unavailable: {error}");
 				}
 				VisibilityLoaderEvent::LightingShaderReady {
@@ -111,6 +111,7 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::UberShaderUnavailable { variant, error } => {
 					self.uber_shaders_loading[variant.index()] = false;
+					materials_changed = true;
 					error!(
 						"The uber material evaluation shader {} is unavailable: {error}",
 						variant.shader()
@@ -119,6 +120,7 @@ impl VisibilityPipelineManager {
 				VisibilityLoaderEvent::MaterialUnavailable { index } => {
 					materials_changed |= self.readiness.set_material_drawable(index, false);
 				}
+				VisibilityLoaderEvent::SlotFailed(slot) => self.readiness.set_failed(slot),
 				VisibilityLoaderEvent::TextureReady(texture) => materials_changed |= self.adopt_texture(frame, texture),
 				VisibilityLoaderEvent::LightmapReady(lightmap) => {
 					let slots = self
@@ -186,6 +188,7 @@ impl VisibilityPipelineManager {
 		// Every replacement is in its slot now, so nothing binds the images it replaced.
 		self.loader.delete_replaced_images(frame);
 		if materials_changed {
+			self.fail_undrawable_materials();
 			self.rebuild_material_lists();
 		}
 		if instances_changed || materials_changed {
@@ -406,6 +409,27 @@ impl VisibilityPipelineManager {
 			let (coverage_arm, displacement) = (material.coverage_arm, material.displacement);
 			let drawable = self.drawable(evaluation, alpha_mode, coverage_arm, displacement, &name);
 			self.readiness.set_material_drawable(index, drawable);
+		}
+	}
+
+	/// Marks every loaded material as failed when a shader it needs lacks its arm and isn't on its way, so nothing waits
+	/// for a material no later shader will draw.
+	fn fail_undrawable_materials(&mut self) {
+		for material in self.loaded_materials.iter().flatten() {
+			let displacement = material.displacement.map(|displacement| displacement.arm);
+			let evaluation_failed = match material.evaluation {
+				MaterialEvaluator::Pipeline(_) => false,
+				MaterialEvaluator::Arm(key) => {
+					let variant = UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend));
+					!self.uber_shaders_loading[variant.index()] && !self.covers(material.evaluation, material.alpha_mode)
+				}
+			};
+			if evaluation_failed
+				|| self.coverage_arms.failed(material.coverage_arm)
+				|| self.displacement_arms.failed(displacement)
+			{
+				self.readiness.set_failed(FailedSlot::Material(material.index));
+			}
 		}
 	}
 

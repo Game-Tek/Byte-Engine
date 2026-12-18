@@ -656,6 +656,8 @@ fn placer_names_the_instance_that_spawned_a_prefab_entity() {
 	// The level's own entities come first, then the soldier's two under the post.
 	let placers = (0..6).map(|entity| loaded.placer(entity)).collect::<Vec<_>>();
 	assert_eq!(placers, [Some(0), Some(1), Some(2), Some(1), Some(1), None]);
+	// The root takes a handle of its own.
+	assert_eq!(loaded.handle_count(), Some(1 + 5));
 }
 
 #[test]

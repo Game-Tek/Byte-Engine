@@ -184,6 +184,28 @@ pipeline answers it by creating a `ScreenSceneHit` in the world.
 
 The reads record no stage metric.
 
+## Draw ready queries
+
+A draw ready query asks when a run of entities can draw, such as everything a
+level spawned. The application creates a `DrawReadyQuery` in the world, and the
+visibility pipeline answers it by creating a `DrawReady` in the world.
+
+| Field | Definition |
+| --- | --- |
+| `DrawReadyQuery::first` | The handle of the first entity of the run. |
+| `DrawReadyQuery::count` | How many consecutive handles the run holds. |
+| `DrawReady::query` | The handle the query was created with. |
+
+| Rule | Value |
+| --- | --- |
+| Ready renderable | A renderable mesh is ready once its mesh is resident and every material it draws with is ready: loaded, with its shaders compiled and its textures resident. Coarse detail levels and coarse texture mips are enough. |
+| Failed renderable | A renderable mesh also counts as ready once its mesh, one of its materials, or one of their textures failed to load, or a shader that one of its materials needs failed to compile. It never draws, so waiting for it would wait for good. |
+| Other entities | Every other entity is ready at once, such as a light, a [terrain](#terrains), a deleted entity, or one with no components. |
+| Order | Create the query after the entities it names. An entity created later may not be waited for. |
+| Answer | Every query gets exactly one answer, in the first frame that draws all of its ready renderables. Once a renderable counted as ready, the query doesn't look at it again. |
+| Frames without a scene | A frame that draws no scene answers nothing, such as one without a window, or one at startup while the pipeline's own shaders compile. |
+| Pipelines | Only the visibility pipeline answers queries. |
+
 ## Stages and targets
 
 Each sink records these stages in order, and each reports a `stage.<name>`

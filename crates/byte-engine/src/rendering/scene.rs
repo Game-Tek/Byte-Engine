@@ -4,6 +4,7 @@
 
 pub mod adoption;
 pub(super) mod pose;
+pub mod ready_query;
 pub mod renderable;
 pub mod shown_transforms;
 /// The `SceneId` struct names one scene to the renderer, so scene pipelines, lights, fog, and render images know

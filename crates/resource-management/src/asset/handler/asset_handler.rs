@@ -254,6 +254,31 @@ impl asset::StorageBackend for TrackingStorageBackend<'_> {
 	}
 }
 
+/// The `SourceReader` struct lets blocking code on a bake's own thread read source assets through the bake, so each
+/// read is recorded as an input of the resource.
+///
+/// [`BakeContext::with_source_thread`] hands one to the work it runs. Read with [`Self::read`].
+pub struct SourceReader {
+	requests: flume::Sender<SourceRequest>,
+}
+
+/// The `SourceRequest` struct carries one read from a [`SourceReader`] to the bake that answers it.
+struct SourceRequest {
+	id: String,
+	reply: flume::Sender<Result<Vec<u8>, LoadErrors>>,
+}
+
+impl SourceReader {
+	/// Returns the bytes of the source asset `id`, blocking until the bake has read them.
+	pub fn read(&self, id: &str) -> Result<Vec<u8>, LoadErrors> {
+		let (reply, response) = flume::bounded(1);
+		self.requests
+			.send(SourceRequest { id: id.to_string(), reply })
+			.map_err(|_| LoadErrors::AssetCouldNotBeRead)?;
+		response.recv().map_err(|_| LoadErrors::AssetCouldNotBeRead)?
+	}
+}
+
 /// The `BakeContext` struct provides format handlers with the shared facilities used during one asset bake.
 #[derive(Clone, Copy)]
 pub struct BakeContext<'a> {
@@ -553,6 +578,54 @@ impl<'a> BakeContext<'a> {
 		resource::resource_manager::serve(&storage, None, &received, None).await;
 		let result = finished.await;
 		// The thread sent its result as its last step, so joining it doesn't wait for more work.
+		let joined = thread.join();
+
+		match (result, joined) {
+			(Ok(result), Ok(())) => Ok(result),
+			_ => {
+				self.error(format_args!(
+					"The bake's thread '{name}' stopped unexpectedly. The most likely cause is a panic, which the log above names."
+				));
+				Err(LoadErrors::FailedToProcess)
+			}
+		}
+	}
+
+	/// Runs `work` on a thread of its own with a [`SourceReader`] that reads source assets through this bake, and
+	/// returns what it returns, for a parser that reads the files a source names as it goes and can't wait on a future,
+	/// like a USD stage composing its layers.
+	///
+	/// While the thread runs, this bake answers the reader's requests with [`Self::resolve`], so every source it reads
+	/// is recorded as an input. The bake waits for the thread to end, so nothing it started outlives it.
+	pub async fn with_source_thread<R: Send + 'static>(
+		&self,
+		name: &str,
+		work: impl FnOnce(SourceReader) -> R + Send + 'static,
+	) -> Result<R, LoadErrors> {
+		let (requests, received) = flume::unbounded::<SourceRequest>();
+		let (result, finished) = utils::r#async::oneshot::channel();
+		let thread = std::thread::Builder::new()
+			.name(name.into())
+			.spawn(move || {
+				let _ = result.send(work(SourceReader { requests }));
+			})
+			.map_err(|error| {
+				self.error(format_args!(
+					"The bake couldn't start its thread '{name}'. The most likely cause is that the system ran out of threads: {error}"
+				));
+				LoadErrors::FailedToProcess
+			})?;
+
+		// The thread drops its reader before it sends its result, which ends the requests.
+		while let Ok(request) = received.recv_async().await {
+			let bytes = self
+				.resolve(ResourceId::new(&request.id))
+				.await
+				.map(|bytes| bytes.as_ref().to_vec());
+			// A reader that stopped waiting has nothing left to answer.
+			let _ = request.reply.send(bytes);
+		}
+		let result = finished.await;
 		let joined = thread.join();
 
 		match (result, joined) {

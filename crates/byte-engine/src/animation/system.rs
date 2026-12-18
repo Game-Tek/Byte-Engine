@@ -1142,6 +1142,7 @@ mod tests {
 		assert!(rig.step().is_empty());
 	}
 
+	#[cfg(feature = "headed")]
 	#[test]
 	fn a_sequenced_clip_poses_the_animator_at_the_senders_time_over_its_graph_until_released() {
 		// The graph stands still; the sequenced clip moves the root two units along x per second.

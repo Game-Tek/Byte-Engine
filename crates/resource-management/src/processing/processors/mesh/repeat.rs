@@ -29,6 +29,13 @@ pub struct Placement {
 }
 
 impl Placement {
+	/// Leaves a mesh where its own space puts it.
+	pub const IDENTITY: Self = Self {
+		position: [0.0; 3],
+		orientation: Orientation::identity(),
+		scale: [1.0; 3],
+	};
+
 	/// Returns the smallest box around the eight corners of `bounds` once placed.
 	pub fn bounds(&self, bounds: &AABB<ModelSpace>) -> AABB<ModelSpace> {
 		let corners = [bounds.min().to_array(), bounds.max().to_array()];
@@ -82,7 +89,7 @@ impl Placement {
 pub struct BakedPrimitive {
 	/// Index of the primitive's material in [`Mesh::materials`].
 	pub(super) material: u32,
-	/// Radius of the primitive's bounding sphere, which a copy's caster radius scales.
+	/// Radius of the largest thing the primitive draws, which a copy's caster radius scales.
 	pub(super) radius: f32,
 	pub(super) positions: Vec<[f32; 3]>,
 	pub(super) normals: Option<Vec<[f32; 3]>>,
@@ -186,7 +193,7 @@ impl BakedPrimitive {
 		}
 		Ok(Self {
 			material: primitive.material,
-			radius: primitive.bounding_sphere[3],
+			radius: primitive.caster_radius.unwrap_or(primitive.bounding_sphere[3]),
 			positions,
 			normals: group::<3>(vertices(VertexSemantics::Normal)?, count)?,
 			tangents: group::<4>(vertices(VertexSemantics::Tangent)?, count)?,
@@ -584,7 +591,8 @@ mod tests {
 			let corners: Vec<_> = self.positions()?.map(|position| position.unwrap()).collect();
 			Ok(Some((0..corners.len()).map(move |corner| {
 				let triangle = &corners[corner / 3 * 3..][..3];
-				let normal = (triangle[1] - triangle[0]).cross(triangle[2] - triangle[0]);
+				// The processor takes triangles whose edges' cross product points into the surface.
+				let normal = (triangle[2] - triangle[0]).cross(triangle[1] - triangle[0]);
 				Ok(normal.normalized().unwrap().into_vector())
 			})))
 		}
@@ -623,5 +631,49 @@ mod tests {
 			"{:?}",
 			facing(&proxy)
 		);
+	}
+
+	#[test]
+	fn a_reduced_surface_is_shaded_as_the_triangles_it_has_left() {
+		let (dome, payload) = bake(|session| session.push_primitive(&Faceted).unwrap());
+		let source = BakedPrimitive::read(&dome, &dome.primitives[0], &payload, 0).unwrap();
+		let mut geometry = super::super::ProxyGeometry::default();
+		for x in 0..3 {
+			let position = [x as f32, 0.0, 0.0];
+			geometry.place(
+				0,
+				&source,
+				&Placement {
+					position,
+					..Placement::IDENTITY
+				},
+			);
+		}
+		let placed = geometry.triangle_count();
+		geometry.simplify(0.02);
+		geometry.join(0.1);
+		assert!(
+			(1..placed / 4).contains(&geometry.triangle_count()),
+			"{}",
+			geometry.triangle_count()
+		);
+
+		let (proxy, payload) = finish(geometry.into_session(MeshSettings::default()).unwrap());
+		let proxy = BakedPrimitive::read(&proxy, &proxy.primitives[0], &payload, 0).unwrap();
+		let normals = proxy.normals.as_ref().unwrap();
+		let outward = facing(&source)[0].signum();
+		for triangle in &proxy.triangles {
+			let [a, b, c] = triangle.map(|vertex| {
+				let [x, y, z] = proxy.positions[vertex as usize];
+				Point::<ModelSpace>::new(x, y, z)
+			});
+			let face = (b - a).cross(c - a);
+			for &corner in triangle {
+				let [x, y, z] = normals[corner as usize];
+				let cosine = Vector::new(x, y, z).dot(face) / face.length() * outward;
+				// Only triangles within 45 degrees add to a corner's normal, so it never leans further than that.
+				assert!(cosine > 0.7, "{cosine}");
+			}
+		}
 	}
 }

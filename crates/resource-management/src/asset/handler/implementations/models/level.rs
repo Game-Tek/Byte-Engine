@@ -356,6 +356,22 @@ pub(super) fn static_placement(entity: &EntitySource) -> Option<(&str, Placement
 	(source == "resource" && marker == RESOURCE_REFERENCE).then_some((resource.as_str(), placement(transform)?))
 }
 
+/// Returns the mesh resource that `entity` draws from afar, when the entity is a segment.
+pub(super) fn segment_proxy(entity: &EntitySource) -> Option<&str> {
+	let field = |Object(fields): &'_ Object, name: &str| fields.iter().position(|(key, _)| key == name);
+	let components = &entity.components;
+	let Value::Object(segment) = &components.0[field(components, "segment")?].1 else {
+		return None;
+	};
+	let Value::Object(proxy) = &segment.0[field(segment, "proxy")?].1 else {
+		return None;
+	};
+	let Value::String(resource) = &proxy.0[field(proxy, RESOURCE_REFERENCE)?].1 else {
+		return None;
+	};
+	Some(resource)
+}
+
 /// Reads the components of each entity of a stored level back, in spawn order, without its ids, parents, or instances.
 ///
 /// Returns `None` when `payload` doesn't hold what `level` describes.
@@ -977,7 +993,7 @@ pub(in super::super) fn write_plain_value(writer: &mut TokenWriter, value: &Valu
 const ENTITY_REFERENCE: &str = "$entity";
 
 /// The field that turns an object into a reference to a resource, which the level links.
-const RESOURCE_REFERENCE: &str = "$resource";
+pub(super) const RESOURCE_REFERENCE: &str = "$resource";
 
 /// The optional field of a resource reference that keeps baking the level from starting the resource's bake.
 const ON_REQUEST: &str = "on_request";

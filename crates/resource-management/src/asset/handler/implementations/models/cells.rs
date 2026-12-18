@@ -15,7 +15,9 @@ use super::super::{
 	ResourceId, commit_mesh,
 	handler::{BakeContext, LoadErrors},
 };
-use super::level::{EntitySource, LaidOut, Object, Value, lay_out, static_placement, stored_components};
+use super::level::{
+	EntitySource, LaidOut, Object, RESOURCE_REFERENCE, Value, lay_out, segment_proxy, static_placement, stored_components,
+};
 use crate::{
 	ProcessedAsset, ReferenceModel,
 	asset::BEADType,
@@ -31,7 +33,7 @@ use crate::{
 	},
 };
 
-/// The fragment prefixes of a cell's level and of its proxy, each followed by `<column>/<row>`.
+/// The fragment prefixes of a cell's level and of its proxy, each followed by `<step>/<column>/<row>`.
 const CELLS_FRAGMENT_PREFIX: &str = "cells/";
 const PROXIES_FRAGMENT_PREFIX: &str = "proxies/";
 
@@ -44,6 +46,12 @@ const REDUCTION_SHARE: f32 = 0.25;
 /// How much a proxy's error grows each time the proxy doesn't fit its budget. A larger step takes fewer tries, but
 /// leaves more of the budget unused.
 const ERROR_STEP: f32 = std::f32::consts::SQRT_2;
+
+/// The most steps a level is cut in, each with cells twice as long as the last.
+const MAX_STEPS: u32 = 16;
+/// How many cells and placements too long for one a level may be left with after its last step. A grid's cells never
+/// merge across its axes, so as many as four can remain however long they get.
+const LAST_STEP_REMAINDER: usize = 4;
 
 /// How many meshes a bake that reads many of them asks for at once.
 const MESH_CONCURRENCY: usize = 8;
@@ -79,6 +87,17 @@ struct ProxyManifest {
 }
 
 impl CellSettings {
+	/// Returns the settings of the cells of `step`, whose every length doubles with each step.
+	fn at_step(self, step: u32) -> Self {
+		let scale = (step as f32).exp2();
+		Self {
+			size: self.size * scale,
+			distance: self.distance * scale,
+			error: self.error * scale,
+			triangles: self.triangles,
+		}
+	}
+
 	/// Reads the `cells` object of a level's sidecar, or `None` without one. The error completes a sentence about the
 	/// settings.
 	fn read(sidecar: Option<&BEADType>) -> Result<Option<Self>, String> {
@@ -93,7 +112,7 @@ impl CellSettings {
 				.ok_or_else(|| format!("`cells.{name}` is {value}, but it must be a length above zero"))
 		};
 		let size = length(size, "size")?;
-		let distance = length(distance.unwrap_or(size), "distance")?;
+		let distance = length(distance.unwrap_or(size * 4.0), "distance")?;
 		let error = length(proxy.error.unwrap_or(distance / 1000.0), "proxy.error")?;
 		let triangles = proxy.triangles.unwrap_or(50_000);
 		if !(1_000..=1_000_000).contains(&triangles) {
@@ -129,54 +148,88 @@ pub(super) async fn cell_settings(
 	})
 }
 
-/// The `Cell` struct is one square of the grid with the placements it holds.
+/// The `Cell` struct is one square of a step's grid with what it holds.
 #[derive(Debug, PartialEq)]
 struct Cell {
 	column: i32,
 	row: i32,
-	/// The smallest box around the placements' boxes.
+	/// The smallest box around the boxes of everything it holds.
 	bounds: AABB<ModelSpace>,
 	/// The position of each placement among the level's entities, ascending.
 	placements: Vec<usize>,
+	/// The position of each cell it's the parent of among the cells of the step before, ascending.
+	children: Vec<usize>,
 }
 
-/// Sorts the entities of a level into cells `size` long by their `boxes`, where `None` marks an entity that isn't a
-/// placement with known bounds.
-///
-/// Returns the positions of the entities the level keeps, then the cells by row and column. A placement longer than a
-/// cell stays in the level, since no one cell can tell when it's near.
-fn sort_into_cells(boxes: &[Option<AABB<ModelSpace>>], size: f32) -> (Vec<usize>, Vec<Cell>) {
-	let mut kept = Vec::new();
-	let mut cells = BTreeMap::<(i32, i32), Cell>::new();
-	for (index, placed) in boxes.iter().enumerate() {
-		let Some(bounds) = placed.filter(|bounds| {
-			let extent = bounds.max() - bounds.min();
-			extent.x() <= size && extent.z() <= size
-		}) else {
-			kept.push(index);
-			continue;
-		};
-		let center = bounds.center();
-		let square = |coordinate: f32| (f64::from(coordinate) / f64::from(size)).floor() as i32;
-		let (column, row) = (square(center.x()), square(center.z()));
-		cells
-			.entry((row, column))
-			.and_modify(|cell| {
-				cell.bounds = cell.bounds.union(&bounds);
-				cell.placements.push(index);
-			})
-			.or_insert_with(|| Cell {
-				column,
-				row,
-				bounds,
-				placements: vec![index],
-			});
+/// The `Step` struct gathers the cells of one step by row and column.
+#[derive(Default)]
+struct Step(BTreeMap<(i32, i32), Cell>);
+
+impl Step {
+	/// Returns the cell at `column` and `row`, grown to hold something with `bounds`.
+	fn grow(&mut self, column: i32, row: i32, bounds: &AABB<ModelSpace>) -> &mut Cell {
+		let cell = self.0.entry((row, column)).or_insert_with(|| Cell {
+			column,
+			row,
+			bounds: *bounds,
+			placements: Vec::new(),
+			children: Vec::new(),
+		});
+		cell.bounds = cell.bounds.union(bounds);
+		cell
 	}
-	(kept, cells.into_values().collect())
+}
+
+/// Sorts the entities of a level into steps of cells by their `boxes`, where `None` marks an entity that isn't a
+/// placement with known bounds. The cells of the first step are `size` long.
+///
+/// Returns the positions of the entities the level keeps, then the cells of each step by row and column. The level
+/// holds the cells of the last step, and every other cell belongs to its parent in the next one.
+fn sort_into_cells(boxes: &[Option<AABB<ModelSpace>>], size: f32) -> (Vec<usize>, Vec<Vec<Cell>>) {
+	let mut long: Vec<_> = boxes
+		.iter()
+		.enumerate()
+		.filter_map(|(index, placed)| Some((index, (*placed)?)))
+		.collect();
+	let mut steps = Vec::<Vec<Cell>>::new();
+	for step in 0..MAX_STEPS {
+		let size = size * (step as f32).exp2();
+		let mut cells = Step::default();
+		// A shift rounds down, so it finds the parent on both sides of the axes.
+		for (index, child) in steps.last().into_iter().flatten().enumerate() {
+			cells
+				.grow(child.column >> 1, child.row >> 1, &child.bounds)
+				.children
+				.push(index);
+		}
+		// A placement longer than a cell waits for longer cells, since no one cell here can tell when it's near.
+		long.retain(|(index, bounds)| {
+			let extent = bounds.max() - bounds.min();
+			let fits = extent.x() <= size && extent.z() <= size;
+			if fits {
+				let center = bounds.center();
+				let square = |coordinate: f32| (f64::from(coordinate) / f64::from(size)).floor() as i32;
+				cells
+					.grow(square(center.x()), square(center.z()), bounds)
+					.placements
+					.push(*index);
+			}
+			!fits
+		});
+		steps.push(cells.0.into_values().collect());
+		if steps[step as usize].len() + long.len() <= LAST_STEP_REMAINDER {
+			break;
+		}
+	}
+	let mut long = long.into_iter().map(|(index, _)| index).peekable();
+	let kept = (0..boxes.len())
+		.filter(|index| long.next_if_eq(index).is_some() || boxes[*index].is_none())
+		.collect();
+	(kept, steps)
 }
 
 /// Cuts the level `level` as `settings` ask: stores a level for each cell and returns the entities `level` itself
-/// holds, which are the ones it keeps and a segment for each cell.
+/// holds, which are the ones it keeps and a segment for each cell of the last step.
 ///
 /// `boxes` has the box of each placement and `None` for every other entity, and `entity` returns the entity at a
 /// position, which it's asked for once. So an importer makes the entities of a cell when the cell is stored, instead
@@ -188,35 +241,48 @@ pub(super) async fn cut(
 	boxes: &[Option<AABB<ModelSpace>>],
 	mut entity: impl FnMut(usize) -> EntitySource,
 ) -> Result<Vec<EntitySource>, LoadErrors> {
-	let (kept, cells) = sort_into_cells(boxes, settings.size);
+	let (kept, steps) = sort_into_cells(boxes, settings.size);
 	log::info!(
-		"Level '{}' keeps {} entities and is cut into {} cells.",
+		"Level '{}' keeps {} entities and is cut into {:?} cells, from the smallest to the largest.",
 		level.as_ref(),
 		kept.len(),
-		cells.len()
+		steps.iter().map(Vec::len).collect::<Vec<_>>()
 	);
-	let mut entities: Vec<_> = kept.into_iter().map(&mut entity).collect();
-	for cell in &cells {
-		let id = cell_id(level.as_ref(), CELLS_FRAGMENT_PREFIX, cell.column, cell.row);
-		let placements: Vec<_> = cell.placements.iter().map(|&index| entity(index)).collect();
-		let LaidOut { level, payload, .. } = lay_out(&placements, None).map_err(|cause| {
-			context.error(format_args!("Cell '{id}' couldn't be laid out as a level. {cause}"));
-			LoadErrors::FailedToProcess
-		})?;
-		context
-			.store_owned(ProcessedAsset::new(ResourceId::new(&id), level), payload)
-			.await?;
+	// The segments of the step before, which the cells of this one hold.
+	let mut segments = Vec::<Option<EntitySource>>::new();
+	for (step, cells) in steps.iter().enumerate() {
+		let step = step as u32;
+		for cell in cells {
+			let id = cell_id(level.as_ref(), CELLS_FRAGMENT_PREFIX, step, cell.column, cell.row);
+			let placements = cell.placements.iter().map(|&index| entity(index));
+			let children = cell
+				.children
+				.iter()
+				.map(|&index| segments[index].take().expect("a cell has one parent"));
+			let entities: Vec<_> = placements.chain(children).collect();
+			let LaidOut { level, payload, .. } = lay_out(&entities, None).map_err(|cause| {
+				context.error(format_args!("Cell '{id}' couldn't be laid out as a level. {cause}"));
+				LoadErrors::FailedToProcess
+			})?;
+			context
+				.store_owned(ProcessedAsset::new(ResourceId::new(&id), level), payload)
+				.await?;
+		}
+		let settings = settings.at_step(step);
+		segments = cells
+			.iter()
+			.map(|cell| Some(segment(level.as_ref(), settings, step, cell)))
+			.collect();
 	}
-	entities.extend(cells.iter().map(|cell| segment(level.as_ref(), settings, cell)));
-	Ok(entities)
+	Ok(kept.into_iter().map(entity).chain(segments.into_iter().flatten()).collect())
 }
 
-/// Returns the entity that draws `cell`'s proxy from afar and spawns its level up close.
-fn segment(level: &str, settings: CellSettings, cell: &Cell) -> EntitySource {
+/// Returns the entity that draws the proxy of `cell`, one of `step`, from afar and spawns its level up close.
+fn segment(level: &str, settings: CellSettings, step: u32, cell: &Cell) -> EntitySource {
 	let corner = |corner: [f32; 3]| Value::Sequence(corner.map(|value| Value::Float(f64::from(value))).into());
 	let reference = |prefix| {
-		let id = cell_id(level, prefix, cell.column, cell.row);
-		("$resource".to_string(), Value::String(id))
+		let id = cell_id(level, prefix, step, cell.column, cell.row);
+		(RESOURCE_REFERENCE.to_string(), Value::String(id))
 	};
 	let segment = Object::new(vec![
 		(
@@ -242,9 +308,9 @@ fn segment(level: &str, settings: CellSettings, cell: &Cell) -> EntitySource {
 	EntitySource::with_components(Object::new(vec![("segment".into(), Value::Object(segment))]))
 }
 
-/// Returns the ID of the resource `prefix` names of the cell at `column` and `row` of the level `level`.
-fn cell_id(level: &str, prefix: &str, column: i32, row: i32) -> String {
-	format!("{level}#{prefix}{column}/{row}")
+/// Returns the ID of the resource `prefix` names of the cell of `step` at `column` and `row` of the level `level`.
+fn cell_id(level: &str, prefix: &str, step: u32, column: i32, row: i32) -> String {
+	format!("{level}#{prefix}{step}/{column}/{row}")
 }
 
 /// Returns the box of each of `entities` that is a placement a cell can hold, after baking the meshes they place.
@@ -312,20 +378,45 @@ pub(super) async fn bake_cell_resource(context: BakeContext<'_>, id: ResourceId<
 		LoadErrors::AssetCouldNotBeLoaded
 	};
 	let fragment = id.get_fragment().ok_or_else(unknown)?;
-	let proxy = fragment.as_ref().strip_prefix(PROXIES_FRAGMENT_PREFIX);
-	if let Some(cell) = proxy {
+	let (prefix, [step, column, row]) = [CELLS_FRAGMENT_PREFIX, PROXIES_FRAGMENT_PREFIX]
+		.into_iter()
+		.find_map(|prefix| Some((prefix, parse_cell(fragment.as_ref().strip_prefix(prefix)?)?)))
+		.ok_or_else(unknown)?;
+	let cell = |step: i32, column, row| cell_id(level.as_ref(), CELLS_FRAGMENT_PREFIX, step as u32, column, row);
+	if prefix == PROXIES_FRAGMENT_PREFIX {
 		let settings = cell_settings(&context, level).await?.ok_or_else(unknown)?;
-		let cell = format!("{}#{CELLS_FRAGMENT_PREFIX}{cell}", level.as_ref());
-		return bake_proxy(context, id, &cell, settings).await;
+		return bake_proxy(context, id, &cell(step, column, row), settings.at_step(step as u32)).await;
 	}
-	// Baking the level stores every cell, so this bake only answers with what that one stored. The level names its
-	// cells, which tells a cell it stored from one an earlier cut left behind.
+	// Baking the level stores every cell, so this bake only answers with what that one stored. Each cell is named by
+	// the level of its parent, and one of the last step by the level itself, which tells a cell it stored from one an
+	// earlier cut left behind.
 	let baked = context.bake_dependency::<Level>(level.as_ref()).await?;
 	let baked: Level = crate::from_slice(&baked.resource).map_err(|_| LoadErrors::FailedToProcess)?;
-	if !baked.on_request.iter().any(|link| link.id().as_str() == id.as_ref()) {
-		return Err(unknown());
+	let names = |level: &Level, id: &str| level.on_request.iter().any(|link| link.id().as_str() == id);
+	let (mut named, mut column, mut row) = (id.as_ref().to_string(), column, row);
+	for step in step + 1..=MAX_STEPS as i32 {
+		if names(&baked, &named) {
+			return context.reusable_resource(id).await.map(drop).ok_or_else(unknown);
+		}
+		(column, row) = (column >> 1, row >> 1);
+		let parent = cell(step, column, row);
+		let holder = context.request::<Level>(&parent).await.map_err(|_| unknown())?;
+		if !names(holder.resource(), &named) {
+			break;
+		}
+		named = parent;
 	}
-	context.reusable_resource(id).await.map(drop).ok_or_else(unknown)
+	Err(unknown())
+}
+
+/// Reads the step, column, and row of `<step>/<column>/<row>`, or `None` for anything [`cell_id`] doesn't write, so
+/// that each cell has one ID.
+fn parse_cell(cell: &str) -> Option<[i32; 3]> {
+	let mut numbers = cell
+		.split('/')
+		.map(|number| number.parse::<i32>().ok().filter(|read| read.to_string() == number));
+	let read = [numbers.next()??, numbers.next()??, numbers.next()??];
+	(numbers.next().is_none() && (0..MAX_STEPS as i32).contains(&read[0])).then_some(read)
 }
 
 /// The `PlacedMesh` struct is one mesh a cell places, with where it's placed.
@@ -414,6 +505,9 @@ async fn bake_proxy(
 }
 
 /// Returns the meshes the level `cell` places, in the order it first places them, without their diagonals.
+///
+/// The proxy of each segment it holds counts as a mesh placed where it was made, which is how a proxy is made from those
+/// of smaller cells instead of from everything they hold.
 async fn placed_meshes(context: &BakeContext<'_>, cell: &str) -> Result<Vec<PlacedMesh>, LoadErrors> {
 	context.bake_dependency::<Level>(cell).await?;
 	let mut level = context.request::<Level>(cell).await?;
@@ -426,7 +520,8 @@ async fn placed_meshes(context: &BakeContext<'_>, cell: &str) -> Result<Vec<Plac
 
 	let mut meshes = Vec::<PlacedMesh>::new();
 	let mut indices = HashMap::<&str, usize>::new();
-	for (mesh, placement) in entities.iter().filter_map(static_placement) {
+	let shown = |entity| static_placement(entity).or_else(|| Some((segment_proxy(entity)?, Placement::IDENTITY)));
+	for (mesh, placement) in entities.iter().filter_map(shown) {
 		let index = *indices.entry(mesh).or_insert_with(|| {
 			meshes.push(PlacedMesh {
 				id: mesh.to_string(),

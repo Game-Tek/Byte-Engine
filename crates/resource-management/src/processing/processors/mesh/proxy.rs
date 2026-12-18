@@ -4,7 +4,7 @@
 //! level a placement contributes. [`ProxyGeometry`] only merges and simplifies what it's given. Which placements it
 //! gets, at what error, and when to try again with a larger one is up to the bake of a level's cells.
 
-use std::convert::Infallible;
+use std::{collections::HashMap, convert::Infallible};
 
 use math::{Point, Vector};
 
@@ -57,6 +57,8 @@ struct MergedPrimitive {
 	tangents: Vec<[f32; 4]>,
 	uvs: Vec<[f32; 2]>,
 	colors: Vec<[f32; 4]>,
+	/// Whether it lost triangles, so its normals are those of surfaces that are gone.
+	reduced: bool,
 }
 
 /// What a vertex without an attribute gets when others of its primitive have it.
@@ -64,6 +66,9 @@ const NO_NORMAL: [f32; 3] = [0.0, 1.0, 0.0];
 const NO_TANGENT: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 const NO_UV: [f32; 2] = [0.0; 2];
 const NO_COLOR: [f32; 4] = [1.0; 4];
+
+/// The cosine of the largest angle between two triangles that are shaded as one smooth surface: 45 degrees.
+const SMOOTH_COSINE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 impl ProxyGeometry {
 	/// Adds `source`, drawn with material slot `material`, where `placement` puts it.
@@ -189,6 +194,9 @@ impl ProxyGeometry {
 
 		let mut session = MeshProcessorSession::new(layout, None, Vec::new(), settings);
 		for primitive in &mut self.primitives {
+			if primitive.reduced && normals {
+				primitive.shade();
+			}
 			primitive.pad(normals, tangents, uvs, colors);
 			session.push_primitive(&*primitive).map_err(|error| format!("{error:?}"))?;
 			// Its vertices now live in the session, so a large proxy doesn't hold them twice.
@@ -236,18 +244,90 @@ impl MergedPrimitive {
 			}
 			*index = *vertex;
 		}
-		fn gather<T: Copy>(values: &mut Vec<T>, order: &[u32]) {
-			if !values.is_empty() {
-				*values = order.iter().map(|&vertex| values[vertex as usize]).collect();
-			}
-		}
 		gather(&mut self.positions, &order);
 		gather(&mut self.normals, &order);
 		gather(&mut self.tangents, &order);
 		gather(&mut self.uvs, &order);
 		gather(&mut self.colors, &order);
 		indices.shrink_to_fit();
+		self.reduced |= indices.len() < self.indices.len();
 		self.indices = indices;
+	}
+
+	/// Replaces every normal with one that fits the triangles that are left, and splits the vertices where they meet at
+	/// an edge.
+	///
+	/// A reduced surface keeps the vertices of the one it was made from. Their normals no longer fit it, which shades
+	/// flat walls with gradients and whole pieces too dark.
+	fn shade(&mut self) {
+		let positions = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(&self.positions), 12, 0)
+			.expect("positions are three tightly packed floats");
+		let welded = meshopt::generate_position_remap(&positions);
+		// Twice each triangle's area along its normal. The processor takes triangles whose edges' own cross product points
+		// into the surface, so the edges go in the other order to point out of it. The length makes larger triangles
+		// weigh more where several meet.
+		let faces: Vec<Vector<ModelSpace>> = self
+			.indices
+			.as_chunks::<3>()
+			.0
+			.iter()
+			.map(|triangle| {
+				let [a, b, c] = triangle.map(|vertex| {
+					let [x, y, z] = self.positions[vertex as usize];
+					Point::<ModelSpace>::new(x, y, z)
+				});
+				(c - a).cross(b - a)
+			})
+			.collect();
+		// The triangles at each position, all in one list: those of a position end where the next one's start.
+		let mut starts = vec![0u32; self.positions.len() + 1];
+		for &vertex in &self.indices {
+			starts[welded[vertex as usize] as usize + 1] += 1;
+		}
+		for position in 1..starts.len() {
+			starts[position] += starts[position - 1];
+		}
+		let mut next = starts.clone();
+		let mut touching = vec![0u32; self.indices.len()];
+		for (corner, &vertex) in self.indices.iter().enumerate() {
+			let slot = &mut next[welded[vertex as usize] as usize];
+			touching[*slot as usize] = (corner / 3) as u32;
+			*slot += 1;
+		}
+
+		let mut split = HashMap::<(u32, [u32; 3]), u32>::with_capacity(self.positions.len());
+		let mut order = Vec::with_capacity(self.positions.len());
+		let mut normals = Vec::with_capacity(self.positions.len());
+		for (corner, index) in self.indices.iter_mut().enumerate() {
+			let face = faces[corner / 3];
+			let position = welded[*index as usize] as usize;
+			let mut sum = Vector::<ModelSpace>::new(0.0, 0.0, 0.0);
+			for &other in &touching[starts[position] as usize..starts[position + 1] as usize] {
+				let other = faces[other as usize];
+				if face.dot(other) >= SMOOTH_COSINE * face.length() * other.length() {
+					sum += other;
+				}
+			}
+			// Only a triangle without area has no normal, and it doesn't show.
+			let normal = sum.normalized().map_or(NO_NORMAL, |normal| normal.into_vector().to_array());
+			*index = *split.entry((*index, normal.map(f32::to_bits))).or_insert_with(|| {
+				order.push(*index);
+				normals.push(normal);
+				order.len() as u32 - 1
+			});
+		}
+		gather(&mut self.positions, &order);
+		gather(&mut self.tangents, &order);
+		gather(&mut self.uvs, &order);
+		gather(&mut self.colors, &order);
+		self.normals = normals;
+	}
+}
+
+/// Replaces an attribute with its values for the vertices `order` lists, unless no vertex has it.
+fn gather<T: Copy>(values: &mut Vec<T>, order: &[u32]) {
+	if !values.is_empty() {
+		*values = order.iter().map(|&vertex| values[vertex as usize]).collect();
 	}
 }
 

@@ -14,12 +14,12 @@
         "size": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "description": "Meters along each side of a cell."
+          "description": "Meters along each side of the smallest cells. Larger cells, each twice as long as the last, hold them."
         },
         "distance": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "description": "Meters from a cell at which its placements replace its proxy. Without it, the size of a cell."
+          "description": "Meters from a smallest cell at which its placements replace its proxy. It doubles with each larger cell. Without it, four times the size."
         },
         "proxy": {
           "type": "object",
@@ -28,7 +28,7 @@
             "error": {
               "type": "number",
               "exclusiveMinimum": 0,
-              "description": "Meters a proxy's surface may lie from the surfaces it stands for. Without it, a thousandth of the distance."
+              "description": "Meters the proxy of a smallest cell may lie from the surfaces it stands for. It doubles with each larger cell. Without it, a thousandth of the distance."
             },
             "triangles": {
               "type": "integer",

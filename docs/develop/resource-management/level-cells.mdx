@@ -13,8 +13,8 @@ why. [World segments](/docs/develop/core/segments) covers what the application d
 The work is split into layers so that each one can change alone. Every file named here is under
 `crates/resource-management/src`.
 
-1. `sort_into_cells`, in `asset/handler/implementations/models/cells.rs`, decides which cell holds each placement. It's
-   a pure function of the placements' boxes.
+1. `sort_into_cells`, in `asset/handler/implementations/models/cells.rs`, decides which cell holds each placement
+   and which cell is the parent of which. It's a pure function of the placements' boxes.
 2. `cut`, in the same file, stores a level for each cell and returns the entities of the level that was cut. It asks its
    caller for each entity when it stores the cell that holds it, so a stage with millions of placements never holds all
    of their entities. Every handler that bakes a level calls it.
@@ -22,6 +22,25 @@ The work is split into layers so that each one can change alone. Every file name
    a larger one until the proxy fits its budget.
 4. `ProxyGeometry`, in `processing/processors/mesh/proxy.rs`, merges the placements by material and reduces the result.
    It knows nothing about levels or budgets.
+
+## Why cells nest
+
+A proxy has to pass for its cell at the distance where they swap, and it has to be cheap enough that every proxy of the
+world fits in memory. Cells of one size can't do both. Small ones look right when they swap, since the triangle budget
+covers less ground, but a large world has thousands of them.
+
+So the cells form a quadtree, the usual shape of a hierarchical level of detail. Each parent covers four cells and
+swaps at twice their distance, so every swap shows the same error in pixels, and each ring around the viewpoint holds
+about as many proxies as the one inside it, however large the world is. A parent is an ordinary segment whose level
+holds segments, which is why the application needs nothing new for it.
+
+A parent's proxy is made from its cells' proxies instead of from everything below it. Each mesh is then read once, for the
+smallest cell that shows it, and a proxy of the whole world costs as much to make as any other. The cost is that errors
+add up: each step is measured from the step below, so the proxy of step `n` can lie up to twice its own error from the
+surfaces it stands for.
+
+A placement too long for a small cell goes to a larger one, like in a loose quadtree. Without that, every long building
+or piece of terrain would stay in the level itself and never unload.
 
 ## Why a proxy is a bake of its own
 
@@ -52,23 +71,29 @@ than the whole error is cheaper, but a bridge of planks or a wall of stones then
 the whole is far larger than the error. Measured on one district of a large map, keeping the small pieces changed the triangle count
 of most proxies by less than 1%, since clustering joins them.
 
-The pieces are the vertices' own, with no new texture or material, so a proxy draws with the materials its cell already
-uses.
+Last, every primitive that lost triangles gets new normals. A reduced surface keeps some vertices of the one it was made
+from, and their old normals make flat walls shade as curves and whole trees go dark. That changes the tone of the
+picture when the proxy swaps, which is easier to notice than a change of shape.
+
+The reduction adds no texture or material, so a proxy draws with the materials its cell already uses.
 
 ## Rules a change must keep
 
-- **A proxy fits its budget whenever some error allows it.** Every proxy of the world is resident at once, so their size
-  is what bounds the memory of a distant world.
+- **A proxy fits its budget whenever some error allows it.** The proxies around a viewpoint are what bounds the memory of
+  a distant world.
 - **The steps' errors add up to the proxy's.** The bake warns with that error, and the segment's `distance` is chosen by
   it.
 - **Meshes load one at a time.** Only the merged geometry stays in memory while a proxy bakes.
 - **Cutting a stage bakes no meshes.** A stage knows its meshes' bounds from their points, so a cut takes seconds, and
   the meshes of a cell bake when something asks for the cell or its proxy.
+- **A parent is wanted before its cells.** Its bounds contain theirs and its distance is longer, so a cell's segment
+  always exists by the time a viewpoint is near enough to want it.
 - **The order is stable.** Cells go by row and column and placements by file order, so an unchanged level bakes to the
   same bytes.
 
 ## Tests
 
-- `cells/tests.rs` cuts generated levels and stages and checks which cell holds what, what stays in the level, and
-  that a proxy follows its placements within its budget.
-- `repeat.rs` tests that every detail level reads back as its own surface and that mirrored placements face out.
+- `cells/tests.rs` cuts generated levels and stages and checks which cell holds what, how cells nest, what stays in the
+  level, and that a proxy follows what it's made from within its budget.
+- `repeat.rs` tests that every detail level reads back as its own surface, that mirrored placements face out, and that a
+  reduced surface is shaded as the triangles it has left.

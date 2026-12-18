@@ -225,9 +225,11 @@ Every copy of a cluster belongs to one mesh, so the copies change
 
 A level too large to keep loaded can bake into cells. With a `cells` object in
 its settings, the bake sorts the level's placements into the squares of a grid
-and stores a [segment](#segments) for each square that holds any. Each segment
+and makes a [segment](#segments) for each square that holds any. Each segment
 draws a generated proxy mesh from afar and spawns the square's placements up
-close. A `.level` and every other asset that bakes to a level, such as an
+close. Neighboring squares share a parent square that does the same for them at
+twice the distance, as do the parents in turn, so few segments exist far away. A `.level` and every
+other asset that bakes to a level, such as an
 [OpenUSD stage](/docs/reference/assets/usd), take the same settings.
 
 The `cells` key of the asset's [sidecar](/docs/reference/assets#sidecars) holds
@@ -235,9 +237,9 @@ these fields. Without the key, the level isn't cut.
 
 | Field | Default | Value |
 | --- | --- | --- |
-| `size` | Required | Meters along each side of a cell, above zero. |
-| `distance` | `size` | The `distance` of every segment, in meters, above zero. |
-| `proxy.error` | `distance` / 1,000 | How far a proxy's surface may lie from the surfaces it stands for, in meters, above zero. |
+| `size` | Required | Meters along each side of the smallest cells, above zero. |
+| `distance` | 4 × `size` | The `distance` of the segments of the smallest cells, in meters, above zero. |
+| `proxy.error` | `distance` / 1,000 | How far the proxy of a smallest cell may lie from the surfaces it stands for, in meters, above zero. |
 | `proxy.triangles` | `50000` | The triangles a proxy may hold at full detail, from 1,000 through 1,000,000. |
 
 An unknown field, or a value outside its range, fails the bake.
@@ -248,23 +250,28 @@ An unknown field, or a value outside its range, fails the bake.
 | --- | --- |
 | Level space | The space of the level's transforms, before the spawn's placement. |
 | Box | The smallest box along the axes of level space around the eight corners of a placement's mesh bounds, placed by its `transform`. |
-| Cell | The square of column `c` and row `r`, which are whole numbers and can be negative. It spans `c × size` to `(c + 1) × size` along X and `r × size` to `(r + 1) × size` along Z, the lower edges included, at every height. |
+| Step | A grid of cells. Steps count from 0, the smallest cells. Each step's lengths are those of the settings times `2^step`: its cells' size, its segments' `distance`, and its proxies' error. |
+| Cell | The square of column `c` and row `r` of a step, which are whole numbers and can be negative. With the step's cell size `s`, it spans `c × s` to `(c + 1) × s` along X and `r × s` to `(r + 1) × s` along Z, the lower edges included, at every height. |
+| Parent | The cell of the next step that contains a cell. |
 
 | Rule | Behavior |
 | --- | --- |
-| Cut | A placement, as [merged placements](#merged-placements) defines it, that has no `parent` goes to the cell that holds the center of its box. |
-| Kept | Every other entity stays in the level, such as one with an `id`, a light, or an instance. So does a placement whose box is longer than `size` along X or Z, and one whose mesh doesn't bake, is skinned, or is moved by a node of its model. |
-| Result | The level holds the entities it kept, in file order, then one entity for each cell with a placement, by row and then by column. |
-| Segment | A cell's entity has no `id`, no `parent`, no `transform`, and one `segment`. Its `bounds` are the smallest box around its placements' boxes. Its `level` is `on_request`, and its `proxy` isn't. |
-| Cell level | Holds the cell's placements in file order, unchanged. It isn't cut again. |
+| Cut | A placement, as [merged placements](#merged-placements) defines it, that has no `parent` goes to the cell that holds the center of its box, in the first step whose cells are at least as long as the box along X and Z. |
+| Last step | The first step after which at most four things remain: its cells, and the placements too long for them. There are at most 16 steps. |
+| Kept | Every other entity stays in the level, such as one with an `id`, a light, or an instance. So does a placement too long for the cells of the last step, and one whose mesh doesn't bake, is skinned, or is moved by a node of its model. |
+| Result | The level holds the entities it kept, in file order, then one segment for each cell of the last step, by row and then by column. |
+| Segment | A cell's entity has no `id`, no `parent`, no `transform`, and one `segment`. Its `bounds` are the smallest box around the boxes of its placements and of the cells it's the parent of. Its `level` is `on_request`, and its `proxy` isn't. |
+| Cell level | Holds the cell's placements in file order, unchanged, then a segment for each cell it's the parent of, by row and then by column. It isn't cut again. |
 | Merging | A level that's cut merges no placements, and neither do its cells. |
 | Lightmaps | A lightmap baked from the level lights the entities the level kept, not those in its cells. |
 | Movement | A cut placement has no entity of its own in the level. Give it an `id` to keep it there. |
 
 #### Proxies
 
-A proxy is one mesh in level space, made from the cell's placements. It's made
-at an error `e`, which starts at `proxy.error`:
+A proxy is one mesh in level space. It's made from the cell's placements and
+from the proxies of the cells it's the parent of, which count as placements that
+aren't moved. It's made at an error `e`, which starts at the step's error and is
+measured from what the proxy is made from:
 
 | Step | Behavior |
 | --- | --- |
@@ -275,6 +282,7 @@ at an error `e`, which starts at `proxy.error`:
 | Join | When the result still has more than `proxy.triangles` triangles, vertices of a primitive within about `e / 4` of each other become one, whichever pieces they belong to. |
 | Last geometry | When simplifying or joining would leave none of the proxy's triangles, the geometry stays as it was before that step. |
 | Budget | A result with more than `proxy.triangles` triangles is discarded and made again with `e` multiplied by √2. The proxy is the first result that fits. When none does before `e` exceeds the diagonal of the segment's `bounds`, it's the one with the fewest triangles. |
+| Normals | In each primitive that lost triangles, a corner's normal becomes the sum of the normals of the triangles that touch its position and face within 45° of its own triangle, each weighted by its area, normalized. |
 
 | Rule | Behavior |
 | --- | --- |
@@ -290,14 +298,14 @@ at an error `e`, which starts at `proxy.error`:
 
 | Resource ID | Class | Holds |
 | --- | --- | --- |
-| `<level>#cells/<column>/<row>` | `Level` | One cell's placements. |
-| `<level>#proxies/<column>/<row>` | `Mesh` | One cell's proxy. |
+| `<level>#cells/<step>/<column>/<row>` | `Level` | One cell's placements and segments. |
+| `<level>#proxies/<step>/<column>/<row>` | `Mesh` | One cell's proxy. |
 
 | Rule | Behavior |
 | --- | --- |
 | Baked together | Baking the level stores the level of every cell, without starting the bakes of the meshes the cells place. |
-| Proxies | Baking the level starts the bake of every proxy and doesn't wait for them. A proxy waits for every mesh its cell places. |
-| Changes | A change to the asset or its settings bakes the level, its cells, and its proxies again. A change to a mesh bakes the proxies of the cells that place it again, and the level when the mesh's bounds decided the cut. |
+| Proxies | Baking the level starts the bake of every proxy and doesn't wait for them. A proxy waits for every mesh its cell places and for the proxies it's made from. |
+| Changes | A change to the asset or its settings bakes the level, its cells, and its proxies again. A change to a mesh bakes the proxies that show it again, and the level when the mesh's bounds decided the cut. |
 | Unknown cells | A `cells/` or `proxies/` fragment that names no cell fails the bake. |
 
 ## Limits

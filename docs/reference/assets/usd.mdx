@@ -23,8 +23,8 @@ referenced asset draws one mesh resource. To bake and spawn a stage, follow
 | ID | Class | Holds |
 | --- | --- | --- |
 | `<stage>` | `Level` | One entity for each [placed mesh](#placed-meshes) of the stage `<stage>` composes. |
-| `<stage>#cells/<column>/<row>` | `Level` | The placed meshes of one [cell](#cells). |
-| `<stage>#proxies/<column>/<row>` | `Mesh` | The proxy of one [cell](#cells). |
+| `<stage>#cells/<step>/<column>/<row>` | `Level` | The placed meshes of one [cell](#cells). |
+| `<stage>#proxies/<step>/<column>/<row>` | `Mesh` | The proxy of one [cell](#cells). |
 | `<layer>#mesh<path>` | `Mesh` | The [geometry](#geometry) of the mesh spec at `<path>` in the layer `<layer>`, as in `props/crate.usd#mesh/world/crate`. `<path>` is the spec's absolute path, variant selections included, such as `/world/crate{lod=full}geo`. |
 | `<layer>#materials/display_color_<rrggbb>.variant` | `Variant` | A [display color material](#materials) whose base color is the hexadecimal `<rrggbb>`. |
 

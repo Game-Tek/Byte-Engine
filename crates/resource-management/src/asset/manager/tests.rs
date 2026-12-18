@@ -1,5 +1,4 @@
 use std::{
-	future::Future,
 	sync::atomic::{AtomicUsize, Ordering},
 	time::Duration,
 };
@@ -9,21 +8,48 @@ use super::*;
 use crate::asset::ResourceTraceLevel;
 use crate::{
 	Model, ProcessedAsset,
-	asset::{handler::LoadErrors, storage_backend::tests::TestStorageBackend},
-	r#async::{self, BoxedFuture},
-	resource::{ReadStorageBackend, storage_backend::MemoryStorageBackend},
+	asset::{handler::LoadErrors, storage_backend::tests::TestStorageBackend, validation::ResourceValidator},
+	r#async,
+	resource::{ReadStorageBackend, WriteStorageBackend, storage_backend::MemoryStorageBackend},
 };
 
 #[derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct TestResource {}
-
 impl Model for TestResource {
 	fn get_class() -> &'static str {
 		"TestResource"
 	}
 }
 
+#[derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct TestVariant {}
+impl Model for TestVariant {
+	fn get_class() -> &'static str {
+		"TestVariant"
+	}
+}
+
+#[derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct Marked {
+	marks: Vec<String>,
+}
+impl Model for Marked {
+	fn get_class() -> &'static str {
+		"Marked"
+	}
+}
+
 struct CompoundBeadAssetHandler;
+impl AssetHandler for CompoundBeadAssetHandler {
+	fn can_handle(&self, asset_type: &str) -> bool {
+		asset_type.eq_ignore_ascii_case("environment.bead")
+	}
+
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
+		let source = context.resolve(id).await?;
+		context.store(ProcessedAsset::new(id, TestResource {}), &source).await.map(drop)
+	}
+}
 
 struct CoordinatingAssetHandler {
 	invocations: AtomicUsize,
@@ -33,53 +59,6 @@ struct CoordinatingAssetHandler {
 	block_first_only: bool,
 }
 
-struct BatchedDependencyAssetHandler;
-
-struct DelayedDependencyAssetHandler {
-	started: Mutex<Option<announcement::Announcer<()>>>,
-	release: announcement::Listener<()>,
-}
-
-impl AssetHandler for DelayedDependencyAssetHandler {
-	fn can_handle(&self, id: &str) -> bool {
-		id == "parent" || id == "test"
-	}
-
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
-		if id.get_extension() == "parent" {
-			self.started
-				.lock()
-				.take()
-				.expect("the parent should announce one invocation")
-				.announce(())
-				.expect("the parent-start announcement should remain open");
-
-			self.release
-				.listen()
-				.await
-				.expect("the dependency release announcement should remain open");
-
-			context.bake_dependency::<TestResource>("child.test").await?;
-		}
-
-		context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop)
-	}
-}
-
-impl AssetHandler for BatchedDependencyAssetHandler {
-	fn can_handle(&self, id: &str) -> bool {
-		id == "batch"
-	}
-
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
-		let dependencies = vec!["first.test".to_string(), "second.test".to_string()];
-
-		context.bake_dependencies::<TestResource>(&dependencies, 2).await?;
-
-		context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop)
-	}
-}
-
 impl AssetHandler for CoordinatingAssetHandler {
 	fn can_handle(&self, id: &str) -> bool {
 		id == "test"
@@ -87,21 +66,10 @@ impl AssetHandler for CoordinatingAssetHandler {
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let invocation = self.invocations.fetch_add(1, Ordering::SeqCst);
-
-		self.started[invocation]
-			.lock()
-			.take()
-			.expect("each test invocation should announce once")
-			.announce(())
-			.expect("test invocation announcement should be open");
-
+		self.started[invocation].lock().take().unwrap().announce(()).unwrap();
 		if !self.block_first_only || invocation == 0 {
-			self.release
-				.listen()
-				.await
-				.expect("test release announcement should remain open");
+			self.release.listen().await.unwrap();
 		}
-
 		if self.fail {
 			Err(LoadErrors::FailedToProcess)
 		} else {
@@ -110,8 +78,6 @@ impl AssetHandler for CoordinatingAssetHandler {
 	}
 }
 
-/// Builds a manager whose handler blocks each bake until `release` is announced, with a listener per invocation that
-/// hears when it started.
 fn coordinating_asset_manager(
 	fail: bool,
 	block_first_only: bool,
@@ -119,15 +85,11 @@ fn coordinating_asset_manager(
 	let (started, started_listeners): (Vec<_>, Vec<_>) = (0..8)
 		.map(|_| {
 			let (announcer, announcement) = announcement::Announcement::new();
-
 			(Mutex::new(Some(announcer)), announcement.listener())
 		})
 		.unzip();
-
 	let (release, release_announcement) = announcement::Announcement::new();
-
 	let mut manager = AssetManager::new(TestStorageBackend::new(), MemoryStorageBackend::new());
-
 	manager.add_asset_handler(CoordinatingAssetHandler {
 		invocations: AtomicUsize::new(0),
 		started,
@@ -135,416 +97,79 @@ fn coordinating_asset_manager(
 		fail,
 		block_first_only,
 	});
-
 	(manager, started_listeners, release)
 }
 
-/// Returns how many times `manager`'s [`CoordinatingAssetHandler`] baked.
 fn coordinated_bakes(manager: &AssetManager) -> usize {
-	manager
-		.handler_as::<CoordinatingAssetHandler>()
-		.invocations
-		.load(Ordering::SeqCst)
+	manager.handler_as::<CoordinatingAssetHandler>().invocations.load(Ordering::SeqCst)
 }
 
-impl AssetHandler for CompoundBeadAssetHandler {
-	fn can_handle(&self, asset_type: &str) -> bool {
-		asset_type.eq_ignore_ascii_case("environment.bead")
+async fn release_once_started(started: &announcement::Listener<()>, release: announcement::Announcer<()>) {
+	started.listen().await.unwrap();
+	release.announce(()).unwrap();
+}
+
+struct BatchedDependencyAssetHandler;
+impl AssetHandler for BatchedDependencyAssetHandler {
+	fn can_handle(&self, id: &str) -> bool {
+		id == "batch"
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
-		let source = context.resolve(id).await?;
-		context
-			.store(ProcessedAsset::new(id, TestResource {}), &source)
-			.await
-			.map(drop)
+		let dependencies = vec!["first.test".to_string(), "second.test".to_string()];
+		context.bake_dependencies::<TestResource>(&dependencies, 2).await?;
+		context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop)
 	}
 }
 
-/// Releases the blocked test handler once `started` reports that the awaited invocation began.
-async fn release_once_started(started: &announcement::Listener<()>, release: announcement::Announcer<()>) {
-	started.listen().await.expect("the awaited invocation should start");
-
-	release.announce(()).expect("release should be announced once");
+struct DelayedDependencyAssetHandler {
+	started: Mutex<Option<announcement::Announcer<()>>>,
+	release: announcement::Listener<()>,
 }
-
-#[r#async::test]
-async fn discovery_filters_backend_sources_through_registered_handlers_and_sorts_ids() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("z-last.script", b"");
-	scripted.sources().add_file("nested/a-first.script", b"");
-	scripted.sources().add_file("nested/a-first.script.bead", b"{}");
-	scripted.sources().add_file("ignored.unknown", b"");
-
-	assert_eq!(
-		scripted.manager.discover().await.unwrap(),
-		["nested/a-first.script", "z-last.script"]
-	);
-}
-
-/// An excluded asset never bakes, fails what needs it, and stops reusing what an earlier run stored for it.
-#[r#async::test]
-async fn excluded_assets_never_bake_nor_serve_what_needs_them() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("parent.script", b"dep child.script");
-	scripted.sources().add_file("child.script", b"payload child");
-	scripted.sources().add_file("wip/draft.script", b"payload draft");
-
-	scripted
-		.manager
-		.bake("child.script")
-		.await
-		.expect("the asset should bake before it is excluded");
-
-	let scripted = scripted.next(|manager| {
-		manager.set_excluded_assets(vec![Glob::new("WIP/*"), Glob::new("child.*")]);
-	});
-
-	assert!(scripted.manager.is_excluded("wip/draft.script") && !scripted.manager.is_excluded("parent.script"));
-	assert!(matches!(
-		scripted.manager.bake("wip/draft.script").await,
-		Err(LoadMessages::Excluded { asset }) if asset == "wip/draft.script"
-	));
-	assert!(matches!(
-		scripted.manager.bake_if_stale("child.script").await,
-		Err(LoadMessages::Excluded { .. })
-	));
-	assert!(matches!(
-		scripted.manager.bake("parent.script").await,
-		Err(LoadMessages::FailedToBake {
-			error: LoadErrors::DependencyExcluded,
-			..
-		})
-	));
-	assert_eq!(scripted.total_bakes(), 1, "only the parent starts a bake");
-	for id in ["wip/draft.script", "parent.script"] {
-		assert!(!scripted.stored(id).await, "{id}");
+impl AssetHandler for DelayedDependencyAssetHandler {
+	fn can_handle(&self, id: &str) -> bool {
+		id == "parent" || id == "test"
 	}
-}
 
-#[r#async::test]
-async fn compound_bead_sources_are_discoverable_and_dispatch_without_claiming_sidecars() {
-	let storage_backend = TestStorageBackend::new();
-	storage_backend.add_file("studio.environment.bead", b"environment");
-	storage_backend.add_file("studio.environment.bead.bead", b"{ invalid: true }");
-	storage_backend.add_file("studio.exr.bead", b"{ image: true }");
-
-	let mut asset_manager = AssetManager::new(storage_backend, MemoryStorageBackend::new());
-	asset_manager.add_asset_handler(CompoundBeadAssetHandler);
-
-	assert!(asset_manager.supports("studio.environment.bead"));
-	assert!(!asset_manager.supports("studio.exr.bead"));
-	assert_eq!(asset_manager.discover().await.unwrap(), ["studio.environment.bead"]);
-
-	asset_manager
-		.bake("studio.environment.bead")
-		.await
-		.expect("the compound BEAD handler must receive the requested declaration");
-
-	let data = asset_manager
-		.memory_storage()
-		.get_resource_data_by_name(ResourceId::new("studio.environment.bead"))
-		.expect("the compound BEAD resource must be stored");
-
-	assert_eq!(data.as_ref(), b"environment");
-}
-
-/// Subscribes to the resources `manager` publishes after a source change.
-#[cfg(debug_assertions)]
-fn published_updates(manager: &AssetManager) -> flume::Receiver<crate::resource::ResourceUpdate> {
-	let (sender, receiver) = flume::unbounded();
-	manager.subscribe(sender);
-	receiver
-}
-
-/// Checks each of `roots` in turn, after a watcher batch discarded the earlier checks once.
-#[cfg(debug_assertions)]
-fn reload_in_turn(manager: &AssetManager, roots: &[&str]) {
-	manager.epoch.fetch_add(1, Ordering::AcqRel);
-	manager.with_workers(async |workers| {
-		for root in roots {
-			workers.clone().reload_resource(root.to_string()).await;
+	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
+		if id.get_extension() == "parent" {
+			self.started.lock().take().unwrap().announce(()).unwrap();
+			self.release.listen().await.unwrap();
+			context.bake_dependency::<TestResource>("child.test").await?;
 		}
-	});
-}
-
-#[cfg(debug_assertions)]
-#[r#async::test]
-async fn every_tracked_root_a_shared_rebake_stores_again_is_published() {
-	// Tests that a root whose record another root's check already stored again is still published, as a
-	// material's shader is when its variant's check rebuilds the material first.
-	let scripted = Scripted::new();
-	scripted.sources().add_file("parent.script", b"dep child.script");
-	scripted.sources().add_file("child.script", b"payload child");
-
-	let updates = published_updates(&scripted.manager);
-
-	for id in ["parent.script", "child.script"] {
-		let resource = scripted.manager.bake_if_not_exists_serialized(id).await.unwrap();
-
-		scripted.manager.track_resource(resource.id(), resource.baked_at());
+		context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop)
 	}
-
-	scripted.sources().add_file("child.script", b"payload changed child");
-
-	// The parent's check rebuilds the child first, so the child's own check finds it current.
-	reload_in_turn(&scripted.manager, &["parent.script", "child.script"]);
-
-	let published = updates.try_iter().map(|update| update.id().to_owned()).collect::<Vec<_>>();
-
-	assert_eq!(published, ["parent.script", "child.script"]);
 }
 
-#[cfg(debug_assertions)]
-#[r#async::test]
-async fn unchanged_watcher_events_do_not_publish_resource_updates() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("stable.script", b"payload stable");
-
-	let updates = published_updates(&scripted.manager);
-
-	let resource = scripted.manager.bake_if_not_exists_serialized("stable.script").await.unwrap();
-	scripted.manager.track_resource(resource.id(), resource.baked_at());
-
-	scripted.manager.with_workers(async |workers| workers.reload_changed());
-
-	assert_eq!(updates.try_recv().ok(), None);
-}
-
-#[r#async::test]
-async fn lazy_baking_reuses_fresh_assets_and_rebakes_changed_sources_and_sidecars() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("versioned.script", b"sidecar\npayload first source");
-
-	let bake = async |expectation: &str| {
-		scripted
-			.manager
-			.bake_if_not_exists::<TestResource>("versioned.script")
-			.await
-			.expect(expectation);
-	};
-
-	let stored_hash = async || {
-		let (resource, _) = scripted
-			.resources()
-			.read(ResourceId::new("versioned.script"))
-			.await
-			.expect("the resource should be stored");
-		resource.hash()
-	};
-
-	bake("initial source should bake").await;
-
-	let first_hash = stored_hash().await;
-
-	bake("unchanged source should be reused").await;
-
-	assert_eq!(scripted.total_bakes(), 1);
-
-	scripted
-		.sources()
-		.add_file("versioned.script", b"sidecar\npayload changed source bytes");
-
-	bake("changed source should rebake").await;
-
-	let changed_hash = stored_hash().await;
-
-	assert_ne!(first_hash, changed_hash);
-	assert_eq!(scripted.total_bakes(), 2);
-
-	scripted.sources().add_file("versioned.script.bead", br#"{ purpose: "first" }"#);
-
-	bake("new sidecar should rebake").await;
-
-	scripted
-		.sources()
-		.add_file("versioned.script.bead", br#"{ purpose: "changed" }"#);
-
-	bake("changed sidecar should rebake").await;
-
-	assert_eq!(stored_hash().await, changed_hash);
-	assert_eq!(scripted.total_bakes(), 4);
-
-	scripted.sources().remove_file("versioned.script.bead");
-	bake("removing the requested sidecar should rebake").await;
-	assert_eq!(scripted.total_bakes(), 5);
-	bake("an unchanged absent sidecar should stay fresh").await;
-	assert_eq!(scripted.total_bakes(), 5);
-
-	scripted.sources().add_file(".bead", br#"{ purpose: "directory" }"#);
-	bake("a new directory default should rebake").await;
-	assert_eq!(scripted.total_bakes(), 6);
-	scripted.sources().add_file(".bead", br#"{ purpose: "changed directory" }"#);
-	bake("a changed directory default should rebake").await;
-	assert_eq!(scripted.total_bakes(), 7);
-	bake("an unchanged directory default should stay fresh").await;
-	assert_eq!(scripted.total_bakes(), 7);
-}
-
-#[r#async::test]
-async fn lazy_baking_tracks_directly_resolved_source_dependencies() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("external.script", b"sidecar\nresolve external.bin");
-	scripted.sources().add_file("external.bin", b"first dependency");
-
-	let bake = async |expectation: &str| {
-		scripted
-			.manager
-			.bake_if_not_exists::<TestResource>("external.script")
-			.await
-			.expect(expectation);
-	};
-
-	bake("asset with external source should bake").await;
-
-	bake("unchanged external source should be reused").await;
-
-	assert_eq!(scripted.total_bakes(), 1);
-
-	scripted
-		.sources()
-		.add_file("external.bin.bead", b"invalid unrequested settings");
-	bake("unrequested dependency settings must leave the resource fresh").await;
-	assert_eq!(scripted.total_bakes(), 1);
-
-	scripted.sources().add_file("external.bin", b"changed dependency");
-
-	bake("changed external source should rebake its owner").await;
-
-	assert_eq!(scripted.total_bakes(), 2);
-}
-
-#[r#async::test]
-async fn lazy_baking_propagates_transitive_asset_versions_to_parent_resources() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("parent.script", b"dep child.script");
-	scripted.sources().add_file("child.script", b"payload first child");
-
-	let bake = async |expectation: &str| {
-		scripted
-			.manager
-			.bake_if_not_exists::<TestResource>("parent.script")
-			.await
-			.expect(expectation);
-	};
-
-	bake("parent and child should bake").await;
-
-	bake("unchanged dependency graph should be reused").await;
-
-	assert_eq!(scripted.total_bakes(), 2);
-
-	scripted.sources().add_file("child.script", b"payload changed child");
-
-	bake("changed child should rebake the child and parent").await;
-
-	assert_eq!(scripted.total_bakes(), 4);
-}
-
-#[r#async::test]
-async fn a_forced_rebuild_rebakes_current_dependencies_once() {
-	let first_run = Scripted::new();
-	first_run.sources().add_file("parent.script", b"dep child.script");
-	first_run.sources().add_file("child.script", b"payload child");
-
-	first_run
-		.manager
-		.bake_if_stale("parent.script")
-		.await
-		.expect("parent and child should bake");
-
-	assert_eq!(first_run.total_bakes(), 2);
-
-	let forced_run = first_run.next(|_| {});
-
-	forced_run.manager.rebuild("parent.script").await.expect("parent should rebuild");
-	forced_run
-		.manager
-		.rebuild("child.script")
-		.await
-		.expect("child should already be rebuilt");
-
-	assert_eq!(
-		forced_run.total_bakes(),
-		2,
-		"the parent and its child should each rebuild exactly once"
-	);
-}
-
-#[r#async::test]
-async fn stale_resource_is_not_reused_after_its_source_is_removed() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("removed.script", b"payload source");
-
-	scripted
-		.manager
-		.bake_if_not_exists::<TestResource>("removed.script")
-		.await
-		.expect("initial source should bake");
-
-	scripted.sources().remove_file("removed.script");
-
-	let result = scripted.manager.bake_if_not_exists::<TestResource>("removed.script").await;
-
-	assert!(result.is_err());
-	assert_eq!(scripted.total_bakes(), 2);
-}
-
-#[r#async::test]
-async fn stale_sources_names_only_the_changed_and_removed_sources() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("external.script", b"resolve external.bin");
-	scripted.sources().add_file("external.bin", b"payload");
-	scripted.sources().add_file("removed.script", b"payload source");
-
-	for id in ["external.script", "removed.script"] {
-		scripted
-			.manager
-			.bake_if_not_exists::<TestResource>(id)
-			.await
-			.expect("fixture source should bake");
-	}
-
-	let external = scripted
-		.resources()
-		.read_provenance(ResourceId::new("external.script"))
-		.unwrap()
-		.unwrap();
-	let removed = scripted
-		.resources()
-		.read_provenance(ResourceId::new("removed.script"))
-		.unwrap()
-		.unwrap();
-
-	assert!(stale_sources(&external, scripted.sources()).await.is_empty());
-
-	scripted.sources().add_file("external.bin", b"edited payload");
-	scripted.sources().remove_file("removed.script");
-
-	assert_eq!(stale_sources(&external, scripted.sources()).await, ["external.bin"]);
-	assert_eq!(stale_sources(&removed, scripted.sources()).await, ["removed.script"]);
-}
-
-/// The `ScriptedAssetHandler` struct bakes `.script` sources whose lines say what the bake does, so a test builds
-/// any bake graph from source files: `dep <id>` bakes a dependency, `try <id>` bakes one and carries on when it
-/// fails, `link <id>` links a resource, `setting <name>` stores a setting's fingerprint, `query` gathers every stored
-/// `TestVariant`, `list <pattern>` lists sources, `load <id>` reads a stored resource through the bake's resource
-/// manager, `out <fragment>` stores another resource, `variant` stores the requested resource as a `TestVariant`,
-/// `payload <text>` sets the stored bytes, `wait <milliseconds>` sleeps, and `fail` fails the bake. A line that
-/// starts with `at <fragment>` only runs for the ID with that fragment, or with `at -` for the ID without one.
-/// Other lines do nothing.
+/// Bakes `.script` sources line-by-line: `dep`, `try`, `link`, `setting`, `query`, `list`, `load`, `out`, `sidecar`,
+/// `resolve`, `info`, `warn`, `error`, `store_only`, `variant`, `marked`, `owned`, `stream`, `payload`, `zeros`,
+/// `fail`, `wait`, and `at <fragment|-> <cmd>`.
 #[derive(Default)]
 struct ScriptedAssetHandler {
-	/// How many times each ID was baked.
 	invocations: Mutex<HashMap<String, usize>>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct TestVariant {}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+	Resource,
+	Variant,
+	Marked,
+}
 
-impl Model for TestVariant {
-	fn get_class() -> &'static str {
-		"TestVariant"
+#[derive(Clone, Copy)]
+enum StoreMode {
+	Slice,
+	Owned,
+	Stream,
+}
+
+impl ScriptedAssetHandler {
+	fn asset(id: ResourceId<'_>, kind: ScriptKind) -> ProcessedAsset {
+		match kind {
+			ScriptKind::Resource => ProcessedAsset::new(id, TestResource {}),
+			ScriptKind::Variant => ProcessedAsset::new(id, TestVariant {}),
+			ScriptKind::Marked => ProcessedAsset::new(id, Marked { marks: vec!["baked".into()] }),
+		}
 	}
 }
 
@@ -559,11 +184,12 @@ impl AssetHandler for ScriptedAssetHandler {
 		let base = id.get_base();
 		let source = context.resolve(ResourceId::new(base.as_ref())).await?;
 		let script = String::from_utf8(source.to_vec()).map_err(|_| LoadErrors::FailedToProcess)?;
-		let mut payload = String::new();
-		let mut variant = false;
+		let mut payload = Vec::new();
+		let mut kind = ScriptKind::Resource;
+		let mut store_mode = StoreMode::Slice;
 
 		let fragment = id.get_fragment();
-		let fragment = fragment.as_ref().map_or("-", |fragment| fragment.as_ref());
+		let fragment = fragment.as_ref().map_or("-", |f| f.as_ref());
 
 		for line in script.lines() {
 			let line = match line.strip_prefix("at ").and_then(|rest| rest.split_once(' ')) {
@@ -571,84 +197,79 @@ impl AssetHandler for ScriptedAssetHandler {
 				Some((_, rest)) => rest,
 				None => line,
 			};
-			let (command, argument) = line.split_once(' ').unwrap_or((line, ""));
-			match command {
+			let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+			match cmd {
 				"dep" => {
-					context.bake_dependency::<TestResource>(argument).await?;
+					context.bake_dependency::<TestResource>(arg).await?;
 				}
 				"try" => {
-					let _ = context.bake_dependency::<TestResource>(argument).await;
+					let _ = context.bake_dependency::<TestResource>(arg).await;
 				}
 				"link" => {
-					context.link(argument);
+					let _ = context.link(arg);
 				}
-				"setting" => {
-					// The setting shapes the stored bytes, as a shader transform shapes the program it compiles.
-					payload.push_str(&context.setting(argument).to_string());
-				}
+				"setting" => payload.extend_from_slice(context.setting(arg).to_string().as_bytes()),
 				"query" => {
 					let ids = context
 						.query_resources(crate::resource::storage_backend::Query::new("TestVariant"))
 						.await?;
 					context.bake_dependencies::<TestVariant>(&ids, 4).await?;
-					payload.push_str(&ids.join(","));
+					payload.extend_from_slice(ids.join(",").as_bytes());
 				}
-				"list" => {
-					payload.push_str(&context.source_ids(argument).await?.join(","));
-				}
+				"list" => payload.extend_from_slice(context.source_ids(arg).await?.join(",").as_bytes()),
 				"load" => {
-					// The request fails to solve a test resource as audio, after it read the resource.
-					let _ = context.request::<crate::resources::audio::Audio>(argument).await;
+					let _ = context.request::<crate::resources::audio::Audio>(arg).await;
 				}
 				"out" => {
-					let output = format!("{}#{argument}", base.as_ref());
-					context
-						.store(
-							ProcessedAsset::new(ResourceId::new(&output), TestResource {}),
-							argument.as_bytes(),
-						)
-						.await?;
+					let output = format!("{}#{arg}", base.as_ref());
+					let bytes = if kind == ScriptKind::Marked { &[][..] } else { arg.as_bytes() };
+					context.store(Self::asset(ResourceId::new(&output), kind), bytes).await?;
 				}
 				"sidecar" => {
 					context.load_sidecar(id).await?;
 				}
 				"resolve" => {
-					context.resolve(ResourceId::new(argument)).await?;
+					context.resolve(ResourceId::new(arg)).await?;
 				}
-				"info" => context.info(argument),
-				"warn" => context.warn(argument),
-				"error" => context.error(argument),
+				"info" => context.info(arg),
+				"warn" => context.warn(arg),
+				"error" => context.error(arg),
 				"store_only" => {
 					return context
-						.store(ProcessedAsset::new(ResourceId::new(argument), TestResource {}), &[])
+						.store(ProcessedAsset::new(ResourceId::new(arg), TestResource {}), &[])
 						.await
 						.map(drop);
 				}
-				"variant" => variant = true,
-				"payload" => payload.push_str(argument),
+				"variant" => kind = ScriptKind::Variant,
+				"marked" => kind = ScriptKind::Marked,
+				"owned" => store_mode = StoreMode::Owned,
+				"stream" => store_mode = StoreMode::Stream,
+				"payload" => payload.extend_from_slice(arg.as_bytes()),
+				"zeros" => payload.resize(arg.parse().unwrap(), 0),
 				"fail" => return Err(LoadErrors::FailedToProcess),
-				"wait" => compio::time::sleep(Duration::from_millis(argument.parse().unwrap())).await,
+				"wait" => compio::time::sleep(Duration::from_millis(arg.parse().unwrap())).await,
 				_ => {}
 			}
 		}
 
-		let asset = if variant {
-			ProcessedAsset::new(id, TestVariant {})
-		} else {
-			ProcessedAsset::new(id, TestResource {})
-		};
-		context.store(asset, payload.as_bytes()).await.map(drop)
+		let asset = Self::asset(id, kind);
+		match store_mode {
+			StoreMode::Slice => context.store(asset, &payload).await.map(drop),
+			StoreMode::Owned => context.store_owned(asset, payload).await.map(drop),
+			StoreMode::Stream => {
+				let mut tx = context.begin_resource(id, payload.len()).await?;
+				tx.write_all(&payload).await.map_err(|_| LoadErrors::FailedToStore)?;
+				context.commit(tx, asset).await.map(drop)
+			}
+		}
 	}
 }
 
-/// The `Scripted` struct is a manager with a [`ScriptedAssetHandler`], whose stores and bake counts a test reads
-/// back.
 struct Scripted {
 	manager: AssetManager,
 }
 
 impl Scripted {
-	/// Builds a manager over `storage`, which an earlier manager may have baked into, after `configure`.
 	fn over(
 		(sources, resources): (Box<dyn StorageBackend>, Box<dyn ResourceStorageBackend>),
 		configure: impl FnOnce(&mut AssetManager),
@@ -656,10 +277,9 @@ impl Scripted {
 		let mut manager = AssetManager::from_boxed(sources, resources);
 		manager.add_asset_handler(ScriptedAssetHandler::default());
 		configure(&mut manager);
-		Scripted { manager }
+		Self { manager }
 	}
 
-	/// Builds a manager over empty stores, after `configure`.
 	fn configured(configure: impl FnOnce(&mut AssetManager)) -> Self {
 		Self::over(
 			(Box::new(TestStorageBackend::new()), Box::new(MemoryStorageBackend::new())),
@@ -671,7 +291,14 @@ impl Scripted {
 		Self::configured(|_| {})
 	}
 
-	/// Returns a new manager over this one's stores, after `configure`, as the next run of a tool would be.
+	fn with_files(files: &[(&'static str, &str)]) -> Self {
+		let s = Self::new();
+		for &(id, body) in files {
+			s.add(id, body);
+		}
+		s
+	}
+
 	fn next(self, configure: impl FnOnce(&mut AssetManager)) -> Self {
 		Self::over(self.manager.into_storage(), configure)
 	}
@@ -684,7 +311,30 @@ impl Scripted {
 		self.manager.memory_storage()
 	}
 
-	/// Returns how many times `id` was baked.
+	fn add(&self, id: &'static str, body: &str) {
+		self.sources().add_file(id, body.as_bytes());
+	}
+
+	fn remove(&self, id: &str) {
+		self.sources().remove_file(id);
+	}
+
+	async fn bake(&self, id: &str) -> Result<(), LoadMessages> {
+		self.manager.bake(id).await
+	}
+
+	async fn bake_if_stale(&self, id: &str) -> Result<(), LoadMessages> {
+		self.manager.bake_if_stale(id).await
+	}
+
+	async fn bake_lazy(&self, id: &str) -> Result<(), LoadMessages> {
+		self.manager.bake_if_not_exists::<TestResource>(id).await.map(drop)
+	}
+
+	async fn rebuild(&self, id: &str) -> Result<(), LoadMessages> {
+		self.manager.rebuild(id).await
+	}
+
 	fn bakes(&self, id: &str) -> usize {
 		self.manager
 			.handler_as::<ScriptedAssetHandler>()
@@ -695,36 +345,246 @@ impl Scripted {
 			.unwrap_or(0)
 	}
 
-	/// Returns how many times the handler baked across all IDs.
 	fn total_bakes(&self) -> usize {
-		self.manager
-			.handler_as::<ScriptedAssetHandler>()
-			.invocations
-			.lock()
-			.values()
-			.sum()
+		self.manager.handler_as::<ScriptedAssetHandler>().invocations.lock().values().sum()
 	}
 
 	async fn stored(&self, id: &str) -> bool {
 		self.resources().read(ResourceId::new(id)).await.is_some()
 	}
+
+	async fn marks(&self, id: &str) -> Vec<String> {
+		let (resource, _) = self
+			.resources()
+			.read(ResourceId::new(id))
+			.await
+			.unwrap_or_else(|| panic!("'{id}' should be stored"));
+		crate::from_slice::<Marked>(resource.resource()).unwrap().marks
+	}
 }
 
-/// A query can find a resource that another bake stored while that bake still runs, before its record says who stores
-/// it. A request for the resource waits for that bake instead of baking the resource by its own ID.
+#[cfg(debug_assertions)]
+fn published_updates(manager: &AssetManager) -> flume::Receiver<crate::resource::ResourceUpdate> {
+	let (sender, receiver) = flume::unbounded();
+	manager.subscribe(sender);
+	receiver
+}
+
+#[cfg(debug_assertions)]
+fn reload_in_turn(manager: &AssetManager, roots: &[&str]) {
+	manager.epoch.fetch_add(1, Ordering::AcqRel);
+	manager.with_workers(async |workers| {
+		for root in roots {
+			workers.clone().reload_resource(root.to_string()).await;
+		}
+	});
+}
+
+#[r#async::test]
+async fn discovery_filters_backend_sources_through_registered_handlers_and_sorts_ids() {
+	let s = Scripted::with_files(&[
+		("z-last.script", ""),
+		("nested/a-first.script", ""),
+		("nested/a-first.script.bead", "{}"),
+		("ignored.unknown", ""),
+	]);
+	assert_eq!(s.manager.discover().await.unwrap(), ["nested/a-first.script", "z-last.script"]);
+}
+
+#[r#async::test]
+async fn excluded_assets_never_bake_nor_serve_what_needs_them() {
+	let s = Scripted::with_files(&[
+		("parent.script", "dep child.script"),
+		("child.script", "payload child"),
+		("wip/draft.script", "payload draft"),
+	]);
+	s.bake("child.script").await.unwrap();
+
+	let s = s.next(|m| m.set_excluded_assets(vec![Glob::new("WIP/*"), Glob::new("child.*")]));
+
+	assert!(s.manager.is_excluded("wip/draft.script") && !s.manager.is_excluded("parent.script"));
+	assert!(matches!(s.bake("wip/draft.script").await, Err(LoadMessages::Excluded { asset }) if asset == "wip/draft.script"));
+	assert!(matches!(s.bake_if_stale("child.script").await, Err(LoadMessages::Excluded { .. })));
+	assert!(matches!(
+		s.bake("parent.script").await,
+		Err(LoadMessages::FailedToBake { error: LoadErrors::DependencyExcluded, .. })
+	));
+	assert_eq!(s.total_bakes(), 1);
+	for id in ["wip/draft.script", "parent.script"] {
+		assert!(!s.stored(id).await, "{id}");
+	}
+}
+
+#[r#async::test]
+async fn compound_bead_sources_are_discoverable_and_dispatch_without_claiming_sidecars() {
+	let storage = TestStorageBackend::new();
+	storage.add_file("studio.environment.bead", b"environment");
+	storage.add_file("studio.environment.bead.bead", b"{ invalid: true }");
+	storage.add_file("studio.exr.bead", b"{ image: true }");
+
+	let mut manager = AssetManager::new(storage, MemoryStorageBackend::new());
+	manager.add_asset_handler(CompoundBeadAssetHandler);
+
+	assert!(manager.supports("studio.environment.bead") && !manager.supports("studio.exr.bead"));
+	assert_eq!(manager.discover().await.unwrap(), ["studio.environment.bead"]);
+	manager.bake("studio.environment.bead").await.unwrap();
+	let data = manager
+		.memory_storage()
+		.get_resource_data_by_name(ResourceId::new("studio.environment.bead"))
+		.unwrap();
+	assert_eq!(data.as_ref(), b"environment");
+}
+
+#[cfg(debug_assertions)]
+#[r#async::test]
+async fn every_tracked_root_a_shared_rebake_stores_again_is_published() {
+	let s = Scripted::with_files(&[("parent.script", "dep child.script"), ("child.script", "payload child")]);
+	let updates = published_updates(&s.manager);
+	for id in ["parent.script", "child.script"] {
+		let r = s.manager.bake_if_not_exists_serialized(id).await.unwrap();
+		s.manager.track_resource(r.id(), r.baked_at());
+	}
+
+	s.add("child.script", "payload changed child");
+	reload_in_turn(&s.manager, &["parent.script", "child.script"]);
+
+	let published: Vec<_> = updates.try_iter().map(|u| u.id().to_owned()).collect();
+	assert_eq!(published, ["parent.script", "child.script"]);
+}
+
+#[cfg(debug_assertions)]
+#[r#async::test]
+async fn unchanged_watcher_events_do_not_publish_resource_updates() {
+	let s = Scripted::with_files(&[("stable.script", "payload stable")]);
+	let updates = published_updates(&s.manager);
+	let r = s.manager.bake_if_not_exists_serialized("stable.script").await.unwrap();
+	s.manager.track_resource(r.id(), r.baked_at());
+
+	s.manager.with_workers(async |w| w.reload_changed());
+	assert_eq!(updates.try_recv().ok(), None);
+}
+
+#[r#async::test]
+async fn lazy_baking_reuses_fresh_assets_and_rebakes_changed_sources_and_sidecars() {
+	let s = Scripted::with_files(&[("versioned.script", "sidecar\npayload first source")]);
+	let stored_hash = async || s.resources().read(ResourceId::new("versioned.script")).await.unwrap().0.hash();
+
+	s.bake_lazy("versioned.script").await.unwrap();
+	let first_hash = stored_hash().await;
+	s.bake_lazy("versioned.script").await.unwrap();
+	assert_eq!(s.total_bakes(), 1);
+
+	s.add("versioned.script", "sidecar\npayload changed source bytes");
+	s.bake_lazy("versioned.script").await.unwrap();
+	let changed_hash = stored_hash().await;
+	assert_ne!(first_hash, changed_hash);
+	assert_eq!(s.total_bakes(), 2);
+
+	s.add("versioned.script.bead", r#"{ purpose: "first" }"#);
+	s.bake_lazy("versioned.script").await.unwrap();
+	s.add("versioned.script.bead", r#"{ purpose: "changed" }"#);
+	s.bake_lazy("versioned.script").await.unwrap();
+	assert_eq!(stored_hash().await, changed_hash);
+	assert_eq!(s.total_bakes(), 4);
+
+	s.remove("versioned.script.bead");
+	s.bake_lazy("versioned.script").await.unwrap();
+	s.bake_lazy("versioned.script").await.unwrap();
+	assert_eq!(s.total_bakes(), 5);
+
+	s.add(".bead", r#"{ purpose: "directory" }"#);
+	s.bake_lazy("versioned.script").await.unwrap();
+	s.add(".bead", r#"{ purpose: "changed directory" }"#);
+	s.bake_lazy("versioned.script").await.unwrap();
+	s.bake_lazy("versioned.script").await.unwrap();
+	assert_eq!(s.total_bakes(), 7);
+}
+
+#[r#async::test]
+async fn lazy_baking_tracks_directly_resolved_source_dependencies() {
+	let s = Scripted::with_files(&[
+		("external.script", "sidecar\nresolve external.bin"),
+		("external.bin", "first dependency"),
+	]);
+	s.bake_lazy("external.script").await.unwrap();
+	s.bake_lazy("external.script").await.unwrap();
+	assert_eq!(s.total_bakes(), 1);
+
+	s.add("external.bin.bead", "invalid unrequested settings");
+	s.bake_lazy("external.script").await.unwrap();
+	assert_eq!(s.total_bakes(), 1);
+
+	s.add("external.bin", "changed dependency");
+	s.bake_lazy("external.script").await.unwrap();
+	assert_eq!(s.total_bakes(), 2);
+}
+
+#[r#async::test]
+async fn lazy_baking_propagates_transitive_asset_versions_to_parent_resources() {
+	let s = Scripted::with_files(&[("parent.script", "dep child.script"), ("child.script", "payload first child")]);
+	s.bake_lazy("parent.script").await.unwrap();
+	s.bake_lazy("parent.script").await.unwrap();
+	assert_eq!(s.total_bakes(), 2);
+
+	s.add("child.script", "payload changed child");
+	s.bake_lazy("parent.script").await.unwrap();
+	assert_eq!(s.total_bakes(), 4);
+}
+
+#[r#async::test]
+async fn a_forced_rebuild_rebakes_root_and_dependencies_once_and_skips_unrelated() {
+	let first = Scripted::with_files(&[
+		("parent.script", "dep child.script"),
+		("child.script", "payload child"),
+		("unrelated.script", "payload unrelated"),
+	]);
+	for id in ["parent.script", "unrelated.script"] {
+		first.bake_if_stale(id).await.unwrap();
+	}
+
+	let forced = first.next(|_| {});
+	forced.rebuild("parent.script").await.unwrap();
+	forced.rebuild("child.script").await.unwrap();
+	forced.bake_if_stale("unrelated.script").await.unwrap();
+	assert_eq!((forced.bakes("parent.script"), forced.bakes("child.script"), forced.bakes("unrelated.script")), (1, 1, 0));
+}
+
+#[r#async::test]
+async fn stale_resource_is_not_reused_after_its_source_is_removed() {
+	let s = Scripted::with_files(&[("removed.script", "payload source")]);
+	s.bake_lazy("removed.script").await.unwrap();
+	s.remove("removed.script");
+	assert!(s.bake_lazy("removed.script").await.is_err());
+	assert_eq!(s.total_bakes(), 2);
+}
+
+#[r#async::test]
+async fn stale_sources_names_only_the_changed_and_removed_sources() {
+	let s = Scripted::with_files(&[
+		("external.script", "resolve external.bin"),
+		("external.bin", "payload"),
+		("removed.script", "payload source"),
+	]);
+	for id in ["external.script", "removed.script"] {
+		s.bake_lazy(id).await.unwrap();
+	}
+	let external = s.resources().read_provenance(ResourceId::new("external.script")).unwrap().unwrap();
+	let removed = s.resources().read_provenance(ResourceId::new("removed.script")).unwrap().unwrap();
+
+	assert!(stale_sources(&external, s.sources()).await.is_empty());
+	s.add("external.bin", "edited payload");
+	s.remove("removed.script");
+	assert_eq!(stale_sources(&external, s.sources()).await, ["external.bin"]);
+	assert_eq!(stale_sources(&removed, s.sources()).await, ["removed.script"]);
+}
+
 #[r#async::test]
 async fn a_resource_a_running_bake_stored_waits_for_that_bake() {
-	let scripted = Scripted::new();
-	// Baking the part by its own ID fails, so only the container's bake can store it.
-	scripted
-		.sources()
-		.add_file("container.script", b"at - out part\nat - wait 500\nat part fail");
-
-	let part = scripted.manager.with_workers(async |workers| {
+	let s = Scripted::with_files(&[("container.script", "at - out part\nat - wait 500\nat part fail")]);
+	let part = s.manager.with_workers(async |workers| {
 		let container = workers.bake_if_stale("container.script");
 		let part = async {
-			// Ask once the container stored the part and still runs.
-			while !scripted.stored("container.script#part").await {
+			while !s.stored("container.script#part").await {
 				compio::time::sleep(Duration::from_millis(5)).await;
 			}
 			workers.bake_if_stale("container.script#part").await
@@ -733,276 +593,185 @@ async fn a_resource_a_running_bake_stored_waits_for_that_bake() {
 		container.unwrap();
 		part
 	});
-
 	assert!(part.is_ok(), "{part:?}");
-	assert_eq!(scripted.bakes("container.script#part"), 0, "the part is the container's to store");
+	assert_eq!(s.bakes("container.script#part"), 0);
 }
 
 #[r#async::test]
 async fn a_linked_resource_bakes_without_the_linker_waiting_for_it() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("parent.script", b"link child.script");
-	// Long enough that the parent returns first even on a busy machine.
-	scripted.sources().add_file("child.script", b"wait 1500");
-
-	let child_stored_when_parent_returned = scripted
-		.manager
-		.with_workers(async |workers| {
-			workers.bake_if_stale("parent.script").await.unwrap();
-			scripted.stored("child.script").await
-		});
-
-	assert!(!child_stored_when_parent_returned, "the parent should not wait for what it links");
-	assert!(scripted.stored("child.script").await, "the workers finish the linked bake before they stop");
+	let s = Scripted::with_files(&[("parent.script", "link child.script"), ("child.script", "wait 1500")]);
+	let child_stored_immediately = s.manager.with_workers(async |workers| {
+		workers.bake_if_stale("parent.script").await.unwrap();
+		s.stored("child.script").await
+	});
+	assert!(!child_stored_immediately);
+	assert!(s.stored("child.script").await);
 }
 
 #[r#async::test]
 async fn a_linked_resource_is_not_an_input_of_the_linker() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("parent.script", b"link child.script");
-	scripted.sources().add_file("child.script", b"payload first");
-
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
-	scripted.sources().add_file("child.script", b"payload second");
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
-
-	assert_eq!(scripted.bakes("parent.script"), 1, "a changed link leaves the linker current");
-	scripted.manager.bake_if_stale("child.script").await.unwrap();
-	assert_eq!(scripted.bakes("child.script"), 2, "a request for the linked resource bakes it again");
+	let s = Scripted::with_files(&[("parent.script", "link child.script"), ("child.script", "payload first")]);
+	s.bake_if_stale("parent.script").await.unwrap();
+	s.add("child.script", "payload second");
+	s.bake_if_stale("parent.script").await.unwrap();
+	assert_eq!(s.bakes("parent.script"), 1);
+	s.bake_if_stale("child.script").await.unwrap();
+	assert_eq!(s.bakes("child.script"), 2);
 }
 
 #[r#async::test]
 async fn a_linked_resource_that_fails_leaves_the_linker_baked() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("parent.script", b"link child.script");
-	scripted.sources().add_file("child.script", b"fail");
-
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
-
-	assert!(scripted.stored("parent.script").await);
-	assert!(!scripted.stored("child.script").await);
+	let s = Scripted::with_files(&[("parent.script", "link child.script"), ("child.script", "fail")]);
+	s.bake_if_stale("parent.script").await.unwrap();
+	assert!(s.stored("parent.script").await && !s.stored("child.script").await);
 }
 
 #[r#async::test]
 async fn a_resource_two_bakes_link_bakes_once() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("first.script", b"link child.script");
-	scripted.sources().add_file("second.script", b"link child.script");
-	scripted.sources().add_file("child.script", b"wait 50");
-
-	scripted.manager.with_workers(async |workers| {
-		let (first, second) = std::future::join!(
-			workers.bake_if_stale("first.script"),
-			workers.bake_if_stale("second.script")
-		)
-		.await;
-		first.unwrap();
-		second.unwrap();
+	let s = Scripted::with_files(&[
+		("first.script", "link child.script"),
+		("second.script", "link child.script"),
+		("child.script", "wait 50"),
+	]);
+	s.manager.with_workers(async |w| {
+		let (a, b) = std::future::join!(w.bake_if_stale("first.script"), w.bake_if_stale("second.script")).await;
+		a.unwrap();
+		b.unwrap();
 	});
-
-	assert_eq!(scripted.bakes("child.script"), 1);
+	assert_eq!(s.bakes("child.script"), 1);
 }
 
 #[r#async::test]
 async fn a_forced_rebuild_does_not_force_what_it_links() {
-	let first = Scripted::new();
-	first.sources().add_file("parent.script", b"link child.script");
-	first.sources().add_file("child.script", b"payload child");
-	first.manager.bake_if_stale("parent.script").await.unwrap();
+	let first = Scripted::with_files(&[("parent.script", "link child.script"), ("child.script", "payload child")]);
+	first.bake_if_stale("parent.script").await.unwrap();
 
 	let forced = first.next(|_| {});
-	forced.manager.rebuild("parent.script").await.unwrap();
-
-	assert_eq!(forced.bakes("parent.script"), 1);
-	assert_eq!(forced.bakes("child.script"), 0, "a current linked resource isn't baked again");
+	forced.rebuild("parent.script").await.unwrap();
+	assert_eq!((forced.bakes("parent.script"), forced.bakes("child.script")), (1, 0));
 }
 
 #[r#async::test]
 async fn a_dependency_baked_again_to_the_same_result_leaves_its_parent_current() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("parent.script", b"dep child.script");
-	scripted.sources().add_file("child.script", b"payload same\nfirst");
+	let s = Scripted::with_files(&[("parent.script", "dep child.script"), ("child.script", "payload same\nfirst")]);
+	s.bake_if_stale("parent.script").await.unwrap();
 
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
+	s.add("child.script", "payload same\nsecond");
+	s.bake_if_stale("parent.script").await.unwrap();
+	assert_eq!((s.bakes("child.script"), s.bakes("parent.script")), (2, 1));
 
-	scripted.sources().add_file("child.script", b"payload same\nsecond");
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
-
-	assert_eq!(scripted.bakes("child.script"), 2, "the edited child should bake again");
-	assert_eq!(scripted.bakes("parent.script"), 1, "the child's result didn't change");
-
-	scripted.sources().add_file("child.script", b"payload other");
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
-
-	assert_eq!(scripted.bakes("parent.script"), 2, "the child's result changed");
+	s.add("child.script", "payload other");
+	s.bake_if_stale("parent.script").await.unwrap();
+	assert_eq!(s.bakes("parent.script"), 2);
 }
 
 #[r#async::test]
-async fn a_changed_setting_rebakes_only_the_resources_that_read_it() {
-	let mut scripted = Some(Scripted::new());
-	scripted
-		.as_ref()
-		.unwrap()
-		.sources()
-		.add_file("reader.script", b"setting quality");
-	scripted
-		.as_ref()
-		.unwrap()
-		.sources()
-		.add_file("other.script", b"payload other");
-
-	// Each run is a new manager over the stores the last run baked into.
-	let mut run = async |quality: u64| {
-		let next = scripted.take().unwrap().next(|manager| {
-			manager.declare_setting("quality", quality);
+async fn a_changed_or_removed_setting_rebakes_only_the_resources_that_read_it() {
+	let mut scripted = Some(Scripted::with_files(&[
+		("reader.script", "setting quality"),
+		("other.script", "payload other"),
+	]));
+	let mut run = async |quality: Option<u64>| {
+		let next = scripted.take().unwrap().next(|m| {
+			if let Some(value) = quality {
+				m.declare_setting("quality", value);
+			}
 		});
-		next.manager.bake_if_stale("reader.script").await.unwrap();
-		next.manager.bake_if_stale("other.script").await.unwrap();
+		next.bake_if_stale("reader.script").await.unwrap();
+		next.bake_if_stale("other.script").await.unwrap();
 		let bakes = (next.bakes("reader.script"), next.bakes("other.script"));
 		scripted = Some(next);
 		bakes
 	};
 
-	assert_eq!(run(1).await, (1, 1));
-	assert_eq!(run(1).await, (0, 0), "the same setting should leave both current");
-	assert_eq!(run(2).await, (1, 0), "only the reader should bake again");
+	assert_eq!(run(Some(1)).await, (1, 1));
+	assert_eq!(run(Some(1)).await, (0, 0));
+	assert_eq!(run(Some(2)).await, (1, 0));
+	assert_eq!(run(None).await, (1, 0));
 }
 
-/// A dependency whose setting changed may already be re-baking in the background, as a hot-reload check does, when a
-/// root request checks what is baked from it. The request waits for that re-bake and finds its parent stale, instead of
-/// reading the dependency the store still holds and finding the parent current.
 #[cfg(debug_assertions)]
 #[r#async::test]
 async fn a_root_request_waits_for_a_background_rebake_of_a_dependency_whose_setting_changed() {
-	let first = Scripted::configured(|manager| manager.declare_setting("transform", 1));
-	first.sources().add_file("pipeline.script", b"dep shader.script");
-	// Slow enough that the background re-bake still runs when the root request checks the pipeline.
-	first.sources().add_file("shader.script", b"setting transform\nwait 300");
-	first.manager.bake_if_stale("pipeline.script").await.unwrap();
+	let first = Scripted::configured(|m| m.declare_setting("transform", 1));
+	first.add("pipeline.script", "dep shader.script");
+	first.add("shader.script", "setting transform\nwait 300");
+	first.bake_if_stale("pipeline.script").await.unwrap();
 
-	let next = first.next(|manager| manager.declare_setting("transform", 2));
-	next.manager.with_workers(async |workers| {
-		workers.refresh("shader.script");
-		workers.bake_if_stale("pipeline.script").await.unwrap();
+	let next = first.next(|m| m.declare_setting("transform", 2));
+	next.manager.with_workers(async |w| {
+		w.refresh("shader.script");
+		w.bake_if_stale("pipeline.script").await.unwrap();
 	});
-
-	assert_eq!(next.bakes("shader.script"), 1, "the changed setting re-bakes the shader once");
-	assert_eq!(next.bakes("pipeline.script"), 1, "the pipeline is baked from the re-baked shader");
-}
-
-#[r#async::test]
-async fn a_setting_nobody_declares_anymore_rebakes_its_readers() {
-	let declared = Scripted::configured(|manager| {
-		manager.declare_setting("quality", 1);
-	});
-	declared.sources().add_file("reader.script", b"setting quality");
-	declared.manager.bake_if_stale("reader.script").await.unwrap();
-
-	let undeclared = declared.next(|_| {});
-	undeclared.manager.bake_if_stale("reader.script").await.unwrap();
-
-	assert_eq!(undeclared.bakes("reader.script"), 1);
+	assert_eq!((next.bakes("shader.script"), next.bakes("pipeline.script")), (1, 1));
 }
 
 #[r#async::test]
 async fn a_resource_another_bake_stores_is_made_current_by_that_bake() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("container.script", b"out first");
+	let s = Scripted::with_files(&[("container.script", "out first")]);
+	s.bake_if_stale("container.script").await.unwrap();
+	s.bake_if_stale("container.script#first").await.unwrap();
+	assert_eq!((s.bakes("container.script"), s.bakes("container.script#first")), (1, 0));
 
-	scripted.manager.bake_if_stale("container.script").await.unwrap();
-	scripted.manager.bake_if_stale("container.script#first").await.unwrap();
-
-	assert_eq!(scripted.bakes("container.script"), 1);
-	assert_eq!(
-		scripted.bakes("container.script#first"),
-		0,
-		"the fragment is never baked on its own"
-	);
-
-	scripted.sources().add_file("container.script", b"out first\nedited");
-	scripted.manager.bake_if_stale("container.script#first").await.unwrap();
-
-	assert_eq!(scripted.bakes("container.script"), 2, "the stale container should bake again");
-	assert_eq!(scripted.bakes("container.script#first"), 0);
+	s.add("container.script", "out first\nedited");
+	s.bake_if_stale("container.script#first").await.unwrap();
+	assert_eq!((s.bakes("container.script"), s.bakes("container.script#first")), (2, 0));
 }
 
 #[r#async::test]
 async fn a_resource_its_bake_no_longer_stores_is_removed() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("container.script", b"out first\nout second");
+	let s = Scripted::with_files(&[("container.script", "out first\nout second")]);
+	s.bake_if_stale("container.script").await.unwrap();
+	assert!(s.stored("container.script#second").await);
 
-	scripted.manager.bake_if_stale("container.script").await.unwrap();
-	assert!(scripted.stored("container.script#second").await);
-
-	scripted.sources().add_file("container.script", b"out first");
-	scripted.manager.bake_if_stale("container.script").await.unwrap();
-
-	assert!(scripted.stored("container.script#first").await);
-	assert!(!scripted.stored("container.script#second").await);
+	s.add("container.script", "out first");
+	s.bake_if_stale("container.script").await.unwrap();
+	assert!(s.stored("container.script#first").await && !s.stored("container.script#second").await);
 }
 
 #[r#async::test]
 async fn a_resource_a_failed_bake_stored_is_removed_once_its_bake_no_longer_stores_it() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("container.script", b"out part\nfail");
+	let s = Scripted::with_files(&[("container.script", "out part\nfail")]);
+	assert!(s.bake_if_stale("container.script").await.is_err());
+	assert!(s.stored("container.script#part").await);
 
-	assert!(scripted.manager.bake_if_stale("container.script").await.is_err());
-	assert!(scripted.stored("container.script#part").await);
-
-	scripted.sources().add_file("container.script", b"");
-	scripted.manager.bake_if_stale("container.script").await.unwrap();
-
-	assert!(!scripted.stored("container.script#part").await);
+	s.add("container.script", "");
+	s.bake_if_stale("container.script").await.unwrap();
+	assert!(!s.stored("container.script#part").await);
 }
 
 #[r#async::test]
 async fn a_resource_two_bakes_store_stays_until_neither_stores_it() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("shared.script", b"out skeleton");
-	// Both IDs name the same source, as a model and one of its clips do, and both store its skeleton.
-	scripted.manager.bake_if_stale("shared.script").await.unwrap();
-	scripted.manager.bake_if_stale("shared.script#clip").await.unwrap();
+	let s = Scripted::with_files(&[("shared.script", "out skeleton")]);
+	s.bake_if_stale("shared.script").await.unwrap();
+	s.bake_if_stale("shared.script#clip").await.unwrap();
 
-	scripted.sources().add_file("shared.script", b"edited");
-	scripted.manager.bake_if_stale("shared.script").await.unwrap();
-	assert!(
-		scripted.stored("shared.script#skeleton").await,
-		"the clip's bake still stores it"
-	);
+	s.add("shared.script", "edited");
+	s.bake_if_stale("shared.script").await.unwrap();
+	assert!(s.stored("shared.script#skeleton").await);
 
-	scripted.manager.bake_if_stale("shared.script#clip").await.unwrap();
-	assert!(!scripted.stored("shared.script#skeleton").await);
+	s.bake_if_stale("shared.script#clip").await.unwrap();
+	assert!(!s.stored("shared.script#skeleton").await);
 }
 
 #[r#async::test]
 async fn a_bake_checks_a_dependency_that_reads_what_the_bake_itself_stores() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("container.script", b"at - out shared");
-	scripted.manager.bake_if_stale("container.script").await.unwrap();
+	let s = Scripted::with_files(&[("container.script", "at - out shared")]);
+	s.bake_if_stale("container.script").await.unwrap();
 
-	// The container now bakes a part of itself, and the part reads a resource only the container stores.
-	scripted.sources().add_file(
-		"container.script",
-		b"at - out shared\nat - dep container.script#part\nat part dep container.script#shared",
-	);
-	scripted.manager.bake_if_stale("container.script").await.unwrap();
-	assert_eq!(scripted.bakes("container.script"), 2);
-	assert_eq!(scripted.bakes("container.script#part"), 1);
+	s.add("container.script", "at - out shared\nat - dep container.script#part\nat part dep container.script#shared");
+	s.bake_if_stale("container.script").await.unwrap();
+	assert_eq!((s.bakes("container.script"), s.bakes("container.script#part")), (2, 1));
 
-	// Checking the container checks the part, which must not wait for the container to check what it stored.
-	scripted.manager.bake_if_stale("container.script").await.unwrap();
-	assert_eq!(scripted.bakes("container.script"), 2, "nothing changed");
-	assert_eq!(scripted.bakes("container.script#shared"), 0, "only the container stores it");
+	s.bake_if_stale("container.script").await.unwrap();
+	assert_eq!((s.bakes("container.script"), s.bakes("container.script#shared")), (2, 0));
 }
 
 #[r#async::test]
 async fn assets_baked_from_each_other_fail_instead_of_waiting_forever() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("first.script", b"dep second.script");
-	scripted.sources().add_file("second.script", b"dep first.script");
-
+	let s = Scripted::with_files(&[("first.script", "dep second.script"), ("second.script", "dep first.script")]);
 	assert_eq!(
-		scripted.manager.bake_if_stale("first.script").await,
+		s.bake_if_stale("first.script").await,
 		Err(LoadMessages::FailedToBake {
 			asset: "first.script".to_string(),
 			error: LoadErrors::DependencyCycle,
@@ -1012,591 +781,368 @@ async fn assets_baked_from_each_other_fail_instead_of_waiting_forever() {
 
 #[r#async::test]
 async fn a_resource_read_through_the_bakes_resource_manager_is_an_input() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("reader.script", b"load read.script");
-	scripted.sources().add_file("read.script", b"payload first");
+	let s = Scripted::with_files(&[("reader.script", "load read.script"), ("read.script", "payload first")]);
+	s.bake_if_stale("read.script").await.unwrap();
+	s.bake_if_stale("reader.script").await.unwrap();
+	s.bake_if_stale("reader.script").await.unwrap();
+	assert_eq!(s.bakes("reader.script"), 1);
 
-	scripted.manager.bake_if_stale("read.script").await.unwrap();
-	scripted.manager.bake_if_stale("reader.script").await.unwrap();
-	scripted.manager.bake_if_stale("reader.script").await.unwrap();
-	assert_eq!(scripted.bakes("reader.script"), 1);
-
-	scripted.sources().add_file("read.script", b"payload second");
-	scripted.manager.bake_if_stale("reader.script").await.unwrap();
-
-	assert_eq!(
-		scripted.bakes("read.script"),
-		2,
-		"checking the reader makes what it read current"
-	);
-	assert_eq!(scripted.bakes("reader.script"), 2);
+	s.add("read.script", "payload second");
+	s.bake_if_stale("reader.script").await.unwrap();
+	assert_eq!((s.bakes("read.script"), s.bakes("reader.script")), (2, 2));
 }
 
 #[r#async::test]
 async fn a_failed_bake_leaves_the_asset_stale_even_once_its_sources_are_restored() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("asset.script", b"out first");
-	scripted.manager.bake_if_stale("asset.script").await.unwrap();
+	let s = Scripted::with_files(&[("asset.script", "out first")]);
+	s.bake_if_stale("asset.script").await.unwrap();
 
-	scripted.sources().add_file("asset.script", b"out other\nfail");
-	assert!(scripted.manager.bake_if_stale("asset.script").await.is_err());
+	s.add("asset.script", "out other\nfail");
+	assert!(s.bake_if_stale("asset.script").await.is_err());
 
-	// The failed bake stored `other`, so the store no longer holds what the first bake recorded.
-	scripted.sources().add_file("asset.script", b"out first");
-	scripted.manager.bake_if_stale("asset.script").await.unwrap();
-
-	assert_eq!(scripted.bakes("asset.script"), 3);
+	s.add("asset.script", "out first");
+	s.bake_if_stale("asset.script").await.unwrap();
+	assert_eq!(s.bakes("asset.script"), 3);
 }
 
 #[r#async::test]
 async fn a_dependency_that_failed_rebakes_its_parent_once_it_works() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("parent.script", b"try child.script");
-	scripted.sources().add_file("child.script", b"fail");
+	let s = Scripted::with_files(&[("parent.script", "try child.script"), ("child.script", "fail")]);
+	s.bake_if_stale("parent.script").await.unwrap();
+	s.bake_if_stale("parent.script").await.unwrap();
+	assert_eq!(s.bakes("parent.script"), 1);
 
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
-	assert_eq!(
-		scripted.bakes("parent.script"),
-		1,
-		"a dependency that still fails changes nothing"
-	);
-
-	scripted.sources().add_file("child.script", b"payload fixed");
-	scripted.manager.bake_if_stale("parent.script").await.unwrap();
-
-	assert_eq!(scripted.bakes("parent.script"), 2);
-}
-
-#[r#async::test]
-async fn a_forced_rebuild_bakes_the_root_and_what_it_is_baked_from_and_nothing_else() {
-	let first = Scripted::new();
-	first.sources().add_file("root.script", b"dep shared.script");
-	first.sources().add_file("shared.script", b"payload shared");
-	first.sources().add_file("unrelated.script", b"payload unrelated");
-
-	for id in ["root.script", "unrelated.script"] {
-		first.manager.bake_if_stale(id).await.unwrap();
-	}
-
-	let forced = first.next(|_| {});
-	forced.manager.rebuild("root.script").await.unwrap();
-	forced.manager.bake_if_stale("unrelated.script").await.unwrap();
-
-	assert_eq!(forced.bakes("root.script"), 1);
-	assert_eq!(forced.bakes("shared.script"), 1);
-	assert_eq!(forced.bakes("unrelated.script"), 0);
+	s.add("child.script", "payload fixed");
+	s.bake_if_stale("parent.script").await.unwrap();
+	assert_eq!(s.bakes("parent.script"), 2);
 }
 
 #[r#async::test]
 async fn a_query_bake_goes_stale_when_a_match_appears_changes_or_disappears() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("gather.script", b"query");
-	scripted.sources().add_file("a.script", b"variant\npayload a");
+	let s = Scripted::with_files(&[("gather.script", "query"), ("a.script", "variant\npayload a")]);
+	s.bake_if_stale("a.script").await.unwrap();
+	s.bake_if_stale("gather.script").await.unwrap();
+	s.bake_if_stale("gather.script").await.unwrap();
+	assert_eq!(s.bakes("gather.script"), 1);
 
-	scripted.manager.bake_if_stale("a.script").await.unwrap();
-	scripted.manager.bake_if_stale("gather.script").await.unwrap();
-	scripted.manager.bake_if_stale("gather.script").await.unwrap();
-	assert_eq!(scripted.bakes("gather.script"), 1, "an unchanged match set is current");
+	s.add("b.script", "variant\npayload b");
+	s.bake_if_stale("b.script").await.unwrap();
+	s.bake_if_stale("gather.script").await.unwrap();
+	assert_eq!(s.bakes("gather.script"), 2);
 
-	scripted.sources().add_file("b.script", b"variant\npayload b");
-	scripted.manager.bake_if_stale("b.script").await.unwrap();
-	scripted.manager.bake_if_stale("gather.script").await.unwrap();
-	assert_eq!(scripted.bakes("gather.script"), 2, "a new match");
+	s.add("a.script", "variant\npayload edited");
+	s.bake_if_stale("gather.script").await.unwrap();
+	assert_eq!((s.bakes("a.script"), s.bakes("gather.script")), (2, 3));
 
-	// The gathering bake makes its matches current, so the edit reaches it without a request for the match.
-	scripted.sources().add_file("a.script", b"variant\npayload edited");
-	scripted.manager.bake_if_stale("gather.script").await.unwrap();
-	assert_eq!(scripted.bakes("a.script"), 2);
-	assert_eq!(scripted.bakes("gather.script"), 3, "a changed match");
-
-	crate::resource::WriteStorageBackend::delete(scripted.resources(), ResourceId::new("b.script"), &mut |_| true)
-		.await
-		.unwrap();
-	scripted.manager.bake_if_stale("gather.script").await.unwrap();
-	assert_eq!(scripted.bakes("gather.script"), 4, "a removed match");
+	WriteStorageBackend::delete(s.resources(), ResourceId::new("b.script"), &mut |_| true).await.unwrap();
+	s.bake_if_stale("gather.script").await.unwrap();
+	assert_eq!(s.bakes("gather.script"), 4);
 }
 
-/// A match stored while a gathering bake runs, after its query, is one the bake missed, so the next request
-/// gathers again even while sources hold still.
 #[r#async::test]
 async fn a_query_bake_goes_stale_when_a_match_appears_while_it_runs() {
-	let scripted = Scripted::over(
-		(Box::new(TestStorageBackend::new()), Box::new(MemoryStorageBackend::new())),
-		AssetManager::verify_once,
-	);
-	scripted.sources().add_file("gather.script", b"query\ntry late.script");
-	scripted.sources().add_file("late.script", b"variant\npayload late");
+	let s = Scripted::configured(AssetManager::verify_once);
+	s.add("gather.script", "query\ntry late.script");
+	s.add("late.script", "variant\npayload late");
 
-	scripted.manager.bake_if_stale("gather.script").await.unwrap();
-	scripted.manager.bake_if_stale("gather.script").await.unwrap();
-
-	assert_eq!(
-		scripted.bakes("gather.script"),
-		2,
-		"the first bake's query ran before the match was stored"
-	);
+	s.bake_if_stale("gather.script").await.unwrap();
+	s.bake_if_stale("gather.script").await.unwrap();
+	assert_eq!(s.bakes("gather.script"), 2);
 }
 
 #[r#async::test]
 async fn a_listing_bake_goes_stale_when_a_matching_source_appears() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("database.script", b"list clips/*");
-	scripted.sources().add_file("clips/walk.script", b"");
+	let s = Scripted::with_files(&[("database.script", "list clips/*"), ("clips/walk.script", "")]);
+	s.bake_if_stale("database.script").await.unwrap();
 
-	scripted.manager.bake_if_stale("database.script").await.unwrap();
+	s.add("other/run.script", "");
+	s.bake_if_stale("database.script").await.unwrap();
+	assert_eq!(s.bakes("database.script"), 1);
 
-	scripted.sources().add_file("other/run.script", b"");
-	scripted.manager.bake_if_stale("database.script").await.unwrap();
-	assert_eq!(
-		scripted.bakes("database.script"),
-		1,
-		"a source the pattern doesn't match changes nothing"
-	);
-
-	scripted.sources().add_file("clips/run.script", b"");
-	scripted.manager.bake_if_stale("database.script").await.unwrap();
-	assert_eq!(scripted.bakes("database.script"), 2);
+	s.add("clips/run.script", "");
+	s.bake_if_stale("database.script").await.unwrap();
+	assert_eq!(s.bakes("database.script"), 2);
 }
 
 #[r#async::test]
 async fn a_file_whose_modification_time_changed_but_not_its_content_stays_current() {
-	let directory = std::env::temp_dir().join(format!("byte-engine-freshness-{}", std::process::id()));
-	let _ = std::fs::remove_dir_all(&directory);
-	std::fs::create_dir_all(&directory).unwrap();
-	let source = directory.join("asset.script");
+	let dir = std::env::temp_dir().join(format!("byte-engine-freshness-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let source = dir.join("asset.script");
 	std::fs::write(&source, b"payload first").unwrap();
 
-	let scripted = Scripted::over(
+	let s = Scripted::over(
 		(
-			Box::new(crate::asset::FileStorageBackend::new(directory.clone())),
+			Box::new(crate::asset::FileStorageBackend::new(dir.clone())),
 			Box::new(MemoryStorageBackend::new()),
 		),
 		|_| {},
 	);
-	let manager = &scripted.manager;
-	let bakes = || scripted.bakes("asset.script");
-	let touch = |seconds: u64| {
-		let modified = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+	let touch = |secs: u64| {
 		std::fs::File::options()
 			.write(true)
 			.open(&source)
 			.unwrap()
-			.set_modified(modified)
+			.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
 			.unwrap();
 	};
 
 	touch(1_000_000);
-	manager.bake_if_stale("asset.script").await.unwrap();
-
+	s.bake_if_stale("asset.script").await.unwrap();
 	touch(2_000_000);
-	manager.bake_if_stale("asset.script").await.unwrap();
-	assert_eq!(bakes(), 1, "the same content with a new modification time is unchanged");
+	s.bake_if_stale("asset.script").await.unwrap();
+	assert_eq!(s.bakes("asset.script"), 1);
 
-	// The same size, so only the content tells the edit apart.
 	std::fs::write(&source, b"payload other").unwrap();
 	touch(3_000_000);
-	manager.bake_if_stale("asset.script").await.unwrap();
-	assert_eq!(bakes(), 2);
-
-	let _ = std::fs::remove_dir_all(&directory);
+	s.bake_if_stale("asset.script").await.unwrap();
+	assert_eq!(s.bakes("asset.script"), 2);
+	let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[r#async::test]
 async fn concurrent_bakes_for_one_asset_and_store_share_one_invocation() {
-	let (asset_manager, started, release) = coordinating_asset_manager(false, false);
-
-	let (_, first, second, third) = asset_manager.with_workers(async |workers| {
+	let (manager, started, release) = coordinating_asset_manager(false, false);
+	let (_, a, b, c) = manager.with_workers(async |w| {
 		std::future::join!(
 			release_once_started(&started[0], release),
-			workers.bake("coalesced.test"),
-			workers.bake("coalesced.test"),
-			workers.bake("coalesced.test"),
+			w.bake("coalesced.test"),
+			w.bake("coalesced.test"),
+			w.bake("coalesced.test"),
 		)
 		.await
 	});
-
-	assert_eq!((first, second, third), (Ok(()), Ok(()), Ok(())));
-	assert_eq!(coordinated_bakes(&asset_manager), 1);
+	assert_eq!((a, b, c), (Ok(()), Ok(()), Ok(())));
+	assert_eq!(coordinated_bakes(&manager), 1);
 }
 
 #[r#async::test]
 async fn concurrent_failures_are_shared_but_later_bakes_retry() {
-	let (asset_manager, started, release) = coordinating_asset_manager(true, false);
-
-	let (_, first, follower) = asset_manager.with_workers(async |workers| {
+	let (manager, started, release) = coordinating_asset_manager(true, false);
+	let (_, first, follower) = manager.with_workers(async |w| {
 		std::future::join!(
 			release_once_started(&started[0], release),
-			workers.bake("failed.test"),
-			workers.bake("failed.test"),
+			w.bake("failed.test"),
+			w.bake("failed.test"),
 		)
 		.await
 	});
-
 	assert_eq!(first, follower);
-	assert_eq!(coordinated_bakes(&asset_manager), 1);
-
-	let retry = asset_manager.bake("failed.test").await;
-
-	assert_eq!(retry, first);
-	assert_eq!(coordinated_bakes(&asset_manager), 2);
+	assert_eq!(coordinated_bakes(&manager), 1);
+	assert_eq!(manager.bake("failed.test").await, first);
+	assert_eq!(coordinated_bakes(&manager), 2);
 }
 
 #[r#async::test]
 async fn completed_explicit_bake_is_not_memoized() {
-	let (asset_manager, started, release) = coordinating_asset_manager(false, true);
-
-	let (_, first) = asset_manager.with_workers(async |workers| {
-		std::future::join!(release_once_started(&started[0], release), workers.bake("repeat.test")).await
+	let (manager, started, release) = coordinating_asset_manager(false, true);
+	let (_, first) = manager.with_workers(async |w| {
+		std::future::join!(release_once_started(&started[0], release), w.bake("repeat.test")).await
 	});
-
-	assert_eq!(first, Ok(()));
-	assert_eq!(asset_manager.bake("repeat.test").await, Ok(()));
-	assert_eq!(coordinated_bakes(&asset_manager), 2);
+	assert_eq!((first, manager.bake("repeat.test").await), (Ok(()), Ok(())));
+	assert_eq!(coordinated_bakes(&manager), 2);
 }
 
 #[r#async::test]
 async fn different_assets_run_independently() {
-	let (asset_manager, started, release) = coordinating_asset_manager(false, false);
-
-	let (_, first, second) = asset_manager.with_workers(async |workers| {
+	let (manager, started, release) = coordinating_asset_manager(false, false);
+	let (_, a, b) = manager.with_workers(async |w| {
 		std::future::join!(
 			release_once_started(&started[1], release),
-			workers.bake("first.test"),
-			workers.bake("second.test"),
+			w.bake("first.test"),
+			w.bake("second.test"),
 		)
 		.await
 	});
-
-	assert_eq!((first, second), (Ok(()), Ok(())));
-	assert_eq!(coordinated_bakes(&asset_manager), 2);
+	assert_eq!((a, b), (Ok(()), Ok(())));
+	assert_eq!(coordinated_bakes(&manager), 2);
 }
 
 #[r#async::test]
 async fn admitted_parent_can_claim_a_dependency_before_a_memory_waiting_root() {
-	let (started, started_announcement) = announcement::Announcement::new();
+	let (started, started_ann) = announcement::Announcement::new();
+	let (release, release_ann) = announcement::Announcement::new();
+	let (for_root, for_release) = (started_ann.listener(), started_ann.listener());
 
-	let (release, release_announcement) = announcement::Announcement::new();
-
-	let parent_started_for_root = started_announcement.listener();
-
-	let parent_started_for_release = started_announcement.listener();
-
-	let mut asset_manager = AssetManager::new(TestStorageBackend::new(), MemoryStorageBackend::new());
-
-	asset_manager.set_bake_memory_budget(NonZeroUsize::MIN);
-
-	asset_manager.add_asset_handler(DelayedDependencyAssetHandler {
+	let mut manager = AssetManager::new(TestStorageBackend::new(), MemoryStorageBackend::new());
+	manager.set_bake_memory_budget(NonZeroUsize::MIN);
+	manager.add_asset_handler(DelayedDependencyAssetHandler {
 		started: Mutex::new(Some(started)),
-		release: release_announcement.listener(),
+		release: release_ann.listener(),
 	});
 
-	let (parent, competing_root, ()) = asset_manager.with_workers(async |workers| {
-		let parent = workers.bake("root.parent");
-
-		let competing_root = async {
-			parent_started_for_root.listen().await.unwrap();
-
-			workers.bake("child.test").await
+	let (parent, competing_root, ()) = manager.with_workers(async |w| {
+		let parent = w.bake("root.parent");
+		let competing = async {
+			for_root.listen().await.unwrap();
+			w.bake("child.test").await
 		};
-
-		let release_parent = async {
-			parent_started_for_release.listen().await.unwrap();
-
+		let releaser = async {
+			for_release.listen().await.unwrap();
 			compio::time::sleep(Duration::from_millis(10)).await;
-
 			release.announce(()).unwrap();
 		};
-
 		compio::time::timeout(Duration::from_secs(1), async {
-			std::future::join!(parent, competing_root, release_parent).await
+			std::future::join!(parent, competing, releaser).await
 		})
 		.await
-		.expect("the admitted parent and competing root should not deadlock")
+		.expect("admitted parent and competing root should not deadlock")
 	});
-
-	assert_eq!(parent, Ok(()));
-	assert_eq!(competing_root, Ok(()));
+	assert_eq!((parent, competing_root), (Ok(()), Ok(())));
 }
 
 #[r#async::test]
 async fn batched_dependencies_start_before_parent_continues() {
-	let (mut asset_manager, started, release) = coordinating_asset_manager(false, false);
+	let (mut manager, started, release) = coordinating_asset_manager(false, false);
+	manager.set_bake_memory_budget(NonZeroUsize::MIN);
+	manager.add_asset_handler(BatchedDependencyAssetHandler);
 
-	// A one-byte budget proves child requests inherit the parent's scope instead of waiting behind it.
-	asset_manager.set_bake_memory_budget(NonZeroUsize::MIN);
-
-	asset_manager.add_asset_handler(BatchedDependencyAssetHandler);
-
-	let (_, result) = asset_manager.with_workers(async |workers| {
-		std::future::join!(release_once_started(&started[1], release), workers.bake("parent.batch")).await
+	let (_, result) = manager.with_workers(async |w| {
+		std::future::join!(release_once_started(&started[1], release), w.bake("parent.batch")).await
 	});
-
 	assert_eq!(result, Ok(()));
-	assert_eq!(coordinated_bakes(&asset_manager), 2);
+	assert_eq!(coordinated_bakes(&manager), 2);
 }
 
 #[cfg(debug_assertions)]
 #[r#async::test]
 async fn handler_trace_keeps_ordered_info_and_warning_items_for_a_baked_resource() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file(
+	let s = Scripted::with_files(&[(
 		"messages.script",
-		b"info Imported test metadata.\nwarn Discarded 1 optional test value.",
-	);
+		"info Imported test metadata.\nwarn Discarded 1 optional test value.",
+	)]);
+	s.bake("messages.script").await.unwrap();
+	s.bake("messages.script").await.unwrap();
 
-	scripted
-		.manager
-		.bake("messages.script")
-		.await
-		.expect("message fixture should bake");
-
-	// A new bake replaces the prior trace instead of accumulating stale messages.
-	scripted
-		.manager
-		.bake("messages.script")
-		.await
-		.expect("message fixture should rebake");
-
-	let items = scripted.manager.resource_trace().items("messages.script");
-
+	let items = s.manager.resource_trace().items("messages.script");
 	assert_eq!(items.len(), 2);
-	assert_eq!(items[0].level(), ResourceTraceLevel::Info);
-	assert_eq!(items[0].message(), "Imported test metadata.");
-	assert_eq!(items[1].level(), ResourceTraceLevel::Warn);
-	assert_eq!(items[1].message(), "Discarded 1 optional test value.");
+	assert_eq!((items[0].level(), items[0].message()), (ResourceTraceLevel::Info, "Imported test metadata."));
 	assert_eq!(
-		scripted
-			.resources()
-			.read_trace(ResourceId::new("messages.script"))
-			.await
-			.unwrap(),
-		items
+		(items[1].level(), items[1].message()),
+		(ResourceTraceLevel::Warn, "Discarded 1 optional test value.")
 	);
+	assert_eq!(s.resources().read_trace(ResourceId::new("messages.script")).await.unwrap(), items);
 }
 
 #[cfg(debug_assertions)]
 #[r#async::test]
 async fn handler_error_trace_survives_when_the_resource_bake_fails() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file(
-		"failed.script",
-		b"error Test resource is malformed. The most likely cause is the intentionally invalid fixture data.\nfail",
-	);
-
-	let result = scripted.manager.bake("failed.script").await;
+	let msg = "Test resource is malformed. The most likely cause is the intentionally invalid fixture data.";
+	let s = Scripted::with_files(&[("failed.script", &format!("error {msg}\nfail"))]);
 
 	assert_eq!(
-		result,
+		s.bake("failed.script").await,
 		Err(LoadMessages::FailedToBake {
 			asset: "failed.script".to_string(),
 			error: LoadErrors::FailedToProcess,
 		})
 	);
-	assert!(scripted.resources().get_resource(ResourceId::new("failed.script")).is_none());
+	assert!(s.resources().get_resource(ResourceId::new("failed.script")).is_none());
 
-	let items = scripted.manager.resource_trace().items("failed.script");
-
+	let items = s.manager.resource_trace().items("failed.script");
 	assert_eq!(items.len(), 1);
-	assert_eq!(items[0].level(), ResourceTraceLevel::Error);
-	assert_eq!(
-		items[0].message(),
-		"Test resource is malformed. The most likely cause is the intentionally invalid fixture data."
-	);
-	assert_eq!(
-		scripted
-			.resources()
-			.read_trace(ResourceId::new("failed.script"))
-			.await
-			.unwrap(),
-		items
-	);
-	assert_eq!(scripted.manager.resource_trace().resource_ids(), vec!["failed.script"]);
+	assert_eq!((items[0].level(), items[0].message()), (ResourceTraceLevel::Error, msg));
+	assert_eq!(s.resources().read_trace(ResourceId::new("failed.script")).await.unwrap(), items);
+	assert_eq!(s.manager.resource_trace().resource_ids(), vec!["failed.script"]);
 }
 
 #[r#async::test]
 async fn bakes_that_store_or_fail_reach_the_bake_reporter() {
-	let mut stores = Scripted::new();
-	stores.sources().add_file("kept.script", b"payload kept");
+	let mut stores = Scripted::with_files(&[("kept.script", "payload kept")]);
 	let (reporter, mut reports) = crate::asset::bake_state::Reports::capture();
 	stores.manager.set_bake_reporter(reporter);
-	stores.manager.bake("kept.script").await.expect("the asset bakes");
+	stores.bake("kept.script").await.unwrap();
 	{
 		let states = reports.all();
-		assert_eq!(states.first().map(|state| state.baking[0].id.as_str()), Some("kept.script"));
-		let last = states.last().expect("a report");
-		assert!(last.baking.is_empty());
-		assert_eq!((last.baked, last.failed), (1, 0));
-		assert_eq!(last.finished[0].id, "kept.script");
-		assert!(last.finished[0].ok);
+		assert_eq!(states.first().map(|st| st.baking[0].id.as_str()), Some("kept.script"));
+		let last = states.last().unwrap();
+		assert!(last.baking.is_empty() && (last.baked, last.failed) == (1, 0));
+		assert_eq!((last.finished[0].id.as_str(), last.finished[0].ok), ("kept.script", true));
 	}
 
-	let mut fails = Scripted::new();
-	fails.sources().add_file("failed.script", b"fail");
+	let mut fails = Scripted::with_files(&[("failed.script", "fail")]);
 	let (reporter, mut reports) = crate::asset::bake_state::Reports::capture();
 	fails.manager.set_bake_reporter(reporter);
-	assert!(fails.manager.bake("failed.script").await.is_err());
-	let last = reports.all().last().cloned().expect("a report");
+	assert!(fails.bake("failed.script").await.is_err());
+	let last = reports.all().last().cloned().unwrap();
 	assert_eq!((last.baked, last.failed), (0, 1));
-	assert_eq!(last.finished[0].id, "failed.script");
-	assert!(!last.finished[0].ok);
+	assert_eq!((last.finished[0].id.as_str(), last.finished[0].ok), ("failed.script", false));
 }
 
 #[r#async::test]
 async fn a_bake_that_stores_no_resource_under_the_requested_id_fails() {
-	let scripted = Scripted::new();
-	scripted.sources().add_file("mismatched.script", b"store_only other.script");
-
-	let result = scripted.manager.bake("mismatched.script").await;
-
+	let s = Scripted::with_files(&[("mismatched.script", "store_only other.script")]);
 	assert_eq!(
-		result,
+		s.bake("mismatched.script").await,
 		Err(LoadMessages::FailedToBake {
 			asset: "mismatched.script".to_string(),
 			error: LoadErrors::RequestedNotStored,
 		})
 	);
-	// Only development builds keep a resource trace.
 	#[cfg(debug_assertions)]
-	assert!(
-		scripted
-			.manager
-			.resource_trace()
-			.has_error(ResourceId::new("mismatched.script"))
-	);
+	assert!(s.manager.resource_trace().has_error(ResourceId::new("mismatched.script")));
 }
 
-/// The `Products` struct sends what a bake intercepted to a test, which checks that the manager lets go of it.
 struct Products(flume::Sender<String>);
-
 impl BakeInterceptor for Products {
 	fn wants(&self, _: &str) -> bool {
 		true
 	}
-
 	fn receive(&self, name: String, _: Vec<u8>) {
 		let _ = self.0.send(name);
 	}
 }
 
-/// Writes `root.script`, whose source and whose slow dependency both changed since `bake`, so the root's
-/// freshness check stops at its own source while the dependency's check is still rebaking it.
-async fn orphan_a_dependency_rebake(sources: &TestStorageBackend, bake: impl AsyncFn()) {
-	sources.add_file("root.script", b"dep slow.script");
-	sources.add_file("slow.script", b"payload first");
-	bake().await;
-	sources.add_file("root.script", b"payload alone");
-	sources.add_file("slow.script", b"wait 300\npayload second");
+async fn orphan_a_dependency_rebake(s: &Scripted) {
+	s.add("root.script", "dep slow.script");
+	s.add("slow.script", "payload first");
+	s.bake_if_stale("root.script").await.unwrap();
+	s.add("root.script", "payload alone");
+	s.add("slow.script", "wait 300\npayload second");
 }
 
 #[r#async::test]
 async fn dropping_the_manager_after_its_bakes_closes_the_resource_store() {
-	let directory = std::env::temp_dir().join(format!("byte-engine-store-release-{}", std::process::id()));
-	let _ = std::fs::remove_dir_all(&directory);
-	let open = || Box::new(crate::resource::ReDBStorageBackend::new_writable(directory.clone(), None, None).unwrap());
+	let dir = std::env::temp_dir().join(format!("byte-engine-store-release-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	let open = || Box::new(crate::resource::ReDBStorageBackend::new_writable(dir.clone(), None, None).unwrap());
 
 	let first = Scripted::over((Box::new(TestStorageBackend::new()), open()), |_| {});
-	orphan_a_dependency_rebake(first.sources(), async || {
-		first.manager.bake_if_stale("root.script").await.unwrap()
-	})
-	.await;
+	orphan_a_dependency_rebake(&first).await;
 	let (sources, store) = first.manager.into_storage();
 	drop(store);
 
 	let second = Scripted::over((sources, open()), |_| {});
-	second.manager.bake_if_stale("root.script").await.unwrap();
+	second.bake_if_stale("root.script").await.unwrap();
 	drop(second);
 
-	assert!(
-		crate::resource::ReDBStorageBackend::new_writable(directory.clone(), None, None).is_ok(),
-		"no bake should still hold the store"
-	);
-	let _ = std::fs::remove_dir_all(&directory);
+	assert!(crate::resource::ReDBStorageBackend::new_writable(dir.clone(), None, None).is_ok());
+	let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[r#async::test]
 async fn dropping_the_manager_after_its_bakes_releases_the_interceptor() {
 	let first = Scripted::new();
-	orphan_a_dependency_rebake(first.sources(), async || {
-		first.manager.bake_if_stale("root.script").await.unwrap()
-	})
-	.await;
+	orphan_a_dependency_rebake(&first).await;
 
 	let (products, received) = flume::unbounded();
-	let second = first.next(|manager| manager.set_interceptor(Box::new(Products(products))));
-	second.manager.bake_if_stale("root.script").await.unwrap();
+	let second = first.next(|m| m.set_interceptor(Box::new(Products(products))));
+	second.bake_if_stale("root.script").await.unwrap();
 	drop(second);
 
-	assert!(received.is_disconnected(), "no bake should still hold the interceptor");
+	assert!(received.is_disconnected());
 }
 
-/// The `Marked` struct is a model a post-process can visibly change: each post-process that sees it adds its mark.
-#[derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct Marked {
-	marks: Vec<String>,
-}
-
-impl Model for Marked {
-	fn get_class() -> &'static str {
-		"Marked"
-	}
-}
-
-/// The `MarkedAssetHandler` struct bakes `.marked` sources into [`Marked`] resources through every store path: a
-/// source line `part` stores a `#part` resource besides the requested one, and `owned` stores the requested one through
-/// the owned-payload path, which commits a transaction, instead of `store`. Other sources store a
-/// [`TestResource`] when they contain `plain`.
-#[derive(Default)]
-struct MarkedAssetHandler {
-	invocations: AtomicUsize,
-}
-
-impl AssetHandler for MarkedAssetHandler {
-	fn can_handle(&self, id: &str) -> bool {
-		id == "marked"
-	}
-
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
-		self.invocations.fetch_add(1, Ordering::SeqCst);
-		let source = context.resolve(id).await?;
-		let script = String::from_utf8(source.to_vec()).map_err(|_| LoadErrors::FailedToProcess)?;
-		let marked = || Marked {
-			marks: vec!["baked".to_string()],
-		};
-
-		if script.contains("part") {
-			let part = format!("{}#part", id.as_ref());
-			context
-				.store(ProcessedAsset::new(ResourceId::new(&part), marked()), &[])
-				.await?;
-		}
-		if script.contains("plain") {
-			return context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop);
-		}
-		if script.contains("owned") {
-			return context
-				.store_owned(ProcessedAsset::new(id, marked()), b"payload".to_vec())
-				.await
-				.map(drop);
-		}
-		context.store(ProcessedAsset::new(id, marked()), &[]).await.map(drop)
-	}
-}
-
-/// The `Mark` struct is a post-process that adds `mark` to every [`Marked`] resource, or fails the bake when `mark`
-/// is `fail`. Its identity is `identity`.
 struct Mark {
 	mark: &'static str,
 	identity: u64,
 }
-
 impl PostProcess for Mark {
 	type Model = Marked;
-
 	fn identity(&self) -> u64 {
 		self.identity
 	}
-
 	fn process(&self, _: &BakeContext<'_>, _: ResourceId<'_>, model: &mut Marked) -> Result<(), LoadErrors> {
 		if self.mark == "fail" {
 			return Err(LoadErrors::FailedToProcess);
@@ -1606,247 +1152,116 @@ impl PostProcess for Mark {
 	}
 }
 
-/// Builds a manager with [`MarkedAssetHandler`] over `storage`, after `configure` installs post-processes.
-fn marked_over(
-	(sources, resources): (Box<dyn StorageBackend>, Box<dyn ResourceStorageBackend>),
-	configure: impl FnOnce(&mut AssetManager),
-) -> AssetManager {
-	let mut manager = AssetManager::from_boxed(sources, resources);
-	manager.add_asset_handler(MarkedAssetHandler::default());
-	configure(&mut manager);
-	manager
-}
-
-/// Returns the marks the stored [`Marked`] resource `id` carries.
-async fn stored_marks(manager: &AssetManager, id: &str) -> Vec<String> {
-	let (resource, _) = manager
-		.memory_storage()
-		.read(ResourceId::new(id))
-		.await
-		.unwrap_or_else(|| panic!("'{id}' should be stored"));
-	crate::from_slice::<Marked>(resource.resource()).unwrap().marks
-}
-
-fn marked_bakes(manager: &AssetManager) -> usize {
-	manager.handler_as::<MarkedAssetHandler>().invocations.load(Ordering::SeqCst)
-}
-
 #[r#async::test]
 async fn a_post_process_changes_every_resource_of_its_class_whichever_way_it_is_stored() {
-	let manager = marked_over(
-		(Box::new(TestStorageBackend::new()), Box::new(MemoryStorageBackend::new())),
-		|manager| {
-			manager.add_post_process(Mark {
-				mark: "first",
-				identity: 1,
-			});
-			manager.add_post_process(Mark {
-				mark: "second",
-				identity: 2,
-			});
-		},
-	);
-	manager.test_sources().add_file("borrowed.marked", b"part");
-	manager.test_sources().add_file("owned.marked", b"owned");
-
-	manager.bake("borrowed.marked").await.unwrap();
-	manager.bake("owned.marked").await.unwrap();
+	let s = Scripted::configured(|m| {
+		m.add_post_process(Mark { mark: "first", identity: 1 });
+		m.add_post_process(Mark { mark: "second", identity: 2 });
+	});
+	s.add("borrowed.script", "marked\nout part");
+	s.add("owned.script", "marked\nowned\npayload payload");
+	s.bake("borrowed.script").await.unwrap();
+	s.bake("owned.script").await.unwrap();
 
 	let expected = ["baked", "first", "second"];
-	assert_eq!(
-		stored_marks(&manager, "borrowed.marked").await,
-		expected,
-		"the requested store"
-	);
-	assert_eq!(
-		stored_marks(&manager, "borrowed.marked#part").await,
-		expected,
-		"another resource of the bake"
-	);
-	assert_eq!(stored_marks(&manager, "owned.marked").await, expected, "the transaction path");
+	for id in ["borrowed.script", "borrowed.script#part", "owned.script"] {
+		assert_eq!(s.marks(id).await, expected, "{id}");
+	}
 }
 
 #[r#async::test]
 async fn a_post_process_skips_resources_of_other_classes() {
-	let manager = marked_over(
-		(Box::new(TestStorageBackend::new()), Box::new(MemoryStorageBackend::new())),
-		|manager| {
-			manager.add_post_process(Mark {
-				mark: "fail",
-				identity: 1,
-			})
-		},
-	);
-	manager.test_sources().add_file("plain.marked", b"plain");
-
-	manager
-		.bake("plain.marked")
-		.await
-		.expect("a failing post-process of another class should not run");
+	let s = Scripted::configured(|m| m.add_post_process(Mark { mark: "fail", identity: 1 }));
+	s.add("plain.script", "");
+	s.bake("plain.script").await.unwrap();
 }
 
 #[r#async::test]
 async fn a_post_process_that_fails_fails_the_bake_and_stores_nothing() {
-	let manager = marked_over(
-		(Box::new(TestStorageBackend::new()), Box::new(MemoryStorageBackend::new())),
-		|manager| {
-			manager.add_post_process(Mark {
-				mark: "fail",
-				identity: 1,
-			})
-		},
-	);
-	manager.test_sources().add_file("source.marked", b"");
-
-	let result = manager.bake("source.marked").await;
-
+	let s = Scripted::configured(|m| m.add_post_process(Mark { mark: "fail", identity: 1 }));
+	s.add("source.script", "marked");
 	assert_eq!(
-		result,
+		s.bake("source.script").await,
 		Err(LoadMessages::FailedToBake {
-			asset: "source.marked".to_string(),
+			asset: "source.script".to_string(),
 			error: LoadErrors::FailedToProcess,
 		})
 	);
-	assert!(manager.memory_storage().get_resources().is_empty());
+	assert!(s.resources().get_resources().is_empty());
 }
 
 #[r#async::test]
 async fn a_post_process_installed_or_reconfigured_makes_its_class_stale() {
-	let mut stores: Option<(Box<dyn StorageBackend>, Box<dyn ResourceStorageBackend>)> = Some((
-		Box::new({
-			let sources = TestStorageBackend::new();
-			sources.add_file("source.marked", b"");
-			sources.add_file("plain.marked", b"plain");
-			sources
-		}),
-		Box::new(MemoryStorageBackend::new()),
-	));
-	// Each run is a new manager over the stores the last run baked into, with the post-processes `identities` name.
+	let mut scripted = Some(Scripted::with_files(&[("source.script", "marked"), ("plain.script", "")]));
 	let mut run = async |identities: &[u64]| {
-		let manager = marked_over(stores.take().unwrap(), |manager| {
+		let next = scripted.take().unwrap().next(|m| {
 			for &identity in identities {
-				manager.add_post_process(Mark { mark: "mark", identity });
+				m.add_post_process(Mark { mark: "mark", identity });
 			}
 		});
-		manager.bake_if_stale("source.marked").await.unwrap();
-		let marked = marked_bakes(&manager);
-		manager.bake_if_stale("plain.marked").await.unwrap();
-		let bakes = (marked, marked_bakes(&manager) - marked);
-		stores = Some(manager.into_storage());
+		next.bake_if_stale("source.script").await.unwrap();
+		next.bake_if_stale("plain.script").await.unwrap();
+		let bakes = (next.bakes("source.script"), next.bakes("plain.script"));
+		scripted = Some(next);
 		bakes
 	};
 
-	assert_eq!(run(&[]).await, (1, 1));
-	assert_eq!(run(&[]).await, (0, 0), "nothing changed");
-	assert_eq!(run(&[1]).await, (1, 0), "installing the first post-process of a class");
-	assert_eq!(run(&[1]).await, (0, 0), "the same post-process");
-	assert_eq!(run(&[2]).await, (1, 0), "a reconfigured post-process");
-	assert_eq!(run(&[2, 1]).await, (1, 0), "an added post-process");
-	assert_eq!(run(&[1, 2]).await, (1, 0), "reordered post-processes");
-	assert_eq!(run(&[]).await, (1, 0), "removed post-processes");
-}
-
-/// The `PayloadAssetHandler` struct stores a payload whose size and store path the asset ID selects.
-///
-/// `<size>.slice.payload` stores borrowed bytes, `<size>.owned.payload` stores an owned buffer,
-/// `<size>.stream.payload` writes through a transaction, and `parent.payload` depends on `2048.slice.payload`.
-struct PayloadAssetHandler;
-
-impl AssetHandler for PayloadAssetHandler {
-	fn can_handle(&self, id: &str) -> bool {
-		id == "payload"
-	}
-
-	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
-		let base = id.get_base();
-		let mut parts = base.as_ref().split('.');
-		let size_or_parent = parts.next().unwrap_or_default();
-
-		if size_or_parent == "parent" {
-			context.bake_dependency::<TestResource>("2048.slice.payload").await?;
-
-			return context.store(ProcessedAsset::new(id, TestResource {}), &[]).await.map(drop);
-		}
-
-		let data = vec![0u8; size_or_parent.parse().expect("the fixture ID should start with a byte count")];
-		let resource = ProcessedAsset::new(id, TestResource {});
-
-		match parts.next() {
-			Some("slice") => context.store(resource, &data).await.map(drop),
-			Some("owned") => context.store_owned(resource, data).await.map(drop),
-			_ => {
-				let mut transaction = context.begin_resource(id, data.len()).await?;
-				transaction.write_all(&data).await.map_err(|_| LoadErrors::FailedToStore)?;
-				context.commit(transaction, resource).await.map(drop)
-			}
-		}
+	for (ids, expected) in [
+		(&[][..], (1, 1)),
+		(&[], (0, 0)),
+		(&[1], (1, 0)),
+		(&[1], (0, 0)),
+		(&[2], (1, 0)),
+		(&[2, 1], (1, 0)),
+		(&[1, 2], (1, 0)),
+		(&[], (1, 0)),
+	] {
+		assert_eq!(run(ids).await, expected, "{ids:?}");
 	}
 }
 
-/// The `MaxPayloadSize` struct rejects resources whose payload is larger than a byte limit, like a project rule.
 struct MaxPayloadSize(usize);
-
-impl crate::asset::validation::ResourceValidator for MaxPayloadSize {
+impl ResourceValidator for MaxPayloadSize {
 	fn validate(&self, _: &ProcessedAsset, payload_size: usize) -> Result<(), String> {
 		if payload_size <= self.0 {
 			return Ok(());
 		}
-		Err(format!(
-			"The payload is {payload_size} bytes, over the {}-byte limit.",
-			self.0
-		))
+		Err(format!("The payload is {payload_size} bytes, over the {}-byte limit.", self.0))
 	}
 }
 
 #[r#async::test]
 async fn validators_reject_oversized_resources_on_every_store_path_without_storing_them() {
-	let mut asset_manager = AssetManager::new(TestStorageBackend::new(), MemoryStorageBackend::new());
-	asset_manager.add_asset_handler(PayloadAssetHandler);
-	asset_manager.add_resource_validator(MaxPayloadSize(1024));
+	let s = Scripted::configured(|m| m.add_resource_validator(MaxPayloadSize(1024)));
+	for (accepted, rejected, prefix) in [
+		("1024.slice.script", "2048.slice.script", ""),
+		("1024.owned.script", "2048.owned.script", "owned\n"),
+		("1024.stream.script", "2048.stream.script", "stream\n"),
+	] {
+		s.add(accepted, &format!("{prefix}zeros 1024"));
+		s.bake(accepted).await.unwrap();
+		assert!(s.stored(accepted).await);
 
-	for path in ["slice", "owned", "stream"] {
-		let accepted = format!("1024.{path}.payload");
-		asset_manager
-			.bake(&accepted)
-			.await
-			.expect("a payload at the limit should bake");
-		assert!(
-			asset_manager
-				.memory_storage()
-				.read(ResourceId::new(&accepted))
-				.await
-				.is_some()
-		);
-
-		let rejected = format!("2048.{path}.payload");
+		s.add(rejected, &format!("{prefix}zeros 2048"));
 		assert_eq!(
-			asset_manager.bake(&rejected).await,
+			s.bake(rejected).await,
 			Err(LoadMessages::FailedToBake {
-				asset: rejected.clone(),
+				asset: rejected.into(),
 				error: LoadErrors::ValidationFailed,
 			})
 		);
-		assert!(
-			asset_manager
-				.memory_storage()
-				.read(ResourceId::new(&rejected))
-				.await
-				.is_none()
-		);
+		assert!(!s.stored(rejected).await);
 	}
 
-	// A rejected dependency fails the resource that needs it.
+	s.add("parent.script", "dep 2048.slice.script");
 	assert!(matches!(
-		asset_manager.bake("parent.payload").await,
-		Err(LoadMessages::FailedToBake {
-			error: LoadErrors::FailedToProcess,
-			..
-		})
+		s.bake("parent.script").await,
+		Err(LoadMessages::FailedToBake { error: LoadErrors::FailedToProcess, .. })
 	));
 
 	#[cfg(debug_assertions)]
 	assert_eq!(
-		asset_manager.resource_trace().items("2048.slice.payload")[0].message(),
-		"Rejected resource '2048.slice.payload'. The payload is 2048 bytes, over the 1024-byte limit."
+		s.manager.resource_trace().items("2048.slice.script")[0].message(),
+		"Rejected resource '2048.slice.script'. The payload is 2048 bytes, over the 1024-byte limit."
 	);
 }

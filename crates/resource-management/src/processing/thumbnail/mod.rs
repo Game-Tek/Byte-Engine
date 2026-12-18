@@ -247,78 +247,58 @@ pub(crate) fn append_mesh(
 	};
 
 	let vertices_start = input.len();
-	// How many vertices each primitive appended, and whether it's drawn flat.
-	let mut appended = Vec::with_capacity(mesh.primitives.len());
+	let mut indices = Vec::<u16>::new();
+	let mut draws = Vec::with_capacity(mesh.primitives.len());
 	for primitive in mesh.primitives() {
 		// Each level's streams hold the vertices it adds to the coarser levels, which come first in the primitive's order.
 		let levels = || (0..primitive.lods.len() as u8).rev();
-		let positions = levels()
-			.filter_map(|level| mesh.positions(primitive, payload, level))
-			.flatten();
-		let flat = !levels().any(|level| primitive.stream(Streams::Vertices(VertexSemantics::Normal), level).is_some());
-		let start = input.len();
-		if flat {
-			let positions = positions.collect::<Vec<_>>();
-			let mut complete = positions.len() == primitive.vertex_count as usize;
-			mesh.visit_triangles(primitive, payload, 0, |triangle| {
-				let corners = triangle.map(|vertex| positions.get(usize::from(vertex)).copied());
-				let [Some(a), Some(b), Some(c)] = corners else {
-					complete = false;
-					return;
-				};
-				let edge = |to: [f32; 3]| std::array::from_fn(|axis| to[axis] - a[axis]);
-				// The shader turns the normal toward the viewer, so its sign doesn't matter.
-				let normal = normalize(cross(edge(b), edge(c)));
-				for corner in [a, b, c] {
-					push(input, corner, normal);
-				}
-			})
-			.filter(|_| complete)
+		let positions = levels().filter_map(|level| mesh.positions(primitive, payload, level));
+		let positions = positions.flatten().collect::<Vec<_>>();
+		let normals = levels().filter_map(|level| mesh.normals(primitive, payload, level));
+		let normals = normals.flatten().collect::<Vec<_>>();
+		let mut triangles = Vec::new();
+		mesh.visit_triangles(primitive, payload, 0, |triangle| triangles.push(triangle))
 			.ok_or(TRUNCATED)?;
-		} else {
-			let mut normals = levels().filter_map(|level| mesh.normals(primitive, payload, level)).flatten();
-			let mut count = 0;
-			for position in positions {
-				push(input, position, normals.next().ok_or(TRUNCATED)?);
-				count += 1;
-			}
-			if count != primitive.vertex_count as usize {
-				return Err(TRUNCATED.to_string());
+		let flat = normals.is_empty();
+		if positions.len() != primitive.vertex_count as usize
+			|| !(flat || normals.len() == positions.len())
+			|| triangles
+				.as_flattened()
+				.iter()
+				.any(|&vertex| usize::from(vertex) >= positions.len())
+		{
+			return Err(TRUNCATED.to_string());
+		}
+
+		let draw_triangles = if flat { FLAT_DRAW_TRIANGLES } else { triangles.len().max(1) };
+		for triangles in triangles.chunks(draw_triangles) {
+			draws.push(MeshDraw {
+				index_count: (triangles.len() * 3) as u32,
+				first_index: indices.len() as u32,
+				vertex_offset: ((input.len() - vertices_start) / 24) as i32,
+			});
+			if flat {
+				for triangle in triangles {
+					let [a, b, c] = triangle.map(|vertex| positions[usize::from(vertex)]);
+					let edge = |to: [f32; 3]| std::array::from_fn(|axis| to[axis] - a[axis]);
+					// The shader turns the normal toward the viewer, so its sign doesn't matter.
+					let normal = normalize(cross(edge(b), edge(c)));
+					for corner in [a, b, c] {
+						push(input, corner, normal);
+					}
+				}
+				indices.extend(0..(triangles.len() * 3) as u16);
+			} else {
+				for (&position, &normal) in positions.iter().zip(&normals) {
+					push(input, position, normal);
+				}
+				indices.extend(triangles.as_flattened());
 			}
 		}
-		appended.push(((input.len() - start) / 24, flat));
 	}
 	let vertices = vertices_start..input.len();
-
-	let indices_start = input.len();
-	let mut draws = Vec::with_capacity(appended.len());
-	let mut vertex_offset = 0;
-	for (primitive, (vertex_count, flat)) in mesh.primitives().zip(appended) {
-		let mut first = input.len();
-		let mut draw = |input: &[u8], vertex_offset: usize| {
-			draws.push(MeshDraw {
-				index_count: ((input.len() - first) / 2) as u32,
-				first_index: ((first - indices_start) / 2) as u32,
-				vertex_offset: vertex_offset as i32,
-			});
-			first = input.len();
-		};
-		if flat {
-			for start in (0..vertex_count).step_by(FLAT_DRAW_TRIANGLES * 3) {
-				let count = (vertex_count - start).min(FLAT_DRAW_TRIANGLES * 3);
-				input.extend((0..count).flat_map(|index| (index as u16).to_le_bytes()));
-				draw(input, vertex_offset + start);
-			}
-		} else {
-			mesh.visit_triangles(primitive, payload, 0, |triangle| {
-				input.extend_from_slice(triangle.map(u16::to_le_bytes).as_flattened());
-			})
-			.ok_or(TRUNCATED)?;
-			draw(input, vertex_offset);
-		}
-		vertex_offset += vertex_count;
-	}
-	Ok((vertices, indices_start..input.len(), draws))
+	input.extend(indices.iter().flat_map(|index| index.to_le_bytes()));
+	Ok((vertices.clone(), vertices.end..input.len(), draws))
 }
 
 /// The `MeshCamera` struct is how a mesh thumbnail looks at its mesh, as the vertex shader reads it: the transform from

@@ -466,8 +466,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 		+ barycentric.x * (model_space_vertex_normals[1] - model_space_vertex_normals[0])
 		+ barycentric.y * (model_space_vertex_normals[2] - model_space_vertex_normals[0]);
 	let world_space_normal: vec3f = transform_normal(model[0], model[1], model[2], model_space_normal);
-	let world_space_vertex_normal: vec3f = normalize(world_space_normal);
-	let N: vec3f = world_space_vertex_normal;
+	let N: vec3f = normalize(world_space_normal);
 	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
 	let camera_position: vec3f = inverse_view[3];
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);

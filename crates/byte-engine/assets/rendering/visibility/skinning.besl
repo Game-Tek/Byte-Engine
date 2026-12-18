@@ -81,7 +81,7 @@ antipodal_sign: fn(reference_rotation: vec4f, value: vec4f) -> f32 {
 	return 1.0;
 }
 
-// Encodes a unit vector the way the loader's `encode_octahedral_unit_vector` does: folded onto the octahedron, then
+// Encodes a unit vector the way the loader's `encode_octahedral_normal` does: folded onto the octahedron, then
 // mapped to two UNORM16 components.
 encode_octahedral_normal: fn(normal: vec3f) -> vec2u16 {
 	let length: f32 = abs(normal.x) + abs(normal.y) + abs(normal.z);

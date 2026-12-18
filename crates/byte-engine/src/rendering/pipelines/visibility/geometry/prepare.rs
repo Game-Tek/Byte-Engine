@@ -308,7 +308,8 @@ impl PreparedMesh {
 /// before it uploads: what the lightmap bake rasterizes into texels.
 ///
 /// [`PreparedMesh::surface`] returns it. Its streams are in the runtime formats; decode normals with
-/// [`decode_octahedral_unit_vector`] and lightmap UVs by dividing by 65,535.
+/// [`decode_octahedral_normal`](resource_management::resources::geometry::streams::decode_octahedral_normal)
+/// and lightmap UVs by dividing by 65,535.
 pub(crate) struct PreparedSurface<'a> {
 	/// Object-space positions of the primitive's vertices.
 	pub(crate) positions: &'a [[f32; 3]],

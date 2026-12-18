@@ -104,11 +104,35 @@ pub struct BakedPrimitive {
 	pub(super) triangles: Vec<[u16; 3]>,
 }
 
+/// Why a primitive that doesn't hold what its mesh describes can't be read, and how to fix it.
+const UNREADABLE: &str = "The most likely cause is a mesh baked by another engine version. Bake the mesh again.";
+
+/// Joins the values each detail level adds, coarsest level first, into one for each of `count` vertices, or returns
+/// `None` when no level has any.
+fn gather<T>(levels: impl Iterator<Item = impl Iterator<Item = T>>, count: usize) -> Result<Option<Vec<T>>, &'static str> {
+	let mut values: Vec<T> = levels.flatten().collect();
+	if values.is_empty() {
+		return Ok(None);
+	}
+	if values.len() < count {
+		return Err(UNREADABLE);
+	}
+	// Full detail's streams end with the vertices no triangle uses.
+	values.truncate(count);
+	Ok(Some(values))
+}
+
+/// Reads stored elements of `N` floats each.
+fn floats<const N: usize>(stored: &[u8]) -> impl Iterator<Item = [f32; N]> {
+	let components = stored.as_chunks::<4>().0.as_chunks::<N>().0.iter();
+	components.map(|components| components.map(f32::from_le_bytes))
+}
+
 impl BakedPrimitive {
 	/// Reads detail level `level` of `primitive` of `mesh` from the mesh's whole loaded `payload`. Level 0 is full
 	/// detail.
 	///
-	/// Every vertex stream the mesh stores is read, except generated lightmap UVs, which a bake generates again for
+	/// Every vertex stream the primitive stores is read, except generated lightmap UVs, which a bake generates again for
 	/// the geometry it makes. Returns the most likely cause and its fix for a primitive that can't be read: one that is
 	/// skinned or animated by a node, or one whose payload doesn't hold what the mesh describes.
 	pub fn read(mesh: &Mesh, primitive: &Primitive, payload: &[u8], level: u8) -> Result<Self, &'static str> {
@@ -117,67 +141,25 @@ impl BakedPrimitive {
 				"The most likely cause is that the mesh is skinned or animated, and repeated geometry never moves. Use a static mesh.",
 			);
 		}
-		const UNREADABLE: &str = "The most likely cause is a mesh baked by another engine version. Bake the mesh again.";
 		let detail = primitive.lods.get(level as usize).ok_or(UNREADABLE)?;
 		let count = detail.vertex_count as usize;
 		// Each level's vertex streams hold the vertices it adds to the coarser levels, so they are read coarsest first,
 		// up to the level itself.
 		let levels = || (level..primitive.lods.len() as u8).rev();
-		let vertices = |semantic: VertexSemantics| -> Result<Option<Vec<f32>>, &'static str> {
-			if !mesh.vertex_components.iter().any(|component| component.semantic == semantic) {
-				return Ok(None);
-			}
-			let mut values = Vec::new();
-			for level in levels() {
-				let Some(level_bytes) = mesh.stream_bytes(primitive, payload, Streams::Vertices(semantic), level) else {
-					// A level that adds no vertices has no streams.
-					continue;
-				};
-				values.extend(level_bytes.as_chunks::<4>().0.iter().map(|value| f32::from_le_bytes(*value)));
-			}
-			Ok(Some(values))
+		let stored = |semantic| {
+			levels().filter_map(move |level| mesh.stream_bytes(primitive, payload, Streams::Vertices(semantic), level))
 		};
-		// These streams are stored as f32 components, so one of the right length has `N` components a vertex.
-		fn group<const N: usize>(values: Option<Vec<f32>>, count: usize) -> Result<Option<Vec<[f32; N]>>, &'static str> {
-			values
-				.map(|values| match values.as_chunks::<N>() {
-					// Full detail's streams end with the vertices no triangle uses.
-					(chunks, []) if chunks.len() >= count => Ok(chunks[..count].to_vec()),
-					_ => Err("The most likely cause is a mesh baked by another engine version. Bake the mesh again."),
-				})
-				.transpose()
-		}
 		// A level that keeps its pieces' area has positions of its own, for the same vertices.
-		let mut positions: Vec<[f32; 3]> = match mesh.stream_bytes(primitive, payload, Streams::LevelPositions, level) {
-			Some(stored) => {
-				let stored = stored.as_chunks().0;
-				stored
-					.iter()
-					.map(|stored| decode_position(stored, mesh.position_step))
-					.collect()
-			}
-			None => levels()
-				.filter_map(|level| mesh.positions(primitive, payload, level))
-				.flatten()
-				.collect(),
-		};
-		let mut normals = mesh
-			.vertex_components
-			.iter()
-			.any(|component| component.semantic == VertexSemantics::Normal)
-			.then(|| {
-				let normals = levels().filter_map(|level| mesh.normals(primitive, payload, level)).flatten();
-				normals.collect::<Vec<[f32; 3]>>()
+		let own = mesh
+			.stream_bytes(primitive, payload, Streams::LevelPositions, level)
+			.map(|own| {
+				let own = own.as_chunks().0.iter();
+				own.map(|position| decode_position(position, mesh.position_step))
 			});
-		// Full detail's streams end with the vertices no triangle uses.
-		if positions.len() < count || normals.as_ref().is_some_and(|normals| normals.len() < count) {
-			return Err(UNREADABLE);
-		}
-		positions.truncate(count);
-		if let Some(normals) = &mut normals {
-			normals.truncate(count);
-		}
-
+		let positions = match own {
+			Some(own) => gather(std::iter::once(own), count)?,
+			None => gather(levels().filter_map(|level| mesh.positions(primitive, payload, level)), count)?,
+		};
 		let mut triangles = Vec::new();
 		mesh.visit_triangles(primitive, payload, level, |triangle| triangles.push(triangle))
 			.filter(|()| triangles.as_flattened().iter().all(|&vertex| (vertex as usize) < count))
@@ -185,12 +167,12 @@ impl BakedPrimitive {
 		Ok(Self {
 			material: primitive.material,
 			radius: primitive.caster_radius.unwrap_or(primitive.bounding_sphere[3]),
-			positions,
-			normals,
-			tangents: group::<4>(vertices(VertexSemantics::Tangent)?, count)?,
-			bitangents: group::<3>(vertices(VertexSemantics::BiTangent)?, count)?,
-			uvs: group::<2>(vertices(VertexSemantics::UV)?, count)?,
-			colors: group::<4>(vertices(VertexSemantics::Color)?, count)?,
+			positions: positions.ok_or(UNREADABLE)?,
+			normals: gather(levels().filter_map(|level| mesh.normals(primitive, payload, level)), count)?,
+			tangents: gather(stored(VertexSemantics::Tangent).map(floats), count)?,
+			bitangents: gather(stored(VertexSemantics::BiTangent).map(floats), count)?,
+			uvs: gather(stored(VertexSemantics::UV).map(floats), count)?,
+			colors: gather(stored(VertexSemantics::Color).map(floats), count)?,
 			triangles,
 		})
 	}
@@ -420,6 +402,38 @@ mod tests {
 				face.iter().zip(normal).map(|(f, n)| f * n).sum()
 			})
 			.collect()
+	}
+
+	/// The quad with positions alone.
+	struct BareQuad;
+
+	impl MeshPrimitiveSource for BareQuad {
+		type Error = Infallible;
+
+		fn material_slot(&self) -> usize {
+			0
+		}
+
+		fn indices(&self) -> Result<impl ExactSizeIterator<Item = Result<u32, Self::Error>> + '_, Self::Error> {
+			Quad.indices().map(|indices| indices.collect::<Vec<_>>().into_iter())
+		}
+
+		fn positions(&self) -> Result<impl ExactSizeIterator<Item = Result<Point<ModelSpace>, Self::Error>> + '_, Self::Error> {
+			Quad.positions().map(|positions| positions.collect::<Vec<_>>().into_iter())
+		}
+	}
+
+	#[test]
+	fn each_primitive_reads_back_the_attributes_it_has() {
+		let (mesh, payload) = bake(|session| {
+			session.push_primitive(&Quad).unwrap();
+			session.push_primitive(&BareQuad).unwrap();
+		});
+		let [quad, bare] =
+			[0, 1].map(|index| BakedPrimitive::read(&mesh, &mesh.primitives[index], &payload, 0).expect("it should read back"));
+		assert_eq!([quad.normals.is_some(), quad.tangents.is_some()], [true; 2]);
+		assert_eq!([bare.normals.is_some(), bare.tangents.is_some()], [false; 2]);
+		assert_eq!(bare.positions.len(), 4);
 	}
 
 	#[test]

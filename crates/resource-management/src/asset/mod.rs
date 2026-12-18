@@ -8,7 +8,7 @@ use crate::{
 	processing::processors::{
 		image::{ImageProcessorSettings, ImageSource, Semantic, gamma_from_semantic},
 		impostor::{IMPOSTOR_FRAGMENT, ImpostorLayer, ImpostorProjection, ImpostorSettings},
-		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshPrecision, MeshSettings, NormalPrecision},
+		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshPrecision, MeshSettings},
 	},
 	resources::geometry::mesh::MAX_PRIMITIVE_LODS,
 };
@@ -158,52 +158,20 @@ pub(crate) fn mesh_settings(spec: Option<&BEADType>, lightmap_uvs: bool) -> Resu
 	})
 }
 
-/// The `MeshPrecisionManifest` struct is the optional `precision` object of a model's or level's BEAD manifest. A key
-/// left out keeps its default, and an unknown key is an error.
-#[derive(serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct MeshPrecisionManifest {
-	position_step: f32,
-	normals: NormalPrecisionManifest,
-}
-
-impl Default for MeshPrecisionManifest {
-	fn default() -> Self {
-		Self {
-			position_step: MeshPrecision::default().position_step,
-			normals: NormalPrecisionManifest::Octahedral,
-		}
-	}
-}
-
-/// The `NormalPrecisionManifest` enum is the `precision.normals` value of a BEAD manifest.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum NormalPrecisionManifest {
-	Octahedral,
-	Full,
-}
-
 /// Reads how finely a BEAD manifest asks its meshes to be stored, or the default when it doesn't say.
 pub(crate) fn mesh_precision(spec: Option<&BEADType>) -> Result<MeshPrecision, String> {
-	let manifest = match spec.and_then(|spec| spec.get("precision")) {
-		Some(value) => <MeshPrecisionManifest as serde::Deserialize>::deserialize(value)
+	let precision = match spec.and_then(|spec| spec.get("precision")) {
+		Some(value) => <MeshPrecision as serde::Deserialize>::deserialize(value)
 			.map_err(|error| format!("`precision` is invalid: {error}"))?,
-		None => MeshPrecisionManifest::default(),
+		None => MeshPrecision::default(),
 	};
-	if !(manifest.position_step.is_finite() && manifest.position_step > 0.0) {
+	if !(precision.position_step.is_finite() && precision.position_step > 0.0) {
 		return Err(format!(
 			"`precision.position_step` is {}, but it must be a length above zero",
-			manifest.position_step
+			precision.position_step
 		));
 	}
-	Ok(MeshPrecision {
-		position_step: manifest.position_step,
-		normals: match manifest.normals {
-			NormalPrecisionManifest::Octahedral => NormalPrecision::Octahedral,
-			NormalPrecisionManifest::Full => NormalPrecision::Full,
-		},
-	})
+	Ok(precision)
 }
 
 /// The `ImpostorManifest` struct is the `impostor` object of a model's BEAD manifest, before it is checked.
@@ -991,7 +959,7 @@ mod mesh_lod_settings_tests {
 		assert_eq!(
 			parse("{ precision: { normals: \"full\" } }"),
 			Ok(super::MeshPrecision {
-				normals: super::NormalPrecision::Full,
+				normals: crate::processing::processors::mesh::NormalPrecision::Full,
 				..default
 			})
 		);

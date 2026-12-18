@@ -84,7 +84,7 @@ the same mesh shares it.
 | Use | A renderable uses its mesh from its creation until its deletion, whether or not it's in view. A [terrain](#terrains) uses the mesh of each node it wants. |
 | Release | A mesh is released after 120 frames in which nothing used it. Its geometry becomes free once no frame in flight reads it. |
 | Loading | A mesh that's still loading isn't released. It's released 120 frames or more after its last use, once it's resident and its finer detail levels aren't loading. |
-| Preloading | A mesh a [`Resource`](/docs/api/latest/byte_engine/rendering/resources/resource/Resource) message loaded stays resident until something uses it, and then follows the rules above. |
+| Preloading | A mesh a [`Resource`](/docs/api/latest/byte_engine/rendering/Resource) message loaded stays resident until something uses it, and then follows the rules above. |
 | Loading again | A released mesh loads again when something uses it. |
 | Ray tracing | While the pipeline traces rays, no mesh is released. |
 | What stays | Releasing a mesh doesn't release its materials or their textures. |

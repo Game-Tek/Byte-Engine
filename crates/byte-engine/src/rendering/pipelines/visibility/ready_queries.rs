@@ -26,7 +26,7 @@ impl ReadyQueries {
 	///
 	/// Each query stops at its first entity that isn't ready and goes on from there next time, so it looks at every
 	/// ready entity once, however many frames it waits.
-	pub(crate) fn answer(&mut self, ready: impl Fn(Handle) -> bool, mut answered: impl FnMut(Handle)) {
+	pub(crate) fn answer(&mut self, mut ready: impl FnMut(Handle) -> bool, mut answered: impl FnMut(Handle)) {
 		self.pending.retain_mut(|(query, entities)| {
 			while entities.start < entities.end && ready(Handle::from_id(entities.start)) {
 				entities.start += 1;
@@ -42,7 +42,7 @@ impl ReadyQueries {
 
 #[cfg(test)]
 mod tests {
-	use std::{cell::Cell, collections::HashSet};
+	use std::collections::HashSet;
 
 	use super::*;
 
@@ -72,17 +72,17 @@ mod tests {
 	fn a_waiting_query_looks_at_each_ready_entity_once() {
 		let mut queries = ReadyQueries::default();
 		queries.push(Handle::from_id(1), DrawReadyQuery::new(Handle::from_id(100), 1_000));
-		let looks = Cell::new(0);
+		let mut looks = 0;
 		for _ in 0..10 {
 			queries.answer(
 				|entity| {
-					looks.set(looks.get() + 1);
+					looks += 1;
 					entity.id() != 1_000
 				},
 				|_| panic!("an entity isn't ready"),
 			);
 		}
 		// 900 ready entities, and the one that isn't in each of the ten frames.
-		assert_eq!(looks.get(), 910);
+		assert_eq!(looks, 910);
 	}
 }

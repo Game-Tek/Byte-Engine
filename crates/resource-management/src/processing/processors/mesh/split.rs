@@ -45,7 +45,7 @@ pub(super) fn partition_triangles(
 		indices: Vec::new(),
 	};
 
-	for triangle in indices.chunks_exact(3) {
+	for triangle in indices.as_chunks::<3>().0 {
 		if let Some(&index) = triangle.iter().find(|&&index| index as usize >= vertex_count) {
 			return Err(MeshProcessingError::IndexOutOfRange {
 				index,

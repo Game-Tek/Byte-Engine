@@ -164,7 +164,7 @@ async fn bake_stage() -> Vec<Placed> {
 	assert_eq!(floats.len(), meshes.len() * 10);
 	meshes
 		.into_iter()
-		.zip(floats.chunks_exact(10))
+		.zip(floats.as_chunks::<10>().0)
 		.map(|(mesh, floats)| Placed {
 			mesh,
 			position: [floats[0], floats[1], floats[2]],

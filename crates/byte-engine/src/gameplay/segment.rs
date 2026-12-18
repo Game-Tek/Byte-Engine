@@ -46,7 +46,7 @@ const LOADS_AT_ONCE: usize = 4;
 /// The `Segment` struct lets a world too large to keep loaded stand in for a part of itself with one mesh.
 ///
 /// Levels place it with the `segment` kind. In code, create it together with the
-/// [`Transform`](crate::simulation::space::Transform) that places it. Next, step a [`SegmentSystem`], which draws the
+/// [`Transform`] that places it. Next, step a [`SegmentSystem`], which draws the
 /// proxy or spawns the level as viewpoints move.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Segment {

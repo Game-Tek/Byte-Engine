@@ -278,6 +278,7 @@ fn engine_kinds_read_the_payloads_the_reference_specifies() {
 	let mut hinges = world.factory::<Constraint>().listener();
 	let mut areas = world.factory::<crate::gameplay::pathfinding::NavigationArea>().listener();
 	let mut waypoints = world.factory::<crate::gameplay::Waypoint>().listener();
+	let mut segments = world.factory::<crate::gameplay::Segment>().listener();
 
 	spawn(
 		&spawner(),
@@ -292,6 +293,12 @@ fn engine_kinds_read_the_payloads_the_reference_specifies() {
 			} },
 			{ components: { hinge: { first: { "$entity": "frame" }, second: { "$entity": "door" }, axis: [0, 1, 0], limit: [-1.5, 1.5] } } },
 			{ components: { name: "Door", waypoint: {}, transform: { position: [0, 2, -4] } } },
+			{ components: { segment: {
+				proxy: { "$resource": "docks.glb" },
+				level: { "$resource": "docks.level", on_request: true },
+				bounds: [[-64, 0, -32], [64, 30, 32]],
+				distance: 150,
+			} } },
 		] }"#,
 	)
 	.unwrap();
@@ -303,6 +310,28 @@ fn engine_kinds_read_the_payloads_the_reference_specifies() {
 	assert_eq!(drain(&mut areas).len(), 1);
 	assert_eq!(drain(&mut hinges).len(), 1);
 	assert_eq!(drain(&mut waypoints).len(), 1);
+	let bounds = [math::Point::new(-64.0, 0.0, -32.0), math::Point::new(64.0, 30.0, 32.0)];
+	assert_eq!(
+		drain(&mut segments)[0].1,
+		crate::gameplay::Segment::new("docks.glb", "docks.level", bounds, 150.0)
+	);
+}
+
+#[test]
+fn segments_without_a_box_or_a_distance_fail_the_spawn() {
+	for (problem, bounds, distance) in [
+		("corners in the wrong order", "[[1, 0, 0], [-1, 1, 1]]", "10"),
+		("a distance of zero", "[[0, 0, 0], [1, 1, 1]]", "0"),
+	] {
+		let world = MessageScope::standalone("world");
+		let source = format!(
+			r#"{{ entities: [{{ components: {{ segment: {{
+				proxy: {{ "$resource": "a.glb" }}, level: {{ "$resource": "a.level" }},
+				bounds: {bounds}, distance: {distance},
+			}} }} }}] }}"#
+		);
+		assert!(spawn(&spawner(), &world, &source).is_err(), "{problem} should fail the spawn");
+	}
 }
 
 #[cfg(feature = "headed")]

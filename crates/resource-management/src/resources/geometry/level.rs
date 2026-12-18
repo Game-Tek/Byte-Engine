@@ -16,7 +16,7 @@
 //! - the values that instances set and that a prefab defaults its parameters to, as tokens, with their own strings.
 //!
 //! A resource reference is a token too, naming its ID among the strings, and the model lists every resource the
-//! tokens reference as a [`Link`], so baking the level starts their bakes.
+//! tokens reference as a [`Link`], so baking the level starts their bakes, except those it references on request.
 
 use crate::Link;
 
@@ -40,8 +40,12 @@ pub struct Level {
 	pub values: Section,
 	/// The distinct strings and keys of [`Self::values`], read with [`Self::value_strings`].
 	pub value_strings: Section,
-	/// Every distinct resource the payloads and values reference with a [`Token::Resource`], in ascending order of ID.
+	/// Every distinct resource the payloads and values reference with a [`Token::Resource`], in ascending order of ID,
+	/// but for those in [`Self::on_request`]. Baking the level starts their bakes.
 	pub resources: Vec<Link>,
+	/// Every distinct resource only referenced `on_request`, in ascending order of ID. Each bakes when something first
+	/// requests it.
+	pub on_request: Vec<Link>,
 }
 
 /// The `LevelInstance` struct names the prefab one entity places, so a spawner loads it and spawns it under the entity.
@@ -68,7 +72,8 @@ super::super::impl_direct_resource!(Level, "Level", references = instance_resour
 /// Returns the prefabs a level's instances place, then the resources its payloads reference, so tools can follow them.
 fn instance_resources(level: &Level) -> Vec<&str> {
 	let instances = level.instances.iter().map(|instance| instance.resource.as_str());
-	instances.chain(level.resources.iter().map(|link| link.id().as_str())).collect()
+	let links = level.resources.iter().chain(&level.on_request);
+	instances.chain(links.map(|link| link.id().as_str())).collect()
 }
 
 /// The `LevelKind` struct locates every component of one kind, so a spawner decodes them all in one pass.

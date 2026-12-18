@@ -1,0 +1,79 @@
+---
+title: Stream a large world
+description: Divide a world into segments that draw one proxy mesh from afar and spawn their level up close, so only the part near the player is loaded.
+icon: Layers
+---
+
+When a world is too large to keep loaded, divide it into segments. From afar, a segment draws one mesh, its proxy. When
+the player comes near, it spawns a level in the proxy's place, and when they leave, it deletes the level and draws the
+proxy again.
+
+## Divide the world
+
+Make a `.level` file for each part of the world, and a mesh that looks like that part from a distance. Then place the
+parts as segments in the level your application spawns:
+
+```json5
+{
+	"$schema": "byte_engine/schemas/level.schema.json",
+	entities: [
+		{
+			components: {
+				transform: { position: [400, 0, 0] },
+				segment: {
+					proxy: { "$resource": "districts/docks_proxy.glb" },
+					level: { "$resource": "districts/docks.level", "on_request": true },
+					bounds: [[-64, 0, -64], [64, 30, 64]],
+					distance: 150,
+				},
+			},
+		},
+	],
+}
+```
+
+- Place what's in `districts/docks.level` relative to the segment: the segment's `transform` moves the whole level.
+- Draw a tight box around the level with `bounds`, since the distance is measured to it.
+- Choose a `distance` from which the proxy looks no different from the level.
+- Keep `on_request` so the district bakes the first time a player comes near it. Leave it out to bake every district
+  with the world.
+
+A district can hold segments too, for example one for each block. Give those a shorter `distance`, so the world
+refines as the player comes nearer.
+
+## Step the segments
+
+Create the segment system before you start the loading thread and spawn the world, next to the systems that follow the
+level's other components:
+
+```rust
+let mut segments = app.setup_segment_system();
+let spawner = Spawner::with_engine_kinds();
+let mut scenes = SceneGraph::new(app.world());
+```
+
+Each tick, tell the system where the world is viewed from, and cascade the scene graph after it, which deletes the
+levels the player left:
+
+```rust
+segments.step(&[camera_position], &spawner, app.alley_mut());
+scenes.cascade();
+```
+
+For split screen, pass one position for each player. The spawner is the one you spawn the world with, so a segment's
+level can hold your application's own kinds.
+
+## Check that it works
+
+Walk toward a segment and back. If the proxy never goes away, read the log: a level that can't load or spawn logs an
+error that names it. If the level pops in visibly, raise `distance`. If too much stays loaded, lower it, or divide the
+level into segments of its own.
+
+[Segments](/docs/reference/assets/levels#segments) lists every field and rule, such as when the level leaves again.
+
+## Rust API
+
+- [`SegmentSystem`](/docs/api/latest/byte_engine/gameplay/segment/SegmentSystem)
+- [`Segment`](/docs/api/latest/byte_engine/gameplay/segment/Segment)
+- [`SceneGraph`](/docs/api/latest/byte_engine/gameplay/scene/SceneGraph)
+- [`Spawner`](/docs/api/latest/byte_engine/gameplay/level/Spawner)

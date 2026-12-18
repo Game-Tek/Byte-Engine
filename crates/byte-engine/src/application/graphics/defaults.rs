@@ -260,6 +260,21 @@ impl GraphicsApplication {
 		system
 	}
 
+	/// Creates the world's segment system and queues its load worker on the loading thread.
+	///
+	/// Call it before starting the loading thread and spawning levels with segments. Next, step the system each tick with
+	/// [`SegmentSystem::step`](crate::gameplay::SegmentSystem::step), passing where the camera is, and cascade the
+	/// world's [`SceneGraph`](crate::gameplay::SceneGraph) after it.
+	pub fn setup_segment_system(&mut self) -> crate::gameplay::SegmentSystem {
+		let (system, worker) = crate::gameplay::SegmentSystem::new(self.world(), self.resource_manager_handle());
+
+		self.add_deferred_task(move |runtime| {
+			runtime.spawn(worker.run()).detach();
+		});
+
+		system
+	}
+
 	/// Creates an [`AnimationPool`] with the given decoded-clip byte budget and
 	/// queues its load worker on the application's loading thread.
 	///

@@ -10,7 +10,8 @@ Baking checks the file's structure and stores it in the order spawning reads it.
 Spawning maps each kind to the value its registered type describes and
 publishes it on the world scope under the entity's handle. Handles, scenes, and
 deletion are specified in [World and messages](/docs/reference/world). To load
-a level, follow [Place entities with a level](/docs/use/levels).
+a level, follow [Place entities with a level](/docs/use/levels). To stream a world
+with [segments](#segments), follow [Stream a large world](/docs/use/segments).
 
 ## File
 
@@ -120,14 +121,15 @@ so a world can refine in as many steps as it needs.
 | `proxy` | A [resource reference](#resource-references) to the mesh that stands in for the level. |
 | `level` | A [resource reference](#resource-references) to a `.level`, or to another asset that bakes to a level, such as an [OpenUSD stage](/docs/reference/assets/usd). |
 | `bounds` | `[[x, y, z], [x, y, z]]`: the lowest and highest corners, in the entity's space, of a box around everything the level draws. |
-| `distance` | Meters, above zero. How near the camera comes before the level replaces the proxy. |
+| `distance` | Meters, above zero. How near a viewpoint comes before the level replaces the proxy. |
 
 | Rule | Behavior |
 | --- | --- |
-| Placement | The entity's `transform` places the proxy, the bounds, and the level. |
-| Distance | The straight-line distance in world space from the camera of the first window to the nearest point of the placed bounds; zero inside them. |
-| Wanted | The level is wanted from the moment the distance is below `distance` until it's above 1.25 times `distance`. The gap keeps a camera that lingers at the edge from loading the level again and again. |
-| Loading | A wanted level is requested, then spawned under the segment's entity. The proxy keeps drawing meanwhile. |
+| Placement | The `transform` the entity spawns with places the proxy, the bounds, and the level. Moving the entity later moves none of them. |
+| Viewpoints | The points in world space the application views the world from, such as the main camera's position. With several, the nearest one counts. |
+| Distance | The straight-line distance in world space from the nearest viewpoint to the nearest point of the placed bounds; zero inside them. |
+| Wanted | The level is wanted from the moment the distance is below `distance` until it's above 1.25 times `distance`. The gap keeps a viewpoint that lingers at the edge from loading the level again and again. |
+| Loading | A wanted level is requested, then spawned under the segment's entity. The proxy keeps drawing meanwhile. At most one segment's level spawns each step. |
 | Ready | A spawned level is ready once every entity it spawned, and each proxy its own segments draw, is [ready to draw](/docs/reference/rendering/visibility#draw-ready-queries). |
 | Replacing | The proxy stops drawing when the level is ready. Until then both can draw, so the world never shows a hole. |
 | Leaving | When the level is no longer wanted, the proxy draws again. Once it's resident, the level's root is deleted, which deletes everything the level spawned. A level wanted again before that stays. |

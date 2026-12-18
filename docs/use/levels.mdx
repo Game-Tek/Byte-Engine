@@ -193,6 +193,8 @@ The handle that a spawn returns is the level's scene. Create a `SceneGraph` befo
 app.world().channel::<DeleteMessage>().send(DeleteMessage::new(level));
 ```
 
+When a level is too large to keep loaded whole, [divide it into segments](/docs/use/segments).
+
 ## Rust API
 
 - [`gameplay::level` module](/docs/api/latest/byte_engine/gameplay/level)

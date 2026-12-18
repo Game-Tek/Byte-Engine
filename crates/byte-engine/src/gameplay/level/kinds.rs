@@ -10,14 +10,14 @@ use serde::Deserialize;
 
 use super::{EntityRef, Spawner};
 use crate::{
-	gameplay::{Name, Waypoint, pathfinding::NavigationArea},
+	gameplay::{Name, Segment, Waypoint, pathfinding::NavigationArea},
 	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Shapes},
 };
 
 impl Spawner {
 	/// Creates a spawner that knows the engine's kinds: `name`, `mesh`, `directional_light`,
-	/// `point_light`, `cone_light`, `lightmap`, `terrain`, `body`, `navigation_area`, `hinge`, `waypoint`, and
-	/// `sequence`.
+	/// `point_light`, `cone_light`, `lightmap`, `terrain`, `body`, `navigation_area`, `hinge`, `waypoint`,
+	/// `sequence`, and `segment`.
 	///
 	/// A build without rendering ignores `mesh`, the lights, `lightmap`, and `terrain`, so a server spawns the same levels as its
 	/// clients.
@@ -30,6 +30,7 @@ impl Spawner {
 		spawner.register_with("hinge", hinge).expect(DISTINCT);
 		spawner.register::<Waypoint>("waypoint").expect(DISTINCT);
 		spawner.register_with("sequence", sequence).expect(DISTINCT);
+		spawner.register_with("segment", segment).expect(DISTINCT);
 		#[cfg(feature = "headed")]
 		{
 			spawner.register_with("mesh", rendering::mesh).expect(DISTINCT);
@@ -79,6 +80,36 @@ fn sequence(payload: SequencePayload) -> Result<crate::sequence::SequencePlayer,
 		player = player.bind(slot, entity.handle());
 	}
 	Ok(if payload.autoplay { player } else { player.paused() })
+}
+
+/// The `SegmentPayload` struct is the authored form of a [`Segment`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentPayload {
+	proxy: super::ResourceRef,
+	level: super::ResourceRef,
+	bounds: [[f32; 3]; 2],
+	distance: f32,
+}
+
+fn segment(segment: SegmentPayload) -> Result<Segment, String> {
+	let [low, high] = segment.bounds;
+	if !low
+		.iter()
+		.zip(&high)
+		.all(|(low, high)| low.is_finite() && high.is_finite() && low <= high)
+	{
+		return Err(format!(
+			"the bounds run from {low:?} to {high:?}. Give the lowest corner first and the highest second, in meters"
+		));
+	}
+	let corner = |[x, y, z]: [f32; 3]| Point::<LocalSpace>::new(x, y, z);
+	Ok(Segment::new(
+		segment.proxy.into_id(),
+		segment.level.into_id(),
+		[corner(low), corner(high)],
+		positive(segment.distance, "distance")?,
+	))
 }
 
 fn name(name: String) -> Result<Name, String> {

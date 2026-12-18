@@ -10,7 +10,7 @@
 //! them and stores each cluster as a mesh of its own, and `cluster_entities` rewrites them to draw the cluster
 //! meshes. The default handler merges nothing: a cluster is one mesh with one detail level, which shows as popping.
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap},
+	collections::{BTreeMap, HashMap},
 	ops::Range,
 };
 
@@ -21,7 +21,7 @@ use super::super::{
 use crate::{
 	Link, Model as _, ProcessedAsset,
 	processing::processors::mesh::{
-		BakedPrimitive, MeshProcessorSession, Placement, ClusterPrimitive, cluster_placements, copies_that_fit,
+		BakedPrimitive, ClusterPrimitive, MeshProcessorSession, Placement, cluster_placements, copies_that_fit,
 	},
 	resource::reader::read_target::ReadTargetsMut,
 	resources::{
@@ -91,10 +91,14 @@ impl AssetHandler for LevelAssetHandler {
 }
 
 /// Starts the bake of every resource `level` links and of every prefab its instances place, without waiting for them,
-/// so they bake while the level is stored and spawned.
+/// so they bake while the level is stored and spawned. Resources it references on request bake when something requests
+/// them.
 pub(in super::super) fn start_linked_bakes(context: &BakeContext<'_>, level: &Level) {
 	// Instances repeat their prefab, so link each ID once instead of once per placement.
-	let mut ids = level.references();
+	let prefabs = level.instances.iter().map(|instance| instance.resource.as_str());
+	let mut ids = prefabs
+		.chain(level.resources.iter().map(|link| link.id().as_str()))
+		.collect::<Vec<_>>();
 	ids.sort_unstable();
 	ids.dedup();
 	for id in ids {
@@ -464,7 +468,7 @@ pub(in super::super) fn lay_out(entities: &[EntitySource], parameters: Option<&O
 		parameters: names.as_ref(),
 	};
 	// Every resource the payloads and values reference, so the level links each once.
-	let mut resources = BTreeSet::new();
+	let mut resources = ResourceReferences::new();
 	let kinds = group_kinds(entities, &order, &references, &mut resources)?;
 
 	// Instances' parameters and the prefab's defaults share one token stream, so a value is an offset into it.
@@ -579,7 +583,8 @@ pub(in super::super) fn lay_out(entities: &[EntitySource], parameters: Option<&O
 			instances,
 			values,
 			value_strings,
-			resources: resources.into_iter().map(Link::new).collect(),
+			resources: links(&resources, false),
+			on_request: links(&resources, true),
 		},
 		payload,
 		defaults,
@@ -670,6 +675,9 @@ fn parents_first(parents: &[Option<usize>]) -> Result<Vec<usize>, usize> {
 	Ok(order)
 }
 
+/// Every distinct resource a file references, and whether every reference to it is `on_request`.
+type ResourceReferences<'s> = BTreeMap<&'s str, bool>;
+
 /// The `KindColumn` struct collects one kind's components while entities are visited in spawn order.
 struct KindColumn {
 	/// The spawn index of each entity that holds one, ascending.
@@ -687,7 +695,7 @@ fn group_kinds<'s>(
 	entities: &'s [EntitySource],
 	order: &[usize],
 	references: &References<'_>,
-	resources: &mut BTreeSet<&'s str>,
+	resources: &mut ResourceReferences<'s>,
 ) -> Result<BTreeMap<&'s str, KindColumn>, String> {
 	let mut kinds = BTreeMap::<&str, KindColumn>::new();
 	for (spawn_index, &index) in order.iter().enumerate() {
@@ -719,14 +727,14 @@ fn group_kinds<'s>(
 }
 
 /// Appends `value` to `writer` as tokens, writing `$entity`, `$parameter`, and `$resource` objects as references, and
-/// adds the ID of each resource it references to `resources`.
+/// records each resource it references in `resources`.
 ///
 /// The error completes a sentence about the value.
 fn write_value<'v>(
 	writer: &mut TokenWriter,
 	value: &'v Value,
 	references: &References<'_>,
-	resources: &mut BTreeSet<&'v str>,
+	resources: &mut ResourceReferences<'v>,
 ) -> Result<(), String> {
 	match value {
 		Value::Null => writer.write(Token::Null),
@@ -775,8 +783,14 @@ fn write_value<'v>(
 				writer.write(Token::Parameter(*index));
 				return Ok(());
 			}
-			if let Some(id) = resource_reference(pairs(fields), Value::as_str)? {
-				resources.insert(id);
+			// The option only tells the bake what to start, so the payload stores a plain reference.
+			let on_request = on_request(fields)?;
+			let id = resource_reference(
+				pairs(fields).filter(|(key, _)| on_request.is_none() || *key != ON_REQUEST),
+				Value::as_str,
+			)?;
+			if let Some(id) = id {
+				*resources.entry(id).or_insert(true) &= on_request.unwrap_or(false);
 				writer.write(Token::Resource(id));
 				return Ok(());
 			}
@@ -789,6 +803,30 @@ fn write_value<'v>(
 		}
 	}
 	Ok(())
+}
+
+/// Returns the value of a resource reference's `on_request` field, or `None` for a reference without the field or any
+/// other object.
+fn on_request(fields: &[(String, Value)]) -> Result<Option<bool>, String> {
+	if !fields.iter().any(|(key, _)| key == RESOURCE_REFERENCE) {
+		return Ok(None);
+	}
+	match fields.iter().find(|(key, _)| key == ON_REQUEST) {
+		None => Ok(None),
+		Some((_, Value::Bool(on_request))) => Ok(Some(*on_request)),
+		Some(_) => Err(format!(
+			"holds a resource reference whose `{ON_REQUEST}` isn't a Boolean. Set it to `true` or `false`."
+		)),
+	}
+}
+
+/// Returns a link to each resource that every reference names on request, when `on_request`, or to each other one.
+fn links(resources: &ResourceReferences<'_>, on_request: bool) -> Vec<Link> {
+	resources
+		.iter()
+		.filter(|&(_, &only_on_request)| only_on_request == on_request)
+		.map(|(&id, _)| Link::new(id))
+		.collect()
 }
 
 /// Returns the ID an object's `$resource` field names, or `None` for an object without the field.
@@ -845,7 +883,7 @@ fn pairs(fields: &[(String, Value)]) -> impl Iterator<Item = (&String, &Value)> 
 ///
 /// A resource reference is written, but nothing links it, since the value isn't part of a bake.
 pub(in super::super) fn write_plain_value(writer: &mut TokenWriter, value: &Value) -> Result<(), String> {
-	write_value(writer, value, &References::default(), &mut BTreeSet::new())
+	write_value(writer, value, &References::default(), &mut ResourceReferences::new())
 }
 
 /// The field that turns an object into a reference to another entity of the level.
@@ -853,6 +891,9 @@ const ENTITY_REFERENCE: &str = "$entity";
 
 /// The field that turns an object into a reference to a resource, which the level links.
 const RESOURCE_REFERENCE: &str = "$resource";
+
+/// The optional field of a resource reference that keeps baking the level from starting the resource's bake.
+const ON_REQUEST: &str = "on_request";
 
 /// The field that turns an object into a reference to a parameter of the prefab.
 const PARAMETER_REFERENCE: &str = "$parameter";
@@ -981,7 +1022,10 @@ impl Object {
 	/// Returns an object of `fields`, in order. Each key must appear once.
 	pub(in super::super) fn new(fields: Vec<(String, Value)>) -> Self {
 		debug_assert!(
-			fields.iter().enumerate().all(|(index, (key, _))| fields[..index].iter().all(|(other, _)| other != key)),
+			fields
+				.iter()
+				.enumerate()
+				.all(|(index, (key, _))| fields[..index].iter().all(|(other, _)| other != key)),
 			"an object's keys are unique"
 		);
 		Self(fields)
@@ -1079,6 +1123,7 @@ impl<'de> serde::de::Visitor<'de> for ValueVisitor {
 mod tests {
 	use super::LevelAssetHandler;
 	use crate::{
+		Link,
 		asset::{self, manager::AssetManager},
 		r#async, resource,
 		resource::{reader::read_target::ReadTargetsMut, resource_manager::ResourceManager},
@@ -1449,7 +1494,11 @@ mod tests {
 			.to_vec();
 		let level = level.into_resource();
 
-		let links = level.resources.iter().map(|link| link.id().as_ref().to_string()).collect::<Vec<_>>();
+		let links = level
+			.resources
+			.iter()
+			.map(|link| link.id().as_ref().to_string())
+			.collect::<Vec<_>>();
 		assert_eq!(links, ["absent.leaf", "leaf.leaf"]);
 		assert_eq!(
 			mesh_payloads(&level, &payload)[0],
@@ -1465,6 +1514,48 @@ mod tests {
 			.request::<Mesh>("leaf.leaf")
 			.await
 			.expect("baking the level should bake the meshes it links");
+	}
+
+	#[r#async::test]
+	async fn resources_referenced_only_on_request_are_recorded_but_not_baked_with_the_level() {
+		let assets = asset::storage_backend::tests::TestStorageBackend::new();
+		// `far.leaf` is only ever named on request; `near.leaf` is also named by a plain reference.
+		assets.add_file(
+			"world.level",
+			br#"{ entities: [
+				{ components: { tag: { "$resource": "far.leaf", "on_request": true } } },
+				{ components: { tag: { "$resource": "near.leaf", on_request: true } } },
+				{ components: { tag: { "$resource": "near.leaf", on_request: false } } },
+			] }"#,
+		);
+		assets.add_file("far.leaf", b"");
+		assets.add_file("near.leaf", b"");
+		let mut asset_manager = asset_manager(assets, resource::storage_backend::MemoryStorageBackend::new());
+		asset_manager.add_asset_handler(LeafHandler);
+		asset_manager.bake("world.level").await.unwrap();
+		let resources = ResourceManager::from_boxed(asset_manager.into_storage().1);
+
+		let mut level = resources.request::<Level>("world.level").await.unwrap();
+		let payload = level
+			.load(ReadTargetsMut::backing_storage())
+			.await
+			.unwrap()
+			.buffer()
+			.unwrap()
+			.to_vec();
+		let level = level.into_resource();
+		assert_eq!(level.resources, [Link::new("near.leaf")]);
+		assert_eq!(level.on_request, [Link::new("far.leaf")]);
+		// Spawning reads the same payload for either form.
+		let tag = &level.kinds[0];
+		let strings = tag.strings(&payload).unwrap();
+		assert_eq!(
+			read_all(tag.run(&payload, &strings, 0).unwrap()),
+			["far.leaf", "near.leaf", "near.leaf"].map(Token::Resource)
+		);
+
+		assert!(resources.request::<Mesh>("near.leaf").await.is_ok());
+		assert!(resources.request::<Mesh>("far.leaf").await.is_err());
 	}
 
 	#[r#async::test]
@@ -1505,6 +1596,10 @@ mod tests {
 			(
 				"resource reference that isn't a string",
 				r#"{ entities: [{ components: { mesh: { resource: { "$resource": 0 } } } }] }"#,
+			),
+			(
+				"resource reference whose on_request isn't a Boolean",
+				r#"{ entities: [{ components: { tag: { "$resource": "a.level", on_request: 1 } } }] }"#,
 			),
 			(
 				"empty resource reference",

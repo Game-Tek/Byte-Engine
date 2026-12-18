@@ -39,7 +39,8 @@
             "hinge": { "$ref": "#/$defs/hinge" },
             "lightmap": { "description": "A lightmap baked from this level.", "$ref": "#/$defs/resource_reference" },
             "terrain": { "description": "A terrain asset to draw.", "$ref": "#/$defs/resource_reference" },
-            "waypoint": { "description": "Marks the entity's transform as a view tools can go to.", "type": "object", "additionalProperties": false }
+            "waypoint": { "description": "Marks the entity's transform as a view tools can go to.", "type": "object", "additionalProperties": false },
+            "segment": { "$ref": "#/$defs/segment" }
           }
         }
       }
@@ -66,11 +67,14 @@
       "properties": { "$entity": { "type": "string", "minLength": 1 } }
     },
     "resource_reference": {
-      "description": "A resource, by ID. Baking the level starts the resource's bake.",
+      "description": "A resource, by ID. Baking the level starts the resource's bake, unless the reference is on request.",
       "type": "object",
       "required": ["$resource"],
       "additionalProperties": false,
-      "properties": { "$resource": { "type": "string", "minLength": 1 } }
+      "properties": {
+        "$resource": { "type": "string", "minLength": 1 },
+        "on_request": { "description": "Whether the resource bakes when something first requests it instead of with the level. False by default.", "type": "boolean" }
+      }
     },
     "transform": {
       "description": "A transform relative to the spawn's placement, which is the world unless the application places the spawn. A missing field takes the identity's value.",
@@ -194,6 +198,16 @@
         "elasticity": { "description": "0.1 by default.", "type": "number" },
         "friction": { "description": "0.5 by default.", "type": "number" },
         "rotates": { "description": "Whether collisions turn the body. True by default.", "type": "boolean" }
+      }
+    },
+    "segment": {
+      "description": "A part of the world that draws one proxy mesh from afar and spawns a level in its place up close.",
+      "type": "object", "required": ["proxy", "level", "bounds", "distance"], "additionalProperties": false,
+      "properties": {
+        "proxy": { "description": "The mesh that stands in for the level.", "$ref": "#/$defs/resource_reference" },
+        "level": { "description": "A .level, or another asset that bakes to a level.", "$ref": "#/$defs/resource_reference" },
+        "bounds": { "description": "The lowest and highest corners, in the entity's space, of a box around everything the level draws.", "type": "array", "items": { "$ref": "#/$defs/vector3" }, "minItems": 2, "maxItems": 2 },
+        "distance": { "description": "How near a viewpoint comes, in meters, before the level replaces the proxy.", "$ref": "#/$defs/length" }
       }
     },
     "navigation_area": {

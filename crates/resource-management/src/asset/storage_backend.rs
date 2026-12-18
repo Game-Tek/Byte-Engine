@@ -901,6 +901,35 @@ pub mod tests {
 		fs::remove_dir_all(directory).unwrap();
 	}
 
+	/// A directory that's a symbolic link, as an application's `byte_engine` often is, holds its files under the link's
+	/// own name, whatever the directory it leads to is called.
+	#[cfg(unix)]
+	#[crate::r#async::test]
+	async fn ids_through_a_linked_directory_are_case_sensitive() {
+		let directory = temporary_asset_directory();
+		fs::create_dir_all(directory.join("Elsewhere/Rocks")).unwrap();
+		fs::write(directory.join("Elsewhere/Rocks/rock.jpg"), b"pixels").unwrap();
+		let assets = directory.join("assets");
+		fs::create_dir_all(&assets).unwrap();
+		std::os::unix::fs::symlink(directory.join("Elsewhere"), assets.join("engine")).unwrap();
+
+		let storage_backend = FileStorageBackend::new(assets);
+		let exact = ResourceId::new("engine/Rocks/rock.jpg");
+		assert_ne!(storage_backend.version(exact).await, Ok(AssetVersion::missing()));
+		for id in [
+			"Engine/Rocks/rock.jpg",
+			"engine/rocks/rock.jpg",
+			"engine/Rocks/Rock.jpg",
+			"Elsewhere/Rocks/rock.jpg",
+			"engine/Rocks/moss.jpg",
+		] {
+			let id = ResourceId::new(id);
+			assert_eq!(storage_backend.version(id).await, Ok(AssetVersion::missing()), "{id:?}");
+		}
+
+		fs::remove_dir_all(directory).unwrap();
+	}
+
 	#[crate::r#async::test]
 	async fn file_storage_backend_resolves_compound_bead_types_without_a_second_sidecar() {
 		let directory = temporary_asset_directory();

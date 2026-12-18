@@ -42,6 +42,7 @@ pub mod besl;
 pub(crate) mod gltf;
 mod graph;
 pub(crate) mod import;
+pub(crate) mod usd;
 pub mod json;
 pub mod kinds;
 

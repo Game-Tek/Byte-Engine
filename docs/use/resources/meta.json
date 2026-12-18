@@ -1,5 +1,5 @@
 {
 	"title": "Resources",
 	"icon": "Storage",
-	"pages": ["author", "materialx", "terrain", "water", "displacement", "add-beld", "beld", "bake", "debug-loading"]
+	"pages": ["author", "materialx", "terrain", "water", "displacement", "usd", "add-beld", "beld", "bake", "debug-loading"]
 }

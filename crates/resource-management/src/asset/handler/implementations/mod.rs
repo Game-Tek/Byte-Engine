@@ -37,6 +37,7 @@ pub use shaders::particles::*;
 pub use shaders::pipeline::*;
 pub use models::prefab::*;
 pub use models::terrain::*;
+pub use models::usd::UsdAssetHandler;
 pub use audio::wav::*;
 #[cfg(all(debug_assertions, feature = "gpu-thumbnails"))]
 pub use thumbnail::*;

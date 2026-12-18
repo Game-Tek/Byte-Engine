@@ -1,0 +1,147 @@
+---
+title: OpenUSD
+description: Look up which OpenUSD files, prims, and attributes a bake reads, the level, meshes, and materials it produces, and the limits it enforces.
+icon: Layers
+---
+
+A stage in OpenUSD's Universal Scene Description (USD) format bakes into a [level](/docs/reference/assets/levels) that
+places one mesh for each mesh prim the stage renders. The geometry of each
+mesh bakes from the layer that authors it, so every placement of one
+referenced asset draws one mesh resource. To bake and spawn a stage, follow
+[Load an OpenUSD stage](/docs/use/resources/usd).
+
+## Files
+
+| Extension | Format |
+| --- | --- |
+| `.usda` | Text. |
+| `.usdc` | Binary crate. |
+| `.usd` | Either, told apart by the file's first bytes. |
+
+## Resources
+
+| ID | Class | Holds |
+| --- | --- | --- |
+| `<stage>` | `Level` | One entity for each [placed mesh](#placed-meshes) of the stage `<stage>` composes. |
+| `<layer>#mesh<path>` | `Mesh` | The [geometry](#geometry) of the mesh spec at `<path>` in the layer `<layer>`, as in `props/crate.usd#mesh/world/crate`. `<path>` is the spec's absolute path, variant selections included, such as `/world/crate{lod=full}geo`. |
+| `<layer>#materials/display_color_<rrggbb>.variant` | `Variant` | A [display color material](#materials) whose base color is the hexadecimal `<rrggbb>`. |
+
+Every ID is a resource ID: a layer that a stage reaches is named by its asset
+path, resolved against the directory of the layer that names it, as
+[relative paths](/docs/reference/assets#mounts) are. An asset path with a URI
+scheme, or one that starts with `/`, fails the bake.
+
+## Composition
+
+The stage composes as OpenUSD defines: sublayers, inherits, variant sets,
+references, payloads, and specializes, in that strength order.
+
+| Rule | Behavior |
+| --- | --- |
+| Root layer | The `<stage>` file, with no session layer. |
+| Payloads | Every payload is loaded. |
+| Variants | Each variant set uses the selection the stage authors, or its default when it authors none. |
+| Instancing | Instanceable prims compose as if they weren't: every instance places its own meshes. |
+| Time | Attributes are read at the earliest time: an attribute's first time sample, or its default when it has no samples. |
+| Failures | A layer that's missing or doesn't parse fails the bake and names the layer. |
+
+## Placed meshes
+
+A prim places a mesh when all of these hold:
+
+| Condition | Value |
+| --- | --- |
+| Type | `Mesh`. |
+| State | Active, defined, and not abstract, with every ancestor the same. |
+| Visibility | Not `invisible`, and no ancestor `invisible`. |
+| Purpose | `default` or `render`, after inheriting the purpose of the nearest ancestor that authors one. |
+| Geometry | `points` holds a value. |
+
+Every other prim places nothing, its descendants included when it fails the
+state, visibility, or purpose condition. Prims of other types, such as `Cube`,
+`Points`, `PointInstancer`, `Camera`, and lights, place nothing.
+
+Each placed mesh becomes one entity of the level, in traversal order, with no
+`id` and no `parent`, and these components:
+
+| Kind | Payload |
+| --- | --- |
+| `transform` | The prim's [world transform](#transforms). |
+| `mesh` | A `resource` source naming `<layer>#mesh<path>`, the layer and spec path that author the prim's strongest `points` opinion. |
+
+## Transforms
+
+A prim's local transform is the product of its `xformOpOrder` operations, with
+`!resetXformStack!` discarding its ancestors' transforms. The operations
+accepted are `translate`, `scale`, `rotateX`, `rotateY`, `rotateZ`, the six
+`rotate` orders such as `rotateXYZ`, `orient`, and `transform`, each with an
+optional suffix and the `!invert!` prefix. Angles are in degrees.
+
+A layer's axes convert to the engine's
+[axes and units](/docs/reference/conventions#axes) through one change of basis
+`C`, read from that layer's metadata:
+
+| Layer metadata | Default | Effect on `C` |
+| --- | --- | --- |
+| `metersPerUnit` | `0.01` | Scales by this many meters per unit. |
+| `upAxis` | `"Y"` | `"Y"` mirrors Z to engine Z. `"Z"` maps X, Y, Z to engine X, Z, Y. Both turn right-handed axes left-handed. |
+
+A mesh's vertices are stored as `C_mesh` times their position, where `C_mesh` is
+the change of basis of the layer that authors its `points`. A placement's world
+transform is `C_mesh⁻¹ · W · C_stage`, where `W` is the prim's world transform in
+the stage and `C_stage` is the root layer's change of basis, written as the
+`transform` kind's position, orientation, and scale. OpenUSD doesn't rescale
+values across layers, so a mesh layer whose metadata differs from the root
+layer's keeps the stage's own units and axes.
+
+| Rule | Behavior |
+| --- | --- |
+| Shear | A world transform that a position, an orientation, and a scale along the rotated axes can't express keeps its position and its closest orientation and scale, and the bake logs a warning that names the prim. |
+| Mirroring | A world transform with a negative determinant stores a negative scale. |
+| Collapsed | A world transform with a zero scale places nothing, and the bake logs a warning that names the prim. |
+
+## Geometry
+
+A mesh resource reads these attributes from its spec alone, without the
+opinions of other layers:
+
+| Attribute | Use |
+| --- | --- |
+| `points` | Vertex positions, converted by `C_mesh`. |
+| `faceVertexCounts` | Faces. A face of fewer than three vertices is skipped. A face of more is split into a fan of triangles from its first vertex, which is exact for convex faces. |
+| `faceVertexIndices` | Each face's vertices, in order. An index outside `points` fails the bake. |
+| `holeIndices` | The faces skipped. |
+| `orientation` | `rightHanded`, the default, or `leftHanded`, which decides which side of a face is its front. |
+| `primvars:displayColor` | The color of the [material](#materials). |
+
+| Rule | Behavior |
+| --- | --- |
+| Faces | A mesh with no face of three or more vertices fails the bake. |
+| Normals | Generated flat: each face's normal is its Newell normal, and a vertex is split for each distinct normal of the faces that use it. Authored `normals` and `primvars:normals` are ignored. |
+| Subdivision | `subdivisionScheme` is ignored: the faces are drawn as authored. |
+| Texture coordinates | Zero for every vertex, since the renderer reads a UV stream from every mesh. |
+| Primitives | One, split as any model's primitive is when it exceeds the [primitive limits](/docs/reference/assets#primitive-limits). |
+| Detail levels | Generated as for any model; see [detail levels](/docs/reference/assets#detail-levels). |
+
+## Materials
+
+Each mesh resource draws one material. A mesh whose spec authors one constant
+`primvars:displayColor` uses that color, and any other mesh uses 18% gray,
+`#767676` in sRGB.
+
+| Input | Value |
+| --- | --- |
+| Base color | The color, stored as 8-bit sRGB, which names the material. |
+| Roughness | 0.5. |
+| Metalness | 0. |
+| Opacity | 1. |
+| Sides | One. |
+
+These are the defaults of OpenUSD's `UsdPreviewSurface`.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Entities | A stage that places 2³² − 1 meshes or more fails the bake. |
+| Layers | Every layer the stage composes is read whole and kept until the level is stored. |

@@ -899,6 +899,19 @@ pub(in super::super) struct EntitySource {
 	components: Object,
 }
 
+impl EntitySource {
+	/// Returns an entity with no id, parent, or prefab that holds `components`, for importers that lay out levels
+	/// from other formats.
+	pub(in super::super) fn with_components(components: Object) -> Self {
+		Self {
+			id: None,
+			parent: None,
+			prefab: None,
+			components,
+		}
+	}
+}
+
 /// The `InstanceSource` struct is the authored form of an entity's `prefab` field: the prefab it places and the
 /// parameters it sets.
 #[derive(serde::Deserialize)]
@@ -963,6 +976,17 @@ impl TryFrom<serde_json::Value> for Value {
 /// The `Object` struct is an authored object's fields in file order, each key once.
 #[derive(Default)]
 pub(in super::super) struct Object(Vec<(String, Value)>);
+
+impl Object {
+	/// Returns an object of `fields`, in order. Each key must appear once.
+	pub(in super::super) fn new(fields: Vec<(String, Value)>) -> Self {
+		debug_assert!(
+			fields.iter().enumerate().all(|(index, (key, _))| fields[..index].iter().all(|(other, _)| other != key)),
+			"an object's keys are unique"
+		);
+		Self(fields)
+	}
+}
 
 impl<'de> serde::Deserialize<'de> for Value {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

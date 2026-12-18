@@ -349,6 +349,7 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 	// Lightmaps bake at the meshes' lightmap UVs, so meshes get them only in a bake that builds lightmaps in.
 	asset_manager.add_asset_handler(FBXAssetHandler::default().with_lightmap_uvs(features.baked_gi));
 	asset_manager.add_asset_handler(GLTFAssetHandler::default().with_lightmap_uvs(features.baked_gi));
+	asset_manager.add_asset_handler(UsdAssetHandler);
 	// The image and EXR handlers both handle `Image` sources and the asset manager picks the first match, so the image
 	// handler must come first.
 	asset_manager.add_asset_handler(ImageAssetHandler);
@@ -419,6 +420,7 @@ use resource_management::{
 			models::level::LevelAssetHandler,
 			models::prefab::PrefabAssetHandler,
 			models::terrain::TerrainAssetHandler,
+			models::usd::UsdAssetHandler,
 			sequence::{SequenceAssetHandler, SetupAssetHandler},
 			shaders::bema::{BEMAAssetHandler, WORLD_DOMAIN, shader_variants_resources},
 			shaders::besl::BESLShaderAssetHandler,

@@ -215,6 +215,11 @@ keeps only the levels that some instance needs; the
 [detail level rules](/docs/reference/rendering/visibility#detail-levels) define
 which. Skinned primitives keep full detail only.
 
+Seams limit how far a primitive simplifies. Where vertices at one position have
+different texture coordinates or colors, the seam stays in place at every level.
+A primitive whose vertices differ there only in normals or tangents, as flat
+faces and hard edges do, simplifies across its seams.
+
 A level holds at most 4,096 meshlets of 64 vertices and 124 triangles. A primitive that needs more for any level fails to bake. That happens when its triangles share few vertices, so each meshlet runs out of vertices first.
 
 ### Primitive limits
@@ -815,7 +820,7 @@ earlier candidate, so creating one rebakes the model.
 Every hand-written format has a JSON schema under the engine's
 `assets/schemas` directory: `bema.schema.json`, `bemx.schema.json`, `besl.bead.schema.json`,
 `environment.bead.schema.json`, `fusion.schema.json`, `image.bead.schema.json` for the image
-sidecar, `lut.bead.schema.json` for the LUT sidecar, `model.bead.schema.json` for the model sidecar,
+sidecar, `level.bead.schema.json` for the sidecar of a level or an OpenUSD stage, `lut.bead.schema.json` for the LUT sidecar, `model.bead.schema.json` for the model sidecar,
 `motion.bead.schema.json`,
 `particles.schema.json`, and `terrain.bead.schema.json`.
 

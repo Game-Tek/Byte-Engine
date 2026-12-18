@@ -1,10 +1,11 @@
 //! OpenUSD stage baking, as the [USD reference](/docs/reference/assets/usd) specifies.
 //!
-//! A stage bakes in three kinds of resource, each in its own bake:
+//! A stage bakes in four kinds of resource, each in its own bake:
 //! - The stage itself, `<stage>`, composes on a thread of its own ([`stage`]), because OpenUSD composition reads
 //!   layers synchronously. It becomes a level of placed meshes, laid out by the same code as `.level` files.
 //! - Each mesh, `<layer>#mesh<path>`, reads one spec from one layer ([`mesh`]) and packs it through the shared mesh
 //!   processor.
+//! - Each cell of a stage [cut into cells](super::cells), `<stage>#cells/<column>/<row>`, and its proxy.
 //! - Each display color material, `<layer>#materials/display_color_<rrggbb>.variant`, is generated from its name.
 
 mod axes;
@@ -13,13 +14,14 @@ mod resolver;
 mod stage;
 
 use super::super::{MATERIAL_FRAGMENT_PREFIX, ResourceId, commit_model_mesh, mesh_settings};
+use super::cells;
 use super::level::{EntitySource, LaidOut, Object, Value, lay_out, start_linked_bakes};
 use crate::{
 	ProcessedAsset,
+	asset::handler::shaders::bema::{GeneratedMaterial, MaterialSource, resolve_container_materials},
 	asset::handler::{AssetHandler, BakeContext, LoadErrors},
 	formats::bemx::usd::{display_color_material, display_color_name, linear_to_srgb8, parse_display_color_name},
 	processing::processors::mesh::{MeshPrimitiveProcessingError, MeshProcessorSession},
-	asset::handler::shaders::bema::{GeneratedMaterial, MaterialSource, resolve_container_materials},
 	types::{VertexComponent, VertexSemantics},
 };
 
@@ -47,13 +49,16 @@ impl AssetHandler for UsdAssetHandler {
 		let fragment = id.get_fragment().map(|fragment| fragment.as_ref().to_string());
 		match fragment.as_deref() {
 			None => bake_stage(context, id).await,
-			Some(fragment) if fragment.starts_with(MESH_FRAGMENT_PREFIX) && fragment[MESH_FRAGMENT_PREFIX.len()..].starts_with('/') => {
+			Some(fragment)
+				if fragment.starts_with(MESH_FRAGMENT_PREFIX) && fragment[MESH_FRAGMENT_PREFIX.len()..].starts_with('/') =>
+			{
 				bake_mesh(context, id, &fragment[MESH_FRAGMENT_PREFIX.len()..]).await
 			}
+			Some(fragment) if cells::is_cell_fragment(fragment) => cells::bake_cell_resource(context, id).await,
 			Some(fragment) if fragment.starts_with(MATERIAL_FRAGMENT_PREFIX) => bake_material(context, id).await,
 			Some(fragment) => {
 				context.error(format_args!(
-					"USD resource '{}' names fragment '{fragment}', which a USD layer doesn't produce. The most likely cause is a mistyped ID. Use `#mesh/<prim path>` or `#materials/display_color_<rrggbb>.variant`; see {}.",
+					"USD resource '{}' names fragment '{fragment}', which a USD layer doesn't produce. The most likely cause is a mistyped ID. Use `#mesh/<prim path>`, `#materials/display_color_<rrggbb>.variant`, or the ID of a cell; see {}.",
 					id.as_ref(),
 					crate::online_docs_url("reference/assets/usd#resources")
 				));
@@ -63,11 +68,13 @@ impl AssetHandler for UsdAssetHandler {
 	}
 }
 
-/// Composes the stage `id` and stores it as a level with one entity for each mesh it places.
+/// Composes the stage `id` and stores it as a level with one entity for each mesh it places, or cut into cells when its
+/// settings ask for them.
 async fn bake_stage(context: BakeContext<'_>, id: ResourceId<'_>) -> Result<(), LoadErrors> {
-	let root = id.as_ref().to_string();
+	let settings = cells::cell_settings(&context, id).await?;
+	let (root, bounds) = (id.as_ref().to_string(), settings.is_some());
 	let placements = context
-		.with_source_thread("usd-stage", move |reader| stage::place_meshes(reader, &root))
+		.with_source_thread("usd-stage", move |reader| stage::place_meshes(reader, &root, bounds))
 		.await?
 		.map_err(|cause| {
 			context.error(format_args!(
@@ -81,19 +88,40 @@ async fn bake_stage(context: BakeContext<'_>, id: ResourceId<'_>) -> Result<(), 
 		log::warn!("USD stage '{}': {warning}", id.as_ref());
 	}
 
-	let entities = placements.meshes.iter().map(placed_entity).collect::<Vec<_>>();
+	log::info!("USD stage '{}' places {} meshes.", id.as_ref(), placements.placed.len());
+	let entity = |index: usize| placed_entity(&placements, &placements.placed[index]);
+	let entities = match settings {
+		Some(settings) => {
+			let boxes = placements
+				.placed
+				.iter()
+				.map(|placed| {
+					Some(
+						placed
+							.placement
+							.to_placement()?
+							.bounds(&placements.meshes[placed.mesh].bounds?),
+					)
+				})
+				.collect::<Vec<_>>();
+			cells::cut(&context, id, settings, &boxes, entity).await?
+		}
+		None => (0..placements.placed.len()).map(entity).collect(),
+	};
 	let LaidOut { level, payload, .. } = lay_out(&entities, None).map_err(|cause| {
-		context.error(format_args!("USD stage '{}' could not be laid out as a level. {cause}", id.as_ref()));
+		context.error(format_args!(
+			"USD stage '{}' could not be laid out as a level. {cause}",
+			id.as_ref()
+		));
 		LoadErrors::FailedToProcess
 	})?;
-	log::info!("USD stage '{}' places {} meshes.", id.as_ref(), entities.len());
 	start_linked_bakes(&context, &level);
 
 	context.store_owned(ProcessedAsset::new(id, level), payload).await.map(drop)
 }
 
-/// Returns the level entity that draws `placed`: a `transform` and a `mesh` that names its geometry.
-fn placed_entity(placed: &stage::PlacedMesh) -> EntitySource {
+/// Returns the level entity that draws `placed`, one of the meshes `stage` places: a `transform` and a `mesh` that names its geometry.
+fn placed_entity(stage: &stage::StagePlacements, placed: &stage::PlacedMesh) -> EntitySource {
 	let floats = |values: &[f64]| Value::Sequence(values.iter().map(|&value| Value::Float(value)).collect());
 	let placement = &placed.placement;
 	let transform = Object::new(vec![
@@ -101,7 +129,10 @@ fn placed_entity(placed: &stage::PlacedMesh) -> EntitySource {
 		("orientation".into(), floats(&placement.orientation)),
 		("scale".into(), floats(&placement.scale)),
 	]);
-	let resource = Object::new(vec![("$resource".into(), Value::String(placed.mesh.clone()))]);
+	let resource = Object::new(vec![(
+		"$resource".into(),
+		Value::String(stage.meshes[placed.mesh].id.clone()),
+	)]);
 	let mesh = Object::new(vec![("resource".into(), Value::Object(resource))]);
 	EntitySource::with_components(Object::new(vec![
 		("transform".into(), Value::Object(transform)),

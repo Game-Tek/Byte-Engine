@@ -253,7 +253,7 @@ An unknown field, or a value outside its range, fails the bake.
 | Rule | Behavior |
 | --- | --- |
 | Cut | A placement, as [merged placements](#merged-placements) defines it, that has no `parent` goes to the cell that holds the center of its box. |
-| Kept | Every other entity stays in the level, such as one with an `id`, a light, or an instance. So does a placement whose box is longer than `size` along X or Z, and one whose mesh doesn't bake or is skinned. |
+| Kept | Every other entity stays in the level, such as one with an `id`, a light, or an instance. So does a placement whose box is longer than `size` along X or Z, and one whose mesh doesn't bake, is skinned, or is moved by a node of its model. |
 | Result | The level holds the entities it kept, in file order, then one entity for each cell with a placement, by row and then by column. |
 | Segment | A cell's entity has no `id`, no `parent`, no `transform`, and one `segment`. Its `bounds` are the smallest box around its placements' boxes. Its `level` is `on_request`, and its `proxy` isn't. |
 | Cell level | Holds the cell's placements in file order, unchanged. It isn't cut again. |
@@ -268,21 +268,23 @@ at an error `e`, which starts at `proxy.error`:
 
 | Step | Behavior |
 | --- | --- |
-| Left out | Each placement whose box has a diagonal of at most `e`. The placement with the longest diagonal always stays. |
-| Source | The rest contribute the coarsest [detail level](/docs/reference/assets#detail-levels) of each mesh primitive whose error, times the largest magnitude of the placement's `scale`, is at most `e / 2`, or full detail when none is. |
+| Left out | Each placement whose box has a diagonal of at most `e / 4`. The placement with the longest diagonal always stays. |
+| Source | The rest contribute the coarsest [detail level](/docs/reference/assets#detail-levels) of each mesh primitive whose error, times the largest magnitude of the placement's `scale`, is at most `e / 2`, or full detail when none is. A primitive that only [takes over](/docs/reference/assets#authored-detail-levels) from others at a distance, such as a billboard, contributes nothing. |
 | Merge | Triangles with the same material become one primitive, with positions, normals, and tangents transformed. Mirrored placements keep their triangles facing out. |
-| Simplify | Each primitive is simplified by an error of at most `e / 2`. |
-| Budget | A result with more than `proxy.triangles` triangles is discarded and made again with `e` doubled. The proxy is the first result that fits. When none does before `e` exceeds the diagonal of the segment's `bounds`, it's the one with the fewest triangles. |
+| Simplify | Each primitive loses as many triangles as it can within an error of `e / 4`. Its separate pieces stay separate, and pieces smaller than the error go. |
+| Join | When the result still has more than `proxy.triangles` triangles, vertices of a primitive within about `e / 4` of each other become one, whichever pieces they belong to. |
+| Last geometry | When simplifying or joining would leave none of the proxy's triangles, the geometry stays as it was before that step. |
+| Budget | A result with more than `proxy.triangles` triangles is discarded and made again with `e` multiplied by √2. The proxy is the first result that fits. When none does before `e` exceeds the diagonal of the segment's `bounds`, it's the one with the fewest triangles. |
 
 | Rule | Behavior |
 | --- | --- |
-| Materials | A proxy draws with the materials of its placements, so it has at least one primitive for each. |
+| Materials | A proxy draws with the materials of its placements, with at least one primitive for each that still has triangles. |
 | Primitives | Split as any model's are when they exceed the [primitive limits](/docs/reference/assets#primitive-limits). |
 | Detail levels | Generated from the proxy as for any model, with the default `lods` settings. Their errors are measured from the proxy. |
 | Caster radius | Each primitive records the radius of its largest placement, as a [cluster mesh](#merged-placements) does of its largest copy. |
 | Lightmap UVs | None. |
 | Missing meshes | A mesh that doesn't bake is left out, and the bake logs a warning that names it. A proxy left without any mesh fails its bake. |
-| Over budget | When `e` had to double, the bake logs a warning that names the proxy and its final `e`. |
+| Over budget | When `e` had to grow, the bake logs a warning that names the proxy and its final `e`. |
 
 #### Cell resources
 

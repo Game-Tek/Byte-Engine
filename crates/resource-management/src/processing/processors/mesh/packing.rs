@@ -281,6 +281,7 @@ impl MeshProcessorSession {
 		// not follow the animation, so a renderer could not tell when a coarser level is safe to draw.
 		let coarser_levels = if primitive.skin().is_none() {
 			read_normals(&self.source_blocks, &source_streams, &mut self.scratch.normals);
+			let cross_seams = seams_only_shade(&self.source_blocks, &source_streams, &positions);
 			let full = &self.scratch.indices[..full_end];
 			let max_levels = primitive.level_count().map_or(self.settings.lods.max_levels, |count| {
 				count.min(self.settings.lods.max_levels)
@@ -316,6 +317,7 @@ impl MeshProcessorSession {
 						finer_error,
 						&positions,
 						&self.scratch.normals,
+						cross_seams,
 						&mut self.scratch.vertex_locks,
 						MeshLodSettings {
 							max_levels: (room + 1) as u8,
@@ -339,6 +341,7 @@ impl MeshProcessorSession {
 				base_error,
 				&positions,
 				&self.scratch.normals,
+				cross_seams,
 				&mut self.scratch.vertex_locks,
 				MeshLodSettings {
 					max_levels: (max_levels - levels.len()) as u8,
@@ -1214,6 +1217,38 @@ fn read_normals(blocks: &[PackedStreamBlock], primitive_streams: &[Stream], scra
 	// The block is a byte vector with no alignment guarantee, so each component is decoded instead of cast.
 	let bytes = block.bytes[stream.offset..stream.offset + stream.size].as_chunks::<4>().0;
 	scratch.extend(bytes.iter().map(|bytes| f32::from_le_bytes(*bytes)));
+}
+
+/// Returns whether vertices at the same position differ in nothing but the directions they shade with, as those of flat
+/// faces and hard edges do.
+///
+/// The simplifier keeps every seam by default, so a flat-shaded primitive, where each edge is one, would get no coarser
+/// levels. A collapse across a seam in shading only changes shading, which the simplifier weighs, while one across a
+/// seam in texture coordinates smears the texture.
+fn seams_only_shade(
+	blocks: &[PackedStreamBlock],
+	primitive_streams: &[Stream],
+	positions: &meshopt::VertexDataAdapter<'_>,
+) -> bool {
+	let welded = meshopt::generate_position_remap(positions);
+	let mapped = primitive_streams.iter().filter(|stream| {
+		matches!(
+			stream.stream_type,
+			Streams::Vertices(VertexSemantics::UV | VertexSemantics::LightmapUV | VertexSemantics::Color)
+		)
+	});
+	mapped.into_iter().all(|stream| {
+		let block = blocks
+			.iter()
+			.find(|block| block.stream_type == stream.stream_type)
+			.expect("a primitive stream is appended to a block of its type");
+		let bytes = &block.bytes[stream.offset..stream.offset + stream.size];
+		let value = |vertex: usize| &bytes[vertex * stream.stride..][..stream.stride];
+		welded
+			.iter()
+			.enumerate()
+			.all(|(vertex, &first)| value(vertex) == value(first as usize))
+	})
 }
 
 fn write_f32_components<const N: usize>(bytes: &mut Vec<u8>, value: &[f32; N]) {

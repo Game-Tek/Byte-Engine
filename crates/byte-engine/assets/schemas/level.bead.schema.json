@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://byte-engine.dev/schemas/level.bead.schema.json",
+  "title": "Byte Engine level settings",
+  "description": "The settings a .level file or an OpenUSD stage bakes with.",
+  "type": "object",
+  "properties": {
+    "$schema": { "type": "string", "description": "The local JSON Schema reference for this file." },
+    "cells": {
+      "type": "object",
+      "description": "Cuts the level into square cells, each a segment that draws a generated proxy from afar and spawns its placements up close. Without it, the level isn't cut.",
+      "required": ["size"],
+      "properties": {
+        "size": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Meters along each side of a cell."
+        },
+        "distance": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Meters from a cell at which its placements replace its proxy. Without it, the size of a cell."
+        },
+        "proxy": {
+          "type": "object",
+          "description": "How closely a proxy follows the placements it stands for.",
+          "properties": {
+            "error": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "Meters a proxy's surface may lie from the surfaces it stands for. Without it, a thousandth of the distance."
+            },
+            "triangles": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1000000,
+              "default": 50000,
+              "description": "The triangles a proxy may hold at full detail."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

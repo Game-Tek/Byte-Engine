@@ -9,6 +9,8 @@
 //! holds a cluster of neighboring placements. `repeated_placements` finds those entities, `merge_group` clusters
 //! them and stores each cluster as a mesh of its own, and `cluster_entities` rewrites them to draw the cluster
 //! meshes. The default handler merges nothing: a cluster is one mesh with one detail level, which shows as popping.
+//!
+//! A level whose settings hold a `cells` object is cut instead, by the [`cells`] module.
 use std::{
 	collections::{BTreeMap, HashMap},
 	ops::Range,
@@ -18,6 +20,7 @@ use super::super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
+use super::cells;
 use crate::{
 	Link, Model as _, ProcessedAsset,
 	processing::processors::mesh::{
@@ -25,7 +28,7 @@ use crate::{
 	},
 	resource::reader::read_target::ReadTargetsMut,
 	resources::{
-		geometry::level::{Level, LevelInstance, LevelKind, NO_PARENT, NamedValue, RUN, Section, Token, TokenWriter},
+		geometry::level::{Level, LevelInstance, LevelKind, NO_PARENT, NamedValue, RUN, Section, Token, TokenWriter, Tokens},
 		geometry::mesh::{Mesh, MeshModel},
 	},
 };
@@ -51,6 +54,24 @@ impl LevelAssetHandler {
 			merge_threshold: Some(threshold),
 		}
 	}
+
+	/// Merges the placements of each mesh `entities` place more often than the threshold, and returns the entities of
+	/// the level `level` with clusters in their place.
+	async fn merge_placements(&self, context: &BakeContext<'_>, level: &str, entities: Vec<EntitySource>) -> Vec<EntitySource> {
+		// Each mesh placed often enough merges into clusters, numbered across the level in file order.
+		let mut merges = Vec::new();
+		let groups = self
+			.merge_threshold
+			.map_or_else(Vec::new, |threshold| repeated_placements(&entities, threshold));
+		let mut next_cluster = 0;
+		for group in groups {
+			if let Some(clusters) = merge_group(context, level, &group, next_cluster).await {
+				next_cluster = clusters.end;
+				merges.push((group, clusters));
+			}
+		}
+		cluster_entities(entities, level, &merges)
+	}
 }
 
 impl AssetHandler for LevelAssetHandler {
@@ -64,25 +85,29 @@ impl AssetHandler for LevelAssetHandler {
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
+		if id
+			.get_fragment()
+			.is_some_and(|fragment| cells::is_cell_fragment(fragment.as_ref()))
+		{
+			return cells::bake_cell_resource(context, id).await;
+		}
 		let source = context.resolve(id).await?;
 		let report = |cause: String| {
 			log::error!("Level '{}' could not be baked. {cause}", id.as_ref());
 			LoadErrors::FailedToProcess
 		};
 		let LevelSource { entities, .. } = parse(&source).map_err(report)?;
-		// Each mesh placed often enough merges into clusters, numbered across the level in file order.
-		let mut merges = Vec::new();
-		let groups = self
-			.merge_threshold
-			.map_or_else(Vec::new, |threshold| repeated_placements(&entities, threshold));
-		let mut next_cluster = 0;
-		for group in groups {
-			if let Some(clusters) = merge_group(&context, id.as_ref(), &group, next_cluster).await {
-				next_cluster = clusters.end;
-				merges.push((group, clusters));
+		let entities = match cells::cell_settings(&context, id).await? {
+			Some(settings) => {
+				let boxes = cells::placed_boxes(&context, &entities).await;
+				let mut entities: Vec<_> = entities.into_iter().map(Some).collect();
+				let take = |index: usize| entities[index].take().expect("a cut takes each entity once");
+				cells::cut(&context, id, settings, &boxes, take).await?
 			}
-		}
-		let entities = cluster_entities(entities, id.as_ref(), &merges);
+			// A cut level merges nothing: its cells only spawn near a viewpoint, where copies that change detail
+			// together would show.
+			None => self.merge_placements(&context, id.as_ref(), entities).await,
+		};
 		let LaidOut { level, payload, .. } = lay_out(&entities, None).map_err(report)?;
 		start_linked_bakes(&context, &level);
 
@@ -138,7 +163,7 @@ async fn merge_group(context: &BakeContext<'_>, level: &str, group: &MergeGroup,
 	let primitives = match mesh
 		.primitives
 		.iter()
-		.map(|primitive| BakedPrimitive::read(mesh, primitive, payload))
+		.map(|primitive| BakedPrimitive::read(mesh, primitive, payload, 0))
 		.collect::<Result<Vec<_>, _>>()
 	{
 		Ok(primitives) => primitives,
@@ -307,7 +332,7 @@ fn cluster_entities(entities: Vec<EntitySource>, level: &str, merges: &[(MergeGr
 }
 
 /// Returns the mesh resource `entity` places and how, when the entity is nothing but that placement.
-fn static_placement(entity: &EntitySource) -> Option<(&str, Placement)> {
+pub(super) fn static_placement(entity: &EntitySource) -> Option<(&str, Placement)> {
 	if entity.id.is_some() || entity.prefab.is_some() {
 		return None;
 	}
@@ -329,6 +354,68 @@ fn static_placement(entity: &EntitySource) -> Option<(&str, Placement)> {
 		return None;
 	};
 	(source == "resource" && marker == RESOURCE_REFERENCE).then_some((resource.as_str(), placement(transform)?))
+}
+
+/// Reads the components of each entity of a stored level back, in spawn order, without its ids, parents, or instances.
+///
+/// Returns `None` when `payload` doesn't hold what `level` describes.
+pub(super) fn stored_components(level: &Level, payload: &[u8]) -> Option<Vec<EntitySource>> {
+	let mut components: Vec<_> = (0..level.entities).map(|_| Vec::new()).collect();
+	for kind in &level.kinds {
+		let strings = kind.strings(payload)?;
+		// Runs follow one another, so the first one's tokens go on through the rest.
+		let mut tokens = kind.run(payload, &strings, 0)?;
+		for entity in kind.entities(payload)? {
+			let token = tokens.next()?.ok()?;
+			let value = read_value(token, &mut tokens)?;
+			components.get_mut(entity as usize)?.push((kind.name.clone(), value));
+		}
+	}
+	Some(
+		components
+			.into_iter()
+			.map(|fields| EntitySource::with_components(Object::new(fields)))
+			.collect(),
+	)
+}
+
+/// Reads the value that starts with `token` and goes on in `tokens`, as [`write_value`] wrote it.
+///
+/// Returns `None` for a malformed value and for a reference to an entity or a parameter, which only means something
+/// within its level.
+fn read_value(token: Token<'_>, tokens: &mut Tokens<'_, '_>) -> Option<Value> {
+	Some(match token {
+		Token::Null => Value::Null,
+		Token::Bool(value) => Value::Bool(value),
+		Token::Unsigned(value) => Value::Unsigned(value),
+		Token::Signed(value) => Value::Signed(value),
+		Token::Float(value) => Value::Float(value),
+		Token::String(value) => Value::String(value.to_string()),
+		Token::Resource(id) => Value::Object(Object(vec![(RESOURCE_REFERENCE.to_string(), Value::String(id.to_string()))])),
+		Token::SequenceStart => {
+			let mut values = Vec::new();
+			loop {
+				match tokens.next()?.ok()? {
+					Token::SequenceEnd => break Value::Sequence(values),
+					token => values.push(read_value(token, tokens)?),
+				}
+			}
+		}
+		Token::ObjectStart => {
+			let mut fields = Vec::new();
+			loop {
+				match tokens.next()?.ok()? {
+					Token::ObjectEnd => break Value::Object(Object(fields)),
+					Token::Key(key) => {
+						let token = tokens.next()?.ok()?;
+						fields.push((key.to_string(), read_value(token, tokens)?));
+					}
+					_ => return None,
+				}
+			}
+		}
+		Token::Entity(_) | Token::Parameter(_) | Token::Key(_) | Token::SequenceEnd | Token::ObjectEnd => return None,
+	})
 }
 
 /// Returns how a `transform` payload places its entity, where a missing payload or field takes the identity's value.
@@ -941,6 +1028,17 @@ pub(in super::super) struct EntitySource {
 }
 
 impl EntitySource {
+	/// Returns whether the entity belongs to another one, which places it.
+	pub(super) fn has_parent(&self) -> bool {
+		self.parent.is_some()
+	}
+
+	/// Returns the entity's components, by kind.
+	#[cfg(test)]
+	pub(super) fn components(&self) -> &Object {
+		&self.components
+	}
+
 	/// Returns an entity with no id, parent, or prefab that holds `components`, for importers that lay out levels
 	/// from other formats.
 	pub(in super::super) fn with_components(components: Object) -> Self {
@@ -1029,6 +1127,12 @@ impl Object {
 			"an object's keys are unique"
 		);
 		Self(fields)
+	}
+
+	/// Returns each field with its value, in order.
+	#[cfg(test)]
+	pub(super) fn fields(&self) -> impl Iterator<Item = (&String, &Value)> {
+		pairs(&self.0)
 	}
 }
 

@@ -1,0 +1,513 @@
+//! Cutting a level into cells, as the [cells reference](/docs/reference/assets/levels#cells) specifies.
+//!
+//! The work is in three layers. [`sort_into_cells`] only decides which cell holds each placement, from the
+//! placements' boxes. [`cut`] stores each cell's placements as a level and returns the entities of the level that was
+//! cut, so every handler that bakes a level, whatever it reads, shares it. [`bake_cell_resource`] answers requests for
+//! one cell: a proxy is a bake of its own, made from the cell's stored level rather than from the source, since
+//! reading a whole stage again for each of its proxies would take far longer than the proxies do.
+
+use std::collections::{BTreeMap, HashMap};
+
+use math::AABB;
+use utils::r#async::StreamExt as _;
+
+use super::super::{
+	ResourceId, commit_mesh,
+	handler::{BakeContext, LoadErrors},
+};
+use super::level::{EntitySource, LaidOut, Object, Value, lay_out, static_placement, stored_components};
+use crate::{
+	ProcessedAsset, ReferenceModel,
+	asset::BEADType,
+	processing::processors::mesh::{BakedPrimitive, MeshSettings, Placement, ProxyGeometry, level_within},
+	resource::reader::read_target::ReadTargetsMut,
+	resources::{
+		ModelSpace,
+		geometry::{
+			level::Level,
+			mesh::{Mesh, MeshModel},
+		},
+		shading::material::VariantModel,
+	},
+};
+
+/// The fragment prefixes of a cell's level and of its proxy, each followed by `<column>/<row>`.
+const CELLS_FRAGMENT_PREFIX: &str = "cells/";
+const PROXIES_FRAGMENT_PREFIX: &str = "proxies/";
+
+const DOCS_PATH: &str = "reference/assets/levels#cells";
+
+/// The share of a proxy's error that picks the detail level of each mesh.
+const DETAIL_LEVEL_SHARE: f32 = 0.5;
+/// The share of a proxy's error that each step which reduces the merged geometry may take, simplifying and joining.
+const REDUCTION_SHARE: f32 = 0.25;
+/// How much a proxy's error grows each time the proxy doesn't fit its budget. A larger step takes fewer tries, but
+/// leaves more of the budget unused.
+const ERROR_STEP: f32 = std::f32::consts::SQRT_2;
+
+/// How many meshes a bake that reads many of them asks for at once.
+const MESH_CONCURRENCY: usize = 8;
+
+/// The `CellSettings` struct holds the `cells` object of a level's sidecar, with its defaults filled in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CellSettings {
+	/// Meters along each side of a cell.
+	size: f32,
+	/// The distance of every segment, in meters.
+	distance: f32,
+	/// How far a proxy's surface may lie from the surfaces it stands for, in meters.
+	error: f32,
+	/// The triangles a proxy may hold at full detail.
+	triangles: u32,
+}
+
+/// The `CellsManifest` struct is the `cells` object as written, before it's checked.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CellsManifest {
+	size: f32,
+	distance: Option<f32>,
+	#[serde(default)]
+	proxy: ProxyManifest,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProxyManifest {
+	error: Option<f32>,
+	triangles: Option<u32>,
+}
+
+impl CellSettings {
+	/// Reads the `cells` object of a level's sidecar, or `None` without one. The error completes a sentence about the
+	/// settings.
+	fn read(sidecar: Option<&BEADType>) -> Result<Option<Self>, String> {
+		let Some(value) = sidecar.and_then(|sidecar| sidecar.get("cells")) else {
+			return Ok(None);
+		};
+		let CellsManifest { size, distance, proxy } = <CellsManifest as serde::Deserialize>::deserialize(value)
+			.map_err(|error| format!("`cells` is invalid: {error}"))?;
+		let length = |value: f32, name: &str| {
+			(value.is_finite() && value > 0.0)
+				.then_some(value)
+				.ok_or_else(|| format!("`cells.{name}` is {value}, but it must be a length above zero"))
+		};
+		let size = length(size, "size")?;
+		let distance = length(distance.unwrap_or(size), "distance")?;
+		let error = length(proxy.error.unwrap_or(distance / 1000.0), "proxy.error")?;
+		let triangles = proxy.triangles.unwrap_or(50_000);
+		if !(1_000..=1_000_000).contains(&triangles) {
+			return Err(format!(
+				"`cells.proxy.triangles` is {triangles}, but it must be from 1,000 through 1,000,000"
+			));
+		}
+		Ok(Some(Self {
+			size,
+			distance,
+			error,
+			triangles,
+		}))
+	}
+}
+
+/// Returns how the level `level` asks to be cut, or `None` for a level that isn't.
+///
+/// The settings become an input of this bake, so changing them bakes it again.
+pub(super) async fn cell_settings(
+	context: &BakeContext<'_>,
+	level: ResourceId<'_>,
+) -> Result<Option<CellSettings>, LoadErrors> {
+	let sidecar = context.load_sidecar(level).await?;
+	CellSettings::read(sidecar.as_ref()).map_err(|cause| {
+		context.error(format_args!(
+			"Level '{}' can't be cut into cells. The most likely cause is its settings file: {cause}. Fix the field in '{}.bead'; see {}.",
+			level.as_ref(),
+			level.as_ref(),
+			crate::online_docs_url(DOCS_PATH)
+		));
+		LoadErrors::FailedToProcess
+	})
+}
+
+/// The `Cell` struct is one square of the grid with the placements it holds.
+#[derive(Debug, PartialEq)]
+struct Cell {
+	column: i32,
+	row: i32,
+	/// The smallest box around the placements' boxes.
+	bounds: AABB<ModelSpace>,
+	/// The position of each placement among the level's entities, ascending.
+	placements: Vec<usize>,
+}
+
+/// Sorts the entities of a level into cells `size` long by their `boxes`, where `None` marks an entity that isn't a
+/// placement with known bounds.
+///
+/// Returns the positions of the entities the level keeps, then the cells by row and column. A placement longer than a
+/// cell stays in the level, since no one cell can tell when it's near.
+fn sort_into_cells(boxes: &[Option<AABB<ModelSpace>>], size: f32) -> (Vec<usize>, Vec<Cell>) {
+	let mut kept = Vec::new();
+	let mut cells = BTreeMap::<(i32, i32), Cell>::new();
+	for (index, placed) in boxes.iter().enumerate() {
+		let Some(bounds) = placed.filter(|bounds| {
+			let extent = bounds.max() - bounds.min();
+			extent.x() <= size && extent.z() <= size
+		}) else {
+			kept.push(index);
+			continue;
+		};
+		let center = bounds.center();
+		let square = |coordinate: f32| (f64::from(coordinate) / f64::from(size)).floor() as i32;
+		let (column, row) = (square(center.x()), square(center.z()));
+		cells
+			.entry((row, column))
+			.and_modify(|cell| {
+				cell.bounds = cell.bounds.union(&bounds);
+				cell.placements.push(index);
+			})
+			.or_insert_with(|| Cell {
+				column,
+				row,
+				bounds,
+				placements: vec![index],
+			});
+	}
+	(kept, cells.into_values().collect())
+}
+
+/// Cuts the level `level` as `settings` ask: stores a level for each cell and returns the entities `level` itself
+/// holds, which are the ones it keeps and a segment for each cell.
+///
+/// `boxes` has the box of each placement and `None` for every other entity, and `entity` returns the entity at a
+/// position, which it's asked for once. So an importer makes the entities of a cell when the cell is stored, instead
+/// of holding those of the whole level.
+pub(super) async fn cut(
+	context: &BakeContext<'_>,
+	level: ResourceId<'_>,
+	settings: CellSettings,
+	boxes: &[Option<AABB<ModelSpace>>],
+	mut entity: impl FnMut(usize) -> EntitySource,
+) -> Result<Vec<EntitySource>, LoadErrors> {
+	let (kept, cells) = sort_into_cells(boxes, settings.size);
+	log::info!(
+		"Level '{}' keeps {} entities and is cut into {} cells.",
+		level.as_ref(),
+		kept.len(),
+		cells.len()
+	);
+	let mut entities: Vec<_> = kept.into_iter().map(&mut entity).collect();
+	for cell in &cells {
+		let id = cell_id(level.as_ref(), CELLS_FRAGMENT_PREFIX, cell.column, cell.row);
+		let placements: Vec<_> = cell.placements.iter().map(|&index| entity(index)).collect();
+		let LaidOut { level, payload, .. } = lay_out(&placements, None).map_err(|cause| {
+			context.error(format_args!("Cell '{id}' couldn't be laid out as a level. {cause}"));
+			LoadErrors::FailedToProcess
+		})?;
+		context
+			.store_owned(ProcessedAsset::new(ResourceId::new(&id), level), payload)
+			.await?;
+	}
+	entities.extend(cells.iter().map(|cell| segment(level.as_ref(), settings, cell)));
+	Ok(entities)
+}
+
+/// Returns the entity that draws `cell`'s proxy from afar and spawns its level up close.
+fn segment(level: &str, settings: CellSettings, cell: &Cell) -> EntitySource {
+	let corner = |corner: [f32; 3]| Value::Sequence(corner.map(|value| Value::Float(f64::from(value))).into());
+	let reference = |prefix| {
+		let id = cell_id(level, prefix, cell.column, cell.row);
+		("$resource".to_string(), Value::String(id))
+	};
+	let segment = Object::new(vec![
+		(
+			"proxy".into(),
+			Value::Object(Object::new(vec![reference(PROXIES_FRAGMENT_PREFIX)])),
+		),
+		(
+			"level".into(),
+			Value::Object(Object::new(vec![
+				reference(CELLS_FRAGMENT_PREFIX),
+				("on_request".into(), Value::Bool(true)),
+			])),
+		),
+		(
+			"bounds".into(),
+			Value::Sequence(vec![
+				corner(cell.bounds.min().to_array()),
+				corner(cell.bounds.max().to_array()),
+			]),
+		),
+		("distance".into(), Value::Float(f64::from(settings.distance))),
+	]);
+	EntitySource::with_components(Object::new(vec![("segment".into(), Value::Object(segment))]))
+}
+
+/// Returns the ID of the resource `prefix` names of the cell at `column` and `row` of the level `level`.
+fn cell_id(level: &str, prefix: &str, column: i32, row: i32) -> String {
+	format!("{level}#{prefix}{column}/{row}")
+}
+
+/// Returns the box of each of `entities` that is a placement a cell can hold, after baking the meshes they place.
+pub(super) async fn placed_boxes(context: &BakeContext<'_>, entities: &[EntitySource]) -> Vec<Option<AABB<ModelSpace>>> {
+	let placements: Vec<_> = entities
+		.iter()
+		.map(|entity| static_placement(entity).filter(|_| !entity.has_parent()))
+		.collect();
+	let mut meshes: Vec<String> = placements.iter().flatten().map(|(mesh, _)| mesh.to_string()).collect();
+	meshes.sort_unstable();
+	meshes.dedup();
+	let bounds = static_mesh_bounds(context, &meshes).await;
+	placements
+		.into_iter()
+		.map(|placed| {
+			let (mesh, placement) = placed?;
+			let mesh = meshes
+				.binary_search_by(|id| id.as_str().cmp(mesh))
+				.expect("every placed mesh is listed");
+			Some(placement.bounds(&bounds[mesh]?))
+		})
+		.collect()
+}
+
+/// Bakes each of `meshes` and returns its bounds, or `None` for one that doesn't bake, has no primitives, or moves:
+/// one that's skinned or animated by a node.
+async fn static_mesh_bounds(context: &BakeContext<'_>, meshes: &[String]) -> Vec<Option<AABB<ModelSpace>>> {
+	let bounds = meshes.iter().map(|id| async move {
+		let mesh = context.bake_dependency::<MeshModel>(id).await.ok()?;
+		let mesh: MeshModel = crate::from_slice(&mesh.resource).ok()?;
+		let moves = |primitive: &crate::resources::geometry::mesh::Primitive| {
+			primitive.skin.is_some() || primitive.transform_node.is_some()
+		};
+		if mesh.primitives.iter().any(moves) {
+			return None;
+		}
+		mesh.primitives
+			.iter()
+			.map(|primitive| primitive.bounding_box)
+			.reduce(|bounds, next| bounds.union(&next))
+	});
+	utils::r#async::stream::iter(bounds)
+		.buffered(MESH_CONCURRENCY)
+		.collect()
+		.await
+}
+
+/// Returns whether `fragment` names a resource of a cell, which [`bake_cell_resource`] bakes.
+pub(super) fn is_cell_fragment(fragment: &str) -> bool {
+	fragment.starts_with(CELLS_FRAGMENT_PREFIX) || fragment.starts_with(PROXIES_FRAGMENT_PREFIX)
+}
+
+/// Bakes the one resource of a cell that `id` names: the cell's level, which the bake of the whole level stores, or the
+/// cell's proxy.
+pub(super) async fn bake_cell_resource(context: BakeContext<'_>, id: ResourceId<'_>) -> Result<(), LoadErrors> {
+	let base = id.get_base();
+	let level = ResourceId::new(base.as_ref());
+	let unknown = || {
+		context.error(format_args!(
+			"Cell resource '{}' doesn't exist. The most likely cause is a column or row without placements, or a level whose settings have no `cells`. Request the IDs that the segments of '{}' name; see {}.",
+			id.as_ref(),
+			level.as_ref(),
+			crate::online_docs_url("reference/assets/levels#cell-resources")
+		));
+		LoadErrors::AssetCouldNotBeLoaded
+	};
+	let fragment = id.get_fragment().ok_or_else(unknown)?;
+	let proxy = fragment.as_ref().strip_prefix(PROXIES_FRAGMENT_PREFIX);
+	if let Some(cell) = proxy {
+		let settings = cell_settings(&context, level).await?.ok_or_else(unknown)?;
+		let cell = format!("{}#{CELLS_FRAGMENT_PREFIX}{cell}", level.as_ref());
+		return bake_proxy(context, id, &cell, settings).await;
+	}
+	// Baking the level stores every cell, so this bake only answers with what that one stored. The level names its
+	// cells, which tells a cell it stored from one an earlier cut left behind.
+	let baked = context.bake_dependency::<Level>(level.as_ref()).await?;
+	let baked: Level = crate::from_slice(&baked.resource).map_err(|_| LoadErrors::FailedToProcess)?;
+	if !baked.on_request.iter().any(|link| link.id().as_str() == id.as_ref()) {
+		return Err(unknown());
+	}
+	context.reusable_resource(id).await.map(drop).ok_or_else(unknown)
+}
+
+/// The `PlacedMesh` struct is one mesh a cell places, with where it's placed.
+struct PlacedMesh {
+	id: String,
+	placements: Vec<Placement>,
+	/// How long the diagonal of each placement's box is.
+	diagonals: Vec<f32>,
+}
+
+/// Bakes the proxy `id` of the placements in the level `cell`.
+async fn bake_proxy(
+	context: BakeContext<'_>,
+	id: ResourceId<'_>,
+	cell: &str,
+	settings: CellSettings,
+) -> Result<(), LoadErrors> {
+	let fail = |cause: &str| {
+		context.error(format_args!(
+			"Proxy '{}' couldn't be baked. The most likely cause is {cause}; see {}.",
+			id.as_ref(),
+			crate::online_docs_url("reference/assets/levels#proxies")
+		));
+		LoadErrors::FailedToProcess
+	};
+	let mut meshes = placed_meshes(&context, cell).await?;
+	let ids: Vec<String> = meshes.iter().map(|mesh| mesh.id.clone()).collect();
+	let mesh_bounds = static_mesh_bounds(&context, &ids).await;
+
+	let mut bounds: Option<AABB<ModelSpace>> = None;
+	for (mesh, mesh_bounds) in meshes.iter_mut().zip(&mesh_bounds) {
+		let Some(mesh_bounds) = mesh_bounds else {
+			context.warn(format_args!(
+				"Proxy '{}' leaves out mesh '{}'. The most likely cause is that the mesh doesn't bake. Fix the errors its own bake reports.",
+				id.as_ref(),
+				mesh.id
+			));
+			continue;
+		};
+		for placement in &mesh.placements {
+			let placed = placement.bounds(mesh_bounds);
+			mesh.diagonals.push(diagonal(&placed));
+			bounds = Some(bounds.map_or(placed, |bounds| bounds.union(&placed)));
+		}
+	}
+	let bounds =
+		bounds.ok_or_else(|| fail("that none of the meshes its cell places bake. Fix the errors their bakes report"))?;
+	meshes.retain(|mesh| !mesh.diagonals.is_empty());
+
+	// Raise the error until the proxy fits its budget, and fall back to the smallest one when none does.
+	let limit = diagonal(&bounds);
+	let mut error = settings.error;
+	let mut best: Option<(f32, usize, ProxyGeometry, Vec<ReferenceModel<VariantModel>>)> = None;
+	loop {
+		let (mut geometry, materials) = merge(&context, &meshes, error).await.map_err(|cause| fail(&cause))?;
+		geometry.simplify(error * REDUCTION_SHARE);
+		if geometry.triangle_count() > settings.triangles as usize {
+			geometry.join(error * REDUCTION_SHARE);
+		}
+		let triangles = geometry.triangle_count();
+		log::debug!("Proxy '{}' has {triangles} triangles at an error of {error} m.", id.as_ref());
+		if best.as_ref().is_none_or(|(_, fewest, ..)| triangles < *fewest) {
+			best = Some((error, triangles, geometry, materials));
+		}
+		if triangles <= settings.triangles as usize || error * ERROR_STEP > limit {
+			break;
+		}
+		error *= ERROR_STEP;
+	}
+	let (error, triangles, geometry, materials) = best.expect("the first try leaves a result");
+	if error != settings.error || triangles > settings.triangles as usize {
+		context.warn(format_args!(
+			"Proxy '{}' has {triangles} triangles and lies up to {error} m from what it stands for. The most likely cause is that its cell holds more detail than {} triangles show at `cells.proxy.error = {}`. Raise `cells.proxy.triangles`, or lower `cells.size`; see {}.",
+			id.as_ref(),
+			settings.triangles,
+			settings.error,
+			crate::online_docs_url(DOCS_PATH)
+		));
+	}
+	let session = geometry.into_session(MeshSettings::default()).map_err(|cause| {
+		fail(&format!(
+			"geometry the mesh processor rejects: {cause}. Lower `cells.proxy.triangles`"
+		))
+	})?;
+	commit_mesh(context, id, session, &materials).await
+}
+
+/// Returns the meshes the level `cell` places, in the order it first places them, without their diagonals.
+async fn placed_meshes(context: &BakeContext<'_>, cell: &str) -> Result<Vec<PlacedMesh>, LoadErrors> {
+	context.bake_dependency::<Level>(cell).await?;
+	let mut level = context.request::<Level>(cell).await?;
+	let payload = level
+		.load(ReadTargetsMut::backing_storage())
+		.await
+		.map_err(|_| LoadErrors::FailedToProcess)?;
+	let payload = payload.buffer().ok_or(LoadErrors::FailedToProcess)?;
+	let entities = stored_components(level.resource(), payload).ok_or(LoadErrors::FailedToProcess)?;
+
+	let mut meshes = Vec::<PlacedMesh>::new();
+	let mut indices = HashMap::<&str, usize>::new();
+	for (mesh, placement) in entities.iter().filter_map(static_placement) {
+		let index = *indices.entry(mesh).or_insert_with(|| {
+			meshes.push(PlacedMesh {
+				id: mesh.to_string(),
+				placements: Vec::new(),
+				diagonals: Vec::new(),
+			});
+			meshes.len() - 1
+		});
+		meshes[index].placements.push(placement);
+	}
+	Ok(meshes)
+}
+
+/// Merges the placements of `meshes`, each at the coarsest detail level its share of `error` allows, and returns the geometry with the material of each of its slots.
+///
+/// Meshes load one at a time, so only the merged geometry stays in memory.
+async fn merge(
+	context: &BakeContext<'_>,
+	meshes: &[PlacedMesh],
+	error: f32,
+) -> Result<(ProxyGeometry, Vec<ReferenceModel<VariantModel>>), String> {
+	let longest = meshes.iter().flat_map(|mesh| &mesh.diagonals).copied().fold(0.0, f32::max);
+	let mut geometry = ProxyGeometry::default();
+	let mut materials = Vec::<ReferenceModel<VariantModel>>::new();
+	let mut levels = Vec::<Option<BakedPrimitive>>::new();
+	for placed in meshes {
+		// Reducing the geometry would fold a smaller placement into a point. A larger one can still be part of something
+		// that shows, such as a plank of a bridge. The longest always stays, so a cell of small things still has a proxy.
+		let shown = || {
+			let placements = placed.placements.iter().zip(&placed.diagonals);
+			placements
+				.filter(|&(_, &diagonal)| diagonal > error * REDUCTION_SHARE || diagonal == longest)
+				.map(|(placement, _)| placement)
+		};
+		if shown().next().is_none() {
+			continue;
+		}
+		let unreadable = |_| format!("that mesh '{}' can't be read back. Bake it again", placed.id);
+		let mut mesh = context.request::<Mesh>(&placed.id).await.map_err(unreadable)?;
+		let payload = mesh
+			.load(ReadTargetsMut::backing_storage())
+			.await
+			.map_err(|_| unreadable(LoadErrors::FailedToProcess))?;
+		let payload = payload.buffer().ok_or_else(|| unreadable(LoadErrors::FailedToProcess))?;
+		let mesh = mesh.resource();
+		for primitive in &mesh.primitives {
+			let material = mesh.material(primitive);
+			// A cell draws with few distinct materials, so a search beats hashing every ID.
+			let slot = materials
+				.iter()
+				.position(|known| known.id() == material.id())
+				.unwrap_or_else(|| {
+					materials.push(material.clone());
+					materials.len() - 1
+				});
+			levels.clear();
+			levels.resize_with(primitive.lods.len(), || None);
+			for placement in shown() {
+				let Some(level) = level_within(primitive, error * DETAIL_LEVEL_SHARE / placement.largest_scale()) else {
+					continue;
+				};
+				let source = match &mut levels[level as usize] {
+					Some(source) => source,
+					unread => unread.insert(BakedPrimitive::read(mesh, primitive, payload, level)?),
+				};
+				geometry.place(slot, source, placement);
+			}
+		}
+	}
+	Ok((geometry, materials))
+}
+
+/// Returns the length of the diagonal of `bounds`.
+fn diagonal(bounds: &AABB<ModelSpace>) -> f32 {
+	(bounds.max() - bounds.min())
+		.to_array()
+		.iter()
+		.map(|extent| extent * extent)
+		.sum::<f32>()
+		.sqrt()
+}
+
+#[cfg(test)]
+mod tests;

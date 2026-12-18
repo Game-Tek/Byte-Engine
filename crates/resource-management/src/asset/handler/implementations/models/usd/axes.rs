@@ -9,6 +9,8 @@
 use openusd::{gf, vt};
 use openusd_schemas::geom::UpAxis;
 
+use crate::processing::processors::mesh::Placement;
+
 /// The `LayerAxes` struct is the change of basis from one layer's coordinates to the engine's.
 ///
 /// Build it from a layer's metadata with [`Self::from_metadata`], then convert the layer's vertices with
@@ -28,6 +30,17 @@ pub(super) struct EnginePlacement {
 	pub(super) scale: [f64; 3],
 	/// The transform had shear, which the placement leaves out.
 	pub(super) sheared: bool,
+}
+
+impl EnginePlacement {
+	/// Returns the placement as mesh processing reads one, or `None` when its orientation isn't a rotation.
+	pub(super) fn to_placement(self) -> Option<Placement> {
+		Some(Placement {
+			position: self.position.map(|value| value as f32),
+			orientation: math::Orientation::try_from_array(self.orientation.map(|value| value as f32)).ok()?,
+			scale: self.scale.map(|value| value as f32),
+		})
+	}
 }
 
 impl LayerAxes {

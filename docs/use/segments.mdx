@@ -38,8 +38,33 @@ parts as segments in the level your application spawns:
 - Keep `on_request` so the district bakes the first time a player comes near it. Leave it out to bake every district
   with the world.
 
+To have the bake divide a level and make its proxies for you, [cut it into cells](#cut-a-level-into-cells) instead.
+
 A district can hold segments too, for example one for each block. Give those a shorter `distance`, so the world
 refines as the player comes nearer.
+
+## Cut a level into cells
+
+When one level already holds the whole world, let the bake divide it. Put a settings file next to the level, named
+after it, such as `island.level.bead` for `island.level`:
+
+```json5
+{
+	"$schema": "byte_engine/schemas/level.bead.schema.json",
+	cells: { size: 128 },
+}
+```
+
+The bake sorts the level's meshes into squares 128 meters wide, makes a proxy for each square, and places a segment for
+each in the level. Load and spawn the level as before. An [OpenUSD stage](/docs/use/resources/usd) takes the same
+settings.
+
+- Give a mesh an `id` to keep it in the level itself, such as a landmark you look up by name.
+- If a proxy looks too coarse where it swaps, raise `distance` so it swaps farther away, or raise `proxy.triangles`.
+- If the bake warns that a proxy lies far from what it stands for, its square holds more than the triangle budget
+  shows. Lower `size`, or raise `proxy.triangles`.
+
+[Cells](/docs/reference/assets/levels#cells) lists every field and what goes into a proxy.
 
 ## Step the segments
 

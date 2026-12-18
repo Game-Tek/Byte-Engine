@@ -35,7 +35,7 @@ draw another variant, such as a coarse level of detail, or to hide part of the
 stage, author it in a layer of your own that sublayers the stage, and spawn that
 layer:
 
-```usda
+```text
 #usda 1.0
 (
     subLayers = [@./caldera.usda@]
@@ -64,6 +64,19 @@ messages.capacity = 4194304
 ```
 
 [Startup parameters](/docs/reference/parameters) lists what each one accepts.
+
+When the stage is too large to keep loaded at all, cut it into cells that load as the player comes near. Add a settings
+file next to the root layer, such as `caldera.usda.bead`:
+
+```json5
+{
+	"$schema": "byte_engine/schemas/level.bead.schema.json",
+	cells: { size: 128 },
+}
+```
+
+Then step the segments from your application's tick, as [Stream a large world](/docs/use/segments#step-the-segments)
+shows.
 
 ## Fix a stage that places nothing
 

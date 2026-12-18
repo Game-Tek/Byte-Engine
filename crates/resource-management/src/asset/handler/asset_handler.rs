@@ -671,8 +671,8 @@ impl<'a> BakeContext<'a> {
 	/// Returns a stored resource that the handler may reference instead of producing it again, and records it as an
 	/// output of this bake.
 	///
-	/// Use it only for content-addressed IDs, where the ID changes whenever anything that affects the content
-	/// changes. Generated material shaders use it with
+	/// Use it for content-addressed IDs, where the ID changes whenever anything that affects the content changes, or for
+	/// a resource a dependency of this bake stores, once [`Self::bake_dependency`] made that one current. Generated material shaders use it with
 	/// [`PreparedBeslShader::cache_key`](crate::shader::program::PreparedBeslShader::cache_key).
 	/// A forced rebuild only reuses what it stored itself, so it regenerates everything once.
 	pub(crate) async fn reusable_resource(&self, id: ResourceId<'_>) -> Option<SerializableResource> {

@@ -3,6 +3,7 @@ mod coverage;
 mod lightmap_uvs;
 mod lod;
 mod packing;
+mod proxy;
 mod repeat;
 mod source;
 mod split;
@@ -13,6 +14,7 @@ pub use lightmap_uvs::{LightmapUvSettings, LightmapUvSource, inset_lightmap_uv, 
 pub use lod::MeshLodSettings;
 pub(crate) use packing::MESHLET_STREAM_STRIDE;
 pub use packing::{MeshPrimitiveProcessingError, MeshProcessorSession, ProcessedMesh};
+pub use proxy::{ProxyGeometry, level_within};
 pub use repeat::{BakedPrimitive, Placement, ClusterPrimitive};
 pub use source::{AuthoredLevel, MeshPrimitiveSource, VertexSkin};
 pub use validation::MeshProcessingError;

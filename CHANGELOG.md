@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- Breaking: baked meshes take less room on disk, a third less in a large OpenUSD scene, because mesh payloads are compressed like any other resource. `MeshProcessorSession` loses `finish_into`, `finish_into_resource`, and `payload_size`. Call `MeshProcessorSession::finish` and store its buffer with `BakeContext::store_owned`.
+- Breaking: baked meshes take much less room on disk: a large OpenUSD scene went from 2.3 GB to 594 MB, and bakes in half the time. Bake your assets again. Four things changed:
+  - A mesh stores only the [vertex properties](docs/reference/assets/index.mdx#vertex-properties) its source has, and only positions are required. Importers no longer make up normals or texture coordinates. The renderer shades a mesh without normals by its triangles' planes and reads missing texture coordinates as zero; see [its rules](docs/reference/rendering/visibility/index.mdx#vertex-properties). An FBX mesh without normals still gets smooth ones where the file marks smoothing.
+  - Positions are rounded to a step, at most half a millimeter by default, and normals take 4 bytes. Set `precision: { position_step: 0.0001, normals: "full" }` in a model's BEAD file when you need more; see [precision](docs/reference/assets/index.mdx#precision).
+  - Mesh payloads are compressed like any other resource. `MeshProcessorSession` loses `finish_into`, `finish_into_resource`, and `payload_size`. Call `MeshProcessorSession::finish` and store its buffer with `BakeContext::store_owned`.
+  - Stream elements have [new encodings](docs/reference/resource-store.mdx#resource-classes), and the `FlatTriangles` stream is gone. Read a baked mesh with `Mesh::positions`, `Mesh::normals`, and `Mesh::visit_triangles`.
 - Meshes with up to 256 MiB of data for the detail levels they load together now draw, where the limit was 32 MiB. The buffer they upload through is larger, so an application that loads large meshes can use up to 224 MiB more memory.
 - OpenUSD stages place the copies a `PointInstancer` scatters, such as plants over a terrain. Each copy is an ordinary placement, so cells and their proxies hold it like any other. See [scattered copies](docs/reference/assets/usd.mdx#scattered-copies).
 - Checking assets is much faster when `assets/byte_engine` is a link. Every check of a file behind a link listed each directory on its path.

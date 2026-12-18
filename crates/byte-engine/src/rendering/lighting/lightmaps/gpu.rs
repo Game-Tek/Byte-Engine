@@ -40,10 +40,12 @@ use crate::rendering::pipelines::visibility::{
 	geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive},
 	geometry::{
 		GeometryBuffers, GeometryCapacity, GeometryCounts, GeometryHandles, MeshData, PreparedLevels, PreparedMesh,
-		PreparedSurface, decode_octahedral_unit_vector,
+		PreparedSurface,
 	},
 	layout::set_layouts,
-	layout::shader_data::{LightingData, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, ShaderMeshInstance},
+	layout::shader_data::{
+		LightingData, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, ShaderMeshInstance, model_mirrored_flag,
+	},
 	layout::{MAX_BINDLESS_TEXTURES, MAX_LIGHTMAP_PAGES, MAX_LIGHTS, MAX_MATERIALS},
 	loader::{
 		EnvironmentMaps, IBL_SPECULAR_LEVEL_COUNT, MaterialDescription, assign_slot, describe_material, load_environment_maps,
@@ -465,7 +467,8 @@ fn slot(table: &Mutex<HashMap<String, u32>>, id: &str, limit: usize, kind: &str)
 /// The `ObjectSurface` struct is one primitive's full-detail triangles in object space, decoded for the texel raster.
 pub(crate) struct ObjectSurface {
 	positions: Vec<[f32; 3]>,
-	normals: Vec<[f32; 3]>,
+	/// `None` for a primitive whose mesh has no normals.
+	normals: Option<Vec<[f32; 3]>>,
 	lightmap_uvs: Vec<[f32; 2]>,
 	triangles: Vec<[u32; 3]>,
 }
@@ -474,11 +477,10 @@ impl ObjectSurface {
 	fn decode(surface: PreparedSurface<'_>) -> Self {
 		Self {
 			positions: surface.positions.to_vec(),
-			normals: surface
-				.normals
-				.iter()
-				.map(|&normal| decode_octahedral_unit_vector(normal))
-				.collect(),
+			normals: surface.normals.map(|normals| {
+				let decode = resource_management::resources::geometry::streams::decode_octahedral_normal;
+				normals.iter().map(|&normal| decode(normal)).collect()
+			}),
 			lightmap_uvs: surface
 				.lightmap_uvs
 				.iter()
@@ -586,7 +588,10 @@ struct LitPrimitive {
 	entity: u32,
 	primitive: u32,
 	positions: Vec<[f32; 3]>,
-	normals: Vec<[f32; 3]>,
+	/// `None` for a primitive whose mesh has no normals.
+	normals: Option<Vec<[f32; 3]>>,
+	/// Whether the entity's transform mirrors the mesh.
+	mirrored: bool,
 	mesh: MeshKey,
 }
 
@@ -617,6 +622,7 @@ fn lay_out(scene: &LevelScene, loaded: &LoadedScene, settings: &TraceSettings) -
 			continue;
 		};
 		let rows = model_rows(&mesh.transform);
+		let mirrored = model_mirrored_flag(mesh.transform.get_matrix().into()) != 0;
 		for (primitive, surface) in surfaces.iter().enumerate() {
 			let Some(surface) = surface else {
 				continue;
@@ -629,14 +635,14 @@ fn lay_out(scene: &LevelScene, loaded: &LoadedScene, settings: &TraceSettings) -
 				.iter()
 				.map(|&position| transform_point(&rows, position))
 				.collect();
-			let normals: Vec<[f32; 3]> = surface
+			let normals: Option<Vec<[f32; 3]>> = surface
 				.normals
-				.iter()
-				.map(|&normal| transform_direction(&rows, normal))
-				.collect();
+				.as_ref()
+				.map(|normals| normals.iter().map(|&normal| transform_direction(&rows, normal)).collect());
 			let (world_area, uv_area) = TexelSurface {
 				positions: &positions,
-				normals: &normals,
+				normals: normals.as_deref(),
+				mirrored,
 				uvs: &surface.lightmap_uvs,
 				triangles: &surface.triangles,
 			}
@@ -661,6 +667,7 @@ fn lay_out(scene: &LevelScene, loaded: &LoadedScene, settings: &TraceSettings) -
 				primitive: primitive as u32,
 				positions,
 				normals,
+				mirrored,
 				mesh: key,
 			});
 		}
@@ -717,7 +724,8 @@ fn rasterize_page(layout: &BakeLayout, loaded: &LoadedScene, page: u32, settings
 		raster.rasterize(
 			&TexelSurface {
 				positions: &lit.positions,
-				normals: &lit.normals,
+				normals: lit.normals.as_deref(),
+				mirrored: lit.mirrored,
 				uvs: &surface.lightmap_uvs,
 				triangles: &surface.triangles,
 			},

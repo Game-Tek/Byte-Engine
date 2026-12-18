@@ -54,7 +54,7 @@ fn is_payload_file(path: &std::path::Path) -> bool {
 		&& resource_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 		&& hash.len() == 16
 		&& hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-		&& matches!(encoding, "raw" | "cpu-lz4" | "metal-io-lz4")
+		&& matches!(encoding, "raw" | "cpu" | "metal-io-lz4")
 }
 
 #[resource_management::r#async::test]
@@ -76,7 +76,7 @@ async fn cpu_compression_metadata_survives_reopen_and_readers_only_return_decode
 				.await
 				.unwrap();
 
-			assert_eq!(stored.encoding(), ResourcePayloadEncoding::CpuLz4);
+			assert_eq!(stored.encoding(), ResourcePayloadEncoding::Cpu);
 			assert_eq!(stored.size(), payload.len());
 			assert!(stored.stored_size() < payload.len() - payload.len() / 8);
 			assert_eq!(stored.hash(), raw.hash());
@@ -84,8 +84,8 @@ async fn cpu_compression_metadata_survives_reopen_and_readers_only_return_decode
 
 		let storage = ReDBStorageBackend::open_read_only(path.clone()).unwrap();
 		let (stored, mut reader) = storage.read(id).await.unwrap();
-		assert_eq!(stored.encoding(), ResourcePayloadEncoding::CpuLz4);
-		assert_eq!(reader.encoding(), ResourcePayloadEncoding::CpuLz4);
+		assert_eq!(stored.encoding(), ResourcePayloadEncoding::Cpu);
+		assert_eq!(reader.encoding(), ResourcePayloadEncoding::Cpu);
 
 		let mut partial = vec![0; payload.len() - 1];
 		assert!(reader.read_into(None, partial.as_mut_slice().into()).await.is_err());
@@ -205,7 +205,7 @@ async fn extensionless_files_keep_distinct_encodings_for_the_same_decoded_hash()
 		.unwrap();
 
 	assert_eq!(compressed.hash(), raw.hash());
-	assert_eq!(compressed.encoding(), ResourcePayloadEncoding::CpuLz4);
+	assert_eq!(compressed.encoding(), ResourcePayloadEncoding::Cpu);
 	assert_eq!(raw.encoding(), ResourcePayloadEncoding::Raw);
 	let payload_files = std::fs::read_dir(&path)
 		.unwrap()

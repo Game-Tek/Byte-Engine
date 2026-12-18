@@ -127,7 +127,7 @@ impl NativeTextureUpload {
 		match self.backing.encoding() {
 			ResourcePayloadEncoding::MetalIoLz4 => Ok(ghi::io::ResourceIoCompression::Lz4),
 			ResourcePayloadEncoding::DirectStorageGDeflate => Ok(ghi::io::ResourceIoCompression::GDeflate1),
-			ResourcePayloadEncoding::Raw | ResourcePayloadEncoding::CpuLz4 => Err(TexturePreparationError::NativeEncoding),
+			ResourcePayloadEncoding::Raw | ResourcePayloadEncoding::Cpu => Err(TexturePreparationError::NativeEncoding),
 		}
 	}
 

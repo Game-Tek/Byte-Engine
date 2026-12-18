@@ -1,10 +1,14 @@
 //! Compress complete CPU-readable resource payloads without changing their client-facing bytes.
 //!
-//! A [`ResourcePayloadEncoding::CpuLz4`] payload is a block table followed by one block per segment of the decoded
+//! A [`ResourcePayloadEncoding::Cpu`] payload is a block table followed by one block per segment of the decoded
 //! payload. Segments end at every stream boundary, so a reader decodes only the blocks a requested stream covers.
+//!
+//! A segment that is one stream of like elements, which its [`StreamDescription`] records an element size for, is coded
+//! by the [`array`] coder. Every other segment uses LZ4.
 
 use std::ops::Range;
 
+use super::array;
 use crate::StreamDescription;
 
 /// Payloads below this size rarely repay compression setup and metadata costs.
@@ -16,10 +20,10 @@ const PROBE_WINDOW_SIZE: usize = 16 * 1024;
 /// Windows the probe spreads over a payload, from its first byte to its last.
 const PROBE_WINDOWS: usize = 4;
 
-/// Bytes in the block count that opens a CPU LZ4 payload.
+/// Bytes in the block count that opens a CPU payload.
 const BLOCK_COUNT_SIZE: usize = 4;
-/// Bytes in each block table entry: the decoded size, then the stored size.
-const BLOCK_ENTRY_SIZE: usize = 16;
+/// Bytes in each block table entry: the decoded size, the stored size, then the element size.
+const BLOCK_ENTRY_SIZE: usize = 24;
 
 /// Selects the explicit storage and delivery encoding for one resource payload.
 ///
@@ -42,8 +46,9 @@ pub enum ResourcePayloadEncoding {
 	/// Stores the resource bytes as authored.
 	#[default]
 	Raw,
-	/// Stores a block table and one block per stream segment, each raw or LZ4, so streams decode independently.
-	CpuLz4,
+	/// Stores a block table and one block per stream segment, each raw, LZ4, or array coded, so streams decode
+	/// independently.
+	Cpu,
 	/// Stores one Metal I/O LZ4 container that transfers directly into a GPU resource.
 	MetalIoLz4,
 	/// Stores a block table and independent GDeflate or raw bands in D3D12 copy-footprint layout, which DirectStorage
@@ -56,7 +61,7 @@ impl ResourcePayloadEncoding {
 	pub const fn as_str(self) -> &'static str {
 		match self {
 			Self::Raw => "raw",
-			Self::CpuLz4 => "cpu-lz4",
+			Self::Cpu => "cpu",
 			Self::MetalIoLz4 => "metal-io-lz4",
 			Self::DirectStorageGDeflate => "dstorage-gdeflate",
 		}
@@ -64,7 +69,7 @@ impl ResourcePayloadEncoding {
 
 	/// Returns whether clients must receive decoded bytes through CPU decompression.
 	pub const fn requires_cpu_decompression(self) -> bool {
-		matches!(self, Self::CpuLz4)
+		matches!(self, Self::Cpu)
 	}
 
 	/// Returns whether the payload must be transferred through native GPU resource I/O.
@@ -79,22 +84,22 @@ impl ResourcePayloadEncoding {
 /// before a whole-resource store call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResourceCompressionPolicy {
-	/// Applies the size and savings heuristic before storing an LZ4 payload.
+	/// Applies the size and savings heuristic before storing a compressed payload.
 	#[default]
 	Enabled,
 	/// Stores the resource without CPU compression.
 	Disabled,
 }
 
-/// The `PreparedCompression` struct carries one CPU LZ4 payload and the identity of its decoded bytes.
+/// The `PreparedCompression` struct carries one CPU payload and the identity of its decoded bytes.
 pub(crate) struct PreparedCompression {
 	pub(crate) bytes: Vec<u8>,
 	pub(crate) decoded_hash: u64,
 	pub(crate) decoded_size: usize,
 }
 
-/// Builds a CPU LZ4 payload with one block per stream segment, compressing each segment that is large enough and
-/// saves more than 12.5%.
+/// Builds a CPU payload with one block per stream segment, compressing each segment that is large enough and saves
+/// more than 12.5%.
 ///
 /// Returns `None` when no segment compresses, so the caller stores the payload raw.
 pub(crate) fn prepare(
@@ -110,27 +115,20 @@ pub(crate) fn prepare(
 	let segments = || boundaries.windows(2).map(|window| window[0]..window[1]);
 	let block_count = boundaries.len() - 1;
 
-	// Probe compressibility before allocating the output buffer so incompressible payloads (such as dense BC5/BC7
-	// textures) pay zero heap allocation and zero memcpy.
-	let try_compress: smallvec::SmallVec<[bool; 16]> = segments()
-		.map(|segment| segment.len() >= MINIMUM_COMPRESSION_SIZE && probe_suggests_savings(&data[segment]))
+	// Decide how to code each segment before allocating the output buffer, so incompressible payloads (such as dense
+	// BC5/BC7 textures) pay zero heap allocation and zero memcpy.
+	let codings: smallvec::SmallVec<[Coding; 16]> = segments()
+		.map(|segment| choose_coding(data, segment, streams.unwrap_or_default()))
 		.collect();
-	if !try_compress.iter().any(|&candidate| candidate) {
+	if codings.iter().all(|coding| matches!(coding, Coding::Raw)) {
 		return None;
 	}
 
-	// Only reserve the 110% encoder bound for segments we will actually attempt to compress; raw segments need exact
+	// Only reserve the encoder bounds for segments we will actually attempt to compress; raw segments need exact
 	// length only.
-	let Some(maximum_size) = segments().zip(&try_compress).try_fold(
+	let Some(maximum_size) = segments().zip(&codings).try_fold(
 		BLOCK_COUNT_SIZE.checked_add(BLOCK_ENTRY_SIZE.checked_mul(block_count)?)?,
-		|total, (segment, &compress)| {
-			let needed = if compress {
-				maximum_compressed_size(segment.len())?
-			} else {
-				segment.len()
-			};
-			total.checked_add(needed)
-		},
+		|total, (segment, coding)| total.checked_add(coding.maximum_size(segment.len())?),
 	) else {
 		log::warn!(
 			"Resource compression was skipped. The most likely cause is that the complete payload is too large for this platform. Store the resource with `ResourceCompressionPolicy::Disabled`."
@@ -140,7 +138,7 @@ pub(crate) fn prepare(
 	let mut payload = Vec::new();
 	if payload.try_reserve_exact(maximum_size).is_err() {
 		log::warn!(
-			"Resource compression was skipped. The most likely cause is insufficient memory for the temporary LZ4 output. Free memory or store the resource with `ResourceCompressionPolicy::Disabled`."
+			"Resource compression was skipped. The most likely cause is insufficient memory for the temporary compressed output. Free memory or store the resource with `ResourceCompressionPolicy::Disabled`."
 		);
 		return None;
 	}
@@ -148,14 +146,14 @@ pub(crate) fn prepare(
 	payload.extend_from_slice(&u32::try_from(block_count).ok()?.to_le_bytes());
 	payload.resize(BLOCK_COUNT_SIZE + BLOCK_ENTRY_SIZE * block_count, 0);
 	let mut compressed_any = false;
-	for (index, (segment, compress)) in segments().zip(try_compress).enumerate() {
+	for (index, (segment, coding)) in segments().zip(codings).enumerate() {
 		let decoded_size = segment.len();
-		let stored_size = append_block(&mut payload, &data[segment], compress);
+		let (stored_size, element_size) = append_block(&mut payload, &data[segment], coding);
 		compressed_any |= stored_size != decoded_size;
 
 		let entry = BLOCK_COUNT_SIZE + BLOCK_ENTRY_SIZE * index;
-		payload[entry..entry + 8].copy_from_slice(&(decoded_size as u64).to_le_bytes());
-		payload[entry + 8..entry + 16].copy_from_slice(&(stored_size as u64).to_le_bytes());
+		let sizes = [decoded_size, stored_size, element_size].map(|size| (size as u64).to_le_bytes());
+		payload[entry..entry + BLOCK_ENTRY_SIZE].copy_from_slice(sizes.as_flattened());
 	}
 
 	if !compressed_any {
@@ -185,28 +183,80 @@ fn segment_boundaries(size: usize, streams: Option<&[StreamDescription]>) -> Vec
 	boundaries
 }
 
-/// Appends one segment's block to `payload` and returns its stored size.
+/// How [`prepare`] codes one segment.
+#[derive(Clone, Copy)]
+enum Coding {
+	Raw,
+	Lz4,
+	/// Elements of this many bytes each, coded by [`array`], or by LZ4 when that saves too little.
+	Array(usize),
+}
+
+impl Coding {
+	/// Returns the most bytes [`append_block`] writes while coding a segment of `size` bytes, or `None` on overflow.
+	fn maximum_size(self, size: usize) -> Option<usize> {
+		match self {
+			Self::Raw => Some(size),
+			Self::Lz4 => maximum_compressed_size(size),
+			Self::Array(element) => Some(maximum_compressed_size(size)?.max(array::maximum_encoded_size(size, element))),
+		}
+	}
+}
+
+/// Chooses how to code the `segment` of `data`.
 ///
-/// The block is LZ4 when `compress` is set and compression saves enough bytes, and the segment's raw bytes otherwise.
-/// `payload` must already have capacity for the segment's encoder bound when `compress` is set.
-fn append_block(payload: &mut Vec<u8>, segment: &[u8], compress: bool) -> usize {
-	if compress && let Some(bound) = maximum_compressed_size(segment.len()) {
-		let start = payload.len();
+/// A segment is an array when it is exactly one of `streams` and that stream records an element size. Arrays of floats
+/// or integers look dense to the LZ4 probe however well their coder does, so they skip it.
+fn choose_coding(data: &[u8], segment: Range<usize>, streams: &[StreamDescription]) -> Coding {
+	if segment.len() < MINIMUM_COMPRESSION_SIZE {
+		return Coding::Raw;
+	}
+	let element_size = streams
+		.iter()
+		.filter(|stream| stream.offset() == segment.start && stream.size() == segment.len())
+		.find_map(StreamDescription::element_size);
+	match element_size {
+		Some(element_size) => Coding::Array(element_size),
+		None if probe_suggests_savings(&data[segment]) => Coding::Lz4,
+		None => Coding::Raw,
+	}
+}
+
+/// Appends one segment's block to `payload` and returns its stored size and its table entry's element size, which is
+/// zero unless the block is array coded.
+///
+/// The block holds the segment's raw bytes when `coding` saves too few bytes. `payload` must already have capacity for
+/// [`Coding::maximum_size`].
+fn append_block(payload: &mut Vec<u8>, segment: &[u8], coding: Coding) -> (usize, usize) {
+	let start = payload.len();
+	if let Coding::Array(element_size) = coding {
+		payload.resize(start + array::maximum_encoded_size(segment.len(), element_size), 0);
+		if let Some(size) = array::encode(segment, element_size, &mut payload[start..])
+			&& is_worthwhile(segment.len(), size)
+		{
+			payload.truncate(start + size);
+			return (size, element_size);
+		}
+		payload.truncate(start);
+	}
+	if !matches!(coding, Coding::Raw)
+		&& let Some(bound) = maximum_compressed_size(segment.len())
+	{
 		payload.resize(start + bound, 0);
 		if let Ok(size) = lz4_flex::block::compress_into(segment, &mut payload[start..])
 			&& is_worthwhile(segment.len(), size)
 		{
 			payload.truncate(start + size);
-			return size;
+			return (size, 0);
 		}
 		payload.truncate(start);
 	}
 
 	payload.extend_from_slice(segment);
-	segment.len()
+	(segment.len(), 0)
 }
 
-/// Decodes a complete CPU LZ4 payload into the exact post-decompression buffer.
+/// Decodes a complete CPU payload into the exact post-decompression buffer.
 pub(crate) fn decompress_into(payload: &[u8], output: &mut [u8]) -> Result<(), ()> {
 	let mut blocks = Blocks::parse(payload)?;
 	let mut decoded_end = 0;
@@ -265,10 +315,12 @@ pub(crate) fn decode_range_into(
 	Err(())
 }
 
-/// The `Block` struct locates one stored block of a CPU LZ4 payload and the decoded range it expands to.
+/// The `Block` struct locates one stored block of a CPU payload and the decoded range it expands to.
 struct Block<'a> {
 	decoded: Range<usize>,
 	stored: &'a [u8],
+	/// Bytes in each element of an array-coded block; zero for an LZ4 block.
+	element_size: usize,
 }
 
 impl Block<'_> {
@@ -277,10 +329,13 @@ impl Block<'_> {
 		if output.len() != self.decoded.len() {
 			return Err(());
 		}
-		// A block stored at its decoded size holds raw bytes, because a kept LZ4 block is always smaller.
+		// A block stored at its decoded size holds raw bytes, because a kept compressed block is always smaller.
 		if self.stored.len() == output.len() {
 			output.copy_from_slice(self.stored);
 			return Ok(());
+		}
+		if self.element_size != 0 {
+			return array::decode(self.stored, self.element_size, output);
 		}
 		let written = lz4_flex::block::decompress_into(self.stored, output).map_err(|_| ())?;
 		if written != output.len() {
@@ -290,7 +345,7 @@ impl Block<'_> {
 	}
 }
 
-/// The `Blocks` struct walks a CPU LZ4 payload's block table in decoded order without allocating.
+/// The `Blocks` struct walks a CPU payload's block table in decoded order without allocating.
 struct Blocks<'a> {
 	table: &'a [u8],
 	data: &'a [u8],
@@ -328,8 +383,9 @@ impl<'a> Iterator for Blocks<'a> {
 		let size = |bytes: &[u8]| usize::try_from(u64::from_le_bytes(bytes.try_into().unwrap())).map_err(|_| ());
 		let block = (|| {
 			let decoded_size = size(&entry[..8])?;
-			let stored_size = size(&entry[8..])?;
-			// An LZ4 block larger than its decoded bytes is never kept, so a larger stored size means corrupt metadata.
+			let stored_size = size(&entry[8..16])?;
+			let element_size = size(&entry[16..])?;
+			// A compressed block larger than its decoded bytes is never kept, so a larger stored size means corrupt metadata.
 			if stored_size > decoded_size {
 				return Err(());
 			}
@@ -338,6 +394,7 @@ impl<'a> Iterator for Blocks<'a> {
 			let block = Block {
 				decoded: self.decoded_offset..decoded_end,
 				stored,
+				element_size,
 			};
 			self.data = data;
 			self.decoded_offset = decoded_end;
@@ -396,7 +453,7 @@ pub(crate) fn payload_hash(data: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-	use super::{ResourceCompressionPolicy, decompress_into, payload_hash, prepare};
+	use super::{ResourceCompressionPolicy, decode_range_into, decompress_into, payload_hash, prepare};
 	use crate::StreamDescription;
 
 	/// Returns deterministic bytes that no general-purpose compressor can shrink.
@@ -450,5 +507,97 @@ mod tests {
 		let mut decoded = vec![0; data.len()];
 		decompress_into(&prepared.bytes, &mut decoded).unwrap();
 		assert_eq!(decoded, data);
+	}
+
+	/// Returns `count` elements of three integers that each step a little from the one before, as positions along a
+	/// surface do. Their bytes never repeat in runs, so LZ4 gains nothing from them.
+	fn positions(count: usize) -> Vec<u8> {
+		let mut position = [70_000_i32, -40_000, 9_000];
+		noise(count * 3)
+			.as_chunks::<3>()
+			.0
+			.iter()
+			.flat_map(|steps| {
+				for (coordinate, step) in position.iter_mut().zip(steps) {
+					*coordinate += i32::from(*step as i8);
+				}
+				position
+			})
+			.flat_map(i32::to_le_bytes)
+			.collect()
+	}
+
+	#[test]
+	fn array_streams_compress_where_the_same_bytes_without_an_element_size_do_not() {
+		let data = positions(20_000);
+		let plain = StreamDescription::new("positions", data.len(), 0);
+		let array = plain.clone().with_element_size(12);
+
+		let as_bytes = prepare(&data, Some(&[plain]), ResourceCompressionPolicy::Enabled);
+		let prepared = prepare(&data, Some(&[array]), ResourceCompressionPolicy::Enabled).expect("small steps should compress");
+
+		assert!(prepared.bytes.len() < data.len() / 2);
+		assert!(as_bytes.is_none_or(|as_bytes| as_bytes.bytes.len() > prepared.bytes.len() * 3 / 2));
+		let mut decoded = vec![0; data.len()];
+		decompress_into(&prepared.bytes, &mut decoded).unwrap();
+		assert_eq!(decoded, data);
+	}
+
+	#[test]
+	fn a_range_inside_an_array_stream_decodes_to_the_authored_bytes() {
+		let mut data = noise(2_048);
+		data.extend(positions(5_000));
+		let streams = [
+			StreamDescription::new("noise", 2_048, 0),
+			StreamDescription::new("positions", 60_000, 2_048).with_element_size(12),
+		];
+		let prepared = prepare(&data, Some(&streams), ResourceCompressionPolicy::Enabled).expect("small steps should compress");
+
+		let mut scratch = Vec::new();
+		// Across both streams, the whole array, and bytes that start and end inside an element.
+		for range in [1_000..3_000, 2_048..data.len(), 7_001..7_010] {
+			let mut decoded = vec![0; range.len()];
+			decode_range_into(&prepared.bytes, range.clone(), &mut decoded, &mut scratch).unwrap();
+			assert_eq!(decoded, data[range]);
+		}
+	}
+
+	#[test]
+	fn an_array_stream_its_coder_gains_nothing_from_falls_back_to_lz4_or_raw() {
+		// A repeating block of noise: every element differs from the one before in every bit, which the array coder
+		// can't use, while LZ4 finds the repeats.
+		let data = noise(1_200).repeat(40);
+		let stream = StreamDescription::new("repeats", data.len(), 0).with_element_size(12);
+		let prepared = prepare(&data, Some(&[stream]), ResourceCompressionPolicy::Enabled).expect("repeats should compress");
+		assert!(prepared.bytes.len() < data.len() / 8);
+		let mut decoded = vec![0; data.len()];
+		decompress_into(&prepared.bytes, &mut decoded).unwrap();
+		assert_eq!(decoded, data);
+
+		let dense = noise(12_000);
+		let stream = StreamDescription::new("dense", dense.len(), 0).with_element_size(12);
+		assert!(prepare(&dense, Some(&[stream]), ResourceCompressionPolicy::Enabled).is_none());
+	}
+
+	#[test]
+	fn corrupt_array_blocks_are_rejected() {
+		let data = positions(5_000);
+		let stream = StreamDescription::new("positions", data.len(), 0).with_element_size(12);
+		let prepared =
+			prepare(&data, Some(&[stream]), ResourceCompressionPolicy::Enabled).expect("small steps should compress");
+		let mut decoded = vec![0; data.len()];
+
+		// The only entry's element size lies after the block count, the decoded size, and the stored size.
+		for element_size in [7_u64, 260, 100_000] {
+			let mut bytes = prepared.bytes.clone();
+			bytes[20..28].copy_from_slice(&element_size.to_le_bytes());
+			assert!(
+				decompress_into(&bytes, &mut decoded).is_err(),
+				"an element size of {element_size} decoded"
+			);
+		}
+		let mut bytes = prepared.bytes;
+		bytes[28] = 0;
+		assert!(decompress_into(&bytes, &mut decoded).is_err());
 	}
 }

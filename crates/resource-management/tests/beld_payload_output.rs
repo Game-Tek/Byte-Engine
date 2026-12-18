@@ -145,15 +145,15 @@ fn dry_run_prints_every_baked_resource_with_typed_streams_and_writes_no_store() 
 	let positions = stream(mesh, "level[0].Vertex.Position");
 	assert_eq!(
 		(&positions["encoding"], &positions["element"]),
-		(&"json".into(), &"vec3f".into())
+		(&"json".into(), &"vec3i".into())
 	);
 	let vertices = positions["data"].as_array().unwrap();
 	assert_eq!(vertices.len() * 12, positions["size"].as_u64().unwrap() as usize);
 	assert!(vertices.iter().all(|vertex| vertex.as_array().unwrap().len() == 3));
 
-	let triangles = stream(mesh, "level[0].FlatTriangles");
-	assert_eq!(triangles["element"], "u16");
-	assert!(triangles["data"].as_array().unwrap().iter().all(Value::is_u64));
+	let vertices = stream(mesh, "level[0].VertexIndices");
+	assert_eq!(vertices["element"], "u16");
+	assert!(vertices["data"].as_array().unwrap().iter().all(Value::is_u64));
 	let meshlets = stream(mesh, "level[0].Meshlets");
 	assert_eq!(meshlets["element"], "meshlet");
 	let first_meshlet = &meshlets["data"][0];

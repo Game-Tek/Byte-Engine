@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use ghi::submission::frame::Frame as _;
+use resource_management::resources::geometry::streams::encode_octahedral_normal;
 use smallvec::SmallVec;
 use utils::hash::HashMap;
 use utils::{StableVec, StableVecHandle};
 
-use super::geometry::encode_octahedral_unit_vector;
 use super::geometry::lod::ResidentLods;
 use super::geometry::renderables::Renderables;
 use super::geometry::residency::ResidencySlot;
@@ -482,7 +482,7 @@ pub(crate) fn light_data(
 			(
 				color * texture.intensity_scale_candela,
 				texture.profile_index,
-				encode_octahedral_unit_vector((tangent.x, tangent.y, tangent.z)),
+				encode_octahedral_normal([tangent.x, tangent.y, tangent.z]),
 			)
 		}
 	};
@@ -592,7 +592,7 @@ mod tests {
 			}),
 		);
 		let tangent = orientation.rotate_vector(UnitVector::<WorldSpace>::x_axis().into_vector());
-		let encoded_tangent = encode_octahedral_unit_vector((tangent.x(), tangent.y(), tangent.z()));
+		let encoded_tangent = encode_octahedral_normal([tangent.x(), tangent.y(), tangent.z()]);
 
 		assert_eq!(resident.color, ghi::pod::Vec3f::splat(45.0));
 		assert_eq!(resident.ies_profile, 37);

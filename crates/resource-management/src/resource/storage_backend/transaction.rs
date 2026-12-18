@@ -24,7 +24,7 @@ pub struct ResourceTransaction<'a> {
 	guard: ResourceReservationGuard<'a>,
 	resource_id: ResourceId,
 	writer: ResourceWriter,
-	/// The size clients receive after CPU decompression, when the written bytes are a CPU LZ4 payload.
+	/// The size clients receive after CPU decompression, when the written bytes are a CPU payload.
 	decoded_size: Option<usize>,
 }
 
@@ -312,7 +312,7 @@ impl ResourceWriter {
 		let target = self.target.finish().await?;
 		let hash = self.hash.finish();
 		let (size, encoding) = if let Some(decoded_size) = decoded_size {
-			(decoded_size, ResourcePayloadEncoding::CpuLz4)
+			(decoded_size, ResourcePayloadEncoding::Cpu)
 		} else {
 			(self.written_size, ResourcePayloadEncoding::Raw)
 		};

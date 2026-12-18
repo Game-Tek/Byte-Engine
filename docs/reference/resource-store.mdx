@@ -292,7 +292,10 @@ of these names:
 | `LevelPositions` | Three signed 32-bit integers | Generated levels of primitives that [preserve area](/docs/reference/assets#preserved-area): the positions of the level's first V vertices, stored as `Vertex.Position` is, which the level draws in place of it. |
 
 Each stream lists its primitives in order, and a primitive with nothing at a
-level has nothing in that level's streams. A meshlet holds at most 64 vertices
+level has nothing in that level's streams. A primitive whose source gives no
+value for a [vertex property](/docs/reference/assets#vertex-properties) other
+than positions has nothing in that property's streams at any level, and a stream
+that no primitive adds to is left out of the mesh. A meshlet holds at most 64 vertices
 and 124 triangles. The `Vertex.`, `LevelPositions`, and `Meshlets` streams are
 [array streams](#array-streams) of their elements.
 
@@ -331,7 +334,8 @@ the next vertex that hasn't been named yet, which keeps the numbers small.
 #### Meshlet records
 
 A record is 16 bytes, little endian. The level's box is the smallest box around
-the positions the level draws.
+the positions the level draws its first V vertices at, where V is the level's
+vertex count.
 
 | Bytes | Content |
 | --- | --- |

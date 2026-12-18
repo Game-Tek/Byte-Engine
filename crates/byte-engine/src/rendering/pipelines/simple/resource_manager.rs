@@ -2,9 +2,9 @@
 //!
 //! Use this module as the smallest concrete guide for implementing
 //! [`crate::rendering::resources::loading`] in another renderer. Simple supports
-//! generated meshes and baked static meshes. It consumes only `vec3f` positions
-//! and triangle indices, converts indices to one mesh-local `u32` stream, and
-//! has no texture path. These are renderer capabilities, not restrictions of
+//! generated meshes and baked static meshes. It consumes only positions and
+//! full-detail triangles, converts triangles to one mesh-local `u32` index
+//! stream, and has no texture path. These are renderer capabilities, not restrictions of
 //! the shared loader.
 //!
 //! # From scene request to residency
@@ -39,7 +39,10 @@ use ghi::context::ContextCreate as _;
 use resource_management::{
 	Reference,
 	resource::ReadTargets,
-	resources::geometry::mesh::Mesh as ResourceMesh,
+	resources::geometry::{
+		mesh::Mesh as ResourceMesh,
+		streams::{MESHLET_RECORD_SIZE, POSITION_SIZE, decode_position, visit_triangles},
+	},
 	types::{IndexStreamTypes, Streams, VertexSemantics},
 };
 use smallvec::smallvec;
@@ -57,8 +60,6 @@ use crate::{
 pub(super) const SIMPLE_VERTEX_CAPACITY: usize = 1024 * 1024;
 pub(super) const SIMPLE_INDEX_CAPACITY: usize = 1024 * 1024;
 const POSITION_STRIDE: usize = std::mem::size_of::<(f32, f32, f32)>();
-/// The bytes of one baked triangle index, which is local to its primitive.
-const BAKED_INDEX_STRIDE: usize = std::mem::size_of::<u16>();
 /// The bytes of one drawn index, which is local to the whole mesh, so a mesh may hold more vertices than 16 bits reach.
 const INDEX_STRIDE: usize = std::mem::size_of::<u32>();
 const SIMPLE_LOADER_LANE_COUNT: usize = 1;
@@ -284,18 +285,45 @@ impl std::error::Error for SimpleMeshError {}
 struct ResourcePrimitiveLayout {
 	vertex_offset: usize,
 	vertex_count: usize,
-	index_range: Range<usize>,
+	/// How many of the vertices the levels coarser than full detail use.
+	coarser_vertex_count: u32,
+	/// The primitive's bytes of each stream in [`TRIANGLE_STREAMS`].
+	triangle_slices: [Range<usize>; 3],
 	/// The primitive's position bytes in each level's stream, coarsest level first, which is its vertex order.
 	position_slices: Vec<(u8, Range<usize>)>,
 }
 
 struct ResourceMeshLayout {
+	position_step: f32,
 	/// The size of each detail level's position stream, finest first; zero for a level without one.
 	level_position_sizes: Vec<usize>,
 	position_size: usize,
-	index_size: usize,
+	/// The size of each stream in [`TRIANGLE_STREAMS`].
+	triangle_stream_sizes: [usize; 3],
 	primitives: Vec<ResourcePrimitiveLayout>,
 }
+
+impl ResourceMeshLayout {
+	/// Returns how many indices the mesh draws with: one for each triangle corner, which is a byte.
+	fn index_count(&self) -> usize {
+		self.triangle_stream_sizes[2]
+	}
+}
+
+/// The full-detail streams that hold a mesh's triangles, each with its name and the size of its elements.
+const TRIANGLE_STREAMS: [(Streams, &str, usize); 3] = [
+	(Streams::Meshlets, "level[0].Meshlets", MESHLET_RECORD_SIZE),
+	(
+		Streams::Indices(IndexStreamTypes::VertexIndices),
+		"level[0].VertexIndices",
+		std::mem::size_of::<u16>(),
+	),
+	(
+		Streams::Indices(IndexStreamTypes::MeshletTriangles),
+		"level[0].MeshletTriangles",
+		std::mem::size_of::<u8>(),
+	),
+];
 
 /// Validates the baked ranges needed to collapse every resource primitive into one Simple draw.
 fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, SimpleMeshError> {
@@ -304,7 +332,7 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 		.iter()
 		.filter(|component| component.semantic == VertexSemantics::Position);
 	let position_component = position_components.next().ok_or(SimpleMeshError::InvalidPositionStream)?;
-	if position_component.channel != 0 || position_component.format != "vec3f" || position_components.next().is_some() {
+	if position_component.channel != 0 || position_component.format != "vec3i" || position_components.next().is_some() {
 		return Err(SimpleMeshError::InvalidPositionStream);
 	}
 	if mesh.skeleton.is_some()
@@ -324,18 +352,20 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 	if level_positions.iter().all(Option::is_none) {
 		return Err(SimpleMeshError::MissingPositionStream);
 	}
-	let indices = mesh
-		.stream(Streams::Indices(IndexStreamTypes::FlatTriangles), 0)
-		.ok_or(SimpleMeshError::MissingIndexStream)?;
 	if level_positions
 		.iter()
 		.flatten()
-		.any(|positions| positions.stride != POSITION_STRIDE || positions.size % POSITION_STRIDE != 0)
+		.any(|positions| positions.stride != POSITION_SIZE || positions.size % POSITION_SIZE != 0)
 	{
 		return Err(SimpleMeshError::InvalidPositionStream);
 	}
-	if indices.stride != BAKED_INDEX_STRIDE || indices.size % (BAKED_INDEX_STRIDE * 3) != 0 {
-		return Err(SimpleMeshError::InvalidIndexStream);
+	let mut triangle_stream_sizes = [0; 3];
+	for (size, (stream_type, _, stride)) in triangle_stream_sizes.iter_mut().zip(TRIANGLE_STREAMS) {
+		let stream = mesh.stream(stream_type, 0).ok_or(SimpleMeshError::MissingIndexStream)?;
+		if stream.stride != stride || stream.size % stride != 0 {
+			return Err(SimpleMeshError::InvalidIndexStream);
+		}
+		*size = stream.size;
 	}
 	let level_position_sizes = level_positions
 		.iter()
@@ -347,12 +377,22 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 	// primitive's slice of that level ended.
 	let mut expected_level_offsets = vec![0usize; level_positions.len()];
 	let mut expected_vertex_offset = 0usize;
-	let mut expected_index_offset = 0usize;
+	let mut expected_triangle_offsets = [0usize; 3];
 	let mut primitives = Vec::with_capacity(mesh.primitives.len());
 	for primitive in &mesh.primitives {
-		let flat_triangles = primitive
-			.stream(Streams::Indices(IndexStreamTypes::FlatTriangles), 0)
-			.ok_or(SimpleMeshError::InvalidPrimitiveLayout)?;
+		let mut triangle_slices: [Range<usize>; 3] = Default::default();
+		for ((slice, expected_offset), (stream_type, ..)) in triangle_slices
+			.iter_mut()
+			.zip(&mut expected_triangle_offsets)
+			.zip(TRIANGLE_STREAMS)
+		{
+			let stream = primitive
+				.stream(stream_type, 0)
+				.filter(|stream| stream.offset == *expected_offset)
+				.ok_or(SimpleMeshError::InvalidPrimitiveLayout)?;
+			*slice = stream.offset..stream.offset + stream.size;
+			*expected_offset = slice.end;
+		}
 		let mut position_slices = Vec::with_capacity(primitive.lods.len());
 		let mut primitive_vertex_size = 0usize;
 		for level in (0..primitive.lods.len() as u8).rev() {
@@ -362,41 +402,34 @@ fn resource_mesh_layout(mesh: &ResourceMesh) -> Result<ResourceMeshLayout, Simpl
 			let expected_offset = expected_level_offsets
 				.get_mut(level as usize)
 				.ok_or(SimpleMeshError::InvalidPrimitiveLayout)?;
-			if slice.offset != *expected_offset || slice.stride != POSITION_STRIDE || slice.size % POSITION_STRIDE != 0 {
+			if slice.offset != *expected_offset || slice.stride != POSITION_SIZE || slice.size % POSITION_SIZE != 0 {
 				return Err(SimpleMeshError::InvalidPrimitiveLayout);
 			}
 			*expected_offset += slice.size;
 			primitive_vertex_size += slice.size;
 			position_slices.push((level, slice.offset..slice.offset + slice.size));
 		}
-		if primitive_vertex_size != primitive.vertex_count as usize * POSITION_STRIDE
-			|| flat_triangles.offset != expected_index_offset
-			|| flat_triangles.stride != BAKED_INDEX_STRIDE
-			|| flat_triangles.size % (BAKED_INDEX_STRIDE * 3) != 0
-		{
+		if primitive_vertex_size != primitive.vertex_count as usize * POSITION_SIZE {
 			return Err(SimpleMeshError::InvalidPrimitiveLayout);
 		}
-		let index_end = flat_triangles
-			.offset
-			.checked_add(flat_triangles.size)
-			.ok_or(SimpleMeshError::InvalidPrimitiveLayout)?;
 		primitives.push(ResourcePrimitiveLayout {
-			vertex_offset: expected_vertex_offset / POSITION_STRIDE,
+			vertex_offset: expected_vertex_offset / POSITION_SIZE,
 			vertex_count: primitive.vertex_count as usize,
-			index_range: flat_triangles.offset..index_end,
+			coarser_vertex_count: primitive.coarser_vertex_count(0),
+			triangle_slices,
 			position_slices,
 		});
 		expected_vertex_offset += primitive_vertex_size;
-		expected_index_offset = index_end;
 	}
-	if expected_level_offsets != level_position_sizes || expected_index_offset != indices.size {
+	if expected_level_offsets != level_position_sizes || expected_triangle_offsets != triangle_stream_sizes {
 		return Err(SimpleMeshError::InvalidPrimitiveLayout);
 	}
 
 	Ok(ResourceMeshLayout {
+		position_step: mesh.position_step,
 		level_position_sizes,
 		position_size,
-		index_size: indices.size,
+		triangle_stream_sizes,
 		primitives,
 	})
 }
@@ -456,27 +489,25 @@ async fn prepare_generated_mesh(
 
 /// Loads and converts only the baked streams consumed by the Simple renderer.
 ///
-/// Every level's position stream loads into the front of the staging lease. Each primitive's slices are then gathered
-/// behind them in its vertex order, so the copied positions list every primitive's vertices one after another.
+/// Every level's position stream and full detail's triangle streams load into the front of the staging lease. Each
+/// primitive's positions are then gathered behind them in its vertex order, so the copied positions list every
+/// primitive's vertices one after another, and its triangles after those.
 async fn prepare_resource_mesh(
 	mut resource: Reference<ResourceMesh>,
 	staging: Arc<UploadStagingArena>,
 ) -> Result<PreparedSimpleMesh, SimpleMeshError> {
 	let layout = resource_mesh_layout(resource.resource())?;
 	let mut cursor = 0usize;
-	let level_sources = layout
-		.level_position_sizes
-		.iter()
-		.map(|&size| {
-			let start = cursor.next_multiple_of(4);
-			cursor = start + size;
-			start..cursor
-		})
-		.collect::<Vec<_>>();
+	let mut source = |&size: &usize| {
+		let start = cursor.next_multiple_of(4);
+		cursor = start + size;
+		start..cursor
+	};
+	let level_sources = layout.level_position_sizes.iter().map(&mut source).collect::<Vec<_>>();
+	let triangle_sources = layout.triangle_stream_sizes.each_ref().map(source);
 	let position_start = cursor.next_multiple_of(4);
 	let index_start = (position_start + layout.position_size).next_multiple_of(4);
-	// The drawn indices are twice as wide as the baked ones, which load into the second half of their range.
-	let index_count = layout.index_size / BAKED_INDEX_STRIDE;
+	let index_count = layout.index_count();
 	let drawn_index_size = index_count * INDEX_STRIDE;
 	let byte_count = index_start
 		.checked_add(drawn_index_size)
@@ -491,22 +522,21 @@ async fn prepare_resource_mesh(
 		.collect::<Vec<_>>();
 	let loaded = {
 		let bytes = staging.bytes_mut();
-		let (sources, remainder) = bytes.split_at_mut(position_start);
-		let indices = &mut remainder[index_start - position_start..][..drawn_index_size][layout.index_size..];
-		let mut targets = Vec::with_capacity(level_sources.len() + 1);
-		// The allocator walks the same 4-byte aligned ranges `level_sources` reserved.
+		let (sources, _) = bytes.split_at_mut(position_start);
+		let mut targets = Vec::with_capacity(level_sources.len() + triangle_sources.len());
+		// The allocator walks the same 4-byte aligned ranges the sources reserved.
 		let mut allocator = utils::BufferAllocator::new(sources);
-		for (name, range) in stream_names.iter().zip(&level_sources) {
+		let names = stream_names
+			.iter()
+			.map(String::as_str)
+			.chain(TRIANGLE_STREAMS.map(|(_, name, _)| name));
+		for (name, range) in names.zip(level_sources.iter().chain(&triangle_sources)) {
 			let (offset, target) = allocator.take_with_offset_aligned(range.len(), 4);
 			debug_assert_eq!(offset, range.start);
 			if !target.is_empty() {
 				targets.push(resource_management::resource::stream::StreamMut::new(name, target));
 			}
 		}
-		targets.push(resource_management::resource::stream::StreamMut::new(
-			"level[0].FlatTriangles",
-			indices,
-		));
 		resource
 			.load(targets.into())
 			.await
@@ -516,26 +546,21 @@ async fn prepare_resource_mesh(
 		return Err(SimpleMeshError::ResourceLoad);
 	}
 
-	let (sources, positions) = staging.bytes_mut().split_at_mut(position_start);
-	let mut written = 0;
+	let (sources, drawn) = staging.bytes_mut().split_at_mut(position_start);
+	let (positions, indices) = drawn.split_at_mut(index_start - position_start);
+	let mut positions = positions.as_chunks_mut::<POSITION_STRIDE>().0.iter_mut();
 	for primitive in &layout.primitives {
 		for (level, slice) in &primitive.position_slices {
-			let source = &sources[level_sources[*level as usize].start..][slice.clone()];
-			let destination = &mut positions[written..][..source.len()];
-			for (destination, component) in destination
-				.as_chunks_mut::<{ std::mem::size_of::<f32>() }>()
-				.0
-				.iter_mut()
-				.zip(source.as_chunks::<{ std::mem::size_of::<f32>() }>().0)
-			{
-				*destination = f32::from_le_bytes(*component).to_ne_bytes();
+			let stored = sources[level_sources[*level as usize].clone()][slice.clone()].as_chunks().0;
+			for (destination, stored) in positions.by_ref().zip(stored) {
+				*destination = bytemuck::cast(decode_position(stored, layout.position_step));
 			}
-			written += source.len();
 		}
 	}
-	widen_resource_indices(
-		&mut staging.bytes_mut()[index_start..][..drawn_index_size],
+	write_draw_indices(
 		&layout.primitives,
+		triangle_sources.map(|range| &sources[range]),
+		&mut indices[..drawn_index_size],
 	)?;
 
 	Ok(PreparedSimpleMesh {
@@ -547,29 +572,40 @@ async fn prepare_resource_mesh(
 	})
 }
 
-/// Converts primitive-local baked indices into the one mesh-local `u32` stream Simple draws.
+/// Writes the triangles of every primitive to `indices`, as mesh-local indices, so one draw covers the mesh.
 ///
-/// `indices` holds room for the drawn indices, and its second half holds the baked ones, whose ranges `primitives`
-/// gives from that half's start. Each drawn index is written at or before the place its baked index was read from, so
-/// walking forward never overwrites a baked index before it's read.
-fn widen_resource_indices(indices: &mut [u8], primitives: &[ResourcePrimitiveLayout]) -> Result<(), SimpleMeshError> {
-	let baked_start = indices.len() / 2;
+/// `streams` holds the loaded bytes of each stream in [`TRIANGLE_STREAMS`].
+fn write_draw_indices(
+	primitives: &[ResourcePrimitiveLayout],
+	streams: [&[u8]; 3],
+	indices: &mut [u8],
+) -> Result<(), SimpleMeshError> {
+	let mut indices = indices.as_chunks_mut::<INDEX_STRIDE>().0.iter_mut();
 	for primitive in primitives {
-		if primitive.index_range.end > baked_start {
-			return Err(SimpleMeshError::InvalidPrimitiveLayout);
+		let (Ok(first), Ok(count)) = (u32::try_from(primitive.vertex_offset), u32::try_from(primitive.vertex_count)) else {
+			return Err(SimpleMeshError::IndexLimit);
+		};
+		if first.checked_add(count).is_none() {
+			return Err(SimpleMeshError::IndexLimit);
 		}
-		for baked in primitive.index_range.clone().step_by(BAKED_INDEX_STRIDE) {
-			let local = u16::from_le_bytes([indices[baked_start + baked], indices[baked_start + baked + 1]]) as usize;
-			if local >= primitive.vertex_count {
-				return Err(SimpleMeshError::IndexOutOfRange);
+		let [records, vertex_indices, corners] =
+			std::array::from_fn(|stream| &streams[stream][primitive.triangle_slices[stream].clone()]);
+		let mut in_range = true;
+		let mut unwritten = corners.len();
+		visit_triangles(records, vertex_indices, corners, primitive.coarser_vertex_count, |triangle| {
+			for (vertex, destination) in triangle.map(u32::from).into_iter().zip(&mut indices) {
+				in_range &= vertex < count;
+				*destination = (first + vertex).to_ne_bytes();
+				unwritten -= 1;
 			}
-			let rebased = primitive
-				.vertex_offset
-				.checked_add(local)
-				.and_then(|index| u32::try_from(index).ok())
-				.ok_or(SimpleMeshError::IndexLimit)?;
-			let drawn = baked / BAKED_INDEX_STRIDE * INDEX_STRIDE;
-			indices[drawn..drawn + INDEX_STRIDE].copy_from_slice(&rebased.to_ne_bytes());
+		})
+		.ok_or(SimpleMeshError::InvalidIndexStream)?;
+		if !in_range {
+			return Err(SimpleMeshError::IndexOutOfRange);
+		}
+		// The meshlets draw every triangle of the stream, so no index keeps what the lease held before.
+		if unwritten != 0 {
+			return Err(SimpleMeshError::InvalidIndexStream);
 		}
 	}
 	Ok(())
@@ -617,53 +653,37 @@ mod tests {
 		});
 	}
 
-	/// Lays out baked `u16` indices in the second half of a range twice their size, as preparation loads them.
-	fn baked(indices: &[u16]) -> Vec<u8> {
-		let mut bytes = vec![0u8; indices.len() * INDEX_STRIDE];
-		let half = bytes.len() / 2;
-		for (destination, index) in bytes[half..].as_chunks_mut::<BAKED_INDEX_STRIDE>().0.iter_mut().zip(indices) {
-			*destination = index.to_le_bytes();
-		}
-		bytes
-	}
-
 	#[test]
-	fn two_primitive_indices_are_widened_and_rebased_for_one_simple_draw() {
-		// The second primitive starts past what 16 bits reach, as in a mesh like Sponza.
-		let mut indices = baked(&[0, 1, 2, 0, 1, 2]);
-		let primitives = [
-			ResourcePrimitiveLayout {
-				vertex_offset: 0,
-				vertex_count: 3,
-				index_range: 0..6,
-				position_slices: Vec::new(),
-			},
-			ResourcePrimitiveLayout {
-				vertex_offset: 70_000,
-				vertex_count: 3,
-				index_range: 6..12,
-				position_slices: Vec::new(),
-			},
-		];
+	fn two_primitives_triangles_become_indices_of_one_simple_draw() {
+		// Two primitives of one meshlet with one triangle over three new vertices. The second starts past what 16 bits
+		// reach, as in a mesh like Sponza.
+		let mut record = [0u8; MESHLET_RECORD_SIZE];
+		(record[0], record[1]) = (3, 1);
+		let records = [record, record];
+		let corners = [0, 1, 2, 2, 0, 1];
+		// A stored distance of zero names the next new vertex.
+		let vertex_indices = [0u8; 12];
+		let primitive = |index: usize, vertex_offset, vertex_count| ResourcePrimitiveLayout {
+			vertex_offset,
+			vertex_count,
+			coarser_vertex_count: 0,
+			triangle_slices: [MESHLET_RECORD_SIZE, 6, 3].map(|size| index * size..(index + 1) * size),
+			position_slices: Vec::new(),
+		};
+		let streams = [records.as_flattened(), &vertex_indices, &corners];
+		let mut indices = [0u8; 6 * INDEX_STRIDE];
 
-		widen_resource_indices(&mut indices, &primitives).expect("valid primitive-local indices");
+		write_draw_indices(&[primitive(0, 0, 3), primitive(1, 70_000, 3)], streams, &mut indices)
+			.expect("the streams agree with each other");
 
 		let actual = indices
 			.as_chunks::<INDEX_STRIDE>()
 			.0
 			.iter()
-			.map(|bytes| u32::from_ne_bytes(*bytes))
-			.collect::<Vec<_>>();
-		assert_eq!(actual, [0, 1, 2, 70_000, 70_001, 70_002]);
-		let mut indices = baked(&[3]);
-		let primitives = [ResourcePrimitiveLayout {
-			vertex_offset: 0,
-			vertex_count: 3,
-			index_range: 0..2,
-			position_slices: Vec::new(),
-		}];
+			.map(|bytes| u32::from_ne_bytes(*bytes));
+		assert_eq!(actual.collect::<Vec<_>>(), [0, 1, 2, 70_002, 70_000, 70_001]);
 		assert!(matches!(
-			widen_resource_indices(&mut indices, &primitives),
+			write_draw_indices(&[primitive(0, 0, 2)], streams, &mut indices),
 			Err(SimpleMeshError::IndexOutOfRange)
 		));
 	}

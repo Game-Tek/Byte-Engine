@@ -121,6 +121,26 @@ sequenceDiagram
    render context, and writes descriptors with samplers it owns. Resources can
    become ready in any order, so adopt each one on its own.
 
+### How missing vertex properties are filled in
+
+A mesh stores only the [vertex properties](/docs/reference/assets#vertex-properties)
+its source has, but the vertex buffers hold every property for every vertex, so
+shaders read one layout. Conversion in `geometry/prepare.rs` writes the
+[values a primitive lacks](/docs/reference/rendering/visibility#vertex-properties):
+zeros for texture coordinates, and normals summed from the triangles of the
+levels the load holds. Displacement moves vertices along those normals.
+
+Shading doesn't read them. A vertex can't hold the normals of all the triangles
+that share it, and giving each triangle vertices of its own would store most
+positions several times. So the primitive's level records set `face_normals`,
+and the material evaluation, forward, and closest-hit shaders then take the
+normal of the triangle's plane. Camera shading turns it toward the camera. A
+closest hit and a lightmap texel follow the triangle's winding instead, which
+a mirroring transform reverses.
+
+Write something for every property the mesh lacks. The staging lease is reused,
+so a range left alone uploads another mesh's bytes.
+
 ## How lanes prioritize requests
 
 Lanes load what keeps something from drawing before what only refines it.

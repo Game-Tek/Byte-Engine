@@ -122,6 +122,23 @@ the same mesh shares it.
 | Capacity | Each culling group of a large instance, and each meshlet of a small one, takes one of the `render.instances.meshlet-group-capacity` groups. |
 | Meshlet vertices | With `render.geometry.meshlet-vertices` on, the camera and shadow passes draw each meshlet from its own copy of its vertices' positions, UVs, and normals, and material evaluation shades from the same copy. On each axis, a position there is rounded to the nearest of 16,384 steps across its detail level's box, and the two axes of its octahedral normal to 2,048 steps. Rays and lightmaps read the mesh's own vertices, whose normals round to 65,536 steps on each axis whatever [precision](/docs/reference/assets#precision) the mesh is baked with. An instance that receives poses is drawn from its own posed vertices. |
 
+## Vertex properties
+
+A mesh needs positions alone. A primitive whose mesh has no value for another
+[vertex property](/docs/reference/assets#vertex-properties) draws as if it had
+this one:
+
+| Property | Without it |
+| --- | --- |
+| Normals, for shading and lightmaps | The normal of the triangle's plane, on its front, at every point of the triangle. |
+| Normals, for a [`displacement`](/docs/reference/assets/bemx#surface) that reads them | The sum of the normals of the triangles that use the vertex, each weighted by its area, normalized. |
+| Texture coordinates | 0, 0 at every vertex. |
+| Lightmap UVs | None, so no lightmap lights the primitive. |
+
+Tangents always follow from the positions, the normals, and the texture
+coordinates, and vertex colors aren't drawn, so a mesh that stores either draws
+the same without them.
+
 ## Terrains
 
 A renderable terrain names a [`Terrain` resource](/docs/reference/assets/terrain) and

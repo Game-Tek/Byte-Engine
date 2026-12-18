@@ -14,7 +14,6 @@ use serde_json::{Map, Value, json};
 
 use crate::{
 	QueryableValue, SerializableResource, StreamDescription,
-	processing::processors::mesh::MESHLET_STREAM_STRIDE,
 	resources::{
 		geometry::animation::AnimationModel,
 		audio::Audio,
@@ -25,6 +24,7 @@ use crate::{
 		shading::material::{MaterialModel, Shader, VariantModel},
 		geometry::mesh::{MeshModel, Primitive},
 		geometry::skeleton::SkeletonModel,
+		geometry::streams::{MESHLET_RECORD_SIZE, MeshletRecord},
 	},
 	types::{BitDepths, Formats, IndexStreamTypes, Streams},
 };
@@ -263,7 +263,7 @@ impl Element {
 		match self {
 			Element::Scalar(scalar) => scalar.size(),
 			Element::Vector(scalar, count) => scalar.size() * count,
-			Element::Meshlet => MESHLET_STREAM_STRIDE,
+			Element::Meshlet => MESHLET_RECORD_SIZE,
 		}
 	}
 }
@@ -399,7 +399,7 @@ fn mesh_stream_layout(mesh: &MeshModel, description: &StreamDescription) -> Opti
 				element,
 			})
 		}
-		Streams::Indices(IndexStreamTypes::VertexIndices | IndexStreamTypes::FlatTriangles | IndexStreamTypes::MeshletTriangles) => {
+		Streams::Indices(IndexStreamTypes::VertexIndices | IndexStreamTypes::MeshletTriangles) => {
 			let (name, scalar) = match stream.stride {
 				1 => ("u8", Scalar::U8),
 				2 => ("u16", Scalar::U16),
@@ -412,10 +412,10 @@ fn mesh_stream_layout(mesh: &MeshModel, description: &StreamDescription) -> Opti
 			})
 		}
 		Streams::LevelPositions => (stream.stride == 12).then(|| StreamLayout {
-			name: "vec3f".to_string(),
-			element: Element::Vector(Scalar::F32, 3),
+			name: "vec3i".to_string(),
+			element: Element::Vector(Scalar::I32, 3),
 		}),
-		Streams::Meshlets => (stream.stride == MESHLET_STREAM_STRIDE).then(|| StreamLayout {
+		Streams::Meshlets => (stream.stride == MESHLET_RECORD_SIZE).then(|| StreamLayout {
 			name: "meshlet".to_string(),
 			element: Element::Meshlet,
 		}),
@@ -567,17 +567,18 @@ impl Serialize for ElementView<'_> {
 				sequence.end()
 			}
 			Element::Meshlet => {
-				// The record layout is written by the mesh processor's `write_meshlet_record`.
-				let float = |offset: usize| ScalarView(&self.bytes[offset..offset + 4], Scalar::F32);
-				let vector = |offset: usize| [float(offset), float(offset + 4), float(offset + 8)];
-				let mut map = serializer.serialize_map(Some(7))?;
-				map.serialize_entry("vertex_count", &self.bytes[0])?;
-				map.serialize_entry("triangle_count", &self.bytes[1])?;
-				map.serialize_entry("center", &vector(4))?;
-				map.serialize_entry("radius", &float(16))?;
-				map.serialize_entry("cone_apex", &vector(20))?;
-				map.serialize_entry("cone_cutoff", &float(32))?;
-				map.serialize_entry("cone_axis", &vector(36))?;
+				let bytes = self.bytes.try_into().map_err(serde::ser::Error::custom)?;
+				let record = MeshletRecord::from_bytes(bytes);
+				// The level's box isn't stored with its records, so the sphere prints as shares of it.
+				let [x, y, z, radius] = record.sphere([0.0; 3], [1.0; 3]);
+				let (cone_axis, cone_cutoff) = record.cone();
+				let mut map = serializer.serialize_map(Some(6))?;
+				map.serialize_entry("vertex_count", &record.vertex_count)?;
+				map.serialize_entry("triangle_count", &record.triangle_count)?;
+				map.serialize_entry("center", &[x, y, z])?;
+				map.serialize_entry("radius", &(radius / 3.0_f32.sqrt()))?;
+				map.serialize_entry("cone_axis", &cone_axis)?;
+				map.serialize_entry("cone_cutoff", &cone_cutoff)?;
 				map.end()
 			}
 		}

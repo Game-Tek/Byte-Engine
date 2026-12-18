@@ -189,67 +189,52 @@ pub fn takeover_error(radius: f32, switch_size: f32) -> f32 {
 }
 
 /// The `ProxyBox` struct is the geometry of an impostor primitive: the cube around its bake sphere, which every view
-/// ray that hits the sphere enters through a front face.
+/// ray that hits the sphere enters through a front face. Its surface comes from the atlas, so it has positions alone.
 ///
 /// Push it with [`MeshProcessorSession::push_impostor`](super::MeshProcessorSession::push_impostor).
 pub struct ProxyBox {
 	pub(crate) material_slot: usize,
-	positions: [[f32; 3]; 24],
-	normals: [[f32; 3]; 24],
-	tangents: [[f32; 4]; 24],
-	/// Which of the optional vertex streams the box gives: the ones its mesh's vertex layout holds.
-	streams: ProxyStreams,
+	/// The cube's corners. Bit `axis` of a corner's index is set when it lies on the positive side of `axis`.
+	positions: [[f32; 3]; 8],
 }
 
-/// The `ProxyStreams` struct says which optional vertex streams a [`ProxyBox`] gives.
-#[derive(Clone, Copy)]
-pub struct ProxyStreams {
-	/// Outward face normals.
-	pub normals: bool,
-	/// Tangents along each face.
-	pub tangents: bool,
-	/// Zero UVs.
-	pub uvs: bool,
-}
+/// The triangles of the cube's faces, as [`MeshPrimitiveSource::indices`] winds them: the cross product of their edges
+/// points into the box.
+const BOX_INDICES: [u32; 36] = box_indices();
 
-/// The triangles of one face, its first corner at 0, as [`MeshPrimitiveSource::indices`] winds them: the cross
-/// product of their edges points into the box. `POSITIVE` is for a face whose normal points along its axis.
-const POSITIVE_FACE: [u32; 6] = [0, 2, 1, 0, 3, 2];
-const NEGATIVE_FACE: [u32; 6] = [0, 1, 2, 0, 2, 3];
+/// Builds [`BOX_INDICES`], two triangles for each side of each axis.
+const fn box_indices() -> [u32; 36] {
+	let mut indices = [0; 36];
+	let mut face = 0;
+	while face < 6 {
+		let axis = face / 2;
+		// `u` and `v` follow `axis` in cyclic order, so u × v points along the axis.
+		let (u, v) = (1 << ((axis + 1) % 3), 1 << ((axis + 2) % 3));
+		let triangles = if face % 2 == 0 {
+			let side = 1 << axis;
+			[side, side + u + v, side + u, side, side + v, side + u + v]
+		} else {
+			[0, u, u + v, 0, u + v, v]
+		};
+		let mut corner = 0;
+		while corner < 6 {
+			indices[face * 6 + corner] = triangles[corner];
+			corner += 1;
+		}
+		face += 1;
+	}
+	indices
+}
 
 impl ProxyBox {
 	/// Creates the cube around the sphere `sphere`, xyz center and w radius, drawn with material slot `material_slot`.
-	/// It gives only the optional vertex `streams` its mesh's vertex layout holds.
-	pub fn new(sphere: [f32; 4], material_slot: usize, streams: ProxyStreams) -> Self {
-		let [cx, cy, cz, radius] = sphere;
-		let mut positions = [[0.0; 3]; 24];
-		let mut normals = [[0.0; 3]; 24];
-		let mut tangents = [[0.0; 4]; 24];
-		for face in 0..6 {
-			let axis = face / 2;
-			let side = if face % 2 == 0 { 1.0 } else { -1.0 };
-			// `u` and `v` follow `axis` in cyclic order, so u × v points along the axis.
-			let mut normal = [0.0f32; 3];
-			normal[axis] = side;
-			let mut u = [0.0f32; 3];
-			u[(axis + 1) % 3] = 1.0;
-			let mut v = [0.0f32; 3];
-			v[(axis + 2) % 3] = 1.0;
-			for (corner, (su, sv)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().enumerate() {
-				let index = face * 4 + corner;
-				positions[index] = std::array::from_fn(|component| {
-					[cx, cy, cz][component] + radius * (normal[component] + su * u[component] + sv * v[component])
-				});
-				normals[index] = normal;
-				tangents[index] = [u[0], u[1], u[2], 1.0];
-			}
-		}
+	pub fn new(sphere: [f32; 4], material_slot: usize) -> Self {
+		let [center @ .., radius] = sphere;
 		Self {
 			material_slot,
-			positions,
-			normals,
-			tangents,
-			streams,
+			positions: std::array::from_fn(|corner| {
+				std::array::from_fn(|axis| center[axis] + if corner >> axis & 1 == 1 { radius } else { -radius })
+			}),
 		}
 	}
 }
@@ -266,29 +251,11 @@ impl MeshPrimitiveSource for ProxyBox {
 	}
 
 	fn indices(&self) -> Result<impl ExactSizeIterator<Item = Result<u32, Self::Error>> + '_, Self::Error> {
-		Ok((0..36u32).map(|index| {
-			let face = index / 6;
-			let triangles = if face % 2 == 0 { &POSITIVE_FACE } else { &NEGATIVE_FACE };
-			Ok(face * 4 + triangles[(index % 6) as usize])
-		}))
+		Ok(BOX_INDICES.iter().map(|&index| Ok(index)))
 	}
 
 	fn positions(&self) -> Result<impl ExactSizeIterator<Item = Result<Point<ModelSpace>, Self::Error>> + '_, Self::Error> {
-		Ok(self.positions.iter().map(|[x, y, z]| Ok(Point::new(*x, *y, *z))))
-	}
-
-	fn normals(
-		&self,
-	) -> Result<Option<impl ExactSizeIterator<Item = Result<Vector<ModelSpace>, Self::Error>> + '_>, Self::Error> {
-		Ok(self.streams.normals.then(|| self.normals.iter().map(|[x, y, z]| Ok(Vector::new(*x, *y, *z)))))
-	}
-
-	fn tangents(&self) -> Result<Option<impl ExactSizeIterator<Item = Result<[f32; 4], Self::Error>> + '_>, Self::Error> {
-		Ok(self.streams.tangents.then(|| self.tangents.iter().copied().map(Ok)))
-	}
-
-	fn uvs(&self) -> Result<Option<impl ExactSizeIterator<Item = Result<[f32; 2], Self::Error>> + '_>, Self::Error> {
-		Ok(self.streams.uvs.then(|| std::iter::repeat_n(Ok([0.0; 2]), 24)))
+		Ok(self.positions.iter().map(|&[x, y, z]| Ok(Point::new(x, y, z))))
 	}
 }
 
@@ -337,7 +304,7 @@ mod tests {
 	#[test]
 	fn the_proxy_box_faces_outward_and_circumscribes_the_sphere() {
 		let sphere = [1.0, 2.0, 3.0, 0.5];
-		let proxy = ProxyBox::new(sphere, 0, ProxyStreams { normals: true, tangents: true, uvs: true });
+		let proxy = ProxyBox::new(sphere, 0);
 		let positions: Vec<[f32; 3]> = proxy.positions().unwrap().map(|p| p.unwrap().to_array()).collect();
 		let indices: Vec<u32> = proxy.indices().unwrap().map(Result::unwrap).collect();
 		for position in &positions {

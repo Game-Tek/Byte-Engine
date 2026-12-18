@@ -2,6 +2,7 @@ use crate::{
 	Reference, ReferenceModel, Solver, resource,
 	resources::shading::material::VariantModel,
 	resources::geometry::skeleton::{Skeleton, SkeletonModel, SkinBinding, SkinJoint},
+	resources::geometry::streams::{decode_normal, decode_position, visit_triangles},
 	resource::solver::SolveError,
 	types::{IndexStreamTypes, Stream, Streams, VertexComponent, VertexSemantics},
 };
@@ -76,6 +77,12 @@ impl Primitive {
 			.iter()
 			.find(|stream| stream.stream_type == stream_type && stream.level == level)
 	}
+
+	/// Returns how many vertices the next level coarser than `level` uses, or zero for the coarsest level: the first
+	/// vertex that `level` itself adds, where [`IndexDistances`](super::streams::IndexDistances) start.
+	pub fn coarser_vertex_count(&self, level: usize) -> u32 {
+		self.lods.get(level + 1).map_or(0, |coarser| coarser.vertex_count)
+	}
 }
 
 super::super::impl_resource_model!(Primitive, Primitive, "Primitive");
@@ -85,9 +92,10 @@ super::super::impl_resource_model!(Primitive, Primitive, "Primitive");
 /// Every stream belongs to one detail level, and each level's streams list the primitives in order. The index streams
 /// use these meanings:
 ///
-/// - `VertexIndices` entries index the primitive's vertices.
+/// - `VertexIndices` entries name the primitive's vertices, as [`IndexDistances`](super::streams::IndexDistances).
 /// - `MeshletTriangles` entries index their meshlet's entries in the `VertexIndices` stream.
-/// - `FlatTriangles`, stored at level 0 only, index the primitive's vertices.
+///
+/// Decode stream elements with [`streams`](super::streams).
 ///
 /// Material variants stay unsolved: request each one by its ID when it is needed, which lets renderers load and
 /// deduplicate materials on their own schedule instead of once per primitive.
@@ -96,6 +104,9 @@ pub struct Mesh {
 	pub skeleton: Option<Reference<Skeleton>>,
 	pub skins: Vec<SkinBinding>,
 	pub vertex_components: Vec<VertexComponent>,
+	/// The model-space distance one unit of a stored position stands for, a power of two. Pass it to
+	/// [`decode_position`](super::streams::decode_position).
+	pub position_step: f32,
 	pub streams: Vec<Stream>,
 	/// The distinct material variants the primitives draw with.
 	pub materials: Vec<ReferenceModel<VariantModel>>,
@@ -117,6 +128,62 @@ impl Mesh {
 		self.streams
 			.iter()
 			.find(|stream| stream.stream_type == stream_type && stream.level == level)
+	}
+
+	/// Returns `primitive`'s range of one stream at one detail level, from the mesh's whole decoded `payload`, or `None`
+	/// when the primitive has no such stream or the payload is too short to hold it.
+	pub fn stream_bytes<'a>(
+		&self,
+		primitive: &Primitive,
+		payload: &'a [u8],
+		stream_type: Streams,
+		level: u8,
+	) -> Option<&'a [u8]> {
+		let start = self.stream(stream_type, level)?.offset;
+		let range = primitive.stream(stream_type, level)?;
+		payload.get(start.checked_add(range.offset)?..)?.get(..range.size)
+	}
+
+	/// Returns the model-space positions of the vertices `level` adds to `primitive`, from the mesh's whole decoded
+	/// `payload`, or `None` when it adds none.
+	///
+	/// A level draws the vertices of the levels coarser than it too, so read from the coarsest level down to it.
+	pub fn positions<'a>(
+		&self,
+		primitive: &Primitive,
+		payload: &'a [u8],
+		level: u8,
+	) -> Option<impl ExactSizeIterator<Item = [f32; 3]> + use<'a>> {
+		let step = self.position_step;
+		let stored = self.stream_bytes(primitive, payload, Streams::Vertices(VertexSemantics::Position), level)?;
+		Some(stored.as_chunks().0.iter().map(move |stored| decode_position(stored, step)))
+	}
+
+	/// Returns the normals of the vertices `level` adds to `primitive`, in the order of [`Self::positions`], or `None`
+	/// when the mesh has none there.
+	pub fn normals<'a>(
+		&self,
+		primitive: &Primitive,
+		payload: &'a [u8],
+		level: u8,
+	) -> Option<impl ExactSizeIterator<Item = [f32; 3]> + use<'a>> {
+		let stream_type = Streams::Vertices(VertexSemantics::Normal);
+		let stride = self.stream(stream_type, level)?.stride;
+		let stored = self.stream_bytes(primitive, payload, stream_type, level)?;
+		Some(stored.chunks_exact(stride).map(decode_normal))
+	}
+
+	/// Calls `visit` with each triangle of one detail level of `primitive`, as three of the primitive's vertices. Returns
+	/// `None` when the mesh's whole decoded `payload` doesn't hold what the mesh describes.
+	pub fn visit_triangles(&self, primitive: &Primitive, payload: &[u8], level: u8, visit: impl FnMut([u16; 3])) -> Option<()> {
+		let bytes = |stream_type| self.stream_bytes(primitive, payload, stream_type, level);
+		visit_triangles(
+			bytes(Streams::Meshlets)?,
+			bytes(Streams::Indices(IndexStreamTypes::VertexIndices))?,
+			bytes(Streams::Indices(IndexStreamTypes::MeshletTriangles))?,
+			primitive.coarser_vertex_count(level as usize),
+			visit,
+		)
 	}
 
 	/// Returns the smallest box that holds every primitive's bounding box, in the coordinates the mesh was authored in,
@@ -144,6 +211,7 @@ pub struct MeshModel {
 	pub skeleton: Option<ReferenceModel<SkeletonModel>>,
 	pub skins: Vec<SkinBinding>,
 	pub vertex_components: Vec<VertexComponent>,
+	pub position_step: f32,
 	pub streams: Vec<Stream>,
 	/// The distinct material variants, each stored once however many primitives use it.
 	pub materials: Vec<ReferenceModel<VariantModel>>,
@@ -176,6 +244,7 @@ impl crate::StoredModel for MeshModel {
 				skeleton,
 				skins,
 				vertex_components,
+				position_step,
 				streams,
 				materials,
 				primitives,
@@ -196,6 +265,7 @@ impl crate::StoredModel for MeshModel {
 					skeleton,
 					skins,
 					vertex_components,
+					position_step,
 					streams,
 					materials,
 					primitives,

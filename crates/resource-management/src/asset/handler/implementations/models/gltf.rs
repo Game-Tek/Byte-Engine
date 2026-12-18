@@ -23,10 +23,9 @@ mod tests {
 	use super::{
 		GLTFAssetHandler, GltfImportError, generated_gltf_image_id, generated_gltf_material, generated_image_fragment_index,
 		generated_material_base_id, gltf_image_semantics, gltf_normal_transform, gltf_transform_orientation, gltf_vertex_skin,
-		has_vertex_component, import_gltf_animation, import_gltf_node_graph, import_gltf_skin_binding, load_gltf_buffers,
-		normalize_vertex_layouts, sanitize_material_name, transform_gltf_tangent, transform_gltf_unit_direction,
-		unique_gltf_materials, validate_affine_matrix, validate_gltf_flattened_animation_transform,
-		validate_gltf_skin_attribute_sets,
+		import_gltf_animation, import_gltf_node_graph, import_gltf_skin_binding, load_gltf_buffers, sanitize_material_name,
+		transform_gltf_tangent, transform_gltf_unit_direction, unique_gltf_materials, validate_affine_matrix,
+		validate_gltf_flattened_animation_transform, validate_gltf_skin_attribute_sets,
 	};
 	use crate::r#async;
 	use crate::{
@@ -48,7 +47,7 @@ mod tests {
 			geometry::mesh::MeshModel,
 			geometry::skeleton::{SkeletonModel, SkinJoint},
 		},
-		types::{AlphaMode, Formats, VertexComponent, VertexSemantics},
+		types::{AlphaMode, Formats, Streams, VertexComponent, VertexSemantics},
 	};
 
 	/// Appends one aligned binary payload and returns the byte range used by its glTF buffer view.
@@ -747,6 +746,46 @@ mod tests {
 		assert_eq!(mesh.primitives[0].skin, Some(0));
 		assert_eq!(mesh.primitives[1].transform_node, Some(3));
 		assert_eq!(mesh.primitives[1].skin, None);
+	}
+
+	#[r#async::test]
+	async fn each_primitive_stores_the_attributes_it_has() {
+		let (mut document, mut binary) = generated_triangle_gltf();
+		let normals = append_fixture_f32(&mut binary, &[0.0, 0.0, 1.0].repeat(3));
+		let tangents = append_fixture_f32(&mut binary, &[1.0, 0.0, 0.0, 1.0].repeat(3));
+		let uvs = append_fixture_f32(&mut binary, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+		document["buffers"][0]["byteLength"] = binary.len().into();
+		let streams = [(normals, "VEC3"), (tangents, "VEC4"), (uvs, "VEC2")];
+		for (view, ((offset, length), kind)) in streams.into_iter().enumerate() {
+			let views = document["bufferViews"].as_array_mut().unwrap();
+			views.push(serde_json::json!({ "buffer": 0, "byteOffset": offset, "byteLength": length }));
+			let accessors = document["accessors"].as_array_mut().unwrap();
+			accessors.push(serde_json::json!({ "bufferView": view + 2, "componentType": 5126, "count": 3, "type": kind }));
+		}
+		document["meshes"][0]["primitives"] = serde_json::json!([
+			{ "attributes": { "POSITION": 0 }, "indices": 1 },
+			{ "attributes": { "POSITION": 0, "NORMAL": 2, "TANGENT": 3, "TEXCOORD_0": 4 }, "indices": 1 },
+			// glTF ignores tangents without normals.
+			{ "attributes": { "POSITION": 0, "TANGENT": 3 }, "indices": 1 },
+		]);
+		let assets = AssetTestStorageBackend::new();
+		assets.add_file("mixed.glb", &package_fixture_glb(&document, binary));
+		let mesh: ReferenceModel<MeshModel> = gltf_asset_manager(assets, MemoryStorageBackend::new())
+			.bake_if_not_exists("mixed.glb")
+			.await
+			.expect("primitives with different attributes should bake together");
+
+		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).expect("generated mesh should deserialize");
+		let optional = [VertexSemantics::Normal, VertexSemantics::Tangent, VertexSemantics::UV];
+		let stored = mesh
+			.primitives
+			.iter()
+			.map(|primitive| optional.map(|semantic| primitive.stream(Streams::Vertices(semantic), 0).is_some()));
+		assert_eq!(
+			stored.collect::<Vec<_>>(),
+			[[false; 3], [true; 3], [false; 3]],
+			"normals, tangents, and UVs of each primitive"
+		);
 	}
 
 	/// A graph that samples `base_color` and, when `masked`, reads the `opacity` texture's red channel as opacity.

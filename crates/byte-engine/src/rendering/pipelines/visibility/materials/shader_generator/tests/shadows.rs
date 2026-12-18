@@ -542,7 +542,12 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 	let mut motion_parameters = executable.buffer("motion_parameters");
 	// Reversing the winding must not move the ray origin into a visible double-sided surface.
 	let double_sided = super::super::super::super::layout::shader_data::MESH_INSTANCE_FLAG_DOUBLE_SIDED;
-	for (flags, indices) in [(0, [0, 1, 2]), (double_sided, [0, 1, 2]), (double_sided, [0, 2, 1])] {
+	// Without normals of its own, the surface shades with the plane too.
+	let cases = [(0, [0, 1, 2]), (double_sided, [0, 1, 2]), (double_sided, [0, 2, 1])];
+	for ((flags, indices), face_normals) in cases.into_iter().flat_map(|case| [(case, 0), (case, 1)]) {
+		inputs[10]
+			.write(Place::from(0).member("face_normals"), Value::U32(face_normals))
+			.unwrap();
 		inputs[1].write(Place::from(0).member("level"), Value::U32(flags)).unwrap();
 		for (index, vertex) in indices.into_iter().enumerate() {
 			inputs[5].write(index, Value::U8(vertex)).unwrap();
@@ -565,10 +570,14 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 		let Value::Vec3F(shading) = results.read("shading").unwrap() else {
 			panic!("Expected a shading normal.");
 		};
-		assert!(
-			shading[0] > 0.99,
-			"Reflection visibility must preserve the smooth shading normal."
-		);
+		if face_normals == 0 {
+			assert!(
+				shading[0] > 0.99,
+				"Reflection visibility must preserve the smooth shading normal."
+			);
+		} else {
+			assert_eq!(shading, [0.0, 0.0, -1.0], "flags {flags}, corners {indices:?}");
+		}
 	}
 }
 

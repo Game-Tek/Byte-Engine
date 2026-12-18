@@ -152,7 +152,7 @@ By default every image gets a full mip chain, whatever its source format, and it
 An image with a coverage cutoff, every opacity map by default, scales the opacity channel of each smaller level so the level keeps the authored size's [coverage](/docs/reference/assets#coverage) at that cutoff. Without it, averaging thins one-texel cut-outs such as grass blades below the cutoff, and an alpha-tested material loses them a few meters away. The pass runs after the whole chain is filtered and before it's encoded, so each level scales its own averaged values and never compounds the scale of the level before it; keep that order. Because the GPU compresses BC7 levels as soon as it filters them, a block-compressed chain with a cutoff filters and compresses on the CPU, and an uncompressed one scales the GPU's filtered levels. The `opacity_maps_keep_their_coverage_in_every_level` and `compressed_opacity_maps_keep_their_coverage_in_every_level` tests guard both paths.
 A glTF metallic-roughness texture that every material in the file reads only through its green and blue channels is stored as a two-channel `RG8` image, or `RG16` from a sixteen-bit source, holding roughness in red and metallic in green. The generated materials read those channels, so the image samples the same values it did with all four channels. An image that a material also reads through another channel, such as an occlusion-roughness-metallic texture, keeps all its channels. This layout is part of the image fragment's contract: a hand-written material that samples `model.gltf#images/<index>` for metallic and roughness must read red and green.
 Mesh processing normalizes vertex layout, packs streams, creates meshlets, records bounding boxes, associates primitives with material variants, and preserves primitive skin bindings.
-Mesh processing also builds detail levels. It simplifies each primitive into coarser versions, each with about half the triangles of the one before, until a level stops getting smaller, fits in about two meshlets, or reaches the level limit. Every level uses the primitive's own vertices and is stored as extra meshlets after the full-detail ones, so levels add vertex indices, triangles, and meshlets but no vertices. Each level records an error: the estimated largest distance, in model units, between it and full detail. The renderer draws the coarsest level whose error covers at most a pixel. Skinned primitives keep full detail only.
+Mesh processing also builds detail levels. It simplifies each primitive into coarser versions, each with about half the triangles of the one before, until a level stops getting smaller, fits in about two meshlets, or reaches the level limit. Every level uses the primitive's own vertices and is stored as meshlets of its own, so levels add vertex indices, triangles, and meshlets but no vertices. Each level records an error: the estimated largest distance, in model units, between it and full detail. The renderer draws the coarsest level whose error covers at most a pixel. Skinned primitives keep full detail only.
 
 #### Preserved area
 
@@ -164,7 +164,20 @@ Edge collapses pull the borders of small, open pieces inward, so each leaf card 
 - A level's error adds the farthest any vertex moved, so the renderer never draws a scaled level where the change would show more than its error allows.
 - The scale never shrinks a piece and is clamped at 1.5, so a piece the simplifier reduced to a sliver doesn't balloon.
 
-In the renderer, a level with its own positions gets its own vertex run, a copy of the shared run's attributes with the level's positions, and its level record points at that run. The finest held level overwrites the shared run's positions instead of copying it. Shaders don't change. The `preserved_area_restores_each_piece_area_at_every_coarser_level` bake test and the visibility preparation tests guard this.
+In the renderer, a level with its own positions gets its own vertex run, a copy of the shared run's attributes with the level's positions, and its level record points at that run. The finest held level overwrites the shared run's positions instead of copying it, unless a coarser held level, such as an authored one, draws them as they are. Shaders don't change. The `preserved_area_restores_each_piece_area_at_every_coarser_level` bake test and the visibility preparation tests guard this.
+
+#### Stored precision
+
+Meshes are most of what a large world takes on disk, so their streams are stored for size, as the [store](/docs/reference/resource-store#resource-classes) defines, and decoded while they load. `resources/geometry/streams.rs` holds each element's encoding and its decoding side by side: the baker and every reader use it, so change both there. `processors/mesh/precision.rs` holds the [`precision`](/docs/reference/assets#precision) settings and picks the position step.
+
+Positions are rounded when the mesh finishes, not while primitives are packed, because the step depends on the extent of the whole mesh. Bounds are measured after that, around the positions that are drawn. Keep these rules true when you change it:
+
+- Every primitive and level of a mesh shares one step, counted from the model's origin. A step or an origin for each primitive, or for each meshlet, would open cracks where they meet.
+- The step is a power of two, so decoding multiplies without rounding, and meshes with the same step agree on every position they share.
+- A meshlet's sphere is measured from its center as readers decode it, and rounded up. It holds every vertex the meshlet draws.
+- Vertices are numbered by first use in their level's meshlets. `VertexIndices` then hold mostly zeros and small distances, which compress to a fraction of the indices. Reordering vertices or meshlets after that undoes it.
+
+The tests in `processors/mesh.rs` guard that positions lie within half a step of the authored ones, that spheres hold what their meshlets draw at every level, and that full normals are stored as authored.
 
 ### One processor per resource type
 
@@ -184,6 +197,7 @@ When a step should apply to more images, add it to the processor, not to the han
 The image processor tests cover format, packing, mip, and compression decisions against `ImageSource` inputs. Handler tests cover decoding and the semantic, gamma, and settings each format chooses.
 
 When you write a mesh importer, pass a `MeshLodSettings` to `MeshProcessorSession::new`; `MeshLodSettings::default()` gives the defaults listed under [detail levels](/docs/reference/assets#detail-levels).
+Return `None` from a `MeshPrimitiveSource` method when the source lacks that property, and never make a value up. Invented normals and texture coordinates take room in every store, and normals for each face also split the vertices that faces share: they took the meshes of one large OpenUSD scene from 3.6 to 17 million vertices. The renderer [fills in what a mesh lacks](/docs/develop/rendering/loading#how-missing-vertex-properties-are-filled-in). Compute normals only from something the source states, such as the smoothing groups of an FBX file.
 Have each `MeshPrimitiveSource` return a material slot, an index into a material list you resolve separately. Geometry doesn't depend on material contents, so you can process primitives while their materials and textures bake, as the glTF and FBX handlers do. Pass the resolved materials, in slot order, to the session's finish call.
 Material and standalone shader processing compile BESL to platform-native shader artifacts and store reflected interface metadata such as descriptor names, slots, access, and workgroup size.
 

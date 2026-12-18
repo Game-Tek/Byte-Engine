@@ -16,7 +16,9 @@ use crate::{
 		},
 		manager::AssetManager,
 	},
-	r#async, resource,
+	r#async,
+	processing::processors::mesh::MeshPrecision,
+	resource,
 	resource::{reader::read_target::ReadTargetsMut, resource_manager::ResourceManager},
 	resources::geometry::{level::Level, mesh::Mesh},
 };
@@ -103,11 +105,11 @@ async fn mesh(resources: &ResourceManager, id: &str) -> Mesh {
 		.into_resource()
 }
 
-/// Returns how many triangles `mesh` has at full detail, from the size of its plain triangle lists.
+/// Returns how many triangles `mesh` has at full detail, at three stored corners each.
 fn triangles(mesh: &Mesh) -> usize {
 	use crate::types::{IndexStreamTypes, Streams};
-	mesh.stream(Streams::Indices(IndexStreamTypes::FlatTriangles), 0)
-		.map_or(0, |stream| stream.size / 6)
+	mesh.stream(Streams::Indices(IndexStreamTypes::MeshletTriangles), 0)
+		.map_or(0, |stream| stream.size / 3)
 }
 
 /// Returns a Y-up stage in meters that places the box at each position with each scale.
@@ -396,6 +398,7 @@ fn settings_default_from_the_cell_size() {
 			distance: 512.0,
 			error: 0.512,
 			triangles: 50_000,
+			precision: MeshPrecision::default(),
 		}
 	);
 	assert_eq!(CellSettings::read(Some(&json!({ "lods": {} }))), Ok(None));

@@ -3,6 +3,7 @@ mod coverage;
 mod lightmap_uvs;
 mod lod;
 mod packing;
+mod precision;
 mod proxy;
 mod repeat;
 mod source;
@@ -12,8 +13,8 @@ mod validation;
 pub use clusters::{cluster_placements, copies_that_fit};
 pub use lightmap_uvs::{LightmapUvSettings, LightmapUvSource, inset_lightmap_uv, place_lightmap_charts};
 pub use lod::MeshLodSettings;
-pub(crate) use packing::MESHLET_STREAM_STRIDE;
 pub use packing::{MeshPrimitiveProcessingError, MeshProcessorSession, ProcessedMesh};
+pub use precision::{MeshPrecision, NormalPrecision};
 pub use proxy::{ProxyGeometry, level_within};
 pub use repeat::{BakedPrimitive, Placement, ClusterPrimitive};
 pub use source::{AuthoredLevel, MeshPrimitiveSource, VertexSkin};
@@ -25,29 +26,34 @@ const MESHLET_MAX_TRIANGLES: usize = 124;
 /// The `MeshSettings` struct gathers what an asset chooses about how mesh processing bakes its primitives.
 ///
 /// Pass it to [`MeshProcessorSession::new`]. The default suits most meshes and leaves lightmap UVs out; an asset
-/// overrides it through the `lods` and `lightmap_uvs` keys of its BEAD file.
+/// overrides it through the `lods`, `lightmap_uvs`, and `precision` keys of its BEAD file.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MeshSettings {
 	/// How many coarser detail levels each primitive gets.
 	pub lods: MeshLodSettings,
 	/// The lightmap UVs each unskinned primitive gets, or `None` to leave the `Vertex.LightmapUV` stream out.
 	pub lightmap_uvs: Option<LightmapUvSettings>,
+	/// How finely positions and normals are stored.
+	pub precision: MeshPrecision,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use std::convert::Infallible;
 
 	use super::{
-		AuthoredLevel, LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshPrimitiveProcessingError, MeshPrimitiveSource,
-		MeshProcessingError, MeshProcessorSession, MeshSettings, ProcessedMesh, VertexSkin, packing::MESHLET_STREAM_STRIDE,
+		AuthoredLevel, LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshPrecision, MeshPrimitiveProcessingError,
+		MeshPrimitiveSource, MeshProcessingError, MeshProcessorSession, MeshSettings, NormalPrecision, ProcessedMesh,
+		VertexSkin,
 	};
 	use crate::{
 		ReferenceModel,
 		resources::{
 			ModelSpace,
 			shading::material::VariantModel,
+			geometry::mesh::Mesh,
 			geometry::skeleton::{LocalTransform, SkeletonModel, SkeletonNode, SkinBinding, SkinJoint, SkinPaletteEntry},
+			geometry::streams::{MeshletRecord, decode_normal, decode_position, visit_triangles},
 		},
 		types::{AlphaMode, IndexStreamTypes, Streams, VertexComponent, VertexSemantics},
 	};
@@ -135,13 +141,13 @@ mod tests {
 				"a 2,048-triangle surface should get at least one coarser level"
 			);
 
-			// Each meshlet record starts with its vertex count and its triangle count.
 			let triangles = (0..lods.len() as u8)
 				.map(|level| {
 					let records = stream_bytes(&processed, Streams::Meshlets, level);
-					let records = records.as_chunks::<MESHLET_STREAM_STRIDE>().0;
+					let records = records.as_chunks().0;
 					assert_eq!(records.len(), lods[level as usize].meshlet_count as usize);
-					records.iter().map(|record| record[1] as usize).sum::<usize>()
+					let triangle_count = |record| MeshletRecord::from_bytes(record).triangle_count as usize;
+					records.iter().map(triangle_count).sum::<usize>()
 				})
 				.collect::<Vec<_>>();
 			assert_eq!((triangles[0], lods[0].error), (index_count / 3, 0.0));
@@ -155,29 +161,15 @@ mod tests {
 			assert!(lods.last().unwrap().vertex_count < lods[0].vertex_count);
 			for (level, lod) in lods.iter().enumerate() {
 				let level = level as u8;
-				let vertex_indices = stream_bytes(&processed, Streams::Indices(IndexStreamTypes::VertexIndices), level);
-				assert!(
-					vertex_indices
-						.as_chunks::<2>()
-						.0
-						.iter()
-						.all(|index| u32::from(u16::from_le_bytes(*index)) < lod.vertex_count)
-				);
-				assert_eq!(
-					stream_bytes(&processed, Streams::Indices(IndexStreamTypes::MeshletTriangles), level).len(),
-					triangles[level as usize] * 3
-				);
+				let level_triangles = level_triangles(&processed, level);
+				assert_eq!(level_triangles.len(), triangles[level as usize]);
+				assert!(level_triangles.as_flattened().iter().all(|&vertex| vertex < lod.vertex_count));
 				let added = lod.vertex_count - lods.get(level as usize + 1).map_or(0, |coarser| coarser.vertex_count);
 				assert_eq!(
 					stream_bytes(&processed, Streams::Vertices(VertexSemantics::Position), level).len(),
 					added as usize * 12
 				);
 			}
-			// The plain triangle list holds full detail, at level 0, for renderers that draw without meshlets.
-			assert_eq!(
-				stream_bytes(&processed, Streams::Indices(IndexStreamTypes::FlatTriangles), 0).len(),
-				index_count * size_of::<u16>()
-			);
 		}
 	}
 
@@ -268,26 +260,7 @@ mod tests {
 	fn assert_coarser_levels_keep_disc_areas(processed: &ProcessedMesh, kept_level: usize) {
 		let lods = &processed.mesh.primitives[0].lods;
 
-		// The shared positions, coarsest level's first, as every level indexes them.
-		let shared: Vec<[f32; 3]> = (0..lods.len() as u8)
-			.rev()
-			.flat_map(|level| {
-				let positions = processed
-					.mesh
-					.streams
-					.iter()
-					.find(|stream| stream.stream_type == Streams::Vertices(VertexSemantics::Position) && stream.level == level)
-					.map_or(&[][..], |stream| {
-						&processed.buffer[stream.offset..stream.offset + stream.size]
-					});
-				positions
-					.as_chunks::<12>()
-					.0
-					.iter()
-					.map(|bytes| bytemuck::pod_read_unaligned(bytes))
-					.collect::<Vec<_>>()
-			})
-			.collect();
+		let shared = positions(processed);
 		let full = disc_areas(&shared, &level_triangles(processed, kept_level as u8));
 		let mut shrank = false;
 
@@ -297,7 +270,7 @@ mod tests {
 				.as_chunks::<12>()
 				.0
 				.iter()
-				.map(|bytes| bytemuck::pod_read_unaligned(bytes))
+				.map(|stored| decode_position(stored, processed.mesh.position_step))
 				.collect();
 			assert_eq!(own.len(), lod.vertex_count as usize);
 			let triangles = level_triangles(processed, level);
@@ -371,22 +344,69 @@ mod tests {
 		assert!(!level_positions(Some(false), masked_material()));
 	}
 
+	/// Returns a mesh of one rippled grid with normals and several detail levels, as a reader loads it, its payload, and how
+	/// many triangles its full detail has.
+	pub(crate) fn detailed_mesh() -> (Mesh, Box<[u8]>, usize) {
+		baked_grid(TestPrimitive::wavy_grid(32).with_normals())
+	}
+
+	/// Returns a mesh as [`detailed_mesh`] does, of a larger grid that has positions alone.
+	pub(crate) fn mesh_without_normals() -> (Mesh, Box<[u8]>, usize) {
+		baked_grid(TestPrimitive::wavy_grid(128))
+	}
+
+	/// Bakes `grid` and returns the mesh, its payload, and how many triangles the grid has.
+	fn baked_grid(grid: TestPrimitive) -> (Mesh, Box<[u8]>, usize) {
+		let layout = [VertexSemantics::Position, VertexSemantics::Normal]
+			.map(VertexComponent::canonical)
+			.to_vec();
+		let triangles = grid.indices.len() / 3;
+		let processed = process(layout, &[grid], None, Vec::new()).unwrap();
+		assert!(
+			processed.mesh.primitives[0].lods.len() > 1,
+			"the grid should get coarser levels"
+		);
+		let model = processed.mesh;
+		let mesh = Mesh {
+			skeleton: None,
+			skins: model.skins,
+			vertex_components: model.vertex_components,
+			position_step: model.position_step,
+			streams: model.streams,
+			materials: model.materials,
+			primitives: model.primitives,
+		};
+		(mesh, processed.buffer, triangles)
+	}
+
 	/// Returns the triangles of one level of a mesh processed from a single primitive, as indices of its vertices.
 	fn level_triangles(processed: &ProcessedMesh, level: u8) -> Vec<[u32; 3]> {
-		let records = stream_bytes(processed, Streams::Meshlets, level);
-		let vertex_indices = stream_bytes(processed, Streams::Indices(IndexStreamTypes::VertexIndices), level);
-		let corners = stream_bytes(processed, Streams::Indices(IndexStreamTypes::MeshletTriangles), level);
-		let (mut vertex, mut corner, mut triangles) = (0, 0, Vec::new());
-		// Each meshlet record starts with its vertex count and its triangle count.
-		for record in records.as_chunks::<MESHLET_STREAM_STRIDE>().0 {
-			let meshlet_vertices = &vertex_indices.as_chunks::<2>().0[vertex..][..record[0] as usize];
-			for triangle in corners[corner..][..record[1] as usize * 3].as_chunks::<3>().0 {
-				triangles.push(triangle.map(|corner| u32::from(u16::from_le_bytes(meshlet_vertices[corner as usize]))));
-			}
-			vertex += record[0] as usize;
-			corner += record[1] as usize * 3;
-		}
+		let mut triangles = Vec::new();
+		visit_triangles(
+			stream_bytes(processed, Streams::Meshlets, level),
+			stream_bytes(processed, Streams::Indices(IndexStreamTypes::VertexIndices), level),
+			stream_bytes(processed, Streams::Indices(IndexStreamTypes::MeshletTriangles), level),
+			processed.mesh.primitives[0].coarser_vertex_count(level as usize),
+			|triangle| triangles.push(triangle.map(u32::from)),
+		)
+		.expect("a processed mesh's streams should agree");
 		triangles
+	}
+
+	/// Returns the positions of a mesh processed from a single primitive, in the order its triangles name them: each
+	/// level's after those of the coarser ones.
+	fn positions(processed: &ProcessedMesh) -> Vec<[f32; 3]> {
+		let stream_type = Streams::Vertices(VertexSemantics::Position);
+		let levels = 0..processed.mesh.primitives[0].lods.len() as u8;
+		levels
+			.rev()
+			.filter(|&level| {
+				let mut streams = processed.mesh.streams.iter();
+				streams.any(|stream| stream.stream_type == stream_type && stream.level == level)
+			})
+			.flat_map(|level| stream_bytes(processed, stream_type, level).as_chunks().0)
+			.map(|stored| decode_position(stored, processed.mesh.position_step))
+			.collect()
 	}
 
 	/// The distance between the centers of neighboring discs of [`TestPrimitive::discs`].
@@ -492,13 +512,10 @@ mod tests {
 		let primitives = &processed.mesh.primitives;
 		assert_eq!(primitives.len(), 2);
 		assert!(primitives.iter().all(|primitive| primitive.vertex_count as usize <= 1 << 16));
-		// Each meshlet record starts with its vertex count and its triangle count.
-		let records = stream_bytes(&processed, Streams::Meshlets, 0);
+		let records = stream_bytes(&processed, Streams::Meshlets, 0).as_chunks().0;
 		let packed: usize = records
-			.as_chunks::<MESHLET_STREAM_STRIDE>()
-			.0
 			.iter()
-			.map(|record| record[1] as usize)
+			.map(|record| MeshletRecord::from_bytes(record).triangle_count as usize)
 			.sum();
 		assert_eq!(packed, triangles);
 	}
@@ -643,10 +660,7 @@ mod tests {
 		let primitive = &processed.mesh.primitives[0];
 
 		assert!(primitive.lods.len() > 1, "lightmap UVs keep coarser levels");
-		assert_eq!(
-			stream_bytes(&processed, Streams::Indices(IndexStreamTypes::FlatTriangles), 0).len(),
-			triangles * 3 * size_of::<u16>()
-		);
+		assert_eq!(level_triangles(&processed, 0).len(), triangles);
 		let floats = |bytes: &[u8]| {
 			bytes
 				.as_chunks::<4>()
@@ -656,7 +670,12 @@ mod tests {
 				.collect::<Vec<_>>()
 		};
 		for level in 0..primitive.lods.len() as u8 {
-			let positions = floats(stream_bytes(&processed, Streams::Vertices(VertexSemantics::Position), level));
+			let positions = stream_bytes(&processed, Streams::Vertices(VertexSemantics::Position), level);
+			let positions = positions
+				.as_chunks()
+				.0
+				.iter()
+				.map(|stored| decode_position(stored, processed.mesh.position_step));
 			let uvs = floats(stream_bytes(&processed, Streams::Vertices(VertexSemantics::UV), level));
 			let lightmap_uvs = floats(stream_bytes(
 				&processed,
@@ -665,12 +684,16 @@ mod tests {
 			));
 			assert_eq!(
 				lightmap_uvs.len() / 2,
-				positions.len() / 3,
+				positions.len(),
 				"level {level} has a lightmap UV per vertex"
 			);
 			assert!(lightmap_uvs.iter().all(|value| (0.0..=1.0).contains(value)));
-			for (position, uv) in positions.as_chunks::<3>().0.iter().zip(uvs.as_chunks::<2>().0) {
-				assert_eq!([position[0], position[1]], *uv, "a split vertex keeps its authored UV");
+			let step = processed.mesh.position_step;
+			for (position, uv) in positions.zip(uvs.as_chunks::<2>().0) {
+				assert!(
+					(0..2).all(|axis| (position[axis] - uv[axis]).abs() <= step),
+					"a split vertex at {position:?} keeps its authored UV, not {uv:?}"
+				);
 			}
 		}
 	}
@@ -739,6 +762,149 @@ mod tests {
 		let lightmap_uvs = floats(&repeated, VertexSemantics::LightmapUV, 0);
 		assert!(lightmap_uvs.iter().all(|value| (0.0..=1.0).contains(value)));
 		assert_ne!(lightmap_uvs, floats(&repeated, VertexSemantics::UV, 0));
+	}
+
+	#[test]
+	fn positions_round_to_the_meshes_step_and_stay_whole_across_primitives() {
+		// Two grids that share an edge at coordinates no step holds exactly.
+		let mut left = TestPrimitive::wavy_grid(8);
+		for position in &mut left.positions {
+			*position = position.map(|coordinate| coordinate * 1.37 + 0.123);
+		}
+		let mut right = TestPrimitive::wavy_grid(8);
+		right.positions = left.positions.iter().map(|&[x, y, z]| [x, y, z + 0.7]).collect();
+		let authored = [left.positions.clone(), right.positions.clone()];
+		let layout = vec![VertexComponent::canonical(VertexSemantics::Position)];
+		let processed = process(layout, &[left, right], None, Vec::new()).unwrap();
+
+		let step = processed.mesh.position_step;
+		assert_eq!(step.log2().fract(), 0.0, "a step of {step} isn't a power of two");
+		let stored = stream_bytes(&processed, Streams::Vertices(VertexSemantics::Position), 0)
+			.as_chunks()
+			.0;
+		for (primitive, authored) in processed.mesh.primitives.iter().zip(&authored) {
+			let range = primitive.stream(Streams::Vertices(VertexSemantics::Position), 0).unwrap();
+			let stored = &stored[range.offset / 12..][..range.size / 12];
+			for position in stored.iter().map(|stored| decode_position(stored, step)) {
+				let nearest = authored.iter().any(|authored| {
+					(0..3).all(|axis| f64::from(authored[axis] - position[axis]).abs() <= f64::from(step) * 0.5001)
+				});
+				assert!(nearest, "{position:?} isn't within half a step of an authored position");
+				let sphere = primitive.bounding_sphere;
+				let distance = (0..3).map(|axis| (position[axis] - sphere[axis]).powi(2)).sum::<f32>().sqrt();
+				assert!(distance <= sphere[3] + 1e-6, "{position:?} leaves its primitive's sphere");
+				let bounds = primitive.bounding_box;
+				assert!(
+					(0..3).all(|axis| {
+						(bounds.min().to_array()[axis]..=bounds.max().to_array()[axis]).contains(&position[axis])
+					})
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn every_meshlets_sphere_contains_what_it_draws_at_every_level() {
+		// Discs preserve area, so their coarser levels draw positions of their own.
+		for preserve_area in [false, true] {
+			let settings = MeshSettings {
+				lods: MeshLodSettings {
+					preserve_area: Some(preserve_area),
+					..MeshLodSettings::default()
+				},
+				..MeshSettings::default()
+			};
+			let layout = vec![VertexComponent::canonical(VertexSemantics::Position)];
+			let processed = process_with(layout, &[TestPrimitive::discs(10, 32)], None, Vec::new(), settings).unwrap();
+			let shared = positions(&processed);
+			for (level, lod) in processed.mesh.primitives[0].lods.iter().enumerate() {
+				let drawn = if preserve_area && level > 0 {
+					let own = stream_bytes(&processed, Streams::LevelPositions, level as u8).as_chunks().0;
+					own.iter()
+						.map(|stored| decode_position(stored, processed.mesh.position_step))
+						.collect()
+				} else {
+					shared[..lod.vertex_count as usize].to_vec()
+				};
+				let corner = |pick: fn(f32, f32) -> f32| {
+					let mut positions = drawn.iter().copied();
+					let first = positions.next().unwrap();
+					positions.fold(first, |corner, position| {
+						std::array::from_fn(|axis| pick(corner[axis], position[axis]))
+					})
+				};
+				let (low, high) = (corner(f32::min), corner(f32::max));
+				let mut triangles = level_triangles(&processed, level as u8).into_iter();
+				for record in stream_bytes(&processed, Streams::Meshlets, level as u8).as_chunks().0 {
+					let record = MeshletRecord::from_bytes(record);
+					let [x, y, z, radius] = record.sphere(low, high);
+					for vertex in triangles.by_ref().take(record.triangle_count as usize).flatten() {
+						let [vx, vy, vz] = drawn[vertex as usize];
+						let distance = ((vx - x).powi(2) + (vy - y).powi(2) + (vz - z).powi(2)).sqrt();
+						assert!(
+							distance <= radius * 1.000_001,
+							"vertex {vertex} of level {level} leaves its meshlet's sphere"
+						);
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn full_normals_are_stored_as_authored_and_octahedral_ones_point_the_same_way() {
+		let layout = || {
+			[VertexSemantics::Position, VertexSemantics::Normal]
+				.map(VertexComponent::canonical)
+				.to_vec()
+		};
+		let grid = || {
+			let mut grid = TestPrimitive::wavy_grid(4).with_normals();
+			for (index, normal) in grid.normals.as_mut().unwrap().iter_mut().enumerate() {
+				let (sin, cos) = (index as f32).sin_cos();
+				*normal = [sin * 0.6, cos * 0.6, -0.8];
+			}
+			grid
+		};
+		let normals = |precision| {
+			let settings = MeshSettings {
+				precision: MeshPrecision {
+					normals: precision,
+					..MeshPrecision::default()
+				},
+				..MeshSettings::default()
+			};
+			let processed = process_with(layout(), &[grid()], None, Vec::new(), settings).unwrap();
+			let stream_type = Streams::Vertices(VertexSemantics::Normal);
+			let stride = processed
+				.mesh
+				.streams
+				.iter()
+				.find(|stream| stream.stream_type == stream_type)
+				.unwrap()
+				.stride;
+			let component = processed
+				.mesh
+				.vertex_components
+				.iter()
+				.find(|component| component.semantic == VertexSemantics::Normal);
+			assert_eq!(component.unwrap().size(), Some(stride));
+			let stored = stream_bytes(&processed, stream_type, 0).chunks_exact(stride);
+			stored.map(decode_normal).collect::<Vec<_>>()
+		};
+		let (full, octahedral) = (normals(NormalPrecision::Full), normals(NormalPrecision::Octahedral));
+
+		let mut authored = grid().normals.unwrap();
+		let mut sorted = full.clone();
+		authored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+		sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+		assert_eq!(sorted, authored);
+		for (full, octahedral) in full.iter().zip(&octahedral) {
+			assert!(
+				(0..3).all(|axis| (full[axis] - octahedral[axis]).abs() < 1e-4),
+				"{octahedral:?} isn't {full:?}"
+			);
+		}
 	}
 
 	#[test]

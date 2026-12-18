@@ -859,7 +859,7 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	let (source_base, destination_base) = (1u32, 10u32);
 	let (source, destination) = (source_base + local, destination_base + local);
 	let rest = [1.0, 2.0, 0.0];
-	let normal = super::super::super::super::geometry::encode_octahedral_unit_vector((0.0, 0.0, 1.0));
+	let normal = resource_management::resources::geometry::streams::encode_octahedral_normal([0.0, 0.0, 1.0]);
 	let mut positions = executable.array_buffer("vertex_positions", VERTICES);
 	positions.write(source as usize, Value::Vec3F(rest)).unwrap();
 	// The position the last frame moved the vertex to, which the previous stream keeps.

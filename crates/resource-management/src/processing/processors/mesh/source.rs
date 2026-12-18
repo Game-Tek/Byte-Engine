@@ -26,6 +26,10 @@ pub struct AuthoredLevel {
 /// Implement each method with a concrete iterator over source-format data. The returned iterators are statically dispatched and
 /// may normalize values while they are read. After creating a source, pass a shared reference to
 /// [`MeshProcessorSession::push_primitive`](super::MeshProcessorSession::push_primitive).
+///
+/// Only indices and positions are required. Leave every other property the source format doesn't hold at its default,
+/// `None`, instead of making values up: the mesh then stores nothing for it, and each reader
+/// [fills it in](/docs/reference/assets#vertex-properties).
 pub trait MeshPrimitiveSource {
 	type Error;
 

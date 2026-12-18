@@ -55,6 +55,20 @@ material_forward_prefix: fn () -> void {
 	let N: vec3f = normalize(pipeline_input.normal);
 	let camera_position: vec3f = scene.views.views[push_constant.camera_view].inverse_view * vec4f(0.0, 0.0, 0.0, 1.0);
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
+	// Reflection visibility and ray offsets follow the triangle plane, pointed toward the camera.
+	let geometric_normal: vec3f = normalize(cross(position_derivative_x, position_derivative_y));
+	when dot(geometric_normal, V) < 0.0 {
+		true => {
+			geometric_normal = geometric_normal * (0.0 - 1.0);
+		}
+		false => {}
+	}
+	when scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK].face_normals != 0 {
+		true => {
+			N = geometric_normal;
+		}
+		false => {}
+	}
 	// Only double-sided materials rasterize back faces, so only they need the check. The derivatives lie in the
 	// triangle's plane, which is all `facing_normal` needs of its two vectors.
 	when (mesh_instance.level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0 {
@@ -65,14 +79,6 @@ material_forward_prefix: fn () -> void {
 	}
 	let V_material: vec3f16 = vec3f16(V);
 	let base_normal: vec3f16 = vec3f16(N);
-	// Reflection visibility and ray offsets follow the triangle plane, pointed toward the camera.
-	let geometric_normal: vec3f = normalize(cross(position_derivative_x, position_derivative_y));
-	when dot(geometric_normal, V) < 0.0 {
-		true => {
-			geometric_normal = geometric_normal * (0.0 - 1.0);
-		}
-		false => {}
-	}
 }
 "#;
 

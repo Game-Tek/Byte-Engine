@@ -395,7 +395,7 @@ impl ResourceReader for StoredResourceReader {
 		crate::r#async::future(async move {
 			match self.encoding {
 				ResourcePayloadEncoding::Raw => self.read_uncompressed(stream_descriptions, read_target),
-				ResourcePayloadEncoding::CpuLz4 => self.read_compressed(stream_descriptions, read_target),
+				ResourcePayloadEncoding::Cpu => self.read_compressed(stream_descriptions, read_target),
 				ResourcePayloadEncoding::MetalIoLz4 | ResourcePayloadEncoding::DirectStorageGDeflate => {
 					log::error!(
 						"GPU-encoded resource data cannot be read through a CPU target. The most likely cause is that a native GPU payload reached a CPU-only consumer."
@@ -412,7 +412,7 @@ impl ResourceReader for StoredResourceReader {
 				ResourcePayloadEncoding::Raw
 				| ResourcePayloadEncoding::MetalIoLz4
 				| ResourcePayloadEncoding::DirectStorageGDeflate => Ok(self.backing),
-				ResourcePayloadEncoding::CpuLz4 => {
+				ResourcePayloadEncoding::Cpu => {
 					let decoded = match self.backing.try_as_slice() {
 						Some(compressed) => decode_owned(compressed, self.decoded_size),
 						None => return Err(self as Box<dyn ResourceReader>),
@@ -562,7 +562,7 @@ mod tests {
 		fs::remove_file(path).unwrap();
 	}
 
-	/// Stores `decoded` as a CPU LZ4 payload laid out for `descriptions` and returns a reader over it.
+	/// Stores `decoded` as a CPU payload laid out for `descriptions` and returns a reader over it.
 	fn compressed_reader(decoded: &[u8], descriptions: &[StreamDescription]) -> StoredResourceReader {
 		let compressed = compression::prepare(
 			decoded,
@@ -572,7 +572,7 @@ mod tests {
 		.expect("repeated bytes should pass the compression heuristic");
 		StoredResourceReader::new(
 			ResourceReaderBacking::Buffer(compressed.bytes.into_boxed_slice()),
-			ResourcePayloadEncoding::CpuLz4,
+			ResourcePayloadEncoding::Cpu,
 			decoded.len(),
 		)
 	}

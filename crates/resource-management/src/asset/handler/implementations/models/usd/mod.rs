@@ -161,15 +161,11 @@ async fn bake_mesh(context: BakeContext<'_>, id: ResourceId<'_>, path: &str) -> 
 		let path = openusd::sdf::Path::new(path).map_err(|error| fail(format!("'{path}' isn't a prim path: {error}")))?;
 		let (spec, axes) = mesh::read_mesh_spec(&layer, &path).map_err(fail)?;
 		let color = spec.display_color.map_or(DEFAULT_DISPLAY_COLOR, linear_to_srgb8);
-		(mesh::flat_triangles(&spec, &axes).map_err(fail)?, color)
+		(mesh::triangulate(&spec, &axes).map_err(fail)?, color)
 	};
 
 	let settings = mesh_settings(spec.as_ref(), false).map_err(fail)?;
-	let layout = vec![
-		VertexComponent::canonical(VertexSemantics::Position),
-		VertexComponent::canonical(VertexSemantics::Normal),
-		VertexComponent::canonical(VertexSemantics::UV),
-	];
+	let layout = vec![VertexComponent::canonical(VertexSemantics::Position)];
 	let mut session = MeshProcessorSession::new(layout, None, Vec::new(), settings);
 	session.push_primitive(&triangles).map_err(|error| match error {
 		MeshPrimitiveProcessingError::Processing(error) => fail(error.to_string()),

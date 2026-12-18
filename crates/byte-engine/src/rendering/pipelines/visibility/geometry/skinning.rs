@@ -316,7 +316,7 @@ mod tests {
 
 	/// The resident encoding of `normal`, as the loader writes it.
 	fn encoded(normal: [f32; 3]) -> [u16; 2] {
-		super::super::super::geometry::encode_octahedral_unit_vector((normal[0], normal[1], normal[2]))
+		resource_management::resources::geometry::streams::encode_octahedral_normal(normal)
 	}
 
 	#[test]

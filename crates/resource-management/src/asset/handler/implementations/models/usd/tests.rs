@@ -232,7 +232,7 @@ async fn placements_convert_z_up_inches_to_y_up_meters() {
 }
 
 #[r#async::test]
-async fn a_referenced_mesh_bakes_once_with_flat_faces_in_engine_units() {
+async fn a_referenced_mesh_bakes_once_in_engine_units_and_its_faces_share_vertices() {
 	let manager = asset_manager(&LAYERS);
 	manager
 		.bake("props/crate.usda#mesh/crate")
@@ -247,8 +247,8 @@ async fn a_referenced_mesh_bakes_once_with_flat_faces_in_engine_units() {
 
 	assert_eq!(mesh.primitives.len(), 1);
 	let primitive = &mesh.primitives[0];
-	// Six quads, each with four vertices of its own normal.
-	assert_eq!(primitive.vertex_count, 24);
+	// The layer has no normals, so the six quads share the cube's corners.
+	assert_eq!(primitive.vertex_count, 8);
 	// The 100-inch cube spans 2.54 m on every axis.
 	let extent = primitive.bounding_box.max() - primitive.bounding_box.min();
 	assert!(

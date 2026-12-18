@@ -290,6 +290,23 @@ every model below it.
 | Coarser levels | The places the levels before them leave: simplified from the last authored level as [Detail levels](#detail-levels) specifies, each with that level's error added to its own. |
 | Baking | The level files are read as sources of the model and don't need to be baked themselves, so [excluded assets](#excluded-assets) can hold them. |
 
+## Vertex properties
+
+A primitive stores its positions and the properties its source gives it. Every
+other property is left out of the baked mesh, and each reader decides what a
+vertex without it has. The visibility renderer's rules are under
+[Vertex properties](/docs/reference/rendering/visibility#vertex-properties).
+
+| Property | Stored when |
+| --- | --- |
+| Positions | Always. A primitive without them fails the bake. |
+| Normals | The source has them. An FBX mesh without normals that marks an edge or a face as smooth also stores them, computed from that smoothing. |
+| Tangents, texture coordinates, colors | The source has them. |
+| Joints and weights | The primitive is skinned. |
+| Lightmap UVs | The model bakes with [lightmap UVs](#lightmap-uvs). |
+
+Primitives of one mesh can store different properties.
+
 ## Precision
 
 Baked meshes round positions and normals, which makes them smaller on disk. A
@@ -308,7 +325,7 @@ Every key is optional.
 | Grid | Coordinates are whole multiples of the step, counted from the model's origin. All the primitives and detail levels of a mesh share the step, so vertices at one position stay at one position. |
 | Rounding | Each coordinate moves to the nearest multiple, so by at most half the step. |
 | Between meshes | A position that two meshes share stays shared when their steps are the same, which holds for meshes of 32 meters or more at the default. Otherwise the two lie within half of each step of each other. |
-| Bounds | Boxes and spheres are measured after rounding. |
+| Bounds | Boxes are measured after rounding. Spheres grow by the farthest a vertex moved. |
 | Other attributes | Tangents, texture coordinates, colors, and weights are stored as authored. |
 | Generated meshes | [Cluster meshes](/docs/reference/assets/levels#merged-placements) take the settings of the mesh they merge, [proxies](/docs/reference/assets/levels#cells) those of their level, and [terrain](/docs/reference/assets/terrain) nodes the defaults. |
 
@@ -633,8 +650,8 @@ no CPU fallback.
 | Material sphere | A sphere of radius 1 seen orthographically along −Z, with +Y up, 120 pixels across and centered. Material variants show with their variables' values and materials with their parameters' own. A pixel's position and geometric normal are the sphere's at the point, its view direction is +Z, its texture coordinates are `u = atan2(n.x, n.z) / 2π + 0.5` and `v = acos(n.y) / π`, its tangent points along increasing `u`, its bitangent is `n × tangent`, its time is zero, and its screen position is its pixel center over 128. Images sample the level an image's own thumbnail shows. A graph that reads the scene behind the surface can't be shown, and fails the thumbnail. |
 | Material light | One directional light toward `normalize(−1, 1, 1)` delivering an irradiance of π, and an ambient light of `0.15 × occlusion × base color × (1 − metalness)`. The surface reflects it with a Lambertian diffuse lobe of `base color × (1 − metalness) / π` and a specular microfacet lobe with `α = roughness²`: the Trowbridge-Reitz (GGX) normal distribution (Walter et al. 2007), the height-correlated Smith visibility term (Heitz 2014), and Schlick's Fresnel approximation (Schlick 1994) with `F0 = mix(0.04, base color, metalness)`. Emission adds on top. Transmission, translucency, subsurface, and displacement don't show. Each channel `c` of the result shows as `c / (1 + c)`, sRGB encoded, mixed over the background by the surface's opacity. |
 | Mesh view | Orthographic, looking along `(cos p · sin y, sin p, cos p · cos y)` with `y = π + 0.6` and `p = −0.35`, the editor preview's view, with +Y up. The sphere around the mesh's [bounding box](https://docs.rs/byte-engine-resource-management/latest/resource_management/resources/geometry/mesh/struct.Mesh.html#method.bounding_box) spans 120 pixels, centered. Node transforms and skins aren't applied. |
-| Mesh drawing | Every primitive's full-detail triangles, from its `FlatTriangles` stream, nearest surface in front, both faces. A primitive without a `Vertex.Normal` stream fails the thumbnail. |
-| Mesh shading | Gray, unlit by materials: `0.8 × (0.5 × dot(n, l) + 0.5)²`, sRGB encoded, where `n` is the interpolated normal turned toward the viewer and `l` is `normalize(−1, 1, 1)` in view space, where x points right, y up, and z toward the viewer. |
+| Mesh drawing | Every primitive's full-detail triangles, nearest surface in front, both faces. |
+| Mesh shading | Gray, unlit by materials: `0.8 × (0.5 × dot(n, l) + 0.5)²`, sRGB encoded, where `n` is the interpolated normal, or the triangle's own in a primitive without normals, turned toward the viewer and `l` is `normalize(−1, 1, 1)` in view space, where x points right, y up, and z toward the viewer. |
 
 ## Sequences and setups
 
@@ -1055,7 +1072,7 @@ poses are specified in the [animation reference](/docs/reference/animation).
 
 An FBX asset ID that defaults to a mesh bakes every polygon-mesh instance into one `Mesh` resource.
 The importer normalizes axes and authored units, triangulates polygon faces, preserves material parts, transforms instance geometry, and emits position, normal, tangent-frame, color, UV, joint, and weight streams when the source provides them.
-Meshes without authored UVs receive a zero-filled UV stream because the visibility renderer requires that stream even for untextured materials.
+A mesh without normals gets normals only when the file marks edges or faces as smooth; see [Vertex properties](#vertex-properties).
 Polygon corners of one mesh whose position, normal, tangent, bitangent, UV, and color are exactly equal, and in a skinned mesh share a control point, become one vertex. Corners that differ in any of them, as along a UV or normal seam, stay separate vertices.
 
 An FBX model's sidecar binds its materials to variants as [Material bindings](#material-bindings) specifies.

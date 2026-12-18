@@ -1222,7 +1222,7 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 					ResourcePayloadEncoding::MetalIoLz4 | ResourcePayloadEncoding::DirectStorageGDeflate => {
 						output.persist_compressed_file(&destination, encoding, &resource)?
 					}
-					ResourcePayloadEncoding::Raw | ResourcePayloadEncoding::CpuLz4 => {
+					ResourcePayloadEncoding::Raw | ResourcePayloadEncoding::Cpu => {
 						output.persist_staged_file(&destination)?;
 						prepared_stored_size
 					}
@@ -1789,7 +1789,7 @@ fn parse_payload_name(name: &str) -> Option<(ResourceId, u64, ResourcePayloadEnc
 	}
 	let encoding = [
 		ResourcePayloadEncoding::Raw,
-		ResourcePayloadEncoding::CpuLz4,
+		ResourcePayloadEncoding::Cpu,
 		ResourcePayloadEncoding::MetalIoLz4,
 		ResourcePayloadEncoding::DirectStorageGDeflate,
 	]

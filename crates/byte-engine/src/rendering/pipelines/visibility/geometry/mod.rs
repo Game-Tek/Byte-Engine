@@ -37,10 +37,7 @@ use resource_management::resources::geometry::skeleton::SkinBinding;
 use smallvec::SmallVec;
 use utils::RangeAllocator;
 
-pub(crate) use self::prepare::{
-	GENERATED_MESH_MATERIAL, PreparedLevels, PreparedMesh, PreparedSurface, decode_octahedral_unit_vector,
-	encode_octahedral_unit_vector,
-};
+pub(crate) use self::prepare::{GENERATED_MESH_MATERIAL, PreparedLevels, PreparedMesh, PreparedSurface};
 use super::layout::{
 	MAX_ADDRESSABLE_LEVELS, MAX_INSTANCE_MESHLETS, NO_COARSER_LEVEL, RuntimeVertexLightmapUv, RuntimeVertexNormal,
 	RuntimeVertexUv, ShaderMeshletData, ShaderMeshletVertex, ShaderPrimitiveLod, VERTEX_LIGHTMAP_UV_BUFFER_STRIDE,

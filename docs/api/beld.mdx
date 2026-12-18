@@ -358,10 +358,11 @@ the decoded payload, never the stored compressed form. A payload stored with
 
 | Class | Stream | `element` | Each element in `data` |
 | --- | --- | --- | --- |
-| Mesh | `level[N].Vertex.Position`, `level[N].Vertex.Normal`, `level[N].Vertex.Tangent`, `level[N].Vertex.BiTangent`, `level[N].Vertex.UV`, `level[N].Vertex.Color`, `level[N].Vertex.Joints`, `level[N].Vertex.Weights` | The vertex component format, such as `vec3f` | An array of the format's component count. |
-| Mesh | `level[N].VertexIndices`, `level[0].FlatTriangles` | `u16` | An integer. |
+| Mesh | `level[N].Vertex.Position`, `level[N].Vertex.Normal`, `level[N].Vertex.Tangent`, `level[N].Vertex.BiTangent`, `level[N].Vertex.UV`, `level[N].Vertex.Color`, `level[N].Vertex.Joints`, `level[N].Vertex.Weights` | The vertex component format, such as `vec3i` | An array of the format's component count, as stored: a position's integers count position steps. |
+| Mesh | `level[N].VertexIndices` | `u16` | An integer, the stored [index distance](/docs/reference/resource-store#index-distances). |
 | Mesh | `level[N].MeshletTriangles` | `u8` | An integer. |
-| Mesh | `level[N].Meshlets` | `meshlet` | An object with `vertex_count`, `triangle_count`, `center`, `radius`, `cone_apex`, `cone_cutoff`, and `cone_axis`. |
+| Mesh | `level[N].LevelPositions` | `vec3i` | An array of three integers. |
+| Mesh | `level[N].Meshlets` | `meshlet` | An object with `vertex_count`, `triangle_count`, `center`, `radius`, `cone_axis`, and `cone_cutoff`. The center and the radius are shares of the level's box, as a [meshlet record](/docs/reference/resource-store#meshlet-records) holds them. |
 | Image | Every stream | The stream's texel format, such as `RGBA8` | An array of channel values. |
 | Audio | `payload` | `frame` | An array with one sample per channel. |
 | LUT | `payload` | `rgb` | An array of three numbers. |

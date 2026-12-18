@@ -277,12 +277,12 @@ measured from what the proxy is made from:
 | --- | --- |
 | Left out | Each placement whose box has a diagonal of at most `e / 4`. The placement with the longest diagonal always stays. |
 | Source | The rest contribute the coarsest [detail level](/docs/reference/assets#detail-levels) of each mesh primitive whose error, times the largest magnitude of the placement's `scale`, is at most `e / 2`, or full detail when none is. A primitive that only [takes over](/docs/reference/assets#authored-detail-levels) from others at a distance, such as a billboard, contributes nothing. |
-| Merge | Triangles with the same material become one primitive, with positions, normals, and tangents transformed. Mirrored placements keep their triangles facing out. |
+| Merge | Triangles with the same material and the same [vertex properties](/docs/reference/assets#vertex-properties) become one primitive, with positions, normals, and tangents transformed. Mirrored placements keep their triangles facing out. |
 | Simplify | Each primitive loses as many triangles as it can within an error of `e / 4`. Its separate pieces stay separate, and pieces smaller than the error go. |
 | Join | When the result still has more than `proxy.triangles` triangles, vertices of a primitive within about `e / 4` of each other become one, whichever pieces they belong to. |
 | Last geometry | When simplifying or joining would leave none of the proxy's triangles, the geometry stays as it was before that step. |
 | Budget | A result with more than `proxy.triangles` triangles is discarded and made again with `e` multiplied by √2. The proxy is the first result that fits. When none does before `e` exceeds the diagonal of the segment's `bounds`, it's the one with the fewest triangles. |
-| Normals | In each primitive that lost triangles, a corner's normal becomes the sum of the normals of the triangles that touch its position and face within 45° of its own triangle, each weighted by its area, normalized. |
+| Normals | In each primitive that has normals and lost triangles, a corner's normal becomes the sum of the normals of the triangles that touch its position and face within 45° of its own triangle, each weighted by its area, normalized. |
 
 | Rule | Behavior |
 | --- | --- |

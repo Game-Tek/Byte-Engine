@@ -55,7 +55,7 @@ impl MemoryStorageBackend {
 
 		match serialized.encoding() {
 			crate::resource::ResourcePayloadEncoding::Raw => Some(stored.clone()),
-			crate::resource::ResourcePayloadEncoding::CpuLz4 => {
+			crate::resource::ResourcePayloadEncoding::Cpu => {
 				let mut decoded = vec![0; serialized.size()].into_boxed_slice();
 				crate::resource::compression::decompress_into(stored, &mut decoded).ok()?;
 				Some(decoded)

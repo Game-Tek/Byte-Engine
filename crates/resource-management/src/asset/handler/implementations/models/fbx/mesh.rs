@@ -36,10 +36,7 @@ impl<'a> FbxMeshImportContext<'a> {
 			return Err(FbxImportError::NonInvertibleAnimatedMeshTransform);
 		}
 
-		let normal_matrix = mesh
-			.vertex_normal
-			.exists
-			.then(|| ufbx::matrix_for_normals(&node.geometry_to_world));
+		let normal_matrix = has_normals(mesh).then(|| ufbx::matrix_for_normals(&node.geometry_to_world));
 
 		Ok(Self {
 			node,
@@ -253,13 +250,12 @@ impl MeshPrimitiveSource for FbxPrimitiveSource<'_, '_, '_> {
 	}
 
 	fn uvs(&self) -> Result<Option<impl ExactSizeIterator<Item = Result<[f32; 2], Self::Error>> + '_>, Self::Error> {
+		if !self.full_detail().context.mesh.vertex_uv.exists {
+			return Ok(None);
+		}
 		Ok(Some(self.per_vertex(|segment, corner| {
-			if segment.context.mesh.vertex_uv.exists {
-				let uv = segment.context.mesh.vertex_uv[corner];
-				Ok([finite_f32(uv.x, "mesh UV")?, 1.0 - finite_f32(uv.y, "mesh UV")?])
-			} else {
-				Ok([0.0, 0.0])
-			}
+			let uv = segment.context.mesh.vertex_uv[corner];
+			Ok([finite_f32(uv.x, "mesh UV")?, 1.0 - finite_f32(uv.y, "mesh UV")?])
 		})))
 	}
 
@@ -491,20 +487,22 @@ pub(crate) fn fbx_mesh_allocation_estimates(scene: &ufbx::Scene) -> (usize, usiz
 
 /// Builds the final engine vertex layout once from the FBX meshes that can contribute primitives.
 ///
-/// Any contributing mesh adds positions and UVs, with zero UVs for meshes that store none. Every other stream is
-/// present when any mesh stores it.
+/// Any contributing mesh adds positions. Every other stream is present when any mesh stores it, and empty for the
+/// primitives of the meshes that don't.
 pub(crate) fn fbx_vertex_layout(scene: &ufbx::Scene) -> Vec<VertexComponent> {
 	let mut any_mesh = false;
 	let mut normal = false;
 	let mut tangent = false;
 	let mut bitangent = false;
+	let mut uv = false;
 	let mut color = false;
 	let mut skinned = false;
 	for (_, mesh) in fbx_mesh_instances(scene) {
 		any_mesh = true;
-		normal |= mesh.vertex_normal.exists;
+		normal |= has_normals(mesh);
 		tangent |= mesh.vertex_tangent.exists;
 		bitangent |= mesh.vertex_bitangent.exists;
+		uv |= mesh.vertex_uv.exists;
 		color |= mesh.vertex_color.exists;
 		skinned |= !mesh.skin_deformers.is_empty();
 	}
@@ -514,7 +512,7 @@ pub(crate) fn fbx_vertex_layout(scene: &ufbx::Scene) -> Vec<VertexComponent> {
 		(VertexSemantics::Normal, normal),
 		(VertexSemantics::Tangent, tangent),
 		(VertexSemantics::BiTangent, bitangent),
-		(VertexSemantics::UV, any_mesh),
+		(VertexSemantics::UV, uv),
 		(VertexSemantics::Color, color),
 		(VertexSemantics::Joints, skinned),
 		(VertexSemantics::Weights, skinned),
@@ -1077,12 +1075,26 @@ fn append_welded_corners<A: Allocator>(
 /// Returns which optional vertex streams a mesh stores: normals, tangents, bitangents, colors, and UVs.
 fn vertex_streams(mesh: &ufbx::Mesh) -> [bool; 5] {
 	[
-		mesh.vertex_normal.exists,
+		has_normals(mesh),
 		mesh.vertex_tangent.exists,
 		mesh.vertex_bitangent.exists,
 		mesh.vertex_color.exists,
 		mesh.vertex_uv.exists,
 	]
+}
+
+/// Returns whether `mesh` has normals to store: its own, or ones that follow from the smoothing the file marks.
+///
+/// The parser computes normals for a mesh without any. Where no edge and no face is marked smooth they are those of
+/// the flat faces, which readers of a baked mesh without normals see anyway.
+fn has_normals(mesh: &ufbx::Mesh) -> bool {
+	let smooth = || {
+		mesh.edge_smoothing
+			.iter()
+			.chain(mesh.face_smoothing.iter())
+			.any(|&smooth| smooth)
+	};
+	mesh.vertex_normal.exists && (!mesh.generated_normals || smooth())
 }
 
 /// Returns the name of the material a part uses, or `default` when it has none, the key a BEAD file binds it by.
@@ -1116,9 +1128,10 @@ pub(crate) fn weld_fbx_corners<A: Allocator>(
 	weld.reserve(mesh.num_indices);
 	// The table holds at most half its slots, so linear probing ends quickly.
 	let mask = table.len() - 1;
+	let normals = has_normals(mesh);
 
 	for corner in 0..corner_count {
-		let key = corner_weld_key(mesh, skinned, corner as usize);
+		let key = corner_weld_key(mesh, normals, skinned, corner as usize);
 		let mut slot = rapidhash::v3::rapidhash_v3(bytemuck::cast_slice(&key)) as usize & mask;
 		let representative = loop {
 			match table[slot] {
@@ -1126,7 +1139,7 @@ pub(crate) fn weld_fbx_corners<A: Allocator>(
 					table[slot] = corner;
 					break corner;
 				}
-				other if corner_weld_key(mesh, skinned, other as usize) == key => break other,
+				other if corner_weld_key(mesh, normals, skinned, other as usize) == key => break other,
 				_ => slot = (slot + 1) & mask,
 			}
 		};
@@ -1142,8 +1155,9 @@ fn weld_table_len(corners: usize) -> usize {
 }
 
 /// Gathers the bits of every source value a corner's vertex streams read, so two corners with equal keys import as
-/// equal vertices. Attributes the mesh lacks stay zero, which every corner shares.
-fn corner_weld_key(mesh: &ufbx::Mesh, skinned: bool, corner: usize) -> [u64; 19] {
+/// equal vertices. Attributes the mesh lacks stay zero, which every corner shares; `normals` is whether it
+/// [has normals](has_normals).
+fn corner_weld_key(mesh: &ufbx::Mesh, normals: bool, skinned: bool, corner: usize) -> [u64; 19] {
 	let mut key = [0u64; 19];
 	let mut write = |offset: usize, values: &[f64]| {
 		for (slot, value) in key[offset..].iter_mut().zip(values) {
@@ -1152,12 +1166,12 @@ fn corner_weld_key(mesh: &ufbx::Mesh, skinned: bool, corner: usize) -> [u64; 19]
 	};
 	let position = mesh.vertex_position[corner];
 	write(0, &[position.x, position.y, position.z]);
-	for (offset, attribute) in [
-		(3, &mesh.vertex_normal),
-		(6, &mesh.vertex_tangent),
-		(9, &mesh.vertex_bitangent),
+	for (offset, attribute, exists) in [
+		(3, &mesh.vertex_normal, normals),
+		(6, &mesh.vertex_tangent, mesh.vertex_tangent.exists),
+		(9, &mesh.vertex_bitangent, mesh.vertex_bitangent.exists),
 	] {
-		if attribute.exists {
+		if exists {
 			let value = attribute[corner];
 			write(offset, &[value.x, value.y, value.z]);
 		}

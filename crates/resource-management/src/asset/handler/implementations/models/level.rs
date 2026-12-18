@@ -195,8 +195,9 @@ async fn merge_group(context: &BakeContext<'_>, level: &str, group: &MergeGroup,
 	let layout: Vec<_> = mesh
 		.vertex_components
 		.iter()
-		.filter(|component| component.semantic != crate::types::VertexSemantics::LightmapUV)
-		.cloned()
+		.map(|component| component.semantic)
+		.filter(|semantic| *semantic != crate::types::VertexSemantics::LightmapUV)
+		.map(crate::types::VertexComponent::canonical)
 		.collect();
 
 	let positions: Vec<[f32; 3]> = group.placements.iter().map(|placement| placement.position).collect();

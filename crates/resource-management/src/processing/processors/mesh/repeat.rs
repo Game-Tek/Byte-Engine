@@ -10,13 +10,16 @@ use std::convert::Infallible;
 
 use math::{AABB, Orientation, Point, Vector};
 
-use super::{MESHLET_STREAM_STRIDE, MeshPrimitiveSource, VertexSkin};
+use super::{MeshPrimitiveSource, VertexSkin};
 use crate::{
 	resources::{
 		ModelSpace,
-		geometry::mesh::{Mesh, Primitive},
+		geometry::{
+			mesh::{Mesh, Primitive},
+			streams::decode_position,
+		},
 	},
-	types::{IndexStreamTypes, Streams, VertexSemantics},
+	types::{Streams, VertexSemantics},
 };
 
 /// The `Placement` struct places one copy of a mesh, as a level's `transform` payload does: scaled axis by axis, then
@@ -115,23 +118,18 @@ impl BakedPrimitive {
 			);
 		}
 		const UNREADABLE: &str = "The most likely cause is a mesh baked by another engine version. Bake the mesh again.";
-		// A primitive's range of a stream is relative to the mesh's stream of that type and level.
 		let detail = primitive.lods.get(level as usize).ok_or(UNREADABLE)?;
-		let bytes = |stream_type: Streams, level: u8| -> Option<&[u8]> {
-			let block = mesh.stream(stream_type, level)?;
-			let range = primitive.stream(stream_type, level)?;
-			let start = block.offset.checked_add(range.offset)?;
-			payload.get(start..start.checked_add(range.size)?)
-		};
+		let count = detail.vertex_count as usize;
 		// Each level's vertex streams hold the vertices it adds to the coarser levels, so they are read coarsest first,
 		// up to the level itself.
+		let levels = || (level..primitive.lods.len() as u8).rev();
 		let vertices = |semantic: VertexSemantics| -> Result<Option<Vec<f32>>, &'static str> {
 			if !mesh.vertex_components.iter().any(|component| component.semantic == semantic) {
 				return Ok(None);
 			}
 			let mut values = Vec::new();
-			for level in (level..primitive.lods.len() as u8).rev() {
-				let Some(level_bytes) = bytes(Streams::Vertices(semantic), level) else {
+			for level in levels() {
+				let Some(level_bytes) = mesh.stream_bytes(primitive, payload, Streams::Vertices(semantic), level) else {
 					// A level that adds no vertices has no streams.
 					continue;
 				};
@@ -139,8 +137,7 @@ impl BakedPrimitive {
 			}
 			Ok(Some(values))
 		};
-		let count = detail.vertex_count as usize;
-		// Every stream is stored as f32 components, so a stream of the right length has `N` components a vertex.
+		// These streams are stored as f32 components, so one of the right length has `N` components a vertex.
 		fn group<const N: usize>(values: Option<Vec<f32>>, count: usize) -> Result<Option<Vec<[f32; N]>>, &'static str> {
 			values
 				.map(|values| match values.as_chunks::<N>() {
@@ -151,51 +148,45 @@ impl BakedPrimitive {
 				.transpose()
 		}
 		// A level that keeps its pieces' area has positions of its own, for the same vertices.
-		let positions = match bytes(Streams::LevelPositions, level) {
-			Some(positions) => Some(
-				positions
-					.as_chunks::<4>()
-					.0
+		let mut positions: Vec<[f32; 3]> = match mesh.stream_bytes(primitive, payload, Streams::LevelPositions, level) {
+			Some(stored) => {
+				let stored = stored.as_chunks().0;
+				stored
 					.iter()
-					.map(|value| f32::from_le_bytes(*value))
-					.collect(),
-			),
-			None => vertices(VertexSemantics::Position)?,
-		};
-		let positions = group::<3>(positions, count)?.ok_or(UNREADABLE)?;
-
-		// A meshlet's triangles index its own entries of the vertex indices, which index the primitive's vertices.
-		let records = bytes(Streams::Meshlets, level).ok_or(UNREADABLE)?;
-		let mut entries = bytes(Streams::Indices(IndexStreamTypes::VertexIndices), level)
-			.ok_or(UNREADABLE)?
-			.as_chunks::<2>()
-			.0;
-		let mut corners = bytes(Streams::Indices(IndexStreamTypes::MeshletTriangles), level)
-			.ok_or(UNREADABLE)?
-			.as_chunks::<3>()
-			.0;
-		let mut triangles = Vec::with_capacity(corners.len());
-		for record in records.as_chunks::<MESHLET_STREAM_STRIDE>().0 {
-			let (meshlet, rest) = entries.split_at_checked(record[0] as usize).ok_or(UNREADABLE)?;
-			entries = rest;
-			let (meshlet_corners, rest) = corners.split_at_checked(record[1] as usize).ok_or(UNREADABLE)?;
-			corners = rest;
-			for triangle in meshlet_corners {
-				let mut indices = [0; 3];
-				for (index, &corner) in indices.iter_mut().zip(triangle) {
-					*index = u16::from_le_bytes(*meshlet.get(corner as usize).ok_or(UNREADABLE)?);
-					if *index as usize >= count {
-						return Err(UNREADABLE);
-					}
-				}
-				triangles.push(indices);
+					.map(|stored| decode_position(stored, mesh.position_step))
+					.collect()
 			}
+			None => levels()
+				.filter_map(|level| mesh.positions(primitive, payload, level))
+				.flatten()
+				.collect(),
+		};
+		let mut normals = mesh
+			.vertex_components
+			.iter()
+			.any(|component| component.semantic == VertexSemantics::Normal)
+			.then(|| {
+				let normals = levels().filter_map(|level| mesh.normals(primitive, payload, level)).flatten();
+				normals.collect::<Vec<[f32; 3]>>()
+			});
+		// Full detail's streams end with the vertices no triangle uses.
+		if positions.len() < count || normals.as_ref().is_some_and(|normals| normals.len() < count) {
+			return Err(UNREADABLE);
 		}
+		positions.truncate(count);
+		if let Some(normals) = &mut normals {
+			normals.truncate(count);
+		}
+
+		let mut triangles = Vec::new();
+		mesh.visit_triangles(primitive, payload, level, |triangle| triangles.push(triangle))
+			.filter(|()| triangles.as_flattened().iter().all(|&vertex| (vertex as usize) < count))
+			.ok_or(UNREADABLE)?;
 		Ok(Self {
 			material: primitive.material,
 			radius: primitive.caster_radius.unwrap_or(primitive.bounding_sphere[3]),
 			positions,
-			normals: group::<3>(vertices(VertexSemantics::Normal)?, count)?,
+			normals,
 			tangents: group::<4>(vertices(VertexSemantics::Tangent)?, count)?,
 			bitangents: group::<3>(vertices(VertexSemantics::BiTangent)?, count)?,
 			uvs: group::<2>(vertices(VertexSemantics::UV)?, count)?,
@@ -399,6 +390,7 @@ mod tests {
 			skeleton: None,
 			skins: model.skins,
 			vertex_components: model.vertex_components,
+			position_step: model.position_step,
 			streams: model.streams,
 			materials: model.materials,
 			primitives: model.primitives,
@@ -472,8 +464,9 @@ mod tests {
 			corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
 			corners
 		};
+		// Stored positions and normals are rounded, to far less than this.
 		let near =
-			|a: &[[f32; 3]], b: &[[f32; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-5);
+			|a: &[[f32; 3]], b: &[[f32; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4);
 		assert!(near(
 			&corners(|p| p[0] >= 9.0),
 			&[[10.0, 0.0, 0.0], [10.0, 1.0, 0.0], [11.0, 0.0, 0.0], [11.0, 1.0, 0.0]]

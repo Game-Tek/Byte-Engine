@@ -15,9 +15,13 @@ use std::sync::Arc;
 
 use resource_management::Reference;
 use resource_management::resource::stream::StreamMut;
-use resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
-use resource_management::resources::geometry::mesh::Mesh;
+use resource_management::resources::ModelSpace;
+use resource_management::resources::geometry::mesh::{MAX_PRIMITIVE_LODS, Mesh, Primitive};
 use resource_management::resources::geometry::skeleton::SkinBinding;
+use resource_management::resources::geometry::streams::{
+	IndexDistances, MESHLET_RECORD_SIZE, MeshletRecord, OCTAHEDRAL_NORMAL_SIZE, POSITION_SIZE, decode_position,
+	encode_octahedral_normal, visit_triangles,
+};
 use resource_management::types::{IndexStreamTypes, Stream, Streams, VertexSemantics};
 
 use super::{
@@ -27,13 +31,11 @@ use super::{
 use crate::rendering::mesh::generator::{MeshGenerator, validate_triangle_indices};
 use crate::rendering::pipelines::visibility::geometry::lod::{ResidentLod, ResidentLods};
 use crate::rendering::pipelines::visibility::layout::{
-	NO_COARSER_LEVEL, RuntimeUnitVector, ShaderMeshletData, ShaderMeshletVertex, ShaderPrimitiveLod, TRIANGLE_COUNT,
-	VERTEX_COUNT, VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere_radius,
+	NO_COARSER_LEVEL, ShaderMeshletData, ShaderMeshletVertex, ShaderPrimitiveLod, TRIANGLE_COUNT, VERTEX_COUNT,
+	VERTEX_LIGHTMAP_UV_BUFFER_STRIDE, VERTEX_NORMAL_BUFFER_STRIDE, VERTEX_UV_BUFFER_STRIDE, level_sphere_radius,
 };
 use crate::rendering::resources::loading::{StagingLease, UploadStagingArena};
 
-/// Byte size of one baked meshlet record: two u8 counts, padding, and three packed vec4 bounds.
-const RESOURCE_MESHLET_STRIDE: usize = 52;
 const VERTEX_INDEX_STRIDE: usize = 2;
 const F32_VEC3_STRIDE: usize = 12;
 const F32_VEC4_STRIDE: usize = 16;
@@ -159,7 +161,7 @@ impl PreparedMesh {
 			.iter_mut()
 			.zip(normals.iter())
 		{
-			write_unit_vector(destination, *normal);
+			write_unit_vector(destination, (*normal).into());
 		}
 		for (destination, (u, v)) in backing[streams.uvs.clone()].as_chunks_mut::<4>().0.iter_mut().zip(uvs.iter()) {
 			write_f16_pair(destination, *u, *v);
@@ -310,8 +312,8 @@ impl PreparedMesh {
 pub(crate) struct PreparedSurface<'a> {
 	/// Object-space positions of the primitive's vertices.
 	pub(crate) positions: &'a [[f32; 3]],
-	/// Octahedrally encoded object-space normals.
-	pub(crate) normals: &'a [[u16; 2]],
+	/// Octahedrally encoded object-space normals, or `None` for a primitive whose mesh has none.
+	pub(crate) normals: Option<&'a [[u16; 2]]>,
 	/// UNORM16 lightmap UVs, all zero for a primitive without them.
 	pub(crate) lightmap_uvs: &'a [[u16; 2]],
 	/// The full-detail triangles, as indices of the vertices above.
@@ -336,9 +338,15 @@ impl PreparedMesh {
 			|range: &Range<usize>, stride: usize| &bytes[range.start + vertices.start * stride..][..vertices.len() * stride];
 		let triangles =
 			primitive.flat_triangle_offset as usize..(primitive.flat_triangle_offset + primitive.flat_triangle_count) as usize;
+		let level: ShaderPrimitiveLod = {
+			let stride = std::mem::size_of::<ShaderPrimitiveLod>();
+			let start = self.streams.levels.start + prepared.elements.levels.start as usize * stride;
+			bytemuck::pod_read_unaligned(&bytes[start..][..stride])
+		};
 		Some(PreparedSurface {
 			positions: bytemuck::cast_slice(stream(&self.streams.positions, 12)),
-			normals: bytemuck::cast_slice(stream(&self.streams.normals, VERTEX_NORMAL_BUFFER_STRIDE as usize)),
+			normals: (level.face_normals == 0)
+				.then(|| bytemuck::cast_slice(stream(&self.streams.normals, VERTEX_NORMAL_BUFFER_STRIDE as usize))),
 			lightmap_uvs: bytemuck::cast_slice(stream(&self.streams.lightmap_uvs, VERTEX_LIGHTMAP_UV_BUFFER_STRIDE as usize)),
 			triangles: bytemuck::cast_slice(&bytes[flat.start + triangles.start * 6..][..triangles.len() * 6]),
 		})
@@ -442,7 +450,8 @@ impl PreparedLevels<'_> {
 
 /// Vertex attribute streams the visibility format reads, in the order each level loads them.
 ///
-/// Lightmap UVs are optional: a primitive without them reads zeros, and no lightmap gives it a rectangle.
+/// Only positions are required. [`ResourcePlan::convert`] fills in what a primitive has none of: zeros for UVs and
+/// lightmap UVs, and for normals ones computed from its triangles.
 const VERTEX_SEMANTICS: [VertexSemantics; 4] = [
 	VertexSemantics::Position,
 	VertexSemantics::Normal,
@@ -491,6 +500,8 @@ struct ResourcePlan {
 	/// Where the level 0 joint and weight streams load, when a skinned primitive's full detail is held.
 	skinning: Option<(Range<usize>, Range<usize>)>,
 	uvs_are_f32: bool,
+	/// Whether normals load as three floats, as a mesh baked to keep their full precision stores them.
+	normals_are_f32: bool,
 	source_size: usize,
 	backing_size: usize,
 	/// The runtime streams, as ranges of the whole staging lease.
@@ -502,17 +513,23 @@ impl ResourcePlan {
 	/// Validates the streams of `mesh` that `levels` needs and lays out the preparation, with room for each primitive's
 	/// coarsest triangles when `flat_triangles` is set, and for the meshlet vertex stream when `meshlet_vertices` is.
 	fn new(mesh: &Mesh, levels: PreparedLevels<'_>, flat_triangles: bool, meshlet_vertices: bool) -> Option<Self> {
-		let uvs_are_f32 = match mesh
-			.vertex_components
-			.iter()
-			.find(|component| component.semantic == VertexSemantics::UV && component.channel == 0)
-			.map(|component| component.format.as_str())
-		{
+		let format = |semantic| {
+			let mut components = mesh.vertex_components.iter();
+			let component = components.find(|component| component.semantic == semantic && component.channel == 0)?;
+			Some(component.format.as_str())
+		};
+		let normals_are_f32 = format(VertexSemantics::Normal) == Some("vec3f");
+		let normal_stride = if normals_are_f32 {
+			F32_VEC3_STRIDE
+		} else {
+			OCTAHEDRAL_NORMAL_SIZE
+		};
+		let uvs_are_f32 = match format(VertexSemantics::UV) {
 			Some("vec2f16") => false,
-			Some("vec2f") => true,
-			format => {
+			Some("vec2f") | None => true,
+			Some(format) => {
 				log::error!(
-					"Unsupported mesh UV format {format:?}. The most likely cause is that the asset uses a vertex format other than vec2f16 or vec2f."
+					"Unsupported mesh UV format '{format}'. The most likely cause is that the asset uses a vertex format other than vec2f16 or vec2f."
 				);
 				return None;
 			}
@@ -539,8 +556,7 @@ impl ResourcePlan {
 			counts.levels += held.len() as u32;
 			for level in held.clone() {
 				meshlet_levels[level] = true;
-				// A level with its own positions below the finest held one draws from its own copy of its vertices.
-				if level > held.start && primitive.stream(Streams::LevelPositions, level as u8).is_some() {
+				if draws_own_run(primitive, &held, level) {
 					counts.vertices += primitive.lods[level].vertex_count;
 				}
 				let count = |stream_type, name, stride| {
@@ -557,7 +573,7 @@ impl ResourcePlan {
 					return None;
 				}
 				counts.meshlet_triangles += (triangle_indices / 3) as u32;
-				counts.meshlets += count(MESHLET_STREAMS[2], "meshlet", RESOURCE_MESHLET_STRIDE)? as u32;
+				counts.meshlets += count(MESHLET_STREAMS[2], "meshlet", MESHLET_RECORD_SIZE)? as u32;
 				if levels.traced(level, primitive.lods.len()) && primitive.skin.is_none() {
 					flat_triangle_bound += triangle_indices / 3;
 				}
@@ -589,8 +605,8 @@ impl ResourcePlan {
 					.flatten()
 			};
 			vertex_sources[level] = [
-				source(vertex_stream(0), "position", F32_VEC3_STRIDE)?,
-				source(vertex_stream(1), "normal", F32_VEC3_STRIDE)?,
+				source(vertex_stream(0), "position", POSITION_SIZE)?,
+				source(vertex_stream(1), "normal", normal_stride)?,
 				source(vertex_stream(2), "UV", uv_stride)?,
 				source(vertex_stream(3), "lightmap UV", F32_UV_STRIDE)?,
 			];
@@ -602,14 +618,14 @@ impl ResourcePlan {
 			meshlet_sources[level] = [
 				source(meshlet_stream(0), "meshlet vertex-index", VERTEX_INDEX_STRIDE)?,
 				source(meshlet_stream(1), "meshlet triangle-index", 1)?,
-				source(meshlet_stream(2), "meshlet", RESOURCE_MESHLET_STRIDE)?,
+				source(meshlet_stream(2), "meshlet", MESHLET_RECORD_SIZE)?,
 			];
 			level_position_sources[level] = source(
 				meshlet_levels[level]
 					.then(|| mesh.stream(Streams::LevelPositions, level as u8))
 					.flatten(),
 				"level position",
-				F32_VEC3_STRIDE,
+				POSITION_SIZE,
 			)?;
 		}
 		let skinning = if skinned {
@@ -661,6 +677,7 @@ impl ResourcePlan {
 			source_count,
 			skinning,
 			uvs_are_f32,
+			normals_are_f32,
 			source_size,
 			backing_size: cursor,
 			streams,
@@ -703,9 +720,10 @@ impl ResourcePlan {
 	/// after the source region, and returns the prepared primitives with the number of flat triangles written.
 	///
 	/// Each primitive's vertices follow one another, coarsest level first, the order its meshlets index them in. A held
-	/// level with its own positions draws the finest held level's run with its positions written over it when it is
-	/// that level, and otherwise a copy of the run's first vertices with its positions, after the run. Meshlet and level records count from the start of the prepared streams, and each held level names its record,
-	/// so [`PreparedMesh::place_records`] can move any primitive on its own.
+	/// level with its own positions draws a copy of that run's first vertices with its positions, after the run, or the
+	/// run itself when [`draws_own_run`] says nothing else needs it. Meshlet and level records count from the start of
+	/// the prepared streams, and each held level names its record, so [`PreparedMesh::place_records`] can move any
+	/// primitive on its own.
 	fn convert(
 		&self,
 		mesh: &Mesh,
@@ -714,6 +732,13 @@ impl ResourcePlan {
 		output: &mut [u8],
 	) -> Option<(Vec<PreparedPrimitive>, u32)> {
 		let rebase = |range: &Range<usize>| range.start - self.source_size..range.end - self.source_size;
+		// Decodes a primitive's stored positions over the prepared ones that start at vertex `first`.
+		let write_positions = |output: &mut [u8], first: usize, stored: &Range<usize>| {
+			let destination = &mut output[rebase(&self.streams.positions)].as_chunks_mut::<F32_VEC3_STRIDE>().0[first..];
+			for (destination, stored) in destination.iter_mut().zip(source[stored.clone()].as_chunks().0) {
+				*destination = bytemuck::cast(decode_position(stored, mesh.position_step));
+			}
+		};
 		let streams = &self.streams;
 		let mut vertex = 0usize;
 		let mut vertex_index = 0usize;
@@ -722,11 +747,15 @@ impl ResourcePlan {
 		let mut level_record = 0usize;
 		let mut flat = 0usize;
 		let mut skinning_vertex = 0;
+		// The sum of the normals of the triangles around each vertex, for a primitive without normals of its own.
+		let mut normal_sums: Vec<math::Vector<ModelSpace>> = Vec::new();
 		let mut primitives = Vec::with_capacity(mesh.primitives.len());
 		for (index, primitive) in mesh.primitives.iter().enumerate() {
 			let held = levels.of(index, primitive.lods.len());
 			let vertex_base = vertex as u32;
 			let flat_start = flat as u32;
+			let has_normals = (0..primitive.lods.len() as u8)
+				.any(|level| primitive.stream(Streams::Vertices(VertexSemantics::Normal), level).is_some());
 			let (primitive_vertex_index, primitive_triangle, primitive_meshlet, primitive_level) =
 				(vertex_index, triangle, meshlet, level_record);
 			let mut lods = [ResidentLod::default(); MAX_PRIMITIVE_LODS];
@@ -754,31 +783,35 @@ impl ResourcePlan {
 			if !held.is_empty() {
 				for level in (held.start..primitive.lods.len()).rev() {
 					let sources = &self.vertex_sources[level];
-					let (Some(positions), Some(normals), Some(uvs)) = (
-						slice(Streams::Vertices(VertexSemantics::Position), level, &sources[0]),
-						slice(Streams::Vertices(VertexSemantics::Normal), level, &sources[1]),
-						slice(Streams::Vertices(VertexSemantics::UV), level, &sources[2]),
-					) else {
+					let Some(positions) = slice(Streams::Vertices(VertexSemantics::Position), level, &sources[0]) else {
 						// A level that adds no vertices has no slices.
 						continue;
 					};
-					let count = positions.len() / F32_VEC3_STRIDE;
-					output[rebase(&streams.positions)][vertex * F32_VEC3_STRIDE..][..positions.len()]
-						.copy_from_slice(&source[positions]);
-					for (destination, normal) in output[rebase(&streams.normals)].as_chunks_mut::<4>().0[vertex..][..count]
-						.iter_mut()
-						.zip(source[normals].as_chunks::<12>().0)
-					{
-						write_unit_vector(destination, (read_f32(normal, 0), read_f32(normal, 4), read_f32(normal, 8)));
+					let count = positions.len() / POSITION_SIZE;
+					write_positions(output, vertex, &positions);
+					let destination = &mut output[rebase(&streams.normals)].as_chunks_mut::<4>().0[vertex..][..count];
+					match slice(Streams::Vertices(VertexSemantics::Normal), level, &sources[1]) {
+						Some(normals) if self.normals_are_f32 => {
+							for (destination, normal) in destination.iter_mut().zip(source[normals].as_chunks::<12>().0) {
+								write_unit_vector(destination, [0, 4, 8].map(|offset| read_f32(normal, offset)));
+							}
+						}
+						// Baked octahedral normals are the ones the shaders read.
+						Some(normals) => destination.as_flattened_mut().copy_from_slice(&source[normals]),
+						// They are written once the triangles are read.
+						None => {}
 					}
 					let destination = &mut output[rebase(&streams.uvs)].as_chunks_mut::<F16_UV_STRIDE>().0[vertex..][..count];
 					// Half floats keep sampler coordinates outside [0, 1] instead of clamping them.
-					if self.uvs_are_f32 {
-						for (destination, uv) in destination.iter_mut().zip(source[uvs].as_chunks::<F32_UV_STRIDE>().0) {
-							write_f16_pair(destination, read_f32(uv, 0), read_f32(uv, 4));
+					match slice(Streams::Vertices(VertexSemantics::UV), level, &sources[2]) {
+						Some(uvs) if self.uvs_are_f32 => {
+							for (destination, uv) in destination.iter_mut().zip(source[uvs].as_chunks::<F32_UV_STRIDE>().0) {
+								write_f16_pair(destination, read_f32(uv, 0), read_f32(uv, 4));
+							}
 						}
-					} else {
-						destination.as_flattened_mut().copy_from_slice(&source[uvs]);
+						Some(uvs) => destination.as_flattened_mut().copy_from_slice(&source[uvs]),
+						// The lease is reused, so a primitive without UVs clears its share.
+						None => destination.as_flattened_mut().fill(0),
 					}
 					let destination = &mut output[rebase(&streams.lightmap_uvs)]
 						.as_chunks_mut::<{ VERTEX_LIGHTMAP_UV_BUFFER_STRIDE as usize }>()
@@ -792,7 +825,6 @@ impl ResourcePlan {
 								write_unorm16_pair(destination, read_f32(uv, 0), read_f32(uv, 4));
 							}
 						}
-						// The lease is reused, so a primitive without lightmap UVs clears its share.
 						None => destination.as_flattened_mut().fill(0),
 					}
 					vertex += count;
@@ -815,25 +847,32 @@ impl ResourcePlan {
 					continue;
 				};
 				let count = primitive.lods[level].vertex_count as usize;
-				if level_positions.len() != count * F32_VEC3_STRIDE {
+				if level_positions.len() != count * POSITION_SIZE {
 					log::error!(
 						"Mesh primitive {index} holds {} level positions for detail level {level}, not the {count} its metadata names. The most likely cause is inconsistent baked level position streams.",
-						level_positions.len() / F32_VEC3_STRIDE
+						level_positions.len() / POSITION_SIZE
 					);
 					return None;
 				}
-				let run = if level == held.start {
-					vertex_base as usize
-				} else {
+				let run = if draws_own_run(primitive, &held, level) {
 					// Every attribute but the position is the same in each level, so the copy starts from the shared run.
 					let run = vertex;
 					copy_vertex_run(output, streams, &rebase, vertex_base as usize, run, count);
 					vertex += count;
 					run
+				} else {
+					vertex_base as usize
 				};
-				output[rebase(&streams.positions)][run * F32_VEC3_STRIDE..][..level_positions.len()]
-					.copy_from_slice(&source[level_positions]);
+				write_positions(output, run, &level_positions);
 				level_bases[level] = run as u32;
+			}
+
+			normal_sums.clear();
+			if !has_normals && !held.is_empty() {
+				normal_sums.resize(
+					primitive.lods[held.start].vertex_count as usize,
+					math::Vector::new(0.0, 0.0, 0.0),
+				);
 			}
 
 			// Meshlets of every held level.
@@ -848,25 +887,32 @@ impl ResourcePlan {
 				let triangle_start = triangle;
 				const RUNTIME_MESHLET_STRIDE: usize = std::mem::size_of::<ShaderMeshletData>();
 				const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderPrimitiveLod>();
-				let resource_records = source[records.clone()].as_chunks::<RESOURCE_MESHLET_STRIDE>().0;
+				let resource_records = source[records.clone()].as_chunks::<MESHLET_RECORD_SIZE>().0;
 				let vertex_base = level_bases[level];
 				let level_vertex_count = primitive.lods[level].vertex_count as usize;
 				let level_pos_chunks = &output[rebase(&streams.positions)].as_chunks::<F32_VEC3_STRIDE>().0
 					[vertex_base as usize..][..level_vertex_count];
+				// Records hold their spheres as shares of the box around the positions the level draws.
+				let (low, high) = corners_around(level_pos_chunks.iter().map(|bytes| bytemuck::pod_read_unaligned(bytes)));
 				let (aabb_min, aabb_extent, radius) = level_bounds(
-					level_pos_chunks
+					(low, high),
+					resource_records
 						.iter()
-						.map(|bytes| [read_f32(bytes, 0), read_f32(bytes, 4), read_f32(bytes, 8)]),
-					resource_records.iter().map(|bytes| read_vec4(bytes, RESOURCE_SPHERE_OFFSET)),
+						.map(|bytes| MeshletRecord::from_bytes(bytes).sphere(low, high)),
 				);
 				for bytes in resource_records {
-					let record = read_resource_meshlet(
-						bytes,
+					let baked = MeshletRecord::from_bytes(bytes);
+					let (cone_axis, cone_cutoff) = baked.cone();
+					let record = ShaderMeshletData::new(
 						(vertex_index - vertex_index_start) as u32,
 						(triangle - triangle_start) as u32,
+						[baked.vertex_count, baked.triangle_count],
+						baked.sphere(low, high),
 						aabb_min,
 						aabb_extent,
 						radius,
+						cone_axis,
+						cone_cutoff,
 					);
 					vertex_index += record.vertex_count() as usize;
 					triangle += record.triangle_count() as usize;
@@ -883,8 +929,14 @@ impl ResourcePlan {
 					);
 					return None;
 				}
-				output[rebase(&streams.vertex_indices)][vertex_index_start * VERTEX_INDEX_STRIDE..][..vertex_indices.len()]
-					.copy_from_slice(&source[vertex_indices.clone()]);
+				let coarser_vertices = primitive.coarser_vertex_count(level);
+				let mut distances = IndexDistances::new(coarser_vertices);
+				let destination = &mut output[rebase(&streams.vertex_indices)]
+					.as_chunks_mut::<VERTEX_INDEX_STRIDE>()
+					.0[vertex_index_start..];
+				for (destination, distance) in destination.iter_mut().zip(source[vertex_indices.clone()].as_chunks().0) {
+					*destination = distances.decode(u16::from_le_bytes(*distance)).to_ne_bytes();
+				}
 				output[rebase(&streams.meshlet_triangles)][triangle_start * 3..][..triangles.len()]
 					.copy_from_slice(&source[triangles.clone()]);
 				let record = ShaderPrimitiveLod {
@@ -909,7 +961,7 @@ impl ResourcePlan {
 					} else {
 						NO_COARSER_LEVEL
 					},
-					padding: 0,
+					face_normals: u32::from(!has_normals),
 				};
 				output[rebase(&streams.levels)][level_record * LEVEL_STRIDE..][..LEVEL_STRIDE]
 					.copy_from_slice(bytemuck::bytes_of(&record));
@@ -920,18 +972,60 @@ impl ResourcePlan {
 					..lods[level]
 				};
 				level_record += 1;
+				let corrupt = || {
+					log::error!(
+						"Mesh primitive {index} detail level {level} has triangles that name no vertex of their meshlet. The most likely cause is corrupt baked meshlet data. Bake the mesh again."
+					);
+				};
+				if !has_normals {
+					let positions = &output[rebase(&streams.positions)].as_chunks::<F32_VEC3_STRIDE>().0
+						[vertex_base as usize..][..level_vertex_count];
+					let (records, vertex_indices) = (&source[records.clone()], &source[vertex_indices.clone()]);
+					visit_triangles(
+						records,
+						vertex_indices,
+						&source[triangles.clone()],
+						coarser_vertices,
+						|triangle| {
+							add_face_normal(&mut normal_sums, positions, triangle);
+						},
+					)
+					.or_else(|| {
+						corrupt();
+						None
+					})?;
+				}
 				// Rays hit each unskinned primitive's coarsest level, and the lightmap bake's rays its full detail.
 				if let Some(range) = &streams.flat_triangles
 					&& levels.traced(level, primitive.lods.len())
 					&& primitive.skin.is_none()
 				{
-					let written = flatten_meshlet_triangles(
-						source[records].as_chunks::<RESOURCE_MESHLET_STRIDE>().0,
-						source[vertex_indices].as_chunks::<VERTEX_INDEX_STRIDE>().0,
-						source[triangles].as_chunks::<3>().0,
-						&mut output[rebase(range)].as_chunks_mut::<6>().0[flat..],
-					);
-					flat += written;
+					// Acceleration structures and hit shaders read triangles as three indices of the primitive's vertices.
+					let mut destination = output[rebase(range)].as_chunks_mut::<6>().0[flat..].iter_mut();
+					let (records, vertex_indices) = (&source[records], &source[vertex_indices]);
+					visit_triangles(records, vertex_indices, &source[triangles], coarser_vertices, |triangle| {
+						if let Some(destination) = destination.next() {
+							*destination = bytemuck::cast(triangle);
+							flat += 1;
+						}
+					})
+					.or_else(|| {
+						corrupt();
+						None
+					})?;
+				}
+			}
+
+			if !has_normals {
+				// Every run of the primitive starts with its coarsest vertices, so the same sums fit each of them.
+				let runs = held
+					.clone()
+					.map(|level| (level_bases[level], primitive.lods[level].vertex_count));
+				for (first, count) in runs {
+					let destination = &mut output[rebase(&streams.normals)].as_chunks_mut::<4>().0[first as usize..];
+					for (destination, sum) in destination.iter_mut().zip(&normal_sums[..count as usize]) {
+						write_unit_vector(destination, sum.to_array());
+					}
 				}
 			}
 
@@ -944,20 +1038,16 @@ impl ResourcePlan {
 					let raw_joints = slice(Streams::Vertices(VertexSemantics::Joints), 0, joints)?;
 					let raw_weights = slice(Streams::Vertices(VertexSemantics::Weights), 0, weights)?;
 					let count = primitive.vertex_count as usize;
-					let position_chunks = source[raw_positions].as_chunks::<F32_VEC3_STRIDE>().0;
-					let (min, extent) = aabb_from_points(
-						position_chunks
-							.iter()
-							.map(|bytes| [read_f32(bytes, 0), read_f32(bytes, 4), read_f32(bytes, 8)]),
-					);
+					let positions = source[raw_positions].as_chunks().0.iter();
+					let positions = positions.map(|stored| decode_position(stored, mesh.position_step));
+					let (min, extent) = corner_and_extent(corners_around(positions.clone()));
 					skinning_bounds_min = min;
 					skinning_bounds_extent = extent;
 					let skin_offset = skinning_vertex as usize;
 					let pos_dst = &mut output[rebase(&streams.skinning_positions)]
 						.as_chunks_mut::<SKINNING_POSITION_STRIDE>()
 						.0[skin_offset..][..count];
-					for (dst, src) in pos_dst.iter_mut().zip(position_chunks) {
-						let position = [read_f32(src, 0), read_f32(src, 4), read_f32(src, 8)];
+					for (dst, position) in pos_dst.iter_mut().zip(positions) {
 						*dst = bytemuck::cast(encode_position_21_21_22(position, min, extent));
 					}
 					let weight_dst = &mut output[rebase(&streams.skinning_weights)]
@@ -1014,6 +1104,33 @@ impl ResourcePlan {
 			}
 		}
 		Some((primitives, flat as u32))
+	}
+}
+
+/// Returns whether `level` of `primitive` draws its own positions from a copy of its vertices, when the levels in `held`
+/// are prepared together.
+///
+/// Only a level with positions of its own can, and the finest held one writes them over the shared vertices instead,
+/// unless a coarser held level draws those as they are.
+fn draws_own_run(primitive: &Primitive, held: &Range<usize>, level: usize) -> bool {
+	let has_own = |level| primitive.stream(Streams::LevelPositions, level as u8).is_some();
+	has_own(level) && (level > held.start || !held.clone().all(has_own))
+}
+
+/// Adds the normal of `triangle`'s front face, as long as twice its area, to the sum of each of its vertices in `sums`,
+/// so larger triangles weigh more where several meet. `positions` holds each vertex's position as three floats.
+fn add_face_normal(sums: &mut [math::Vector<ModelSpace>], positions: &[[u8; F32_VEC3_STRIDE]], triangle: [u16; 3]) {
+	let corners = triangle.map(usize::from);
+	if corners.iter().any(|&corner| corner >= positions.len()) {
+		return;
+	}
+	let [a, b, c] = corners.map(|corner| {
+		let [x, y, z]: [f32; 3] = bytemuck::pod_read_unaligned(&positions[corner]);
+		math::Vector::new(x, y, z)
+	});
+	let normal = (b - a).cross(c - a);
+	for corner in corners {
+		sums[corner] += normal;
 	}
 }
 
@@ -1106,68 +1223,6 @@ fn stream_count(stream: &Stream, name: &str, expected_stride: usize) -> Option<u
 	Some(stream.size / expected_stride)
 }
 
-/// Writes the triangles of one primitive level's baked meshlet `records` to `flat`, each as three indices relative to
-/// the primitive's first vertex, and returns how many it wrote.
-///
-/// Acceleration structures and hit shaders read this flat form. A meshlet triangle names its corners among its
-/// meshlet's vertex indices, which name the primitive's vertices, so each corner takes both steps. `vertex_indices` and
-/// `triangles` are the level's slices of the primitive's streams, which the records walk in order.
-fn flatten_meshlet_triangles(
-	records: &[[u8; RESOURCE_MESHLET_STRIDE]],
-	vertex_indices: &[[u8; VERTEX_INDEX_STRIDE]],
-	triangles: &[[u8; 3]],
-	flat: &mut [[u8; 6]],
-) -> usize {
-	let (mut vertex_index, mut triangle, mut written) = (0, 0, 0);
-	for record in records {
-		let (vertex_count, triangle_count) = (record[0] as usize, record[1] as usize);
-		let meshlet_vertices = &vertex_indices[vertex_index..][..vertex_count];
-		for corners in &triangles[triangle..][..triangle_count] {
-			let corners = corners.map(|corner| u16::from_le_bytes(meshlet_vertices[corner as usize]));
-			flat[written] = bytemuck::cast(corners.map(u16::to_le));
-			written += 1;
-		}
-		vertex_index += vertex_count;
-		triangle += triangle_count;
-	}
-	written
-}
-
-/// Byte offsets of the bounding sphere, the cone apex and cutoff, and the cone axis in a baked meshlet record.
-const RESOURCE_SPHERE_OFFSET: usize = 4;
-const RESOURCE_CONE_CUTOFF_OFFSET: usize = 20;
-const RESOURCE_CONE_AXIS_OFFSET: usize = 36;
-
-/// Decodes one baked meshlet record into the runtime record whose relative indices start at `vertex_index_offset` and
-/// `triangle_offset`, with its sphere stored within the level's AABB and `level_radius`, without assuming the resource
-/// stream is aligned.
-fn read_resource_meshlet(
-	bytes: &[u8],
-	vertex_index_offset: u32,
-	triangle_offset: u32,
-	aabb_min: [f32; 3],
-	aabb_extent: [f32; 3],
-	level_radius: f32,
-) -> ShaderMeshletData {
-	let [axis_x, axis_y, axis_z, _] = read_vec4(bytes, RESOURCE_CONE_AXIS_OFFSET);
-	let [.., cutoff] = read_vec4(bytes, RESOURCE_CONE_CUTOFF_OFFSET);
-	ShaderMeshletData::new(
-		vertex_index_offset,
-		triangle_offset,
-		[bytes[0], bytes[1]],
-		read_vec4(bytes, RESOURCE_SPHERE_OFFSET),
-		aabb_min,
-		aabb_extent,
-		level_radius,
-		[axis_x, axis_y, axis_z],
-		cutoff,
-	)
-}
-
-fn read_vec4(bytes: &[u8], offset: usize) -> [f32; 4] {
-	std::array::from_fn(|component| read_f32(bytes, offset + 4 * component))
-}
-
 fn read_f32(bytes: &[u8], offset: usize) -> f32 {
 	f32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four-byte float"))
 }
@@ -1225,7 +1280,7 @@ fn build_generated_meshlets(
 	flush(&mut meshlet_vertices, &mut meshlet_triangles);
 
 	let (aabb_min, aabb_extent, radius) = level_bounds(
-		positions.iter().map(|&(x, y, z)| [x, y, z]),
+		corners_around(positions.iter().map(|&(x, y, z)| [x, y, z])),
 		meshlets.iter().map(|(_, _, sphere)| *sphere),
 	);
 	let level = ShaderPrimitiveLod {
@@ -1254,30 +1309,36 @@ fn build_generated_meshlets(
 	(vertex_indices, triangles, meshlets, level)
 }
 
-/// Computes `(aabb_min, aabb_extent)` enclosing every point in `points`, or zeros when empty.
-fn aabb_from_points(points: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], [f32; 3]) {
-	let mut min = [f32::INFINITY; 3];
-	let mut max = [f32::NEG_INFINITY; 3];
-	for p in points {
-		for axis in 0..3 {
-			min[axis] = min[axis].min(p[axis]);
-			max[axis] = max[axis].max(p[axis]);
-		}
-	}
-	if min[0] > max[0] {
-		return ([0.0; 3], [0.0; 3]);
-	}
-	(min, [max[0] - min[0], max[1] - min[1], max[2] - min[2]])
+/// Returns the lowest and highest corner of the box around `points`, which lie at infinity without any.
+fn corners_around(points: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], [f32; 3]) {
+	extend_corners(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), points)
 }
 
-/// Computes `(aabb_min, aabb_extent, sphere_radius)` enclosing every vertex in `positions` and every meshlet sphere in
-/// `spheres`. The sphere is centered at `aabb_min + aabb_extent * 0.5` and its radius is grown with
+/// Returns the corners of the box around `points` and the box with the corners `low` and `high`.
+fn extend_corners((mut low, mut high): ([f32; 3], [f32; 3]), points: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], [f32; 3]) {
+	for point in points {
+		for axis in 0..3 {
+			low[axis] = low[axis].min(point[axis]);
+			high[axis] = high[axis].max(point[axis]);
+		}
+	}
+	(low, high)
+}
+
+/// Returns the lowest corner and the extent of the box with the corners `low` and `high`, or zeros when it holds nothing.
+fn corner_and_extent((low, high): ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
+	if low[0] > high[0] {
+		return ([0.0; 3], [0.0; 3]);
+	}
+	(low, std::array::from_fn(|axis| high[axis] - low[axis]))
+}
+
+/// Computes `(aabb_min, aabb_extent, sphere_radius)` enclosing the box with the given corners and every meshlet sphere's
+/// center in `spheres`. The sphere is centered at `aabb_min + aabb_extent * 0.5` and its radius is grown with
 /// [`level_sphere_radius`] so quantized meshlet spheres round conservatively within it.
-fn level_bounds(
-	positions: impl Iterator<Item = [f32; 3]>,
-	spheres: impl Iterator<Item = [f32; 4]> + Clone,
-) -> ([f32; 3], [f32; 3], f32) {
-	let (min, extent) = aabb_from_points(positions.chain(spheres.clone().map(|[cx, cy, cz, _]| [cx, cy, cz])));
+fn level_bounds(corners: ([f32; 3], [f32; 3]), spheres: impl Iterator<Item = [f32; 4]> + Clone) -> ([f32; 3], [f32; 3], f32) {
+	let corners = extend_corners(corners, spheres.clone().map(|[cx, cy, cz, _]| [cx, cy, cz]));
+	let (min, extent) = corner_and_extent(corners);
 	let center = [min[0] + extent[0] * 0.5, min[1] + extent[1] * 0.5, min[2] + extent[2] * 0.5];
 	let radius = spheres
 		.map(|[cx, cy, cz, r]| {
@@ -1313,39 +1374,8 @@ fn sphere_around(spheres: impl Iterator<Item = [f32; 4]> + Clone) -> [f32; 4] {
 
 /* Attribute packing */
 
-/// Octahedrally encodes one unit vector into two UNORM16 components.
-pub(crate) fn encode_octahedral_unit_vector(vector: (f32, f32, f32)) -> RuntimeUnitVector {
-	let length = vector.0.abs() + vector.1.abs() + vector.2.abs();
-	if !length.is_finite() || length == 0.0 {
-		return [32768, 32768];
-	}
-	let (x, y, z) = (vector.0 / length, vector.1 / length, vector.2 / length);
-	let sign = |value: f32| if value < 0.0 { -1.0 } else { 1.0 };
-	// The lower hemisphere folds into the square's outer triangles.
-	let (x, y) = if z < 0.0 {
-		((1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y))
-	} else {
-		(x, y)
-	};
-	let unorm16 = |value: f32| ((value * 0.5 + 0.5).clamp(0.0, 1.0) * u16::MAX as f32).round() as u16;
-	[unorm16(x), unorm16(y)]
-}
-
-/// Decodes a unit vector [`encode_octahedral_unit_vector`] encoded, as the shaders decode it.
-pub(crate) fn decode_octahedral_unit_vector(encoded: RuntimeUnitVector) -> [f32; 3] {
-	let snorm = |value: u16| value as f32 / u16::MAX as f32 * 2.0 - 1.0;
-	let (x, y) = (snorm(encoded[0]), snorm(encoded[1]));
-	let z = 1.0 - x.abs() - y.abs();
-	// The square's outer triangles hold the lower hemisphere, folded.
-	let fold = (-z).max(0.0);
-	let x = x + if x >= 0.0 { -fold } else { fold };
-	let y = y + if y >= 0.0 { -fold } else { fold };
-	let length = (x * x + y * y + z * z).sqrt();
-	[x / length, y / length, z / length]
-}
-
-fn write_unit_vector(destination: &mut [u8; 4], vector: (f32, f32, f32)) {
-	*destination = bytemuck::cast(encode_octahedral_unit_vector(vector));
+fn write_unit_vector(destination: &mut [u8; 4], vector: [f32; 3]) {
+	*destination = bytemuck::cast(encode_octahedral_normal(vector));
 }
 
 fn write_f16_pair(destination: &mut [u8; 4], u: f32, v: f32) {
@@ -1390,7 +1420,7 @@ mod tests {
 	use math::{Point, Vector};
 	use resource_management::ReferenceModel;
 	use resource_management::processing::processors::mesh::{
-		MeshLodSettings, MeshPrimitiveSource, MeshProcessorSession, MeshSettings,
+		MeshLodSettings, MeshPrecision, MeshPrimitiveSource, MeshProcessorSession, MeshSettings, NormalPrecision,
 	};
 	use resource_management::resources::shading::material::VariantModel;
 	use resource_management::types::VertexComponent;
@@ -1401,6 +1431,25 @@ mod tests {
 	/// A rippled square of quads, one unit wide, facing +Z, with this many quads to a side. The ripples leave coarser
 	/// levels an error.
 	struct Ripples(u32);
+
+	/// The rippled square with positions alone.
+	struct BareRipples(Ripples);
+
+	impl MeshPrimitiveSource for BareRipples {
+		type Error = Infallible;
+
+		fn material_slot(&self) -> usize {
+			self.0.material_slot()
+		}
+
+		fn indices(&self) -> Result<impl ExactSizeIterator<Item = Result<u32, Infallible>> + '_, Infallible> {
+			self.0.indices()
+		}
+
+		fn positions(&self) -> Result<impl ExactSizeIterator<Item = Result<Point<ModelSpace>, Infallible>> + '_, Infallible> {
+			self.0.positions()
+		}
+	}
 
 	impl Ripples {
 		fn vertices(&self) -> impl ExactSizeIterator<Item = [f32; 2]> {
@@ -1422,7 +1471,7 @@ mod tests {
 			let quads = (0..side * side).flat_map(move |quad| {
 				let corner = quad / side * (side + 1) + quad % side;
 				let (right, above) = (corner + 1, corner + side + 1);
-				[corner, right, above, right, above + 1, above]
+				[corner, above, right, right, above, above + 1]
 			});
 			Ok(quads.collect::<Vec<_>>().into_iter().map(Ok))
 		}
@@ -1455,11 +1504,19 @@ mod tests {
 	/// Bakes a rippled square with `side` quads to a side with `settings`, and returns the mesh, its payload, and
 	/// its stream descriptions.
 	fn bake(side: u32, settings: MeshSettings) -> (Mesh, Box<[u8]>, Vec<resource_management::StreamDescription>) {
+		bake_source(&Ripples(side), settings)
+	}
+
+	/// Bakes `source` as [`bake`] does.
+	fn bake_source(
+		source: &impl MeshPrimitiveSource<Error = Infallible>,
+		settings: MeshSettings,
+	) -> (Mesh, Box<[u8]>, Vec<resource_management::StreamDescription>) {
 		let layout = [VertexSemantics::Position, VertexSemantics::Normal, VertexSemantics::UV]
 			.map(VertexComponent::canonical)
 			.to_vec();
 		let mut session = MeshProcessorSession::new(layout, None, Vec::new(), settings);
-		session.push_primitive(&Ripples(side)).unwrap();
+		session.push_primitive(source).unwrap();
 		// Only the variant's ID is read here, so its model stays empty.
 		let material = ReferenceModel::<VariantModel>::new_serialized("grass.variant", 0, 0, Vec::new(), None);
 		let baked = session.finish(&[material]);
@@ -1467,6 +1524,7 @@ mod tests {
 			skeleton: None,
 			skins: baked.mesh.skins,
 			vertex_components: baked.mesh.vertex_components,
+			position_step: baked.mesh.position_step,
 			streams: baked.mesh.streams,
 			materials: baked.mesh.materials,
 			primitives: baked.mesh.primitives,
@@ -1483,38 +1541,6 @@ mod tests {
 			},
 			..MeshSettings::default()
 		}
-	}
-
-	#[test]
-	fn flat_triangles_name_primitive_vertices_through_each_meshlet() {
-		// Two baked meshlets: three vertices and one triangle, then three vertices and two triangles.
-		let record = |vertex_count, triangle_count| {
-			let mut record = [0u8; RESOURCE_MESHLET_STRIDE];
-			record[0] = vertex_count;
-			record[1] = triangle_count;
-			record
-		};
-		let records = [record(3, 1), record(3, 2)];
-		let vertex_indices = [5u16, 6, 7, 1, 2, 3].map(u16::to_le_bytes);
-		let triangles = [[2, 0, 1], [0, 2, 1], [1, 1, 0]];
-		let mut flat = [[0u8; 6]; 3];
-
-		let written = flatten_meshlet_triangles(&records, &vertex_indices, &triangles, &mut flat);
-
-		assert_eq!(written, 3);
-		let flat = flat.map(|bytes| {
-			std::array::from_fn::<u16, 3, _>(|corner| u16::from_le_bytes([bytes[corner * 2], bytes[corner * 2 + 1]]))
-		});
-		assert_eq!(flat, [[7, 5, 6], [1, 3, 2], [2, 2, 1]]);
-	}
-
-	#[test]
-	fn octahedral_encoding_preserves_axes_and_folds_the_lower_hemisphere() {
-		assert_eq!(encode_octahedral_unit_vector((0.0, 0.0, 1.0)), [32768, 32768]);
-		assert_eq!(encode_octahedral_unit_vector((1.0, 0.0, 0.0)), [65535, 32768]);
-		assert_eq!(encode_octahedral_unit_vector((0.0, -1.0, 0.0)), [32768, 0]);
-		assert_eq!(encode_octahedral_unit_vector((0.0, 0.0, -1.0)), [65535, 65535]);
-		assert_eq!(encode_octahedral_unit_vector((0.0, 0.0, 0.0)), [32768, 32768]);
 	}
 
 	/// Verifies a level's sphere contains every meshlet's sphere, so culling the instance never hides a meshlet.
@@ -1535,11 +1561,22 @@ mod tests {
 		}
 		assert_eq!(sphere_around(std::iter::empty()), [0.0; 4]);
 	}
-	/// Prepares `levels` of the rippled square baked with every coarser level storing its own positions, filling the
-	/// plan's read targets straight from the payload, and checks the result with the mesh and payload it came from.
+
+	/// Prepares `levels` of the rippled square baked with every coarser level storing its own positions, and checks the
+	/// result with the mesh and payload it came from.
 	fn prepared_preserving_area(levels: PreparedLevels<'_>, check: impl FnOnce(&Mesh, &[u8], &mut PreparedMesh)) {
-		let (mesh, payload, descriptions) = bake(32, preserving_area());
-		let mut bytes = vec![0u8; 1 << 22];
+		prepared(bake(32, preserving_area()), levels, check);
+	}
+
+	/// Prepares `levels` of a baked square, filling the plan's read targets straight from the payload, and checks the
+	/// result with the mesh and payload it came from.
+	fn prepared(
+		(mesh, payload, descriptions): (Mesh, Box<[u8]>, Vec<resource_management::StreamDescription>),
+		levels: PreparedLevels<'_>,
+		check: impl FnOnce(&Mesh, &[u8], &mut PreparedMesh),
+	) {
+		// The arena is reused between loads, so it starts with the bytes of another one.
+		let mut bytes = vec![0xA5u8; 1 << 22];
 		let executor = resource_management::r#async::Executor::new().expect("preparation test executor");
 		executor.block_on(async {
 			let (staging, worker) = UploadStagingArena::new_for_test(&mut bytes);
@@ -1564,13 +1601,13 @@ mod tests {
 		});
 	}
 
-	/// Returns the elements of a baked `stream_type` stream at `level` of the only primitive of `mesh`.
-	fn baked<T: bytemuck::Pod>(mesh: &Mesh, payload: &[u8], stream_type: Streams, level: u8) -> Vec<T> {
-		let block = mesh.stream(stream_type, level).expect("the mesh holds the stream");
-		let range = mesh.primitives[0]
-			.stream(stream_type, level)
-			.expect("the primitive holds the stream");
-		bytemuck::pod_collect_to_vec(&payload[block.offset + range.offset..][..range.size])
+	/// Returns the positions `level` of the only primitive of `mesh` draws instead of the shared ones.
+	fn level_positions(mesh: &Mesh, payload: &[u8], level: usize) -> Vec<[f32; 3]> {
+		let stored = mesh
+			.stream_bytes(&mesh.primitives[0], payload, Streams::LevelPositions, level as u8)
+			.expect("the level holds its own positions");
+		let stored = stored.as_chunks().0.iter();
+		stored.map(|stored| decode_position(stored, mesh.position_step)).collect()
 	}
 
 	/// Every level of the square's only primitive but its coarsest.
@@ -1633,7 +1670,7 @@ mod tests {
 			for (level, record) in records.iter().enumerate().skip(1) {
 				let count = lods[level].vertex_count as usize;
 				let base = record.vertex_base as usize;
-				let own: Vec<[f32; 3]> = baked(mesh, payload, Streams::LevelPositions, level as u8);
+				let own = level_positions(mesh, payload, level);
 				assert_eq!(
 					&positions[base..][..count],
 					own.as_slice(),
@@ -1653,15 +1690,121 @@ mod tests {
 		});
 	}
 
+	/// Verifies the finest held level leaves the shared positions alone while a coarser held level draws them, as one a
+	/// model authors does.
+	#[test]
+	fn a_level_with_its_own_positions_leaves_a_coarser_level_the_shared_ones() {
+		let (mut mesh, payload, descriptions) = bake(64, preserving_area());
+		let shared_level = 2u8;
+		assert!(
+			mesh.primitives[0].lods.len() > 3,
+			"the square should have two levels between its first and last"
+		);
+		mesh.primitives[0]
+			.streams
+			.retain(|stream| (stream.stream_type, stream.level) != (Streams::LevelPositions, shared_level));
+		let held = [LodLoad {
+			primitive: 0,
+			finest: 1,
+			coarsest: NO_COARSER_LEVEL,
+			block: None,
+		}];
+
+		prepared(
+			(mesh, payload, descriptions),
+			PreparedLevels::Finer(&held),
+			|mesh, payload, prepared| {
+				let positions: Vec<[f32; 3]> =
+					bytemuck::pod_collect_to_vec(&prepared.staging.bytes()[prepared.streams.positions.clone()]);
+				let records = level_records(prepared);
+				let drawn = |level: usize| {
+					let count = mesh.primitives[0].lods[level].vertex_count as usize;
+					&positions[records[level - 1].vertex_base as usize..][..count]
+				};
+
+				assert_eq!(drawn(1), level_positions(mesh, payload, 1));
+				let levels = (shared_level..mesh.primitives[0].lods.len() as u8).rev();
+				let shared = levels.filter_map(|level| mesh.positions(&mesh.primitives[0], payload, level));
+				assert_eq!(drawn(shared_level as usize), shared.flatten().collect::<Vec<_>>());
+			},
+		);
+	}
+
+	/// Verifies a mesh baked to keep its normals' full precision prepares the octahedral ones the shaders read.
+	#[test]
+	fn full_precision_normals_prepare_as_the_octahedral_ones() {
+		let normals = |normals| {
+			let settings = MeshSettings {
+				precision: MeshPrecision {
+					normals,
+					..MeshPrecision::default()
+				},
+				..MeshSettings::default()
+			};
+			let mut read = Vec::new();
+			prepared(bake(8, settings), PreparedLevels::Finest, |_, _, prepared| {
+				read = prepared.staging.bytes()[prepared.streams.normals.clone()].to_vec();
+			});
+			read
+		};
+
+		let octahedral = normals(NormalPrecision::Octahedral);
+		assert!(!octahedral.is_empty());
+		assert_eq!(octahedral, normals(NormalPrecision::Full));
+	}
+
 	/// Verifies a base block's coarsest level alone draws its own positions in the shared run, and once placed carries
 	/// its error and links to no coarser level.
+	#[test]
+	fn a_mesh_with_positions_alone_gets_smooth_normals_and_zero_uvs_and_shades_by_face() {
+		for settings in [MeshSettings::default(), preserving_area()] {
+			prepared(
+				bake_source(&BareRipples(Ripples(32)), settings),
+				PreparedLevels::Finer(&FINER),
+				|_, _, prepared| {
+					assert!(level_records(prepared).iter().all(|level| level.face_normals == 1));
+					let bytes = prepared.staging.bytes();
+					let streams = &prepared.streams;
+					let vertices = prepared.counts.vertices as usize;
+					assert!(bytes[streams.uvs.clone()][..vertices * 4].iter().all(|&byte| byte == 0));
+					let positions: Vec<[f32; 3]> = bytemuck::pod_collect_to_vec(&bytes[streams.positions.clone()]);
+					let normals: Vec<[u16; 2]> = bytemuck::pod_collect_to_vec(&bytes[streams.normals.clone()]);
+					let inside = |v: f32| (0.05..0.95).contains(&v);
+					for (&[x, y, _], &normal) in positions.iter().zip(&normals[..vertices]) {
+						let normal = resource_management::resources::geometry::streams::decode_octahedral_normal(normal);
+						// The surface is z = 0.02 sin(20x) cos(20y), seen from +Z.
+						let slope = [
+							0.4 * (x * 20.0).cos() * (y * 20.0).cos(),
+							-0.4 * (x * 20.0).sin() * (y * 20.0).sin(),
+						];
+						let expected = Vector::<ModelSpace>::new(-slope[0], -slope[1], 1.0)
+							.normalized()
+							.unwrap()
+							.into_vector();
+						let cosine = expected.dot(Vector::from_array(normal));
+						if inside(x) && inside(y) {
+							assert!(cosine > 0.97, "{normal:?} at {x}, {y} should be near {expected:?}");
+						}
+					}
+				},
+			);
+		}
+		prepared(
+			bake(32, MeshSettings::default()),
+			PreparedLevels::Finer(&FINER),
+			|_, _, prepared| {
+				assert!(level_records(prepared).iter().all(|level| level.face_normals == 0));
+			},
+		);
+	}
+
 	#[test]
 	fn the_coarsest_level_alone_draws_its_own_positions_in_the_shared_run() {
 		prepared_preserving_area(PreparedLevels::Coarsest, |mesh, payload, prepared| {
 			let (bytes, streams) = (prepared.staging.bytes(), &prepared.streams);
 			let coarsest = mesh.primitives[0].lods.len() - 1;
 			let positions: Vec<[f32; 3]> = bytemuck::pod_collect_to_vec(&bytes[streams.positions.clone()]);
-			let own: Vec<[f32; 3]> = baked(mesh, payload, Streams::LevelPositions, coarsest as u8);
+			let own = level_positions(mesh, payload, coarsest);
 			let records = level_records(prepared);
 
 			assert_eq!(records.len(), 1);

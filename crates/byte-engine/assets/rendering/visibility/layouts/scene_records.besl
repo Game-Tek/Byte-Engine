@@ -48,7 +48,8 @@ PrimitiveLod: struct {
 	error: f32,
 	// The record of the primitive's next coarser level, which is always resident, or `NO_COARSER_LEVEL`.
 	coarser: u32,
-	padding: u32,
+	// One when the primitive's mesh has no normals, so each triangle shades with its own plane's normal.
+	face_normals: u32,
 }
 
 // Returns the object-space bounding sphere (`xyz` center, `w` radius) of `lod`.

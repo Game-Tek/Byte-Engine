@@ -31,8 +31,8 @@ pub fn level_within(primitive: &Primitive, error: f32) -> Option<u8> {
 		.map(|level| level as u8)
 }
 
-/// The `ProxyGeometry` struct gathers the geometry of many placed meshes into one mesh with a primitive for each
-/// material.
+/// The `ProxyGeometry` struct gathers the geometry of many placed meshes into one mesh, with a primitive for
+/// each material and set of vertex attributes.
 ///
 /// Add every placement with [`Self::place`], reduce the result with [`Self::simplify`], check it with
 /// [`Self::triangle_count`], and bake it with [`Self::into_session`].
@@ -41,13 +41,14 @@ pub struct ProxyGeometry {
 	primitives: Vec<MergedPrimitive>,
 }
 
-/// The `MergedPrimitive` struct holds every placed triangle of one material.
+/// The `MergedPrimitive` struct holds every placed triangle of one material whose vertices have the same attributes.
 ///
-/// An attribute is empty while no placement had it, and may be shorter than the positions when only the latest ones
-/// didn't. [`Self::pad`] gives the vertices without it a neutral value.
+/// Each attribute has a value for every vertex, or is empty when the primitive's sources don't have it.
 #[derive(Default)]
 struct MergedPrimitive {
 	material: usize,
+	/// Whether its vertices have normals, tangents, UVs, and colors.
+	attributes: [bool; 4],
 	/// The radius of the largest placement merged in.
 	caster_radius: f32,
 	/// Three indices for each triangle, wound as [`MeshPrimitiveSource::indices`] asks for.
@@ -61,12 +62,6 @@ struct MergedPrimitive {
 	reduced: bool,
 }
 
-/// What a vertex without an attribute gets when others of its primitive have it.
-const NO_NORMAL: [f32; 3] = [0.0, 1.0, 0.0];
-const NO_TANGENT: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
-const NO_UV: [f32; 2] = [0.0; 2];
-const NO_COLOR: [f32; 4] = [1.0; 4];
-
 /// The cosine of the largest angle between two triangles that are shaded as one smooth surface: 45 degrees.
 const SMOOTH_COSINE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -75,13 +70,20 @@ impl ProxyGeometry {
 	///
 	/// Positions, normals, and tangents are transformed, and a mirrored placement's triangles keep facing out.
 	pub fn place(&mut self, material: usize, source: &BakedPrimitive, placement: &Placement) {
+		let attributes = [
+			source.normals.is_some(),
+			source.tangents.is_some(),
+			source.uvs.is_some(),
+			source.colors.is_some(),
+		];
 		let index = self
 			.primitives
 			.iter()
-			.position(|primitive| primitive.material == material)
+			.position(|primitive| primitive.material == material && primitive.attributes == attributes)
 			.unwrap_or_else(|| {
 				self.primitives.push(MergedPrimitive {
 					material,
+					attributes,
 					..MergedPrimitive::default()
 				});
 				self.primitives.len() - 1
@@ -102,21 +104,16 @@ impl ProxyGeometry {
 			.extend(source.positions.iter().map(|&position| placement.point(position)));
 		// A normal scales by the inverse of the placement's scale, so it stays perpendicular to its surface.
 		let inverse_scale = placement.scale.map(f32::recip);
-		append(&mut merged.normals, first, NO_NORMAL, source.normals.as_deref(), |normal| {
-			placement.direction(normal, inverse_scale)
-		});
-		append(
-			&mut merged.tangents,
-			first,
-			NO_TANGENT,
-			source.tangents.as_deref(),
-			|[x, y, z, w]| {
-				let [x, y, z] = placement.direction([x, y, z], placement.scale);
-				[x, y, z, if mirrored { -w } else { w }]
-			},
-		);
-		append(&mut merged.uvs, first, NO_UV, source.uvs.as_deref(), |uv| uv);
-		append(&mut merged.colors, first, NO_COLOR, source.colors.as_deref(), |color| color);
+		let normals = source.normals.iter().flatten();
+		merged
+			.normals
+			.extend(normals.map(|&normal| placement.direction(normal, inverse_scale)));
+		merged.tangents.extend(source.tangents.iter().flatten().map(|&[x, y, z, w]| {
+			let [x, y, z] = placement.direction([x, y, z], placement.scale);
+			[x, y, z, if mirrored { -w } else { w }]
+		}));
+		merged.uvs.extend(source.uvs.iter().flatten());
+		merged.colors.extend(source.colors.iter().flatten());
 	}
 
 	/// Returns how many triangles the geometry has.
@@ -179,25 +176,23 @@ impl ProxyGeometry {
 	/// Next, store the session as any model's, with the material of each slot.
 	pub fn into_session(mut self, settings: MeshSettings) -> Result<MeshProcessorSession, String> {
 		let mut layout = vec![VertexComponent::canonical(VertexSemantics::Position)];
-		// Every primitive of a mesh has the same attributes, so one that any primitive has is padded in the others.
-		let mut declare = |semantic, declared: bool| {
-			if declared {
+		let semantics = [
+			VertexSemantics::Normal,
+			VertexSemantics::Tangent,
+			VertexSemantics::UV,
+			VertexSemantics::Color,
+		];
+		for (attribute, semantic) in semantics.into_iter().enumerate() {
+			if self.primitives.iter().any(|primitive| primitive.attributes[attribute]) {
 				layout.push(VertexComponent::canonical(semantic));
 			}
-			declared
-		};
-		let any = |has: fn(&MergedPrimitive) -> bool| self.primitives.iter().any(has);
-		let normals = declare(VertexSemantics::Normal, any(|primitive| !primitive.normals.is_empty()));
-		let tangents = declare(VertexSemantics::Tangent, any(|primitive| !primitive.tangents.is_empty()));
-		let uvs = declare(VertexSemantics::UV, any(|primitive| !primitive.uvs.is_empty()));
-		let colors = declare(VertexSemantics::Color, any(|primitive| !primitive.colors.is_empty()));
+		}
 
 		let mut session = MeshProcessorSession::new(layout, None, Vec::new(), settings);
 		for primitive in &mut self.primitives {
-			if primitive.reduced && normals {
+			if primitive.reduced && !primitive.normals.is_empty() {
 				primitive.shade();
 			}
-			primitive.pad(normals, tangents, uvs, colors);
 			session.push_primitive(&*primitive).map_err(|error| format!("{error:?}"))?;
 			// Its vertices now live in the session, so a large proxy doesn't hold them twice.
 			*primitive = MergedPrimitive::default();
@@ -206,33 +201,9 @@ impl ProxyGeometry {
 	}
 }
 
-/// Appends each of `values`, placed by `place`, to the attribute `merged` of a primitive that had `first` vertices
-/// before them. Vertices before them that don't have the attribute get `neutral`.
-fn append<T: Copy>(merged: &mut Vec<T>, first: usize, neutral: T, values: Option<&[T]>, place: impl Fn(T) -> T) {
-	if let Some(values) = values {
-		merged.resize(first, neutral);
-		merged.extend(values.iter().map(|&value| place(value)));
-	}
-}
-
 impl MergedPrimitive {
-	/// Gives every vertex each attribute whose flag is set, with a neutral value where it has none.
-	fn pad(&mut self, normals: bool, tangents: bool, uvs: bool, colors: bool) {
-		let count = |wanted| if wanted { self.positions.len() } else { 0 };
-		self.normals.resize(count(normals), NO_NORMAL);
-		self.tangents.resize(count(tangents), NO_TANGENT);
-		self.uvs.resize(count(uvs), NO_UV);
-		self.colors.resize(count(colors), NO_COLOR);
-	}
-
 	/// Replaces the triangles with `indices` and keeps only the vertices they use, in first-use order.
 	fn keep(&mut self, mut indices: Vec<u32>) {
-		self.pad(
-			!self.normals.is_empty(),
-			!self.tangents.is_empty(),
-			!self.uvs.is_empty(),
-			!self.colors.is_empty(),
-		);
 		const UNUSED: u32 = u32::MAX;
 		let mut remap = vec![UNUSED; self.positions.len()];
 		let mut order = Vec::new();
@@ -309,7 +280,9 @@ impl MergedPrimitive {
 				}
 			}
 			// Only a triangle without area has no normal, and it doesn't show.
-			let normal = sum.normalized().map_or(NO_NORMAL, |normal| normal.into_vector().to_array());
+			let normal = sum
+				.normalized()
+				.map_or([0.0, 1.0, 0.0], |normal| normal.into_vector().to_array());
 			*index = *split.entry((*index, normal.map(f32::to_bits))).or_insert_with(|| {
 				order.push(*index);
 				normals.push(normal);
@@ -371,5 +344,43 @@ impl MeshPrimitiveSource for MergedPrimitive {
 
 	fn colors(&self) -> Result<Option<impl ExactSizeIterator<Item = Result<[f32; 4], Self::Error>> + '_>, Self::Error> {
 		Ok(stream(&self.colors))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{ReferenceModel, resources::shading::material::VariantModel, types::Streams};
+
+	#[test]
+	fn surfaces_with_and_without_normals_stay_in_primitives_of_their_own() {
+		let source = |normals| BakedPrimitive {
+			material: 0,
+			triangles: vec![[0, 1, 2]],
+			positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+			normals,
+			tangents: None,
+			bitangents: None,
+			uvs: None,
+			colors: None,
+			radius: 1.0,
+		};
+		let placement = |x| Placement {
+			position: [x, 0.0, 0.0],
+			..Placement::IDENTITY
+		};
+		let mut geometry = ProxyGeometry::default();
+		geometry.place(0, &source(Some(vec![[0.0, 0.0, 1.0]; 3])), &placement(0.0));
+		geometry.place(0, &source(None), &placement(2.0));
+		geometry.place(0, &source(None), &placement(4.0));
+
+		let material = ReferenceModel::<VariantModel>::new_serialized("gray.variant", 0, 0, Vec::new(), None);
+		let proxy = geometry.into_session(MeshSettings::default()).unwrap().finish(&[material]);
+
+		let primitives = proxy.mesh.primitives.iter().map(|primitive| {
+			let normals = primitive.stream(Streams::Vertices(VertexSemantics::Normal), 0);
+			(primitive.vertex_count, normals.is_some())
+		});
+		assert_eq!(primitives.collect::<Vec<_>>(), [(3, true), (6, false)]);
 	}
 }

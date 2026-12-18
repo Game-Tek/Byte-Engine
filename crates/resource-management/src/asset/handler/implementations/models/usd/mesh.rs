@@ -1,11 +1,11 @@
-//! Reading a USD mesh spec from its layer and turning its faces into flat-shaded triangles.
+//! Reading a USD mesh spec from its layer and turning its faces into triangles.
 //!
-//! [`read_mesh_spec`] only reads attribute values out of one layer. [`flat_triangles`] only turns polygons into
-//! triangles with generated normals. [`FlatMesh`] presents the result to the shared mesh processor.
+//! [`read_mesh_spec`] only reads attribute values out of one layer. [`triangulate`] only turns polygons into
+//! triangles. [`TriangleMesh`] presents the result to the shared mesh processor.
 
-use std::{collections::HashMap, convert::Infallible};
+use std::convert::Infallible;
 
-use math::{Point, Vector};
+use math::Point;
 use openusd::{sdf, vt};
 
 use super::axes::LayerAxes;
@@ -82,21 +82,18 @@ pub(super) fn read_mesh_spec(layer: &sdf::Layer, path: &sdf::Path) -> Result<(Me
 	Ok((spec, axes))
 }
 
-/// The `FlatMesh` struct is a mesh spec as flat-shaded triangles in engine coordinates, one primitive's worth.
+/// The `TriangleMesh` struct is a mesh spec as triangles in engine coordinates, one primitive's worth. It has positions
+/// alone, since USD normals and texture coordinates aren't read.
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct FlatMesh {
+pub(super) struct TriangleMesh {
 	pub(super) positions: Vec<[f32; 3]>,
-	pub(super) normals: Vec<[f32; 3]>,
 	/// Three per triangle, wound for [`MeshPrimitiveSource::indices`].
 	pub(super) indices: Vec<u32>,
 }
 
-/// Turns the faces of `spec` into triangles in the engine coordinates `axes` gives, with flat normals.
-///
-/// Faces are fans from their first vertex. Each face's normal is its Newell normal, and a vertex is copied for each
-/// distinct normal among the faces that use it, so faces meeting at an edge keep sharp shading while faces in one
-/// plane share their vertices.
-pub(super) fn flat_triangles(spec: &MeshSpec, axes: &LayerAxes) -> Result<FlatMesh, String> {
+/// Turns the faces of `spec` into triangles in the engine coordinates `axes` gives. Faces are fans from their first
+/// vertex, and the faces around a point share its vertex.
+pub(super) fn triangulate(spec: &MeshSpec, axes: &LayerAxes) -> Result<TriangleMesh, String> {
 	let points: Vec<[f32; 3]> = spec
 		.points
 		.iter()
@@ -109,9 +106,10 @@ pub(super) fn flat_triangles(spec: &MeshSpec, axes: &LayerAxes) -> Result<FlatMe
 	let mut holes = spec.hole_indices.clone();
 	holes.sort_unstable();
 
-	let mut mesh = FlatMesh::default();
-	// The copy of each source vertex for one quantized normal.
-	let mut copies: HashMap<(u32, [i32; 3]), u32> = HashMap::new();
+	let mut mesh = TriangleMesh::default();
+	// The vertex each point became, which points that no face uses never do.
+	const UNUSED: u32 = u32::MAX;
+	let mut vertices = vec![UNUSED; points.len()];
 	let mut corners: Vec<u32> = Vec::new();
 	let mut start = 0usize;
 	for (face, &count) in spec.face_vertex_counts.iter().enumerate() {
@@ -133,18 +131,15 @@ pub(super) fn flat_triangles(spec: &MeshSpec, axes: &LayerAxes) -> Result<FlatMe
 				.ok_or_else(|| format!("face {face} names vertex {index}, outside its {} points", points.len()))?;
 			corners.push(vertex);
 		}
-		let normal = newell_normal(&points, &corners, flip);
-		let key = normal.map(|component| (component * 1024.0).round() as i32);
-		let mut copy = |vertex: u32| {
-			*copies.entry((vertex, key)).or_insert_with(|| {
-				mesh.positions.push(points[vertex as usize]);
-				mesh.normals.push(normal);
-				mesh.positions.len() as u32 - 1
-			})
-		};
-		let first = copy(corners[0]);
 		for pair in corners[1..].windows(2) {
-			let (b, c) = (copy(pair[0]), copy(pair[1]));
+			let [first, b, c] = [corners[0], pair[0], pair[1]].map(|point| {
+				let vertex = &mut vertices[point as usize];
+				if *vertex == UNUSED {
+					*vertex = mesh.positions.len() as u32;
+					mesh.positions.push(points[point as usize]);
+				}
+				*vertex
+			});
 			if flip {
 				mesh.indices.extend([first, c, b]);
 			} else {
@@ -158,30 +153,7 @@ pub(super) fn flat_triangles(spec: &MeshSpec, axes: &LayerAxes) -> Result<FlatMe
 	Ok(mesh)
 }
 
-/// Returns the unit normal of the polygon `corners` of `points` by Newell's method, pointing out of the front face.
-///
-/// Newell's method sums every edge's contribution, so it stays defined for polygons whose first corners are in a
-/// line, and averages over polygons that aren't quite planar. `flip` is whether the corners' own turn points out of
-/// the front face; otherwise it points into the surface.
-fn newell_normal(points: &[[f32; 3]], corners: &[u32], flip: bool) -> [f32; 3] {
-	let mut normal = [0.0f64; 3];
-	for (index, &corner) in corners.iter().enumerate() {
-		let a = points[corner as usize].map(f64::from);
-		let b = points[corners[(index + 1) % corners.len()] as usize].map(f64::from);
-		normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
-		normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
-		normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
-	}
-	let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
-	if length == 0.0 {
-		// A face with no area has no direction; any unit normal keeps the stream valid.
-		return [0.0, 1.0, 0.0];
-	}
-	let sign = if flip { 1.0 } else { -1.0 };
-	normal.map(|component| (sign * component / length) as f32)
-}
-
-impl MeshPrimitiveSource for FlatMesh {
+impl MeshPrimitiveSource for TriangleMesh {
 	type Error = Infallible;
 
 	fn material_slot(&self) -> usize {
@@ -196,16 +168,6 @@ impl MeshPrimitiveSource for FlatMesh {
 		Ok(self.positions.iter().map(|&[x, y, z]| Ok(Point::new(x, y, z))))
 	}
 
-	fn normals(
-		&self,
-	) -> Result<Option<impl ExactSizeIterator<Item = Result<Vector<ModelSpace>, Infallible>> + '_>, Infallible> {
-		Ok(Some(self.normals.iter().map(|&[x, y, z]| Ok(Vector::new(x, y, z)))))
-	}
-
-	fn uvs(&self) -> Result<Option<impl ExactSizeIterator<Item = Result<[f32; 2], Infallible>> + '_>, Infallible> {
-		// The renderer reads a UV stream from every mesh, even one whose material samples no texture.
-		Ok(Some(std::iter::repeat_n(Ok([0.0, 0.0]), self.positions.len())))
-	}
 }
 
 #[cfg(test)]
@@ -229,19 +191,18 @@ mod tests {
 	}
 
 	/// The cross product of the first triangle's edges, which the processor wants pointing into the surface.
-	fn winding(mesh: &FlatMesh) -> [f32; 3] {
+	fn winding(mesh: &TriangleMesh) -> [f32; 3] {
 		let [a, b, c] = [0, 1, 2].map(|corner| mesh.positions[mesh.indices[corner] as usize]);
 		cross(std::array::from_fn(|i| b[i] - a[i]), std::array::from_fn(|i| c[i] - a[i]))
 	}
 
 	#[test]
 	fn a_polygon_becomes_a_fan_that_faces_the_converted_up_axis() {
-		let mesh = flat_triangles(&square(), &LayerAxes::new(UpAxis::Z, 1.0)).unwrap();
+		let mesh = triangulate(&square(), &LayerAxes::new(UpAxis::Z, 1.0)).unwrap();
 
 		assert_eq!(mesh.indices.len(), 6);
 		assert_eq!(mesh.positions.len(), 4);
 		// Layer +Z is engine +Y.
-		assert!(mesh.normals.iter().all(|&normal| normal == [0.0, 1.0, 0.0]));
 		assert!(winding(&mesh)[1] < 0.0, "the winding should point into the surface");
 	}
 
@@ -251,15 +212,15 @@ mod tests {
 			left_handed: true,
 			..square()
 		};
-		let mesh = flat_triangles(&spec, &LayerAxes::new(UpAxis::Z, 1.0)).unwrap();
+		let mesh = triangulate(&spec, &LayerAxes::new(UpAxis::Z, 1.0)).unwrap();
 
-		assert!(mesh.normals.iter().all(|&normal| normal == [0.0, -1.0, 0.0]));
 		assert!(winding(&mesh)[1] > 0.0);
 	}
 
 	#[test]
-	fn faces_at_an_edge_split_their_shared_vertices_and_holes_are_skipped() {
-		// Two quads folded along the edge from vertex 1 to vertex 2, and a third face marked as a hole.
+	fn faces_share_the_vertices_of_their_points_and_holes_are_skipped() {
+		// Two quads folded along the edge from vertex 1 to vertex 2, a third face marked as a hole, and a point no face
+		// uses.
 		let spec = MeshSpec {
 			points: vec![
 				[0.0, 0.0, 0.0],
@@ -268,16 +229,17 @@ mod tests {
 				[0.0, 1.0, 0.0],
 				[1.0, 0.0, 1.0],
 				[1.0, 1.0, 1.0],
+				[5.0, 5.0, 5.0],
 			],
 			face_vertex_counts: vec![4, 4, 3],
 			face_vertex_indices: vec![0, 1, 2, 3, 1, 4, 5, 2, 0, 1, 2],
 			hole_indices: vec![2],
 			..MeshSpec::default()
 		};
-		let mesh = flat_triangles(&spec, &LayerAxes::new(UpAxis::Y, 1.0)).unwrap();
+		let mesh = triangulate(&spec, &LayerAxes::new(UpAxis::Y, 1.0)).unwrap();
 
 		assert_eq!(mesh.indices.len(), 12);
-		assert_eq!(mesh.positions.len(), 8);
+		assert_eq!(mesh.positions.len(), 6);
 	}
 
 	#[test]
@@ -286,6 +248,6 @@ mod tests {
 			face_vertex_indices: vec![0, 1, 2, 9],
 			..square()
 		};
-		assert!(flat_triangles(&spec, &LayerAxes::new(UpAxis::Y, 1.0)).is_err());
+		assert!(triangulate(&spec, &LayerAxes::new(UpAxis::Y, 1.0)).is_err());
 	}
 }

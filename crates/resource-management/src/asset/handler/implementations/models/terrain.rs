@@ -188,7 +188,7 @@ impl NodeMeshes<'_> {
 				lock_borders: true,
 				..MeshLodSettings::default()
 			},
-			lightmap_uvs: None,
+			..MeshSettings::default()
 		};
 		let mut session = MeshProcessorSession::new(node_vertex_layout(), None, Vec::new(), settings);
 		for primitive in geometry.primitives() {

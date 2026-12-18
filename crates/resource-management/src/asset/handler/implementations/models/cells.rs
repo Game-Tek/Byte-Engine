@@ -20,8 +20,8 @@ use super::level::{
 };
 use crate::{
 	ProcessedAsset, ReferenceModel,
-	asset::BEADType,
-	processing::processors::mesh::{BakedPrimitive, MeshSettings, Placement, ProxyGeometry, level_within},
+	asset::{BEADType, mesh_precision},
+	processing::processors::mesh::{BakedPrimitive, MeshPrecision, MeshSettings, Placement, ProxyGeometry, level_within},
 	resource::reader::read_target::ReadTargetsMut,
 	resources::{
 		ModelSpace,
@@ -67,6 +67,8 @@ pub(super) struct CellSettings {
 	error: f32,
 	/// The triangles a proxy may hold at full detail.
 	triangles: u32,
+	/// How finely proxies are stored, from the `precision` object beside `cells`.
+	precision: MeshPrecision,
 }
 
 /// The `CellsManifest` struct is the `cells` object as written, before it's checked.
@@ -95,12 +97,14 @@ impl CellSettings {
 			distance: self.distance * scale,
 			error: self.error * scale,
 			triangles: self.triangles,
+			precision: self.precision,
 		}
 	}
 
-	/// Reads the `cells` object of a level's sidecar, or `None` without one. The error completes a sentence about the
-	/// settings.
+	/// Reads the `cells` object of a level's sidecar, or `None` without one, with the precision its proxies take. The
+	/// error completes a sentence about the settings.
 	fn read(sidecar: Option<&BEADType>) -> Result<Option<Self>, String> {
+		let precision = mesh_precision(sidecar)?;
 		let Some(value) = sidecar.and_then(|sidecar| sidecar.get("cells")) else {
 			return Ok(None);
 		};
@@ -125,6 +129,7 @@ impl CellSettings {
 			distance,
 			error,
 			triangles,
+			precision,
 		}))
 	}
 }
@@ -496,7 +501,11 @@ async fn bake_proxy(
 			crate::online_docs_url(DOCS_PATH)
 		));
 	}
-	let session = geometry.into_session(MeshSettings::default()).map_err(|cause| {
+	let mesh_settings = MeshSettings {
+		precision: settings.precision,
+		..MeshSettings::default()
+	};
+	let session = geometry.into_session(mesh_settings).map_err(|cause| {
 		fail(&format!(
 			"geometry the mesh processor rejects: {cause}. Lower `cells.proxy.triangles`"
 		))

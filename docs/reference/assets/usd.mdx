@@ -163,9 +163,10 @@ opinions of other layers:
 | Rule | Behavior |
 | --- | --- |
 | Faces | A mesh with no face of three or more vertices fails the bake. |
-| Normals | Generated flat: each face's normal is its Newell normal, and a vertex is split for each distinct normal of the faces that use it. Authored `normals` and `primvars:normals` are ignored. |
+| Vertices | One for each point that a face uses. |
+| Normals | None, so [each triangle shades flat](/docs/reference/rendering/visibility#vertex-properties). Authored `normals` and `primvars:normals` are ignored. |
 | Subdivision | `subdivisionScheme` is ignored: the faces are drawn as authored. |
-| Texture coordinates | Zero for every vertex, since the renderer reads a UV stream from every mesh. |
+| Texture coordinates | None. Authored texture coordinates are ignored. |
 | Primitives | One, split as any model's primitive is when it exceeds the [primitive limits](/docs/reference/assets#primitive-limits). |
 | Detail levels | Generated as for any model; see [detail levels](/docs/reference/assets#detail-levels). |
 | Precision | The [`precision`](/docs/reference/assets#precision) settings of the layer the mesh is in, directory defaults included. |

@@ -8,7 +8,7 @@ use crate::{
 	processing::processors::{
 		image::{ImageProcessorSettings, ImageSource, Semantic, gamma_from_semantic},
 		impostor::{IMPOSTOR_FRAGMENT, ImpostorLayer, ImpostorProjection, ImpostorSettings},
-		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshSettings},
+		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshPrecision, MeshSettings, NormalPrecision},
 	},
 	resources::geometry::mesh::MAX_PRIMITIVE_LODS,
 };
@@ -154,6 +154,55 @@ pub(crate) fn mesh_settings(spec: Option<&BEADType>, lightmap_uvs: bool) -> Resu
 			},
 			resolution: manifest.resolution,
 		}),
+		precision: mesh_precision(spec)?,
+	})
+}
+
+/// The `MeshPrecisionManifest` struct is the optional `precision` object of a model's or level's BEAD manifest. A key
+/// left out keeps its default, and an unknown key is an error.
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MeshPrecisionManifest {
+	position_step: f32,
+	normals: NormalPrecisionManifest,
+}
+
+impl Default for MeshPrecisionManifest {
+	fn default() -> Self {
+		Self {
+			position_step: MeshPrecision::default().position_step,
+			normals: NormalPrecisionManifest::Octahedral,
+		}
+	}
+}
+
+/// The `NormalPrecisionManifest` enum is the `precision.normals` value of a BEAD manifest.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NormalPrecisionManifest {
+	Octahedral,
+	Full,
+}
+
+/// Reads how finely a BEAD manifest asks its meshes to be stored, or the default when it doesn't say.
+pub(crate) fn mesh_precision(spec: Option<&BEADType>) -> Result<MeshPrecision, String> {
+	let manifest = match spec.and_then(|spec| spec.get("precision")) {
+		Some(value) => <MeshPrecisionManifest as serde::Deserialize>::deserialize(value)
+			.map_err(|error| format!("`precision` is invalid: {error}"))?,
+		None => MeshPrecisionManifest::default(),
+	};
+	if !(manifest.position_step.is_finite() && manifest.position_step > 0.0) {
+		return Err(format!(
+			"`precision.position_step` is {}, but it must be a length above zero",
+			manifest.position_step
+		));
+	}
+	Ok(MeshPrecision {
+		position_step: manifest.position_step,
+		normals: match manifest.normals {
+			NormalPrecisionManifest::Octahedral => NormalPrecision::Octahedral,
+			NormalPrecisionManifest::Full => NormalPrecision::Full,
+		},
 	})
 }
 
@@ -919,6 +968,41 @@ mod mesh_lod_settings_tests {
 			"{ lods: { max_error: 1.5 } }",
 		] {
 			assert!(settings(source).is_err(), "{source} should be rejected");
+		}
+	}
+
+	#[test]
+	fn bead_precision_fills_in_defaults_and_rejects_what_it_does_not_know() {
+		let parse = |source: &str| {
+			let spec = super::parse_json(source).unwrap();
+			super::mesh_settings(Some(&spec), false).map(|settings| settings.precision)
+		};
+		let default = super::MeshPrecision::default();
+
+		assert_eq!(parse("{}"), Ok(default));
+		assert_eq!(parse("{ precision: {} }"), Ok(default));
+		assert_eq!(
+			parse("{ precision: { position_step: 0.01 } }"),
+			Ok(super::MeshPrecision {
+				position_step: 0.01,
+				..default
+			})
+		);
+		assert_eq!(
+			parse("{ precision: { normals: \"full\" } }"),
+			Ok(super::MeshPrecision {
+				normals: super::NormalPrecision::Full,
+				..default
+			})
+		);
+		for source in [
+			"{ precision: { position_step: 0 } }",
+			"{ precision: { position_step: -1 } }",
+			"{ precision: { normals: \"half\" } }",
+			"{ precision: { tangents: \"full\" } }",
+		] {
+			let error = parse(source).expect_err(source);
+			assert!(error.contains("`precision"), "{error} should name what to fix");
 		}
 	}
 

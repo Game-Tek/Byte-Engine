@@ -1,4 +1,4 @@
-//! Tests of containers that scroll; see [Scrolling](/docs/reference/gui/layout#scrolling).
+//! Tests of containers that scroll.
 
 use super::*;
 use crate::{
@@ -6,76 +6,51 @@ use crate::{
 	ui::{Offset, Scroll, Values},
 };
 
-/// What the list component tells the test, and what the test asks of it.
 #[derive(Default)]
 struct Feed {
-	/// How many times the second row actuated.
 	clicks: u32,
-	/// The panel's scroll as its last scroll-change wait saw it.
 	seen: Option<Values<Offset>>,
-	/// Where the test asks the panel to scroll.
 	to: Option<Offset>,
 }
 
-/// One row of the list: 128 by 40 and hit testable.
 fn row(c: Properties<'_, Container>) -> Properties<'_, Container> {
 	c.width(128.into()).height(40.into()).hit_testable(true)
 }
 
-/// Mounts `panel`, 128 by 60 at the origin, holding five hit-testable rows `r0` to `r4`, 128 by 40, in a column, so
-/// its content is 200 tall and it scrolls down 140 at most; and `bar`, a strip placed absolutely at its right edge.
 fn list(scroll: Scroll) -> Engine<Feed> {
-	let mut engine = Engine::with_context(Feed::default());
-	engine.mount(async move |ctx| {
-		let mut panel = ctx
-			.element("panel")
-			.container(move |c| c.width(128.into()).height(60.into()).flow(flow::column).scroll(scroll))
-			.await;
+	mount(Feed::default(), async move |ctx| {
+		let mut panel = ctx.element("panel").container(move |c| c.width(128.into()).height(60.into()).flow(flow::column).scroll(scroll)).await;
 		panel.element("r0").container(row).await;
 		let mut clicked = panel.element("r1").container(row).await;
 		for key in ["r2", "r3", "r4"] {
 			panel.element(key).container(row).await;
 		}
-		panel
-			.element("bar")
-			.container(|c| c.absolute_position(120, 0).width(8.into()).height(60.into()))
-			.await;
-		enum Woke {
-			Click,
-			Seen(Values<Offset>),
-			To(Option<Offset>),
-		}
+		panel.element("bar").container(|c| c.absolute_position(120, 0).width(8.into()).height(60.into())).await;
+		enum Woke { Click, Seen(Values<Offset>), To(Option<Offset>) }
 		let mut to = ctx.proactive(|feed: &Feed| feed.to);
-		let mut known = Values {
-			target: Offset::new(0, 0),
-			current: Offset::new(0, 0),
-		};
+		let mut known = Values { target: Offset::new(0, 0), current: Offset::new(0, 0) };
 		loop {
-			let woke = utils::r#async::select! {
+			match utils::r#async::select! {
 				_ = clicked.on(Events::Actuated) => Woke::Click,
 				seen = panel.scroll_change(known) => Woke::Seen(seen),
 				to = to.next() => Woke::To(*to),
-			};
-			match woke {
-				Woke::Click => ctx.with(|feed: &mut Feed| feed.clicks += 1).await,
+			} {
+				Woke::Click => ctx.with(|f: &mut Feed| f.clicks += 1).await,
 				Woke::Seen(seen) => {
 					known = seen;
-					ctx.with(move |feed: &mut Feed| feed.seen = Some(seen)).await;
+					ctx.with(move |f: &mut Feed| f.seen = Some(seen)).await;
 				}
 				Woke::To(Some(offset)) => panel.scroll_to(offset).await,
 				Woke::To(None) => {}
 			}
 		}
-	});
-	engine
+	})
 }
 
-/// Evaluates and renders one frame `elapsed` after the last.
 fn frame(engine: &mut Engine<Feed>, elapsed: MediaTime) {
 	tick_frame(engine, Size::new(128, 128), elapsed);
 }
 
-/// Renders frames until nothing asks for one, at most `frames`, and reports whether it got there.
 fn settle(engine: &mut Engine<Feed>, frames: usize) -> bool {
 	for _ in 0..frames {
 		if engine.next_tick().is_none() {
@@ -86,21 +61,18 @@ fn settle(engine: &mut Engine<Feed>, frames: usize) -> bool {
 	engine.next_tick().is_none()
 }
 
-/// Where the first row is placed, which hits use, and where it's drawn, as y.
 fn first_row(engine: &Engine<Feed>) -> (f32, f32) {
-	let geometry = engine.find(["panel", "r0"]).expect("the first row is laid out");
-	(geometry.logical.y(), geometry.display.y())
+	let g = engine.find(["panel", "r0"]).unwrap();
+	(g.logical.y(), g.display.y())
 }
 
-/// Presses at `from`, moves down the `path` one frame apart, and releases at the last point, all at x 10, then
-/// renders the frame that applies the release.
 fn drag(engine: &mut Engine<Feed>, from: f32, path: &[f32]) {
 	assert!(engine.pointer_pressed(window(10.0, from)));
 	for &y in path {
 		engine.pointer_moved(window(10.0, y));
 		frame(engine, step());
 	}
-	engine.pointer_released(window(10.0, *path.last().expect("a drag has a path")));
+	engine.pointer_released(window(10.0, *path.last().unwrap()));
 	frame(engine, step());
 }
 
@@ -111,34 +83,31 @@ fn a_scroll_delta_moves_the_flow_children_and_hits_follow() {
 	engine.pointer_moved(window(10.0, 10.0));
 	engine.update_scroll_state(UiVector::new(0.0, -30.0));
 	frame(&mut engine, step());
-	assert_eq!(first_row(&engine), (-30.0, -30.0), "the content moved up by the delta at once");
+	assert_eq!(first_row(&engine), (-30.0, -30.0));
 	let second = engine.find(["panel", "r1"]).unwrap().logical;
-	let hit = engine.hit(window(10.0, 15.0)).expect("a row is under the pointer");
-	assert_eq!(engine.geometry(hit).unwrap().logical, second, "the second row, moved to y 10, takes the hit");
-	assert_eq!(engine.find(["panel", "bar"]).unwrap().logical.y(), 0.0, "an absolute child stays put");
+	let hit = engine.hit(window(10.0, 15.0)).unwrap();
+	assert_eq!(engine.geometry(hit).unwrap().logical, second);
+	assert_eq!(engine.find(["panel", "bar"]).unwrap().logical.y(), 0.0);
 
-	engine.update_scroll_state(UiVector::new(0.0, -1000.0));
-	frame(&mut engine, step());
-	assert_eq!(first_row(&engine).0, -140.0, "the position stops at the end of the range");
-	engine.update_scroll_state(UiVector::new(0.0, 1000.0));
-	frame(&mut engine, step());
-	assert_eq!(first_row(&engine).0, 0.0);
-	assert!(settle(&mut engine, 10), "a delta leaves nothing moving");
+	for (delta, expected) in [(-1000.0, -140.0), (1000.0, 0.0)] {
+		engine.update_scroll_state(UiVector::new(0.0, delta));
+		frame(&mut engine, step());
+		assert_eq!(first_row(&engine).0, expected);
+	}
+	assert!(settle(&mut engine, 10));
 }
 
 #[test]
 fn a_drag_scrolls_and_its_release_flings_until_the_fling_stops() {
 	let mut engine = list(Scroll::y());
 	frame(&mut engine, MediaTime::ZERO);
-	// The press lands on the second row; the first move passes the threshold, so the content follows from y 42.
 	drag(&mut engine, 50.0, &[42.0, 40.0, 38.0, 36.0, 34.0, 32.0]);
 	let released = first_row(&engine).0;
-	assert!(released < -10.0, "the content followed the pointer, then the fling moved it on: {released}");
-	assert!(settle(&mut engine, 2000), "a fling stops");
+	assert!(released < -10.0, "{released}");
+	assert!(settle(&mut engine, 2000));
 	let (placed, drawn) = first_row(&engine);
-	assert!(placed < released && placed > -140.0, "it glided on within the range: {placed}");
-	assert_eq!(placed, drawn);
-	assert_eq!(engine.ctx().clicks, 0, "a press that scrolls never actuates");
+	assert!(placed < released && placed > -140.0, "{placed}");
+	assert_eq!((placed, engine.ctx().clicks), (drawn, 0));
 }
 
 #[test]
@@ -150,8 +119,7 @@ fn a_drag_across_a_scroll_that_only_goes_down_stays_a_click() {
 	frame(&mut engine, step());
 	engine.pointer_released(window(30.0, 51.0));
 	frame(&mut engine, step());
-	assert_eq!(first_row(&engine), (0.0, 0.0));
-	assert_eq!(engine.ctx().clicks, 1);
+	assert_eq!((first_row(&engine), engine.ctx().clicks), ((0.0, 0.0), 1));
 }
 
 #[test]
@@ -159,19 +127,18 @@ fn content_dragged_past_an_end_stretches_and_springs_back_after_the_release() {
 	let mut engine = list(Scroll::y());
 	frame(&mut engine, MediaTime::ZERO);
 	assert!(engine.pointer_pressed(window(10.0, 10.0)));
-	engine.pointer_moved(window(10.0, 20.0));
-	frame(&mut engine, step());
-	engine.pointer_moved(window(10.0, 80.0));
-	frame(&mut engine, step());
-	// 60 past the start of a 60 tall panel places it (1 − 1 / 1.55) × 60 down.
+	for y in [20.0, 80.0] {
+		engine.pointer_moved(window(10.0, y));
+		frame(&mut engine, step());
+	}
 	let stretched = first_row(&engine).0;
 	assert!((stretched - (1.0 - 1.0 / 1.55) * 60.0).abs() < 1e-3, "{stretched}");
 
 	engine.pointer_released(window(10.0, 80.0));
 	frame(&mut engine, step());
 	let (placed, drawn) = first_row(&engine);
-	assert_eq!(placed, 0.0, "hits use the end at once");
-	assert!(drawn > 0.0, "the drawing is still past the end: {drawn}");
+	assert_eq!(placed, 0.0);
+	assert!(drawn > 0.0, "{drawn}");
 	assert!(settle(&mut engine, 2000));
 	assert_eq!(first_row(&engine), (0.0, 0.0));
 }
@@ -182,9 +149,7 @@ fn a_snapping_release_heads_to_a_snap_point_that_hits_use_at_once() {
 	frame(&mut engine, MediaTime::ZERO);
 	drag(&mut engine, 50.0, &[42.0, 40.0, 38.0, 36.0, 34.0, 32.0]);
 	let (placed, drawn) = first_row(&engine);
-	assert!([0.0, -40.0, -80.0, -120.0, -140.0].contains(&placed), "{placed}");
-	assert!(placed < 0.0, "the projected end is past the first snap point");
-	assert_ne!(placed, drawn, "the drawing springs there");
+	assert!([0.0, -40.0, -80.0, -120.0, -140.0].contains(&placed) && placed < 0.0 && placed != drawn, "{placed}, {drawn}");
 	assert!(settle(&mut engine, 2000));
 	assert_eq!(first_row(&engine), (placed, placed));
 }
@@ -195,17 +160,15 @@ fn a_press_on_flinging_content_stops_it_and_never_actuates() {
 	frame(&mut engine, MediaTime::ZERO);
 	drag(&mut engine, 50.0, &[42.0, 40.0, 38.0, 36.0, 34.0, 32.0]);
 	frame(&mut engine, step());
-	assert!(engine.next_tick().is_some(), "the fling is still going");
+	assert!(engine.next_tick().is_some());
 
-	let second = engine.find(["panel", "r1"]).unwrap().logical;
-	let on_second = window(10.0, second.y() + 20.0);
+	let on_second = window(10.0, engine.find(["panel", "r1"]).unwrap().logical.y() + 20.0);
 	assert!(engine.pointer_pressed(on_second));
 	frame(&mut engine, step());
 	let stopped = first_row(&engine).0;
 	engine.pointer_released(on_second);
 	assert!(settle(&mut engine, 20));
-	assert_eq!(first_row(&engine), (stopped, stopped), "the content stays where the press stopped it");
-	assert_eq!(engine.ctx().clicks, 0);
+	assert_eq!((first_row(&engine), engine.ctx().clicks), ((stopped, stopped), 0));
 }
 
 #[test]
@@ -216,20 +179,12 @@ fn scroll_to_moves_hits_at_once_and_a_wait_sees_the_drawing_catch_up() {
 	frame(&mut engine, step());
 	let (placed, drawn) = first_row(&engine);
 	assert_eq!(placed, -80.0);
-	assert!(drawn > -80.0 && drawn <= 0.0, "the drawing springs from where it was: {drawn}");
-	let seen = engine.ctx().seen.expect("the wait saw the scroll");
-	assert_eq!(seen.target, Offset::new(0, 80));
+	assert!(drawn > -80.0 && drawn <= 0.0, "{drawn}");
+	assert_eq!(engine.ctx().seen.unwrap().target, Offset::new(0, 80));
 
 	assert!(settle(&mut engine, 2000));
-	assert_eq!(
-		engine.ctx().seen,
-		Some(Values {
-			target: Offset::new(0, 80),
-			current: Offset::new(0, 80),
-		})
-	);
+	assert_eq!(engine.ctx().seen, Some(Values { target: Offset::new(0, 80), current: Offset::new(0, 80) }));
 
-	// A request past the range stops at its end.
 	engine.ctx_mut().to = Some(Offset::new(0, 500));
 	frame(&mut engine, step());
 	assert_eq!(first_row(&engine).0, -140.0);
@@ -252,13 +207,13 @@ fn a_snapping_scroll_snaps_once_the_deltas_stop_for_100_ms() {
 	engine.pointer_moved(window(10.0, 10.0));
 	engine.update_scroll_state(UiVector::new(0.0, -30.0));
 	frame(&mut engine, step());
-	assert_eq!(first_row(&engine).0, -30.0, "a delta moves the content at once");
+	assert_eq!(first_row(&engine).0, -30.0);
 	for _ in 0..6 {
 		frame(&mut engine, step());
 	}
-	assert_eq!(first_row(&engine).0, -30.0, "96 ms after the delta it still waits");
+	assert_eq!(first_row(&engine).0, -30.0);
 	frame(&mut engine, step());
-	assert_eq!(first_row(&engine).0, -40.0, "112 ms after it, past the wait, it heads to the nearest snap point");
+	assert_eq!(first_row(&engine).0, -40.0);
 	assert!(settle(&mut engine, 2000));
 	assert_eq!(first_row(&engine), (-40.0, -40.0));
 }
@@ -274,7 +229,6 @@ fn a_cancel_ends_a_scroll_where_the_content_stands() {
 	}
 	assert_eq!(first_row(&engine).0, -20.0);
 	engine.cancel();
-	assert!(settle(&mut engine, 20), "a cancel gives no fling");
-	assert_eq!(first_row(&engine), (-20.0, -20.0));
-	assert_eq!(engine.ctx().clicks, 0);
+	assert!(settle(&mut engine, 20));
+	assert_eq!((first_row(&engine), engine.ctx().clicks), ((-20.0, -20.0), 0));
 }

@@ -12,17 +12,60 @@ use crate::{
 	},
 };
 
-/// Converts layout units in a 128 by 128 frame to normalized window coordinates exactly.
-fn window(x: f32, y: f32) -> UiPoint {
-	UiPoint::new(x / 64.0 - 1.0, 1.0 - y / 64.0)
+fn pt(size: Size, x: f32, y: f32) -> UiPoint {
+	UiPoint::new(x * 2.0 / size.x() - 1.0, 1.0 - y * 2.0 / size.y())
 }
 
-/// One frame at 60 frames a second, near enough.
+fn window(x: f32, y: f32) -> UiPoint {
+	pt(Size::new(128, 128), x, y)
+}
+
+fn pt100(x: f32, y: f32) -> UiPoint {
+	pt(Size::new(100, 100), x, y)
+}
+
+fn mount<C: 'static>(ctx: C, root: impl AsyncFnOnce(&mut EvaluationContext<C>) + 'static) -> Engine<C> {
+	let mut engine = Engine::with_context(ctx);
+	engine.mount(root);
+	engine
+}
+
+fn mount_unit(root: impl AsyncFnOnce(&mut EvaluationContext) + 'static) -> Engine {
+	let mut engine = Engine::new();
+	engine.mount(root);
+	engine
+}
+
+fn eval<C: 'static>(engine: &mut Engine<C>, size: Size) {
+	let allocator = bumpalo::Bump::new();
+	let _ = engine.evaluate(size, &allocator);
+}
+
+fn eval_n<C: 'static>(engine: &mut Engine<C>, size: Size, count: usize) {
+	let mut allocator = bumpalo::Bump::new();
+	for _ in 0..count {
+		allocator.reset();
+		let _ = engine.evaluate(size, &allocator);
+	}
+}
+
+fn eval100<C: 'static>(engine: &mut Engine<C>) {
+	eval(engine, Size::new(100, 100));
+}
+
+fn eval128<C: 'static>(engine: &mut Engine<C>) {
+	eval(engine, Size::new(128, 128));
+}
+
+fn click<C: 'static>(engine: &mut Engine<C>, point: UiPoint) {
+	engine.pointer_pressed(point);
+	engine.pointer_released(point);
+}
+
 fn step() -> MediaTime {
 	MediaTime::from_millis(16)
 }
 
-/// Evaluates and renders one frame of `size`, `elapsed` after the last.
 fn tick_frame<C: 'static>(engine: &mut Engine<C>, size: Size, elapsed: MediaTime) -> &Render {
 	let allocator = bumpalo::Bump::new();
 	engine.advance_clock(elapsed);
@@ -30,7 +73,6 @@ fn tick_frame<C: 'static>(engine: &mut Engine<C>, size: Size, elapsed: MediaTime
 	engine.render()
 }
 
-/// Renders frames of `size` until nothing asks for one, failing after two seconds of frames.
 fn settle_in<C: 'static>(engine: &mut Engine<C>, size: Size) {
 	for _ in 0..120 {
 		tick_frame(engine, size, step());
@@ -38,12 +80,13 @@ fn settle_in<C: 'static>(engine: &mut Engine<C>, size: Size) {
 			return;
 		}
 	}
-	panic!("The engine still asks for frames after two seconds of them.");
+	panic!("engine still asks for frames after two seconds");
 }
 
 mod accessibility;
 mod coverage;
 mod damage;
+mod flow_navigation;
 mod focus;
 mod hover;
 mod placement;
@@ -51,9 +94,4 @@ mod placement_motion;
 mod pointer_and_drag;
 mod rendering;
 mod scopes;
-mod flow_navigation;
 mod scrolling;
-
-use damage::*;
-use pointer_and_drag::*;
-use rendering::*;

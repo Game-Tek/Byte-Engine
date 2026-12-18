@@ -10,45 +10,38 @@ pub(crate) use io::*;
 pub(crate) use material::*;
 pub(crate) use mesh::*;
 pub(crate) use skeleton::*;
-// The FBX tests embed the same PNG fixtures.
+// Other tests embed the same PNG fixtures through this module.
 #[cfg(test)]
-pub(crate) use tests::generated_rgba8_png;
+pub(crate) use super::test_helpers::generated_rgba8_png;
 
 #[cfg(test)]
 mod tests {
 	use std::borrow::Cow;
 
-	use maths_rs::mat::MatNew4;
-
-	use super::{
-		GLTFAssetHandler, GltfImportError, generated_gltf_image_id, generated_gltf_material, generated_image_fragment_index,
-		generated_material_base_id, gltf_image_semantics, gltf_normal_transform, gltf_transform_orientation, gltf_vertex_skin,
-		has_vertex_component, import_gltf_animation, import_gltf_node_graph, import_gltf_skin_binding, load_gltf_buffers,
-		normalize_vertex_layouts, sanitize_material_name, transform_gltf_tangent, transform_gltf_unit_direction,
-		unique_gltf_materials, validate_affine_matrix, validate_gltf_flattened_animation_transform,
-		validate_gltf_skin_attribute_sets,
+	use super::super::test_helpers::{
+		assert_near, generated_rgba8_png, model_asset_manager, model_asset_manager_over, next_run_with, stored_model,
 	};
-	use crate::r#async;
+	use super::{
+		GLTFAssetHandler, generated_gltf_material, gltf_image_semantics, gltf_vertex_skin, import_gltf_animation,
+		import_gltf_node_graph, import_gltf_skin_binding, load_gltf_buffers, validate_gltf_skin_attribute_sets,
+	};
 	use crate::{
 		ReferenceModel,
-		asset::{
-			ResourceId, handler::AssetHandler, handler::implementations::shaders::bema::tests::MinimalTestShaderGenerator,
-			manager::AssetManager, storage_backend::tests::TestStorageBackend as AssetTestStorageBackend,
-		},
-		formats::bemx::{
-			self,
-			import::{ImportedGraphBuilder, ImportedMaterial},
-		},
+		asset::{ResourceId, manager::AssetManager, storage_backend::tests::TestStorageBackend as AssetTestStorageBackend},
+		r#async,
+		formats::bemx::{self, import::ImportedMaterial},
 		processing::processors::image::Semantic,
 		resource::storage_backend::MemoryStorageBackend,
 		resources::{
-			geometry::animation::{AnimationModel, RotationCurve, TranslationCurve},
+			geometry::{
+				animation::{AnimationModel, RotationCurve, TranslationCurve},
+				mesh::MeshModel,
+				skeleton::{SkeletonModel, SkinJoint},
+			},
 			image::Image,
 			shading::material::{ValueModel, VariantModel},
-			geometry::mesh::MeshModel,
-			geometry::skeleton::{SkeletonModel, SkinJoint},
 		},
-		types::{AlphaMode, Formats, VertexComponent, VertexSemantics},
+		types::{AlphaMode, Formats},
 	};
 
 	/// Appends one aligned binary payload and returns the byte range used by its glTF buffer view.
@@ -138,49 +131,21 @@ mod tests {
 		glb
 	}
 
-	/// Encodes an RGBA8 PNG of `width` by `height` pixels for embedding in GLB fixtures.
-	pub(crate) fn generated_rgba8_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
-		let mut png = Vec::new();
-
-		{
-			let mut encoder = png::Encoder::new(&mut png, width, height);
-
-			encoder.set_color(png::ColorType::Rgba);
-
-			encoder.set_depth(png::BitDepth::Eight);
-
-			let mut writer = encoder.write_header().expect("generated PNG header should encode");
-
-			writer.write_image_data(pixels).expect("generated PNG pixels should encode");
-		}
-
-		png
-	}
-
 	/// Builds a triangle GLB whose one material, `material`, reads texture 0, which samples `png` stored in the binary
 	/// chunk as the image `image_name`.
 	fn generated_image_triangle_glb(node_name: &str, png: &[u8], image_name: &str, material: serde_json::Value) -> Vec<u8> {
 		let (mut document, mut binary) = generated_triangle_gltf();
-
 		document["nodes"][0]["name"] = node_name.into();
-
 		let image = append_fixture_bytes(&mut binary, png);
-
 		document["buffers"][0]["byteLength"] = binary.len().into();
-
 		document["bufferViews"]
 			.as_array_mut()
 			.expect("fixture buffer views should be an array")
 			.push(serde_json::json!({ "buffer": 0, "byteOffset": image.0, "byteLength": image.1 }));
-
 		document["images"] = serde_json::json!([{ "name": image_name, "bufferView": 2, "mimeType": "image/png" }]);
-
 		document["textures"] = serde_json::json!([{ "source": 0 }]);
-
 		document["materials"] = serde_json::json!([material]);
-
 		document["meshes"][0]["primitives"][0]["material"] = 0.into();
-
 		package_fixture_glb(&document, binary)
 	}
 
@@ -190,25 +155,13 @@ mod tests {
 			"name": "Test Material",
 			"pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
 		});
-
 		let png = generated_rgba8_png(4, 4, &[255, 64, 32, 255].repeat(16));
-
 		generated_image_triangle_glb(node_name, &png, "Test Texture", material)
 	}
 
-	/// Builds an asset manager whose glTF handler generates material shaders with the minimal test generator.
-	fn gltf_asset_manager(assets: AssetTestStorageBackend, resources: MemoryStorageBackend) -> AssetManager {
-		gltf_asset_manager_over(AssetManager::new(assets, resources))
-	}
-
-	/// Installs the glTF handler and the minimal test generator on `asset_manager`, which may own stores an earlier
-	/// manager baked into.
-	fn gltf_asset_manager_over(mut asset_manager: AssetManager) -> AssetManager {
-		asset_manager.set_program_generator("World", MinimalTestShaderGenerator);
-
-		asset_manager.add_asset_handler(GLTFAssetHandler::default());
-
-		asset_manager
+	/// Builds an asset manager over `files` whose glTF handler generates material shaders with the minimal test generator.
+	fn gltf_asset_manager(files: &[(&'static str, &[u8])]) -> AssetManager {
+		model_asset_manager(files, GLTFAssetHandler::default())
 	}
 
 	/// Builds a triangle GLB drawn twice, each time with a material that samples a different image through the same graph.
@@ -386,20 +339,12 @@ mod tests {
 	/// Parses the generated GLB through the same glTF reader utilities used by the importer.
 	fn parse_skeletal_fixture() -> (gltf::Gltf, Vec<Cow<'static, [u8]>>) {
 		let gltf = gltf::Gltf::from_slice(&generated_skeletal_glb()).expect("generated skeletal GLB should parse");
-
 		let buffers = gltf::import_buffers(&gltf, None, gltf.blob.clone())
 			.expect("generated binary buffer should import")
 			.into_iter()
 			.map(|data| Cow::Owned(data.0))
 			.collect();
-
 		(gltf, buffers)
-	}
-
-	fn assert_near<const N: usize>(actual: [f32; N], expected: [f32; N]) {
-		for (actual, expected) in actual.into_iter().zip(expected) {
-			assert!((actual - expected).abs() < 1.0e-5, "expected {expected}, got {actual}");
-		}
 	}
 
 	#[test]
@@ -518,20 +463,16 @@ mod tests {
 	/// Bakes the animation-only GLB with `sidecar` and returns its stored clip and skeleton, or `None` when the bake
 	/// fails.
 	async fn bake_animation_only_with_sidecar(sidecar: Option<&[u8]>) -> Option<(AnimationModel, SkeletonModel)> {
-		let asset_storage_backend = AssetTestStorageBackend::new();
-		asset_storage_backend.add_file("animation_only.glb", &generated_animation_only_glb());
+		let glb = generated_animation_only_glb();
+		let mut files: Vec<(&'static str, &[u8])> = vec![("animation_only.glb", &glb)];
 		if let Some(sidecar) = sidecar {
-			asset_storage_backend.add_file("animation_only.glb.bead", sidecar);
+			files.push(("animation_only.glb.bead", sidecar));
 		}
-		let resource_storage_backend = MemoryStorageBackend::new();
-		let asset_manager = gltf_asset_manager(asset_storage_backend, resource_storage_backend);
-
+		let asset_manager = gltf_asset_manager(&files);
 		asset_manager.bake("animation_only.glb").await.ok()?;
-
-		let stored = |id| asset_manager.memory_storage().get_resource(ResourceId::new(id)).unwrap();
 		Some((
-			crate::from_slice::<AnimationModel>(&stored("animation_only.glb").resource).unwrap(),
-			crate::from_slice::<SkeletonModel>(&stored("animation_only.glb#skeleton").resource).unwrap(),
+			stored_model(&asset_manager, "animation_only.glb"),
+			stored_model(&asset_manager, "animation_only.glb#skeleton"),
 		))
 	}
 
@@ -590,26 +531,21 @@ mod tests {
 
 	#[r#async::test]
 	async fn bead_can_make_a_single_clip_glb_with_geometry_default_to_animation() {
-		let asset_storage_backend = AssetTestStorageBackend::new();
-
-		asset_storage_backend.add_file("generated_skeletal.glb", &generated_skeletal_glb());
-
-		asset_storage_backend.add_file(
-			"generated_skeletal.glb.bead",
-			br#"{ // JSON5 BEAD sidecars can be commented and use unquoted keys.
+		let glb = generated_skeletal_glb();
+		let asset_manager = gltf_asset_manager(&[
+			("generated_skeletal.glb", &glb),
+			(
+				"generated_skeletal.glb.bead",
+				br#"{ // JSON5 BEAD sidecars can be commented and use unquoted keys.
 				default_resource: 'animation',
 			}"#,
-		);
-
-		let resource_storage_backend = MemoryStorageBackend::new();
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, resource_storage_backend);
+			),
+		]);
 
 		let animation: ReferenceModel<AnimationModel> = asset_manager
 			.bake_if_not_exists("generated_skeletal.glb")
 			.await
 			.expect("the BEAD default should override mesh-first glTF dispatch");
-
 		assert_eq!(animation.class(), "Animation");
 	}
 
@@ -660,31 +596,21 @@ mod tests {
 		}
 
 		let document = serde_json::to_vec(&document).expect("external-buffer glTF JSON should serialize");
-
-		let asset_storage_backend = AssetTestStorageBackend::new();
-
-		asset_storage_backend.add_file("characters/generated_skeletal.gltf", &document);
-
-		let resource_storage_backend = MemoryStorageBackend::new();
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, resource_storage_backend);
+		let asset_manager = gltf_asset_manager(&[("characters/generated_skeletal.gltf", &document)]);
 
 		let skeleton: ReferenceModel<SkeletonModel> = asset_manager
 			.bake_if_not_exists("characters/generated_skeletal.gltf#skeleton")
 			.await
 			.expect("nested glTF skeleton should not load unrelated buffers");
-
 		assert_eq!(skeleton.id().as_ref(), "characters/generated_skeletal.gltf#skeleton");
 
 		asset_manager.test_sources().add_file("characters/timeline", times);
-
 		asset_manager.test_sources().add_file("characters/animation values", values);
 
 		let animation: ReferenceModel<AnimationModel> = asset_manager
 			.bake_if_not_exists("characters/generated_skeletal.gltf#animations/Walk")
 			.await
 			.expect("nested glTF animation should load its sibling buffer");
-
 		let animation = crate::from_slice::<AnimationModel>(&animation.resource).expect("animation should deserialize");
 
 		assert_eq!(animation.duration, 2.0);
@@ -700,9 +626,7 @@ mod tests {
 			br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":"data:application/octet-stream;base64,AQID"}]}"#,
 		)
 		.expect("truncated data URI fixture should parse");
-
 		let asset_storage_backend = AssetTestStorageBackend::new();
-
 		let result = load_gltf_buffers(
 			&asset_storage_backend,
 			ResourceId::new("truncated.gltf"),
@@ -712,25 +636,18 @@ mod tests {
 			&std::alloc::Global,
 		)
 		.await;
-
 		assert!(result.is_err());
 	}
 
 	#[r#async::test]
 	async fn bakes_base_skeletal_mesh_with_primitive_node_and_skin_bindings() {
-		let asset_storage_backend = AssetTestStorageBackend::new();
-
-		asset_storage_backend.add_file("generated_skeletal.glb", &generated_skeletal_glb());
-
-		let resource_storage_backend = MemoryStorageBackend::new();
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, resource_storage_backend);
+		let glb = generated_skeletal_glb();
+		let asset_manager = gltf_asset_manager(&[("generated_skeletal.glb", &glb)]);
 
 		let mesh: ReferenceModel<MeshModel> = asset_manager
 			.bake_if_not_exists("generated_skeletal.glb")
 			.await
 			.expect("generated skeletal mesh should bake");
-
 		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).expect("generated mesh should deserialize");
 
 		assert_eq!(
@@ -823,19 +740,17 @@ mod tests {
 	}
 
 	/// Builds an asset manager that bakes glTF models, `.bema` materials, and PNG images.
-	fn binding_asset_manager(assets: AssetTestStorageBackend, resources: MemoryStorageBackend) -> AssetManager {
-		let mut asset_manager = gltf_asset_manager(assets, resources);
+	fn binding_asset_manager(assets: AssetTestStorageBackend) -> AssetManager {
+		let mut asset_manager =
+			model_asset_manager_over(AssetManager::new(assets, MemoryStorageBackend::new()), GLTFAssetHandler::default());
 		asset_manager.add_asset_handler(crate::asset::handler::implementations::BEMAAssetHandler);
 		asset_manager.add_asset_handler(crate::asset::handler::implementations::ImageAssetHandler);
 		asset_manager
 	}
 
 	/// Returns the stored variant `id` and the IDs of its parent material and of each texture it binds, by name.
-	fn stored_binding(resources: &MemoryStorageBackend, id: &str) -> (VariantModel, String, Vec<(String, String)>) {
-		let stored = resources
-			.get_resource(ResourceId::new(id))
-			.unwrap_or_else(|| panic!("Expected the inline variant '{id}'"));
-		let variant: VariantModel = crate::from_slice(&stored.resource).expect("Expected a variant model");
+	fn stored_binding(asset_manager: &AssetManager, id: &str) -> (VariantModel, String, Vec<(String, String)>) {
+		let variant: VariantModel = stored_model(asset_manager, id);
 		let parent = variant.material.id().as_ref().to_string();
 		let images = variant
 			.variables
@@ -852,8 +767,7 @@ mod tests {
 	/// takes the first candidate file that exists, and keeps the parent's value where no file exists.
 	#[r#async::test]
 	async fn a_directory_bead_binds_every_model_to_files_next_to_it() {
-		let resources = MemoryStorageBackend::new();
-		let asset_manager = binding_asset_manager(bound_collection(), resources);
+		let asset_manager = binding_asset_manager(bound_collection());
 
 		for id in ["quarry/rock/rock_LOD0.glb", "quarry/fern/fern_LOD0.glb"] {
 			let _: ReferenceModel<MeshModel> = asset_manager
@@ -863,7 +777,7 @@ mod tests {
 		}
 
 		let (rock, parent, images) = stored_binding(
-			asset_manager.memory_storage(),
+			&asset_manager,
 			"quarry/rock/rock_LOD0.glb#materials/Test_Material.variant",
 		);
 		assert_eq!(parent, "materials/surface.bema");
@@ -874,7 +788,7 @@ mod tests {
 		assert_eq!((rock.alpha_mode, rock.double_sided), (AlphaMode::Opaque, false));
 
 		let (fern, parent, images) = stored_binding(
-			asset_manager.memory_storage(),
+			&asset_manager,
 			"quarry/fern/fern_LOD0.glb#materials/Test_Material.variant",
 		);
 		assert_eq!(parent, "materials/masked.bema");
@@ -895,9 +809,7 @@ mod tests {
 	/// Adding a file that an earlier candidate names makes the model stale, so the next bake picks it up.
 	#[r#async::test]
 	async fn an_earlier_candidate_appearing_makes_the_model_stale() {
-		let assets = bound_collection();
-		let resources = MemoryStorageBackend::new();
-		let asset_manager = binding_asset_manager(assets, resources);
+		let asset_manager = binding_asset_manager(bound_collection());
 
 		let _: ReferenceModel<MeshModel> = asset_manager
 			.bake_if_not_exists("quarry/rock/rock_LOD0.glb")
@@ -933,10 +845,11 @@ mod tests {
 			"quarry/fern/fern_LOD0.glb.bead",
 			br#"{ asset: { "Test Material": { parent: "materials/surface.bema", variables: { base_color: "./{stem}.png" } } } }"#,
 		);
-		let png = generated_rgba8_png(4, 4, &[1, 2, 3, 255].repeat(16));
-		assets.add_file("quarry/fern/fern_LOD0.png", &png);
-		let resources = MemoryStorageBackend::new();
-		let asset_manager = binding_asset_manager(assets, resources);
+		assets.add_file(
+			"quarry/fern/fern_LOD0.png",
+			&generated_rgba8_png(4, 4, &[1, 2, 3, 255].repeat(16)),
+		);
+		let asset_manager = binding_asset_manager(assets);
 
 		let _: ReferenceModel<MeshModel> = asset_manager
 			.bake_if_not_exists("quarry/fern/fern_LOD0.glb")
@@ -944,7 +857,7 @@ mod tests {
 			.expect("Failed to bake the fern");
 
 		let (_, parent, images) = stored_binding(
-			asset_manager.memory_storage(),
+			&asset_manager,
 			"quarry/fern/fern_LOD0.glb#materials/Test_Material.variant",
 		);
 		assert_eq!(parent, "materials/surface.bema");
@@ -959,7 +872,7 @@ mod tests {
 			"quarry/rock/rock_LOD0.glb.bead",
 			br#"{ asset: { "*": { select: [{ requires: ["opacity"], parent: "materials/masked.bema" }], variables: { opacity: "./missing.png" } } } }"#,
 		);
-		let asset_manager = binding_asset_manager(assets, MemoryStorageBackend::new());
+		let asset_manager = binding_asset_manager(assets);
 
 		let mesh: Result<ReferenceModel<MeshModel>, _> = asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await;
 		assert!(mesh.is_err());
@@ -989,7 +902,7 @@ mod tests {
 					.leak()
 					.as_bytes(),
 			);
-			let asset_manager = binding_asset_manager(assets, MemoryStorageBackend::new());
+			let asset_manager = binding_asset_manager(assets);
 
 			let mesh: Result<ReferenceModel<MeshModel>, _> =
 				asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await;
@@ -999,15 +912,11 @@ mod tests {
 
 	#[r#async::test]
 	async fn a_mistyped_bead_lods_key_fails_the_mesh_bake() {
-		let asset_storage_backend = AssetTestStorageBackend::new();
 		let (document, binary) = generated_triangle_gltf();
-		asset_storage_backend.add_file("triangle.glb", &package_fixture_glb(&document, binary));
-		asset_storage_backend.add_file("triangle.glb.bead", b"{ lods: { levels: 2 } }");
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, MemoryStorageBackend::new());
+		let glb = package_fixture_glb(&document, binary);
+		let asset_manager = gltf_asset_manager(&[("triangle.glb", &glb), ("triangle.glb.bead", b"{ lods: { levels: 2 } }")]);
 
 		let mesh: Result<ReferenceModel<MeshModel>, _> = asset_manager.bake_if_not_exists("triangle.glb").await;
-
 		assert!(mesh.is_err());
 	}
 
@@ -1064,23 +973,14 @@ mod tests {
 
 	#[r#async::test]
 	async fn baked_metallic_roughness_images_store_green_and_blue_as_rg8() {
-		let asset_storage_backend = AssetTestStorageBackend::new();
-
 		// A metallic-roughness PNG with distinct values in every channel.
 		let png = generated_rgba8_png(2, 2, &[10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255]);
-
 		let material = serde_json::json!({
 			"name": "Packed Material",
 			"pbrMetallicRoughness": { "metallicRoughnessTexture": { "index": 0 } }
 		});
-
 		let glb = generated_image_triangle_glb("Triangle", &png, "Metallic Roughness", material);
-
-		asset_storage_backend.add_file("packed.glb", &glb);
-
-		let resource_storage_backend = MemoryStorageBackend::new();
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, resource_storage_backend);
+		let asset_manager = gltf_asset_manager(&[("packed.glb", &glb)]);
 
 		asset_manager
 			.bake("packed.glb")
@@ -1088,13 +988,7 @@ mod tests {
 			.expect("GLB with a metallic-roughness texture should bake");
 
 		let image_id = ResourceId::new("packed.glb#images/0_Metallic_Roughness");
-
-		let resource = asset_manager
-			.memory_storage()
-			.get_resource(image_id)
-			.expect("the material's image should be baked as a dependency");
-
-		let image: Image = crate::from_slice(&resource.resource).expect("image metadata should deserialize");
+		let image: Image = stored_model(&asset_manager, image_id.as_ref());
 
 		assert_eq!(image.format, Formats::RG8);
 		assert_eq!(image.extent, [2, 2, 0]);
@@ -1113,26 +1007,23 @@ mod tests {
 			.into_iter()
 			.find(|resource| resource.class == "Variant")
 			.expect("the generated variant should be stored");
-
 		let variant: VariantModel = crate::from_slice(&variant.resource).expect("variant should deserialize");
-
 		let ValueModel::Image(bound) = &variant.variables[0].value else {
 			panic!("the metallic-roughness texture should become an image variable");
 		};
-
 		assert_eq!(bound.id(), image_id, "the material should bind the packed image");
 	}
 
 	#[r#async::test]
 	async fn bakes_named_image_fragment_with_the_models_image_settings() {
 		// Every texture gets a full mip chain unless the model's BEAD file turns mips off.
+		let glb = generated_textured_triangle_glb_named("Triangle");
 		for (bead, mip_count) in [(None, 3), (Some(&b"{ images: { mips: false } }"[..]), 1)] {
-			let asset_storage_backend = AssetTestStorageBackend::new();
-			asset_storage_backend.add_file("named_image.glb", &generated_textured_triangle_glb_named("Triangle"));
+			let mut files: Vec<(&'static str, &[u8])> = vec![("named_image.glb", &glb)];
 			if let Some(bead) = bead {
-				asset_storage_backend.add_file("named_image.glb.bead", bead);
+				files.push(("named_image.glb.bead", bead));
 			}
-			let asset_manager = gltf_asset_manager(asset_storage_backend, MemoryStorageBackend::new());
+			let asset_manager = gltf_asset_manager(&files);
 
 			asset_manager
 				.bake("named_image.glb#Test Texture")
@@ -1153,13 +1044,8 @@ mod tests {
 
 	#[r#async::test]
 	async fn materials_with_matching_graphs_share_one_shader_and_bind_their_own_images() {
-		let asset_storage_backend = AssetTestStorageBackend::new();
-
-		asset_storage_backend.add_file("two_materials.glb", &generated_two_material_textured_glb());
-
-		let resource_storage_backend = MemoryStorageBackend::new();
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, resource_storage_backend);
+		let glb = generated_two_material_textured_glb();
+		let asset_manager = gltf_asset_manager(&[("two_materials.glb", &glb)]);
 
 		asset_manager
 			.bake("two_materials.glb")
@@ -1167,7 +1053,6 @@ mod tests {
 			.expect("textured GLB with two materials should bake");
 
 		let resources = asset_manager.memory_storage().get_resources();
-
 		let of_class = |class: &str| {
 			resources
 				.iter()
@@ -1185,9 +1070,7 @@ mod tests {
 			.iter()
 			.map(|resource| resource.id.clone())
 			.collect::<Vec<_>>();
-
 		image_ids.sort();
-
 		assert_eq!(
 			image_ids,
 			["two_materials.glb#images/0_First", "two_materials.glb#images/1_Second"]
@@ -1197,25 +1080,19 @@ mod tests {
 			.iter()
 			.map(|resource| {
 				let variant: VariantModel = crate::from_slice(&resource.resource).expect("variant should deserialize");
-
 				assert_eq!(variant.variables.len(), 1);
 				assert_eq!(variant.variables[0].name, "material_texture_0");
-
 				let ValueModel::Image(image) = &variant.variables[0].value else {
 					panic!("base color texture should become an image variable");
 				};
-
 				image.id().as_ref().to_string()
 			})
 			.collect::<Vec<_>>();
-
 		bound_images.sort();
-
 		assert_eq!(bound_images, image_ids, "each material should bind its own image");
 
 		let mesh = of_class("Mesh").into_iter().next().expect("the mesh should be stored");
 		let mesh: MeshModel = crate::from_slice(&mesh.resource).expect("mesh should deserialize");
-
 		assert_eq!(mesh.materials.len(), 2, "each material should be stored once on the mesh");
 		assert_eq!(
 			mesh.primitives
@@ -1231,13 +1108,8 @@ mod tests {
 
 	#[r#async::test]
 	async fn a_material_fragment_bakes_that_material_without_the_mesh() {
-		let asset_storage_backend = AssetTestStorageBackend::new();
-
-		asset_storage_backend.add_file("two_materials.glb", &generated_two_material_textured_glb());
-
-		let resource_storage_backend = MemoryStorageBackend::new();
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, resource_storage_backend);
+		let glb = generated_two_material_textured_glb();
+		let asset_manager = gltf_asset_manager(&[("two_materials.glb", &glb)]);
 
 		asset_manager
 			.bake("two_materials.glb#materials/Second_Material.variant")
@@ -1251,7 +1123,6 @@ mod tests {
 			.filter(|resource| resource.class != "Shader")
 			.map(|resource| resource.id.clone())
 			.collect::<Vec<_>>();
-
 		stored.sort();
 
 		assert_eq!(
@@ -1262,7 +1133,6 @@ mod tests {
 				"two_materials.glb#materials/Second_Material.variant",
 			]
 		);
-
 		assert!(
 			asset_manager
 				.bake("two_materials.glb#materials/Second_Material")
@@ -1278,10 +1148,8 @@ mod tests {
 	async fn bake_textured_triangle_and_mark_its_shader(marker: &[u8]) -> (AssetManager, String) {
 		use crate::resource::WriteStorageBackend as _;
 
-		let asset_storage_backend = AssetTestStorageBackend::new();
-		asset_storage_backend.add_file("iterated.glb", &generated_textured_triangle_glb_named("Triangle"));
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, MemoryStorageBackend::new());
+		let glb = generated_textured_triangle_glb_named("Triangle");
+		let asset_manager = gltf_asset_manager(&[("iterated.glb", &glb)]);
 
 		asset_manager
 			.bake_if_stale("iterated.glb")
@@ -1294,7 +1162,6 @@ mod tests {
 			.into_iter()
 			.find(|resource| resource.class == "Shader")
 			.expect("the generated shader should be stored");
-
 		let model: crate::resources::shading::material::Shader =
 			crate::from_slice(&shader.resource).expect("shader metadata should deserialize");
 
@@ -1307,14 +1174,9 @@ mod tests {
 		(asset_manager, shader.id)
 	}
 
-	/// Returns a new manager over the stores `asset_manager` baked into, as a later run of the application would be.
-	fn next_run(asset_manager: AssetManager) -> AssetManager {
-		let (sources, resources) = asset_manager.into_storage();
-		gltf_asset_manager_over(AssetManager::from_boxed(sources, resources))
-	}
-
 	#[r#async::test]
 	async fn rebaking_an_edited_mesh_reuses_its_generated_shader_unless_forced() {
+		let next_run = |asset_manager| next_run_with(asset_manager, GLTFAssetHandler::default());
 		let (asset_manager, shader_id) = bake_textured_triangle_and_mark_its_shader(b"reused").await;
 
 		// Editing the node leaves the material graph, program generator, and compiler unchanged.
@@ -1323,7 +1185,6 @@ mod tests {
 			.add_file("iterated.glb", &generated_textured_triangle_glb_named("Edited Triangle"));
 
 		let asset_manager = next_run(asset_manager);
-
 		asset_manager
 			.bake_if_stale("iterated.glb")
 			.await
@@ -1368,37 +1229,22 @@ mod tests {
 	#[r#async::test]
 	async fn primitives_that_share_a_material_share_one_mesh_material_entry() {
 		let (mut document, binary) = generated_triangle_gltf();
-
 		document["materials"] = serde_json::json!([{ "name": "Shared" }]);
-
 		document["meshes"][0]["primitives"][0]["material"] = 0.into();
-
 		let primitive = document["meshes"][0]["primitives"][0].clone();
-
 		document["meshes"][0]["primitives"]
 			.as_array_mut()
 			.expect("fixture primitives should be an array")
 			.push(primitive);
 
-		let asset_storage_backend = AssetTestStorageBackend::new();
-
-		asset_storage_backend.add_file("shared.glb", &package_fixture_glb(&document, binary));
-
-		let resource_storage_backend = MemoryStorageBackend::new();
-
-		let asset_manager = gltf_asset_manager(asset_storage_backend, resource_storage_backend);
-
+		let glb = package_fixture_glb(&document, binary);
+		let asset_manager = gltf_asset_manager(&[("shared.glb", &glb)]);
 		asset_manager
 			.bake("shared.glb")
 			.await
 			.expect("GLB with a shared material should bake");
 
-		let mesh = asset_manager
-			.memory_storage()
-			.get_resource(ResourceId::new("shared.glb"))
-			.expect("the mesh should be stored");
-		let mesh: MeshModel = crate::from_slice(&mesh.resource).expect("mesh should deserialize");
-
+		let mesh: MeshModel = stored_model(&asset_manager, "shared.glb");
 		assert_eq!(mesh.materials.len(), 1);
 		assert_eq!(
 			mesh.primitives.iter().map(|primitive| primitive.material).collect::<Vec<_>>(),

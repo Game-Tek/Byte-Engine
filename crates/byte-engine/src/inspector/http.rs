@@ -935,6 +935,20 @@ mod tests {
 		simulation::space::{Transform, TransformationUpdate},
 	};
 
+	/// Creates a default inspector over an observed message scope.
+	fn observed_inspector(scope: &str) -> (DefaultInspector, crate::core::messaging::message_bus::MessageScope) {
+		let message_bus = MessageBus::default();
+		message_bus.observe().expect("attach test message observer");
+		let messages = message_bus.new_scope(scope);
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			messages.clone(),
+			Arc::new(Metrics::new()),
+		);
+		(inspector, messages)
+	}
+
 	/// Creates an inspector with live future-only control and transform listeners.
 	fn test_inspector(
 		configuration: Configuration,
@@ -953,6 +967,12 @@ mod tests {
 		let inspector = DefaultInspector::new(events, configuration, messages, Arc::new(Metrics::new()));
 		inspector.register_message(TRANSFORMATION_UPDATE_MESSAGE_TYPE, transforms);
 		(EntityHandle::from(inspector), event_listener, transform_listener)
+	}
+
+	fn default_server() -> (EntityHandle<DefaultInspector>, TestServer) {
+		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
+		let server = TestServer::new(inspector.clone());
+		(inspector, server)
 	}
 
 	/// The `TestServer` struct keeps socket setup and raw HTTP exchange out of endpoint tests.
@@ -991,20 +1011,59 @@ mod tests {
 			response
 		}
 
+		fn send(&self, method: &str, path: &str, body: &str, status: u16) -> Vec<u8> {
+			let response = self.request(method, path, body);
+			assert!(
+				response.starts_with(format!("HTTP/1.1 {status}").as_bytes()),
+				"{method} {path} {body}: {response:?}"
+			);
+			response
+		}
+
+		fn json(&self, method: &str, path: &str, body: &str, status: u16) -> serde_json::Value {
+			let response = self.send(method, path, body, status);
+			serde_json::from_slice(split_headers(&response).1).expect("parse inspector JSON response")
+		}
+
 		fn get_json(&self, path: &str) -> serde_json::Value {
-			let response = self.request("GET", path, "");
-			assert!(response.starts_with(b"HTTP/1.1 200"), "unexpected response: {response:?}");
-			serde_json::from_slice(response_body(&response)).expect("parse inspector JSON response")
+			self.json("GET", path, "", 200)
+		}
+
+		fn post_json(&self, path: &str, body: &str, status: u16) -> serde_json::Value {
+			self.json("POST", path, body, status)
+		}
+
+		fn cursor(&self) -> String {
+			self.get_json("/events")["cursor"].as_str().unwrap().to_owned()
+		}
+
+		/// Sends a screenshot request while answering the broker on another thread, as the graphics loop would.
+		fn screenshot(
+			&self,
+			inspector: &DefaultInspector,
+			method: &str,
+			path: &str,
+			body: &str,
+			status: u16,
+			respond: impl FnOnce(&[ScreenshotSelection]) -> Screenshots + Send + 'static,
+		) -> Vec<u8> {
+			let responder = respond_to_next_screenshot(inspector.screenshot_broker(), respond);
+			let response = self.send(method, path, body, status);
+			responder.join().expect("join screenshot responder");
+			response
 		}
 	}
 
-	fn response_body(response: &[u8]) -> &[u8] {
-		let start = response
+	/// Splits an HTTP response or multipart part at its first blank line into UTF-8 headers and binary body.
+	fn split_headers(bytes: &[u8]) -> (&str, &[u8]) {
+		let end = bytes
 			.windows(4)
 			.position(|window| window == b"\r\n\r\n")
-			.expect("response headers")
-			+ 4;
-		&response[start..]
+			.expect("HTTP headers");
+		(
+			std::str::from_utf8(&bytes[..end]).expect("UTF-8 headers"),
+			&bytes[end + 4..],
+		)
 	}
 
 	#[test]
@@ -1027,8 +1086,8 @@ mod tests {
 
 	#[test]
 	fn server_reports_registered_message_payload_shapes_over_http() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let body = TestServer::new(inspector).get_json("/messages/types");
+		let (_, server) = default_server();
+		let body = server.get_json("/messages/types");
 
 		assert_eq!(body["types"].as_array().expect("registered message types").len(), 1);
 		assert_eq!(body["types"][0]["type"], TRANSFORMATION_UPDATE_MESSAGE_TYPE);
@@ -1039,21 +1098,13 @@ mod tests {
 
 	#[test]
 	fn server_reports_factory_entities_and_generic_message_publications() {
-		let message_bus = MessageBus::default();
-		message_bus.observe().expect("attach test message observer");
-		let messages = message_bus.new_scope("http-observation-test");
-		let inspector = EntityHandle::from(DefaultInspector::new(
-			crate::core::standalone::channel(),
-			Configuration::new(),
-			messages.clone(),
-			Arc::new(Metrics::new()),
-		));
+		let (inspector, messages) = observed_inspector("http-observation-test");
 		// TEMPORARY PATCH: the entity query lists only entities with a transform; see `DefaultInspector::entities`.
 		let entity: Handle = messages.create("crate".to_string()).with(Transform::identity()).handle();
 		let generic_messages = messages.channel::<Option<u32>>();
 		let _generic_listener = generic_messages.listener();
 		generic_messages.send(Some(7));
-		let server = TestServer::new(inspector);
+		let server = TestServer::new(EntityHandle::from(inspector));
 		let entities = server.get_json("/entities?type=alloc%3A%3Astring%3A%3AString");
 		assert_eq!(entities[0]["target"], entity.id());
 		assert_eq!(entities[0]["types"][0], std::any::type_name::<String>());
@@ -1077,18 +1128,10 @@ mod tests {
 
 	#[test]
 	fn entity_endpoint_returns_tracked_properties_and_filters_by_name() {
-		let message_bus = MessageBus::default();
-		message_bus.observe().expect("attach test message observer");
-		let messages = message_bus.new_scope("named-http-entity-test");
+		let (inspector, messages) = observed_inspector("named-http-entity-test");
 		let labels = messages.factory::<String>();
 		let names = messages.factory::<Name>();
 		let transforms = messages.factory::<Transform>();
-		let inspector = DefaultInspector::new(
-			crate::core::standalone::channel(),
-			Configuration::new(),
-			messages,
-			Arc::new(Metrics::new()),
-		);
 
 		let named = labels.create("crate-model".to_string());
 		names.derive(named, Name::new("shipping crate"));
@@ -1097,9 +1140,12 @@ mod tests {
 		transforms.derive(named, transform);
 		let _unnamed = labels.create("barrel-model".to_string());
 
-		let response = super::entities_response(&inspector, Some("name=shipping+crate"));
-		assert_eq!(response.status(), oxhttp::model::StatusCode::OK);
-		let entities: serde_json::Value = serde_json::from_reader(response.into_body()).expect("parse named entities");
+		let query_entities = |query| -> serde_json::Value {
+			let response = super::entities_response(&inspector, Some(query));
+			assert_eq!(response.status(), oxhttp::model::StatusCode::OK);
+			serde_json::from_reader(response.into_body()).expect("parse entities")
+		};
+		let entities = query_entities("name=shipping+crate");
 		assert_eq!(entities.as_array().expect("entity array").len(), 1);
 		assert_eq!(entities[0]["target"], named.id());
 		assert_eq!(
@@ -1118,16 +1164,13 @@ mod tests {
 				.any(|entity_type| entity_type == std::any::type_name::<Name>())
 		);
 
-		let response = super::entities_response(&inspector, Some("name=crate"));
-		let entities: serde_json::Value = serde_json::from_reader(response.into_body()).expect("parse exact name filter");
-		assert!(entities.as_array().expect("entity array").is_empty());
+		assert!(query_entities("name=crate").as_array().expect("entity array").is_empty());
 	}
 
 	#[test]
 	fn server_publishes_application_close_requests() {
 		let (inspector, mut events, _transforms) = test_inspector(Configuration::new());
-		let response = TestServer::new(inspector).request("DELETE", "/", "");
-		assert!(response.starts_with(b"HTTP/1.1 200"), "unexpected response: {response:?}");
+		TestServer::new(inspector).send("DELETE", "/", "", 200);
 		assert_eq!(events.read(), Some(Events::Close));
 	}
 
@@ -1162,16 +1205,10 @@ mod tests {
 		}
 	}
 
-	fn split_response(response: &[u8]) -> (&str, &[u8]) {
-		let headers_end = response.len() - response_body(response).len();
-		let headers = std::str::from_utf8(&response[..headers_end]).expect("UTF-8 headers");
-		(headers, &response[headers_end..])
-	}
-
 	#[test]
 	fn server_returns_screenshot_with_capture_headers() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let responder = respond_to_next_screenshot(inspector.screenshot_broker(), |captures| {
+		let (inspector, server) = default_server();
+		let response = server.screenshot(&inspector, "GET", "/screenshots?sink=2", "", 200, |captures| {
 			assert_eq!(
 				captures,
 				[ScreenshotSelection {
@@ -1184,88 +1221,87 @@ mod tests {
 				captures: vec![Ok(pixel(ghi::Formats::BGRAu8, &[1, 2, 3, 255]))],
 			}
 		});
-		let server = TestServer::new(inspector);
 
-		let response = server.request("GET", "/screenshots?sink=2", "");
-		responder.join().expect("join screenshot responder");
-
-		let (headers, body) = split_response(&response);
-		assert!(headers.starts_with("HTTP/1.1 200"), "unexpected response: {headers}");
-		assert!(headers.contains("content-type: image/png"));
-		assert!(headers.contains("x-byte-engine-frame: 41"));
-		assert!(headers.contains("x-byte-engine-sink: 2"));
-		assert!(headers.contains("x-byte-engine-format: BGRAu8"));
+		let (headers, body) = split_headers(&response);
+		for expected in [
+			"content-type: image/png",
+			"x-byte-engine-frame: 41",
+			"x-byte-engine-sink: 2",
+			"x-byte-engine-format: BGRAu8",
+		] {
+			assert!(headers.contains(expected), "missing `{expected}` in {headers}");
+		}
 		assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
 	}
 
 	#[test]
 	fn server_returns_raw_previous_frame_bytes_with_their_layout() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
+		let (inspector, server) = default_server();
 		let half = half::f16::from_f32(8.0).to_bits().to_ne_bytes();
 		let bytes = [half, half, half, half].concat();
 		let stored = bytes.clone();
-		let responder = respond_to_next_screenshot(inspector.screenshot_broker(), move |captures| {
-			assert_eq!(
-				captures[0].capture,
-				ScreenshotCapture::PreviousSceneTarget {
-					target: "Diffuse Radiance".to_string(),
-				}
-			);
-			Screenshots {
-				frame: 7,
-				captures: vec![Ok(pixel(ghi::Formats::RGBA16F, &stored))],
-			}
-		});
-		let server = TestServer::new(inspector);
-
-		let response = server.request(
+		let response = server.screenshot(
+			&inspector,
 			"GET",
 			"/screenshots?sink=0&target=Diffuse+Radiance&previous=true&format=raw",
 			"",
+			200,
+			move |captures| {
+				assert_eq!(
+					captures[0].capture,
+					ScreenshotCapture::PreviousSceneTarget {
+						target: "Diffuse Radiance".to_string(),
+					}
+				);
+				Screenshots {
+					frame: 7,
+					captures: vec![Ok(pixel(ghi::Formats::RGBA16F, &stored))],
+				}
+			},
 		);
-		responder.join().expect("join screenshot responder");
 
-		let (headers, body) = split_response(&response);
-		assert!(headers.starts_with("HTTP/1.1 200"), "unexpected response: {headers}");
-		assert!(headers.contains("content-type: application/octet-stream"));
-		assert!(headers.contains("x-byte-engine-format: RGBA16F"));
-		assert!(headers.contains("x-byte-engine-width: 1"));
-		assert!(headers.contains("x-byte-engine-height: 1"));
-		assert!(headers.contains("x-byte-engine-bytes-per-row: 8"));
+		let (headers, body) = split_headers(&response);
+		for expected in [
+			"content-type: application/octet-stream",
+			"x-byte-engine-format: RGBA16F",
+			"x-byte-engine-width: 1",
+			"x-byte-engine-height: 1",
+			"x-byte-engine-bytes-per-row: 8",
+		] {
+			assert!(headers.contains(expected), "missing `{expected}` in {headers}");
+		}
 		assert_eq!(body, bytes);
 	}
 
 	#[test]
 	fn server_returns_a_same_frame_batch_as_multipart_parts() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let responder = respond_to_next_screenshot(inspector.screenshot_broker(), |captures| {
-			assert_eq!(captures.len(), 2);
-			assert_eq!(
-				captures[1].capture,
-				ScreenshotCapture::AfterPass {
-					pass: "bloom".to_string(),
-					target: "main".to_string(),
-				}
-			);
-			Screenshots {
-				frame: 12,
-				captures: vec![
-					Ok(pixel(ghi::Formats::R8UNORM, &[200])),
-					Ok(pixel(ghi::Formats::RGBA8UNORM, &[1, 2, 3, 4])),
-				],
-			}
-		});
-		let server = TestServer::new(inspector);
-
-		let response = server.request(
+		let (inspector, server) = default_server();
+		let response = server.screenshot(
+			&inspector,
 			"POST",
 			"/screenshots",
 			r#"{"captures":[{"sink":0,"target":"Sun Visibility","format":"exr"},{"sink":1,"pass":"bloom","target":"main","format":"raw"}]}"#,
+			200,
+			|captures| {
+				assert_eq!(captures.len(), 2);
+				assert_eq!(
+					captures[1].capture,
+					ScreenshotCapture::AfterPass {
+						pass: "bloom".to_string(),
+						target: "main".to_string(),
+					}
+				);
+				Screenshots {
+					frame: 12,
+					captures: vec![
+						Ok(pixel(ghi::Formats::R8UNORM, &[200])),
+						Ok(pixel(ghi::Formats::RGBA8UNORM, &[1, 2, 3, 4])),
+					],
+				}
+			},
 		);
-		responder.join().expect("join screenshot responder");
 
-		let (headers, body) = split_response(&response);
-		assert!(headers.starts_with("HTTP/1.1 200"), "unexpected response: {headers}");
+		let (headers, body) = split_headers(&response);
 		assert!(headers.contains("x-byte-engine-frame: 12"));
 		let boundary = headers
 			.lines()
@@ -1282,12 +1318,12 @@ mod tests {
 		);
 		assert_eq!(parts[3], b"--\r\n");
 
-		let (exr_headers, exr) = split_part(parts[1]);
+		let (exr_headers, exr) = split_headers(parts[1]);
 		assert!(exr_headers.contains(r#"name="0"; filename="0-sink0-Sun_Visibility.exr""#));
 		assert!(exr_headers.contains("Content-Type: image/x-exr"));
 		assert!(exr.starts_with(b"\x76\x2f\x31\x01"));
 
-		let (raw_headers, raw) = split_part(parts[2]);
+		let (raw_headers, raw) = split_headers(parts[2]);
 		assert!(raw_headers.contains(r#"filename="1-sink1-bloom-main.bin""#));
 		assert!(raw_headers.contains("X-Byte-Engine-Sink: 1"));
 		assert!(raw_headers.contains("X-Byte-Engine-Format: RGBA8UNORM"));
@@ -1306,92 +1342,72 @@ mod tests {
 		parts
 	}
 
-	/// Splits one multipart part at its first blank line into UTF-8 headers and binary content.
-	fn split_part(part: &[u8]) -> (&str, &[u8]) {
-		let end = part
-			.windows(4)
-			.position(|window| window == b"\r\n\r\n")
-			.expect("multipart part headers");
-		(
-			std::str::from_utf8(&part[..end]).expect("UTF-8 part headers"),
-			&part[end + 4..],
-		)
-	}
-
 	#[test]
 	fn batch_failure_names_the_failing_capture() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let responder = respond_to_next_screenshot(inspector.screenshot_broker(), |_| Screenshots {
-			frame: 3,
-			captures: vec![
-				Ok(pixel(ghi::Formats::R8UNORM, &[0])),
-				Err(ScreenshotError::TargetHasNoHistory),
-			],
-		});
-		let server = TestServer::new(inspector);
-
-		let response = server.request(
+		let (inspector, server) = default_server();
+		let response = server.screenshot(
+			&inspector,
 			"POST",
 			"/screenshots",
 			r#"{"captures":[{"sink":0},{"sink":0,"target":"Sun Visibility","previous":true}]}"#,
+			404,
+			|_| Screenshots {
+				frame: 3,
+				captures: vec![
+					Ok(pixel(ghi::Formats::R8UNORM, &[0])),
+					Err(ScreenshotError::TargetHasNoHistory),
+				],
+			},
 		);
-		responder.join().expect("join screenshot responder");
 
-		let (headers, body) = split_response(&response);
-		assert!(headers.starts_with("HTTP/1.1 404"), "unexpected response: {headers}");
-		assert!(body.starts_with(b"Capture 1: Screenshot target has no previous frame."));
+		assert!(split_headers(&response).1.starts_with(b"Capture 1: Screenshot target has no previous frame."));
 	}
 
 	#[test]
 	fn requests_the_server_cannot_answer_get_the_status_that_says_why() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let server = TestServer::new(inspector);
+		let (_, server) = default_server();
 		// Each case: the method, the path, the body, and the status the server answers with.
 		let cases = [
 			// Screenshot batches are checked before they are queued.
-			("POST", "/screenshots", r#"{"captures":[]}"#, "400"),
-			("POST", "/screenshots", r#"{"captures":[{"sink":0,"pass":"bloom"}]}"#, "400"),
+			("POST", "/screenshots", r#"{"captures":[]}"#, 400),
+			("POST", "/screenshots", r#"{"captures":[{"sink":0,"pass":"bloom"}]}"#, 400),
 			(
 				"POST",
 				"/screenshots",
 				r#"{"captures":[{"sink":0,"pass":"bloom","target":"main","previous":true}]}"#,
-				"400",
+				400,
 			),
-			("POST", "/screenshots", r#"{"captures":[{"sink":0,"format":"tiff"}]}"#, "400"),
-			("POST", "/screenshots", r#"{"captures":[{"sink":0,"extra":1}]}"#, "400"),
-			("GET", "/metrics?window=5", "", "400"),
-			("GET", "/events?events=bogus", "", "400"),
-			("GET", "/events?after=1-2", "", "400"),
-			("GET", "/events?after=a-b-c", "", "400"),
-			("GET", "/events?wait=30001", "", "400"),
-			("GET", "/events?since=0", "", "400"),
+			("POST", "/screenshots", r#"{"captures":[{"sink":0,"format":"tiff"}]}"#, 400),
+			("POST", "/screenshots", r#"{"captures":[{"sink":0,"extra":1}]}"#, 400),
+			("GET", "/metrics?window=5", "", 400),
+			("GET", "/events?events=bogus", "", 400),
+			("GET", "/events?after=1-2", "", 400),
+			("GET", "/events?after=a-b-c", "", 400),
+			("GET", "/events?wait=30001", "", 400),
+			("GET", "/events?since=0", "", 400),
 			// Resource and source asset queries need exactly one parameter.
-			("GET", "/resources", "", "400"),
-			("GET", "/resources?class=", "", "400"),
-			("GET", "/resources?class=Mesh&class=Image", "", "400"),
-			("GET", "/resources?kind=Mesh", "", "400"),
-			("GET", "/assets", "", "400"),
-			("GET", "/assets?extension=", "", "400"),
-			("GET", "/assets?kind=bemx", "", "400"),
-			("GET", "/assets/source", "", "400"),
-			("GET", "/assets/source?id=", "", "400"),
+			("GET", "/resources", "", 400),
+			("GET", "/resources?class=", "", 400),
+			("GET", "/resources?class=Mesh&class=Image", "", 400),
+			("GET", "/resources?kind=Mesh", "", 400),
+			("GET", "/assets", "", 400),
+			("GET", "/assets?extension=", "", 400),
+			("GET", "/assets?kind=bemx", "", 400),
+			("GET", "/assets/source", "", 400),
+			("GET", "/assets/source?id=", "", 400),
 			// Without a resource manager, a well-formed query can't be answered.
-			("GET", "/resources?class=Mesh", "", "503"),
-			("GET", "/assets?extension=bemx", "", "503"),
-			("GET", "/assets/source?id=a.bemx", "", "404"),
+			("GET", "/resources?class=Mesh", "", 503),
+			("GET", "/assets?extension=bemx", "", 503),
+			("GET", "/assets/source?id=a.bemx", "", 404),
 			(
 				"POST",
 				"/configuration",
 				r#"{"parameter":"render.lod.force","value":0,"when":"now"}"#,
-				"400",
+				400,
 			),
 		];
 		for (method, path, body, status) in cases {
-			let response = server.request(method, path, body);
-			assert!(
-				response.starts_with(format!("HTTP/1.1 {status}").as_bytes()),
-				"{method} {path} {body}: {response:?}"
-			);
+			server.send(method, path, body, status);
 		}
 		// The HTTP inspector has no authentication, so no method writes a source.
 		for method in ["POST", "PUT"] {
@@ -1419,9 +1435,8 @@ mod tests {
 
 	#[test]
 	fn server_summarizes_metrics_and_filters_presented_ticks() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
+		let (inspector, server) = default_server();
 		record_test_ticks(inspector.metrics());
-		let server = TestServer::new(inspector);
 
 		let summary = server.get_json("/metrics");
 		assert_eq!(summary["ticks"], 2);
@@ -1450,22 +1465,23 @@ mod tests {
 
 	#[test]
 	fn server_streams_metric_rows_as_ndjson() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
+		let (inspector, server) = default_server();
 		record_test_ticks(inspector.metrics());
-		let server = TestServer::new(inspector);
 
-		let response = server.request("GET", "/metrics/frames", "");
-		let (headers, body) = split_response(&response);
-		assert!(headers.starts_with("HTTP/1.1 200"), "unexpected response: {headers}");
+		let response = server.send("GET", "/metrics/frames", "", 200);
+		let (headers, body) = split_headers(&response);
 		assert!(
 			headers.to_ascii_lowercase().contains("content-type: application/x-ndjson"),
 			"unexpected headers: {headers}"
 		);
-		let rows = std::str::from_utf8(body)
-			.unwrap()
-			.lines()
-			.map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-			.collect::<Vec<_>>();
+		let ndjson = |body: &[u8]| -> Vec<serde_json::Value> {
+			std::str::from_utf8(body)
+				.unwrap()
+				.lines()
+				.map(|line| serde_json::from_str(line).unwrap())
+				.collect()
+		};
+		let rows = ndjson(body);
 		assert_eq!(rows.len(), 2);
 		assert_eq!(rows[0]["tick"], 0);
 		assert_eq!(rows[0]["frame"], 0);
@@ -1474,13 +1490,10 @@ mod tests {
 		assert_eq!(rows[1]["presented"], true);
 		assert!(rows[1]["gpu"].as_object().unwrap().is_empty());
 
-		let response = server.request("GET", "/metrics/frames?since=0&limit=1", "");
-		let (_, body) = split_response(&response);
-		assert_eq!(std::str::from_utf8(body).unwrap().lines().count(), 1);
-		let response = server.request("GET", "/metrics/frames?limit=1", "");
-		let (_, body) = split_response(&response);
-		let row: serde_json::Value = serde_json::from_str(std::str::from_utf8(body).unwrap().trim()).unwrap();
-		assert_eq!(row["tick"], 1);
+		let since = server.send("GET", "/metrics/frames?since=0&limit=1", "", 200);
+		assert_eq!(ndjson(split_headers(&since).1).len(), 1);
+		let limited = server.send("GET", "/metrics/frames?limit=1", "", 200);
+		assert_eq!(ndjson(split_headers(&limited).1)[0]["tick"], 1);
 	}
 
 	/// Ends tick `tick`, which submitted frame `tick`, the way the graphics loop does.
@@ -1543,9 +1556,8 @@ mod tests {
 
 	#[test]
 	fn events_wait_until_a_tick_ends() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let server = TestServer::new(inspector.clone());
-		let cursor = server.get_json("/events")["cursor"].as_str().unwrap().to_owned();
+		let (inspector, server) = default_server();
+		let cursor = server.cursor();
 
 		let ticker = std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_millis(100));
@@ -1564,9 +1576,8 @@ mod tests {
 
 	#[test]
 	fn events_report_lagged_ticks_and_closing() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let server = TestServer::new(inspector.clone());
-		let cursor = server.get_json("/events")["cursor"].as_str().unwrap().to_owned();
+		let (inspector, server) = default_server();
+		let cursor = server.cursor();
 		let ticks = crate::core::metrics::TICK_CAPACITY as u64 + 6;
 		for tick in 0..ticks {
 			end_test_tick(&inspector, tick);
@@ -1587,9 +1598,9 @@ mod tests {
 
 	#[test]
 	fn events_refuse_waiters_beyond_the_limit() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
-		let server = Arc::new(TestServer::new(inspector));
-		let cursor = server.get_json("/events")["cursor"].as_str().unwrap().to_owned();
+		let (_, server) = default_server();
+		let server = Arc::new(server);
+		let cursor = server.cursor();
 
 		let waiters = (0..crate::inspector::events::MAX_EVENT_WAITERS)
 			.map(|_| {
@@ -1598,8 +1609,7 @@ mod tests {
 			})
 			.collect::<Vec<_>>();
 		std::thread::sleep(Duration::from_millis(200));
-		let response = server.request("GET", &format!("/events?after={cursor}&wait=600"), "");
-		assert!(response.starts_with(b"HTTP/1.1 503"), "unexpected response: {response:?}");
+		server.send("GET", &format!("/events?after={cursor}&wait=600"), "", 503);
 		for waiter in waiters {
 			assert_eq!(event_names(&waiter.join().unwrap()), [] as [&str; 0]);
 		}
@@ -1607,23 +1617,19 @@ mod tests {
 
 	#[test]
 	fn server_spawns_levels_and_answers_with_their_root() {
-		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
+		let (inspector, server) = default_server();
 		inspector.set_spawner(Arc::new(crate::gameplay::Spawner::with_engine_kinds()));
-		let server = TestServer::new(inspector.clone());
 
-		let response = server.request(
-			"POST",
+		let root = server.post_json(
 			"/levels",
 			r#"{"entities":[{"components":{"name":"crate","transform":{}}}]}"#,
+			200,
 		);
-		assert!(response.starts_with(b"HTTP/1.1 200"), "unexpected response: {response:?}");
-		let root: serde_json::Value = serde_json::from_slice(response_body(&response)).expect("parse the spawn answer");
 		let root = root["root"].as_u64().expect("the root handle") as u32;
 		let spawned = inspector.entities(None, Some("crate"));
 		assert_eq!(spawned.first().map(|entity| entity.handle()), Some(Handle::from_id(root + 1)));
 
-		let response = server.request("POST", "/levels", r#"{"entities":[{"parent":"missing"}]}"#);
-		assert!(response.starts_with(b"HTTP/1.1 400"), "unexpected response: {response:?}");
+		server.send("POST", "/levels", r#"{"entities":[{"parent":"missing"}]}"#, 400);
 	}
 
 	#[test]
@@ -1635,8 +1641,7 @@ mod tests {
 			r#"{{"type":"{TRANSFORMATION_UPDATE_MESSAGE_TYPE}","target":{},"payload":{{"position":[4.0,5.0,6.0],"scale":[1.0,2.0,3.0],"orientation":[0.0,0.0,0.0,1.0]}}}}"#,
 			target.id()
 		);
-		let response = server.request("POST", "/messages", &body);
-		assert!(response.starts_with(b"HTTP/1.1 204"), "unexpected response: {response:?}");
+		server.send("POST", "/messages", &body, 204);
 		let update = transforms.read().expect("posted transform update");
 		assert_eq!(update.handle(), target);
 		assert_eq!(update.transform().get_position(), math::Point::new(4.0, 5.0, 6.0));
@@ -1644,24 +1649,16 @@ mod tests {
 
 		// Handle zero names no entity.
 		let body = body.replace(&format!("\"target\":{}", target.id()), "\"target\":0");
-		assert!(server.request("POST", "/messages", &body).starts_with(b"HTTP/1.1 400"));
+		server.send("POST", "/messages", &body, 400);
 		assert!(transforms.read().is_none());
 	}
 
 	#[test]
 	fn server_posts_reflected_destroy_messages_and_retires_the_entity() {
-		let message_bus = MessageBus::default();
-		message_bus.observe().expect("attach test message observer");
-		let messages = message_bus.new_scope("http-destroy-test-world");
+		let (inspector, messages) = observed_inspector("http-destroy-test-world");
 		let deletion_messages = messages.channel::<DeleteMessage>();
 		let mut deletions = deletion_messages.listener();
 		let entities = messages.factory::<String>();
-		let inspector = DefaultInspector::new(
-			crate::core::standalone::channel(),
-			Configuration::new(),
-			messages,
-			Arc::new(Metrics::new()),
-		);
 		inspector.register_message(DESTROY_MESSAGE_TYPE, deletion_messages);
 		let inspector = EntityHandle::from(inspector);
 		let server = TestServer::new(inspector.clone());
@@ -1670,8 +1667,7 @@ mod tests {
 			r#"{{"type":"{DESTROY_MESSAGE_TYPE}","target":{},"payload":null}}"#,
 			target.id()
 		);
-		let response = server.request("POST", "/messages", &body);
-		assert!(response.starts_with(b"HTTP/1.1 204"), "unexpected response: {response:?}");
+		server.send("POST", "/messages", &body, 204);
 		assert_eq!(deletions.read().expect("posted deletion").into_handle(), target);
 		assert!(inspector.entities(None, None).is_empty());
 	}
@@ -1748,9 +1744,7 @@ mod tests {
 		let (inspector, _events, _transforms) = test_inspector(configuration);
 		let server = TestServer::new(inspector);
 
-		let response = server.request("POST", "/configuration", r#"{"parameter":"render.lod.force","value":0}"#);
-		assert!(response.starts_with(b"HTTP/1.1 202"), "unexpected response: {response:?}");
-		let event: serde_json::Value = serde_json::from_slice(response_body(&response)).expect("parse configuration event");
+		let event = server.post_json("/configuration", r#"{"parameter":"render.lod.force","value":0}"#, 202);
 		assert_eq!(event["parameter"], "render.lod.force");
 		assert_eq!(event["state"]["status"], "pending");
 
@@ -1762,13 +1756,11 @@ mod tests {
 		assert_eq!(events[0]["state"], serde_json::json!({ "status": "set", "value": 0 }));
 
 		// A parameter that no system owns is answered, but not set.
-		let response = server.request(
-			"POST",
+		let event = server.post_json(
 			"/configuration",
 			r#"{"parameter":"render.unknown.knob","value":"on"}"#,
+			202,
 		);
-		assert!(response.starts_with(b"HTTP/1.1 202"), "unexpected response: {response:?}");
-		let event: serde_json::Value = serde_json::from_slice(response_body(&response)).expect("parse configuration event");
 		assert_eq!(event["state"]["status"], "not-set");
 	}
 }

@@ -123,6 +123,26 @@ pub(super) fn run_blur_composite_window_vm(
 	)
 }
 
+fn dispatch_blur_stage(
+	executable: &ExecutableProgram,
+	source: &mut Texture,
+	result: &mut Texture,
+	push_constant: &mut Buffer,
+	coords: impl IntoIterator<Item = [u32; 2]>,
+) {
+	let mut descriptors = executable.bindings();
+	descriptors.bind_texture("source_texture", source);
+	descriptors.bind_image("result_texture", result);
+	descriptors.bind_push_constant(push_constant);
+	for coord in coords {
+		run_at(executable, &mut descriptors, coord);
+	}
+}
+
+fn region_coords(extent: Extent) -> impl Iterator<Item = [u32; 2]> {
+	(0..extent.height()).flat_map(move |y| (0..extent.width()).map(move |x| [x, y]))
+}
+
 // Executes one regional production downsample dispatch into a caller-owned
 // image so tests can seed untouched texels with stale sentinels.
 pub(super) fn run_blur_downsample_region_vm(
@@ -131,16 +151,8 @@ pub(super) fn run_blur_downsample_region_vm(
 	result: &mut Texture,
 	region: UiPixelRegion,
 ) {
-	let mut push_constant = blur_region_push_constant(executable, region.origin, region.push_extent());
-	let mut descriptors = executable.bindings();
-	descriptors.bind_texture("source_texture", source);
-	descriptors.bind_image("result_texture", result);
-	descriptors.bind_push_constant(&mut push_constant);
-	for y in 0..region.extent.height() {
-		for x in 0..region.extent.width() {
-			run_at(executable, &mut descriptors, [x, y]);
-		}
-	}
+	let mut push = blur_region_push_constant(executable, region.origin, region.push_extent());
+	dispatch_blur_stage(executable, source, result, &mut push, region_coords(region.extent));
 }
 
 // Executes one regional production Gaussian dispatch using the same packed
@@ -153,105 +165,101 @@ pub(super) fn run_blur_filter_region_vm(
 	direction: [f32; 2],
 	region: UiPixelRegion,
 ) {
-	let mut push_constant = blur_filter_push_constant(executable, kernel.push(direction, region));
-	let mut descriptors = executable.bindings();
-	descriptors.bind_texture("source_texture", source);
-	descriptors.bind_image("result_texture", result);
-	descriptors.bind_push_constant(&mut push_constant);
-	for y in 0..region.extent.height() {
-		for x in 0..region.extent.width() {
-			run_at(executable, &mut descriptors, [x, y]);
-		}
-	}
+	let mut push = blur_filter_push_constant(executable, kernel.push(direction, region));
+	dispatch_blur_stage(executable, source, result, &mut push, region_coords(region.extent));
 }
 
 pub(super) fn full_blur_region(extent: Extent) -> UiPixelRegion {
 	UiPixelRegion { origin: [0, 0], extent }
 }
 
-/// Runs the production stages a pass records for one blur of `source` and returns the full and half resolution
-/// outputs. `full` and `half` hold a path's kernel and its regions, or `None` for a path the blur skips. The images the
-/// stages write start as `image` makes them, at `extents`, the full and half resolution sizes.
-pub(super) fn run_blur_chain_vm(
-	[downsample, filter]: [&ExecutableProgram; 2],
-	source: &mut Texture,
-	full: Option<(UiBlurKernel, UiBlurPathRegions)>,
-	half: Option<(UiBlurKernel, UiBlurHalfPathRegions)>,
-	[full_extent, half_extent]: [Extent; 2],
-	image: impl Fn(Extent) -> Texture,
-) -> (Texture, Texture) {
-	let (mut full_output, mut half_output) = (image(full_extent), image(half_extent));
-	if let Some((kernel, regions)) = full {
-		let mut scratch = image(full_extent);
-		run_blur_filter_region_vm(filter, source, &mut scratch, kernel, [1.0, 0.0], regions.horizontal);
-		run_blur_filter_region_vm(filter, &mut scratch, &mut full_output, kernel, [0.0, 1.0], regions.vertical);
-	}
-	if let Some((kernel, regions)) = half {
-		let (mut half_source, mut scratch) = (image(half_extent), image(half_extent));
-		run_blur_downsample_region_vm(downsample, source, &mut half_source, regions.downsample);
-		let [horizontal, vertical] = [regions.filter.horizontal, regions.filter.vertical];
-		run_blur_filter_region_vm(filter, &mut half_source, &mut scratch, kernel, [1.0, 0.0], horizontal);
-		run_blur_filter_region_vm(filter, &mut scratch, &mut half_output, kernel, [0.0, 1.0], vertical);
-	}
-	(full_output, half_output)
+/// Holds the compiled downsample, filter, and composite BESL VMs for end-to-end blur chain tests.
+struct BlurChainVm {
+	downsample: ExecutableProgram,
+	filter: ExecutableProgram,
+	composite: UiFragmentVm,
 }
 
-// Runs every production BESL stage selected for one radius and returns the
-// composited center scanline. Radius zero follows production's skipped path.
-pub(super) fn run_adaptive_blur_scanline_vm(
-	downsample: &ExecutableProgram,
-	filter: &ExecutableProgram,
-	composite: &mut UiFragmentVm,
-	texels: &[[f32; 4]],
-	extent: Extent,
-	radius: f32,
-	display_scale: f32,
-) -> Vec<[f32; 4]> {
-	let width = extent.width();
-	let height = extent.height();
-	if radius <= 0.0 {
-		let row = height / 2;
-		return texels[(row * width) as usize..((row + 1) * width) as usize].to_vec();
+impl BlurChainVm {
+	fn new() -> Self {
+		Self {
+			downsample: compile_ui_blur_shader(UI_BLUR_DOWNSAMPLE_BESL),
+			filter: compile_ui_blur_shader(UI_BLUR_FILTER_BESL),
+			composite: blur_composite_vm(),
+		}
 	}
 
-	let sigma = blur_sigma((radius * display_scale).clamp(0.0, 64.0));
-	let resolution_mix = blur_resolution_mix(sigma);
-	let half_extent = blur_half_extent(extent);
-	// Every stage covers its whole image.
-	let whole = |extent: Extent| {
-		let region = full_blur_region(extent);
-		UiBlurPathRegions {
-			horizontal: region,
-			vertical: region,
+	/// Runs the production stages a pass records for one blur of `source` and returns the full and half resolution
+	/// outputs. `full` and `half` hold a path's kernel and its regions, or `None` for a path the blur skips.
+	fn chain(
+		&self,
+		source: &mut Texture,
+		full: Option<(UiBlurKernel, UiBlurPathRegions)>,
+		half: Option<(UiBlurKernel, UiBlurHalfPathRegions)>,
+		[full_extent, half_extent]: [Extent; 2],
+		image: impl Fn(Extent) -> Texture,
+	) -> (Texture, Texture) {
+		let (mut full_output, mut half_output) = (image(full_extent), image(half_extent));
+		if let Some((kernel, regions)) = full {
+			let mut scratch = image(full_extent);
+			run_blur_filter_region_vm(&self.filter, source, &mut scratch, kernel, [1.0, 0.0], regions.horizontal);
+			run_blur_filter_region_vm(&self.filter, &mut scratch, &mut full_output, kernel, [0.0, 1.0], regions.vertical);
 		}
-	};
-	let half_regions = UiBlurHalfPathRegions {
-		downsample: full_blur_region(half_extent),
-		filter: whole(half_extent),
-	};
-	let (mut full_output, mut half_output) = run_blur_chain_vm(
-		[downsample, filter],
-		&mut Texture::from_texels(width, height, texels),
-		blur_uses_full_resolution(resolution_mix).then(|| (UiBlurKernel::gaussian(sigma), whole(extent))),
-		blur_uses_half_resolution(resolution_mix).then(|| (UiBlurKernel::gaussian(blur_half_sigma(sigma)), half_regions)),
-		[extent, half_extent],
-		|extent| empty_image(extent.width(), extent.height()),
-	);
+		if let Some((kernel, regions)) = half {
+			let (mut half_source, mut scratch) = (image(half_extent), image(half_extent));
+			run_blur_downsample_region_vm(&self.downsample, source, &mut half_source, regions.downsample);
+			let [horizontal, vertical] = [regions.filter.horizontal, regions.filter.vertical];
+			run_blur_filter_region_vm(&self.filter, &mut half_source, &mut scratch, kernel, [1.0, 0.0], horizontal);
+			run_blur_filter_region_vm(&self.filter, &mut scratch, &mut half_output, kernel, [0.0, 1.0], vertical);
+		}
+		(full_output, half_output)
+	}
 
-	let row = height / 2;
-	(0..width)
-		.map(|x| {
-			run_blur_composite_window_vm(
-				composite,
-				&mut full_output,
-				&mut half_output,
-				[x as f32 + 0.5, row as f32 + 0.5],
-				[0, 0],
-				resolution_mix,
-				[0.0; 4],
-			)
-		})
-		.collect()
+	// Runs every production BESL stage selected for one radius and returns the
+	// composited center scanline. Radius zero follows production's skipped path.
+	fn scanline(&mut self, texels: &[[f32; 4]], extent: Extent, radius: f32, display_scale: f32) -> Vec<[f32; 4]> {
+		let (width, height) = (extent.width(), extent.height());
+		let row = height / 2;
+		if radius <= 0.0 {
+			return texels[(row * width) as usize..((row + 1) * width) as usize].to_vec();
+		}
+
+		let sigma = blur_sigma((radius * display_scale).clamp(0.0, 64.0));
+		let resolution_mix = blur_resolution_mix(sigma);
+		let half_extent = blur_half_extent(extent);
+		let whole = |extent: Extent| {
+			let region = full_blur_region(extent);
+			UiBlurPathRegions {
+				horizontal: region,
+				vertical: region,
+			}
+		};
+		let half_regions = UiBlurHalfPathRegions {
+			downsample: full_blur_region(half_extent),
+			filter: whole(half_extent),
+		};
+		let (mut full_output, mut half_output) = self.chain(
+			&mut Texture::from_texels(width, height, texels),
+			blur_uses_full_resolution(resolution_mix).then(|| (UiBlurKernel::gaussian(sigma), whole(extent))),
+			blur_uses_half_resolution(resolution_mix).then(|| (UiBlurKernel::gaussian(blur_half_sigma(sigma)), half_regions)),
+			[extent, half_extent],
+			|extent| empty_image(extent.width(), extent.height()),
+		);
+
+		(0..width)
+			.map(|x| {
+				run_blur_composite_window_vm(
+					&mut self.composite,
+					&mut full_output,
+					&mut half_output,
+					[x as f32 + 0.5, row as f32 + 0.5],
+					[0, 0],
+					resolution_mix,
+					[0.0; 4],
+				)
+			})
+			.collect()
+	}
 }
 
 #[derive(Clone, Copy)]
@@ -292,13 +300,8 @@ pub(super) fn backdrop_blur_downsample_besl_vm_uses_binomial_prefilter() {
 	texels[4] = [0.0, 0.0, 0.0, 1.0];
 	let mut source = Texture::from_texels(6, 1, &texels);
 	let mut result = empty_image(3, 1);
-	let mut push_constant = blur_region_push_constant(&executable, [1, 0], [1, 1]);
-	let mut descriptors = executable.bindings();
-	descriptors.bind_texture("source_texture", &mut source);
-	descriptors.bind_image("result_texture", &mut result);
-	descriptors.bind_push_constant(&mut push_constant);
-	run_at(&executable, &mut descriptors, [0, 0]);
-	run_at(&executable, &mut descriptors, [1, 0]);
+	let mut push = blur_region_push_constant(&executable, [1, 0], [1, 1]);
+	dispatch_blur_stage(&executable, &mut source, &mut result, &mut push, [[0, 0], [1, 0]]);
 
 	assert_rgba_close(rgba(&result, [1, 0]), [0.125, 0.375, 0.375, 0.125], 1e-6);
 	assert_rgba_close(rgba(&result, [0, 0]), [0.0; 4], 1e-6);
@@ -336,40 +339,33 @@ pub(super) fn backdrop_blur_filter_push_layout_matches_the_production_shader() {
 #[test]
 pub(super) fn backdrop_blur_filter_besl_vm_preserves_constants_and_direction() {
 	let executable = compile_ui_blur_shader(UI_BLUR_FILTER_BESL);
+	let kernel = UiBlurKernel::gaussian(5.0);
 	let region = UiPixelRegion {
 		origin: [1, 1],
 		extent: Extent::rectangle(1, 1),
 	};
-	let mut push_constant = blur_filter_push_constant(&executable, UiBlurKernel::gaussian(5.0).push([1.0, 0.0], region));
 	let constant = [0.25, 0.5, 0.75, 1.0];
 	let mut source = Texture::from_texels(5, 5, &[constant; 25]);
 	let mut result = empty_image(5, 5);
-	let mut descriptors = executable.bindings();
-	descriptors.bind_texture("source_texture", &mut source);
-	descriptors.bind_image("result_texture", &mut result);
-	descriptors.bind_push_constant(&mut push_constant);
-	run_at(&executable, &mut descriptors, [0, 0]);
-	run_at(&executable, &mut descriptors, [1, 0]);
+	let mut push = blur_filter_push_constant(&executable, kernel.push([1.0, 0.0], region));
+	dispatch_blur_stage(&executable, &mut source, &mut result, &mut push, [[0, 0], [1, 0]]);
 	assert_rgba_close(rgba(&result, [1, 1]), constant, 1e-5);
 	assert_rgba_close(rgba(&result, [2, 1]), [0.0; 4], 1e-5);
 
-	let width = 65;
-	let center = width / 2;
+	let (width, center) = (65, 32);
 	let mut impulse = vec![[0.0; 4]; width as usize * 3];
 	impulse[(width + center) as usize] = [1.0; 4];
 	let mut source = Texture::from_texels(width, 3, &impulse);
 	let mut result = empty_image(width, 3);
-	let region = UiPixelRegion {
-		origin: [0, 0],
-		extent: Extent::rectangle(width, 3),
-	};
-	let mut push_constant = blur_filter_push_constant(&executable, UiBlurKernel::gaussian(5.0).push([1.0, 0.0], region));
-	let mut descriptors = executable.bindings();
-	descriptors.bind_texture("source_texture", &mut source);
-	descriptors.bind_image("result_texture", &mut result);
-	descriptors.bind_push_constant(&mut push_constant);
-	run_at(&executable, &mut descriptors, [center - 1, 1]);
-	run_at(&executable, &mut descriptors, [center, 0]);
+	let region = full_blur_region(Extent::rectangle(width, 3));
+	let mut push = blur_filter_push_constant(&executable, kernel.push([1.0, 0.0], region));
+	dispatch_blur_stage(
+		&executable,
+		&mut source,
+		&mut result,
+		&mut push,
+		[[center - 1, 1], [center, 0]],
+	);
 
 	assert!(rgba(&result, [center - 1, 1])[0] > 0.0);
 	assert_eq!(rgba(&result, [center, 0])[0], 0.0);
@@ -379,26 +375,21 @@ pub(super) fn backdrop_blur_filter_besl_vm_preserves_constants_and_direction() {
 #[test]
 pub(super) fn backdrop_blur_filter_besl_vm_has_no_secondary_lobe_at_effective_radius_36() {
 	let executable = compile_ui_blur_shader(UI_BLUR_FILTER_BESL);
-	let width = 65;
-	let center = width / 2;
+	let (width, center) = (65, 32);
 	let sigma = blur_half_sigma(blur_sigma(36.0));
 	let kernel = UiBlurKernel::gaussian(sigma);
-	let region = UiPixelRegion {
-		origin: [0, 0],
-		extent: Extent::rectangle(width, 1),
-	};
-	let mut push_constant = blur_filter_push_constant(&executable, kernel.push([1.0, 0.0], region));
 	let mut impulse = vec![[0.0; 4]; width as usize];
 	impulse[center as usize] = [1.0; 4];
 	let mut source = Texture::from_texels(width, 1, &impulse);
 	let mut result = empty_image(width, 1);
-	let mut descriptors = executable.bindings();
-	descriptors.bind_texture("source_texture", &mut source);
-	descriptors.bind_image("result_texture", &mut result);
-	descriptors.bind_push_constant(&mut push_constant);
-	for x in 0..width {
-		run_at(&executable, &mut descriptors, [x, 0]);
-	}
+	run_blur_filter_region_vm(
+		&executable,
+		&mut source,
+		&mut result,
+		kernel,
+		[1.0, 0.0],
+		full_blur_region(Extent::rectangle(width, 1)),
+	);
 
 	let profile = (0..width).map(|x| rgba(&result, [x, 0])[0]).collect::<Vec<_>>();
 	// The kernel is cut off past its support and renormalized over what remains.
@@ -533,9 +524,7 @@ pub(super) fn backdrop_blur_composite_besl_vm_keeps_awkward_widths_on_the_fixed_
 // The sweep keeps all radius, scale, and sampled-color assertions in one production-chain regression.
 #[allow(clippy::excessive_nesting)]
 pub(super) fn backdrop_blur_production_besl_chain_sweep_preserves_positive_filtering() {
-	let downsample = compile_ui_blur_shader(UI_BLUR_DOWNSAMPLE_BESL);
-	let filter = compile_ui_blur_shader(UI_BLUR_FILTER_BESL);
-	let mut composite = blur_composite_vm();
+	let mut chain = BlurChainVm::new();
 	let extent = Extent::rectangle(49, 5);
 	let radii = [0.0, 0.25, 1.0, 4.0, 18.0, 32.0, 64.0];
 	for pattern in [
@@ -550,8 +539,7 @@ pub(super) fn backdrop_blur_production_besl_chain_sweep_preserves_positive_filte
 		let input_variation = input.windows(2).map(|pair| (pair[1][0] - pair[0][0]).abs()).sum::<f32>();
 		for display_scale in [1.0, 2.0] {
 			for radius in radii {
-				let output =
-					run_adaptive_blur_scanline_vm(&downsample, &filter, &mut composite, &texels, extent, radius, display_scale);
+				let output = chain.scanline(&texels, extent, radius, display_scale);
 				for color in &output {
 					for channel in color.iter().take(3) {
 						assert!(
@@ -587,15 +575,10 @@ pub(super) fn backdrop_blur_production_besl_chain_sweep_preserves_positive_filte
 
 #[test]
 pub(super) fn backdrop_blur_production_chain_changes_continuously_across_radius_sweep() {
-	let downsample = compile_ui_blur_shader(UI_BLUR_DOWNSAMPLE_BESL);
-	let filter = compile_ui_blur_shader(UI_BLUR_FILTER_BESL);
-	let mut composite = blur_composite_vm();
+	let mut chain = BlurChainVm::new();
 	let extent = Extent::rectangle(49, 1);
 	let texels = blur_chain_fixture(BlurChainPattern::ThinLine, extent);
-	let mut sample_center = |radius| {
-		run_adaptive_blur_scanline_vm(&downsample, &filter, &mut composite, &texels, extent, radius, 1.0)
-			[extent.width() as usize / 2][0]
-	};
+	let mut sample_center = |radius| chain.scanline(&texels, extent, radius, 1.0)[extent.width() as usize / 2][0];
 
 	let at_zero = sample_center(0.0);
 	let near_zero = sample_center(1e-6);
@@ -638,9 +621,7 @@ pub(super) fn backdrop_blur_production_chain_changes_continuously_across_radius_
 /// against the far corner of an odd viewport, where sampling clamps to the edge, and inside it at an odd origin.
 #[test]
 pub(super) fn backdrop_blur_production_chain_in_its_window_matches_viewport_sized_images() {
-	let downsample = compile_ui_blur_shader(UI_BLUR_DOWNSAMPLE_BESL);
-	let filter = compile_ui_blur_shader(UI_BLUR_FILTER_BESL);
-	let mut composite = blur_composite_vm();
+	let mut chain = BlurChainVm::new();
 	let viewport = Extent::rectangle(201, 171);
 	// Between the two quality ranges, so both paths run and blend.
 	let sigma = blur_sigma(8.0);
@@ -679,8 +660,7 @@ pub(super) fn backdrop_blur_production_chain_in_its_window_matches_viewport_size
 				downsample: half_regions.downsample.relative_to(half_window),
 				filter: half_regions.filter.relative_to(half_window),
 			};
-			let (mut full_output, mut half_output) = run_blur_chain_vm(
-				[&downsample, &filter],
+			let (mut full_output, mut half_output) = chain.chain(
 				&mut Texture::from_texels(size.width(), size.height(), &texels),
 				Some((full_kernel, full_regions.relative_to(window))),
 				Some((half_kernel, half)),
@@ -697,7 +677,7 @@ pub(super) fn backdrop_blur_production_chain_in_its_window_matches_viewport_size
 						continue;
 					}
 					shaded.push(run_blur_composite_window_vm(
-						&mut composite,
+						&mut chain.composite,
 						&mut full_output,
 						&mut half_output,
 						pixel,

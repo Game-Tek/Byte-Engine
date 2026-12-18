@@ -1170,105 +1170,141 @@ impl MetalResourceTracker {
 
 #[cfg(test)]
 mod tests {
+	use std::ops::{Deref, DerefMut};
+
+	use mtl::{MTL4VisibilityOptions as Visibility, MTLStages as Stage};
+
 	use super::*;
+	use crate::AccessPolicies;
 
-	fn buffer(access: crate::AccessPolicies, stages: mtl::MTLStages) -> MetalResourceUse {
-		MetalResourceUse::buffer(BufferHandle::from_index(1), 0, 64, stages, access)
+	const READ: AccessPolicies = AccessPolicies::READ;
+	const WRITE: AccessPolicies = AccessPolicies::WRITE;
+	const QUEUE: MetalEncoderScope = MetalEncoderScope::Queue;
+
+	fn enc(id: u32) -> MetalEncoderScope {
+		MetalEncoderScope::Encoder(id)
 	}
 
-	/// Plans one command that binds no descriptor table, consolidating its uses as a recording does.
-	fn consume(
-		tracker: &mut MetalResourceTracker,
-		scope: MetalEncoderScope,
-		uses: impl IntoIterator<Item = MetalResourceUse>,
-	) -> MetalBarrier {
-		let mut uses = uses.into_iter().collect::<SmallVec<[_; 16]>>();
-		MetalResourceTracker::consolidate_in_place(&mut uses);
-		tracker.consume_consolidated(scope, &uses)
+	fn buf(index: u32, offset: usize, size: usize, access: AccessPolicies, stages: Stage) -> MetalResourceUse {
+		MetalResourceUse::buffer(BufferHandle::from_index(index.into()), offset, size, stages, access)
 	}
 
-	/// Plans one command that binds the descriptor table `table`, plus its consolidated command-specific uses.
-	fn consume_descriptors(
-		tracker: &mut MetalResourceTracker,
-		scope: MetalEncoderScope,
-		table: &mut TrackedTable,
-		additional_uses: &[MetalResourceUse],
-	) -> MetalBarrier {
-		tracker.consume_descriptor_tables(scope, std::slice::from_mut(table), &[0], additional_uses)
+	fn buffer(access: AccessPolicies, stages: Stage) -> MetalResourceUse {
+		buf(1, 0, 64, access, stages)
+	}
+
+	fn second_buffer(access: AccessPolicies, stages: Stage) -> MetalResourceUse {
+		buf(2, 0, 64, access, stages)
+	}
+
+	fn image(mip_level: Option<u32>, access: AccessPolicies, stages: Stage) -> MetalResourceUse {
+		MetalResourceUse::image(ImageHandle::from_index(1), mip_level, None, stages, access)
 	}
 
 	fn descriptor_table(uses: &[MetalResourceUse]) -> TrackedTable {
 		TrackedTable::new(std::sync::Arc::new(DescriptorUses::new(uses.iter().copied().collect())))
 	}
 
+	#[derive(Default)]
+	struct Harness(MetalResourceTracker);
+
+	impl Deref for Harness {
+		type Target = MetalResourceTracker;
+		fn deref(&self) -> &Self::Target {
+			&self.0
+		}
+	}
+
+	impl DerefMut for Harness {
+		fn deref_mut(&mut self) -> &mut Self::Target {
+			&mut self.0
+		}
+	}
+
+	impl Harness {
+		/// Plans one command that binds no descriptor table, consolidating its uses as a recording does.
+		fn use_at(&mut self, scope: MetalEncoderScope, uses: impl IntoIterator<Item = MetalResourceUse>) -> MetalBarrier {
+			let mut uses = uses.into_iter().collect::<SmallVec<[_; 16]>>();
+			MetalResourceTracker::consolidate_in_place(&mut uses);
+			self.0.consume_consolidated(scope, &uses)
+		}
+
+		fn use_one(&mut self, scope: MetalEncoderScope, resource_use: MetalResourceUse) -> MetalBarrier {
+			self.use_at(scope, [resource_use])
+		}
+
+		/// Plans one command that binds `table`, plus its consolidated command-specific uses.
+		fn use_table(
+			&mut self,
+			scope: MetalEncoderScope,
+			table: &mut TrackedTable,
+			additional_uses: &[MetalResourceUse],
+		) -> MetalBarrier {
+			self.0
+				.consume_descriptor_tables(scope, std::slice::from_mut(table), &[0], additional_uses)
+		}
+
+		/// Records one finished recording that makes `resource_use` and returns the number it was published under.
+		fn record(&mut self, resource_use: MetalResourceUse) -> u64 {
+			self.0.begin_recording();
+			self.use_one(enc(0), resource_use);
+			self.0.finish_recording()
+		}
+	}
+
+	fn assert_no_barrier(barrier: MetalBarrier) {
+		assert!(!barrier.has_queue_dependency() && !barrier.has_encoder_dependency());
+	}
+
+	fn assert_encoder(barrier: MetalBarrier, after: Stage, before: Stage, visibility: Option<Visibility>) {
+		assert_eq!((barrier.encoder_after, barrier.encoder_before), (after, before));
+		if let Some(expected) = visibility {
+			assert_eq!(barrier.encoder_visibility, expected);
+		}
+	}
+
+	fn assert_queue(barrier: MetalBarrier, after: Stage, before: Stage, visibility: Option<Visibility>) {
+		assert_eq!((barrier.queue_after, barrier.queue_before), (after, before));
+		if let Some(expected) = visibility {
+			assert_eq!(barrier.queue_visibility, expected);
+		}
+	}
+
 	#[test]
 	fn unordered_group_orders_only_against_work_outside_it() {
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let write = buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch);
-		consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit)],
-		);
+		let mut h = Harness::default();
+		let write = buffer(WRITE, Stage::Dispatch);
+		h.use_one(enc(1), buffer(WRITE, Stage::Blit));
 
-		tracker.begin_unordered();
-		let first = consume(&mut tracker, scope, [write]);
-		let second = consume(&mut tracker, scope, [write]);
-		tracker.end_unordered();
-		let read = consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Blit)],
-		);
+		h.begin_unordered();
+		let first = h.use_one(enc(1), write);
+		let second = h.use_one(enc(1), write);
+		h.end_unordered();
+		let read = h.use_one(enc(1), buffer(READ, Stage::Blit));
 		// A later group is a different group, so its first write waits for the read.
-		tracker.begin_unordered();
-		let later = consume(&mut tracker, scope, [write]);
-		tracker.end_unordered();
+		h.begin_unordered();
+		let later = h.use_one(enc(1), write);
+		h.end_unordered();
 
-		assert_eq!(
-			(first.encoder_after, first.encoder_before),
-			(mtl::MTLStages::Blit, mtl::MTLStages::Dispatch)
-		);
-		assert!(!second.has_encoder_dependency() && !second.has_queue_dependency());
-		assert_eq!(
-			(read.encoder_after, read.encoder_before),
-			(mtl::MTLStages::Dispatch, mtl::MTLStages::Blit)
-		);
-		assert_eq!(read.encoder_visibility, mtl::MTL4VisibilityOptions::Device);
-		assert_eq!(
-			(later.encoder_after, later.encoder_before),
-			(mtl::MTLStages::Blit, mtl::MTLStages::Dispatch)
-		);
+		assert_encoder(first, Stage::Blit, Stage::Dispatch, None);
+		assert_no_barrier(second);
+		assert_encoder(read, Stage::Dispatch, Stage::Blit, Some(Visibility::Device));
+		assert_encoder(later, Stage::Blit, Stage::Dispatch, None);
 	}
 
 	#[test]
 	fn unordered_group_skips_descriptor_table_writes_between_its_dispatches() {
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let mut descriptors = descriptor_table(&[
-			buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch),
-			MetalResourceUse::buffer(
-				BufferHandle::from_index(2),
-				0,
-				64,
-				mtl::MTLStages::Dispatch,
-				crate::AccessPolicies::READ,
-			),
-		]);
-		consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit)],
-		);
+		let mut h = Harness::default();
+		let mut descriptors = descriptor_table(&[buffer(WRITE, Stage::Dispatch), second_buffer(READ, Stage::Dispatch)]);
+		h.use_one(enc(1), buffer(WRITE, Stage::Blit));
 
-		tracker.begin_unordered();
-		let first = consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
-		let second = consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
-		tracker.end_unordered();
+		h.begin_unordered();
+		let first = h.use_table(enc(1), &mut descriptors, &[]);
+		let second = h.use_table(enc(1), &mut descriptors, &[]);
+		h.end_unordered();
 
-		assert_eq!(first.encoder_after, mtl::MTLStages::Blit);
-		assert!(!second.has_encoder_dependency() && !second.has_queue_dependency());
+		assert_eq!(first.encoder_after, Stage::Blit);
+		assert_no_barrier(second);
 	}
 
 	/// Checks the barrier between two uses of one buffer: none between reads or disjoint ranges, a queue barrier from
@@ -1276,104 +1312,90 @@ mod tests {
 	/// and making the earlier use visible only when it wrote.
 	#[test]
 	fn a_use_after_another_plans_the_barrier_its_hazard_needs() {
-		let (read, write, none) = (
-			crate::AccessPolicies::READ,
-			crate::AccessPolicies::WRITE,
-			mtl::MTLStages::empty(),
-		);
-		let (blit, dispatch) = (mtl::MTLStages::Blit, mtl::MTLStages::Dispatch);
-		let range = |offset, stages, access| MetalResourceUse::buffer(BufferHandle::from_index(1), offset, 64, stages, access);
-		let (queue, encoder) = (MetalEncoderScope::Queue, MetalEncoderScope::Encoder(1));
+		let (none, blit, dispatch) = (Stage::empty(), Stage::Blit, Stage::Dispatch);
+		let range = |offset, stages, access| buf(1, offset, 64, access, stages);
 		// The earlier use and its scope, the later use, which encoder 1 records, the queue and encoder stages it waits
 		// for, and whether the barrier makes the earlier use visible.
 		let cases = [
-			((queue, range(0, blit, read)), range(0, dispatch, read), (none, none), false),
-			((queue, range(0, blit, write)), range(0, dispatch, read), (blit, none), true),
+			((QUEUE, range(0, blit, READ)), range(0, dispatch, READ), (none, none), false),
+			((QUEUE, range(0, blit, WRITE)), range(0, dispatch, READ), (blit, none), true),
 			(
-				(encoder, range(0, dispatch, write)),
-				range(0, blit, read),
+				(enc(1), range(0, dispatch, WRITE)),
+				range(0, blit, READ),
 				(none, dispatch),
 				true,
 			),
 			(
-				(encoder, range(0, dispatch, read)),
-				range(0, blit, write),
+				(enc(1), range(0, dispatch, READ)),
+				range(0, blit, WRITE),
 				(none, dispatch),
 				false,
 			),
 			(
-				(queue, range(0, blit, write)),
-				range(128, dispatch, read),
+				(QUEUE, range(0, blit, WRITE)),
+				range(128, dispatch, READ),
 				(none, none),
 				false,
 			),
 		];
 		for ((first_scope, first), second, (queue_after, encoder_after), visible) in cases {
-			let mut tracker = MetalResourceTracker::default();
-			consume(&mut tracker, first_scope, [first]);
-			let barrier = consume(&mut tracker, encoder, [second]);
+			let mut h = Harness::default();
+			h.use_one(first_scope, first);
+			let barrier = h.use_one(enc(1), second);
 
 			assert_eq!((barrier.queue_after, barrier.encoder_after), (queue_after, encoder_after));
-			let before = |after: mtl::MTLStages| if after.is_empty() { none } else { second.stages };
+			let before = |after: Stage| if after.is_empty() { none } else { second.stages };
 			assert_eq!(
 				(barrier.queue_before, barrier.encoder_before),
 				(before(queue_after), before(encoder_after))
 			);
-			let device = mtl::MTL4VisibilityOptions::Device;
 			assert_eq!(
-				barrier.queue_visibility == device || barrier.encoder_visibility == device,
+				barrier.queue_visibility == Visibility::Device || barrier.encoder_visibility == Visibility::Device,
 				visible
 			);
 		}
-	}
-
-	fn second_buffer(access: crate::AccessPolicies, stages: mtl::MTLStages) -> MetalResourceUse {
-		MetalResourceUse::buffer(BufferHandle::from_index(2), 0, 64, stages, access)
 	}
 
 	/// Checks that a barrier a command encoded orders a later use of the same encoder only when it spans the stages of
 	/// that use's hazard, made a write visible when the use reads it, and was encoded after the state the use waits for.
 	#[test]
 	fn encoded_barriers_cover_only_the_hazards_they_order() {
-		let (read, write) = (crate::AccessPolicies::READ, crate::AccessPolicies::WRITE);
-		let (blit, dispatch) = (mtl::MTLStages::Blit, mtl::MTLStages::Dispatch);
-		let none = (mtl::MTLStages::empty(), mtl::MTLStages::empty(), false);
+		let (blit, dispatch, none) = (Stage::Blit, Stage::Dispatch, (Stage::empty(), Stage::empty(), false));
 		// The uses the first command records, then each later use with the encoder barrier it plans: the stages it
 		// waits for, the stages that wait, and whether it makes earlier writes visible.
 		let cases: [(_, &[_]); 3] = [
 			// The second read is covered by the first read's barrier, but a write after that read is not.
 			(
-				[buffer(write, dispatch), second_buffer(write, dispatch)],
+				[buffer(WRITE, dispatch), second_buffer(WRITE, dispatch)],
 				&[
-					(buffer(read, dispatch), (dispatch, dispatch, true)),
-					(second_buffer(read, dispatch), none),
-					(buffer(write, dispatch), (dispatch, dispatch, false)),
+					(buffer(READ, dispatch), (dispatch, dispatch, true)),
+					(second_buffer(READ, dispatch), none),
+					(buffer(WRITE, dispatch), (dispatch, dispatch, false)),
 				],
 			),
 			// The first read's barrier waits for dispatch work only, so a read of blit work needs its own.
 			(
-				[buffer(write, dispatch), second_buffer(write, blit)],
+				[buffer(WRITE, dispatch), second_buffer(WRITE, blit)],
 				&[
-					(buffer(read, dispatch), (dispatch, dispatch, true)),
-					(second_buffer(read, dispatch), (blit, dispatch, true)),
+					(buffer(READ, dispatch), (dispatch, dispatch, true)),
+					(second_buffer(READ, dispatch), (blit, dispatch, true)),
 				],
 			),
 			// A write after a read only orders execution, which does not make another write visible to a later read.
 			(
-				[buffer(read, dispatch), second_buffer(write, dispatch)],
+				[buffer(READ, dispatch), second_buffer(WRITE, dispatch)],
 				&[
-					(buffer(write, dispatch), (dispatch, dispatch, false)),
-					(second_buffer(read, dispatch), (dispatch, dispatch, true)),
+					(buffer(WRITE, dispatch), (dispatch, dispatch, false)),
+					(second_buffer(READ, dispatch), (dispatch, dispatch, true)),
 				],
 			),
 		];
 		for (first, steps) in cases {
-			let mut tracker = MetalResourceTracker::default();
-			let scope = MetalEncoderScope::Encoder(1);
-			consume(&mut tracker, scope, first);
+			let mut h = Harness::default();
+			h.use_at(enc(1), first);
 			for &(resource_use, expected) in steps {
-				let barrier = consume(&mut tracker, scope, [resource_use]);
-				let visible = barrier.encoder_visibility == mtl::MTL4VisibilityOptions::Device;
+				let barrier = h.use_one(enc(1), resource_use);
+				let visible = barrier.encoder_visibility == Visibility::Device;
 				assert_eq!((barrier.encoder_after, barrier.encoder_before, visible), expected);
 				assert!(!barrier.has_queue_dependency());
 			}
@@ -1382,62 +1404,33 @@ mod tests {
 
 	#[test]
 	fn encoded_barriers_do_not_carry_into_the_next_recording() {
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(0);
-		tracker.begin_recording();
-		consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch)],
-		);
-		consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
-		tracker.finish_recording();
+		let mut h = Harness::default();
+		h.begin_recording();
+		h.use_one(enc(0), buffer(WRITE, Stage::Dispatch));
+		h.use_one(enc(0), buffer(READ, Stage::Dispatch));
+		h.finish_recording();
 
-		tracker.begin_recording();
-		consume(
-			&mut tracker,
-			scope,
-			[second_buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch)],
-		);
-		let read = consume(
-			&mut tracker,
-			scope,
-			[second_buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
+		h.begin_recording();
+		h.use_one(enc(0), second_buffer(WRITE, Stage::Dispatch));
+		let read = h.use_one(enc(0), second_buffer(READ, Stage::Dispatch));
 
 		// The earlier recording's encoder 0 is a different encoder from this one's.
-		assert_eq!(read.encoder_after, mtl::MTLStages::Dispatch);
-		assert_eq!(read.encoder_visibility, mtl::MTL4VisibilityOptions::Device);
+		assert_eq!(read.encoder_after, Stage::Dispatch);
+		assert_eq!(read.encoder_visibility, Visibility::Device);
 	}
 
 	#[test]
 	fn final_render_write_survives_an_aliased_descriptor_read() {
-		let mut tracker = MetalResourceTracker::default();
-		tracker.begin_recording();
-		let scope = MetalEncoderScope::Encoder(2);
-		let attachment = buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Fragment);
-		consume(&mut tracker, scope, [attachment]);
-		consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Fragment)],
-		);
-		tracker.record_final(scope, &[attachment]);
-		tracker.finish_recording();
+		let mut h = Harness::default();
+		h.begin_recording();
+		let attachment = buffer(WRITE, Stage::Fragment);
+		h.use_one(enc(2), attachment);
+		h.use_one(enc(2), buffer(READ, Stage::Fragment));
+		h.record_final(enc(2), &[attachment]);
+		h.finish_recording();
 
-		let barrier = consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(3),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
-
-		assert_eq!(barrier.queue_after, mtl::MTLStages::Fragment);
-		assert_eq!(barrier.queue_before, mtl::MTLStages::Dispatch);
-		assert_eq!(barrier.queue_visibility, mtl::MTL4VisibilityOptions::Device);
+		let barrier = h.use_one(enc(3), buffer(READ, Stage::Dispatch));
+		assert_queue(barrier, Stage::Fragment, Stage::Dispatch, Some(Visibility::Device));
 	}
 
 	#[test]
@@ -1445,29 +1438,18 @@ mod tests {
 		//! Tests that a descriptor table read again after another hazard's barrier still makes a later write of the
 		//! memory it reads wait, because that barrier was encoded before the newer read.
 
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let mut descriptors = descriptor_table(&[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)]);
-		let other = second_buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch);
-		consume(&mut tracker, scope, [other]);
-		consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
+		let mut h = Harness::default();
+		let mut descriptors = descriptor_table(&[buffer(READ, Stage::Dispatch)]);
+		let other = second_buffer(WRITE, Stage::Dispatch);
+		h.use_one(enc(1), other);
+		h.use_table(enc(1), &mut descriptors, &[]);
 		// Writing the other buffer again needs a barrier, which changes nothing else in the history.
-		let other_write = consume(&mut tracker, scope, [other]);
-		consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
-		let write = consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch)],
-		);
+		let other_write = h.use_one(enc(1), other);
+		h.use_table(enc(1), &mut descriptors, &[]);
+		let write = h.use_one(enc(1), buffer(WRITE, Stage::Dispatch));
 
-		assert_eq!(
-			(other_write.encoder_after, other_write.encoder_before),
-			(mtl::MTLStages::Dispatch, mtl::MTLStages::Dispatch)
-		);
-		assert_eq!(
-			(write.encoder_after, write.encoder_before),
-			(mtl::MTLStages::Dispatch, mtl::MTLStages::Dispatch)
-		);
+		assert_encoder(other_write, Stage::Dispatch, Stage::Dispatch, None);
+		assert_encoder(write, Stage::Dispatch, Stage::Dispatch, None);
 	}
 
 	#[test]
@@ -1475,62 +1457,44 @@ mod tests {
 		//! Tests that a render-target write recorded again after another hazard's barrier still makes a later write
 		//! of the same memory wait, because that barrier was encoded before the newer write.
 
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let attachment = buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Fragment);
-		let other = second_buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Fragment);
-		consume(&mut tracker, scope, [other]);
-		tracker.record_final(scope, &[attachment]);
+		let mut h = Harness::default();
+		let attachment = buffer(WRITE, Stage::Fragment);
+		let other = second_buffer(WRITE, Stage::Fragment);
+		h.use_one(enc(1), other);
+		h.record_final(enc(1), &[attachment]);
 		// Writing the other buffer again needs a barrier, which changes nothing else in the history.
-		let other_write = consume(&mut tracker, scope, [other]);
-		tracker.record_final(scope, &[attachment]);
-		let attachment_write = consume(&mut tracker, scope, [attachment]);
+		let other_write = h.use_one(enc(1), other);
+		h.record_final(enc(1), &[attachment]);
+		let attachment_write = h.use_one(enc(1), attachment);
 
-		assert_eq!(
-			(other_write.encoder_after, other_write.encoder_before),
-			(mtl::MTLStages::Fragment, mtl::MTLStages::Fragment)
-		);
-		assert_eq!(
-			(attachment_write.encoder_after, attachment_write.encoder_before),
-			(mtl::MTLStages::Fragment, mtl::MTLStages::Fragment)
-		);
+		assert_encoder(other_write, Stage::Fragment, Stage::Fragment, None);
+		assert_encoder(attachment_write, Stage::Fragment, Stage::Fragment, None);
 	}
 
 	#[test]
 	fn repeated_descriptor_reads_see_each_render_attachment_write() {
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(2);
-		let attachment = buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Fragment);
-		let descriptor = buffer(crate::AccessPolicies::READ, mtl::MTLStages::Fragment);
-		consume(&mut tracker, scope, [attachment]);
-		consume(&mut tracker, scope, [descriptor]);
-		tracker.record_final(scope, &[attachment]);
+		let mut h = Harness::default();
+		let attachment = buffer(WRITE, Stage::Fragment);
+		let descriptor = buffer(READ, Stage::Fragment);
+		h.use_one(enc(2), attachment);
+		h.use_one(enc(2), descriptor);
+		h.record_final(enc(2), &[attachment]);
 
-		let barrier = consume(&mut tracker, scope, [descriptor]);
-
-		assert_eq!(barrier.encoder_after, mtl::MTLStages::Fragment);
-		assert_eq!(barrier.encoder_before, mtl::MTLStages::Fragment);
-		assert_eq!(barrier.encoder_visibility, mtl::MTL4VisibilityOptions::Device);
+		let barrier = h.use_one(enc(2), descriptor);
+		assert_encoder(barrier, Stage::Fragment, Stage::Fragment, Some(Visibility::Device));
 	}
 
 	#[test]
 	fn descriptor_read_after_an_intervening_blit_write_is_synchronized() {
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let mut descriptors = descriptor_table(&[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)]);
-		consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
+		let mut h = Harness::default();
+		let mut descriptors = descriptor_table(&[buffer(READ, Stage::Dispatch)]);
+		h.use_table(enc(1), &mut descriptors, &[]);
 		// The second command settles the reads, so the third must still notice the write in between.
-		consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
-		consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit)],
-		);
-		let barrier = consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
+		h.use_table(enc(1), &mut descriptors, &[]);
+		h.use_one(enc(1), buffer(WRITE, Stage::Blit));
 
-		assert_eq!(barrier.encoder_after, mtl::MTLStages::Blit);
-		assert_eq!(barrier.encoder_before, mtl::MTLStages::Dispatch);
-		assert_eq!(barrier.encoder_visibility, mtl::MTL4VisibilityOptions::Device);
+		let barrier = h.use_table(enc(1), &mut descriptors, &[]);
+		assert_encoder(barrier, Stage::Blit, Stage::Dispatch, Some(Visibility::Device));
 	}
 
 	#[test]
@@ -1538,204 +1502,111 @@ mod tests {
 		//! Tests that a write overlapping two disjoint reads of one buffer in the same command leaves one write of
 		//! the whole range, so a later read of either end waits for every stage of that command.
 
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let range = |start: usize, end: usize, stages, access| {
-			MetalResourceUse::buffer(BufferHandle::from_index(1), start, end - start, stages, access)
-		};
-		consume(
-			&mut tracker,
-			scope,
+		let mut h = Harness::default();
+		let range = |start: usize, end: usize, access, stages| buf(1, start, end - start, access, stages);
+		h.use_at(
+			enc(1),
 			[
-				range(0, 8, mtl::MTLStages::Vertex, crate::AccessPolicies::READ),
-				range(16, 24, mtl::MTLStages::Fragment, crate::AccessPolicies::READ),
-				range(4, 20, mtl::MTLStages::Dispatch, crate::AccessPolicies::WRITE),
+				range(0, 8, READ, Stage::Vertex),
+				range(16, 24, READ, Stage::Fragment),
+				range(4, 20, WRITE, Stage::Dispatch),
 			],
 		);
-		let barrier = consume(
-			&mut tracker,
-			scope,
-			[range(20, 24, mtl::MTLStages::Blit, crate::AccessPolicies::READ)],
-		);
+		let barrier = h.use_one(enc(1), range(20, 24, READ, Stage::Blit));
 
-		assert_eq!(
-			barrier.encoder_after,
-			mtl::MTLStages::Vertex | mtl::MTLStages::Fragment | mtl::MTLStages::Dispatch
+		assert_encoder(
+			barrier,
+			Stage::Vertex | Stage::Fragment | Stage::Dispatch,
+			Stage::Blit,
+			Some(Visibility::Device),
 		);
-		assert_eq!(barrier.encoder_before, mtl::MTLStages::Blit);
-		assert_eq!(barrier.encoder_visibility, mtl::MTL4VisibilityOptions::Device);
 	}
 
 	#[test]
 	fn overlapping_uses_in_one_command_preserve_the_write() {
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let mut descriptors = descriptor_table(&[MetalResourceUse::buffer(
-			BufferHandle::from_index(1),
-			0,
-			64,
-			mtl::MTLStages::Fragment,
-			crate::AccessPolicies::WRITE,
-		)]);
-		consume_descriptors(
-			&mut tracker,
-			scope,
-			&mut descriptors,
-			&[MetalResourceUse::buffer(
-				BufferHandle::from_index(1),
-				0,
-				128,
-				mtl::MTLStages::Vertex,
-				crate::AccessPolicies::READ,
-			)],
-		);
-		let barrier = consume(
-			&mut tracker,
-			scope,
-			[MetalResourceUse::buffer(
-				BufferHandle::from_index(1),
-				0,
-				128,
-				mtl::MTLStages::Blit,
-				crate::AccessPolicies::READ,
-			)],
-		);
+		let mut h = Harness::default();
+		let mut descriptors = descriptor_table(&[buffer(WRITE, Stage::Fragment)]);
+		h.use_table(enc(1), &mut descriptors, &[buf(1, 0, 128, READ, Stage::Vertex)]);
+		let barrier = h.use_one(enc(1), buf(1, 0, 128, READ, Stage::Blit));
 
-		assert_eq!(barrier.encoder_after, mtl::MTLStages::Vertex | mtl::MTLStages::Fragment);
-		assert_eq!(barrier.encoder_before, mtl::MTLStages::Blit);
-		assert_eq!(barrier.encoder_visibility, mtl::MTL4VisibilityOptions::Device);
+		assert_encoder(barrier, Stage::Vertex | Stage::Fragment, Stage::Blit, Some(Visibility::Device));
 	}
 
 	#[test]
 	fn repeated_descriptor_reads_still_order_a_later_write() {
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let mut descriptors = descriptor_table(&[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Fragment)]);
-		consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
-		consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
+		let mut h = Harness::default();
+		let mut descriptors = descriptor_table(&[buffer(READ, Stage::Fragment)]);
+		h.use_table(enc(1), &mut descriptors, &[]);
+		h.use_table(enc(1), &mut descriptors, &[]);
 
-		let barrier = consume(
-			&mut tracker,
-			scope,
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit)],
-		);
-
-		assert_eq!(barrier.encoder_after, mtl::MTLStages::Fragment);
-		assert_eq!(barrier.encoder_before, mtl::MTLStages::Blit);
+		let barrier = h.use_one(enc(1), buffer(WRITE, Stage::Blit));
+		assert_encoder(barrier, Stage::Fragment, Stage::Blit, None);
 	}
 
 	#[test]
 	fn repeated_descriptor_writes_order_each_command() {
-		let mut tracker = MetalResourceTracker::default();
-		let scope = MetalEncoderScope::Encoder(1);
-		let mut descriptors = descriptor_table(&[
-			buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch),
-			MetalResourceUse::buffer(
-				BufferHandle::from_index(2),
-				0,
-				64,
-				mtl::MTLStages::Dispatch,
-				crate::AccessPolicies::READ,
-			),
-		]);
-		consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
+		let mut h = Harness::default();
+		let mut descriptors = descriptor_table(&[buffer(WRITE, Stage::Dispatch), second_buffer(READ, Stage::Dispatch)]);
+		h.use_table(enc(1), &mut descriptors, &[]);
 
-		let barrier = consume_descriptors(&mut tracker, scope, &mut descriptors, &[]);
-
-		assert_eq!(barrier.encoder_after, mtl::MTLStages::Dispatch);
-		assert_eq!(barrier.encoder_before, mtl::MTLStages::Dispatch);
+		let barrier = h.use_table(enc(1), &mut descriptors, &[]);
+		assert_encoder(barrier, Stage::Dispatch, Stage::Dispatch, None);
 	}
 
 	#[test]
 	fn descriptor_reads_in_each_encoder_wait_for_an_earlier_write() {
-		let mut tracker = MetalResourceTracker::default();
+		let mut h = Harness::default();
 		// Reading one mip level leaves the whole-image write in the history, so every encoder must wait for it.
-		let image =
-			|mip_level, stages, access| MetalResourceUse::image(ImageHandle::from_index(1), mip_level, None, stages, access);
-		let mut descriptors = descriptor_table(&[image(Some(0), mtl::MTLStages::Fragment, crate::AccessPolicies::READ)]);
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Queue,
-			[image(None, mtl::MTLStages::Dispatch, crate::AccessPolicies::WRITE)],
-		);
-		consume_descriptors(&mut tracker, MetalEncoderScope::Encoder(1), &mut descriptors, &[]);
+		let mut descriptors = descriptor_table(&[image(Some(0), READ, Stage::Fragment)]);
+		h.use_one(QUEUE, image(None, WRITE, Stage::Dispatch));
+		h.use_table(enc(1), &mut descriptors, &[]);
 
-		let barrier = consume_descriptors(&mut tracker, MetalEncoderScope::Encoder(2), &mut descriptors, &[]);
-
-		assert_eq!(barrier.queue_after, mtl::MTLStages::Dispatch);
-		assert_eq!(barrier.queue_before, mtl::MTLStages::Fragment);
+		let barrier = h.use_table(enc(2), &mut descriptors, &[]);
+		assert_queue(barrier, Stage::Dispatch, Stage::Fragment, None);
 	}
 
 	#[test]
 	fn abandoned_recording_restores_queue_history() {
-		let mut tracker = MetalResourceTracker::default();
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Queue,
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit)],
-		);
-		tracker.begin_recording();
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(1),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
-		tracker.rollback_recording();
+		let mut h = Harness::default();
+		h.use_one(QUEUE, buffer(WRITE, Stage::Blit));
+		h.begin_recording();
+		h.use_one(enc(1), buffer(READ, Stage::Dispatch));
+		h.rollback_recording();
 
-		let barrier = consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(2),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
-
-		assert_eq!(barrier.queue_after, mtl::MTLStages::Blit);
-		assert_eq!(barrier.queue_before, mtl::MTLStages::Dispatch);
-	}
-
-	/// Records one finished recording that makes `resource_use` and returns the number it was published under.
-	fn finished_recording(tracker: &mut MetalResourceTracker, resource_use: MetalResourceUse) -> u64 {
-		tracker.begin_recording();
-		consume(tracker, MetalEncoderScope::Encoder(0), [resource_use]);
-		tracker.finish_recording()
+		let barrier = h.use_one(enc(2), buffer(READ, Stage::Dispatch));
+		assert_queue(barrier, Stage::Blit, Stage::Dispatch, None);
 	}
 
 	#[test]
 	fn completed_recording_write_needs_no_barrier() {
-		let mut tracker = MetalResourceTracker::default();
-		let write = finished_recording(&mut tracker, buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit));
-		tracker.complete_recording(write);
+		let mut h = Harness::default();
+		let write = h.record(buffer(WRITE, Stage::Blit));
+		h.complete_recording(write);
 
-		tracker.begin_recording();
-		let barrier = consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(0),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
-
-		assert!(!barrier.has_queue_dependency());
-		assert!(!barrier.has_encoder_dependency());
+		h.begin_recording();
+		let barrier = h.use_one(enc(0), buffer(READ, Stage::Dispatch));
+		assert_no_barrier(barrier);
 	}
 
 	#[test]
 	fn reads_stay_ordered_until_every_earlier_recording_completes() {
 		//! Tests that a later recording completing first does not drop a read an earlier, still running recording made.
 
-		let mut tracker = MetalResourceTracker::default();
-		let read = buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch);
-		let earlier = finished_recording(&mut tracker, read);
-		let later = finished_recording(&mut tracker, read);
-		let write = buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit);
+		let mut h = Harness::default();
+		let read = buffer(READ, Stage::Dispatch);
+		let earlier = h.record(read);
+		let later = h.record(read);
+		let write = buffer(WRITE, Stage::Blit);
 
-		tracker.complete_recording(later);
-		tracker.begin_recording();
-		let barrier = consume(&mut tracker, MetalEncoderScope::Encoder(0), [write]);
-		tracker.rollback_recording();
-		assert_eq!(barrier.queue_after, mtl::MTLStages::Dispatch);
-		assert_eq!(barrier.queue_before, mtl::MTLStages::Blit);
+		h.complete_recording(later);
+		h.begin_recording();
+		let barrier = h.use_one(enc(0), write);
+		h.rollback_recording();
+		assert_queue(barrier, Stage::Dispatch, Stage::Blit, None);
 
-		tracker.complete_recording(earlier);
-		tracker.begin_recording();
-		let barrier = consume(&mut tracker, MetalEncoderScope::Encoder(0), [write]);
+		h.complete_recording(earlier);
+		h.begin_recording();
+		let barrier = h.use_one(enc(0), write);
 		assert!(!barrier.has_queue_dependency());
 	}
 
@@ -1744,102 +1615,61 @@ mod tests {
 		//! Tests that a read waiting for a write orders only the commands of its own encoder at its own stages, so a
 		//! read in another encoder, or at another stage of the writing encoder, still waits for the write.
 
-		let mut tracker = MetalResourceTracker::default();
-		let write = buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch);
-		consume(&mut tracker, MetalEncoderScope::Encoder(1), [write]);
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(1),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Blit)],
-		);
+		let mut h = Harness::default();
+		h.use_one(enc(1), buffer(WRITE, Stage::Dispatch));
+		h.use_one(enc(1), buffer(READ, Stage::Blit));
 
-		let other_stage = consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(1),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
-		let other_encoder = consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(2),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Blit)],
-		);
+		let other_stage = h.use_one(enc(1), buffer(READ, Stage::Dispatch));
+		let other_encoder = h.use_one(enc(2), buffer(READ, Stage::Blit));
 
-		assert_eq!(
-			(other_stage.encoder_after, other_stage.encoder_before),
-			(mtl::MTLStages::Dispatch, mtl::MTLStages::Dispatch)
-		);
-		assert_eq!(other_stage.encoder_visibility, mtl::MTL4VisibilityOptions::Device);
-		assert_eq!(
-			(other_encoder.queue_after, other_encoder.queue_before),
-			(mtl::MTLStages::Dispatch, mtl::MTLStages::Blit)
-		);
-		assert_eq!(other_encoder.queue_visibility, mtl::MTL4VisibilityOptions::Device);
+		assert_encoder(other_stage, Stage::Dispatch, Stage::Dispatch, Some(Visibility::Device));
+		assert_queue(other_encoder, Stage::Dispatch, Stage::Blit, Some(Visibility::Device));
 	}
 
 	#[test]
 	fn reads_of_a_recording_that_read_its_own_write_wait_until_it_completes() {
-		let mut tracker = MetalResourceTracker::default();
-		let read = buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch);
-		tracker.begin_recording();
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(0),
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::AccelerationStructure)],
-		);
-		consume(&mut tracker, MetalEncoderScope::Encoder(0), [read]);
-		let writing = tracker.finish_recording();
+		let mut h = Harness::default();
+		let read = buffer(READ, Stage::Dispatch);
+		h.begin_recording();
+		h.use_one(enc(0), buffer(WRITE, Stage::AccelerationStructure));
+		h.use_one(enc(0), read);
+		let writing = h.finish_recording();
 
-		tracker.begin_recording();
-		let running = consume(&mut tracker, MetalEncoderScope::Encoder(0), [read]);
-		tracker.finish_recording();
-		tracker.complete_recording(writing);
-		tracker.begin_recording();
-		let completed = consume(&mut tracker, MetalEncoderScope::Encoder(0), [read]);
+		h.begin_recording();
+		let running = h.use_one(enc(0), read);
+		h.finish_recording();
+		h.complete_recording(writing);
+		h.begin_recording();
+		let completed = h.use_one(enc(0), read);
 
-		assert_eq!(
-			(running.queue_after, running.queue_before),
-			(mtl::MTLStages::AccelerationStructure, mtl::MTLStages::Dispatch)
-		);
-		assert!(!completed.has_queue_dependency() && !completed.has_encoder_dependency());
+		assert_queue(running, Stage::AccelerationStructure, Stage::Dispatch, None);
+		assert_no_barrier(completed);
 	}
 
 	#[test]
 	fn a_queue_barrier_orders_the_later_commands_of_its_encoder() {
-		let mut tracker = MetalResourceTracker::default();
-		let read = buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch);
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(1),
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit)],
-		);
+		let mut h = Harness::default();
+		let read = buffer(READ, Stage::Dispatch);
+		h.use_one(enc(1), buffer(WRITE, Stage::Blit));
 
-		let first = consume(&mut tracker, MetalEncoderScope::Encoder(2), [read]);
-		let second = consume(&mut tracker, MetalEncoderScope::Encoder(2), [read]);
+		let first = h.use_one(enc(2), read);
+		let second = h.use_one(enc(2), read);
 
-		assert_eq!(first.queue_after, mtl::MTLStages::Blit);
-		assert!(!second.has_queue_dependency() && !second.has_encoder_dependency());
+		assert_eq!(first.queue_after, Stage::Blit);
+		assert_no_barrier(second);
 	}
 
 	#[test]
 	fn a_write_waits_for_the_read_that_waited_for_an_earlier_write() {
 		//! Tests that a write after a read waits only for the read, which already waited for the write before it.
 
-		let mut tracker = MetalResourceTracker::default();
-		let write = buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Fragment);
-		consume(&mut tracker, MetalEncoderScope::Encoder(1), [write]);
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(2),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
+		let mut h = Harness::default();
+		let write = buffer(WRITE, Stage::Fragment);
+		h.use_one(enc(1), write);
+		h.use_one(enc(2), buffer(READ, Stage::Dispatch));
 
-		let later_write = consume(&mut tracker, MetalEncoderScope::Encoder(3), [write]);
-
-		assert_eq!(
-			(later_write.queue_after, later_write.queue_before),
-			(mtl::MTLStages::Dispatch, mtl::MTLStages::Fragment)
-		);
-		assert_eq!(later_write.queue_visibility, mtl::MTL4VisibilityOptions::None);
+		let later_write = h.use_one(enc(3), write);
+		assert_queue(later_write, Stage::Dispatch, Stage::Fragment, Some(Visibility::None));
 	}
 
 	#[test]
@@ -1847,32 +1677,17 @@ mod tests {
 		//! Tests that a write in an unordered group, which plans nothing against the group's own read, still waits
 		//! for the earlier write that read waited for.
 
-		let mut tracker = MetalResourceTracker::default();
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(1),
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Blit)],
-		);
+		let mut h = Harness::default();
+		h.use_one(enc(1), buffer(WRITE, Stage::Blit));
 
 		// The read's queue barrier orders only its own encoder, so nothing but the earlier write orders the group's
 		// write in the next encoder.
-		tracker.begin_unordered();
-		consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(2),
-			[buffer(crate::AccessPolicies::READ, mtl::MTLStages::Dispatch)],
-		);
-		let write = consume(
-			&mut tracker,
-			MetalEncoderScope::Encoder(3),
-			[buffer(crate::AccessPolicies::WRITE, mtl::MTLStages::Dispatch)],
-		);
-		tracker.end_unordered();
+		h.begin_unordered();
+		h.use_one(enc(2), buffer(READ, Stage::Dispatch));
+		let write = h.use_one(enc(3), buffer(WRITE, Stage::Dispatch));
+		h.end_unordered();
 
-		assert_eq!(
-			(write.queue_after, write.queue_before),
-			(mtl::MTLStages::Blit, mtl::MTLStages::Dispatch)
-		);
+		assert_queue(write, Stage::Blit, Stage::Dispatch, None);
 	}
 
 	#[test]
@@ -1880,44 +1695,23 @@ mod tests {
 		//! Tests that a read-only depth attachment (initial READ, no recorded attachment write) waits for an earlier
 		//! depth write and shares the depth image with simultaneous fragment shader reads without emitting a hazard.
 
-		let mut tracker = MetalResourceTracker::default();
-		let depth = ImageHandle::from_index(1);
-		let depth_write = MetalResourceUse::image(
-			depth,
-			Some(0),
-			None,
-			mtl::MTLStages::Fragment,
-			crate::AccessPolicies::WRITE,
-		);
-		let depth_read = MetalResourceUse::image(
-			depth,
-			Some(0),
-			None,
-			mtl::MTLStages::Fragment,
-			crate::AccessPolicies::READ,
-		);
+		let mut h = Harness::default();
+		let depth_write = image(Some(0), WRITE, Stage::Fragment);
+		let depth_read = image(Some(0), READ, Stage::Fragment);
 
 		// Pass 1 writes the depth buffer.
-		consume(&mut tracker, MetalEncoderScope::Encoder(1), [depth_write]);
+		h.use_one(enc(1), depth_write);
 
 		// Pass 2 attaches depth read-only (READ) and samples it in the fragment shader (READ) in the same encoder.
-		let first_draw = consume(&mut tracker, MetalEncoderScope::Encoder(2), [depth_read, depth_read]);
-		let second_draw = consume(&mut tracker, MetalEncoderScope::Encoder(2), [depth_read]);
+		let first_draw = h.use_at(enc(2), [depth_read, depth_read]);
+		let second_draw = h.use_one(enc(2), depth_read);
 
-		assert_eq!(
-			(first_draw.queue_after, first_draw.queue_before),
-			(mtl::MTLStages::Fragment, mtl::MTLStages::Fragment)
-		);
-		assert_eq!(first_draw.queue_visibility, mtl::MTL4VisibilityOptions::Device);
+		assert_queue(first_draw, Stage::Fragment, Stage::Fragment, Some(Visibility::Device));
 		assert!(!first_draw.has_encoder_dependency());
-		assert!(!second_draw.has_queue_dependency() && !second_draw.has_encoder_dependency());
+		assert_no_barrier(second_draw);
 
 		// Pass 3 reading depth again sees no spurious write from Pass 2.
-		let later_read = consume(&mut tracker, MetalEncoderScope::Encoder(3), [depth_read]);
-		assert_eq!(
-			(later_read.queue_after, later_read.queue_before),
-			(mtl::MTLStages::Fragment, mtl::MTLStages::Fragment)
-		);
-		assert_eq!(later_read.queue_visibility, mtl::MTL4VisibilityOptions::Device);
+		let later_read = h.use_one(enc(3), depth_read);
+		assert_queue(later_read, Stage::Fragment, Stage::Fragment, Some(Visibility::Device));
 	}
 }

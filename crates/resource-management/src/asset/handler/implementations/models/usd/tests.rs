@@ -3,9 +3,7 @@
 
 use super::UsdAssetHandler;
 use crate::{
-	asset::{
-		self, handler::implementations::shaders::bema::tests::MinimalTestShaderGenerator, manager::AssetManager,
-	},
+	asset::{self, handler::implementations::shaders::bema::tests::MinimalTestShaderGenerator, manager::AssetManager},
 	r#async, resource,
 	resource::{reader::read_target::ReadTargetsMut, resource_manager::ResourceManager},
 	resources::geometry::{
@@ -105,13 +103,20 @@ const ROCK: &str = r#"#usda 1.0
 def Mesh "rock" { point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] }
 "#;
 
-/// Returns an asset manager holding the test stage's layers, with the USD handler and a minimal material generator.
-fn asset_manager() -> AssetManager {
+/// The test stage's layers.
+const LAYERS: [(&str, &str); 4] = [
+	("stage.usda", ROOT),
+	("ground.usda", GROUND),
+	("props/crate.usda", CRATE),
+	("props/rock.usda", ROCK),
+];
+
+/// Returns an asset manager holding `layers`, with the USD handler and a minimal material generator.
+fn asset_manager(layers: &[(&'static str, &str)]) -> AssetManager {
 	let assets = asset::storage_backend::tests::TestStorageBackend::new();
-	assets.add_file("stage.usda", ROOT.as_bytes());
-	assets.add_file("ground.usda", GROUND.as_bytes());
-	assets.add_file("props/crate.usda", CRATE.as_bytes());
-	assets.add_file("props/rock.usda", ROCK.as_bytes());
+	for (name, layer) in layers {
+		assets.add_file(name, layer.as_bytes());
+	}
 	let mut manager = AssetManager::new(assets, resource::storage_backend::MemoryStorageBackend::new());
 	manager.set_program_generator("World", MinimalTestShaderGenerator);
 	manager.add_asset_handler(UsdAssetHandler);
@@ -126,12 +131,15 @@ struct Placed {
 	scale: [f64; 3],
 }
 
-/// Bakes `stage.usda` and returns its placements in entity order.
-async fn bake_stage() -> Vec<Placed> {
-	let manager = asset_manager();
+/// Bakes the `stage.usda` of `layers` and returns its placements in entity order.
+async fn bake_stage(layers: &[(&'static str, &str)]) -> Vec<Placed> {
+	let manager = asset_manager(layers);
 	manager.bake("stage.usda").await.expect("the stage should bake");
 	let resources = ResourceManager::from_boxed(manager.into_storage().1);
-	let mut level = resources.request::<Level>("stage.usda").await.expect("the level should be stored");
+	let mut level = resources
+		.request::<Level>("stage.usda")
+		.await
+		.expect("the level should be stored");
 	let payload = level
 		.load(ReadTargetsMut::backing_storage())
 		.await
@@ -143,7 +151,11 @@ async fn bake_stage() -> Vec<Placed> {
 
 	// Every test stage fits one run, whose tokens end with the kind's last payload.
 	let tokens = |name: &str| {
-		let kind = level.kinds.iter().find(|kind| kind.name == name).expect("the level holds the kind");
+		let kind = level
+			.kinds
+			.iter()
+			.find(|kind| kind.name == name)
+			.expect("the level holds the kind");
 		let strings = kind.strings(&payload).expect("the kind's strings should read");
 		let tokens = kind
 			.run(&payload, &strings, 0)
@@ -154,11 +166,19 @@ async fn bake_stage() -> Vec<Placed> {
 	};
 	let meshes: Vec<String> = tokens("mesh")
 		.into_iter()
-		.filter_map(|token| token.strip_prefix("Resource(\"").map(|id| id.trim_end_matches("\")").to_string()))
+		.filter_map(|token| {
+			token
+				.strip_prefix("Resource(\"")
+				.map(|id| id.trim_end_matches("\")").to_string())
+		})
 		.collect();
 	let floats: Vec<f64> = tokens("transform")
 		.into_iter()
-		.filter_map(|token| token.strip_prefix("Float(").map(|value| value.trim_end_matches(')').parse().unwrap()))
+		.filter_map(|token| {
+			token
+				.strip_prefix("Float(")
+				.map(|value| value.trim_end_matches(')').parse().unwrap())
+		})
 		.collect();
 	// Each transform holds a position, an orientation, and a scale: ten floats.
 	assert_eq!(floats.len(), meshes.len() * 10);
@@ -182,7 +202,7 @@ fn assert_close(actual: [f64; 3], expected: [f64; 3]) {
 
 #[r#async::test]
 async fn a_stage_places_each_rendered_mesh_through_every_composition_arc() {
-	let placed = bake_stage().await;
+	let placed = bake_stage(&LAYERS).await;
 	let meshes: Vec<&str> = placed.iter().map(|placed| placed.mesh.as_str()).collect();
 
 	// The guide, the invisible subtree, the inactive mesh, and the unselected variant place nothing. Children come in
@@ -201,7 +221,7 @@ async fn a_stage_places_each_rendered_mesh_through_every_composition_arc() {
 
 #[r#async::test]
 async fn placements_convert_z_up_inches_to_y_up_meters() {
-	let placed = bake_stage().await;
+	let placed = bake_stage(&LAYERS).await;
 
 	// Stage +X stays engine +X and stage +Z becomes engine +Y, both scaled from inches to meters.
 	let [left, up] = [1, 2].map(|index| &placed[index]);
@@ -213,7 +233,7 @@ async fn placements_convert_z_up_inches_to_y_up_meters() {
 
 #[r#async::test]
 async fn a_referenced_mesh_bakes_once_with_flat_faces_in_engine_units() {
-	let manager = asset_manager();
+	let manager = asset_manager(&LAYERS);
 	manager
 		.bake("props/crate.usda#mesh/crate")
 		.await
@@ -231,9 +251,16 @@ async fn a_referenced_mesh_bakes_once_with_flat_faces_in_engine_units() {
 	assert_eq!(primitive.vertex_count, 24);
 	// The 100-inch cube spans 2.54 m on every axis.
 	let extent = primitive.bounding_box.max() - primitive.bounding_box.min();
-	assert!([extent.x(), extent.y(), extent.z()].iter().all(|axis| (axis - 2.54).abs() < 1e-4));
+	assert!(
+		[extent.x(), extent.y(), extent.z()]
+			.iter()
+			.all(|axis| (axis - 2.54).abs() < 1e-4)
+	);
 	assert_eq!(mesh.materials.len(), 1);
-	assert_eq!(mesh.materials[0].id().as_str(), "props/crate.usda#materials/display_color_ff0000.variant");
+	assert_eq!(
+		mesh.materials[0].id().as_str(),
+		"props/crate.usda#materials/display_color_ff0000.variant"
+	);
 }
 
 #[r#async::test]
@@ -244,4 +271,154 @@ async fn a_layer_the_stage_names_but_storage_lacks_fails_the_bake() {
 	manager.add_asset_handler(UsdAssetHandler);
 
 	assert!(manager.bake("stage.usda").await.is_err());
+}
+
+/// Returns a stage in engine units and axes, except that Z points the other way, whose `world` holds `prims` beside a
+/// triangle to scatter in an invisible group.
+fn scattered(prims: &str) -> String {
+	let triangle =
+		"point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2]";
+	format!(
+		r#"#usda 1.0
+( upAxis = "Y" metersPerUnit = 1 )
+def Xform "world"
+{{
+    def Scope "hidden"
+    {{
+        token visibility = "invisible"
+        double3 xformOp:translate = (1000, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Xform "plant"
+        {{
+            double3 xformOp:translate = (0, 1, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            def Mesh "leaf" {{ {triangle} }}
+            def Mesh "stem"
+            {{
+                {triangle}
+                double3 xformOp:translate = (1, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }}
+            def Mesh "clip" {{ uniform token purpose = "guide" {triangle} }}
+            def Mesh "unseen" {{ token visibility = "invisible" {triangle} }}
+        }}
+        over "pebble" {{ def Mesh "stone" {{ {triangle} }} }}
+    }}
+    {prims}
+}}
+"#
+	)
+}
+
+/// Bakes a [`scattered`] stage and returns the name and position of each mesh it places.
+async fn bake_scattered(prims: &str) -> Vec<(String, [f64; 3])> {
+	bake_stage(&[("stage.usda", &scattered(prims))])
+		.await
+		.into_iter()
+		.map(|placed| {
+			let name = placed.mesh.rsplit('/').next().unwrap().to_string();
+			// Rounded, so that a rotation's error doesn't show.
+			(name, placed.position.map(|value| (value * 1e3).round() / 1e3 + 0.0))
+		})
+		.collect()
+}
+
+#[r#async::test]
+async fn an_instancer_places_the_meshes_of_a_prototype_at_each_copy() {
+	let prims = r#"def PointInstancer "scatter"
+    {
+        double3 xformOp:translate = (0, 0, -100)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel prototypes = [</world/hidden/plant>, </world/hidden/pebble>]
+        int[] protoIndices = [0, 1, 0, 1]
+        point3f[] positions = [(10, 0, 0), (20, 0, 0), (30, 0, 0), (40, 0, 0)]
+        quath[] orientations = [(1, 0, 0, 0), (1, 0, 0, 0), (0.70710678, 0, 0.70710678, 0), (1, 0, 0, 0)]
+        float3[] scales = [(1, 1, 1), (1, 1, 1), (2, 2, 2), (1, 1, 1)]
+        int64[] invisibleIds = [3]
+    }
+    def PointInstancer "scatter_hidden"
+    {
+        token visibility = "invisible"
+        rel prototypes = </world/hidden/pebble>
+        int[] protoIndices = [0]
+        point3f[] positions = [(0, 0, 0)]
+    }"#;
+	let placed = bake_scattered(prims).await;
+
+	// The group's own place and visibility don't count, but those of the prims inside a prototype do. The third copy is
+	// twice as large and turned a quarter about Y, which takes the stem's +X to stage -Z, and so to engine +Z.
+	assert_eq!(
+		placed,
+		[
+			("leaf".to_string(), [10.0, 1.0, 100.0]),
+			("stem".to_string(), [11.0, 1.0, 100.0]),
+			("stone".to_string(), [20.0, 0.0, 100.0]),
+			("leaf".to_string(), [30.0, 2.0, 100.0]),
+			("stem".to_string(), [30.0, 2.0, 102.0]),
+		]
+	);
+}
+
+#[r#async::test]
+async fn prototypes_under_an_instancer_show_only_as_copies_and_nest() {
+	let prims = r#"def PointInstancer "rows"
+    {
+        rel prototypes = </world/rows/row>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (0, 0, -10)]
+        def PointInstancer "row"
+        {
+            rel prototypes = </world/hidden/pebble>
+            int[] protoIndices = [0, 0]
+            point3f[] positions = [(1, 0, 0), (2, 0, 0)]
+        }
+    }"#;
+	let placed = bake_scattered(prims).await;
+	let positions: Vec<_> = placed.iter().map(|(_, position)| *position).collect();
+	assert_eq!(
+		positions,
+		[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 10.0], [2.0, 0.0, 10.0]]
+	);
+}
+
+#[r#async::test]
+async fn copies_stay_where_they_start_whatever_their_velocities() {
+	let prims = r#"def PointInstancer "drifting"
+    {
+        rel prototypes = </world/hidden/pebble>
+        int[] protoIndices = [0]
+        point3f[] positions.timeSamples = { 1: [(3, 0, 0)], 2: [(4, 0, 0)] }
+        vector3f[] velocities.timeSamples = { 1: [(24, 0, 0)], 2: [(24, 0, 0)] }
+    }"#;
+	assert_eq!(bake_scattered(prims).await, [("stone".to_string(), [3.0, 0.0, 0.0])]);
+}
+
+#[r#async::test]
+async fn copies_an_instancer_cannot_place_are_left_out() {
+	let prims = r#"def PointInstancer "some"
+    {
+        rel prototypes = [</world/hidden/pebble>, </world/nowhere>]
+        int[] protoIndices = [0, 1, 7, -1]
+        point3f[] positions = [(1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0)]
+    }
+    def PointInstancer "short"
+    {
+        rel prototypes = </world/hidden/pebble>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(5, 0, 0)]
+    }
+    def PointInstancer "empty" { rel prototypes = </world/hidden/pebble> }
+    def Xform "loop"
+    {
+        def PointInstancer "inner"
+        {
+            rel prototypes = [</world/loop>, </world/hidden/pebble>]
+            int[] protoIndices = [0, 1]
+            point3f[] positions = [(6, 0, 0), (7, 0, 0)]
+        }
+    }"#;
+	assert_eq!(
+		bake_scattered(prims).await,
+		[("stone".to_string(), [1.0, 0.0, 0.0]), ("stone".to_string(), [7.0, 0.0, 0.0]),]
+	);
 }

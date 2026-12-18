@@ -85,8 +85,11 @@ shows.
 - **The meshes are elsewhere:** every placed mesh has a `transform` converted to
   the engine's axes from the stage's `upAxis` and `metersPerUnit`. A stage that
   authors neither is read as Y-up centimeters, so set them in the root layer.
-- **Shapes are missing:** only `Mesh` prims place anything. Cubes, spheres,
-  points, and point instancers don't.
+- **Shapes are missing:** only `Mesh` prims draw, on their own or scattered by a
+  `PointInstancer`. Cubes, spheres, and points don't.
+- **Scattered copies are missing:** look for a warning that names the
+  instancer. It needs one element of `positions` for each element of
+  `protoIndices`, and a target of `prototypes` for every index.
 
 The [OpenUSD reference](/docs/reference/assets/usd) lists every prim, attribute, and
 rule the bake applies.

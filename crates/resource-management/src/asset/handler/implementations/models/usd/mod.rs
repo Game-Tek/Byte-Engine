@@ -5,7 +5,7 @@
 //!   layers synchronously. It becomes a level of placed meshes, laid out by the same code as `.level` files.
 //! - Each mesh, `<layer>#mesh<path>`, reads one spec from one layer ([`mesh`]) and packs it through the shared mesh
 //!   processor.
-//! - Each cell of a stage [cut into cells](super::cells), `<stage>#cells/<column>/<row>`, and its proxy.
+//! - Each cell of a stage [cut into cells](super::cells), `<stage>#cells/<step>/<column>/<row>`, and its proxy.
 //! - Each display color material, `<layer>#materials/display_color_<rrggbb>.variant`, is generated from its name.
 
 mod axes;

@@ -60,8 +60,9 @@ A prim places a mesh when all of these hold:
 | Geometry | `points` holds a value. |
 
 Every other prim places nothing, its descendants included when it fails the
-state, visibility, or purpose condition. Prims of other types, such as `Cube`,
-`Points`, `PointInstancer`, `Camera`, and lights, place nothing.
+state, visibility, or purpose condition. A `PointInstancer` places
+[scattered copies](#scattered-copies) instead. Prims of other types, such as
+`Cube`, `Points`, `Camera`, and lights, place nothing.
 
 Each placed mesh becomes one entity of the level, in traversal order, with no
 `id` and no `parent`, and these components:
@@ -70,6 +71,37 @@ Each placed mesh becomes one entity of the level, in traversal order, with no
 | --- | --- |
 | `transform` | The prim's [world transform](#transforms). |
 | `mesh` | A `resource` source naming `<layer>#mesh<path>`, the layer and spec path that author the prim's strongest `points` opinion. |
+
+### Scattered copies
+
+A `PointInstancer` prim that meets the state, visibility, and purpose conditions
+of a placed mesh scatters copies of its prototypes, the prims its `prototypes`
+relationship targets. Each copy places every mesh of its prototype, and each of
+those is a placed mesh like any other.
+
+| Attribute | Use |
+| --- | --- |
+| `protoIndices` | One copy for each element, of the prototype at that position among the targets. |
+| `positions` | Where each copy is. |
+| `orientations`, `orientationsf` | How each copy is turned. `orientationsf` is used when it holds any value. |
+| `scales` | The scale of each copy. |
+| `invisibleIds`, `inactiveIds` | The copies left out, by their element of `ids`, or by their position in `protoIndices` when `ids` holds no value. |
+
+Every other attribute is ignored, `velocities`, `accelerations`, and
+`angularVelocities` included.
+
+| Rule | Behavior |
+| --- | --- |
+| World transform | `M · S · R · T · W`, where `M` is the mesh's transform relative to the parent of its prototype, `S`, `R`, and `T` are the copy's scale, orientation, and position, and `W` is the instancer's world transform. |
+| Prototype prims | Place their meshes by the conditions of a placed mesh, counted from the prototype itself: the visibility, the purpose, and the transforms of the prims above it don't apply. They must be active, and may be abstract or not defined. |
+| Prototype purpose | A prim for which neither it nor any prim up to the prototype authors a purpose has the purpose of the instancer. |
+| Nested instancers | A `PointInstancer` in a prototype scatters its own copies in each copy of that prototype. |
+| Descendants | The prims under an instancer place nothing themselves, whether or not they're prototypes. |
+| Prototypes elsewhere | A prototype that isn't under an instancer is also an ordinary prim, and places its meshes once in its own place when it meets the conditions. |
+| Order | The copies are in the place of the instancer in traversal order, in the order of `protoIndices`, with the meshes of each in traversal order. |
+| Optional values | `orientations` or `scales` without exactly one element for each copy are ignored. |
+| Unusable values | An instancer without `protoIndices`, or whose `positions` or `ids` don't have one element for each copy, places nothing. So does an instancer that one of its own prototypes holds, where it's nested. The bake logs a warning that names the instancer. |
+| Missing prototypes | A copy whose index names no target, or a target that isn't a prim, places nothing, and the bake logs a warning that names the instancer and how many copies it left out. |
 
 ## Cells
 
@@ -80,7 +112,7 @@ stage's `metersPerUnit` is.
 
 | Rule | Behavior |
 | --- | --- |
-| Placements | Every [placed mesh](#placed-meshes) is a placement. |
+| Placements | Every [placed mesh](#placed-meshes) is a placement, those of [scattered copies](#scattered-copies) included. |
 | Bounds | A mesh's bounds are those of its `points`, so cutting a stage bakes none of its meshes. A mesh that later doesn't bake is in its cell all the same. |
 
 ## Transforms
@@ -110,9 +142,9 @@ layer's keeps the stage's own units and axes.
 
 | Rule | Behavior |
 | --- | --- |
-| Shear | A world transform that a position, an orientation, and a scale along the rotated axes can't express keeps its position and its closest orientation and scale, and the bake logs a warning that names the prim. |
+| Shear | A world transform that a position, an orientation, and a scale along the rotated axes can't express keeps its position and its closest orientation and scale. The bake logs one warning for each prim that places such meshes, with how many. |
 | Mirroring | A world transform with a negative determinant stores a negative scale. |
-| Collapsed | A world transform with a zero scale places nothing, and the bake logs a warning that names the prim. |
+| Collapsed | A world transform with a zero scale places nothing. The bake logs one warning for each prim this happens to, with how many meshes it left out. |
 
 ## Geometry
 

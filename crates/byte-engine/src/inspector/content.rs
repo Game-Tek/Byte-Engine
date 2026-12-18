@@ -12,7 +12,10 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-use std::sync::Arc;
+use std::sync::{
+	Arc,
+	mpsc::{Receiver, SyncSender, sync_channel},
+};
 
 use resource_management::{
 	ResourceManager,
@@ -23,7 +26,7 @@ use resource_management::{
 
 use super::DefaultInspector;
 use crate::{
-	core::{EntityHandle, handle::Handle, messaging::message_bus::MessageScope},
+	core::{EntityHandle, execution::alley::Alley, handle::Handle, messaging::message_bus::MessageScope},
 	gameplay::{
 		Spawner,
 		level::{Loaded, Placement},
@@ -42,6 +45,32 @@ pub struct Spawned {
 	pub order: Vec<usize>,
 }
 
+/// How many levels transports can queue before [`DefaultInspector::request_level`] waits for the application.
+const LEVEL_QUEUE_CAPACITY: usize = 16;
+
+/// The `LevelRequest` struct is a level a transport asked to spawn, and where its result goes.
+struct LevelRequest {
+	source: String,
+	respond: SyncSender<Result<Handle, String>>,
+}
+
+/// The `LevelRequests` struct carries the levels transports on other threads ask to spawn to the application's thread,
+/// where [`DefaultInspector::spawn_requested_levels`] spawns them between the tick's systems.
+pub(super) struct LevelRequests {
+	requests: SyncSender<LevelRequest>,
+	received: utils::sync::Mutex<Receiver<LevelRequest>>,
+}
+
+impl LevelRequests {
+	pub(super) fn new() -> Self {
+		let (requests, received) = sync_channel(LEVEL_QUEUE_CAPACITY);
+		Self {
+			requests,
+			received: utils::sync::Mutex::new(received),
+		}
+	}
+}
+
 impl DefaultInspector {
 	/// Gives the inspector the spawner levels spawn with, replacing any earlier one.
 	///
@@ -56,10 +85,40 @@ impl DefaultInspector {
 	/// The level's entities take the handles after the root, one each, parents first and otherwise in the source's
 	/// order; [`level_entity_handle_from_root`](crate::gameplay::level::level_entity_handle_from_root) finds the
 	/// `n`-th from the root, and the entities of the prefabs its instances place follow. Delete the root to remove
-	/// them all. Prefabs load from the resource manager. Publishing happens on the calling thread.
-	pub fn spawn_level(&self, source: &str) -> Result<Handle, String> {
-		self.spawn_level_in(&self.world, source, Placement::default())
+	/// them all. Prefabs load from the resource manager. The components decode on `alley` and publish on the calling
+	/// thread, so call it from the application's thread with
+	/// [`GraphicsApplication::alley_mut`](crate::application::graphics::GraphicsApplication::alley_mut). A transport on
+	/// another thread asks with [`Self::request_level`] instead.
+	pub fn spawn_level(&self, source: &str, alley: &mut Alley) -> Result<Handle, String> {
+		self.spawn_level_in(&self.world, source, Placement::default(), alley)
 			.map(|spawned| spawned.root)
+	}
+
+	/// Queues the level whose source is `source` for the application to spawn, as [`Self::spawn_level`] spawns it, and
+	/// returns where its root or error arrives.
+	///
+	/// Use it from a transport's own thread, such as the HTTP inspector's: a spawn runs on the application's thread,
+	/// between ticks' systems, so nothing in the tick sees a level half spawned. The application spawns queued levels
+	/// at the start of its next tick through [`Self::spawn_requested_levels`], so wake its loop after queueing. When the
+	/// queue is full, this waits until the application takes a level from it.
+	pub fn request_level(&self, source: String) -> Receiver<Result<Handle, String>> {
+		let (respond, response) = sync_channel(1);
+		// The inspector keeps the receiver for its whole life, so sending only waits, never fails.
+		let _ = self.level_requests.requests.send(LevelRequest { source, respond });
+		response
+	}
+
+	/// Spawns every level transports queued with [`Self::request_level`], decoding on `alley`, and sends each its root
+	/// or error.
+	///
+	/// The application calls it once a tick, before its tick code, with its own alley.
+	pub fn spawn_requested_levels(&self, alley: &mut Alley) {
+		// Collected first, so the queue isn't locked while a level spawns.
+		let requests = self.level_requests.received.lock().try_iter().collect::<Vec<_>>();
+		for request in requests {
+			// A transport that stopped waiting dropped its receiver; the level is spawned all the same.
+			let _ = request.respond.send(self.spawn_level(&request.source, alley));
+		}
 	}
 
 	/// Spawns the level whose source is `source` into `scope`, at `placement`, as [`Self::spawn_level`] spawns into
@@ -67,7 +126,13 @@ impl DefaultInspector {
 	///
 	/// Use it to show a level apart from the game's world, such as on an editor's preview stage, where no game system
 	/// follows its components. Next, find what placed an entity with [`Loaded::placer`] and [`Spawned::order`].
-	pub fn spawn_level_in(&self, scope: &MessageScope, source: &str, placement: Placement) -> Result<Spawned, String> {
+	pub fn spawn_level_in(
+		&self,
+		scope: &MessageScope,
+		source: &str,
+		placement: Placement,
+		alley: &mut Alley,
+	) -> Result<Spawned, String> {
 		const FAILURE: &str = "The level could not be spawned.";
 		let spawner = self.spawner(FAILURE)?;
 		let (level, payload, order) = bake_level(source.as_bytes()).map_err(|cause| format!("{FAILURE} {cause}"))?;
@@ -77,19 +142,20 @@ impl DefaultInspector {
 		if placed {
 			loaded = self.on_store(FAILURE, |store| loaded.complete(store))?;
 		}
-		let root = spawner.spawn(scope, &loaded, placement)?;
+		let root = spawner.spawn(scope, &loaded, placement, alley)?;
 		Ok(Spawned { root, loaded, order })
 	}
 
 	/// Spawns the baked level or prefab `id` at `transform` and returns the spawn's root.
 	///
 	/// A prefab takes its parameters' defaults. Use it to drop a stored prefab into a running application, such as
-	/// from an editor's palette of [`Self::resources`] of class `Prefab`. Delete the root to remove it.
-	pub fn spawn_resource(&self, id: &str, transform: Transform) -> Result<Handle, String> {
+	/// from an editor's palette of [`Self::resources`] of class `Prefab`. Delete the root to remove it. The components
+	/// decode on `alley`, as [`Self::spawn_level`]'s do.
+	pub fn spawn_resource(&self, id: &str, transform: Transform, alley: &mut Alley) -> Result<Handle, String> {
 		let failure = format!("'{id}' could not be spawned.");
 		let spawner = self.spawner(&failure)?;
 		let loaded = self.on_store(&failure, |store| Loaded::load(store, id))?;
-		spawner.spawn(&self.world, &loaded, Placement::at(transform))
+		spawner.spawn(&self.world, &loaded, Placement::at(transform), alley)
 	}
 
 	/// Returns the spawner the application gave, or the error that says to give one.
@@ -221,15 +287,13 @@ impl DefaultInspector {
 		})
 	}
 
-	/// Runs `operation` on the application's resource manager on a thread and runtime of its own, and waits for it.
+	/// Runs `operation` on the application's resource manager, on the calling thread under a runtime of its own, and
+	/// waits for it.
 	///
-	/// The store reads files asynchronously, so its operations run off any runtime the caller may already be driving.
-	/// `failure` begins the errors that keep it from running at all.
-	fn on_store<'s, T: Send, F>(
-		&'s self,
-		failure: &str,
-		operation: impl FnOnce(&'s ResourceManager) -> F + Send,
-	) -> Result<T, String>
+	/// The store reads files asynchronously, so the operation needs a runtime. A caller that already drives one, such
+	/// as a task on another runtime, holds up that runtime's other tasks until this returns. `failure` begins the errors
+	/// that keep it from running at all.
+	fn on_store<'s, T, F>(&'s self, failure: &str, operation: impl FnOnce(&'s ResourceManager) -> F) -> Result<T, String>
 	where
 		F: Future<Output = Result<T, String>>,
 	{
@@ -238,19 +302,12 @@ impl DefaultInspector {
 				"{failure} The most likely cause is that the application has no resource manager. Use the inspector of a graphics application."
 			)
 		})?;
-		std::thread::scope(|scope| {
-			scope
-				.spawn(|| {
-					let runtime = compio::runtime::Runtime::new().map_err(|error| {
-						format!(
-							"{failure} The most likely cause is that the system ran out of file descriptors or threads: {error}. Close other applications and try again."
-						)
-					})?;
-					runtime.block_on(operation(store))
-				})
-				.join()
-				.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-		})
+		let runtime = compio::runtime::Runtime::new().map_err(|error| {
+			format!(
+				"{failure} The most likely cause is that the process ran out of file handles, since each runtime opens one for its event queue: {error}. Close other applications, or raise the open file limit, such as with `ulimit -n 10240`."
+			)
+		})?;
+		runtime.block_on(operation(store))
 	}
 }
 
@@ -342,7 +399,9 @@ mod tests {
 		let (inspector, _world) = inspector();
 		inspector.set_spawner(Arc::new(Spawner::with_engine_kinds()));
 
-		let root = inspector.spawn_level(LEVEL).expect("spawn the level");
+		let root = inspector
+			.spawn_level(LEVEL, &mut Alley::with_parallelism(2))
+			.expect("spawn the level");
 
 		let entities = inspector.entities(None, None);
 		let named = |name: &str| {
@@ -358,10 +417,15 @@ mod tests {
 	#[test]
 	fn a_level_spawns_nothing_without_a_spawner_or_when_it_does_not_bake() {
 		let (inspector, _world) = inspector();
-		assert!(inspector.spawn_level(LEVEL).unwrap_err().contains("set_spawner"));
+		let mut alley = Alley::with_parallelism(2);
+		assert!(inspector.spawn_level(LEVEL, &mut alley).unwrap_err().contains("set_spawner"));
 
 		inspector.set_spawner(Arc::new(Spawner::with_engine_kinds()));
-		assert!(inspector.spawn_level(r#"{ "entities": [{ "parent": "missing" }] }"#).is_err());
+		assert!(
+			inspector
+				.spawn_level(r#"{ "entities": [{ "parent": "missing" }] }"#, &mut alley)
+				.is_err()
+		);
 		assert!(inspector.entities(None, None).is_empty());
 	}
 

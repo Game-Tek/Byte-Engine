@@ -191,7 +191,12 @@ mod tests {
 			let source = level_source(light.name, &transform, light.kind, settings);
 			let (level, payload, _) = bake_level(source.as_bytes()).unwrap_or_else(|error| panic!("{}: {error}", light.name));
 			spawner
-				.spawn(&world, &Loaded::level("light.level", level, payload), Placement::default())
+				.spawn(
+					&world,
+					&Loaded::level("light.level", level, payload),
+					Placement::default(),
+					&mut crate::core::execution::alley::Alley::with_parallelism(1),
+				)
 				.unwrap_or_else(|error| panic!("{} didn't spawn: {error}", light.name));
 		}
 		let down: Vector = placed(Point::origin(), Some(&LIGHTS[1]))

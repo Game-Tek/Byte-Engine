@@ -40,7 +40,7 @@ serves the spawner's inner loop:
   and strings and keys are indices into the kind's string table. The spawner
   checks each table's UTF-8 once, and repeated keys and IDs are stored once.
 - **Runs.** Every 1,024th payload's offset is recorded, so runs decode on
-  separate threads.
+  separate lanes.
 
 ## Decoding
 
@@ -52,10 +52,17 @@ facet-format's, takes a lock, an allocation, and a walk of the type's plan for
 every value, and measured about ten times slower here.
 
 The spawner decodes every run of every kind before publishing anything. Runs
-spread over the fast cores, `performance_parallelism`, through scoped threads
-that each take the next undecoded run. A level of one run decodes on the
-calling thread. The decoded components then publish on the calling thread, in
-kind order and then entity order.
+spread over the lanes of the alley the caller passes, which in an application is
+its own, through one dispatch in which each lane takes the next undecoded run.
+Slower cores take fewer runs that way. A level of one run, or an alley of one
+lane, decodes on the calling thread. The decoded components then publish on the
+calling thread, in kind order and then entity order.
+
+A spawn starts no threads. It runs on the application's thread and returns once
+the level is published, so the tick that spawns a level never runs on beside
+it. Tools on other threads don't spawn themselves: the HTTP inspector queues a
+level's source, and the application spawns it at the start of its next tick
+(`DefaultInspector::spawn_requested_levels`).
 
 ## Prefabs and instances
 
@@ -105,7 +112,7 @@ is placed at it.
 - **No dependency baking.** Resource IDs in payloads stay strings. Baking them
   as dependencies would bake the level again whenever a referenced texture
   changes.
-- **Converters are pure.** They run on several threads at once.
+- **Converters are pure.** They run on several lanes at once.
 
 Changing the token encoding or the sections changes resource-management's
 sources, so the store's version marker marks every older bake stale: debug

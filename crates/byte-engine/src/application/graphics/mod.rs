@@ -36,7 +36,7 @@
 /// - `debug.streams.changes-only`: Writes a data stream record only when the system's key for it changed, leaving out records where only progress like a phase moved. The default is `false`.
 /// - `max-frame-rate`: Caps presentation at this many frames per second; frames land on even refreshes. The default is uncapped.
 /// - `simulation-rate`: Steps simulation this many times per second, independent of how often frames are presented. [`Self::tick_stepped_with`] paces its steps on it and defaults to `60`. [`Self::tick_with`] simulates once per frame and panics when this rate disagrees with the rate frames are presented at.
-/// - `unattended`: Runs the application for no one at the desktop, such as an agent debugging it through the inspector, at this many frames per second. Windows open without being shown or taking focus, every tick renders every window whether or not it can be seen, the loop paces itself to the rate, and the clock advances by exactly one frame period per tick, so runs repeat. The rate is required; `max-frame-rate` and `render-on-demand` are ignored. The default is `None`, an attended run.
+/// - `unattended`: Runs the application for no one at the desktop, such as an agent debugging it through the inspector, at this many frames per second. Windows open without being shown or taking focus, every tick renders every window whether or not it can be seen, audio plays silently, the loop paces itself to the rate, and the clock advances by exactly one frame period per tick, so runs repeat. The rate is required; `max-frame-rate` and `render-on-demand` are ignored. The default is `None`, an attended run.
 /// - `render-on-demand`: Renders only when something changed instead of on every tick. Window changes, UI renders, and screenshot requests ask for frames; call [`Renderer::request_redraw`] after changing the scene. Idle ticks keep running at the refresh rate of the fastest display showing a window, or the `max-frame-rate` pace when that is slower, so events are still handled. Once the frame is shown and no UI component waits for a frame, the loop waits in the window system until an event, a UI timer, or a [`crate::core::execution::waker::LoopWaker`] wakes it; call [`crate::core::execution::waker::LoopWaker::wake`] from threads that change state the loop must see. The default is `false`.
 /// - `assets.path`: Selects the debug-build asset directory. Relative overrides use the current working directory. In development, the default is `assets` under `CARGO_MANIFEST_DIR` when available, then beside the executable.
 /// - `assets.mounts.<name>.path` and `assets.mounts.<name>.discover`: Define an [asset mount](/docs/reference/assets#mounts) whose IDs start with `<name>:`. The `app` mount, which reads from the application directory, is always defined. Debug builds only.
@@ -337,122 +337,124 @@ impl GraphicsApplication {
 
 		let configuration = Configuration::new();
 		let metrics = Arc::clone(application.metrics());
-		let alley = crate::core::execution::alley::Alley::new();
+		let mut alley = crate::core::execution::alley::Alley::new();
 		// The renderer's ports take render-pass states and debug views; they subscribe before the startup parameters
 		// are queued below.
 		let render_pass_configuration = configuration.register(RENDER_PASS_CONFIGURATION);
 		let debug_view_configuration = configuration.register(DEBUG_VIEW_CONFIGURATION);
 		let debug_views = Arc::new(rendering::DebugViewCatalog::default());
 		let renderer_debug_views = Arc::clone(&debug_views);
-		// The store and the CPU services open on threads of their own while graphics creation stays on the caller.
-		let (resource_storage, services, (graphics_device, mut renderer, pipeline_compilation_servers)) =
-			std::thread::scope(|scope| {
-				let storage = scope.spawn(|| {
-					ReDBStorageBackend::new_writable(
-						resources_path.clone(),
-						Some(ResourceStorageMode::Files),
-						Some(ResourceGpuCompressionPolicy::native()),
-					)
-					// The message names the store, the cause, and the fix; startup has no caller to return it to.
-					.unwrap_or_else(|error| panic!("{error}"))
-				});
-				let services = scope.spawn(|| {
-					let action_events = world_messages.channel();
-					let mut input = input::InputCollector::new();
-					let actions = input::InputSink::new(input.add_sink(), action_events.clone())
-						.with_declarations(world_messages.factory::<Action>().listener());
-					let world = SceneRoutes::new(world_messages.clone());
-
-					let mut inspector = DefaultInspector::new(
-						application_events.clone(),
-						configuration.clone(),
-						world_messages.clone(),
-						Arc::clone(&metrics),
-					);
-					inspector.set_debug_views(Arc::clone(&debug_views));
-					// The renderer replaces a camera or a light created again under its handle, so an update is a
-					// creation.
-					let scope = &world_messages;
-					inspector.register_message(CAMERA_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::CameraUpdate>());
-					inspector.register_message(
-						POINT_LIGHT_UPDATE_MESSAGE_TYPE,
-						scope.channel::<rendering::PointLightUpdate>(),
-					);
-					inspector.register_message(CONE_LIGHT_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::ConeLightUpdate>());
-					inspector.register_message(
-						DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE,
-						scope.channel::<rendering::DirectionalLightUpdate>(),
-					);
-					inspector.register_actions(action_events);
-					let inspector = EntityHandle::from(inspector);
-					let screenshot_broker = inspector.screenshot_broker();
-					let inspector_events = inspector.event_signal();
-					let retained_streams = std::sync::Arc::clone(inspector.streams());
-					let waker = LoopWaker::default();
-					let console = crate::inspector::console::spawn(
-						inspector.clone(),
-						waker.clone(),
-						application_events.listener(),
-						parameters.scope("console"),
-					);
-					let http_inspector =
-						HttpInspectorServer::new(inspector.clone(), waker.clone(), parameters.scope("inspector"));
-
-					let window_factory = messages.factory();
-					let window_factory_listener = window_factory.listener();
-					let window_features = messages.channel().listener();
-					let window_pointers = messages.channel().listener();
-					let window_accessibility = messages.channel().listener();
-					let device_outputs = messages.channel().listener();
-					let window_cameras = messages.channel().listener();
-					let window_closes = messages.channel().listener();
-
-					let generator_factory = messages.factory();
-
-					let window_events = messages.channel();
-					Services {
-						input,
-						actions,
-						world,
-						inspector,
-						http_inspector,
-						console,
-						retained_streams,
-						screenshot_broker,
-						inspector_events,
-						waker,
-						window_factory,
-						window_factory_listener,
-						window_features,
-						window_pointers,
-						window_accessibility,
-						device_outputs,
-						window_cameras,
-						window_closes,
-						generator_factory,
-						window_events,
-					}
-				});
-				let graphics_device = rendering::GraphicsDevice::new(
-					render_parameters,
-					rendering::pipelines::visibility::VisibilityFeatures::from_parameters(render_parameters).traces_rays(),
-				);
-				let (renderer, servers) = rendering::renderer::Renderer::new(
-					&graphics_device,
-					&world_messages,
-					render_parameters,
-					render_pass_configuration,
-					debug_view_configuration,
-					renderer_debug_views,
-					Arc::clone(&metrics),
-					unattended.is_some(),
-				);
+		// The store and the CPU services open on the alley's workers while graphics creation stays on the caller.
+		let ((resource_storage, services), (graphics_device, mut renderer, pipeline_compilation_servers)) = alley
+			.join(
 				(
-					storage.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-					services.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-					(graphics_device, renderer, servers),
-				)
-			});
+					|| {
+						ReDBStorageBackend::new_writable(
+							resources_path.clone(),
+							Some(ResourceStorageMode::Files),
+							Some(ResourceGpuCompressionPolicy::native()),
+						)
+						// The message names the store, the cause, and the fix; startup has no caller to return it to.
+						.unwrap_or_else(|error| panic!("{error}"))
+					},
+					|| {
+						let action_events = world_messages.channel();
+						let mut input = input::InputCollector::new();
+						let actions = input::InputSink::new(input.add_sink(), action_events.clone())
+							.with_declarations(world_messages.factory::<Action>().listener());
+						let world = SceneRoutes::new(world_messages.clone());
+
+						let mut inspector = DefaultInspector::new(
+							application_events.clone(),
+							configuration.clone(),
+							world_messages.clone(),
+							Arc::clone(&metrics),
+						);
+						inspector.set_debug_views(Arc::clone(&debug_views));
+						// The renderer replaces a camera or a light created again under its handle, so an update is a
+						// creation.
+						let scope = &world_messages;
+						inspector.register_message(CAMERA_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::CameraUpdate>());
+						inspector.register_message(
+							POINT_LIGHT_UPDATE_MESSAGE_TYPE,
+							scope.channel::<rendering::PointLightUpdate>(),
+						);
+						inspector
+							.register_message(CONE_LIGHT_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::ConeLightUpdate>());
+						inspector.register_message(
+							DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE,
+							scope.channel::<rendering::DirectionalLightUpdate>(),
+						);
+						inspector.register_actions(action_events);
+						let inspector = EntityHandle::from(inspector);
+						let screenshot_broker = inspector.screenshot_broker();
+						let inspector_events = inspector.event_signal();
+						let retained_streams = std::sync::Arc::clone(inspector.streams());
+						let waker = LoopWaker::default();
+						let console = crate::inspector::console::spawn(
+							inspector.clone(),
+							waker.clone(),
+							application_events.listener(),
+							parameters.scope("console"),
+						);
+						let http_inspector =
+							HttpInspectorServer::new(inspector.clone(), waker.clone(), parameters.scope("inspector"));
+
+						let window_factory = messages.factory();
+						let window_factory_listener = window_factory.listener();
+						let window_features = messages.channel().listener();
+						let window_pointers = messages.channel().listener();
+						let window_accessibility = messages.channel().listener();
+						let device_outputs = messages.channel().listener();
+						let window_cameras = messages.channel().listener();
+						let window_closes = messages.channel().listener();
+
+						let generator_factory = messages.factory();
+
+						let window_events = messages.channel();
+						Services {
+							input,
+							actions,
+							world,
+							inspector,
+							http_inspector,
+							console,
+							retained_streams,
+							screenshot_broker,
+							inspector_events,
+							waker,
+							window_factory,
+							window_factory_listener,
+							window_features,
+							window_pointers,
+							window_accessibility,
+							device_outputs,
+							window_cameras,
+							window_closes,
+							generator_factory,
+							window_events,
+						}
+					},
+				),
+				|| {
+					let graphics_device = rendering::GraphicsDevice::new(
+						render_parameters,
+						rendering::pipelines::visibility::VisibilityFeatures::from_parameters(render_parameters).traces_rays(),
+					);
+					let (renderer, servers) = rendering::renderer::Renderer::new(
+						&graphics_device,
+						&world_messages,
+						render_parameters,
+						render_pass_configuration,
+						debug_view_configuration,
+						renderer_debug_views,
+						Arc::clone(&metrics),
+						unattended.is_some(),
+					);
+					(graphics_device, renderer, servers)
+				},
+			)
+			.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 
 		// Debug builds keep the store on a host thread, so the asset manager installed later bakes into it.
 		#[cfg(debug_assertions)]
@@ -1293,6 +1295,13 @@ impl GraphicsApplication {
 			}
 			self.actions.pull(&mut self.input, |_| input::Capture::Passed)
 		});
+
+		// Levels the inspector's transports asked for spawn here, on this thread before the tick's code, so no system sees
+		// one half spawned.
+		let alley = self.alley.as_mut().expect(
+			"Alley is not available to spawn requested levels. The most likely cause is that a tick ran from a lane of a run_lanes execution, which holds the lanes.",
+		);
+		self.inspector.spawn_requested_levels(alley);
 
 		self.streams.update();
 		let result = run(self, time);

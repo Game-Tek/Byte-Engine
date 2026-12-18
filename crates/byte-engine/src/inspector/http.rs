@@ -29,6 +29,9 @@ use crate::{
 };
 
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a level request waits for the application to spawn it. Prefabs load from the store first, so it allows
+/// more than a screenshot.
+const LEVEL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `HttpInspectorServer` struct exposes the Byte Engine Inspection Protocol
 /// through an HTTP API.
@@ -205,7 +208,7 @@ fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut
 		(&Method::GET, "/metrics") => metrics_response(inspector, request.uri().query()),
 		(&Method::GET, "/metrics/frames") => metrics_frames_response(inspector, request.uri().query()),
 		(&Method::GET, "/entities") => entities_response(inspector, request.uri().query()),
-		(&Method::POST, "/levels") => level_response(inspector, request.body_mut()),
+		(&Method::POST, "/levels") => level_response(inspector, waker, request.body_mut()),
 		(&Method::GET, "/resources") => resources_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets") => source_assets_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets/source") => source_asset_response(inspector, request.uri().query()),
@@ -232,8 +235,8 @@ fn entities_response(inspector: &DefaultInspector, query: Option<&str>) -> Respo
 	json_response(&inspector.entities(query.entity_type.as_deref(), query.name.as_deref()))
 }
 
-/// Spawns the level whose source is the request body and answers with its root.
-fn level_response(inspector: &DefaultInspector, body: &mut Body) -> Response<Body> {
+/// Has the application spawn the level whose source is the request body and answers with its root.
+fn level_response(inspector: &DefaultInspector, waker: &LoopWaker, body: &mut Body) -> Response<Body> {
 	let mut source = String::new();
 	if let Err(error) = std::io::Read::read_to_string(body, &mut source) {
 		return response(
@@ -243,9 +246,16 @@ fn level_response(inspector: &DefaultInspector, body: &mut Body) -> Response<Bod
 			),
 		);
 	}
-	match inspector.spawn_level(&source) {
-		Ok(root) => json_response(&serde_json::json!({ "root": root.id() })),
-		Err(error) => response(StatusCode::BAD_REQUEST, error),
+	// The application spawns the level at the start of a tick, so its loop must run before this thread waits.
+	let spawned = inspector.request_level(source);
+	waker.wake();
+	match spawned.recv_timeout(LEVEL_TIMEOUT) {
+		Ok(Ok(root)) => json_response(&serde_json::json!({ "root": root.id() })),
+		Ok(Err(error)) => response(StatusCode::BAD_REQUEST, error),
+		Err(_) => response(
+			StatusCode::GATEWAY_TIMEOUT,
+			"Level request timed out. The most likely cause is that the application didn't run a tick before the deadline, because it's paused, closing, or loading. Send the level again once the application ticks.",
+		),
 	}
 }
 
@@ -1606,24 +1616,39 @@ mod tests {
 	}
 
 	#[test]
-	fn server_spawns_levels_and_answers_with_their_root() {
+	fn server_has_the_application_spawn_levels_and_answers_with_their_root() {
 		let (inspector, _events, _transforms) = test_inspector(Configuration::new());
 		inspector.set_spawner(Arc::new(crate::gameplay::Spawner::with_engine_kinds()));
 		let server = TestServer::new(inspector.clone());
+		let requests_done = std::sync::atomic::AtomicBool::new(false);
 
-		let response = server.request(
-			"POST",
-			"/levels",
-			r#"{"entities":[{"components":{"name":"crate","transform":{}}}]}"#,
-		);
-		assert!(response.starts_with(b"HTTP/1.1 200"), "unexpected response: {response:?}");
-		let root: serde_json::Value = serde_json::from_slice(response_body(&response)).expect("parse the spawn answer");
-		let root = root["root"].as_u64().expect("the root handle") as u32;
-		let spawned = inspector.entities(None, Some("crate"));
-		assert_eq!(spawned.first().map(|entity| entity.handle()), Some(Handle::from_id(root + 1)));
+		std::thread::scope(|scope| {
+			// The application's loop: it spawns the queued levels at the start of each tick, on its own thread.
+			let application = scope.spawn(|| {
+				let mut alley = crate::core::execution::alley::Alley::with_parallelism(2);
+				while !requests_done.load(std::sync::atomic::Ordering::Acquire) {
+					inspector.spawn_requested_levels(&mut alley);
+					std::thread::sleep(Duration::from_millis(1));
+				}
+			});
 
-		let response = server.request("POST", "/levels", r#"{"entities":[{"parent":"missing"}]}"#);
-		assert!(response.starts_with(b"HTTP/1.1 400"), "unexpected response: {response:?}");
+			let response = server.request(
+				"POST",
+				"/levels",
+				r#"{"entities":[{"components":{"name":"crate","transform":{}}}]}"#,
+			);
+			assert!(response.starts_with(b"HTTP/1.1 200"), "unexpected response: {response:?}");
+			let root: serde_json::Value = serde_json::from_slice(response_body(&response)).expect("parse the spawn answer");
+			let root = root["root"].as_u64().expect("the root handle") as u32;
+			let spawned = inspector.entities(None, Some("crate"));
+			assert_eq!(spawned.first().map(|entity| entity.handle()), Some(Handle::from_id(root + 1)));
+
+			let response = server.request("POST", "/levels", r#"{"entities":[{"parent":"missing"}]}"#);
+			assert!(response.starts_with(b"HTTP/1.1 400"), "unexpected response: {response:?}");
+
+			requests_done.store(true, std::sync::atomic::Ordering::Release);
+			application.join().unwrap();
+		});
 	}
 
 	#[test]

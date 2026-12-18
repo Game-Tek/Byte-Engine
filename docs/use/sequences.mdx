@@ -79,7 +79,7 @@ fn tick(&mut self, app: &mut GraphicsApplication, time: Time) {
 	self.tasks.advance(time);
 	self.tasks.poll();
 
-	self.sequences.step(time, &self.spawner);
+	self.sequences.step(time, &self.spawner, app.alley_mut());
 	self.scene_graph.cascade();
 	self.animation.step(time, app.alley_mut());
 	self.tasks.poll();

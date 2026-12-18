@@ -81,6 +81,22 @@ tile lands on the card above it.
    The release actuates the element that was focused at the press, if it's
    still focused, as a click actuates what it presses.
 
+4. To answer a move that has nowhere to go, such as Down on the bottom row,
+   await `Events::FocusBlocked` once on a container around the tiles. It
+   reaches the focused tile and each of its ancestors, once per blocked move,
+   so the screen can play a short sound in one place:
+
+   ```rust
+   loop {
+   	screen.on(Events::FocusBlocked).await;
+   	/* play the blocked sound */
+   }
+   ```
+
+   Held directions repeat, so a player holding against an edge sends one event
+   per repeat; skip events that come too soon after the last sound if that's
+   too much.
+
 A layer with focusable containers always keeps one focused: a click elsewhere
 doesn't take its focus, and when the focused tile is removed or stops being
 focusable, such as when a tab switch hides it, the nearest tile takes over.

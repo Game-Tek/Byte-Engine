@@ -40,7 +40,7 @@ use serde::{Deserialize as _, de::DeserializeOwned};
 use tokens::{Argument, Arguments, TokenDeserializer};
 
 use crate::{
-	core::{handle::Handle, machine::performance_parallelism, messaging::message_bus::MessageScope},
+	core::{execution::alley::Alley, handle::Handle, messaging::message_bus::MessageScope},
 	gameplay::{Scene, SceneNode},
 	simulation::space::{Transform, transform::SerializableTransform},
 };
@@ -456,7 +456,17 @@ impl Spawner {
 	/// `placement` places the entities and sets a loaded prefab's parameters. Every component is decoded before
 	/// anything is published, so an error leaves the world untouched. Systems created after the spawn don't see it,
 	/// so create them first.
-	pub fn spawn(&self, world: &MessageScope, loaded: &Loaded, placement: Placement) -> Result<Handle, String> {
+	///
+	/// The components decode on every lane of `alley`, and the spawn returns once they're published, so the caller,
+	/// usually the application's tick through [`GraphicsApplication::alley_mut`](crate::application::graphics::GraphicsApplication::alley_mut),
+	/// doesn't run on while a level is half spawned.
+	pub fn spawn(
+		&self,
+		world: &MessageScope,
+		loaded: &Loaded,
+		placement: Placement,
+		alley: &mut Alley,
+	) -> Result<Handle, String> {
 		let root_id = &loaded.templates[0].id;
 		let failed = |cause: String| format!("'{root_id}' could not be spawned. The most likely cause is that {cause}");
 
@@ -526,7 +536,7 @@ impl Spawner {
 					.flat_map(move |(column, checked)| (0..checked.column.run_count()).map(move |run| (expansion, column, run)))
 			})
 			.collect::<Vec<_>>();
-		let decoded = decode_all(runs.len(), |index| {
+		let decoded = decode_all(alley, runs.len(), |index| {
 			let (expansion, column_index, run) = runs[index];
 			let planned = &expansions[expansion];
 			let template = &templates[planned.template];
@@ -845,7 +855,7 @@ const TOO_MANY: &str = "its instances place more entities than one spawn holds. 
 
 /// The `Kind` trait decodes one kind's components, keeping their type out of the spawner.
 ///
-/// A spawn decodes several runs of one kind at once, on separate threads.
+/// A spawn decodes several runs of one kind at once, on separate lanes of an alley.
 trait Kind: Send + Sync {
 	/// Decodes and converts the `count` components of one run, or reports the first that fails.
 	fn decode(&self, values: TokenDeserializer<'_, '_>, count: u32) -> Result<Box<dyn Decoded + Send>, Failure>;
@@ -916,39 +926,37 @@ fn run_length(column: &LevelKind, run: u32) -> u32 {
 	(column.count - run * RUN).min(RUN)
 }
 
-/// Calls `decode` for every index below `count`, spread over the machine's fast cores, and returns the results in
-/// index order, or the error of the lowest index that failed.
+/// Calls `decode` for every index below `count`, spread over the lanes of `alley`, and returns the results in index
+/// order, or the error of the lowest index that failed.
 ///
-/// One index or one core decodes on the calling thread, so small levels start no threads.
-fn decode_all<T: Send>(count: usize, decode: impl Fn(usize) -> Result<T, String> + Sync) -> Result<Vec<T>, String> {
-	let threads = performance_parallelism().min(count);
-	if threads <= 1 {
+/// One index or one lane decodes on the calling thread, so small levels wake no workers.
+fn decode_all<T: Send>(
+	alley: &mut Alley,
+	count: usize,
+	decode: impl Fn(usize) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
+	if count <= 1 || alley.parallelism() <= 1 {
 		return (0..count).map(decode).collect();
 	}
 
 	let next = AtomicUsize::new(0);
-	// Each thread takes the next undecoded index until none are left, so uneven runs balance themselves.
-	let work = || {
-		let mut done = Vec::new();
-		loop {
-			let index = next.fetch_add(1, Ordering::Relaxed);
-			if index >= count {
-				return done;
+	// Each lane takes the next undecoded index until none are left, so uneven runs and slower cores balance themselves.
+	let per_lane = alley
+		.execute(|_| {
+			let mut done = Vec::new();
+			loop {
+				let index = next.fetch_add(1, Ordering::Relaxed);
+				if index >= count {
+					return done;
+				}
+				done.push((index, decode(index)));
 			}
-			done.push((index, decode(index)));
-		}
-	};
+		})
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 	let mut results = std::iter::repeat_with(|| None).take(count).collect::<Vec<_>>();
-	std::thread::scope(|scope| {
-		let helpers = (1..threads).map(|_| scope.spawn(work)).collect::<Vec<_>>();
-		let mine = work();
-		let theirs = helpers
-			.into_iter()
-			.flat_map(|helper| helper.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
-		for (index, result) in mine.into_iter().chain(theirs) {
-			results[index] = Some(result);
-		}
-	});
+	for (index, result) in per_lane.into_iter().flatten() {
+		results[index] = Some(result);
+	}
 	results
 		.into_iter()
 		.map(|result| result.expect("Every index below the count is decoded once."))

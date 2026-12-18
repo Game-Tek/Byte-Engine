@@ -146,6 +146,7 @@ runs, such as a mesh or a prefab an editor drops into the scene.
 | Spawner | The application's: a level spawns only once the application gave the inspector its spawner, and only kinds that spawner knows spawn. Without one, every spawn fails. |
 | Source | Checked as [baking](/docs/reference/assets/levels#baking) checks a level file, except that a level that names a mesh to [merge](/docs/reference/assets/levels#merged-placements) isn't merged. The prefabs its instances place load from the application's resource manager. |
 | ID | A baked level or prefab, loaded from the application's resource manager with every prefab it reaches, and placed at the transform the spawn gives. A prefab takes its parameters' defaults. Only in-process tools spawn by ID. |
+| Where it spawns | On the application's thread. A spawn from the HTTP inspector waits in a queue of 16 until the application's next tick spawns it, before the tick's own code; a full queue makes the request wait. A request that the application doesn't spawn within 30 seconds answers that it timed out. In-process tools spawn on the application's thread directly. |
 | Answer | The level's root. Its entities take the handles that follow, one each, in the order baking stores them: parents first, otherwise in the source's order. |
 | Failure | A source that doesn't bake, or an entity whose component doesn't fit its kind, spawns nothing and answers with the cause. |
 | Unload | Deleting the root deletes every entity the spawn added. |

@@ -4,6 +4,7 @@ use resource_management::asset::handler::implementations::{models::level::bake_l
 use super::{EntityRef, Loaded, Placement, Spawner};
 use crate::{
 	core::{
+		execution::alley::Alley,
 		factory::CreateMessage,
 		handle::Handle,
 		messaging::channel::{Channel, DefaultChannel},
@@ -45,7 +46,12 @@ fn spawner() -> Spawner {
 /// Bakes `source` and spawns it into `world`.
 fn spawn(spawner: &Spawner, world: &MessageScope, source: &str) -> Result<Handle, String> {
 	let (level, payload, _) = bake_level(source.as_bytes()).expect("the test level should bake");
-	spawner.spawn(world, &Loaded::level("test.level", level, payload), Placement::default())
+	spawner.spawn(
+		world,
+		&Loaded::level("test.level", level, payload),
+		Placement::default(),
+		&mut Alley::with_parallelism(4),
+	)
 }
 
 /// Bakes the prefab `source` in memory.
@@ -58,6 +64,44 @@ fn drain<T: Clone + Send + Sync + 'static>(listener: &mut DefaultListener<Create
 	std::iter::from_fn(|| listener.read())
 		.map(|creation| (creation.handle(), creation.data().clone()))
 		.collect()
+}
+
+#[test]
+fn a_level_of_many_runs_publishes_every_component_in_entity_order() {
+	// More entities than one run holds, so several lanes decode the runs at once.
+	const ENTITIES: u32 = 3_000;
+	let source = |bad: Option<u32>| {
+		let entities = (0..ENTITIES)
+			.map(|entity| match bad {
+				Some(bad) if bad == entity => format!(r#"{{ components: {{ name: "e{entity}", team: {{ number: "x" }} }} }}"#),
+				_ => format!(r#"{{ components: {{ name: "e{entity}", team: {{ number: {entity} }} }} }}"#),
+			})
+			.collect::<Vec<_>>();
+		format!("{{ entities: [{}] }}", entities.join(","))
+	};
+
+	let world = MessageScope::standalone("world");
+	let mut names = world.factory::<Name>().listener();
+	let mut teams = world.factory::<Team>().listener();
+	spawn(&spawner(), &world, &source(None)).unwrap();
+	let names = drain(&mut names);
+	let teams = drain(&mut teams);
+	assert_eq!(names.len(), ENTITIES as usize);
+	for (entity, ((name_handle, name), (team_handle, team))) in names.iter().zip(&teams).enumerate() {
+		assert_eq!(name.as_str(), format!("e{entity}"));
+		assert_eq!(*team, Team { number: entity as u32 });
+		assert_eq!(
+			name_handle, team_handle,
+			"entity {entity}'s components arrive under one handle"
+		);
+	}
+
+	// A component that fails in a later run stops the whole spawn.
+	let world = MessageScope::standalone("world");
+	let mut names = world.factory::<Name>().listener();
+	let error = spawn(&spawner(), &world, &source(Some(2_500))).unwrap_err();
+	assert!(error.contains("team"), "{error}");
+	assert!(drain(&mut names).is_empty(), "a failed spawn published names");
 }
 
 #[test]
@@ -215,7 +259,9 @@ fn a_level_that_cannot_spawn_publishes_nothing_and_names_what_failed() {
 			loaded.with_prefab(id, prefab, payload)
 		});
 
-		let error = spawner().spawn(&world, &loaded, Placement::default()).expect_err(problem);
+		let error = spawner()
+			.spawn(&world, &loaded, Placement::default(), &mut Alley::with_parallelism(4))
+			.expect_err(problem);
 
 		assert!(error.contains(names), "{problem}: {error}");
 		assert!(
@@ -451,7 +497,8 @@ fn a_prefab_spawns_at_its_placement_with_the_parameters_code_sets() {
 	let quarter_turn =
 		Orientation::try_from_array([0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2]).unwrap();
 	let placement = Transform::new(Point::new(10.0, 0.0, 0.0), Scale::new(2.0, 2.0, 2.0), quarter_turn);
-	let first = spawner.spawn(&world, &loaded, Placement::at(placement)).unwrap();
+	let mut alley = Alley::with_parallelism(4);
+	let first = spawner.spawn(&world, &loaded, Placement::at(placement), &mut alley).unwrap();
 	let second = spawner
 		.spawn(
 			&world,
@@ -459,6 +506,7 @@ fn a_prefab_spawns_at_its_placement_with_the_parameters_code_sets() {
 			Placement::default()
 				.with_parameters(&serde_json::json!({ "number": 3 }))
 				.unwrap(),
+			&mut alley,
 		)
 		.unwrap();
 
@@ -499,7 +547,9 @@ fn an_instance_spawns_its_prefab_under_itself_at_its_transform() {
 	let (soldier, soldier_payload) = prefab(SOLDIER);
 	let loaded = Loaded::level("test.level", level, payload).with_prefab("soldier.prefab", soldier, soldier_payload);
 
-	let root = spawner().spawn(&world, &loaded, Placement::default()).unwrap();
+	let root = spawner()
+		.spawn(&world, &loaded, Placement::default(), &mut Alley::with_parallelism(4))
+		.unwrap();
 
 	let names = drain(&mut names);
 	let handle_of = |name: &str| names.iter().find(|(_, n)| n.as_str() == name).unwrap().0;
@@ -549,6 +599,7 @@ fn a_nested_prefab_takes_the_parameters_its_enclosing_prefab_passes_on() {
 			Placement::default()
 				.with_parameters(&serde_json::json!({ "number": 9 }))
 				.unwrap(),
+			&mut Alley::with_parallelism(4),
 		)
 		.unwrap();
 
@@ -574,7 +625,9 @@ fn deleting_an_instance_deletes_its_prefab_and_deleting_the_root_deletes_every_e
 	.unwrap();
 	let (soldier, soldier_payload) = prefab(SOLDIER);
 	let loaded = Loaded::level("test.level", level, payload).with_prefab("soldier.prefab", soldier, soldier_payload);
-	let root = spawner().spawn(&world, &loaded, Placement::default()).unwrap();
+	let root = spawner()
+		.spawn(&world, &loaded, Placement::default(), &mut Alley::with_parallelism(4))
+		.unwrap();
 	let mut deleted_ids = |handle: Handle| {
 		deletes.send(DeleteMessage::new(handle));
 		scenes.cascade();

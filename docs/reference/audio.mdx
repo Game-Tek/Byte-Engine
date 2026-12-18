@@ -22,6 +22,7 @@ audio worker and the sample pool. To play a file, follow
 | Mixing | Every playback adds into one 32-bit float buffer of speaker frames per device period, then the buffer converts to the stream format. |
 | LFE | Nothing plays on the LFE channel. |
 | No device | When no device opens, or the device stops accepting audio, the engine logs a warning and plays silently at the device's pace: every playback keeps its timing and ends at its real length. Headless builds compile and validate graphs but never play them. |
+| Unattended runs | An [unattended run](/docs/reference/time#unattended-runs) never opens a device and plays silently, as No device describes. Publishing an `AudioOutput` leaves it silent. |
 | Underruns | Counted by the device and reported in the log. |
 
 ## Output devices

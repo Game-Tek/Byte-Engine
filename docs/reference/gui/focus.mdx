@@ -38,7 +38,7 @@ layout placed, and sees the focus the moves before it left.
 | Candidates | The focusable containers the last layout placed in the source's layer, other than the source. Opacity, clipping, and hit testing don't remove a candidate. Which of them a move can reach follows the element tree; see [Tree order](#tree-order). |
 | Boxes | The logical box from the last evaluated frame, with visual transforms, as a geometry read reports it. Down is the direction of growing y; right is the direction of growing x. |
 | No source | The move focuses the first focusable container in layout order in the frontmost layer that has one, whatever the direction. The frontmost layer is that of the focusable container with the highest depth rank, then the later layout index. |
-| No candidate | Focus stays where it is. Only a sequence with focus wraps wraps around; see [Sequences](#sequences). |
+| No candidate | Focus stays in place, and the move sends a focus blocked event, so an application can play a sound or shake the element; see [Events](/docs/reference/gui/interaction#events). Only a sequence with focus wraps wraps around; see [Sequences](#sequences). A move with no source sends nothing. |
 | Result | The chosen container becomes its layer's focused element, as a request makes it, and focus change waits resolve. |
 
 #### Tree order

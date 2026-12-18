@@ -11,6 +11,7 @@ use super::{
 use crate::{
 	MediaTime,
 	core::{
+		execution::alley::Alley,
 		factory::{CreateMessage, Creator as _},
 		handle::Handle,
 		messaging::{
@@ -34,6 +35,8 @@ struct Rig {
 	app: MessageScope,
 	system: SequenceSystem,
 	spawner: Spawner,
+	/// The lanes setups' prefabs decode on.
+	alley: Alley,
 	/// Deletes what a deleted scene held, as an application's graph does.
 	graph: SceneGraph,
 }
@@ -49,6 +52,7 @@ impl Rig {
 			app,
 			system,
 			spawner: Spawner::with_engine_kinds(),
+			alley: Alley::with_parallelism(2),
 			graph,
 		}
 	}
@@ -61,7 +65,7 @@ impl Rig {
 	/// Steps the system by `seconds`, then cascades the deletions it sent.
 	fn step(&mut self, seconds: f64) {
 		let delta = MediaTime::from_seconds_f64(seconds);
-		self.system.step(Time::new(delta, delta), &self.spawner);
+		self.system.step(Time::new(delta, delta), &self.spawner, &mut self.alley);
 		self.graph.cascade();
 	}
 

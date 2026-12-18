@@ -172,6 +172,17 @@ fn json_mistakes_name_the_node_they_are_in() {
 		parse(r#"{ name: "surface", node: "surface", metalness: [1.0, 0.0] }"#),
 		ParseError::Graph { node, error: GraphError::TypeMismatch { input: "metalness", .. } } if node == "surface"
 	));
+	for steps in ["minsteps: 0", "minsteps: 9, maxsteps: 8", "maxsteps: 257"] {
+		assert!(
+			matches!(
+				parse(&format!(
+					r#"{{ name: "relief", node: "parallax", texture: "height", {steps} }}, {{ name: "surface", node: "surface" }}"#
+				)),
+				ParseError::Graph { node, error: GraphError::InvalidSteps { .. } } if node == "relief"
+			),
+			"{steps}"
+		);
+	}
 }
 
 #[test]

@@ -25,6 +25,7 @@ in `pipelines` mode, and into the shader of its phase and kind in `uber` mode.
 | Double-sided | Draws without back-face culling, in the visibility and shadow passes. |
 | Mirrored | An instance whose [transform mirrors it](/docs/reference/world#transforms) culls the same faces as when it isn't mirrored, in the visibility and shadow passes. |
 | Texture detail | Under [jitter](/docs/reference/rendering#jitter), material texture reads select their level with a bias of log₂ s − 1, for the [render scale](/docs/reference/rendering#render-scale) s. |
+| Parallax | A BEMX [`parallax`](/docs/reference/assets/bemx#parallax) node moves texture coordinates only. The surface's depth, outline, position, and motion stay those of its triangles, so shadows, ambient occlusion, reflections, and decals fall on the flat surface. A ray tracing hit marches against its ray's direction. |
 | Variables | Programs that differ only in textures or dynamic values share one pipeline and one dispatch; each distinct set of static scalar and vector values takes its own. Texture variables take slots in declaration order, up to 16. Dynamic values number at most 16384 in all, counting every loaded material's and every entity's own. |
 | Layers | Every material evaluation shader takes the scene, visibility buffer, material evaluation, and directional shadows layers, and every closest-hit shader the scene and ray-traced scene layers. |
 

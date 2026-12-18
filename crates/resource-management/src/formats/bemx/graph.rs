@@ -522,6 +522,21 @@ pub enum Node {
 		scale: NodeId,
 		frame: [Option<NodeId>; 3],
 	},
+	/// The texture coordinate where the view ray meets the relief a height texture carves into the surface, a
+	/// `vector2`.
+	///
+	/// `texture` names the material texture parameter whose first channel holds the height: one on the surface, zero
+	/// `scale` below it in texture-coordinate units. `texcoord` is where the ray enters, which defaults to set zero, and
+	/// `frame` is the frame of [`Node::NormalMap`]. The march takes from `min_steps`, seen head-on, to `max_steps`, at a
+	/// grazing angle. Sample the surface's images at the result to show the relief.
+	Parallax {
+		texture: String,
+		texcoord: Option<NodeId>,
+		scale: NodeId,
+		min_steps: u32,
+		max_steps: u32,
+		frame: [Option<NodeId>; 3],
+	},
 	/// The surface the graph shades with.
 	Surface(Surface),
 }
@@ -564,6 +579,12 @@ impl Node {
 				visit(*value);
 				visit(*scale);
 				frame.iter().flatten().copied().for_each(&mut visit);
+			}
+			Node::Parallax {
+				texcoord, scale, frame, ..
+			} => {
+				visit(*scale);
+				texcoord.iter().chain(frame.iter().flatten()).copied().for_each(visit);
 			}
 			Node::Clamp { value, low, high } | Node::Smoothstep { value, low, high } => {
 				visit(*value);
@@ -820,6 +841,15 @@ fn infer(id: NodeId, node: &Node, types: &[Option<Type>]) -> Result<Option<Type>
 			Err(mismatch(name, Expected::Type(expected), found))
 		}
 	};
+	let tangent_frame = |frame: &[Option<NodeId>; 3]| -> Result<(), GraphError> {
+		for (axis, name) in frame.iter().zip(super::NORMAL_MAP_FRAME_INPUTS) {
+			if let Some(axis) = axis {
+				exactly(*axis, name, Type::Vector3)?;
+			}
+		}
+
+		Ok(())
+	};
 	// Checks an input that must have type `like` or be a float, which applies to every component.
 	let like_or_float = |value: NodeId, name: &'static str, like: Type| -> Result<(), GraphError> {
 		let found = input(value, name)?;
@@ -1040,13 +1070,31 @@ fn infer(id: NodeId, node: &Node, types: &[Option<Type>]) -> Result<Option<Type>
 			exactly(*value, "in", Type::Vector3)?;
 			exactly(*scale, "scale", Type::Float)?;
 
-			for (axis, name) in frame.iter().zip(super::NORMAL_MAP_FRAME_INPUTS) {
-				if let Some(axis) = axis {
-					exactly(*axis, name, Type::Vector3)?;
-				}
-			}
+			tangent_frame(frame)?;
 
 			Type::Vector3
+		}
+		Node::Parallax {
+			texture,
+			texcoord,
+			scale,
+			min_steps,
+			max_steps,
+			frame,
+		} => {
+			if texture.is_empty() {
+				return Err(GraphError::UnnamedParameter { node: id });
+			}
+			if *min_steps == 0 || min_steps > max_steps || *max_steps > super::MAX_PARALLAX_STEPS {
+				return Err(GraphError::InvalidSteps { node: id });
+			}
+			if let Some(texcoord) = texcoord {
+				exactly(*texcoord, "texcoord", Type::Vector2)?;
+			}
+			exactly(*scale, "scale", Type::Float)?;
+			tangent_frame(frame)?;
+
+			Type::Vector2
 		}
 		Node::Surface(surface) => {
 			for (name, value, r#type, _) in surface.inputs() {
@@ -1114,6 +1162,8 @@ pub enum GraphError {
 	NotASurface { node: NodeId },
 	/// A surface sets `thickness` without `subsurface_radius`, or together with `translucency`.
 	LoneThickness { node: NodeId },
+	/// A parallax march takes no steps, more at least than at most, or more than [`super::MAX_PARALLAX_STEPS`].
+	InvalidSteps { node: NodeId },
 	/// The graph has more nodes than an identifier can number.
 	TooManyNodes,
 }
@@ -1130,7 +1180,8 @@ impl GraphError {
 			| GraphError::EmptySwitch { node }
 			| GraphError::UnnamedParameter { node }
 			| GraphError::NotASurface { node }
-			| GraphError::LoneThickness { node } => Some(node),
+			| GraphError::LoneThickness { node }
+			| GraphError::InvalidSteps { node } => Some(node),
 			GraphError::TooManyNodes => None,
 		}
 	}
@@ -1178,6 +1229,11 @@ impl GraphError {
 			GraphError::LoneThickness { .. } => write!(
 				f,
 				"Surface {node} sets 'thickness' without 'subsurface_radius', or together with 'translucency'. The most likely cause is a thickness map wired to a surface that doesn't scatter, or one that already sets its translucency. Set 'subsurface_radius' and remove 'translucency'. See {docs}."
+			),
+			GraphError::InvalidSteps { .. } => write!(
+				f,
+				"Parallax node {node} can't march with its step counts. The most likely cause is a 'minsteps' of 0 or above 'maxsteps', or a 'maxsteps' above {}. Set 'minsteps' to at least 1 and 'maxsteps' between it and {0}. See {docs}.",
+				super::MAX_PARALLAX_STEPS
 			),
 			GraphError::TooManyNodes => write!(
 				f,

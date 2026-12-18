@@ -3,7 +3,7 @@
 use besl::parser::Node;
 use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ResourceSlot, Texture, Value};
 
-use super::{Backdrop, Coordinates, Input, LowerError, Lowering, ScreenAxis, Stage};
+use super::{Backdrop, Coordinates, Input, LowerError, Lowering, March, ScreenAxis, Stage};
 use crate::formats::bemx::{self, NodeId, Type};
 
 /// The texel the `albedo` test texture holds everywhere.
@@ -21,6 +21,9 @@ const ALBEDO: [f32; 4] = [0.2, 0.4, 0.6, 0.8];
 /// A sample of `albedo` reads its texel. A sample of `probe` instead reports where it was asked to sample, as
 /// (coordinate x, coordinate y, change of x along x, change of y along y), so a test reads back the coordinate and the
 /// differences the lowering handed the stage.
+///
+/// A march moves its coordinate by the view's tangent and bitangent lanes times the view's normal lane and the scale,
+/// so a test reads back the frame the view was turned into.
 struct FixedPoint;
 
 impl<'a> Stage<'a> for FixedPoint {
@@ -83,6 +86,18 @@ impl<'a> Stage<'a> for FixedPoint {
 		Ok(Node::call(
 			"vec4f",
 			vec![lane(&value, "x"), lane(&value, "y"), lane(&along_x, "x"), lane(&along_y, "y")],
+		))
+	}
+
+	fn march(&mut self, march: March<'a>) -> Result<Node<'a>, LowerError> {
+		let lane = |lane: &'static str| Node::accessor(march.view.clone(), Node::member_expression(lane));
+		let along = Node::call("vec2f", vec![lane("x"), lane("y")]);
+		let depth = Node::operator("*", lane("z"), march.scale);
+
+		Ok(Node::operator(
+			"+",
+			march.coordinates.value,
+			Node::operator("*", along, depth),
 		))
 	}
 
@@ -326,6 +341,27 @@ fn lowered_graphs_compute_what_materialx_specifies() {
 			{ name: "base", node: "swizzle", in: "image", channels: "xyz" },
 			{ name: "rough", node: "extract", in: "image", index: 3 },"#,
 			([1.2, 1.8, 0.003], 0.006),
+		),
+		// The view (0, 0, 1) lies at (0.6, 0, 0.8) in this frame, so the march moves (0.25, 0.75) by 0.6 × 0.8 × 0.5 along x.
+		// An image at the result changes by the mesh coordinates' own (0.01, 0.02).
+		(
+			r#"{ name: "relief", node: "parallax", texture: "albedo", scale: 0.5, tangent: [0.0, 0.8, 0.6], bitangent: [1.0, 0.0, 0.0], normal: [0.0, -0.6, 0.8] },
+			{ name: "image", node: "image", texture: "probe", texcoord: "relief" },
+			{ name: "base", node: "swizzle", in: "image", channels: "xyz" },
+			{ name: "rough", node: "extract", in: "image", index: 3 },"#,
+			([0.49, 0.75, 0.01], 0.02),
+		),
+		// Coordinates scaled before and after the march change by both scales: 2 × 3 times (0.01, 0.02). The frame's own
+		// view lies straight above, so the march stays at (0.5, 1.5).
+		(
+			r#"{ name: "uv", node: "texcoord" },
+			{ name: "tiled", node: "multiply", in1: "uv", in2: 2.0 },
+			{ name: "relief", node: "parallax", texture: "albedo", texcoord: "tiled" },
+			{ name: "detail", node: "multiply", in1: "relief", in2: 3.0 },
+			{ name: "image", node: "image", texture: "probe", texcoord: "detail" },
+			{ name: "base", node: "swizzle", in: "image", channels: "xyz" },
+			{ name: "rough", node: "extract", in: "image", index: 3 },"#,
+			([1.5, 4.5, 0.06], 0.12),
 		),
 		// MaterialX's view direction points from the viewer toward the surface, against the stage's view vector.
 		(

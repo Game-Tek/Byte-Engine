@@ -1,0 +1,110 @@
+---
+title: Add relief to a surface
+description: Give a flat wall or floor depth, such as raised bricks and cobblestones, with a height map and no extra geometry.
+icon: Layers
+---
+
+Use parallax when a flat surface should look carved, such as a brick wall, a
+cobbled street, or rough bark. The material looks up where your view ray lands
+in a height map and draws the surface from there, so bricks cover the mortar
+behind them as you move. The mesh stays as it is. Every node this page uses is
+in the [material graphs](/docs/reference/assets/bemx) reference.
+
+You need a mesh with texture coordinates and a height map for the same texture
+set, where white is the top of the surface and black is the bottom. Name the map
+with a `Height` suffix, such as `cobbles_Height.png`, so it bakes without
+compression that would show as steps.
+
+## Move the texture coordinates
+
+A `parallax` node turns the height map into new texture coordinates. Sample
+every other map at its result, so the color, normals, and roughness all move
+together. This graph is `materials/cobbles.bemx`:
+
+```json5
+{
+	nodes: [
+		{ name: "uv", node: "texcoord" },
+		{ name: "tiling", node: "parameter", parameter: "tiling", type: "float" },
+		{ name: "tiled", node: "multiply", in1: "uv", in2: "tiling" },
+		{ name: "depth", node: "parameter", parameter: "depth", type: "float" },
+		{ name: "relief", node: "parallax", texture: "height", texcoord: "tiled", scale: "depth" },
+		{ name: "albedo", node: "image", texture: "base_color", type: "vector3", texcoord: "relief" },
+		{ name: "texel", node: "image", texture: "normal_map", type: "vector3", texcoord: "relief" },
+		{ name: "bumped", node: "normalmap", in: "texel" },
+		{ name: "rough", node: "image", texture: "roughness", type: "float", texcoord: "relief" },
+		{ name: "surface", node: "surface", base_color: "albedo", normal: "bumped", roughness: "rough" },
+	],
+}
+```
+
+Tile the coordinates before the `parallax` node, not after it, so the height map
+repeats as often as the other maps.
+
+## Set the depth
+
+Declare the material in `materials/cobbles.bema`:
+
+```json5
+{
+	domain: "World",
+	type: "Surface",
+	graph: "materials/cobbles.bemx",
+	variables: [
+		{ name: "height", data_type: "Texture2D", type: "Static", value: "textures/cobbles_Height.png" },
+		{ name: "base_color", data_type: "Texture2D", type: "Static", value: "textures/cobbles_BaseColor.png" },
+		{ name: "normal_map", data_type: "Texture2D", type: "Static", value: "textures/cobbles_Normal.png" },
+		{ name: "roughness", data_type: "Texture2D", type: "Static", value: "textures/cobbles_Roughness.png" },
+		{ name: "tiling", data_type: "float", type: "Static", value: 4.0 },
+		{ name: "depth", data_type: "float", type: "Static", value: 0.05 },
+	],
+}
+```
+
+A mesh draws a variant, so write one with the values for this street and put it
+on the mesh, such as `materials/street.bema`:
+
+```json5
+{
+	parent: "materials/cobbles.bema",
+	variables: [
+		{ name: "height", value: "textures/cobbles_Height.png" },
+		{ name: "base_color", value: "textures/cobbles_BaseColor.png" },
+		{ name: "normal_map", value: "textures/cobbles_Normal.png" },
+		{ name: "roughness", value: "textures/cobbles_Roughness.png" },
+		{ name: "tiling", value: 4.0 },
+		{ name: "depth", value: 0.05 },
+	],
+}
+```
+
+`depth` is a share of one repeat of the texture. If a repeat covers 2 meters of
+street, a depth of 0.05 carves 10 centimeters. Start at 0.05 and lower it if the
+relief looks stretched from the side.
+
+## Keep the cost in mind
+
+Every pixel of the surface reads the height map several times, up to `maxsteps`
+of them where you look along the surface. Layered or stepped edges at
+grazing angles mean too few steps, so raise `maxsteps`. To make the material
+cheaper, lower both step counts or use a shallower depth:
+
+```json5
+{ name: "relief", node: "parallax", texture: "height", texcoord: "tiled", scale: "depth", minsteps: 8, maxsteps: 24 },
+```
+
+## Know what stays flat
+
+Parallax changes what the surface shows, not its shape. Its outline stays
+straight, other objects meet it at the original surface, and shadows fall
+across it as if it were flat. To change the shape itself, model the relief or
+move the vertices with [displacement](/docs/use/resources/displacement).
+
+## Related
+
+- [Parallax nodes](/docs/reference/assets/bemx#parallax) specifies the march and
+  its limits.
+- [Write materials](/docs/use/resources/author) covers material files and their
+  variables.
+
+Next, [bake the application resources](/docs/use/resources/bake).

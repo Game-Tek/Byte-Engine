@@ -57,7 +57,8 @@ use super::BEMX_DOCS_PATH;
 use super::graph::{BinaryOperator, Channel, Comparison, Graph, Node as GraphNode, NodeId, Type, UnaryOperator, Value};
 use crate::online_docs_url;
 
-/// The input each axis of a [`GraphNode::NormalMap`] frame defaults to, in the order the frame lists them.
+/// The input each axis of a [`GraphNode::NormalMap`] or [`GraphNode::Parallax`] frame defaults to, in the order the
+/// frame lists them.
 const NORMAL_MAP_FRAME: [Input; 3] = [Input::Tangent, Input::Bitangent, Input::Normal];
 
 /// The smallest alpha [`GraphNode::Unpremultiply`] divides by, so a fully transparent texel does not divide by zero.
@@ -144,6 +145,17 @@ pub trait Stage<'a> {
 	/// Return [`LowerError::UnknownTexture`] when the material declares no such texture.
 	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError>;
 
+	/// Returns a `vec2f` BESL expression of the coordinate where `march` meets its height field, which the
+	/// [BEMX reference](/docs/reference/assets/bemx#parallax) specifies.
+	///
+	/// [`Lowering`] binds the result, so a node marches once however many images sample at it. The default refuses,
+	/// for stages whose domain samples no material textures.
+	fn march(&mut self, march: March<'a>) -> Result<Node<'a>, LowerError> {
+		Err(LowerError::UnavailableImage {
+			name: march.texture.to_string(),
+		})
+	}
+
 	/// Returns a BESL expression reading the parameter named `name`, as the `f32` type of the same width as `type`.
 	///
 	/// A name or a literal is read wherever the graph uses the parameter. Any other expression, such as a buffer read,
@@ -168,6 +180,24 @@ pub struct Coordinates<'a> {
 	/// The `vec2f` change of the coordinate to the neighbouring pixel along x and along y, or `None` when the stage
 	/// carries no [`Stage::difference`].
 	pub differences: Option<[Node<'a>; 2]>,
+}
+
+/// The `March` struct hands [`Stage::march`] the view ray of a [`GraphNode::Parallax`] node and the height field it
+/// meets.
+pub struct March<'a> {
+	/// The texture parameter whose first channel holds the height.
+	pub texture: &'a str,
+	/// Where the ray enters the surface. Its differences pick the level of detail of every height read.
+	pub coordinates: Coordinates<'a>,
+	/// The `vec3f` direction toward the viewer along the frame's tangent, bitangent, and normal. The bitangent points
+	/// toward decreasing texture coordinate `v`.
+	pub view: Node<'a>,
+	/// The `f32` depth of height zero, in texture-coordinate units.
+	pub scale: Node<'a>,
+	/// The steps of a ray that meets the surface head-on.
+	pub min_steps: u32,
+	/// The steps of a ray that grazes the surface.
+	pub max_steps: u32,
 }
 
 /// The `Expression` struct carries one lowered value: its BESL syntax and the BEMX type it holds.
@@ -651,6 +681,45 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 
 				self.bind(result, Node::call("normalize", vec![world]))
 			}
+			GraphNode::Parallax {
+				texture,
+				texcoord,
+				scale,
+				min_steps,
+				max_steps,
+				frame,
+			} => {
+				// At the neighbouring pixel, the result moves by as much as the coordinate the ray enters at. Marching
+				// there too would triple the cost, and the jumps between two hits would blur the images at every edge.
+				if let Some(axis) = self.shift {
+					let moved = self.parallax_shift(id, *texcoord, axis)?;
+
+					return Ok(self.bind(result, moved));
+				}
+
+				let coordinates = self.coordinates(id, *texcoord)?;
+				let view = self.stage_input(id, Input::View)?;
+				let mut lanes = Vec::with_capacity(3);
+				for (axis, default) in frame.iter().copied().zip(NORMAL_MAP_FRAME) {
+					let axis = match axis {
+						Some(axis) => self.input(axis).syntax,
+						None => self.stage_input(id, default)?,
+					};
+					lanes.push(Node::call("dot", vec![view.clone(), axis]));
+				}
+				let view = self.bind(Type::Vector3, construct(lanes)).syntax;
+				let march = March {
+					texture,
+					coordinates,
+					view,
+					scale: self.input(*scale).syntax,
+					min_steps: *min_steps,
+					max_steps: *max_steps,
+				};
+				let hit = self.stage.march(march)?;
+
+				self.bind(result, hit)
+			}
 			GraphNode::Surface(_) => unreachable!("The surface produces no value, so it is never lowered."),
 		})
 	}
@@ -696,7 +765,19 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 			return Ok(sample.clone());
 		}
 
-		let coordinates = match coordinate {
+		let coordinates = self.coordinates(node, coordinate)?;
+		let syntax = self.stage.sample(texture, coordinates)?;
+		let sample = self.bind(Type::Vector4, syntax);
+
+		self.samples.push((key, sample.clone()));
+
+		Ok(sample)
+	}
+
+	/// Returns the value of `coordinate`, or the mesh's own coordinates when it is `None`, and how it changes across
+	/// the pixel.
+	fn coordinates(&mut self, node: NodeId, coordinate: Option<NodeId>) -> Result<Coordinates<'a>, LowerError> {
+		Ok(match coordinate {
 			Some(coordinate) => Coordinates {
 				value: self.input(coordinate).syntax,
 				differences: self.differences(coordinate)?,
@@ -710,13 +791,32 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 					.zip(self.stage.difference(Input::TexCoord, ScreenAxis::Y))
 					.map(|(x, y)| [x, y]),
 			},
+		})
+	}
+
+	/// Returns the value of the parallax node `node` at the neighbouring pixel along `axis`: its hit at the shaded
+	/// pixel, plus the change of the coordinate its ray enters at.
+	fn parallax_shift(&mut self, node: NodeId, texcoord: Option<NodeId>, axis: ScreenAxis) -> Result<Node<'a>, LowerError> {
+		// While inputs are moved, `values` and `shifted` are swapped, so the values at the pixel are in `shifted`.
+		let at_pixel = |node: NodeId| {
+			self.shifted[axis as usize][node.index()]
+				.clone()
+				.expect("A coordinate is lowered at the pixel before it is moved.")
+				.syntax
 		};
-		let syntax = self.stage.sample(texture, coordinates)?;
-		let sample = self.bind(Type::Vector4, syntax);
+		let hit = at_pixel(node);
+		let difference = match texcoord {
+			Some(texcoord) => Node::operator("-", self.input(texcoord).syntax, at_pixel(texcoord)),
+			None => self
+				.stage
+				.difference(Input::TexCoord, axis)
+				.ok_or(LowerError::UnavailableInput {
+					node,
+					input: Input::TexCoord,
+				})?,
+		};
 
-		self.samples.push((key, sample.clone()));
-
-		Ok(sample)
+		Ok(Node::operator("+", hit, difference))
 	}
 
 	/// Returns how the lowered `vec2f` value of `coordinate` changes to the neighbouring pixel along x and along y, or
@@ -773,6 +873,8 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 				| GraphNode::NormalMap { .. }
 				| GraphNode::SceneColor { .. }
 				| GraphNode::ScenePosition { .. } => false,
+				// Only the coordinate the ray enters at moves the result; see `Lowering::parallax_shift`.
+				GraphNode::Parallax { texcoord, .. } => texcoord.is_none_or(|texcoord| varying[texcoord.index()]),
 				node => {
 					let mut moves = false;
 					node.visit_inputs(|input| moves |= varying[input.index()]);

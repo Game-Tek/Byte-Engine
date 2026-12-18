@@ -65,7 +65,18 @@ pub const COMBINE_INPUTS: usize = 4;
 /// The names MaterialX gives numbered inputs, `in1` up to `in10`, as switch and combine nodes read them.
 pub const NUMBERED_INPUTS: [&str; SWITCH_INPUTS] = ["in1", "in2", "in3", "in4", "in5", "in6", "in7", "in8", "in9", "in10"];
 
-/// The input names of a [`Node::NormalMap`] frame, in the order its `frame` lists the axes.
+/// How far below the surface the lowest height of a [`Node::Parallax`] lies when the node sets no scale, in
+/// texture-coordinate units.
+pub const DEFAULT_PARALLAX_SCALE: f32 = 0.05;
+
+/// The steps a [`Node::Parallax`] marches head-on and at a grazing angle when the node sets none: the range Tatarchuk
+/// (2006) uses for cobblestones and bricks.
+pub const DEFAULT_PARALLAX_STEPS: [u32; 2] = [8, 40];
+
+/// The most steps a [`Node::Parallax`] can march, which bounds what one pixel can cost.
+pub const MAX_PARALLAX_STEPS: u32 = 256;
+
+/// The input names of a [`Node::NormalMap`] or [`Node::Parallax`] frame, in the order its `frame` lists the axes.
 pub const NORMAL_MAP_FRAME_INPUTS: [&str; 3] = ["tangent", "bitangent", "normal"];
 
 /// The prefix of the texture parameters importers number by slot.

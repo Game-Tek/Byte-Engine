@@ -69,6 +69,20 @@ const WORLD_MAPPED_GRAPH: &str = r#"{
 	],
 }"#;
 
+/// A graph whose images sample at the hit of a parallax march over tiled coordinates. It reads
+/// [`textured_parameters`].
+const RELIEF_GRAPH: &str = r#"{
+	nodes: [
+		{ name: "uv", node: "texcoord" },
+		{ name: "tiled", node: "multiply", in1: "uv", in2: 4.0 },
+		{ name: "relief", node: "parallax", texture: "base_color", texcoord: "tiled" },
+		{ name: "albedo", node: "image", texture: "base_color", type: "vector3", texcoord: "relief" },
+		{ name: "texel", node: "image", texture: "normal_map", type: "vector3", texcoord: "relief" },
+		{ name: "bumped", node: "normalmap", in: "texel" },
+		{ name: "surface", node: "surface", base_color: "albedo", normal: "bumped" },
+	],
+}"#;
+
 /// A blended graph that reads the scene behind its surface the way water does: it bends the screen position by a normal
 /// map, reads the backdrop's light and position there, dims the light by the distance it crosses, and writes it as
 /// transmission. It reads [`textured_parameters`].

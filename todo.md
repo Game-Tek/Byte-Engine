@@ -475,3 +475,10 @@ Deferred on 2026-11-21 from the first UI material, the editor's graph grid.
 Deferred on 2026-12-16 while moving the editor onto its kit of primitive components (`crates/byte-engine/src/editor/kit`), to analyze what makes them hard to componentize.
 
 - Move the toast stack (`editor/shell/toasts.rs` over `editor/views/toasts.rs`) into the kit. Its model, `Toasts`, lives in `Shell`, and every card reads and writes it as it changes: its placement, whether the pointer holds the stack open, its measured height, and its dismissal. The stack also looks up its badges in the editor's icon registry, which is `Shell` state too. A generic stack would need accessor functions into the application context, one to read and one to write, because a component can't own state the application writes into, and the UI context offers no way to hand a component a model of its own.
+
+## Parallax (deferred)
+
+Deferred on 2026-12-18 while adding the BEMX `parallax` node.
+
+- Silhouette parallax, which clips the outline and writes depth. Agreed direction: a `parallaxdepth` node that shares the `parallax` march and returns the hit's depth, or -1 where the ray leaves the relief; a graph masks with it through `opacity`, so the masked coverage shaders discard the misses. It needs the tangent frame and view (the light's in shadow passes) in `CoverageStage`; curvature quadrics after Oliveira and Policarpo, "An Efficient Representation for Surface Details" (2005), to bend the ray, with the coefficients taken per triangle from its vertex normals (engine design; the paper fits them per vertex); a `depth_offset` surface input in meters, which needs the triangle's texture density; and a conservative depth output in BESL. Depth is reversed, so relief only lowers it and the output is the `less` form. Evaluation marches again; measure that against rebuilding the hit from the written depth. Extruded prisms were turned down for their triangle count and grown bounds.
+- Tatarchuk's approximate soft self-shadows, and her fade to the flat coordinate by mip level, which would skip the march far away.

@@ -1331,7 +1331,16 @@ fn impostor_helpers<'a>() -> Vec<Node<'a>> {
 /// sets, followed by the `use` that lets the shader call them by name.
 fn material_hit_module<'a>() -> [Node<'a>; 2] {
 	let mut children = vec![sample_texture_intrinsic()];
-	children.extend([U16_TO_U32_SOURCE, DECODE_F16_VEC2_SOURCE, DECODE_OCTAHEDRAL_NORMAL_SOURCE].map(parse_besl_function));
+	children.extend(
+		[
+			U16_TO_U32_SOURCE,
+			DECODE_F16_VEC2_SOURCE,
+			DECODE_OCTAHEDRAL_NORMAL_SOURCE,
+			MATERIAL_TEXTURE_LEVEL_SOURCE,
+			MARCH_HEIGHT_FIELD_SOURCE,
+		]
+		.map(parse_besl_function),
+	);
 	[Node::scope("VisibilityHit", children), Node::r#use("VisibilityHit", true)]
 }
 
@@ -1384,6 +1393,8 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool, forward: bool) 
 	let sample_texture = sample_texture_intrinsic();
 	// Helpers are listed in dependency order: each one only calls helpers declared above it.
 	let helpers = [
+		MATERIAL_TEXTURE_LEVEL_SOURCE,
+		MARCH_HEIGHT_FIELD_SOURCE,
 		SAMPLE_MATERIAL_ISOTROPIC_SOURCE,
 		U16_TO_U32_SOURCE,
 		DECODE_F16_VEC2_SOURCE,

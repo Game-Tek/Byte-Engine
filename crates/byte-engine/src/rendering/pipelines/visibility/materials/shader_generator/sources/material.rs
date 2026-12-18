@@ -1774,6 +1774,59 @@ material_lit_fragment_output: fn () -> void {
 // Computes the projected receiver plane so cone PCF compares each texel against the depth at that texel's center.
 // Returning no correction for a degenerate projection keeps the existing bias as a safe fallback.
 
+/// Returns the mip level an isotropic read of a material texture takes for how its coordinate changes across the pixel.
+pub(crate) const MATERIAL_TEXTURE_LEVEL_SOURCE: &str = r#"
+material_texture_level: fn (scene: Scene, texture_index: u32, uv_derivative_x: vec2f, uv_derivative_y: vec2f) -> f32 {
+	let tex_size_u: vec2u = texture_size(scene.textures[texture_index]);
+	let tex_size: vec2f = vec2f(f32(tex_size_u.x), f32(tex_size_u.y));
+	let ddx: vec2f = uv_derivative_x * tex_size;
+	let ddy: vec2f = uv_derivative_y * tex_size;
+	return 0.5 * log2(max(max(dot(ddx, ddx), dot(ddy, ddy)), 1.0));
+}
+"#;
+
+/// Finds where the view ray meets the relief a BEMX `parallax` node describes, after Tatarchuk, "Practical Parallax
+/// Occlusion Mapping with Approximate Soft Shadows for Detailed Surface Rendering" (2006).
+///
+/// `view` is the direction toward the viewer in the tangent frame, whose bitangent points toward decreasing `v`. Calls
+/// [`MATERIAL_TEXTURE_LEVEL_SOURCE`] once, so every step is one read at a fixed level.
+pub(crate) const MARCH_HEIGHT_FIELD_SOURCE: &str = r#"
+march_height_field: fn (
+	scene: Scene,
+	texture_index: u32,
+	uv: vec2f,
+	uv_derivative_x: vec2f,
+	uv_derivative_y: vec2f,
+	view: vec3f,
+	scale: f32,
+	min_steps: f32,
+	max_steps: f32
+) -> vec2f {
+	let level: f32 = material_texture_level(scene, texture_index, uv_derivative_x, uv_derivative_y);
+	// Interpolated normals can lean past the view at a silhouette, so the floor keeps the ray finite and going down.
+	let facing: f32 = clamp(view.z, 0.05, 1.0);
+	// The whole path from height one to zero runs away from the viewer.
+	let reach: vec2f = vec2f(0.0 - view.x, view.y) * (scale / facing);
+	let step_count: u32 = u32(max_steps + (min_steps - max_steps) * facing);
+	let step_size: f32 = 1.0 / f32(step_count);
+	// How far the ray is above the relief. The surface itself counts as height one, where the ray starts.
+	let previous_gap: f32 = 0.0;
+	for (let index: u32 = 1; index <= step_count; index = index + 1) {
+		let depth: f32 = f32(index) * step_size;
+		let gap: f32 = 1.0 - depth - texture_lod(scene.textures[texture_index], uv + reach * depth, level).x;
+		when gap < 0.0 {
+			true => {
+				// Relief is a straight line between two steps, so the ray crosses it where the gap reaches zero.
+				return uv + reach * (depth - step_size * (gap / (gap - previous_gap)));
+			}
+			false => {}
+		}
+		previous_gap = gap;
+	}
+	return uv + reach;
+}
+"#;
+
 /// Samples a non-albedo, non-normal material texture (roughness, occlusion, metalness, opacity, translucency, etc.)
 /// isotropically via explicit mip LOD so scalar/auxiliary maps bypass anisotropic filtering on `scene.textures`.
 pub(crate) const SAMPLE_MATERIAL_ISOTROPIC_SOURCE: &str = r#"
@@ -1784,12 +1837,8 @@ sample_material_isotropic: fn (
 	uv_derivative_x: vec2f,
 	uv_derivative_y: vec2f
 ) -> vec4f {
-	let tex_size_u: vec2u = texture_size(scene.textures[texture_index]);
-	let tex_size: vec2f = vec2f(f32(tex_size_u.x), f32(tex_size_u.y));
-	let ddx: vec2f = uv_derivative_x * tex_size;
-	let ddy: vec2f = uv_derivative_y * tex_size;
-	let lod: f32 = 0.5 * log2(max(max(dot(ddx, ddx), dot(ddy, ddy)), 1.0));
-	return texture_lod(scene.textures[texture_index], uv, lod);
+	let level: f32 = material_texture_level(scene, texture_index, uv_derivative_x, uv_derivative_y);
+	return texture_lod(scene.textures[texture_index], uv, level);
 }
 "#;
 

@@ -179,6 +179,22 @@ pub const KINDS: &[NodeKind] = &[
 		],
 		&[],
 	),
+	// Relief.
+	node(
+		"parallax",
+		&[
+			unset("texcoord"),
+			value("scale", &[super::DEFAULT_PARALLAX_SCALE]),
+			unset("normal"),
+			unset("tangent"),
+			unset("bitangent"),
+		],
+		&[
+			required("texture", SettingKind::Text),
+			optional("minsteps", SettingKind::Index),
+			optional("maxsteps", SettingKind::Index),
+		],
+	),
 	// The surface the graph ends in.
 	NodeKind {
 		name: "surface",

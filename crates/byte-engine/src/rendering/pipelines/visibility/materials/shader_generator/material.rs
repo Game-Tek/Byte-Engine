@@ -4,7 +4,7 @@
 use besl::parser::Node;
 use resource_management::formats::bemx::{
 	self,
-	besl::{Backdrop, Coordinates, Expression, Input, LowerError, Lowering, ScreenAxis, Stage, component, construct},
+	besl::{Backdrop, Coordinates, Expression, Input, LowerError, Lowering, March, ScreenAxis, Stage, component, construct},
 };
 use resource_management::shader::program::{MaterialParameter, ParameterKind};
 
@@ -194,6 +194,29 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 				coordinates.value,
 				along_x,
 				along_y,
+			],
+		))
+	}
+
+	fn march(&mut self, march: March<'a>) -> Result<Node<'a>, LowerError> {
+		let slot = texture_slot(self.parameters, march.texture)?;
+		let [along_x, along_y] = march
+			.coordinates
+			.differences
+			.expect("The material stage measures how position and texture coordinates change across the pixel.");
+
+		Ok(Node::call(
+			"march_height_field",
+			vec![
+				Node::member_expression("scene"),
+				material_texture(Node::member_expression("material"), slot),
+				march.coordinates.value,
+				along_x,
+				along_y,
+				march.view,
+				march.scale,
+				Node::literal_expression(format!("{}.0", march.min_steps)),
+				Node::literal_expression(format!("{}.0", march.max_steps)),
 			],
 		))
 	}

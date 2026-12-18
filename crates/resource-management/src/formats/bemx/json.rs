@@ -34,7 +34,10 @@ use super::graph::{
 	BinaryOperator, Channel, Comparison, Graph, GraphBuilder, GraphError, Node, NodeId, Surface, Type, UnaryOperator, Value,
 };
 use super::kinds;
-use super::{BEMX_DOCS_PATH, COMBINE_INPUTS, DEFAULT_LUMINANCE_WEIGHTS, NORMAL_MAP_FRAME_INPUTS, NUMBERED_INPUTS};
+use super::{
+	BEMX_DOCS_PATH, COMBINE_INPUTS, DEFAULT_LUMINANCE_WEIGHTS, DEFAULT_PARALLAX_SCALE, DEFAULT_PARALLAX_STEPS,
+	NORMAL_MAP_FRAME_INPUTS, NUMBERED_INPUTS,
+};
 use crate::online_docs_url;
 
 /// The fields every node carries regardless of its kind.
@@ -539,11 +542,15 @@ impl<'d, 'e> Reader<'d, 'e> {
 			"normalmap" => Node::NormalMap {
 				value: self.required(field, "in")?,
 				scale: self.or(field, "scale", 1.0)?,
-				frame: [
-					self.input(field, NORMAL_MAP_FRAME_INPUTS[0])?,
-					self.input(field, NORMAL_MAP_FRAME_INPUTS[1])?,
-					self.input(field, NORMAL_MAP_FRAME_INPUTS[2])?,
-				],
+				frame: self.frame(field)?,
+			},
+			"parallax" => Node::Parallax {
+				texture: field.string("texture")?.ok_or_else(|| field.missing("texture"))?.to_string(),
+				texcoord: self.input(field, "texcoord")?,
+				scale: self.or(field, "scale", DEFAULT_PARALLAX_SCALE)?,
+				min_steps: field.integer("minsteps")?.unwrap_or(DEFAULT_PARALLAX_STEPS[0]),
+				max_steps: field.integer("maxsteps")?.unwrap_or(DEFAULT_PARALLAX_STEPS[1]),
+				frame: self.frame(field)?,
 			},
 			"surface" => Node::Surface(Surface {
 				base_color: self.input(field, "base_color")?,
@@ -595,6 +602,17 @@ impl<'d, 'e> Reader<'d, 'e> {
 	/// Reads an input the node cannot do without.
 	fn required(&mut self, field: Fields<'d>, key: &'static str) -> Result<NodeId, ParseError> {
 		self.input(field, key)?.ok_or_else(|| field.missing(key))
+	}
+
+	/// Reads the tangent, bitangent, and normal inputs of a node that works in a tangent frame.
+	fn frame(&mut self, field: Fields<'d>) -> Result<[Option<NodeId>; 3], ParseError> {
+		let [tangent, bitangent, normal] = NORMAL_MAP_FRAME_INPUTS;
+
+		Ok([
+			self.input(field, tangent)?,
+			self.input(field, bitangent)?,
+			self.input(field, normal)?,
+		])
 	}
 
 	/// Reads an input, falling back to a float constant when the entry leaves it out.

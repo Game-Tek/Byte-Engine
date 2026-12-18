@@ -9,7 +9,7 @@ use besl::parser::Node;
 
 use crate::formats::bemx::{
 	self,
-	besl::{Backdrop, Coordinates, Input, LowerError, Lowering, Stage},
+	besl::{Backdrop, Coordinates, Input, LowerError, Lowering, March, Stage},
 };
 
 /// The kernel helpers every thumbnail program starts with.
@@ -196,6 +196,11 @@ impl<'a> Stage<'a> for ThumbnailStage<'_> {
 				Node::literal_expression("0.0"),
 			],
 		))
+	}
+
+	/// Shows the surface flat: a thumbnail is too small to read relief in, and skips its march.
+	fn march(&mut self, march: March<'a>) -> Result<Node<'a>, LowerError> {
+		Ok(march.coordinates.value)
 	}
 
 	fn parameter(&mut self, name: &'a str, r#type: bemx::Type) -> Result<Node<'a>, LowerError> {

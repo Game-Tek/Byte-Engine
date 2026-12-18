@@ -296,6 +296,20 @@ coordinates, and `MATERIAL_HIT_POSITION_DIFFERENCE_SOURCE` for the position,
 which the hit shader emits only for a material whose coordinates are computed
 from the position.
 
+## Parallax marches
+
+A BEMX [`parallax`](/docs/reference/assets/bemx#parallax) node is lowered into
+the material's own code, so every evaluation mode, the transparent phase, the
+impostor bake, and the closest-hit shaders run it without a pass or buffer of
+its own. `Lowering` hands the view ray to `Stage::march`, a hook of its own
+because `Stage::sample` filters base color and normals anisotropically, which
+every step would pay for.
+
+Finite differences through the march would run it three times a pixel, and
+would measure a jump wherever two neighbouring rays hit different stones. A
+`parallax` node instead moves across the pixel by the change of its `texcoord`,
+so an image at the result takes the level of detail of the flat surface.
+
 ## Time
 
 A graph's `time` node reads `time` in the `Frame` record of
@@ -505,6 +519,8 @@ before the lighting statements of the compute evaluation shaders.
   reuse `uv_derivative_x` and `_y` for it: a coordinate that tiles four times
   needs four times the change, or the sample picks too sharp a level of detail
   and shimmers.
+- **Never difference through a march.** A `parallax` node moves across the pixel
+  by its input's change. Don't lower the march again to measure it.
 - **Keep frame values out of `View`.** A value the whole frame shares, such
   as `time`, goes in `Frame`, which is written once, and not into each of the
   views.
@@ -545,7 +561,10 @@ before the lighting statements of the compute evaluation shaders.
   computed coordinate with the change that coordinate makes across a pixel,
   that only `position` and `texcoord` change it, that a coordinate set
   from a parameter changes by nothing, and that `time` reads the stage's
-  value.
+  value. They also check the view a `parallax` node hands its stage, and that
+  an image at its result changes by its input's change.
+- The visibility generator tests check, in the BESL VM, where the height march
+  ends, and that a masked `opacity` or a `displacement` that reads it fails.
 - The visibility generator tests check that the G-buffer's packings round-trip
   within their quantization, that a surface lit through the G-buffer gets the
   `Lit` the monolithic shader gives it within that quantization, and that the

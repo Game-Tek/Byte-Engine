@@ -165,6 +165,43 @@ as its frame instead of the mesh's: for coordinates from the x and z components
 of `position`, the frame is a `tangent` of 1, 0, 0, a `bitangent` of 0, 0, −1, and a
 `normal` of 0, 1, 0.
 
+## Parallax
+
+| Kind | Inputs and settings, with defaults | Produces |
+| --- | --- | --- |
+| `parallax` | `texture`: the name of a material texture parameter. `texcoord`: a `vector2`, default coordinate set 0. `scale` = 0.05, a `float`. `minsteps` = 8 and `maxsteps` = 40, whole numbers. `normal`, `tangent`, `bitangent`: `vector3`, default the `normal`, `tangent`, and `bitangent` nodes | `vector2`: the coordinate where the view ray meets the relief the texture describes |
+
+The first channel of the texture is a height: 1 lies on the surface, and 0 lies
+`scale` below it, in texture-coordinate units. Relief is only ever carved into
+the surface, never raised from it. Images that take the result as their
+`texcoord` show the relief; images that don't stay flat.
+
+The march follows Tatarchuk, "Practical Parallax Occlusion Mapping with
+Approximate Soft Shadows for Detailed Surface Rendering" (SIGGRAPH 2006
+course), without its shadows and its fade by level of detail. The default step
+counts are the range the paper uses for cobblestones and bricks. For the unit
+direction V from the surface to the viewer:
+
+| Term | Value |
+| --- | --- |
+| Facing f | V · `normal`, limited to 0.05 to 1. The lower limit is the engine's own, and bounds how far a grazing ray travels. |
+| Reach | `scale` ÷ f times V's part along the surface, turned away from the viewer: how far the coordinate moves from height 1 to height 0. |
+| Steps | `maxsteps` at f = 0, `minsteps` at f = 1, and linear between, rounded down. |
+| Hit | The first step whose height lies above the ray. The result lies where the ray crosses the line between that step's height and the previous one's. The height before the first step counts as 1. |
+| No hit | The coordinate at height 0. |
+
+The change of the result across a pixel is the change of `texcoord`, both for the
+node's own height reads and for images that sample at the result. Nodes between
+the result and an image change it as they do any coordinate.
+
+`minsteps` is at least 1, and `maxsteps` is at least `minsteps` and at most 256.
+A graph outside those limits fails to parse. `displacement` and a masked
+material's `opacity` can't read `parallax`, and neither can the `UI` and
+`Impostor` domains; a graph that does fails to bake.
+
+[Add relief to a surface](/docs/use/resources/parallax) builds a graph with this
+node.
+
 ## Surface
 
 Every graph ends in one `surface` node. An input left out takes its default.

@@ -293,6 +293,7 @@ pub(super) async fn material_evaluation_lowers_to_the_platform_shader_language()
 	for (source, parameters) in [
 		(TEXTURED_GRAPH, textured_parameters()),
 		(WORLD_MAPPED_GRAPH, textured_parameters()),
+		(RELIEF_GRAPH, textured_parameters()),
 		(BACKDROP_GRAPH, textured_parameters()),
 		(TRANSLUCENT_GRAPH, textured_parameters()),
 		(SKIN_GRAPH, textured_parameters()),
@@ -778,6 +779,7 @@ pub(super) async fn material_hit_shaders_lower_to_the_platform_shader_language()
 	for (source, parameters) in [
 		(TEXTURED_GRAPH, textured_parameters()),
 		(WORLD_MAPPED_GRAPH, textured_parameters()),
+		(RELIEF_GRAPH, textured_parameters()),
 		(BACKDROP_GRAPH, textured_parameters()),
 		(DYNAMIC_GRAPH, dynamic_parameters()),
 	] {
@@ -794,6 +796,81 @@ pub(super) async fn material_hit_shaders_lower_to_the_platform_shader_language()
 			.generate(&PlatformToolchain::new(), &settings, &mut root)
 			.await
 			.expect("generated hit program should compile for the platform shader language");
+	}
+}
+
+/// Verifies a march over a height texture ends where the reference specifies: flat relief at height one moves
+/// nothing, relief at the bottom moves the whole reach, relief at one height is met at that depth, and a step is met
+/// on the line between the two samples around it.
+#[test]
+pub(super) fn height_field_march_ends_where_the_ray_meets_the_relief() {
+	let executable = compile_with(
+		r#"
+		main: fn (scene: Scene) -> void {
+			let uv: vec2f = vec2f(0.5, 0.5);
+			let still: vec2f = vec2f(0.0, 0.0);
+			results.hit = march_height_field(scene, 0, uv, still, still, inputs.view, 0.1, 4.0, 4.0);
+		}
+		"#,
+		vec![
+			parse_besl_function(MATERIAL_TEXTURE_LEVEL_SOURCE),
+			parse_besl_function(MARCH_HEIGHT_FIELD_SOURCE),
+			Node::binding("inputs", Node::buffer(vec![Node::member("view", "vec3f")]), 0, true, false),
+			results_binding(vec![Node::member("hit", "vec2f")], 1),
+		],
+	);
+	// With the viewer at (0.6, 0, 0.8), the reach is 0.1 × 0.6 / 0.8 = 0.075 toward negative u; with the viewer along
+	// the bitangent, which points toward negative v, it runs toward positive v.
+	for (height, view, expected) in [
+		(1.0, [0.6, 0.0, 0.8], [0.5, 0.5]),
+		(0.0, [0.6, 0.0, 0.8], [0.425, 0.5]),
+		(0.0, [0.0, 0.6, 0.8], [0.5, 0.575]),
+		(0.0, [0.0, 0.0, 1.0], [0.5, 0.5]),
+		// Steps at depths 0.25 and 0.5 leave the ray 0.125 above and 0.125 below the relief.
+		(0.625, [0.6, 0.0, 0.8], [0.471875, 0.5]),
+	] {
+		let mut texture = Texture::new(1, 1).expect("A one-texel texture is valid.");
+		texture.write([0, 0], [height, 0.0, 0.0, 1.0]).expect("The texel is inside.");
+		let mut inputs = executable.buffer("inputs");
+		let mut results = executable.buffer("results");
+		inputs.write("view", Value::Vec3F(view)).expect("march view");
+		let mut descriptors = executable.bindings();
+		descriptors.bind_texture(("textures", 0), &mut texture);
+		descriptors.bind_buffer("inputs", &mut inputs);
+		descriptors.bind_buffer("results", &mut results);
+		run_at(&executable, &mut descriptors, [0, 0]);
+		let Value::Vec2F(hit) = results.read("hit").expect("march hit") else {
+			panic!("Unexpected hit type.");
+		};
+		assert!(
+			hit.iter()
+				.zip(expected)
+				.all(|(hit, expected)| (hit - expected).abs() < 0.0001),
+			"height {height} seen from {view:?}: hit {hit:?}, expected {expected:?}"
+		);
+	}
+}
+
+/// Verifies a displacement and a masked opacity that depend on a parallax march are refused, since neither stage sees
+/// the surface from the viewer.
+#[test]
+pub(super) fn passes_without_a_view_refuse_parallax() {
+	for input in ["opacity", "displacement"] {
+		let graph = graph(&format!(
+			r#"{{ nodes: [
+				{{ name: "relief", node: "parallax", texture: "base_color" }},
+				{{ name: "opacity", node: "extract", in: "relief" }},
+				{{ name: "displacement", node: "combine", in1: "relief", in2: 0.0 }},
+				{{ name: "surface", node: "surface", {input}: "{input}" }},
+			] }}"#
+		));
+		let parameters = textured_parameters();
+		let lowered = if input == "opacity" {
+			material::coverage_body(&graph, &parameters)
+		} else {
+			material::displacement_body(&graph, &parameters)
+		};
+		assert!(lowered.is_err(), "{input} lowered a parallax march");
 	}
 }
 

@@ -23,6 +23,21 @@ inside and why, read the [Alley design note](/docs/develop/core/alley).
 | Mutable resources | Each resource bound to a dispatch belongs to one lane, which alone reaches it, without waiting for any other lane. |
 | Idle workers | Between dispatches, a worker keeps checking for work for 100 µs, then sleeps until a dispatch wakes it. |
 
+## Join
+
+A join runs different jobs on the alley's workers next to work of the calling
+thread, instead of one function on every lane.
+
+| Rule | Behavior |
+| --- | --- |
+| Jobs | One to four jobs, each a different function with its own result type. Each job runs once. |
+| Workers | Job *i* runs on worker *i*. When there are more jobs than workers, worker *w* runs jobs *w*, *w* plus the worker count, and so on, in that order. |
+| Calling thread | Runs the caller's work and no job. The caller's work and its result stay on the calling thread. |
+| Results | The jobs' values in job order, and the caller's value. |
+| Sections | A join has no lanes, so its jobs meet in no section. |
+| Panic | A panic in a job or in the caller's work fails the join. Jobs that come after a failed job on the same worker don't run. |
+| Result of a failure | The join returns once every worker and the caller finished, with a worker's panic before the caller's. |
+
 ## Sections
 
 | Section | Runs its work | Waits | Returns |

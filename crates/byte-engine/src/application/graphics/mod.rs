@@ -333,120 +333,122 @@ impl GraphicsApplication {
 
 		let configuration = Configuration::new();
 		let metrics = Arc::clone(application.metrics());
-		let alley = crate::core::execution::alley::Alley::new();
+		let mut alley = crate::core::execution::alley::Alley::new();
 		// The renderer's ports take render-pass states and debug views; they subscribe before the startup parameters
 		// are queued below.
 		let render_pass_configuration = configuration.register(RENDER_PASS_CONFIGURATION);
 		let debug_view_configuration = configuration.register(DEBUG_VIEW_CONFIGURATION);
 		let debug_views = Arc::new(rendering::DebugViewCatalog::default());
 		let renderer_debug_views = Arc::clone(&debug_views);
-		// The store and the CPU services open on threads of their own while graphics creation stays on the caller.
-		let (resource_storage, services, (graphics_device, mut renderer, pipeline_compilation_servers)) =
-			std::thread::scope(|scope| {
-				let storage = scope.spawn(|| {
-					ReDBStorageBackend::new_writable(
-						resources_path.clone(),
-						Some(ResourceStorageMode::Files),
-						Some(ResourceGpuCompressionPolicy::native()),
-					)
-					// The message names the store, the cause, and the fix; startup has no caller to return it to.
-					.unwrap_or_else(|error| panic!("{error}"))
-				});
-				let services = scope.spawn(|| {
-					let action_events = world_messages.channel();
-					let mut input = input::InputCollector::new();
-					let actions = input::InputSink::new(input.add_sink(), action_events.clone())
-						.with_declarations(world_messages.factory::<Action>().listener());
-					let world = SceneRoutes::new(world_messages.clone());
-
-					let mut inspector = DefaultInspector::new(
-						application_events.clone(),
-						configuration.clone(),
-						world_messages.clone(),
-						Arc::clone(&metrics),
-					);
-					inspector.set_debug_views(Arc::clone(&debug_views));
-					// The renderer replaces a camera or a light created again under its handle, so an update is a
-					// creation.
-					let scope = &world_messages;
-					inspector.register_message(CAMERA_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::CameraUpdate>());
-					inspector.register_message(
-						POINT_LIGHT_UPDATE_MESSAGE_TYPE,
-						scope.channel::<rendering::PointLightUpdate>(),
-					);
-					inspector.register_message(CONE_LIGHT_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::ConeLightUpdate>());
-					inspector.register_message(
-						DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE,
-						scope.channel::<rendering::DirectionalLightUpdate>(),
-					);
-					inspector.register_actions(action_events);
-					let inspector = EntityHandle::from(inspector);
-					let screenshot_broker = inspector.screenshot_broker();
-					let inspector_events = inspector.event_signal();
-					let retained_streams = std::sync::Arc::clone(inspector.streams());
-					let waker = LoopWaker::default();
-					let console = crate::inspector::console::spawn(
-						inspector.clone(),
-						waker.clone(),
-						application_events.listener(),
-						parameters.scope("console"),
-					);
-					let http_inspector =
-						HttpInspectorServer::new(inspector.clone(), waker.clone(), parameters.scope("inspector"));
-
-					let window_factory = messages.factory();
-					let window_factory_listener = window_factory.listener();
-					let window_features = messages.channel().listener();
-					let window_pointers = messages.channel().listener();
-					let device_outputs = messages.channel().listener();
-					let window_cameras = messages.channel().listener();
-					let window_closes = messages.channel().listener();
-
-					let generator_factory = messages.factory();
-
-					let window_events = messages.channel();
-					Services {
-						input,
-						actions,
-						world,
-						inspector,
-						http_inspector,
-						console,
-						retained_streams,
-						screenshot_broker,
-						inspector_events,
-						waker,
-						window_factory,
-						window_factory_listener,
-						window_features,
-						window_pointers,
-						device_outputs,
-						window_cameras,
-						window_closes,
-						generator_factory,
-						window_events,
-					}
-				});
-				let graphics_device = rendering::GraphicsDevice::new(
-					render_parameters,
-					rendering::pipelines::visibility::VisibilityFeatures::from_parameters(render_parameters).traces_rays(),
-				);
-				let (renderer, servers) = rendering::renderer::Renderer::new(
-					&graphics_device,
-					&world_messages,
-					render_parameters,
-					render_pass_configuration,
-					debug_view_configuration,
-					renderer_debug_views,
-					Arc::clone(&metrics),
-					unattended.is_some(),
-				);
+		// The store and the CPU services open on the alley's workers while graphics creation stays on the caller.
+		let ((resource_storage, services), (graphics_device, mut renderer, pipeline_compilation_servers)) = alley
+			.join(
 				(
-					storage.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-					services.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-					(graphics_device, renderer, servers),
-				)
-			});
+					|| {
+						ReDBStorageBackend::new_writable(
+							resources_path.clone(),
+							Some(ResourceStorageMode::Files),
+							Some(ResourceGpuCompressionPolicy::native()),
+						)
+						// The message names the store, the cause, and the fix; startup has no caller to return it to.
+						.unwrap_or_else(|error| panic!("{error}"))
+					},
+					|| {
+						let action_events = world_messages.channel();
+						let mut input = input::InputCollector::new();
+						let actions = input::InputSink::new(input.add_sink(), action_events.clone())
+							.with_declarations(world_messages.factory::<Action>().listener());
+						let world = SceneRoutes::new(world_messages.clone());
+
+						let mut inspector = DefaultInspector::new(
+							application_events.clone(),
+							configuration.clone(),
+							world_messages.clone(),
+							Arc::clone(&metrics),
+						);
+						inspector.set_debug_views(Arc::clone(&debug_views));
+						// The renderer replaces a camera or a light created again under its handle, so an update is a
+						// creation.
+						let scope = &world_messages;
+						inspector.register_message(CAMERA_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::CameraUpdate>());
+						inspector.register_message(
+							POINT_LIGHT_UPDATE_MESSAGE_TYPE,
+							scope.channel::<rendering::PointLightUpdate>(),
+						);
+						inspector
+							.register_message(CONE_LIGHT_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::ConeLightUpdate>());
+						inspector.register_message(
+							DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE,
+							scope.channel::<rendering::DirectionalLightUpdate>(),
+						);
+						inspector.register_actions(action_events);
+						let inspector = EntityHandle::from(inspector);
+						let screenshot_broker = inspector.screenshot_broker();
+						let inspector_events = inspector.event_signal();
+						let retained_streams = std::sync::Arc::clone(inspector.streams());
+						let waker = LoopWaker::default();
+						let console = crate::inspector::console::spawn(
+							inspector.clone(),
+							waker.clone(),
+							application_events.listener(),
+							parameters.scope("console"),
+						);
+						let http_inspector =
+							HttpInspectorServer::new(inspector.clone(), waker.clone(), parameters.scope("inspector"));
+
+						let window_factory = messages.factory();
+						let window_factory_listener = window_factory.listener();
+						let window_features = messages.channel().listener();
+						let window_pointers = messages.channel().listener();
+						let device_outputs = messages.channel().listener();
+						let window_cameras = messages.channel().listener();
+						let window_closes = messages.channel().listener();
+
+						let generator_factory = messages.factory();
+
+						let window_events = messages.channel();
+						Services {
+							input,
+							actions,
+							world,
+							inspector,
+							http_inspector,
+							console,
+							retained_streams,
+							screenshot_broker,
+							inspector_events,
+							waker,
+							window_factory,
+							window_factory_listener,
+							window_features,
+							window_pointers,
+							device_outputs,
+							window_cameras,
+							window_closes,
+							generator_factory,
+							window_events,
+						}
+					},
+				),
+				|| {
+					let graphics_device = rendering::GraphicsDevice::new(
+						render_parameters,
+						rendering::pipelines::visibility::VisibilityFeatures::from_parameters(render_parameters).traces_rays(),
+					);
+					let (renderer, servers) = rendering::renderer::Renderer::new(
+						&graphics_device,
+						&world_messages,
+						render_parameters,
+						render_pass_configuration,
+						debug_view_configuration,
+						renderer_debug_views,
+						Arc::clone(&metrics),
+						unattended.is_some(),
+					);
+					(graphics_device, renderer, servers)
+				},
+			)
+			.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 
 		// Debug builds keep the store on a host thread, so the asset manager installed later bakes into it.
 		#[cfg(debug_assertions)]

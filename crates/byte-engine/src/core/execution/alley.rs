@@ -1446,6 +1446,100 @@ impl<T> TakeOnce<T> {
 #[allow(unsafe_code, reason = "One worker at a time reaches the value.")]
 unsafe impl<T: Send> Sync for TakeOnce<T> {}
 
+/// The `JoinJobs` trait lets [`Alley::join`] run several different jobs at once, next to caller-bound work.
+///
+/// Startup work is a typical use: each job opens or builds a different subsystem, and none of them shares the
+/// function or the result type of the others, so they don't fit one [`Alley::execute`] dispatch. The trait is
+/// implemented for tuples of one to four `FnOnce() -> R + Send` jobs, and the jobs' results come back as a tuple in
+/// the same order.
+///
+/// Pass a tuple to [`Alley::join`]; there is no need to implement this trait.
+pub trait JoinJobs {
+	/// The jobs' results, in job order.
+	type Output;
+
+	/// Hands `dispatch` the job count and a function that runs the job with a given index, then returns the jobs'
+	/// results with what `dispatch` returned.
+	///
+	/// # Safety
+	///
+	/// `dispatch` must call the function once for each index below the count, never twice for one index, and return
+	/// only after every call finished. Calls for different indices may run at the same time on different threads.
+	#[allow(unsafe_code, reason = "Each job runs once, on one thread, as the caller guarantees.")]
+	unsafe fn run<C>(
+		self,
+		dispatch: impl FnOnce(usize, &(dyn Fn(usize) + Sync)) -> std::thread::Result<C>,
+	) -> std::thread::Result<(Self::Output, C)>;
+}
+
+/// The `JoinSlot` struct carries one [`JoinJobs`] job to the worker that runs it, and its result back.
+struct JoinSlot<F, R> {
+	job: TakeOnce<F>,
+	result: TakeOnce<R>,
+}
+
+impl<F: FnOnce() -> R, R> JoinSlot<F, R> {
+	fn new(job: F) -> Self {
+		Self {
+			job: TakeOnce::new(Some(job)),
+			result: TakeOnce::new(None),
+		}
+	}
+
+	/// Runs the job and keeps its result.
+	///
+	/// # Safety
+	///
+	/// No other thread may reach the slot during the call.
+	#[allow(unsafe_code, reason = "One worker runs the job.")]
+	unsafe fn run(&self) {
+		// SAFETY: The caller keeps other threads away.
+		let job = unsafe { self.job.take() }.expect("Alley join failed. A job ran twice.");
+		let value = job();
+		// SAFETY: The caller keeps other threads away.
+		unsafe { self.result.put(value) };
+	}
+
+	fn into_result(self) -> R {
+		self.result
+			.into_inner()
+			.expect("Alley join failed. A worker finished without running its job.")
+	}
+}
+
+/// Implements [`JoinJobs`] for a tuple of jobs. Job `$index` lives in slot `$index`, and the dispatch's function runs
+/// the slot its index names.
+macro_rules! join_jobs {
+	($count:literal; $(($job:ident, $result:ident, $index:tt)),+) => {
+		impl<$($job, $result),+> JoinJobs for ($($job,)+)
+		where
+			$($job: FnOnce() -> $result + Send, $result: Send,)+
+		{
+			type Output = ($($result,)+);
+
+			#[allow(unsafe_code, reason = "Each job runs once, on one thread, as the caller guarantees.")]
+			unsafe fn run<C>(
+				self,
+				dispatch: impl FnOnce(usize, &(dyn Fn(usize) + Sync)) -> std::thread::Result<C>,
+			) -> std::thread::Result<(Self::Output, C)> {
+				let slots = ($(JoinSlot::new(self.$index),)+);
+				let job = |index: usize| match index {
+					// SAFETY: The dispatch runs each index once, so only this thread reaches the slot.
+					$($index => unsafe { slots.$index.run() },)+
+					_ => unreachable!("Alley join failed. The dispatch ran job {index}, but there are only {} jobs.", $count),
+				};
+				let caller = dispatch($count, &job)?;
+				Ok((($(slots.$index.into_result(),)+), caller))
+			}
+		}
+	};
+}
+
+join_jobs!(1; (A, RA, 0));
+join_jobs!(2; (A, RA, 0), (B, RB, 1));
+join_jobs!(3; (A, RA, 0), (B, RB, 1), (D, RD, 2));
+join_jobs!(4; (A, RA, 0), (B, RB, 1), (D, RD, 2), (E, RE, 3));
+
 impl Alley {
 	/// Creates an alley with one lane for each available hardware thread.
 	///
@@ -1484,34 +1578,35 @@ impl Alley {
 		self.sections.alley()
 	}
 
-	/// Runs worker work alongside work confined to the calling thread, then returns both results.
+	/// Runs a tuple of different jobs on the workers alongside work confined to the calling thread, then returns the
+	/// jobs' results, in job order, and the caller's.
 	///
-	/// Neither caller work nor its result needs to be `Send`. Both jobs finish before a captured panic
-	/// is returned, so their borrowed inputs remain valid. The alley can then run another [`Self::join`]
-	/// or a collective [`Self::execute`] dispatch.
-	#[allow(unsafe_code, reason = "The one worker of the dispatch takes the job and puts its result.")]
-	pub fn join<R: Send, C>(
-		&mut self,
-		worker: impl FnOnce() -> R + Send,
-		caller: impl FnOnce() -> C,
-	) -> std::thread::Result<(R, C)> {
-		let job = TakeOnce::new(Some(worker));
-		let result = TakeOnce::new(None);
-		let caller = self.pool.run(
-			0..1,
-			&|_| {
-				// SAFETY: Only the first worker runs this job, once.
-				let worker = unsafe { job.take() }.expect("Alley join failed. The worker job ran twice.");
-				let value = worker();
-				// SAFETY: Only this worker reaches the result while it runs, and the caller reads it once it finished.
-				unsafe { result.put(value) };
-			},
-			caller,
-		)?;
-		let worker = result
-			.into_inner()
-			.expect("Alley join failed. The worker finished without a result.");
-		Ok((worker, caller))
+	/// Use it for work that doesn't share one function, such as startup that opens storage on one worker and builds
+	/// services on another while the caller creates a thread-bound graphics device. Job `i` runs on worker `i`; when
+	/// there are more jobs than workers, a worker runs every job whose index it reaches by stepping the worker count.
+	/// Neither caller work nor its result needs to be `Send`. Every job and the caller finish before a captured panic
+	/// is returned, so their borrowed inputs remain valid. The alley can then run another [`Self::join`] or a
+	/// collective [`Self::execute`] dispatch.
+	///
+	/// ```ignore
+	/// let ((storage, services), device) = alley.join((open_storage, build_services), create_device)?;
+	/// ```
+	#[allow(unsafe_code, reason = "The pool runs every job once and waits for all of them.")]
+	pub fn join<J: JoinJobs, C>(&mut self, jobs: J, caller: impl FnOnce() -> C) -> std::thread::Result<(J::Output, C)> {
+		let pool = &mut self.pool;
+		let workers = pool.parallelism();
+		// SAFETY: Worker `w` runs jobs `w`, `w + workers`, and so on, so each index below the count runs once on one
+		// worker, and the pool returns only after every worker finished.
+		unsafe {
+			jobs.run(|count, job| {
+				let stride = |worker: usize| {
+					for index in (worker..count).step_by(workers) {
+						job(index);
+					}
+				};
+				pool.run(0..count.min(workers), &stride, caller)
+			})
+		}
 	}
 
 	/// Executes `f` once on every lane and returns after all lanes finish.

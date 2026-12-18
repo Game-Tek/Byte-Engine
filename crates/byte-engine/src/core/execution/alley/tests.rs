@@ -42,14 +42,14 @@ fn join_overlaps_borrowed_work_and_keeps_caller_state_on_its_thread() {
 	let (started, waiting) = std::sync::mpsc::channel();
 	let (release, released) = std::sync::mpsc::channel();
 	let value_ref = &mut value;
-	let (worker_thread, returned) = alley
+	let ((worker_thread,), returned) = alley
 		.join(
-			move || {
+			(move || {
 				started.send(()).unwrap();
 				released.recv_timeout(Duration::from_secs(5)).unwrap();
 				*value_ref *= 2;
 				std::thread::current().id()
-			},
+			},),
 			|| {
 				waiting.recv_timeout(Duration::from_secs(5)).unwrap();
 				assert_eq!(std::thread::current().id(), caller_thread);
@@ -61,7 +61,7 @@ fn join_overlaps_borrowed_work_and_keeps_caller_state_on_its_thread() {
 	assert_ne!(worker_thread, caller_thread);
 	assert_eq!(value, 6);
 	assert_eq!(returned, NotSend::new(7));
-	assert_eq!(alley.join(std::thread::current, || ()).unwrap().0.id(), worker_thread);
+	assert_eq!(alley.join((std::thread::current,), || ()).unwrap().0.0.id(), worker_thread);
 	assert_eq!(unwrap_dispatch(alley.execute(|lane| lane.idx())), [0]);
 }
 
@@ -72,11 +72,11 @@ fn join_waits_for_borrowed_worker_after_caller_panics() {
 	let (release, released) = std::sync::mpsc::channel();
 	let finished_ref = &mut finished;
 	let result = alley.join(
-		move || {
+		(move || {
 			released.recv_timeout(Duration::from_secs(5)).unwrap();
 			sleep(Duration::from_millis(10));
 			*finished_ref = true;
-		},
+		},),
 		|| {
 			release.send(()).unwrap();
 			panic!("caller failed");
@@ -84,7 +84,60 @@ fn join_waits_for_borrowed_worker_after_caller_panics() {
 	);
 	assert!(result.is_err());
 	assert!(finished);
-	assert_eq!(alley.join(|| 2, || 3).unwrap(), (2, 3));
+	assert_eq!(alley.join((|| 2,), || 3).unwrap(), ((2,), 3));
+}
+
+#[test]
+fn join_runs_different_jobs_on_separate_workers_and_returns_them_in_order() {
+	let mut alley = Alley::with_parallelism(2);
+	let caller_thread = std::thread::current().id();
+	// Each job waits for the other, so the join finishes only if they run at the same time.
+	let (first_started, first_waiting) = std::sync::mpsc::channel();
+	let (second_started, second_waiting) = std::sync::mpsc::channel();
+	let ((text, (number, second_thread)), local) = alley
+		.join(
+			(
+				move || {
+					first_started.send(()).unwrap();
+					second_waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+					String::from("storage")
+				},
+				move || {
+					second_started.send(()).unwrap();
+					first_waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+					(4_u32, std::thread::current().id())
+				},
+			),
+			|| NotSend::new(5),
+		)
+		.unwrap();
+	assert_eq!(text, "storage");
+	assert_eq!(number, 4);
+	assert_ne!(second_thread, caller_thread);
+	assert_eq!(local, NotSend::new(5));
+}
+
+#[test]
+fn join_runs_every_job_when_there_are_more_jobs_than_workers() {
+	let mut alley = Alley::with_parallelism(1);
+	let mut first = 0;
+	let first_ref = &mut first;
+	let result = alley
+		.join(
+			(
+				move || {
+					*first_ref = 1;
+					10
+				},
+				|| 20,
+				|| 30,
+				|| 40,
+			),
+			|| (),
+		)
+		.unwrap();
+	assert_eq!(result, ((10, 20, 30, 40), ()));
+	assert_eq!(first, 1);
 }
 
 #[test]

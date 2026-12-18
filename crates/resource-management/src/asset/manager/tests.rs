@@ -665,6 +665,15 @@ impl AssetHandler for ScriptedAssetHandler {
 		id == "script"
 	}
 
+	/// The file's own bake stores each fragment named `held…`.
+	fn producer(&self, id: ResourceId<'_>) -> Option<String> {
+		let fragment = id.get_fragment()?;
+		fragment
+			.as_ref()
+			.starts_with("held")
+			.then(|| id.get_base().as_ref().to_string())
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		*self.invocations.lock().entry(id.to_string()).or_default() += 1;
 
@@ -823,6 +832,21 @@ async fn a_resource_a_running_bake_stored_waits_for_that_bake() {
 
 	assert!(part.is_ok(), "{part:?}");
 	assert_eq!(scripted.bakes("container.script#part"), 0, "the part is the container's to store");
+}
+
+#[r#async::test]
+async fn a_new_resource_bakes_through_the_producer_its_handler_names() {
+	let scripted = Scripted::new();
+	scripted.sources().add_file("container.script", b"at - out held");
+
+	scripted.manager.bake_if_stale("container.script#held").await.unwrap();
+	assert_eq!(scripted.bakes("container.script"), 1);
+	assert_eq!(scripted.bakes("container.script#held"), 0, "the container stored it");
+
+	// The container stores no such resource, so its own ID bakes it.
+	scripted.manager.bake_if_stale("container.script#held-other").await.unwrap();
+	assert_eq!(scripted.bakes("container.script"), 1);
+	assert_eq!(scripted.bakes("container.script#held-other"), 1);
 }
 
 #[r#async::test]

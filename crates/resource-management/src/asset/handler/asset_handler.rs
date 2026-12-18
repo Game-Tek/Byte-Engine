@@ -19,6 +19,15 @@ pub trait AssetHandler {
 		0
 	}
 
+	/// Names the ID whose bake stores `id`, for a resource that is cheaper to store along with others than to bake
+	/// alone, such as one of the many meshes of a USD layer.
+	///
+	/// The asset manager asks when the store has no provenance for `id`. It bakes the named ID instead, and runs
+	/// [`Self::bake`] for `id` only when that didn't store it. The default bakes every ID by itself.
+	fn producer(&self, _id: ResourceId<'_>) -> Option<String> {
+		None
+	}
+
 	/// Bakes the source `url` names and stores every resource it produces through `context`, which must include one
 	/// under `url`.
 	fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> impl Future<Output = Result<(), LoadErrors>>;
@@ -34,6 +43,8 @@ pub trait DynAssetHandler: Send + Sync {
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool;
 
 	fn identity(&self) -> u64;
+
+	fn producer(&self, id: ResourceId<'_>) -> Option<String>;
 
 	/// Returns the name of the setting that holds [`Self::identity`], which names the handler's type.
 	fn setting_name(&self) -> String;
@@ -56,6 +67,10 @@ impl<T: AssetHandler + Send + Sync + 'static> DynAssetHandler for T {
 
 	fn identity(&self) -> u64 {
 		AssetHandler::identity(self)
+	}
+
+	fn producer(&self, id: ResourceId<'_>) -> Option<String> {
+		AssetHandler::producer(self, id)
 	}
 
 	fn setting_name(&self) -> String {
@@ -258,6 +273,7 @@ impl asset::StorageBackend for TrackingStorageBackend<'_> {
 /// read is recorded as an input of the resource.
 ///
 /// [`BakeContext::with_source_thread`] hands one to the work it runs. Read with [`Self::read`].
+#[derive(Clone)]
 pub struct SourceReader {
 	requests: flume::Sender<SourceRequest>,
 }

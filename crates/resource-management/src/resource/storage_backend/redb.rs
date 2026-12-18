@@ -195,8 +195,7 @@ impl ReDBStorageBackend {
 		let writable_db = redb::Database::create(base_path.join(RESOURCES_DATABASE_FILE))
 			.map_err(|error| store_open_error(&base_path, "open 'resources.db'", error))?;
 
-		let write = writable_db
-			.begin_write()
+		let write = begin_durable_write(&writable_db)
 			.map_err(|error| store_open_error(&base_path, "start a write to 'resources.db'", error))?;
 		let opened_empty = write
 			.open_table(RESOURCES_TABLE)
@@ -204,6 +203,7 @@ impl ReDBStorageBackend {
 		let _ = write.open_table(RESOURCE_CLASS_INDEX_TABLE);
 		let _ = write.open_table(RESOURCE_PROPERTY_INDEX_TABLE);
 		let _ = write.open_table(PACKED_RESOURCE_OFFSETS_TABLE);
+		let _ = write.open_table(RESOURCE_OUTPUTS_TABLE);
 		for table in RECORD_TABLES {
 			let _ = write.open_table(table);
 		}
@@ -625,7 +625,18 @@ impl ReDBStorageBackend {
 	///
 	/// Next, pass a record to [`stale_sources`](crate::asset::manager::stale_sources) to find the sources that changed.
 	pub fn provenances(&self) -> Result<Vec<(String, Provenance)>, String> {
-		self.records(RESOURCE_PROVENANCE_TABLE, "provenance", crate::from_slice)
+		let mut provenances: Vec<(String, Provenance)> =
+			self.records(RESOURCE_PROVENANCE_TABLE, "provenance", crate::from_slice)?;
+		if !provenances.is_empty() {
+			let read = self.begin_read().map_err(|error| provenance_error("read", &error))?;
+			let outputs = read
+				.open_table(RESOURCE_OUTPUTS_TABLE)
+				.map_err(|error| provenance_error("read", &error))?;
+			for (id, provenance) in &mut provenances {
+				provenance.outputs = read_outputs(&outputs, ResourceId::from(id.as_str()))?;
+			}
+		}
+		Ok(provenances)
 	}
 
 	/// Decodes every value of a per-resource record table. A missing table has none.
@@ -669,24 +680,26 @@ impl ReDBStorageBackend {
 		let packed_allocator = self.packed_allocator.as_ref();
 		let mut allocator_state = packed_allocator.map(|allocator| allocator.lock_state());
 		let mut write = match &self.db {
-			RedbDatabase::Writable(db) => db
-				.begin_write()
-				.map_err(|_| "Failed to begin delete transaction".to_string())?,
+			RedbDatabase::Writable(db) => {
+				begin_durable_write(db).map_err(|_| "Failed to begin delete transaction".to_string())?
+			}
 			RedbDatabase::ReadOnly(_) => {
 				return Err("Cannot delete from a read-only resources database".to_string());
 			}
 		};
 		{
-			let mut provenance = write
-				.open_table(RESOURCE_PROVENANCE_TABLE)
-				.map_err(|error| provenance_error("read", &error))?;
+			let mut provenance = ProvenanceTables::open(&write)?;
 			let mut delete = false;
-			update_provenance_in(&mut provenance, id.as_ref(), &mut |record| {
+			provenance.update(id.as_ref(), &mut |record| {
 				delete = decide(record);
+				// The record itself is deleted with the resource below; its outputs are kept apart from it.
+				if delete {
+					record.outputs.clear();
+				}
 				true
 			})?;
+			drop(provenance);
 			if !delete {
-				drop(provenance);
 				// A kept record is made durable with the resources of the same bake by `persist`.
 				write
 					.set_durability(redb::Durability::None)
@@ -752,9 +765,9 @@ impl ReDBStorageBackend {
 		let packed_allocator = self.packed_allocator.as_ref();
 		let mut allocator_state = packed_allocator.map(|allocator| allocator.lock_state());
 		let write = match &self.db {
-			RedbDatabase::Writable(db) => db
-				.begin_write()
-				.map_err(|error| resource_clear_error("begin the resource clear transaction", error))?,
+			RedbDatabase::Writable(db) => {
+				begin_durable_write(db).map_err(|error| resource_clear_error("begin the resource clear transaction", error))?
+			}
 			RedbDatabase::ReadOnly(_) => {
 				return Err(
 					"Cannot clear a read-only resources database. The most likely cause is that the backend was opened with `ReDBStorageBackend::open_read_only`."
@@ -818,6 +831,11 @@ impl ReDBStorageBackend {
 			packed_offsets
 				.retain(|_, _| false)
 				.map_err(|error| resource_clear_error("clear the packed resource offsets", error))?;
+			write
+				.open_table(RESOURCE_OUTPUTS_TABLE)
+				.map_err(|error| resource_clear_error("open the resource outputs", error))?
+				.retain(|_, _| false)
+				.map_err(|error| resource_clear_error("clear the resource outputs", error))?;
 			for table in RECORD_TABLES {
 				use redb::TableHandle as _;
 
@@ -998,7 +1016,12 @@ impl ReadStorageBackend for ReDBStorageBackend {
 			return Ok(None);
 		};
 
-		decode_provenance(record.value()).map(|(_, provenance)| Some(provenance))
+		let (_, mut provenance) = decode_provenance(record.value())?;
+		let outputs = read
+			.open_table(RESOURCE_OUTPUTS_TABLE)
+			.map_err(|error| provenance_error("read", &error))?;
+		provenance.outputs = read_outputs(&outputs, ResourceId::from(id.as_ref()))?;
+		Ok(Some(provenance))
 	}
 
 	#[cfg(debug_assertions)]
@@ -1122,11 +1145,9 @@ impl WriteStorageBackend for ReDBStorageBackend {
 			.set_durability(redb::Durability::None)
 			.map_err(|error| provenance_error("write", &error))?;
 		{
-			let mut table = write
-				.open_table(RESOURCE_PROVENANCE_TABLE)
-				.map_err(|error| provenance_error("write", &error))?;
-			if !update_provenance_in(&mut table, id.as_ref(), update)? {
-				drop(table);
+			let mut tables = ProvenanceTables::open(&write)?;
+			if !tables.update(id.as_ref(), update)? {
+				drop(tables);
 				return write.abort().map_err(|error| provenance_error("write", &error));
 			}
 		}
@@ -1177,7 +1198,7 @@ impl WriteStorageBackend for ReDBStorageBackend {
 			return Ok(());
 		};
 		self.sync_payloads().await?;
-		let write = db.begin_write().map_err(|error| {
+		let write = begin_durable_write(db).map_err(|error| {
 			format!("Failed to persist baked resources. The resource database could not begin a write. Error: {error}")
 		})?;
 		write.commit().map_err(|error| {
@@ -1288,11 +1309,8 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 
 			// In the same write as the resource, so a query never finds it before the records that tie it to its producer.
 			if let Some(producer) = &producer {
-				let mut provenance_table = write.open_table(RESOURCE_PROVENANCE_TABLE).map_err(|_| ())?;
-				update_provenance_in(&mut provenance_table, resource.id(), &mut |record| record.add_producer(producer))
-					.and_then(|_| {
-						update_provenance_in(&mut provenance_table, producer, &mut |record| record.add_output(resource.id()))
-					})
+				ProvenanceTables::open(&write)
+					.and_then(|mut tables| tables.tie(resource.id(), producer))
 					.map_err(|error| log::warn!("{error}"))?;
 			}
 
@@ -1674,32 +1692,136 @@ fn store_open_error(base_path: &Path, action: &'static str, error: impl Into<red
 	}
 }
 
-/// Applies `update` to the record of `id` in `table`, starting from an empty one, and removes a record it leaves
-/// empty. Returns whether `update` changed the record; an unchanged one isn't written. Inside one write transaction,
-/// so no other write lands between the read and the write back.
-fn update_provenance_in(
-	table: &mut redb::Table<[u8; 16], &[u8]>,
-	id: &str,
-	update: &mut dyn FnMut(&mut Provenance) -> bool,
-) -> Result<bool, String> {
-	let key = ResourceId::from(id);
-	let (stored_id, mut record) = match table.get(&key).map_err(|error| provenance_error("read", &error))? {
-		Some(stored) => decode_provenance(stored.value())?,
-		None => (id.to_owned(), Provenance::default()),
-	};
-	if !update(&mut record) {
-		return Ok(false);
+/// Begins a write whose commit reaches the disk.
+///
+/// The commit also saves which pages of the file are in use. A store whose program stopped without closing it then
+/// opens at once; without that record, opening it reads and checks every page, which takes minutes for a large store.
+fn begin_durable_write(db: &redb::Database) -> Result<redb::WriteTransaction, redb::TransactionError> {
+	let mut write = db.begin_write()?;
+	write.set_quick_repair(true);
+	Ok(write)
+}
+
+/// The `ProvenanceTables` struct keeps the two tables that hold provenance in step within one write: the records, and the
+/// outputs of each bake.
+struct ProvenanceTables<'a> {
+	records: redb::Table<'a, [u8; 16], &'static [u8]>,
+	outputs: redb::Table<'a, [u8; 32], &'static str>,
+}
+
+impl<'a> ProvenanceTables<'a> {
+	fn open(write: &'a redb::WriteTransaction) -> Result<Self, String> {
+		Ok(Self {
+			records: write
+				.open_table(RESOURCE_PROVENANCE_TABLE)
+				.map_err(|error| provenance_error("open", &error))?,
+			outputs: write
+				.open_table(RESOURCE_OUTPUTS_TABLE)
+				.map_err(|error| provenance_error("open", &error))?,
+		})
 	}
-	if record.is_empty() {
-		table.remove(&key).map_err(|error| provenance_error("write", &error))?;
-	} else {
+
+	/// Changes the provenance record of `id` with `update`, starting from an empty record when it has none. Returns
+	/// whether `update` reported a change; an unchanged record isn't written, and one left empty is removed.
+	fn update(&mut self, id: &str, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<bool, String> {
+		let key = ResourceId::from(id);
+		let (stored_id, mut record) = self.record(id)?;
+		record.outputs = read_outputs(&self.outputs, key)?;
+		let previous = record.outputs.clone();
+		if !update(&mut record) {
+			return Ok(false);
+		}
+		if record.outputs != previous {
+			self.outputs
+				.retain_in(outputs_of(key), |_, output| {
+					record.outputs.binary_search_by(|kept| kept.as_str().cmp(output)).is_ok()
+				})
+				.map_err(|error| provenance_error("write", &error))?;
+			for output in &record.outputs {
+				self.outputs
+					.insert(output_key(key, output), output.as_str())
+					.map_err(|error| provenance_error("write", &error))?;
+			}
+		}
+		// The outputs keep the record alive although they're stored apart from it, because it names the ID they belong to.
+		if record.is_empty() {
+			self.records.remove(&key).map_err(|error| provenance_error("write", &error))?;
+		} else {
+			self.write(&stored_id, record)?;
+		}
+		Ok(true)
+	}
+
+	/// Ties the resource `output` to the bake of `producer` that stored it, in the records of both.
+	fn tie(&mut self, output: &str, producer: &str) -> Result<(), String> {
+		let (stored_id, mut record) = self.record(output)?;
+		if record.add_producer(producer) {
+			self.write(&stored_id, record)?;
+		}
+		// A bake that stores its first resource may have no record yet.
+		let key = ResourceId::from(producer);
+		let known = self
+			.records
+			.get(&key)
+			.map_err(|error| provenance_error("read", &error))?
+			.is_some();
+		if !known {
+			self.write(producer, Provenance::default())?;
+		}
+		self.outputs
+			.insert(output_key(key, output), output)
+			.map(drop)
+			.map_err(|error| provenance_error("write", &error))
+	}
+
+	/// Returns the stored record of `id` without its outputs, or an empty one, with the ID it was stored for.
+	fn record(&self, id: &str) -> Result<(String, Provenance), String> {
+		match self
+			.records
+			.get(&ResourceId::from(id))
+			.map_err(|error| provenance_error("read", &error))?
+		{
+			Some(stored) => decode_provenance(stored.value()),
+			None => Ok((id.to_owned(), Provenance::default())),
+		}
+	}
+
+	fn write(&mut self, id: &str, record: Provenance) -> Result<(), String> {
 		// The ID is kept with the record because a bake that didn't finish has no resource record to name it.
-		let serialized = crate::to_vec(&(stored_id, record)).map_err(|error| provenance_error("write", &error))?;
-		table
-			.insert(&key, serialized.as_slice())
-			.map_err(|error| provenance_error("write", &error))?;
+		let serialized = crate::to_vec(&(id.to_owned(), record)).map_err(|error| provenance_error("write", &error))?;
+		self.records
+			.insert(&ResourceId::from(id), serialized.as_slice())
+			.map(drop)
+			.map_err(|error| provenance_error("write", &error))
 	}
-	Ok(true)
+}
+
+/// Returns the key of the row that names `output` as a resource the bake `producer` stored.
+fn output_key(producer: ResourceId, output: &str) -> [u8; 32] {
+	let mut key = [0; 32];
+	key[..16].copy_from_slice(&producer.0);
+	key[16..].copy_from_slice(&ResourceId::from(output).0);
+	key
+}
+
+/// Returns the keys of every row of the bake `producer`.
+fn outputs_of(producer: ResourceId) -> std::ops::RangeInclusive<[u8; 32]> {
+	let (mut first, mut last) = ([0; 32], [u8::MAX; 32]);
+	first[..16].copy_from_slice(&producer.0);
+	last[..16].copy_from_slice(&producer.0);
+	first..=last
+}
+
+/// Returns the IDs of the resources the bake `producer` stored, sorted.
+fn read_outputs(table: &impl redb::ReadableTable<[u8; 32], &'static str>, producer: ResourceId) -> Result<Vec<String>, String> {
+	let mut outputs = table
+		.range(outputs_of(producer))
+		.map_err(|error| provenance_error("read", &error))?
+		.map(|row| row.map(|(_, output)| output.value().to_owned()))
+		.collect::<Result<Vec<_>, _>>()
+		.map_err(|error| provenance_error("read", &error))?;
+	outputs.sort_unstable();
+	Ok(outputs)
 }
 
 /// Decodes a stored provenance record into the ID it was written for and the record.
@@ -1931,6 +2053,11 @@ const RECORD_TABLES: [redb::TableDefinition<[u8; 16], &[u8]>; 3] =
 	[RESOURCE_PROVENANCE_TABLE, RESOURCE_TRACES_TABLE, RESOURCE_REFERENCES_TABLE];
 #[cfg(not(debug_assertions))]
 const RECORD_TABLES: [redb::TableDefinition<[u8; 16], &[u8]>; 1] = [RESOURCE_PROVENANCE_TABLE];
+
+/// The other resources each ID's bake stored, one row for each: the UID of the bake, then the UID of the resource, and
+/// the resource's ID. A row for each, instead of one list in the record, keeps the cost of storing a resource the same
+/// however many its bake stored before.
+const RESOURCE_OUTPUTS_TABLE: redb::TableDefinition<[u8; 32], &str> = redb::TableDefinition::new("resource-outputs");
 
 const RESOURCE_MANAGEMENT_CODE_HASH: &str = env!("RESOURCE_MANAGEMENT_CODE_HASH");
 const RESOURCE_MANAGEMENT_SIGNATURE_FILE: &str = ".resource-management-version";

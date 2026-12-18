@@ -5,7 +5,9 @@ use super::UsdAssetHandler;
 use crate::{
 	asset::{self, handler::implementations::shaders::bema::tests::MinimalTestShaderGenerator, manager::AssetManager},
 	r#async, resource,
-	resource::{reader::read_target::ReadTargetsMut, resource_manager::ResourceManager},
+	resource::{
+		reader::read_target::ReadTargetsMut, resource_manager::ResourceManager, storage_backend::ReadStorageBackend as _,
+	},
 	resources::geometry::{
 		level::{Level, Token},
 		mesh::Mesh,
@@ -257,10 +259,37 @@ async fn a_referenced_mesh_bakes_once_in_engine_units_and_its_faces_share_vertic
 			.all(|axis| (axis - 2.54).abs() < 1e-4)
 	);
 	assert_eq!(mesh.materials.len(), 1);
-	assert_eq!(
-		mesh.materials[0].id().as_str(),
-		"props/crate.usda#materials/display_color_ff0000.variant"
-	);
+	assert_eq!(mesh.materials[0].id().as_str(), "ff0000.display_color#material.variant");
+}
+
+/// A layer with two good meshes and one whose face names a vertex it doesn't have.
+const MIXED: &str = r#"#usda 1.0
+( upAxis = "Y" metersPerUnit = 1 )
+def Mesh "first" { point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] }
+def Mesh "broken" { point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 9] }
+def Mesh "second" { point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] }
+"#;
+
+#[r#async::test]
+async fn requesting_one_mesh_of_a_layer_stores_every_mesh_in_it_that_bakes() {
+	let manager = asset_manager(&[("mixed.usda", MIXED)]);
+	manager
+		.bake("mixed.usda#mesh/first")
+		.await
+		.expect("a broken mesh beside it shouldn't fail the requested one");
+
+	let stored = async |id| manager.memory_storage().read(crate::ResourceId::new(id)).await.is_some();
+	assert!(stored("mixed.usda#mesh/first").await);
+	assert!(stored("mixed.usda#mesh/second").await);
+	assert!(!stored("mixed.usda#mesh/broken").await);
+}
+
+#[r#async::test]
+async fn requesting_a_mesh_that_does_not_bake_fails() {
+	let manager = asset_manager(&[("mixed.usda", MIXED)]);
+	assert!(manager.bake("mixed.usda#mesh/broken").await.is_err());
+	assert!(manager.bake("mixed.usda#mesh/absent").await.is_err());
+	assert!(manager.bake("mixed.usda#mesh/second").await.is_ok());
 }
 
 #[r#async::test]
@@ -379,6 +408,28 @@ async fn prototypes_under_an_instancer_show_only_as_copies_and_nest() {
 		positions,
 		[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 10.0], [2.0, 0.0, 10.0]]
 	);
+}
+
+#[r#async::test]
+async fn instances_that_compose_in_different_parts_of_the_stage_each_place_their_meshes() {
+	// More prims than a stage composes at once in tests, so the bake goes on inside of the instances.
+	let instances: String = (1..=4)
+		.map(|x| {
+			format!(
+				r#"def Xform "tree_{x}" (instanceable = true references = </world/hidden/plant>)
+    {{
+        double3 xformOp:translate = ({x}, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }}
+    "#
+			)
+		})
+		.collect();
+	let expected: Vec<_> = (1..=4)
+		.flat_map(|x| [("leaf", f64::from(x)), ("stem", f64::from(x + 1))])
+		.map(|(name, x)| (name.to_string(), [x, 0.0, 0.0]))
+		.collect();
+	assert_eq!(bake_scattered(&instances).await, expected);
 }
 
 #[r#async::test]

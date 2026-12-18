@@ -133,7 +133,9 @@ pub struct Provenance {
 	/// when its latest bake didn't finish.
 	pub(crate) inputs: Option<Vec<BakeInput>>,
 	/// The IDs of the other resources the ID's latest bake stored, sorted. Each is added as it's stored, so a bake that
-	/// didn't finish still lists what it stored.
+	/// didn't finish still lists what it stored. The resource store keeps each one apart from the record, so storing
+	/// one of thousands doesn't write the others again.
+	#[rkyv(with = rkyv::with::Skip)]
 	pub(crate) outputs: Vec<String>,
 	/// The IDs whose bakes store this resource as one of their outputs, sorted.
 	pub(crate) producers: Vec<String>,

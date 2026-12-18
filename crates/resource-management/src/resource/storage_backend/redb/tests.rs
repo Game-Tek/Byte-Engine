@@ -252,6 +252,49 @@ async fn a_resource_stored_with_a_producer_is_tied_to_it_in_both_records() {
 	}
 }
 
+#[crate::r#async::test]
+async fn a_bakes_outputs_are_listed_apart_from_other_bakes_and_shrink_with_its_record() {
+	let backend = backend_with_mode(ResourceStorageMode::Files);
+	for (producer, id) in [
+		("b.fbx", "b.fbx#two"),
+		("a.fbx", "a.fbx#only"),
+		("b.fbx", "b.fbx#one"),
+		("b.fbx", "b.fbx#three"),
+	] {
+		let model = MockMaterialModel {
+			group: "opaque".into(),
+			tag: "variant".into(),
+		};
+		let mut resource = ProcessedAsset::new(crate::ResourceId::new(id), model);
+		resource.set_producer(producer);
+		backend.store(resource, b"variant").await.unwrap();
+	}
+	let outputs = |id| {
+		backend
+			.read_provenance(crate::ResourceId::new(id))
+			.unwrap()
+			.unwrap()
+			.outputs()
+			.to_vec()
+	};
+	assert_eq!(outputs("b.fbx"), ["b.fbx#one", "b.fbx#three", "b.fbx#two"]);
+
+	backend
+		.update_provenance(crate::ResourceId::new("b.fbx"), &mut |record| {
+			record.outputs.retain(|output| output != "b.fbx#two");
+			true
+		})
+		.unwrap();
+	assert_eq!(outputs("b.fbx"), ["b.fbx#one", "b.fbx#three"]);
+	assert_eq!(outputs("a.fbx"), ["a.fbx#only"]);
+
+	let listed = backend.provenances().unwrap();
+	let (_, listed) = listed.iter().find(|(id, _)| id == "b.fbx").unwrap();
+	assert_eq!(listed.outputs(), ["b.fbx#one", "b.fbx#three"]);
+
+	std::fs::remove_dir_all(&backend.base_path).unwrap();
+}
+
 #[test]
 fn direct_texture_selection_excludes_environment_images() {
 	use crate::{
@@ -960,6 +1003,29 @@ async fn references_are_stored_with_the_resource_and_removed_with_it() {
 
 	backend.clear().await.unwrap();
 	assert!(backend.references().unwrap().is_empty());
+}
+
+// Windows locks the open database against other readers, so its file can't be copied there.
+#[cfg(not(windows))]
+#[crate::r#async::test]
+async fn a_store_its_program_never_closed_opens_without_checking_every_page() {
+	let backend = backend();
+	store_mock(&backend, "materials/kept", material("opaque", "kept")).await;
+	backend.persist().await.unwrap();
+	// Stored after the last durable commit, as a program that stops in the middle of a bake leaves it.
+	store_mock(&backend, "materials/unsaved", material("opaque", "unsaved")).await;
+
+	// The copy is the store as the disk holds it while its program still has it open.
+	let copy = unique_temp_dir("byte-engine-redb-tests").join("resources.db");
+	std::fs::copy(backend.base_path.join("resources.db"), &copy).unwrap();
+	let opened = redb::Builder::new()
+		.set_repair_callback(|_| panic!("opening the store checked every page"))
+		.create(&copy)
+		.unwrap();
+
+	use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
+	let resources = opened.begin_read().unwrap().open_table(super::RESOURCES_TABLE).unwrap();
+	assert_eq!(resources.len().unwrap(), 1, "only what was made durable is there");
 }
 
 #[crate::r#async::test]

@@ -26,7 +26,8 @@ referenced asset draws one mesh resource. To bake and spawn a stage, follow
 | `<stage>#cells/<step>/<column>/<row>` | `Level` | The placed meshes of one [cell](#cells). |
 | `<stage>#proxies/<step>/<column>/<row>` | `Mesh` | The proxy of one [cell](#cells). |
 | `<layer>#mesh<path>` | `Mesh` | The [geometry](#geometry) of the mesh spec at `<path>` in the layer `<layer>`, as in `props/crate.usd#mesh/world/crate`. `<path>` is the spec's absolute path, variant selections included, such as `/world/crate{lod=full}geo`. |
-| `<layer>#materials/display_color_<rrggbb>.variant` | `Variant` | A [display color material](#materials) whose base color is the hexadecimal `<rrggbb>`. |
+| `<layer>#meshes` | `Level` | No entities. Its bake reads the layer `<layer>` once and stores the mesh of every spec in it that has `points` and faces, so it's the [producer](/docs/reference/resource-management#bakes-and-provenance) of those meshes. |
+| `<rrggbb>.display_color#material.variant` | `Variant` | The [display color material](#materials) whose base color is the hexadecimal `<rrggbb>`, in lowercase. No file backs it. |
 
 Every ID is a resource ID: a layer that a stage reaches is named by its asset
 path, resolved against the directory of the layer that names it, as
@@ -155,14 +156,16 @@ opinions of other layers:
 | --- | --- |
 | `points` | Vertex positions, converted by `C_mesh`. |
 | `faceVertexCounts` | Faces. A face of fewer than three vertices is skipped. A face of more is split into a fan of triangles from its first vertex, which is exact for convex faces. |
-| `faceVertexIndices` | Each face's vertices, in order. An index outside `points` fails the bake. |
+| `faceVertexIndices` | Each face's vertices, in order. A mesh with an index outside `points` doesn't bake. |
 | `holeIndices` | The faces skipped. |
 | `orientation` | `rightHanded`, the default, or `leftHanded`, which decides which side of a face is its front. |
 | `primvars:displayColor` | The color of the [material](#materials). |
 
 | Rule | Behavior |
 | --- | --- |
-| Faces | A mesh with no face of three or more vertices fails the bake. |
+| Failures | A request for a mesh whose spec doesn't bake fails and names the spec. The other meshes of its layer bake. |
+| Unplaced meshes | Every mesh spec of a layer bakes when any mesh of the layer is requested, also those no stage places. |
+| Faces | A mesh with no face of three or more vertices doesn't bake. |
 | Vertices | One for each point that a face uses. |
 | Normals | None, so [each triangle shades flat](/docs/reference/rendering/visibility#vertex-properties). Authored `normals` and `primvars:normals` are ignored. |
 | Subdivision | `subdivisionScheme` is ignored: the faces are drawn as authored. |
@@ -175,11 +178,12 @@ opinions of other layers:
 
 Each mesh resource draws one material. A mesh whose spec authors one constant
 `primvars:displayColor` uses that color, and any other mesh uses 18% gray,
-`#767676` in sRGB.
+`#767676` in sRGB. Every mesh of one color uses one material, whichever layer
+authors it.
 
 | Input | Value |
 | --- | --- |
-| Base color | The color, stored as 8-bit sRGB, which names the material. |
+| Base color | The color, rounded to 8-bit sRGB. |
 | Roughness | 0.5. |
 | Metalness | 0. |
 | Opacity | 1. |
@@ -192,4 +196,4 @@ These are the defaults of OpenUSD's `UsdPreviewSurface`.
 | Limit | Value |
 | --- | --- |
 | Entities | A stage that places 2³² − 1 meshes or more fails the bake. |
-| Layers | Every layer the stage composes is read whole and kept until the level is stored. |
+| Memory | Grows with the number of placed meshes, not with the number of prims or layers. |

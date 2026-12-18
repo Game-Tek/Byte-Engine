@@ -1386,12 +1386,16 @@ impl<'s> AssetWorkers<'s> {
 			ancestors: ancestors.to_vec(),
 		};
 
+		// The IDs whose bakes store this resource: those on record, or the one the handler names for a new resource.
+		let producers = match &provenance {
+			Some(provenance) if provenance.inputs.is_some() => Cow::Borrowed(&[][..]),
+			Some(provenance) if !provenance.producers.is_empty() => Cow::Borrowed(&provenance.producers[..]),
+			_ => Cow::Owned(self.manager.named_producer(id).into_iter().collect()),
+		};
+
 		// A resource that only another ID's bake stores is made current by that bake: its own ID may not be enough to
 		// rebuild it, such as a material a model takes from one of its detail-level files.
-		if let Some(provenance) = &provenance
-			&& provenance.inputs.is_none()
-			&& !provenance.producers.is_empty()
-		{
+		if !producers.is_empty() {
 			let stored = async || {
 				self.manager
 					.resource_storage_backend
@@ -1400,7 +1404,7 @@ impl<'s> AssetWorkers<'s> {
 					.is_some()
 			};
 
-			match provenance.producers.iter().find(|producer| !ancestors.contains(producer)) {
+			match producers.iter().find(|producer| !ancestors.contains(producer)) {
 				Some(producer) => {
 					// The dispatch is boxed because the producer's bake re-enters this function for its own dependencies.
 					let outcome = Box::pin(self.dispatch_bake_in_scope(producer, mode, origin())).await?;
@@ -1683,6 +1687,16 @@ impl AssetManager {
 		}
 	}
 
+	/// Returns the ID the handler of `id` names as the one whose bake stores it, if any.
+	fn named_producer(&self, id: &str) -> Option<String> {
+		let id = ResourceId::new(id);
+		let handler = self
+			.asset_handlers
+			.iter()
+			.find(|handler| handler.can_handle(id.get_asset_type()))?;
+		handler.producer(id)
+	}
+
 	/// Reads what the store remembers about how `id` came to be stored. A record that can't be read counts as none,
 	/// so the resource bakes again.
 	fn read_provenance(&self, id: &str) -> Option<Provenance> {
@@ -1876,6 +1890,7 @@ const EXCLUDED_ASSETS_DOCS_PATH: &str = "reference/assets#excluded-assets";
 pub mod tests;
 
 use std::{
+	borrow::Cow,
 	collections::hash_map::Entry::{Occupied, Vacant},
 	num::NonZeroUsize,
 	ops::Deref,

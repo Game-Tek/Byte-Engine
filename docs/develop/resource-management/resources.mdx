@@ -137,6 +137,8 @@ A change must keep these rules true:
 
 - Sync a payload before any durable commit that could make a record naming it durable, so a durable record never names a payload that a crash would lose.
 - Sync payloads through Compio, which uses a plain `fsync` on Apple platforms. The standard library's `File::sync_data` flushes the whole drive cache there for each file, and the durable commit after the syncs already flushes it once for all of them.
+- Keep each output of a bake in a row of its own, in the `resource-outputs` table, and change both provenance tables only through `ProvenanceTables`. A list inside the producer's record is written again for every resource the bake stores, so storing thousands of them costs the square of their number.
+- Start every durable write with `begin_durable_write`, which saves the state ReDB needs to reopen. Without it, a store whose program stopped before closing it reads and checks the whole of `resources.db` the next time it opens: 157 seconds for the 9 GB of a map with 700,000 resources.
 - Flush only when no root bake is in flight. Syncs and durable commits issued in the middle of a bake queue behind each other on the disk, and every image waiting to be stored keeps its levels in memory meanwhile; see [GPU backpressure](/docs/develop/resource-management/assets#gpu-backpressure).
 
 Use one ReDB backend instance for a resource directory while it can be updated.

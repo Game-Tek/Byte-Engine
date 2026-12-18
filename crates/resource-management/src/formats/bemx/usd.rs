@@ -38,15 +38,16 @@ pub(crate) fn display_color_material(srgb: [u8; 3]) -> Result<ImportedMaterial, 
 	)
 }
 
-/// Returns the name of the display color material of `srgb`, `display_color_<rrggbb>`.
+/// Returns the name of the display color material of `srgb`, `<rrggbb>.display_color`.
 pub(crate) fn display_color_name(srgb: [u8; 3]) -> String {
-	format!("display_color_{:02x}{:02x}{:02x}", srgb[0], srgb[1], srgb[2])
+	format!("{:02x}{:02x}{:02x}.display_color", srgb[0], srgb[1], srgb[2])
 }
 
 /// Reads the color a [`display_color_name`] names, or `None` for any other name.
 pub(crate) fn parse_display_color_name(name: &str) -> Option<[u8; 3]> {
-	let hex = name.strip_prefix("display_color_")?;
-	if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+	let hex = name.strip_suffix(".display_color")?;
+	// One color has one name, so uppercase digits name nothing.
+	if hex.len() != 6 || !hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
 		return None;
 	}
 	let channel = |index: usize| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok();
@@ -74,9 +75,9 @@ mod tests {
 	fn display_color_names_round_trip() {
 		let color = linear_to_srgb8([0.18, 0.5, 1.0]);
 		assert_eq!(color, [0x76, 0xbc, 0xff]);
-		assert_eq!(display_color_name(color), "display_color_76bcff");
-		assert_eq!(parse_display_color_name("display_color_76bcff"), Some(color));
-		assert_eq!(parse_display_color_name("display_color_76bcf"), None);
-		assert_eq!(parse_display_color_name("material_0"), None);
+		assert_eq!(display_color_name(color), "76bcff.display_color");
+		assert_eq!(parse_display_color_name("76bcff.display_color"), Some(color));
+		assert_eq!(parse_display_color_name("76bcf.display_color"), None);
+		assert_eq!(parse_display_color_name("76BCFF.display_color"), None);
 	}
 }

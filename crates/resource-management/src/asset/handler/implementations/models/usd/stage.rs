@@ -45,6 +45,13 @@ pub(super) struct StagePlacements {
 /// The time the bake reads attributes at: a value's earliest time sample, or its default when it has none.
 const READ_TIME: usd::TimeCode = usd::TimeCode::EARLIEST;
 
+/// How many prims a stage composes before the bake closes it and opens it again for the rest.
+///
+/// A stage keeps every prim and layer it ever composed, which for a whole map is more than a computer's memory. What the
+/// walk still needs of them is only the paths left to visit, so it can go on in a new stage. Tests use a small number, so
+/// they all cross from one stage to the next.
+const COMPOSED_PRIMS: usize = if cfg!(test) { 4 } else { 1 << 17 };
+
 /// Which prims of a prototype a copy of it shows. Prototypes are often abstract or not defined, which keeps them from
 /// being drawn where they're authored, so neither matters here.
 const PROTOTYPE_PRIMS: usd::PrimPredicate = usd::PrimPredicate::new(
@@ -61,11 +68,18 @@ const PROTOTYPE_PRIMS: usd::PrimPredicate = usd::PrimPredicate::new(
 /// Fails with a message that names the cause when the root layer doesn't open or a layer the stage reaches doesn't
 /// compose.
 pub(super) fn place_meshes(reader: SourceReader, root: &str, bounds: bool) -> Result<StagePlacements, String> {
-	let stage = usd::Stage::builder()
-		.resolver(SourceResolver::new(reader))
-		.schema_registry(openusd_schemas::schema_registry())
-		.open(root)
-		.map_err(|error| format!("its root layer doesn't open: {error}"))?;
+	let open = || {
+		usd::Stage::builder()
+			.resolver(SourceResolver::new(reader.clone()))
+			.schema_registry(openusd_schemas::schema_registry())
+			.open(root)
+			.map_err(|error| format!("its root layer doesn't open: {error}"))
+	};
+	let composed = |stage: &usd::Stage| match stage.composition_errors().first() {
+		Some(error) => Err(format!("a layer it reaches doesn't compose: {error}")),
+		None => Ok(()),
+	};
+	let mut stage = open()?;
 	let axes = layer_axes(&stage.root_layer());
 	let root_prim = stage
 		.prim(sdf::Path::abs_root())
@@ -83,6 +97,7 @@ pub(super) fn place_meshes(reader: SourceReader, root: &str, bounds: bool) -> Re
 	let mut placed = Vec::new();
 	let mut pending = Vec::new();
 	walk.push_children(&root_prim, Purpose::Default, None, &mut pending)?;
+	drop(root_prim);
 	// The meshes of one prim, converted as soon as it's visited, so a stage's matrices are never all in memory.
 	let mut parts = Vec::new();
 	while let Some((prim, inherited)) = pending.pop() {
@@ -111,11 +126,32 @@ pub(super) fn place_meshes(reader: SourceReader, root: &str, bounds: bool) -> Re
 				prim.path()
 			));
 		}
+
+		if stage.indexed_count() >= COMPOSED_PRIMS && !pending.is_empty() {
+			composed(&stage)?;
+			log::debug!(
+				"USD stage '{root}' placed {} meshes so far. Its next part starts with {} prims to visit.",
+				placed.len(),
+				pending.len()
+			);
+			// Every prim holds its stage, so only the paths of the pending ones outlive it.
+			let paths: Vec<_> = pending
+				.drain(..)
+				.map(|(prim, purpose)| (prim.path().clone(), purpose))
+				.collect();
+			walk.transforms = geom::XformCache::new(READ_TIME);
+			drop((prim, stage));
+			stage = open()?;
+			for (path, purpose) in paths {
+				let prim = stage
+					.prim(path)
+					.map_err(|error| format!("a prim of the stage can't be found again: {error}"))?;
+				pending.push((prim, purpose));
+			}
+		}
 	}
 
-	if let Some(error) = stage.composition_errors().first() {
-		return Err(format!("a layer it reaches doesn't compose: {error}"));
-	}
+	composed(&stage)?;
 	Ok(StagePlacements {
 		meshes: walk.meshes,
 		placed,

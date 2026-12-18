@@ -1,32 +1,43 @@
 //! OpenUSD stage baking, as the [USD reference](/docs/reference/assets/usd) specifies.
 //!
-//! A stage bakes in four kinds of resource, each in its own bake:
+//! A stage bakes in five kinds of resource, each in its own bake:
 //! - The stage itself, `<stage>`, composes on a thread of its own ([`stage`]), because OpenUSD composition reads
 //!   layers synchronously. It becomes a level of placed meshes, laid out by the same code as `.level` files.
-//! - Each mesh, `<layer>#mesh<path>`, reads one spec from one layer ([`mesh`]) and packs it through the shared mesh
-//!   processor.
+//! - The meshes of one layer, `<layer>#meshes`, which reads the layer once, reads each mesh spec ([`mesh`]), and packs it
+//!   through the shared mesh processor into `<layer>#mesh<path>`. A layer can hold thousands of meshes, and parsing it
+//!   costs far more than packing one of them.
+//! - One mesh, `<layer>#mesh<path>`, only when the bake of its layer's meshes left it out, to report why.
 //! - Each cell of a stage [cut into cells](super::cells), `<stage>#cells/<step>/<column>/<row>`, and its proxy.
-//! - Each display color material, `<layer>#materials/display_color_<rrggbb>.variant`, is generated from its name.
+//! - Each display color material, `<rrggbb>.display_color#material.variant`, is generated from its name. It belongs to no
+//!   layer, so the meshes of a whole stage share one material for each color instead of drawing with one for each layer.
 
 mod axes;
 mod mesh;
 mod resolver;
 mod stage;
 
-use super::super::{MATERIAL_FRAGMENT_PREFIX, ResourceId, commit_model_mesh, mesh_settings};
+use super::super::{ResourceId, commit_model_mesh, mesh_settings};
 use super::cells;
 use super::level::{EntitySource, LaidOut, Object, Value, lay_out, start_linked_bakes};
 use crate::{
 	ProcessedAsset,
+	asset::BEADType,
 	asset::handler::shaders::bema::{GeneratedMaterial, MaterialSource, resolve_container_materials},
 	asset::handler::{AssetHandler, BakeContext, LoadErrors},
 	formats::bemx::usd::{display_color_material, display_color_name, linear_to_srgb8, parse_display_color_name},
-	processing::processors::mesh::{MeshPrimitiveProcessingError, MeshProcessorSession},
+	processing::processors::mesh::{MeshPrimitiveProcessingError, MeshProcessorSession, MeshSettings},
+	resources::shading::material::VariantModel,
 	types::{VertexComponent, VertexSemantics},
 };
 
 /// The fragment prefix of a mesh a layer authors, followed by the spec's path.
 const MESH_FRAGMENT_PREFIX: &str = "mesh";
+
+/// The fragment whose bake stores every mesh of a layer.
+const LAYER_MESHES_FRAGMENT: &str = "meshes";
+
+/// The asset type of a display color material, which names its color instead of a file.
+const DISPLAY_COLOR_TYPE: &str = "display_color";
 
 /// The color of a mesh that authors no display color: 18% gray, as `linear_to_srgb8([0.18; 3])` encodes it.
 const DEFAULT_DISPLAY_COLOR: [u8; 3] = [0x76, 0x76, 0x76];
@@ -42,23 +53,27 @@ pub struct UsdAssetHandler;
 
 impl AssetHandler for UsdAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
-		matches!(r#type, "usd" | "usda" | "usdc")
+		matches!(r#type, "usd" | "usda" | "usdc" | DISPLAY_COLOR_TYPE)
+	}
+
+	/// The bake of a layer's meshes stores each of them.
+	fn producer(&self, id: ResourceId<'_>) -> Option<String> {
+		mesh_path(id.get_fragment()?.as_ref()).map(|_| format!("{}#{LAYER_MESHES_FRAGMENT}", id.get_base().as_ref()))
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
+		if id.get_asset_type() == DISPLAY_COLOR_TYPE {
+			return bake_material(context, id).await;
+		}
 		let fragment = id.get_fragment().map(|fragment| fragment.as_ref().to_string());
 		match fragment.as_deref() {
 			None => bake_stage(context, id).await,
-			Some(fragment)
-				if fragment.starts_with(MESH_FRAGMENT_PREFIX) && fragment[MESH_FRAGMENT_PREFIX.len()..].starts_with('/') =>
-			{
-				bake_mesh(context, id, &fragment[MESH_FRAGMENT_PREFIX.len()..]).await
-			}
+			Some(LAYER_MESHES_FRAGMENT) => bake_layer_meshes(context, id).await,
+			Some(fragment) if let Some(path) = mesh_path(fragment) => bake_mesh(context, id, path).await,
 			Some(fragment) if cells::is_cell_fragment(fragment) => cells::bake_cell_resource(context, id).await,
-			Some(fragment) if fragment.starts_with(MATERIAL_FRAGMENT_PREFIX) => bake_material(context, id).await,
 			Some(fragment) => {
 				context.error(format_args!(
-					"USD resource '{}' names fragment '{fragment}', which a USD layer doesn't produce. The most likely cause is a mistyped ID. Use `#mesh/<prim path>`, `#materials/display_color_<rrggbb>.variant`, or the ID of a cell; see {}.",
+					"USD resource '{}' names fragment '{fragment}', which a USD layer doesn't produce. The most likely cause is a mistyped ID. Use `#mesh/<prim path>` or the ID of a cell; see {}.",
 					id.as_ref(),
 					crate::online_docs_url("reference/assets/usd#resources")
 				));
@@ -66,6 +81,13 @@ impl AssetHandler for UsdAssetHandler {
 			}
 		}
 	}
+}
+
+/// Returns the path of the mesh spec `fragment` names, or `None` when it names something else.
+fn mesh_path(fragment: &str) -> Option<&str> {
+	fragment
+		.strip_prefix(MESH_FRAGMENT_PREFIX)
+		.filter(|path| path.starts_with('/'))
 }
 
 /// Composes the stage `id` and stores it as a level with one entity for each mesh it places, or cut into cells when its
@@ -140,73 +162,156 @@ fn placed_entity(stage: &stage::StagePlacements, placed: &stage::PlacedMesh) -> 
 	]))
 }
 
-/// Bakes the mesh spec at `path` in the layer `id` names, with its display color material.
+/// The `LayerMesh` struct is one mesh of a layer, read and ready to pack.
+struct LayerMesh {
+	triangles: mesh::TriangleMesh,
+	/// The display color, in sRGB.
+	color: [u8; 3],
+}
+
+/// Reads the mesh spec at `path` from `layer`.
+fn read_layer_mesh(layer: &openusd::sdf::Layer, path: &openusd::sdf::Path) -> Result<LayerMesh, String> {
+	let (spec, axes) = mesh::read_mesh_spec(layer, path)?;
+	Ok(LayerMesh {
+		triangles: mesh::triangulate(&spec, &axes)?,
+		color: spec.display_color.map_or(DEFAULT_DISPLAY_COLOR, linear_to_srgb8),
+	})
+}
+
+/// Parses the layer `id` names.
+async fn read_layer(context: &BakeContext<'_>, id: ResourceId<'_>) -> Result<openusd::sdf::Layer, LoadErrors> {
+	let bytes = context.resolve(id).await?;
+	openusd::sdf::Layer::from_bytes(id.as_ref(), bytes.as_ref().to_vec()).map_err(|error| {
+		context.error(format_args!(
+			"USD layer '{}' doesn't parse: {error}. The most likely cause is a damaged or unfinished file. Export or download it again; see {}.",
+			id.as_ref(),
+			crate::online_docs_url("reference/assets/usd#files")
+		));
+		LoadErrors::FailedToProcess
+	})
+}
+
+/// Stores every mesh of the layer `id` names, and `id` itself as an empty level that stands for having done so.
+///
+/// A mesh that can't be read is left out. Nothing may place it, so [`bake_mesh`] reports why once something requests it.
+async fn bake_layer_meshes(context: BakeContext<'_>, id: ResourceId<'_>) -> Result<(), LoadErrors> {
+	let base = id.get_base();
+	let layer_id = ResourceId::new(base.as_ref());
+	let settings = layer_mesh_settings(&context, layer_id).await?;
+	// The layer can't cross an await, because the bake moves between threads, so every mesh is read before any is stored.
+	let meshes: Vec<(String, LayerMesh)> = {
+		let layer = read_layer(&context, layer_id).await?;
+		let data = layer.data();
+		let mut meshes = Vec::new();
+		for path in data.spec_paths() {
+			// Only specs that author faces are meshes; points and curves have points alone.
+			let authors = |name: &str| path.append_property(name).is_ok_and(|property| data.has_spec(&property));
+			if !authors("points") || !authors("faceVertexIndices") {
+				continue;
+			}
+			match read_layer_mesh(&layer, &path) {
+				Ok(mesh) => meshes.push((format!("{}#{MESH_FRAGMENT_PREFIX}{path}", base.as_ref()), mesh)),
+				Err(cause) => log::debug!("USD layer '{}' leaves out a mesh, because {cause}.", base.as_ref()),
+			}
+		}
+		meshes
+	};
+	for (mesh_id, mesh) in meshes {
+		match pack_mesh(&mesh, settings) {
+			Ok(session) => store_mesh(&context, ResourceId::new(&mesh_id), session, mesh.color).await?,
+			Err(cause) => log::debug!("USD layer '{}' leaves out a mesh, because {cause}.", base.as_ref()),
+		}
+	}
+
+	let LaidOut { level, payload, .. } = lay_out(&[], None).map_err(|_| LoadErrors::FailedToProcess)?;
+	context.store_owned(ProcessedAsset::new(id, level), payload).await.map(drop)
+}
+
+/// Bakes the mesh spec at `path` in the layer `id` names by itself, for one that [`bake_layer_meshes`] didn't store. It
+/// fails with the reason that one left it out for.
 async fn bake_mesh(context: BakeContext<'_>, id: ResourceId<'_>, path: &str) -> Result<(), LoadErrors> {
 	let base = id.get_base();
 	let layer_id = ResourceId::new(base.as_ref());
-	let fail = |cause: String| {
+	let settings = layer_mesh_settings(&context, layer_id).await?;
+	let (session, color) = {
+		let layer = read_layer(&context, layer_id).await?;
+		openusd::sdf::Path::new(path)
+			.map_err(|error| format!("'{path}' isn't a prim path: {error}"))
+			.and_then(|path| read_layer_mesh(&layer, &path))
+			.and_then(|mesh| Ok((pack_mesh(&mesh, settings)?, mesh.color)))
+			.map_err(|cause| {
+				context.error(format_args!(
+					"USD mesh '{}' could not be baked, because {cause}. Fix the mesh in its layer; see {}.",
+					id.as_ref(),
+					crate::online_docs_url("reference/assets/usd#geometry")
+				));
+				LoadErrors::FailedToProcess
+			})?
+	};
+	store_mesh(&context, id, session, color).await
+}
+
+/// Returns the settings the meshes of the layer `id` names bake with.
+async fn layer_mesh_settings(context: &BakeContext<'_>, id: ResourceId<'_>) -> Result<MeshSettings, LoadErrors> {
+	let sidecar: Option<BEADType> = context.load_sidecar(id).await?;
+	mesh_settings(sidecar.as_ref(), false).map_err(|cause| {
 		context.error(format_args!(
-			"USD mesh '{}' could not be baked, because {cause}. Fix the mesh in its layer; see {}.",
+			"The meshes of USD layer '{}' could not be baked, because {cause}. Fix the settings in its BEAD file; see {}.",
 			id.as_ref(),
 			crate::online_docs_url("reference/assets/usd#geometry")
 		));
 		LoadErrors::FailedToProcess
-	};
-	let bytes = context.resolve(layer_id).await?;
-	let spec = context.load_sidecar(layer_id).await?;
-	// The layer's values don't cross an await, so the bake future stays `Send`.
-	let (triangles, color) = {
-		let layer = openusd::sdf::Layer::from_bytes(layer_id.as_ref(), bytes.as_ref().to_vec())
-			.map_err(|error| fail(format!("its layer doesn't parse: {error}")))?;
-		let path = openusd::sdf::Path::new(path).map_err(|error| fail(format!("'{path}' isn't a prim path: {error}")))?;
-		let (spec, axes) = mesh::read_mesh_spec(&layer, &path).map_err(fail)?;
-		let color = spec.display_color.map_or(DEFAULT_DISPLAY_COLOR, linear_to_srgb8);
-		(mesh::triangulate(&spec, &axes).map_err(fail)?, color)
-	};
+	})
+}
 
-	let settings = mesh_settings(spec.as_ref(), false).map_err(fail)?;
+/// Packs the triangles of `mesh` through the shared mesh processor.
+fn pack_mesh(mesh: &LayerMesh, settings: MeshSettings) -> Result<MeshProcessorSession, String> {
 	let layout = vec![VertexComponent::canonical(VertexSemantics::Position)];
 	let mut session = MeshProcessorSession::new(layout, None, Vec::new(), settings);
-	session.push_primitive(&triangles).map_err(|error| match error {
-		MeshPrimitiveProcessingError::Processing(error) => fail(error.to_string()),
+	session.push_primitive(&mesh.triangles).map_err(|error| match error {
+		MeshPrimitiveProcessingError::Processing(error) => error.to_string(),
 		MeshPrimitiveProcessingError::Source(never) => match never {},
 	})?;
-
-	let materials = resolve_container_materials(context, layer_id, &[], vec![generated_material(layer_id, color)?]).await?;
-	commit_model_mesh(context, id, None, session, &materials).await
+	Ok(session)
 }
 
-/// Bakes the display color material `id` names, without a mesh.
+/// Stores the packed mesh `session` as `id`, with the display color material of `color`, in sRGB.
+async fn store_mesh(
+	context: &BakeContext<'_>,
+	id: ResourceId<'_>,
+	session: MeshProcessorSession,
+	color: [u8; 3],
+) -> Result<(), LoadErrors> {
+	let material = format!("{}#material.variant", display_color_name(color));
+	let material = context.bake_dependency::<VariantModel>(&material).await?;
+	commit_model_mesh(*context, id, None, session, &[material]).await
+}
+
+/// Bakes the display color material `id` names.
 async fn bake_material(context: BakeContext<'_>, id: ResourceId<'_>) -> Result<(), LoadErrors> {
 	let base = id.get_base();
-	let layer_id = ResourceId::new(base.as_ref());
-	let color = id
-		.get_fragment()
-		.and_then(|fragment| {
-			let name = fragment.as_ref().strip_prefix(MATERIAL_FRAGMENT_PREFIX)?;
-			let name = name.strip_suffix(".variant").or_else(|| name.strip_suffix(".material"))?;
-			parse_display_color_name(name)
-		})
-		.ok_or_else(|| super::super::missing_generated_material(context, id))?;
-	resolve_container_materials(context, layer_id, &[], vec![generated_material(layer_id, color)?])
-		.await
-		.map(drop)
-}
-
-/// Returns the generated display color material of `srgb` in the layer `layer_id`.
-fn generated_material(layer_id: ResourceId<'_>, srgb: [u8; 3]) -> Result<MaterialSource, LoadErrors> {
-	let material = display_color_material(srgb).map_err(|error| {
+	let name = base.as_ref();
+	let color = parse_display_color_name(name).ok_or_else(|| {
+		context.error(format_args!(
+			"'{}' isn't a display color material. The most likely cause is a mistyped ID. Use `<rrggbb>.display_color#material.variant` with six lowercase hexadecimal digits; see {}.",
+			id.as_ref(),
+			crate::online_docs_url("reference/assets/usd#materials")
+		));
+		LoadErrors::FailedToProcess
+	})?;
+	let material = display_color_material(color).map_err(|error| {
 		log::error!(
-			"The display color material {} of '{}' could not be built. The most likely cause is a bug in the material graph builder: {error}. Report it.",
-			display_color_name(srgb),
-			layer_id.as_ref()
+			"The material '{name}' could not be built. The most likely cause is a bug in the material graph builder: {error}. Report it."
 		);
 		LoadErrors::FailedToProcess
 	})?;
-	Ok(MaterialSource::Generated(GeneratedMaterial {
-		base_id: format!("{}#{MATERIAL_FRAGMENT_PREFIX}{}", layer_id.as_ref(), display_color_name(srgb)),
+	let generated = MaterialSource::Generated(GeneratedMaterial {
+		base_id: format!("{name}#material"),
 		material,
-	}))
+	});
+	resolve_container_materials(context, ResourceId::new(name), &[], vec![generated])
+		.await
+		.map(drop)
 }
 
 #[cfg(test)]

@@ -24,7 +24,8 @@ One function decides: `AssetWorkers::ensure_baked_uncoalesced`. It reads the ID'
 
 1. The record has no inputs but names producers, so another ID's bake stores the resource. The manager makes the first producer current and returns. A model's material variant works this way: only the model's bake can rebuild a material that comes from one of its detail-level files.
 2. The record has inputs and the resource exists. `first_changed_input` checks each input, and the resource is current when none changed.
-3. Otherwise the handler runs for the ID.
+3. The store has no record and the handler's `AssetHandler::producer` names a producer. The manager makes that producer current, and returns when it stored the resource. An OpenUSD mesh works this way: the bake of `<layer>#meshes` reads the layer once and stores every mesh in it.
+4. Otherwise the handler runs for the ID.
 
 `BakeContext` records the inputs while the handler runs: `resolve`, `load_sidecar`, and `source_exists` record source files; `bake_dependency` records the resource it read; `query_resources` and `source_ids` record what they listed; `setting` records a declared value. `link` records nothing, because the bake doesn't read what it links. `bake_uncoalesced` writes the record last, so a bake that fails leaves the ID stale.
 
@@ -199,6 +200,9 @@ The image processor tests cover format, packing, mip, and compression decisions 
 When you write a mesh importer, pass a `MeshLodSettings` to `MeshProcessorSession::new`; `MeshLodSettings::default()` gives the defaults listed under [detail levels](/docs/reference/assets#detail-levels).
 Return `None` from a `MeshPrimitiveSource` method when the source lacks that property, and never make a value up. Invented normals and texture coordinates take room in every store, and normals for each face also split the vertices that faces share: they took the meshes of one large OpenUSD scene from 3.6 to 17 million vertices. The renderer [fills in what a mesh lacks](/docs/develop/rendering/loading#how-missing-vertex-properties-are-filled-in). Compute normals only from something the source states, such as the smoothing groups of an FBX file.
 Have each `MeshPrimitiveSource` return a material slot, an index into a material list you resolve separately. Geometry doesn't depend on material contents, so you can process primitives while their materials and textures bake, as the glTF and FBX handlers do. Pass the resolved materials, in slot order, to the session's finish call.
+When one source file holds many resources that applications request one by one, name one bake that stores them all from `AssetHandler::producer`. Reading the source again for each resource makes the cost of a bake grow with the square of the file's size: a 2.6 MB OpenUSD layer with 5,853 meshes took 405 seconds of processor time that way, and takes 22 with one read.
+
+When many source files can make the same generated material, give it an ID of its own instead of one under each file, and bake it with `BakeContext::bake_dependency`. The renderer has a fixed number of material slots, and merged meshes have one primitive for each material ID, so equal materials under different IDs use up both. OpenUSD's [display color materials](/docs/reference/assets/usd#materials) are named by their color for this reason.
 Material and standalone shader processing compile BESL to platform-native shader artifacts and store reflected interface metadata such as descriptor names, slots, access, and workgroup size.
 
 ## Bake services

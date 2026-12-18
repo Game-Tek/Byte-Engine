@@ -531,9 +531,11 @@ async fn draw_world(
 							.height((ROW_HEIGHT * 0.8).into())
 					})
 					.await;
+				// Nodes aren't named to a screen reader, so the field names its node beside the row.
+				let label = format!("{} {}", graph_node.name, row.field());
 				column
 					.element("field")
-					.component(async move |ctx| value_field(ctx, index, row_index).await)
+					.component(async move |ctx| value_field(ctx, index, row_index, label).await)
 					.await;
 			}
 			if let Some(connected) = connected {
@@ -566,12 +568,14 @@ async fn draw_world(
 	world
 }
 
-/// The value of row `row` of node `node`, as a field: dragging across a number changes it by [`SCRUB_STEP`] a graph unit,
-/// and a click without dragging takes typed text. It shows the value again whenever the graph's values change.
-async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize) {
+/// The value of row `row` of node `node`, as a field a screen reader calls `label`: dragging across a number changes it
+/// by [`SCRUB_STEP`] a graph unit, and a click without dragging takes typed text. It shows the value again whenever the
+/// graph's values change.
+async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize, label: String) {
 	// A part of the node's surface rather than a well of its own, sized to the canvas's grid.
-	let mut well = kit::Field::declare(ctx, "well", NODE_WIDTH * 0.52, false, |c| {
-		c.height((ROW_HEIGHT * 0.8).into())
+	let mut well = kit::Field::declare(ctx, "well", NODE_WIDTH * 0.52, false, move |c| {
+		c.label(label)
+			.height((ROW_HEIGHT * 0.8).into())
 			.corner_radius(4.0)
 			.flow(flow::centered_row_with_gap(4))
 	})

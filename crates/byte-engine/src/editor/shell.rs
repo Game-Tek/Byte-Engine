@@ -1261,6 +1261,37 @@ async fn tool_button(ctx: &mut EvaluationContext<Shell>, tool: Tool) {
 
 #[cfg(test)]
 mod tests {
+	/// A material graph's window names each value field after its node and row, since nodes themselves aren't named.
+	#[test]
+	fn a_graph_window_names_each_value_field_after_its_node_and_row() {
+		use crate::editor::views::graph::Graph;
+		use crate::editor::views::layers::Layer;
+		use crate::simulation::time::MediaTime;
+		use crate::ui::accesskit::{Affine, Role};
+		use crate::ui::{Engine, Size};
+
+		let size = Size::new(800, 600);
+		let allocator = bumpalo::Bump::new();
+		let mut shell = super::Shell::new(size, super::icons::merged(&[]));
+		let graph = Graph::open("a.bemx", r#"{ nodes: [{ name: "surface", node: "surface", roughness: 0.5 }] }"#).unwrap();
+		shell.layers.push(Layer::Graph(graph));
+		let mut engine = Engine::with_context(shell);
+		engine.mount(async |ctx| super::window(ctx).await);
+		for _ in 0..5 {
+			engine.advance_clock(MediaTime::from_seconds_f32(0.1));
+			engine.evaluate(size, &allocator);
+		}
+		let tree = engine.accessibility_tree(Affine::IDENTITY);
+		let fields: Vec<_> = tree
+			.nodes
+			.iter()
+			.filter(|(_, node)| node.role() == Role::TextInput)
+			.map(|(_, node)| node.label().map(str::to_owned))
+			.collect();
+		assert!(fields.contains(&Some("surface roughness".to_owned())), "{fields:?}");
+		assert!(fields.iter().all(Option::is_some), "every value field has a name: {fields:?}");
+	}
+
 	/// The open editor names its controls to a screen reader: the scene list and its search field by what they are, and
 	/// every button, switch, field, and slider by a label or by the text inside it.
 	#[test]

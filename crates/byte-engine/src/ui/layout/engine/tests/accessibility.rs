@@ -1,5 +1,5 @@
 //! Tests of the accessibility tree a screen reader reads, and of the actions it asks for. See
-//! [Accessibility tree](/docs/reference/gui#accessibility-tree).
+//! [Accessibility tree](/docs/reference/gui/accessibility).
 
 use accesskit::{Action, ActionData, ActionRequest, Affine, Node, NodeId, Orientation, Role, ScrollUnit, TreeId, TreeUpdate};
 

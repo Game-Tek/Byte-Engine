@@ -1,0 +1,163 @@
+---
+title: Focus
+description: Look up which UI element holds focus, how directional moves pick the next one, and how focus follows hover and accept.
+icon: Crosshair
+---
+
+Focus is kept per layer. The base layer holds every element outside an
+absolute-depth container, and each absolute-depth container starts a layer of
+its own that holds the elements inside it, up to the next absolute-depth
+container. Each layer has at most one focused element, and any element kind can
+be it.
+
+| Rule | Value |
+| --- | --- |
+| Request | Makes the element its layer's focused element, replacing the one before. |
+| Release | Leaves the element's layer without a focused element, if the element was it. |
+| Removal | A removed element stops being its layer's focused element. |
+| Press | Lands in the layer of the frontmost hit-testable element under the pointer, or in the base layer when it hits nothing. It releases that layer's focused element unless it hits the focused element, an element inside it, or the nearest hit-testable element that contains it, or the focused element is a focusable container. It never gives an element focus, and it leaves other layers' focus alone. |
+| Keys and text edits | Go to the focused element of the highest-painting layer that has one, among the elements the last layout placed. They're dropped when no layer has a focused element. |
+| Focus change | Resolves once whether an element is its layer's focused element differs from what the component last knew, checked on every poll and after every focus change. |
+| Focus box change | Resolves with the boxes of the element keys reach, as a geometry read reports them, or none when no layer has a placed focused element, once that differs from what the component last knew. It's checked on every poll, after every focus change, and after every layout and visual pass, so a focus ring follows the element as it moves, scrolls, or glides. |
+| Reveal | Focus that lands in a container with a scroll scrolls it so the focused element shows. See [Reveal](#reveal). |
+| Directional move | Moves focus up, down, left, or right to a focusable container, as a request does. See [Directional moves](#directional-moves). |
+| Kept focus | A layer with a placed focusable container doesn't stay without a focused element. See [Kept focus](#kept-focus). |
+| Hover | A pointer move over a container with focus on hover requests focus for it. See [Focus on hover](#focus-on-hover). |
+| Accept | An Enter press and release actuates the focused element, as a click actuates the surface it presses. See [Accept](#accept). |
+
+### Directional moves
+
+A host queues a directional move with a direction: up, down, left, or right.
+Moves apply in the evaluation after they're queued, in queue order, after
+layout and before keys and text edits route. Each move reads the boxes the last
+layout placed, and sees the focus the moves before it left.
+
+| Rule | Value |
+| --- | --- |
+| Source | The element keys reach: the focused element of the highest-painting layer that has one, among the elements the last layout placed. Any element kind can be the source. |
+| Candidates | The focusable containers the last layout placed in the source's layer, other than the source. Opacity, clipping, and hit testing don't remove a candidate. Which of them a move can reach follows the element tree; see [Tree order](#tree-order). |
+| Boxes | The logical box from the last evaluated frame, with visual transforms, as a geometry read reports it. Down is the direction of growing y; right is the direction of growing x. |
+| No source | The move focuses the first focusable container in layout order in the frontmost layer that has one, whatever the direction. The frontmost layer is that of the focusable container with the highest depth rank, then the later layout index. |
+| No candidate | Focus stays where it is. Only a sequence with focus wraps wraps around; see [Sequences](#sequences). |
+| Result | The chosen container becomes its layer's focused element, as a request makes it, and focus change waits resolve. |
+
+#### Tree order
+
+A move climbs the element tree from the source and settles at the nearest level
+that has somewhere to go in its direction, so content grouped in one container,
+such as a row of cards, is entered as a whole: at its first element in line with
+the source.
+
+| Step | Rule |
+| --- | --- |
+| Level | Starts at the source's parent; the source's branch is the source. Each next level is the parent of the one before, and the branch is the child of that level that holds the source. Above the topmost parent, the level is the set of roots, and the branch is the root that holds the source. |
+| Entry | A child's entry is the first candidate a breadth-first walk of the child's subtree reaches, starting with the child itself: shallower elements before deeper ones, and children of one parent in their order in the tree. Where some of a parent's placed children are in line with the source, the walk visits only those; where none is, it visits them all. A child the last layout didn't place, and its subtree, are skipped. A child with no entry takes no part in the move. |
+| In line | A box is in line with the source when it's in the beam of the source's own box, the element focus is leaving, by the rule in [Best in direction](#best-in-direction). |
+| Choice | Among the level's other children that have an entry, the best one in the direction of the move, by the rules below, compares the branch's box with each child's box. |
+| Result | When a child wins, the move focuses its entry. When none does, the move tries the next level. Past the roots, focus stays where it is. |
+
+A child's order in the tree is the order its parent declared it in, or a
+collection's rank order. For a flow, that's the order the flow places it in.
+
+#### Sequences
+
+A container whose flow has exactly one [main axis](/docs/reference/gui/layout#fill), such as a row or a
+column, is a sequence: a move along that axis walks its children in their
+order, so a carousel's next card is the next one even when it's clipped,
+scrolled out of view, or still gliding into place.
+
+| Rule | Value |
+| --- | --- |
+| Sequence | A container whose flow has one main axis, with the parent size the flow sees in the last layout. Its forward direction is the one the flow moves its cursor in on that axis: right or down for a row or a column, left or up for a flow that moves its cursor the other way. A grid, which has two main axes, and a center flow, which has none, aren't sequences. |
+| Along the axis | At a level whose parent is a sequence, a move in its forward direction chooses the first child after the branch, in tree order, that has an entry; a move in the opposite direction chooses the last one before it. Children without an entry, and children with an absolute position or an absolute depth, are skipped. These replace the best-in-direction choice at that level. |
+| Across the axis | A move across the axis chooses at that level by the best-in-direction rules, as for any other level. |
+| Past the ends | With no such child, a sequence with focus wraps chooses the first child with an entry for a forward move, or the last one for a backward move, other than the branch. Without focus wraps, or when no other child has an entry, the move tries the next level, as tree order says. |
+| Entry | The chosen child's entry, by the rule in [Tree order](#tree-order). |
+
+#### Best in direction
+
+In these rules, the source is the branch's box and a candidate is a child's box,
+at the level a move compares. The rules name, for each direction, the source's leading edge (the top edge
+for up, the bottom edge for down, the left edge for left, the right edge for
+right) and a candidate's facing edge, the opposite one. The major axis is the
+move's axis and the minor axis the other one.
+
+| Term | Definition |
+| --- | --- |
+| In direction | For up: the candidate's top edge is above the source's top edge, and the candidate's bottom edge is above the source's bottom edge or at or above the source's top edge. The other directions mirror this rule. A candidate not in direction is never chosen. |
+| In beam | The candidate's extent on the minor axis overlaps the source's, edges included. |
+| Beyond | The candidate's facing edge is at or past the source's leading edge in the direction of the move. |
+| Major distance | The distance from the source's leading edge to the candidate's facing edge along the major axis, at least 0. |
+| Far major distance | The distance from the source's leading edge to the candidate's far edge along the major axis, at least 1. |
+| Minor distance | The distance between the source's and the candidate's centers along the minor axis. |
+| Weighted distance | 13 times the square of the major distance, plus the square of the minor distance. |
+
+Of two candidates in direction, A beats B when one of these holds, checked in
+order:
+
+1. A is in beam and B isn't, and B isn't beyond, or the move is left or right,
+   or A's major distance is less than B's far major distance.
+2. Neither the first rule nor its mirror, with A and B swapped, decides, and
+   A's weighted distance is less than B's.
+
+Of children neither beats, the first in tree order wins.
+
+### Kept focus
+
+A layer that has a focusable container keeps a focused element, so a gamepad
+player always has something to move from and accept.
+
+| Rule | Value |
+| --- | --- |
+| When | Once per evaluation, after keys and text edits route. |
+| Applies to | Each layer that has at least one focusable container the last layout placed, and no focused element the last layout placed. A focused element the last layout didn't place, such as one inside a branch that stopped rendering, counts as none. |
+| Not placed | An element the last layout didn't place loses focus here, as a release would. Opacity, clipping, and hit testing don't count: a focused container at opacity 0 keeps focus. Stop placing content that should give up focus. |
+| Not focusable | When a focused container's focusable flag turns off and its layer has another placed focusable container, focus moves to the receiver, as for an element that's not placed. A focused element that was never a focusable container, such as a text field, keeps focus. |
+| Receiver | The layer's placed focusable container whose box center is nearest the box center the previous focused element had in the last frame that placed it. With no such box, such as at the first evaluation, the first placed focusable container in layout order. Ties go to the earlier in layout order. |
+| Result | The receiver becomes its layer's focused element, as a request makes it, and focus change waits resolve. |
+| Other layers | A layer without a placed focusable container can stay without a focused element. |
+
+### Reveal
+
+Focus that lands inside a container with a scroll scrolls that container so
+the focused element shows, so a gamepad player never moves onto content they
+can't see.
+
+| Rule | Value |
+| --- | --- |
+| When | Once per evaluation, after kept focus. It applies to each layer's focused element that's new since the last reveal, whether a request, a directional move, or kept focus gave it focus. Focus that hover gives isn't revealed, so content never scrolls under the pointer. |
+| Containers | Every container with a scroll among the focused element's ancestors, innermost first. |
+| Box | The focused element's logical box from the last layout, before visual transforms, as an offset from the container, moved by the positions this reveal gave the containers inside it. |
+| Visible part | On each scroll axis, from the position plus the padding to the position plus the container's logical size less the padding. |
+| Nearest edge | When the box already lies in the visible part, the position stays. When it starts before it, or is longer than it, the position moves so the box starts at the visible part's start. When it ends past it, the position moves so the box ends at the visible part's end. The position is kept within the range. |
+| Snap | A container with snap moves to the snap point nearest the nearest-edge position among those that show the whole box, or, when none does, to the snap point nearest the position that puts the box at the visible part's start. |
+| Motion | The new position applies as a scroll to does: the drawn position springs there, and a fling stops. A container a scrolling gesture holds isn't revealed. |
+| Frames | The engine's next tick is now while a layer's focused element hasn't been revealed. |
+
+### Focus on hover
+
+A container with focus on hover takes focus when the pointer moves over it,
+so the mouse and a gamepad share one focused element.
+
+| Rule | Value |
+| --- | --- |
+| Trigger | A pointer move since the last evaluation. Content that moves under a still pointer, such as a scroll or a layout change, doesn't trigger it. |
+| Target | After hover routes: the hovered surface, if it has focus on hover; otherwise its nearest ancestor that has it. None when neither has it, or when nothing is hovered. |
+| Result | The target becomes its layer's focused element, as a request makes it. A target that's already focused stays focused, and focus change waits don't resolve. |
+| Leaving | Moving the pointer off a target, onto empty space, or onto an element without focus on hover changes no focus. |
+| Held source | While a source is held, hover focus doesn't apply. |
+
+### Accept
+
+The Enter key is the accept key. A host reports it like any other key, and maps
+other accept controls, such as a gamepad's A button, to it. An Enter press and
+release actuates the element keys reach, as a click actuates the surface it
+presses, so one Actuated wait answers both.
+
+| Rule | Value |
+| --- | --- |
+| Press | Marks the element keys reach as the accept target: the focused element of the highest-painting layer that has one, among the elements the last layout placed. With no such element, the press has no target. A press while Enter is already held changes nothing, and a key repeat doesn't mark again. |
+| Release | Actuates the accept target when it's still the element keys reach. A release after the focus moved, or without a press, actuates nothing. |
+| Order | Accepts route after directional moves and before keys and text edits, in the order they were reported. Each press and release pair actuates once, however many arrive between two evaluations. |
+| Cancel | Clears a held Enter without actuating, as a pointer cancel does. A changed evaluation size cancels first. |
+| Keys | The Enter press also reaches the focused element's key waits, as every key press does. |

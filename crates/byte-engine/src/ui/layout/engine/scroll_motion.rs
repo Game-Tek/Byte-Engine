@@ -1,5 +1,5 @@
 //! The scroll position of every container with a scroll, and the input that moves it; see
-//! [Scrolling](/docs/reference/gui#scrolling).
+//! [Scrolling](/docs/reference/gui/layout#scrolling).
 //!
 //! This module turns scroll deltas, a scrolling gesture, flings, springs, and component requests into each
 //! container's position and drawn position, and writes them into the tree as visual edits. The physics are the pure
@@ -167,7 +167,7 @@ impl ScrollMotion {
 	}
 
 	/// Scrolls each container with a scroll among `target`'s ancestors, innermost first, so `target`'s box from the
-	/// last layout shows, as focus that lands on it asks. See [Reveal](/docs/reference/gui#reveal).
+	/// last layout shows, as focus that lands on it asks. See [Reveal](/docs/reference/gui/focus#reveal).
 	pub(super) fn reveal(&mut self, tree: &RetainedTree, layout: &ScrollLayout, target: Id) {
 		let Some(element) = tree
 			.index_of_id(target)

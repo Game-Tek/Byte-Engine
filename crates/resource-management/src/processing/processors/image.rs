@@ -202,10 +202,10 @@ impl ImageProcessor {
 
 	/// Processes the pixels `decode` hands over, storing the image in their buffer when it can.
 	///
-	/// The processor calls `decode` once the image can be processed soon: images that get a mip chain wait for a place
-	/// at the [`MipGenerator`] first. So decode the pixels inside `decode`, not before the call, and many images
-	/// waiting for the GPU hold no decoded pixels. Read the source's header beforehand when its gamma or size is needed
-	/// for the call.
+	/// The processor calls `decode` at once and then filters the mip chain, so the decoded pixels are held while the
+	/// image waits for the [`MipGenerator`]. For an RGBA8 source, try [`Self::try_process_direct_rgba8`] first: it
+	/// decodes only once a GPU upload buffer is free. Read the source's header beforehand when its gamma or size is
+	/// needed for the call.
 	///
 	/// When the source's bytes already are the stored base level, the processor keeps the returned buffer as the
 	/// stored image and filters the mip chain into it after the base level, so the pixels are never copied. Decode into

@@ -14,7 +14,7 @@ pub(super) enum EffectiveClip {
 ///
 /// Clips and masks are where they'd be without placement shifts, which is where hit testing needs them. Painting moves
 /// them by the shift of the container that made them; see [`Self::paint_clip`] and
-/// [Placement motion](/docs/reference/gui#placement-motion).
+/// [Placement motion](/docs/reference/gui/layout#placement-motion).
 #[derive(Clone, Copy)]
 pub(super) struct VisualState {
 	pub(super) clip: EffectiveClip,

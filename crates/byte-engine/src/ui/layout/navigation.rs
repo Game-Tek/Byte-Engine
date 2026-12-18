@@ -2,7 +2,7 @@
 //!
 //! The rules are Android's `FocusFinder` ones, with its constants: a candidate must lie in the direction of the move,
 //! a candidate in the source's beam beats one outside it, and otherwise the lower weighted distance wins. See
-//! [Directional moves](/docs/reference/gui#directional-moves). The engine picks the source and the candidates; this
+//! [Directional moves](/docs/reference/gui/focus#directional-moves). The engine picks the source and the candidates; this
 //! module only compares boxes.
 
 use crate::ui::Geometry;
@@ -42,7 +42,7 @@ pub(crate) fn nearest<T>(
 }
 
 /// Returns the candidate whose box center is nearest `from`, the center of the box focus is leaving, or the first
-/// candidate when there's no such box. See [Kept focus](/docs/reference/gui#kept-focus).
+/// candidate when there's no such box. See [Kept focus](/docs/reference/gui/focus#kept-focus).
 ///
 /// Candidates come in layout order, each with its box; of two that tie, the earlier wins.
 pub(crate) fn closest<T>(from: Option<(f32, f32)>, candidates: impl IntoIterator<Item = (T, Geometry)>) -> Option<T> {
@@ -130,7 +130,7 @@ fn beats(source: Bounds, a: Bounds, b: Bounds, horizontal: bool) -> bool {
 }
 
 /// Reports whether `candidate` is in the beam of `source` for a move in `direction`: it overlaps the source on the
-/// axis across the move. See [Tree order](/docs/reference/gui#tree-order).
+/// axis across the move. See [Tree order](/docs/reference/gui/focus#tree-order).
 pub(crate) fn in_line(direction: Direction, source: Geometry, candidate: Geometry) -> bool {
 	in_beam(Bounds::facing(source, direction), Bounds::facing(candidate, direction))
 }

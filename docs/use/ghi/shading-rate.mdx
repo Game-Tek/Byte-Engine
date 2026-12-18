@@ -1,0 +1,109 @@
+---
+title: Shade tiles at a coarser rate
+description: Write a shading-rate image with one rate per tile of pixels and attach it to a render pass, so tiles with little detail run fewer fragment shader invocations.
+icon: Scan
+---
+
+Attach a shading-rate image when parts of the screen hold little detail, such
+as flat or blurred areas. One fragment shader invocation then covers a block of
+1 × 2 to 4 × 4 pixels there, and its result is written to every covered pixel
+that passes its tests. You decide the rate of each square tile of pixels with
+GPU commands, such as a compute pass that measures where the image holds detail.
+
+## Turn on variable rate shading
+
+Create the device with `Features::variable_rate_shading`, then ask the context
+for its support. It reports the tile size and the coarsest rate the device
+shades at, or `None` when render passes can't take a shading-rate attachment.
+Metal always reports `None`; shade at full rate there.
+
+```rust
+use ghi::{Context as _, device::Features};
+
+let features = Features::new().variable_rate_shading(true);
+// Create the instance, the device, and the context with these features.
+let Some(support) = context.shading_rate_support() else {
+	return; // Shade every pixel at 1 × 1.
+};
+```
+
+| Backend | Supported when |
+| --- | --- |
+| Vulkan | The GPU has `VK_KHR_fragment_shading_rate` with pipeline and attachment rates, and a texel size from 8 to 16 |
+| Direct3D 12 | The GPU has variable rate shading tier 2 |
+| Metal | Never |
+
+## Create the rate image
+
+Create a `U8` image with the storage and shading-rate uses, one layer, and one
+mip, with one texel per tile of the pass: at least ⌈pass width ÷ tile⌉ ×
+⌈pass height ÷ tile⌉ texels. Texel (*x*, *y*) holds the rate of the pixels from
+(*x* · tile, *y* · tile) up to, but not including, ((*x* + 1) · tile,
+(*y* + 1) · tile).
+
+```rust
+use ghi::{ContextCreate as _, Formats, Uses, resources::image};
+use utils::Extent;
+
+let tile = support.tile_size;
+let rates = context.build_image(
+	image::Builder::new(Formats::U8, Uses::Storage | Uses::ShadingRate)
+		.name("Shading rates")
+		.extent(Extent::rectangle(width.div_ceil(tile), height.div_ceil(tile))),
+);
+```
+
+The tile is 8 pixels square when the device takes it, otherwise 16, and every
+pass of the context uses the reported size.
+
+## Write the rates
+
+Write the image with a compute shader that takes it as a storage image, before
+the pass that reads it. A pass reads the image after every earlier command of
+its context that writes it. Don't write it while a pass reads it.
+
+Encode a *w* × *h* pixel block as log2 *w* in bits 2 and 3 and log2 *h* in bits
+0 and 1:
+
+| Value | Block |
+| --- | --- |
+| `0x0` | 1 × 1 |
+| `0x1` | 1 × 2 |
+| `0x4` | 2 × 1 |
+| `0x5` | 2 × 2 |
+| `0x6` | 2 × 4 |
+| `0x9` | 4 × 2 |
+| `0xA` | 4 × 4 |
+
+A rate the device doesn't support shades at a supported rate no wider and no
+taller. `support.coarsest_rate` is the largest rate the device supports: 4 × 4,
+or 2 × 2 on Direct3D 12 devices without the additional shading rates.
+
+`0xFF` marks a tile that needs no shading, such as one under opaque UI. The pass
+still shades that tile, at the coarsest rate: leave its pixels out yourself,
+such as with a depth test. Direct3D 12 defines no rate outside the seven above,
+so write `0xFF` only on Vulkan.
+
+## Attach it to the pass
+
+Add the image to the pass with `AttachmentInformation::shading_rate`. The pass
+only reads it, so it takes no load or store operation and no clear, and no
+pipeline lists it.
+
+```rust
+use ghi::AttachmentInformation;
+
+let attachments = [color, AttachmentInformation::shading_rate(rates)];
+let pass = recording.start_render_pass(extent, &attachments);
+```
+
+The attachment's rate replaces the pipeline's rate of 1 × 1; draws don't set
+rates of their own. A pass with a shading-rate attachment can't be layered: its
+attachments select one layer each.
+
+## Rust API
+
+- [`Features::variable_rate_shading`](https://docs.rs/byte-engine-ghi/latest/ghi/device/struct.Features.html#method.variable_rate_shading)
+- [`Context::shading_rate_support`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.Context.html#method.shading_rate_support)
+- [`ShadingRateSupport`](https://docs.rs/byte-engine-ghi/latest/ghi/struct.ShadingRateSupport.html)
+- [`AttachmentInformation::shading_rate`](https://docs.rs/byte-engine-ghi/latest/ghi/struct.AttachmentInformation.html#method.shading_rate)

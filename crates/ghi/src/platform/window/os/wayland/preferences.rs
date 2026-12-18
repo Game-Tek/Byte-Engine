@@ -1,5 +1,5 @@
 //! Reads the desktop's accessibility settings through the settings portal and reports them as
-//! [`AppEvents::Preferences`]. See [Presentation preferences](/docs/reference/ghi#presentation-preferences).
+//! [`AppEvents::Preferences`]. See [Presentation preferences](/docs/use/ghi/preferences).
 //!
 //! The portal's `org.freedesktop.appearance` keys come first. Older portals lack `reduced-motion`, so GNOME's own
 //! keys, which its portal also serves, stand in for any appearance key that's missing.

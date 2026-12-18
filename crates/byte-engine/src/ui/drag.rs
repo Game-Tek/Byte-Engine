@@ -36,7 +36,7 @@ enum Phase {
 	/// The pointer crossed the threshold on a draggable source; returning to the press point keeps it a drag.
 	Dragging,
 	/// The gesture scrolls a container, so it never actuates, drags, or drops. See
-	/// [Scrolling](/docs/reference/gui#scrolling).
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
 	Scrolling,
 }
 

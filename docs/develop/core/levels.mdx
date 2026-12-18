@@ -5,7 +5,7 @@ icon: Map
 ---
 
 A level is a list of entities, each a set of components named by kind. The
-`.level` format is specified in the [.level reference](/docs/reference/levels),
+`.level` format is specified in the [.level reference](/docs/reference/assets/levels),
 and the spawning steps an application takes are in
 [Place entities with a level](/docs/use/levels). This note explains how the
 two halves are built, why, and the rules a change must keep.
@@ -16,7 +16,7 @@ The work splits on what each side knows.
 
 | Side | Knows | Does |
 | --- | --- | --- |
-| Baking (`asset/handler/implementations/level.rs` in resource-management) | The file, not the application's types | Parses JSON5, checks ids, parents, and references, orders entities parents first, groups payloads by kind as tokens |
+| Baking (`asset/handler/implementations/models/level.rs` in resource-management) | The file, not the application's types | Parses JSON5, checks ids, parents, and references, orders entities parents first, groups payloads by kind as tokens |
 | Spawning (`gameplay/level.rs` in byte-engine) | The application's kinds | Decodes each kind's tokens into its type, converts them, publishes them |
 
 BELD runs no application code, so baking can't check a payload against its
@@ -25,7 +25,7 @@ needs the types.
 
 ## The baked layout
 
-`resources/level.rs` defines the model and the payload sections. The layout
+`resources/geometry/level.rs` defines the model and the payload sections. The layout
 serves the spawner's inner loop:
 
 - **Entities in spawn order.** Parents come first, so scene membership
@@ -59,7 +59,7 @@ kind order and then entity order.
 
 ## Prefabs and instances
 
-A `.prefab` bakes through the level's layout (`implementations/prefab.rs` calls
+A `.prefab` bakes through the level's layout (`implementations/models/prefab.rs` calls
 the level baker's `lay_out`), so a prefab is a `Level` plus its parameters. The
 values instances set and a prefab's defaults share one token stream, the level's
 `values`, so a value is an offset. A `$parameter` bakes to a `Parameter` token
@@ -113,7 +113,7 @@ builds delete them, and release builds refuse the store until it's baked again.
 
 ## Tests and benchmarks
 
-- `asset/handler/implementations/level.rs` tests bake valid levels and reject
+- `asset/handler/implementations/models/level.rs` tests bake valid levels and reject
   every malformed case the reference lists.
 - `gameplay/level/tests.rs` bakes text, spawns it into a standalone scope, and
   checks what listeners receive: one handle per entity, membership order,
@@ -121,7 +121,7 @@ builds delete them, and release builds refuse the store until it's baked again.
   runs, and every engine kind's payload shape. Its prefab tests check placement,
   parameters from code, instances and nested parameters, and deletion through
   an instance.
-- `asset/handler/implementations/prefab.rs` tests check parameter tokens,
+- `asset/handler/implementations/models/prefab.rs` tests check parameter tokens,
   defaults, instance values, and every parameter rule the reference rejects.
 - `cargo bench -p byte-engine --bench level` spawns a level of 65,536 props and
   compares it with creating the same props in code, and splits the cost by kind.

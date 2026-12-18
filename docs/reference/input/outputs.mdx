@@ -1,0 +1,53 @@
+---
+title: Device outputs
+description: Look up the outputs an application can set on a device, such as rumble and lights, and the controllers that accept them.
+icon: Cable
+---
+
+A device output is a named value an application sets on a device, such as a
+controller's rumble or light. Outputs use the same `Class.Name` names as
+triggers, but values flow to the device instead of from it.
+
+| Output | Value | Range | Meaning |
+| --- | --- | --- | --- |
+| `Gamepad.LowFrequencyRumble` | Float | 0 to 1 | Strength of the heavy motor, usually in the left grip. 0 stops it. |
+| `Gamepad.HighFrequencyRumble` | Float | 0 to 1 | Strength of the light motor, usually in the right grip. 0 stops it. |
+| `Gamepad.Light` | RGBA | 0 to 1 for each channel | Color of the controller's light. Alpha is ignored. |
+| `Gamepad.PlayerLights` | Int | Bit mask | Which player indicator lights are on. Bit 0 is the leftmost light. |
+| `LeftHand.Vibration`, `RightHand.Vibration` | Float | 0 to 1 | How strongly an XR controller vibrates. 0 stops it. See [XR outputs](/docs/reference/xr#outputs). |
+
+The controllers that accept each output:
+
+| Controller | `LowFrequencyRumble` | `HighFrequencyRumble` | `Light` | `PlayerLights` |
+| --- | --- | --- | --- | --- |
+| DualShock 4, USB and Bluetooth | Yes | Yes | Yes | No |
+| DualSense, USB and Bluetooth | Yes | Yes | Yes | Bits 0 to 4 |
+| Xbox One and Series, USB and Bluetooth | Yes | Yes | No | No |
+| Xbox 360, USB | Yes | Yes | No | No |
+| Generic joystick | No | No | No | No |
+
+| Rule | Value |
+| --- | --- |
+| Holding | A device keeps an output's value until it's set again. Rumble doesn't stop by itself. |
+| Pulse | An output set with a duration takes that value until the duration lapses, then returns to its held value: the last value set without a duration. An output with no held value returns to zero: 0 for a Float or Int, black for RGBA. A pulse never stops a rumble that a held value started. |
+| Overlapping pulses | A new pulse on the same device and output replaces the running one, with the new value and the new duration, even when it ends sooner. |
+| Held value during a pulse | Setting a value without a duration while a pulse runs changes the value the output returns to. The pulse keeps running. |
+| Pulse time | Durations are wall-clock time. Pausing the simulation doesn't stretch them. |
+| Seat target | An output sent to a seat goes to every connected device in that seat whose class is the output name's class, such as every connected gamepad for `Gamepad.LowFrequencyRumble`. Devices that take no outputs are skipped without a warning, and a seat with no such device takes nothing. |
+| Several values in one tick | The last value set for a device and output wins. The device receives at most one update per tick. |
+| Outputs never set | The controller keeps showing what it showed before, such as its own light color, until the application first sets that output. Setting one output never changes another. |
+| Unknown or unsupported output | The value is ignored, and the engine logs one warning for each device and output name. |
+| Wrong value type | The value is ignored, and the engine logs one warning for each device and output name. |
+| Write access | A controller the engine can only read takes no outputs, and the engine logs one warning for it. This happens on Linux when the device node grants only read access, and on Windows when the controller's driver offers no output reports. |
+| Disconnection | Values set on a device that disconnected are discarded. A controller that connects again starts with no outputs set. |
+
+## Parameters
+
+With the `dmx` feature, an application can start an Art-Net worker that sends RGBA values to Digital Multiplex (DMX) lighting fixtures. These parameters set where it listens and sends.
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `artnet.bind-address` | IPv4 address; invalid keeps the default | `0.0.0.0` | The Art-Net worker's bind address, with the `dmx` feature. |
+| `artnet.poll-target` | IPv4 address; invalid keeps the default | `255.255.255.255` | Where Art-Net polls and output go. |

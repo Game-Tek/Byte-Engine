@@ -1,7 +1,7 @@
 ---
 title: Audio
 description: Look up the speaker layouts, channels and volumes, how sounds are placed and heard through a microphone, the sample formats Byte Engine accepts, the audio graph functions and files and their limits, playback timing, and the sample pool.
-icon: Sparkles
+icon: Headphones
 ---
 
 Audio mixes procedural generators and audio graphs into the platform device.
@@ -15,9 +15,9 @@ audio worker and the sample pool. To play a file, follow
 
 | Property | Value |
 | --- | --- |
-| Layouts | Mono, stereo, and 5.1. A 5.1 frame is in WAVE speaker order: front left, front right, front center, LFE, side left, side right. |
-| Choosing a layout | The `audio.speakers` startup parameter: `auto` (the default), `mono`, `stereo`, or `5.1`. Another value is reported in the log and treated as `auto`. |
-| `auto` | Follows the device's channel count: 1 plays mono, 2 to 5 play stereo, 6 or more play 5.1. ALSA devices behind PipeWire or PulseAudio don't report a fixed count, so `auto` plays stereo there; set `audio.speakers=5.1` to play 5.1 through them. |
+| Layouts | Mono, stereo, and 5.1. A 5.1 frame is in Waveform Audio File Format (WAVE) speaker order: front left, front right, front center, Low-Frequency Effects (LFE), side left, side right. |
+| Choosing a layout | The `audio.speakers` [parameter](#parameters). |
+| `auto` | Follows the device's channel count: 1 plays mono, 2 to 5 play stereo, 6 or more play 5.1. Advanced Linux Sound Architecture (ALSA) devices behind PipeWire or PulseAudio don't report a fixed count, so `auto` plays stereo there; set `audio.speakers = 5.1` to play 5.1 through them. |
 | Device request | 48 kHz, 16-bit, in the chosen layout. The device may answer with a 16-bit or 32-bit float stream and another sample rate; the mix runs at the rate the device opened with. CoreAudio and WASAPI convert any layout to the device's speakers; an ALSA device whose channel range doesn't include the chosen layout plays in its own layout instead. |
 | Mixing | Every playback adds into one 32-bit float buffer of speaker frames per device period, then the buffer converts to the stream format. |
 | LFE | Nothing plays on the LFE channel. |
@@ -112,7 +112,7 @@ equal average of its channels.
 | Front | The front's `angle` is centered on the microphone's +Z. A source at lateral offset `x` and depth `z` is panned by the direction of `(e, z)`, where `e = sign(x) · max(|x| − max(z, 0) · tan(angle / 2), 0)` is how far it lies outside the angle. A source inside the angle is heard straight ahead, and one outside it turns toward the side it lies on, reaching the side when it's level with the microphone. Behind the microphone, every source pans by its own azimuth. The front changes only the direction: distance is measured from the microphone. An angle of 0 pans every source by its own azimuth. |
 | Mono | Distance only. |
 | Stereo | Equal-power panning on the lateral position `p`, the sine of the azimuth: with `θ = (p + 1) · π / 4`, left is `cos θ` and right is `sin θ`. A source straight ahead or behind plays at about 0.707 on each side. |
-| 5.1 | Two-dimensional vector base amplitude panning (Pulkki, 1997) over the five full-range speakers at the ITU-R BS.775 angles: center at 0°, front left and right at ±30°, side left and right at ±110°. The source plays on the pair of adjacent speakers around its azimuth, normalized so the gains' squares add to one. |
+| 5.1 | Two-dimensional vector base amplitude panning (Pulkki, 1997) over the five full-range speakers at the International Telecommunication Union (ITU) BS.775 angles: center at 0°, front left and right at ±30°, side left and right at ±110°. The source plays on the pair of adjacent speakers around its azimuth, normalized so the gains' squares add to one. |
 | Movement | A new position reaches the playback at the next device period, its gains ramping linearly across it. |
 
 ## Volumes
@@ -259,7 +259,7 @@ Decoded samples live in one arena sized by a byte budget.
 
 | Property | Value |
 | --- | --- |
-| Budget | The `audio.sample-pool-mib` startup parameter, in MiB: a whole number of one or more. Another value is reported in the log and treated as the default. The default is 64 MiB. |
+| Budget | The `audio.sample-pool-mib` [parameter](#parameters), 64 MiB by default. |
 | Slots | 64 |
 | Eviction | Least recently used samples that no graph holds. |
 | Residency | A sample is resident while a graph plays it or waits for it, and stays resident after that until a load needs its room. A [streamed](#streaming) sample holds only its read-ahead, which is freed when its playback ends. |
@@ -294,12 +294,21 @@ amount of memory.
 | Channels | 32, `master` included |
 | Output channels | 1, 2, or 6 |
 
+## Parameters
+
+Set as described in [Parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `audio.speakers` | `auto`, `mono`, `stereo`, or `5.1`; another value is reported in the log and treated as `auto` | `auto` | The speaker layout audio plays in; see [Output](#output). |
+| `audio.sample-pool-mib` | Whole number of one or more, in MiB; another value is reported in the log and treated as the default | 64 | The memory decoded samples share; see [Sample pool](#sample-pool). |
+
 ## Rust API
 
 - [`audio` module](/docs/api/latest/byte_engine/audio)
 - [`audio::graph`](/docs/api/latest/byte_engine/audio/graph)
 - [`audio::graph::fns`](/docs/api/latest/byte_engine/audio/graph/fns)
 - [`AudioGraphAsset`](/docs/api/latest/byte_engine/audio/graph/AudioGraphAsset)
-- [`AudioChannel`](/docs/api/latest/byte_engine/audio/AudioChannel)
-- [`AudioOutput`](/docs/api/latest/byte_engine/audio/AudioOutput)
-- [`Microphone`](/docs/api/latest/byte_engine/audio/Microphone)
+- [`AudioChannel`](/docs/api/latest/byte_engine/audio/channel/AudioChannel)
+- [`AudioOutput`](/docs/api/latest/byte_engine/audio/output/AudioOutput)
+- [`Microphone`](/docs/api/latest/byte_engine/audio/microphone/Microphone)

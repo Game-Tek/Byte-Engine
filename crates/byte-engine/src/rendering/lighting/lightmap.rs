@@ -3,7 +3,7 @@
 /// A level publishes it through its `lightmap` kind, on the entity that holds the kind, so most applications never
 /// create one. The visibility pipeline loads the lightmap and lights every primitive the lightmap gives a rectangle,
 /// on the entities of the same spawn, when `render.gi.technique` is `baked`. See the
-/// [lightmap format](/docs/reference/assets#lightmaps) and [lightmap lookups](/docs/reference/rendering#lightmaps).
+/// [lightmap format](/docs/reference/assets#lightmaps) and [lightmap lookups](/docs/reference/rendering/visibility/indirect-light#lightmaps).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lightmap {
 	resource_id: String,

@@ -1,7 +1,7 @@
 //! Vector images: pictures made of filled shapes, such as icons, which the UI draws sharp at any size.
 //!
 //! Load one baked from an SVG file with [`load_vector`], or build a [`Vector`] in code, and draw it with
-//! [`draw_vector`]. See [Draw vector images](/docs/use/gui#draw-vector-images).
+//! [`draw_vector`]. See [Draw vector images](/docs/use/gui/style#draw-vector-images).
 
 use resource_management::resources::image::vector::VectorSegment;
 
@@ -14,7 +14,7 @@ use crate::utils::RGBA;
 /// Load one baked from an SVG file with [`load_vector`], or build one in code with [`Vector::new`], and draw it with
 /// [`draw_vector`]. Its layers are drawn in a view box of their own units, as an SVG is drawn in its `viewBox`, which
 /// the drawing maps onto the size it's given. It knows where it looks centered, so centering flows line it up by how
-/// it looks rather than by its box; see [Visual center](/docs/reference/gui#visual-center).
+/// it looks rather than by its box; see [Visual center](/docs/reference/gui/layout#visual-center).
 #[derive(Clone, PartialEq)]
 pub struct Vector {
 	view_box: [f32; 2],
@@ -163,7 +163,7 @@ impl From<resource_management::resources::image::vector::Vector> for Vector {
 
 /// Loads the vector image baked from the SVG asset `id`, such as `"icons/cube.svg"`, to draw with [`draw_vector`].
 ///
-/// See [SVG vector images](/docs/reference/svg) for what a bake keeps from the file.
+/// See [SVG vector images](/docs/reference/assets/svg) for what a bake keeps from the file.
 pub async fn load_vector(resource_manager: &resource_management::ResourceManager, id: &str) -> Result<Vector, String> {
 	let reference: resource_management::Reference<resource_management::resources::image::vector::Vector> =
 		resource_manager.request(id).await.map_err(|error| {

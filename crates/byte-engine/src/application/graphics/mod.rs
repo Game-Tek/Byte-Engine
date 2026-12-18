@@ -1610,7 +1610,7 @@ impl GraphicsApplication {
 	///
 	/// Pass it to [`crate::ui::layout::engine::Engine::set_motion`] each frame, beside the size from
 	/// [`Self::layout_size`], so a UI follows the setting as it changes. Motion blur follows it on its own. See
-	/// [Reduced motion](/docs/reference/gui#reduced-motion).
+	/// [Reduced motion](/docs/reference/gui/animation#reduced-motion).
 	pub fn motion(&self) -> crate::accessibility::MotionPreference {
 		self.renderer.motion()
 	}
@@ -1731,8 +1731,8 @@ impl GamepadAnalog {
 
 /// The gamepad's stick and trigger dead zone bounds and actuation points, each checked against its pair so they stay
 /// valid, and its
-/// response curve. See [Dead zones](/docs/reference/input#dead-zones),
-/// [Response curves](/docs/reference/input#response-curves), and [Actuation](/docs/reference/input#actuation).
+/// response curve. See [Dead zones](/docs/reference/input/value-mapping#dead-zones),
+/// [Response curves](/docs/reference/input/value-mapping#response-curves), and [Actuation](/docs/reference/input/value-mapping#actuation).
 const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 	crate::configuration::Setting {
 		name: "stick-dead-zone.inner",
@@ -2075,7 +2075,7 @@ pub use integrations::process_default_window_input;
 pub use integrations::{process_default_xr_input, register_xr_input};
 
 /// The repeat timing of keyboard actions: the operating system's keyboard settings, or none when it reports none.
-/// See [Repeat modes](/docs/reference/input#repeat-modes).
+/// See [Repeat modes](/docs/reference/input/actions#repeat-modes).
 fn keyboard_repeat(preferences: &ghi::platform::window::Preferences) -> Option<input::RepeatTiming> {
 	let repeat = preferences.key_repeat?;
 	Some(match repeat.interval {

@@ -1,5 +1,5 @@
 //! Describes the retained tree to assistive technology as an AccessKit tree, in the order focus moves walk and with the
-//! boxes hits test against. See [Accessibility tree](/docs/reference/gui#accessibility-tree).
+//! boxes hits test against. See [Accessibility tree](/docs/reference/gui/accessibility).
 
 use accesskit::{Action, Affine, Node, NodeId, Orientation, Rect, Role, TreeId, TreeInfo, TreeUpdate};
 

@@ -1,0 +1,61 @@
+---
+title: Give a mesh an impostor
+description: Replace distant trees, bushes, and rocks with a baked impostor, so thousands of them cost a few pixels each.
+icon: Trees
+---
+
+Use an impostor when a scene shows many copies of a mesh far away, such as a
+forest. Once the mesh is small on screen, a few baked views of it take over
+from its triangles, and they're lit, shadowed, and fogged like the mesh.
+
+## Add the impostor block
+
+Add an `impostor` block to the model's [sidecar](/docs/reference/assets#sidecars),
+the `.bead` file named after it. Every key is optional, so an empty block gives
+the defaults:
+
+```json5
+// trees/oak.glb.bead
+{
+  impostor: {
+    projection: "hemi_octahedral", // the tree stands on the ground
+    frames: 16,
+    resolution: 2048,
+  },
+}
+```
+
+Use `hemi_octahedral` for anything that stands on the ground and is never seen
+from below, and `octahedral` for objects seen from every side. The model can't
+be skinned, and it can't use authored detail levels that take over from each
+other; either fails the bake.
+
+## Bake
+
+Bake the model again:
+
+```bash
+beld bake trees/oak.glb
+```
+
+The bake draws the impostor on the GPU and needs one that supports mesh
+shading. The impostor becomes one more primitive of the model's mesh, so
+anything that already draws the mesh draws the impostor at a distance with no
+code change.
+
+## Tune the impostor
+
+- Raise `frames` when the impostor visibly snaps between views as the camera
+  circles it, and lower it to save atlas texels.
+- Raise `resolution` when the impostor looks blurry where it takes over.
+- Lower `switch_size` to keep the full mesh until it's smaller on screen.
+- Raise `alpha_cutoff` when leaves look too thick at a distance.
+
+Each frame is `resolution / frames` texels wide, and must be at least 16.
+
+## Reference
+
+- [Impostors](/docs/reference/rendering/impostors): every key, the atlas
+  layers, and the mapping.
+- [Visibility pipeline impostors](/docs/reference/rendering/visibility/impostors):
+  how the visibility pipeline draws them.

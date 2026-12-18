@@ -961,7 +961,7 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 		self
 	}
 
-	/// Starts the target [in sync](/docs/reference/animation#sync) with the source: as far between two of its events
+	/// Starts the target [in sync](/docs/reference/animation/graphs#sync) with the source: as far between two of its events
 	/// as the source is between the same events, like a loop picked up on the foot the source last landed on. On a
 	/// route that plays a one-shot through [`Self::with`], the target starts so once the one-shot hands over.
 	///
@@ -1039,7 +1039,7 @@ impl<'builder> AnimationGraphTransitionConditionBuilder<'builder> {
 		self
 	}
 
-	/// Starts the one-shot [in sync](/docs/reference/animation#sync) with the route's source, like a stop whose next
+	/// Starts the one-shot [in sync](/docs/reference/animation/graphs#sync) with the route's source, like a stop whose next
 	/// foot lands when the walk's would. It skips only as much of its beginning as that takes, and a one-shot that
 	/// can't place the source's position starts at its beginning.
 	pub fn playing_synced(mut self) -> Self {

@@ -10,15 +10,11 @@ surface under it.
 
 ## Turn on deferred material evaluation
 
-Decals draw only in the `deferred` material evaluation mode. Set it in your project's `config.json`, so both the
-asset baker and your application read it:
+Decals draw only in the `deferred` material evaluation mode. Set this render feature; see
+[Leave render features out of the bake](/docs/use/resources/bake#leave-render-features-out-of-the-bake):
 
-```json
-{
-	"render": {
-		"material-evaluation": "deferred"
-	}
-}
+```
+render.material-evaluation = deferred
 ```
 
 Changing the mode makes every material stale, so bake again before you run the application. In the other modes the
@@ -58,10 +54,10 @@ if holes.len() > 64 {
 ```
 
 How coverage, blending, and order work is defined in the
-[decals reference](/docs/reference/rendering#decals).
+[decals reference](/docs/reference/rendering/visibility/materials#decals).
 
 ## Rust API
 
-- [`Decal`](/docs/api/latest/byte_engine/rendering/struct.Decal)
-- [`DeleteMessage`](/docs/api/latest/byte_engine/core/messaging/message/struct.DeleteMessage)
+- [`Decal`](/docs/api/latest/byte_engine/rendering/decal/Decal)
+- [`DeleteMessage`](/docs/api/latest/byte_engine/core/messaging/message/DeleteMessage)
 - [`rendering` module](/docs/api/latest/byte_engine/rendering)

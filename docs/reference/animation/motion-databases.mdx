@@ -1,0 +1,46 @@
+---
+title: Motion databases
+description: Look up the frames and features a motion database holds for motion matching.
+icon: Database
+---
+
+A motion database is a set of clips sampled at a fixed rate, with a feature
+vector for every frame, that a [matched state](/docs/reference/animation/graphs#matched-states) searches. It
+bakes from a `.motion.bead` file, whose fields are specified in the
+[asset formats reference](/docs/reference/assets#motion-databases).
+
+### Frames
+
+| Term | Definition |
+| --- | --- |
+| Frame interval | One over the database's sample rate, in seconds. |
+| Looping clip | A clip that the database's `loops` field names. Any other clip plays once. |
+| Frame | A clip sampled at a whole number of frame intervals, from zero up to the clip's duration, or, for a looping clip, up to but not including its duration. Frames are numbered across the database: clips in the database's order, and each clip's frames by time. |
+| Pickable frame | A frame whose time plus the last trajectory time is at most its clip's duration, and every frame of a looping clip. A search finds only pickable frames; any frame can play. |
+| Raw ground root | At a time in a clip, the root node's object-space position with its Y set to zero, and the [animated yaw](#look-chain) of the database's facing node, which is the root node unless the database names another. |
+| Cycle | A looping clip's movement over one duration: the rigid movement on the XZ plane, a turn about +Y and a translation, that carries the raw ground root at the clip's start onto the raw ground root at its duration. |
+| Ground root | At each frame, the raw ground root with its position and its yaw's direction on the XZ plane each smoothed over the clip's frames with a Gaussian of the database's standard deviation for them. Samples beyond the ends of a clip that plays once repeat its first or last frame. Beyond the ends of a looping clip, the frames continue: the frame after the last is the first moved by the cycle, and the frame before the first is the last moved back by the cycle. Between frames, the position interpolates linearly and the yaw along the shorter way. |
+| Continued ground root | A looping clip's ground root at any time: between its last frame and its duration it interpolates toward the first frame moved by the cycle, and at a time a whole number of durations past a time within the clip, it's the ground root at that time moved by the cycle once per duration, or moved back for a time before the start. A clip that plays once holds its first or last frame past its ends. The trajectory features and a matched state's root motion use it. |
+| Root frame | The space whose origin is a frame's ground root position and whose -Z axis is -Z turned about +Y by the frame's ground root yaw. |
+
+### Features
+
+Every frame has a feature vector. A feature whose weight is zero has no
+dimensions.
+
+| Feature | Dimensions | Value at a frame |
+| --- | --- | --- |
+| Node position | 3 for each node | The node's object-space position, in the frame's root frame. |
+| Node velocity | 3 for each node | The node's position in the frame's root frame, minus its position one frame interval earlier in the same root frame, divided by the frame interval. At a clip's first frame, the position one frame interval later minus the first frame's position, divided by the frame interval. |
+| Trajectory position | 2 for each trajectory time | The ground root position at the frame's time plus the trajectory time, in the frame's root frame, as its X and Z. |
+| Trajectory direction | 2 for each trajectory time | -Z turned about +Y by the ground root yaw at the frame's time plus the trajectory time minus the frame's ground root yaw, as its X and Z. |
+
+Feature vectors are compared normalized:
+
+| Term | Definition |
+| --- | --- |
+| Group | Each node's position, each node's velocity, the trajectory positions, and the trajectory directions form one group each. |
+| Mean | A dimension's mean over the database's pickable frames. |
+| Deviation | A group's deviation is the mean, over its dimensions, of each dimension's standard deviation over the pickable frames. A deviation of zero counts as one. |
+| Normalized value | The value minus its dimension's mean, times its group's weight, divided by its group's deviation. |
+| Cost | Between two normalized feature vectors, the sum of the squared differences of their dimensions. |

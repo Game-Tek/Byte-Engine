@@ -1,0 +1,95 @@
+---
+title: Build a user interface
+description: Build retained, asynchronous interfaces that run in the Byte Engine render loop.
+icon: PanelTop
+---
+
+Use the early UI module to build retained, asynchronous interfaces inside the
+Byte Engine render loop.
+
+An asynchronous component function receives a layout `Context`. It creates
+elements in stable keyed slots, waits for events, and can mount child components
+that return values. The runtime keeps state between evaluations, so your
+application doesn't rebuild each interaction from the beginning.
+
+```rust
+engine.mount(async |ctx| {
+    let mut panel = ctx
+        .element("panel")
+        .container(|c| card(c).width(240.into()).flow(flow::column))
+        .await;
+    panel.element("title").text("Settings", |t| t.font_size(20.0)).await;
+    panel.element("clock").component(clock).await;
+});
+```
+
+Pass components as async closures or async functions that take
+`&mut EvaluationContext`, such as `async fn clock(ctx: &mut EvaluationContext)`.
+
+## Choose the main API
+
+- `layout::engine::Engine` evaluates retained UI and produces render data.
+- `Context` and `ContainerContext` are the component-facing construction and event APIs.
+- `Container`, `Text`, `Image`, `Curve`, and `Path` are the current built-in primitives. Declare a text field with `text_field`: it's a `Text` that receives text edits while focused.
+- `UiRenderPass` turns evaluated UI render data into GPU draw work.
+- `ConcreteStyle`, `ConcreteLayer`, and `Transform` hold styling and animation-oriented transforms; set opacity with the `opacity` property.
+
+The layout layer stays small by design.
+Containers own sizing, positioning, flow, clipping, style, and visual data.
+Flow functions such as row, column, grid, and centered variants place children.
+Elements you declare directly in a mount are laid out from the window's top-left
+corner: give each one an absolute position, or it sits at the corner. To keep one
+against another edge or centered, anchor it as described in [Pin an element to an
+edge or the center](/docs/use/gui/layout#pin-an-element-to-an-edge-or-the-center). They don't
+flow after each other, so each mount, such as a heads-up display and a pause menu, places
+its own elements. When two overlap, the one declared later paints on top.
+Transforms are best treated as animation and presentation state, while position and sizing describe stable layout.
+A transform applies to the whole subtree: a scaled container scales its
+descendants' rectangles, hit bounds, clipping, curve points, stroke widths, and
+font sizes together, so one transform on a content layer zooms a canvas.
+
+## Understand component lifetime
+
+A component started with `component` runs until its future returns or until the
+removal of the scope that started it, whichever comes first. A scope is the one a
+`mount` created: when the mounted future completes or is dropped, its elements
+are removed and every component started inside it ends, including components
+those components started. Components started outside any mount live until they
+return or the engine is dropped.
+
+`EvaluationContext::remove` removes one element together with everything
+declared under it: its descendants and the components started there. The
+context it was called on stays valid only to declare the same key again, which
+gets the same id. A mounted component awaited from outside the removed element
+keeps running until its own future ends. Its elements are gone, so its updates
+change nothing.
+
+## Work within the current limits
+
+<Callout type="info" title="Primitive UI layer">
+	The module isn't a complete widget toolkit yet. Treat it as a retained
+	primitive layer with an asynchronous interaction model.
+</Callout>
+
+Build higher-level widgets through small composed components before you add
+runtime machinery.
+
+The UI renderer has fixed per-frame limits on clip masks, images, primitives,
+and glyphs. The [UI reference](/docs/reference/gui) lists them, and defines how
+depth orders elements and what text rendering guarantees.
+
+## Next steps
+
+- [Lay out elements](/docs/use/gui/layout): pin, size, wrap, and share space.
+- [Style elements](/docs/use/gui/style): fonts, vector images, gradients, shaders, corners, and fades.
+- [Place interfaces](/docs/use/gui/interfaces): layers, windows, and render publishing.
+- [Handle input](/docs/use/gui/input): events, focus, the pointer, and dragging.
+- [Connect to application state](/docs/use/gui/state): engine state, reactive values, and lists.
+- [Animate an interface](/docs/use/gui/animation), and follow accessibility settings.
+
+## Rust API
+
+- [`ui` module](/docs/api/latest/byte_engine/ui)
+- [`Engine`](/docs/api/latest/byte_engine/ui/layout/engine/Engine)
+- [`UiRenderPass`](/docs/api/latest/byte_engine/ui/render_pass/UiRenderPass)
+- [`GraphicsApplication::setup_ui_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_ui_render_pass)

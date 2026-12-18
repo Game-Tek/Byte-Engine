@@ -215,8 +215,9 @@ use lighting::sun_visibility::SunVisibilityPass;
 use self::backdrop::BackdropPass;
 pub(crate) use self::backdrop::create_backdrop_target;
 pub(crate) use self::deferred::{
-	GBUFFER_ATTACHMENTS, LIGHTING_LOCAL_PIPELINE as DEFERRED_LIGHTING_LOCAL_PIPELINE,
+	DeferredTargets, GBUFFER_ATTACHMENTS, LIGHTING_LOCAL_PIPELINE as DEFERRED_LIGHTING_LOCAL_PIPELINE,
 	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE, create_gbuffer_targets,
+	local_lights_scissor,
 };
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
 // Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
@@ -457,8 +458,9 @@ pub(crate) struct SinkTargets {
 	/// Each pixel's motion since the previous frame and the reactive mask, which the velocity stage writes while the
 	/// sink is jittered.
 	pub(crate) velocity: VelocityTargets,
-	/// The transient G-buffer the opaque phase's deferred render pass draws into, present in a deferred bake.
-	pub(crate) gbuffer: Option<[ghi::BaseImageHandle; deferred::GBUFFER_ATTACHMENTS]>,
+	/// The transient G-buffer and local-diffuse target the opaque phase's deferred render pass draws into, present in a
+	/// deferred bake.
+	pub(crate) gbuffer: Option<DeferredTargets>,
 	/// The rate images of variable rate shading, present when the project builds it in.
 	pub(crate) shading_rate: Option<ShadingRateTargets>,
 }
@@ -1054,6 +1056,7 @@ impl VisibilityRenderPass {
 		shadow_work: &ShadowWork,
 		history: Option<SinkHistory>,
 		exposure: f32,
+		local_lights_scissor: Option<([u32; 2], Extent)>,
 		indirect_diffuse: Option<IndirectDiffuseSource>,
 		surfels: Option<SurfelFrame>,
 		probes: Option<ProbeFrame>,
@@ -1134,10 +1137,9 @@ impl VisibilityRenderPass {
 		let lighting_pipeline = match &self.material_evaluation.deferred {
 			Some(deferred) => {
 				let primary = render_info.lighting_pipeline?;
-				let local = if render_info.has_local_lights {
-					Some(render_info.local_lighting_pipeline?)
-				} else {
-					None
+				let local = match local_lights_scissor {
+					Some(scissor) => Some((render_info.local_lighting_pipeline?, scissor)),
+					None => None,
 				};
 				let background = if self.velocity.is_read(sink) {
 					Some(deferred.background_pipeline(pipeline_manager)?)

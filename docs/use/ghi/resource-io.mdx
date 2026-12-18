@@ -1,0 +1,96 @@
+---
+title: Load files with resource I/O
+description: Create a resource I/O queue, open files on it, and submit batches that load file regions straight into buffers and image regions, decompressing them on the way.
+icon: Storage
+---
+
+Use resource I/O when you load large data, such as level geometry or textures,
+straight from files into GPU resources. The storage API reads the file and
+writes the resource without a staging copy on the CPU, and can decompress the
+data on the way.
+
+| Backend | Destinations | Compression |
+| --- | --- | --- |
+| Metal | Buffers, image regions | zlib, LZFSE, LZ4, LZMA, LZ bitmap |
+| Direct3D 12 | Buffers, image regions | GDeflate |
+| Vulkan | None: creating a queue fails | |
+
+On Vulkan, and wherever creating a queue fails, load through a staging buffer
+instead, as [Create buffers and images](/docs/use/ghi/resources#fill-an-image-from-the-cpu) shows.
+
+## Create a queue and open a file
+
+Create the queue from your context, and open each file you read on it. Ask the
+queue's capabilities whether it decodes the compression your files use.
+
+```rust
+use std::path::Path;
+
+use ghi::io::{
+	ResourceIoCompression, ResourceIoContext as _, ResourceIoFileDescriptor, ResourceIoQueue as _,
+	ResourceIoQueueDescriptor,
+};
+
+let mut io = context
+	.create_resource_io_queue(ResourceIoQueueDescriptor::new().name("Level streaming"))
+	.expect("This platform has no resource I/O.");
+let compression = ResourceIoCompression::Lz4;
+assert!(io.capabilities().supports_compression(compression));
+let file = io
+	.open_file(ResourceIoFileDescriptor::new(Path::new("levels/harbor.pack")).compression(compression))
+	.expect("The level file can't be opened.");
+```
+
+## Submit a batch
+
+Describe each load as a region of the file and a destination, and submit them
+as one batch. The ticket the batch returns reports when it's done.
+
+```rust
+use ghi::io::{ResourceIoBufferLoad, ResourceIoFileRegion, ResourceIoTicket as _};
+
+let ticket = io
+	.submit(
+		&context,
+		Some("Harbor geometry"),
+		&[ResourceIoBufferLoad::new(ResourceIoFileRegion::new(file, 0), vertices, 0, vertex_bytes).into()],
+	)
+	.expect("The batch is invalid.");
+ticket.wait().expect("The batch failed.");
+io.close_file(file);
+```
+
+Finish the GPU work that uses each destination before you submit, and don't
+use a destination again until its ticket is complete, cancelled, or failed.
+`ResourceIoTicket::status` checks without waiting, and `cancel` stops a batch
+as far as it can. Close a file once no batch reads it.
+
+## Load image regions
+
+An image load writes one region of one mip of one layer. Bake its file bytes
+in the layout `ResourceIoContext::resource_io_image_source_layout` returns for
+the format and extent, and pass that layout's pitches to
+`ResourceIoImageLoad::new`. Direct3D 12 reads image sources in the D3D12 copy
+footprint, which `ResourceIoImageSourceLayout::d3d12_copy_footprint` computes
+for offline tools without a device.
+
+## Prepare files for Direct3D 12
+
+Direct3D 12 reads independent GDeflate blocks. Compress each block with
+`GDeflateEncoder` when you bake the file, and name its stored bytes in each
+request with `ResourceIoFileRegion::stored_range`. A block whose stored size
+equals its decoded size is read without decompression.
+
+DirectStorage loads `dstorage.dll` and `dstoragecore.dll` from the
+Microsoft.Direct3D.DirectStorage 1.3 package at runtime: from the directory
+the `BYTE_ENGINE_DIRECTSTORAGE_PATH` environment variable names, or else from
+the executable's directory. Without them, creating a queue fails.
+
+## Rust API
+
+- [`io` module](https://docs.rs/byte-engine-ghi/latest/ghi/io/index.html)
+- [`ResourceIoContext`](https://docs.rs/byte-engine-ghi/latest/ghi/io/trait.ResourceIoContext.html)
+- [`ResourceIoQueue`](https://docs.rs/byte-engine-ghi/latest/ghi/io/trait.ResourceIoQueue.html)
+- [`ResourceIoTicket`](https://docs.rs/byte-engine-ghi/latest/ghi/io/trait.ResourceIoTicket.html)
+- [`ResourceIoBufferLoad`](https://docs.rs/byte-engine-ghi/latest/ghi/io/struct.ResourceIoBufferLoad.html)
+- [`ResourceIoImageLoad`](https://docs.rs/byte-engine-ghi/latest/ghi/io/struct.ResourceIoImageLoad.html)

@@ -20,7 +20,7 @@ pub(super) enum UiCommand {
 	Reparent { child: Id, parent: Id },
 	/// Makes `target` its layer's focused element, or leaves the layer without one if `target` was it.
 	Focus { target: Id, focused: bool },
-	/// Heads the scroll of the container `target` to `offset`; see [Scrolling](/docs/reference/gui#scrolling).
+	/// Heads the scroll of the container `target` to `offset`; see [Scrolling](/docs/reference/gui/layout#scrolling).
 	ScrollTo { target: Id, offset: crate::ui::Offset },
 	/// Edits the container `target` with `edit`, such as an interrupted animation run's end; see [`Animate`].
 	Edit { target: Id, edit: ContainerEdit },

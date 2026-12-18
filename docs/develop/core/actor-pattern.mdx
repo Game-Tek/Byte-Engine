@@ -1,6 +1,6 @@
 ---
 title: Actor pattern
-description: Use message passing to keep Byte Engine systems independent.
+description: Keep Byte Engine systems independent through message boundaries, and keep the ordering, backpressure, and ownership rules the message bus guarantees.
 icon: MessagesSquare
 ---
 
@@ -114,16 +114,43 @@ needs only part of an event stream.
 
 These choices cover most engine and application message flows.
 
-## Practical guidance
+## Rules a change must keep
 
-Prefer messages that name the domain event, not the implementation detail.
-`TransformationUpdate` is clearer than a generic "world changed" event because listeners can understand the payload without knowing the sender.
+Keep each message small and named for its domain event, such as
+`TransformationUpdate`, and keep each piece of state in the system that owns
+it. The message bus keeps these true for every system:
 
-Keep ownership local.
-If a system owns a cache, buffer, physics body, or render resource, let it update that data from messages instead of exposing mutable access to other systems.
+- **Every listener sees a route's messages in publication order**, including
+  runs that several threads publish at once.
+- **A publisher waits for the slowest listener; it never drops a message.**
+  Only passive observation, such as the inspector's, collapses publications
+  instead of holding publishers back.
+- **A listener starts at the route's current tail.** It never receives what
+  was published before it existed.
+- **A factory gives every entity a distinct handle** and broadcasts the
+  creations in the order they happened, so every system mirrors the same
+  entities under the same handles.
+- **Scopes don't leak.** Equal message types in independent scopes never reach
+  each other's listeners.
+- **Memory follows the slowest reader.** A chunk of messages returns to the
+  pool once every listener has passed it, and dropping a listener releases what
+  it held.
+- **A filtered listener consumes what it rejects**, so rejected messages never
+  pile up, and keeps the order of the ones it accepts.
 
-Keep the payload compact.
-Stable handles, typed values, and small structs are easier to debug, cheaper to clone for listeners, and friendlier to future worker-thread boundaries.
+## Tests that guard the rules
+
+- `crates/byte-engine/src/core/messaging/message_bus/tests.rs`:
+  `concurrent_producers_preserve_the_complete_broadcast_order`,
+  `a_publisher_waits_for_the_slowest_listener_instead_of_dropping`,
+  `passive_observation_collapses_publications_without_applying_backpressure`,
+  `equal_message_types_in_independent_scopes_do_not_cross_routes`, and
+  `chunks_return_to_the_pool_once_every_listener_passes_them`.
+- `crates/byte-engine/src/core/messaging/listener.rs`:
+  `listener_cloned_after_messages_starts_at_the_current_tail` and
+  `filtered_listener_drains_rejected_messages_and_preserves_match_order`.
+- `crates/byte-engine/src/core/factory.rs`:
+  `create_assigns_distinct_handles_and_broadcasts_in_creation_order`.
 
 Next, see how [input](/docs/reference/input) applies these
 message boundaries to devices and application actions.

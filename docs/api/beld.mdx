@@ -18,8 +18,8 @@ and [handlers](#handlers). To add one, follow
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `-s`, `--source <path>` | The [`assets.path` parameter](/docs/reference/parameters#application), otherwise `assets` in the package directory | The source asset directory. |
-| `-d`, `--destination <path>` | The [`resources.path` parameter](/docs/reference/parameters#application), otherwise `resources` in the package directory | The resource store directory. |
+| `-s`, `--source <path>` | The [`assets.path` parameter](/docs/reference/assets#parameters), otherwise `assets` in the package directory | The source asset directory. |
+| `-d`, `--destination <path>` | The [`resources.path` parameter](/docs/reference/resource-store#parameters), otherwise `resources` in the package directory | The resource store directory. |
 | `--color auto`, `always`, or `never` | `auto` | Terminal color; see [Color](#color). |
 | `--storage-mode files` or `packed` | A new store uses files; an existing store keeps its mode | The persistence mode. A value that differs from an existing store's mode is an error. |
 | `--config <path>` | `config.json` in the package directory | The project's [configuration file](/docs/reference/parameters#sources), which the application also reads. It overrides the application's own parameters, and `BE_` environment variables override it, as at startup. `bake` reads the render feature flags and the [excluded assets](/docs/reference/assets#excluded-assets) from the result, and `query` and `browse` read the [roots](#roots). A missing file sets nothing. |
@@ -451,7 +451,7 @@ extensions its application registers handlers for.
 
 | Extension | Resource |
 | --- | --- |
-| `bema` | Material or variant |
+| `bema`, `uber`, `variants` | Material or variant |
 | `fbx` | Mesh, skeleton, animation, materials, images |
 | `gltf`, `glb` | Mesh, skeleton, animation, materials, images |
 | `png` | Image |
@@ -462,10 +462,20 @@ extensions its application registers handlers for.
 | `terrain.bead` | Terrain, and a mesh for each of its nodes |
 | `pipeline` | Pipeline |
 | `flipbook` | Flipbook |
+| `mov`, `mp4` | Flipbook, from a video's frames |
+| `fusion` | Fused post-processing steps |
 | `level` | Level |
+| `prefab` | Prefab |
 | `particles` | Particle system and its pipelines and shaders |
 | `lut`, `cube` | LUT |
 | `wav`, `ogg` | Audio |
+| `audiograph` | Audio graph |
+| `sequence` | Sequence |
+| `setup` | Sequence setup |
+| `ttf`, `otf` | Font |
+| `svg` | Vector image |
+| `motion.bead` | Motion database |
+| `lightmap.bead` | Lightmap, only when baked global illumination is on |
 | `besl`, with a `.besl.bead` sidecar | Shader |
 
-Extensions match regardless of case for FBX, EXR, IES, environment maps, and terrains.
+Extensions match regardless of case for FBX, EXR, IES, environment maps, terrains, motion databases, and lightmaps.

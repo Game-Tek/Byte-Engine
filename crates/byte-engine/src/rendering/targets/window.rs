@@ -121,7 +121,7 @@ impl SetWindowPointer {
 /// created with, once the window's events reported
 /// [`ghi::platform::window::AccessibilityEvents::Activated`]. The renderer hands it to the window's platform adapter
 /// before the next frame. A UI host sends the updates [`crate::ui::Engine::accessibility_update`] returns; see
-/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+/// [Accessibility tree](/docs/reference/gui/accessibility).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetWindowAccessibility {
 	window: Handle,

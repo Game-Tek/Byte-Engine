@@ -1,0 +1,162 @@
+---
+title: Add point and cone lights
+description: Light a scene with bulbs and spotlights, shape them with measured IES profiles, and pick out a subject with a rim light.
+icon: Lightbulb
+---
+
+## Create point and cone lights
+
+The following point light emits 800 lumens uniformly:
+
+```rust
+use byte_engine::{
+    core::Creator as _,
+    math::Point,
+    rendering::{LightColor, PhotometricIntensity, PointLight},
+    simulation::space::Transform,
+};
+
+let bulb = PointLight::new(
+    LightColor::kelvin(2_700.0),
+    PhotometricIntensity::LuminousFlux {
+        lumens: 800.0,
+        directional_beam_area_m2: 1.0,
+    },
+)?;
+
+app.world()
+    .create(bulb)
+    .with(Transform::from_position(Point::new(0.0, 2.4, 0.0)));
+```
+
+The following cone light emits 1,600 lumens through a soft 20° to 30° half-angle range:
+
+```rust
+use byte_engine::{
+    core::Creator as _,
+    math::{Degrees, Point, Vector},
+    rendering::{ConeLight, LightColor, PhotometricIntensity},
+    simulation::space::Transform,
+};
+
+let spotlight = ConeLight::new(
+    LightColor::kelvin(3_200.0),
+    PhotometricIntensity::LuminousFlux {
+        lumens: 1_600.0,
+        directional_beam_area_m2: 1.0,
+    },
+    Degrees::new(20.0).to_radians(),
+    Degrees::new(30.0).to_radians(),
+)?;
+// Hang the spotlight 3 m up, pointing straight down.
+let down = Vector::new(0.0, -1.0, 0.0).normalized().unwrap();
+
+app.world()
+    .create(spotlight)
+    .with(Transform::from_position(Point::new(0.0, 3.0, 0.0)).rotation(down.into()));
+```
+
+Cone angles are half angles measured from the light direction. The renderer
+automatically uses a 0.1 m near plane and a neutral exposure scale of 1. It
+extends the far plane until peak exposure-weighted illumination falls below
+0.125 lux. These values control only the cone shadow view. They don't limit
+lighting attenuation. Override either endpoint with `with_shadow_near` or
+`with_shadow_far`, or override both with `with_shadow_range`.
+A cone with an outer half angle of 90° or more remains a valid light but can't use one perspective
+shadow map.
+
+## Use an IES profile
+
+Use an IES profile when you have a fixture's measured `.ies` file and want its real angular intensity
+pattern. Bake the source into your resource database, then pass its resource ID as the `profile` of a
+`PhotometricIntensity::Ies` intensity to `PointLight::new` or `ConeLight::new`.
+
+The IES file supplies the peak candela and the relative intensity in every direction. `LightColor`
+only tints that measured light, and the `Ies` intensity takes the place of a lux, candela, lumen, or
+nit value. Set `dimmer` to a
+linear fraction from `0.0` for off through `1.0` for the profile's measured output. For example, `0.01`
+runs the measured fixture at 1% output. The renderer applies the same dimmed intensity to shading,
+automatic shadow coverage, and shadow priority.
+
+The renderer uses a dimmed unit-luminance fallback while the profile uploads asynchronously. If the
+resource is missing or isn't a usable baked IES image, the visibility pipeline logs an error and the
+fallback remains active.
+
+Use the orientation of the light's `Transform` to place the profile:
+
+- Local `+Z` is the emission axis.
+- Local `+X` is the IES C0 plane.
+- Local `+Y` is the IES C90 plane.
+
+Keep the orientation when you animate a fixture, because its C0 plane defines the rotation of an
+asymmetric profile. Use `orientation_from_direction` only when a canonical zero-roll frame is enough.
+
+```rust
+use byte_engine::{
+    core::Creator as _,
+    math::{Orientation, Point},
+    rendering::{LightColor, PhotometricIntensity, PointLight},
+    simulation::space::Transform,
+};
+
+let office_fixture = PointLight::new(
+    LightColor::kelvin(4_000.0),
+    PhotometricIntensity::Ies {
+        profile: "lights/office.ies".into(),
+        dimmer: 0.5,
+    },
+)?;
+
+app.world().create(office_fixture).with(
+    Transform::from_position(Point::new(0.0, 2.4, 0.0)).rotation(Orientation::identity()),
+);
+```
+
+For a cone fixture, pass the same color and `Ies` intensity to `ConeLight::new`, followed by its inner and
+outer half angles, and place it with a transform the same way. After the profile reaches the GPU, its dimmed
+calibrated peak candela also controls automatic shadow coverage and local-shadow priority.
+
+## Make a rim light
+
+A rim light sits behind a subject and outlines it when the camera looks toward
+the light. When the camera turns to look the same way the light shines, the rim
+should disappear instead of lighting the subject from the front. Give the light
+blinds to get that behavior:
+
+```rust
+use byte_engine::{
+    math::Degrees,
+    rendering::{ConeLight, LightColor, PhotometricIntensity},
+};
+
+let rim = ConeLight::new(
+    LightColor::kelvin(6_500.0),
+    PhotometricIntensity::LuminousIntensity {
+        candela: 2_000.0,
+        reference_distance_m: 1.0,
+    },
+    Degrees::new(20.0).to_radians(),
+    Degrees::new(35.0).to_radians(),
+)?
+.with_blinds(1.0)?;
+```
+
+Place the light behind the subject with its transform, pointing toward the
+camera's usual side, then create it on the world scope as usual.
+
+Blinds go from `0.0`, where the light shows from every angle, through `1.0`,
+where it shows fully only when the camera looks straight at it and not at all
+once the light is 90° or more off the view direction. Values between keep part
+of the light at every angle. Point and directional lights take blinds too, and
+the light they scatter in height fog follows the same rule. Global illumination
+and baked lightmaps ignore blinds. The
+[blinds reference](/docs/reference/rendering/lighting#blinds) gives the exact weight.
+
+In a level file, add `blinds` to a light's payload, such as
+`cone_light: { ..., blinds: 1 }`.
+
+## Rust API
+
+- [`PointLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/point/PointLight)
+- [`ConeLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/cone/ConeLight)
+- [`IesProfile`](/docs/api/latest/byte_engine/rendering/IesProfile)

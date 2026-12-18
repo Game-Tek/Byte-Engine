@@ -154,7 +154,7 @@ fn property_inputs(primitive: &Primitives) -> PropertyInputs {
 
 /// Captures what the accessibility tree reads of a primitive that no revision class follows: a container's role, one
 /// hash of its label and value, whether it's focusable, and its toggled state. See
-/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+/// [Accessibility tree](/docs/reference/gui/accessibility).
 fn semantic_inputs(primitive: &Primitives) -> Option<(Option<accesskit::Role>, u64, bool, Option<bool>)> {
 	let Primitives::Container(container) = primitive else {
 		return None;

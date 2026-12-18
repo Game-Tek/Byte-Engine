@@ -5,7 +5,7 @@
 //! heights with [`HeightField::from_height_map`], lay out the tree with [`TerrainLayout::new`], measure every node
 //! with [`plan_terrain`], then build each node's primitives with [`NodeGeometry::build`] and pass them to
 //! [`MeshProcessorSession::push_primitive`](super::mesh::MeshProcessorSession::push_primitive). The rules are
-//! specified in the [terrain reference](/docs/reference/terrain).
+//! specified in the [terrain reference](/docs/reference/assets/terrain).
 
 pub(crate) mod height_map;
 

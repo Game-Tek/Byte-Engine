@@ -7,11 +7,11 @@ icon: Layers
 Read this page before you change how blended materials draw or shade, the
 backdrop their graphs read, their reflections, or how `transmission` reaches
 the lit image. What the phase draws is specified under
-[transparent phase](/docs/reference/rendering#transparent-phase), what a graph
+[transparent phase](/docs/reference/rendering/visibility/materials#transparent-phase), what a graph
 can read under
-[values and geometry](/docs/reference/bemx#values-and-geometry), and the
+[values and geometry](/docs/reference/assets/bemx#values-and-geometry), and the
 `backdrop` stage and its targets under
-[stages and targets](/docs/reference/rendering#stages-and-targets).
+[stages and targets](/docs/reference/rendering/visibility#stages-and-targets).
 
 ## One layer, drawn forward
 
@@ -54,9 +54,8 @@ depth. They use different mesh stages, so:
 
 - `forward-mesh.besl` computes the clip position with the same statements, in
   the same order, as `visibility-mesh.besl`.
-- Every backend marks raster positions invariant: `invariant gl_Position` in
-  GLSL, `precise` in HLSL, and `[[position, invariant]]` in MSL, whose
-  libraries compile with invariance preserved. See
+- A raster position is invariant on every backend, so the two draws compute it
+  bit for bit alike; see the
   [stage interface](/docs/reference/besl/interface).
 
 The test is `GreaterEqual`, near-or-equal under reversed depth, and not
@@ -118,7 +117,7 @@ pixels, in every mode:
    hit distance, or a negative distance where the block shows the environment.
 3. `transparent-ssr-temporal.besl` blends each traced block with the
    reflection history, as the
-   [history rule](/docs/reference/rendering#transparent-phase) specifies. It
+   [history rule](/docs/reference/rendering/visibility/materials#transparent-phase) specifies. It
    reprojects the reflected point, not the surface: the point the hit
    distance reaches along the camera ray, or the camera ray's direction for
    the environment. It clips the previous light to the mean and deviation of

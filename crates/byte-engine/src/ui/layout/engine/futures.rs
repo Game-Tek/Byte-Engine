@@ -460,20 +460,20 @@ pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool, Focused>;
 /// while the pointer or the Enter key holds it and rises however the press ends.
 ///
 /// Get one from [`Context::press_change`] and await it beside [`ContainerContext::on`] for
-/// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui#pressed-state).
+/// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui/interaction#pressed-state).
 pub type PressChangeFuture<C = ()> = ChangeFuture<C, bool, Pressed>;
 
 /// The `FocusBoxChangeFuture` type lets a component follow where the element keys reach is, such as a focus ring that
 /// glides from one tile to the next.
 ///
-/// Get one from [`Context::focus_box_change`] and await it in a loop. See [Focus](/docs/reference/gui#focus).
+/// Get one from [`Context::focus_box_change`] and await it in a loop. See [Focus](/docs/reference/gui/focus).
 pub type FocusBoxChangeFuture<C = ()> = ChangeFuture<C, Option<ElementGeometry>, FocusBox>;
 
 /// The `ScrollChangeFuture` type lets a component follow a container's scroll, such as a scroll bar that tracks a
 /// list or a header that fades as the content moves under it.
 ///
 /// Get one from [`Context::scroll_change`] and await it in a loop. Its target is the position, which hits follow, and
-/// its current value is where the content is drawn. See [Scrolling](/docs/reference/gui#scrolling).
+/// its current value is where the content is drawn. See [Scrolling](/docs/reference/gui/layout#scrolling).
 pub type ScrollChangeFuture<C = ()> = ChangeFuture<C, crate::ui::Values<crate::ui::Offset>, Scrolled>;
 
 impl<C, T, K> ChangeFuture<C, T, K> {

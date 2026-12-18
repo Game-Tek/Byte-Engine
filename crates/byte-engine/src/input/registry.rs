@@ -199,7 +199,7 @@ fn unknown_trigger(reference: &TriggerReference) -> String {
 	}
 }
 
-/// Describes a trigger name nobody registered, such as one misspelled in a bindings document.
+/// Describes a trigger name nobody registered, such as one misspelled in player bindings.
 pub(super) fn unknown_trigger_name(name: &str) -> String {
 	format!(
 		"Input trigger '{name}' is unknown. The most likely cause is a misspelled name or a device class that isn't registered yet. Use a `Class.Trigger` name from the input reference, and register custom classes before binding them."

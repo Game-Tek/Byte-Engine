@@ -346,21 +346,21 @@ pub struct Container {
 	/// How many times `flow` was set, which tells custom flows apart. See [`flow::FlowIdentity`].
 	pub(crate) flow_writes: u32,
 	/// The point of the box that looks like its middle, as fractions of its width and height from its top-left corner,
-	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui#visual-center).
+	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui/layout#visual-center).
 	pub visual_center: Option<[f32; 2]>,
 	/// The spring that moves the children to where the flow places them, or `None` to jump there. It changes neither
 	/// layout nor drawing until a placement changes, so it stays out of `ContainerProperties`. See
-	/// [Placement motion](/docs/reference/gui#placement-motion).
+	/// [Placement motion](/docs/reference/gui/layout#placement-motion).
 	pub(crate) placement: Option<crate::ui::Spring>,
 	/// Whether a directional move past the last child of this sequence comes back at the first, and the other way. It
 	/// changes neither layout nor drawing, so it stays out of `ContainerProperties`. See
-	/// [Sequences](/docs/reference/gui#sequences).
+	/// [Sequences](/docs/reference/gui/focus#sequences).
 	pub(crate) focus_wraps: bool,
 	/// How the player and components scroll the flow children, or `None` for content that stays put. A scroll makes
-	/// the container hit testable; see [Scrolling](/docs/reference/gui#scrolling).
+	/// the container hit testable; see [Scrolling](/docs/reference/gui/layout#scrolling).
 	pub(crate) scroll: Option<crate::ui::Scroll>,
 	/// What the container is to a screen reader, or `None` for a group. It changes neither layout nor drawing, so it
-	/// stays out of `ContainerProperties`. See [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	/// stays out of `ContainerProperties`. See [Accessibility tree](/docs/reference/gui/accessibility).
 	pub(crate) role: Option<accesskit::Role>,
 	/// The name a screen reader reads for the container, or `None` for none. Like `role`, it changes neither layout
 	/// nor drawing.

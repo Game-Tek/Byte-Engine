@@ -596,24 +596,24 @@ pub trait Context<C: 'static = ()>: Sized {
 	/// Resolves with whether this element is pressed, once that differs from `known`, what the component last knew: a
 	/// release by the pointer or the Enter key would actuate it now. A button awaits it to sink on the press and rise
 	/// however the press ends, and awaits [`Events::Actuated`](crate::ui::Events::Actuated) for what the press does.
-	/// See [Pressed state](/docs/reference/gui#pressed-state).
+	/// See [Pressed state](/docs/reference/gui/interaction#pressed-state).
 	fn press_change(&self, known: bool) -> PressChangeFuture<C>;
 
 	/// Resolves with this container's scroll once it differs from `known`, what the component last knew: the position
 	/// as the target, which hits follow, and where the content is drawn as the current value. A container without a
 	/// scroll stands at 0. A scroll bar awaits it in a loop to follow its list. See
-	/// [Scrolling](/docs/reference/gui#scrolling).
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
 	fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C>;
 
 	/// Resolves with the boxes of the element keys reach, as [`Self::geometry`] reports them, or `None` when no layer
 	/// has a placed focused element, once that differs from `known`, what the component last knew. A focus ring awaits
 	/// it in a loop and springs to the new box, whether focus moved or the focused element scrolled or glided. See
-	/// [Focus](/docs/reference/gui#focus).
+	/// [Focus](/docs/reference/gui/focus).
 	fn focus_box_change(&self, known: Option<ElementGeometry>) -> FocusBoxChangeFuture<C>;
 
 	/// Heads this container's scroll to `offset`, kept within its range, such as a "back to top" button. The content
 	/// springs there from where it's drawn, bending a fling in progress. Await it. See
-	/// [Scrolling](/docs/reference/gui#scrolling).
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
 	fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()>;
 
 	/// Removes everything declared under this context, including the component

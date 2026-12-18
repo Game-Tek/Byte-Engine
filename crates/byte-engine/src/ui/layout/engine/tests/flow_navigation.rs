@@ -1,6 +1,6 @@
 //! Tests of how flows guide focus: moves along a sequence, wrapping, revealing the focused element in a container with
-//! a scroll, and following the focused element's box. See [Sequences](/docs/reference/gui#sequences) and
-//! [Reveal](/docs/reference/gui#reveal).
+//! a scroll, and following the focused element's box. See [Sequences](/docs/reference/gui/focus#sequences) and
+//! [Reveal](/docs/reference/gui/focus#reveal).
 
 use super::*;
 use crate::{

@@ -267,7 +267,14 @@ pub(super) fn gbuffer_position_derivative_lands_on_the_neighbor_ray_and_the_plan
 			let position: vec3f = vec3f(homogeneous.x, homogeneous.y, homogeneous.z) / homogeneous.w;
 			let plane_normal: vec3f = normalize(vec3f(0.3, 0.0 - 0.2, 1.0));
 			let neighbor: vec2f = vec2f(pixel.x + 0.002, pixel.y);
-			let derivative: vec3f = gbuffer_position_derivative(inverse_view_projection, neighbor, depth, position, plane_normal);
+			let near_delta: vec4f = inverse_view_projection[2] * (1.0 - depth);
+			let derivative: vec3f = gbuffer_position_derivative(
+				homogeneous,
+				inverse_view_projection[0] * 0.002,
+				near_delta,
+				position,
+				plane_normal
+			);
 			let moved: vec3f = position + derivative;
 			let clip: vec4f = view_projection * vec4f(moved.x, moved.y, moved.z, 1.0);
 			results.ndc_error = abs(clip.x / clip.w - neighbor.x) + abs(clip.y / clip.w - neighbor.y);

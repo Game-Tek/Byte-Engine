@@ -12,7 +12,7 @@ the entity.
 
 This page shows the frame loop. The rules behind it, such as how routes
 resolve, what a request carries, and what a step posts, are in the
-[animation reference](/docs/reference/animation#animators).
+[animation reference](/docs/reference/animation/animators).
 
 ## Build the graph
 
@@ -242,7 +242,7 @@ while let Some(fired) = events.read() {
 During a blend, only the clip that plays the most fires, so a walk blended with
 a run doesn't step twice. `weight()` says how much that clip plays, which can
 scale an effect. The full rules are in the
-[animation reference](/docs/reference/animation#events).
+[animation reference](/docs/reference/animation/animators#events).
 
 ## Layer procedural motion
 
@@ -264,13 +264,13 @@ world.set(aim.rotation(orientation).weight(1.0)).on(handle);
 world.set(aim.clear()).on(handle);
 ```
 
-See the [animation reference](/docs/reference/animation#pose-layers) for
+See the [animation reference](/docs/reference/animation/animators#pose-layers) for
 override layers, subtree masks, and local-space layers.
 
 ## Rust API
 
 - [`animation::graph`](/docs/api/latest/byte_engine/animation/graph)
-- [`animation::RootMotionDelta`](/docs/api/latest/byte_engine/animation/RootMotionDelta)
-- [`animation::AnimationEventId`](/docs/api/latest/byte_engine/animation/AnimationEventId)
-- [`animation::FootContacts`](/docs/api/latest/byte_engine/animation/FootContacts)
+- [`animation::RootMotionDelta`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resources/geometry/animation/struct.RootMotionDelta.html)
+- [`animation::AnimationEventId`](/docs/api/latest/byte_engine/animation/event/AnimationEventId)
+- [`animation::FootContacts`](/docs/api/latest/byte_engine/animation/foot_contacts/FootContacts)
 - [`animation::system::AnimationEvent`](/docs/api/latest/byte_engine/animation/system/AnimationEvent)

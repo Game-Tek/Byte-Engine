@@ -1,5 +1,5 @@
 //! Springs that move a container's children to where its flow places them; see
-//! [Placement motion](/docs/reference/gui#placement-motion).
+//! [Placement motion](/docs/reference/gui/layout#placement-motion).
 //!
 //! This module only keeps each child's spring and turns it into the child's placement shift, which it writes into the
 //! tree as a visual edit. The visual pass draws the shift; layout, hits, and focus never read it.

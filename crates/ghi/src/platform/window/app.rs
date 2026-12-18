@@ -149,7 +149,7 @@ impl App {
 	/// Hands `update` to the assistive technology reading `window`, such as a screen reader. The first update after
 	/// [`AccessibilityEvents::Activated`](super::AccessibilityEvents::Activated) must be a full tree; an update while
 	/// nothing reads the window is dropped, so send updates only after that event. Only macOS has an adapter so far;
-	/// elsewhere the update is dropped. See [Accessibility](/docs/reference/ghi#accessibility).
+	/// elsewhere the update is dropped. See [Accessibility](/docs/use/ghi/screen-readers).
 	pub fn update_accessibility(&mut self, window: WindowId, update: accesskit::TreeUpdate) {
 		self.os_app.update_accessibility(window, update);
 	}

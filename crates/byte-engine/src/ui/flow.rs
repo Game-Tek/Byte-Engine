@@ -21,7 +21,7 @@ pub struct Size(f32, f32);
 ///
 /// A flow that centers its children should center [`Self::child_center`] rather than the middle of the child's box, as
 /// the built-in centering flows do, so vector icons look centered; see
-/// [Visual center](/docs/reference/gui#visual-center).
+/// [Visual center](/docs/reference/gui/layout#visual-center).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct FlowInput {
 	parent_size: Size,
@@ -201,8 +201,8 @@ impl FlowOutput {
 }
 
 /// Returns where `flow` moves its cursor past a 1 by 1 child placed at the cursor's start, in a parent of
-/// `parent_size`. The axes it moves along are the flow's main axes, which [Fill](/docs/reference/gui#fill) shares free
-/// space along and [Sequences](/docs/reference/gui#sequences) walk focus along.
+/// `parent_size`. The axes it moves along are the flow's main axes, which [Fill](/docs/reference/gui/layout#fill) shares free
+/// space along and [Sequences](/docs/reference/gui/focus#sequences) walk focus along.
 pub(crate) fn probe(flow: &utils::InlineCopyFn<FlowInput, FlowOutput>, parent_size: Size) -> Offset {
 	flow.call(FlowInput::new(
 		parent_size,
@@ -322,7 +322,7 @@ pub fn center(input: FlowInput) -> FlowOutput {
 pub trait FlowFunction = Fn(FlowInput) -> FlowOutput + Copy;
 
 /// The `FlowIdentity` enum lets the retained tree tell whether an edit changed a container's flow, so unchanged
-/// placement is reused. See [Flows](/docs/reference/gui#flows).
+/// placement is reused. See [Flows](/docs/reference/gui/layout#flows).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FlowIdentity {
 	/// A built-in flow and the output that exposes its captured gap.

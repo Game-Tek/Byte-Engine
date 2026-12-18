@@ -70,7 +70,7 @@ until echo "$batch" | jq -e --argjson id "$id" \
 done
 ```
 
-[Runtime settings](/docs/reference/parameters#runtime-settings) lists the settings you can change this way.
+Each system's reference page lists the runtime settings you can change this way; see [Where parameters are listed](/docs/reference/parameters#where-parameters-are-listed).
 
 ## Handle what you missed
 
@@ -84,7 +84,7 @@ events that follow.
 
 At most four requests can wait at once. A request beyond that gets `503`: use one loop per tool instead of several.
 
-## Reference
+## Related
 
 - [Inspector events](/docs/reference/inspector#events) specifies every event, its data, and the rules for cursors,
   waits, and filters.

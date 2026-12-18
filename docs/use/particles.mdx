@@ -62,7 +62,7 @@ code for modules it doesn't list. For editor completion, point `"$schema"` at th
 ```
 
 Every field, module, and shape is defined in the
-[.particles reference](/docs/reference/particles), together with what baking the
+[.particles reference](/docs/reference/assets/particles), together with what baking the
 file produces.
 
 Emissive particles add their light to the scene, so they don't need sorting and never hide each other. They hide
@@ -154,9 +154,18 @@ A long or large clip bakes slowly. To keep part of the clip, change its rate, or
 { "flipbook": { "start": 0, "end": 30, "frames_per_second": 24, "max_extent": 256 } }
 ```
 
+To animate from a spritesheet instead, add a `spritesheet` key to the image's
+sidecar. This one is an 8 × 8 sheet whose last row holds 4 frames:
+
+```json5
+// fx/smoke.png.bead
+{ spritesheet: { columns: 8, rows: 8, count: 60, frames_per_second: 30 } }
+```
+
 The billboard keeps the frame's aspect ratio: it's `size` wide and as tall as the frame's shape makes it. For every
-setting and the codecs each platform bakes, see [Flipbooks](/docs/reference/particles#flipbooks) and
-[Video files](/docs/reference/assets#video-files).
+setting and the codecs each platform bakes, see [Flipbooks](/docs/reference/assets/particles#flipbooks),
+[Video files](/docs/reference/assets#video-files), and
+[Spritesheets](/docs/reference/assets#spritesheets).
 
 ## Rust API
 

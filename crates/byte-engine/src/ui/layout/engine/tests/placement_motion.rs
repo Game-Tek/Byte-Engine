@@ -1,4 +1,4 @@
-//! Tests of placement springs; see [Placement motion](/docs/reference/gui#placement-motion).
+//! Tests of placement springs; see [Placement motion](/docs/reference/gui/layout#placement-motion).
 
 use super::*;
 use crate::{accessibility::MotionPreference, simulation::time::MediaTime, ui::Spring};

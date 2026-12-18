@@ -583,9 +583,9 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
-	/// Builds the additive deferred local-lights shader: evaluates clustered point and cone lights (and their shadow
-	/// filters) from the same on-tile G-buffer, drawn after [`Self::lighting_program`] only on frames with local
-	/// lights.
+	/// Builds the deferred local-lights shader: evaluates clustered point and cone lights (and their shadow filters)
+	/// from the same on-tile G-buffer before [`Self::lighting_program`], discarding empty clusters and writing local
+	/// specular to `Lit` and local diffuse to the transient `local_diffuse` attachment.
 	pub(crate) fn lighting_local_program<'a>(&self, modules: &'a ProgramModules) -> Result<Node<'a>, String> {
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE));
@@ -593,12 +593,22 @@ impl VisibilityShaderGenerator {
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_LOCAL_OUTPUT_SOURCE));
 		self.features.remove_left_out_code(&mut statements);
 
-		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
+		let main = Node::function(
+			"main",
+			vec![Node::parameter("input", "StageInput")],
+			TypeName::Bailing(Box::new(TypeName::Named("void"))),
+			statements,
+		);
 		let mut root = layered_program(main, &LIGHTING_LAYERS, &LIGHTING_MODULES, modules.get(&LIGHTING_MODULES))?;
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
-		root.add(vec![lit_fragment_output(
-			super::super::render_pass::GBUFFER_ATTACHMENTS as u8,
-		)]);
+		root.add(vec![
+			lit_fragment_output(super::super::render_pass::GBUFFER_ATTACHMENTS as u8),
+			Node::output(
+				"local_diffuse_output",
+				"vec4f",
+				(super::super::render_pass::GBUFFER_ATTACHMENTS + 1) as u8,
+			),
+		]);
 		Ok(root)
 	}
 
@@ -1400,7 +1410,6 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool, forward: bool) 
 		SHADOW_POISSON_ROTATION_SOURCE,
 		SHADOW_ROTATION_SOURCE,
 		CONE_SHADOW_TENT_TEXEL_SOURCE,
-		CONE_SHADOW_ROW_DEPTHS_SOURCE,
 		CONE_SHADOW_TENT_SOURCE,
 		CONE_SHADOW_SOURCE,
 		BLENDED_SUN_SHADOW_SOURCE,

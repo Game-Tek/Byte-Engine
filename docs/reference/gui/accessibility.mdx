@@ -1,0 +1,55 @@
+---
+title: Accessibility tree
+description: Look up which UI elements a screen reader sees, what each one reports, and which actions it takes.
+icon: Accessibility
+---
+
+The engine describes the interface to screen readers and other assistive
+technology as an [AccessKit](https://accesskit.dev) tree, which the host hands
+to the platform's accessibility API. The tree follows the same order and boxes
+as focus moves and hits, so a screen reader, a gamepad, and the pointer agree on
+where each element is.
+
+## Nodes
+
+| Rule | Value |
+| --- | --- |
+| Root | One window node, which holds every other node. Its transform is the one the host passes with each update, from layout units to the window's pixels. |
+| Exposed elements | Each element the last layout placed that's a text or a text field with content, or a container with a role, a label, a value, a toggled state, focusable on, or a scroll. An element the last layout didn't place is left out with its subtree. |
+| Flattening | An element that isn't exposed adds no node; its exposed descendants become children of the nearest exposed ancestor's node, or of the root. |
+| Order | A node's children follow tree order, the order sequences walk. See [Sequences](/docs/reference/gui/focus#sequences). |
+| Bounds | The element's logical box from the last layout, the box hits test against, so an element a placement spring moves reports where it's headed. |
+| Role | The container's role. A container without one is a group. A text is a label, and a text field is a text input. |
+| Name | The container's label. A text or a text field reports its content as its value. A button or a link without a label takes its name from its descendants, as the platform does. |
+| Toggled | A container with a toggled state reports it: on or off. |
+| Value | A container with a value reports it as text. |
+| Orientation | A container that's a sequence reports the axis its flow moves along: horizontal or vertical. |
+| Scroll | A container with a scroll reports its position on each axis it scrolls, from 0 to the end of its range. |
+| Focus | The node of the element keys reach, or the root when that element isn't exposed or no layer has a focused element. |
+
+## Actions
+
+A node lists the actions it takes. The host queues each action a screen reader
+asks for. An action applies at once against the last layout, and the engine's
+next tick is now, so the next evaluation delivers its effects.
+
+| Action | Listed on | Effect |
+| --- | --- | --- |
+| Click | Containers with hit testable or focusable on | Actuates the element, as a click does. |
+| Focus | Containers with focusable on | Makes the element its layer's focused element, as a request does. |
+| Scroll into view | Every node but the root | Scrolls the element's containers so it shows, by the rules of [Reveal](/docs/reference/gui/focus#reveal). |
+| Scroll up, down, left, right | Containers with a scroll, on the axes it scrolls | Moves the position by a page, the logical size less the padding on both sides, or by an item, 40 layout units, when the request asks for one, as a scroll to does. |
+| Set scroll offset | Containers with a scroll | Moves the position to the requested point, in layout units, as a scroll to does. |
+
+An action on a node the tree doesn't hold, or one a node doesn't list, changes
+nothing.
+
+## Updates
+
+| Rule | Value |
+| --- | --- |
+| Full tree | Every node, the root, and the focus. The first update an engine gives is a full tree, and a host asks for one again when the platform starts reading, such as when a screen reader turns on. |
+| Update | The nodes that changed since the last update, and the focus. Each node that changed is sent whole, and a node whose children changed is sent with its new list. |
+| Nothing changed | No update, when no node and no focus changed since the last one. |
+| Cost | The engine builds the tree only when the host asks for an update, so an interface without assistive technology pays nothing for it. |
+

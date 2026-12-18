@@ -295,7 +295,7 @@ pub struct Runtime {
 	/// The animations components hold handles to, which each frame ticks; see `tick_animations`. A handle's
 	/// drop removes its animation through [`UiCommand::RemoveAnimation`].
 	pub(super) animations: StableVec<Animated>,
-	/// The scroll of every container that was scrolled; see [Scrolling](/docs/reference/gui#scrolling).
+	/// The scroll of every container that was scrolled; see [Scrolling](/docs/reference/gui/layout#scrolling).
 	pub(super) scroll: super::scroll_motion::ScrollMotion,
 }
 
@@ -685,7 +685,7 @@ impl Runtime {
 	}
 
 	/// Replaces the pressed elements, one by the pointer and one by Enter, waking state waits when they changed. See
-	/// [Pressed state](/docs/reference/gui#pressed-state).
+	/// [Pressed state](/docs/reference/gui/interaction#pressed-state).
 	pub(super) fn set_pressed(&mut self, pressed: [Option<Id>; 2]) {
 		if self.pressed != pressed {
 			self.pressed = pressed;

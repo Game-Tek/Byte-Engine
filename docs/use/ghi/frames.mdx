@@ -1,0 +1,169 @@
+---
+title: Record a frame and present it
+description: Open a window, bind a swapchain, create a raster pipeline, and record each frame's render pass on a queue so the frame reaches the screen.
+icon: Layers
+---
+
+Record a frame when you draw to a window every tick. Each frame acquires a
+swapchain image, records a render pass that draws into it, and presents it,
+while up to three frames run on the GPU at once.
+
+## Open a window and bind a swapchain
+
+Create the per-process `App`, open a window, and bind a swapchain to it. Also
+create the command buffer every frame records into and the synchronizer each
+frame signals.
+
+```rust
+use ghi::{
+	Context as _, ContextCreate as _, PresentationModes, Queue as _, Uses,
+	context::SwapchainTarget,
+	platform::window::{App, Features},
+};
+use utils::Extent;
+
+let mut app = App::new("my-tool").unwrap();
+let extent = Extent::rectangle(1280, 720);
+let window = app.create_window("My tool", extent, Features::DECORATIONS).unwrap();
+let swapchain = context.bind(
+	SwapchainTarget::Window {
+		handles: &app.os_handles(window).unwrap(),
+		presentation_mode: PresentationModes::FIFO,
+		desired_image_count: None,
+		fallback_extent: extent,
+	},
+	Uses::RenderTarget,
+);
+let commands = context.queue(graphics_queue).create_command_buffer(Some("Frame"));
+let synchronizer = context.create_synchronizer(Some("Frame"), true);
+```
+
+Swapchain images store blue, green, red, and alpha in 8 bits each: normalized
+on Metal and Direct3D 12, and sRGB-encoded on Vulkan. Read the format from
+`Context::swapchain_format` instead of naming one. Give the swapchain each size
+the window reports with `Context::set_window_extent`.
+
+## Create a raster pipeline
+
+Create the vertex and fragment shaders from your baked BESL shaders, then a
+raster pipeline that lists the pass's color attachments in the pass's order and
+formats.
+
+```rust
+use ghi::{
+	DataTypes, ShaderParameter, ShaderTypes,
+	resources::pipelines::{VertexElement, raster},
+};
+
+// `vertex_source` and `fragment_source` hold your baked BESL shaders in the backend's format.
+let vertex = context.create_shader(Some("Mesh vertex"), vertex_source, ShaderTypes::Vertex, []).unwrap();
+let fragment = context.create_shader(Some("Mesh fragment"), fragment_source, ShaderTypes::Fragment, []).unwrap();
+let layout = [
+	VertexElement::new("POSITION", DataTypes::Float3, 0),
+	VertexElement::new("COLOR", DataTypes::Float4, 0),
+];
+let pipeline = context.create_raster_pipeline(raster::Builder::new(
+	&[],
+	&layout,
+	&[
+		ShaderParameter::new(&vertex, ShaderTypes::Vertex),
+		ShaderParameter::new(&fragment, ShaderTypes::Fragment),
+	],
+	&[raster::AttachmentDescriptor::new(context.swapchain_format())],
+));
+```
+
+A raster pipeline has clockwise front faces, back-face culling, solid fill, and
+depth writes unless its builder says otherwise. Upload a mesh with
+`ContextCreate::add_mesh_from_vertices_and_indices`.
+
+## Record each frame
+
+Give every frame the next frame index, starting at 0. For each frame:
+
+1. Acquire the swapchain image. When it returns `None`, the window can't show a
+   frame now, such as while it's hidden: skip presenting it this tick.
+2. Execute the frame on the queue, and record the render pass with the
+   acquisition's present key.
+3. Return the present keys from the closure, which presents the images once the
+   frame's work completes.
+
+```rust
+use ghi::{
+	AttachmentInformation, ClearValue, Layouts, LoadOp, StoreOp,
+	submission::{
+		command_buffer::{CommandBufferRecording as _, RasterizationRenderPassMode as _, BoundRasterizationPipelineMode as _},
+		queue::{FrameRequest, QueueExecution as _},
+	},
+};
+use utils::RGBA;
+
+let request = FrameRequest::new(frame_index, synchronizer);
+let Some(image) = context.acquire_swapchain_image(request, swapchain) else {
+	return;
+};
+let keys = [image.present_key()];
+context.queue(graphics_queue).execute(Some(request), &[], synchronizer, |execution| {
+	execution.record_with_present_keys(commands, &keys, |recording| {
+		let attachments = [AttachmentInformation::color(
+			swapchain,
+			Layouts::RenderTarget,
+			LoadOp::Clear(ClearValue::Color(RGBA::black())),
+			StoreOp::Store,
+		)];
+		let pass = recording.start_render_pass(image.extent(), &attachments);
+		pass.bind_raster_pipeline(pipeline).draw_mesh(&mesh);
+		pass.end_render_pass();
+	});
+	keys
+});
+```
+
+Submitting never waits. A frame waits when it starts, until the frame of the
+same sequence before it completed, so at most the frames in flight run at once.
+`QueueExecution::completed_frame` names the frame that completed when this one
+started; its results are ready to read.
+
+## Describe the attachments
+
+Create each attachment with the constructor for its role. Backends bind an
+attachment by its role, never by its format.
+
+| Role | Constructor | Rules |
+| --- | --- | --- |
+| Color | `AttachmentInformation::color` | A render target the draws write, in the order pipelines list their color attachments. Not a depth format. |
+| Depth | `AttachmentInformation::depth` | At most one, in a depth format. The only role that can be `read_only`. |
+| Shading rate | `AttachmentInformation::shading_rate` | At most one; see [Shade tiles at a coarser rate](/docs/use/ghi/shading-rate). |
+
+A pass with no attachments rasterizes at its extent with one sample per pixel,
+and its fragments write only through storage resources.
+
+## Order your commands
+
+| Between | Order |
+| --- | --- |
+| Commands of one context | A command runs after every earlier command that writes a resource it reads or writes, or reads a resource it writes. |
+| Commands of one `unordered` group, or draws of one render pass | None. Keep a draw that reads another draw's storage writes in a later pass, or read attachments as [Read what earlier draws wrote in the same pass](/docs/use/ghi/attachment-reads) shows. |
+| Commands of two contexts | None. A workload's completion or a synchronizer orders a resource one context writes and another reads. |
+
+## Submit work outside frames
+
+Record a workload with `Context::record` for work that isn't part of a frame,
+such as an upload or an offline bake. Recording submits it and returns once the
+GPU finished it, so everything it wrote, readbacks included, is ready.
+
+```rust
+context.record(copy_queue, Some("Upload"), |recording| {
+	recording.copy_buffers(&copies);
+});
+```
+
+## Rust API
+
+- [`App`](https://docs.rs/byte-engine-ghi/latest/ghi/platform/window/app/struct.App.html)
+- [`Context::bind`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.Context.html#tymethod.bind)
+- [`raster::Builder`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/pipelines/raster/struct.Builder.html)
+- [`Queue`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/queue/trait.Queue.html)
+- [`QueueExecution`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/queue/trait.QueueExecution.html)
+- [`CommandBufferRecording`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/command_buffer/trait.CommandBufferRecording.html)
+- [`AttachmentInformation`](https://docs.rs/byte-engine-ghi/latest/ghi/struct.AttachmentInformation.html)

@@ -271,7 +271,11 @@ impl MaterialEvaluationPass {
 		extent: Extent,
 		screen_space_lighting: ScreenSpaceLighting,
 		shown: crate::rendering::ShownDebugViews,
-		lighting_pipeline: Option<(ghi::PipelineHandle, Option<ghi::PipelineHandle>, Option<ghi::PipelineHandle>)>,
+		lighting_pipeline: Option<(
+			ghi::PipelineHandle,
+			Option<(ghi::PipelineHandle, ([u32; 2], Extent))>,
+			Option<ghi::PipelineHandle>,
+		)>,
 	) -> impl RenderPassFunction + use<'a> {
 		let deferred = self.deferred.as_ref().map(DeferredEvaluation::handles).zip(lighting_pipeline);
 		let descriptor_sets = [
@@ -296,13 +300,13 @@ impl MaterialEvaluationPass {
 						|| evaluation_is_active(active_evaluations, evaluation.index)
 				});
 			c.start_region(|label| label.write_str("Opaque Material Evaluation"));
-			if let Some((deferred, (lighting_pipeline, local_lighting_pipeline, background))) = deferred {
+			if let Some((deferred, (lighting_pipeline, local_lighting, background))) = deferred {
 				deferred.record(
 					c,
 					extent,
 					active.map(|evaluation| evaluation.pipeline),
 					lighting_pipeline,
-					local_lighting_pipeline,
+					local_lighting,
 					background,
 					descriptor_sets,
 					// The uber shaders read no evaluation index.

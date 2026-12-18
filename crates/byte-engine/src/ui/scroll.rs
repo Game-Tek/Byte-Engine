@@ -2,7 +2,7 @@
 //!
 //! [`Scroll`] is the description a component sets on a container through
 //! [`Properties::scroll`](crate::ui::Properties::scroll). The functions here are the pure parts of
-//! [Scrolling](/docs/reference/gui#scrolling): UIKit's fling decay and rubber band, and Android's velocity tracker.
+//! [Scrolling](/docs/reference/gui/layout#scrolling): UIKit's fling decay and rubber band, and Android's velocity tracker.
 //! The engine keeps the state they move; this module knows nothing about elements.
 
 use crate::ui::Spring;
@@ -13,7 +13,7 @@ use crate::ui::Spring;
 /// Get one from [`Self::x`], [`Self::y`], or [`Self::both`] and set it with
 /// [`Properties::scroll`](crate::ui::Properties::scroll). Next, follow where it stands with
 /// [`Context::scroll_change`](crate::ui::Context::scroll_change), or head it somewhere with
-/// [`Context::scroll_to`](crate::ui::Context::scroll_to). See [Scrolling](/docs/reference/gui#scrolling).
+/// [`Context::scroll_to`](crate::ui::Context::scroll_to). See [Scrolling](/docs/reference/gui/layout#scrolling).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scroll {
 	pub(crate) axes: [bool; 2],

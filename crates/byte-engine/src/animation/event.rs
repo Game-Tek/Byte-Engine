@@ -15,7 +15,7 @@
 /// ```
 ///
 /// The identifier is the name's 64-bit FNV-1a hash, as the
-/// [animation reference](/docs/reference/animation#events) specifies.
+/// [animation reference](/docs/reference/animation/animators#events) specifies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AnimationEventId(u64);
 

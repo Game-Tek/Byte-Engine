@@ -11,7 +11,7 @@ reference.
 ## How the pass is built
 
 The pass is one [pixel step](/docs/develop/rendering/pass-fusion), `color-correction/correct.besl`, and the CPU work in
-`render_passes/color_correction.rs`.
+`render_passes/tone_mapping/color_correction.rs`.
 
 - **CPU matrices.** Exposure and white balance are linear, so `color_correction_shader_data` folds them, with the
   conversion to ACEScg, into one 3 × 3 matrix. The Planckian white, the CAT16 adaptation, and the grey luminance

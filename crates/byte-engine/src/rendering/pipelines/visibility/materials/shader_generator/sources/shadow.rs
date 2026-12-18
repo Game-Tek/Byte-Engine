@@ -100,22 +100,10 @@ cone_shadow_tent_texel: fn (
 }
 "#;
 
-// Reads one row of the cone tent's 4x4 block, left to right: the texels in columns `columns` of row `row`.
-pub(crate) const CONE_SHADOW_ROW_DEPTHS_SOURCE: &str = r#"
-cone_shadow_row_depths: fn (shadow_map: ArrayTexture2D, columns: vec4u, row: u32, shadow_layer: u32) -> vec4f {
-	return vec4f(
-		fetch(shadow_map, vec2u(columns.x, row), shadow_layer).x,
-		fetch(shadow_map, vec2u(columns.y, row), shadow_layer).x,
-		fetch(shadow_map, vec2u(columns.z, row), shadow_layer).x,
-		fetch(shadow_map, vec2u(columns.w, row), shadow_layer).x
-	);
-}
-"#;
-
 // A two-texel tent for cone shadows: its sixteen taps are the 4x4 block of adjacent texels around the receiver, each
-// weighing two less its distance from the receiver on each axis, so a hard edge becomes a smooth ramp. All sixteen are
-// read before any is compared, so the reads are in flight together instead of one after another in a loop. Four gathers would read the block too, but they made material evaluation 0.6 % slower by day, when
-// no cone light runs, and saved only 1 % more than these fetches in a spotlight's view (2026-10-06).
+// weighing two less its distance from the receiver on each axis, so a hard edge becomes a smooth ramp. Four hardware
+// gathers read the 4x4 block in four texture instructions before any tap is compared, so all four reads are in flight
+// together. Gather returns the second row left then right, then the first row right then left.
 pub(crate) const CONE_SHADOW_TENT_SOURCE: &str = r#"
 sample_cone_shadow_tent: fn (
 	shadow_map: ArrayTexture2D,
@@ -126,45 +114,41 @@ sample_cone_shadow_tent: fn (
 	shadow_map_extent: vec2u
 ) -> f32 {
 	let extent: vec2f = vec2f(f32(shadow_map_extent.x), f32(shadow_map_extent.y));
+	let inverse_extent: vec2f = vec2f(1.0 / extent.x, 1.0 / extent.y);
 	let receiver: vec2f = shadow_uv * extent;
 	let first: vec2f = vec2f(floor(receiver.x - 1.5), floor(receiver.y - 1.5));
-	// Texels off the map are read at its edge, and `cone_shadow_tent_texel` counts them as lit.
-	let columns: vec4u = vec4u(
-		u32(clamp(first.x, 0.0, extent.x - 1.0)),
-		u32(clamp(first.x + 1.0, 0.0, extent.x - 1.0)),
-		u32(clamp(first.x + 2.0, 0.0, extent.x - 1.0)),
-		u32(clamp(first.x + 3.0, 0.0, extent.x - 1.0))
-	);
-	let row0: vec4f = cone_shadow_row_depths(shadow_map, columns, u32(clamp(first.y, 0.0, extent.y - 1.0)), shadow_layer);
-	let row1: vec4f = cone_shadow_row_depths(shadow_map, columns, u32(clamp(first.y + 1.0, 0.0, extent.y - 1.0)), shadow_layer);
-	let row2: vec4f = cone_shadow_row_depths(shadow_map, columns, u32(clamp(first.y + 2.0, 0.0, extent.y - 1.0)), shadow_layer);
-	let row3: vec4f = cone_shadow_row_depths(shadow_map, columns, u32(clamp(first.y + 3.0, 0.0, extent.y - 1.0)), shadow_layer);
+	// Four 2x2 gathers cover the 4x4 block; out-of-range texels clamp to the edge and `cone_shadow_tent_texel` counts
+	// them as lit.
+	let q00: vec4f = gather(shadow_map, (first + vec2f(1.0, 1.0)) * inverse_extent, shadow_layer);
+	let q10: vec4f = gather(shadow_map, (first + vec2f(3.0, 1.0)) * inverse_extent, shadow_layer);
+	let q01: vec4f = gather(shadow_map, (first + vec2f(1.0, 3.0)) * inverse_extent, shadow_layer);
+	let q11: vec4f = gather(shadow_map, (first + vec2f(3.0, 3.0)) * inverse_extent, shadow_layer);
 	// What every tap shares is worked out once: the receiver plane's depth at the first texel's center and its change per
 	// texel, which turn each tap's depth into a multiply-add instead of a division and a dot product, and the block's
 	// columns and rows that lie on the map.
 	let receiver_offset: vec2f = receiver - first;
-	let depth_step: vec2f = vec2f(receiver_plane_depth_gradient.x / extent.x, receiver_plane_depth_gradient.y / extent.y);
+	let depth_step: vec2f = receiver_plane_depth_gradient * inverse_extent;
 	let first_depth: f32 = surface_depth
-		+ dot(receiver_plane_depth_gradient, (first + vec2f(0.5, 0.5)) / extent - shadow_uv);
+		+ dot(receiver_plane_depth_gradient, (first + vec2f(0.5, 0.5)) * inverse_extent - shadow_uv);
 	let inside_low: vec2f = vec2f(0.0, 0.0) - first;
 	let inside_high: vec2f = extent - first;
 	let lit: f32 = 0.0;
-	lit = cone_shadow_tent_texel(lit, row0.x, vec2f(0.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row0.y, vec2f(1.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row0.z, vec2f(2.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row0.w, vec2f(3.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row1.x, vec2f(0.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row1.y, vec2f(1.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row1.z, vec2f(2.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row1.w, vec2f(3.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row2.x, vec2f(0.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row2.y, vec2f(1.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row2.z, vec2f(2.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row2.w, vec2f(3.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row3.x, vec2f(0.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row3.y, vec2f(1.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row3.z, vec2f(2.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
-	lit = cone_shadow_tent_texel(lit, row3.w, vec2f(3.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q00.w, vec2f(0.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q00.z, vec2f(1.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q10.w, vec2f(2.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q10.z, vec2f(3.0, 0.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q00.x, vec2f(0.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q00.y, vec2f(1.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q10.x, vec2f(2.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q10.y, vec2f(3.0, 1.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q01.w, vec2f(0.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q01.z, vec2f(1.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q11.w, vec2f(2.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q11.z, vec2f(3.0, 2.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q01.x, vec2f(0.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q01.y, vec2f(1.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q11.x, vec2f(2.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
+	lit = cone_shadow_tent_texel(lit, q11.y, vec2f(3.0, 3.0), receiver_offset, first_depth, depth_step, inside_low, inside_high);
 	return lit / 16.0;
 }
 "#;

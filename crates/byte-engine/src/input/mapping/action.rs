@@ -115,7 +115,7 @@ pub enum TriggerMode {
 	/// Follows the source from press through movement and release.
 	Drag,
 	/// Switches the action on with one press and off with the next. Without a [`ActionBindingDescription::triggered_by`]
-	/// button, the source is the button. See [Toggles](/docs/reference/input#toggles).
+	/// button, the source is the button. See [Toggles](/docs/reference/input/value-mapping#toggles).
 	Toggle,
 }
 

@@ -125,7 +125,7 @@ pub const SHADOW_MAP_BUDGET_PARAMETER: &str = "shadow-maps.budget-mb";
 /// Cascades 0 and 1 of every shadowed sun draw every frame and count first. The other cascades, cone maps, and point
 /// cube faces then draw by need within what's left, so a smaller budget spreads their updates over more frames. Texels
 /// a frame leaves unspent carry over to the next. The rules are specified in the
-/// [shadow map updates](/docs/reference/rendering#shadow-map-updates) of the visibility pipeline reference.
+/// [shadow map updates](/docs/reference/rendering/visibility/lights-and-shadows#shadow-map-updates) of the visibility pipeline reference.
 pub const SHADOW_UPDATE_TEXELS_PARAMETER: &str = "shadow-maps.update-texels";
 /// The prefix, inside the `render` subtree, of the startup parameters that set each scene-wide geometry buffer's
 /// element count, such as `render.geometry.triangle-capacity`. Meshes that would overflow a buffer are rejected at
@@ -1642,7 +1642,7 @@ impl VisibilityPipelineManager {
 				};
 				format!(
 					"{technique} can't light frames on this device. The most likely cause is that the device doesn't trace rays: only the Metal backend does, and only when `{RENDER_PARAMETERS}.ghi.features.ray-tracing` is on. SSGI lights indirect diffuse light in its place while it is built in; run on a Mac with Apple silicon, or set `{RENDER_PARAMETERS}.ghi.features.ray-tracing` to `true` in `config.json` and restart. See {}.",
-					crate::online_docs_url("reference/parameters#graphics-device")
+					crate::online_docs_url("use/ghi#parameters")
 				)
 			},
 		);

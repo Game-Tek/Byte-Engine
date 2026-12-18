@@ -1,6 +1,6 @@
 //! Impostor bakes: how a model's mesh bake hands its impostor to the renderer's GPU baker, and stores what comes back.
 //!
-//! The [impostors reference](/docs/reference/impostors) specifies the resources a bake stores.
+//! The [impostors reference](/docs/reference/rendering/impostors) specifies the resources a bake stores.
 
 use crate::{
 	ProcessedAsset, ReferenceModel, ResourceId, ResourceManager,
@@ -26,7 +26,7 @@ pub(crate) const IMPOSTOR_BAKER_SETTING: &str = "impostor_baker";
 /// The domain an impostor's material must belong to.
 pub const IMPOSTOR_DOMAIN: &str = "Impostor";
 
-const DOCS_PATH: &str = "reference/impostors";
+const DOCS_PATH: &str = "reference/rendering/impostors";
 
 /// The `ImpostorBaker` trait lets the renderer draw impostor atlases for the asset manager, which knows nothing about
 /// GPUs.

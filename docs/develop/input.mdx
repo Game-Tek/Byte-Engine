@@ -7,7 +7,7 @@ icon: Gamepad2
 The engine talks to controllers as Human Interface Devices (HID) without a third-party library. How an
 application reads them is in [Respond to input](/docs/use/input), and the
 outputs it can set are specified in
-[device outputs](/docs/reference/input#device-outputs). This note explains how
+[device outputs](/docs/reference/input/outputs). This note explains how
 the controller path is built, why, and the rules a change must keep.
 
 ## Layers
@@ -77,7 +77,7 @@ seconds over either connection, so rumble that isn't zero is sent again every se
 ## Trigger actuation
 
 An analog trigger on a Boolean action follows the
-[actuation](/docs/reference/input#actuation) rules. Two places keep them:
+[actuation](/docs/reference/input/value-mapping#actuation) rules. Two places keep them:
 
 - `input/mapping/resolve.rs` turns a Float into a Boolean between the press and
   release points. It stays a pure function: the sink passes in the action's
@@ -95,7 +95,7 @@ An analog trigger on a Boolean action follows the
 
 ## Repeats
 
-`input/devices/sink.rs` times the [repeats](/docs/reference/input#repeat) of
+`input/devices/sink.rs` times the [repeats](/docs/reference/input/actions#repeat) of
 held `OnChangeAndRepeat` actions itself, against the tick time
 `InputCollector::set_time` sets. Each held value remembers when it last changed,
 when it last repeated, how many times it repeated, and the device class of the

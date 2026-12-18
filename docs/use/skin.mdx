@@ -12,16 +12,11 @@ shading softens.
 ## Build subsurface scattering in
 
 Subsurface scattering is off by default, because its images and its pass cost
-every frame. Turn it on in your project's `config.json`:
+every frame. Turn it on with this render feature, then bake again; see
+[Leave render features out of the bake](/docs/use/resources/bake#leave-render-features-out-of-the-bake):
 
-```json
-{
-	"render": {
-		"subsurface": {
-			"enabled": true
-		}
-	}
-}
+```
+render.subsurface.enabled = true
 ```
 
 The setting is read at startup and by the bake, so bake again after you change
@@ -30,7 +25,7 @@ it. Without it, subsurface materials shade like any other material.
 ## Write a subsurface material
 
 Set `subsurface_radius` on the surface of the material's
-[BEMX graph](/docs/reference/bemx#surface). It's how far light travels under
+[BEMX graph](/docs/reference/assets/bemx#surface). It's how far light travels under
 the surface in each color channel, in meters. Red travels furthest in skin,
 which is what gives shadow edges their red tint.
 
@@ -107,6 +102,6 @@ to see the light that spreads.
 
 ## Related
 
-- [Subsurface scattering reference](/docs/reference/rendering#subsurface-scattering)
-- [BEMX surface inputs](/docs/reference/bemx#surface)
+- [Subsurface scattering reference](/docs/reference/rendering/visibility/materials#subsurface-scattering)
+- [BEMX surface inputs](/docs/reference/assets/bemx#surface)
 - [Light a scene](/docs/use/lighting)

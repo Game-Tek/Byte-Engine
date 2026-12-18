@@ -1,5 +1,5 @@
 //! Bakes SVG files into [`Vector`] resources: the filled shapes the UI can draw, with everything else either
-//! converted or refused. [SVG vector images](/docs/reference/svg) is the specification this module implements.
+//! converted or refused. [SVG vector images](/docs/reference/assets/svg) is the specification this module implements.
 
 use i_overlay::core::{fill_rule::FillRule as OverlayFillRule, overlay_rule::OverlayRule};
 use i_overlay::float::single::SingleFloatOverlay;
@@ -41,7 +41,7 @@ impl AssetHandler for SvgAssetHandler {
 }
 
 /// The reference page that lists what a vector image keeps, which every refusal links to at its section.
-const SVG_DOCS_PATH: &str = "reference/svg";
+const SVG_DOCS_PATH: &str = "reference/assets/svg";
 
 /// Explains a part of the file the UI can't draw: what it is, and what to use instead.
 fn unsupported(what: &str, instead: &str, section: &str) -> String {

@@ -44,10 +44,10 @@ pub(crate) struct LayoutElement {
 	/// It equals [`Self::size`] for every element but a container with a display size; see [`Container::display_width`].
 	pub(crate) display_size: Size,
 	/// How far the element's flow children reach, before transforms; the logical size for a leaf and on a fit axis.
-	/// See [Content extent](/docs/reference/gui#content-extent).
+	/// See [Content extent](/docs/reference/gui/layout#content-extent).
 	pub(crate) content: Size,
 	/// How far the display box is drawn from [`Self::position`] on the screen, while a placement spring moves the
-	/// element; see [Placement motion](/docs/reference/gui#placement-motion).
+	/// element; see [Placement motion](/docs/reference/gui/layout#placement-motion).
 	pub(crate) display_offset: Offset,
 	pub(crate) hit_testable: bool,
 }
@@ -98,7 +98,7 @@ pub struct LayoutExtent {
 	/// The logical size layout resolved, which the parent's flow placed.
 	pub size: Size,
 	/// How far the flow children reach, plus the far padding. See
-	/// [Content extent](/docs/reference/gui#content-extent).
+	/// [Content extent](/docs/reference/gui/layout#content-extent).
 	pub content: Size,
 }
 
@@ -249,11 +249,11 @@ pub struct IdedElement {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct EngineMotion {
 	/// How far the element is drawn from where its parent's flow placed it, in the parent's layout units, while its
-	/// parent's placement spring moves it there; see [Placement motion](/docs/reference/gui#placement-motion).
+	/// parent's placement spring moves it there; see [Placement motion](/docs/reference/gui/layout#placement-motion).
 	pub(crate) placement_shift: Offset,
 	/// A scrolling container's scroll: the target is how far its flow children are moved left and up, which hits and
 	/// drawing follow, and the current value is where they're drawn while a spring brings them there; see
-	/// [Scrolling](/docs/reference/gui#scrolling).
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
 	pub(crate) scroll: crate::ui::Values<Offset>,
 }
 
@@ -479,7 +479,7 @@ impl Measure<'_, '_> {
 
 	/// Returns each axis's share of free space for the fill children of the container at `index`, or `None` on an axis
 	/// that isn't the flow's main axis or that no flow child fills. `inner` is the parent size the flow sees and
-	/// `offered` the space it offers its children. See [Fill](/docs/reference/gui#fill).
+	/// `offered` the space it offers its children. See [Fill](/docs/reference/gui/layout#fill).
 	fn fill_shares(&mut self, index: usize, container: &Container, inner: Size, offered: Size) -> [Option<f32>; 2] {
 		let tree = self.tree;
 		let mut fills = [0u32; 2];
@@ -517,7 +517,7 @@ impl Measure<'_, '_> {
 	}
 
 	/// Returns the point of the element at `index`'s box, laid out at `size`, that a centering flow lines up: a
-	/// container's visual center, or the middle of the box. See [Visual center](/docs/reference/gui#visual-center).
+	/// container's visual center, or the middle of the box. See [Visual center](/docs/reference/gui/layout#visual-center).
 	fn visual_center(&self, index: usize, size: Size) -> Offset {
 		let [x, y] = match &self.tree.elements[index].primitive {
 			Primitives::Container(container) => container.visual_center.unwrap_or([0.5, 0.5]),

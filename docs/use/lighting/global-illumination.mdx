@@ -1,0 +1,207 @@
+---
+title: Add global illumination
+description: Let light bounce off surfaces with ray-traced surfels, probes, or baked lightmaps.
+icon: Sparkles
+---
+
+## Light with ray-traced global illumination
+
+Light that bounces off other surfaces, indirect diffuse light, comes from
+screen-space global illumination (SSGI) by default, which sees only what's on
+the screen. Turn on surfel global illumination (surfel GI) when bounce light
+from surfaces off the screen matters, such as a hall lit by sunlight that falls
+through a window behind the camera.
+
+Surfel GI traces rays, so it lights the scene only on Metal and Vulkan, with a
+GPU that supports ray tracing. Elsewhere, and while its pipelines compile, SSGI
+lights the scene instead.
+
+1. Build surfel GI into the bake and select it:
+
+   ```
+   render.surfel-gi.enabled = true
+   render.gi.technique = surfels
+   ```
+
+2. Bake again with `beld bake --force`, so every material also gets the shader
+   that rays run where they hit it. See
+   [Leave render features out of the bake](/docs/use/resources/bake#leave-render-features-out-of-the-bake).
+
+3. Start the application. It reads the same render features, so surfel GI
+   lights the scene from the first frame. To size it for your scene, set the most surfels and
+   rays at startup:
+
+   ```bash
+   cargo run -- --render.surfel-gi.surfel-capacity=65536 --render.surfel-gi.ray-budget=32768
+   ```
+
+   More surfels cover larger or more detailed views, and more rays a frame let
+   the light settle sooner after it changes, at a higher GPU cost. The
+   [indirect light reference](/docs/reference/rendering/visibility/indirect-light#parameters) lists
+   the values each accepts.
+
+4. Check the result with the `VisibilityPipelineManager.surfels` and
+   `VisibilityPipelineManager.surfel-coverage` debug views, which show each
+   surfel and how well surfels cover the screen. The coverage view also shows,
+   in blue, how much each pixel can trust its surfels' light: new surfels start
+   dark there and brighten as their rays arrive. See
+   [Show a debug view](/docs/use/debug-views).
+
+To switch back to SSGI while the application runs, set `render.gi.technique = ssgi`. To turn global illumination off, set `render.gi.enabled = false`:
+
+```rust
+app.configuration().update("render.gi.technique", "ssgi");
+app.configuration().update("render.gi.enabled", "false");
+```
+
+<Callout type="info" title="Surfel GI limits">
+	Rays pass through foliage, glass, and skinned meshes such as characters, so
+	these don't block bounce light. Surfels don't move with objects: a surfel
+	whose surface moves away is replaced within about 8 frames, so the light on
+	moving objects lags behind them. Point and cone lights bounce without their
+	IES profiles, at their peak intensity in every direction. Surfels also gather
+	the environment's light, so a change to the environment takes a few frames to
+	reach indirect light, and normal maps don't shape the light that comes from
+	the sky.
+</Callout>
+
+### Light with probes instead
+
+Probe global illumination (probe GI) is the other ray-traced technique. Instead
+of surfels on the surfaces the camera sees, it keeps a grid of irradiance probes
+around the camera, in four cascades that each double the spacing of the one
+inside them. Light from surfaces off the screen, or behind the camera, is there
+from the first frames, and the cost doesn't grow with what the screen shows.
+Probes resolve light only as finely as they're spaced, so thin walls and small
+rooms need closer probes.
+
+1. Build probe GI into the bake and select it:
+
+   ```
+   render.probe-gi.enabled = true
+   render.gi.technique = probes
+   ```
+
+2. Bake again with `beld bake --force`.
+
+3. To fit the probes to your scene, set their spacing and the rays they trace a
+   frame at startup:
+
+   ```bash
+   cargo run -- --render.probe-gi.spacing=0.5 --render.probe-gi.ray-budget=131072
+   ```
+
+   Closer probes keep light from leaking through thinner walls, but the four
+   cascades then reach less far: each holds 24 × 12 × 24 probes. More rays a
+   frame update more probes, so the light settles sooner after it changes, at a
+   higher GPU cost.
+
+4. Check the result with the `VisibilityPipelineManager.probes` debug view,
+   which draws the probes of the finest cascade as spheres that show their
+   light, with idle probes blue, probes inside geometry red, and probes not
+   traced yet magenta. `VisibilityPipelineManager.probe-light` shows the light
+   the probes give each pixel. Both show light on a logarithmic scale, so light
+   in shade still reads. When surfel GI is built in too, the surfel views take
+   their place.
+
+Like surfel GI, probe GI bounces the light of point and cone lights too, so
+it also lights night scenes and interiors without a sun.
+
+<Callout type="info" title="Probe GI limits">
+	As with surfel GI, rays pass through foliage, glass, and skinned meshes. Point
+	and cone lights bounce without their IES profiles, at their peak intensity in
+	every direction. A probe updates every few frames and blends each update into
+	what it held, so indirect light follows a change over a few seconds, unless a
+	probe's light changes tenfold, which it takes at once.
+</Callout>
+
+### Light with baked lightmaps
+
+When a level's meshes and lights never move, bake its bounce light once instead
+of tracing it every frame. BELD path traces the level on the GPU and stores the
+light in a lightmap, an image every static mesh reads at full resolution, so
+bounce light costs one texture read per pixel. The renderer still draws direct
+light and its shadows, so a lightmap holds only the light that bounced.
+
+Baking traces rays, so it needs a GPU that supports ray tracing, on Metal or
+Vulkan. The application that reads the lightmap doesn't.
+
+1. Build baked lighting into the bake and select it:
+
+   ```
+   render.baked-gi.enabled = true
+   render.gi.technique = baked
+   ```
+
+   This also gives every unskinned mesh a second set of texture coordinates
+   that the lightmap uses. See
+   [Lightmap UVs](/docs/reference/assets#lightmap-uvs). For scanned models,
+   such as photogrammetry rocks, whose texture coordinates already map every
+   surface once, reuse them instead: add `lightmap_uvs: { source: "texture" }`
+   to the model's BEAD file. The generated ones split a scan's noisy surface
+   into pieces too small to hold light.
+
+2. Put the meshes and lights to bake in a [level](/docs/use/levels), and add an
+   entity with a `lightmap` component that names the lightmap asset:
+
+   ```json5
+   {
+     entities: [
+       { components: { mesh: { resource: { "$resource": "sponza/Sponza.gltf" } } } },
+       {
+         components: {
+           transform: { orientation: [0.604, 0.302, 0, 0.738] },
+           directional_light: { color: { kelvin: 6000 }, intensity: { illuminance: { lux: 100000 } } },
+         },
+       },
+       { components: { lightmap: { "$resource": "sponza.lightmap.bead" } } },
+     ],
+   }
+   ```
+
+3. Next to the level, write the lightmap asset, `sponza.lightmap.bead`. Name the
+   level, the environment whose sky lights the scene, and how many paths each
+   texel traces:
+
+   ```json5
+   {
+     $schema: "byte_engine/schemas/lightmap.bead.schema.json",
+     level: "sponza.level",
+     environment: "monochrome_studio_02_1k.environment.bead",
+     illuminance: 15000,
+     texel_density: 8,
+     samples: 256,
+     bounces: 3,
+   }
+   ```
+
+   More `samples` give smoother light and take longer to bake. A higher
+   `texel_density` gives sharper light and more or larger pages; a large level
+   such as an outdoor scene often reads well at 2 to 4 texels per meter. The
+   [lightmap reference](/docs/reference/assets#lightmaps) lists every field and
+   the values it accepts.
+
+4. Bake again with `beld bake --force`. BELD bakes the level and everything it
+   draws first, then traces the lightmap page by page and logs its progress. It
+   warns about each mesh whose opaque primitives have no lightmap UVs.
+
+5. Start the application and spawn the level. Each mesh of the level that the
+   lightmap holds reads its light from it, and other meshes take their bounce
+   light from the environment.
+
+<Callout type="info" title="Lightmap limits">
+	A lightmap lights only what it was baked with: bake it again after you move
+	a mesh or a light, or change a material. Meshes that aren't in the level,
+	such as characters, get no bounce light from it. Masked and blended
+	materials, such as foliage and glass, don't block the light the bake traces
+	and take their bounce light from the environment, and point and cone lights
+	bounce without their IES profiles. To keep a model out of the lightmap, for
+	example grass that you place by the thousand, turn its lightmap UVs off with
+	`lightmap_uvs: { enabled: false }` in its BEAD file; it then keeps its
+	authored detail levels too.
+</Callout>
+
+## Rust API
+
+- [`Lightmap`](/docs/api/latest/byte_engine/rendering/Lightmap)
+- [`LightmapAssetHandler`](/docs/api/latest/byte_engine/gameplay/level/lightmap/LightmapAssetHandler)

@@ -126,7 +126,7 @@
 
 # P2 - Platform and feature completeness
 
-- Add AccessKit's Windows and Unix adapters to `ghi`. `App::update_accessibility` drops updates in `crates/ghi/src/platform/window/os/win32.rs` and `wayland/lifecycle.rs`, and neither platform reports `AccessibilityEvents`, so Narrator and Orca read nothing. `accesskit_windows` subclasses the HWND like the macOS adapter; `accesskit_unix` talks to AT-SPI over D-Bus and needs an executor. Update the Platforms row of Accessibility in `docs/reference/ghi.mdx`.
+- Add AccessKit's Windows and Unix adapters to `ghi`. `App::update_accessibility` drops updates in `crates/ghi/src/platform/window/os/win32.rs` and `wayland/lifecycle.rs`, and neither platform reports `AccessibilityEvents`, so Narrator and Orca read nothing. `accesskit_windows` subclasses the HWND like the macOS adapter; `accesskit_unix` talks to AT-SPI over D-Bus and needs an executor. Update the platform table in `docs/use/ghi/screen-readers.mdx`.
 ## GHI and windows
 
 - Implement Vulkan standalone command-buffer execution.
@@ -199,7 +199,7 @@
 
 - Release streamed meshes while ray tracing. `SceneAccelerationStructures` builds a BLAS per mesh and never releases one, so `VisibilityPipelineManager::stream_terrains` (`crates/byte-engine/src/rendering/pipelines/visibility/manager/mod.rs`) releases no terrain node mesh while the pipeline traces rays, and a long flight over a large terrain keeps every node it visited. Destroy a mesh's BLAS once no frame in flight reads it, reuse its hit records, and then drop the early return.
 - Pass terrain entities' material parameters to their node renderables. `SetMaterialParameter` on a `RenderableTerrain` entity reaches no node, since each node draws from a handle of its own; forward the entity's parameters to every node instance as `TerrainStreams` adds it, and update the terrain rules in `docs/reference/rendering.mdx#terrains`.
-- Give terrains height queries for physics and gameplay, such as placing RTS units on the ground. The `Terrain` resource keeps no heights; store the height field as a payload stream, or a coarser copy of it, and specify how a query interpolates it in `docs/reference/terrain.mdx`.
+- Give terrains height queries for physics and gameplay, such as placing RTS units on the ground. The `Terrain` resource keeps no heights; store the height field as a payload stream, or a coarser copy of it, and specify how a query interpolates it in `docs/reference/assets/terrain.mdx`.
 - Give terrain node meshes lightmap UVs when the bake builds lightmaps in. Each node could use its terrain-wide `UV` scaled to the node's square, since the surface never overlaps itself.
 
 - Give skinned primitives detail levels once animation-safe bounds exist. `MeshProcessorSession` keeps them at full detail because simplification error is measured in the bind pose and the instance sphere is the rest pose, so the renderer could not tell when a coarser level is safe.
@@ -252,6 +252,8 @@ The basic lightmap bake (`crates/byte-engine/src/rendering/lightmaps`) leaves th
 
 - Reduce MaterialX scattering closures onto a BEMX `Surface`, so a `<surface>` node built from `oren_nayar_diffuse_bsdf`, `dielectric_bsdf`, `conductor_bsdf`, `layer` and `mix` converts instead of reporting an unsupported shading model. This is most of the MaterialX pbrlib test suite and the pbrlib-native way to write a surface.
 - Add BEMX nodes for the MaterialX procedural and colour-conversion nodes the standard library defines with source code rather than node graphs, and map them in `materialx::bemx`: `noise2d`, `noise3d`, `fractal3d`, `cellnoise2d`, `worleynoise2d`, `flake2d`, `flake3d`, `hsvtorgb`, `rgbtohsv` and `blackbody`.
+- Give platform input seats real handles. The window, gamepad, and action-cancel paths record every input with `SeatHandle::stub()` (`crates/byte-engine/src/input/devices/gamepad.rs`, `crates/byte-engine/src/application/graphics/mod.rs`), so local multiplayer can't tell players apart.
+- Cross-fade level-of-detail takeovers with a dither (Brucks 2018) instead of a hard switch; impostor takeovers switch hard today (`docs/reference/rendering/impostors.mdx`).
 
 # P2 - BESL architecture
 
@@ -403,7 +405,7 @@ Cmd+E explores the game's resources: material graphs open on the canvas and text
 ## Subsurface scattering (deferred)
 
 - Bake local thickness offline so meshes get transmission through ears and nostrils without an authored map: cast rays inward from each vertex or texel at mesh bake, or bake inverted ambient occlusion (Barré-Brisebois and Bouchard, GDC 2011), and expose it to BEMX graphs as a `thickness` source. Deferred on 2026-11-13 in favor of the authored `thickness` input.
-- Convert MaterialX `standard_surface` subsurface inputs to BEMX: `subsurface_radius × subsurface_scale` to `subsurface_radius`, gated by `subsurface` weight. `docs/reference/materialx.mdx` still lists them as not converted.
+- Convert MaterialX `standard_surface` subsurface inputs to BEMX: `subsurface_radius × subsurface_scale` to `subsurface_radius`, gated by `subsurface` weight. `docs/reference/assets/materialx.mdx` still lists them as not converted.
 - Dispatch the subsurface pass only over subsurface pixels, through the material pixel lists or tiles marked during material evaluation, instead of over the whole screen, and skip it in frames that draw no subsurface material.
 - Shade subsurface materials in surfel and probe GI hits; `material_hit_body` only reads albedo and emission.
 
@@ -466,7 +468,7 @@ Deferred on 2026-11-21 from the first UI material, the editor's graph grid.
 
 ## Impostor self-shadowing (deferred)
 
-- Remove the dark dashes impostor canopies show in sunlight. Every surface map is clean; only sun visibility darkens them, and it comes from the impostor shadowing itself in two ways. The frame blend in `sources/impostor.rs` (`IMPOSTOR_FRAME_SOURCE`) takes one parallax step per frame, so where a frame's depth changes fast the reconstructed surface is stair-stepped, with steps a frame texel wide. And the camera blends the three frames nearest its direction while the shadow pass blends the three nearest the sun's, so the canopy the camera sees is not the one the shadow map holds. Where the camera's surface lies behind the sun's, the shadow-map test shadows the canopy with itself; the contact-shadow march in `sun-visibility.besl` hits the depth steps next to the pixel. Confirmed in a scratch scene of 216 trees forced to impostors: forcing sun visibility to 1 removes the dashes; impostor casting off leaves them (contact shadows); casting and contact shadows both off removes them; a 2048 atlas halves their size against a 1024 one. Two candidate fixes, undecided: (1) replace the single step with a relief-mapping search per frame, linear steps then a binary refinement (Policarpo, Oliveira, Comba, "Real-Time Relief Mapping on Arbitrary Polygonal Surfaces", I3D 2005), so every view reconstructs the baked surface and both shadow methods agree, at more fetches per pixel; spec it in `docs/reference/impostors.mdx` first. (2) Engine design: skip contact shadows on impostor pixels and bias impostor receivers by the impostor's parallax error; cheaper, but it hides the mismatch.
+- Remove the dark dashes impostor canopies show in sunlight. Every surface map is clean; only sun visibility darkens them, and it comes from the impostor shadowing itself in two ways. The frame blend in `sources/impostor.rs` (`IMPOSTOR_FRAME_SOURCE`) takes one parallax step per frame, so where a frame's depth changes fast the reconstructed surface is stair-stepped, with steps a frame texel wide. And the camera blends the three frames nearest its direction while the shadow pass blends the three nearest the sun's, so the canopy the camera sees is not the one the shadow map holds. Where the camera's surface lies behind the sun's, the shadow-map test shadows the canopy with itself; the contact-shadow march in `sun-visibility.besl` hits the depth steps next to the pixel. Confirmed in a scratch scene of 216 trees forced to impostors: forcing sun visibility to 1 removes the dashes; impostor casting off leaves them (contact shadows); casting and contact shadows both off removes them; a 2048 atlas halves their size against a 1024 one. Two candidate fixes, undecided: (1) replace the single step with a relief-mapping search per frame, linear steps then a binary refinement (Policarpo, Oliveira, Comba, "Real-Time Relief Mapping on Arbitrary Polygonal Surfaces", I3D 2005), so every view reconstructs the baked surface and both shadow methods agree, at more fetches per pixel; spec it in `docs/reference/rendering/impostors.mdx` first. (2) Engine design: skip contact shadows on impostor pixels and bias impostor receivers by the impostor's parallax error; cheaper, but it hides the mismatch.
 
 ## Editor kit (deferred)
 

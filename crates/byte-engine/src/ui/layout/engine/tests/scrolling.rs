@@ -1,4 +1,4 @@
-//! Tests of containers that scroll; see [Scrolling](/docs/reference/gui#scrolling).
+//! Tests of containers that scroll; see [Scrolling](/docs/reference/gui/layout#scrolling).
 
 use super::*;
 use crate::{

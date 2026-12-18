@@ -1,5 +1,5 @@
 //! The CPU half of an impostor bake: turning the surfaces each frame's draw read back into the three atlas layers the
-//! [impostors reference](/docs/reference/impostors#atlas-layers) specifies.
+//! [impostors reference](/docs/reference/rendering/impostors#atlas-layers) specifies.
 //!
 //! These are pure functions, so the GPU driver only draws and reads back.
 

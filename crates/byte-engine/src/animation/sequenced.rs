@@ -1,7 +1,7 @@
 //! Sequenced poses: a clip played at a time someone else owns, over an animator's graph, such as a cutscene's bow on
 //! a character that keeps its gameplay graph.
 //!
-//! See [sequenced poses](/docs/reference/animation#sequenced-poses).
+//! See [sequenced poses](/docs/reference/animation/animators#sequenced-poses).
 
 use std::borrow::Cow;
 

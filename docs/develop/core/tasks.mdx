@@ -151,25 +151,19 @@ activities borrow the same local state one after another, and `break` and
 | --- | --- |
 | `tick_resolves_with_the_time_since_the_wait_began` | 1 |
 | `sleep_waits_for_simulation_time` | 1 |
-| `an_interval_fires_at_anchored_deadlines_with_the_time_since_its_previous_fire` | 1, 12 |
-| `an_interval_that_missed_deadlines_fires_once_and_keeps_its_schedule` | 12 |
+| `an_interval_fires_once_per_advance_that_passes_a_deadline` | 1, 12 |
 | `an_interval_wait_that_loses_a_select_keeps_its_deadline` | 3, 12 |
-| `a_phase_delays_every_deadline` | 12 |
-| `a_new_period_counts_from_the_latest_passed_deadline` | 12 |
-| `an_interval_shorter_than_the_step_fires_once_per_advance_that_moves_time` | 1 |
-| `a_period_shortened_after_a_fire_waits_for_the_next_advance` | 12 |
 | `a_tick_wait_dropped_mid_poll_hands_its_ticks_to_the_next_one` | 3 |
 | `a_task_selecting_over_messages_and_ticks_counts_every_tick` | 3 |
 | `a_listener_dropped_from_a_select_keeps_its_messages` | 3 |
 | `a_task_awaiting_a_listener_reads_every_message_sent_on_its_channel` | 2 |
-| `a_message_sent_from_another_thread_wakes_the_awaiting_task` | 4 |
-| `recv_resolves_with_a_queued_message_and_wakes_its_waiter_on_send` (`core::listener`) | 8 |
+| `a_message_or_a_foreign_future_completed_on_another_thread_wakes_the_awaiting_task` | 4 |
+| `recv_resolves_with_a_queued_message_and_wakes_its_waiter_on_send` (`core::messaging::listener`) | 8 |
 | `deleting_an_entity_ends_the_tasks_spawned_on_it` | 4, 5 |
 | `tasks_spawned_by_a_task_run_in_the_same_poll` | 4 |
-| `foreign_futures_wake_their_task` | 4 |
 | `dropping_the_runtime_drops_tasks_it_never_polled` | 7, 10 |
-| `dropping_a_waiting_listener_releases_its_waker` (`core::listener`) | 9 |
-| `separately_requested_handles_share_time_and_borrow_the_polled_state` | 1 |
+| `dropping_a_waiting_listener_releases_its_waker` (`core::messaging::listener`) | 9 |
+| `tasks_share_time_and_borrow_the_owned_context` | 1 |
 | `and_finishes_each_activity_before_the_next_borrows_shared_state` | 11 |
 | `and_checks_events_without_stalling_or_repeating_a_consumed_event` | 11 |
 | `and_guards_keep_task_context_and_await_selected_activities_in_order` | 11 |
@@ -180,7 +174,7 @@ activities borrow the same local state one after another, and `break` and
 | `a_nested_performance_replaces_outer_updates_until_it_ends` | 11 |
 
 ```bash
-cargo nextest run -p byte-engine -E 'test(/gameplay::tasks|core::listener/)'
+cargo nextest run -p byte-engine -E 'test(/gameplay::tasks|core::messaging::listener/)'
 ```
 
 ## Benchmarks

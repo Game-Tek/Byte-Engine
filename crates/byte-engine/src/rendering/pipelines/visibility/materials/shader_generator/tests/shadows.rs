@@ -157,7 +157,6 @@ pub(super) fn cone_shadow_tent_ramps_across_an_edge_in_the_besl_vm() {
 		],
 		&[
 			CONE_SHADOW_TENT_TEXEL_SOURCE,
-			CONE_SHADOW_ROW_DEPTHS_SOURCE,
 			CONE_SHADOW_TENT_SOURCE,
 		],
 		members(

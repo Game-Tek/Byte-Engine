@@ -7,7 +7,7 @@ icon: Sparkles
 Read this page before you change the `.particles` asset handler in
 `crates/resource-management/src/asset/handler/implementations/shaders/particles`, the renderer's
 `rendering/particles` module, or the BESL in `assets/rendering/particles`. The `.particles` format is specified in
-the [.particles reference](/docs/reference/particles).
+the [.particles reference](/docs/reference/assets/particles).
 
 ## How a system runs
 
@@ -31,7 +31,7 @@ Every stage is BESL source in the engine's assets, not text the bake writes. Mod
 | Module | Holds |
 | --- | --- |
 | `layouts.besl` | The data the renderer writes and the kernels read: `ParticleFrame`, `Particle`, `ParticleDraws`, `ParticleView`, and the packed aging rate's `DECAY_STEPS`. `prepare.besl` uses it too. |
-| `random.besl` | The PCG hash and the unit-interval mapping every random draw goes through. |
+| `random.besl` | The Permuted Congruential Generator (PCG) hash and the unit-interval mapping every random draw goes through. |
 | `initialize.besl` | One function per `initialize` module. |
 | `update.besl` | One function per `update` force module. |
 | `draw.besl` | The quad corner of a vertex, a particle's aging rate, and the clip-to-pixel mapping motion uses. |

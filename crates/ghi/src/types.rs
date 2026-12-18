@@ -144,7 +144,13 @@ bitflags::bitflags! {
 }
 
 #[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
-/// A pixel format supported by GHI images.
+/// The `Formats` enum names how an image stores its texels, so the application picks one format that every backend
+/// can create.
+///
+/// Formats cover one to four channels at 8, 16, and 32 bits in float, unsigned normalized, signed normalized, and sRGB
+/// encodings, plus the packed [`Self::RGBu11u11u10`], the swapchain's [`Self::BGRAu8`] and [`Self::BGRAsRGB`], the depth
+/// formats, the unsigned integer formats, and the block-compressed BC5 and BC7 formats. Metal stores three-channel
+/// formats as their four-channel equivalents, and some 8-bit and 32-bit formats as the nearest native format.
 pub enum Formats {
 	/// 8 bit unsigned per component floating point R.
 	R8F,
@@ -770,6 +776,8 @@ mod tests {
 
 bitflags::bitflags! {
 	#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+	/// The `WorkloadTypes` struct names the kinds of work a queue runs, so a [`crate::QueueSelection`] can ask for a
+	/// queue by what the application submits on it: rasterization, ray tracing, compute, transfers, video, or I/O.
 	pub struct WorkloadTypes: u16 {
 		const RASTER = 1 << 0;
 		const RAY_TRACING = 1 << 1;

@@ -1,0 +1,5 @@
+{
+	"title": "Asset types",
+	"icon": "Boxes",
+	"pages": ["bema", "bemx", "particles", "levels", "prefabs", "terrain", "materialx", "svg"]
+}

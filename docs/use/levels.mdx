@@ -54,7 +54,7 @@ Baking the level then starts baking those resources too, without waiting for the
 at once while the level spawns.
 
 A `parent` only groups entities: deleting the frame deletes the door, but moving the frame doesn't move the door.
-Every transform is a world transform. The [.level reference](/docs/reference/levels) lists every field and kind.
+Every transform is a world transform. The [.level reference](/docs/reference/assets/levels) lists every field and kind.
 
 To place a group of entities you reuse, such as a lamp post or a squad, write it once as a prefab and give an entity
 a `prefab` field; see [Spawn reusable objects with prefabs](/docs/use/prefabs).
@@ -77,7 +77,7 @@ groups the nearby copies of a mesh resource placed more than 128 times into clus
 mesh that the renderer draws like any other. Cluster meshes repeat the geometry once per copy, so they take far more
 disk space than the placements did. To keep a copy as its own entity, so
 that you can move or delete it, give it an `id`. The
-[merged placements rules](/docs/reference/levels#merged-placements) list what merges.
+[merged placements rules](/docs/reference/assets/levels#merged-placements) list what merges.
 
 ## Spawn a level
 

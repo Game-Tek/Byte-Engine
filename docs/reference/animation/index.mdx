@@ -1,0 +1,247 @@
+---
+title: Animation
+description: Look up the skeleton, clip, pose, and sampling model, the blend and inertialization rules, root motion, the clip pool, flipbooks, and limits.
+icon: PersonStanding
+---
+
+Animation turns clips baked from glTF, GLB, and FBX files into poses that the
+renderer skins with. This page specifies the data model, how a clip is sampled
+and blended, the clip pool, and limits. The pages beside it specify
+[motion databases](/docs/reference/animation/motion-databases),
+[graphs](/docs/reference/animation/graphs), and
+[animators](/docs/reference/animation/animators). To author the source
+files, follow
+[Author assets](/docs/use/resources/author); the importer rules are in the
+[asset types reference](/docs/reference/assets#skeletal-models).
+
+## Skeletons and clips
+
+A skeleton is a list of nodes in parent-before-child order. Each node has an
+optional name, an optional parent index, and a rest local transform. A local
+transform is a translation in the parent's space, a rotation, and a scale; the
+identity transform has zero translation, identity rotation, and unit scale.
+
+A skeleton optionally names one node as its root bone: the node whose travel
+moves the owning object. A model declares it with the
+[`root_bone` setting](/docs/reference/assets#root-bone).
+
+A clip holds:
+
+| Field | Value |
+| --- | --- |
+| `name` | Optional. |
+| `skeleton` | The skeleton the clip was authored for. |
+| `duration` | Seconds. Finite and zero or more. |
+| `frame_rate` | Optional. Frames per second when the source format records one; glTF records none. Finite and positive when present. |
+| `tracks` | One track per animated node, in strictly ascending node order. A track has at least one of a translation curve, a rotation curve, and a scale curve. |
+| `root_displacement` | Present exactly when the skeleton has a root bone: the [root displacement](#root-displacement). Finite. |
+| `events` | Named moments of the clip, each a name and a time in `[0, duration]` seconds, sorted by time. Authored with the [`events` setting](/docs/reference/assets#clip-events). Empty by default. |
+
+A curve is one of three kinds: step, linear, or cubic spline with in and out
+tangents. A rotation curve's tangents are quaternion derivatives. Every curve
+has the same number of times and values, at least one key, times in `[0,
+duration]` that strictly increase, and finite values; a cubic curve has one
+tangent pair per key.
+
+### Root displacement
+
+A clip's root displacement is how far the skeleton's root bone travels from
+the clip's start to its end, in the skeleton's object space:
+
+| Part | Value |
+| --- | --- |
+| Translation | The root bone's object-space translation at the clip's end minus the one at its start. |
+| Rotation | The root bone's object-space rotation at the clip's end composed with the inverse of the one at its start. |
+
+The root bone's object-space transform at a moment is its local transform
+composed with every ancestor's, each one as [sampled](#sampling) at that
+moment. The start is time zero and the end is the clip's duration, so each
+curve contributes its first and its last key value, and a node or channel
+without a curve contributes its rest value.
+
+The translation divided by the duration is the clip's average speed. For a
+looping clip, the displacement is the travel of one full loop.
+
+### Foot contacts
+
+The foot-contact [post-process](/docs/reference/assets#post-processes) adds
+an event to a clip at each frame where a foot lands. An application installs
+it in its baking configuration with a list of feet, each a bone name and the
+event name its landings get, such as `LeftFoot` and `foot.left`. The landings
+then play as [events](/docs/reference/animation/animators#events), and routes can [sync](/docs/reference/animation/graphs#routes) on them, like
+authored events.
+
+The post-process samples the clip at each frame, `i / frame_rate` seconds for
+`i` from 0 while the time is at most the duration, or at 30 frames per second
+when the clip has no frame rate. At each frame it takes every foot bone's
+object-space position, [sampled](#sampling) as for the root displacement.
+
+| Rule | Behavior |
+| --- | --- |
+| Ground | The foot's lowest height over the clip, along +Y. |
+| Speed | The distance the foot moves between the frames on either side, divided by their time apart. The first and last frames use the one neighbour they have. |
+| Contact | A foot out of contact comes into contact at a frame where it's at most the height threshold above its ground and moves at most the speed threshold. A foot in contact stays in contact while it's within both thresholds multiplied by the release factor. A foot in contact at the first frame stays in contact under the same rule. |
+| Landing | A frame where a foot comes into contact, when the contact lasts at least the minimum number of frames. A clip that starts with a foot in contact has no landing of that foot at its first frame. |
+| Event | One event per landing, named as the foot's event, at the landing frame's time. Baked events join the clip's authored events, sorted by time; events at the same time keep authored events first. |
+| Missing bone | A foot whose bone the clip's skeleton doesn't have gets no events. |
+
+| Setting | Default |
+| --- | --- |
+| Height threshold | 0.03 object-space units |
+| Speed threshold | 0.9 object-space units per second |
+| Release factor | 1.5; at least 1 |
+| Minimum contact frames | 1 |
+
+The release factor keeps a planted foot that slides or lifts a little, as in a
+stop, from landing twice. The defaults reproduce hand-measured landings of
+motion-captured clips in metres at 30 frames per second to within two frames.
+
+Positions are in object space, where the foot of a clip with root motion stays
+still while it's planted. A clip played in place has no root travel, so its
+planted feet slide in object space and land late or not at all.
+
+## Sampling
+
+Sampling a clip at a time in seconds produces a local pose for every node of
+the skeleton:
+
+| Rule | Behavior |
+| --- | --- |
+| Missing curve | The node keeps its rest local value for that channel. |
+| Before the first key | The first key's value. |
+| After the last key | The last key's value. |
+| Step curve | The value of the last key at or before the time. |
+| Linear curve | Translation and scale interpolate linearly. Rotation uses normalized linear interpolation along the shorter arc. |
+| Cubic curve | Hermite interpolation with tangents scaled by the span between the two keys. A span of zero length yields the lower key. |
+| Looping | Not part of sampling. The animation graph loops by phase. |
+
+A global pose is the list of matrices for every node, where a node's global
+matrix is its parent's global matrix times its local matrix, and a local matrix
+applies scale, then rotation, then translation.
+
+A pose map remaps a clip onto another skeleton by node name. Target nodes with
+no source keep the target's rest pose. Mapped target nodes start from the source
+rest pose. When several source nodes map to one target, the last one wins.
+
+## Blending
+
+| Operation | Rule |
+| --- | --- |
+| Two poses | The factor clamps to `[0, 1]`. Translation and scale interpolate linearly; rotation uses normalized linear interpolation. |
+| Several poses | Weights must be finite and zero or more, and at least one must be positive. They normalize by their sum. Rotations flip to the hemisphere of the first positively weighted pose before mixing. |
+| 1D blend space | At least one position, finite and strictly ascending. A value interpolates linearly between its two neighbors and clamps to the end samples outside the range. |
+| 2D blend space | At least three positions and one non-degenerate triangle. A value takes the barycentric weights of the first triangle that contains it; outside every triangle, the closest point on any triangle edge or vertex. Weights clamp to `[0, 1]` and renormalize. |
+
+## Inertialization
+
+An inertializer carries the pose that was on screen into a new destination
+without a visible discontinuity. It starts from a source pose and its previous
+frame, a destination pose and its previous frame, the sample delta between those
+frames, and a duration.
+
+| Rule | Behavior |
+| --- | --- |
+| Sample delta | Finite and positive. |
+| Duration | Finite and zero or more. A zero duration applies the destination at once. |
+| At the start | The output equals the source pose. |
+| At the end | The output equals the destination exactly, with zero velocity and acceleration. |
+| Offset | Settles along a quintic curve that leaves the source without acceleration. |
+| Velocity difference | Decays so that one thousandth remains at the end of the duration. |
+| Rotation | Offsets are rotation vectors composed onto the destination rotation. |
+
+## Root motion
+
+Root motion is the movement of one named node, taken out of the visual pose so
+that the owning object moves instead. A root motion delta is a translation and
+a rotation; deltas compose by adding translations and composing rotations, and
+blend by linear and normalized linear interpolation. Scale is never part of
+root motion.
+
+| Setting | Value |
+| --- | --- |
+| Node | By name. The name must exist exactly once in the skeleton. |
+| Translation | Any subset of the X, Y, and Z axes, or none. |
+| Rotation | None or full. |
+
+The delta is measured between the node's previous and current sampled poses,
+with the unselected channels replaced by the node's rest values, in object
+space. When a looping clip wraps, the delta covers the remainder to the clip's
+end, any whole loops, and the start to the current time. In a blend, each
+positively weighted clip contributes its own delta, mixed as a weighted mean. In
+a transition, the source and destination deltas blend by the transition factor.
+The visual pose keeps the rest values on the extracted channels, except a
+[matched state's](/docs/reference/animation/graphs#visual-pose), which its ground root places instead.
+
+A step in which a one-shot hands over to its target with a
+[hand-over turn](/docs/reference/animation/graphs#routes) rotates by the turn at the hand-over moment, whatever
+the rotation setting: the delta's rotation composes the motion before the
+hand-over, the turn, and the motion after it. The motion after the hand-over is
+in the turned frame, so its translation rotates by the turn before it adds.
+
+A [matched state](/docs/reference/animation/graphs#matched-states) takes its root motion from its database's
+[ground root](/docs/reference/animation/motion-databases#frames) instead of the root motion node: the ground root's
+movement between the previous and current playing time, in the previous one's
+[root frame](/docs/reference/animation/motion-databases#frames), as a translation on X and Z and a rotation about +Y,
+whatever the node and axes settings. When a looping clip wraps, the current
+playing time counts the wraps, so the movement runs along the continued ground
+root through every cycle it crossed. An animator without root motion settings
+carries the identity delta in a matched state too.
+
+## Clip pool
+
+The animation system owns one pool, and every animator samples clips from it.
+The pool keeps packed clips and motion databases in one arena sized by a byte
+budget that the application chooses, and loads them on a worker. The rules for
+clips below apply to databases too, and a search counts as sampling its
+database.
+
+| Request result | Meaning |
+| --- | --- |
+| `Ready` | The clip is resident. |
+| `Loading` | The load is queued or in flight. |
+| `WaitingForCapacity` | The load queue holds 64 requests, or no room could be made. Request again later. |
+| `Failed` | The load failed or the clip is larger than the whole budget. |
+
+The pool admits loaded clips and evicts clips only before and after animators
+are evaluated, never while they sample. When a clip doesn't fit, the pool
+evicts the clips whose last sampling step is the oldest first; clips that one
+step sampled are equally recent. Up to 64
+loaded clips can wait for room; further ones are dropped. The pool reports `LoadFailed`, `Oversized`, and
+`Evicted` events, keeping the latest 64.
+
+## Flipbooks
+
+A flipbook selects one image of a sequence by elapsed time. It needs at least
+one image and a positive frame rate. The frame index is the floor of the
+elapsed time times the frame rate, wrapped to the image count, so playback
+loops and a negative time wraps backward. Selection is stateless: the caller
+owns the clock, and skipped updates don't slow playback. The file format is in
+the [asset formats reference](/docs/reference/assets#flipbooks).
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Clip loads in flight, pool events kept, clips waiting for room | 64 each |
+| Clips sampled per step per motion | 3 |
+| Events fired per step per animator | 8 |
+| Searches per step per animator | 1 |
+| Motion database feature dimensions | 64 |
+| Remembered blend positions | One per space per animator |
+| Requests and look targets applied per step | The last of each per animator |
+| Animators | No fixed limit |
+| Animators for each lane a step adds | 16 |
+| Blend space samples | At least 1 for 1D, at least 3 for 2D |
+| Skeleton nodes, clips, states, spaces | No fixed limit; node indices are 32-bit |
+| Engine time resolution | 28,224,000 ticks per second |
+
+## Rust API
+
+- [`animation` module](/docs/api/latest/byte_engine/animation)
+- [`animation::skeletal`](/docs/api/latest/byte_engine/animation/skeletal)
+- [`animation::blend`](/docs/api/latest/byte_engine/animation/blend)
+- [`animation::inertialization`](/docs/api/latest/byte_engine/animation/inertialization)
+- [`animation::RootMotionDelta`](https://docs.rs/byte-engine-resource-management/latest/resource_management/resources/geometry/animation/struct.RootMotionDelta.html)
+- [`animation::AnimationEventId`](/docs/api/latest/byte_engine/animation/event/AnimationEventId)
+- [`animation::graph`](/docs/api/latest/byte_engine/animation/graph)
+- [`animation::packed`](/docs/api/latest/byte_engine/animation/packed)

@@ -7,7 +7,7 @@ use super::{
 use crate::online_docs_url;
 
 /// The documentation page that explains how Byte-Engine consumes MaterialX documents.
-pub(crate) const MATERIALX_DOCS_PATH: &str = "develop/resource-management/materialx";
+pub(crate) const MATERIALX_DOCS_PATH: &str = "use/resources/materialx";
 
 /// The `ParseError` enum identifies MaterialX source text that cannot be read into a [`Document`](super::Document).
 ///

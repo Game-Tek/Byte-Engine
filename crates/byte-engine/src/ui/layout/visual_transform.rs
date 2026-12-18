@@ -14,7 +14,7 @@ pub(super) struct Affine2 {
 	pub(super) rotation: Rotation,
 	/// How far the subtree is drawn from its placement on the screen, the sum of every placement shift above and at
 	/// it, each scaled by the scale above it. It moves painting only, never bounds or hits; see
-	/// [Placement motion](/docs/reference/gui#placement-motion).
+	/// [Placement motion](/docs/reference/gui/layout#placement-motion).
 	pub(super) shift: (f32, f32),
 }
 
@@ -34,7 +34,7 @@ impl Affine2 {
 
 	/// Moves a scrolling container's flow children left and up by the scroll's target, which hits and drawing follow,
 	/// and draws them at its current value, which only drawing follows; see
-	/// [Scrolling](/docs/reference/gui#scrolling).
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
 	pub(super) fn scroll(scroll: crate::ui::Values<Offset>) -> Self {
 		let shift = scroll.current - scroll.target;
 		Self {

@@ -146,7 +146,7 @@ The engine's kinds reject fields they don't define. An application kind accepts 
 | Unload | Deleting the root deletes every entity of the level through the scene graph. |
 | Consumers | Only systems created before the spawn see its components. A kind that no system follows is published and never read. |
 | Ignored kinds | A kind the spawner ignores is skipped: its components are neither decoded nor published. A build without rendering ignores `mesh`, `directional_light`, `point_light`, `cone_light`, `lightmap`, and `terrain`. |
-| Threads | Each kind's components decode in runs of up to 1,024. A level of more than one run decodes its runs on several threads at once, and a level of one run on the calling thread. Publishing happens on the calling thread, in the order above. |
+| Lanes | Each kind's components decode in runs of up to 1,024. A level of more than one run decodes its runs on every lane of the alley the spawn is given, and a level of one run, or an alley of one lane, on the calling thread. Publishing happens on the calling thread, in the order above, before the spawn returns. |
 
 ## Baking
 

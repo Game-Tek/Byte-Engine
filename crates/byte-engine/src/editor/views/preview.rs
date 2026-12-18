@@ -316,15 +316,20 @@ impl Stage {
 	/// [`Self::view`] puts it; [`Self::close`] deletes the level.
 	pub(crate) fn open_level(
 		&mut self,
-		app: &GraphicsApplication,
+		app: &mut GraphicsApplication,
 		source: &str,
 		extent: [u32; 2],
 	) -> Result<(usize, Spawned, Point), String> {
 		let index = self.free_slot();
 		let origin = Self::origin(index);
-		let spawned = app
-			.inspector()
-			.spawn_level_in(&self.scope, source, Placement::at(Transform::from_position(origin)))?;
+		// The handle is cloned so the application's alley can be borrowed for the spawn.
+		let inspector = app.inspector().clone();
+		let spawned = inspector.spawn_level_in(
+			&self.scope,
+			source,
+			Placement::at(Transform::from_position(origin)),
+			app.alley_mut(),
+		)?;
 		// The framing only keeps the slot's shape; the level never turns, and the camera flies.
 		let framing = Framing::new(origin, Vector::new(0.0, 0.0, 0.0), 1.0, Vector::new(1.0, 1.0, 1.0));
 		self.fill(app, index, Some(spawned.root), framing);

@@ -1282,6 +1282,13 @@ impl GraphicsApplication {
 			self.actions.pull(&mut self.input, |_| input::Capture::Passed)
 		});
 
+		// Levels the inspector's transports asked for spawn here, on this thread before the tick's code, so no system sees
+		// one half spawned.
+		let alley = self.alley.as_mut().expect(
+			"Alley is not available to spawn requested levels. The most likely cause is that a tick ran from a lane of a run_lanes execution, which holds the lanes.",
+		);
+		self.inspector.spawn_requested_levels(alley);
+
 		self.streams.update();
 		let result = run(self, time);
 		self.streams.update();

@@ -730,7 +730,7 @@ impl Editor {
 
 	/// Opens the level `id` as a gym: spawns it on the stage, in a slot as large as the gym's picture, and shows it in
 	/// the gym's panel, seen from behind and above where it stands.
-	fn open_gym(&mut self, app: &GraphicsApplication, id: &str) {
+	fn open_gym(&mut self, app: &mut GraphicsApplication, id: &str) {
 		let (viewport, scale) = (self.engine.ctx().viewport, self.engine.ctx().scale);
 		let [.., width, height] = gym::picture([viewport.x(), viewport.y()]).map(|side| side * scale);
 		let opened = app.inspector().read_source_asset(id).and_then(|bytes| {
@@ -831,7 +831,7 @@ impl Editor {
 
 	/// Places a waypoint in the scene where the editor's camera stands, looking where it looks, named after how many
 	/// the scene has.
-	fn save_waypoint(&mut self, app: &GraphicsApplication) {
+	fn save_waypoint(&mut self, app: &mut GraphicsApplication) {
 		self.take_over(app);
 		let Some((fly, _)) = &self.flight else {
 			self.engine.ctx_mut().toasts.post(
@@ -842,7 +842,9 @@ impl Editor {
 		};
 		let name = format!("Waypoint {}", self.waypoints().len() + 1);
 		let source = interaction::carry::level_source(&name, &fly.transform(), "waypoint", serde_json::json!({}));
-		match app.inspector().spawn_level(&source) {
+		// The handle is cloned so the application's alley can be borrowed for the spawn.
+		let inspector = app.inspector().clone();
+		match inspector.spawn_level(&source, app.alley_mut()) {
 			Ok(_) => self
 				.engine
 				.ctx_mut()
@@ -885,7 +887,7 @@ impl Editor {
 	}
 
 	/// Closes the gym and carries what was picked in it into the scene, as the palette carries what it places.
-	fn place_from_gym(&mut self, app: &GraphicsApplication) {
+	fn place_from_gym(&mut self, app: &mut GraphicsApplication) {
 		let Some(pick) = self.engine.ctx().layers.gym().and_then(|gym| gym.picked.clone()) else {
 			self.engine
 				.ctx_mut()
@@ -1365,7 +1367,7 @@ impl Editor {
 
 	/// Carries what `entry` places from the ground under the pointer: `held` when dragged out of the palette, pinned
 	/// otherwise. A mesh or light spawns now, to follow the pointer; a prefab spawns where it's placed.
-	fn spawn_carry(&mut self, app: &GraphicsApplication, entry: &views::palette::Entry, held: bool) {
+	fn spawn_carry(&mut self, app: &mut GraphicsApplication, entry: &views::palette::Entry, held: bool) {
 		let (light, kind, settings) = match entry.kind {
 			views::palette::Kind::Prefab => {
 				let position = self
@@ -1391,7 +1393,7 @@ impl Editor {
 	/// under the pointer, and carries it until it's placed.
 	fn carry_spawned(
 		&mut self,
-		app: &GraphicsApplication,
+		app: &mut GraphicsApplication,
 		name: &str,
 		light: Option<&'static interaction::carry::Light>,
 		kind: &str,
@@ -1403,7 +1405,9 @@ impl Editor {
 			.and_then(interaction::carry::ground_point)
 			.unwrap_or(Point::origin());
 		let source = interaction::carry::level_source(name, &interaction::carry::placed(position, light), kind, settings);
-		match app.inspector().spawn_level(&source) {
+		// The handle is cloned so the application's alley can be borrowed for the spawn.
+		let inspector = app.inspector().clone();
+		match inspector.spawn_level(&source, app.alley_mut()) {
 			Ok(root) => {
 				let carry = interaction::carry::Carry::spawned(root, position, light, held);
 				self.engine.ctx_mut().layers.push(Layer::Carry(carry));
@@ -1565,7 +1569,7 @@ impl Editor {
 
 	/// Leaves the carried mesh where it is, or spawns the carried prefab there, and selects it, so the gizmo can move it
 	/// on. A prefab's first entity is selected.
-	fn place_carry(&mut self, app: &GraphicsApplication) {
+	fn place_carry(&mut self, app: &mut GraphicsApplication) {
 		let layers = &mut self.engine.ctx_mut().layers;
 		if layers.carry_mut().is_none() {
 			return;
@@ -1576,7 +1580,8 @@ impl Editor {
 		let entity = match carry.load {
 			interaction::carry::Load::Spawned { entity, .. } => entity,
 			interaction::carry::Load::Prefab(id) => {
-				match app.inspector().spawn_resource(&id, Transform::from_position(carry.position)) {
+				let inspector = app.inspector().clone();
+				match inspector.spawn_resource(&id, Transform::from_position(carry.position), app.alley_mut()) {
 					Ok(root) => level_entity_handle_from_root(root, 0),
 					Err(error) => {
 						log::warn!("The editor couldn't place prefab '{id}'. {error}");
@@ -2000,7 +2005,7 @@ impl interaction::bindings::EditorCommands for Editor {
 		Editor::set_setting(self, app);
 	}
 
-	fn place_from_gym(&mut self, app: &GraphicsApplication) {
+	fn place_from_gym(&mut self, app: &mut GraphicsApplication) {
 		Editor::place_from_gym(self, app);
 	}
 

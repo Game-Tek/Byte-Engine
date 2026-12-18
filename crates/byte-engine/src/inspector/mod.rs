@@ -186,6 +186,9 @@ pub struct DefaultInspector {
 	/// The application's spawner, once it gave it; see [`Self::set_spawner`]. Shared through `Arc` with the application,
 	/// which spawns its own levels with it.
 	spawner: Mutex<Option<Arc<crate::gameplay::Spawner>>>,
+	/// The levels transports on other threads asked to spawn, until the application spawns them on its own thread; see
+	/// [`Self::request_level`].
+	level_requests: content::LevelRequests,
 	/// The application's resource manager, once it gave it; see [`Self::set_resource_manager`]. A `OnceLock` because the
 	/// inspector is shared with its transports before the resource store finishes opening on another lane.
 	resource_manager: std::sync::OnceLock<crate::core::EntityHandle<resource_management::ResourceManager>>,
@@ -231,6 +234,7 @@ impl DefaultInspector {
 			streams: Arc::default(),
 			world: messages,
 			spawner: Mutex::new(None),
+			level_requests: content::LevelRequests::new(),
 			resource_manager: std::sync::OnceLock::new(),
 		}
 	}

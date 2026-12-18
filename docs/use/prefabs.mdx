@@ -98,10 +98,12 @@ struct Recruit {
 	team: &'static str,
 }
 
+let world = app.world().clone();
 let unit = spawner.spawn(
-	app.world(),
+	&world,
 	&goblin,
 	Placement::at(Transform::from_position(ground)).under(arena).with_parameters(&Recruit { team: "blue" })?,
+	app.alley_mut(),
 )?;
 ```
 

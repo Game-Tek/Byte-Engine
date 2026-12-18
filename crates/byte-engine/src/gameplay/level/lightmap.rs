@@ -18,6 +18,7 @@ use resource_management::{Reference, resource::reader::read_target::ReadTargetsM
 use utils::Extent;
 
 use crate::core::{
+	execution::alley::Alley,
 	factory::CreateMessage,
 	handle::Handle,
 	messaging::listener::{DefaultListener, Listener},
@@ -267,8 +268,11 @@ pub(crate) fn collect_level(lightmap_id: &str, level: Level, payload: Vec<u8>) -
 	let mut cone_lights = world.factory::<ConeLight>().listener();
 	let mut lightmaps = world.factory::<Lightmap>().listener();
 	let loaded = Loaded::level(lightmap_id, level, payload);
+	// The bake runs on an asset worker, away from the application and its alley. A level decodes in milliseconds
+	// beside a trace that takes seconds, so one lane, on this thread, is enough.
+	let mut alley = Alley::with_parallelism(1);
 	let root = spawner
-		.spawn(&world, &loaded, Placement::default())
+		.spawn(&world, &loaded, Placement::default(), &mut alley)
 		.map_err(|error| format!("that the level doesn't spawn: {error}"))?;
 	// A spawn places entity `n` at the `n`-th handle after the root.
 	let entity = |handle: Handle| handle.id() - root.id() - 1;

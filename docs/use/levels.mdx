@@ -88,10 +88,14 @@ pipeline, because they see only what's published after them. Then load the level
 let spawner = Spawner::with_engine_kinds();
 let courtyard = build_single_threaded_async_runtime()
 	.block_on(Loaded::load(app.resource_manager(), "levels/courtyard.level"))?;
-let level = spawner.spawn(app.world(), &courtyard, Placement::default())?;
+// The world is cloned so the application's alley can be borrowed for the spawn.
+let world = app.world().clone();
+let level = spawner.spawn(&world, &courtyard, Placement::default(), app.alley_mut())?;
 ```
 
-`Loaded::load` waits for the baked level and every prefab it places, and `spawn` publishes every entity. A level that
+`Loaded::load` waits for the baked level and every prefab it places, and `spawn` publishes every entity. The
+components decode on the application's alley and publish before `spawn` returns, so spawn from the application's
+thread, such as from a tick. A level that
 can't spawn, such as one that names a kind the spawner doesn't know, publishes nothing and returns a message that
 names the entity and kind.
 
@@ -142,7 +146,7 @@ spawner.register_with("follow", |follow: FollowPayload| Ok(Follow(follow.target.
 
 The level writes the reference as `follow: { target: { "$entity": "fox" } }`. Use `register_with` also to check a
 payload: return `Err` with the cause and the fix, and the spawn publishes nothing. Large levels convert on several
-threads at once, so keep the converter a pure function of its payload.
+lanes of the alley at once, so keep the converter a pure function of its payload.
 
 ### Skip a kind in some builds
 

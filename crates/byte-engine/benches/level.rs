@@ -10,7 +10,7 @@
 )]
 
 use byte_engine::{
-	core::{Creator, messaging::message_bus::MessageScope},
+	core::{Creator, execution::alley::Alley, messaging::message_bus::MessageScope},
 	gameplay::{Loaded, Placement, Spawner},
 	math::{Point, Vector},
 	rendering::RenderableMesh,
@@ -58,10 +58,10 @@ fn spawn_baked_level(bencher: Bencher) {
 	bencher
 		.counter(ItemsCount::new(PROPS))
 		// A fresh scope per sample, so earlier samples' messages never fill its pool.
-		.with_inputs(|| MessageScope::standalone("world"))
-		.bench_local_values(|world| {
-			spawner.spawn(&world, &level, Placement::default()).unwrap();
-			world
+		// The alley stands in for the application's, which already has its workers when a level spawns.
+		.with_inputs(|| (MessageScope::standalone("world"), Alley::new()))
+		.bench_local_refs(|(world, alley)| {
+			spawner.spawn(world, &level, Placement::default(), alley).unwrap();
 		});
 }
 
@@ -113,9 +113,9 @@ fn spawn_one_kind(bencher: Bencher, component: &str) {
 	spawner.register::<Tag>("tag").unwrap();
 	bencher
 		.counter(ItemsCount::new(PROPS))
-		.with_inputs(|| MessageScope::standalone("world"))
-		.bench_local_values(|world| {
-			spawner.spawn(&world, &level, Placement::default()).unwrap();
-			world
+		// The alley stands in for the application's, which already has its workers when a level spawns.
+		.with_inputs(|| (MessageScope::standalone("world"), Alley::new()))
+		.bench_local_refs(|(world, alley)| {
+			spawner.spawn(world, &level, Placement::default(), alley).unwrap();
 		});
 }

@@ -11,6 +11,7 @@ use super::{
 use crate::{
 	MediaTime,
 	core::{
+		execution::alley::Alley,
 		factory::{CreateMessage, Creator as _},
 		handle::Handle,
 		messaging::{
@@ -310,11 +311,12 @@ impl SequenceSystem {
 	}
 
 	/// Moves every player by the step and publishes what changed before returning. `spawner` spawns the prefabs of
-	/// the setups the step activates; pass the one the application spawns its levels with.
+	/// the setups the step activates; pass the one the application spawns its levels with. Their components decode on
+	/// `alley`; pass [`GraphicsApplication::alley_mut`](crate::application::graphics::GraphicsApplication::alley_mut).
 	///
 	/// Deleted players stop and created ones join first; then each player applies its controls, starts or advances,
 	/// and evaluates.
-	pub fn step(&mut self, time: Time, spawner: &Spawner) {
+	pub fn step(&mut self, time: Time, spawner: &Spawner, alley: &mut Alley) {
 		self.latest.update();
 		self.retire_deleted();
 		self.receive_loads();
@@ -323,7 +325,7 @@ impl SequenceSystem {
 		self.queue_controls();
 		for index in 0..self.players.len() {
 			if matches!(self.players[index], Entry::Adopted(_)) {
-				self.step_player(index, time.delta(), spawner);
+				self.step_player(index, time.delta(), spawner, alley);
 			}
 		}
 	}
@@ -607,9 +609,9 @@ impl SequenceSystem {
 	}
 
 	/// Starts or advances one player, applying its controls first.
-	fn step_player(&mut self, index: usize, delta: MediaTime, spawner: &Spawner) {
+	fn step_player(&mut self, index: usize, delta: MediaTime, spawner: &Spawner, alley: &mut Alley) {
 		if self.player(index).state == State::Ready {
-			self.start(index, spawner);
+			self.start(index, spawner, alley);
 		}
 		if self.player(index).state != State::Playing {
 			self.player_mut(index).pending.clear();
@@ -655,7 +657,7 @@ impl SequenceSystem {
 					),
 				},
 				SequenceControl::Skip => {
-					self.skip(index, spawner);
+					self.skip(index, spawner, alley);
 					return;
 				}
 			}
@@ -663,7 +665,7 @@ impl SequenceSystem {
 
 		// A seek evaluates where it landed; an advance after it moves on from there in the same step.
 		if let Some((from, motion)) = moved {
-			self.evaluate(index, from, motion, spawner);
+			self.evaluate(index, from, motion, spawner, alley);
 		}
 		let player = self.player(index);
 		let timing = self.timing(index);
@@ -673,7 +675,7 @@ impl SequenceSystem {
 		let from = player.time;
 		self.player_mut(index).time = advanced.time;
 		if advanced.time != from {
-			self.evaluate(index, from, Motion::Advance, spawner);
+			self.evaluate(index, from, Motion::Advance, spawner, alley);
 			self.fire_markers(index, from, advanced.time);
 		}
 		if let Some(hold) = advanced.held
@@ -698,7 +700,7 @@ impl SequenceSystem {
 	}
 
 	/// Spawns a player's cameras, possesses its bound entities, and evaluates time 0.
-	fn start(&mut self, index: usize, spawner: &Spawner) {
+	fn start(&mut self, index: usize, spawner: &Spawner, alley: &mut Alley) {
 		let sequence = &self.registered(self.player(index)).loaded.sequence;
 		let player = self.player(index).handle;
 		let mut cameras = Vec::with_capacity(sequence.cameras.len());
@@ -737,7 +739,7 @@ impl SequenceSystem {
 			player,
 			sequence: self.player(index).sequence,
 		});
-		self.evaluate(index, MediaTime::ZERO, Motion::Start, spawner);
+		self.evaluate(index, MediaTime::ZERO, Motion::Start, spawner, alley);
 		self.fire_markers(index, MediaTime::from_ticks(-1), MediaTime::ZERO);
 	}
 
@@ -773,7 +775,7 @@ impl SequenceSystem {
 	}
 
 	/// Fires the required markers ahead, evaluates the duration, and stops as skipped.
-	fn skip(&mut self, index: usize, spawner: &Spawner) {
+	fn skip(&mut self, index: usize, spawner: &Spawner, alley: &mut Alley) {
 		let player = self.player(index);
 		let from = player.time;
 		let registered = self.registered(player);
@@ -786,7 +788,7 @@ impl SequenceSystem {
 			}
 		}
 		self.player_mut(index).time = self.timing(index).duration;
-		self.evaluate(index, from, Motion::Jump, spawner);
+		self.evaluate(index, from, Motion::Jump, spawner, alley);
 		self.stop(index, StopReason::Skipped);
 	}
 
@@ -814,10 +816,10 @@ impl SequenceSystem {
 
 	/// Brings a player's shot and setups in line with its time, cuts the window when the shot changed, then evaluates
 	/// every track.
-	fn evaluate(&mut self, index: usize, previous: MediaTime, motion: Motion, spawner: &Spawner) {
+	fn evaluate(&mut self, index: usize, previous: MediaTime, motion: Motion, spawner: &Spawner, alley: &mut Alley) {
 		let cut = self.update_shot(index);
 		// The shot's setups activate before the cut, so a camera that is a setup's entity exists.
-		self.update_setups(index, spawner);
+		self.update_setups(index, spawner, alley);
 		let shot_camera = cut.and_then(|camera| self.cut(index, camera));
 
 		// The tracks leave the player while they evaluate, so they can read it and the system beside them.
@@ -877,7 +879,7 @@ impl SequenceSystem {
 	}
 
 	/// Activates the setups a player's time needs and deactivates the rest, deactivations first.
-	fn update_setups(&mut self, index: usize, spawner: &Spawner) {
+	fn update_setups(&mut self, index: usize, spawner: &Spawner, alley: &mut Alley) {
 		// The scratch leaves the system while it's filled, so it can be written beside the player it reads.
 		let mut wanted = std::mem::take(&mut self.wanted);
 		let player = self.player(index);
@@ -903,14 +905,14 @@ impl SequenceSystem {
 		}
 		for (setup, wanted) in wanted.iter().enumerate() {
 			if *wanted && self.player(index).setups[setup].root.is_none() {
-				self.activate(index, setup, spawner);
+				self.activate(index, setup, spawner, alley);
 			}
 		}
 		self.wanted = wanted;
 	}
 
 	/// Spawns a setup's prefab under its player and applies its overrides.
-	fn activate(&mut self, index: usize, setup: usize, spawner: &Spawner) {
+	fn activate(&mut self, index: usize, setup: usize, spawner: &Spawner, alley: &mut Alley) {
 		let player = self.player(index).handle;
 		let registered = self.registered(self.player(index));
 		let loaded = &registered.loaded;
@@ -920,7 +922,7 @@ impl SequenceSystem {
 				let placement = Placement::at(transform_of(&source.transform))
 					.under(player)
 					.with_parameters(&registered.parameters[setup])
-					.and_then(|placement| spawner.spawn(&self.world, prefab, placement));
+					.and_then(|placement| spawner.spawn(&self.world, prefab, placement, alley));
 				match placement {
 					Ok(root) => root,
 					Err(cause) => {

@@ -201,7 +201,7 @@ pub(crate) trait EditorCommands {
 	/// Sets the setting being typed to the picked or typed value, and closes it with the palette that found it.
 	fn set_setting(&mut self, app: &GraphicsApplication);
 	/// Closes the gym and carries what was picked in it into the scene.
-	fn place_from_gym(&mut self, app: &GraphicsApplication);
+	fn place_from_gym(&mut self, app: &mut GraphicsApplication);
 	/// Closes the gym and goes back to the levels to browse.
 	fn leave_gym(&mut self, app: &GraphicsApplication);
 }

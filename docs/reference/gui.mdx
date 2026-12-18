@@ -81,6 +81,7 @@ already exists keeps its properties until an edit changes them.
 | Focus wraps | Boolean | False | Turn it on for a sequence, such as a carousel or a looping menu, so a directional move past its last child comes back at its first, and the other way. See [Sequences](#sequences). |
 | Role | Optional accessibility role | None | What the container is to a screen reader, such as a button or a list, from the AccessKit role vocabulary. See [Accessibility tree](#accessibility-tree). |
 | Label | Text | Empty, which is none | The name a screen reader reads for the container, such as a button's action or a list's title. See [Accessibility tree](#accessibility-tree). |
+| Value | Text | Empty, which is none | What a control that holds a setting, such as a slider or a picker, is set to now, in the words a screen reader reads, such as `High`. See [Accessibility tree](#accessibility-tree). |
 | Toggled | Optional Boolean | None | Whether a control that's on or off, such as a switch or a tool button that stays pressed, is on now. None for a control that isn't either. See [Accessibility tree](#accessibility-tree). |
 | Focus on hover | Boolean | False | Turn it on for a container that takes focus when the pointer moves over it, such as a menu tile that a mouse and a gamepad both drive. See [Focus on hover](#focus-on-hover). Children keep their own policy. |
 | Padding | Layout units across and down | 0 and 0 | Room inside the edges before the flow children: the first number on the left and right, the second on the top and bottom. Negative counts as 0. See [Padding](#padding). |
@@ -745,13 +746,14 @@ where each element is.
 | Rule | Value |
 | --- | --- |
 | Root | One window node, which holds every other node. Its transform is the one the host passes with each update, from layout units to the window's pixels. |
-| Exposed elements | Each element the last layout placed that's a text or a text field with content, or a container with a role, a label, a toggled state, focusable on, or a scroll. An element the last layout didn't place is left out with its subtree. |
+| Exposed elements | Each element the last layout placed that's a text or a text field with content, or a container with a role, a label, a value, a toggled state, focusable on, or a scroll. An element the last layout didn't place is left out with its subtree. |
 | Flattening | An element that isn't exposed adds no node; its exposed descendants become children of the nearest exposed ancestor's node, or of the root. |
 | Order | A node's children follow tree order, the order sequences walk. See [Sequences](#sequences). |
 | Bounds | The element's logical box from the last layout, the box hits test against, so an element a placement spring moves reports where it's headed. |
 | Role | The container's role. A container without one is a group. A text is a label, and a text field is a text input. |
 | Name | The container's label. A text or a text field reports its content as its value. A button or a link without a label takes its name from its descendants, as the platform does. |
 | Toggled | A container with a toggled state reports it: on or off. |
+| Value | A container with a value reports it as text. |
 | Orientation | A container that's a sequence reports the axis its flow moves along: horizontal or vertical. |
 | Scroll | A container with a scroll reports its position on each axis it scrolls, from 0 to the end of its range. |
 | Focus | The node of the element keys reach, or the root when that element isn't exposed or no layer has a focused element. |

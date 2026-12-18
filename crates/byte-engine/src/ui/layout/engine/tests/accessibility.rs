@@ -338,3 +338,29 @@ fn a_toggled_state_is_reported_and_follows_edits() {
 	assert_eq!(update.nodes.len(), 1, "only the switch");
 	assert_eq!(update.nodes[0].1.toggled(), Some(accesskit::Toggled::True));
 }
+
+/// A picker reports its value, and an edit to the value alone sends the picker again with the new one.
+#[test]
+fn a_value_is_reported_and_follows_edits() {
+	let mut engine = Engine::new();
+	engine.mount(async move |ctx| {
+		let mut picker = ctx
+			.element("picker")
+			.container(|c| c.width(80.into()).height(20.into()).hit_testable(true).label("Quality").value("Low"))
+			.await;
+		let _ = picker.on(Events::Actuated).await;
+		picker.update_container(|c| c.value("High")).await;
+		std::future::pending::<()>().await;
+	});
+	settle(&mut engine);
+	let mut held = Held::default();
+	held.apply(engine.accessibility_update(Affine::IDENTITY).expect("the first update"));
+	let picker = held.find(labeled("Quality"));
+	assert_eq!(held.node(picker).value(), Some("Low"));
+
+	act(&mut engine, picker, Action::Click, None);
+	settle(&mut engine);
+	let update = engine.accessibility_update(Affine::IDENTITY).expect("the value changed");
+	assert_eq!(update.nodes.len(), 1, "only the picker");
+	assert_eq!(update.nodes[0].1.value(), Some("High"));
+}

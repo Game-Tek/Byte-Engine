@@ -152,18 +152,19 @@ fn property_inputs(primitive: &Primitives) -> PropertyInputs {
 	}
 }
 
-/// Captures what the accessibility tree reads of a primitive that no revision class follows: a container's role, its
-/// label's hash, whether it's focusable, and its toggled state. See
+/// Captures what the accessibility tree reads of a primitive that no revision class follows: a container's role, one
+/// hash of its label and value, whether it's focusable, and its toggled state. See
 /// [Accessibility tree](/docs/reference/gui#accessibility-tree).
 fn semantic_inputs(primitive: &Primitives) -> Option<(Option<accesskit::Role>, u64, bool, Option<bool>)> {
 	let Primitives::Container(container) = primitive else {
 		return None;
 	};
-	let label = container.label.as_deref().map_or(0, |label| {
+	let texts = {
 		use std::hash::BuildHasher as _;
-		std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(label)
-	});
-	Some((container.role, label, container.focusable, container.toggled))
+		std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+			.hash_one((container.label.as_deref(), container.value.as_deref()))
+	};
+	Some((container.role, texts, container.focusable, container.toggled))
 }
 
 /// Returns the curve segments of a primitive, which are compared by content.

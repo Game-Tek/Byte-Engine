@@ -138,7 +138,7 @@ fn visit(sources: &Sources, index: usize, siblings: &mut Vec<NodeId>, nodes: &mu
 }
 
 /// Returns the node of the element at `index` without its children, or `None` when the element isn't exposed: a text
-/// without content, or a container without a role, a label, a toggled state, focus, or a scroll.
+/// without content, or a container without a role, a label, a value, a toggled state, focus, or a scroll.
 fn node_of(sources: &Sources, index: usize, published: &Published) -> Option<Node> {
 	let element = &sources.tree.elements[index];
 	let mut node = match &element.primitive {
@@ -151,12 +151,16 @@ fn node_of(sources: &Sources, index: usize, published: &Published) -> Option<Nod
 			if container.role.is_some()
 				|| container.label.is_some()
 				|| container.toggled.is_some()
+				|| container.value.is_some()
 				|| container.focusable
 				|| container.scroll.is_some() =>
 		{
 			let mut node = Node::new(container.role.unwrap_or(Role::Group));
 			if let Some(label) = &container.label {
 				node.set_label(label.as_ref());
+			}
+			if let Some(value) = &container.value {
+				node.set_value(value.as_ref());
 			}
 			if let Some(toggled) = container.toggled {
 				node.set_toggled(toggled.into());

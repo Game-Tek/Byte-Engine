@@ -147,6 +147,8 @@ pub(crate) struct StepSlider<C: 'static> {
 	grabbed_at: f32,
 	/// The stop whose label is lit.
 	lit: usize,
+	/// Each stop's label, which a screen reader reads as the slider's value while the stop is lit.
+	names: Vec<String>,
 }
 
 impl<C: 'static> StepSlider<C> {
@@ -166,10 +168,19 @@ impl<C: 'static> StepSlider<C> {
 		setup: impl Setup<Container>,
 	) -> Self {
 		let width = Self::width(count);
+		let names: Vec<String> = (0..count).map(|index| label(index).to_string()).collect();
+		let value = names[chosen].clone();
 		// The slider takes presses, so a drag on it never reaches what's behind it.
 		let mut pill = panel(parent, key, 0.85, move |c| {
 			// The caller names what the stops pick in `setup`.
-			setup(c.width(width.into()).height(HEIGHT.into()).clip(true).draggable(true).role(crate::ui::Role::Slider))
+			setup(
+				c.width(width.into())
+					.height(HEIGHT.into())
+					.clip(true)
+					.draggable(true)
+					.role(crate::ui::Role::Slider)
+					.value(value),
+			)
 		})
 		.await;
 		let (first, last) = (stop_x(0), stop_x(count - 1));
@@ -223,7 +234,7 @@ impl<C: 'static> StepSlider<C> {
 			labels.push(
 				holder
 					.element("text")
-					.text(label(index), |t| t.font_size(11.0).style([solid(color)]))
+					.text(&names[index], |t| t.font_size(11.0).style([solid(color)]))
 					.await,
 			);
 		}
@@ -262,6 +273,7 @@ impl<C: 'static> StepSlider<C> {
 			dragged: None,
 			grabbed_at: 0.0,
 			lit: chosen,
+			names,
 		}
 	}
 
@@ -276,6 +288,8 @@ impl<C: 'static> StepSlider<C> {
 				let color = if index == stop { TEXT } else { MUTED };
 				text.update_text(|t| t.style([solid(color)])).await;
 			}
+			let value = self.names[stop].clone();
+			self.pill.update_container(|c| c.value(value)).await;
 		}
 		stop
 	}
@@ -328,5 +342,51 @@ mod tests {
 		assert_eq!(nearest_stop(stop_x(2) + STOP_SPACING * 0.6, 4), 3);
 		assert_eq!(nearest_stop(-100.0, 4), 0);
 		assert_eq!(nearest_stop(1000.0, 4), 3);
+	}
+
+	/// A screen reader reads the lit stop's label as the slider's value, and the new one once a click picks another.
+	#[test]
+	fn the_slider_reports_its_lit_stop_as_its_value() {
+		use crate::simulation::time::MediaTime;
+		use crate::ui::accesskit::{Affine, Role};
+		use crate::ui::{Engine, Size, UiPoint};
+
+		let size = Size::new(400, 200);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::new();
+		engine.mount(async |ctx: &mut EvaluationContext<()>| {
+			let names = ["Low", "Medium", "High"];
+			let mut slider = StepSlider::declare(ctx, "pill", 3, |index| names[index], 0, |c| c).await;
+			loop {
+				slider.stop().await;
+				slider.input().await;
+			}
+		});
+		let settle = |engine: &mut Engine<()>| {
+			for _ in 0..120 {
+				engine.advance_clock(MediaTime::from_millis(16));
+				engine.evaluate(size, &allocator);
+				engine.render();
+				if engine.next_tick().is_none() {
+					return;
+				}
+			}
+		};
+		let value = |engine: &mut Engine<()>| {
+			let tree = engine.accessibility_tree(Affine::IDENTITY);
+			let slider = tree.nodes.iter().find(|(_, node)| node.role() == Role::Slider).map(|(_, node)| node.clone());
+			slider.and_then(|node| node.value().map(str::to_owned))
+		};
+		settle(&mut engine);
+		assert_eq!(value(&mut engine).as_deref(), Some("Low"));
+
+		// The pointer takes normalized window coordinates, -1 to 1 with y up.
+		let at = UiPoint::new(stop_x(2) / size.x() * 2.0 - 1.0, 1.0 - TRACK_TOP / size.y() * 2.0);
+		engine.pointer_moved(at);
+		assert!(engine.pointer_pressed(at), "the slider takes the press");
+		settle(&mut engine);
+		engine.pointer_released(at);
+		settle(&mut engine);
+		assert_eq!(value(&mut engine).as_deref(), Some("High"));
 	}
 }

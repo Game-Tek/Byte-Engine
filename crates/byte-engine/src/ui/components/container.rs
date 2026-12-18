@@ -368,6 +368,9 @@ pub struct Container {
 	/// Whether a control that's on or off is on now, or `None` for a control that isn't either. Like `role`, it changes
 	/// neither layout nor drawing.
 	pub(crate) toggled: Option<bool>,
+	/// What a control that holds a setting is set to now, as a screen reader reads it, or `None` for none. Like
+	/// `role`, it changes neither layout nor drawing.
+	pub(crate) value: Option<std::borrow::Cow<'static, str>>,
 	/// The system pointer shape over the container and its descendants that set none, or `None` to take its parent's.
 	/// It changes neither layout nor drawing, so it stays out of `ContainerProperties`.
 	pub pointer: Option<crate::rendering::Pointer>,
@@ -461,6 +464,7 @@ impl Default for Container {
 			role: None,
 			label: None,
 			toggled: None,
+			value: None,
 			pointer: None,
 		}
 	}

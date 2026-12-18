@@ -289,6 +289,16 @@ impl Properties<'_, Container> {
 		self
 	}
 
+	/// Sets what this container, a control that holds a setting such as a slider or a picker, is set to now, in the
+	/// words a screen reader reads, such as `High`. An empty value is none, which containers start with. Change it with
+	/// [`crate::ui::EvaluationContext::update_container`] as the setting changes. See
+	/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	pub fn value(self, value: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+		let value = value.into();
+		self.target.value = (!value.is_empty()).then_some(value);
+		self
+	}
+
 	/// Selects whether a press on this container can become a drag, such as a slider's thumb, a card a player moves,
 	/// or a canvas that pans. Containers start with it off, so a press on a button stays a click however far the
 	/// pointer moves over it. Children keep their own policy. Next, await [`crate::ui::Events::Dragged`] for the

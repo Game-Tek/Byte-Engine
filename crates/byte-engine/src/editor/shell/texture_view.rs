@@ -291,6 +291,7 @@ async fn property_row(ctx: &mut EvaluationContext<Shell>, property: Property, wi
 async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>, property: Property) {
 	let mut switch = kit::Switch::declare(control, "switch", |c| {
 		c.absolute_position(CONTROL_WIDTH - kit::SWITCH[0], (FIELD_HEIGHT - kit::SWITCH[1]) * 0.5)
+			.label(property.label())
 	})
 	.await;
 	let mut on = ctx.proactive(move |shell: &Shell| {
@@ -322,7 +323,8 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 
 /// The coverage's field: a well that shows the cutoff, or `off`, and takes a typed one when clicked.
 async fn coverage_field(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>) {
-	let mut field = kit::Field::declare(control, "well", CONTROL_WIDTH, true, |c| c).await;
+	let mut field =
+		kit::Field::declare(control, "well", CONTROL_WIDTH, true, |c| c.label(Property::Coverage.label())).await;
 	let mut value = kit::label(&mut field.well, "value", "", TextRole::Value).await;
 	let mut shown = None;
 	let mut current = ctx.proactive(|shell: &Shell| shell.layers.texture().and_then(|texture| texture.settings));

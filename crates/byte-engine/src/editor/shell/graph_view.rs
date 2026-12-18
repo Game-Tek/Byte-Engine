@@ -1164,7 +1164,7 @@ async fn remove_button(ctx: &mut EvaluationContext<Shell>, node: usize) {
 		.await
 		.expect("The editor draws its own icon to remove a node.");
 	let mut button = kit::Button::declare(ctx, "well", kit::Look::Quiet(MUTED), kit::Face::Icon(&icon, 11.0), |c| {
-		c.width(20.into()).height(20.into())
+		c.width(20.into()).height(20.into()).label("Remove node")
 	}).await;
 	loop {
 		button.clicked().await;

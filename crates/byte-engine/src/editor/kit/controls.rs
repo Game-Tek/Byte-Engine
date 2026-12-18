@@ -43,6 +43,8 @@ impl<C: 'static> Switch<C> {
 						.height(SWITCH[1].into())
 						.corner_radius(SWITCH[1] * 0.5)
 						.hit_testable(true)
+						// The caller names the setting in `setup`.
+						.role(crate::ui::Role::Switch)
 						.pointer(crate::rendering::Pointer::Hand)
 						.style(channel(0.0)),
 				)
@@ -164,7 +166,8 @@ impl<C: 'static> StepSlider<C> {
 		let width = Self::width(count);
 		// The slider takes presses, so a drag on it never reaches what's behind it.
 		let mut pill = panel(parent, key, 0.85, move |c| {
-			setup(c.width(width.into()).height(HEIGHT.into()).clip(true).draggable(true))
+			// The caller names what the stops pick in `setup`.
+			setup(c.width(width.into()).height(HEIGHT.into()).clip(true).draggable(true).role(crate::ui::Role::Slider))
 		})
 		.await;
 		let (first, last) = (stop_x(0), stop_x(count - 1));

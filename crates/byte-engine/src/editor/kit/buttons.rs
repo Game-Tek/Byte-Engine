@@ -77,6 +77,8 @@ impl<C: 'static> Button<C> {
 						.corner_exponent(SQUIRCLE)
 						.flow(flow::center)
 						.hit_testable(true)
+						// A labelled button takes its name from its text; the caller labels an icon's in `setup`.
+						.role(crate::ui::Role::Button)
 						.pointer(Pointer::Hand)
 						.style(layers),
 				)

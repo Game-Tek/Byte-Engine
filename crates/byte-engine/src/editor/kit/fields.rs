@@ -53,6 +53,8 @@ impl<C: 'static> Field<C> {
 					.hit_testable(true)
 					// A press scrubs the value sideways, so it must turn into a drag.
 					.draggable(true)
+					// The caller names the value in `setup`.
+					.role(crate::ui::Role::TextInput)
 					.pointer(Pointer::Text)
 					.style(theme::field(framed, false));
 				setup(c)
@@ -198,6 +200,9 @@ impl<C: 'static> SearchField<C> {
 					.padding(padding, 0.0)
 					.flow(flow::centered_row)
 					.hit_testable(true)
+					// A screen reader names the field by its hint, which says what it searches.
+					.role(crate::ui::Role::SearchInput)
+					.label(hint.to_owned())
 					.pointer(Pointer::Text)
 					.style(theme::well())
 			})
@@ -228,6 +233,8 @@ impl<C: 'static> SearchField<C> {
 	/// Changes what the hint says while the field is empty, and shows `text`.
 	pub(crate) async fn set_hint(&mut self, hint: &str, text: &str) {
 		hint.clone_into(&mut self.hint_text);
+		let label = hint.to_owned();
+		self.well.update_container(|c| c.label(label)).await;
 		self.show(text).await;
 	}
 

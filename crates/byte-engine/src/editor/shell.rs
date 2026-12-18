@@ -375,6 +375,8 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<S
 				// The UI has no scroll container, so rows past the bottom are cut.
 				.clip(true)
 				.flow(flow::column_with_gap(ROW_GAP))
+				.role(crate::ui::Role::List)
+				.label("Scene")
 		})
 		.await;
 	let outline = kit::Highlight::declare(&mut list, Position::absolute(0, 0), width, ROW_HEIGHT).await;
@@ -475,7 +477,9 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	// The panel grows with its results, and the shell keeps the height it grows to in `Shell::palette_height`.
 	let mut height = palette::FIELD_HEIGHT + palette::INSET * 2.0;
 	let mut frame = kit::panel(ctx, "frame", 1.0, |c| {
-		c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(palette::TOP)))
+		c.role(crate::ui::Role::Dialog)
+			.label("Command palette")
+			.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(palette::TOP)))
 			.width(palette::WIDTH.into())
 			.height(Sizing::fit())
 			.padding(palette::INSET, palette::INSET)
@@ -554,7 +558,13 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			if !results.is_empty() {
 				let mut list = frame
 					.element("rows")
-					.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column))
+					.container(|c| {
+						c.width(width.into())
+							.height(Sizing::fit())
+							.flow(flow::column)
+							.role(crate::ui::Role::List)
+							.label("Results")
+					})
 					.await;
 				for (index, (entry, thumbnail)) in results.iter().zip(thumbnails).enumerate() {
 					palette_row(&mut list, index, entry, thumbnail, width).await;
@@ -640,6 +650,7 @@ async fn palette_row(
 				.clip(false)
 				.padding(12.0, 0.0)
 				.flow(flow::centered_row_with_gap(10))
+				.role(crate::ui::Role::ListItem)
 		})
 		.await;
 	// Every row keeps the same square, so names line up whether a row shows a picture or an icon.
@@ -891,7 +902,9 @@ impl Fields {
 /// transform, and its camera's or light's settings.
 async fn properties(root: &mut EvaluationContext<Shell>) -> Fields {
 	let mut panel_element = kit::panel(root, "properties", 1.0, |c| {
-		c.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
+		c.role(crate::ui::Role::Group)
+			.label("Properties")
+			.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
 			.width(PROPERTIES_WIDTH.into())
 			// As tall as the blocks the selection has, inset like the other panels' content but with the wider gap
 			// that sets the blocks apart.
@@ -1040,6 +1053,7 @@ async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		c.width(SIZE.into())
 			.height(SIZE.into())
 			.absolute_position(width - SIZE, (HEADER_HEIGHT - SIZE) * 0.5)
+			.label("Delete entity")
 	})
 	.await;
 	let mut selected = ctx.proactive(|shell: &Shell| shell.selection().is_some());
@@ -1067,7 +1081,7 @@ pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static 
 /// the type of an entity without one. A dash shows without a selection; an empty name changes nothing, since a name
 /// can't be empty.
 async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let mut field = kit::Field::declare(ctx, "well", width, true, |c| c).await;
+	let mut field = kit::Field::declare(ctx, "well", width, true, |c| c.label("Name")).await;
 	let mut text = kit::label(&mut field.well, "name", "–", TextRole::Body).await;
 	let mut shown = None;
 	// What the well shows and typing starts from, and the name it replaces.
@@ -1106,7 +1120,7 @@ async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 /// A `framed` field is a well of its own; an unframed one is a part of a well its parent draws, such as one axis of a
 /// vector.
 async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32, framed: bool) {
-	let mut field = kit::Field::declare(ctx, "well", width, framed, |c| c).await;
+	let mut field = kit::Field::declare(ctx, "well", width, framed, |c| c.label(setting.label)).await;
 	let label_color = setting.axis().map_or(MUTED, |axis| AXIS_COLORS[axis]);
 	field
 		.well
@@ -1182,7 +1196,9 @@ async fn type_setting(ctx: &mut EvaluationContext<Shell>, field: &mut kit::Field
 /// once none is, as a drawer does; see [`drawer::head`].
 async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 	let mut toolbar = kit::panel(ctx, "toolbar", 0.72, |c| {
-		c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(MARGIN)))
+		c.role(crate::ui::Role::Toolbar)
+			.label("Gizmo tools")
+			.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(MARGIN)))
 			// As wide as its tools, with the same room beside them as above and below.
 			.width(Sizing::fit())
 			.height(TOOLBAR_HEIGHT.into())
@@ -1245,6 +1261,44 @@ async fn tool_button(ctx: &mut EvaluationContext<Shell>, tool: Tool) {
 
 #[cfg(test)]
 mod tests {
+	/// The open editor names its controls to a screen reader: the scene list and its search field by what they are, and
+	/// every button, switch, field, and slider by a label or by the text inside it.
+	#[test]
+	fn the_open_editor_names_its_controls_to_a_screen_reader() {
+		use crate::editor::views::layers::Layer;
+		use crate::simulation::time::MediaTime;
+		use crate::ui::accesskit::{Affine, Node, NodeId, Role};
+		use crate::ui::{Engine, Size};
+
+		let size = Size::new(800, 600);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::merged(&[])));
+		engine.mount(async |ctx| super::shell(ctx).await);
+		engine.ctx_mut().layers.push(Layer::Scene);
+		for _ in 0..20 {
+			engine.advance_clock(MediaTime::from_seconds_f32(0.1));
+			engine.evaluate(size, &allocator);
+		}
+		let tree = engine.accessibility_tree(Affine::IDENTITY);
+		let nodes: std::collections::HashMap<NodeId, Node> = tree.nodes.into_iter().collect();
+		let has = |role: Role, label: &str| nodes.values().any(|node| node.role() == role && node.label() == Some(label));
+		assert!(has(Role::List, "Scene"), "the scene list");
+		assert!(has(Role::SearchInput, "Search by name, or type:Camera"), "the scene's search field");
+		// A name comes from a label, or from a text somewhere inside.
+		fn named(nodes: &std::collections::HashMap<NodeId, Node>, node: &Node) -> bool {
+			node.label().is_some()
+				|| node.value().is_some_and(|value| !value.is_empty())
+				|| node.children().iter().any(|child| named(nodes, &nodes[child]))
+		}
+		let controls = [Role::Button, Role::Switch, Role::TextInput, Role::Slider];
+		let unnamed = nodes
+			.values()
+			.filter(|node| controls.contains(&node.role()) && !named(&nodes, node))
+			.count();
+		assert!(nodes.values().any(|node| controls.contains(&node.role())), "the open editor shows controls");
+		assert_eq!(unnamed, 0, "every control has a name");
+	}
+
 	#[test]
 	fn the_editor_asks_for_frames_only_while_its_drawer_moves() {
 		use crate::editor::views::layers::Layer;

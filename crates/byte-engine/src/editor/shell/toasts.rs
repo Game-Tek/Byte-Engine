@@ -100,6 +100,8 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 				.corner_exponent(SQUIRCLE)
 				.clip(false)
 				.hit_testable(true)
+				// A screen reader reads the card's message and badge as its content.
+				.role(crate::ui::Role::Alert)
 				.opacity(0.0)
 				.transform(Transform::identity().translate_y(ENTER))
 				.style(panel(1.0))
@@ -154,7 +156,7 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 		.await
 		.expect("The editor draws its own icon to close a toast.");
 	let mut close = kit::Button::declare(&mut card, "close", kit::Look::Quiet(TEXT), kit::Face::Icon(&cross, 12.0), |c| {
-		c.width(22.into()).height(22.into()).absolute_position(WIDTH - 32.0, 10.0)
+		c.width(22.into()).height(22.into()).absolute_position(WIDTH - 32.0, 10.0).label("Dismiss")
 	})
 	.await;
 

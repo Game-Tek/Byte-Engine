@@ -188,65 +188,30 @@ impl From<&Value> for SerializableValue {
 	}
 }
 
-impl From<bool> for Value {
-	fn from(val: bool) -> Self {
-		Value::Bool(val)
-	}
+macro_rules! impl_from_value {
+	($($ty:ty => $variant:ident),+ $(,)?) => {
+		$(
+			impl From<$ty> for Value {
+				fn from(val: $ty) -> Self {
+					Value::$variant(val)
+				}
+			}
+		)+
+	};
 }
 
-impl From<char> for Value {
-	fn from(val: char) -> Self {
-		Value::Unicode(val)
-	}
-}
-
-impl From<f32> for Value {
-	fn from(val: f32) -> Self {
-		Value::Float(val)
-	}
-}
-
-impl From<i32> for Value {
-	fn from(val: i32) -> Self {
-		Value::Int(val)
-	}
-}
-
-impl From<RGBA> for Value {
-	fn from(val: RGBA) -> Self {
-		Value::Rgba(val)
-	}
-}
-
-impl From<Axis2> for Value {
-	fn from(val: Axis2) -> Self {
-		Value::Vector2(val)
-	}
-}
-
-impl From<Axis3> for Value {
-	fn from(val: Axis3) -> Self {
-		Value::Vector3(val)
-	}
-}
-
-impl From<Quaternion> for Value {
-	fn from(val: Quaternion) -> Self {
-		Value::Quaternion(val)
-	}
-}
-
-impl From<Circle> for Value {
-	fn from(val: Circle) -> Self {
-		Value::Circle(val)
-	}
-}
-
-impl From<Sphere> for Value {
-	fn from(val: Sphere) -> Self {
-		Value::Sphere(val)
-	}
-}
+impl_from_value!(
+	bool => Bool,
+	char => Unicode,
+	f32 => Float,
+	i32 => Int,
+	RGBA => Rgba,
+	Axis2 => Vector2,
+	Axis3 => Vector3,
+	Quaternion => Quaternion,
+	Circle => Circle,
+	Sphere => Sphere,
+);
 
 impl Value {
 	/// Returns `true` if this value is equal to the default value for its type.
@@ -374,68 +339,30 @@ fn wrong_type(expected: Types, value: &Value) -> ! {
 	)
 }
 
-impl Extract<bool> for Value {
-	fn extract(&self) -> bool {
-		match self {
-			Value::Bool(value) => *value,
-			value => wrong_type(Types::Boolean, value),
-		}
-	}
+macro_rules! impl_extract_value {
+	($($ty:ty => $variant:ident, $kind:ident),+ $(,)?) => {
+		$(
+			impl Extract<$ty> for Value {
+				fn extract(&self) -> $ty {
+					match self {
+						Value::$variant(value) => *value,
+						value => wrong_type(Types::$kind, value),
+					}
+				}
+			}
+		)+
+	};
 }
 
-impl Extract<f32> for Value {
-	fn extract(&self) -> f32 {
-		match self {
-			Value::Float(value) => *value,
-			value => wrong_type(Types::Float, value),
-		}
-	}
-}
-
-impl Extract<math::Quaternion> for Value {
-	fn extract(&self) -> math::Quaternion {
-		match self {
-			Value::Quaternion(value) => *value,
-			value => wrong_type(Types::Quaternion, value),
-		}
-	}
-}
-
-impl Extract<Axis2> for Value {
-	fn extract(&self) -> Axis2 {
-		match self {
-			Value::Vector2(value) => *value,
-			value => wrong_type(Types::Vector2, value),
-		}
-	}
-}
-
-impl Extract<Axis3> for Value {
-	fn extract(&self) -> Axis3 {
-		match self {
-			Value::Vector3(value) => *value,
-			value => wrong_type(Types::Vector3, value),
-		}
-	}
-}
-
-impl Extract<Circle> for Value {
-	fn extract(&self) -> Circle {
-		match self {
-			Value::Circle(value) => *value,
-			value => wrong_type(Types::Circle, value),
-		}
-	}
-}
-
-impl Extract<Sphere> for Value {
-	fn extract(&self) -> Sphere {
-		match self {
-			Value::Sphere(value) => *value,
-			value => wrong_type(Types::Sphere, value),
-		}
-	}
-}
+impl_extract_value!(
+	bool => Bool, Boolean,
+	f32 => Float, Float,
+	math::Quaternion => Quaternion, Quaternion,
+	Axis2 => Vector2, Vector2,
+	Axis3 => Vector3, Vector3,
+	Circle => Circle, Circle,
+	Sphere => Sphere, Sphere,
+);
 
 /// The `ValueMapping` struct binds a trigger value to the transform
 /// used before action evaluation.
@@ -719,53 +646,19 @@ impl ValueMapping {
 	}
 }
 
-impl From<bool> for ValueMapping {
-	fn from(val: bool) -> Self {
-		ValueMapping::new(Function::Linear, val)
-	}
+macro_rules! impl_from_value_mapping {
+	($($ty:ty),+ $(,)?) => {
+		$(
+			impl From<$ty> for ValueMapping {
+				fn from(val: $ty) -> Self {
+					ValueMapping::new(Function::Linear, val)
+				}
+			}
+		)+
+	};
 }
 
-impl From<Axis2> for ValueMapping {
-	fn from(val: Axis2) -> Self {
-		ValueMapping::new(Function::Linear, val)
-	}
-}
-
-impl From<Axis3> for ValueMapping {
-	fn from(val: Axis3) -> Self {
-		ValueMapping::new(Function::Linear, val)
-	}
-}
-
-impl From<Circle> for ValueMapping {
-	fn from(val: Circle) -> Self {
-		ValueMapping::new(Function::Linear, val)
-	}
-}
-
-impl From<Sphere> for ValueMapping {
-	fn from(val: Sphere) -> Self {
-		ValueMapping::new(Function::Linear, val)
-	}
-}
-
-impl From<Quaternion> for ValueMapping {
-	fn from(val: Quaternion) -> Self {
-		ValueMapping::new(Function::Linear, val)
-	}
-}
-
-impl From<f32> for ValueMapping {
-	fn from(val: f32) -> Self {
-		ValueMapping::new(Function::Linear, val)
-	}
-}
-
-impl From<Value> for ValueMapping {
-	fn from(val: Value) -> Self {
-		ValueMapping::new(Function::Linear, val)
-	}
-}
+impl_from_value_mapping!(bool, Axis2, Axis3, Circle, Sphere, Quaternion, f32, Value);
 
 /// Identifies the stage of an input interaction.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

@@ -18,7 +18,8 @@ use utils::Extent;
 use super::super::super::min_depth_pyramid::{MinDepthPyramidPass, ScreenViewData, screen_view_data};
 use super::super::super::{ComputeStage, Pipelines};
 use super::{AMBIENT_OCCLUSION_RESOLUTION_DIVISOR, AmbientOcclusionTargets};
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::{Read, Setting};
+use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::CORTAO_PIPELINES;
 use crate::rendering::shaders::lookup_textures::create_lookup_texture;
@@ -85,46 +86,22 @@ impl CortaoSettings {
 	/// Whether CORTAO is built in is decided once, at startup. Its startup value, which every port receives, is
 	/// accepted as it is; any other value is not set.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "enabled",
-			accepts: Accepts::Bool,
-			value: |settings| Read::Bool(settings.built_in),
-			apply: |settings, read| {
+		Setting::bool(
+			"enabled",
+			|s| Read::Bool(s.built_in),
+			|s, r| {
 				super::super::super::keep_built_in(
-					read,
-					settings.built_in,
+					r,
+					s.built_in,
 					["CORTAO", "CORTAO"],
 					"render.ambient-occlusion.technique",
 					"render.cortao.enabled",
 				)
-				.map(|()| settings)
+				.map(|()| s)
 			},
-		},
-		Setting {
-			name: "radius",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.radius)),
-			apply: |settings, read| {
-				let radius = read.number();
-				Ok(Self {
-					radius: radius as f32,
-					..settings
-				})
-			},
-		},
-		Setting {
-			name: "samples",
-			accepts: Accepts::Whole {
-				min: MIN_SAMPLES,
-				max: MAX_SAMPLES,
-				step: 1,
-			},
-			value: |settings| Read::Whole(settings.samples),
-			apply: |settings, read| {
-				let samples = read.whole();
-				Ok(Self { samples, ..settings })
-			},
-		},
+		),
+		field_setting!("radius", f32 >= 0.0, radius),
+		field_setting!("samples", u32 MIN_SAMPLES, MAX_SAMPLES, 1, samples),
 	];
 }
 

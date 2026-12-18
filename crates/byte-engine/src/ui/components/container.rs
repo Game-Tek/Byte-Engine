@@ -302,7 +302,7 @@ impl Trapezoid {
 	}
 }
 
-/// Non-rectangular shape a container can take for hit testing.
+/// Non-rectangular shape a container can take for rendering and hit testing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ContainerShape {
 	Sector(Sector),
@@ -311,7 +311,7 @@ pub(crate) enum ContainerShape {
 
 /// The `Container` struct is the retained state of a box that lays out, clips, and paints its children.
 ///
-/// The engine owns every container. Declare one with [`crate::ui::ElementContext::container`] and edit it with
+/// The engine owns every container. Declare one with [`crate::ui::ElementSlot::container`] and edit it with
 /// [`crate::ui::EvaluationContext::update_container`]; both hand you [`crate::ui::Properties`] setters.
 pub struct Container {
 	/// The logical width: the space the container takes in its parent's flow and offers its children.
@@ -327,8 +327,7 @@ pub struct Container {
 	/// The corner radii, top left, top right, bottom right, then bottom left, in layout units; see `fitted_radii`.
 	pub corner_radii: [f32; 4],
 	pub corner_exponent: f32,
-	pub sector: Option<Sector>,
-	pub trapezoid: Option<Trapezoid>,
+	pub(crate) shape: Option<ContainerShape>,
 	pub depth: Depth,
 	pub position: Position,
 	pub clip: bool,
@@ -385,8 +384,7 @@ pub(crate) struct ContainerProperties {
 	display_height: Sizing,
 	corner_radii: [f32; 4],
 	corner_exponent: f32,
-	sector: Option<Sector>,
-	trapezoid: Option<Trapezoid>,
+	shape: Option<ContainerShape>,
 	depth: Depth,
 	position: Position,
 	clip: bool,
@@ -406,8 +404,7 @@ impl Container {
 			display_height: self.display_height,
 			corner_radii: self.corner_radii,
 			corner_exponent: self.corner_exponent,
-			sector: self.sector,
-			trapezoid: self.trapezoid,
+			shape: self.shape,
 			depth: self.depth,
 			position: self.position,
 			clip: self.clip,
@@ -428,13 +425,6 @@ impl Container {
 	pub(crate) fn flow_identity(&self) -> flow::FlowIdentity {
 		flow::identity(&self.flow, self.flow_writes)
 	}
-
-	/// The container's non-rectangular hit shape, if any.
-	pub(crate) fn shape(&self) -> Option<ContainerShape> {
-		self.sector
-			.map(ContainerShape::Sector)
-			.or_else(|| self.trapezoid.map(ContainerShape::Trapezoid))
-	}
 }
 
 impl Default for Container {
@@ -446,8 +436,7 @@ impl Default for Container {
 			display_height: Sizing::full(),
 			corner_radii: [0.0; 4],
 			corner_exponent: 2.0,
-			sector: None,
-			trapezoid: None,
+			shape: None,
 			depth: Depth::default(),
 			position: Position::default(),
 			clip: true,

@@ -28,7 +28,7 @@ use crate::{
 	},
 	ui::{
 		components::{
-			container::{Sector, Trapezoid},
+			container::{ContainerShape, Sector, Trapezoid},
 			curve::{CurvePoint, CurveSegment},
 		},
 		font::TextSystem,
@@ -44,7 +44,6 @@ mod fill;
 mod geometry;
 mod slug;
 mod snapshot;
-mod text;
 mod uploads;
 
 #[cfg(all(test, feature = "ui-render-bench"))]
@@ -58,48 +57,21 @@ use fill::*;
 use geometry::*;
 use slug::*;
 use snapshot::update_from_render;
-use text::*;
 use uploads::*;
 
 use crate::ui::components::image::ImageSource;
 
-/// The text renderer every [`UiRenderPass`] uses. Set it to [`UiTextMode::Atlas`] to draw CPU-rasterized glyphs instead.
-const UI_TEXT_MODE: UiTextMode = UiTextMode::Slug;
-
-/// The `UiTextMode` enum names the UI's two interchangeable text renderers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UiTextMode {
-	/// The GPU computes glyph coverage per pixel from outline curves. See [`slug`].
-	Slug,
-	/// The CPU rasterizes glyphs per pixel size into one coverage atlas that quads sample. See [`text`].
-	// Kept on purpose as the selectable fallback renderer; only `UI_TEXT_MODE` constructs it, so it looks dead while Slug is selected.
-	#[allow(dead_code)]
-	Atlas,
-}
-
-/// The `UiText` enum owns the glyph data and GPU resources of the active text renderer.
-///
-/// Both renderers emit glyph primitives for the same ubershader, so the rest of the pass only
-/// differs in which variant prepares the frame.
-enum UiText {
-	Slug {
-		glyphs: UiGlyphCurves,
-		curve_buffer: ghi::BufferHandle<[[f32; 4]; UI_SLUG_CURVE_CAPACITY]>,
-		band_buffer: ghi::BufferHandle<[u32; UI_SLUG_BAND_CAPACITY]>,
-	},
-	Atlas {
-		atlas: UiGlyphAtlas,
-		image: ghi::BaseImageHandle,
-	},
+/// The `UiText` struct owns the glyph outlines and GPU buffers of the text renderer.
+struct UiText {
+	glyphs: UiGlyphCurves,
+	curve_buffer: ghi::BufferHandle<[[f32; 4]; UI_SLUG_CURVE_CAPACITY]>,
+	band_buffer: ghi::BufferHandle<[u32; UI_SLUG_BAND_CAPACITY]>,
 }
 
 impl UiText {
 	/// Identifies the current glyph packing; a prepared frame built against an older one is stale.
 	fn generation(&self) -> u64 {
-		match self {
-			Self::Slug { glyphs, .. } => glyphs.generation(),
-			Self::Atlas { atlas, .. } => atlas.generation(),
-		}
+		self.glyphs.generation()
 	}
 }
 
@@ -510,53 +482,17 @@ impl UiRenderPass {
 				slot,
 			)]);
 		}
-		let text = match UI_TEXT_MODE {
-			UiTextMode::Slug => {
-				let curve_buffer = context.build_buffer(per_frame_storage("UI Glyph Curves"));
-				let band_buffer = context.build_buffer(per_frame_storage("UI Glyph Bands"));
-				context.write(&[
-					ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_curves"), curve_buffer.into()),
-					ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_bands"), band_buffer.into()),
-				]);
-				UiText::Slug {
-					glyphs: UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
-					curve_buffer,
-					band_buffer,
-				}
-			}
-			UiTextMode::Atlas => {
-				let atlas = UiGlyphAtlas::new(UI_GLYPH_ATLAS_INITIAL_SIZE);
-				// Linear coverage sampling preserves fractional translation and residual bucket scaling.
-				let image: ghi::BaseImageHandle = context
-					.build_image(
-						ghi::resources::image::Builder::new(
-							UI_GLYPH_ATLAS_FORMAT,
-							ghi::Uses::Image | ghi::Uses::TransferDestination,
-						)
-						.name("UI Glyph Atlas")
-						.extent(atlas.extent()),
-					)
-					.into();
-				let sampler = context.build_sampler(
-					ghi::resources::sampler::Builder::new()
-						.filtering_mode(ghi::FilteringModes::Linear)
-						.mip_map_mode(ghi::FilteringModes::Closest)
-						.addressing_mode(ghi::SamplerAddressingModes::Clamp),
-				);
-				context.write(&[
-					ghi::DescriptorWrite::combined_image_sampler_array(
-						descriptor_set,
-						layout.slot("textures"),
-						image,
-						sampler,
-						ghi::Layouts::Read,
-						UI_ATLAS_TEXTURE_SLOT,
-					),
-					// No atlas glyph reads outline data, but the shader's bindings still need a buffer.
-					ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_curves"), mask_buffer.into()),
-					ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_bands"), mask_buffer.into()),
-				]);
-				UiText::Atlas { atlas, image }
+		let text = {
+			let curve_buffer = context.build_buffer(per_frame_storage("UI Glyph Curves"));
+			let band_buffer = context.build_buffer(per_frame_storage("UI Glyph Bands"));
+			context.write(&[
+				ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_curves"), curve_buffer.into()),
+				ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_bands"), band_buffer.into()),
+			]);
+			UiText {
+				glyphs: UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
+				curve_buffer,
+				band_buffer,
 			}
 		};
 		let path_curve_buffer = context.build_buffer(per_frame_storage("UI Path Curves"));
@@ -849,8 +785,7 @@ impl UiRenderPass {
 		}
 	}
 
-	/// Stages the glyph atlas regions and the image texels that changed, for the copies this frame records before
-	/// its draws.
+	/// Stages the image texels that changed, for the copies this frame records before its draws.
 	///
 	/// `images` pairs each image to copy with the index of its source in the adopted draw list.
 	fn stage_uploads(&mut self, frame: &mut ghi::implementation::Frame, images: &[(ghi::BaseImageHandle, usize)]) {
@@ -859,22 +794,14 @@ impl UiRenderPass {
 			offset: [0, 0],
 			size: [sources[source].source_width, sources[source].source_height],
 		};
-		let atlas = match &mut self.text {
-			UiText::Atlas { atlas, image } => Some((atlas, *image)),
-			UiText::Slug { .. } => None,
-		};
-		let size = atlas.as_ref().map_or(0, |(atlas, _)| atlas.upload_size())
-			+ images
-				.iter()
-				.map(|&(_, source)| region_layout(ghi::Formats::RGBA8UNORM, image_region(source)).padded_size)
-				.sum::<usize>();
+		let size: usize = images
+			.iter()
+			.map(|&(_, source)| region_layout(ghi::Formats::RGBA8UNORM, image_region(source)).padded_size)
+			.sum();
 		if size == 0 {
 			return;
 		}
 		let mut writer = self.uploads.begin(frame, size);
-		if let Some((atlas, image)) = atlas {
-			atlas.drain_pending(|region, pixels, stride| writer.copy(image, UI_GLYPH_ATLAS_FORMAT, region, pixels, stride));
-		}
 		for &(image, source) in images {
 			// Only bitmaps get an owned texture to copy into.
 			let Some(pixels) = sources[source].source.pixels() else {
@@ -898,9 +825,6 @@ impl UiRenderPass {
 		}
 		if self.adopted.surface_revision != adopted.surface_revision {
 			self.caches.retain_surfaces(&adopted.surface_ids);
-			if let UiText::Atlas { atlas, .. } = &mut self.text {
-				atlas.retain_surfaces(&adopted.surface_ids);
-			}
 		}
 		self.adopted.clone_from(adopted);
 	}
@@ -960,31 +884,19 @@ impl UiRenderPass {
 			None => UiMotionBlur::OFF,
 		};
 		self.masks.set_motions(&self.adopted.data.motions, blur);
-		// Each renderer packs its own glyph data; both produce primitives for the same shader.
-		let text = match &mut self.text {
-			_ if self.adopted.data.texts.is_empty() => None,
-			// The outline buffers are mirrored into each frame's copy by `upload_frame_copies`.
-			UiText::Slug { glyphs, .. } => Some(build_ui_slug_geometry(
+		// The outline buffers are mirrored into each frame's copy by `upload_frame_copies`.
+		let text = if self.adopted.data.texts.is_empty() {
+			None
+		} else {
+			Some(build_ui_slug_geometry(
 				&self.adopted.data,
 				extent,
 				&mut self.text_system,
-				glyphs,
+				&mut self.text.glyphs,
 				&mut self.masks,
 				frame_allocator,
 				damage,
-			)),
-			UiText::Atlas { atlas, image } => {
-				let geometry = atlas.build_text_geometry(
-					&self.adopted.data,
-					extent,
-					&mut self.text_system,
-					&mut self.masks,
-					frame_allocator,
-					damage,
-				);
-				atlas.sync_extent(frame, *image);
-				Some(geometry)
-			}
+			))
 		};
 		let paths = if self.adopted.data.paths.is_empty() {
 			None
@@ -1037,7 +949,7 @@ impl UiRenderPass {
 		});
 		warn_once(&mut self.reported_dropped_glyphs, primitives.dropped_glyphs > 0, || {
 			format!(
-				"UI glyph capacity exceeded; {} glyphs were not drawn. The most likely cause is that one frame uses more distinct glyphs than the glyph atlas or the glyph curve buffers can hold.",
+				"UI glyph capacity exceeded; {} glyphs were not drawn. The most likely cause is that one frame uses more distinct glyphs than the glyph curve buffers can hold.",
 				primitives.dropped_glyphs
 			)
 		});
@@ -1295,14 +1207,9 @@ impl UiRenderPass {
 	/// Every frame in flight reads its own copies, so the CPU only writes the copies of the frame it prepares,
 	/// never ones an earlier frame may still read. Copies that already hold the data are left as they are.
 	fn upload_frame_copies(&mut self, frame: &mut ghi::implementation::Frame) {
-		if let UiText::Slug {
-			glyphs,
-			curve_buffer,
-			band_buffer,
-		} = &mut self.text
-		{
-			glyphs.upload(frame, *curve_buffer, *band_buffer);
-		}
+		self.text
+			.glyphs
+			.upload(frame, self.text.curve_buffer, self.text.band_buffer);
 		self.paths.upload(frame, self.path_curve_buffer, self.path_band_buffer);
 
 		let sequence = frame.key().sequence_index() as usize;

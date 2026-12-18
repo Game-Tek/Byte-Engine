@@ -23,7 +23,8 @@ use self::cortao::CortaoSettings;
 use self::gtao::GtaoSettings;
 use super::super::min_depth_pyramid::MIN_DEPTH_PYRAMID_MIP_COUNT;
 use super::super::{ComputeStage, Pipelines};
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::{Read, Setting};
+use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::materials::features::{CORTAO_ENABLED_PARAMETER, GTAO_ENABLED_PARAMETER};
 use crate::rendering::pipelines::visibility::{VisibilityFeatures, layout::set_layouts};
 use crate::rendering::{PipelineManagerClient, Sink};
@@ -149,36 +150,28 @@ impl AmbientOcclusionSettings {
 	/// The runtime settings, named inside the `render.ambient-occlusion.` port. A technique the project left out of
 	/// its shaders is not selected, and the log says so.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "enabled",
-			accepts: Accepts::Bool,
-			value: |settings| Read::Bool(settings.enabled),
-			apply: |settings, read| {
-				let enabled = read.bool();
-				Ok(Self { enabled, ..settings })
-			},
-		},
-		Setting {
-			name: "technique",
+		field_setting!("enabled", bool, enabled),
+		Setting::choice(
+			"technique",
 			// Listed in `AmbientOcclusionTechnique::ALL` order, which `apply` indexes.
-			accepts: Accepts::Choice(&["gtao", "cortao"]),
-			value: |settings| {
+			&["gtao", "cortao"],
+			|s| {
 				Read::Choice(
 					AmbientOcclusionTechnique::ALL
 						.iter()
-						.position(|technique| *technique == settings.technique)
+						.position(|technique| *technique == s.technique)
 						.unwrap_or(0),
 				)
 			},
-			apply: |settings, read| {
-				let technique = AmbientOcclusionTechnique::ALL[read.choice()];
+			|s, r| {
+				let technique = AmbientOcclusionTechnique::ALL[r.choice()];
 				let (name, feature) = technique.names();
-				if !technique.built_in(settings.features) {
+				if !technique.built_in(s.features) {
 					return Err(super::super::left_out_technique("Ambient occlusion", name, feature));
 				}
-				Ok(Self { technique, ..settings })
+				Ok(Self { technique, ..s })
 			},
-		},
+		),
 	];
 }
 

@@ -341,7 +341,7 @@ mod tests {
 	use super::{MouseClickAcceleration, QueryElement};
 	use crate::ui::element::Id;
 	use crate::ui::layout::LayoutElement;
-	use crate::ui::{Context, ElementContext, Engine, Sector, UiPoint};
+	use crate::ui::{Engine, Sector, UiPoint};
 
 	/// Six petals stacked in one absolute-depth dial, probed at the middle of each petal's ring, while
 	/// the dial is turned and scaled as an opening animation would leave it.

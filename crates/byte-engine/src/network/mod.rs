@@ -7,7 +7,8 @@
 
 #[cfg(test)]
 mod adverse_tests;
-pub mod channel;
+#[cfg(test)]
+mod channel;
 pub mod client;
 /// Raw BETP datagram processing for transport adapters and defensive tests.
 pub mod datagram;

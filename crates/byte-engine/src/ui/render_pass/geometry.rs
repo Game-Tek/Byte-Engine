@@ -424,16 +424,16 @@ fn rectangle_primitive(element: &UiDrawElement, sx: f32, sy: f32) -> Option<UiPr
 	let [top, right, bottom, left] = element.stroke_widths;
 	let sides = [top * sy, right * sx, bottom * sy, left * sx];
 	let radii = pixel_radii(element.corner_radii, radius_scale, rect_width, rect_height);
-	let (header, data0, radii, sides) = match (element.sector, element.trapezoid) {
-		(Some(sector), _) => {
+	let (header, data0, radii, sides) = match element.shape {
+		Some(ContainerShape::Sector(sector)) => {
 			let (data0, radii, sides) = sector_shape(sector, largest(sides), radius_scale);
 			(UI_KIND_SECTOR, data0, radii, sides)
 		}
-		(None, Some(trapezoid)) => {
+		Some(ContainerShape::Trapezoid(trapezoid)) => {
 			let (data0, radii, sides) = trapezoid_shape(trapezoid, rect_width, rect_height, sides, sx, sy);
 			(UI_KIND_TRAPEZOID, data0, radii, sides)
 		}
-		(None, None) => (
+		None => (
 			UI_KIND_RECT,
 			rounded_shape(radii, element.corner_exponent, largest(sides) > 0.0),
 			half(radii),
@@ -535,16 +535,16 @@ fn shape_caster(blur: &UiBlurDrawElement, shadow: UiShapeShadow, sx: f32, sy: f3
 	if width <= 0.0 || height <= 0.0 {
 		return None;
 	}
-	let (header, data0, radii, sides) = match (blur.sector, blur.trapezoid) {
-		(Some(sector), _) => {
+	let (header, data0, radii, sides) = match blur.shape {
+		Some(ContainerShape::Sector(sector)) => {
 			let (data0, radii, sides) = sector_shape(sector, 0.0, sx.min(sy));
 			(UI_KIND_SECTOR, data0, radii, sides)
 		}
-		(None, Some(trapezoid)) => {
+		Some(ContainerShape::Trapezoid(trapezoid)) => {
 			let (data0, radii, sides) = trapezoid_shape(trapezoid, width, height, [0.0; 4], sx, sy);
 			(UI_KIND_TRAPEZOID, data0, radii, sides)
 		}
-		(None, None) => return None,
+		None => return None,
 	};
 	Some(UiPrimitive {
 		bounds: rect,
@@ -644,16 +644,16 @@ fn blur_primitive(blur: &UiBlurDrawElement, viewport: Extent, sx: f32, sy: f32, 
 	}
 	let (rect_width, rect_height) = (original[2] - original[0], original[3] - original[1]);
 	let radii = pixel_radii(blur.corner_radii, sx.min(sy), rect_width, rect_height);
-	let (header, data0, radii, sides) = match (blur.sector, blur.trapezoid) {
-		(Some(sector), _) => {
+	let (header, data0, radii, sides) = match blur.shape {
+		Some(ContainerShape::Sector(sector)) => {
 			let (data0, radii, sides) = sector_shape(sector, 0.0, sx.min(sy));
 			(UI_KIND_SECTOR_BLUR, data0, radii, sides)
 		}
-		(None, Some(trapezoid)) => {
+		Some(ContainerShape::Trapezoid(trapezoid)) => {
 			let (data0, radii, sides) = trapezoid_shape(trapezoid, rect_width, rect_height, [0.0; 4], sx, sy);
 			(UI_KIND_TRAPEZOID_BLUR, data0, radii, sides)
 		}
-		(None, None) => (
+		None => (
 			UI_KIND_BLUR,
 			rounded_shape(radii, blur.corner_exponent, false),
 			half(radii),

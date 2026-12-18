@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use super::*;
 use crate::ui::{
 	components::{
-		container::{Sector, Trapezoid},
+		container::{ContainerShape, Sector, Trapezoid},
 		curve::{CurvePath, CurvePoint, CurveSegment},
 		image::ImageSource,
 		path::{FillRule, Path},
@@ -319,13 +319,13 @@ impl Properties<'_, Container> {
 
 	/// Shapes this container as an annular sector, or as a rounded rectangle again with `None`. See [`Sector`].
 	pub fn sector(self, sector: impl Into<Option<Sector>>) -> Self {
-		self.target.sector = sector.into();
+		self.target.shape = sector.into().map(ContainerShape::Sector);
 		self
 	}
 
 	/// Shapes this container as a trapezoid, or as a rounded rectangle again with `None`. See [`Trapezoid`].
 	pub fn trapezoid(self, trapezoid: impl Into<Option<Trapezoid>>) -> Self {
-		self.target.trapezoid = trapezoid.into();
+		self.target.shape = trapezoid.into().map(ContainerShape::Trapezoid);
 		self
 	}
 

@@ -247,6 +247,61 @@ impl UiGlyphCurves {
 	}
 }
 
+/// The `UiTextGeometry` struct carries one frame's glyph primitives.
+#[derive(Debug)]
+pub(super) struct UiTextGeometry<'a> {
+	pub(super) primitives: Vec<UiPrimitive, &'a bumpalo::Bump>,
+	/// The range of `primitives` each draw-list text produced, by text index, so the frame can
+	/// place every label in painter order among the other primitives.
+	pub(super) labels: Vec<std::ops::Range<usize>, &'a bumpalo::Bump>,
+	pub(super) truncated: bool,
+	/// Glyphs that could not be packed into the curve buffers even after a reset; they are not drawn.
+	pub(super) dropped_glyphs: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PixelClip {
+	pub(super) x0: f32,
+	pub(super) y0: f32,
+	pub(super) x1: f32,
+	pub(super) y1: f32,
+}
+
+impl PixelClip {
+	/// The whole viewport, which every clip is trimmed to.
+	pub(super) fn viewport(viewport: Extent) -> Self {
+		let [x1, y1] = viewport_size(viewport);
+		Self {
+			x0: 0.0,
+			y0: 0.0,
+			x1,
+			y1,
+		}
+	}
+
+	pub(super) fn intersect(self, other: Self) -> Self {
+		Self {
+			x0: self.x0.max(other.x0),
+			y0: self.y0.max(other.y0),
+			x1: self.x1.min(other.x1),
+			y1: self.y1.min(other.y1),
+		}
+	}
+
+	pub(super) fn is_empty(self) -> bool {
+		self.x1 <= self.x0 || self.y1 <= self.y0
+	}
+}
+
+// Converts a layout-space clip to viewport pixels on the same whole-pixel edges as the rectangle that owns it.
+pub(super) fn pixel_clip(clip: Option<DrawClip>, sx: f32, sy: f32, viewport: PixelClip) -> PixelClip {
+	let Some(clip) = clip else {
+		return viewport;
+	};
+	let [x0, y0, x1, y1] = snapped_rect(clip.position, clip.size, sx, sy);
+	PixelClip { x0, y0, x1, y1 }.intersect(viewport)
+}
+
 /// Returns the clipped quad of a packed outline drawn with its origin at `origin` and `scale` pixels per outline unit,
 /// or `None` when `clip` hides it.
 ///
@@ -373,7 +428,10 @@ const UI_GLYPH_RESERVE_MIN: usize = 256;
 pub(super) mod tests {
 	use utils::{Extent, RGBA};
 
-	use super::{UI_SLUG_BAND_CAPACITY, UI_SLUG_CURVE_CAPACITY, UiDrawPlace, UiGlyphCurves, build_ui_slug_geometry};
+	use super::{
+		PixelClip, UI_SLUG_BAND_CAPACITY, UI_SLUG_CURVE_CAPACITY, UiDrawPlace, UiGlyphCurves, build_ui_slug_geometry,
+		pixel_clip,
+	};
 	use crate::ui::{
 		font::TextSystem,
 		render_pass::data::{DrawClip, UI_KIND_SLUG_GLYPH, UiDrawList, UiMaskTable, UiPrimitive, UiTextDrawElement},
@@ -419,6 +477,28 @@ pub(super) mod tests {
 	/// The em space sample the shader derives for a pixel of a glyph primitive.
 	fn em_position(glyph: &UiPrimitive, pixel: [f32; 2]) -> [f32; 2] {
 		[(pixel[0] - glyph.a[0]) / glyph.a[2], (glyph.a[1] - pixel[1]) / glyph.a[2]]
+	}
+
+	#[test]
+	fn pixel_clip_snaps_edges_to_whole_pixels_inside_the_viewport() {
+		let viewport = PixelClip {
+			x0: 0.0,
+			y0: 0.0,
+			x1: 100.0,
+			y1: 50.0,
+		};
+		let clip = pixel_clip(
+			Some(DrawClip {
+				position: [10.4, -5.0],
+				size: [20.2, 100.0],
+			}),
+			2.0,
+			1.0,
+			viewport,
+		);
+		assert_eq!((clip.x0, clip.y0, clip.x1, clip.y1), (21.0, 0.0, 61.0, 50.0));
+		assert!(!clip.is_empty());
+		assert_eq!(pixel_clip(None, 1.0, 1.0, viewport).x1, 100.0);
 	}
 
 	#[test]

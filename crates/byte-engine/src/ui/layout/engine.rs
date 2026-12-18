@@ -1418,8 +1418,7 @@ impl<C: 'static> Engine<C> {
 						style: ConcreteStyle { layers },
 						corner_radii: container.corner_radii,
 						corner_exponent: container.corner_exponent,
-						sector: container.sector,
-						trapezoid: container.trapezoid,
+						shape: container.shape,
 					}
 				}),
 				Primitives::Curve(curve) => write_entry(curve_elements, count, local_unchanged, placement, |previous| {

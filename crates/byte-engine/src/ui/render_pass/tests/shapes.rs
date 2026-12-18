@@ -123,9 +123,8 @@ pub(super) fn ui_fragment_besl_vm_a_sharp_inset_shadow_leaves_the_edges_its_offs
 	}
 }
 
-/// Verifies the textured kinds read their texture where the record says: an atlas glyph scales its alpha by the
-/// atlas coverage, a sampled shadow paints its color with the blurred caster's alpha, and an image samples its own
-/// texture slot and applies its opacity.
+/// Verifies the textured kinds read their texture where the record says: a sampled shadow paints its color with the
+/// blurred caster's alpha, and an image samples its own texture slot and applies its opacity.
 #[test]
 pub(super) fn ui_fragment_besl_vm_textured_kinds_read_their_texture() {
 	let quad = |kind: u32, color: [f16; 4], data0: u32| UiPrimitive {
@@ -145,14 +144,6 @@ pub(super) fn ui_fragment_besl_vm_textured_kinds_read_their_texture() {
 		UiFragmentVm::new(&[primitive], &[UiClipMaskEntry::NONE], None).run(varyings, textures)
 	};
 
-	// The atlas is the first element of the texture array.
-	let mut atlas = Texture::from_texels(2, 2, &[[0.5, 0.0, 0.0, 1.0]; 4]);
-	let glyph = shade(
-		quad(UI_KIND_ATLAS_GLYPH, [0.2, 0.4, 0.6, 0.8], 0),
-		&mut [("textures", UI_ATLAS_TEXTURE_SLOT, &mut atlas)],
-	);
-	assert_vec4_close(glyph, [0.2, 0.4, 0.6, 0.4]);
-
 	let (mut full, mut half) = (
 		Texture::from_texels(4, 4, &[[0.25; 4]; 16]),
 		Texture::from_texels(2, 2, &[[0.0; 4]; 4]),
@@ -169,99 +160,6 @@ pub(super) fn ui_fragment_besl_vm_textured_kinds_read_their_texture() {
 		&mut [("textures", 7, &mut texture)],
 	);
 	assert_vec4_close(image, [0.1, 0.2, 0.3, 0.4]);
-}
-
-/// Runs the production shaders at every pixel center of a label's glyph quads.
-///
-/// Returns each covered pixel with the alpha the shader wrote, which is the glyph coverage for an opaque white label.
-pub(super) fn slug_label_coverage(content: &str, position: [f32; 2], font_size: f32, extent: u32) -> Vec<([u32; 2], f32)> {
-	let mut text_system = TextSystem::new();
-	let mut glyphs = UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY);
-	let mut masks = UiMaskTable::default();
-	let arena = bumpalo::Bump::new();
-	let draw_list = UiDrawList {
-		layout_size: [extent as f32; 2],
-		texts: vec![UiTextDrawElement {
-			place: UiDrawPlace {
-				position,
-				size: [extent as f32; 2],
-				..Default::default()
-			},
-			color: RGBA::white(),
-			font_size,
-			font: None,
-			wrap: None,
-			text: content.to_string(),
-		}],
-		..UiDrawList::default()
-	};
-	let geometry = build_ui_slug_geometry(
-		&draw_list,
-		Extent::square(extent),
-		&mut text_system,
-		&mut glyphs,
-		&mut masks,
-		&arena,
-		None,
-	);
-
-	let mut vertex = UiVertexVm::new(&geometry.primitives, masks.entries(), [extent as f32; 2]);
-	let mut fragment = UiFragmentVm::new(&geometry.primitives, masks.entries(), Some(&glyphs));
-	let mut pixels = Vec::new();
-	for glyph in 0..geometry.primitives.len() as u32 {
-		rasterize_primitive(&mut vertex, &mut fragment, glyph, |[x, y], color| {
-			pixels.push(([x as u32, y as u32], color[3]));
-		});
-	}
-	pixels
-}
-
-/// Verifies that packed outlines evaluated by the Slug shader cover the same pixels as the CPU rasterizer.
-#[test]
-pub(super) fn ui_fragment_besl_vm_slug_glyphs_match_rasterized_coverage() {
-	let mut fonts = TextSystem::new();
-	if !fonts.has_font() {
-		return;
-	}
-	for (character, font_size) in [('@', 32.0f32), ('g', 24.0), ('B', 16.0), ('W', 12.0), ('8', 48.0)] {
-		// A whole-pixel pen and baseline put the shader's samples on the rasterizer's pixel grid.
-		let position = [8.0f32, 4.0];
-		let line = fonts.line_metrics(0, font_size).unwrap();
-		let baseline = (position[1] + line.ascent.max(font_size * 0.8f32)).round();
-		let glyph = fonts
-			.glyph_by_key(crate::ui::font::GlyphKey::new(character, font_size))
-			.unwrap()
-			.clone();
-		let left = position[0] as i32 + glyph.xmin;
-		let top = baseline as i32 - glyph.ymin - glyph.height as i32;
-
-		let pixels = slug_label_coverage(&character.to_string(), position, font_size, 96);
-		// The quad spans the whole bitmap, so no rasterized coverage goes unsampled.
-		assert!(pixels.len() >= (glyph.width * glyph.height) as usize);
-		let (mut total, mut worst) = (0.0f32, 0.0f32);
-		for ([x, y], coverage) in &pixels {
-			let (column, row) = (*x as i32 - left, *y as i32 - top);
-			let inside = column >= 0 && row >= 0 && column < glyph.width as i32 && row < glyph.height as i32;
-			let expected = if inside {
-				glyph.bitmap[(row as u32 * glyph.width + column as u32) as usize] as f32 / 255.0
-			} else {
-				0.0
-			};
-			total += (coverage - expected).abs();
-			worst = worst.max((coverage - expected).abs());
-		}
-		// Two rays per pixel estimate the exact area the rasterizer integrates, so single edge
-		// pixels may differ while the glyph as a whole must agree closely.
-		let mean = total / pixels.len() as f32;
-		assert!(
-			mean < 0.03,
-			"'{character}' at {font_size} px differs by {mean} per pixel on average"
-		);
-		assert!(
-			worst < 0.35,
-			"'{character}' at {font_size} px differs by {worst} at one pixel"
-		);
-	}
 }
 
 /// Verifies the vertex shader pulls a quad's corners, texture rectangle, and record index without vertex buffers.

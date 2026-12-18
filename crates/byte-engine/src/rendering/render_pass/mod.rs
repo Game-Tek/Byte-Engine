@@ -144,11 +144,6 @@ pub trait RenderPass<F> {
 /// pipelines prepare, and again after the pass prepared for [`Self::writes_main_stand_in`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PassHints {
-	/// Moves the sink's view to a new point of the camera's aperture every frame; see [`Sink::with_lens_sample`].
-	///
-	/// Every pass and scene pipeline of the sink sees the moved view, and [`Sink::camera_view`] keeps the camera's own.
-	/// Passes that average frames into a lens's blur set it.
-	pub samples_lens: bool,
 	/// Moves the sink's view by a different sub-pixel offset every frame; see [`Sink::with_jitter`].
 	///
 	/// Scene pipelines rasterize the sink through the moved view, and [`Sink::view`] keeps the view without the offset.
@@ -192,7 +187,6 @@ pub struct PassHints {
 impl Default for PassHints {
 	fn default() -> Self {
 		Self {
-			samples_lens: false,
 			jitters_view: false,
 			render_scale: 1.0,
 			writes_main_stand_in: false,

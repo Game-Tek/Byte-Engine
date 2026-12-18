@@ -3,7 +3,7 @@
 use super::super::*;
 use super::{blur_draw_element, blurs_list, draw_element, elements_list};
 use crate::ui::{
-	ConcreteLayer, ConcreteStyle, ContainerContext, Context, CurvePath, CurveSegment, ElementContext, Engine, Size, Transform,
+	ConcreteLayer, ConcreteStyle, CurvePath, CurveSegment, Engine, Size, Transform,
 	UiPoint, flow,
 };
 
@@ -532,12 +532,12 @@ fn shadows_redraw_only_where_damaged() {
 fn sector_shadow(sigma: f32) -> UiBlurDrawElement {
 	UiBlurDrawElement {
 		color: [0.0, 0.0, 0.0, 0.5],
-		sector: Some(Sector {
+		shape: Some(ContainerShape::Sector(Sector {
 			start: 0.0,
 			sweep: std::f32::consts::PI,
 			inner: 0.5,
 			inset: 0.0,
-		}),
+		})),
 		shadow: Some(UiShapeShadow {
 			offset: [2.0, 5.0],
 			sigma,

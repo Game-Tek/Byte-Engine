@@ -87,7 +87,7 @@ use super::shadows::virtual_shadows::{
 	DirectionalShadowTechnique, ShaderVirtualShadowFrame, VirtualShadowLevels, VirtualShadowSettings,
 	place_virtual_shadow_levels, range_union,
 };
-use crate::configuration::{ConfigurationPort, Setting};
+use crate::configuration::ConfigurationPort;
 use crate::core::execution::alley::Alley;
 use crate::core::messaging::listener::{DefaultListener, Listener as _};
 use crate::core::messaging::message::DeleteMessage;
@@ -96,7 +96,7 @@ use crate::core::{
 	factory::{CreateMessage, Factory},
 	handle::Handle,
 };
-use crate::rendering::Decal;
+use crate::rendering::{Configured, Decal};
 use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
 use crate::rendering::lighting::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
@@ -409,39 +409,6 @@ impl VisibilityPipelineSettings {
 			self.directional_shadow_technique,
 			self.features.shadowed_suns,
 		)
-	}
-}
-
-/// The `Configured` struct holds one system's runtime settings with the configuration port that changes them, so the
-/// manager declares and drains every port the same way.
-struct Configured<S: 'static> {
-	port: ConfigurationPort,
-	table: &'static [Setting<S>],
-	settings: S,
-}
-
-impl<S: Copy> Configured<S> {
-	/// Declares `settings`, as `table` names them, on `port`. Next, call [`Self::drain`] each frame.
-	fn new(port: ConfigurationPort, table: &'static [Setting<S>], settings: S) -> Self {
-		port.declare(table.iter().map(|setting| setting.parameter(settings)));
-		Self { port, table, settings }
-	}
-
-	/// Applies the updates the port received since the last drain.
-	fn drain(&mut self) {
-		self.port.drain(&mut self.settings, self.table);
-	}
-
-	/// Applies the updates the port received since the last drain, then `constrain`, which keeps what the pipeline
-	/// cannot run turned off whatever the runtime asked for.
-	fn drain_constrained(&mut self, constrain: impl FnOnce(S) -> S) {
-		self.drain();
-		self.settings = constrain(self.settings);
-	}
-
-	/// The settings in effect since the last drain.
-	fn settings(&self) -> S {
-		self.settings
 	}
 }
 

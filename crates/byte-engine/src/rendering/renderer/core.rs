@@ -370,20 +370,6 @@ enum SinkTail {
 /// A GPU timing counter paired with the metric the renderer publishes its durations to.
 type GpuCounter = (ghi::CounterHandle, MetricId);
 
-/// Returns the point of the unit disc a sink's view samples the lens from on frame `index`.
-///
-/// Consecutive frames walk Roberts' R2 sequence, which covers the disc evenly from any starting frame, so an average
-/// that restarts mid-sequence converges as fast as one from frame 0. The square root spreads the points evenly over
-/// the disc's area.
-fn lens_sample(index: u64) -> [f32; 2] {
-	// The R2 sequence's steps are one over the plastic number and its square.
-	let u = (0.5 + index as f64 * 0.754_877_666_246_692_7).fract();
-	let v = (0.5 + index as f64 * 0.569_840_290_998_053_2).fract();
-	let radius = u.sqrt();
-	let (sine, cosine) = (std::f64::consts::TAU * v).sin_cos();
-	[(radius * cosine) as f32, (radius * sine) as f32]
-}
-
 /// Returns the sub-pixel offset, in pixels, a jittered sink's view moves by on frame `index`; see
 /// [`Sink::with_jitter`].
 ///
@@ -1132,7 +1118,6 @@ impl Renderer {
 							.with_sun(lighting.sun_light.as_ref().map(|(handle, light)| Sun::new(light, &shown(*handle))))
 							.with_fog(lighting.fog);
 						let registrations = &self.registrations;
-						let mut samples_lens = false;
 						let mut jitters_view = false;
 						// The narrowest bounds of every pass that blurs by the lens, so shading never coarsens past any of them.
 						let mut lens_blur: Option<[f32; 2]> = None;
@@ -1149,7 +1134,6 @@ impl Renderer {
 						let mut metered_exposure: Option<f32> = None;
 						for node in self.pass_nodes.iter().filter(|node| node.sink == *sink_id) {
 							let hints = node.hints(registrations);
-							samples_lens |= hints.samples_lens;
 							jitters_view |= hints.jitters_view;
 							if let Some([other_low, other_high]) = hints.lens_blur {
 								lens_blur = Some(match lens_blur {
@@ -1185,11 +1169,6 @@ impl Renderer {
 							.with_motion_blur(motion_blur)
 							.with_coverage(coverage)
 							.with_render_scale(render_scale);
-						let sink = if samples_lens {
-							sink.with_lens_sample(lens_sample(self.started_frame_count))
-						} else {
-							sink
-						};
 						let jitter = jitters_view.then(|| jitter_offset(self.started_frame_count, render_scale));
 						sinks.push(sink.with_jitter(jitter.unwrap_or_default()));
 					}

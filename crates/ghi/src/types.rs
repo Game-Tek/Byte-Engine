@@ -143,176 +143,172 @@ bitflags::bitflags! {
 	}
 }
 
-#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
-/// The `Formats` enum names how an image stores its texels, so the application picks one format that every backend
-/// can create.
-///
-/// Formats cover one to four channels at 8, 16, and 32 bits in float, unsigned normalized, signed normalized, and sRGB
-/// encodings, plus the packed [`Self::RGBu11u11u10`], the swapchain's [`Self::BGRAu8`] and [`Self::BGRAsRGB`], the depth
-/// formats, the unsigned integer formats, and the block-compressed BC5 and BC7 formats. Metal stores three-channel
-/// formats as their four-channel equivalents, and some 8-bit and 32-bit formats as the nearest native format.
-pub enum Formats {
-	/// 8 bit unsigned per component floating point R.
-	R8F,
-	/// 8 bit unsigned normalized R.
-	R8UNORM,
-	/// 8 bit signed normalized R.
-	R8SNORM,
-	/// 8 bit sRGB R.
-	R8sRGB,
+#[derive(Clone, Copy)]
+struct FormatInfo {
+	encoding: Option<Encodings>,
+	bits: ChannelBitSize,
+	layout: ChannelLayout,
+	size: usize,
+}
 
-	/// 16 bit unsigned per component floating point R.
-	R16F,
-	/// 16 bit unsigned normalized R.
-	R16UNORM,
-	/// 16 bit signed normalized R.
-	R16SNORM,
-	/// 16 bit sRGB R.
-	R16sRGB,
+macro_rules! define_formats {
+	(
+		$(#[$enum_meta:meta])*
+		pub enum Formats {
+			$(
+				$(#[$meta:meta])*
+				$variant:ident => ($encoding:expr, $bits:ident, $layout:ident, $size:expr),
+			)*
+		}
+	) => {
+		$(#[$enum_meta])*
+		pub enum Formats {
+			$(
+				$(#[$meta])*
+				$variant,
+			)*
+		}
 
-	/// 32 bit unsigned per component floating point R.
-	R32F,
-	/// 32 bit unsigned normalized R.
-	R32UNORM,
-	/// 32 bit signed normalized R.
-	R32SNORM,
-	/// 32 bit sRGB R.
-	R32sRGB,
+		impl Formats {
+			/// Every format, for backends that prepare per-format state when a device is created, such as the DX12 format
+			/// support table.
+			pub const ALL: [Self; { 0 $(+ { let _ = Self::$variant; 1 })* }] = [$(Self::$variant),*];
 
-	/// 8 bit unsigned per component floating point RG.
-	RG8F,
-	/// 8 bit unsigned normalized RG.
-	RG8UNORM,
-	/// 8 bit signed normalized RG.
-	RG8SNORM,
-	/// 8 bit sRGB RG.
-	RG8sRGB,
+			const fn info(self) -> FormatInfo {
+				match self {
+					$(
+						Self::$variant => FormatInfo {
+							encoding: $encoding,
+							bits: ChannelBitSize::$bits,
+							layout: ChannelLayout::$layout,
+							size: $size,
+						},
+					)*
+				}
+			}
+		}
+	};
+}
 
-	/// 16 bit unsigned per component floating point RG.
-	RG16F,
-	/// 16 bit unsigned normalized RG.
-	RG16UNORM,
-	/// 16 bit signed normalized RG.
-	RG16SNORM,
-	/// 16 bit sRGB RG.
-	RG16sRGB,
+define_formats! {
+	#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
+	/// The `Formats` enum names how an image stores its texels, so the application picks one format that every backend
+	/// can create.
+	///
+	/// Formats cover one to four channels at 8, 16, and 32 bits in float, unsigned normalized, signed normalized, and sRGB
+	/// encodings, plus the packed [`Self::RGBu11u11u10`], the swapchain's [`Self::BGRAu8`] and [`Self::BGRAsRGB`], the depth
+	/// formats, the unsigned integer formats, and the block-compressed BC5 and BC7 formats. Metal stores three-channel
+	/// formats as their four-channel equivalents, and some 8-bit and 32-bit formats as the nearest native format.
+	pub enum Formats {
+		/// 8 bit unsigned per component floating point R.
+		R8F => (Some(Encodings::FloatingPoint), Bits8, R, 1),
+		/// 8 bit unsigned normalized R.
+		R8UNORM => (Some(Encodings::UnsignedNormalized), Bits8, R, 1),
+		/// 8 bit signed normalized R.
+		R8SNORM => (Some(Encodings::SignedNormalized), Bits8, R, 1),
+		/// 8 bit sRGB R.
+		R8sRGB => (Some(Encodings::sRGB), Bits8, R, 1),
 
-	/// 8 bit unsigned per component floating point RGB.
-	RGB8F,
-	/// 8 bit unsigned normalized RGB.
-	RGB8UNORM,
-	/// 8 bit signed normalized RGB.
-	RGB8SNORM,
-	/// 8 bit sRGB RGB.
-	RGB8sRGB,
+		/// 16 bit unsigned per component floating point R.
+		R16F => (Some(Encodings::FloatingPoint), Bits16, R, 2),
+		/// 16 bit unsigned normalized R.
+		R16UNORM => (Some(Encodings::UnsignedNormalized), Bits16, R, 2),
+		/// 16 bit signed normalized R.
+		R16SNORM => (Some(Encodings::SignedNormalized), Bits16, R, 2),
+		/// 16 bit sRGB R.
+		R16sRGB => (Some(Encodings::sRGB), Bits16, R, 2),
 
-	/// 16 bit unsigned per component floating point RGB.
-	RGB16F,
-	/// 16 bit unsigned normalized RGB.
-	RGB16UNORM,
-	/// 16 bit signed normalized RGB.
-	RGB16SNORM,
-	/// 16 bit sRGB RGB.
-	RGB16sRGB,
+		/// 32 bit unsigned per component floating point R.
+		R32F => (Some(Encodings::FloatingPoint), Bits32, R, 4),
+		/// 32 bit unsigned normalized R.
+		R32UNORM => (Some(Encodings::UnsignedNormalized), Bits32, R, 4),
+		/// 32 bit signed normalized R.
+		R32SNORM => (Some(Encodings::SignedNormalized), Bits32, R, 4),
+		/// 32 bit sRGB R.
+		R32sRGB => (Some(Encodings::sRGB), Bits32, R, 4),
 
-	/// 8 bit unsigned per component floating point RGBA.
-	RGBA8F,
-	/// 8 bit unsigned normalized RGBA.
-	RGBA8UNORM,
-	/// 8 bit signed normalized RGBA.
-	RGBA8SNORM,
-	/// 8 bit sRGB RGBA.
-	RGBA8sRGB,
+		/// 8 bit unsigned per component floating point RG.
+		RG8F => (Some(Encodings::FloatingPoint), Bits8, RG, 2),
+		/// 8 bit unsigned normalized RG.
+		RG8UNORM => (Some(Encodings::UnsignedNormalized), Bits8, RG, 2),
+		/// 8 bit signed normalized RG.
+		RG8SNORM => (Some(Encodings::SignedNormalized), Bits8, RG, 2),
+		/// 8 bit sRGB RG.
+		RG8sRGB => (Some(Encodings::sRGB), Bits8, RG, 2),
 
-	/// 16 bit unsigned per component floating point RGBA.
-	RGBA16F,
-	/// 16 bit unsigned normalized RGBA.
-	RGBA16UNORM,
-	/// 16 bit signed normalized RGBA.
-	RGBA16SNORM,
-	/// 16 bit sRGB RGBA.
-	RGBA16sRGB,
+		/// 16 bit unsigned per component floating point RG.
+		RG16F => (Some(Encodings::FloatingPoint), Bits16, RG, 4),
+		/// 16 bit unsigned normalized RG.
+		RG16UNORM => (Some(Encodings::UnsignedNormalized), Bits16, RG, 4),
+		/// 16 bit signed normalized RG.
+		RG16SNORM => (Some(Encodings::SignedNormalized), Bits16, RG, 4),
+		/// 16 bit sRGB RG.
+		RG16sRGB => (Some(Encodings::sRGB), Bits16, RG, 4),
 
-	/// Packed unsigned floating point RGB with 11 bit R and G and 10 bit B (R11G11B10F).
-	RGBu11u11u10,
-	/// 8 bit unsigned per component normalized BGRA.
-	BGRAu8,
-	/// 8 bit sRGB RGBA.
-	BGRAsRGB,
-	/// 16 bit unsigned normalized depth.
-	Depth16,
-	/// 32 bit float depth.
-	Depth32,
-	/// 32 bit unsigned integer.
-	U32,
-	/// 16 bit unsigned integer, such as a texel of bit flags a shader reads unfiltered.
-	U16,
-	/// 8 bit unsigned integer.
-	U8,
-	/// BC5 block compressed format (unsigned normalized).
-	BC5,
-	/// BC5 block compressed format (signed normalized) for normal maps.
-	BC5SNORM,
-	/// BC7 block compressed format.
-	BC7,
-	/// BC7 block compressed sRGB format.
-	BC7SRGB,
+		/// 8 bit unsigned per component floating point RGB.
+		RGB8F => (Some(Encodings::FloatingPoint), Bits8, RGB, 3),
+		/// 8 bit unsigned normalized RGB.
+		RGB8UNORM => (Some(Encodings::UnsignedNormalized), Bits8, RGB, 3),
+		/// 8 bit signed normalized RGB.
+		RGB8SNORM => (Some(Encodings::SignedNormalized), Bits8, RGB, 3),
+		/// 8 bit sRGB RGB.
+		RGB8sRGB => (Some(Encodings::sRGB), Bits8, RGB, 3),
+
+		/// 16 bit unsigned per component floating point RGB.
+		RGB16F => (Some(Encodings::FloatingPoint), Bits16, RGB, 6),
+		/// 16 bit unsigned normalized RGB.
+		RGB16UNORM => (Some(Encodings::UnsignedNormalized), Bits16, RGB, 6),
+		/// 16 bit signed normalized RGB.
+		RGB16SNORM => (Some(Encodings::SignedNormalized), Bits16, RGB, 6),
+		/// 16 bit sRGB RGB.
+		RGB16sRGB => (Some(Encodings::sRGB), Bits16, RGB, 6),
+
+		/// 8 bit unsigned per component floating point RGBA.
+		RGBA8F => (Some(Encodings::FloatingPoint), Bits8, RGBA, 4),
+		/// 8 bit unsigned normalized RGBA.
+		RGBA8UNORM => (Some(Encodings::UnsignedNormalized), Bits8, RGBA, 4),
+		/// 8 bit signed normalized RGBA.
+		RGBA8SNORM => (Some(Encodings::SignedNormalized), Bits8, RGBA, 4),
+		/// 8 bit sRGB RGBA.
+		RGBA8sRGB => (Some(Encodings::sRGB), Bits8, RGBA, 4),
+
+		/// 16 bit unsigned per component floating point RGBA.
+		RGBA16F => (Some(Encodings::FloatingPoint), Bits16, RGBA, 8),
+		/// 16 bit unsigned normalized RGBA.
+		RGBA16UNORM => (Some(Encodings::UnsignedNormalized), Bits16, RGBA, 8),
+		/// 16 bit signed normalized RGBA.
+		RGBA16SNORM => (Some(Encodings::SignedNormalized), Bits16, RGBA, 8),
+		/// 16 bit sRGB RGBA.
+		RGBA16sRGB => (Some(Encodings::sRGB), Bits16, RGBA, 8),
+
+		/// Packed unsigned floating point RGB with 11 bit R and G and 10 bit B (R11G11B10F).
+		RGBu11u11u10 => (Some(Encodings::FloatingPoint), Bits11_11_10, RGB, 4),
+		/// 8 bit unsigned per component normalized BGRA.
+		BGRAu8 => (Some(Encodings::UnsignedNormalized), Bits8, BGRA, 4),
+		/// 8 bit sRGB RGBA.
+		BGRAsRGB => (Some(Encodings::sRGB), Bits8, BGRA, 4),
+		/// 16 bit unsigned normalized depth.
+		Depth16 => (Some(Encodings::UnsignedNormalized), Bits16, Depth, 2),
+		/// 32 bit float depth.
+		Depth32 => (Some(Encodings::FloatingPoint), Bits32, Depth, 4),
+		/// 32 bit unsigned integer.
+		U32 => (None, Bits32, Packed, 4),
+		/// 16 bit unsigned integer, such as a texel of bit flags a shader reads unfiltered.
+		U16 => (None, Bits16, Packed, 2),
+		/// 8 bit unsigned integer.
+		U8 => (None, Bits8, Packed, 1),
+		/// BC5 block compressed format (unsigned normalized).
+		BC5 => (None, Compressed, BC, 1),
+		/// BC5 block compressed format (signed normalized) for normal maps.
+		BC5SNORM => (Some(Encodings::SignedNormalized), Compressed, BC, 1),
+		/// BC7 block compressed format.
+		BC7 => (None, Compressed, BC, 1),
+		/// BC7 block compressed sRGB format.
+		BC7SRGB => (Some(Encodings::sRGB), Compressed, BC, 1),
+	}
 }
 
 impl Formats {
-	/// Every format, for backends that prepare per-format state when a device is created, such as the DX12 format
-	/// support table. Add a new variant here too.
-	pub const ALL: [Self; 48] = [
-		Self::R8F,
-		Self::R8UNORM,
-		Self::R8SNORM,
-		Self::R8sRGB,
-		Self::R16F,
-		Self::R16UNORM,
-		Self::R16SNORM,
-		Self::R16sRGB,
-		Self::R32F,
-		Self::R32UNORM,
-		Self::R32SNORM,
-		Self::R32sRGB,
-		Self::RG8F,
-		Self::RG8UNORM,
-		Self::RG8SNORM,
-		Self::RG8sRGB,
-		Self::RG16F,
-		Self::RG16UNORM,
-		Self::RG16SNORM,
-		Self::RG16sRGB,
-		Self::RGB8F,
-		Self::RGB8UNORM,
-		Self::RGB8SNORM,
-		Self::RGB8sRGB,
-		Self::RGB16F,
-		Self::RGB16UNORM,
-		Self::RGB16SNORM,
-		Self::RGB16sRGB,
-		Self::RGBA8F,
-		Self::RGBA8UNORM,
-		Self::RGBA8SNORM,
-		Self::RGBA8sRGB,
-		Self::RGBA16F,
-		Self::RGBA16UNORM,
-		Self::RGBA16SNORM,
-		Self::RGBA16sRGB,
-		Self::RGBu11u11u10,
-		Self::BGRAu8,
-		Self::BGRAsRGB,
-		Self::Depth16,
-		Self::Depth32,
-		Self::U32,
-		Self::U16,
-		Self::U8,
-		Self::BC5,
-		Self::BC5SNORM,
-		Self::BC7,
-		Self::BC7SRGB,
-	];
-
 	/// Returns whether this format can be used as a depth attachment.
 	pub const fn is_depth(self) -> bool {
 		matches!(self, Self::Depth16 | Self::Depth32)
@@ -371,165 +367,17 @@ impl Formats {
 
 	/// Returns the encoding of the format.
 	pub fn encoding(&self) -> Option<Encodings> {
-		match self {
-			Formats::R8F
-			| Formats::R16F
-			| Formats::R32F
-			| Formats::RG8F
-			| Formats::RG16F
-			| Formats::RGB8F
-			| Formats::RGB16F
-			| Formats::RGBA8F
-			| Formats::RGBA16F
-			| Formats::RGBu11u11u10
-			| Formats::Depth32 => Some(Encodings::FloatingPoint),
-
-			Formats::R8UNORM
-			| Formats::R16UNORM
-			| Formats::R32UNORM
-			| Formats::RG8UNORM
-			| Formats::RG16UNORM
-			| Formats::RGB8UNORM
-			| Formats::RGB16UNORM
-			| Formats::RGBA8UNORM
-			| Formats::RGBA16UNORM
-			| Formats::BGRAu8 => Some(Encodings::UnsignedNormalized),
-
-			Formats::Depth16 => Some(Encodings::UnsignedNormalized),
-
-			Formats::R8SNORM
-			| Formats::R16SNORM
-			| Formats::R32SNORM
-			| Formats::RG8SNORM
-			| Formats::RG16SNORM
-			| Formats::RGB8SNORM
-			| Formats::RGB16SNORM
-			| Formats::RGBA8SNORM
-			| Formats::RGBA16SNORM => Some(Encodings::SignedNormalized),
-
-			Formats::R8sRGB
-			| Formats::R16sRGB
-			| Formats::R32sRGB
-			| Formats::RG8sRGB
-			| Formats::RG16sRGB
-			| Formats::RGB8sRGB
-			| Formats::RGB16sRGB
-			| Formats::RGBA8sRGB
-			| Formats::RGBA16sRGB
-			| Formats::BGRAsRGB => Some(Encodings::sRGB),
-
-			Formats::BC7SRGB => Some(Encodings::sRGB),
-
-			Formats::BC5SNORM => Some(Encodings::SignedNormalized),
-
-			Formats::U32 | Formats::U16 | Formats::U8 | Formats::BC5 | Formats::BC7 => None,
-		}
+		self.info().encoding
 	}
 
 	/// Returns the channel bit size of the format.
 	pub fn channel_bit_size(&self) -> ChannelBitSize {
-		match self {
-			Formats::R8F
-			| Formats::R8UNORM
-			| Formats::R8SNORM
-			| Formats::R8sRGB
-			| Formats::RG8F
-			| Formats::RG8UNORM
-			| Formats::RG8SNORM
-			| Formats::RG8sRGB
-			| Formats::RGB8F
-			| Formats::RGB8UNORM
-			| Formats::RGB8SNORM
-			| Formats::RGB8sRGB
-			| Formats::RGBA8F
-			| Formats::RGBA8UNORM
-			| Formats::RGBA8SNORM
-			| Formats::RGBA8sRGB
-			| Formats::BGRAu8
-			| Formats::BGRAsRGB
-			| Formats::U8 => ChannelBitSize::Bits8,
-
-			Formats::R16F
-			| Formats::R16UNORM
-			| Formats::R16SNORM
-			| Formats::R16sRGB
-			| Formats::RG16F
-			| Formats::RG16UNORM
-			| Formats::RG16SNORM
-			| Formats::RG16sRGB
-			| Formats::RGB16F
-			| Formats::RGB16UNORM
-			| Formats::RGB16SNORM
-			| Formats::RGB16sRGB
-			| Formats::RGBA16F
-			| Formats::RGBA16UNORM
-			| Formats::RGBA16SNORM
-			| Formats::RGBA16sRGB
-			| Formats::Depth16
-			| Formats::U16 => ChannelBitSize::Bits16,
-
-			Formats::R32F | Formats::R32UNORM | Formats::R32SNORM | Formats::R32sRGB | Formats::Depth32 | Formats::U32 => {
-				ChannelBitSize::Bits32
-			}
-
-			Formats::RGBu11u11u10 => ChannelBitSize::Bits11_11_10,
-
-			Formats::BC5 | Formats::BC5SNORM | Formats::BC7 | Formats::BC7SRGB => ChannelBitSize::Compressed,
-		}
+		self.info().bits
 	}
 
 	/// Returns the channel layout of the format.
 	pub fn channel_layout(&self) -> ChannelLayout {
-		match self {
-			Formats::R8F
-			| Formats::R8UNORM
-			| Formats::R8SNORM
-			| Formats::R8sRGB
-			| Formats::R16F
-			| Formats::R16UNORM
-			| Formats::R16SNORM
-			| Formats::R16sRGB
-			| Formats::R32F
-			| Formats::R32UNORM
-			| Formats::R32SNORM
-			| Formats::R32sRGB => ChannelLayout::R,
-
-			Formats::RG8F
-			| Formats::RG8UNORM
-			| Formats::RG8SNORM
-			| Formats::RG8sRGB
-			| Formats::RG16F
-			| Formats::RG16UNORM
-			| Formats::RG16SNORM
-			| Formats::RG16sRGB => ChannelLayout::RG,
-
-			Formats::RGB8F
-			| Formats::RGB8UNORM
-			| Formats::RGB8SNORM
-			| Formats::RGB8sRGB
-			| Formats::RGB16F
-			| Formats::RGB16UNORM
-			| Formats::RGB16SNORM
-			| Formats::RGB16sRGB
-			| Formats::RGBu11u11u10 => ChannelLayout::RGB,
-
-			Formats::RGBA8F
-			| Formats::RGBA8UNORM
-			| Formats::RGBA8SNORM
-			| Formats::RGBA8sRGB
-			| Formats::RGBA16F
-			| Formats::RGBA16UNORM
-			| Formats::RGBA16SNORM
-			| Formats::RGBA16sRGB => ChannelLayout::RGBA,
-
-			Formats::BGRAu8 | Formats::BGRAsRGB => ChannelLayout::BGRA,
-
-			Formats::Depth16 | Formats::Depth32 => ChannelLayout::Depth,
-
-			Formats::U32 | Formats::U16 | Formats::U8 => ChannelLayout::Packed,
-
-			Formats::BC5 | Formats::BC5SNORM | Formats::BC7 | Formats::BC7SRGB => ChannelLayout::BC,
-		}
+		self.info().layout
 	}
 }
 
@@ -539,26 +387,7 @@ pub trait Size {
 
 impl Size for Formats {
 	fn size(&self) -> usize {
-		match self {
-			Formats::R8F | Formats::R8UNORM | Formats::R8SNORM | Formats::R8sRGB => 1,
-			Formats::R16F | Formats::R16UNORM | Formats::R16SNORM | Formats::R16sRGB => 2,
-			Formats::R32F | Formats::R32UNORM | Formats::R32SNORM | Formats::R32sRGB => 4,
-			Formats::RG8F | Formats::RG8UNORM | Formats::RG8SNORM | Formats::RG8sRGB => 2,
-			Formats::RG16F | Formats::RG16UNORM | Formats::RG16SNORM | Formats::RG16sRGB => 4,
-			Formats::RGB8F | Formats::RGB8UNORM | Formats::RGB8SNORM | Formats::RGB8sRGB => 3,
-			Formats::RGB16F | Formats::RGB16UNORM | Formats::RGB16SNORM | Formats::RGB16sRGB => 6,
-			Formats::RGBA8F | Formats::RGBA8UNORM | Formats::RGBA8SNORM | Formats::RGBA8sRGB => 4,
-			Formats::RGBA16F | Formats::RGBA16UNORM | Formats::RGBA16SNORM | Formats::RGBA16sRGB => 8,
-			Formats::RGBu11u11u10 => 4,
-			Formats::BGRAu8 | Formats::BGRAsRGB => 4,
-			Formats::Depth16 => 2,
-			Formats::Depth32 => 4,
-			Formats::U32 => 4,
-			Formats::U16 => 2,
-			Formats::U8 => 1,
-			Formats::BC5 | Formats::BC5SNORM => 1,
-			Formats::BC7 | Formats::BC7SRGB => 1,
-		}
+		self.info().size
 	}
 }
 

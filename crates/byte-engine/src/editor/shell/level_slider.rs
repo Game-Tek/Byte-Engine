@@ -9,7 +9,6 @@
 use super::{Shell, open_room};
 use crate::editor::kit;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::Context;
 use crate::utils::r#async::select;
 
 /// The slider's gap from the window's top.

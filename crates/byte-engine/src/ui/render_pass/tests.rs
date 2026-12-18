@@ -5,9 +5,9 @@ use utils::{Extent, RGBA};
 
 use super::Rotation;
 use super::{
-	CURVE_QUADRATIC_TOLERANCE_PIXELS, DrawClip, DrawClipMask, MAX_CURVE_PIECES, MAX_UI_PRIMITIVES, SECTOR_FULL_TURN,
-	SHAPE_STROKED, Sector, TRAPEZOID_VERTICAL, Trapezoid, UI_ATLAS_TEXTURE_SLOT, UI_BLUR_GAUSSIAN_PAIR_COUNT,
-	UI_BLUR_GAUSSIAN_SUPPORT, UI_BLUR_HALF_DOWNSCALE, UI_CURVE_CAP_END, UI_CURVE_CAP_START, UI_KIND_ATLAS_GLYPH, UI_KIND_BLUR,
+	CURVE_QUADRATIC_TOLERANCE_PIXELS, ContainerShape, DrawClip, DrawClipMask, MAX_CURVE_PIECES, MAX_UI_PRIMITIVES,
+	SECTOR_FULL_TURN, SHAPE_STROKED, Sector, TRAPEZOID_VERTICAL, Trapezoid, UI_BLUR_GAUSSIAN_PAIR_COUNT,
+	UI_BLUR_GAUSSIAN_SUPPORT, UI_BLUR_HALF_DOWNSCALE, UI_CURVE_CAP_END, UI_CURVE_CAP_START, UI_KIND_BLUR,
 	UI_KIND_CURVE, UI_KIND_IMAGE, UI_KIND_INSET_SHADOW, UI_KIND_RECT, UI_KIND_SAMPLED_SHADOW, UI_KIND_SECTOR, UI_KIND_SHADOW,
 	UI_KIND_TRAPEZOID, UI_SLUG_BAND_CAPACITY, UI_SLUG_CURVE_CAPACITY, UiBlurDrawElement, UiBlurFilterPush,
 	UiBlurHalfPathRegions, UiBlurKernel, UiBlurPathRegions, UiClipMaskEntry, UiCurveDrawElement, UiDrawElement, UiDrawList,
@@ -27,7 +27,7 @@ use crate::ui::{
 	components::curve::{CurvePoint, CurveSegment},
 	flow::Size,
 	font::TextSystem,
-	layout::engine::{Context, ElementContext, Engine},
+	layout::engine::Engine,
 	style::{ConcreteLayer, ConcreteStyle, EdgeFeather, LayerKind},
 };
 
@@ -377,8 +377,7 @@ fn blur_draw_element(position: [f32; 2], size: [f32; 2], radius: f32) -> UiBlurD
 		color: [1.0; 4],
 		corner_radii: [0.0; 4],
 		corner_exponent: 2.0,
-		sector: None,
-		trapezoid: None,
+		shape: None,
 		fade: EdgeFeather::none(),
 		radius,
 		path: None,

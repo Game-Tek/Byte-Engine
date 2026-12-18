@@ -1,7 +1,7 @@
 //! A camera-controlled canvas beside stationary labels and images.
 
 use super::super::*;
-use crate::ui::{ConcreteLayer, ConcreteStyle, Context, ElementContext, Engine, Size, Transform};
+use crate::ui::{ConcreteLayer, ConcreteStyle, Engine, Size, Transform};
 
 /// Builds a graph-like workload with an explicit content-transform boundary.
 pub(super) fn graph_engine(count: usize) -> Engine<(f32, f32)> {
@@ -70,8 +70,6 @@ pub(super) fn graph_engine(count: usize) -> Engine<(f32, f32)> {
 fn camera_primitives_match_fresh_preparation() {
 	let mut engine = graph_engine(64);
 	let mut caches = UiGeometryCaches::default();
-	let mut text = TextSystem::new();
-	let mut atlas = UiGlyphAtlas::new(64);
 	let mut data = UiDrawList::default();
 	let mut arena = bumpalo::Bump::new();
 	for (pan, scale, extent) in [
@@ -115,12 +113,6 @@ fn camera_primitives_match_fresh_preparation() {
 		assert_eq!(actual.images, expected.images);
 		assert_eq!(actual.truncated, expected.truncated);
 		assert_eq!(masks.entries(), fresh_masks.entries());
-		// Preserve the atlas packing while clearing only the prepared-run cache.
-		let actual = atlas.build_text_geometry(&data, extent, &mut text, &mut masks, &arena, None);
-		atlas.clear_prepared_runs();
-		let expected = atlas.build_text_geometry(&data, extent, &mut text, &mut masks, &arena, None);
-		assert_eq!(actual.primitives, expected.primitives);
-		assert_eq!(actual.labels, expected.labels);
 	}
 }
 
@@ -158,15 +150,15 @@ fn graph_camera_prepare(bencher: divan::Bencher, zoom: bool) {
 	let mut caches = UiGeometryCaches::default();
 	let mut masks = UiMaskTable::default();
 	let mut text = TextSystem::new();
-	let mut atlas = UiGlyphAtlas::new(UI_GLYPH_ATLAS_INITIAL_SIZE);
+	let mut glyphs = UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY);
 	let mut primitives = Vec::new();
 	let mut frame = 0;
 	let extent = Extent::rectangle(1920, 1080);
-	// Warm both glyph sizes and all retained buffers outside the measurement.
+	// Warm glyph outlines and all retained buffers outside the measurement.
 	for _ in 0..4 {
 		update_from_render(&frames[frame % 2], &mut data);
 		masks.clear();
-		let glyphs = atlas.build_text_geometry(&data, extent, &mut text, &mut masks, &arena, None);
+		let text_geometry = build_ui_slug_geometry(&data, extent, &mut text, &mut glyphs, &mut masks, &arena, None);
 		primitives = build_ui_primitives(
 			&data,
 			extent,
@@ -175,7 +167,7 @@ fn graph_camera_prepare(bencher: divan::Bencher, zoom: bool) {
 			Some(&mut caches),
 			&mut masks,
 			&mut UiPaintTable::default(),
-			Some(&glyphs),
+			Some(&text_geometry),
 			None,
 			None,
 		)
@@ -186,7 +178,7 @@ fn graph_camera_prepare(bencher: divan::Bencher, zoom: bool) {
 		arena.reset();
 		update_from_render(&frames[frame % 2], &mut data);
 		masks.clear();
-		let glyphs = atlas.build_text_geometry(&data, extent, &mut text, &mut masks, &arena, None);
+		let text_geometry = build_ui_slug_geometry(&data, extent, &mut text, &mut glyphs, &mut masks, &arena, None);
 		// Retain the primitive storage across frames like the render pass does.
 		let output = divan::black_box(build_ui_primitives(
 			&data,
@@ -196,7 +188,7 @@ fn graph_camera_prepare(bencher: divan::Bencher, zoom: bool) {
 			Some(&mut caches),
 			&mut masks,
 			&mut UiPaintTable::default(),
-			Some(&glyphs),
+			Some(&text_geometry),
 			None,
 			None,
 		));

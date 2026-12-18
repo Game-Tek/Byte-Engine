@@ -20,7 +20,7 @@ use super::{
 };
 use crate::ui::{
 	components::{
-		container::{Container, Sector, Trapezoid},
+		container::{Container, ContainerShape},
 		curve::CurveSegment,
 	},
 	font::TextSystem,
@@ -161,8 +161,7 @@ pub(crate) struct RenderElement {
 	/// fits them to the box.
 	pub(crate) corner_radii: [f32; 4],
 	pub(crate) corner_exponent: f32,
-	pub(crate) sector: Option<Sector>,
-	pub(crate) trapezoid: Option<Trapezoid>,
+	pub(crate) shape: Option<ContainerShape>,
 }
 
 #[derive(Clone)]

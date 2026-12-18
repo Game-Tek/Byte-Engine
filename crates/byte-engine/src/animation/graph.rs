@@ -1541,7 +1541,6 @@ use resource_management::{
 		geometry::skeleton::{LocalTransform, Skeleton},
 	},
 };
-pub use runtime::benchmarks;
 pub use runtime::{
 	AnimationGraphPlayer, AnimationGraphPlayerError, AnimationGraphPose, AnimationLoadWorker, AnimationPool,
 	AnimationPoolEvent, AnimationPoolRequest, RootMotionRotation, RootMotionSettings, RootMotionTranslation,

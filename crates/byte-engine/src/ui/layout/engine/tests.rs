@@ -4,7 +4,7 @@ use super::*;
 use crate::{
 	simulation::time::MediaTime,
 	ui::{
-		Anchor, ContainerContext, Context, Depth, ElementContext, Geometry, Position, Sizing,
+		Anchor, Depth, Geometry, Position, Sizing,
 		components::curve::CurveSegment,
 		flow::{self, Location3},
 		primitive::TextEdit,

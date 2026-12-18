@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::ui::components::container::{Sector, Trapezoid, fitted_radii};
+use crate::ui::components::container::{ContainerShape, fitted_radii};
 use crate::ui::components::image::ImageSource;
 
 /// The UI layer keeps premultiplied coverage in alpha for compositing over the scene.
@@ -27,9 +27,8 @@ pub(super) const UI_LAYER_COMPOSITE_LAYER: &str = "::byte_engine::rendering::ui:
 pub(super) const UI_LAYER_OVER_LAYER: &str = "::byte_engine::rendering::ui::layouts::composite::LayerOver";
 /// The layer that declares the descriptor set of one backdrop blur stage, in `ui/layouts/backdrop_blur.besl`.
 pub(super) const UI_BLUR_LAYER: &str = "::byte_engine::rendering::ui::layouts::backdrop_blur::BackdropBlur";
-/// Elements of the ubershader's texture array. The first is the glyph atlas and the rest hold images.
+/// Elements of the ubershader's texture array. Slot 0 is reserved; images occupy the rest.
 pub(super) const UI_TEXTURE_SLOTS: u32 = 32;
-pub(super) const UI_ATLAS_TEXTURE_SLOT: u32 = 0;
 pub(super) const UI_FIRST_IMAGE_TEXTURE_SLOT: u32 = 1;
 pub(super) const UI_BLUR_HALF_DOWNSCALE: u32 = 2;
 /// The most integer taps a Gaussian reaches on each side of its center, which the strongest blur needs.
@@ -126,8 +125,7 @@ pub(super) struct UiDrawElement {
 	/// The corner radii in layout units, top left, top right, bottom right, bottom left, before they're fitted to the box.
 	pub(super) corner_radii: [f32; 4],
 	pub(super) corner_exponent: f32,
-	pub(super) sector: Option<Sector>,
-	pub(super) trapezoid: Option<Trapezoid>,
+	pub(super) shape: Option<ContainerShape>,
 	pub(super) layer_kind: LayerKind,
 	/// A stroke's widths in layout units, top, right, bottom, left; all 0 for a fill or a shadow.
 	pub(super) stroke_widths: [f32; 4],
@@ -142,8 +140,7 @@ pub(super) struct UiBlurDrawElement {
 	/// The corner radii in layout units, as [`UiDrawElement::corner_radii`].
 	pub(super) corner_radii: [f32; 4],
 	pub(super) corner_exponent: f32,
-	pub(super) sector: Option<Sector>,
-	pub(super) trapezoid: Option<Trapezoid>,
+	pub(super) shape: Option<ContainerShape>,
 	/// The backdrop layer's own feather, which fades the blur inward from the element's edges. Paths and shadows have none.
 	pub(super) fade: EdgeFeather,
 	pub(super) radius: f32,
@@ -597,7 +594,6 @@ pub(super) const UI_KIND_BLUR: u32 = 1;
 pub(super) const UI_KIND_CURVE: u32 = 2;
 pub(super) const UI_KIND_IMAGE: u32 = 3;
 pub(super) const UI_KIND_SLUG_GLYPH: u32 = 4;
-pub(super) const UI_KIND_ATLAS_GLYPH: u32 = 5;
 pub(super) const UI_KIND_SECTOR: u32 = 6;
 pub(super) const UI_KIND_SECTOR_BLUR: u32 = 7;
 pub(super) const UI_KIND_PATH: u32 = 8;
@@ -677,7 +673,6 @@ const _: () = assert!(MAX_CURVE_PIECES <= 255);
 /// | Curve piece | control points 0 and 1 | control points 2 and 3 | [`curve_bits`] | half width | |
 /// | Image | clipped quad | texture rectangle | texture slot | | |
 /// | Slug glyph, path, path blur | clipped quad | origin x, origin y, pixels per outline unit on x and y | band data location | | |
-/// | Atlas glyph | clipped quad | texture rectangle | | | |
 ///
 /// `header` holds the kind, the index into the frame's [`UiMaskTable`], and the index into its [`UiPaintTable`]. A bare
 /// `UI_KIND_*` value is the header of a record with no mask and a flat paint; set the rest with [`Self::set_mask`] and

@@ -42,80 +42,66 @@ impl PacketHeader {
 	}
 }
 
-#[repr(C)]
-#[derive(PartialEq, Eq, Debug)]
-/// The `ConnectionRequestPacket` struct starts client connection negotiation.
-pub struct ConnectionRequestPacket {
-	client_salt: u64,
-}
-
-impl ConnectionRequestPacket {
-	pub fn new(client_salt: u64) -> Self {
-		Self { client_salt }
-	}
-
-	pub fn get_client_salt(&self) -> u64 {
-		self.client_salt
-	}
-}
-
-impl From<ConnectionRequestPacket> for Packets {
-	fn from(val: ConnectionRequestPacket) -> Self {
-		Packets::ConnectionRequest(val)
-	}
-}
-
-#[repr(C)]
-#[derive(PartialEq, Eq, Debug)]
-/// The `ChallengePacket` struct lets a server validate a connection request.
-pub struct ChallengePacket {
-	client_salt: u64,
-	server_salt: u64,
-}
-
-impl ChallengePacket {
-	pub fn new(client_salt: u64, server_salt: u64) -> Self {
-		Self {
-			client_salt,
-			server_salt,
+macro_rules! define_packet {
+	(
+		$(#[$meta:meta])*
+		$name:ident => $variant:ident {
+			$($field:ident: $ty:ty => $(&$ref_getter:ident)? $($val_getter:ident)?),* $(,)?
 		}
-	}
+	) => {
+		#[repr(C)]
+		#[derive(PartialEq, Eq, Debug)]
+		$(#[$meta])*
+		pub struct $name {
+			$($field: $ty,)*
+		}
 
-	pub fn get_client_salt(&self) -> u64 {
-		self.client_salt
-	}
+		impl $name {
+			pub fn new($($field: $ty),*) -> Self {
+				Self { $($field),* }
+			}
 
-	pub fn get_server_salt(&self) -> u64 {
-		self.server_salt
+			$(
+				$(
+					pub fn $ref_getter(&self) -> &$ty {
+						&self.$field
+					}
+				)?
+				$(
+					pub fn $val_getter(&self) -> $ty {
+						self.$field
+					}
+				)?
+			)*
+		}
+
+		impl From<$name> for Packets {
+			fn from(val: $name) -> Self {
+				Packets::$variant(val)
+			}
+		}
+	};
+}
+
+define_packet! {
+	/// The `ConnectionRequestPacket` struct starts client connection negotiation.
+	ConnectionRequestPacket => ConnectionRequest {
+		client_salt: u64 => get_client_salt,
 	}
 }
 
-impl From<ChallengePacket> for Packets {
-	fn from(val: ChallengePacket) -> Self {
-		Packets::Challenge(val)
+define_packet! {
+	/// The `ChallengePacket` struct lets a server validate a connection request.
+	ChallengePacket => Challenge {
+		client_salt: u64 => get_client_salt,
+		server_salt: u64 => get_server_salt,
 	}
 }
 
-#[repr(C)]
-#[derive(PartialEq, Eq, Debug)]
-/// The `ChallengeResponsePacket` struct lets a client answer a server challenge.
-pub struct ChallengeResponsePacket {
-	connection_id: u64,
-}
-
-impl ChallengeResponsePacket {
-	pub fn new(connection_id: u64) -> Self {
-		Self { connection_id }
-	}
-
-	pub fn get_connection_id(&self) -> u64 {
-		self.connection_id
-	}
-}
-
-impl From<ChallengeResponsePacket> for Packets {
-	fn from(val: ChallengeResponsePacket) -> Self {
-		Packets::ChallengeResponse(val)
+define_packet! {
+	/// The `ChallengeResponsePacket` struct lets a client answer a server challenge.
+	ChallengeResponsePacket => ChallengeResponse {
+		connection_id: u64 => get_connection_id,
 	}
 }
 
@@ -239,144 +225,46 @@ impl Acknowledgement {
 	}
 }
 
-#[repr(C)]
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
-/// The `DataPacket` struct carries an unreliable payload, which the session sends once and the peer delivers as it
-/// arrives.
-pub struct DataPacket {
-	connection_id: u64,
-	acknowledgement: Acknowledgement,
-	data: Payload,
-}
-
-impl DataPacket {
-	pub fn new(connection_id: u64, acknowledgement: Acknowledgement, data: Payload) -> Self {
-		Self {
-			connection_id,
-			acknowledgement,
-			data,
-		}
-	}
-
-	pub fn get_connection_id(&self) -> u64 {
-		self.connection_id
-	}
-
-	pub fn get_acknowledgement(&self) -> Acknowledgement {
-		self.acknowledgement
-	}
-
-	pub fn get_data(&self) -> &Payload {
-		&self.data
+define_packet! {
+	#[derive(Clone, Copy)]
+	/// The `DataPacket` struct carries an unreliable payload, which the session sends once and the peer delivers as it
+	/// arrives.
+	DataPacket => Data {
+		connection_id: u64 => get_connection_id,
+		acknowledgement: Acknowledgement => get_acknowledgement,
+		data: Payload => &get_data,
 	}
 }
 
-impl From<DataPacket> for Packets {
-	fn from(val: DataPacket) -> Self {
-		Packets::Data(val)
+define_packet! {
+	#[derive(Clone, Copy)]
+	/// The `MessagePacket` struct carries a reliable payload, which the session resends until the peer acknowledges it.
+	///
+	/// Only messages take sequence numbers, so the receiver knows that a gap is a message still to come and delivers
+	/// messages in sequence order.
+	MessagePacket => Message {
+		connection_id: u64 => get_connection_id,
+		sequence: u16 => get_sequence,
+		acknowledgement: Acknowledgement => get_acknowledgement,
+		data: Payload => &get_data,
 	}
 }
 
-#[repr(C)]
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
-/// The `MessagePacket` struct carries a reliable payload, which the session resends until the peer acknowledges it.
-///
-/// Only messages take sequence numbers, so the receiver knows that a gap is a message still to come and delivers
-/// messages in sequence order.
-pub struct MessagePacket {
-	connection_id: u64,
-	sequence: u16,
-	acknowledgement: Acknowledgement,
-	data: Payload,
-}
-
-impl MessagePacket {
-	pub fn new(connection_id: u64, sequence: u16, acknowledgement: Acknowledgement, data: Payload) -> Self {
-		Self {
-			connection_id,
-			sequence,
-			acknowledgement,
-			data,
-		}
-	}
-
-	pub fn get_connection_id(&self) -> u64 {
-		self.connection_id
-	}
-
-	pub fn get_sequence(&self) -> u16 {
-		self.sequence
-	}
-
-	pub fn get_acknowledgement(&self) -> Acknowledgement {
-		self.acknowledgement
-	}
-
-	pub fn get_data(&self) -> &Payload {
-		&self.data
+define_packet! {
+	/// The `DisconnectPacket` struct asks an endpoint to end a connection.
+	DisconnectPacket => Disconnect {
+		connection_id: u64 => get_connection_id,
 	}
 }
 
-impl From<MessagePacket> for Packets {
-	fn from(val: MessagePacket) -> Self {
-		Packets::Message(val)
-	}
-}
-
-#[repr(C)]
-#[derive(PartialEq, Eq, Debug)]
-/// The `DisconnectPacket` struct asks an endpoint to end a connection.
-pub struct DisconnectPacket {
-	connection_id: u64,
-}
-
-impl DisconnectPacket {
-	pub fn new(connection_id: u64) -> Self {
-		Self { connection_id }
-	}
-
-	pub fn get_connection_id(&self) -> u64 {
-		self.connection_id
-	}
-}
-
-impl From<DisconnectPacket> for Packets {
-	fn from(val: DisconnectPacket) -> Self {
-		Packets::Disconnect(val)
-	}
-}
-
-#[repr(C)]
-#[derive(PartialEq, Eq, Debug)]
-/// The `KeepAlivePacket` struct keeps a quiet connection from timing out.
-///
-/// A connected session sends one when it has sent nothing else for [`crate::KEEPALIVE_INTERVAL`], or when it owes
-/// its peer an acknowledgement. It carries no application data, so applications never see it.
-pub struct KeepAlivePacket {
-	connection_id: u64,
-	acknowledgement: Acknowledgement,
-}
-
-impl KeepAlivePacket {
-	pub fn new(connection_id: u64, acknowledgement: Acknowledgement) -> Self {
-		Self {
-			connection_id,
-			acknowledgement,
-		}
-	}
-
-	pub fn get_connection_id(&self) -> u64 {
-		self.connection_id
-	}
-
-	pub fn get_acknowledgement(&self) -> Acknowledgement {
-		self.acknowledgement
-	}
-}
-
-impl From<KeepAlivePacket> for Packets {
-	fn from(val: KeepAlivePacket) -> Self {
-		Packets::KeepAlive(val)
+define_packet! {
+	/// The `KeepAlivePacket` struct keeps a quiet connection from timing out.
+	///
+	/// A connected session sends one when it has sent nothing else for [`crate::KEEPALIVE_INTERVAL`], or when it owes
+	/// its peer an acknowledgement. It carries no application data, so applications never see it.
+	KeepAlivePacket => KeepAlive {
+		connection_id: u64 => get_connection_id,
+		acknowledgement: Acknowledgement => get_acknowledgement,
 	}
 }
 
@@ -408,9 +296,7 @@ impl Packets {
 			Packets::ConnectionRequest(_) | Packets::Challenge(_) | Packets::ChallengeResponse(_) => None,
 		}
 	}
-}
 
-impl Packets {
 	/// Returns the type the packet's header names on the wire.
 	pub fn packet_type(&self) -> PacketType {
 		match self {

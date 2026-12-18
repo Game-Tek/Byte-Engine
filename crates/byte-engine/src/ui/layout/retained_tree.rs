@@ -215,7 +215,7 @@ fn clip_inputs(
 		matches!(container.depth, super::Depth::Absolute(_)),
 		container.corner_radii,
 		container.corner_exponent,
-		container.shape(),
+		container.shape,
 		crate::ui::style::first_layer_feather(element.style.layers()),
 	))
 }

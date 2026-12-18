@@ -25,7 +25,7 @@ use super::super::device_buffer;
 use super::super::min_depth_pyramid::MinDepthPyramidPass;
 use super::super::{ComputeStage, IndirectDiffuseTargets, Pipelines};
 use super::ray_hits::{RayHits, RayStages, RayTracing, ShadeStage};
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::{Read, Setting};
 use crate::rendering::debug::debug_views::DEBUG_VIEW_TARGETS_BINDING;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::PROBE_GI_PIPELINES;
@@ -559,53 +559,50 @@ impl ProbeGiSettings {
 	/// Whether probe GI is built in, the ray budget, and the spacing are decided once, at startup. Their startup values,
 	/// which every port receives, are accepted as they are; any other value is not set.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "enabled",
-			accepts: Accepts::Bool,
-			value: |settings| Read::Bool(settings.built_in),
-			apply: |settings, read| {
+		Setting::bool(
+			"enabled",
+			|s| Read::Bool(s.built_in),
+			|s, r| {
 				super::super::keep_built_in(
-					read,
-					settings.built_in,
+					r,
+					s.built_in,
 					["Probe GI", "probe GI"],
 					"render.gi.technique",
 					"render.probe-gi.enabled",
 				)
-				.map(|()| settings)
+				.map(|()| s)
 			},
-		},
-		Setting {
-			name: "ray-budget",
-			accepts: Accepts::Whole {
-				min: 0,
-				max: u32::MAX,
-				step: 1,
-			},
-			value: |settings| Read::Whole(settings.ray_budget),
-			apply: |settings, read| {
-				if read == Read::Whole(settings.ray_budget) {
-					return Ok(settings);
+		),
+		Setting::whole(
+			"ray-budget",
+			0,
+			u32::MAX,
+			1,
+			|s| Read::Whole(s.ray_budget),
+			|s, r| {
+				if r == Read::Whole(s.ray_budget) {
+					return Ok(s);
 				}
 				Err(format!(
 					"Probe ray budget was not changed from {}. The most likely cause is that it sizes the probe ray buffers once, when the renderer starts. Set `render.probe-gi.ray-budget` in `config.json` and restart the application.",
-					settings.ray_budget
+					s.ray_budget
 				))
 			},
-		},
-		Setting {
-			name: "spacing",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.spacing)),
-			apply: |settings, read| {
-				if matches!(read, Read::Number(spacing) if spacing as f32 == settings.spacing) {
-					return Ok(settings);
+		),
+		Setting::number(
+			"spacing",
+			0.0,
+			|s| Read::Number(f64::from(s.spacing)),
+			|s, r| {
+				if matches!(r, Read::Number(spacing) if spacing as f32 == s.spacing) {
+					return Ok(s);
 				}
 				Err(format!(
 					"Probe spacing was not changed from {} meters. The most likely cause is that it places the probe cascades once, when the renderer starts. Set `render.probe-gi.spacing` in `config.json` and restart the application.",
-					settings.spacing
+					s.spacing
 				))
 			},
-		},
+		),
 	];
 }
 

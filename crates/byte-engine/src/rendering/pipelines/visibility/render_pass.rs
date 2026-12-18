@@ -286,7 +286,8 @@ use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
 use super::materials::shader_generator::MESHLET_DRAW_PUSH_CONSTANT_SIZE;
 use super::scene::RenderInfo;
 use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::{Read, Setting};
+use crate::rendering::field_setting;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassFunction};
 use crate::rendering::{PipelineManagerClient, SetBinder, ShownDebugViews, Sink, View};
 
@@ -568,36 +569,28 @@ impl GiSettings {
 	/// The runtime settings, named inside the `render.gi.` port. A technique the project left out of its shaders is
 	/// not selected, and the log says so.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "enabled",
-			accepts: Accepts::Bool,
-			value: |settings| Read::Bool(settings.enabled),
-			apply: |settings, read| {
-				let enabled = read.bool();
-				Ok(Self { enabled, ..settings })
-			},
-		},
-		Setting {
-			name: "technique",
+		field_setting!("enabled", bool, enabled),
+		Setting::choice(
+			"technique",
 			// Listed in `IndirectDiffuseSource::ALL` order, which `apply` indexes.
-			accepts: Accepts::Choice(&["ssgi", "surfels", "probes", "baked"]),
-			value: |settings| {
+			&["ssgi", "surfels", "probes", "baked"],
+			|s| {
 				Read::Choice(
 					IndirectDiffuseSource::ALL
 						.iter()
-						.position(|technique| *technique == settings.technique)
+						.position(|technique| *technique == s.technique)
 						.unwrap_or(0),
 				)
 			},
-			apply: |settings, read| {
-				let technique = IndirectDiffuseSource::ALL[read.choice()];
+			|s, r| {
+				let technique = IndirectDiffuseSource::ALL[r.choice()];
 				let (name, feature) = technique.names();
-				if !technique.built_in(settings.features) {
+				if !technique.built_in(s.features) {
 					return Err(left_out_technique("GI", name, feature));
 				}
-				Ok(Self { technique, ..settings })
+				Ok(Self { technique, ..s })
 			},
-		},
+		),
 	];
 }
 

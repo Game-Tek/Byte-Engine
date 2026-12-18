@@ -29,28 +29,6 @@ impl GraphicsApplication {
 		factory
 	}
 
-	/// Installs a text overlay that prints the transform of the entity `handle` names in the top-left corner of every
-	/// window with a camera.
-	///
-	/// Register it after every pass it should cover, usually last, so grading and film grain leave the text unchanged. A
-	/// scene pipeline must come first, so the overlay has a `main` image to draw over. Like every pass, register it before
-	/// the first window is adopted, which may be in the tick that creates the window and the entity. The overlay shows
-	/// transforms published from the start of the tick it is registered in, and "no transform" until one arrives. It
-	/// shows the newest published transform, without blending between simulation steps. Use `render.pass.debug-overlay`
-	/// to turn it on or off at runtime.
-	///
-	/// Next, move the entity by sending a [`TransformationUpdate`] for `handle`.
-	pub fn setup_debug_overlay_render_pass(&mut self, handle: crate::core::handle::Handle) {
-		UiRenderPass::request_pipelines(&self.renderer.pipeline_manager_client());
-		// One listener for every sink, created now so the transform published with the entity isn't missed.
-		let source = crate::ui::debug_overlay::DebugOverlaySource::new(
-			handle,
-			self.world().channel::<TransformationUpdate>().listener(),
-		);
-		// The text belongs to the window, so render images leave it out.
-		self.renderer.add_render_pass(source, rendering::SinkScope::Windows);
-	}
-
 	/// Installs the simple scene pipeline and registers its asynchronous mesh-loading worker.
 	///
 	/// This setup is the smallest end-to-end implementation of
@@ -357,22 +335,6 @@ impl GraphicsApplication {
 		);
 	}
 
-	/// Installs the depth-of-field reference for every current and future render sink, bypassed.
-	///
-	/// While `render.pass.depth-of-field-reference=enabled`, each sink's view moves over its camera's aperture from frame
-	/// to frame, and the pass replaces `main` with the mean of those frames: the lens's exact blur for a still scene,
-	/// slow to converge, to compare [`GraphicsApplication::setup_depth_of_field_render_pass`] against. It starts over whenever the camera, its
-	/// lens, or the window's size changes, and past 1,024 frames it averages the latest 1,024 or so. Call it where
-	/// [`GraphicsApplication::setup_depth_of_field_render_pass`] goes, and bypass motion blur while it runs.
-	pub fn setup_depth_of_field_reference_render_pass(&mut self) {
-		self.renderer.add_render_pass(
-			rendering::render_passes::camera_effects::depth_of_field::DepthOfFieldReference,
-			rendering::SinkScope::All,
-		);
-		self.renderer
-			.set_render_pass_state("depth-of-field-reference", rendering::render_pass::RenderPassState::Bypassed);
-	}
-
 	/// Installs motion blur for every current and future render sink.
 	///
 	/// The pass smears `main` along each pixel's motion since the previous frame, for the fraction of the frame
@@ -608,7 +570,7 @@ impl GraphicsApplication {
 #[cfg(test)]
 mod ui_source_tests {
 	use super::*;
-	use crate::ui::{Context, ElementContext, Engine, Size};
+	use crate::ui::{Engine, Size};
 
 	/// Creates an engine whose root renders on every evaluation, so each test controls what it publishes.
 	fn rendering_engine() -> Engine {

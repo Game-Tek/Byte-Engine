@@ -640,7 +640,7 @@ impl<'f> ContainerRequest<'f> {
 	}
 }
 
-/// Writes a processed container mesh into resource storage and commits it.
+/// Finishes a processed container mesh and stores it whole, which lets storage compress its payload.
 ///
 /// `materials` holds the resolved material of each slot the mesh's primitives reference.
 pub(crate) async fn commit_mesh(
@@ -649,16 +649,12 @@ pub(crate) async fn commit_mesh(
 	mesh: crate::processing::processors::mesh::MeshProcessorSession,
 	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
 ) -> Result<(), handler::LoadErrors> {
-	let mut transaction = context.begin_resource(url, mesh.payload_size(materials)).await?;
-	let (mesh, stream_descriptions) = mesh
-		.finish_into_resource(materials, &mut transaction)
-		.await
-		.map_err(|_| handler::LoadErrors::FailedToStore)?;
+	let mesh = mesh.finish(materials);
 
 	context
-		.commit(
-			transaction,
-			crate::ProcessedAsset::new(url, mesh).with_streams(stream_descriptions),
+		.store_owned(
+			crate::ProcessedAsset::new(url, mesh.mesh).with_streams(mesh.stream_descriptions),
+			mesh.buffer,
 		)
 		.await
 		.map(drop)

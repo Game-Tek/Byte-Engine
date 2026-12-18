@@ -236,21 +236,15 @@ async fn bake_cluster(
 			.push_primitive(&ClusterPrimitive::new(primitive, placements))
 			.map_err(|error| format!("The most likely cause is geometry the mesh processor rejects: {error:?}."))?;
 	}
-	const UNSTORED: &str = "The most likely cause is that the resource store can't be written.";
-	let id = ResourceId::new(id);
-	let mut transaction = context
-		.begin_resource(id, session.payload_size(&mesh.materials))
-		.await
-		.map_err(|_| UNSTORED.to_string())?;
-	let (model, streams) = session
-		.finish_into_resource(&mesh.materials, &mut transaction)
-		.await
-		.map_err(|_| UNSTORED.to_string())?;
+	let cluster = session.finish(&mesh.materials);
 	context
-		.commit(transaction, ProcessedAsset::new(id, model).with_streams(streams))
+		.store_owned(
+			ProcessedAsset::new(ResourceId::new(id), cluster.mesh).with_streams(cluster.stream_descriptions),
+			cluster.buffer,
+		)
 		.await
 		.map(|_| ())
-		.map_err(|_| UNSTORED.to_string())
+		.map_err(|_| "The most likely cause is that the resource store can't be written.".to_string())
 }
 
 /// The `MergeGroup` struct is one mesh that a level places often enough to merge, and where.

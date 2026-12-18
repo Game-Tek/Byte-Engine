@@ -65,10 +65,10 @@ impl Clone for MeshProcessorSession {
 impl MeshProcessorSession {
 	/// Starts a short-lived processing session that borrows one source primitive at a time.
 	///
-	/// Call [`Self::push_primitive`] for each imported primitive, then call [`Self::finish_into`] to write the payload
-	/// directly, or [`Self::finish`] when the caller needs an owned payload. Each primitive names its material by its
-	/// slot in the list the finish call receives. `settings` sets how many coarser detail levels each primitive gets
-	/// and whether unskinned primitives get lightmap UVs, which the session adds to `vertex_layout` itself.
+	/// Call [`Self::push_primitive`] for each imported primitive, then call [`Self::finish`] for the payload to
+	/// store. Each primitive names its material by its slot in the list the finish call receives. `settings` sets how
+	/// many coarser detail levels each primitive gets and whether unskinned primitives get lightmap UVs, which the
+	/// session adds to `vertex_layout` itself.
 	///
 	/// The model handler guarantees what the session packs: a canonical `vertex_layout`, skins whose joints name nodes
 	/// of `skeleton`, and primitives whose skin and transform node match them.
@@ -709,20 +709,6 @@ impl MeshProcessorSession {
 		Ok(streams)
 	}
 
-	/// Returns the exact number of bytes that [`Self::finish_into`] will write with the same `materials`.
-	///
-	/// The materials decide which primitives keep their [preserved area](MeshLodSettings::preserve_area) positions.
-	pub fn payload_size(&self, materials: &[ReferenceModel<VariantModel>]) -> usize {
-		let preserves_area = self.primitives_preserving_area(materials);
-		let area_bytes: usize = self
-			.area_levels
-			.iter()
-			.filter(|level| preserves_area[level.primitive])
-			.map(|level| level.positions.len() * size_of::<[f32; 3]>())
-			.sum();
-		self.blocks.iter().map(|block| block.bytes.len()).sum::<usize>() + area_bytes
-	}
-
 	/// Returns whether each primitive preserves area: as the settings say, or, when they leave it to the material,
 	/// when its material in `slot_materials` is alpha-masked. Call it while primitives still hold material slots.
 	fn primitives_preserving_area(&self, slot_materials: &[ReferenceModel<VariantModel>]) -> Vec<bool> {
@@ -739,48 +725,17 @@ impl MeshProcessorSession {
 			.collect()
 	}
 
-	/// Finishes stream offsets and writes each completed stream directly to `writer`.
+	/// Finishes the mesh: its metadata, its stream descriptions, and the payload that holds every stream.
 	///
-	/// `materials` holds the material of each slot primitives referenced. `W` remains generic so stream writes do not
-	/// use dynamic dispatch. Reserve [`Self::payload_size`] bytes before calling this method.
-	pub fn finish_into<W: std::io::Write>(
-		self,
-		materials: &[ReferenceModel<VariantModel>],
-		writer: &mut W,
-	) -> std::io::Result<(MeshModel, Vec<StreamDescription>)> {
-		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials);
-		for block in blocks {
-			std::io::Write::write_all(writer, &block.bytes)?;
-		}
-		Ok((mesh, stream_descriptions))
-	}
-
-	/// Finishes stream offsets and asynchronously writes each completed stream into resource storage.
-	///
-	/// `materials` holds the material of each slot primitives referenced. Reserve [`Self::payload_size`] bytes before
-	/// calling this method. Use [`Self::finish_into`] for a synchronous non-resource sink.
-	pub async fn finish_into_resource(
-		self,
-		materials: &[ReferenceModel<VariantModel>],
-		writer: &mut crate::resource::ResourceTransaction<'_>,
-	) -> std::io::Result<(MeshModel, Vec<StreamDescription>)> {
-		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials);
-		for block in blocks {
-			let compio::buf::BufResult(result, _) = compio::io::AsyncWriteExt::write_all(&mut *writer, block.bytes).await;
-			result?;
-		}
-		Ok((mesh, stream_descriptions))
-	}
-
-	/// Finishes aggregate stream offsets and moves final metadata into the stored mesh resource.
-	///
-	/// `materials` holds the material of each slot primitives referenced. Use [`Self::finish_into`] when the payload
-	/// can go directly to resource storage.
+	/// `materials` holds the material of each slot primitives referenced. Store the payload whole, with
+	/// [`BakeContext::store_owned`](crate::asset::handler::BakeContext::store_owned), so storage can compress it.
 	pub fn finish(self, materials: &[ReferenceModel<VariantModel>]) -> ProcessedMesh {
-		let mut buffer = Vec::with_capacity(self.payload_size(materials));
-		let (mesh, stream_descriptions) = self
-			.finish_into(materials, &mut buffer)
-			.expect("Writing to a Vec never fails");
+		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials);
+		let mut buffer = Vec::with_capacity(blocks.iter().map(|block| block.bytes.len()).sum());
+		// Each block is freed once copied, so a large mesh isn't held twice.
+		for block in blocks {
+			buffer.extend_from_slice(&block.bytes);
+		}
 
 		ProcessedMesh {
 			mesh,
@@ -789,7 +744,7 @@ impl MeshProcessorSession {
 		}
 	}
 
-	/// Builds final stream metadata once before a caller moves each completed block to its selected sink.
+	/// Builds the final metadata and returns the completed blocks in payload order.
 	fn finish_parts(
 		mut self,
 		slot_materials: &[ReferenceModel<VariantModel>],

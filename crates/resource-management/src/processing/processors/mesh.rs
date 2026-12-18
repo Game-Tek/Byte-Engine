@@ -357,9 +357,7 @@ mod tests {
 			);
 			session.push_primitive(&TestPrimitive::discs(10, 32)).unwrap();
 			let materials = [material];
-			let payload_size = session.payload_size(&materials);
 			let processed = session.finish(&materials);
-			assert_eq!(payload_size, processed.buffer.len());
 			processed
 				.mesh
 				.streams

@@ -5,6 +5,7 @@ mod lod;
 mod packing;
 mod repeat;
 mod source;
+mod split;
 mod validation;
 
 pub use clusters::{cluster_placements, copies_that_fit};
@@ -467,9 +468,47 @@ mod tests {
 	}
 
 	#[test]
-	fn a_primitive_past_the_vertex_limit_fails_without_blaming_lightmap_uvs() {
+	fn a_primitive_past_the_vertex_limit_splits_into_primitives_that_keep_every_triangle() {
+		// 301 by 301 vertices, about 1.4 times what one primitive holds.
+		let grid = TestPrimitive::wavy_grid(300);
+		let triangles = grid.indices.len() / 3;
+		let settings = MeshSettings {
+			lods: MeshLodSettings {
+				max_levels: 1,
+				..MeshLodSettings::default()
+			},
+			..MeshSettings::default()
+		};
+
+		let processed = process_with(
+			vec![VertexComponent::canonical(VertexSemantics::Position)],
+			&[grid],
+			None,
+			Vec::new(),
+			settings,
+		)
+		.expect("a primitive past the vertex limit should split");
+
+		let primitives = &processed.mesh.primitives;
+		assert_eq!(primitives.len(), 2);
+		assert!(primitives.iter().all(|primitive| primitive.vertex_count as usize <= 1 << 16));
+		// Each meshlet record starts with its vertex count and its triangle count.
+		let records = stream_bytes(&processed, Streams::Meshlets, 0);
+		let packed: usize = records
+			.as_chunks::<MESHLET_STREAM_STRIDE>()
+			.0
+			.iter()
+			.map(|record| record[1] as usize)
+			.sum();
+		assert_eq!(packed, triangles);
+	}
+
+	#[test]
+	fn a_primitive_with_authored_levels_past_the_vertex_limit_fails() {
 		let oversized = TestPrimitive {
 			positions: (0..=1u32 << 16).map(|vertex| [vertex as f32, 0.0, 0.0]).collect(),
+			indices: vec![0, 1, 2, 0, 1, 2],
+			authored_levels: vec![AuthoredLevel { start: 3, level: 1 }],
 			..TestPrimitive::triangle()
 		};
 
@@ -479,7 +518,7 @@ mod tests {
 			None,
 			Vec::new(),
 		)
-		.expect_err("a primitive past the vertex limit should fail to bake");
+		.expect_err("a primitive with authored levels past the vertex limit should fail to bake");
 
 		assert_eq!(
 			error,

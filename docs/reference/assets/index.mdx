@@ -216,6 +216,20 @@ which. Skinned primitives keep full detail only.
 
 A level holds at most 4,096 meshlets of 64 vertices and 124 triangles. A primitive that needs more for any level fails to bake. That happens when its triangles share few vertices, so each meshlet runs out of vertices first.
 
+### Primitive limits
+
+A primitive holds at most 65,536 vertices. A model's primitive with more becomes several primitives before mesh processing:
+
+| Rule | Behavior |
+| --- | --- |
+| Split | Triangles are taken in source order. Each new primitive takes triangles until the next one would bring in its 65,537th vertex, then the next primitive starts. |
+| Vertices | A vertex that triangles of several primitives use is copied into each of them, with every attribute. |
+| Kept | Each primitive keeps the source primitive's material, skin, transform node, and level count. |
+| Order | The primitives take the source primitive's place, in split order. |
+| Not split | A primitive with [authored detail levels](#authored-detail-levels) fails to bake instead. |
+
+Each primitive is simplified on its own, so the split seams can open at coarser levels, as between any two primitives; set `lock_borders` to keep them closed.
+
 A model's BEAD file tunes its levels with a `lods` object:
 
 | Key | Default | Meaning |

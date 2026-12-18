@@ -132,16 +132,44 @@ impl MeshProcessorSession {
 
 	/// Processes one borrowed primitive immediately so the handler can reuse its source-format scratch afterward.
 	///
-	/// Every fallible step runs before the primitive writes to the payload blocks, so a failed primitive leaves them
-	/// untouched.
+	/// A primitive with more vertices than one primitive holds becomes several, as
+	/// [primitive limits](/docs/reference/assets#primitive-limits) specifies. Every fallible step of a primitive runs
+	/// before it writes to the payload blocks, so a failed primitive leaves them untouched, though the parts of a split
+	/// primitive pushed before the failure stay.
 	pub fn push_primitive<P: MeshPrimitiveSource>(
 		&mut self,
 		primitive: &P,
 	) -> Result<(), MeshPrimitiveProcessingError<P::Error>> {
+		let vertex_count = primitive.positions().map_err(MeshPrimitiveProcessingError::Source)?.len();
+		if vertex_count > MAX_PRIMITIVE_VERTICES && primitive.authored_levels().is_empty() {
+			return self.push_split_primitive(primitive);
+		}
 		for block in &mut self.source_blocks {
 			block.bytes.clear();
 		}
 		self.push_primitive_inner(primitive)
+	}
+
+	/// Splits `primitive` into parts that each fit a primitive and pushes them in order.
+	fn push_split_primitive<P: MeshPrimitiveSource>(
+		&mut self,
+		primitive: &P,
+	) -> Result<(), MeshPrimitiveProcessingError<P::Error>> {
+		let source = SplitPrimitive::read(primitive).map_err(MeshPrimitiveProcessingError::Source)?;
+		if !source.indices.len().is_multiple_of(3) {
+			return Err(MeshProcessingError::InvalidTriangleIndexCount.into());
+		}
+		let parts = partition_triangles(&source.indices, source.vertex_count(), MAX_PRIMITIVE_VERTICES)?;
+		for part in &parts {
+			for block in &mut self.source_blocks {
+				block.bytes.clear();
+			}
+			self.push_primitive_inner(&source.part(part)).map_err(|error| match error {
+				MeshPrimitiveProcessingError::Processing(error) => MeshPrimitiveProcessingError::Processing(error),
+				MeshPrimitiveProcessingError::Source(never) => match never {},
+			})?;
+		}
+		Ok(())
 	}
 
 	/// Packs one primitive into aggregate stream writers while using scratch only for meshopt's random-access inputs.
@@ -1291,6 +1319,7 @@ use super::{
 	lightmap_uvs::{LightmapUvSource, LightmapUvs, generate_lightmap_uvs},
 	lod::{LOD_MIN_REDUCTION, SimplifiedLod, MeshLodSettings, level_distance, simplify_levels},
 	source::{AuthoredLevel, MeshPrimitiveSource, VertexSkin},
+	split::{SplitPrimitive, partition_triangles},
 	validation::{MeshProcessingError, is_canonical_layout, is_normalized_vertex_skin},
 };
 use crate::{

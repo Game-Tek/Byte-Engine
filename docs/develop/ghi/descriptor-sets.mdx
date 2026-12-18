@@ -8,8 +8,9 @@ Read this page before you change how BESL numbers bindings, how a shader
 generator declares descriptors, or how a graphics hardware interface (GHI)
 backend creates, writes, or binds descriptor sets. It explains the one set
 model every backend shares, how each backend builds it, and the rules a change
-must keep. The [GHI reference](/docs/use/ghi#descriptor-sets) specifies
-the interface a shader sees; this page explains how the engine builds it.
+must keep. [Run a compute shader](/docs/use/ghi/compute) shows how an
+application declares and binds sets; this page explains how the engine builds
+them.
 
 ## One set model for every backend
 
@@ -106,6 +107,28 @@ changed since it was last bound, then each stage's bases with
 `SetGraphicsRoot32BitConstants` or `SetComputeRoot32BitConstants`. The root
 signature holds no tables and no static samplers.
 
+## Fixed sampler table
+
+A texture that declares a fixed sampler takes no sampler of its set. Vulkan and
+DX12 keep every fixed sampler at the index of the sampler heap that its state
+decides:
+
+`filter + 2 × mip filter + 4 × reduction + 12 × address`
+
+| Property | 0 | 1 | 2 | 3 |
+| --- | --- | --- | --- | --- |
+| Filter, mip filter | Nearest | Linear | | |
+| Reduction | Average | Min | Max | |
+| Address | Clamp | Repeat | Mirror | |
+| Anisotropy level | 2 samples | 4 samples | 8 samples | 16 samples |
+
+An anisotropic sampler filters linearly and averages, and comes after those 36:
+
+`36 + 3 × anisotropy level + address`
+
+The sets' own samplers come after index 47. Metal compiles fixed samplers into
+its shaders instead.
+
 ## Rules a change must keep
 
 - A layer's placement depends only on the layer. Never number a binding from
@@ -117,7 +140,7 @@ signature holds no tables and no static samplers.
   stay equal.
 - The fixed sampler order is `filter + 2 × mip filter + 4 × reduction +
   12 × address`, in the shader compiler, the Vulkan and DX12 sampler heaps,
-  and the reference.
+  and the [fixed sampler table](#fixed-sampler-table).
 - Binding allocates nothing and does no work proportional to the number of
   sets the context holds.
 - Every element a stage uses is written before the set is bound.

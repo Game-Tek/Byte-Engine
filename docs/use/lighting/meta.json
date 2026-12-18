@@ -1,0 +1,10 @@
+{
+	"title": "Light a scene",
+	"pages": [
+		"local-lights",
+		"shadows",
+		"exposure",
+		"global-illumination",
+		"fog"
+	]
+}

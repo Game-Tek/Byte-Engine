@@ -67,6 +67,12 @@ impl<'a> ShaderParameter<'a> {
 		self
 	}
 
+	/// Sets the shader's specialization constants for this pipeline, one [`SpecializationMapEntry`] per constant.
+	///
+	/// An empty map, the default, runs the shader with the defaults it declares. Metal and Vulkan specialize the
+	/// shader with any map when they create the pipeline. DX12 has no specialization constants: it runs the variant of
+	/// a [`crate::resources::shader::Sources::DXIL`] shader whose map holds the same entries, in any order, and a map no
+	/// variant matches stops the program. An HLSL shader takes only the empty map.
 	pub fn with_specialization_map(mut self, specialization_map: &'a [SpecializationMapEntry]) -> Self {
 		self.specialization_map = specialization_map;
 		self
@@ -109,6 +115,12 @@ specialization_constant!(
 	pod::Vec4f => "vec4f",
 );
 
+/// The `SpecializationMapEntry` struct gives one specialization constant of a shader its value for one pipeline, so
+/// pipelines can share a shader and still fold their own settings into it.
+///
+/// The constant is named by its ID, and its value is a [`SpecializationConstant`]. Two entries are equal when their
+/// IDs, types, and value bytes are, which is how DX12 picks a baked variant. Pass the entries to
+/// [`ShaderParameter::with_specialization_map`].
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SpecializationMapEntry {
 	pub(crate) r#type: &'static str,

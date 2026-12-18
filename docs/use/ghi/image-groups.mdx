@@ -1,0 +1,68 @@
+---
+title: Share memory between short-lived images
+description: Put the intermediate images of a frame in an image group, so images whose uses don't overlap in time share memory.
+icon: Boxes
+---
+
+Use an image group when a frame has intermediate images that live for only
+part of it, such as the targets of passes that run one after another. Images
+whose uses in the frame don't overlap share memory, so the frame needs less
+of it.
+
+## Create the group and its members
+
+Create the group, then build each member image with the group named in its
+builder. A member has one copy, and no usable memory until the group places it.
+
+```rust
+use ghi::{ContextCreate as _, Formats, Uses, resources::image};
+
+let group = context.create_image_group(Some("Frame targets"));
+let [blurred, sharpened] = ["Blurred", "Sharpened"].map(|name| {
+	context.build_image(
+		image::Builder::new(Formats::RGBA16F, Uses::Storage | Uses::Image)
+			.name(name)
+			.group(group),
+	)
+});
+```
+
+## Place the members every frame
+
+Number the positions in your frame where you use images, such as the order of
+your passes. In each frame, before recording, give the group every member once,
+with its extent and the first and last positions that use it. Members whose
+spans don't overlap may share memory.
+
+```rust
+use ghi::{Frame as _, ImageGroupMember};
+
+let frame = execution.frame().unwrap();
+frame.place_image_group(
+	group,
+	&[
+		ImageGroupMember { image: blurred.into(), extent, lifetime: 0..=1, alias_of: None },
+		ImageGroupMember { image: sharpened.into(), extent, lifetime: 2..=3, alias_of: None },
+	],
+);
+```
+
+A placement does nothing when no extent, span, or alias changed since the last
+one. Otherwise every member is recreated without valid contents.
+
+## Initialize each member before you read it
+
+Another member may have used a member's memory since its last frame, so every
+frame, make a member's first command one of these:
+
+- Clear it with `clear_images`.
+- Render to it with a clear or discard load.
+- Discard it with `discard_images`.
+- Write all of it, such as with a compute shader that writes every texel.
+
+## Rust API
+
+- [`ContextCreate::create_image_group`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.ContextCreate.html#tymethod.create_image_group)
+- [`image::Builder::group`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/image/struct.Builder.html#method.group)
+- [`Frame::place_image_group`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/frame/trait.Frame.html#tymethod.place_image_group)
+- [`ImageGroupMember`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/image_group/struct.ImageGroupMember.html)

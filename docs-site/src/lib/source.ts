@@ -4,6 +4,8 @@ import {
 	IconArrowsConverge,
 	IconBeverage,
 	IconBolt,
+	IconCloudSun,
+	IconSphereHalf,
 	IconBookOpen,
 	IconBox,
 	IconBoxArchive,
@@ -73,6 +75,9 @@ type GlassIcon = ComponentType<{
 
 // Render icons to strings because the page tree crosses the server/client boundary.
 const icons = {
+	Cloud: IconCloudSun,
+	Lightbulb: IconBolt,
+	Moon: IconSphereHalf,
 	Aperture: IconCamera,
 	Binary: IconCodeEditor,
 	Book: IconBookOpen,

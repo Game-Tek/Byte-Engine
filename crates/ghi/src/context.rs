@@ -367,7 +367,7 @@ pub trait Context: ContextCreate {
 	/// reads shading rates from an image; Metal always reports `None`. Check it before you attach a rate image with
 	/// [`crate::AttachmentInformation::shading_rate`], write the image with one texel per
 	/// [`crate::ShadingRateSupport::tile_size`] tile, and shade at full rate when it is `None`. See
-	/// [Shading-rate attachments](/docs/use/ghi#shading-rate-attachments).
+	/// [Shading-rate attachments](/docs/use/ghi/shading-rate).
 	fn shading_rate_support(&self) -> Option<crate::ShadingRateSupport> {
 		None
 	}

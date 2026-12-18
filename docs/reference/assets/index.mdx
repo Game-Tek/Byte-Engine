@@ -163,11 +163,6 @@ cell. The frames keep their size and are stored like [video
 frames](#video-files): premultiplied, in `BC7SRGB`, with a full mip chain. The
 sidecar's `image` key doesn't apply.
 
-```json5
-// fx/smoke.png.bead: an 8 × 8 sheet whose last row holds 4 frames.
-{ spritesheet: { columns: 8, rows: 8, count: 60, frames_per_second: 30 } }
-```
-
 ### Video files
 
 A `.mov` or `.mp4` file bakes as a flipbook. The codecs it can use depend on the
@@ -837,16 +832,6 @@ A `.fusion` file is strict JSON that names pixel step pipelines to run as one
 pass. The renderer finds fusions in the resource store and uses each one for
 the runs of steps it matches; see
 [pixel steps and fusion](/docs/reference/rendering#pixel-steps-and-fusion).
-
-```json
-{
-	"name": "Correction and ACES 2.0 Grading",
-	"steps": [
-		"byte_engine/rendering/color-correction/correct.pipeline",
-		"byte_engine/rendering/color-grading/aces2.pipeline"
-	]
-}
-```
 
 | Field | Value |
 | --- | --- |

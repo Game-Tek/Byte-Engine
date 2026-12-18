@@ -1,0 +1,18 @@
+{
+	"title": "Use the graphics hardware interface",
+	"pages": [
+		"devices",
+		"resources",
+		"frames",
+		"compute",
+		"attachment-reads",
+		"image-groups",
+		"shading-rate",
+		"readback",
+		"ray-tracing",
+		"counters",
+		"resource-io",
+		"dialogs",
+		"preferences"
+	]
+}

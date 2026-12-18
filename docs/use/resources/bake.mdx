@@ -143,7 +143,7 @@ Ray-traced surfel global illumination works the other way around: BELD leaves
 it out unless `render.surfel-gi.enabled = true`. With it
 in, BELD also bakes a closest-hit shader for every material, which surfel rays
 run where they hit the material, and the `surfel-*` pipelines and shaders. See
-[Light with ray-traced global illumination](/docs/use/lighting#light-with-ray-traced-global-illumination).
+[Light with ray-traced global illumination](/docs/use/lighting/global-illumination#light-with-ray-traced-global-illumination).
 
 After you change a render feature, run `beld bake` again. The features are part of what each shader's
 bake records, so the bake processes the shaders built with the old setting and

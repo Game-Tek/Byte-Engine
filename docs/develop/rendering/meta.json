@@ -19,6 +19,7 @@
 		"depth-of-field",
 		"motion-blur",
 		"particles",
+		"impostors",
 		"shader-variants",
 		"debug-views"
 	]

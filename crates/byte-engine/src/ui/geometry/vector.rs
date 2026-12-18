@@ -1,7 +1,7 @@
 //! Vector images: pictures made of filled shapes, such as icons, which the UI draws sharp at any size.
 //!
 //! Load one baked from an SVG file with [`load_vector`], or build a [`Vector`] in code, and draw it with
-//! [`draw_vector`]. See [Draw vector images](/docs/use/gui#draw-vector-images).
+//! [`draw_vector`]. See [Draw vector images](/docs/use/gui/style#draw-vector-images).
 
 use resource_management::resources::image::vector::VectorSegment;
 

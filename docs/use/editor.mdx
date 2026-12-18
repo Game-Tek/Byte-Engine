@@ -28,7 +28,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    ```
 
    To draw the editor in your own font, load it the way you load fonts for your own interface; see
-   [Draw text with your own fonts](/docs/use/gui#draw-text-with-your-own-fonts). The first font draws names and
+   [Draw text with your own fonts](/docs/use/gui/style#draw-text-with-your-own-fonts). The first font draws names and
    labels, and the second, when you give one, draws values, such as numbers and asset IDs; without it, values use the
    first font. The windows the editor opens use the same fonts:
 
@@ -50,7 +50,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    button that deletes the selected entity, and `icons::PLACE_MESH` for the palette entries that place a mesh. Every
    place has a name of its own, even where two places show the same picture, so give the same icon to each place you
    want it in. Load each icon from an SVG asset with `load_vector`, as in
-   [Draw vector images](/docs/use/gui#draw-vector-images). A place you leave out keeps the editor's icon, and the
+   [Draw vector images](/docs/use/gui/style#draw-vector-images). A place you leave out keeps the editor's icon, and the
    windows the editor opens use the same icons:
 
    ```rust

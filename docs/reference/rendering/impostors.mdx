@@ -9,32 +9,21 @@ icon: Trees
 An impostor replaces a mesh, once it's small on screen, with views of that mesh baked ahead of time.
 Byte Engine implements **octahedral impostors**. The views are taken from directions laid out on an octahedron-mapped grid, and the three views closest to the camera direction are blended at runtime. Each view stores surface data rather than final color, so impostors are lit, shadowed and fogged like the mesh they replace.
 
-Impostors exist for foliage first. A forest is tens of thousands of trees, and most of them cover a few pixels.
-
-This page is the specification. Where the engine follows a published method it uses that method's formulas and constants. Points that are Byte Engine's own design are marked **Engine design**.
+To give a mesh an impostor, follow [Give a mesh an impostor](/docs/use/impostors). How the engine bakes one is
+described in the [impostor bake](/docs/develop/rendering/impostors) design note.
 
 ## Lifecycle
 
-1. A glTF, GLB or FBX model opts in with an `impostor` block in its [sidecar](/docs/reference/assets#sidecars).
-2. Baking the model's mesh bakes its impostor too, on the GPU, with the engine's own visibility pipeline and the materials the mesh draws with.
-3. The impostor becomes one more primitive of the mesh. It [takes over](/docs/reference/assets#authored-detail-levels) from the mesh's other primitives once the mesh is small on screen.
-4. The [visibility pipeline draws](/docs/reference/rendering/visibility/impostors) that primitive in its own layer, with an [Impostor domain](/docs/reference/rendering/visibility/impostors#impostor-domain) material that blends the baked views.
-
-**Engine design.** Impostors bake with the asset, like [lightmaps](/docs/reference/assets#lightmaps), so nothing bakes while an application runs.
+| Stage | What happens |
+|---|---|
+| Opt in | A glTF, GLB or FBX model's [sidecar](/docs/reference/assets#sidecars) holds an `impostor` block. |
+| Bake | Baking the model's mesh bakes its impostor too, with the materials the mesh draws with. Nothing bakes while an application runs. |
+| Takeover | The impostor is one more primitive of the mesh. It [takes over](/docs/reference/assets#authored-detail-levels) from the mesh's other primitives once the mesh is small on screen. |
+| Draw | The [visibility pipeline draws](/docs/reference/rendering/visibility/impostors) that primitive in its own layer, with an [Impostor domain](/docs/reference/rendering/visibility/impostors#impostor-domain) material that blends the baked views. |
 
 ## Asset description
 
-```json
-{
-	"impostor": {
-		"projection": "hemi_octahedral",
-		"frames": 16,
-		"resolution": 2048,
-		"alpha_cutoff": 0.5,
-		"switch_size": 0.1
-	}
-}
-```
+The `impostor` block of a model's sidecar accepts these keys:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -45,7 +34,6 @@ This page is the specification. Where the engine follows a published method it u
 | `switch_size` | `(0, 1]` | `0.1` | Projected diameter, as a fraction of the view's shorter side, below which the impostor takes over from the mesh. |
 | `material` | asset ID | `byte_engine/rendering/impostor.bema` | The [Impostor domain](/docs/reference/rendering/visibility/impostors#impostor-domain) material the impostor's variant specializes. |
 
-`frames` and `resolution` come from the defaults of Unreal's Impostor Baker, as starting points to tune per asset.
 Every key is optional. Unknown keys, or values outside these ranges, fail the bake.
 A model without an `impostor` block has no impostor.
 
@@ -92,22 +80,10 @@ Each layer is encoded as BC7 with a full mip chain; the albedo's levels keep the
 Directions are in mesh space with **+Y up**.
 `L1(d) = |d.x| + |d.y| + |d.z|`.
 
-**Octahedral** (Cigolle et al. 2014):
-
-```text
-encode(d):
-	p = d.xz / L1(d)
-	if d.y < 0: p = (1 - |p.yx|) * sign(p)
-	return p * 0.5 + 0.5
-```
-
-**Hemi-octahedral** (Brucks 2018). It's defined for `d.y ≥ 0`, so directions below the horizon are clamped to `d.y = 0` first:
-
-```text
-encode(d):
-	p = d.xz / L1(d)
-	return vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5
-```
+| Projection | `encode(d)`, with `p = d.xz / L1(d)` |
+|---|---|
+| Octahedral (Cigolle et al. 2014) | `p * 0.5 + 0.5` when `d.y ≥ 0`, otherwise `(1 - abs(p.yx)) * sign(p) * 0.5 + 0.5` |
+| Hemi-octahedral (Brucks 2018) | `(p.x + p.y, p.x - p.y) * 0.5 + 0.5`. Defined for `d.y ≥ 0`: a direction below the horizon is clamped to `d.y = 0` first. |
 
 `decode` is the exact inverse of each. `sign(0)` is 1.
 
@@ -121,25 +97,24 @@ Frame centers sit on grid vertices, so the grid edges map exactly to the pole an
 
 A point `p` relative to `C` lies at tile coordinates `u = dot(p, right) / R * 0.5 + 0.5` and `v = 0.5 - dot(p, up) / R * 0.5`. Frame `(i, j)` occupies the atlas tile in column `i` and row `j`.
 
-## Bake
+## Frames
 
-The impostor bakes on the GPU, after the mesh, its materials and their images, on a thread of its own with a headless device, as the lightmap bake does.
-A change to any of those inputs bakes it again. A machine without a GPU that supports mesh shading fails the bake.
+Each frame is an orthographic view of the mesh alone, with an identity
+transform, at full detail (level 0), with no light, environment, or
+post-processing:
 
-The bake draws with shaders built from the mesh's own materials only. Materials of other assets are no input of it, so changing them never bakes the impostor again.
+| Property | Value |
+|---|---|
+| Direction | Looks along the frame's `f` toward `C`, with the frame basis above. |
+| Extent | `2R` on each side, `resolution / frames` texels square. |
+| Depth range | Near and far planes at `R` in front of and behind `C`. |
+| Coverage | Each material's own coverage, so masked leaves are cut as at runtime. |
+| Surface | Each covered texel holds the surface of the triangle it shows: base color, shading normal, roughness, metalness and occlusion, as the material computes them. |
+| Uncovered texels | Coverage 0. Each holds the mean of its 8 neighbors within the same tile that hold a value, repeated until every texel of the tile holds one, so mips and filtering don't bleed background into silhouettes (Brucks 2018). |
 
-1. **Scene.** The mesh is the only instance, with an identity transform, drawn at full detail (level 0). There is no light, environment or post-processing.
-2. **Frames.** Each frame gets one orthographic view:
-	- it looks along the frame's `f` toward `C`, with the frame basis above;
-	- it spans `2R` on each side;
-	- its near and far planes lie at `R` in front of and behind `C`.
-
-	It renders a square of `resolution / frames` texels.
-3. **Visibility.** The visibility pass draws the mesh with every material's own coverage, so masked leaves are cut as at runtime.
-4. **Surface capture.** Each texel the visibility pass covers takes the surface of the triangle it shows: base color, shading normal, roughness, metalness and occlusion, as the material's own generated code computes them for the renderer. Normals are in world space, which is mesh space under the identity transform.
-5. **Depth and coverage.** Each covered texel's depth is its surface's position through the frame's view. A texel the visibility pass leaves empty, the background, has coverage 0.
-6. **Dilation.** Passes in turn give each texel without coverage the mean of its 8 neighbors within the same tile that hold a value, until every texel of the tile holds one. Coverage stays 0 in those texels. This stops mips and filtering from bleeding background into silhouettes (Brucks 2018).
-7. **Store.** The layers are encoded through the image processor and stored with the variant and the mesh.
+The bake reads the mesh, its materials, and their images. A change to any of
+them bakes the impostor again; a change to another asset's material doesn't.
+Baking needs a GPU that supports mesh shading, and fails without one.
 
 ## References
 

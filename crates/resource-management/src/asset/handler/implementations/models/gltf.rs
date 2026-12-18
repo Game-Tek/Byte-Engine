@@ -18,6 +18,8 @@ pub(crate) use super::test_helpers::generated_rgba8_png;
 mod tests {
 	use std::borrow::Cow;
 
+	use serde_json::{Value, json};
+
 	use super::super::test_helpers::{
 		assert_near, generated_rgba8_png, model_asset_manager, model_asset_manager_over, next_run_with, stored_model,
 	};
@@ -39,308 +41,193 @@ mod tests {
 				skeleton::{SkeletonModel, SkinJoint},
 			},
 			image::Image,
-			shading::material::{ValueModel, VariantModel},
+			shading::material::{MaterialModel, Shader, ValueModel, VariantModel},
 		},
 		types::{AlphaMode, Formats},
 	};
 
-	/// Appends one aligned binary payload and returns the byte range used by its glTF buffer view.
-	fn append_fixture_bytes(binary: &mut Vec<u8>, bytes: &[u8]) -> (usize, usize) {
-		while !binary.len().is_multiple_of(4) {
-			binary.push(0);
-		}
-
-		let offset = binary.len();
-
-		binary.extend_from_slice(bytes);
-
-		(offset, bytes.len())
+	#[derive(Default)]
+	struct GlbBuilder {
+		binary: Vec<u8>,
+		views: Vec<Value>,
+		accessors: Vec<Value>,
 	}
 
-	/// Appends little-endian floating-point data used by generated accessors.
-	fn append_fixture_f32(binary: &mut Vec<u8>, values: &[f32]) -> (usize, usize) {
-		let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
-
-		append_fixture_bytes(binary, &bytes)
-	}
-
-	/// Builds a minimal indexed triangle document and its binary vertex/index payload.
-	fn generated_triangle_gltf() -> (serde_json::Value, Vec<u8>) {
-		let mut binary = Vec::new();
-
-		let positions = append_fixture_f32(&mut binary, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-
-		let indices = append_fixture_bytes(&mut binary, &[0, 0, 1, 0, 2, 0]);
-
-		let document = serde_json::json!({
-			"asset": { "version": "2.0" },
-			"scene": 0,
-			"scenes": [{ "nodes": [0] }],
-			"nodes": [{ "name": "Triangle", "mesh": 0 }],
-			"meshes": [{
-				"primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }]
-			}],
-			"buffers": [{ "byteLength": binary.len() }],
-			"bufferViews": [
-				{ "buffer": 0, "byteOffset": positions.0, "byteLength": positions.1, "target": 34962 },
-				{ "buffer": 0, "byteOffset": indices.0, "byteLength": indices.1, "target": 34963 }
-			],
-			"accessors": [
-				{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] },
-				{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
-			]
-		});
-
-		(document, binary)
-	}
-
-	/// Packages generated JSON and binary data into a valid GLB container.
-	fn package_fixture_glb(document: &serde_json::Value, mut binary: Vec<u8>) -> Vec<u8> {
-		let mut json = serde_json::to_vec(document).expect("fixture JSON should serialize");
-
-		while !json.len().is_multiple_of(4) {
-			json.push(b' ');
+	impl GlbBuilder {
+		fn push_view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+			while !self.binary.len().is_multiple_of(4) {
+				self.binary.push(0);
+			}
+			let offset = self.binary.len();
+			self.binary.extend_from_slice(bytes);
+			let mut view = json!({ "buffer": 0, "byteOffset": offset, "byteLength": bytes.len() });
+			if let Some(target) = target {
+				view["target"] = target.into();
+			}
+			self.views.push(view);
+			self.views.len() - 1
 		}
 
-		while !binary.len().is_multiple_of(4) {
-			binary.push(0);
+		fn push_accessor(&mut self, bytes: &[u8], target: Option<u32>, component_type: u32, count: usize, kind: &str) -> usize {
+			let view = self.push_view(bytes, target);
+			self.accessors.push(json!({ "bufferView": view, "componentType": component_type, "count": count, "type": kind }));
+			self.accessors.len() - 1
 		}
 
-		let total_length = 12 + 8 + json.len() + 8 + binary.len();
+		fn push_f32(&mut self, values: &[f32], target: Option<u32>, count: usize, kind: &str) -> usize {
+			let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+			self.push_accessor(&bytes, target, 5126, count, kind)
+		}
 
-		let mut glb = Vec::with_capacity(total_length);
+		fn push_triangle(&mut self) -> (usize, usize) {
+			let pos = self.push_f32(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], Some(34962), 3, "VEC3");
+			self.accessors[pos]["min"] = json!([0.0, 0.0, 0.0]);
+			self.accessors[pos]["max"] = json!([1.0, 1.0, 0.0]);
+			(pos, self.push_accessor(&[0, 0, 1, 0, 2, 0], Some(34963), 5123, 3, "SCALAR"))
+		}
 
-		glb.extend_from_slice(b"glTF");
+		fn finish_doc(self, mut doc: Value) -> (Value, Vec<u8>) {
+			doc["asset"] = json!({ "version": "2.0" });
+			doc["buffers"] = json!([{ "byteLength": self.binary.len() }]);
+			doc["bufferViews"] = Value::Array(self.views);
+			if !self.accessors.is_empty() {
+				doc["accessors"] = Value::Array(self.accessors);
+			}
+			(doc, self.binary)
+		}
 
-		glb.extend_from_slice(&2u32.to_le_bytes());
+		fn finish_glb(self, doc: Value) -> Vec<u8> {
+			let (doc, binary) = self.finish_doc(doc);
+			package_fixture_glb(&doc, binary)
+		}
+	}
 
-		glb.extend_from_slice(&(total_length as u32).to_le_bytes());
-
-		glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
-
-		glb.extend_from_slice(b"JSON");
-
-		glb.extend_from_slice(&json);
-
-		glb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
-
-		glb.extend_from_slice(b"BIN\0");
-
-		glb.extend_from_slice(&binary);
-
+	fn package_fixture_glb(document: &Value, mut binary: Vec<u8>) -> Vec<u8> {
+		let mut json = serde_json::to_vec(document).unwrap();
+		while !json.len().is_multiple_of(4) { json.push(b' '); }
+		while !binary.len().is_multiple_of(4) { binary.push(0); }
+		let total = 12 + 8 + json.len() + 8 + binary.len();
+		let mut glb = Vec::with_capacity(total);
+		for chunk in [&b"glTF"[..], &2u32.to_le_bytes(), &(total as u32).to_le_bytes(), &(json.len() as u32).to_le_bytes(), b"JSON", &json, &(binary.len() as u32).to_le_bytes(), b"BIN\0", &binary] {
+			glb.extend_from_slice(chunk);
+		}
 		glb
 	}
 
-	/// Builds a triangle GLB whose one material, `material`, reads texture 0, which samples `png` stored in the binary
-	/// chunk as the image `image_name`.
-	fn generated_image_triangle_glb(node_name: &str, png: &[u8], image_name: &str, material: serde_json::Value) -> Vec<u8> {
-		let (mut document, mut binary) = generated_triangle_gltf();
-		document["nodes"][0]["name"] = node_name.into();
-		let image = append_fixture_bytes(&mut binary, png);
-		document["buffers"][0]["byteLength"] = binary.len().into();
-		document["bufferViews"]
-			.as_array_mut()
-			.expect("fixture buffer views should be an array")
-			.push(serde_json::json!({ "buffer": 0, "byteOffset": image.0, "byteLength": image.1 }));
-		document["images"] = serde_json::json!([{ "name": image_name, "bufferView": 2, "mimeType": "image/png" }]);
-		document["textures"] = serde_json::json!([{ "source": 0 }]);
-		document["materials"] = serde_json::json!([material]);
-		document["meshes"][0]["primitives"][0]["material"] = 0.into();
-		package_fixture_glb(&document, binary)
+	fn png_4x4(rgba: [u8; 4]) -> Vec<u8> {
+		generated_rgba8_png(4, 4, &rgba.repeat(16))
 	}
 
-	/// Builds the textured triangle GLB with a custom node name, so tests can edit the file without touching its material.
-	fn generated_textured_triangle_glb_named(node_name: &str) -> Vec<u8> {
-		let material = serde_json::json!({
-			"name": "Test Material",
-			"pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
-		});
-		let png = generated_rgba8_png(4, 4, &[255, 64, 32, 255].repeat(16));
-		generated_image_triangle_glb(node_name, &png, "Test Texture", material)
-	}
-
-	/// Builds an asset manager over `files` whose glTF handler generates material shaders with the minimal test generator.
 	fn gltf_asset_manager(files: &[(&'static str, &[u8])]) -> AssetManager {
 		model_asset_manager(files, GLTFAssetHandler::default())
 	}
 
-	/// Builds a triangle GLB drawn twice, each time with a material that samples a different image through the same graph.
-	fn generated_two_material_textured_glb() -> Vec<u8> {
-		let (mut document, mut binary) = generated_triangle_gltf();
-
-		let png = generated_rgba8_png(4, 4, &[255, 64, 32, 255].repeat(16));
-
-		let first = append_fixture_bytes(&mut binary, &png);
-
-		let second = append_fixture_bytes(&mut binary, &png);
-
-		document["buffers"][0]["byteLength"] = binary.len().into();
-
-		let views = document["bufferViews"]
-			.as_array_mut()
-			.expect("fixture buffer views should be an array");
-
-		let first_view = views.len();
-
-		views.push(serde_json::json!({ "buffer": 0, "byteOffset": first.0, "byteLength": first.1 }));
-
-		views.push(serde_json::json!({ "buffer": 0, "byteOffset": second.0, "byteLength": second.1 }));
-
-		document["images"] = serde_json::json!([
-			{ "name": "First", "bufferView": first_view, "mimeType": "image/png" },
-			{ "name": "Second", "bufferView": first_view + 1, "mimeType": "image/png" }
-		]);
-
-		document["textures"] = serde_json::json!([{ "source": 0 }, { "source": 1 }]);
-
-		document["materials"] = serde_json::json!([
-			{ "name": "First Material", "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } },
-			{ "name": "Second Material", "pbrMetallicRoughness": { "baseColorTexture": { "index": 1 } } }
-		]);
-
-		let mut second_primitive = document["meshes"][0]["primitives"][0].clone();
-
-		second_primitive["material"] = 1.into();
-
-		document["meshes"][0]["primitives"][0]["material"] = 0.into();
-
-		document["meshes"][0]["primitives"]
-			.as_array_mut()
-			.expect("fixture primitives should be an array")
-			.push(second_primitive);
-
-		package_fixture_glb(&document, binary)
+	fn first_of_class(asset_manager: &AssetManager, class: &str) -> crate::ProcessedAsset {
+		asset_manager.memory_storage().get_resources().into_iter().find(|r| r.class == class).unwrap()
 	}
 
-	/// Builds a self-contained GLB that exercises hierarchy remapping, mixed instancing, two influence sets, and pose curves.
-	fn generated_skeletal_glb() -> Vec<u8> {
-		let mut binary = Vec::new();
+	fn generated_triangle_gltf() -> (Value, Vec<u8>) {
+		let mut b = GlbBuilder::default();
+		let (pos, idx) = b.push_triangle();
+		b.finish_doc(json!({
+			"scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "name": "Triangle", "mesh": 0 }],
+			"meshes": [{ "primitives": [{ "attributes": { "POSITION": pos }, "indices": idx }] }],
+		}))
+	}
 
-		let positions = append_fixture_f32(&mut binary, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+	fn generated_image_triangle_glb(node_name: &str, png: &[u8], image_name: &str, material: Value) -> Vec<u8> {
+		let mut b = GlbBuilder::default();
+		let (pos, idx) = b.push_triangle();
+		let view = b.push_view(png, None);
+		b.finish_glb(json!({
+			"scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "name": node_name, "mesh": 0 }],
+			"meshes": [{ "primitives": [{ "attributes": { "POSITION": pos }, "indices": idx, "material": 0 }] }],
+			"images": [{ "name": image_name, "bufferView": view, "mimeType": "image/png" }],
+			"textures": [{ "source": 0 }], "materials": [material],
+		}))
+	}
 
-		let indices = append_fixture_bytes(&mut binary, &[0, 0, 1, 0, 2, 0]);
+	fn generated_textured_triangle_glb_named(node_name: &str) -> Vec<u8> {
+		generated_image_triangle_glb(
+			node_name,
+			&png_4x4([255, 64, 32, 255]),
+			"Test Texture",
+			json!({ "name": "Test Material", "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }),
+		)
+	}
 
-		let joints_0 = append_fixture_bytes(&mut binary, &[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
-
-		let weights_0 = append_fixture_f32(&mut binary, &[0.1, 0.2, 0.3, 0.4, 1.0, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25]);
-
-		let joints_1 = append_fixture_bytes(&mut binary, &[1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0]);
-
-		let weights_1 = append_fixture_f32(&mut binary, &[0.8, 0.7, 0.6, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-
-		let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-
-		let inverse_binds = append_fixture_f32(&mut binary, &identity.into_iter().chain(identity).collect::<Vec<_>>());
-
-		let times = append_fixture_f32(&mut binary, &[0.0, 2.0]);
-
-		let translations = append_fixture_f32(&mut binary, &[0.0, 0.0, 2.0, 1.0, 2.0, 3.0]);
-
-		let rotations = append_fixture_f32(
-			&mut binary,
-			&[
-				2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 8.0, 0.0,
-				0.0, 0.0,
+	fn generated_two_material_textured_glb() -> Vec<u8> {
+		let mut b = GlbBuilder::default();
+		let (pos, idx) = b.push_triangle();
+		let png = png_4x4([255, 64, 32, 255]);
+		let (v0, v1) = (b.push_view(&png, None), b.push_view(&png, None));
+		b.finish_glb(json!({
+			"scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "name": "Triangle", "mesh": 0 }],
+			"meshes": [{ "primitives": [
+				{ "attributes": { "POSITION": pos }, "indices": idx, "material": 0 },
+				{ "attributes": { "POSITION": pos }, "indices": idx, "material": 1 },
+			] }],
+			"images": [
+				{ "name": "First", "bufferView": v0, "mimeType": "image/png" },
+				{ "name": "Second", "bufferView": v1, "mimeType": "image/png" },
 			],
-		);
+			"textures": [{ "source": 0 }, { "source": 1 }],
+			"materials": [
+				{ "name": "First Material", "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } },
+				{ "name": "Second Material", "pbrMetallicRoughness": { "baseColorTexture": { "index": 1 } } },
+			],
+		}))
+	}
 
-		let document = serde_json::json!({
-			"asset": { "version": "2.0" },
-			"scene": 0,
-			"scenes": [{ "nodes": [2] }],
+	fn generated_skeletal_glb() -> Vec<u8> {
+		let mut b = GlbBuilder::default();
+		let (pos, idx) = b.push_triangle();
+		let j0 = b.push_accessor(&[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1], Some(34962), 5121, 3, "VEC4");
+		let w0 = b.push_f32(&[0.1, 0.2, 0.3, 0.4, 1.0, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25], Some(34962), 3, "VEC4");
+		let j1 = b.push_accessor(&[1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0], Some(34962), 5121, 3, "VEC4");
+		let w1 = b.push_f32(&[0.8, 0.7, 0.6, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], Some(34962), 3, "VEC4");
+		let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+		let ibms = b.push_f32(&[identity, identity].concat(), None, 2, "MAT4");
+		let times = b.push_f32(&[0.0, 2.0], None, 2, "SCALAR");
+		b.accessors[times]["min"] = json!([0.0]);
+		b.accessors[times]["max"] = json!([2.0]);
+		let trans = b.push_f32(&[0.0, 0.0, 2.0, 1.0, 2.0, 3.0], None, 2, "VEC3");
+		let rots = b.push_f32(&[2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 8.0, 0.0, 0.0, 0.0], None, 6, "VEC4");
+		b.finish_glb(json!({
+			"scene": 0, "scenes": [{ "nodes": [2] }],
 			"nodes": [
 				{ "name": "Joint", "translation": [0.0, 0.0, 2.0] },
 				{ "name": "SkinnedMesh", "mesh": 0, "skin": 0, "translation": [3.0, 0.0, 0.0] },
 				{ "name": "Root", "children": [0, 1, 3], "translation": [0.0, 0.0, 1.0] },
 				{ "name": "RigidMesh", "mesh": 0, "translation": [-3.0, 0.0, 0.0] }
 			],
-			"meshes": [{
-				"primitives": [{
-					"attributes": { "POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3, "JOINTS_1": 4, "WEIGHTS_1": 5 },
-					"indices": 1,
-					"material": 0
-				}]
-			}],
+			"meshes": [{ "primitives": [{ "attributes": { "POSITION": pos, "JOINTS_0": j0, "WEIGHTS_0": w0, "JOINTS_1": j1, "WEIGHTS_1": w1 }, "indices": idx, "material": 0 }] }],
 			"materials": [{ "name": "TestMaterial" }],
-			"skins": [{ "inverseBindMatrices": 6, "joints": [0, 2], "skeleton": 2 }],
+			"skins": [{ "inverseBindMatrices": ibms, "joints": [0, 2], "skeleton": 2 }],
 			"animations": [{
 				"name": "Walk",
-				"samplers": [
-					{ "input": 7, "output": 8, "interpolation": "LINEAR" },
-					{ "input": 7, "output": 9, "interpolation": "CUBICSPLINE" }
-				],
-				"channels": [
-					{ "sampler": 0, "target": { "node": 0, "path": "translation" } },
-					{ "sampler": 1, "target": { "node": 0, "path": "rotation" } }
-				]
+				"samplers": [{ "input": times, "output": trans, "interpolation": "LINEAR" }, { "input": times, "output": rots, "interpolation": "CUBICSPLINE" }],
+				"channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }, { "sampler": 1, "target": { "node": 0, "path": "rotation" } }]
 			}],
-			"buffers": [{ "byteLength": binary.len() }],
-			"bufferViews": [
-				{ "buffer": 0, "byteOffset": positions.0, "byteLength": positions.1, "target": 34962 },
-				{ "buffer": 0, "byteOffset": indices.0, "byteLength": indices.1, "target": 34963 },
-				{ "buffer": 0, "byteOffset": joints_0.0, "byteLength": joints_0.1, "target": 34962 },
-				{ "buffer": 0, "byteOffset": weights_0.0, "byteLength": weights_0.1, "target": 34962 },
-				{ "buffer": 0, "byteOffset": joints_1.0, "byteLength": joints_1.1, "target": 34962 },
-				{ "buffer": 0, "byteOffset": weights_1.0, "byteLength": weights_1.1, "target": 34962 },
-				{ "buffer": 0, "byteOffset": inverse_binds.0, "byteLength": inverse_binds.1 },
-				{ "buffer": 0, "byteOffset": times.0, "byteLength": times.1 },
-				{ "buffer": 0, "byteOffset": translations.0, "byteLength": translations.1 },
-				{ "buffer": 0, "byteOffset": rotations.0, "byteLength": rotations.1 }
-			],
-			"accessors": [
-				{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] },
-				{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" },
-				{ "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4" },
-				{ "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" },
-				{ "bufferView": 4, "componentType": 5121, "count": 3, "type": "VEC4" },
-				{ "bufferView": 5, "componentType": 5126, "count": 3, "type": "VEC4" },
-				{ "bufferView": 6, "componentType": 5126, "count": 2, "type": "MAT4" },
-				{ "bufferView": 7, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0], "max": [2.0] },
-				{ "bufferView": 8, "componentType": 5126, "count": 2, "type": "VEC3" },
-				{ "bufferView": 9, "componentType": 5126, "count": 6, "type": "VEC4" }
-			]
-		});
-
-		package_fixture_glb(&document, binary)
+		}))
 	}
 
-	/// Builds a one-clip GLB with a node hierarchy but no renderable mesh geometry.
 	fn generated_animation_only_glb() -> Vec<u8> {
-		let mut binary = Vec::new();
-
-		let times = append_fixture_f32(&mut binary, &[0.0, 1.0]);
-
-		let translations = append_fixture_f32(&mut binary, &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
-
-		let document = serde_json::json!({
-			"asset": { "version": "2.0" },
-			"scene": 0,
-			"scenes": [{ "nodes": [0] }],
-			"nodes": [{ "name": "AnimatedRoot" }],
-			"animations": [{
-				"name": "MoveX",
-				"samplers": [{ "input": 0, "output": 1, "interpolation": "LINEAR" }],
-				"channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }]
-			}],
-			"buffers": [{ "byteLength": binary.len() }],
-			"bufferViews": [
-				{ "buffer": 0, "byteOffset": times.0, "byteLength": times.1 },
-				{ "buffer": 0, "byteOffset": translations.0, "byteLength": translations.1 }
-			],
-			"accessors": [
-				{ "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0], "max": [1.0] },
-				{ "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3" }
-			]
-		});
-
-		package_fixture_glb(&document, binary)
+		let mut b = GlbBuilder::default();
+		let times = b.push_f32(&[0.0, 1.0], None, 2, "SCALAR");
+		b.accessors[times]["min"] = json!([0.0]);
+		b.accessors[times]["max"] = json!([1.0]);
+		let trans = b.push_f32(&[0.0, 0.0, 0.0, 2.0, 0.0, 0.0], None, 2, "VEC3");
+		b.finish_glb(json!({
+			"scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "name": "AnimatedRoot" }],
+			"animations": [{ "name": "MoveX", "samplers": [{ "input": times, "output": trans, "interpolation": "LINEAR" }], "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }] }],
+		}))
 	}
 
-	/// Parses the generated GLB through the same glTF reader utilities used by the importer.
 	fn parse_skeletal_fixture() -> (gltf::Gltf, Vec<Cow<'static, [u8]>>) {
-		let gltf = gltf::Gltf::from_slice(&generated_skeletal_glb()).expect("generated skeletal GLB should parse");
+		let gltf = gltf::Gltf::from_slice(&generated_skeletal_glb()).unwrap();
 		let buffers = gltf::import_buffers(&gltf, None, gltf.blob.clone())
-			.expect("generated binary buffer should import")
+			.unwrap()
 			.into_iter()
 			.map(|data| Cow::Owned(data.0))
 			.collect();
@@ -350,22 +237,22 @@ mod tests {
 	#[test]
 	fn imports_parent_before_child_skeleton_with_left_handed_rest_pose() {
 		let (gltf, _) = parse_skeletal_fixture();
-
-		let graph = import_gltf_node_graph(&gltf).expect("node graph should import");
+		let graph = import_gltf_node_graph(&gltf).unwrap();
 
 		assert_eq!(graph.source_to_dense, vec![1, 2, 0, 3]);
+		let hierarchy: Vec<_> = graph
+			.skeleton
+			.nodes
+			.iter()
+			.map(|node| (node.name.as_deref(), node.parent))
+			.collect();
 		assert_eq!(
-			graph
-				.skeleton
-				.nodes
-				.iter()
-				.map(|node| (node.name.as_deref(), node.parent))
-				.collect::<Vec<_>>(),
+			hierarchy,
 			vec![
 				(Some("Root"), None),
 				(Some("Joint"), Some(0)),
 				(Some("SkinnedMesh"), Some(0)),
-				(Some("RigidMesh"), Some(0))
+				(Some("RigidMesh"), Some(0)),
 			]
 		);
 		assert_eq!(graph.skeleton.nodes[0].rest_local.translation.to_array(), [0.0, 0.0, -1.0]);
@@ -375,39 +262,29 @@ mod tests {
 	#[test]
 	fn imports_adjusted_binding_and_merges_strongest_influences_for_only_skinned_instances() {
 		let (gltf, buffers) = parse_skeletal_fixture();
-
-		let graph = import_gltf_node_graph(&gltf).expect("node graph should import");
-
+		let graph = import_gltf_node_graph(&gltf).unwrap();
 		let skinned_node = gltf.nodes().find(|node| node.name() == Some("SkinnedMesh")).unwrap();
-
 		let rigid_node = gltf.nodes().find(|node| node.name() == Some("RigidMesh")).unwrap();
 
-		let binding = import_gltf_skin_binding(&skinned_node, &buffers, &graph).expect("skin binding should import");
-
+		let binding = import_gltf_skin_binding(&skinned_node, &buffers, &graph).unwrap();
 		assert_eq!(
 			binding.entries.iter().map(|entry| entry.joint).collect::<Vec<_>>(),
 			vec![SkinJoint::Node(1), SkinJoint::Node(0)]
 		);
-
 		for entry in &binding.entries {
 			assert_near(entry.adjusted_inverse_bind_matrix.columns()[3], [-3.0, 0.0, 1.0]);
 		}
 
 		let primitive = gltf.meshes().next().unwrap().primitives().next().unwrap();
-
-		validate_gltf_skin_attribute_sets(&primitive).expect("skinned instance should validate");
-
+		validate_gltf_skin_attribute_sets(&primitive).unwrap();
 		let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
-
 		let skins = gltf_vertex_skin(&reader, 3, binding.entries.len())
-			.expect("skin streams should validate")
+			.unwrap()
 			.collect::<Result<Vec<_>, _>>()
-			.expect("weights should import");
+			.unwrap();
 
 		assert_eq!(skins[0].joints, [1, 0, 1, 0]);
-
 		assert_near(skins[0].weights, [8.0 / 26.0, 7.0 / 26.0, 6.0 / 26.0, 5.0 / 26.0]);
-
 		assert!(skinned_node.skin().is_some());
 		assert!(rigid_node.skin().is_none());
 		assert_eq!(graph.source_to_dense[skinned_node.index()], 2);
@@ -417,51 +294,42 @@ mod tests {
 	#[test]
 	fn imports_pose_curves_with_dense_targets_and_preserved_cubic_derivatives() {
 		let (gltf, buffers) = parse_skeletal_fixture();
-
-		let graph = import_gltf_node_graph(&gltf).expect("node graph should import");
-
+		let graph = import_gltf_node_graph(&gltf).unwrap();
 		let skeleton = ReferenceModel::<SkeletonModel>::new("fixture.glb#skeleton", 0, 0, &graph.skeleton, None);
-
-		let animation = import_gltf_animation(&gltf, &buffers, "animations/Walk", &graph.source_to_dense, skeleton)
-			.expect("animation should import");
+		let animation = import_gltf_animation(&gltf, &buffers, "animations/Walk", &graph.source_to_dense, skeleton).unwrap();
 
 		assert_eq!(animation.name.as_deref(), Some("Walk"));
 		assert_eq!(animation.duration, 2.0);
 		assert_eq!(animation.tracks.len(), 1);
 		assert_eq!(animation.tracks[0].node, 1);
 
-		match animation.tracks[0].translation.as_ref().unwrap() {
-			TranslationCurve::Linear { times, values } => {
-				assert_eq!(times, &[0.0, 2.0]);
-				assert_eq!(
-					values,
-					&[math::Vector::new(0.0, 0.0, -2.0), math::Vector::new(1.0, 2.0, -3.0)]
-				);
-			}
-			curve => panic!("expected linear translation curve, got {curve:?}"),
-		}
+		let Some(TranslationCurve::Linear { times, values }) = animation.tracks[0].translation.as_ref() else {
+			panic!("expected linear translation curve");
+		};
+		assert_eq!(times, &[0.0, 2.0]);
+		assert_eq!(
+			values,
+			&[math::Vector::new(0.0, 0.0, -2.0), math::Vector::new(1.0, 2.0, -3.0)]
+		);
 
-		match animation.tracks[0].rotation.as_ref().unwrap() {
-			RotationCurve::CubicSpline {
-				times,
-				values,
-				in_tangents,
-				out_tangents,
-			} => {
-				assert_eq!(times, &[0.0, 2.0]);
-				assert_eq!(
-					values.iter().map(|value| value.to_array()).collect::<Vec<_>>(),
-					[[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]]
-				);
-				assert_eq!(in_tangents, &[[-2.0, 0.0, 0.0, 0.0], [-6.0, 0.0, 0.0, 0.0]]);
-				assert_eq!(out_tangents, &[[-4.0, 0.0, 0.0, 0.0], [-8.0, 0.0, 0.0, 0.0]]);
-			}
-			curve => panic!("expected cubic rotation curve, got {curve:?}"),
-		}
+		let Some(RotationCurve::CubicSpline {
+			times,
+			values,
+			in_tangents,
+			out_tangents,
+		}) = animation.tracks[0].rotation.as_ref()
+		else {
+			panic!("expected cubic rotation curve");
+		};
+		assert_eq!(times, &[0.0, 2.0]);
+		assert_eq!(
+			values.iter().map(|value| value.to_array()).collect::<Vec<_>>(),
+			[[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]]
+		);
+		assert_eq!(in_tangents, &[[-2.0, 0.0, 0.0, 0.0], [-6.0, 0.0, 0.0, 0.0]]);
+		assert_eq!(out_tangents, &[[-4.0, 0.0, 0.0, 0.0], [-8.0, 0.0, 0.0, 0.0]]);
 	}
 
-	/// Bakes the animation-only GLB with `sidecar` and returns its stored clip and skeleton, or `None` when the bake
-	/// fails.
 	async fn bake_animation_only_with_sidecar(sidecar: Option<&[u8]>) -> Option<(AnimationModel, SkeletonModel)> {
 		let glb = generated_animation_only_glb();
 		let mut files: Vec<(&'static str, &[u8])> = vec![("animation_only.glb", &glb)];
@@ -478,28 +346,17 @@ mod tests {
 
 	#[r#async::test]
 	async fn an_animation_only_glb_bakes_a_clip_that_measures_its_declared_root_bone() {
-		// An unfragmented animation-only GLB bakes as its clip, without a root bone unless the sidecar names one.
-		let (animation, skeleton) = bake_animation_only_with_sidecar(None).await.expect("the clip should bake");
+		let (animation, skeleton) = bake_animation_only_with_sidecar(None).await.unwrap();
 		assert_eq!(animation.name.as_deref(), Some("MoveX"));
 		assert_eq!(animation.skeleton.id().as_ref(), "animation_only.glb#skeleton");
 		assert_eq!((skeleton.root_bone, animation.root_displacement), (None, None));
-		assert!(
-			bake_animation_only_with_sidecar(Some(br#"{ root_bone: 'Missing' }"#))
-				.await
-				.is_none()
-		);
+		assert!(bake_animation_only_with_sidecar(Some(br#"{ root_bone: 'Missing' }"#)).await.is_none());
 
 		let (animation, skeleton) = bake_animation_only_with_sidecar(Some(br#"{ root_bone: 'AnimatedRoot' }"#))
 			.await
-			.expect("a model whose sidecar names one of its nodes should bake");
-
+			.unwrap();
 		assert_eq!(skeleton.root_bone, Some(0));
-		// The clip moves its only node two units along X; the importer's axis conversion may flip the sign.
-		let [x, y, z] = animation
-			.root_displacement
-			.expect("a rooted clip stores its displacement")
-			.translation
-			.to_array();
+		let [x, y, z] = animation.root_displacement.unwrap().translation.to_array();
 		assert!((x.abs() - 2.0).abs() < 1.0e-5 && y.abs() < 1.0e-5 && z.abs() < 1.0e-5);
 	}
 
@@ -507,11 +364,11 @@ mod tests {
 	async fn sidecar_events_must_name_a_time_inside_the_clip() {
 		let (animation, _) = bake_animation_only_with_sidecar(Some(br#"{ events: [{ name: 'step', seconds: 0 }] }"#))
 			.await
-			.expect("an event at the clip's start should bake");
+			.unwrap();
 		assert_eq!(animation.events.len(), 1);
 		assert_eq!((animation.events[0].name.as_str(), animation.events[0].time), ("step", 0.0));
 
-		// glTF records no frame rate, so a frame names no moment; the rest are malformed or outside the clip.
+		// glTF has no frame rate, so `frame` names no moment; the rest are malformed or out of range.
 		for sidecar in [
 			&br#"{ events: [{ name: 'step', frame: 1 }] }"#[..],
 			br#"{ events: [{ name: 'step', seconds: 1000 }] }"#,
@@ -523,7 +380,7 @@ mod tests {
 		] {
 			assert!(
 				bake_animation_only_with_sidecar(Some(sidecar)).await.is_none(),
-				"{} should fail to bake",
+				"{} should fail",
 				std::str::from_utf8(sidecar).unwrap()
 			);
 		}
@@ -534,74 +391,46 @@ mod tests {
 		let glb = generated_skeletal_glb();
 		let asset_manager = gltf_asset_manager(&[
 			("generated_skeletal.glb", &glb),
-			(
-				"generated_skeletal.glb.bead",
-				br#"{ // JSON5 BEAD sidecars can be commented and use unquoted keys.
-				default_resource: 'animation',
-			}"#,
-			),
+			("generated_skeletal.glb.bead", b"{ // JSON5 comment\ndefault_resource: 'animation', }"),
 		]);
-
 		let animation: ReferenceModel<AnimationModel> = asset_manager
 			.bake_if_not_exists("generated_skeletal.glb")
 			.await
-			.expect("the BEAD default should override mesh-first glTF dispatch");
+			.unwrap();
 		assert_eq!(animation.class(), "Animation");
 	}
 
 	#[r#async::test]
 	async fn bakes_nested_gltf_animation_from_ordered_file_relative_buffers() {
 		let glb_bytes = generated_skeletal_glb();
+		let glb = gltf::Glb::from_slice(&glb_bytes).unwrap();
+		let mut document: Value = serde_json::from_slice(&glb.json).unwrap();
+		let binary = glb.bin.unwrap().into_owned();
+		let times_offset = document["bufferViews"][7]["byteOffset"].as_u64().unwrap() as usize;
+		let values_offset = document["bufferViews"][8]["byteOffset"].as_u64().unwrap() as usize;
+		let (times, values) = (&binary[times_offset..values_offset], &binary[values_offset..]);
 
-		let glb = gltf::Glb::from_slice(&glb_bytes).expect("generated skeletal GLB should parse");
-
-		let mut document: serde_json::Value = serde_json::from_slice(&glb.json).expect("generated skeletal JSON should parse");
-
-		let binary = glb
-			.bin
-			.expect("generated skeletal GLB should contain a BIN chunk")
-			.into_owned();
-
-		let times_offset = document["bufferViews"][7]["byteOffset"]
-			.as_u64()
-			.expect("animation times should have a byte offset") as usize;
-
-		let values_offset = document["bufferViews"][8]["byteOffset"]
-			.as_u64()
-			.expect("animation values should have a byte offset") as usize;
-
-		let times = &binary[times_offset..values_offset];
-
-		let values = &binary[values_offset..];
-
-		// Buffer zero is deliberately absent: skeletons need no binary data and selected clips load only their accessor buffers.
-		document["buffers"] = serde_json::json!([
+		// Buffer 0 is absent: skeletons load no binary data and selected clips load only their accessor buffers.
+		document["buffers"] = json!([
 			{ "byteLength": times_offset, "uri": "missing_geometry" },
 			{ "byteLength": times.len(), "uri": "timeline" },
 			{ "byteLength": values.len(), "uri": "animation%20values" }
 		]);
-
 		document["bufferViews"][7]["buffer"] = 1.into();
-
 		document["bufferViews"][7]["byteOffset"] = 0.into();
-
 		for view_index in 8..=9 {
-			let source_offset = document["bufferViews"][view_index]["byteOffset"]
-				.as_u64()
-				.expect("animation value view should have a byte offset") as usize;
-
+			let source_offset = document["bufferViews"][view_index]["byteOffset"].as_u64().unwrap() as usize;
 			document["bufferViews"][view_index]["buffer"] = 2.into();
-
 			document["bufferViews"][view_index]["byteOffset"] = (source_offset - values_offset).into();
 		}
 
-		let document = serde_json::to_vec(&document).expect("external-buffer glTF JSON should serialize");
+		let document = serde_json::to_vec(&document).unwrap();
 		let asset_manager = gltf_asset_manager(&[("characters/generated_skeletal.gltf", &document)]);
 
 		let skeleton: ReferenceModel<SkeletonModel> = asset_manager
 			.bake_if_not_exists("characters/generated_skeletal.gltf#skeleton")
 			.await
-			.expect("nested glTF skeleton should not load unrelated buffers");
+			.unwrap();
 		assert_eq!(skeleton.id().as_ref(), "characters/generated_skeletal.gltf#skeleton");
 
 		asset_manager.test_sources().add_file("characters/timeline", times);
@@ -610,14 +439,10 @@ mod tests {
 		let animation: ReferenceModel<AnimationModel> = asset_manager
 			.bake_if_not_exists("characters/generated_skeletal.gltf#animations/Walk")
 			.await
-			.expect("nested glTF animation should load its sibling buffer");
-		let animation = crate::from_slice::<AnimationModel>(&animation.resource).expect("animation should deserialize");
-
+			.unwrap();
+		let animation = crate::from_slice::<AnimationModel>(&animation.resource).unwrap();
 		assert_eq!(animation.duration, 2.0);
-		assert_eq!(
-			animation.skeleton.id().as_ref(),
-			"characters/generated_skeletal.gltf#skeleton"
-		);
+		assert_eq!(animation.skeleton.id().as_ref(), "characters/generated_skeletal.gltf#skeleton");
 	}
 
 	#[r#async::test]
@@ -625,10 +450,9 @@ mod tests {
 		let gltf = gltf::Gltf::from_slice(
 			br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":"data:application/octet-stream;base64,AQID"}]}"#,
 		)
-		.expect("truncated data URI fixture should parse");
-		let asset_storage_backend = AssetTestStorageBackend::new();
+		.unwrap();
 		let result = load_gltf_buffers(
-			&asset_storage_backend,
+			&AssetTestStorageBackend::new(),
 			ResourceId::new("truncated.gltf"),
 			&gltf,
 			None,
@@ -643,30 +467,16 @@ mod tests {
 	async fn bakes_base_skeletal_mesh_with_primitive_node_and_skin_bindings() {
 		let glb = generated_skeletal_glb();
 		let asset_manager = gltf_asset_manager(&[("generated_skeletal.glb", &glb)]);
+		let mesh: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists("generated_skeletal.glb").await.unwrap();
+		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).unwrap();
 
-		let mesh: ReferenceModel<MeshModel> = asset_manager
-			.bake_if_not_exists("generated_skeletal.glb")
-			.await
-			.expect("generated skeletal mesh should bake");
-		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).expect("generated mesh should deserialize");
-
-		assert_eq!(
-			mesh.skeleton
-				.as_ref()
-				.expect("generated mesh should retain its skeleton")
-				.id()
-				.as_ref(),
-			"generated_skeletal.glb#skeleton"
-		);
+		assert_eq!(mesh.skeleton.as_ref().unwrap().id().as_ref(), "generated_skeletal.glb#skeleton");
 		assert_eq!(mesh.skins.len(), 1);
 		assert_eq!(mesh.primitives.len(), 2);
-		assert_eq!(mesh.primitives[0].transform_node, Some(2));
-		assert_eq!(mesh.primitives[0].skin, Some(0));
-		assert_eq!(mesh.primitives[1].transform_node, Some(3));
-		assert_eq!(mesh.primitives[1].skin, None);
+		assert_eq!((mesh.primitives[0].transform_node, mesh.primitives[0].skin), (Some(2), Some(0)));
+		assert_eq!((mesh.primitives[1].transform_node, mesh.primitives[1].skin), (Some(3), None));
 	}
 
-	/// A graph that samples `base_color` and, when `masked`, reads the `opacity` texture's red channel as opacity.
 	fn binding_graph(masked: bool) -> &'static str {
 		if masked {
 			r#"{ nodes: [
@@ -683,13 +493,9 @@ mod tests {
 		}
 	}
 
-	/// Builds a collection laid out like a Megascans export: one directory `.bead` binds every model below it to a
-	/// surface or masked parent, from texture files named after each model's directory. The rock has only an albedo
-	/// texture, the fern a base color and an opacity texture.
 	fn bound_collection() -> AssetTestStorageBackend {
 		let assets = AssetTestStorageBackend::new();
-		let png = generated_rgba8_png(4, 4, &[200, 200, 200, 255].repeat(16));
-
+		let png = png_4x4([200, 200, 200, 255]);
 		assets.add_file("defaults/white.png", &png);
 		for (name, masked) in [("surface", false), ("masked", true)] {
 			let mut variables =
@@ -699,11 +505,7 @@ mod tests {
 					r#"{ "name": "opacity", "data_type": "Texture2D", "type": "Static", "value": "defaults/white.png" }"#,
 				);
 			}
-			let alpha = if masked {
-				r#""alpha_mode": "Mask", "double_sided": true,"#
-			} else {
-				""
-			};
+			let alpha = if masked { r#""alpha_mode": "Mask", "double_sided": true,"# } else { "" };
 			assets.add_file(
 				format!("materials/{name}.bema").leak(),
 				format!(
@@ -715,7 +517,6 @@ mod tests {
 			);
 			assets.add_file(format!("materials/{name}.bemx").leak(), binding_graph(masked).as_bytes());
 		}
-
 		assets.add_file(
 			"quarry/.bead",
 			br#"{ asset: { "*": {
@@ -735,11 +536,9 @@ mod tests {
 		assets.add_file("quarry/fern/fern_LOD0.glb", &generated_textured_triangle_glb_named("Fern"));
 		assets.add_file("quarry/fern/fern_BaseColor.png", &png);
 		assets.add_file("quarry/fern/fern_Opacity.png", &png);
-
 		assets
 	}
 
-	/// Builds an asset manager that bakes glTF models, `.bema` materials, and PNG images.
 	fn binding_asset_manager(assets: AssetTestStorageBackend) -> AssetManager {
 		let mut asset_manager =
 			model_asset_manager_over(AssetManager::new(assets, MemoryStorageBackend::new()), GLTFAssetHandler::default());
@@ -748,7 +547,6 @@ mod tests {
 		asset_manager
 	}
 
-	/// Returns the stored variant `id` and the IDs of its parent material and of each texture it binds, by name.
 	fn stored_binding(asset_manager: &AssetManager, id: &str) -> (VariantModel, String, Vec<(String, String)>) {
 		let variant: VariantModel = stored_model(asset_manager, id);
 		let parent = variant.material.id().as_ref().to_string();
@@ -763,81 +561,49 @@ mod tests {
 		(variant, parent, images)
 	}
 
-	/// One directory `.bead` binds every model below it: each material picks its parent by the files next to its model,
-	/// takes the first candidate file that exists, and keeps the parent's value where no file exists.
 	#[r#async::test]
 	async fn a_directory_bead_binds_every_model_to_files_next_to_it() {
 		let asset_manager = binding_asset_manager(bound_collection());
-
 		for id in ["quarry/rock/rock_LOD0.glb", "quarry/fern/fern_LOD0.glb"] {
-			let _: ReferenceModel<MeshModel> = asset_manager
-				.bake_if_not_exists(id)
-				.await
-				.unwrap_or_else(|error| panic!("Failed to bake '{id}': {error:?}"));
+			let _: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists(id).await.unwrap();
 		}
 
-		let (rock, parent, images) = stored_binding(
-			&asset_manager,
-			"quarry/rock/rock_LOD0.glb#materials/Test_Material.variant",
-		);
+		let (rock, parent, images) = stored_binding(&asset_manager, "quarry/rock/rock_LOD0.glb#materials/Test_Material.variant");
 		assert_eq!(parent, "materials/surface.bema");
-		assert_eq!(
-			images,
-			[("base_color".to_string(), "quarry/rock/rock_Albedo.png".to_string())]
-		);
+		assert_eq!(images, [("base_color".into(), "quarry/rock/rock_Albedo.png".into())]);
 		assert_eq!((rock.alpha_mode, rock.double_sided), (AlphaMode::Opaque, false));
 
-		let (fern, parent, images) = stored_binding(
-			&asset_manager,
-			"quarry/fern/fern_LOD0.glb#materials/Test_Material.variant",
-		);
+		let (fern, parent, images) = stored_binding(&asset_manager, "quarry/fern/fern_LOD0.glb#materials/Test_Material.variant");
 		assert_eq!(parent, "materials/masked.bema");
 		assert_eq!(
 			images,
 			[
-				("base_color".to_string(), "quarry/fern/fern_BaseColor.png".to_string()),
-				("opacity".to_string(), "quarry/fern/fern_Opacity.png".to_string()),
+				("base_color".into(), "quarry/fern/fern_BaseColor.png".into()),
+				("opacity".into(), "quarry/fern/fern_Opacity.png".into()),
 			]
 		);
-		assert_eq!(
-			(fern.alpha_mode, fern.double_sided),
-			(AlphaMode::Mask(0.25), true),
-			"the rule's cutoff over the parent's sidedness"
-		);
+		assert_eq!((fern.alpha_mode, fern.double_sided), (AlphaMode::Mask(0.25), true));
 	}
 
-	/// Adding a file that an earlier candidate names makes the model stale, so the next bake picks it up.
 	#[r#async::test]
 	async fn an_earlier_candidate_appearing_makes_the_model_stale() {
 		let asset_manager = binding_asset_manager(bound_collection());
-
-		let _: ReferenceModel<MeshModel> = asset_manager
-			.bake_if_not_exists("quarry/rock/rock_LOD0.glb")
-			.await
-			.expect("Failed to bake the rock");
+		let _: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await.unwrap();
 		let stored = crate::resource::ReadStorageBackend::read_provenance(
 			asset_manager.memory_storage(),
 			ResourceId::new("quarry/rock/rock_LOD0.glb"),
 		)
 		.unwrap()
-		.expect("Expected the rock mesh's provenance");
-		assert!(
-			crate::asset::manager::stale_sources(&stored, asset_manager.test_sources())
-				.await
-				.is_empty()
-		);
+		.unwrap();
+		assert!(crate::asset::manager::stale_sources(&stored, asset_manager.test_sources()).await.is_empty());
 
-		asset_manager.test_sources().add_file(
-			"quarry/rock/rock_BaseColor.png",
-			&generated_rgba8_png(4, 4, &[9, 9, 9, 255].repeat(16)),
-		);
+		asset_manager.test_sources().add_file("quarry/rock/rock_BaseColor.png", &png_4x4([9, 9, 9, 255]));
 		assert_eq!(
 			crate::asset::manager::stale_sources(&stored, asset_manager.test_sources()).await,
 			["quarry/rock/rock_BaseColor.png"]
 		);
 	}
 
-	/// A model sidecar's named key replaces `"*"` for that material, without merging with it.
 	#[r#async::test]
 	async fn a_named_binding_replaces_the_wildcard() {
 		let assets = bound_collection();
@@ -845,26 +611,15 @@ mod tests {
 			"quarry/fern/fern_LOD0.glb.bead",
 			br#"{ asset: { "Test Material": { parent: "materials/surface.bema", variables: { base_color: "./{stem}.png" } } } }"#,
 		);
-		assets.add_file(
-			"quarry/fern/fern_LOD0.png",
-			&generated_rgba8_png(4, 4, &[1, 2, 3, 255].repeat(16)),
-		);
+		assets.add_file("quarry/fern/fern_LOD0.png", &png_4x4([1, 2, 3, 255]));
 		let asset_manager = binding_asset_manager(assets);
 
-		let _: ReferenceModel<MeshModel> = asset_manager
-			.bake_if_not_exists("quarry/fern/fern_LOD0.glb")
-			.await
-			.expect("Failed to bake the fern");
-
-		let (_, parent, images) = stored_binding(
-			&asset_manager,
-			"quarry/fern/fern_LOD0.glb#materials/Test_Material.variant",
-		);
+		let _: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists("quarry/fern/fern_LOD0.glb").await.unwrap();
+		let (_, parent, images) = stored_binding(&asset_manager, "quarry/fern/fern_LOD0.glb#materials/Test_Material.variant");
 		assert_eq!(parent, "materials/surface.bema");
-		assert_eq!(images, [("base_color".to_string(), "quarry/fern/fern_LOD0.png".to_string())]);
+		assert_eq!(images, [("base_color".into(), "quarry/fern/fern_LOD0.png".into())]);
 	}
 
-	/// A binding whose `select` rules all require files that don't exist fails the model's bake.
 	#[r#async::test]
 	async fn a_binding_without_a_matching_rule_fails_the_bake() {
 		let assets = bound_collection();
@@ -873,13 +628,10 @@ mod tests {
 			br#"{ asset: { "*": { select: [{ requires: ["opacity"], parent: "materials/masked.bema" }], variables: { opacity: "./missing.png" } } } }"#,
 		);
 		let asset_manager = binding_asset_manager(assets);
-
 		let mesh: Result<ReferenceModel<MeshModel>, _> = asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await;
 		assert!(mesh.is_err());
 	}
 
-	/// An inline variant reads every string as a file, so a file bound to a parameter that isn't a texture fails the bake,
-	/// while a number array sets it. The model's sidecar drops the directory's `select` and variables with `null`.
 	#[r#async::test]
 	async fn inline_value_parameters_take_numbers_not_files() {
 		for (tint, bakes) in [(r#""./rock_Albedo.png""#, false), ("[0.5, 0.5, 0.5, 1.0]", true)] {
@@ -898,12 +650,13 @@ mod tests {
 			);
 			assets.add_file(
 				"quarry/rock/rock_LOD0.glb.bead",
-				format!(r#"{{ asset: {{ "*": {{ select: null, parent: "materials/tinted.bema", variables: {{ base_color: null, opacity: null, roughness: null, tint: {tint} }} }} }} }}"#)
-					.leak()
-					.as_bytes(),
+				format!(
+					r#"{{ asset: {{ "*": {{ select: null, parent: "materials/tinted.bema", variables: {{ base_color: null, opacity: null, roughness: null, tint: {tint} }} }} }} }}"#
+				)
+				.leak()
+				.as_bytes(),
 			);
 			let asset_manager = binding_asset_manager(assets);
-
 			let mesh: Result<ReferenceModel<MeshModel>, _> =
 				asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await;
 			assert_eq!(mesh.is_ok(), bakes, "tint {tint}");
@@ -915,36 +668,28 @@ mod tests {
 		let (document, binary) = generated_triangle_gltf();
 		let glb = package_fixture_glb(&document, binary);
 		let asset_manager = gltf_asset_manager(&[("triangle.glb", &glb), ("triangle.glb.bead", b"{ lods: { levels: 2 } }")]);
-
 		let mesh: Result<ReferenceModel<MeshModel>, _> = asset_manager.bake_if_not_exists("triangle.glb").await;
 		assert!(mesh.is_err());
 	}
 
-	/// Parses a glTF document with three images and the given materials.
 	fn gltf_with_materials(materials: &str) -> gltf::Gltf {
 		gltf::Gltf::from_slice(
 			format!(
-				r#"{{
-					"asset":{{"version":"2.0"}},
-					"images":[{{"uri":"a.png"}},{{"uri":"b.png"}},{{"uri":"c.png"}}],
-					"textures":[{{"source":0}},{{"source":1}},{{"source":2}}],
-					"materials":[{materials}]
-				}}"#
+				r#"{{"asset":{{"version":"2.0"}},"images":[{{"uri":"a.png"}},{{"uri":"b.png"}},{{"uri":"c.png"}}],"textures":[{{"source":0}},{{"source":1}},{{"source":2}}],"materials":[{materials}]}}"#
 			)
 			.as_bytes(),
 		)
-		.expect("test glTF should parse")
+		.unwrap()
 	}
 
-	/// Returns the channels the generated material reads metalness and roughness from.
 	fn metalness_and_roughness_channels(material: &ImportedMaterial) -> (u8, u8) {
 		let graph = &material.graph;
 		let channel = |factor: Option<bemx::NodeId>| {
 			let bemx::Node::Binary { right, .. } = graph.node(factor.unwrap()) else {
-				panic!("textured metalness and roughness should multiply a factor by a channel");
+				panic!("expected factor * channel");
 			};
 			let bemx::Node::Extract { index, .. } = graph.node(*right) else {
-				panic!("textured metalness and roughness should extract one channel");
+				panic!("expected channel extract");
 			};
 			*index
 		};
@@ -953,70 +698,46 @@ mod tests {
 
 	#[test]
 	fn an_image_also_read_as_occlusion_stays_unpacked_in_every_material() {
-		// An occlusion-roughness-metallic texture is read through red by one material, so the image keeps all of its
-		// channels and every material samples glTF's original green and blue.
 		let gltf = gltf_with_materials(
 			r#"{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":1}},"occlusionTexture":{"index":1}},
 			{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":1}}}"#,
 		);
-
 		let semantics = gltf_image_semantics(&gltf);
-
 		assert_eq!(semantics, [None, Some(Semantic::AO), None]);
-
 		for material in gltf.materials() {
-			let material = generated_gltf_material(&material, &semantics).expect("generated material should build");
-
+			let material = generated_gltf_material(&material, &semantics).unwrap();
 			assert_eq!(metalness_and_roughness_channels(&material), (2, 1));
 		}
 	}
 
 	#[r#async::test]
 	async fn baked_metallic_roughness_images_store_green_and_blue_as_rg8() {
-		// A metallic-roughness PNG with distinct values in every channel.
 		let png = generated_rgba8_png(2, 2, &[10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255]);
-		let material = serde_json::json!({
+		let material = json!({
 			"name": "Packed Material",
 			"pbrMetallicRoughness": { "metallicRoughnessTexture": { "index": 0 } }
 		});
 		let glb = generated_image_triangle_glb("Triangle", &png, "Metallic Roughness", material);
 		let asset_manager = gltf_asset_manager(&[("packed.glb", &glb)]);
-
-		asset_manager
-			.bake("packed.glb")
-			.await
-			.expect("GLB with a metallic-roughness texture should bake");
+		asset_manager.bake("packed.glb").await.unwrap();
 
 		let image_id = ResourceId::new("packed.glb#images/0_Metallic_Roughness");
 		let image: Image = stored_model(&asset_manager, image_id.as_ref());
-
-		assert_eq!(image.format, Formats::RG8);
-		assert_eq!(image.extent, [2, 2, 0]);
+		assert_eq!((image.format, image.extent), (Formats::RG8, [2, 2, 0]));
 		assert_eq!(
-			&asset_manager
-				.memory_storage()
-				.get_resource_data_by_name(image_id)
-				.expect("the image payload should be stored")[..8],
-			&[20, 30, 50, 60, 80, 90, 110, 120],
-			"the base level should hold glTF's green and blue channels as red and green"
+			&asset_manager.memory_storage().get_resource_data_by_name(image_id).unwrap()[..8],
+			&[20, 30, 50, 60, 80, 90, 110, 120]
 		);
 
-		let variant = asset_manager
-			.memory_storage()
-			.get_resources()
-			.into_iter()
-			.find(|resource| resource.class == "Variant")
-			.expect("the generated variant should be stored");
-		let variant: VariantModel = crate::from_slice(&variant.resource).expect("variant should deserialize");
+		let variant: VariantModel = crate::from_slice(&first_of_class(&asset_manager, "Variant").resource).unwrap();
 		let ValueModel::Image(bound) = &variant.variables[0].value else {
-			panic!("the metallic-roughness texture should become an image variable");
+			panic!("expected image variable");
 		};
-		assert_eq!(bound.id(), image_id, "the material should bind the packed image");
+		assert_eq!(bound.id(), image_id);
 	}
 
 	#[r#async::test]
 	async fn bakes_named_image_fragment_with_the_models_image_settings() {
-		// Every texture gets a full mip chain unless the model's BEAD file turns mips off.
 		let glb = generated_textured_triangle_glb_named("Triangle");
 		for (bead, mip_count) in [(None, 3), (Some(&b"{ images: { mips: false } }"[..]), 1)] {
 			let mut files: Vec<(&'static str, &[u8])> = vec![("named_image.glb", &glb)];
@@ -1024,21 +745,14 @@ mod tests {
 				files.push(("named_image.glb.bead", bead));
 			}
 			let asset_manager = gltf_asset_manager(&files);
-
-			asset_manager
-				.bake("named_image.glb#Test Texture")
-				.await
-				.expect("named image fragment should bake");
+			asset_manager.bake("named_image.glb#Test Texture").await.unwrap();
 
 			let resource = asset_manager
 				.memory_storage()
 				.get_resource(ResourceId::new("named_image.glb#Test Texture"))
-				.expect("named GLB image fragment should be stored");
-			let image: Image = crate::from_slice(&resource.resource).expect("named image metadata should deserialize");
-
-			assert_eq!(resource.class, "Image");
-			assert_eq!(image.extent, [4, 4, 0]);
-			assert_eq!(image.mip_count, mip_count);
+				.unwrap();
+			let image: Image = crate::from_slice(&resource.resource).unwrap();
+			assert_eq!((resource.class.as_str(), image.extent, image.mip_count), ("Image", [4, 4, 0], mip_count));
 		}
 	}
 
@@ -1046,58 +760,37 @@ mod tests {
 	async fn materials_with_matching_graphs_share_one_shader_and_bind_their_own_images() {
 		let glb = generated_two_material_textured_glb();
 		let asset_manager = gltf_asset_manager(&[("two_materials.glb", &glb)]);
-
-		asset_manager
-			.bake("two_materials.glb")
-			.await
-			.expect("textured GLB with two materials should bake");
+		asset_manager.bake("two_materials.glb").await.unwrap();
 
 		let resources = asset_manager.memory_storage().get_resources();
-		let of_class = |class: &str| {
-			resources
-				.iter()
-				.filter(|resource| resource.class == class)
-				.collect::<Vec<_>>()
-		};
+		let of_class = |class: &str| resources.iter().filter(|r| r.class == class).collect::<Vec<_>>();
+		assert_eq!(of_class("Shader").len(), 1);
 
-		assert_eq!(
-			of_class("Shader").len(),
-			1,
-			"materials with the same graph should share one shader"
-		);
-
-		let mut image_ids = of_class("Image")
-			.iter()
-			.map(|resource| resource.id.clone())
-			.collect::<Vec<_>>();
+		let mut image_ids: Vec<_> = of_class("Image").iter().map(|r| r.id.clone()).collect();
 		image_ids.sort();
-		assert_eq!(
-			image_ids,
-			["two_materials.glb#images/0_First", "two_materials.glb#images/1_Second"]
-		);
+		assert_eq!(image_ids, ["two_materials.glb#images/0_First", "two_materials.glb#images/1_Second"]);
 
-		let mut bound_images = of_class("Variant")
+		let mut bound_images: Vec<_> = of_class("Variant")
 			.iter()
 			.map(|resource| {
-				let variant: VariantModel = crate::from_slice(&resource.resource).expect("variant should deserialize");
+				let variant: VariantModel = crate::from_slice(&resource.resource).unwrap();
 				assert_eq!(variant.variables.len(), 1);
 				assert_eq!(variant.variables[0].name, "material_texture_0");
 				let ValueModel::Image(image) = &variant.variables[0].value else {
-					panic!("base color texture should become an image variable");
+					panic!("expected image variable");
 				};
 				image.id().as_ref().to_string()
 			})
-			.collect::<Vec<_>>();
+			.collect();
 		bound_images.sort();
-		assert_eq!(bound_images, image_ids, "each material should bind its own image");
+		assert_eq!(bound_images, image_ids);
 
-		let mesh = of_class("Mesh").into_iter().next().expect("the mesh should be stored");
-		let mesh: MeshModel = crate::from_slice(&mesh.resource).expect("mesh should deserialize");
-		assert_eq!(mesh.materials.len(), 2, "each material should be stored once on the mesh");
+		let mesh: MeshModel = crate::from_slice(&of_class("Mesh")[0].resource).unwrap();
+		assert_eq!(mesh.materials.len(), 2);
 		assert_eq!(
 			mesh.primitives
 				.iter()
-				.map(|primitive| mesh.materials[primitive.material as usize].id().as_ref().to_string())
+				.map(|p| mesh.materials[p.material as usize].id().as_ref().to_string())
 				.collect::<Vec<_>>(),
 			[
 				"two_materials.glb#materials/First_Material.variant",
@@ -1110,21 +803,16 @@ mod tests {
 	async fn a_material_fragment_bakes_that_material_without_the_mesh() {
 		let glb = generated_two_material_textured_glb();
 		let asset_manager = gltf_asset_manager(&[("two_materials.glb", &glb)]);
+		asset_manager.bake("two_materials.glb#materials/Second_Material.variant").await.unwrap();
 
-		asset_manager
-			.bake("two_materials.glb#materials/Second_Material.variant")
-			.await
-			.expect("a material fragment should bake");
-
-		let mut stored = asset_manager
+		let mut stored: Vec<_> = asset_manager
 			.memory_storage()
 			.get_resources()
 			.iter()
-			.filter(|resource| resource.class != "Shader")
-			.map(|resource| resource.id.clone())
-			.collect::<Vec<_>>();
+			.filter(|r| r.class != "Shader")
+			.map(|r| r.id.clone())
+			.collect();
 		stored.sort();
-
 		assert_eq!(
 			stored,
 			[
@@ -1133,123 +821,69 @@ mod tests {
 				"two_materials.glb#materials/Second_Material.variant",
 			]
 		);
-		assert!(
-			asset_manager
-				.bake("two_materials.glb#materials/Second_Material")
-				.await
-				.is_err(),
-			"a material fragment without its suffix names no resource"
-		);
+		assert!(asset_manager.bake("two_materials.glb#materials/Second_Material").await.is_err());
 	}
 
-	/// Bakes the textured triangle, then replaces its stored generated shader payload with `marker`.
-	///
-	/// A later bake that keeps the marker reused the stored shader; one that replaces it compiled again.
 	async fn bake_textured_triangle_and_mark_its_shader(marker: &[u8]) -> (AssetManager, String) {
 		use crate::resource::WriteStorageBackend as _;
 
 		let glb = generated_textured_triangle_glb_named("Triangle");
 		let asset_manager = gltf_asset_manager(&[("iterated.glb", &glb)]);
+		asset_manager.bake_if_stale("iterated.glb").await.unwrap();
 
-		asset_manager
-			.bake_if_stale("iterated.glb")
-			.await
-			.expect("textured GLB should bake");
-
-		let shader = asset_manager
-			.memory_storage()
-			.get_resources()
-			.into_iter()
-			.find(|resource| resource.class == "Shader")
-			.expect("the generated shader should be stored");
-		let model: crate::resources::shading::material::Shader =
-			crate::from_slice(&shader.resource).expect("shader metadata should deserialize");
-
+		let shader = first_of_class(&asset_manager, "Shader");
+		let model: Shader = crate::from_slice(&shader.resource).unwrap();
 		asset_manager
 			.memory_storage()
 			.store(crate::ProcessedAsset::new(ResourceId::new(&shader.id), model), marker)
 			.await
-			.expect("the marked shader should replace the stored one");
-
+			.unwrap();
 		(asset_manager, shader.id)
 	}
 
 	#[r#async::test]
 	async fn rebaking_an_edited_mesh_reuses_its_generated_shader_unless_forced() {
-		let next_run = |asset_manager| next_run_with(asset_manager, GLTFAssetHandler::default());
+		let next_run = |am| next_run_with(am, GLTFAssetHandler::default());
 		let (asset_manager, shader_id) = bake_textured_triangle_and_mark_its_shader(b"reused").await;
 
-		// Editing the node leaves the material graph, program generator, and compiler unchanged.
 		asset_manager
 			.test_sources()
 			.add_file("iterated.glb", &generated_textured_triangle_glb_named("Edited Triangle"));
 
 		let asset_manager = next_run(asset_manager);
-		asset_manager
-			.bake_if_stale("iterated.glb")
-			.await
-			.expect("the edited GLB should rebake");
+		asset_manager.bake_if_stale("iterated.glb").await.unwrap();
 
-		let variant = asset_manager
-			.memory_storage()
-			.get_resources()
-			.into_iter()
-			.find(|resource| resource.class == "Variant")
-			.expect("the generated variant should be stored");
-		let variant: VariantModel = crate::from_slice(&variant.resource).expect("variant should deserialize");
-		let material: crate::resources::shading::material::MaterialModel =
-			crate::from_slice(&variant.material.resource).expect("material should deserialize");
-
+		let variant: VariantModel = crate::from_slice(&first_of_class(&asset_manager, "Variant").resource).unwrap();
+		let material: MaterialModel = crate::from_slice(&variant.material.resource).unwrap();
 		assert_eq!(material.shaders[0].id().as_ref(), shader_id);
 		assert_eq!(
-			asset_manager
-				.memory_storage()
-				.get_resource_data_by_name(ResourceId::new(&shader_id))
-				.as_deref(),
-			Some(&b"reused"[..]),
-			"an unchanged generated shader should not compile again"
+			asset_manager.memory_storage().get_resource_data_by_name(ResourceId::new(&shader_id)).as_deref(),
+			Some(&b"reused"[..])
 		);
 
 		let asset_manager = next_run(asset_manager);
-		asset_manager
-			.rebuild("iterated.glb")
-			.await
-			.expect("the forced rebuild should rebake");
-
+		asset_manager.rebuild("iterated.glb").await.unwrap();
 		assert_ne!(
-			asset_manager
-				.memory_storage()
-				.get_resource_data_by_name(ResourceId::new(&shader_id))
-				.as_deref(),
-			Some(&b"reused"[..]),
-			"a forced rebuild should compile generated shaders again"
+			asset_manager.memory_storage().get_resource_data_by_name(ResourceId::new(&shader_id)).as_deref(),
+			Some(&b"reused"[..])
 		);
 	}
 
 	#[r#async::test]
 	async fn primitives_that_share_a_material_share_one_mesh_material_entry() {
 		let (mut document, binary) = generated_triangle_gltf();
-		document["materials"] = serde_json::json!([{ "name": "Shared" }]);
+		document["materials"] = json!([{ "name": "Shared" }]);
 		document["meshes"][0]["primitives"][0]["material"] = 0.into();
 		let primitive = document["meshes"][0]["primitives"][0].clone();
-		document["meshes"][0]["primitives"]
-			.as_array_mut()
-			.expect("fixture primitives should be an array")
-			.push(primitive);
+		document["meshes"][0]["primitives"].as_array_mut().unwrap().push(primitive);
 
 		let glb = package_fixture_glb(&document, binary);
 		let asset_manager = gltf_asset_manager(&[("shared.glb", &glb)]);
-		asset_manager
-			.bake("shared.glb")
-			.await
-			.expect("GLB with a shared material should bake");
+		asset_manager.bake("shared.glb").await.unwrap();
 
 		let mesh: MeshModel = stored_model(&asset_manager, "shared.glb");
 		assert_eq!(mesh.materials.len(), 1);
-		assert_eq!(
-			mesh.primitives.iter().map(|primitive| primitive.material).collect::<Vec<_>>(),
-			[0, 0]
-		);
+		assert_eq!(mesh.primitives.iter().map(|p| p.material).collect::<Vec<_>>(), [0, 0]);
 	}
 }
 

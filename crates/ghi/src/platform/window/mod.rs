@@ -13,6 +13,7 @@ pub(crate) mod key_repeat;
 pub(crate) mod os;
 
 pub use self::app::{App, AppWaker};
+pub use accesskit;
 pub use self::dialog::{Button, Buttons, Dialog, DialogError, DialogId, DialogResult, FileFilter, MessageLevel};
 pub use self::os::Handles;
 
@@ -49,6 +50,21 @@ pub enum Event {
 	App(AppEvents),
 	/// The event targets one window. Input targets the window with focus.
 	Window { window: WindowId, event: Events },
+	/// Assistive technology, such as a screen reader, reached the window's accessibility tree. See
+	/// [Accessibility](/docs/reference/ghi#accessibility).
+	Accessibility { window: WindowId, event: AccessibilityEvents },
+}
+
+/// The `AccessibilityEvents` enum is what assistive technology asks of a window, so the application that owns the
+/// window's interface can answer it. Read it from [`Event::Accessibility`]; see
+/// [Accessibility](/docs/reference/ghi#accessibility).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccessibilityEvents {
+	/// Assistive technology started reading the window. Answer with a full tree through [`App::update_accessibility`],
+	/// then send each change after it.
+	Activated,
+	/// Assistive technology asked for an action, such as a click or a scroll, on a node of the window's tree.
+	Action(accesskit::ActionRequest),
 }
 
 /// An event that belongs to the application as a whole.

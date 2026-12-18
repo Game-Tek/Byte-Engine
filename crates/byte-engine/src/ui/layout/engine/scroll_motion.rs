@@ -158,6 +158,14 @@ impl ScrollMotion {
 		self.states.entry(id).or_insert_with(State::new).requested = Some(offset);
 	}
 
+	/// Moves the place the container `id` heads to by `by`, from where a request already heads it or else from its
+	/// position, so requests that arrive before a step add up. The next step keeps it within the range.
+	pub(super) fn scroll_by(&mut self, id: Id, by: Offset) {
+		let state = self.states.entry(id).or_insert_with(State::new);
+		let from = state.requested.map_or_else(|| state.position(), lanes);
+		state.requested = Some(Offset::new(from[0] + by.x(), from[1] + by.y()));
+	}
+
 	/// Scrolls each container with a scroll among `target`'s ancestors, innermost first, so `target`'s box from the
 	/// last layout shows, as focus that lands on it asks. See [Reveal](/docs/reference/gui#reveal).
 	pub(super) fn reveal(&mut self, tree: &RetainedTree, layout: &ScrollLayout, target: Id) {

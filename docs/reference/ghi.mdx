@@ -385,7 +385,20 @@ is absent from it.
 | Key repeat | The Keyboard settings' delay until repeat and key repeat rate | The keyboard's repeat delay, from 250 milliseconds to 1 second, and repeat rate, from about 2.5 to 30 repeats per second, with the steps between taken as even | The delay and rate the compositor sends; a rate of 0 is repeating turned off. Reported from the compositor's first keyboard settings, without the portal too |
 | Changes reported | When the display settings change; a key repeat change shows in the next report | When any window receives a settings change | When the settings portal signals a change, or the compositor sends new keyboard repeat settings. Without the portal, the first report is empty, and only keyboard repeat changes follow. |
 
-## Backends
+## Accessibility
+
+A window answers assistive technology, such as a screen reader, through an
+[AccessKit](https://accesskit.dev) adapter. The application owns the window's
+tree and the pump reports what assistive technology asks of it.
+
+| Rule | Value |
+| --- | --- |
+| Activated | A window event that assistive technology started reading the window. The next update the application gives the window must be a full tree. |
+| Action | A window event that carries an action request assistive technology made on a node of the window's tree, such as a click or a scroll. |
+| Update | The application hands the window a tree update. An update before the first activation is dropped. |
+| Focus | The adapter tells assistive technology whether the window has keyboard focus, from the window's own focus. |
+| Platforms | macOS has an adapter. On Windows and Linux updates are dropped and neither event arrives. |
+
 
 | Requirement | Metal | Vulkan | Direct3D 12 |
 | --- | --- | --- | --- |

@@ -71,7 +71,7 @@ use crate::input::{ActionPhase, ResolvedAction, SeatHandle, Value};
 use crate::inspector::{CAMERA_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, InspectedEntity, TRANSFORMATION_UPDATE_MESSAGE_TYPE};
 use crate::math::{Point, Vector};
 use crate::rendering::{
-	Camera, CloseWindow, Features, ScreenSceneHit, ScreenSceneQuery, SetWindowCamera, SetWindowFeatures, SetWindowPointer,
+	Camera, CloseWindow, Features, ScreenSceneHit, ScreenSceneQuery, SetWindowCamera, SetWindowAccessibility, SetWindowFeatures, SetWindowPointer,
 	Window,
 };
 use crate::simulation::physics::{RayQuery, RayQueryResponse};
@@ -100,6 +100,8 @@ struct ResourceWindow {
 	published: Option<(Size, RenderRevision)>,
 	/// The stage slot the window's main panel shows, while it previews a mesh or material.
 	preview: Option<usize>,
+	/// Whether assistive technology reads the window, so its interface sends accessibility updates.
+	accessible: bool,
 }
 
 /// How often the editor asks the inspector for the scene, the same rate the console refreshes at.
@@ -129,6 +131,10 @@ pub struct Editor {
 	window_features: DefaultChannel<SetWindowFeatures>,
 	/// The pointer shapes the editor's interfaces ask their windows to show.
 	window_pointers: DefaultChannel<SetWindowPointer>,
+	/// The accessibility tree updates the editor's interfaces send their windows.
+	window_accessibility: DefaultChannel<SetWindowAccessibility>,
+	/// Whether assistive technology reads the game's window, so the editor's interface sends accessibility updates.
+	accessible: bool,
 	/// Resizes, so the editor lays out at the window's size.
 	window_events: DefaultListener<Event>,
 	/// When the editor last read the scene from the inspector, or `None` before the first read.
@@ -252,6 +258,8 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 		window: None,
 		window_features: app.messages().channel(),
 		window_pointers: app.messages().channel(),
+		window_accessibility: app.messages().channel(),
+		accessible: false,
 		window_events: app.messages().channel::<Event>().listener(),
 		polled: None,
 		entities: Vec::new(),
@@ -300,6 +308,7 @@ fn present(
 	engine: &mut Engine<Shell>,
 	window: Option<Handle>,
 	pointers: &DefaultChannel<SetWindowPointer>,
+	accessibility: Option<&DefaultChannel<SetWindowAccessibility>>,
 	renders: &mut Factory<Render>,
 	published: &mut Option<(Size, RenderRevision)>,
 	frame_allocator: &bumpalo::Bump,
@@ -315,11 +324,40 @@ fn present(
 	{
 		pointers.send(SetWindowPointer::new(window, pointer));
 	}
+	if let (Some(window), Some(accessibility)) = (window, accessibility)
+		&& let Some(update) = engine.accessibility_update(window_transform(engine))
+	{
+		accessibility.send(SetWindowAccessibility::new(window, update));
+	}
 	let render = engine.render();
 	if published.is_none_or(|(_, revision)| revision != render.revision()) {
 		renders.create(render.clone());
 	}
 	*published = Some((viewport, render.revision()));
+}
+
+/// Answers what assistive technology asks of the window `window`, whose interface `engine` lays out: a full tree when
+/// it starts reading, after which [`present`] sends each change, and the actions it asks for.
+fn answer_accessibility(
+	engine: &mut Engine<Shell>,
+	window: Handle,
+	event: crate::ghi::platform::window::AccessibilityEvents,
+	accessible: &mut bool,
+	channel: &DefaultChannel<SetWindowAccessibility>,
+) {
+	match event {
+		crate::ghi::platform::window::AccessibilityEvents::Activated => {
+			*accessible = true;
+			let tree = engine.accessibility_tree(window_transform(engine));
+			channel.send(SetWindowAccessibility::new(window, tree));
+		}
+		crate::ghi::platform::window::AccessibilityEvents::Action(request) => engine.accessibility_action(request),
+	}
+}
+
+/// Maps the shell's layout units to its window's pixels.
+fn window_transform(engine: &Engine<Shell>) -> crate::ui::accesskit::Affine {
+	crate::ui::accesskit::Affine::scale(engine.ctx().scale.into())
 }
 
 impl Editor {
@@ -358,7 +396,25 @@ impl Editor {
 		for resource in self.resources.iter_mut().filter(|resource| resource.id.is_none()) {
 			resource.id = app.window_id(resource.window);
 		}
+		let main_window = self.window.and_then(|(window, _)| Some((window, app.window_id(window)?)));
 		while let Some(event) = self.window_events.read() {
+			if let Event::Accessibility { window: id, event } = event {
+				match self.resources.iter_mut().find(|resource| resource.id == Some(id)) {
+					Some(resource) => answer_accessibility(
+						&mut resource.engine,
+						resource.window,
+						event,
+						&mut resource.accessible,
+						&self.window_accessibility,
+					),
+					None => {
+						if let Some((window, _)) = main_window.filter(|(_, main)| *main == id) {
+							answer_accessibility(&mut self.engine, window, event, &mut self.accessible, &self.window_accessibility);
+						}
+					}
+				}
+				continue;
+			}
 			let Event::Window { window: id, event } = event else {
 				continue;
 			};
@@ -428,6 +484,7 @@ impl Editor {
 			&mut self.engine,
 			self.window.map(|(window, _)| window),
 			&self.window_pointers,
+			self.accessible.then_some(&self.window_accessibility),
 			&mut self.renders,
 			&mut self.published,
 			app.frame_allocator(),
@@ -532,6 +589,7 @@ impl Editor {
 				&mut resource.engine,
 				Some(resource.window),
 				&self.window_pointers,
+				resource.accessible.then_some(&self.window_accessibility),
 				&mut resource.renders,
 				&mut resource.published,
 				app.frame_allocator(),
@@ -581,6 +639,7 @@ impl Editor {
 			renders,
 			published: None,
 			preview,
+			accessible: false,
 		});
 	}
 

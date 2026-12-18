@@ -120,6 +120,18 @@ impl Renderer {
 		app.set_pointer(window, pointer);
 	}
 
+	/// Hands `update` to the assistive technology reading the window created with `handle`. See
+	/// [`ghi::platform::window::App::update_accessibility`].
+	pub fn set_window_accessibility(&mut self, handle: Handle, update: accesskit::TreeUpdate) {
+		let (Some(window), Some(app)) = (self.window_id(handle), &mut self.app) else {
+			log::warn!(
+				"The window's accessibility tree was not updated. The most likely cause is a handle that names no open window, or a window the renderer hasn't opened yet. Send the update after the window's events reported that assistive technology activated it."
+			);
+			return;
+		};
+		app.update_accessibility(window, update);
+	}
+
 	/// Makes the window created with `handle` show `camera` from the next frame on, keeping the passes its sink built.
 	///
 	/// Only a window created with a camera shows a scene, so a window without one is left out with a warning.

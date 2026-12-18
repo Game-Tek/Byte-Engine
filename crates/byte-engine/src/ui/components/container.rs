@@ -359,6 +359,12 @@ pub struct Container {
 	/// How the player and components scroll the flow children, or `None` for content that stays put. A scroll makes
 	/// the container hit testable; see [Scrolling](/docs/reference/gui#scrolling).
 	pub(crate) scroll: Option<crate::ui::Scroll>,
+	/// What the container is to a screen reader, or `None` for a group. It changes neither layout nor drawing, so it
+	/// stays out of `ContainerProperties`. See [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	pub(crate) role: Option<accesskit::Role>,
+	/// The name a screen reader reads for the container, or `None` for none. Like `role`, it changes neither layout
+	/// nor drawing.
+	pub(crate) label: Option<std::borrow::Cow<'static, str>>,
 	/// The system pointer shape over the container and its descendants that set none, or `None` to take its parent's.
 	/// It changes neither layout nor drawing, so it stays out of `ContainerProperties`.
 	pub pointer: Option<crate::rendering::Pointer>,
@@ -449,6 +455,8 @@ impl Default for Container {
 			placement: None,
 			focus_wraps: false,
 			scroll: None,
+			role: None,
+			label: None,
 			pointer: None,
 		}
 	}

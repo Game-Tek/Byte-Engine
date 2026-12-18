@@ -101,6 +101,9 @@ pub struct Engine<C = ()> {
 	/// The springs that move children of containers with a placement spring; see
 	/// [Placement motion](/docs/reference/gui#placement-motion).
 	placement_motion: placement_motion::PlacementMotion,
+	/// The nodes the host last received, so each accessibility update sends what changed; see
+	/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	accessibility: accessibility_tree::AccessibilityTree,
 }
 
 /// The `RetainedLayout` struct keeps the last computed layout so unchanged trees skip evaluation.
@@ -187,6 +190,7 @@ impl Default for PointerState {
 }
 
 // Isolate clipping, evaluation, future, and runtime mechanics from the engine facade.
+mod accessibility_tree;
 mod animations;
 mod clipping;
 mod commands;
@@ -305,6 +309,7 @@ impl<C: 'static> Engine<C> {
 			settle_motion: false,
 			motion_interval: crate::simulation::time::MediaTime::ZERO,
 			placement_motion: placement_motion::PlacementMotion::default(),
+			accessibility: accessibility_tree::AccessibilityTree::default(),
 		}
 	}
 
@@ -1736,6 +1741,82 @@ impl<C: 'static> Engine<C> {
 		self.core.runtime.geometry.get(&id).map(|published| published.geometry)
 	}
 
+	/// Returns the whole accessibility tree, for a host whose platform adapter just started reading, such as when a
+	/// screen reader turns on. `window` maps layout units to the window's pixels, such as a scale by the display's
+	/// pixels per layout unit. Next, send [`Self::accessibility_update`] after each evaluation, and pass the actions the
+	/// adapter reports to [`Self::accessibility_action`]. See
+	/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	pub fn accessibility_tree(&mut self, window: accesskit::Affine) -> accesskit::TreeUpdate {
+		let sources = accessibility_sources(&self.core, self.retained_layout.as_ref(), window);
+		self.accessibility.full(&sources)
+	}
+
+	/// Returns the accessibility tree's changes since the last update, or `None` when nothing changed. The first one is
+	/// the whole tree. The engine builds the tree only here, so call it only while the platform's adapter is active;
+	/// `window` is as [`Self::accessibility_tree`] takes it.
+	pub fn accessibility_update(&mut self, window: accesskit::Affine) -> Option<accesskit::TreeUpdate> {
+		let sources = accessibility_sources(&self.core, self.retained_layout.as_ref(), window);
+		self.accessibility.update(&sources)
+	}
+
+	/// Applies an action a screen reader asked for, such as a click, a focus, or a scroll, against the last layout;
+	/// the next evaluation delivers its effects. An action on an element the tree doesn't show, or one its node doesn't
+	/// list, changes nothing. See [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	pub fn accessibility_action(&mut self, request: accesskit::ActionRequest) {
+		use accesskit::{Action, ActionData, ScrollUnit};
+		/// How far a scroll by one item moves, in layout units: the 40-point line a macOS mouse wheel scrolls.
+		const ITEM: f32 = 40.0;
+		let Some(id) = Id::new(request.target_node.0).filter(|id| self.core.runtime.geometry.contains_key(id)) else {
+			return;
+		};
+		let tree = &self.core.tree;
+		let runtime = &mut self.core.runtime;
+		let container = tree.container(id);
+		match request.action {
+			Action::Click if container.is_some_and(|container| container.takes_hits() || container.focusable) => {
+				self.clicks.push(id);
+			}
+			Action::Focus if tree.is_focusable(id) => runtime.request_focus(id, tree.layer_of(id)),
+			Action::ScrollIntoView => {
+				let layout = scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+				runtime.scroll.reveal(tree, &layout, id);
+			}
+			Action::ScrollUp | Action::ScrollDown | Action::ScrollLeft | Action::ScrollRight => {
+				let Some(container) = container.filter(|container| container.scroll.is_some()) else {
+					return;
+				};
+				let axis = usize::from(matches!(request.action, Action::ScrollUp | Action::ScrollDown));
+				if !container.scroll.is_some_and(|scroll| scroll.axes[axis]) {
+					return;
+				}
+				let distance = if matches!(request.data, Some(ActionData::ScrollUnit(ScrollUnit::Item))) {
+					ITEM
+				} else {
+					let size = runtime.geometry[&id].extent.size;
+					let size = if axis == 0 { size.x() } else { size.y() };
+					let padding = if axis == 0 { container.padding.x() } else { container.padding.y() };
+					(size - padding * 2.0).max(0.0)
+				};
+				let distance = if matches!(request.action, Action::ScrollUp | Action::ScrollLeft) {
+					-distance
+				} else {
+					distance
+				};
+				let by = if axis == 0 { Offset::new(distance, 0.0) } else { Offset::new(0.0, distance) };
+				runtime.scroll.scroll_by(id, by);
+			}
+			Action::SetScrollOffset => {
+				if let (Some(ActionData::SetScrollOffset(point)), Some(_)) =
+					(request.data, container.and_then(|container| container.scroll))
+				{
+					runtime.scroll.scroll_to(id, Offset::new(point.x as f32, point.y as f32));
+				}
+			}
+			_ => return,
+		}
+		self.input = true;
+	}
+
 	/// Returns the captured drag gesture, if a source is held.
 	pub fn drag(&self) -> Option<DragCapture> {
 		self.core.runtime.drag.capture()
@@ -1923,6 +2004,22 @@ fn tree_move(
 	}
 }
 
+/// Lends the accessibility tree what it reads from the last evaluation.
+fn accessibility_sources<'a, C>(
+	core: &'a UiPoll<C>,
+	retained: Option<&RetainedLayout>,
+	window: accesskit::Affine,
+) -> accessibility_tree::Sources<'a> {
+	accessibility_tree::Sources {
+		tree: &core.tree,
+		placed: &core.runtime.geometry,
+		layout: retained.map_or(0, |retained| retained.revision),
+		focus: core.runtime.focused(),
+		scroll: &core.runtime.scroll,
+		window,
+	}
+}
+
 /// Returns, for a move in `direction` at a level whose parent is the container at `parent`, whether the move walks its
 /// children forward and whether it wraps past the ends, or `None` when that container isn't a sequence along the
 /// move's axis. See [Sequences](/docs/reference/gui#sequences).
@@ -1932,28 +2029,41 @@ fn sequence_order(
 	parent: usize,
 	direction: Direction,
 ) -> Option<(bool, bool)> {
-	let Primitives::Container(container) = &tree.elements[parent].primitive else {
-		return None;
-	};
-	let size = placed.get(&tree.elements[parent].id)?.extent.size;
-	let inner = Size::new(
-		(size.x() - container.padding.x() * 2.0).max(0.0),
-		(size.y() - container.padding.y() * 2.0).max(0.0),
-	);
-	let cursor = crate::ui::flow::probe(&container.flow, inner);
-	let axis = match (cursor.x() != 0.0, cursor.y() != 0.0) {
-		(true, false) => 0,
-		(false, true) => 1,
-		_ => return None,
-	};
+	let (axis, flow_positive) = sequence_axis(tree, placed, parent)?;
 	let (along, positive) = match direction {
 		Direction::Left => (0, false),
 		Direction::Right => (0, true),
 		Direction::Up => (1, false),
 		Direction::Down => (1, true),
 	};
-	let flow_positive = if axis == 0 { cursor.x() > 0.0 } else { cursor.y() > 0.0 };
+	let Primitives::Container(container) = &tree.elements[parent].primitive else {
+		return None;
+	};
 	(along == axis).then_some((positive == flow_positive, container.focus_wraps))
+}
+
+/// Returns the axis the flow of the container at `index` moves its cursor along, 0 for x and 1 for y, and whether it
+/// moves toward larger values, or `None` when the container isn't placed or isn't a sequence because its flow moves
+/// along both axes or neither. See [Sequences](/docs/reference/gui#sequences).
+fn sequence_axis(
+	tree: &RetainedTree,
+	placed: &utils::hash::HashMap<Id, runtime::Published>,
+	index: usize,
+) -> Option<(usize, bool)> {
+	let Primitives::Container(container) = &tree.elements[index].primitive else {
+		return None;
+	};
+	let size = placed.get(&tree.elements[index].id)?.extent.size;
+	let inner = Size::new(
+		(size.x() - container.padding.x() * 2.0).max(0.0),
+		(size.y() - container.padding.y() * 2.0).max(0.0),
+	);
+	let cursor = crate::ui::flow::probe(&container.flow, inner);
+	match (cursor.x() != 0.0, cursor.y() != 0.0) {
+		(true, false) => Some((0, cursor.x() > 0.0)),
+		(false, true) => Some((1, cursor.y() > 0.0)),
+		_ => None,
+	}
 }
 
 /// Returns the first focusable container in `layer` that a breadth-first walk of the subtree at `root` reaches, `root`

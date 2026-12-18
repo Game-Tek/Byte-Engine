@@ -716,6 +716,70 @@ state.
 `ui/layout/engine/tests/flow_navigation.rs` guard sequences, wrapping, reveal,
 and the focus box.
 
+## Accessibility tree
+
+`ui/layout/engine/accessibility_tree.rs` turns the retained tree into an
+[AccessKit](https://accesskit.dev) tree. The engine never builds it on its own:
+`Engine::accessibility_update` builds it when the host asks, so an interface
+nobody reads with assistive technology pays nothing. The host asks only after
+its window reported that assistive technology activated it.
+
+An update first compares what it would read: the tree's `any` revision, the
+tree's `semantics` count, the last layout's revision, the element keys reach,
+and the window transform. When none changed, it returns at once. Otherwise it
+walks the tree from each root, keeps the elements the last layout placed, makes
+a node for each exposed element, and hands an element that isn't exposed's
+children up to the nearest exposed ancestor. It then sends the nodes that differ
+from the ones it sent last time, compared whole with `Node`'s `PartialEq`, so a
+removed node needs nothing sent: its parent's new list of children drops it.
+
+A role, a label, or focusable changes neither layout nor drawing, so an edit to
+only those leaves every revision class where it was. `RetainedTree::update_element`
+compares them before and after the edit and counts a change in
+`RetainedTree::semantics` instead, so the update still sees it. A new property
+the tree reads that no revision class follows belongs in `semantic_inputs`.
+
+Bounds are the published logical boxes, the boxes hits test against, so the tree
+agrees with hits and focus moves while a placement spring draws an element
+elsewhere. Orientation reuses the sequence probe, `sequence_axis`, that
+directional moves use.
+
+`Engine::accessibility_action` applies an action at once against the last
+layout, through the same paths the pointer and components use: a click joins
+`Engine::clicks`, a focus calls `Runtime::request_focus`, a scroll into view
+calls `ScrollMotion::reveal`, and the scroll actions set a scroll-to request.
+It sets `Engine::input`, so the next tick is now.
+
+The platform side lives in `ghi`. On macOS each window holds an
+`accesskit_macos::SubclassingAdapter` on its content view, made before the
+window shows, as the adapter requires. Its handlers push
+`Event::Accessibility` into the shared callback state and wake the pump, so the
+application learns of an activation or an action the way it learns of any
+window event. The adapter's request for the initial tree returns nothing: the
+tree lives with the UI host, which answers the activation with
+`Engine::accessibility_tree` and sends it, and every later update, as
+`SetWindowAccessibility` messages the renderer hands to
+`App::update_accessibility`. The editor is the engine's own host and answers
+for its window and its resource windows.
+
+### Rules a change must keep
+
+- The tree's order is tree order, and an element's bounds are its logical box,
+  so the tree, hits, and focus moves agree.
+- An element the last layout didn't place has no node, and nor do its
+  descendants.
+- An update sends every node that changed, whole, and nothing when no node and
+  no focus changed.
+- The engine builds the tree only when a host asks for it.
+- An action reaches the element the way the pointer or a component would, so it
+  delivers the same events.
+
+The tests in `ui/layout/engine/tests/accessibility.rs` guard these rules:
+`the_tree_follows_tree_order_and_leaves_out_plain_containers` guards order,
+flattening, roles, and bounds; `an_update_sends_only_what_changed` guards
+updates and the click action; `a_focus_action_focuses_the_element` guards focus;
+and `scroll_actions_move_the_scroll` guards the scroll actions.
+
 ## Drawing
 
 `UiRenderPass` draws the whole UI with one shader pair and no vertex or index

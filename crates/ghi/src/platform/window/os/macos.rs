@@ -15,7 +15,7 @@ use objc2_foundation::{
 	NSString,
 };
 
-use super::callbacks::Callbacks;
+use super::callbacks::{Callbacks, Shared};
 use crate::platform::window::input::{Keys, MouseKeys};
 use crate::platform::window::{AppEvents, Event, Events, Features, Pointer, PointingDevice, Seat, Wait, WindowId};
 
@@ -88,6 +88,43 @@ struct Window {
 	id: WindowId,
 	window: Retained<NSWindow>,
 	_delegate: Retained<WindowDelegate>,
+	/// Answers the assistive technology that reads the window's content view; see
+	/// [`crate::platform::window::App::update_accessibility`].
+	accessibility: accesskit_macos::SubclassingAdapter,
+	/// Whether the window was the key window when the adapter last heard, so it hears of each change once.
+	accessibility_focused: bool,
+}
+
+/// The `AccessibilityHandler` struct lets the AppKit accessibility adapter report to the pump: that assistive
+/// technology started reading a window, and the actions it asks for. The adapter calls it on the main thread, from
+/// AppKit's accessibility queries, which run while the pump is in AppKit rather than in the shared state.
+struct AccessibilityHandler {
+	state: Shared<CallbackState>,
+	window: WindowId,
+}
+
+impl AccessibilityHandler {
+	fn push(&self, event: crate::platform::window::AccessibilityEvents) {
+		let window = self.window;
+		self.state
+			.with(|state| state.events.push_back(Event::Accessibility { window, event }));
+		// Accessibility queries arrive without an NSEvent, which would leave a waiting poll asleep.
+		post_wake_event();
+	}
+}
+
+impl accesskit::ActivationHandler for AccessibilityHandler {
+	fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+		// The tree lives with the application, which answers the event with a full tree.
+		self.push(crate::platform::window::AccessibilityEvents::Activated);
+		None
+	}
+}
+
+impl accesskit::ActionHandler for AccessibilityHandler {
+	fn do_action(&mut self, request: accesskit::ActionRequest) {
+		self.push(crate::platform::window::AccessibilityEvents::Action(request));
+	}
 }
 
 /// The `CursorCapture` struct keeps the state of the one cursor that windows created with
@@ -750,6 +787,18 @@ impl App {
 		});
 		let delegate = WindowDelegate::new(mtm, self.state.pointer(), id);
 		window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+		let view = window
+			.contentView()
+			.ok_or("The window has no content view. AppKit should give every window one; recreate the window.")?;
+		let handler = || AccessibilityHandler {
+			state: self.state.pointer(),
+			window: id,
+		};
+		// The adapter subclasses the view, which it must do before the window is shown or focused.
+		// SAFETY: `view` is the window's live content view, which the window retains while the adapter holds it.
+		let accessibility = unsafe {
+			accesskit_macos::SubclassingAdapter::new(Retained::as_ptr(&view).cast_mut().cast(), handler(), handler())
+		};
 
 		window.setTitle(&NSString::from_str(name));
 		window.setCanHide(false);
@@ -795,8 +844,21 @@ impl App {
 			id,
 			window,
 			_delegate: delegate,
+			accessibility,
+			accessibility_focused: false,
 		});
 		Ok(id)
+	}
+
+	/// Hands `update` to the assistive technology reading the window; see
+	/// [`crate::platform::window::App::update_accessibility`].
+	pub(crate) fn update_accessibility(&mut self, id: WindowId, update: accesskit::TreeUpdate) {
+		let Some(window) = self.windows.iter_mut().find(|window| window.id == id) else {
+			return;
+		};
+		if let Some(events) = window.accessibility.update_if_active(|| update) {
+			events.raise();
+		}
 	}
 
 	/// Closes the window and forgets it; see [`crate::platform::window::App::destroy_window`].
@@ -973,6 +1035,16 @@ impl App {
 		}
 
 		self.update_cursor_capture(&app);
+		// The adapter tells assistive technology where focus is from whether its window is the key window.
+		for window in &mut self.windows {
+			let focused = window.window.isKeyWindow();
+			if focused != window.accessibility_focused {
+				window.accessibility_focused = focused;
+				if let Some(events) = window.accessibility.update_view_focus_state(focused) {
+					events.raise();
+				}
+			}
+		}
 
 		// Dialog results join the queue after this poll's input.
 		let mut results = self.dialog_results.borrow_mut();

@@ -612,6 +612,10 @@ impl App {
 		});
 	}
 
+	/// Drops `update`: this platform has no accessibility adapter yet; see
+	/// [`crate::platform::window::App::update_accessibility`].
+	pub(crate) fn update_accessibility(&mut self, _window: WindowId, _update: accesskit::TreeUpdate) {}
+
 	/// Records the cursor `window` shows over its client area, and shows it at once when the cursor is there; see
 	/// [`crate::platform::window::App::set_pointer`]. `WM_SETCURSOR` shows it again on every move over the window.
 	pub(crate) fn set_pointer(&mut self, window: WindowId, pointer: Pointer) {

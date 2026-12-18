@@ -126,6 +126,7 @@
 
 # P2 - Platform and feature completeness
 
+- Add AccessKit's Windows and Unix adapters to `ghi`. `App::update_accessibility` drops updates in `crates/ghi/src/platform/window/os/win32.rs` and `wayland/lifecycle.rs`, and neither platform reports `AccessibilityEvents`, so Narrator and Orca read nothing. `accesskit_windows` subclasses the HWND like the macOS adapter; `accesskit_unix` talks to AT-SPI over D-Bus and needs an executor. Update the Platforms row of Accessibility in `docs/reference/ghi.mdx`.
 ## GHI and windows
 
 - Implement Vulkan standalone command-buffer execution.

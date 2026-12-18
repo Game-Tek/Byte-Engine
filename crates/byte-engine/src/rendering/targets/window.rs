@@ -114,6 +114,32 @@ impl SetWindowPointer {
 	}
 }
 
+/// The `SetWindowAccessibility` struct carries a change to an open window's accessibility tree, so assistive technology,
+/// such as a screen reader, follows the interface the window shows.
+///
+/// Send it on the `crate::application::graphics::GraphicsApplication::messages` channel with the handle the window was
+/// created with, once the window's events reported
+/// [`ghi::platform::window::AccessibilityEvents::Activated`]. The renderer hands it to the window's platform adapter
+/// before the next frame. A UI host sends the updates [`crate::ui::Engine::accessibility_update`] returns; see
+/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetWindowAccessibility {
+	window: Handle,
+	update: accesskit::TreeUpdate,
+}
+
+impl SetWindowAccessibility {
+	/// Hands `update` to the assistive technology reading the window created with `window`.
+	pub fn new(window: Handle, update: accesskit::TreeUpdate) -> Self {
+		Self { window, update }
+	}
+
+	/// The handle the window was created with, and the update.
+	pub fn into_parts(self) -> (Handle, accesskit::TreeUpdate) {
+		(self.window, self.update)
+	}
+}
+
 /// The `SetWindowCamera` struct changes the camera an open window shows, so an application can look through another
 /// camera without opening another window, such as an editor flying its own camera over the game's.
 ///

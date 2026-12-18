@@ -127,6 +127,7 @@ png = { version = "0.18.1", optional = true }
 facet = { version = "0.50.0-rc.7", features = ["nonzero"] }
 facet-json = "0.50.0-rc.7"
 serde_json = { version = "1.0.140", features = ["raw_value"] }
+accesskit = "0.25.2"
 utils = { package = "byte-engine-utils", path = "../utils", version = "0.2.0" }
 ghi = { package = "byte-engine-ghi", path = "../ghi", version = "0.2.0", optional = true }
 ahi = { package = "byte-engine-ahi", path = "../ahi", version = "0.2.0", optional = true }

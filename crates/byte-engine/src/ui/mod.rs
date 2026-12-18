@@ -30,6 +30,7 @@ pub mod scroll;
 pub mod style;
 pub mod watch;
 
+pub use accesskit::{self, Role};
 pub use animation::{
 	Animatable, Animation, Easing, EasingState, Ending, Motion, Smoothing, Spring, SpringState, Values, back_out, ease_in,
 	ease_in_out, ease_out, ease_out_cubic, ease_out_quart, emphasized_out,

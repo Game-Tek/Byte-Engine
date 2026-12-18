@@ -152,6 +152,19 @@ fn property_inputs(primitive: &Primitives) -> PropertyInputs {
 	}
 }
 
+/// Captures what the accessibility tree reads of a primitive that no revision class follows: a container's role, its
+/// label's hash, and whether it's focusable. See [Accessibility tree](/docs/reference/gui#accessibility-tree).
+fn semantic_inputs(primitive: &Primitives) -> Option<(Option<accesskit::Role>, u64, bool)> {
+	let Primitives::Container(container) = primitive else {
+		return None;
+	};
+	let label = container.label.as_deref().map_or(0, |label| {
+		use std::hash::BuildHasher as _;
+		std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(label)
+	});
+	Some((container.role, label, container.focusable))
+}
+
 /// Returns the curve segments of a primitive, which are compared by content.
 fn curve_segments(primitive: &Primitives) -> &[CurveSegment] {
 	match primitive {
@@ -286,6 +299,9 @@ pub(super) struct RetainedTree {
 	pub(super) text_changes: Vec<usize>,
 	/// Reused to compare text edits without allocating for visual-only updates.
 	text_before: String,
+	/// Counts the edits that changed only what the accessibility tree reads of an element, such as a role or a label,
+	/// which no revision class follows; see [`semantic_inputs`].
+	pub(super) semantics: u64,
 	/// Reused to compare style layers and curve segments across an edit.
 	style_before: Vec<ConcreteLayer>,
 	segments_before: Vec<CurveSegment>,
@@ -573,6 +589,7 @@ impl RetainedTree {
 		let clip = clip_inputs(element);
 		let opacity = element.opacity;
 		let properties = property_inputs(&element.primitive);
+		let semantics = semantic_inputs(&element.primitive);
 		self.style_before.clear();
 		self.style_before.extend_from_slice(element.style.layers());
 		self.segments_before.clear();
@@ -583,6 +600,9 @@ impl RetainedTree {
 		self.revisions.advance();
 		element.revision = self.revisions.any;
 		let updated = update(element, &mut self.spares);
+		if semantics != semantic_inputs(&element.primitive) {
+			self.semantics += 1;
+		}
 		// An edit that wrote the values already present changes nothing, so every revision stays put and consumers
 		// keep their retained renders.
 		if properties == property_inputs(&element.primitive)

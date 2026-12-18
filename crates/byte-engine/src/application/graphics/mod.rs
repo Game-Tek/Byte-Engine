@@ -144,6 +144,8 @@ pub struct GraphicsApplication {
 	window_features: DefaultListener<rendering::SetWindowFeatures>,
 	/// Pointer shape changes for open windows, which the renderer applies before each frame.
 	window_pointers: DefaultListener<rendering::SetWindowPointer>,
+	/// Accessibility tree updates for open windows, which the renderer hands to their platform adapters.
+	window_accessibility: DefaultListener<rendering::SetWindowAccessibility>,
 	device_outputs: DefaultListener<input::SetDeviceOutput>,
 	/// Camera changes for open windows, which the renderer applies before each frame.
 	window_cameras: DefaultListener<rendering::SetWindowCamera>,
@@ -302,6 +304,8 @@ struct Services {
 	window_factory_listener: DefaultListener<CreateMessage<Window>>,
 	window_features: DefaultListener<rendering::SetWindowFeatures>,
 	window_pointers: DefaultListener<rendering::SetWindowPointer>,
+	/// Accessibility tree updates for open windows, which the renderer hands to their platform adapters.
+	window_accessibility: DefaultListener<rendering::SetWindowAccessibility>,
 	device_outputs: DefaultListener<input::SetDeviceOutput>,
 	window_cameras: DefaultListener<rendering::SetWindowCamera>,
 	window_closes: DefaultListener<rendering::CloseWindow>,
@@ -398,6 +402,7 @@ impl GraphicsApplication {
 					let window_factory_listener = window_factory.listener();
 					let window_features = messages.channel().listener();
 					let window_pointers = messages.channel().listener();
+					let window_accessibility = messages.channel().listener();
 					let device_outputs = messages.channel().listener();
 					let window_cameras = messages.channel().listener();
 					let window_closes = messages.channel().listener();
@@ -420,6 +425,7 @@ impl GraphicsApplication {
 						window_factory_listener,
 						window_features,
 						window_pointers,
+						window_accessibility,
 						device_outputs,
 						window_cameras,
 						window_closes,
@@ -568,6 +574,7 @@ impl GraphicsApplication {
 			window_factory: (services.window_factory, services.window_factory_listener),
 			window_features: services.window_features,
 			window_pointers: services.window_pointers,
+			window_accessibility: services.window_accessibility,
 			device_outputs: services.device_outputs,
 			window_cameras: services.window_cameras,
 			window_closes: services.window_closes,
@@ -795,6 +802,9 @@ impl GraphicsApplication {
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Quit) => close = true,
 				// Dialog results only matter to whoever opened the dialog, which reads them from the window events.
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Dialog { .. }) => {}
+				// Assistive technology's requests only matter to the interface that owns the window, which reads them from the
+				// window events.
+				ghi::platform::window::Event::Accessibility { .. } => {}
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Preferences(preferences)) => {
 					self.system_preferences = *preferences;
 					if let Some(keyboard) = self.keyboard_device_class_handle {
@@ -998,6 +1008,10 @@ impl GraphicsApplication {
 		}
 		while let Some(change) = self.window_pointers.read() {
 			self.renderer.set_window_pointer(change.window(), change.pointer());
+		}
+		while let Some(change) = self.window_accessibility.read() {
+			let (window, update) = change.into_parts();
+			self.renderer.set_window_accessibility(window, update);
 		}
 		while let Some(close) = self.window_closes.read() {
 			self.close_window(close.window());

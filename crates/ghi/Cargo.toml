@@ -35,6 +35,7 @@ bitflags = "2.9.0"
 bytemuck = { version = "1.25.0", features = ["derive", "min_const_generics", "nightly_float"] }
 smallvec = "1.15.1"
 log = "0.4.26"
+accesskit = "0.25.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 direct-storage = { version = "0.7.1", default-features = false }
@@ -59,6 +60,7 @@ dbus = "0.9.7"
 openxr = { version = "0.19", default-features = false, features = ["loaded"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+accesskit_macos = "0.27.3"
 block2 = "0.6.2"
 dispatch2 = { version = "0.3.1", features = ["block2"] }
 objc2 = { version = "0.6.3", features = ["disable-encoding-assertions"] }

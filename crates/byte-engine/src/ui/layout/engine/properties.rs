@@ -262,6 +262,24 @@ impl Properties<'_, Container> {
 		self
 	}
 
+	/// Selects what this container is to a screen reader, such as [`crate::ui::Role::Button`] or
+	/// [`crate::ui::Role::List`]. `None`, the default, makes it a group, and leaves a container without a label, focus,
+	/// or scroll out of the tree. Give it a name with [`Self::label`]. See
+	/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	pub fn role(self, role: impl Into<Option<crate::ui::Role>>) -> Self {
+		self.target.role = role.into();
+		self
+	}
+
+	/// Sets the name a screen reader reads for this container, such as a button's action or a list's title. An empty
+	/// label is none, which containers start with; a button without one takes its name from the text inside it. See
+	/// [Accessibility tree](/docs/reference/gui#accessibility-tree).
+	pub fn label(self, label: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+		let label = label.into();
+		self.target.label = (!label.is_empty()).then_some(label);
+		self
+	}
+
 	/// Selects whether a press on this container can become a drag, such as a slider's thumb, a card a player moves,
 	/// or a canvas that pans. Containers start with it off, so a press on a button stays a click however far the
 	/// pointer moves over it. Children keep their own policy. Next, await [`crate::ui::Events::Dragged`] for the

@@ -480,6 +480,61 @@ scrolls, and the engine scrolls the focused card into view.
 See [Sequences](/docs/reference/gui#sequences) for which containers are
 sequences and [Reveal](/docs/reference/gui#reveal) for where a reveal stops.
 
+### Let a screen reader read the interface
+
+A screen reader reads the elements a player can focus or scroll, and any text,
+in the order directional moves walk them. Give each container a screen reader
+should name a role and a label:
+
+```rust
+let mut menu = ctx
+	.element("menu")
+	.container(|c| c.flow(flow::column).role(Role::List).label("Main menu"))
+	.await;
+let mut play = menu
+	.element("play")
+	.container(|c| c.focusable(true).role(Role::Button))
+	.await;
+// A button without a label takes its name from its text.
+play.element("text").text("Play", |t| t).await;
+```
+
+A click, a focus, or a scroll the screen reader asks for reaches your components
+as the pointer or a gamepad would, so `Events::Actuated` and `focus_change`
+answer it too.
+
+To connect your own UI host, wait for assistive technology to start reading its
+window, then send the tree and each change to the window. Pass the scale from
+layout units to the window's pixels:
+
+```rust
+use byte_engine::ghi::platform::window::{AccessibilityEvents, Event};
+use byte_engine::rendering::SetWindowAccessibility;
+use byte_engine::ui::accesskit::Affine;
+
+while let Some(event) = window_events.read() {
+	let Event::Accessibility { window: id, event } = event else { continue };
+	if Some(id) != app.window_id(window) {
+		continue;
+	}
+	match event {
+		AccessibilityEvents::Activated => {
+			reading = true;
+			let tree = ui.accessibility_tree(Affine::scale(scale));
+			messages.send(SetWindowAccessibility::new(window, tree));
+		}
+		AccessibilityEvents::Action(request) => ui.accessibility_action(request),
+	}
+}
+// After each evaluation:
+if reading && let Some(update) = ui.accessibility_update(Affine::scale(scale)) {
+	messages.send(SetWindowAccessibility::new(window, update));
+}
+```
+
+The editor already does this for its windows. Only macOS reads the tree so far.
+For the full rules, see [Accessibility tree](/docs/reference/gui#accessibility-tree).
+
 ## Show a button sinking as it's pressed
 
 To make a button react the moment a player presses it, before the release

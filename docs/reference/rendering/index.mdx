@@ -678,6 +678,8 @@ Set as described in [Startup parameters](/docs/reference/parameters).
 | `render.startup.defer-sink-setup` | Lenient boolean | `false` | Presents the first window frame before building the sink render pipelines. |
 | `render.fusion` | Lenient boolean | `true` | Records runs of pixel steps with the fusions in the resource store. While `false`, every step records on its own. See [pixel steps and fusion](#pixel-steps-and-fusion). |
 | `render.loading.batch-window` | Milliseconds, finite and zero or more; invalid is ignored | 4 | How long an upload batch collects requests. See the [loading timeline](/docs/develop/rendering/loading). |
+| `render.debug-views.enabled` | Strict boolean | `true` in debug builds, `false` in release builds | A [render feature](/docs/reference/parameters#render-features): whether the build has debug views. While `false`, the shaders have no debug view code and the renderer keeps no debug targets. |
+| `render.debug.targets` | Whole number from 1 to 15 | 4 | How many debug targets each sink keeps, which is how many debug views it shows at once. Another value stops startup. |
 
 ### Runtime settings
 
@@ -686,6 +688,7 @@ Changeable while the application runs; see [runtime settings](/docs/reference/pa
 | Name | Accepts | Default | Effect |
 | --- | --- | --- | --- |
 | `render.pass.<name>` | `enabled` or `bypassed` | `enabled` | Switches a render pass between its prepare and bypass paths. An update for a pass not installed yet waits for it. |
+| `render.debug.view.<pass>.<view>` | Strict boolean | `false` | Shows the named debug view of a pass in a free debug target of each sink, once the pass has registered it. Refused while every target is in use, or while `render.debug-views.enabled = false`. |
 | `render.taa.scale` | Finite number above 0, at most 1 | 1 | The [render scale](#render-scale): the fraction of the window's pixel size the scene renders at when an enabled pass upscales. Held to the range the upscaling technique supports: 0.5 through 1 for `engine`, and the device's range for `metalfx`. |
 | `render.taa.technique` | `engine` or `metalfx`, in any letter case | `engine` | How [temporal antialiasing](#temporal-antialiasing) blends frames. Both upscale by `render.taa.scale`. Where the device lacks `metalfx`, the pass uses `engine`. |
 | `render.taa.feedback-min` | 0 through 1, at most `render.taa.feedback-max` | 0.88 | The history's least weight in the [temporal antialiasing](#temporal-antialiasing) blend. |

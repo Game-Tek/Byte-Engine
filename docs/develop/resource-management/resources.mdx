@@ -135,7 +135,7 @@ A change must keep these rules true:
 
 - Sync a payload before any durable commit that could make a record naming it durable, so a durable record never names a payload that a crash would lose.
 - Sync payloads through Compio, which uses a plain `fsync` on Apple platforms. The standard library's `File::sync_data` flushes the whole drive cache there for each file, and the durable commit after the syncs already flushes it once for all of them.
-- Flush only when no root bake is in flight. Syncs and durable commits issued in the middle of a bake queue behind each other on the disk, and every texture that waits on them keeps its GPU claim; see [GPU claims](/docs/develop/resource-management/assets#gpu-claims).
+- Flush only when no root bake is in flight. Syncs and durable commits issued in the middle of a bake queue behind each other on the disk, and every image waiting to be stored keeps its levels in memory meanwhile; see [GPU backpressure](/docs/develop/resource-management/assets#gpu-backpressure).
 
 Use one ReDB backend instance for a resource directory while it can be updated.
 Drop read-only ReDB backends and their mapped resource backings before reopening

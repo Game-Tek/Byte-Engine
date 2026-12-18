@@ -241,6 +241,14 @@ windows, and reflection rejects, on every platform, a stored layout whose window
 would cover a byte of another member or lie past the layout's end. A `u8` array
 member stays a `uint` array on DX12, one word per element.
 
+A buffer of `u8` or `u16` elements is different: a runtime array of them, or a
+buffer whose only member is a fixed array of them, which lowering turns into
+one. The DX12 generator declares it as a `uint` buffer that packs four `u8` or
+two `u16` elements into each word, reads an element with a shift and a mask,
+and writes one with an `InterlockedCompareExchange` loop that replaces only its
+lane, so threads writing neighboring elements of one word don't overwrite each
+other.
+
 The VM places buffer members with the same scalar alignment that reflection
 uses, so host code reads the bytes a GPU writes.
 
@@ -250,12 +258,16 @@ A change must keep these true:
   write-only buffer, or through a place whose index calls a function, which
   would run twice. The second rule covers every `u8` write, since a DX12 window
   write reads its word too.
-- Writes aren't atomic on any backend.
+- A write to a `u8` or `u16` element of a DX12 narrow buffer changes only its
+  own lane of the word, atomically. Every other write, a struct member's
+  included, isn't atomic on any backend, so two threads must never write bytes
+  of one member's word.
 - Every backend and the VM agree on each member's offset and each struct's size.
 
 `bool_members_pack_into_bits_in_declaration_order` and
 `buffer_members_start_on_their_scalar_alignment` guard the VM layout,
 `sources_that_break_a_linking_rule_are_rejected` the rejections,
+`packed_narrow_buffer_writes_use_atomic_word_updates` the DX12 lane writes,
 `array_elements_reflect_the_stride_each_backend_emits` and
 `reflection_rejects_bytes_dx12_cannot_window` the shared layout, and
 `compute_fixtures_lower_to_hlsl` the HLSL generator.

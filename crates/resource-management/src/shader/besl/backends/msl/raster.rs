@@ -34,6 +34,31 @@ impl<'p> Generator<'p> {
 		}
 	}
 
+	/// Emits the shared MSL module skeleton for a shader stage: storage declarations, push constant and binding
+	/// structs, stage-specific types, helper functions, and the stage entry point, restoring `stage_context` afterwards.
+	pub(crate) fn emit_shader_module<R>(
+		&mut self,
+		string: &mut String,
+		order: &[besl::NodeId],
+		stage_interface: Option<&besl::NodeId>,
+		prepare_stage: impl FnOnce(&mut Self, &mut String, &ClassifiedNodes<'_>) -> StageContext,
+		emit_entry_point: impl FnOnce(&mut Self, &mut String, &ClassifiedNodes<'_>) -> R,
+	) -> R {
+		let nodes = self.classify_nodes(order);
+		self.emit_storage_declarations(string, &nodes.declarations, stage_interface);
+		if let Some(push_constant) = nodes.push_constant {
+			self.emit_push_constant_struct(string, push_constant);
+		}
+		self.emit_buffer_binding_structs(string, &nodes.bindings);
+		self.emit_argument_buffer_structs(string);
+		let context = prepare_stage(self, string, &nodes);
+		let previous_stage_context = self.stage_context.replace(context);
+		self.emit_functions(string, &nodes.functions);
+		let result = emit_entry_point(self, string, &nodes);
+		self.stage_context = previous_stage_context;
+		result
+	}
+
 	/// Generates a vertex or fragment shader: the shared resource declarations, the stage's IO structs, the helper
 	/// functions, and the entry point.
 	pub(crate) fn generate_raster_shader(
@@ -44,59 +69,58 @@ impl<'p> Generator<'p> {
 		stage: Stages,
 	) {
 		let vertex = matches!(stage, Stages::Vertex);
-		let program = self.program;
-		let nodes = self.classify_nodes(order);
-		if let Some(push_constant) = nodes.push_constant {
-			self.emit_push_constant_struct(string, push_constant);
-		}
-		let return_type = match program[main_function_node].node() {
+		let return_type = match self.program[main_function_node].node() {
 			besl::Nodes::Function { return_type, .. } => Some(*return_type),
 			_ => None,
 		};
-		self.emit_storage_declarations(string, &nodes.declarations, return_type.as_ref());
-		self.emit_buffer_binding_structs(string, &nodes.bindings);
-
-		let has_resources = self.has_argument_sets();
-		self.emit_argument_buffer_structs(string);
-
-		if vertex {
-			self.emit_vertex_input_struct(string, &nodes.inputs);
-			self.emit_vertex_output_struct(string, &nodes.outputs);
-		} else {
-			self.emit_fragment_input_struct(string, &nodes.inputs);
-			if !nodes.outputs.is_empty() {
-				self.emit_fragment_output_struct(string, &nodes.outputs);
-			}
-		}
-		// Only vertex shaders receive the invocation indices.
-		let has_input = |builtin: &str| {
-			vertex
-				&& nodes.inputs.iter().any(
-					|input| matches!(program[*input].node(), besl::Nodes::Input { name, .. } if program.text(*name) == builtin),
-				)
-		};
-		let context = RasterStageContext {
-			has_resources,
-			has_push_constant: nodes.push_constant.is_some(),
-			has_vertex_index: has_input(besl::VERTEX_INDEX_BUILTIN),
-			has_instance_index: has_input(besl::INSTANCE_INDEX_BUILTIN),
-			fragment: !vertex,
-			early_fragment_tests: matches!(
-				stage,
-				Stages::Fragment {
-					early_fragment_tests: true
+		self.emit_shader_module(
+			string,
+			order,
+			return_type.as_ref(),
+			|this, string, nodes| {
+				if vertex {
+					this.emit_vertex_input_struct(string, &nodes.inputs);
+					this.emit_vertex_output_struct(string, &nodes.outputs);
+				} else {
+					this.emit_fragment_input_struct(string, &nodes.inputs);
+					if !nodes.outputs.is_empty() {
+						this.emit_fragment_output_struct(string, &nodes.outputs);
+					}
 				}
-			),
-		};
-		let previous_raster_stage_context = self.raster_stage_context.replace(context);
-
-		self.emit_functions(string, &nodes.functions);
-		if vertex {
-			self.emit_vertex_entry_point(string, main_function_node, &nodes.inputs, &nodes.outputs, context);
-		} else {
-			self.emit_fragment_entry_point(string, main_function_node, &nodes.inputs, &nodes.outputs, context);
-		}
-		self.raster_stage_context = previous_raster_stage_context;
+				// Only vertex shaders receive the invocation indices.
+				let program = this.program;
+				let has_input = |builtin: &str| {
+					vertex
+						&& nodes.inputs.iter().any(
+							|input| matches!(program[*input].node(), besl::Nodes::Input { name, .. } if program.text(*name) == builtin),
+						)
+				};
+				StageContext::Raster(RasterStageContext {
+					has_resources: this.has_argument_sets(),
+					has_push_constant: nodes.push_constant.is_some(),
+					has_vertex_index: has_input(besl::VERTEX_INDEX_BUILTIN),
+					has_instance_index: has_input(besl::INSTANCE_INDEX_BUILTIN),
+					fragment: !vertex,
+					early_fragment_tests: matches!(
+						stage,
+						Stages::Fragment {
+							early_fragment_tests: true
+						}
+					),
+				})
+			},
+			|this, string, nodes| {
+				let Some(StageContext::Raster(context)) = &this.stage_context else {
+					return;
+				};
+				let context = *context;
+				if vertex {
+					this.emit_vertex_entry_point(string, main_function_node, &nodes.inputs, &nodes.outputs, context);
+				} else {
+					this.emit_fragment_entry_point(string, main_function_node, &nodes.inputs, &nodes.outputs, context);
+				}
+			},
+		);
 	}
 
 	/// Emits every helper function's prototype, then every body, so helpers can call each other in any order.
@@ -549,61 +573,52 @@ impl<'p> Generator<'p> {
 		threads: u32,
 		uses_simd_lane_id: bool,
 	) {
-		let program = self.program;
-		let nodes = self.classify_nodes(order);
-		self.emit_storage_declarations(string, &nodes.declarations, None);
-		let (imageblock_field_count, input_attachment_fields) = self.emit_tile_outputs_struct(string, &nodes.outputs);
-		// Tile functions take their workgroup storage as threadgroup arguments, whose sizes the render pass reserves.
-		self.tile_threadgroup_memory = nodes
-			.workgroups
-			.iter()
-			.filter_map(|workgroup| match program[*workgroup].node() {
-				besl::Nodes::Workgroup { format, count, .. } => {
-					// The stage rules allow only types with a known size, so the fallback never applies.
-					let bytes = super::super::tile::workgroup_bytes(program.name(*format).unwrap_or_default()).unwrap_or(16)
-						* count.map_or(1, |count| count.get() as u32);
-					// Metal places threadgroup arguments at 16-byte offsets.
-					Some(bytes.next_multiple_of(16))
-				}
-				_ => None,
-			})
-			.collect();
-
-		if let Some(push_constant) = nodes.push_constant {
-			self.emit_push_constant_struct(string, push_constant);
-		}
-
-		let has_resources = self.has_argument_sets();
-		let previous_compute_stage_context = self.compute_stage_context.replace(ComputeStageContext {
-			has_resources,
-			has_push_constant: nodes.push_constant.is_some(),
-			workgroups: self.stage_workgroups(&nodes.workgroups),
-		});
-		let previous_tile_stage_context = self.tile_stage_context.replace(TileStageContext {
-			tile,
-			threads,
-			imageblock_field_count,
-			input_attachment_fields,
-		});
-		let previous_in_compute_body = self.in_compute_body;
-		self.in_compute_body = true;
-
-		self.emit_buffer_binding_structs(string, &nodes.bindings);
-		if has_resources {
-			self.emit_argument_buffer_structs(string);
-		}
-		self.emit_functions(string, &nodes.functions);
-		self.emit_tile_entry_point(
+		self.emit_shader_module(
 			string,
-			main_function_node,
-			nodes.push_constant,
-			&nodes.workgroups,
-			uses_simd_lane_id,
+			order,
+			None,
+			|this, string, nodes| {
+				let (imageblock_field_count, input_attachment_fields) = this.emit_tile_outputs_struct(string, &nodes.outputs);
+				let program = this.program;
+				// Tile functions take their workgroup storage as threadgroup arguments, whose sizes the render pass reserves.
+				this.tile_threadgroup_memory = nodes
+					.workgroups
+					.iter()
+					.filter_map(|workgroup| match program[*workgroup].node() {
+						besl::Nodes::Workgroup { format, count, .. } => {
+							// The stage rules allow only types with a known size, so the fallback never applies.
+							let bytes = super::super::tile::workgroup_bytes(program.name(*format).unwrap_or_default()).unwrap_or(16)
+								* count.map_or(1, |count| count.get() as u32);
+							// Metal places threadgroup arguments at 16-byte offsets.
+							Some(bytes.next_multiple_of(16))
+						}
+						_ => None,
+					})
+					.collect();
+				StageContext::Tile {
+					compute: ComputeStageContext {
+						has_resources: this.has_argument_sets(),
+						has_push_constant: nodes.push_constant.is_some(),
+						workgroups: this.stage_workgroups(&nodes.workgroups),
+					},
+					tile: TileStageContext {
+						tile,
+						threads,
+						imageblock_field_count,
+						input_attachment_fields,
+					},
+				}
+			},
+			|this, string, nodes| {
+				this.emit_tile_entry_point(
+					string,
+					main_function_node,
+					nodes.push_constant,
+					&nodes.workgroups,
+					uses_simd_lane_id,
+				);
+			},
 		);
-
-		self.in_compute_body = previous_in_compute_body;
-		self.tile_stage_context = previous_tile_stage_context;
-		self.compute_stage_context = previous_compute_stage_context;
 	}
 
 	/// Emits the struct that holds one pixel of every tile output and reachable input attachment at its color index.
@@ -669,41 +684,29 @@ impl<'p> Generator<'p> {
 		main_function_node: &besl::NodeId,
 		uses_simd_lane_id: bool,
 	) {
-		let nodes = self.classify_nodes(order);
-		self.emit_storage_declarations(string, &nodes.declarations, None);
-		self.emit_declarations(string, &nodes.inputs);
-		self.emit_declarations(string, &nodes.outputs);
-
-		if let Some(push_constant) = nodes.push_constant {
-			self.emit_push_constant_struct(string, push_constant);
-		}
-
-		let has_resources = self.has_argument_sets();
-		let previous_compute_stage_context = self.compute_stage_context.replace(ComputeStageContext {
-			has_resources,
-			has_push_constant: nodes.push_constant.is_some(),
-			workgroups: self.stage_workgroups(&nodes.workgroups),
-		});
-		let previous_in_compute_body = self.in_compute_body;
-		self.in_compute_body = true;
-
-		self.emit_buffer_binding_structs(string, &nodes.bindings);
-
-		if has_resources {
-			self.emit_argument_buffer_structs(string);
-		}
-
-		self.emit_functions(string, &nodes.functions);
-		self.emit_compute_entry_point(
+		self.emit_shader_module(
 			string,
-			main_function_node,
-			nodes.push_constant,
-			&nodes.workgroups,
-			uses_simd_lane_id,
+			order,
+			None,
+			|this, string, nodes| {
+				this.emit_declarations(string, &nodes.inputs);
+				this.emit_declarations(string, &nodes.outputs);
+				StageContext::Compute(ComputeStageContext {
+					has_resources: this.has_argument_sets(),
+					has_push_constant: nodes.push_constant.is_some(),
+					workgroups: this.stage_workgroups(&nodes.workgroups),
+				})
+			},
+			|this, string, nodes| {
+				this.emit_compute_entry_point(
+					string,
+					main_function_node,
+					nodes.push_constant,
+					&nodes.workgroups,
+					uses_simd_lane_id,
+				);
+			},
 		);
-
-		self.in_compute_body = previous_in_compute_body;
-		self.compute_stage_context = previous_compute_stage_context;
 	}
 
 	pub(crate) fn generate_task_shader(
@@ -714,40 +717,33 @@ impl<'p> Generator<'p> {
 		maximum_mesh_threadgroups: u32,
 		uses_simd_lane_id: bool,
 	) {
-		let nodes = self.classify_nodes(order);
-		if let Some(push_constant) = nodes.push_constant {
-			self.emit_push_constant_struct(string, push_constant);
-		}
-
-		let has_resources = self.has_argument_sets();
-		let previous_task_stage_context = self.task_stage_context.replace(TaskStageContext {
-			has_resources,
-			has_push_constant: nodes.push_constant.is_some(),
-			has_task_payload: !nodes.task_payloads.is_empty(),
-			workgroups: self.stage_workgroups(&nodes.workgroups),
-		});
-		let previous_in_compute_body = self.in_compute_body;
-		self.in_compute_body = true;
-
-		self.emit_storage_declarations(string, &nodes.declarations, None);
-		self.emit_buffer_binding_structs(string, &nodes.bindings);
-		self.emit_argument_buffer_structs(string);
-		self.emit_object_payload_struct(string, &nodes.task_payloads);
-
-		self.emit_functions(string, &nodes.functions);
-		self.emit_task_entry_point(
+		self.emit_shader_module(
 			string,
-			main_function_node,
-			has_resources,
-			nodes.push_constant,
-			&nodes.task_payloads,
-			&nodes.workgroups,
-			maximum_mesh_threadgroups,
-			uses_simd_lane_id,
+			order,
+			None,
+			|this, string, nodes| {
+				this.emit_object_payload_struct(string, &nodes.task_payloads);
+				StageContext::Task(TaskStageContext {
+					has_resources: this.has_argument_sets(),
+					has_push_constant: nodes.push_constant.is_some(),
+					has_task_payload: !nodes.task_payloads.is_empty(),
+					workgroups: this.stage_workgroups(&nodes.workgroups),
+				})
+			},
+			|this, string, nodes| {
+				let has_resources = this.has_argument_sets();
+				this.emit_task_entry_point(
+					string,
+					main_function_node,
+					has_resources,
+					nodes.push_constant,
+					&nodes.task_payloads,
+					&nodes.workgroups,
+					maximum_mesh_threadgroups,
+					uses_simd_lane_id,
+				);
+			},
 		);
-
-		self.in_compute_body = previous_in_compute_body;
-		self.task_stage_context = previous_task_stage_context;
 	}
 
 	pub(crate) fn generate_mesh_shader(
@@ -760,70 +756,69 @@ impl<'p> Generator<'p> {
 		uses_render_target_array_index: bool,
 		uses_simd_lane_id: bool,
 	) {
-		let program = self.program;
-		let nodes = self.classify_nodes(order);
-		if let Some(push_constant) = nodes.push_constant {
-			self.emit_push_constant_struct(string, push_constant);
-		}
-
-		let has_resources = self.has_argument_sets();
-		let mesh_output_fields = nodes
-			.outputs
-			.iter()
-			.filter_map(|output| {
-				let output = &program[*output];
-				let besl::Nodes::Output {
-					name,
-					count: Some(_),
-					per_vertex,
-					..
-				} = output.node()
-				else {
-					return None;
-				};
-				Some((*per_vertex, Self::mesh_output_field_name(program.text(*name)).to_string()))
-			})
-			.collect();
-		let previous_mesh_stage_context = self.mesh_stage_context.replace(MeshStageContext {
-			has_resources,
-			has_push_constant: nodes.push_constant.is_some(),
-			has_task_payload: !nodes.task_payloads.is_empty(),
-			uses_render_target_array_index,
-			mesh_output_fields,
-			workgroups: self.stage_workgroups(&nodes.workgroups),
-			maximum_vertices,
-			maximum_primitives,
-		});
-		self.emit_storage_declarations(string, &nodes.declarations, None);
-		self.emit_declarations(string, &nodes.inputs);
-		self.emit_buffer_binding_structs(string, &nodes.bindings);
-
-		self.emit_argument_buffer_structs(string);
-		self.emit_object_payload_struct(string, &nodes.task_payloads);
-
-		self.emit_mesh_output_structs(string, &nodes.outputs);
-
-		self.emit_functions(string, &nodes.functions);
-		self.emit_mesh_entry_point_argument_buffers(
+		self.emit_shader_module(
 			string,
-			main_function_node,
-			has_resources,
-			nodes.push_constant,
-			!nodes.task_payloads.is_empty(),
-			&nodes.workgroups,
-			maximum_vertices,
-			maximum_primitives,
-			uses_simd_lane_id,
+			order,
+			None,
+			|this, string, nodes| {
+				let program = this.program;
+				let mesh_output_fields = nodes
+					.outputs
+					.iter()
+					.filter_map(|output| {
+						let output = &program[*output];
+						let besl::Nodes::Output {
+							name,
+							count: Some(_),
+							per_vertex,
+							..
+						} = output.node()
+						else {
+							return None;
+						};
+						Some((*per_vertex, Self::mesh_output_field_name(program.text(*name)).to_string()))
+					})
+					.collect();
+				this.emit_declarations(string, &nodes.inputs);
+				this.emit_object_payload_struct(string, &nodes.task_payloads);
+				this.emit_mesh_output_structs(string, &nodes.outputs, uses_render_target_array_index);
+				StageContext::Mesh(MeshStageContext {
+					has_resources: this.has_argument_sets(),
+					has_push_constant: nodes.push_constant.is_some(),
+					has_task_payload: !nodes.task_payloads.is_empty(),
+					mesh_output_fields,
+					workgroups: this.stage_workgroups(&nodes.workgroups),
+					maximum_vertices,
+					maximum_primitives,
+				})
+			},
+			|this, string, nodes| {
+				let has_resources = this.has_argument_sets();
+				this.emit_mesh_entry_point_argument_buffers(
+					string,
+					main_function_node,
+					has_resources,
+					nodes.push_constant,
+					!nodes.task_payloads.is_empty(),
+					&nodes.workgroups,
+					maximum_vertices,
+					maximum_primitives,
+					uses_simd_lane_id,
+				);
+			},
 		);
-
-		self.mesh_stage_context = previous_mesh_stage_context;
 	}
 
 	pub(crate) fn mesh_output_field_name(name: &str) -> &str {
 		name.strip_prefix("out_").unwrap_or(name)
 	}
 
-	pub(crate) fn emit_mesh_output_structs(&mut self, string: &mut String, outputs: &[&besl::NodeId]) {
+	pub(crate) fn emit_mesh_output_structs(
+		&mut self,
+		string: &mut String,
+		outputs: &[&besl::NodeId],
+		uses_render_target_array_index: bool,
+	) {
 		let formatting = ShaderFormatting::new(self.minified);
 		self.emit_named_struct_start(string, "VertexOutput");
 		formatting.push_indentation(string, 1);
@@ -834,11 +829,7 @@ impl<'p> Generator<'p> {
 		self.emit_struct_declaration_end(string);
 
 		self.emit_named_struct_start(string, "PrimitiveOutput");
-		if self
-			.mesh_stage_context
-			.as_ref()
-			.is_some_and(|context| context.uses_render_target_array_index)
-		{
+		if uses_render_target_array_index {
 			formatting.push_indentation(string, 1);
 			string.push_str("uint render_target_array_index [[render_target_array_index]]");
 			formatting.push_statement_end(string);

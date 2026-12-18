@@ -1019,7 +1019,8 @@ material_evaluation_surface_resolve: fn () -> void {
 }
 "#;
 
-pub(crate) const MATERIAL_EVALUATION_SUFFIX_DIRECT_SOURCE: &str = r#"
+pub(crate) const MATERIAL_EVALUATION_SUFFIX_DIRECT_SOURCE: &str = concat!(
+	r#"
 material_evaluation_suffix_direct: fn () -> void {
 	// The fraction of the hemisphere around the normal that nearby geometry leaves open to the environment. Ambient
 	// occlusion and the indirect diffuse source each estimate it for opaque surfaces, so a transparent surface has neither, and
@@ -1136,47 +1137,14 @@ material_evaluation_suffix_direct: fn () -> void {
 	// The BRDF constants come after the screen-space reads above, so they are not live while those fetches wait.
 	// Preserve compact material values and normalized vectors through the BRDF.
 	// Positions, shadow projections, HDR radiance, and accumulation remain f32.
-	let one_minus_metalness: f16 = f16(1.0) - metalness;
-	let F0: vec3f16 = vec3f16(0.04, 0.04, 0.04) * one_minus_metalness + albedo_rgb * metalness;
-	let NdotV: f16 = max(dot(normal, V_material), f16(0.0));
+"#,
+	brdf_constants_source!(),
+	r#"
 	let roughness_alpha: f16 = roughness * roughness;
-	// The α lights see, at least Filament's single-precision floor of 0.045², so a mirror-smooth lobe, such as calm
-	// water's, peaks at a finite value. See `trowbridge_reitz`.
-	let light_lobe_alpha: f32 = max(f32(roughness) * f32(roughness), 0.002025);
-	let adjusted_roughness: f16 = roughness + 1.0;
-	let geometry_k: f16 = adjusted_roughness * adjusted_roughness / 8.0;
-	// These terms depend only on the shaded pixel. Evaluate them once instead of once per light.
-	let geometry_view: f16 = NdotV / (NdotV * (1.0 - geometry_k) + geometry_k);
-	// Diffuse light takes the share the specular lobe leaves on the way out toward the viewer, and indirect light, which
-	// arrives from the whole hemisphere, the average share on the way in. See the lighting design note.
-	// A subsurface material weights its diffuse light by the square root of its albedo where the light enters, and the
-	// subsurface pass applies the other square root where the light leaves, after spreading it. Both halves keep the
-	// albedo's detail while the light bleeds. See the subsurface scattering design note.
-	//
-	// The view direction's split-sum fit serves three terms: the diffuse share toward the viewer, here and for the far
-	// side's light, and the reflectance after the trace. It is fitted once and kept through the light loop, two halves,
-	// instead of being fitted again for each.
-	let view_brdf: vec2f16 = environment_brdf(NdotV, roughness);
-	let view_diffuse_transmission: f16 = clamp(f16(1.0) - (f16(0.04) * view_brdf.x + view_brdf.y), f16(0.0), f16(1.0));
-	let indirect_diffuse_albedo: vec3f16 = one_minus_metalness * view_diffuse_transmission * diffuse_albedo_rgb;
-	// Every factor of the direct diffuse weight except the share each light's angle leaves. Folding them here keeps
-	// the albedo, metalness, and view terms out of the light loop: of the shader's regions, the loop slows down the most
-	// for every value held live across it (2026-10-05).
-	let direct_diffuse_normalization: f16 = f16(1.0) / (f16(3.14159265359) * (f16(1.0) - average_specular_albedo(roughness)));
-	let direct_diffuse_albedo: vec3f16 = indirect_diffuse_albedo * direct_diffuse_normalization;
 	// Indirect diffuse light and emission seed the diffuse sum, so neither they nor the material terms that weight them
 	// stay live through the loop. Material occlusion, like baked AO, applies to indirect light only. Direct light has
 	// its own shadows.
 	let diffuse: vec3f = vec3f(indirect_diffuse_albedo) * indirect_diffuse_radiance * f32(occlusion) + emission;
-	// A translucent surface is a thin sheet: `translucency` is the share of the light entering one face that leaves
-	// the other, as the albedo is the share that leaves the face it entered. Light on the far side of the surface
-	// therefore takes the diffuse weights with that share in place of the albedo. See the lighting design note.
-	// A material that is not translucent drops every statement that reads these locals.
-	let indirect_translucency: vec3f16 = one_minus_metalness * view_diffuse_transmission * translucency;
-	let direct_translucency: vec3f16 = indirect_translucency * direct_diffuse_normalization;
-	// Where the surface passes no light, such as a stem in a leaf atlas, far-side lights are skipped before their
-	// shadows are filtered.
-	let passes_light: bool = max(max(translucency.x, translucency.y), translucency.z) > 0.0;
 	// The environment lights the far side too, even where surfel GI or a lightmap holds its light for the near side:
 	// they, like screen-space and ray-traced light, gather the near side only, so they add nothing here.
 	when passes_light {
@@ -1325,7 +1293,8 @@ material_evaluation_suffix_direct: fn () -> void {
 		}
 	}
 }
-"#;
+"#
+);
 
 /// Returns the index of the light cluster that holds a pixel at view depth `perspective_w`: 16 columns, 8 rows, and 24
 /// depth slices that grow exponentially with depth, the grid the light-cluster pass fills. Local lights and decals both

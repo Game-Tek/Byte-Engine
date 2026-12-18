@@ -146,17 +146,11 @@ weigh_screen_space_indirect_diffuse: fn (
 }
 "#;
 
-// Reconstructs a pixel's pre-exposed indirect diffuse light from the half-resolution SSGI history: the four history
-// texels around the pixel, weighed by `weigh_screen_space_indirect_diffuse`.
-//
-// `pixel` is the full-resolution pixel of an `extent` image. `position` and `normal` are its view-space surface
-// position and the normal its taps are tested against, in the space the SSGI images use. Ray-traced light passes the
-// triangle's geometric normal, which is what the resolves store, since they rebuild each texel's normal from depth: a
-// smoothed vertex normal can reject every tap of a covered facet. It also sets `nearest_fallback`, so a surface thinner
-// than a history texel, such as a bevel, keeps the nearest-depth tap's light instead of trading ray-traced visibility
-// for the unoccluded environment's. One weighing does both; a second one, retried with the geometric normal after the
-// smooth normal rejected every tap, cost 0.24 ms of material evaluation at 4K on the Sponza hall view (2026-11-03).
-pub(crate) const SAMPLE_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE: &str = r#"
+/// Builds `sample_screen_space_indirect_diffuse` with the shared header, affine plane-slope setup, and weigh-return tail.
+macro_rules! ssgi_sample_fn {
+	($before_slope:literal, $after_slope:literal) => {
+		concat!(
+			r#"
 sample_screen_space_indirect_diffuse: fn (
 	material_evaluation: MaterialEvaluation,
 	pixel: vec2u,
@@ -168,6 +162,51 @@ sample_screen_space_indirect_diffuse: fn (
 	let source_extent: vec2u = texture_size(material_evaluation.indirect_diffuse_history);
 	let source_position: vec2f = indirect_diffuse_source_position(pixel, extent, source_extent);
 	let base: vec2f = vec2f(floor(source_position.x), floor(source_position.y));
+"#,
+			$before_slope,
+			r#"
+	let inverse_depth: f32 = 1.0 / position.z;
+	let scaled_normal: vec3f = normal * inverse_depth;
+	let plane_offset: f32 = dot(normal, position) * inverse_depth;
+	let ray_mul: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_mul;
+	let ray_add: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_add;
+	let first_slope: f32 = scaled_normal.x * (base.x * ray_mul.x + ray_add.x) + scaled_normal.y * (base.y * ray_mul.y + ray_add.y) + scaled_normal.z;
+	let slope_step: vec2f = vec2f(
+		scaled_normal.x * ray_mul.x * (min(base.x + 1.0, f32(source_extent.x - 1)) - base.x),
+		scaled_normal.y * ray_mul.y * (min(base.y + 1.0, f32(source_extent.y - 1)) - base.y)
+	);
+	let plane_distances: f32[4] = f32[4](0.0, 0.0, 0.0, 0.0);
+"#,
+			$after_slope,
+			r#"
+	return weigh_screen_space_indirect_diffuse(
+		source_position - base,
+		depths,
+		plane_distances,
+		stored_normals,
+		lights,
+		inverse_depth,
+		normal,
+		nearest_fallback
+	);
+}
+"#
+		)
+	};
+}
+
+// Reconstructs a pixel's pre-exposed indirect diffuse light from the half-resolution SSGI history: the four history
+// texels around the pixel, weighed by `weigh_screen_space_indirect_diffuse`.
+//
+// `pixel` is the full-resolution pixel of an `extent` image. `position` and `normal` are its view-space surface
+// position and the normal its taps are tested against, in the space the SSGI images use. Ray-traced light passes the
+// triangle's geometric normal, which is what the resolves store, since they rebuild each texel's normal from depth: a
+// smoothed vertex normal can reject every tap of a covered facet. It also sets `nearest_fallback`, so a surface thinner
+// than a history texel, such as a bevel, keeps the nearest-depth tap's light instead of trading ray-traced visibility
+// for the unoccluded environment's. One weighing does both; a second one, retried with the geometric normal after the
+// smooth normal rejected every tap, cost 0.24 ms of material evaluation at 4K on the Sponza hall view (2026-11-03).
+pub(crate) const SAMPLE_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE: &str = ssgi_sample_fn!(
+	r#"
 	// Every texel is read before any weight is computed, so the gather and eight fetches can overlap instead of
 	// waiting on each other: the material shader's register footprint leaves few other threads to hide their latency. Each tap keeps
 	// only what its fetches returned, the depth at full precision and the stored normal pair and light at the half
@@ -188,17 +227,8 @@ sample_screen_space_indirect_diffuse: fn (
 	// A tap's distance from the pixel's plane is `z * dot(normal, (ray, 1)) - dot(normal, position)`, and a tap's ray is
 	// affine in its texel, so the dot product is built once for the first tap plus a step along each axis. A tap
 	// clamped onto the last column or row takes no step. Each tap then costs one multiply-add.
-	let inverse_depth: f32 = 1.0 / position.z;
-	let scaled_normal: vec3f = normal * inverse_depth;
-	let plane_offset: f32 = dot(normal, position) * inverse_depth;
-	let ray_mul: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_mul;
-	let ray_add: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_add;
-	let first_slope: f32 = scaled_normal.x * (base.x * ray_mul.x + ray_add.x) + scaled_normal.y * (base.y * ray_mul.y + ray_add.y) + scaled_normal.z;
-	let slope_step: vec2f = vec2f(
-		scaled_normal.x * ray_mul.x * (min(base.x + 1.0, f32(source_extent.x - 1)) - base.x),
-		scaled_normal.y * ray_mul.y * (min(base.y + 1.0, f32(source_extent.y - 1)) - base.y)
-	);
-	let plane_distances: f32[4] = f32[4](0.0, 0.0, 0.0, 0.0);
+"#,
+	r#"
 	let on_plane: bool = true;
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		let z: f32 = depths[tap];
@@ -227,18 +257,8 @@ sample_screen_space_indirect_diffuse: fn (
 		stored_normals[tap] = vec2f16(vec2f(stored.x, stored.y));
 		lights[tap] = vec4f16(fetch(material_evaluation.indirect_diffuse_history, texel));
 	}
-	return weigh_screen_space_indirect_diffuse(
-		source_position - base,
-		depths,
-		plane_distances,
-		stored_normals,
-		lights,
-		inverse_depth,
-		normal,
-		nearest_fallback
-	);
-}
-"#;
+"#
+);
 
 // Returns the first half-resolution texel the indirect diffuse taps of `pixel`'s 8 x 8 tile read: the first tap of
 // the tile's first pixel. Uber material evaluation's tiles start at multiples of eight, so the tile's first pixel is
@@ -256,35 +276,16 @@ indirect_diffuse_window_origin: fn (pixel: vec2u, extent: vec2u, source_extent: 
 // It reconstructs a pixel's pre-exposed indirect diffuse light from the window of history texels its uber material
 // evaluation tile loaded into workgroup memory instead of from the images. The window holds the texels at the same
 // clamped positions the images give the taps, so the result is the same.
-pub(crate) const SAMPLE_TILE_INDIRECT_DIFFUSE_SOURCE: &str = r#"
-sample_screen_space_indirect_diffuse: fn (
-	material_evaluation: MaterialEvaluation,
-	pixel: vec2u,
-	extent: vec2u,
-	position: vec3f,
-	normal: vec3f,
-	nearest_fallback: bool
-) -> vec4f {
-	let source_extent: vec2u = texture_size(material_evaluation.indirect_diffuse_history);
-	let source_position: vec2f = indirect_diffuse_source_position(pixel, extent, source_extent);
-	let base: vec2f = vec2f(floor(source_position.x), floor(source_position.y));
+pub(crate) const SAMPLE_TILE_INDIRECT_DIFFUSE_SOURCE: &str = ssgi_sample_fn!(
+	r#"
 	let window_origin: vec2u = indirect_diffuse_window_origin(pixel, extent, source_extent);
 	let depths: f32[4] = f32[4](0.0, 0.0, 0.0, 0.0);
 	let zero_pair: vec2f16 = vec2f16(0.0, 0.0);
 	let stored_normals: vec2f16[4] = vec2f16[4](zero_pair, zero_pair, zero_pair, zero_pair);
 	let zero_light: vec4f16 = vec4f16(0.0, 0.0, 0.0, 0.0);
 	let lights: vec4f16[4] = vec4f16[4](zero_light, zero_light, zero_light, zero_light);
-	let inverse_depth: f32 = 1.0 / position.z;
-	let scaled_normal: vec3f = normal * inverse_depth;
-	let plane_offset: f32 = dot(normal, position) * inverse_depth;
-	let ray_mul: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_mul;
-	let ray_add: vec2f = material_evaluation.half_resolution_view.pixel_to_ray_add;
-	let first_slope: f32 = scaled_normal.x * (base.x * ray_mul.x + ray_add.x) + scaled_normal.y * (base.y * ray_mul.y + ray_add.y) + scaled_normal.z;
-	let slope_step: vec2f = vec2f(
-		scaled_normal.x * ray_mul.x * (min(base.x + 1.0, f32(source_extent.x - 1)) - base.x),
-		scaled_normal.y * ray_mul.y * (min(base.y + 1.0, f32(source_extent.y - 1)) - base.y)
-	);
-	let plane_distances: f32[4] = f32[4](0.0, 0.0, 0.0, 0.0);
+"#,
+	r#"
 	for (let tap: u32 = 0; tap < 4; tap = tap + 1) {
 		// The clamp keeps a tap that rounding moved one texel off the window inside the array.
 		let window_texel: vec2u = vec2u(
@@ -299,15 +300,5 @@ sample_screen_space_indirect_diffuse: fn (
 		stored_normals[tap] = vec2f16(tile_indirect_normals[window_index]);
 		lights[tap] = vec4f16(tile_indirect_lights[window_index]);
 	}
-	return weigh_screen_space_indirect_diffuse(
-		source_position - base,
-		depths,
-		plane_distances,
-		stored_normals,
-		lights,
-		inverse_depth,
-		normal,
-		nearest_fallback
-	);
-}
-"#;
+"#
+);

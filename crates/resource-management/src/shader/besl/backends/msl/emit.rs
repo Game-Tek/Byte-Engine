@@ -81,8 +81,7 @@ impl<'p> Generator<'p> {
 		if field == if per_vertex { "position" } else { "render_target_array_index" } {
 			return 0;
 		}
-		self.mesh_stage_context
-			.as_ref()
+		self.mesh_stage_context()
 			.and_then(|context| {
 				context
 					.mesh_output_fields
@@ -97,7 +96,7 @@ impl<'p> Generator<'p> {
 		let mut i = 0;
 
 		while i < statements.len() {
-			if self.mesh_stage_context.is_some()
+			if self.mesh_stage_context().is_some()
 				&& let Some(first) = self.mesh_write_parts(&statements[i])
 			{
 				let per_vertex = first.per_vertex;
@@ -287,7 +286,11 @@ impl<'p> Generator<'p> {
 				count,
 				..
 			} => {
-				if self.in_compute_body || self.mesh_stage_context.is_some() || self.ray_tracing_stage_context.is_some() {
+				if self
+					.stage_context
+					.as_ref()
+					.is_some_and(|context| !matches!(context, StageContext::Raster(_)))
+				{
 					self.emit_binding_reference(string, *name);
 					return;
 				}

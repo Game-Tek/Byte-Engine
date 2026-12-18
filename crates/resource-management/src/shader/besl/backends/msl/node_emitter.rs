@@ -171,14 +171,16 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			}
 			"thread_position" => "thread_position",
 			// A fragment's invocation coordinate is the pixel it covers.
-			"thread_id" if self.raster_stage_context.is_some_and(|context| context.fragment) => {
+			"thread_id" if matches!(self.stage_context, Some(StageContext::Raster(context)) if context.fragment) => {
 				"uint2(_besl_fragment_position.xy)"
 			}
 			"thread_id" => "gid.xy",
 			"thread_layer" => "gid.z",
 			"thread_idx" => "thread_index",
 			"subgroup_lane_index" => "simd_lane_id",
-			"threadgroup_position" if self.compute_stage_context.is_some() => "threadgroup_position.x",
+			"threadgroup_position" if matches!(self.stage_context, Some(StageContext::Compute(_) | StageContext::Tile { .. })) => {
+				"threadgroup_position.x"
+			}
 			"threadgroup_position" => "threadgroup_position",
 			"workgroup_barrier" => "threadgroup_barrier(mem_flags::mem_threadgroup)",
 			"set_task_mesh_output_count" => "mesh_grid.set_threadgroups_per_grid(uint3($0, 1, 1))",
@@ -201,8 +203,8 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			"fetch" => "$0.read($1)",
 			// A tile shader reads an input attachment from the implicit imageblock at the thread's offset inside the
 			// tile; an `r32ui` attachment is a `uint` member widened to the `vec4u` `load` returns.
-			"load" if self.tile_stage_context.is_some() => {
-				let tile_context = self.tile_stage_context.as_ref().unwrap();
+			"load" if self.tile_stage_context().is_some() => {
+				let tile_context = self.tile_stage_context().unwrap();
 				let tile = tile_context.tile;
 				let binding = besl::referenced_binding(program, &arguments[0]).expect(
 					"Tile `load` argument does not reference a binding. The most likely cause is a non-attachment argument bypassing BESL validation.",
@@ -235,12 +237,10 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			// A tile output lives in the tile's imageblock, which holds only this tile, so the write skips pixels outside
 			// the tile and past the outputs' extent. With one imageblock field the pixel's struct is the output; with
 			// several outputs or input attachments, the write preserves the pixel's other imageblock fields.
-			"write" if self.tile_stage_context.is_some() && besl::referenced_output(program, &arguments[0]).is_some() => {
-				let tile = self.tile_stage_context.as_ref().map_or(1, |tile| tile.tile);
-				let keeps_others = self
-					.tile_stage_context
-					.as_ref()
-					.is_some_and(|tile| tile.imageblock_field_count > 1);
+			"write" if self.tile_stage_context().is_some() && besl::referenced_output(program, &arguments[0]).is_some() => {
+				let tile_context = self.tile_stage_context().unwrap();
+				let tile = tile_context.tile;
+				let keeps_others = tile_context.imageblock_field_count > 1;
 				string.push_str("{uint2 _besl_pixel=");
 				self.emit_node_string(string, &arguments[1]);
 				let _ = write!(
@@ -418,12 +418,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		let program = self.program;
 		match program[source].node() {
 			// Outside a stage context, a binding keeps its plain name.
-			besl::Nodes::Binding { .. }
-				if self.raster_stage_context.is_some()
-					|| self.in_compute_body
-					|| self.mesh_stage_context.is_some()
-					|| self.ray_tracing_stage_context.is_some() =>
-			{
+			besl::Nodes::Binding { .. } if self.stage_context.is_some() => {
 				self.emit_binding_reference(string, name);
 				return true;
 			}

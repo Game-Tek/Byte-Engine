@@ -11,7 +11,7 @@ use std::{fmt, ops::Range};
 
 use crate::{
 	StreamDescription,
-	processing::gpu_worker::{GpuWorker, GpuWorkerError},
+	processing::gpu_worker::{GpuWorker, GpuWorkerError, LazyWorker},
 	resources::{
 		geometry::mesh::Mesh,
 		image::Image,
@@ -103,38 +103,30 @@ pub(crate) enum ThumbnailRequest {
 
 /// The `ThumbnailRenderer` struct lets the thumbnail asset handler draw thumbnails on a GPU worker that it starts on
 /// the first thumbnail, so bakes that draw none never create a device.
-#[derive(Default)]
 pub(crate) struct ThumbnailRenderer {
-	worker: utils::sync::Mutex<WorkerState>,
+	worker: LazyWorker<GpuWorker<gpu::GPUThumbnailProcessor>, String>,
 }
 
-/// Whether the renderer's GPU worker has started, and whether it could.
-#[derive(Default)]
-enum WorkerState {
-	#[default]
-	Uninitialized,
-	Ready(GpuWorker<gpu::GPUThumbnailProcessor>),
-	/// Setting the GPU up failed, with this message; every thumbnail reports it.
-	Unavailable(String),
+impl Default for ThumbnailRenderer {
+	fn default() -> Self {
+		Self {
+			worker: LazyWorker::lazy(),
+		}
+	}
 }
 
 impl ThumbnailRenderer {
 	/// Draws `request` from the bytes of `input` and returns the thumbnail's pixels: [`THUMBNAIL_RGBA_BYTES`] of sRGB RGBA8.
 	pub(crate) async fn render(&self, request: ThumbnailRequest, input: Vec<u8>) -> Result<Vec<u8>, ThumbnailError> {
-		let sender = {
-			let mut state = self.worker.lock();
-			if matches!(*state, WorkerState::Uninitialized) {
-				*state = match GpuWorker::spawn("GPU Thumbnail Worker", gpu::GPUThumbnailProcessor::try_new) {
-					Ok(worker) => WorkerState::Ready(worker),
-					Err(error) => WorkerState::Unavailable(error.to_string()),
-				};
-			}
-			match &*state {
-				WorkerState::Ready(worker) => worker.sender(),
-				WorkerState::Unavailable(message) => return Err(ThumbnailError(message.clone())),
-				WorkerState::Uninitialized => unreachable!("The state was initialized above."),
-			}
-		};
+		let sender = self.worker.with_or_init(
+			|| GpuWorker::spawn("GPU Thumbnail Worker", gpu::GPUThumbnailProcessor::try_new),
+			|error| {
+				let message = error.to_string();
+				(message, error)
+			},
+			|message| ThumbnailError(message.clone()),
+			GpuWorker::sender,
+		)?;
 		let pixels = sender
 			.submit(request, input)
 			.await

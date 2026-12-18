@@ -333,12 +333,9 @@ impl VisibilityShaderGenerator {
 		let surface_shader = !transparent && deferred;
 		let bodies = arms
 			.iter()
-			.map(|arm| {
-				let (body, features) = evaluation_arm_body(arm.material)?;
-				Ok((arm, body, features))
-			})
+			.map(|arm| Ok((arm, evaluation_arm_body(arm.material)?)))
 			.collect::<Result<Vec<_>, String>>()?;
-		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, _, features)| *features));
+		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, features))| *features));
 		let arm_patterns = || {
 			arms.iter()
 				.map(|arm| WhenPattern::Literal {
@@ -406,32 +403,24 @@ impl VisibilityShaderGenerator {
 		// `transparent` drops the resolve and keeps only the declaration the suffix names.
 		statements.extend(material_blended_sun_statements());
 
-		let mut material_arms = Vec::with_capacity(bodies.len() + 1);
-		for (arm, body, features) in bodies {
-			let mut arm_statements = static_value_declarations(arm)?;
-			arm_statements.extend(body);
-			arm_statements.extend(material_normal_statements(features));
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements: arm_statements,
-			});
-		}
 		// The runtime draws a material only once the published shader holds its arm, so no pixel reaches this one.
 		// Deferred opaque surface shaders never bail out, so hardware Early-Z stays active without helper-lane kill.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: if transparent {
-				parse_besl_statements(BAIL_SOURCE)
-			} else if surface_shader {
-				Vec::new()
-			} else {
-				vec![Node::return_void()]
+		let fallback = if transparent {
+			parse_besl_statements(BAIL_SOURCE)
+		} else if surface_shader {
+			Vec::new()
+		} else {
+			vec![Node::return_void()]
+		};
+		statements.push(arm_dispatch(
+			Node::member_expression("material_arm"),
+			bodies,
+			|_, (mut body, features)| {
+				body.extend(material_normal_statements(features));
+				Ok(body)
 			},
-		});
-		statements.push(Node::when(Node::member_expression("material_arm"), material_arms));
+			fallback,
+		)?);
 		// Decals change the material's outputs before the surface resolve reads the albedo and the G-buffer packs them.
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DECALS_SOURCE));
@@ -495,12 +484,13 @@ impl VisibilityShaderGenerator {
 		let bodies = arms
 			.iter()
 			.map(|arm| {
-				let (body, features) =
-					material::material_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?;
-				Ok((arm, body, features))
+				Ok((
+					arm,
+					material::material_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
+				))
 			})
 			.collect::<Result<Vec<_>, String>>()?;
-		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, _, features)| *features));
+		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, features))| *features));
 
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
@@ -514,25 +504,16 @@ impl VisibilityShaderGenerator {
 		}
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DEFAULTS_SOURCE));
 
-		let mut material_arms = Vec::with_capacity(bodies.len() + 1);
-		for (arm, body, features) in bodies {
-			let mut arm_statements = static_value_declarations(arm)?;
-			arm_statements.extend(body);
-			arm_statements.extend(material_normal_statements(features));
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements: arm_statements,
-			});
-		}
 		// The bake checks that the shader holds every material it draws, so no pixel reaches this arm.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: parse_besl_statements(BAIL_SOURCE),
-		});
-		statements.push(Node::when(Node::member_expression("material_arm"), material_arms));
+		statements.push(arm_dispatch(
+			Node::member_expression("material_arm"),
+			bodies,
+			|_, (mut body, features)| {
+				body.extend(material_normal_statements(features));
+				Ok(body)
+			},
+			parse_besl_statements(BAIL_SOURCE),
+		)?);
 		statements.extend(parse_besl_statements(IMPOSTOR_BAKE_OUTPUT_SOURCE));
 		self.features.remove_left_out_code(&mut statements);
 
@@ -629,34 +610,14 @@ impl VisibilityShaderGenerator {
 			CoveragePass::Depth => parse_besl_function(COVERAGE_DEPTH_SOURCE),
 		};
 
-		let mut material_arms = Vec::with_capacity(arms.len() + 1);
-		for arm in arms {
-			let mut statements = static_value_declarations(arm)?;
-			statements.extend(
-				material::coverage_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
-			);
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements,
-			});
-		}
-		// The runtime draws a masked material only once both coverage shaders hold its arm, so no fragment reaches this one.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: Vec::new(),
-		});
-
-		let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
-			unreachable!("The coverage sources define functions.");
-		};
-		*name = "main";
-		statements.insert(
-			COVERAGE_ARMS_POSITION,
-			Node::when(Node::member_expression("coverage_arm"), material_arms),
-		);
+		// The runtime draws a masked material only once both coverage shaders hold its arm, so no fragment reaches the wildcard.
+		let dispatch = arm_dispatch(
+			Node::member_expression("coverage_arm"),
+			arms.iter().map(|arm| (arm, ())),
+			|arm, ()| material::coverage_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string()),
+			Vec::new(),
+		)?;
+		splice_main_dispatch(&mut main, COVERAGE_ARMS_POSITION, dispatch);
 
 		let mut root = layered_program(main, &COVERAGE_LAYERS, &COVERAGE_MODULES, modules.get(&COVERAGE_MODULES))?;
 		root.add(self.common.to_vec());
@@ -682,37 +643,22 @@ impl VisibilityShaderGenerator {
 			CoveragePass::Depth => parse_besl_function(IMPOSTOR_DEPTH_SOURCE),
 		};
 
-		let mut material_arms = Vec::with_capacity(arms.len() + 1);
-		for arm in arms {
-			let mut statements = static_value_declarations(arm)?;
-			statements.extend(material::impostor_prologue(arm.material.parameters, true)?);
-			statements.extend(
-				material::impostor_coverage_body(arm.material.graph, arm.material.parameters)
-					.map_err(|error| error.to_string())?,
-			);
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements,
-			});
-		}
 		// The runtime draws an impostor only once both impostor raster shaders hold its material's arm, so no fragment
-		// reaches this one.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: Vec::new(),
-		});
-
-		let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
-			unreachable!("The impostor raster sources define functions.");
-		};
-		*name = "main";
-		statements.insert(
-			IMPOSTOR_ARMS_POSITION,
-			Node::when(Node::member_expression("impostor_arm"), material_arms),
-		);
+		// reaches the wildcard.
+		let dispatch = arm_dispatch(
+			Node::member_expression("impostor_arm"),
+			arms.iter().map(|arm| (arm, ())),
+			|arm, ()| {
+				let mut statements = material::impostor_prologue(arm.material.parameters, true)?;
+				statements.extend(
+					material::impostor_coverage_body(arm.material.graph, arm.material.parameters)
+						.map_err(|error| error.to_string())?,
+				);
+				Ok(statements)
+			},
+			Vec::new(),
+		)?;
+		splice_main_dispatch(&mut main, IMPOSTOR_ARMS_POSITION, dispatch);
 
 		let mut root = layered_program(main, &COVERAGE_LAYERS, &COVERAGE_MODULES, modules.get(&COVERAGE_MODULES))?;
 		root.add(self.common.to_vec());
@@ -734,41 +680,20 @@ impl VisibilityShaderGenerator {
 	) -> Result<Node<'a>, String> {
 		let mut main = parse_besl_function(DISPLACEMENT_SOURCE);
 
-		let mut material_arms = Vec::with_capacity(arms.len() + 1);
-		for arm in arms {
-			let mut statements = static_value_declarations(arm)?;
-			statements.extend(
-				material::displacement_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
-			);
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements,
-			});
-		}
 		// The runtime moves an instance only once the published shader holds its material's arm, so no vertex reaches
-		// this one; it would keep the rest position.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: Vec::new(),
-		});
-
-		let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
-			unreachable!("The displacement source defines a function.");
-		};
-		*name = "main";
-		statements.insert(
-			DISPLACEMENT_ARMS_POSITION,
-			Node::when(
-				Node::accessor(
-					Node::member_expression("dispatch"),
-					Node::member_expression("displacement_arm"),
-				),
-				material_arms,
+		// the wildcard; it would keep the rest position.
+		let dispatch = arm_dispatch(
+			Node::accessor(
+				Node::member_expression("dispatch"),
+				Node::member_expression("displacement_arm"),
 			),
-		);
+			arms.iter().map(|arm| (arm, ())),
+			|arm, ()| {
+				material::displacement_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())
+			},
+			Vec::new(),
+		)?;
+		splice_main_dispatch(&mut main, DISPLACEMENT_ARMS_POSITION, dispatch);
 		let mut root = layered_program(
 			main,
 			&DISPLACEMENT_LAYERS,
@@ -905,46 +830,64 @@ pub(crate) fn uber_arm_key(identity: u64, static_values: impl IntoIterator<Item 
 	}
 }
 
-/// Returns the coverage shader arm key of a masked material: the hash of its program's `identity` and the components
-/// of its static values. Both coverage shaders key a material alike.
-///
-/// The bake writes the key into the coverage shaders, and the runtime into the material's table entry, so both must
-/// call this function. The key is never `u32::MAX`.
-pub fn coverage_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
-	// The salt keeps coverage keys apart from both phases' evaluation keys, which use 0 and 1.
-	arm_key(identity, static_values, 2)
+/// Generates salted arm-key wrappers around [`arm_key`]; salts 0 and 1 belong to [`uber_arm_key`].
+macro_rules! salted_arm_key {
+	($($(#[$meta:meta])* $vis:vis fn $name:ident => $salt:expr;)+) => {
+		$(
+			$(#[$meta])*
+			$vis fn $name(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
+				arm_key(identity, static_values, $salt)
+			}
+		)+
+	};
 }
 
-/// Returns the displacement shader arm key of a displacing material: the hash of its program's `identity` and the
-/// components of its static values.
-///
-/// The bake writes the key into the displacement shader, and the runtime into each of the material's displacement
-/// dispatches, so both must call this function. The key is never `u32::MAX`.
-pub fn displacement_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
-	// The salt keeps displacement keys apart from the evaluation keys, which use 0 and 1, and the coverage keys, 2.
-	arm_key(identity, static_values, 3)
+salted_arm_key! {
+	/// Returns the coverage shader arm key of a masked material. Never `u32::MAX`.
+	pub fn coverage_arm_key => 2;
+	/// Returns the displacement shader arm key of a displacing material. Never `u32::MAX`.
+	pub fn displacement_arm_key => 3;
+	/// Returns the impostor bake shader arm key of an opaque or masked material. Never `u32::MAX`.
+	pub(crate) fn impostor_bake_arm_key => 4;
+	/// Returns the impostor raster shader arm key of an `Impostor` domain material. Never `u32::MAX`.
+	pub fn impostor_arm_key => 5;
 }
 
-/// Returns the impostor bake shader arm key of an opaque or masked material: the hash of its program's `identity` and
-/// the components of its static values.
-///
-/// The bake writes the key into [`IMPOSTOR_BAKE_SHADER`], and the impostor bake into the material's entry of its
-/// evaluation table, so both must call this function. The key is never `u32::MAX`.
-pub(crate) fn impostor_bake_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
-	// The salt keeps these keys apart from the evaluation keys, 0 and 1, the coverage keys, 2, and the displacement
-	// keys, 3.
-	arm_key(identity, static_values, 4)
+/// Builds a `when` dispatch over `items`, prepending each arm's static value declarations to the statements returned
+/// by `body`, and ending with a wildcard `fallback` arm.
+fn arm_dispatch<'a, T>(
+	subject: Node<'a>,
+	items: impl IntoIterator<Item = (&'a AssembledArm<'a>, T)>,
+	mut body: impl FnMut(&'a AssembledArm<'a>, T) -> Result<Vec<Node<'a>>, String>,
+	fallback: Vec<Node<'a>>,
+) -> Result<Node<'a>, String> {
+	let iter = items.into_iter();
+	let mut material_arms = Vec::with_capacity(iter.size_hint().0 + 1);
+	for (arm, item) in iter {
+		let mut statements = static_value_declarations(arm)?;
+		statements.extend(body(arm, item)?);
+		material_arms.push(WhenArm {
+			patterns: vec![WhenPattern::Literal {
+				value: arm.key,
+				negative: false,
+			}],
+			statements,
+		});
+	}
+	material_arms.push(WhenArm {
+		patterns: vec![WhenPattern::Wildcard],
+		statements: fallback,
+	});
+	Ok(Node::when(subject, material_arms))
 }
 
-/// Returns the impostor raster shader arm key of an `Impostor` domain material: the hash of its program's `identity`
-/// and the components of its static values. Both impostor raster shaders key a material alike.
-///
-/// The bake writes the key into the [`IMPOSTOR_SHADERS`], and the runtime into the material's table entry, in the
-/// field masked materials keep their coverage key in, so both must call this function. The key is never `u32::MAX`.
-pub fn impostor_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
-	// The salt keeps these keys apart from the evaluation keys, 0 and 1, the coverage keys, 2, the displacement keys,
-	// 3, and the impostor bake keys, 4.
-	arm_key(identity, static_values, 5)
+/// Renames a parsed template function to `main` and inserts `dispatch` at `position`.
+fn splice_main_dispatch<'a>(main: &mut Node<'a>, position: usize, dispatch: Node<'a>) {
+	let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
+		unreachable!("Assembled shader templates define functions.");
+	};
+	*name = "main";
+	statements.insert(position, dispatch);
 }
 
 /// Hashes a program's `identity`, its static values, and `salt`, which tells the assembled shaders apart, into an arm

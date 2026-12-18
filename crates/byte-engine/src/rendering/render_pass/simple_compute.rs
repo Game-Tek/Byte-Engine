@@ -29,13 +29,98 @@ pub fn compile_test_program<'b>(builtins: &'b besl::Builtins, source: &str) -> b
 	program
 }
 
-/// The `Pipeline` struct provides reusable compute state to sink-specific retained resource sets.
+/// Marker for [`Pipeline`] compute pipelines.
+#[doc(hidden)]
 #[derive(Clone)]
-pub struct Pipeline {
+pub enum Compute {}
+
+/// Shared pipeline handle and label state for simple compute and tile passes.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct SimplePipeline<M> {
 	reference: crate::rendering::PipelineRef,
 	pipeline_manager: crate::rendering::PipelineManagerClient,
 	label: &'static str,
+	mode: std::marker::PhantomData<fn() -> M>,
 }
+
+impl<M> SimplePipeline<M> {
+	pub(super) fn new(
+		pipeline_manager: crate::rendering::PipelineManagerClient,
+		reference: crate::rendering::PipelineRef,
+		label: &'static str,
+	) -> Self {
+		Self {
+			reference,
+			pipeline_manager,
+			label,
+			mode: std::marker::PhantomData,
+		}
+	}
+
+	pub(super) fn bind_with<R: Copy, E>(&self, descriptor_set_name: &'static str, resources: &[Resource], extra: E) -> SimplePass<R, E> {
+		SimplePass {
+			pipeline: self.reference,
+			pipeline_manager: self.pipeline_manager.clone(),
+			descriptor_set_name,
+			resources: resources.to_vec(),
+			extra,
+			adoption: Adoption::default(),
+			label: self.label,
+		}
+	}
+}
+
+/// Shared retained pass state for simple compute and tile passes.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct SimplePass<R: Copy, E = ()> {
+	pub(super) pipeline: crate::rendering::PipelineRef,
+	pub(super) pipeline_manager: crate::rendering::PipelineManagerClient,
+	pub(super) descriptor_set_name: &'static str,
+	pub(super) resources: Vec<Resource>,
+	pub(super) extra: E,
+	pub(super) adoption: Adoption<R>,
+	pub(super) label: &'static str,
+}
+
+/// Allocates a labeled frame command that records `pass` over the sink extent.
+pub(super) fn prepare_pass<'a, R: Copy + Send + Sync + 'static>(
+	pass: Option<R>,
+	label: &'static str,
+	sink: &Sink,
+	frame_allocator: &'a bumpalo::Bump,
+	record: fn(&R, &mut ghi::implementation::CommandBufferRecording, Extent),
+) -> Option<RenderPassReturn<'a>> {
+	let pass = pass?;
+	let extent = sink.extent();
+	Some(allocate_render_command(frame_allocator, move |command_buffer| {
+		command_buffer.region(
+			|region_label| region_label.write_str(label),
+			|command_buffer| record(&pass, command_buffer, extent),
+		);
+	}))
+}
+
+/// Binds a compute `pipeline` and `descriptor_sets`, writes `push_constant` at offset 0 when present, and dispatches.
+pub(super) fn record_compute<C: bytemuck::Pod>(
+	command_buffer: &mut ghi::implementation::CommandBufferRecording,
+	pipeline: ghi::PipelineHandle,
+	descriptor_sets: &PipelineSets,
+	extent: Extent,
+	workgroup: Extent,
+	push_constant: Option<C>,
+) {
+	let command_buffer = command_buffer.bind_compute_pipeline(pipeline);
+	command_buffer.bind_descriptor_sets(&descriptor_sets.handles());
+	if let Some(push_constant) = push_constant {
+		command_buffer.write_push_constant(0, push_constant);
+	}
+	command_buffer.dispatch(ghi::DispatchExtent::new(extent, workgroup));
+}
+
+/// Reusable compute pipeline state shared across sink-specific retained resource sets.
+pub type Pipeline = SimplePipeline<Compute>;
 
 impl Pipeline {
 	/// Requests the baked pipeline `pipeline_id`, whose commands record under `label`, and defers descriptor adoption
@@ -43,12 +128,7 @@ impl Pipeline {
 	pub fn compile(pipeline_manager: &crate::rendering::PipelineManagerClient, label: &'static str, pipeline_id: &str) -> Self {
 		let pipeline_manager = pipeline_manager.clone();
 		let reference = pipeline_manager.request_pipeline(pipeline_id);
-
-		Self {
-			reference,
-			pipeline_manager,
-			label,
-		}
+		Self::new(pipeline_manager, reference, label)
 	}
 
 	/// Freezes the named resources for one sink.
@@ -56,27 +136,12 @@ impl Pipeline {
 	/// The pass validates them against the pipeline's descriptor set layouts and creates its descriptor sets once the
 	/// pipeline is published, in [`Pass::ready`], and logs an error there when they do not match.
 	pub fn bind(&self, descriptor_set_name: &'static str, resources: &[Resource]) -> Pass {
-		Pass {
-			pipeline: self.reference,
-			pipeline_manager: self.pipeline_manager.clone(),
-			descriptor_set_name,
-			resources: resources.to_vec(),
-			adoption: Adoption::default(),
-			label: self.label,
-		}
+		self.bind_with(descriptor_set_name, resources, ())
 	}
 }
 
-/// The `Pass` struct provides one sink with a validated pipeline and descriptor sets for a single compute dispatch.
-#[derive(Clone)]
-pub struct Pass {
-	pipeline: crate::rendering::PipelineRef,
-	pipeline_manager: crate::rendering::PipelineManagerClient,
-	descriptor_set_name: &'static str,
-	resources: Vec<Resource>,
-	adoption: Adoption<ReadyPass>,
-	label: &'static str,
-}
+/// One sink's validated pipeline and descriptor sets for a single compute dispatch.
+pub type Pass = SimplePass<ReadyPass>;
 
 impl Pass {
 	/// Adopts a published pipeline and creates this sink's descriptor sets once, one per layout the shader uses.
@@ -90,7 +155,6 @@ impl Pass {
 			Ok(ReadyPass {
 				pipeline: compiled.handle,
 				descriptor_sets: create_sets(frame, self.descriptor_set_name, &compiled.sets, &self.resources)?,
-				label: self.label,
 				workgroup: compiled.workgroup,
 			})
 		})
@@ -99,19 +163,12 @@ impl Pass {
 	/// Allocates a frame command that records this compute pass for the sink extent.
 	pub fn prepare<'a>(
 		&mut self,
-		_frame: &mut ghi::implementation::Frame,
+		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
-		let pass = self.ready(_frame)?;
-		let extent = sink.extent();
-
-		Some(allocate_render_command(frame_allocator, move |command_buffer| {
-			command_buffer.region(
-				|region_label| region_label.write_str(pass.label),
-				|command_buffer| pass.record(command_buffer, extent),
-			);
-		}))
+		let pass = self.ready(frame);
+		prepare_pass(pass, self.label, sink, frame_allocator, ReadyPass::record)
 	}
 }
 
@@ -120,16 +177,20 @@ impl Pass {
 pub struct ReadyPass {
 	pipeline: ghi::PipelineHandle,
 	descriptor_sets: PipelineSets,
-	label: &'static str,
 	workgroup: Extent,
 }
 
 impl ReadyPass {
 	/// Records this pass without allocating a render-command closure.
 	pub fn record(&self, command_buffer: &mut ghi::implementation::CommandBufferRecording, extent: Extent) {
-		let command_buffer = command_buffer.bind_compute_pipeline(self.pipeline);
-		command_buffer.bind_descriptor_sets(&self.descriptor_sets.handles());
-		command_buffer.dispatch(ghi::DispatchExtent::new(extent, self.workgroup));
+		record_compute::<u32>(
+			command_buffer,
+			self.pipeline,
+			&self.descriptor_sets,
+			extent,
+			self.workgroup,
+			None,
+		);
 	}
 
 	/// Records this pass with `push_constant` written at offset 0, for a shader that takes one dispatch's parameters
@@ -140,10 +201,14 @@ impl ReadyPass {
 		extent: Extent,
 		push_constant: impl bytemuck::Pod,
 	) {
-		let command_buffer = command_buffer.bind_compute_pipeline(self.pipeline);
-		command_buffer.bind_descriptor_sets(&self.descriptor_sets.handles());
-		command_buffer.write_push_constant(0, push_constant);
-		command_buffer.dispatch(ghi::DispatchExtent::new(extent, self.workgroup));
+		record_compute(
+			command_buffer,
+			self.pipeline,
+			&self.descriptor_sets,
+			extent,
+			self.workgroup,
+			Some(push_constant),
+		);
 	}
 }
 

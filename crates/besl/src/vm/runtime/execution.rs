@@ -45,32 +45,38 @@ enum WorkgroupLaneStatus {
 	Complete,
 }
 
-/// Groups configured VM lanes by their workgroup-local subgroup index.
-fn subgroup_lane_groups(lanes: &[Lane], subgroup_size: u32) -> Vec<Vec<usize>> {
-	let mut groups: Vec<(u32, Vec<usize>)> = Vec::new();
+/// Groups configured VM lane indices by a caller-provided key, preserving first-seen group and lane order.
+fn group_lanes<K: Eq>(lanes: &[Lane], key: impl Fn(&Lane) -> K) -> Vec<Vec<usize>> {
+	let mut groups: Vec<(K, Vec<usize>)> = Vec::new();
 	for (lane_index, lane) in lanes.iter().enumerate() {
-		let subgroup_index = lane.thread_idx / subgroup_size;
-		if let Some((_, lanes)) = groups.iter_mut().find(|(index, _)| *index == subgroup_index) {
-			lanes.push(lane_index);
+		let group_key = key(lane);
+		if let Some((_, group)) = groups.iter_mut().find(|(existing, _)| *existing == group_key) {
+			group.push(lane_index);
 		} else {
-			groups.push((subgroup_index, vec![lane_index]));
+			groups.push((group_key, vec![lane_index]));
 		}
 	}
-	groups.into_iter().map(|(_, lanes)| lanes).collect()
+	groups.into_iter().map(|(_, group)| group).collect()
 }
 
-/// Groups configured VM lanes into 2x2 pixel quads by `[thread_id.x / 2, thread_id.y / 2]`.
-fn quad_lane_groups(lanes: &[Lane]) -> Vec<Vec<usize>> {
-	let mut groups: Vec<([u32; 2], Vec<usize>)> = Vec::new();
-	for (lane_index, lane) in lanes.iter().enumerate() {
-		let quad_id = [lane.thread_id[0] / 2, lane.thread_id[1] / 2];
-		if let Some((_, lanes)) = groups.iter_mut().find(|(id, _)| *id == quad_id) {
-			lanes.push(lane_index);
-		} else {
-			groups.push((quad_id, vec![lane_index]));
+/// Builds the 128-bit lane-predicate mask for `subgroup` by setting each passing lane's local bit.
+fn subgroup_predicate_mask(
+	lanes: &[WorkgroupLane<'_>],
+	subgroup: &[usize],
+	predicate: usize,
+	subgroup_size: u32,
+) -> Result<[u32; 4], VmError> {
+	let mut mask = [0u32; 4];
+	for &lane_index in subgroup {
+		let lane = &lanes[lane_index];
+		if read_slot(&lane.frame.registers[lane.frame.base..], predicate)?
+			.expect_bool(&lane.frame.large_values, predicate)?
+		{
+			let local_lane = lane.state.lane.thread_idx % subgroup_size;
+			mask[(local_lane / 32) as usize] |= 1 << (local_lane % 32);
 		}
 	}
-	groups.into_iter().map(|(_, lanes)| lanes).collect()
+	Ok(mask)
 }
 
 /// Returns the position of the member or element `selector` picks, checking an element index against its count.
@@ -116,31 +122,6 @@ fn buffer_address<'d>(
 	let count = access.count.unwrap_or_else(|| buffer.bytes().len() / access.stride);
 	let index = read_slot_array_index(registers, large_values, index, count)?;
 	Ok((buffer, access.offset + access.stride * index))
-}
-
-#[inline]
-fn apply_float_vec<const N: usize>(op: ArithmeticOperator, left: [f32; N], right: [f32; N]) -> Result<[f32; N], VmError> {
-	let out = match op {
-		ArithmeticOperator::Add => std::array::from_fn(|i| left[i] + right[i]),
-		ArithmeticOperator::Subtract => std::array::from_fn(|i| left[i] - right[i]),
-		ArithmeticOperator::Multiply => std::array::from_fn(|i| left[i] * right[i]),
-		ArithmeticOperator::Divide => std::array::from_fn(|i| left[i] / right[i]),
-		ArithmeticOperator::Modulo => std::array::from_fn(|i| left[i] % right[i]),
-		_ => return Err(VmError::mismatch("integer operands", ValueType::F32.name())),
-	};
-	Ok(out)
-}
-
-#[inline]
-fn compare_ord<T: PartialOrd>(op: ComparisonOperator, left: T, right: T) -> bool {
-	match op {
-		ComparisonOperator::Equal => left == right,
-		ComparisonOperator::NotEqual => left != right,
-		ComparisonOperator::LessThan => left < right,
-		ComparisonOperator::GreaterThan => left > right,
-		ComparisonOperator::LessThanOrEqual => left <= right,
-		ComparisonOperator::GreaterThanOrEqual => left >= right,
-	}
 }
 
 #[cold]
@@ -314,8 +295,9 @@ impl ExecutableProgram {
 		if subgroup_size == 0 || subgroup_size > 128 {
 			return Err(VmError::InvalidSubgroupSize { size: subgroup_size });
 		}
-		let subgroups = subgroup_lane_groups(lanes, subgroup_size);
-		let quads = quad_lane_groups(lanes);
+		let subgroups = group_lanes(lanes, |lane| lane.thread_idx / subgroup_size);
+		let quads = group_lanes(lanes, |lane| [lane.thread_id[0] / 2, lane.thread_id[1] / 2]);
+		let workgroup = [(0..lanes.len()).collect::<Vec<_>>()];
 
 		descriptors.begin_workgroup();
 		let mut running: Vec<WorkgroupLane<'_>> = Vec::with_capacity(lanes.len());
@@ -353,13 +335,59 @@ impl ExecutableProgram {
 					}
 				}
 
-				if self.resume_ready_subgroups(&mut running, &subgroups, subgroup_size)? {
+				if Self::resume_rendezvous(
+					&mut running,
+					&subgroups,
+					|status| match status {
+						WorkgroupLaneStatus::SubgroupCollective(pc) => Some(pc),
+						_ => None,
+					},
+					|lane, expected_instruction, found_instruction| VmError::DivergentSubgroupCollective {
+						lane,
+						expected_instruction,
+						found_instruction,
+					},
+					|lanes, subgroup, first_lane, pc| {
+						self.resume_subgroup_collective(lanes, subgroup, first_lane, pc, subgroup_size)
+					},
+				)? {
 					continue;
 				}
-				if self.resume_ready_quads(&mut running, &quads)? {
+				if Self::resume_rendezvous(
+					&mut running,
+					&quads,
+					|status| match status {
+						WorkgroupLaneStatus::ScreenDerivative(pc) => Some(pc),
+						_ => None,
+					},
+					|lane, expected_instruction, found_instruction| VmError::DivergentScreenDerivative {
+						lane,
+						expected_instruction,
+						found_instruction,
+					},
+					|lanes, quad, first_lane, pc| self.resume_quad_derivative(lanes, quad, first_lane, pc),
+				)? {
 					continue;
 				}
-				if self.resume_workgroup_barrier(&mut running)? {
+				if Self::resume_rendezvous(
+					&mut running,
+					&workgroup,
+					|status| match status {
+						WorkgroupLaneStatus::WorkgroupBarrier(pc) => Some(pc),
+						_ => None,
+					},
+					|lane, expected_instruction, found_instruction| VmError::DivergentWorkgroupBarrier {
+						lane,
+						expected_instruction,
+						found_instruction,
+					},
+					|lanes, _, _, _| {
+						for lane in lanes {
+							lane.status = WorkgroupLaneStatus::Running;
+						}
+						Ok(())
+					},
+				)? {
 					continue;
 				}
 				if running.iter().all(|lane| lane.status == WorkgroupLaneStatus::Complete) {
@@ -377,49 +405,34 @@ impl ExecutableProgram {
 		result
 	}
 
-	/// Resumes every subgroup whose active lanes reached the same collective instruction.
-	fn resume_ready_subgroups(
-		&self,
+	/// Resumes every lane group whose members all rendezvoused at the same suspended instruction of the same function.
+	fn resume_rendezvous(
 		lanes: &mut [WorkgroupLane<'_>],
-		subgroups: &[Vec<usize>],
-		subgroup_size: u32,
+		groups: &[Vec<usize>],
+		extract: impl Fn(WorkgroupLaneStatus) -> Option<usize>,
+		divergent: impl Fn(usize, usize, Option<usize>) -> VmError,
+		mut resolve: impl FnMut(&mut [WorkgroupLane<'_>], &[usize], usize, usize) -> Result<(), VmError>,
 	) -> Result<bool, VmError> {
 		let mut resumed = false;
-		for subgroup in subgroups {
-			let Some((first_lane, expected_instruction)) =
-				subgroup.iter().find_map(|lane_index| match lanes[*lane_index].status {
-					WorkgroupLaneStatus::SubgroupCollective(instruction_index) => Some((*lane_index, instruction_index)),
-					_ => None,
-				})
+		for group in groups {
+			let Some((first_lane, expected_instruction)) = group
+				.iter()
+				.find_map(|&lane_index| extract(lanes[lane_index].status).map(|pc| (lane_index, pc)))
 			else {
 				continue;
 			};
-
-			for lane_index in subgroup {
-				match lanes[*lane_index].status {
-					WorkgroupLaneStatus::SubgroupCollective(found_instruction) if found_instruction == expected_instruction => {
-					}
-					WorkgroupLaneStatus::SubgroupCollective(found_instruction) => {
-						return Err(VmError::DivergentSubgroupCollective {
-							lane: *lane_index,
-							expected_instruction,
-							found_instruction: Some(found_instruction),
-						});
-					}
-					WorkgroupLaneStatus::Complete
-					| WorkgroupLaneStatus::Running
-					| WorkgroupLaneStatus::WorkgroupBarrier(_)
-					| WorkgroupLaneStatus::ScreenDerivative(_) => {
-						return Err(VmError::DivergentSubgroupCollective {
-							lane: *lane_index,
-							expected_instruction,
-							found_instruction: None,
-						});
+			let expected_function = lanes[first_lane].frame.function_index;
+			for &lane_index in group {
+				match extract(lanes[lane_index].status) {
+					Some(found_instruction)
+						if found_instruction == expected_instruction
+							&& lanes[lane_index].frame.function_index == expected_function => {}
+					found_instruction => {
+						return Err(divergent(lane_index, expected_instruction, found_instruction));
 					}
 				}
 			}
-
-			self.resume_subgroup_collective(lanes, subgroup, first_lane, expected_instruction, subgroup_size)?;
+			resolve(lanes, group, first_lane, expected_instruction)?;
 			resumed = true;
 		}
 		Ok(resumed)
@@ -443,46 +456,16 @@ impl ExecutableProgram {
 		};
 		let instruction = &function.cold_instructions[cold_index as usize];
 
-		for lane_index in subgroup {
-			if lanes[*lane_index].frame.function_index != function_index
-				|| lanes[*lane_index].frame.instruction_index != instruction_index
-			{
-				return Err(VmError::DivergentSubgroupCollective {
-					lane: *lane_index,
-					expected_instruction: instruction_index,
-					found_instruction: Some(lanes[*lane_index].frame.instruction_index),
-				});
-			}
-		}
-
 		match instruction {
 			ColdInstruction::SubgroupBallot { register, predicate } => {
-				let mut mask = [0; 4];
-				for lane_index in subgroup {
-					let lane = &lanes[*lane_index];
-					let predicate = read_slot(&lane.frame.registers[lane.frame.base..], *predicate)?
-						.expect_bool(&lane.frame.large_values, *predicate)?;
-					if predicate {
-						let local_lane = lane.state.lane.thread_idx % subgroup_size;
-						mask[(local_lane / 32) as usize] |= 1 << (local_lane % 32);
-					}
-				}
+				let mask = subgroup_predicate_mask(lanes, subgroup, *predicate, subgroup_size)?;
 				for lane_index in subgroup {
 					lanes[*lane_index].frame.registers[lanes[*lane_index].frame.base + *register] = SlotValue::Vec4U(mask);
 				}
 			}
 			ColdInstruction::SubgroupExclusiveCount { register, predicate } => {
 				// Each lane counts the true predicates of the lanes whose local index is below its own.
-				let mut passing = [0u32; 4];
-				for lane_index in subgroup {
-					let lane = &lanes[*lane_index];
-					if read_slot(&lane.frame.registers[lane.frame.base..], *predicate)?
-						.expect_bool(&lane.frame.large_values, *predicate)?
-					{
-						let local_lane = lane.state.lane.thread_idx % subgroup_size;
-						passing[(local_lane / 32) as usize] |= 1 << (local_lane % 32);
-					}
-				}
+				let passing = subgroup_predicate_mask(lanes, subgroup, *predicate, subgroup_size)?;
 				for lane_index in subgroup {
 					let local_lane = lanes[*lane_index].state.lane.thread_idx % subgroup_size;
 					let word = (local_lane / 32) as usize;
@@ -582,49 +565,6 @@ impl ExecutableProgram {
 		Ok(())
 	}
 
-	/// Resumes every 2x2 pixel quad whose active lanes reached the same screen-derivative instruction.
-	fn resume_ready_quads(&self, lanes: &mut [WorkgroupLane<'_>], quads: &[Vec<usize>]) -> Result<bool, VmError> {
-		let mut resumed = false;
-		for quad in quads {
-			let Some((first_lane, expected_instruction)) =
-				quad.iter().find_map(|lane_index| match lanes[*lane_index].status {
-					WorkgroupLaneStatus::ScreenDerivative(instruction_index) => Some((*lane_index, instruction_index)),
-					_ => None,
-				})
-			else {
-				continue;
-			};
-
-			for lane_index in quad {
-				match lanes[*lane_index].status {
-					WorkgroupLaneStatus::ScreenDerivative(found_instruction)
-						if found_instruction == expected_instruction => {}
-					WorkgroupLaneStatus::ScreenDerivative(found_instruction) => {
-						return Err(VmError::DivergentScreenDerivative {
-							lane: *lane_index,
-							expected_instruction,
-							found_instruction: Some(found_instruction),
-						});
-					}
-					WorkgroupLaneStatus::Complete
-					| WorkgroupLaneStatus::Running
-					| WorkgroupLaneStatus::WorkgroupBarrier(_)
-					| WorkgroupLaneStatus::SubgroupCollective(_) => {
-						return Err(VmError::DivergentScreenDerivative {
-							lane: *lane_index,
-							expected_instruction,
-							found_instruction: None,
-						});
-					}
-				}
-			}
-
-			self.resume_quad_derivative(lanes, quad, first_lane, expected_instruction)?;
-			resumed = true;
-		}
-		Ok(resumed)
-	}
-
 	/// Resolves one `dfdx`, `dfdy`, or `fwidth` instruction across every lane in a 2x2 pixel quad.
 	fn resume_quad_derivative(
 		&self,
@@ -646,18 +586,6 @@ impl ExecutableProgram {
 				message: "Expected a screen derivative instruction".to_string(),
 			});
 		};
-
-		for lane_index in quad {
-			if lanes[*lane_index].frame.function_index != function_index
-				|| lanes[*lane_index].frame.instruction_index != instruction_index
-			{
-				return Err(VmError::DivergentScreenDerivative {
-					lane: *lane_index,
-					expected_instruction: instruction_index,
-					found_instruction: Some(lanes[*lane_index].frame.instruction_index),
-				});
-			}
-		}
 
 		// Snapshot every lane's input value before writing any destination register so peer lookups never alias.
 		let mut samples: Vec<([u32; 2], Value)> = Vec::with_capacity(quad.len());
@@ -696,46 +624,6 @@ impl ExecutableProgram {
 			lanes[lane_index].status = WorkgroupLaneStatus::Running;
 		}
 		Ok(())
-	}
-
-	/// Resumes a workgroup only when every invocation reached the same barrier.
-	fn resume_workgroup_barrier(&self, lanes: &mut [WorkgroupLane<'_>]) -> Result<bool, VmError> {
-		let Some((expected_function, expected_instruction)) = lanes.iter().find_map(|lane| match lane.status {
-			WorkgroupLaneStatus::WorkgroupBarrier(instruction_index) => Some((lane.frame.function_index, instruction_index)),
-			_ => None,
-		}) else {
-			return Ok(false);
-		};
-
-		for (lane_index, lane) in lanes.iter().enumerate() {
-			match lane.status {
-				// Lanes meet at one barrier: the same instruction of the same function.
-				WorkgroupLaneStatus::WorkgroupBarrier(found_instruction)
-					if found_instruction == expected_instruction && lane.frame.function_index == expected_function => {}
-				WorkgroupLaneStatus::WorkgroupBarrier(found_instruction) => {
-					return Err(VmError::DivergentWorkgroupBarrier {
-						lane: lane_index,
-						expected_instruction,
-						found_instruction: Some(found_instruction),
-					});
-				}
-				WorkgroupLaneStatus::Complete
-				| WorkgroupLaneStatus::Running
-				| WorkgroupLaneStatus::SubgroupCollective(_)
-				| WorkgroupLaneStatus::ScreenDerivative(_) => {
-					return Err(VmError::DivergentWorkgroupBarrier {
-						lane: lane_index,
-						expected_instruction,
-						found_instruction: None,
-					});
-				}
-			}
-		}
-
-		for lane in lanes {
-			lane.status = WorkgroupLaneStatus::Running;
-		}
-		Ok(true)
 	}
 
 	/// Executes one closest-hit entry point on a separate program during ray-tracing `invoke`.

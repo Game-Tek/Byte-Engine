@@ -1,6 +1,7 @@
 ---
 title: Render features and passes
 description: How a post-scene effect keeps one shared state and one render pass per sink without shared ownership.
+icon: Workflow
 ---
 
 A post-scene effect such as bloom has state that exists once, its settings and
@@ -10,8 +11,8 @@ traits:
 
 | Trait | Instances | Holds |
 | --- | --- | --- |
-| [`RenderFeature`](/docs/api/latest/byte_engine/rendering/render_pass/trait.RenderFeature.html) | One per registration | What every sink's pass shares: settings, configuration ports, listeners, application-driven state such as the editor gizmo's. |
-| [`RenderPass<F>`](/docs/api/latest/byte_engine/rendering/render_pass/trait.RenderPass.html) | One per sink the registration reaches | What one sink owns: its targets, its descriptor sets, its history. |
+| [`RenderFeature`](/docs/api/latest/byte_engine/rendering/render_pass/RenderFeature) | One per registration | What every sink's pass shares: settings, configuration ports, listeners, application-driven state such as the editor gizmo's. |
+| [`RenderPass<F>`](/docs/api/latest/byte_engine/rendering/render_pass/RenderPass) | One per sink the registration reaches | What one sink owns: its targets, its descriptor sets, its history. |
 
 The renderer owns both. A feature creates each sink's pass with
 `RenderFeature::create_pass` when the sink joins the graph, and the renderer
@@ -28,7 +29,7 @@ atomics, and a feature's state changes in one place.
    before any of its passes prepare. A feature drains its configuration port
    here, so every sink sees the same settings in one frame.
 3. Each sink's pass prepares, in graph order: `RenderPass::prepare` while the
-   registration is enabled, and `RenderPass::bypass` while it is bypassed. A
+   registration is enabled, and `RenderPass::bypass` while it's bypassed. A
    pass that returns no command leaves `main` unchanged; it never forwards
    `main` itself. See
    [the `main` chain](/docs/develop/rendering/sink-targets#the-main-chain).
@@ -69,7 +70,7 @@ When a window or render image is removed, every feature drops that sink's pass.
 
 A pixel step registers the same way, with
 `Renderer::add_pixel_step(pipeline, feature)`, where the feature's pass is a
-[`PixelStep<F>`](/docs/api/latest/byte_engine/rendering/render_pass/pixel_steps/trait.PixelStep.html).
+[`PixelStep<F>`](/docs/api/latest/byte_engine/rendering/render_pass/pixel_steps/PixelStep).
 The renderer records each sink's run of steps itself: the run is a node of the
 sink's graph that holds the fused tile pass and points at the step
 registrations it applies. A fused run reads each step registration's pass state
@@ -78,7 +79,7 @@ to set its step mask.
 ## Scene background
 
 The scene background, such as the atmosphere sky, is one registration of a
-[`SceneBackground`](/docs/api/latest/byte_engine/rendering/render_pass/trait.SceneBackground.html)
+[`SceneBackground`](/docs/api/latest/byte_engine/rendering/render_pass/SceneBackground)
 feature, a `RenderFeature` set with `Renderer::set_scene_background`. It
 creates:
 

@@ -40,6 +40,36 @@ This command runs the rendering tests for your operating system's active GHI
 backend. Presentation and ray-tracing tests that are marked as ignored remain
 skipped.
 
+### Run the native DX12 tests
+
+On Windows, Cargo doesn't copy app-local runtimes beside hashed test
+executables. Point the engine at the Agility SDK directory, add DXC and
+DirectStorage to `PATH` for the test process, then restore the previous values:
+
+```powershell
+$agilityDirectory = Resolve-Path `
+  ".packages\Microsoft.Direct3D.D3D12\build\native\bin\x64"
+$dxcDirectory = Resolve-Path `
+  ".packages\Microsoft.Direct3D.DXC\build\native\bin\x64"
+$directStorageDirectory = Resolve-Path `
+  ".packages\Microsoft.Direct3D.DirectStorage\native\bin\x64"
+$savedProcessPath = $env:PATH
+$savedAgilityPath = $env:BYTE_ENGINE_D3D12_SDK_PATH
+
+try {
+	$env:BYTE_ENGINE_D3D12_SDK_PATH = "$agilityDirectory\"
+	$env:PATH = "$dxcDirectory;$directStorageDirectory;$savedProcessPath"
+	cargo nextest run -p byte-engine-ghi dx12
+} finally {
+	$env:PATH = $savedProcessPath
+	$env:BYTE_ENGINE_D3D12_SDK_PATH = $savedAgilityPath
+}
+```
+
+Keep the Agility SDK, DXC, and DirectStorage versions that
+[Build and bundle](/docs/use/build) names. Don't substitute a preview runtime
+without updating the GHI contract and rerunning these tests.
+
 ## Run benchmarks
 
 Run all available benchmarks from the repository root:

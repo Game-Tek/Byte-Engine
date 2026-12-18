@@ -6,7 +6,7 @@ icon: PersonStanding
 
 Read this page before you change GPU skinning, the vertex streams, or how
 animated instances are drawn. What an application can rely on is specified
-under [the visibility pipeline](/docs/reference/rendering#the-visibility-pipeline)
+under [the visibility pipeline](/docs/reference/rendering/visibility)
 in the rendering reference.
 
 ## Posed vertices live in the resident vertex streams
@@ -76,6 +76,6 @@ reason: its first writes are ordered after every earlier read.
   own unit.
 
 The skinning layout tests and the skinning VM tests in
-`rendering/pipelines/visibility/skinning.rs` guard the shader's output
+`rendering/pipelines/visibility/geometry/skinning.rs` guard the shader's output
 encoding; the `RangeAllocator` tests in `crates/utils/src/range_allocator.rs`
 guard range reuse and running out.

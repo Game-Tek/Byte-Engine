@@ -7,7 +7,7 @@ icon: Sun
 Read this page before you change light submission, light culling, or the
 lighting terms of material evaluation. The units and
 limits an application sees are specified in the
-[lighting reference](/docs/reference/lighting).
+[lighting reference](/docs/reference/rendering/lighting).
 
 ## Units are resolved on the CPU
 
@@ -88,15 +88,16 @@ integral over the hemisphere at one, which
 
 A leaf is a thin sheet: part of the light that enters one face scatters out of
 the other. A material says how much with the BEMX `translucency` input, and
-the [rendering reference](/docs/reference/rendering#translucent-materials)
+the [rendering reference](/docs/reference/rendering/visibility/materials#translucent-materials)
 specifies what it adds. This isn't subsurface scattering in the sense of light
 spreading sideways under skin: nothing is blurred across pixels, and the pixel
 only gains light from lights behind it. Skin's sideways spread is in
 [subsurface scattering](/docs/develop/rendering/subsurface-scattering), whose
 `thickness` input feeds this far-side path.
 
-The light loop of `MATERIAL_EVALUATION_SUFFIX_SOURCE` drops a light whose
-cosine with the shading normal isn't positive. For a translucent material it
+The light loops of `MATERIAL_EVALUATION_SUFFIX_DIRECT_SOURCE` and
+`MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE` drop a light whose cosine with the
+shading normal isn't positive. For a translucent material it
 keeps a light with a negative cosine, takes the cosine on the far side, runs
 the same attenuation and shadow code, and then adds diffuse light only:
 
@@ -121,7 +122,7 @@ map and shadow itself.
 The contact-shadow trace is the one place that drops a sun behind a surface.
 `trace_contact_shadow` in `contact-shadows.besl` marches no ray from a pixel
 whose plane, taken from the depth buffer, faces away from the sun: the
-[facing](/docs/reference/rendering#contact-shadows) rule. An opaque surface
+[facing](/docs/reference/rendering/visibility/lights-and-shadows#contact-shadows) rule. An opaque surface
 takes no direct light from that sun, so nothing is lost there. A back-lit leaf
 keeps its shadow-map shadow and loses only its contact shadow, which was the
 accepted price of not marching every back-facing pixel.
@@ -151,7 +152,7 @@ grows with the light's intensity and the camera exposure. The light list holds
 
 Directional lights reach every pixel, so no cluster lists them. The light list
 puts them first, and material evaluation lights each pixel with all of them in
-a loop that is the same for every pixel of the dispatch, before it reads the
+a loop that's the same for every pixel of the dispatch, before it reads the
 pixel's cluster. A scene with only suns never computes a cluster or reads a
 cluster mask. The two loops share the specular lobe through `direct_specular`.
 
@@ -281,7 +282,7 @@ Each regeneration has these stages:
    *Real-time Shading with Filtered Importance Sampling*, 2008) picks for its
    solid angle.
 
-The prefilter is the offline bake's in `resource-management/src/ibl/cpu.rs`,
+The prefilter is the offline bake's in `resource-management/src/processing/ibl/cpu.rs`,
 ported: the same Hammersley points, α = roughness², level-of-detail rule, face
 orientation, and irradiance over π. The judgment calls that depart from it:
 
@@ -317,7 +318,7 @@ A change to the sky environment must keep these true:
 - It regenerates before any of the frame's work that reads the environment.
 - Its face orientation matches `cubemap_texel_direction` in the offline bake.
 
-`sky_environment_holds_the_sky_view_light_times_the_sunlight`,
+`sky_environment_holds_the_sky_view_light_and_the_horizon_below_it`,
 `environment_downsample_averages_each_two_by_two_block`, and
 `uniform_environment_prefilters_to_itself` in `render_passes/sky.rs` guard the
 capture, the pyramid, and the prefilter's normalization.
@@ -335,7 +336,7 @@ about 4 % of the surfels' light (2026-11-13). Close surfaces lose more.
 Material evaluation instead multiplies a traced source's light by
 `traced_light_occlusion`: ambient occlusion's visibility divided by the share
 of the source's rays that reached the environment, at most one. It's the rule the
-[environment's visibility](/docs/reference/rendering#indirect-diffuse-light)
+[environment's visibility](/docs/reference/rendering/visibility/indirect-light#indirect-diffuse-light)
 follows, the smaller of the two estimates, applied to light that already
 carries one of them. It's this engine's own rule, not a published method.
 Short-range ambient occlusion, as Unreal Engine's Lumen applies it, is the
@@ -352,7 +353,7 @@ A change to it must keep these true:
 - The environment's visibility, which reflections read, stays the smaller of
   the two estimates.
 
-`gtao_darkens_traced_light_only_beyond_the_occlusion_its_rays_found_in_the_besl_vm`
+`reflection_and_traced_light_occlusion_in_the_besl_vm`
 in `shader_generator/tests/surface_lighting.rs` guards the rule.
 
 ## Wide reflections read blurred light
@@ -361,7 +362,7 @@ A screen-space reflection is one ray, but a rough surface reflects a cone of
 directions. Instead of tracing more rays, a wide reflection reads the previous
 frame's light already blurred to the cone's width where the ray hits, as
 Uludag's "Hi-Z Screen-Space Cone-Traced Reflections" (GPU Pro 5, 2014) does.
-The [reflections reference](/docs/reference/rendering#reflections) gives the
+The [reflections reference](/docs/reference/rendering/visibility/indirect-light#reflections) gives the
 cone, the levels, and the filter.
 
 - **The pyramid.** `ScreenSpaceReflections`, in

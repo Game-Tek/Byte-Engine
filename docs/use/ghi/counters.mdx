@@ -1,0 +1,91 @@
+---
+title: Measure GPU time with counters
+description: Create counters, wrap the passes you want to time in each frame, and read the GPU time or pipeline statistics once the frame completes.
+icon: Bug
+---
+
+Measure GPU time when you profile a frame and want to know which pass costs
+the most. A counter measures what happens on the GPU between its start and its
+end in one frame, and you read the result once that frame completes.
+
+Inside a Byte Engine application the renderer already times every frame and
+pass, and reports the times as metrics while `render.ghi.features.counters` is
+on; a render pass adds its own stages with
+`RenderPassBuilder::create_gpu_counter`.
+
+## Turn counters on
+
+Counters write GPU timestamps only when the instance or the device was created
+with `Features::counters`. While it's off, you still create and record counters
+the same way, but they write nothing, add no GPU work, and read no result. So
+you can leave the calls in a release build.
+
+## Create a counter
+
+Create each counter once, with the kind of result you want:
+
+| Kind | Measures | Start and end | Reads back |
+| --- | --- | --- | --- |
+| `CounterKind::Timing` | GPU time | Anywhere in one frame | `Context::counter_duration` |
+| `CounterKind::PipelineStatistics` | Vertices, primitives, and the invocations of each stage | In the same recording | `Context::counter_statistics`, where `Context::supports_pipeline_statistics` is `true` |
+
+```rust
+use ghi::{ContextCreate as _, CounterKind};
+
+let frame_counter = context.create_counter(Some("Frame"), CounterKind::Timing);
+let shadows_counter = context.create_counter(Some("Shadows"), CounterKind::Timing);
+```
+
+Only Direct3D 12 measures pipeline statistics now. Elsewhere a statistics
+counter writes nothing and reads `None`.
+
+## Wrap the work in each frame
+
+In a frame recording, wrap the commands you measure with `counter`. Start and
+end each counter once per frame, at most 512 counters per frame. Counters can
+nest:
+
+```rust
+use ghi::submission::command_buffer::CommonCommandBufferMode as _;
+
+execution.record(commands, |recording| {
+	recording.counter(frame_counter, |recording| {
+		recording.counter(shadows_counter, |recording| {
+			// ...record the shadow passes...
+		});
+		// ...record the other passes...
+	});
+});
+```
+
+Measure whole passes. Inside a render pass, Metal samples after the fragment
+stage of the draws recorded so far, and tile-based GPUs may not separate draws.
+A bottom-level acceleration structure build counts in the pass around it, while
+a top-level build runs alongside the passes after it and shows in the first
+pass that reads the structure.
+
+## Read the result
+
+Read a counter after a frame that recorded it completes. The result is always
+the most recently completed frame's:
+
+```rust
+use ghi::Context as _;
+
+if let Some(time) = context.counter_duration(shadows_counter) {
+	println!("Shadows took {time:?}");
+}
+```
+
+It's `None` until a frame that recorded and ended the counter completes,
+whenever the last completed frame skipped the counter, and always while
+counters are off.
+
+## Rust API
+
+- [`Features::counters`](https://docs.rs/byte-engine-ghi/latest/ghi/device/struct.Features.html#method.counters)
+- [`ContextCreate::create_counter`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.ContextCreate.html#tymethod.create_counter)
+- [`CounterKind`](https://docs.rs/byte-engine-ghi/latest/ghi/enum.CounterKind.html)
+- [`CommonCommandBufferMode::counter`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/command_buffer/trait.CommonCommandBufferMode.html#method.counter)
+- [`Context::counter_duration`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.Context.html#tymethod.counter_duration)
+- [`PipelineStatistics`](https://docs.rs/byte-engine-ghi/latest/ghi/struct.PipelineStatistics.html)

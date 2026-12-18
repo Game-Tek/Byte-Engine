@@ -16,7 +16,7 @@ for it. Several views can be shown at once, from one pass or from several.
   renderer refuses the next view and says so; memory never grows with the number of views that exist.
 - **A pass writes only the views that are shown.** Every other view costs the pass nothing on that frame. One pass
   can show several of its views in the same dispatch.
-- **Selected at runtime, by name.** `render.debug.view.VisibilityPipelineManager.normals=true` through the inspector or startup
+- **Selected at runtime, by name.** `render.debug.view.VisibilityPipelineManager.normals = true` through the inspector or startup
   parameters, with no rebuild and no rebake.
 - **Gone from release bakes.** A project that leaves the feature out gets shaders without the branches, without the
   debug bindings, and a renderer with no pool and no present step.
@@ -43,7 +43,7 @@ Scene(0..n)  →  Pass(0..m)  →  Presentation  →  DebugView
 post-scene pass writes the swapchain. While views are shown it tiles their slots into the sink's swapchain, over
 whatever the frame drew. While none is shown it records nothing and costs nothing.
 
-The code lives in `rendering/debug_views.rs` (the handle, the registry, the catalog, and the configuration),
+The code lives in `rendering/debug/debug_views.rs` (the handle, the registry, the catalog, and the configuration),
 `render_passes/debug_view.rs` (the tiling pass), and `assets/rendering/debug-view/present.besl`.
 
 ## The Rust API
@@ -159,7 +159,7 @@ Its value is `true` or `false`, and the port answers `Set` with the value or `No
 view of a known pass, no free debug target, or debug views left out of this build. A view of a pass that hasn't
 registered yet stays `Pending`, like a `render.pass.` state does, so a startup parameter can name a pass that a
 deferred sink creates later. Each view is its own parameter so a refused one leaves the others as they were.
-Startup parameters queue through the same port, so `render.debug.view.VisibilityPipelineManager.normals=true` on
+Startup parameters queue through the same port, so `render.debug.view.VisibilityPipelineManager.normals = true` on
 the command line shows the view from the first frame.
 
 The pool size is `render.debug.targets`, a startup parameter from `1` to `15`, default `4`. It's read when the
@@ -295,7 +295,7 @@ Debug views are a bake-time feature alongside GTAO, SSGI, and contact shadows:
 
 - `VisibilityFeatures` gains `debug_views: bool`, read from `render.debug-views.enabled`. When the parameter is
   absent it defaults to `cfg!(debug_assertions)`, so a plain debug build has views and a plain release build does
-  not, and a project's `config.json` can pin either.
+  not, and the parameter can pin either.
 - A left-out feature strips every statement reading a member that starts with `debug_view_` through the existing
   `remove_left_out_code` path, which runs for every engine shader in the common generator. The `debug_view_targets` descriptor is then
   unused and the backend drops it. `debug-view/present.besl` and its pipeline are excluded from the bake through

@@ -3,7 +3,7 @@
 //!
 //! These are pure functions of the parsed `.bema` sources; the editor reads the sources, opens a [`Variant`] from them,
 //! and writes back the text [`Variant::set`] returns. The format is specified in
-//! [Material files](/docs/reference/bema#variant-files).
+//! [Material files](/docs/reference/assets/bema#variant-files).
 
 use serde_json::{Value, json};
 

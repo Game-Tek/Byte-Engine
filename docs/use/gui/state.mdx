@@ -1,0 +1,203 @@
+---
+title: Connect to application state
+description: Read and change engine state from an interface, follow application state with reactive values, show one component per list item, and build content at runtime.
+icon: Workflow
+---
+
+## Read and change engine state
+
+A component never holds the engine. Every change it makes is a future: declaring
+an element, `update_container`, `remove`, `reparent`, focus requests, and
+starting a component. Await it, and it writes straight into the engine while
+your component runs, in the order you awaited them. The next layout sees the
+change, and so do components that run after yours in the same evaluation.
+
+Declarations and edits take a setup function that sets properties in place,
+such as `|c| c.width(240.into()).clip(false)`. A new container paints nothing
+until you give it a style, so a container that only arranges its children
+needs no setup for its look. The setters write into the
+element where the engine stores it, so nothing is built, copied, or sent on the
+way. Setup runs only when the declaration creates the element. An element that
+already exists keeps its properties until you edit it. A plain function over
+`Properties` holds a reusable look for both declarations and edits:
+
+```rust
+fn card(card: Properties<'_, Container>) -> Properties<'_, Container> {
+    card.corner_radius(8.0).style([fill, border])
+}
+
+let mut panel = ctx.element("panel").container(|c| card(c).width(240.into())).await;
+panel.update_container(|c| card(c).opacity(0.5)).await;
+```
+
+To keep steady screens free of allocations, pass text as a `&str`, a number, or
+`format_args!("{name} {score}")` instead of a formatted `String`, and style
+layers as an array, such as `.style([fill, border])`. The engine reuses the
+storage of removed elements, render entries, and ended components, so a screen
+that opens again allocates only one box for each component or mount it starts.
+
+To move an element over time, see [Animate an element](/docs/use/gui/animation#animate-an-element).
+
+Reads are futures that complete at once. Await them in the component:
+
+```rust
+let bounds = card.geometry().await.map(|geometry| geometry.logical);
+let pointer = ctx.pointer().await;
+let held = ctx.drag().await;
+let score = ctx.with(|app: &App| app.score.get()).await;
+```
+
+`Context::with` lends the application context you passed to
+`Engine::with_context`. The host reaches the same value between evaluations
+through `Engine::ctx` and `Engine::ctx_mut`.
+
+A geometry read returns two boxes. Use `logical` for interaction, such as
+turning the pointer into a local position, because the pointer hits that box.
+Use `display` to follow what's seen.
+
+## Follow application state
+
+To show a value that changes outside your component, such as the selection or a
+worker's progress, follow it as a reactive value and update your elements each
+time it changes. The first wait resolves at once with the current value, so the
+same code shows the starting state and every later change.
+
+Follow a value your application keeps in its context with `Context::proactive`.
+Pass a function that reads it:
+
+```rust
+let mut selected = ctx.proactive(move |app: &App| app.selected == Some(id));
+loop {
+    select! {
+        _ = row.on(Events::Actuated) => ctx.with(move |app: &mut App| app.selected = Some(id)).await,
+        selected = selected.next() => {
+            row.update_container(|c| c.style(row_style(*selected))).await;
+        }
+    }
+}
+```
+
+The read runs only after the application context was written, and a read equal
+to the last one isn't a change. It never asks for a frame, so a screen whose
+components wait only on reactive values and events stays idle. Write the
+context before you call `Engine::evaluate`, and read it with `Engine::ctx` when
+you don't change it: every `Engine::ctx_mut` counts as a write. Keep the value
+small, such as a flag, a count, or a position, since each read builds it again.
+
+To let an idle screen cost nothing, evaluate only when the engine asks. Call
+`Engine::next_tick` each frame, and skip `Engine::evaluate` until the tick it
+returns has come, unless the window's size changed:
+
+```rust
+let due = engine.next_tick().is_some_and(|tick| tick <= Instant::now());
+if due || size != laid_out {
+    engine.evaluate(size, &frame_allocator);
+    laid_out = size;
+}
+```
+
+Input you feed the engine and edits your components make in response to it ask
+for the ticks they need, so nothing is missed. For the same reason, write the
+context only when a value changes: compare through `Engine::ctx` first.
+
+Follow a value that another thread produces, or one too large to compare, with
+a `Watch`. Write it with `Watch::set` or `Watch::update`, and pass a subscriber
+to `Context::reactive`:
+
+```rust
+let mut progress = ctx.reactive(app_progress.subscribe());
+loop {
+    let percent = *progress.next().await;
+    label.update_text(|t| t.content(format_args!("{percent}%"))).await;
+}
+```
+
+A value that depends on time doesn't change by itself. To act once the user
+held still for a second, wait on a timer beside the value, and start again when
+the value changes first:
+
+```rust
+select! {
+    _ = gesture.next() => continue,
+    _ = ctx.wait(Duration::from_secs(1)) => show_hints(ctx).await,
+}
+```
+
+## Show one component per item of a list
+
+To keep a row per item of a list in your application state, declare the rows
+with `EvaluationContext::each`. Give it a closure that borrows the list, and a
+component to run for each item. Items must implement `Hash`, since each item is
+keyed by its own hash. The engine reads the list again whenever your state
+changes: it starts a component for each new item, removes the component and its
+elements for each item that left, and keeps the rest in list order:
+
+```rust
+list.each(|app: &App| &app.visible, async |row, handle: Handle| {
+    entity_row(row, handle).await
+})
+.await;
+```
+
+A component that stays isn't given its item again, so when an item's data
+changes under the same key, read it from your state by key, as you would with
+`proactive`. Equal items count as one.
+
+When items don't implement `Hash`, or their identity is one field and not the
+whole value, key them with `EvaluationContext::each_by` and a closure that
+returns the key:
+
+```rust
+list.each_by(|app: &App| &app.toasts, |toast| toast.id, async |slot, toast: Toast| {
+    toast_card(slot, toast.id).await
+})
+.await;
+```
+
+Both return once the collection is set up, and the collection lives as long as
+the element it was declared on. Declare one collection per element. Every item's
+component gets its own copy of the closures, so they must be `Clone`: capture
+handles and plain values, not state.
+
+## Build content at runtime
+
+`Context::element` takes an `ElementKey`. An element's id is computed from its
+parent's path and its key, so the same key under the same parent always
+resolves the same retained element. A static name identifies a fixed part of a
+component. A name made from data, such as one node of a graph, is keyed by its
+content. Pass it as `format_args!`, which is hashed while it's formatted
+without allocating. An owned `String` with the same content gives the same key:
+
+```rust
+let mut node = canvas.element(format_args!("node-{id}")).container(|c| node_frame(c, position)).await;
+let mut wire = canvas.element(format_args!("wire-{from}-{to}")).curve(|c| wire_between(c, a, b)).await;
+```
+
+Siblings under one parent need distinct keys. For a list, pair a name with the
+item's index:
+
+```rust
+for (index, row) in rows.iter().enumerate() {
+    list.element(("row", index)).container(|c| row_frame(c, row)).await;
+}
+```
+
+Declaring the same key twice under the same parent in one frame is an error:
+the engine logs it, ignores the second declaration, and fails a debug assertion.
+
+Keep the element contexts as the handles to that content. Re-route a wire while
+its ends move with `EvaluationContext::update_curve`, editing the path in place
+so its segment buffer is reused. Changing only the segments repaints the curve
+without replaying layout. Remove a node or a wire with
+`EvaluationContext::remove`:
+
+```rust
+wire.update_curve(|c| c.clear_segments().cubic(from, from + tangent, to - tangent, to)).await;
+node.remove().await;
+```
+
+## Rust API
+
+- [`Context::reactive` and `Context::proactive`](/docs/api/latest/byte_engine/ui/Context)
+- [`Reactive`](/docs/api/latest/byte_engine/ui/layout/engine/reactive/Reactive)
+- [`Watch`](/docs/api/latest/byte_engine/ui/watch/Watch)

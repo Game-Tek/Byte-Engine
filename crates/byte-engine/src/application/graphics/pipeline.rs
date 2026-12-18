@@ -217,12 +217,12 @@ impl GraphicsApplication {
 	/// call draws over an earlier one: a game's HUD, then a tool such as an editor over the HUD. `name` tells the passes
 	/// apart: `render.pass.<name>` enables or bypasses this one, the inspector reports its GPU time under that name, and
 	/// its render targets are `<name>` and `<name> layer`. Give every call a different name; see
-	/// [Draw one interface over another](/docs/use/gui#draw-one-interface-over-another).
+	/// [Draw one interface over another](/docs/use/gui/interfaces#draw-one-interface-over-another).
 	///
 	/// `window` is where the pass draws: `None` draws in every window with a camera, over its scene, but not in render
 	/// images, which show the scene alone, and `Some` draws
 	/// only in that window, which must have no camera, over black; see
-	/// [Open an interface in a window of its own](/docs/use/gui#open-an-interface-in-a-window-of-its-own). Register a
+	/// [Open an interface in a window of its own](/docs/use/gui/interfaces#open-an-interface-in-a-window-of-its-own). Register a
 	/// window's pass right after creating the window.
 	///
 	/// Register this pass before publishing renders that every sink must observe.
@@ -233,7 +233,7 @@ impl GraphicsApplication {
 	///
 	/// Every pass blurs moving elements along their motion. The `render.ui-motion-blur.` settings, shared by all passes,
 	/// set the shutter, the longest blur, and the samples per pixel, and `render.ui-motion-blur.taps` set to 1 turns it
-	/// off; see [Motion blur](/docs/reference/gui#motion-blur).
+	/// off; see [Motion blur](/docs/reference/gui/rendering#motion-blur).
 	pub fn setup_ui_render_pass(
 		&mut self,
 		window: Option<crate::core::handle::Handle>,

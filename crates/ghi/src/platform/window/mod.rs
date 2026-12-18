@@ -59,7 +59,7 @@ pub enum AppEvents {
 	/// A dialog from [`App::open_dialog`] sent a result. See [`DialogResult`] for the order results arrive in.
 	Dialog { id: DialogId, result: DialogResult },
 	/// The operating system's presentation preferences: once in the first poll, then after each change. See
-	/// [Presentation preferences](/docs/reference/ghi#presentation-preferences).
+	/// [Presentation preferences](/docs/use/ghi/preferences).
 	Preferences(Preferences),
 }
 
@@ -82,7 +82,7 @@ pub struct Preferences {
 /// The `KeyboardRepeat` struct carries the delay and interval the user set for held keys to repeat at, so an
 /// application can step through lists at the pace the rest of the desktop uses.
 ///
-/// Read it from [`Preferences::key_repeat`]. See [Presentation preferences](/docs/reference/ghi#presentation-preferences).
+/// Read it from [`Preferences::key_repeat`]. See [Presentation preferences](/docs/use/ghi/preferences).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardRepeat {
 	/// How long a key is held before it first repeats.
@@ -128,7 +128,7 @@ pub enum Events {
 	/// A keyboard key changed state, or a held key repeated.
 	///
 	/// `repeat` marks another press of a key that is still held, at the delay and rate the platform's keyboard settings
-	/// set; a repeat is always `pressed`. See [Key repeat](/docs/reference/input#key-repeat).
+	/// set; a repeat is always `pressed`. See [Key repeat](/docs/reference/input/actions#key-repeat).
 	Key {
 		seat: Seat,
 		pressed: bool,

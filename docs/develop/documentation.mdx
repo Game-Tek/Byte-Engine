@@ -14,8 +14,9 @@ exactly one section.
 
 ## Introduction
 
-The pages at the root of `docs`: [Welcome](/docs),
-[Requirements](/docs/requirements), and [Get started](/docs/get-started).
+The pages at the root of `docs`, such as [Welcome](/docs),
+[Requirements](/docs/requirements), [Get started](/docs/get-started), and
+[Attribution](/docs/attribution).
 
 - **Reader:** Someone who just found Byte Engine.
 - **Question:** What's this, what do I need, and where do I go next?
@@ -137,16 +138,79 @@ Link this site from Rust in one of two forms, so the links follow
   `online_docs_url("use/resources/bake")`, or a `*_DOCS_PATH` constant that
   holds that path.
 
+### Respect boundaries
+
+Write each page from inside the layer its reader works in, as you would design
+its API or its tests. A page describes only what that layer can see. The pages
+of a caller never explain how a layer it calls works inside: the renderer's
+notes don't describe how the GHI or a backend presents, binds descriptors, or
+traces rays, and a rendering feature's notes don't describe the code the
+shader compiler emits for it. Put those details in the docs of the layer that
+owns them, in its own Contribute folder, such as
+[Graphics hardware interface](/docs/develop/ghi/ray-tracing), and link that
+page from the caller's when its reader needs to know where to look.
+
+### Describe shaders in BESL
+
+Shaders are one such boundary. Applications and engine systems only write
+BESL, so describe shaders in BESL terms on every page except those about BESL
+itself, under `docs/develop/besl`
+and `docs/reference/besl`. Don't show the MSL, HLSL, or GLSL that BESL lowers
+to: no code in those languages, and none of their built-ins, attributes, or
+declarations. You can name a payload format, such as SPIR-V, DXIL, or a Metal
+library, and a backend API object, such as a Metal visible function table. When
+a page needs the lowered shape, add it to the
+[BESL compilation note](/docs/develop/besl/compilation) and link it.
+`check:shader-languages` fails the build on lowered shader code anywhere else.
+
+### Write parameter values as name = value
+
+Write a parameter's value as its full name, `=`, and the value, on every page.
+When the reader sets it, give it a plain code block of one `name = value` line
+per parameter:
+
+```
+render.subsurface.enabled = true
+```
+
+In a sentence, write it as inline code, such as `render.gi.technique = ssgi`.
+Don't show a `config.json` object, don't write set `name` to `value`, and
+don't drop the spaces around `=`, except in a `--name=value` command-line
+argument. [Notation](/docs/reference/parameters#notation) maps the form to
+`config.json`, environment variables, and arguments, so link it where a reader
+first meets the form. `check:config-values` fails the build on the other forms.
+
+### Split a long page
+
+Keep every page under 1,500 lines. A longer page almost always covers more than
+one topic, and `check:length` fails the build on it. Split it before it gets
+there, as soon as its sections answer different questions:
+
+1. Make a folder with the page's name, and move the page into it as
+   `index.mdx`. The folder's name in the sidebar opens this page, so keep the
+   overview and the shared definitions there.
+2. Move each topic into its own page in the folder, and title it by its
+   subject alone: the folder already names the section, so a page under Input
+   is *Actions*, not *Input actions*. Name a format by what it holds, such as
+   *Materials*, and give its file extension inside the page.
+3. List the topic pages in the folder's `meta.json`, and leave `index` out of
+   that list so the overview doesn't appear twice.
+4. Point every link to a moved heading at its new page, in `docs` and in Rust
+   doc comments and `online_docs_url` paths.
+
 To link a heading inside a tab, give the `<Tab>` an `id` and link that `id`.
 The site prerenders only the first tab's headings, and opening the link
 selects the tab.
 
 ## Check the result
 
-Lint the pages, then build the site from `docs-site` and check every link:
+Lint the pages and check their length, then build the site from `docs-site` and check every link:
 
 ```bash
 bun run check:style
+bun run check:length
+bun run check:shader-languages
+bun run check:config-values
 bun run build
 ```
 
@@ -155,6 +219,16 @@ the engine's own rules in `docs-site/styles/ByteEngine`. Errors fail the build.
 Warnings print, so read them before you commit. Add an engine term that Vale
 flags as a misspelling or an unexplained acronym to
 `docs-site/styles/config/vocabularies/ByteEngine/accept.txt`.
+
+`check:config-values` fails when a page writes a parameter value as a
+`config.json` object or as "`name` to `value`"; see
+[Write parameter values as name = value](#write-parameter-values-as-name--value).
+
+`check:shader-languages` fails when a page outside the BESL pages shows
+lowered shader code; see [Describe shaders in BESL](#describe-shaders-in-besl).
+
+`check:length` fails when a page in `docs` is longer than 1,500 lines; see
+[Split a long page](#split-a-long-page).
 
 `check:links` also reads every Rust file under `crates`. It fails on a docs
 link that names a missing page or heading, and on a production URL written

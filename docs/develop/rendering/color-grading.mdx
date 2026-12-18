@@ -27,7 +27,7 @@ only. Its forward transform is also the reference model the shader's tests use.
 
 ## Rules a change must keep
 
-- Never edit `aces2-rec709-100nit.besl` by hand. Change the script, then run
+- Never edit `aces2_rec709_100nit.besl` by hand. Change the script, then run
   `python3 scripts/generate-aces2-tables.py > crates/byte-engine/assets/rendering/layouts/aces2_rec709_100nit.besl`
   from the repository root.
 - Keep the reference's arithmetic, including its quirks. The narrowed hue
@@ -74,10 +74,9 @@ Rules a change must keep:
   BESL VM with an identity look and compares ten colors with the script's
   output, within 0.0002. Regenerate those values with
   `python3 scripts/generate-aces2-tables.py --vectors`.
-- `grading_workflows_bound_black_and_hdr_values_for_sdr_output` checks that
-  black, white, and highlights stay neutral and within the display range.
-- `packed_hdr_programs_lower_to_the_platform_shader_language` compiles the
-  shader for the platform's shader language.
+- `grading_workflows_preserve_neutral_middle_gray_and_bound_hdr_values` checks
+  that middle gray, black, and highlights stay neutral and within the display
+  range.
 - `a_lut_baked_through_a_shader_holds_the_shaders_result_for_every_lattice_color` bakes a table through a small
   shader and checks every entry, the stored order, and the domain.
 

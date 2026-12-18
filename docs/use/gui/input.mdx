@@ -1,0 +1,329 @@
+---
+title: Handle input
+description: Handle events and focus, move focus with a gamepad, press and click elements, send the pointer to the interface, drag items out of it, and show pointer shapes.
+icon: MousePointerClick
+---
+
+## Handle events and focus
+
+UI events are futures that your component can await.
+A component can wait for pointer-style events, keys, text edits, timers, or render ticks.
+Containers ignore the pointer until you turn on `hit_testable(true)`, so turn it
+on for each container that takes clicks, hovers, drags, or drops, such as a
+button or a drop target. Everything else, such as a panel, a label's frame, or
+a heads-up display, lets the pointer through to what's under it.
+Text input is app-owned: a text field emits edit deltas such as inserted and deleted characters, and application state decides how to apply them. Write the result back with `update_text`.
+
+Keys and typed text go to the focused element on their own. A component requests
+focus for the element that should take them, such as a text field it just
+declared, and releases it when it's done. Each absolute-depth layer, such as a
+modal, keeps its own focused element, and the highest one takes the keys, so
+opening a modal doesn't take focus from the screen under it.
+
+A press elsewhere in the same layer takes focus away, while a press on the
+element, inside it, or on the hit-testable container that holds it doesn't. To end typing
+when that happens, await `focus_change(true)` beside the field's text edits:
+
+```rust
+input.request_focus().await;
+loop {
+	select! {
+		edit = input.on_text_edit() => { /* apply the edit */ },
+		_ = input.on_key(Key::Enter) => break,
+		_ = input.focus_change(true) => break,
+	}
+}
+```
+
+## Move focus with a gamepad or the arrow keys
+
+To let players move between buttons or tiles with a D-pad, a stick, or the arrow
+keys, mark each container they can reach as focusable, and send the engine a
+direction for each press. The engine picks the nearest focusable container that
+way in the focused element's layer, so a modal keeps the moves inside it.
+
+Group tiles that belong together in one container, such as a row of cards in a
+flow. A move inside the group goes to the neighbour that way, and a move into
+the group from outside lands on its first tile in line with the one focus is
+leaving: down from a wide card lands on the first tile under it, and up from a
+tile lands on the card above it.
+
+1. Turn on `focusable(true)` for each button or tile. The engine focuses the
+   first one in layout order, so request focus only for a screen that starts
+   somewhere else.
+2. Draw the focused state from `focus_change`, and act on `Events::Actuated`,
+   which a click and the Enter key both raise:
+
+   ```rust
+   let mut tile = ctx
+   	.element("tile")
+   	.container(|c| c.size(Sizing::pixels(200)).hit_testable(true).focusable(true))
+   	.await;
+   let mut focused = false;
+   loop {
+   	tile.update_container(|c| c.style(tile_style(focused))).await;
+   	select! {
+   		now = tile.focus_change(focused) => focused = now,
+   		_ = tile.on(Events::Actuated) => { /* open it */ },
+   	}
+   }
+   ```
+
+3. In your application's tick, before `evaluate`, call `move_focus` for each
+   direction pressed, and pass the accept button's state, such as gamepad A, to
+   `update_key_state` as the Enter key:
+
+   ```rust
+   engine.move_focus(Direction::Down);
+   engine.update_key_state(Key::Enter, accept_pressed);
+   ```
+
+   The release actuates the element that was focused at the press, if it's
+   still focused, as a click actuates what it presses.
+
+A layer with focusable containers always keeps one focused: a click elsewhere
+doesn't take its focus, and when the focused tile is removed or stops being
+focusable, such as when a tab switch hides it, the nearest tile takes over.
+See [Kept focus](/docs/reference/gui/focus#kept-focus) for which tile takes over,
+[Directional moves](/docs/reference/gui/focus#directional-moves) for how the engine
+picks the next container, and [Accept](/docs/reference/gui/focus#accept) for when
+Enter actuates.
+
+## Show a button sinking as it's pressed
+
+To make a button react the moment a player presses it, before the release
+actuates it, follow its pressed state with `press_change`. The state is true
+while a release would actuate the element: Enter is held on it, or the pointer
+holds it and is still over it. It turns false however the press ends, so the
+button always comes back up.
+
+```rust
+let mut pressed = false;
+loop {
+	select! {
+		now = tile.press_change(pressed) => {
+			pressed = now;
+			sink.set_target(if pressed { 1.0 } else { 0.0 }).await;
+		},
+		_ = tile.on(Events::Actuated) => { /* open it */ },
+	}
+}
+```
+
+Here `sink` is an [animation handle](/docs/use/gui/animation#animate-an-element) that scales or offsets
+the button. A press and release faster than one frame never shows as pressed,
+so keep any feedback the release needs on `Events::Actuated`. See
+[Pressed state](/docs/reference/gui/interaction#pressed-state) for when a press starts and
+ends.
+
+## Send the pointer to the interface
+
+The engine reads clicks and drags from one stream of pointer input. Create a
+position action with
+`ActionBindingDescription::new("Pointer.Position").dragged_by("Pointer.LeftButton")`
+in your UI's input sink, and forward its phases in normalized window
+coordinates. Forward a plain `Pointer.Position` action too, so hover follows the
+pointer while no button is down. In this example, `accept_drop` maps a released
+source to your data and validates the application target before changing
+application state:
+
+```rust
+match phase {
+    ActionPhase::Started => {
+        if !engine.pointer_pressed(window_position) {
+            // The interface didn't take the press; give it to the game.
+        }
+    }
+    ActionPhase::Updated => {
+        engine.pointer_moved(window_position);
+    }
+    ActionPhase::Ended => {
+        if let Some(drop) = engine.pointer_released(window_position) {
+            accept_drop(drop);
+        }
+    }
+    ActionPhase::Cancelled => {
+        engine.cancel();
+    }
+    ActionPhase::Repeated => {}
+}
+```
+
+`Engine::pointer_pressed` holds the surface under the pointer until the release
+and returns whether it found one, so a press on empty space can go to the game
+instead. The release decides what the press was: a release on the pressed
+surface is a click, which the surface hears as `Events::Actuated`, however far
+the pointer moved. Only a surface with `draggable(true)` can be dragged: a
+press on it that travels the drag threshold is a drag, and never clicks, even
+when it comes back.
+
+Capture the gesture in your UI's sink before gameplay processes the same
+input, and continue forwarding motion and release outside the source.
+`Engine::hit` answers what's under a point when a sink needs that for its own
+capture decisions, such as refusing a drop over UI.
+
+## Click an element from a test
+
+Find an element by the keys you declared it with, from the root down through
+every component, with `Engine::find`. It returns the element's geometry from the
+last evaluated frame, so a test can press and release at its center:
+
+```rust
+engine.evaluate(size, &allocator);
+let save = engine.find(["toolbar", "save"]).expect("the save button is laid out").logical;
+let center = UiPoint::new(
+    (save.x() + save.width() * 0.5) / size.x() as f32 * 2.0 - 1.0,
+    1.0 - (save.y() + save.height() * 0.5) / size.y() as f32 * 2.0,
+);
+engine.pointer_pressed(center);
+engine.pointer_released(center);
+engine.evaluate(size, &allocator);
+```
+
+The button's component hears `Events::Actuated` in the second evaluation. When
+you already hold the element's `Id`, `Engine::geometry` returns the same
+geometry.
+
+## Drag a UI item onto an application target
+
+Forward the pointer as [Send the pointer to the interface](#send-the-pointer-to-the-interface)
+shows, and turn on `draggable(true)` beside `hit_testable(true)` on the surface
+to drag. A press on it that travels past the drag threshold drags it, and
+`Engine::pointer_released` returns the drop. A press on a surface without
+`draggable` stays a click, so buttons don't need to be told apart from drag
+sources.
+
+The grabbed surface receives the gesture as events, so it can react on its own.
+It gets `Events::Grabbed` on press. Once the pointer travels past the drag
+threshold, it gets `Events::Dragged` at the start of each `Engine::evaluate` in
+which the pointer moved, with `UiEvent::delta` set to the offset from the press
+point in layout units. When the grab ends by release or cancellation it gets
+`Events::DragEnded`, with `UiEvent::source` set to the surface the drag was
+dropped on, if any. Await all three in one loop, because an event with no
+component waiting for it's discarded, and a press and release can arrive in
+the same frame:
+
+```rust
+let mut origin = None;
+loop {
+    let event = select! {
+        event = card.on(Events::Grabbed) => event,
+        event = card.on(Events::Dragged) => event,
+        event = card.on(Events::DragEnded) => event,
+    };
+    match event.kind {
+        Events::Grabbed => {
+            origin = card.geometry().await.map(|geometry| geometry.logical);
+            card.update_container(|c| c.depth(Depth::absolute(1))).await;
+        }
+        Events::Dragged => {
+            if let (Some(origin), Some(delta)) = (origin, event.delta) {
+                card.update_container(|c| c.transform(placed_at(origin.x() + delta.x, origin.y() + delta.y))).await;
+            }
+        }
+        _ => {
+            origin = None;
+            card.update_container(|c| c.depth(Depth::relative(1)).transform(Transform::identity())).await;
+        }
+    }
+}
+```
+
+`Depth::absolute` lifts the card out of its parent's flow and places it from
+the viewport, so a translation by the drag offset from its grabbed geometry
+follows the pointer. When scaling a preview, use
+`Transform::origin(UiPoint::zero())` to keep its top-left corner anchored.
+
+The surface under the release point, and then each of its ancestors, gets
+`Events::Dropped` with `UiEvent::source` set to the released source. The source
+itself is skipped when finding that surface. `Engine::pointer_released` resolves the
+target from the last evaluated frame's hit geometry and queues the source's
+`DragEnded` after it, so a target claims the source before the source settles.
+Components hear both from the next `Engine::evaluate`, even when a cancel or a
+resize comes first. A target takes a
+dropped element into its own layout with `EvaluationContext::adopt`, which
+makes it the target's last flow child while keeping its id and properties:
+
+```rust
+loop {
+    let event = stack.on(Events::Dropped).await;
+    if let Some(card) = event.source {
+        stack.adopt(card).await;
+    }
+}
+```
+
+While a source is held, the surface under the pointer other than the source is
+available as `DragCapture::over`, so the source can preview where a release
+would land.
+
+`Engine::pointer_released` still returns the `DragDrop` for applications that apply
+drops outside the UI, so either side can act on it. An element can also move
+itself under another parent with `EvaluationContext::reparent`.
+
+`Engine::cancel` ends the interaction in progress: it restores the held source
+and discards queued clicks, scrolls, key presses, and text edits. Call it when
+the window loses focus or the user cancels. A changed viewport size cancels
+from `Engine::evaluate`, because layout distances and the source's place move
+with it. The UI supplies the gesture and geometry. Your application decides
+which targets accept the item and how to apply it.
+
+## React to the pointer passing over a surface
+
+Each `Engine::evaluate` compares the surface under the pointer with the previous
+frame's. When it changes, the old surface gets `Events::PointerExited` and the
+new one `Events::PointerEntered`, each followed by the ancestors that stopped or
+started containing the pointer. An ancestor containing both surfaces hears
+nothing, so a panel keeps its hover state while the pointer moves between its
+children. A held drag source is skipped, so a drop target under a dragged item
+still receives `PointerEntered`. `Engine::hovered` answers the same question at
+the application level. To change the pointer's shape, see
+[Show a pointer shape over an element](#show-a-pointer-shape-over-an-element).
+
+Curves take part once given a hit width: `hit_width(width)` in a curve's setup
+lets the pointer find the curve within `width` layout units of its stroke, along its
+whole length even where it runs beyond its declared size. A wire can then be
+hovered, clicked, and dropped on like a container. The width follows the
+inherited transform scale.
+
+A container with an absolute position may sit partly outside its parent,
+including at negative coordinates, so a canvas can be panned past its edge
+without snapping its content. Flow-placed children are still kept inside the
+viewport.
+
+## Show a pointer shape over an element
+
+Give a container a shape with `pointer`, such as a two-headed arrow over a
+splitter. Its descendants show it too, unless they set their own:
+
+```rust
+use byte_engine::rendering::Pointer;
+
+let splitter = ctx
+    .element("splitter")
+    .container(|c| c.width(4.into()).hit_testable(true).draggable(true).pointer(Pointer::ResizeColumn))
+    .await;
+```
+
+The splitter keeps the arrow while the user drags it, even after the pointer
+leaves it. After each `Engine::evaluate`, send the shape the interface asks for
+to its window:
+
+```rust
+engine.evaluate(viewport, app.frame_allocator());
+if let Some(pointer) = engine.take_pointer_change() {
+    pointers.send(SetWindowPointer::new(window, pointer));
+}
+```
+
+`pointers` is a channel from `app.messages().channel()`, and `window` is the
+handle you created the window with. `take_pointer_change` returns a shape only
+after it changes, so you don't track the last shape yourself. See
+[Pointer shape](/docs/reference/gui/interaction#pointer-shape) for which element decides the
+shape, and [pointer shapes](/docs/reference/rendering#pointer-shapes) for how
+each platform draws them.
+
+## Rust API
+
+- [`SetWindowPointer`](/docs/api/latest/byte_engine/rendering/targets/window/SetWindowPointer)
+- [`ui` module](/docs/api/latest/byte_engine/ui)

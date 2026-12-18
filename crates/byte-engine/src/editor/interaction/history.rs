@@ -2,7 +2,7 @@
 //! one entity by a delta, and the [`History`] of steps on two stacks. The editor applies an operation through one path
 //! whether it's an edit, an undo, or a redo, so undo applies the very operation the edit applied, negated.
 //!
-//! The rules are specified in [Editor history](/docs/reference/editor-history).
+//! The rules are specified in [History management](/docs/reference/editor/history-management).
 
 use std::ops::{Add, Neg};
 

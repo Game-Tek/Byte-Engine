@@ -1,0 +1,90 @@
+---
+title: Add height fog
+description: Fill the scene with mist that's thickest near the ground and lets bright lights glow through it.
+icon: Cloud
+---
+
+## Add height fog
+
+Height fog fills the scene with mist that's thickest near the ground and thins out with altitude,
+like rain mist, an overcast day, or haze in a valley. Install the fog pass after the scene pipeline
+and particles, and before antialiasing, lens flare, bloom, and tone mapping, so bright light glows
+through the mist. Then create a fog, in any tick:
+
+```rust
+use byte_engine::rendering::{ExponentialHeightFog, FogLayer};
+
+app.setup_exponential_height_fog_render_pass();
+
+// Rain mist that hides about 40 % of a surface 10 m away. The newest fog is the one shown.
+app.world().factory::<ExponentialHeightFog>().create(
+	ExponentialHeightFog::new(FogLayer::new(0.06).with_height_falloff(0.1))
+		.with_ambient_illuminance(15_000.0),
+);
+```
+
+A `FogLayer` sets how much fog there is at each height. Its density is the fraction of light it
+blocks per meter at its base height. Light rain mist is about `0.01` to `0.06`, and thick fog is
+`0.1` or more. The height falloff sets how quickly it thins: the density halves every
+`ln(2) / falloff` meters above the base height.
+
+To add mist that pools near the ground, such as spray from rain splashes, stack a second, dense
+layer with a steep falloff. Its fog adds to the first layer's:
+
+```rust
+ExponentialHeightFog::new(FogLayer::new(0.06).with_height_falloff(0.1))
+	// Spray that halves every 0.23 m, so it stays below the knees.
+	.with_second_layer(FogLayer::new(0.3).with_height_falloff(3.0))
+	.with_ambient_illuminance(15_000.0)
+```
+
+A layer covers the whole scene at its height. To keep mist in one area, such as the courtyard where
+rain splashes, confine the layer to a world-space box:
+
+```rust
+use byte_engine::math::{AABB, Point};
+
+let courtyard = AABB::new(Point::new(-7.5, -1.0, -1.0), Point::new(7.0, 2.5, 2.0));
+let splash_mist = FogLayer::new(0.3).with_height_falloff(3.0).with_bounds(courtyard);
+```
+
+The fog stops sharply at the box's faces, so line them up with walls, pillars, or the ground where
+geometry hides them. Put the top where the layer has already thinned out.
+
+The sky and the scene's lights light the fog, in the same units as the rest of the scene:
+
+- The sky, given in lux with `with_ambient_illuminance`. Use the same value as the environment's
+  `with_illuminance`, so fully fogged views match the brightness of an even overcast sky.
+- Every directional, point, and cone light, scattered mostly forward by water droplets. Looking
+  toward a light, the fog glows, and `with_anisotropy` sets how tight that glow is. Lights that cast
+  shadows cast them into the fog too, so sunlight falls through gaps in shafts and lamps light cones
+  of mist.
+
+Shadows in fog are sampled along each view ray. Set how many samples each light takes with
+`with_light_samples`:
+
+```rust
+ExponentialHeightFog::new(FogLayer::new(0.06).with_height_falloff(0.1))
+	.with_ambient_illuminance(15_000.0)
+	// Sharper shafts and finer grain than the default 16, for more GPU time per light.
+	.with_light_samples(32)
+```
+
+The samples sit at the same places every frame, so the grain they leave doesn't flicker. Lower the
+count for scenes with many lamps in the fog, and raise it when thin shadows, such as railings, look
+grainy.
+
+Fog also covers the sky: the horizon disappears into it, while the sky straight up stays mostly
+clear. Use `with_max_opacity` to keep a trace of distant surfaces visible through the thickest fog.
+
+<Callout type="info" title="Height fog limits">
+	Only the PBR visibility pipeline lights fog with point and cone lights and shadows. With another
+	pipeline, the sky and the newest directional light light it, without shadows. Point and cone
+	lights light the fog without their IES profiles, at their peak intensity in every direction.
+	Transparent surfaces and particles take the fog of the opaque surface behind them.
+</Callout>
+
+## Rust API
+
+- [`ExponentialHeightFog`](/docs/api/latest/byte_engine/rendering/ExponentialHeightFog)
+- [`FogLayer`](/docs/api/latest/byte_engine/rendering/FogLayer)

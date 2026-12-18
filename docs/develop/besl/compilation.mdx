@@ -17,7 +17,7 @@ executes the program in the VM. The language itself is specified in the
 3. An optional `ProgramTransform` adapts that tree to the renderer, such as by
    adding the helpers its shaders share. Material programs start here instead:
    a renderer's `ProgramGenerator` builds their whole tree, bindings and entry
-   point included, from the material's [BEMX graph](/docs/reference/bemx).
+   point included, from the material's [BEMX graph](/docs/reference/assets/bemx).
 4. `lex` resolves names, types, members, calls, overloads, and references into a
    semantic graph. It normalizes `StageInput`, `interface`, `output`, and record
    returns into the stage input and output nodes that the VM and generators use.
@@ -99,7 +99,7 @@ attached file can declare modules of its own:
    inline `mod` parser runs the same check.
 
 The standalone BESL asset handler, `read_module_files` in
-`asset/handler/implementations/besl.rs`, reads both files of every module
+`asset/handler/implementations/shaders/besl.rs`, reads both files of every module
 through `BakeContext::resolve`, even after it finds one. Every read records the
 file as a bake dependency, and `TrackingStorageBackend` records a file that
 doesn't exist as missing. Editing, creating, or deleting either file therefore
@@ -183,8 +183,16 @@ buffers and acceleration structures at `layout(set = n, binding = resource)`,
 and the VM keys resources by
 `ResourceSlot { set, slot }`, where `slot` is the `resource` offset. A shader
 reads at most `besl::MAX_DESCRIPTOR_SETS` sets, and each generator rejects a
-program past it. See [Descriptor sets](/docs/develop/rendering/descriptor-sets)
+program past it. See [Descriptor sets](/docs/develop/ghi/descriptor-sets)
 for how each backend binds them.
+
+How each generator declares what it places:
+
+| Backend | Declarations |
+| --- | --- |
+| MSL | Set `n` is an entry-point parameter at `[[buffer(16 + n)]]`. |
+| GLSL | Each image is a `descriptor_heap` array, read at `_besl_sets[s].x + resource + i`, and an application-bound sampler at `_besl_sets[s].y + sampler + i`. Buffers and acceleration structures are variables at `layout(set = s, binding = resource)`. glslang can't pass a heap element to a function, so a texture parameter lowers to two heap indices, `p` and `p_sampler`, read through per-type aliases. |
+| HLSL | A single descriptor is a `static` global read from `ResourceDescriptorHeap` or `SamplerDescriptorHeap`, and an array a struct whose `operator[]` reads the element at `NonUniformResourceIndex(base + i)`. Each stage declares `uint4 _besl_sets[]` at `register(b1, space0)`, sized to the last set it reads. |
 
 Shared layers live in modules from the asset root, which load once per shader
 and sit under a hidden scope named `::`. `write` prints each one as
@@ -233,6 +241,14 @@ windows, and reflection rejects, on every platform, a stored layout whose window
 would cover a byte of another member or lie past the layout's end. A `u8` array
 member stays a `uint` array on DX12, one word per element.
 
+A buffer of `u8` or `u16` elements is different: a runtime array of them, or a
+buffer whose only member is a fixed array of them, which lowering turns into
+one. The DX12 generator declares it as a `uint` buffer that packs four `u8` or
+two `u16` elements into each word, reads an element with a shift and a mask,
+and writes one with an `InterlockedCompareExchange` loop that replaces only its
+lane, so threads writing neighboring elements of one word don't overwrite each
+other.
+
 The VM places buffer members with the same scalar alignment that reflection
 uses, so host code reads the bytes a GPU writes.
 
@@ -242,15 +258,19 @@ A change must keep these true:
   write-only buffer, or through a place whose index calls a function, which
   would run twice. The second rule covers every `u8` write, since a DX12 window
   write reads its word too.
-- Writes aren't atomic on any backend.
+- A write to a `u8` or `u16` element of a DX12 narrow buffer changes only its
+  own lane of the word, atomically. Every other write, a struct member's
+  included, isn't atomic on any backend, so two threads must never write bytes
+  of one member's word.
 - Every backend and the VM agree on each member's offset and each struct's size.
 
 `bool_members_pack_into_bits_in_declaration_order` and
 `buffer_members_start_on_their_scalar_alignment` guard the VM layout,
-`bool_members_reject_what_bits_cannot_store` the rejections,
-`packed_bool_and_byte_records_reflect_one_stride_on_every_backend` and
+`sources_that_break_a_linking_rule_are_rejected` the rejections,
+`packed_narrow_buffer_writes_use_atomic_word_updates` the DX12 lane writes,
+`array_elements_reflect_the_stride_each_backend_emits` and
 `reflection_rejects_bytes_dx12_cannot_window` the shared layout, and
-`byte_members_lower_to_two_byte_windows` the HLSL generator.
+`compute_fixtures_lower_to_hlsl` the HLSL generator.
 
 ## Extend a program from Rust
 
@@ -349,9 +369,7 @@ pipeline assembly compares the hashes of a pipeline's shaders, because Metal
 links visible functions whose payloads differ without an error. Keep the hash
 input in declaration order, so that reordering a payload's members changes it.
 
-It rejects distinct bindings that take one binding number of one set. Reflection also classifies
-the reachable output as `Opaque`, `NonOpaque`, or `Unknown` for material
-decisions.
+It rejects distinct bindings that take one binding number of one set.
 
 Express resources and outputs in BESL whenever possible. Reachable declarations
 let Byte Engine validate, reflect, optimize, and test the program consistently.
@@ -372,7 +390,7 @@ Each backend reads the sampler in its own way:
   heap. The GLSL and HLSL generators read a fixed sampler at the literal index
   `besl::SamplerState::fixed_index` returns, and the texture's set holds no
   sampler for it. The GHI writes the table in the same order; the
-  [fixed sampler table](/docs/reference/ghi#descriptor-sets) is the contract
+  [fixed sampler table](/docs/develop/ghi/descriptor-sets#fixed-sampler-table) is the contract
   between them.
 - Metal compiles it into the shader: the MSL generator declares a program-scope
   `constexpr sampler`, and leaves the sampler out of the argument buffer and
@@ -410,6 +428,15 @@ reads a leading run of the vertex stage's locations.
 
 `pixel_inputs_line_up_with_the_vertex_outputs_they_read` guards the order.
 
+## Lower specialization values to HLSL
+
+HLSL has no specialization constants. The HLSL generator lowers each
+specialization value to a `static const` that reads a `SPEC_CONSTANT_<id>`
+macro, with the value's default behind `#ifndef`, so the shader compiles alone.
+To build a [DXIL variant](/docs/develop/rendering/shader-variants#specialize-shaders-on-dx12),
+the bake defines `SPEC_CONSTANT_<id>` for each value ahead of the source. The
+HLSL backend's specialization test guards the declarations.
+
 ## Lower atomics and array constructors to HLSL
 
 Two BESL expressions have no HLSL expression form, so the HLSL generator turns
@@ -417,7 +444,7 @@ each into a call to a function it writes right before the function that uses
 it:
 
 - **Atomics.** An `Interlocked` call returns the value it read through an out
-  parameter, so it's a statement. Each atomic becomes `_besl_atomic_i`, a
+  parameter, so it's a statement. Each atomic becomes `_besl_atomic_<n>`, a
   function that runs the `Interlocked` call and returns the value it read. Its
   destination is rooted in a buffer or workgroup global, which the lexer
   checks, so the function names the destination itself and takes only its
@@ -431,7 +458,7 @@ it:
 A call runs exactly when BESL evaluates the expression, so both work in `&&`,
 `||`, `when` values, and `for` headers, where moving the work into a statement
 before the expression would change when it runs. DXC inlines the functions.
-`atomic_calls_run_where_besl_evaluates_them` and
+`compute_fixtures_lower_to_hlsl` and
 `array_constructors_inside_expressions_call_a_constructor_function` guard
 them.
 
@@ -489,7 +516,7 @@ That's what passing it up through each `?` does, without a check per call.
 
 The MSL, GLSL, and HLSL generators lower ray tracing. Each follows the contract
 between its GHI backend and the shaders it links, which the
-[ray tracing design note](/docs/develop/rendering/ray-tracing) defines. For
+[ray tracing design note](/docs/develop/ghi/ray-tracing) defines. For
 Metal, a ray generation shader becomes a compute kernel, and a closest-hit
 shader becomes a `[[visible]]` function that the kernel calls through the
 visible function table at buffer 14. For Vulkan and DX12, a ray generation
@@ -614,7 +641,7 @@ only.
 | `ray_queries_compile_in_compute_shaders` | `intersect`, `trace_occlusion`, and `Hit` construction in a compute kernel. |
 | `generated_ray_generation_stage_compiles_with_glslang`, `generated_closest_hit_stage_compiles_with_glslang`, `ray_queries_compile_in_compute_shaders` | The GLSL stages, callable data, and ray query helpers, and that glslang compiles them. |
 | `ray_generation_stage_lowers_to_a_dxr_raygeneration_shader`, `closest_hit_stage_lowers_to_a_dxr_callable_shader`, `ray_queries_lower_to_inline_ray_queries_in_compute_shaders` | The HLSL stages, the call struct, and the ray query helpers, and that DXC compiles them. |
-| `calls_that_a_stage_does_not_allow_are_rejected`, and the other `stage_rules` tests | The stage rules, which hold for every output language. |
+| `shaders_that_break_their_stage_rules_are_rejected` and `ray_tracing_shaders_that_follow_their_stage_rules_are_accepted` | The stage rules, which hold for every output language. |
 | `lowering_reports_the_stage_rule_a_shader_breaks` | `lower` checks the stage rules before a generator runs. |
 
 ## Generate task and mesh shaders
@@ -654,8 +681,8 @@ A change to this lowering must keep these rules:
 | --- | --- |
 | `generated_task_stage_emits_the_mesh_grid_after_main_returns` | The task stage's payload struct, workgroup storage, a count set from a helper, and the entry point that emits the grid, and that glslang compiles it. |
 | `generated_mesh_stage_reads_the_task_payload` | The mesh stage reads the payload through the same struct. |
-| `primitive_fragment_inputs_are_declared_per_primitive` | `primitive<T>` fields become `perprimitiveEXT` inputs with the mesh shader extension. |
-| `primitive_interface_fields_lower_to_per_primitive_inputs`, `structural_entry_rejects_invalid_record_shapes` | The lexer marks `primitive<T>` inputs, keeps their locations, and rejects `primitive<T>` in returned records. |
+| The `primitive-fragment-inputs` case of `raster_fixtures_lower_to_glsl` | `primitive<T>` fields become `perprimitiveEXT` inputs with the mesh shader extension. |
+| `primitive_interface_fields_lower_to_per_primitive_inputs`, `sources_that_break_a_linking_rule_are_rejected` | The lexer marks `primitive<T>` inputs, keeps their locations, and rejects `primitive<T>` in returned records. |
 | `visibility_assets_lower_to_the_platform_shader_language` | Every stage of the visibility pipeline compiles for the platform, the meshlet task and mesh stages included. |
 
 ## Execute BESL in the VM

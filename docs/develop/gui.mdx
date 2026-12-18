@@ -91,7 +91,7 @@ chain of revisions:
   container without a layer, such as a root that only lays out its children,
   draws nothing and stays out of it. The pass adds the margin damage takes.
 - A shadow's caster clears its footprint with the first primitive record, which
-  stays transparent. A layer that is `main` clears its damage with an opaque
+  stays transparent. A `main` layer clears its damage with an opaque
   record placed after the frame's records.
 
 ## Fit sizing and extent feedback
@@ -214,12 +214,12 @@ one that ignores it still works.
 Layout never measures ink. A container carries an optional `visual_center`,
 as fractions of its box, and `Measure::visual_center` reads it; every other
 element reports the middle of its box. Vector images supply the point:
-`draw_vector` in `ui/vector.rs` stacks the image's layers in one container and
+`draw_vector` in `ui/geometry/vector.rs` stacks the image's layers in one container and
 sets that container's visual center from the image's optical shift. The shift
 is measured once per image, when its SVG bakes or when `Vector::new` builds it
 from layers, so a layout pass costs nothing extra for it.
 
-The measurement lives in `resources/vector.rs` in resource-management, where
+The measurement lives in `resources/image/vector.rs` in resource-management, where
 the SVG bake and the UI both call `optical_shift`:
 
 1. Each layer's outline is flattened to polylines within 1/1024 of the
@@ -247,7 +247,7 @@ placement.
 - Elements without a visual center report the middle of their box, so their
   placement doesn't change.
 
-The optical shift tests in `resources/vector.rs`, the visual center test in
+The optical shift tests in `resources/image/vector.rs`, the visual center test in
 `ui/layout/mod.rs`, and the centering tests in `ui/flow.rs` guard these rules.
 
 ## Animations
@@ -346,10 +346,9 @@ run; timers keep the wall clock.
 - `moved()` never resolves while the animation is at rest; `settled()` resolves
   at once when it is.
 
-The tests in `ui/animation.rs` guard the motions and retargeting,
-`animation_run_tests` in `ui/layout/engine/futures.rs` guards runs, interruption,
-and the frame clock, and the tests in `ui/layout/engine/animations.rs` guard
-handles.
+The tests in `ui/animation.rs` guard the motions and retargeting, and the tests
+in `ui/layout/engine/animations.rs` guard runs, interruption, the frame clock,
+and handles.
 
 ## Reactive values
 
@@ -378,7 +377,7 @@ a write is left unread and a task waits on a read.
 ### Ticks a host can skip to
 
 `Engine::next_tick` is complete, so a host such as the editor's `present` in
-`editor.rs` evaluates only when it comes or the viewport resizes. Besides frame
+`editor/mod.rs` evaluates only when it comes or the viewport resizes. Besides frame
 waits, woken tasks, and unread writes, it's now in two more cases:
 
 - `Engine::input` is set by every input method, such as
@@ -483,9 +482,8 @@ removal drops the ranks of removed scopes.
   elements go together.
 - Unranked children keep their slots when ranked ones reorder.
 
-`each_keeps_one_component_per_item_in_list_order` and
-`each_by_keeps_an_items_component_while_its_key_stays` in `ui/layout/engine/tests/pointer_and_drag.rs`
-guard these rules.
+`collections_keep_one_component_per_item_key_in_list_order` in
+`ui/layout/engine/tests/pointer_and_drag.rs` guards these rules.
 
 ## Focus
 
@@ -574,8 +572,7 @@ signal. That's why the state is a wait and not a pair of events.
 - An element is pressed exactly while a release would actuate it.
 
 The focus tests in `ui/layout/engine/tests/focus.rs`, such as
-`a_press_elsewhere_in_a_layer_takes_its_focus_and_a_press_on_the_holder_keeps_it`
-and `a_press_on_another_layer_or_on_nothing_takes_only_that_layers_focus`, guard
+`a_press_takes_only_its_own_layers_focus_unless_it_lands_on_the_holder`, guard
 these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_line`
 `directional_moves_stay_in_the_focused_layer`, and
 `a_move_into_another_row_enters_it_at_its_first_tile_in_line` guard the moves, and
@@ -633,8 +630,8 @@ Rules a change must keep:
 
 - Declare the members in the same order in both files, and the paint table's
   entry too. The shader tests write records by member name, so they don't
-  catch a reordered member; the `ui_primitive_` layout test in
-  `ui/render_pass/tests/records.rs` does.
+  catch a reordered member; `ui_primitive_record_matches_the_layout_the_shaders_declare` in
+  `ui/render_pass/tests/motion.rs` does.
 - Keep the header's and `data0`'s bit layouts the same in `data.rs` and
   `layouts/ui.besl`, and keep the header's mask and paint widths wide enough
   for `MAX_UI_MASKS` and `MAX_UI_PAINTS`. Compile-time assertions in `data.rs`
@@ -772,9 +769,8 @@ Rules a change must keep:
   side is, since the turned-edge and moving-fragment paths test them to skip
   work.
 
-`ui_fragment_besl_vm_rounds_each_corner_by_its_own_radius`,
-`ui_fragment_besl_vm_strokes_each_side_by_its_own_width`, and
-`ui_fragment_besl_vm_shades_a_shadow_with_its_own_radius_per_corner` guard the
+`ui_fragment_besl_vm_shapes_rectangles_by_corner_and_side` and
+`ui_fragment_besl_vm_shades_an_outer_shadow_like_a_gaussian_blur` guard the
 shaders, and
 `descendants_clip_to_a_border_with_its_own_width_per_side_and_radius_per_corner`
 guards the clip.
@@ -848,14 +844,12 @@ A change to the blur must keep these rules:
 
 `backdrop_blur_production_besl_chain_sweep_preserves_positive_filtering` runs
 the production shaders across radii, display scales, and patterns.
-`backdrop_blur_regional_production_chain_never_samples_stale_texels` fills
-scratch images with NaN and checks that no stage reads one.
 `backdrop_blur_production_chain_in_its_window_matches_viewport_sized_images`
 runs the chain in a window at the far corner of an odd viewport and inside it,
-against viewport-sized images.
-`damage_a_blur_reads_redoes_it_and_every_blur_its_footprint_reaches` and
-`blurs_without_a_scene_stay_clean_while_nothing_they_read_changes` guard when a
-blur runs.
+against viewport-sized images, and fills scratch images with NaN to check that
+no stage reads a stale texel.
+`damage_a_blur_reads_redoes_it_and_every_blur_its_footprint_reaches` guards
+when a blur runs.
 
 ### Curves
 
@@ -884,7 +878,7 @@ Every other element is still trimmed on the CPU.
 A moving element is blurred analytically, in the same draw as everything
 else, by the primitive's own shader. The UI keeps no velocity buffer, no
 per-layer images, and no history beyond what damage already keeps. Its rules
-are in the [UI reference](/docs/reference/gui#motion-blur).
+are in the [UI reference](/docs/reference/gui/rendering#motion-blur).
 
 Motion comes from the difference between two renders, never from animation
 state, so a drag, a scroll, and a run blur alike, and the engine still holds no
@@ -951,7 +945,7 @@ stay under the width of an edge and no copies show.
 - Primitives fully outside their clip now are culled before motion is
   considered, so their trail isn't drawn.
 
-`visual_edits_report_where_the_element_was_and_layout_replays_draw_still` and
+`visual_edits_report_where_the_element_was_drawn_and_layout_replays_draw_still` and
 `a_moving_render_asks_for_one_more_render_that_draws_still` in
 `ui/layout/engine/tests/damage.rs` guard the engine's rules.
 `ui_fragment_besl_vm_averages_a_moving_square_over_the_shutter` checks the shader
@@ -986,7 +980,7 @@ compare the wrap width too, since a resize can change the breaks of an
 unchanged text.
 
 `wrapping_breaks_greedily_at_spaces_like_explicit_newlines` in `ui/font.rs` and
-`a_wrapping_text_takes_the_offered_width_and_grows_a_line_per_break` in
+`texts_measure_to_their_wrap_width_and_text_scale` in
 `ui/layout/engine/tests/pointer_and_drag.rs` guard that measuring and drawing break alike.
 
 The glyph buffers hold a few thousand glyphs. When they fill up, they're emptied
@@ -1009,6 +1003,6 @@ changes. The atlas is the first element of the image texture array.
 ## Rust API
 
 - [`ui` module](/docs/api/latest/byte_engine/ui)
-- [`Engine`](/docs/api/latest/byte_engine/ui)
-- [`UiRenderPass`](/docs/api/latest/byte_engine/ui)
+- [`Engine`](/docs/api/latest/byte_engine/ui/layout/engine/Engine)
+- [`UiRenderPass`](/docs/api/latest/byte_engine/ui/render_pass/UiRenderPass)
 - [`GraphicsApplication::setup_ui_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_ui_render_pass)

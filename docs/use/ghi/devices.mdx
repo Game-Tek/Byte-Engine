@@ -1,0 +1,91 @@
+---
+title: Create a device and a context
+description: Choose the GPU features you need, create an instance, a device with its queues, and a context that owns your GPU resources.
+icon: Computer
+---
+
+Create your own device when you use the GHI without the renderer, such as in a
+tool, a test, or an offline bake. Inside a Byte Engine application the renderer
+already owns the device: a render pass gets its context from
+`RenderPassBuilder::context`, and you can skip this page.
+
+## Choose the features
+
+Start from `Features::new` and turn on what your work needs. Validation, ray
+tracing, GPU timing counters, variable rate shading, and the application-owned
+pipeline cache are off by default; mesh shading is on.
+
+```rust
+use ghi::device::Features;
+
+let features = Features::new()
+	.validation(cfg!(debug_assertions))
+	.ray_tracing(true)
+	.counters(true);
+```
+
+A feature the GPU lacks doesn't stop device creation. The context reports it as
+unsupported instead, so check the context before you use it, as each task page
+says.
+
+## Create the instance and the device
+
+1. Create the platform's instance with your features.
+2. Create a device, and ask for one queue for each kind of work you submit:
+   raster, compute, transfer, ray tracing, video, or I/O. Each selection fills
+   the queue handle you pass next to it.
+
+```rust
+use ghi::{QueueSelection, WorkloadTypes, implementation::Instance};
+
+let mut instance = Instance::new(features).expect("No GPU is available.");
+let mut graphics_queue = None;
+let mut copy_queue = None;
+let device = instance
+	.create_device(
+		features,
+		&mut [
+			(QueueSelection::new(WorkloadTypes::RASTER), &mut graphics_queue),
+			(QueueSelection::new(WorkloadTypes::TRANSFER), &mut copy_queue),
+		],
+	)
+	.expect("The GPU can't create a device with these queues.");
+let graphics_queue = graphics_queue.unwrap();
+```
+
+Features you pass to the instance and to the device merge: a feature either one
+asks for is on.
+
+## Create a context
+
+Create a context from the device. The context owns every buffer, image,
+pipeline, and descriptor set you create through it, and records and submits
+your work.
+
+```rust
+use ghi::{Context as _, device::Device as _};
+
+let mut context = device.create_context().expect("The device can't create a context.");
+if context.supports_ray_tracing() {
+	// Build acceleration structures; see Trace rays.
+}
+```
+
+A context can move to another thread, such as a loader's, but it belongs to one
+thread at a time. Create one context for each thread that creates resources or
+records work. Contexts that submit to the same native queue share one lock.
+
+## Drop them in order
+
+Drop the context first, then the device, then the instance. Local variables
+drop in the reverse order you declared them, so declaring the instance, the
+device, and the context in that order is enough. Drop every window after the
+swapchains bound to it.
+
+## Rust API
+
+- [`Features`](https://docs.rs/byte-engine-ghi/latest/ghi/device/struct.Features.html)
+- [`implementation` module](https://docs.rs/byte-engine-ghi/latest/ghi/implementation/index.html)
+- [`QueueSelection`](https://docs.rs/byte-engine-ghi/latest/ghi/struct.QueueSelection.html)
+- [`Device`](https://docs.rs/byte-engine-ghi/latest/ghi/device/trait.Device.html)
+- [`Context`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.Context.html)

@@ -584,7 +584,7 @@ pub trait Context<C: 'static = ()>: Sized {
 	/// Resolves with whether this element is pressed, once that differs from `known`, what the component last knew: a
 	/// release by the pointer or the Enter key would actuate it now. A button awaits it to sink on the press and rise
 	/// however the press ends, and awaits [`Events::Actuated`](crate::ui::Events::Actuated) for what the press does.
-	/// See [Pressed state](/docs/reference/gui#pressed-state).
+	/// See [Pressed state](/docs/reference/gui/interaction#pressed-state).
 	fn press_change(&self, known: bool) -> PressChangeFuture<C>;
 
 	/// Removes everything declared under this context, including the component

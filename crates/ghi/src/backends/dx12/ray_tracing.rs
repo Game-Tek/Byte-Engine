@@ -3,7 +3,7 @@
 //!
 //! The context creates them in `context/ray_tracing.rs`. As on Vulkan, rays are found with inline ray queries, so a
 //! pipeline holds no miss or hit group shaders: its ray generation shader runs closest hits as callable shaders, by the
-//! record of the hit. See the ray tracing design note (`docs/develop/rendering/ray-tracing.mdx`).
+//! record of the hit. See the ray tracing design note (`docs/develop/ghi/ray-tracing.mdx`).
 
 use windows::Win32::Graphics::Direct3D12 as d3d12;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Resource, ID3D12StateObject};

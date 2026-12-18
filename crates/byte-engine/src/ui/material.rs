@@ -204,7 +204,7 @@ fn ui_lower_error(error: LowerError) -> String {
 }
 
 /// The reference page that specifies what a UI material reads.
-const UI_MATERIAL_DOCS_PATH: &str = "reference/bemx#ui-domain";
+const UI_MATERIAL_DOCS_PATH: &str = "reference/assets/bemx#ui-domain";
 
 /// The `UiStage` struct supplies what a BEMX graph reads in a UI material fill: where the pixel lies in its element,
 /// the element's size and scale, and the material's parameters.

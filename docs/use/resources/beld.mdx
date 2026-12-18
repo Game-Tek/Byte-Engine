@@ -32,7 +32,7 @@ concurrently.
 BELD skips an asset when its stored resource is
 [current](/docs/reference/resource-management#freshness), so running
 `beld bake` again only processes what changed. That covers more than source
-files: a changed render feature in `config.json`, a changed
+files: a changed render feature, a changed
 `--texture-compression`, an edited shader module, or a new engine build all
 make the resources they shaped stale, and the next bake processes those.
 
@@ -138,7 +138,7 @@ beld --source assets bake --dry-run --intercept '*.msl' materials/wood.bema
 Pass both patterns, `--intercept '*.besl' --intercept '*.msl'`, to read each
 program beside the shader it became.
 
-BELD bakes with your project's `config.json`, so the programs match the
+BELD bakes with your project's render features, so the programs match the
 renderer features your application uses.
 
 To read the data of a resource you already baked, add the same `--payload`
@@ -246,15 +246,11 @@ Use a development build of BELD to bake and to search. Only development builds
 record which resources use which, so a release build rejects `is:unreachable`
 and `is:dangling`.
 
-1. List the roots in your project's `config.json` as glob patterns. `*`
+1. List the roots as glob patterns. `*`
    matches any run of characters, including `/`:
 
-   ```json
-   {
-     "resources": {
-       "roots": ["scenes/*", "audio/music/*", "ui/fonts/*.ttf"]
-     }
-   }
+   ```
+   resources.roots = ["scenes/*", "audio/music/*", "ui/fonts/*.ttf"]
    ```
 
 1. Open `beld browse` from a development build, press `/`, and filter

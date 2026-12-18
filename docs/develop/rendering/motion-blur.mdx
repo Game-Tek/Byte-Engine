@@ -4,10 +4,10 @@ description: Learn how the motion blur pass finds the blur that reaches each pix
 icon: Wind
 ---
 
-Read this page before you change the `motion-blur` pass, `render_passes/motion_blur.rs`, its shaders in
+Read this page before you change the `motion-blur` pass, `render_passes/camera_effects/motion_blur.rs`, its shaders in
 `assets/rendering/motion_blur`, or how the velocity stage decides to run. What the pass renders is specified under
 [Motion blur](/docs/reference/rendering#motion-blur), and the target it reads under the `Velocity` row of
-[Stages and targets](/docs/reference/rendering#stages-and-targets).
+[Stages and targets](/docs/reference/rendering/visibility#stages-and-targets).
 
 ## Why a reconstruction filter
 
@@ -24,7 +24,7 @@ meshes through the same path temporal antialiasing reprojects through.
 
 ## How the pass is built
 
-`render_passes/motion_blur.rs` turns the shutter and the sink's frame interval into the shutter fraction and records
+`render_passes/camera_effects/motion_blur.rs` turns the shutter and the sink's frame interval into the shutter fraction and records
 three stages, each inside its own GPU counter:
 
 - **Tile max** (`tile-max.besl`, 16 × 16 compute). One workgroup covers a 32 × 32 tile, each lane 2 × 2 pixels. It
@@ -65,7 +65,7 @@ only when `Sink::reads` reports its target. Bypassing motion blur and temporal a
 
 ## Tests
 
-`render_passes/motion_blur.rs` runs the three shaders in the BESL VM on a two-tile image: a still image and a closed
+`render_passes/camera_effects/motion_blur.rs` runs the three shaders in the BESL VM on a two-tile image: a still image and a closed
 shutter pass through, a pan mixes two halves across their edge, a moving object blurs over a still background, a
 still object stays sharp over a moving background, the tile max keeps the longest blur held to the radius, and a
 half-scale `Velocity` blurs the output tile over it by its motion in output pixels. On

@@ -1,7 +1,7 @@
 //! Asking the renderer which entity a camera shows at a pixel.
 //!
 //! The rules a query and its answer follow are specified under
-//! [Screen scene queries](/docs/reference/rendering#screen-scene-queries).
+//! [Screen scene queries](/docs/reference/rendering/visibility#screen-scene-queries).
 
 use crate::core::handle::Handle;
 

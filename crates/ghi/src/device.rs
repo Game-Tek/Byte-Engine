@@ -183,7 +183,7 @@ impl Features {
 	/// It is optional: a GPU without it still creates the device, whose contexts then report no support. Check
 	/// [`crate::context::Context::shading_rate_support`] before attaching a rate image with
 	/// [`crate::AttachmentInformation::shading_rate`], and shade at full rate when it is `None`. See
-	/// [Shading-rate attachments](/docs/reference/ghi#shading-rate-attachments).
+	/// [Shading-rate attachments](/docs/use/ghi/shading-rate).
 	pub fn variable_rate_shading(mut self, variable_rate_shading: bool) -> Self {
 		self.variable_rate_shading = variable_rate_shading;
 		self

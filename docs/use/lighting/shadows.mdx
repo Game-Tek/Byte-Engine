@@ -1,0 +1,45 @@
+---
+title: Control shadows
+description: Choose which lights cast shadows, how far their shadows reach, how much memory they share, and how the sun casts its shadow.
+icon: Moon
+---
+
+## Control local-light shadows
+
+Point lights use a cube shadow map, so each selected point light renders six 90-degree shadow
+views. The renderer uses a 0.1 m near plane and extends the automatic far plane until the peak
+exposure-weighted illumination falls below 0.125 lux. This range controls shadow coverage only. It
+doesn't limit inverse-square lighting. Use `with_shadow_near`, `with_shadow_far`, or
+`with_shadow_range` on `PointLight` when your scene needs explicit coverage.
+
+Every shadow-casting light shares one memory budget, 128 MiB by default. Set
+`render.shadow-maps.budget-mb` at application startup to change it. The sun
+takes its share first, then local lights in order of how much of the screen
+they cover, and the lights that don't fit stay lit without shadows. The
+[shadow map reference](/docs/reference/rendering/visibility/lights-and-shadows#shadow-maps) gives the costs and
+the order.
+
+One directional light casts shadows by default, and the baked shaders hold the
+code for that one sun only. To shadow more, raise
+`render.lights.directional.max`, up to 4, then bake the resources again:
+
+```
+render.lights.directional.max = 2
+```
+
+Each extra sun costs shader time on every pixel, so raise the count only when
+a scene needs it.
+
+The sun can cast its shadow through virtual shadow maps instead of cascades.
+They keep sharp shadows from near the camera to far away, and redraw only what
+changed. Set `render.directional-shadows.technique = virtual` at application
+startup, and `render.directional-shadows.pool-pages` to the pages of 64 KiB the
+sun may hold, 4,096 by default. Only the first directional light casts a shadow
+this way, and transparent surfaces and fog are lit by it without a shadow. The
+[virtual shadow map reference](/docs/reference/rendering/visibility/lights-and-shadows#virtual-shadow-maps)
+gives the rules.
+
+## Rust API
+
+- [`PointLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/point/PointLight)
+- [`DirectionalLight`](/docs/api/latest/byte_engine/rendering/lighting/lights/directional/DirectionalLight)

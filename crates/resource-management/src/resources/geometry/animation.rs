@@ -256,7 +256,7 @@ pub struct NodeTrack {
 ///
 /// Model sidecars author them with the `events` setting; see the
 /// [assets reference](/docs/reference/assets#clip-events). The animation system fires them as
-/// [events](/docs/reference/animation#events).
+/// [events](/docs/reference/animation/animators#events).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ClipEvent {
 	/// The event's name, which the engine gives no meaning.

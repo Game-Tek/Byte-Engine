@@ -119,28 +119,28 @@ impl<A: Allocator + Clone> InputCollector<A> {
 
 	/// Sets the dead zone of every Float trigger of `class`, such as a gamepad's analog triggers, for each binding that
 	/// sets none of its own. `None` removes it. It applies from the next pull.
-	/// See [Dead zones](/docs/reference/input#dead-zones).
+	/// See [Dead zones](/docs/reference/input/value-mapping#dead-zones).
 	pub fn set_float_dead_zone(&mut self, class: DeviceClassHandle, dead_zone: Option<DeadZone>) {
 		self.analog[class.index() as usize].float_dead_zone = dead_zone;
 	}
 
 	/// Sets the dead zone of every Vector2 and Circle trigger of `class`, such as a gamepad's sticks, for each binding
 	/// that sets none of its own. `None` removes it. It applies from the next pull.
-	/// See [Dead zones](/docs/reference/input#dead-zones).
+	/// See [Dead zones](/docs/reference/input/value-mapping#dead-zones).
 	pub fn set_vector_dead_zone(&mut self, class: DeviceClassHandle, dead_zone: Option<DeadZone>) {
 		self.analog[class.index() as usize].vector_dead_zone = dead_zone;
 	}
 
 	/// Sets the press and release points of every Float trigger of `class` bound to a Boolean action, for each binding
 	/// that sets none of its own, such as a gamepad's from the player's settings. `None` restores
-	/// [`Actuation::DEFAULT`]. It applies from the next pull. See [Actuation](/docs/reference/input#actuation).
+	/// [`Actuation::DEFAULT`]. It applies from the next pull. See [Actuation](/docs/reference/input/value-mapping#actuation).
 	pub fn set_actuation(&mut self, class: DeviceClassHandle, actuation: Option<Actuation>) {
 		self.analog[class.index() as usize].actuation = actuation;
 	}
 
 	/// Sets the delay and interval held actions repeat at for values from `class`, where their [`Repeat`] mode sets
 	/// none, such as the keyboard's from the operating system's settings. `None` restores [`RepeatTiming::DEFAULT`].
-	/// It applies from the next change of a held value. See [Repeat modes](/docs/reference/input#repeat-modes).
+	/// It applies from the next change of a held value. See [Repeat modes](/docs/reference/input/actions#repeat-modes).
 	///
 	/// [`Repeat`]: super::super::Repeat
 	pub fn set_repeat(&mut self, class: DeviceClassHandle, timing: Option<RepeatTiming>) {
@@ -150,7 +150,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 	/// Sets the time of the tick the sinks pull next, as time since any fixed start, such as the application's start.
 	///
 	/// Call it once per tick before the first sink pulls. Held actions repeat against it, so give it a clock that
-	/// never goes back. See [Repeat](/docs/reference/input#repeat).
+	/// never goes back. See [Repeat](/docs/reference/input/actions#repeat).
 	pub fn set_time(&mut self, now: Duration) {
 		debug_assert!(
 			now >= self.now,
@@ -162,7 +162,7 @@ impl<A: Allocator + Clone> InputCollector<A> {
 
 	/// Sets the response curve exponent of every Float and Vector2 trigger of `class`, for each binding that sets none
 	/// of its own, such as a gamepad's from the player's settings. `None` removes it. It applies from the next pull.
-	/// See [Response curves](/docs/reference/input#response-curves).
+	/// See [Response curves](/docs/reference/input/value-mapping#response-curves).
 	///
 	/// Panics when `exponent` isn't a finite number above 0.
 	pub fn set_response_curve(&mut self, class: DeviceClassHandle, exponent: Option<f32>) {

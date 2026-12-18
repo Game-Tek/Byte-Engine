@@ -1,0 +1,125 @@
+---
+title: Impostors
+description: Octahedral impostors, the far level of detail for meshes such as trees, bushes and rocks.
+icon: Trees
+---
+
+# Impostors
+
+An impostor replaces a mesh, once it's small on screen, with views of that mesh baked ahead of time.
+Byte Engine implements **octahedral impostors**. The views are taken from directions laid out on an octahedron-mapped grid, and the three views closest to the camera direction are blended at runtime. Each view stores surface data rather than final color, so impostors are lit, shadowed and fogged like the mesh they replace.
+
+To give a mesh an impostor, follow [Give a mesh an impostor](/docs/use/impostors). How the engine bakes one is
+described in the [impostor bake](/docs/develop/rendering/impostors) design note.
+
+## Lifecycle
+
+| Stage | What happens |
+|---|---|
+| Opt in | A glTF, GLB or FBX model's [sidecar](/docs/reference/assets#sidecars) holds an `impostor` block. |
+| Bake | Baking the model's mesh bakes its impostor too, with the materials the mesh draws with. Nothing bakes while an application runs. |
+| Takeover | The impostor is one more primitive of the mesh. It [takes over](/docs/reference/assets#authored-detail-levels) from the mesh's other primitives once the mesh is small on screen. |
+| Draw | The [visibility pipeline draws](/docs/reference/rendering/visibility/impostors) that primitive in its own layer, with an [Impostor domain](/docs/reference/rendering/visibility/impostors#impostor-domain) material that blends the baked views. |
+
+## Asset description
+
+The `impostor` block of a model's sidecar accepts these keys:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `projection` | `"hemi_octahedral"` \| `"octahedral"` | `"hemi_octahedral"` | Hemi-octahedral covers only the upper hemisphere. Use it for objects that stand on the ground; it spends every frame on views the camera can reach. Octahedral covers the whole sphere; use it for objects seen from below. |
+| `frames` | power of two, 2 to 64 | `16` | Frames per atlas axis. The atlas holds `frames × frames` views. |
+| `resolution` | power of two | `2048` | Atlas side in texels. Each frame is `resolution / frames` texels wide, and at least 16. |
+| `alpha_cutoff` | `0..1` | `0.5` | Blended coverage below this is left out, as a `Mask` material's [cutoff](/docs/reference/assets/bema#alpha-modes). |
+| `switch_size` | `(0, 1]` | `0.1` | Projected diameter, as a fraction of the view's shorter side, below which the impostor takes over from the mesh. |
+| `material` | asset ID | `byte_engine/rendering/impostor.bema` | The [Impostor domain](/docs/reference/rendering/visibility/impostors#impostor-domain) material the impostor's variant specializes. |
+
+Every key is optional. Unknown keys, or values outside these ranges, fail the bake.
+A model without an `impostor` block has no impostor.
+
+The block can't be used with:
+
+- [authored detail levels](/docs/reference/assets#authored-detail-levels) whose primitives take over from others;
+- skinned models.
+
+Either combination fails the bake.
+
+## Resources
+
+Baking the mesh writes the impostor into the mesh's own resources:
+
+| Resource | ID | Contents |
+|---|---|---|
+| Primitive | One more primitive of the `Mesh` | The [proxy box](/docs/reference/rendering/visibility/impostors#proxy-box), one detail level, and the takeover error from [Detail level](/docs/reference/rendering/visibility/impostors#detail-level). Its material is the variant below. |
+| `Variant` | `<mesh>#impostor` | A variant of the `material` setting's material. It binds the three layers and the static values `frames` and `projection`, with `alpha_mode` `Mask` and the `alpha_cutoff` setting. |
+| `Image` | `<mesh>#impostor/albedo`, `#impostor/normal_depth`, `#impostor/surface` | The atlas layers below. |
+
+These are [container fragments](/docs/reference/assets#container-fragments) of the model. Requesting any of them bakes the mesh.
+
+### Bake sphere
+
+Every frame is an orthographic view of one sphere in mesh space: the bounding sphere the takeover rule shares between the mesh's primitives and the impostor, around all of them at full detail.
+`C` is its center and `R` its radius.
+
+### Atlas layers
+
+| Layer | Channels | Color space |
+|---|---|---|
+| `albedo` | RGB albedo, A coverage | sRGB |
+| `normal_depth` | RGB mesh-space normal (`n * 0.5 + 0.5`), A depth | linear |
+| `surface` | R roughness, G metalness, B occlusion, A unused | linear |
+
+- **Depth** is the signed distance from the frame plane along the frame's view direction, divided by `R` and remapped from `-1..1` to `0..1`. The frame plane passes through `C`, facing the frame's direction.
+- **Coverage** is 1 where the frame's view hits the mesh and 0 elsewhere.
+- **Emission** isn't baked. A mesh's emission is lost at impostor distance.
+
+Each layer is encoded as BC7 with a full mip chain; the albedo's levels keep the coverage of `alpha_cutoff`. The frame tiles are power-of-two squares aligned to their own size, so each mip level down to one texel per frame holds whole frames. The [frame blend](/docs/reference/rendering/visibility/impostors#frame-blend) never samples a level past that one, so no sample mixes two frames.
+
+## Octahedral mapping
+
+Directions are in mesh space with **+Y up**.
+`L1(d) = |d.x| + |d.y| + |d.z|`.
+
+| Projection | `encode(d)`, with `p = d.xz / L1(d)` |
+|---|---|
+| Octahedral (Cigolle et al. 2014) | `p * 0.5 + 0.5` when `d.y ≥ 0`, otherwise `(1 - abs(p.yx)) * sign(p) * 0.5 + 0.5` |
+| Hemi-octahedral (Brucks 2018) | `(p.x + p.y, p.x - p.y) * 0.5 + 0.5`. Defined for `d.y ≥ 0`: a direction below the horizon is clamped to `d.y = 0` first. |
+
+`decode` is the exact inverse of each. `sign(0)` is 1.
+
+**Frame directions.** Frame `(i, j)` is baked from direction `decode(vec2(i, j) / (frames - 1))`, the direction from `C` toward its camera.
+Frame centers sit on grid vertices, so the grid edges map exactly to the pole and the horizon.
+
+**Frame basis.** A frame looks along `f = -direction`. Its image plane's axes are:
+
+- `right = normalize(cross(a, f))`, where `a` is +Z when `|f.y| > 0.99` and +Y otherwise;
+- `up = cross(f, right)`.
+
+A point `p` relative to `C` lies at tile coordinates `u = dot(p, right) / R * 0.5 + 0.5` and `v = 0.5 - dot(p, up) / R * 0.5`. Frame `(i, j)` occupies the atlas tile in column `i` and row `j`.
+
+## Frames
+
+Each frame is an orthographic view of the mesh alone, with an identity
+transform, at full detail (level 0), with no light, environment, or
+post-processing:
+
+| Property | Value |
+|---|---|
+| Direction | Looks along the frame's `f` toward `C`, with the frame basis above. |
+| Extent | `2R` on each side, `resolution / frames` texels square. |
+| Depth range | Near and far planes at `R` in front of and behind `C`. |
+| Coverage | Each material's own coverage, so masked leaves are cut as at runtime. |
+| Surface | Each covered texel holds the surface of the triangle it shows: base color, shading normal, roughness, metalness and occlusion, as the material computes them. |
+| Uncovered texels | Coverage 0. Each holds the mean of its 8 neighbors within the same tile that hold a value, repeated until every texel of the tile holds one, so mips and filtering don't bleed background into silhouettes (Brucks 2018). |
+
+The bake reads the mesh, its materials, and their images. A change to any of
+them bakes the impostor again; a change to another asset's material doesn't.
+Baking needs a GPU that supports mesh shading, and fails without one.
+
+## References
+
+- Ryan Brucks, "Octahedral Impostors," shaderbits.com, 2018. The frame layout, three-frame blend, depth parallax step, dilation and dithered transition.
+- Epic Games, Impostor Baker plugin for Unreal Engine 4. The reference implementation and default constants.
+- Amplify Creations, Amplify Impostors manual. Production notes on the same technique.
+- Zina H. Cigolle et al., "A Survey of Efficient Representations for Independent Unit Vectors," *Journal of Computer Graphics Techniques* 3(2), 2014. The octahedral mapping.
+- Chris Wyman and Morgan McGuire, "Hashed Alpha Testing," I3D 2017. Stable alpha testing for foliage at distance.

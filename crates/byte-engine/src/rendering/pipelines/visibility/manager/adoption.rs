@@ -290,7 +290,7 @@ impl VisibilityPipelineManager {
 			{
 				warn!(
 					"Visibility IES profile is invalid: {id}. The most likely cause is that the image was not baked from a usable .ies file or has an invalid candela scale. See {}",
-					crate::online_docs_url("use/lighting#use-an-ies-profile")
+					crate::online_docs_url("use/lighting/local-lights#use-an-ies-profile")
 				);
 			}
 			_ => {}

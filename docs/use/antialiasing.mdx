@@ -62,7 +62,7 @@ app.setup_taa_render_pass(
 );
 ```
 
-Or set `render.taa.technique` to `metalfx` and `render.taa.scale` to a value such as `0.67` while the application runs.
+Or set `render.taa.technique = metalfx` and `render.taa.scale = 0.67`, or another scale, while the application runs.
 A scale of `0.5` renders a quarter of the pixels; `1` keeps the window's resolution and only antialiases. Passes after
 temporal antialiasing, such as bloom and the UI, still render at the window's resolution. Where the device lacks
 MetalFX, the pass logs a warning and blends with its own shader.

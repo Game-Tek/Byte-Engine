@@ -9,10 +9,6 @@
 		"shown-transforms",
 		"sink-targets",
 		"render-features",
-		"metal-presentation",
-		"vulkan-presentation",
-		"dx12-presentation",
-		"xr-presentation",
 		"auto-exposure",
 		"color-correction",
 		"color-grading",
@@ -23,9 +19,8 @@
 		"depth-of-field",
 		"motion-blur",
 		"particles",
-		"ray-tracing",
+		"impostors",
 		"shader-variants",
-		"descriptor-sets",
 		"debug-views"
 	]
 }

@@ -218,6 +218,14 @@ published does.
 | Constraint rows | At most 7 per constraint |
 | Bodies | No fixed limit below 2^31 slots |
 
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `physics.step-lanes` | `bodies:lanes` pairs separated by commas, each lane count at least 1 | 2 lanes from 512 bodies and up to 4 from 4,000, never more than the fastest cores' threads | How many lanes a physics step runs on, by body count. `0:1` keeps every step on the calling thread. See [Physics](/docs/reference/physics). |
+
 ## Rust API
 
 - [`physics` module](/docs/api/latest/byte_engine/simulation/physics)

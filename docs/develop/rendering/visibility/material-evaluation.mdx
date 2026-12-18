@@ -9,11 +9,11 @@ visibility generator builds for it, the material prepasses, how a bake
 assembles the uber shaders, how the masked passes test opacity, or how images
 sample at computed coordinates.
 What each mode accepts and draws is specified under
-[materials](/docs/reference/rendering#materials) in the rendering reference,
+[materials](/docs/reference/rendering/visibility/materials#materials) in the rendering reference,
 and how a project picks a mode is in
 [Choose how materials are evaluated](/docs/use/resources/bake#choose-how-materials-are-evaluated).
 
-## Three dispatch shapes, one surface
+## Dispatch shapes
 
 Every mode shades a pixel with the same statements. `shader_generator/ast.rs`
 splits material evaluation into pieces, and each mode takes the pieces it needs:
@@ -181,7 +181,7 @@ the program is all the material stores. `identity` hashes both, which is
 everything the generated code depends on besides static values.
 
 The uber shaders are resources with no asset behind them. Their IDs are
-`UBER_MATERIAL_SHADERS` in `visibility/features.rs`. The material handler bakes
+`UBER_MATERIAL_SHADERS` in `visibility/materials/features.rs`. The material handler bakes
 an ID that ends in `.uber` without reading a source file:
 
 1. It queries the `Variant` resources whose `domain` is the generator's, adds
@@ -189,7 +189,7 @@ an ID that ends in `.uber` without reading a source file:
    and bakes each match as a dependency. A transparent shader asks for
    `alpha_mode` `Blend` and a coverage shader for `Mask`; the opaque shaders
    take opaque and masked variants, so they ask for nothing more. A variant the
-   query leaves out is not an input of the shader, so editing it rebakes
+   query leaves out isn't an input of the shader, so editing it rebakes
    nothing.
 2. It asks the generator for each variant's arm key in that shader. The
    generator leaves out the other phase and the other kind.
@@ -223,7 +223,7 @@ environment is sampled a second time. In the pipelines mode only that
 material's shader holds the code. An uber shader runs one lighting suffix for
 all its arms, so sharing a shader would make every material of the phase pay.
 
-`UberVariant` in `visibility/features.rs` therefore names four shaders: each
+`UberVariant` in `visibility/materials/features.rs` therefore names four shaders: each
 phase's, for translucent materials and for the others. `uber_arm_key` sets the
 lowest bit of a translucent material's key and clears it for any other, so:
 
@@ -247,12 +247,12 @@ Masked materials draw in the opaque layer, and the visibility and shadow passes
 leave out each fragment whose `opacity` falls below the material's cutoff. The
 masked raster passes can't run one pipeline per material, so the bake
 assembles two coverage shaders the same way it assembles the uber shaders,
-in both modes. Their IDs are `COVERAGE_SHADERS` in `visibility/features.rs`:
+in both modes. Their IDs are `COVERAGE_SHADERS` in `visibility/materials/features.rs`:
 one fragment for the masked visibility pass and one for the masked shadow
 passes. Both query only masked variants, by their indexed `alpha_mode`, so an
 opaque material never reaches either shader's inputs.
 
-`coverage_program` in `visibility/shader_generator.rs` splices a `when` on the
+`coverage_program` in `visibility/materials/shader_generator.rs` splices a `when` on the
 material table entry's `coverage_arm` into the fragment sources in
 `shader_generator/sources/coverage.rs`. Each arm lowers only what `opacity`
 reaches, through `CoverageStage` in `shader_generator/material.rs`, which
@@ -279,7 +279,7 @@ A sample at the mesh's coordinates passes `uv_derivative_x` and `_y` straight
 to `sample_texture_2d_array_grad`.
 
 An image whose `texcoord` input is computed needs the change of that value
-instead. `Lowering` in `resource-management/src/bemx/besl.rs` gets it by finite
+instead. `Lowering` in `resource-management/src/formats/bemx/besl.rs` gets it by finite
 differences, the measure a fragment shader's derivative instructions take:
 it lowers the coordinate's nodes a second and a third time, with `position`
 and `texcoord` moved one pixel along x and along y by `Stage::difference`, and
@@ -307,7 +307,7 @@ A material that reads no `time` lowers to no read of it.
 
 ## Arm keys
 
-`uber_arm_key` in `visibility/shader_generator.rs` hashes the program identity,
+`uber_arm_key` in `visibility/materials/shader_generator.rs` hashes the program identity,
 the components of the variant's static values, and the phase with the 64-bit
 Fowler-Noll-Vo hash, and folds the hash to 32 bits. It never returns `u32::MAX`, which marks a material
 that nothing evaluates. The bake writes the keys into the shader, and the loader
@@ -397,7 +397,7 @@ first, 32-byte layout measured the L1 eviction rate at 94 to 100, against 31 in
 
 These packings are the engine's own choices, not part of the published method.
 The layout is in the
-[deferred G-buffer](/docs/reference/rendering#deferred-g-buffer) reference.
+[deferred G-buffer](/docs/reference/rendering/visibility/materials#deferred-g-buffer) reference.
 
 `shader_generator/sources/material.rs` keeps one lighting function. The
 monolithic evaluation shaders call it after the material body, and the
@@ -405,7 +405,7 @@ deferred lighting shader calls it after reading the G-buffer.
 
 ## Decals blend before the G-buffer
 
-[Decals](/docs/reference/rendering#decals) are clustered decals, as Sousa,
+[Decals](/docs/reference/rendering/visibility/materials#decals) are clustered decals, as Sousa,
 Kasyan, and Schulz describe for id Tech 6 in "The devil is in the details"
 (SIGGRAPH 2016):
 

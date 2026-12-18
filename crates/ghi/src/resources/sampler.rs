@@ -86,8 +86,8 @@ crate::graphics_hardware_interface::handle::index_handle! {
 /// A shader declares one for a texture through a BESL `sampler` declaration, and the set holds only the image. Metal
 /// compiles the sampler into the shader. Vulkan and DX12 write every fixed sampler once, at the start of the sampler
 /// heap, and shaders read it at the index its state decides, as the
-/// [fixed sampler table](/docs/reference/ghi#descriptor-sets) specifies. It reads every level of the image, so it has
-/// no level-of-detail clamp.
+/// [fixed sampler table](/docs/develop/ghi/descriptor-sets#fixed-sampler-table) specifies. It reads every level of the
+/// image, so it has no level-of-detail clamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StaticSampler {
 	pub filtering_mode: FilteringModes,
@@ -111,9 +111,9 @@ const ISOTROPIC_SAMPLER_COUNT: u32 = 36;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 impl StaticSampler {
 	/// Returns the fixed sampler at sampler heap `index`, as the
-	/// [fixed sampler table](/docs/reference/ghi#descriptor-sets) lays them out: `filter + 2 × mip filter +
-	/// 4 × reduction + 12 × address` for the first 36, then `36 + 3 × level + address` for linear, averaging samplers
-	/// that combine up to 2, 4, 8, and 16 samples.
+	/// [fixed sampler table](/docs/develop/ghi/descriptor-sets#fixed-sampler-table) lays them out:
+	/// `filter + 2 × mip filter + 4 × reduction + 12 × address` for the first 36, then `36 + 3 × level + address` for
+	/// linear, averaging samplers that combine up to 2, 4, 8, and 16 samples.
 	pub(crate) fn fixed(index: u32) -> Self {
 		let address = |address: u32| match address {
 			0 => SamplerAddressingModes::Clamp,

@@ -78,7 +78,7 @@ const MAX_TOPICS: usize = (1 << (u64::BITS - STAMP_SEQUENCE_BITS)) - 1;
 /// Longest pause, in spin iterations, a publisher takes after losing a slot reservation race.
 const RESERVATION_BACKOFF_LIMIT: u32 = 256;
 /// Docs page that says how to set `messages.capacity`, the recovery an exhausted pool needs.
-const CAPACITY_DOCS_PATH: &str = "reference/parameters#application";
+const CAPACITY_DOCS_PATH: &str = "reference/world#parameters";
 /// Delay before a publisher waiting on an exhausted pool reports it, and between later reports.
 const EXHAUSTED_POOL_FIRST_REPORT: Duration = Duration::from_secs(1);
 const EXHAUSTED_POOL_REPORT_INTERVAL: Duration = Duration::from_secs(5);

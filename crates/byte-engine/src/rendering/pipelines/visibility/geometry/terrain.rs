@@ -3,7 +3,7 @@
 //!
 //! [`TerrainCuts`] makes both selections from a node tree alone, so the rules are testable without a GPU.
 //! [`TerrainStreams`] keeps every terrain's state across frames and reports what the manager must change in the scene.
-//! The rules are specified under [terrains](/docs/reference/rendering#terrains).
+//! The rules are specified under [terrains](/docs/reference/rendering/visibility#terrains).
 
 #![expect(
 	clippy::disallowed_types,

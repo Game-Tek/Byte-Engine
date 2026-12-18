@@ -62,7 +62,7 @@ impl From<Material> for Color {
 /// A material draws with its own pipeline and draw call, so keep it to the few elements that need it. Build one with
 /// [`Self::new`], set the values of its parameters with [`Self::set`], and pass it to
 /// [`ConcreteLayer::color`]. Only a container's fill layer takes a material. The
-/// [UI material reference](/docs/reference/bemx#ui-domain) lists what its graph can read.
+/// [UI material reference](/docs/reference/assets/bemx#ui-domain) lists what its graph can read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Material {
 	/// The asset ID of the material, such as `byte_engine/editor/graph-grid.bema`.

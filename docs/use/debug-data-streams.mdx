@@ -28,7 +28,7 @@ Debug builds that bake on demand open one stream themselves: the asset manager's
 
 ## Choose where the records go
 
-Start the application with `debug.streams` set to `stderr`, `stdout`, `log`, or a file path:
+Start the application with `debug.streams = stderr`. The value can also be `stdout`, `log`, or a file path:
 
 ```bash
 cargo run -- --debug.streams=streams.ndjson

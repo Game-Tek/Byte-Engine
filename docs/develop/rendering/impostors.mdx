@@ -1,0 +1,78 @@
+---
+title: Impostor bake
+description: Understand how a model's bake draws its impostor atlas with the renderer's own visibility code, why it's built that way, and the rules a change to the bake must keep.
+icon: Trees
+---
+
+Read this page before you change the impostor bake, its atlas, or the
+octahedral mapping. What an impostor holds is specified in the
+[impostors reference](/docs/reference/rendering/impostors), and how the
+visibility pipeline draws one in
+[visibility pipeline impostors](/docs/reference/rendering/visibility/impostors).
+
+## Design
+
+Impostors exist for foliage first. A forest is tens of thousands of trees, and
+most of them cover a few pixels.
+
+The engine follows Ryan Brucks's octahedral impostors and uses that method's
+formulas and constants: the frame layout, the three-frame blend, the depth
+parallax step, dilation, and the dithered transition. The default `frames` and
+`resolution` come from Unreal's Impostor Baker, as starting points to tune per
+asset.
+
+These choices are the engine's own:
+
+- **Impostors bake with the asset**, like lightmaps, so nothing bakes while an
+  application runs, and a model's impostor is fresh whenever its mesh is.
+- **Frames hold surface data, not color**, so an impostor is lit, shadowed, and
+  fogged by the same pipeline as the mesh it replaces.
+- **The bake draws with the renderer's own visibility code**, so masked
+  coverage, material evaluation, and normals match what the mesh shows at
+  runtime.
+
+## Bake steps
+
+The impostor bakes on the GPU, after the mesh, its materials and their images,
+on a thread of its own with a headless device, as the lightmap bake does.
+`rendering/impostors/bake.rs` holds the GPU half, and
+`rendering/impostors/atlas.rs` turns the read-back frames into atlas layers.
+
+1. **Load.** The mesh, its materials, and their images load through the
+   lightmap bake's `BakeLoad`. The mesh is the only instance, with an identity
+   transform, at full detail.
+2. **Views.** `frame_views` builds one orthographic view per frame, row after
+   row, as the reference's [frames](/docs/reference/rendering/impostors#frames)
+   specify.
+3. **Visibility.** The renderer's own `meshlet-task`, visibility, and coverage
+   shaders draw each frame, dispatched directly instead of from GPU-built work
+   ranges.
+4. **Surface capture.** `IMPOSTOR_BAKE_SHADER`, assembled from the mesh's own
+   materials, writes each covered texel's surface and depth.
+5. **Dilation.** `AtlasBuilder` fills each uncovered texel from its covered
+   neighbors, tile by tile, and leaves its coverage at 0.
+6. **Store.** The layers are encoded through the image processor and stored
+   with the variant and the mesh.
+
+## Rules a change must keep
+
+- Draw with shaders built from the mesh's own materials only. Materials of
+  other assets aren't an input, so changing them never bakes the impostor
+  again.
+- Keep the frame basis, frame directions, and mapping in one place each, and
+  equal between the bake and the shaders that sample the atlas. A mismatch
+  shows as a view that slides as the camera turns.
+- Never let dilation raise coverage: it fills color, normal, and depth only.
+- Keep frame tiles power-of-two squares aligned to their own size, so each mip
+  level down to one texel per frame holds whole frames.
+
+## Tests that guard the rules
+
+- `rendering/impostors/atlas.rs`: `covered_texels_hold_their_surface_and_depth`,
+  `dilation_fills_a_tile_without_covering_it`, and `albedo_is_stored_as_srgb`.
+- `octahedral_encoding_preserves_axes_and_folds_the_lower_hemisphere` and
+  `octahedral_decoder_preserves_normal_directions_in_the_besl_vm` guard the
+  mapping.
+- `the_impostor_bake_program_links`, `the_impostor_raster_programs_link`, and
+  `the_default_impostor_material_links` guard the shaders the bake and the
+  visibility pipeline build.

@@ -674,7 +674,7 @@ impl Runtime {
 	}
 
 	/// Replaces the pressed elements, one by the pointer and one by Enter, waking state waits when they changed. See
-	/// [Pressed state](/docs/reference/gui#pressed-state).
+	/// [Pressed state](/docs/reference/gui/interaction#pressed-state).
 	pub(super) fn set_pressed(&mut self, pressed: [Option<Id>; 2]) {
 		if self.pressed != pressed {
 			self.pressed = pressed;

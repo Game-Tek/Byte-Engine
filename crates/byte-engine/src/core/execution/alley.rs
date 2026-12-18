@@ -11,6 +11,14 @@
 /// [`ConcreteLane::each`] and [`ConcreteLane::broadcast`]. Sections cost far less than dispatches, which wake
 /// threads, and a dispatch allocates nothing for its sections, so prefer one dispatch that runs a whole algorithm
 /// over many small dispatches. Call [`Self::execute`] or [`Self::execute_phased`] to dispatch work.
+///
+/// Every lane must run the same sections in the same order, with the same kind, value type, key, and claim limit.
+/// Lanes that differ fail the dispatch where they meet: at the end of an `each` section or stage, or at a broadcast.
+/// A panic in a lane also fails it. A failed dispatch returns once every lane and the caller finished, with the
+/// panic of the lane that failed it first, and the alley stays usable.
+///
+/// A section's value is at most 64 bytes, aligned to at most 64 bytes, and a dispatch keeps the values of at most 32
+/// sections; sections whose value has no size don't count. A claim runs on at most 65,535 lanes.
 pub struct Alley {
 	pool: LanePool,
 	/// Where the lanes of a dispatch meet. It lives as long as the alley, so a dispatch allocates nothing for it. Its

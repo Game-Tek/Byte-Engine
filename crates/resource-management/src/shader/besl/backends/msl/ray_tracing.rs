@@ -1,7 +1,7 @@
 //! Lowers ray generation and closest-hit shaders, and the ray queries any kernel can run, to Metal.
 //!
 //! The lowering follows the contract between the Metal GHI backend and the shaders it links, which the ray tracing
-//! design note (`docs/develop/rendering/ray-tracing.mdx`) describes. A ray generation shader becomes a compute kernel
+//! design note (`docs/develop/ghi/ray-tracing.mdx`) describes. A ray generation shader becomes a compute kernel
 //! that runs closest hits through the visible function table at [`SHADER_BINDING_TABLE_BINDING_INDEX`]. A closest hit
 //! becomes a `[[visible]]` function that reaches its push constant and descriptor sets through the addresses the kernel
 //! passes it, because a visible function has no argument table of its own.

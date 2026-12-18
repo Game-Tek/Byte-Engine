@@ -1,0 +1,100 @@
+---
+title: Interaction
+description: Look up the events UI elements receive, hit testing, pointer shapes, presses, clicks, and drags.
+icon: MousePointerClick
+---
+
+## Events
+
+| Event | Fires | Delivered to | Carries |
+| --- | --- | --- | --- |
+| Actuated | Once per release since the last evaluation that ended a press without activating a drag, over the pressed surface; and once per Enter release that ends an Enter press on the same focused element; see [Accept](/docs/reference/gui/focus#accept) | The pressed surface, or the accepted element, no bubbling | |
+| Scrolled | Once per scroll recorded since the last evaluation | The surface under the cursor, then each ancestor | The scroll delta |
+| Grabbed | When a press finds a surface and no source is held | The pressed surface, at once | |
+| Dragged | At the start of an evaluation, when the capture is active and the pointer moved | The held source | The offset from the press point |
+| Dropped | When a release produces a drop | The surface under the release point in the last evaluated frame, excluding the source, then each ancestor | The released source |
+| Drag ended | After every release, whether it actuated, dropped, or neither, and on cancel | The source | The drop target, if any |
+| Pointer entered | When the surface under the pointer changes, skipping a held source | The new surface, then each ancestor that didn't already contain the pointer | |
+| Pointer exited | Before the entries of the same evaluation | The previous surface, then each ancestor that no longer contains the pointer | |
+
+Key events carry a key, either escape, backspace, or enter, and fire only on a press.
+Text edit events carry one inserted or one deleted character; a deletion is
+queued only when the focused element is a text field with content.
+
+An input is kept only when a task is waiting for exactly that target and event;
+otherwise it's discarded. Delivered inputs queue in the task's inbox and are
+taken oldest first, one per wait. A wait stays registered only while its task
+keeps polling it. Removing an element drops its waits and queued inputs.
+
+Within one evaluation: a changed size cancels any drag; the pointer syncs;
+drag and drop events route; the frame counter advances and due timers and
+frame waits wake; ready tasks run; if the application context was written,
+polled values are read again and the tasks whose value changed run; layout
+runs; hover, click, and scroll events route; hover focus applies;
+directional moves apply; Enter accepts route; the focused element's keys and text
+edits route; kept focus applies; the pressed state updates; ready tasks run
+again.
+
+## Hit testing
+
+| Rule | Value |
+| --- | --- |
+| Hit-testable elements | Containers turned on, editable text always, curves with a hit width. Never images or paths. |
+| Opacity | Doesn't affect hits, even at 0. |
+| Bounds | Half-open: the left and top edges hit, the right and bottom don't. |
+| Sector | The point must also fall inside the sector, shaped against the logical rectangle. |
+| Trapezoid | The point must also fall inside the trapezoid, shaped against the logical rectangle. |
+| Curve | The point must be within half the scaled hit width of the flattened curve, which can reach beyond the declared size. |
+| Frontmost | The highest depth rank, then the later layout index. A held drag source can be excluded. |
+| Outside the indexed area | No hit. |
+| Geometry | The transformed logical rectangle intersected with the effective clip, from the last evaluated frame, without running layout. |
+
+## Pointer shape
+
+A container can name a [pointer shape](/docs/reference/rendering#pointer-shapes)
+for the window to show. An element that names none takes its parent's.
+
+| Rule | Value |
+| --- | --- |
+| Target | The held source, if any; otherwise the hovered surface. A held source keeps its shape while the pointer leaves it. |
+| Shape | The shape of the target or of its nearest ancestor that names one. `Default` when neither does, or when nothing is hovered or held. |
+| When | Each evaluation, after hover. An edit to the target's shape shows without the pointer moving. |
+| Report | The engine reports a shape once after an evaluation changes it. The host sends it to the window. |
+| Layout and drawing | A shape changes neither. |
+
+## Press, click, and drag
+
+Pointer input is one sequence of moves, presses, releases, and cancels. Every
+press is held as a gesture until its release, and the release decides whether
+the gesture was a click or a drag, as a DOM `click` follows `pointerdown` and
+`pointerup` on the same element.
+
+| Input | Result |
+| --- | --- |
+| Move | Moves the pointer, which hover follows from the next evaluation. While a source is held, it also moves the capture. Reports whether a source is held. |
+| Press | Moves the pointer to the press position and marks it pressed. Hit-tests the last evaluated frame: the frontmost hit-testable surface becomes the held source and gets Grabbed. Reports whether the UI took the press: a press that hits nothing, comes before the first evaluation, or comes while a source is held takes nothing, and the host can give it to what's behind the UI. Either way, the press applies the focus press rule at once; see [Focus](/docs/reference/gui/focus). |
+| Release | Moves the capture to the release position first, so a release alone can activate a drag, and clears the pressed mark. Before activation, a release whose position hits the held source in the last evaluated frame actuates it; one that lands elsewhere does nothing. After activation, it yields a drop. The source then hears that the drag ended. |
+| Cancel | Clears the pressed mark, the held source without a drop, queued clicks and scrolls, key states, key presses, and text edits, and tells a held source the drag ended. A changed evaluation size cancels first. |
+
+| Rule | Value |
+| --- | --- |
+| Capture | One at a time. |
+| Activation | Only when the held source is draggable, once the pointer has moved 6 layout units from the press point. A gesture stays active if it returns, so it never actuates. A gesture on any other source never activates: wherever the pointer moves, its release actuates the source when it lands on it, and yields no drop. |
+| Clicks per evaluation | Each press and release pair actuates once, however many arrive between two evaluations. They route with hover and scrolls, after layout. |
+
+## Pressed state
+
+An element is pressed while a release would actuate it, so a component can show
+a press as it starts, such as a button that sinks under the finger, and let go
+of it however the press ends. A component follows the state with a press-change
+wait, which resolves with the element's state once it differs from the one the
+component last knew.
+
+| Rule | Value |
+| --- | --- |
+| Pointer | The held source is pressed while its gesture isn't active and the pointer hits it in the last evaluated frame. It lets go while the pointer is off it, and is pressed again when the pointer comes back. Only a draggable source's gesture activates, so any other source stays pressed as far as the pointer moves over it. |
+| Enter | The accept target is pressed while it's the element keys reach; see [Accept](/docs/reference/gui/focus#accept). |
+| Elements | At most two at once: one by the pointer and one by Enter. Both may be the same element. |
+| Updates | Once per evaluation, after kept focus applies. A press that begins and ends between two evaluations never shows as pressed, and only actuates. |
+| Ends | Release, cancel, an active drag, the focus moving away, and the element leaving the layout each end a press without a separate signal; the state just turns false. Actuated, when a release produces it, arrives in the same evaluation the state turns false. |
+| Waits | A wait on an element that isn't laid out resolves with false once it knew true, and stays pending once it knew false. |

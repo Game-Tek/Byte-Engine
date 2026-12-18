@@ -1,0 +1,105 @@
+---
+title: Use the graphics hardware interface
+description: Work with the GPU directly through the GHI crate, which runs one API on Metal, Vulkan, and Direct3D 12, and find the task page for what you want to do.
+icon: Computer
+---
+
+The graphics hardware interface (GHI) is the `ghi` crate that the renderer, and
+your application when it works with the GPU directly, talks to the GPU through.
+It runs one Rust API on Metal on macOS, Vulkan on Linux, and Direct3D 12 on
+Windows, so the code you write runs on every platform the engine supports.
+
+Inside a Byte Engine application the renderer already owns the device. A render
+pass you write reaches the GPU through the context that
+`RenderPassBuilder::context` returns, so you skip device creation and start at
+[Create buffers and images](/docs/use/ghi/resources). Use the GHI on its own,
+from [Create a device and a context](/docs/use/ghi/devices), in a tool or a test
+that has no renderer.
+
+How the loader and the renderer share one device is in the
+[loading timeline](/docs/develop/rendering/loading) design note.
+
+## Choose a task
+
+- [Create a device and a context](/docs/use/ghi/devices)
+- [Create buffers and images](/docs/use/ghi/resources)
+- [Record a frame and present it](/docs/use/ghi/frames)
+- [Run a compute shader](/docs/use/ghi/compute)
+- [Read what earlier draws wrote in the same pass](/docs/use/ghi/attachment-reads)
+- [Share memory between short-lived images](/docs/use/ghi/image-groups)
+- [Shade tiles at a coarser rate](/docs/use/ghi/shading-rate)
+- [Read results back](/docs/use/ghi/readback)
+- [Trace rays](/docs/use/ghi/ray-tracing)
+- [Measure GPU time with counters](/docs/use/ghi/counters)
+- [Load files with resource I/O](/docs/use/ghi/resource-io)
+- [Open a system dialog](/docs/use/ghi/dialogs)
+- [Follow the user's presentation preferences](/docs/use/ghi/preferences)
+
+## Backend support
+
+Each backend needs a recent platform and turns some optional features on only
+where the GPU has them. Check the context's support query, named in each task,
+before you use an optional feature.
+
+| Requirement | Metal | Vulkan | Direct3D 12 |
+| --- | --- | --- | --- |
+| Platform | macOS 27 and Metal 4 | Vulkan 1.4 with the descriptor heap, swapchain maintenance, and shader atomic float extensions, and compute subgroups of 1 to 128 lanes | Feature level 12.2, Shader Model 6.9, enhanced barriers, root signature 1.2, native 16-bit operations, 64-bit atomics, the Agility SDK 1.619.5, DXC 1.9.2607, and DirectStorage |
+| Frames in flight by default | 3 | 2 | 2 |
+| Swapchain images | 2 or 3 | Up to 8 | 2 to 8 |
+| Presented time | Reported | Not reported | Not reported |
+| Workloads on one queue | Raster, compute, and transfer always; ray tracing when the device supports it | Graphics, compute, and transfer families | Every workload on a direct queue |
+
+| Feature | Metal | Vulkan | Direct3D 12 |
+| --- | --- | --- | --- |
+| Validation, GPU validation, API dump | Not used | Validation layers, GPU-assisted validation, API dump layer | Debug layer and GPU-based validation; no dump |
+| Ray tracing | When the GPU supports it | When the GPU has the acceleration structure, ray query, ray tracing pipeline, and pipeline library extensions | When the GPU has DirectX Raytracing (DXR) tier 1.1 |
+| Tile functions | Always | Not supported | Not supported |
+| Mesh shading | Always | With the mesh shader extension | Always |
+| Variable rate shading | Not supported | With `VK_KHR_fragment_shading_rate` pipeline and attachment rates, and an attachment texel size from 8 to 16 | With variable rate shading tier 2 |
+| Pipeline statistics counters | Not supported | Not supported yet | Supported |
+| Resource I/O | Supported | Not supported | Supported |
+
+These gaps remain:
+
+- Every backend: destroying images, buffers, and shaders; buffers in image
+  groups. Sparse resources have no effect.
+- Metal: frame capture.
+- Vulkan: timed present, and lowering the frames in flight.
+- Direct3D 12: texture transfers from a swapchain, and storage views of cube images.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Frames in flight | 3 |
+| Bindings per descriptor set layout | 64 |
+| Descriptor sets per shader | 15 |
+| Counters per frame | 512 |
+| Texture copy row pitch alignment | 256 bytes |
+| Push constants | Within the pipeline's declared ranges, at offsets and sizes that are multiples of 4 |
+| Instance custom index, hit group offset, and hit record | Below 2^24 |
+| Instance mask | 8 bits |
+| Shading-rate attachments per render pass | 1 |
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `cache.path` | Path, relative to the working directory | `cache` under the application directory in a debug build; otherwise the user's cache directory for the application | The directory the application writes what it can always rebuild, such as the pipeline cache and the DX12 shader cache. The user's cache directory is `~/Library/Caches/<application>` on macOS, `%LOCALAPPDATA%\<application>\cache` on Windows, and `$XDG_CACHE_HOME/<application>` or `~/.cache/<application>` elsewhere, where `<application>` is the name the application starts with. It's created when first written. |
+| `render.debug` | Lenient boolean | `true` in debug builds | Graphics API validation. When the instance can't be created with validation, the engine logs a warning and retries with every debug option off. |
+| `render.debug.dump` | Lenient boolean | `false` | API call dump. |
+| `render.debug.extended` | Lenient boolean | `false` | GPU-assisted validation. |
+| `render.debug.labels` | Lenient boolean | The value of `render.debug` | Object labels and command debug groups. |
+| `render.ghi.features.counters` | Lenient boolean | `true` on debug builds, `false` on release builds | GPU timing counters. While off, no `frame`, `scene`, `pass`, or `stage` GPU metric reports a time. |
+| `render.ghi.features.mesh-shading` | Lenient boolean | `true` | Requests mesh shading from the device. |
+| `render.ghi.features.ray-tracing` | Lenient boolean | `true` when `render.surfel-gi.enabled` or `render.probe-gi.enabled` is | Requests ray tracing from the device. The Metal and Vulkan backends trace rays on a GPU that supports it; elsewhere the device reports none. |
+| `render.ghi.features.xr` | Lenient boolean | `false` | Creates the device through the XR runtime, so an [XR display](/docs/reference/xr) can open. Without a runtime or a headset, the device is created without one and one warning is logged. |
+| `render.pipeline-cache.path` | Path | `pipelines.cache` in the `cache.path` directory | A pipeline cache file. A relative path is relative to the `cache.path` directory. A missing file is fine; pipelines compiled during the run are appended when the renderer closes. |
+| `render.pipeline-cache.enabled` | Lenient boolean | `true` | Whether the application keeps the pipeline cache. When `false`, `render.pipeline-cache.path` is ignored and the driver manages its cache. |
+| `render.swapchain.images` | Positive count; invalid or 0 is ignored | The backend's choice | The swapchain image count each window requests. |
+| `render.pipeline-compilation.threads` | Count; invalid is ignored | Half the available parallelism, clamped to 1 through 4 | Pipeline compilation threads. |
+| `render.display-link` | Lenient boolean | `false` | Samples the time the display shows each Vulkan window's frame; see [display cadence](/docs/reference/time#tick-time). A Vulkan window waits for the display whenever the driver supports present waits, and reports the time only when the surface reports presentation timings. Metal ignores it: a Metal window always waits for the display before its tick simulates and always reports that time. DX12 and `unattended` runs ignore it. |
+
+On Windows, the `BYTE_ENGINE_D3D12_SDK_PATH` environment variable overrides the Direct3D 12 Agility SDK path.

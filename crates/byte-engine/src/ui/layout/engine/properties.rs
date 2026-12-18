@@ -99,7 +99,7 @@ fn warn_undrawn_material(layer: &ConcreteLayer, undrawn: impl Fn(&LayerKind) -> 
 	if matches!(layer.color, Color::Material(_)) && undrawn(&layer.kind) {
 		log::warn!(
 			"A UI layer paints with a material, but it isn't a container's fill, so it isn't drawn. The most likely cause is a material given to a stroke, a shadow, a curve, or a path. Paint those with a color or a gradient, and give the material to a container's fill layer. See {}.",
-			crate::online_docs_url("reference/bemx#ui-domain")
+			crate::online_docs_url("reference/assets/bemx#ui-domain")
 		);
 	}
 }
@@ -248,7 +248,7 @@ impl Properties<'_, Container> {
 	/// between. Containers start with it off. Children keep their own policy. Next, have the host call
 	/// [`crate::ui::Engine::move_focus`] for each direction pressed, and await
 	/// [`crate::ui::Context::focus_change`] to draw the focused state. See
-	/// [Directional moves](/docs/reference/gui#directional-moves).
+	/// [Directional moves](/docs/reference/gui/focus#directional-moves).
 	pub fn focusable(self, enabled: bool) -> Self {
 		self.target.focusable = enabled;
 		self
@@ -258,7 +258,7 @@ impl Properties<'_, Container> {
 	/// or a canvas that pans. Containers start with it off, so a press on a button stays a click however far the
 	/// pointer moves over it. Children keep their own policy. Next, await [`crate::ui::Events::Dragged`] for the
 	/// motion and [`crate::ui::Events::DragEnded`] for the end. See
-	/// [Press, click, and drag](/docs/reference/gui#press-click-and-drag).
+	/// [Press, click, and drag](/docs/reference/gui/interaction#press-click-and-drag).
 	pub fn draggable(self, enabled: bool) -> Self {
 		self.target.draggable = enabled;
 		self
@@ -316,7 +316,7 @@ impl Properties<'_, Container> {
 	/// Makes centering flows line up `center` instead of the middle of the box: a point given as fractions of the
 	/// width and height from the top-left corner, such as the optical center of the icon the container holds. `None`
 	/// lines up the middle again. [`crate::ui::draw_vector`] sets it from a vector image's optical shift. See
-	/// [Visual center](/docs/reference/gui#visual-center).
+	/// [Visual center](/docs/reference/gui/layout#visual-center).
 	pub fn visual_center(self, center: impl Into<Option<[f32; 2]>>) -> Self {
 		self.target.visual_center = center.into().filter(|[x, y]| x.is_finite() && y.is_finite());
 		self

@@ -5,7 +5,7 @@ icon: Settings
 ---
 
 Every headed application serves an HTTP inspector on loopback while it runs,
-or on the address `inspector.address` names; see [Parameters](/docs/reference/parameters).
+or on the address `inspector.address` names; see [Parameters](#parameters).
 Its routes, parameters, and status codes are specified by the
 [HTTP API](/docs/api/inspector/summarizeMetrics) in the API section; this page
 specifies what the data means. To read metrics while measuring a change,
@@ -77,13 +77,13 @@ Every application accepts these:
 | --- | --- | --- |
 | `TransformationUpdate` | A complete transform: `position` and `scale` as three numbers, `orientation` as four. | Moves the entity. |
 | `CameraUpdate` | Camera settings, as the camera payload table describes. | Replaces every setting of the camera the entity is, from the next frame on. |
-| `PointLightUpdate`, `ConeLightUpdate`, `DirectionalLightUpdate` | A light's settings, as the level's [`point_light`, `cone_light`, and `directional_light` kinds](/docs/reference/levels#kinds) write them. | Replaces every setting of the light of that kind the entity is, from the next frame on. |
+| `PointLightUpdate`, `ConeLightUpdate`, `DirectionalLightUpdate` | A light's settings, as the level's [`point_light`, `cone_light`, and `directional_light` kinds](/docs/reference/assets/levels#kinds) write them. | Replaces every setting of the light of that kind the entity is, from the next frame on. |
 | `Delete`, `Destroy` | Null. | Deletes and retires the entity. |
 | `TriggerAction` | An input value tagged by its kind, such as a float. | Publishes an action event as if from a device. The target is the action's handle, found by name in the entity query. A target without an `action` property, or a value whose `type` isn't the action's, rejects the message. |
 
 A missing field of a `TransformationUpdate` or `CameraUpdate` payload takes
 its default, and an unknown field rejects the message. A light's payload takes
-the same defaults and rules as its [level kind](/docs/reference/levels#lights),
+the same defaults and rules as its [level kind](/docs/reference/assets/levels#lights),
 and a light property reports every setting as it was authored: its color as
 `kelvin` or `linear_srgb`, and its intensity in the quantity it was given in. The camera payload has
 these fields, whose rules are the
@@ -137,14 +137,14 @@ keeps every entity.
 
 A spawn takes a level's source, the same JSON a `.level` file holds, or the ID
 of a baked level or prefab, and spawns it into the running application, as
-spawning a baked level does; see [Levels](/docs/reference/levels) and
-[Prefabs](/docs/reference/prefabs). Use it to add entities while the application
+spawning a baked level does; see [Levels](/docs/reference/assets/levels) and
+[Prefabs](/docs/reference/assets/prefabs). Use it to add entities while the application
 runs, such as a mesh or a prefab an editor drops into the scene.
 
 | Rule | Behavior |
 | --- | --- |
 | Spawner | The application's: a level spawns only once the application gave the inspector its spawner, and only kinds that spawner knows spawn. Without one, every spawn fails. |
-| Source | Checked as [baking](/docs/reference/levels#baking) checks a level file, except that a level that names a mesh to [merge](/docs/reference/levels#merged-placements) isn't merged. The prefabs its instances place load from the application's resource manager. |
+| Source | Checked as [baking](/docs/reference/assets/levels#baking) checks a level file, except that a level that names a mesh to [merge](/docs/reference/assets/levels#merged-placements) isn't merged. The prefabs its instances place load from the application's resource manager. |
 | ID | A baked level or prefab, loaded from the application's resource manager with every prefab it reaches, and placed at the transform the spawn gives. A prefab takes its parameters' defaults. Only in-process tools spawn by ID. |
 | Answer | The level's root. Its entities take the handles that follow, one each, in the order baking stores them: parents first, otherwise in the source's order. |
 | Failure | A source that doesn't bake, or an entity whose component doesn't fit its kind, spawns nothing and answers with the cause. |
@@ -261,6 +261,16 @@ event name and its data.
 | Rendering on demand | A request wakes the loop so a frame renders. |
 | Unattended runs | Every tick renders every window, shown or not, so a capture lands on the next tick. See [Unattended runs](/docs/reference/time#unattended-runs). |
 | Response headers | The frame, sink, format, width, height, and, for raw captures, the bytes per row. |
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `metrics-out` | Path | None | Writes the metrics when the application closes: every retained tick as NDJSON when the extension is `ndjson`, otherwise the summary as JSON. |
+| `inspector.address` | IPv4 or IPv6 address | Both loopback addresses | The only address the HTTP inspector serves on. Set `0.0.0.0` or `::` to reach it from another machine. The inspector has no authentication, so an address that isn't loopback logs a warning. |
+| `inspector.port` | Port number | 6680 | The HTTP inspector's port on each of its addresses. When the default is in use, the inspector serves on a free port the system picks and logs it as a warning; a port you set that's in use stops startup. |
 
 ## Rust API
 

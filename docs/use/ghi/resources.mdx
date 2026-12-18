@@ -1,0 +1,161 @@
+---
+title: Create buffers and images
+description: Declare how the CPU reaches a buffer and how many copies it has, create buffers and images, and fill them from the CPU.
+icon: Database
+---
+
+Create a buffer for data your shaders read or write, such as parameters,
+vertices, or results, and an image for pixels, such as a render target or a
+texture. You declare what the CPU does with a buffer and how many copies each
+resource has, and the GHI places the memory to match on every GPU.
+
+## Choose host access and copies
+
+Pick a buffer's host access by what the CPU does with it:
+
+| Host access | Use it when |
+| --- | --- |
+| `HostAccess::None` | Only GPU commands read and write the buffer. The default, and the only access an image takes. |
+| `HostAccess::Write` | The CPU writes the buffer and never reads it back, such as parameters or staging bytes. |
+| `HostAccess::Read` | The CPU reads what GPU commands wrote, such as results. |
+
+Then pick its copies, which images take too:
+
+| Copies | Use it for |
+| --- | --- |
+| `Copies::One` | Persistent data and scratch. The default. |
+| `Copies::PerFrame` | Data the CPU writes every frame, readbacks, and history a later frame reads. Each frame in flight gets its own copy, so the CPU never writes what the GPU still reads. |
+
+A command recorded in a frame uses that frame's copy. A
+[workload](/docs/use/ghi/frames#submit-work-outside-frames) uses copy 0.
+
+## Create a buffer
+
+Build the buffer with `ContextCreate::build_buffer` and a `buffer::Builder`.
+The type you name is its contents: one `Pod` value, or a slice whose length the
+builder sets.
+
+```rust
+use ghi::{Context as _, ContextCreate as _, Copies, HostAccess, Uses, resources::buffer};
+
+// Parameters the CPU rewrites every frame.
+let parameters = context.build_buffer::<[f32; 4]>(
+	buffer::Builder::new(Uses::Storage)
+		.name("Parameters")
+		.host_access(HostAccess::Write)
+		.copies(Copies::PerFrame),
+);
+
+// A table known at creation, written into every copy before any command reads it.
+let weights = context.build_buffer_with::<[f32; 4]>(
+	buffer::Builder::new(Uses::Storage).name("Weights").host_access(HostAccess::Write),
+	|weights| *weights = [0.1, 0.2, 0.3, 0.4],
+);
+
+// Results only the GPU writes, 1,024 of them.
+let results = context.build_buffer::<[u32]>(buffer::Builder::new(Uses::Storage).name("Results").length(1024));
+```
+
+Every copy of a buffer starts zero-initialized.
+
+## Write a buffer from the CPU
+
+Write a buffer with a copy per frame inside the frame, through `Frame::map`.
+Starting the frame waited for the last frame that used this copy, so the write
+is safe, and work submitted after it reads what you wrote:
+
+```rust
+use ghi::Frame as _;
+
+// Inside a queue execution; see Record a frame and present it.
+let frame = execution.frame().unwrap();
+*frame.map(parameters) = [1.0, 0.5, 0.25, 1.0];
+```
+
+A copy keeps what was last written to it, so write everything the frame reads.
+
+Map a buffer with one copy with `Context::map_unsynchronized`. It's `unsafe`:
+you keep every CPU access from overlapping GPU access to the same bytes, and
+don't map the buffer again while the mapping exists.
+
+## Create an image
+
+Build an image with `ContextCreate::build_image` and an `image::Builder`. It
+starts without valid contents, so render to it, clear it, or copy into it
+before anything reads it.
+
+```rust
+use ghi::{Formats, resources::image};
+use utils::Extent;
+
+let texture = context.build_image(
+	image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::TransferDestination)
+		.name("Albedo")
+		.extent(Extent::rectangle(256, 256))
+		.mip_levels(u32::MAX),
+);
+```
+
+An image deeper than 1 is a volume. A cube image has six layers, or a multiple
+of six for an array. An image never takes host access.
+
+## Fill an image from the CPU
+
+The CPU fills an image only through a buffer: stage the pixels in a buffer, then
+record a copy into the image. `ImageCopyLayout` pads each staged row to 256
+bytes, as the copy needs.
+
+```rust
+use ghi::{ImageCopyLayout, submission::command_buffer::CommandBufferRecording as _};
+
+let extent = Extent::rectangle(256, 256);
+let layout = ImageCopyLayout::new(Formats::RGBA8UNORM, extent, 1).unwrap();
+let staging = context.build_buffer::<[u8]>(
+	buffer::Builder::new(Uses::TransferSource)
+		.host_access(HostAccess::Write)
+		.length(layout.padded_size),
+);
+// SAFETY: No submitted command uses the staging buffer yet.
+let bytes = unsafe { context.map_unsynchronized(staging) }.into_bytes();
+layout.write_rows(bytes, &pixels, layout.compact_bytes_per_row);
+
+context.record(copy_queue, Some("Upload albedo"), |recording| {
+	recording.copy_buffer_to_images(&[layout.copy(staging.into(), 0, texture.into(), 0)]);
+});
+```
+
+A copy writes a whole mip, or, with `BufferImageCopyDescriptor::region`, a
+rectangle of the base level of an uncompressed 2D color image with one layer.
+To load image data straight from files instead, see
+[Load files with resource I/O](/docs/use/ghi/resource-io).
+
+## Resize a resource
+
+Resize an array buffer with `Context::resize_buffer`, or with
+`Frame::resize_buffer` inside a frame, and an image with `Frame::resize_image`.
+Every copy is replaced with one that starts like a new resource, and descriptor
+sets that name the resource name the new copies. The old copies stay valid
+until every frame recorded before the resize completes.
+
+## Read another frame's copy
+
+To read history, such as the image the previous frame rendered, give the
+resource `Copies::PerFrame` and write its descriptor with a frame offset of
+`-1`. The offset's magnitude must stay below the copy count.
+
+```rust
+use ghi::{DescriptorWrite, Layouts, ResourceSlot};
+
+context.write(&[DescriptorWrite::image(set, ResourceSlot::new(0), history, Layouts::Read).with_frame_offset(-1)]);
+```
+
+## Rust API
+
+- [`buffer::Builder`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/buffer/struct.Builder.html)
+- [`HostAccess`](https://docs.rs/byte-engine-ghi/latest/ghi/types/enum.HostAccess.html)
+- [`Copies`](https://docs.rs/byte-engine-ghi/latest/ghi/types/enum.Copies.html)
+- [`image::Builder`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/image/struct.Builder.html)
+- [`ImageCopyLayout`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/image/struct.ImageCopyLayout.html)
+- [`ContextCreate`](https://docs.rs/byte-engine-ghi/latest/ghi/context/trait.ContextCreate.html)
+- [`Frame`](https://docs.rs/byte-engine-ghi/latest/ghi/submission/frame/trait.Frame.html)
+- [`DescriptorWrite`](https://docs.rs/byte-engine-ghi/latest/ghi/resources/descriptors/struct.DescriptorWrite.html)

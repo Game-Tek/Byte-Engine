@@ -293,6 +293,15 @@ and 124 triangles.
 Container fragments name the resources a model file produces, such as `#skeleton`, `#images/<index>`, and
 `#materials/<material>.variant`; [container fragments](/docs/reference/assets#container-fragments) lists them.
 
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `resources.path` | Path, relative to the working directory | `resources` under the application directory | Where the resource store lives. BELD's default `--destination`. |
+| `resources.roots` | Array of glob patterns | None | The resources the application loads by ID. Read by BELD only: a full bake bakes only these and what they need, and `query` and `browse` find resources nothing needs. See [Roots](/docs/api/beld#roots). |
+
 ## Rust API
 
 - [`rendering::resource_loading`](/docs/api/latest/byte_engine/rendering/resources/resource_loading)

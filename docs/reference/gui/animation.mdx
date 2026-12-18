@@ -1,0 +1,172 @@
+---
+title: Animation
+description: Look up UI frames and timers, and how animations take values, motions, runs, and handles.
+icon: Film
+---
+
+## Frames and timers
+
+| Wait | Resolves |
+| --- | --- |
+| Render | On the first frame that begins after it was first polled, with that frame's time. See [Frame clock](#frame-clock). |
+| Duration | Once the deadline set at creation has passed, checked when polled. |
+| Extent change | With the element's extent, its logical size and its [content extent](/docs/reference/gui/layout#content-extent), once either differs from the known extent the wait was given. Checked when polled and after every layout. |
+
+The frame counter advances once per evaluation. The engine's next tick is now
+while any of these holds; else the earliest timer deadline, else never:
+
+| Next tick is now | When |
+| --- | --- |
+| Frame wait | A task waits for a frame, which includes every running animation. |
+| Moving animation | An animation handle's animation isn't settled, or was changed since the engine last drew it. |
+| Woken task | A task was woken and waits to be polled. |
+| Unread write | A task waits on a polled value and the application context was written since the last reads. |
+| Input | Input arrived since the last evaluation: a pointer move, a press or release, a cancel, a scroll, a key, or a text edit. |
+| Unlaid edit | The tree changed since the last layout, as an edit a task makes in response to an event, after that evaluation's layout. |
+
+A wait on a polled value never asks for a tick by itself. See
+[Reactive values](/docs/reference/gui#reactive-values). A host may skip evaluations until the next
+tick comes, as long as it still evaluates when the viewport's size changes. Reads of geometry, pointer, drag, and application state complete on
+the first poll. A geometry read reports two transformed rectangles from the
+last evaluated frame: the logical one, which hits use, and the display one,
+which is painted. Both are the same unless a container's display size differs.
+
+The extent an extent-change wait compares is the one layout resolved,
+before visual transforms, so neither a transform nor a display size edit
+completes it. A wait on an element that isn't laid out stays pending. A wait
+given a known extent that's already stale completes on its first poll; a wait
+that completes after a layout completes within the same evaluation.
+
+## Animations
+
+An animation is a value a component moves over time. It holds a target, where
+the value is headed, and a current value, where it stands. A component plays
+it in one of two ways:
+
+- A run applies an animation the component keeps to one container, frame by
+  frame, and completes once it settles.
+- A handle gives the animation to the engine, which moves it on every frame
+  until it settles and draws each frame through a callback that can edit any
+  container. The component keeps the handle and heads the animation somewhere
+  from anywhere in its loop.
+
+| Term | Definition |
+| --- | --- |
+| Value | A number or a fixed group of numbers. Each number is a lane, which moves on its own. |
+| Target | The value the animation is headed to. |
+| Current | The value the animation stands at. |
+| Motion | How each lane moves from its current value toward its target. |
+| Settled | Every lane has reached its target and stopped. |
+
+A new animation is settled at its starting value: its target and current value
+are the same. Setting a target equal to the current target changes nothing.
+Setting another target starts each lane toward it, keeping what its motion
+carries over. Changing the motion does the same toward the current target.
+Snapping sets the target and the current value at once and settles the
+animation.
+
+### Values
+
+| Value | Lanes |
+| --- | --- |
+| Number | 1 |
+| Fixed array of numbers | Its length |
+| Size, offset | 2 |
+| Color | 4: red, green, blue, alpha |
+| Pair of values | The lanes of the first, then the second |
+
+### Motions
+
+| Motion | Parameters | A lane moves | A new target keeps | Settled |
+| --- | --- | --- | --- | --- |
+| Curve | Duration, curve | From where it stood when its target last changed, along the curve, reaching the target at the duration | Where it stands | Once the duration has passed |
+| Spring | Mass 1, stiffness 380, damping 16 | As a damped spring, stepped by at most a thirtieth of a second per frame | Where it stands and its speed | Within 0.001 of the target, at a speed below 0.001 |
+| Smoothing | Retention 0.01, or a half-life | Closes the same share of the distance left in equal times, so it never overshoots | Where it stands | Within 0.001 of the target |
+
+A curve of duration 0 reaches its target on the first frame. Retention is the
+share of the distance left after one second; a half-life is the time that
+closes half of it.
+
+| Curve | Shape of progress `t`, from 0 to 1 |
+| --- | --- |
+| Ease in | Quadratic |
+| Ease out | Inverse quadratic |
+| Ease out cubic, quartic | Inverse cubic, inverse quartic |
+| Emphasized out | Inverse quintic |
+| Ease in and out | Quadratic halves |
+| Back out | Passes the target by the overshoot, then returns to it |
+
+### Runs
+
+A run moves one container with one animation. It has three callbacks, each
+optional. Each receives the container's properties, the target, and the
+current value, and writes whichever properties it chooses.
+
+| Callback | Called | Current value served |
+| --- | --- | --- |
+| Start | Once, on the run's first poll | Where the animation stands as the run starts |
+| Every frame | On the run's first poll, after the start, and on each frame after | Where the animation stands after it advanced by the frame time |
+| End | Once, when the run settles or is interrupted, with which of the two | The value written last |
+
+| Rule | Value |
+| --- | --- |
+| First poll | The start and the first every-frame call write in one edit, so no frame shows only the start. |
+| Each frame after | The animation advances by the frame time, then the every-frame callback writes. |
+| Settling | The last every-frame call serves the target as the current value. The end runs in the same edit, and the run completes. |
+| Settled at the start | The start, one every-frame call, and the end all run on the first poll, and the run completes. |
+| Interruption | Dropping a run before it completes interrupts it. The container keeps the values written last, and the animation keeps its state, so a later run continues from there. |
+| End after an interruption | Applied before the next change any component makes, so a run that replaces the interrupted one starts from the ended state. |
+| One run at a time | A run holds its animation until it completes or is dropped. |
+| Frames | A run asks for frames only while it's pending. |
+| Removed container | Its edits are skipped. The run still completes once the animation settles. |
+
+### Handles
+
+A handle holds an animation the engine moves. The component gives the engine
+the animation and an every-frame callback, which receives the target and the
+current value and edits any containers by id.
+
+| Rule | Value |
+| --- | --- |
+| Changing | Setting a target, snapping, or any other change takes effect at once. A change that moves the target or the current value is drawn in the next frame. One that moves neither draws nothing. |
+| Each frame | Before the frame's tasks run, each handle's animation that moves or was changed advances by the frame time, then the callback draws it. |
+| Settling | The frame that settles an animation draws its target as the current value. Later frames draw nothing until it changes again. |
+| Moved wait | Resolves after the next frame that draws the animation, with where it stands. It stays pending while the animation is settled. |
+| Settled wait | Resolves once the animation is settled and has nothing left to draw: on its first poll when it already is. |
+| Dropping | Dropping the handle stops the animation. The containers keep the values drawn last. |
+| Frames | The engine asks for frames only while a handle's animation moves or was changed. |
+| Removed container | Its edits are skipped. The animation keeps moving. |
+
+### Frame clock
+
+| Rule | Value |
+| --- | --- |
+| Frame time | The time since the previous frame began, from the wall clock, at most a thirtieth of a second, so a frame after a stall or an idle stretch doesn't jump. 0 on the first frame. |
+| Manual clock | Once the host advances the clock by hand, a frame's time is the sum advanced since the previous frame, and the wall clock no longer counts. |
+| Timers | Always follow the wall clock. |
+
+### Reduced motion
+
+The engine's motion preference is `full` or `reduced`; `full` until the host
+sets it. The application's `accessibility.motion` setting gives it: `full` or
+`reduced` as the player chose, or, under `system`, `reduced` while the
+operating system's [reduce motion](/docs/use/ghi/preferences)
+preference is on and `full` otherwise, including when the platform doesn't
+report it. Under `reduced`, animations reach their targets without moving
+through the values between.
+
+| Rule | Value |
+| --- | --- |
+| Run | Each frame after the first poll moves the animation straight to its target. A run that isn't settled at the start serves where it stands on its first poll and ends on the next frame. |
+| Handle | A handle's animation that moves or was changed stands at its target in the next frame, which draws it and settles it. |
+| Callbacks and waits | Called and resolved as under `full`, so a component behaves the same under either preference. |
+| Change | A new preference applies from the next frame. An animation partway to its target finishes there. |
+| Motion blur | Off, as with a zero shutter, for the UI and the scene; see [Motion blur](/docs/reference/gui/rendering#motion-blur) and the scene's [motion blur](/docs/reference/rendering#motion-blur). The settings keep their values for when the preference is `full` again. |
+
+## Parameters
+
+Changeable while the application runs; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `accessibility.motion` | `system`, `full`, or `reduced`, in any letter case | `system` | The player's motion preference. `reduced` makes UI animations reach their targets without moving and turns off UI and scene motion blur. `system` follows the operating system's reduce motion preference. See [Reduced motion](#reduced-motion). |

@@ -346,7 +346,7 @@ pub struct Container {
 	/// How many times `flow` was set, which tells custom flows apart. See [`flow::FlowIdentity`].
 	pub(crate) flow_writes: u32,
 	/// The point of the box that looks like its middle, as fractions of its width and height from its top-left corner,
-	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui#visual-center).
+	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui/layout#visual-center).
 	pub visual_center: Option<[f32; 2]>,
 	/// The system pointer shape over the container and its descendants that set none, or `None` to take its parent's.
 	/// It changes neither layout nor drawing, so it stays out of `ContainerProperties`.

@@ -36,12 +36,12 @@ Keep these rules when you change a handler or the manager:
 - A resource a bake stores besides the requested one has no inputs of its own. Never give a handler a second code path that rebuilds such a resource from its ID alone unless that path reads everything the first one does.
 - Checks are remembered per epoch in `checked`. The epoch advances with every root request, unless the caller promised with `AssetManager::verify_once` that sources hold still, and when a watcher reports a change. A watcher only brings a check forward; a change it misses is found by the next request. A check of a bake that ran a query also expires when the store's contents change. Don't cache a freshness result anywhere else.
 - A freshness check that re-enters the workers boxes the call, and passes the ID that asks as `BakeOrigin::Dependency::parent`, so a resource is never asked to wait for its own bake.
-- Hot reload doesn't map changed paths to assets. A watcher batch advances the epoch and checks every tracked root with the same function. `FileStorageBackend::watch_roots` lists the target of every directory link, because a watcher doesn't follow links.
-- A check publishes a tracked root when its stored record is newer than the one last published for it, whichever check stored it. Roots share resources, and the shared bake registry rebuilds each resource once: a material variant's check rebuilds the material and its `#shader`, so the shader root's own check finds it current. Publishing only from the check that ran the bake drops that shader's update, and the renderer keeps the old pipeline. `every_tracked_root_a_shared_rebake_stores_again_is_published` in `manager.rs` guards this.
+- Hot reload doesn't map changed paths to assets. A watcher batch advances the epoch and checks every tracked root with the same function. `FileStorageBackend::watch_paths` lists the target of every directory link, because a watcher doesn't follow links.
+- A check publishes a tracked root when its stored record is newer than the one last published for it, whichever check stored it. Roots share resources, and the shared bake registry rebuilds each resource once: a material variant's check rebuilds the material and its `#shader`, so the shader root's own check finds it current. Publishing only from the check that ran the bake drops that shader's update, and the renderer keeps the old pipeline. `every_tracked_root_a_shared_rebake_stores_again_is_published` in `manager/tests.rs` guards this.
 
 The engine's layer modules are an example of the first rule. The material generator names the modules its programs bring in through `ProgramGenerator::module_sets`, and the `.bema` handler reads them from the assets with `load_program_modules`, so each module file is a source of every material. Only the runtime embeds them, in `ENGINE_MODULES`, to build descriptor sets without reading assets. After you edit a layer module, materials bake again at once, and the runtime's sets follow when the engine is rebuilt.
 
-The tests named `a_…` after `ScriptedAssetHandler` in `manager.rs` guard each input kind, producers, removal of resources a bake stops storing, failed bakes, and forced rebuilds. Add a line to a script there before you add a special case to the manager.
+The tests named `a_…` after `ScriptedAssetHandler` in `manager/tests.rs` guard each input kind, producers, removal of resources a bake stops storing, failed bakes, and forced rebuilds. Add a line to a script there before you add a special case to the manager.
 
 ## Worker threads
 
@@ -53,7 +53,7 @@ Keep these rules when you change the manager or the workers:
 
 - Nothing a bake starts outlives the scope. Queue work through `AssetWorkers::spawn`, never a detached thread or a runtime of its own, and never keep an `AssetWorkers` in the manager: the workers stop once the last handle is gone, so a kept handle makes `with_workers` wait forever.
 - Work that must run on a thread of its own, such as the lightmap trace, uses `BakeContext::with_resource_thread`, which joins the thread before the bake returns and serves its resource reads through the bake.
-- Each worker drives the tasks it took on one runtime, so a bake stays on the thread that first polled it, which [GPU claims](#gpu-claims) rely on.
+- Each worker drives the tasks it took on one runtime, so a bake stays on the thread that first polled it.
 - A serving loop waits on its channels, never on a closed one: a channel that can't deliver again must stop resolving, or the loop spins and stops answering requests.
 - A [link](/docs/reference/resource-management#links) bakes as a task of its own that nobody waits on, through `BakeDispatch::link`, with the `BakeOrigin::Background` origin that hot-reload checks use. It's a root, so memory admission bounds it with a lease of its own, since it can outlive the bake that linked it, and the one flush waits for it. It doesn't advance the epoch, because the request that started the linking bake already did, and a level that links a thousand meshes must not discard the freshness checks a thousand times. It has no ancestors, because the linking bake isn't waiting, so a link back to the linking resource isn't a cycle.
 - A bake stores its resources one by one, and a query can match one while the bake still runs. So `BakeContext::prepare` names the bake as the producer of every resource it stores besides the requested one, and the storage backend ties the two in the same write that publishes the resource: the bake joins the resource's producers, and the resource joins the bake's outputs. A request for the resource then follows the producer path above, which waits for the running bake, instead of baking the resource by its own ID, which would bake it twice or fail when only its container can make it. `a_resource_a_running_bake_stored_waits_for_that_bake` guards this.
@@ -61,7 +61,7 @@ Keep these rules when you change the manager or the workers:
 - A resource a bake stops storing is removed through `WriteStorageBackend::delete`, whose decision reads and changes the record in the same write that deletes the resource. The finished bake drops itself from the resource's producers there and deletes it only when no producer is left and its ID wasn't baked by request, so a bake that stores the resource between the decision and the delete can't lose it. `a_delete_decides_on_the_record_as_the_last_store_left_it` in `redb/tests.rs` guards this.
 - Every other record change goes through `update_provenance`, which reads and writes one record with no other change between and skips the write when nothing changed, so bakes that share an output can store and finish at once without a lock in the manager.
 
-The ignored `worker_throughput_scales_with_the_worker_count` benchmark in `manager.rs` measures how bake throughput grows with the worker count, for bakes that only compute and for bakes that also wait. Run it in release with `--ignored --nocapture` after you change the workers; throughput should stay close to linear. The `dropping_the_manager_after_its_bakes_closes_the_resource_store` and `dropping_the_manager_after_its_bakes_releases_the_interceptor` tests in `manager.rs` guard that no bake outlives its scope. The `debug_tests` in `resource_manager.rs` guard the hosted manager.
+The `dropping_the_manager_after_its_bakes_closes_the_resource_store` and `dropping_the_manager_after_its_bakes_releases_the_interceptor` tests in `manager/tests.rs` guard that no bake outlives its scope. The `debug_tests` in `resource_manager.rs` guard the hosted manager.
 
 ## Asset handlers
 
@@ -175,7 +175,7 @@ This keeps two rules true, so preserve them when you change a handler or a proce
 - The same pixels with the same semantic and settings bake to the same image, whether they came from a PNG, an EXR, or a glTF or FBX texture. A step such as mip generation can't be present for one format and missing for another.
 - A handler holds no processing backend. The asset manager owns the `ImageProcessor`, which holds the mip and environment-lighting generators, and handlers reach it through `BakeContext::image_processor`. Install GPU backends once with `AssetManager::set_image_processor`; a new manager processes on the CPU. See [Bake services](#bake-services) for the other services the manager owns.
 
-To add an image format, decode it into an `ImageSource` and call `ImageProcessor::process_in`, then name the result with `ProcessedImage::into_asset` and store it. Don't build an `Image` yourself. The `Semantic` decides the stored format and channel packing. `ImageProcessorSettings` decides the optional steps: whether the image gets a mip chain and whether it's block-compressed. Start from `ImageProcessorSettings::for_semantic` for a sampled texture, or `ImageProcessorSettings::LOOKUP` for a table read at exact coordinates. Authors override these through the asset's sidecar: read it with `image_settings`, which takes the `image` key for a standalone image or the `images` key for a model, so every format honors the same [image settings](/docs/reference/assets#image-settings). When your decoder writes into a buffer it owns, pass `ImageProcessor::process_owned_in` a closure that decodes into that buffer and hands it over. The processor calls the closure once it can process the image soon, so decode inside the closure, never before the call; see [GPU claims](#gpu-claims). When the decoded bytes already are the stored format, the processor keeps the buffer as the stored image and filters the mip chain into it after the base level, so the pixels are never copied. Reserve `ImageProcessor::in_place_capacity` bytes before decoding: the bake arena can't grow a buffer without copying it, and memory it frees isn't reused until the bake ends. The image, EXR, and IES handlers work this way.
+To add an image format, decode it into an `ImageSource` and call `ImageProcessor::process_in`, then name the result with `ProcessedImage::into_asset` and store it. Don't build an `Image` yourself. The `Semantic` decides the stored format and channel packing. `ImageProcessorSettings` decides the optional steps: whether the image gets a mip chain and whether it's block-compressed. Start from `ImageProcessorSettings::for_semantic` for a sampled texture, or `ImageProcessorSettings::LOOKUP` for a table read at exact coordinates. Authors override these through the asset's sidecar: read it with `image_settings`, which takes the `image` key for a standalone image or the `images` key for a model, so every format honors the same [image settings](/docs/reference/assets#image-settings). When your decoder writes into a buffer it owns, pass `ImageProcessor::process_owned_in` a closure that decodes into that buffer and hands it over. For an 8-bit RGBA source, try `ImageProcessor::try_process_direct_rgba8` first: it decodes straight into GPU upload memory once a buffer is free; see [GPU backpressure](#gpu-backpressure). When the decoded bytes already are the stored format, the processor keeps the buffer as the stored image and filters the mip chain into it after the base level, so the pixels are never copied. Reserve `ImageProcessor::in_place_capacity` bytes before decoding: the bake arena can't grow a buffer without copying it, and memory it frees isn't reused until the bake ends. The image, EXR, and IES handlers work this way.
 
 When your handler knows metadata the pixels don't carry, such as the IES photometric scale, set it on `ProcessedImage::image` before storing.
 
@@ -224,7 +224,7 @@ A change must keep these rules true:
 - A product nobody asked for costs one branch. `BakeContext::intercept` runs the closure only when an interceptor wants the name, so build the product inside the closure, never before the call.
 - Every compiled shader emits its BESL and its lowered platform source, `<id>.msl`, `<id>.hlsl`, or `<id>.glsl`, in `BakeContext::compile_prepared`. While an interceptor is installed, `BakeContext::prepare_shader` keeps the program's source in the `PreparedBeslShader`, because a shader whose ID hashes its lowered source has no name until it's prepared. A shader the bake reuses from the store isn't compiled, so it emits nothing.
 
-The `an_intercepted_bake_emits_the_besl_of_every_shader_it_compiles` and `an_interceptor_receives_only_the_products_it_wants` tests in the `.bema` handler guard the names and the selection. BELD's `an_intercepted_dry_run_prints_the_besl_of_every_shader_it_compiles` test guards the output.
+The `an_intercepted_bake_emits_the_sources_of_every_shader_it_compiles` test in the `.bema` handler guards the names and the selection. BELD's `an_intercepted_dry_run_prints_the_besl_of_every_shader_it_compiles` test guards the output.
 
 ## Allocation shape
 
@@ -235,28 +235,39 @@ Several handlers keep decode and processing work inside the same task because al
 This allocation pattern keeps asset processing practical without making temporary
 decode and import data long-lived.
 
-## GPU claims
+## GPU backpressure
 
-A bake starts every requested asset at once, while the GPU worker and the stages after it take textures a few at a time. So work that waits for the GPU claims a place at the GPU worker before it allocates what it waits with. A `GpuWorker` hands out `GpuWorker::CLAIMS` places, twice the requests its processor records as one batch: while the GPU runs a batch, as many again prepare their input. Further claims wait, and the wait suspends their bake, so pool threads keep running other assets.
+A bake starts every requested asset at once, while the GPU takes textures a few
+at a time. Two bounded queues keep the textures waiting for it from piling up:
 
-A bake stays on the worker thread that first polls it. Two claims held on one thread therefore take turns at its CPU work, such as decoding and compressing, and each one's waits for the GPU and the disk end only once the other yields. So a freed place goes to the oldest bake waiting on a thread that holds no claim, and to the oldest waiting bake when every waiting thread holds one.
+- `GpuWorker` owns a GHI processor on a thread of its own. `GpuWorkerSender::submit`
+  sends a request through a channel that holds two: one running on the GPU and
+  one queued, so the next input is ready. A full channel suspends the
+  submitting bake, so pool threads keep running other assets.
+- The GPU mip generator, `MaterialMipGenerator`, keeps a pool of mapped upload
+  buffers, between 4 and 8 by the machine's available parallelism.
+  `ImageProcessor::try_process_direct_rgba8` takes one with `acquire_upload`
+  before it decodes, decodes the base level straight into it, and submits the
+  `UploadLease`. A bake waiting for a buffer hasn't decoded yet, so images
+  queued behind the GPU hold no decoded pixels.
 
-The image processor claims a place for every image that gets a mip chain, and calls the handler's decode closure only once it holds the claim. Images queued behind the GPU therefore hold no decoded pixels. The image keeps the claim until it's stored: `ProcessedImage::into_asset` returns an `ImagePayload` that holds the claim, so images waiting to be compressed and written still count against the claims, and memory stays bounded when storing is slower than encoding. The [bake memory budget](/docs/use/resources/beld#control-bake-memory) admits root bakes; claims bound the images inside them.
+Every other image decodes into the bake's arena first and then waits for its
+mip chain, so the [bake memory budget](/docs/use/resources/beld#control-bake-memory),
+which admits root bakes, bounds it.
 
 A change must keep these rules true:
 
-- Claim before allocating the input, never after. A claim taken after decoding bounds nothing, because a suspended bake keeps its pixels.
-- Never await another bake, or another image's claim, while holding a claim. A holder waits only on its own decode, the GPU, CPU encoding, and the store, so every claim returns in bounded time, and claims can't deadlock with the bake tree. So store each processed image before processing the next one.
-- Keep the claim until the image's memory is released. A claim dropped earlier lets decoded images pile up at whichever later stage is slowest.
-- `GpuWorker::submit` takes a claim, so the worker's queue never holds more requests than it has claims.
-- A freed place never stays free while a bake waits for one, even when every waiting bake's thread already holds a claim.
-
-The `claims_past_capacity_wait_and_are_granted_in_arrival_order`, `a_waiter_that_stops_waiting_passes_its_place_on`, and `a_freed_place_goes_first_to_a_waiter_whose_thread_holds_no_claim` tests in `gpu_worker` guard the queue. The GPU mip generator's `images_decode_only_once_the_gpu_can_take_them_soon` test guards that images decode no further ahead of the GPU than its claims allow.
+- On the direct path, take the upload buffer before decoding, never after.
+- Return an upload buffer once its readback completes. Never hold one across
+  disk I/O or LZ4 compression, or the GPU waits on the slowest later stage. A
+  lease dropped without being submitted returns its buffer at once.
+- Never hold a lock across an await on either queue. Backpressure comes from
+  the bounded channels alone.
 
 ## Rust API
 
 - [`AssetManager`](https://docs.rs/byte-engine-resource-management/latest/resource_management/asset/manager/struct.AssetManager.html)
 - [`AssetWorkers`](https://docs.rs/byte-engine-resource-management/latest/resource_management/asset/workers/struct.AssetWorkers.html)
-- [`AssetHandler`](https://docs.rs/byte-engine-resource-management/latest/resource_management/asset/asset_handler/trait.AssetHandler.html)
-- [`BakeContext`](https://docs.rs/byte-engine-resource-management/latest/resource_management/asset/asset_handler/struct.BakeContext.html)
-- [`ImageProcessor`](https://docs.rs/byte-engine-resource-management/latest/resource_management/processors/image/struct.ImageProcessor.html)
+- [`AssetHandler`](https://docs.rs/byte-engine-resource-management/latest/resource_management/asset/handler/trait.AssetHandler.html)
+- [`BakeContext`](https://docs.rs/byte-engine-resource-management/latest/resource_management/asset/handler/struct.BakeContext.html)
+- [`ImageProcessor`](https://docs.rs/byte-engine-resource-management/latest/resource_management/processing/processors/image/struct.ImageProcessor.html)

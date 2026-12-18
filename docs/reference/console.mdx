@@ -16,7 +16,7 @@ The console runs when both of these hold at startup:
 
 | Condition | Rule |
 | --- | --- |
-| `console.enabled` | Not `false`. A lenient boolean; see [Parameters](/docs/reference/parameters#application). |
+| `console.enabled` | Not `false`. A lenient boolean; see [Values](/docs/reference/parameters#values). |
 | Standard input and standard output | Both are terminals. |
 
 Otherwise the console doesn't start, reads nothing from standard input, and
@@ -160,3 +160,13 @@ A `post` reports at once: the message type and the target when the message
 was posted, or why it wasn't, such as a type that isn't registered or a
 payload that doesn't match the type's shape. The entity changes on a later
 tick.
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `log.level` | A filter in `RUST_LOG` syntax: a level such as `debug`, or directives such as `info,byte_engine::simulation::physics=trace` | `RUST_LOG` when set, otherwise only errors print | Sets which log records print. |
+| `trace` | Presence only; the value is ignored | Absent | Prints every tracing span and event at debug level or above to standard output. |
+| `console.enabled` | Lenient boolean | `true` | Shows the log with a command line under it in the terminal that started the application. The [console](/docs/reference/console) starts only when standard input and standard output are both terminals. Set `false` when the application reads standard input or writes standard output itself. |

@@ -158,8 +158,7 @@ the handles it doesn't draw.
 | Test | Guards |
 | --- | --- |
 | `overlays_after_the_last_replacement_draw_over_the_final_target` | Which node is terminal and which overlays draw over the final target. |
-| `an_idle_nodes_replacement_is_placed_as_the_main_it_replaces` | The alias, the extended lifetime, and the dropped first use, for one and for two idle passes. |
-| `a_replacement_in_another_format_does_not_forward_main` | A replacement built unlike its source falls back to the copy. |
-| `a_target_only_its_own_node_uses_needs_no_clear` | An idle node's private target isn't cleared. |
+| `an_idle_nodes_replacement_is_placed_as_the_main_it_replaces` | The alias, the extended lifetime, and the dropped first use, for one and for two idle passes, and that a replacement built unlike its source falls back to the copy. |
+| `shared_targets_live_from_their_first_to_their_last_node_in_recording_order` | An idle node's private target isn't cleared. |
 | `image_group_member_placed_as_another_reads_its_image` (GHI, GPU) | An aliased member reads the other member's image, and gets its own back, across frames in flight. |
-| `painted_rectangle_covers_only_the_elements_that_draw` | The rectangle the UI's blend is limited to. |
+| `moved_and_transformed_elements_damage_their_old_and_new_bounds_only` | The rectangle the UI's blend is limited to. |

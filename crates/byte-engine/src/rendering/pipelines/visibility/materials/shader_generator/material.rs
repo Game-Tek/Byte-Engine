@@ -682,7 +682,7 @@ pub(super) fn impostor_prologue<'a>(parameters: &[MaterialParameter], raster: bo
 	let missing = |name: &str, kind: &str| {
 		format!(
 			"An `Impostor` material declares no {kind} variable `{name}`. The most likely cause is an Impostor material written without the variables its impostor binds. Declare `albedo`, `normal_depth`, and `surface` as `Texture2D`, and `frames` and `projection` as static `float`. See {}.",
-			crate::online_docs_url("reference/impostors#impostor-domain")
+			crate::online_docs_url("reference/rendering/visibility/impostors#impostor-domain")
 		)
 	};
 	for name in IMPOSTOR_STATIC_VALUES {
@@ -744,7 +744,7 @@ pub(super) fn impostor_material_body<'a>(
 	if let Some((name, _)) = left_out.into_iter().find(|(_, connected)| *connected) {
 		return Err(format!(
 			"An `Impostor` material's graph connects `{name}`, which the Impostor domain leaves out. The most likely cause is a graph written for the World domain; an impostor bakes no {name}. Disconnect `{name}`. See {}.",
-			crate::online_docs_url("reference/impostors#impostor-domain")
+			crate::online_docs_url("reference/rendering/visibility/impostors#impostor-domain")
 		));
 	}
 	let mut lowering = Lowering::new(

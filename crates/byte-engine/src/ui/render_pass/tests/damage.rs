@@ -9,7 +9,7 @@ use crate::rendering::{
 	shaders::shader_vm_test::{assert_rgba_close, compile as compile_shader_vm, rgba, run_at},
 };
 use crate::ui::components::image::ImageSource;
-use crate::ui::{Size, flow::Location3, geometry::Geometry, style::LayerKind};
+use crate::ui::{Size, flow::Location3, geometry::Geometry};
 
 const UI_COMPOSITE_BESL: &str = include_str!("../../../../assets/rendering/ui/composite.besl");
 const UI_LAYER_COMPOSITE_BESL: &str = include_str!("../../../../assets/rendering/ui/layer-composite.besl");
@@ -29,14 +29,7 @@ fn element(order: u32, position: [f32; 2], size: [f32; 2]) -> UiDrawElement {
 			size,
 			..Default::default()
 		},
-		paint: UiPaint::flat([1.0; 4]),
-		corner_radii: [0.0; 4],
-		corner_exponent: 2.0,
-		sector: None,
-		trapezoid: None,
-		fade: EdgeFeather::none(),
-		layer_kind: LayerKind::Fill,
-		stroke_widths: [0.0; 4],
+		..super::draw_element(0.0, 2.0)
 	}
 }
 
@@ -90,32 +83,14 @@ fn overlapping_damage_merges_and_large_damage_becomes_full() {
 
 /// Builds a backdrop blur of `radius` over a `size`-pixel quad at `position`.
 fn blur_element(position: [f32; 2], size: [f32; 2], radius: f32) -> UiBlurDrawElement {
-	UiBlurDrawElement {
-		place: UiDrawPlace {
-			order: 1,
-			position,
-			size,
-			..Default::default()
-		},
-		color: [1.0; 4],
-		corner_radii: [0.0; 4],
-		corner_exponent: 2.0,
-		sector: None,
-		trapezoid: None,
-		fade: EdgeFeather::none(),
-		radius,
-		path: None,
-		shadow: None,
-	}
+	let mut blur = super::blur_draw_element(position, size, radius);
+	blur.place.order = 1;
+	blur
 }
 
 /// Builds a 400-pixel draw list holding `blurs` at one layout pixel per screen pixel.
 fn blur_list(blurs: Vec<UiBlurDrawElement>) -> UiDrawList {
-	UiDrawList {
-		layout_size: [400.0, 400.0],
-		blurs,
-		..UiDrawList::default()
-	}
+	super::blurs_list([400.0, 400.0], blurs)
 }
 
 #[test]

@@ -3,7 +3,6 @@
 use super::*;
 use crate::{
 	accessibility::MotionPreference,
-	simulation::time::MediaTime,
 	ui::{Offset, Scroll, Values},
 };
 
@@ -71,17 +70,9 @@ fn list(scroll: Scroll) -> Engine<Feed> {
 	engine
 }
 
-/// One frame at 60 frames a second, near enough.
-fn step() -> MediaTime {
-	MediaTime::from_millis(16)
-}
-
 /// Evaluates and renders one frame `elapsed` after the last.
 fn frame(engine: &mut Engine<Feed>, elapsed: MediaTime) {
-	let allocator = bumpalo::Bump::new();
-	engine.advance_clock(elapsed);
-	engine.evaluate(Size::new(128, 128), &allocator);
-	engine.render();
+	tick_frame(engine, Size::new(128, 128), elapsed);
 }
 
 /// Renders frames until nothing asks for one, at most `frames`, and reports whether it got there.

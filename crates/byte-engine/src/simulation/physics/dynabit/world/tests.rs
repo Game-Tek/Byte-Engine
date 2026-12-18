@@ -26,22 +26,45 @@ fn make_world() -> World {
 	)
 }
 
-fn make_ground_body() -> PhysicsBody {
+const FRAME_DT: f32 = 1.0 / 60.0;
+
+fn rot_vec(v: [f32; 3]) -> Orientation {
+	Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::from_array(v)).unwrap()
+}
+
+fn assert_near(actual: f32, expected: f32, eps: f32) {
+	assert!((actual - expected).abs() <= eps, "{actual} is not within {eps} of {expected}");
+}
+
+fn assert_vec_near(actual: Vector, expected: Vector, eps: f32) {
+	assert!(
+		(actual - expected).length() <= eps,
+		"{actual:?} is not within {eps} of {expected:?}"
+	);
+}
+
+fn assert_point_near(actual: math::Point, expected: math::Point, eps: f32) {
+	assert!(
+		(actual - expected).length() <= eps,
+		"{actual:?} is not within {eps} of {expected:?}"
+	);
+}
+
+fn make_body(body_type: BodyTypes, collision_shape: Shapes) -> PhysicsBody {
+	let dynamic = matches!(body_type, BodyTypes::Dynamic);
 	PhysicsBody {
-		body_type: BodyTypes::Static,
-		collision_shape: Shapes::Cube {
-			size: Vector::new(4.0, 1.0, 4.0),
-		},
+		body_type,
+		collision_shape,
 		position: math::Point::origin(),
 		orientation: Orientation::identity(),
 		scale: Scale::identity(),
 		linear_velocity: Vector::zero(),
 		angular_velocity: Vector::zero(),
-		inv_mass: 0.0,
+		inv_mass: if dynamic { 1.0 } else { 0.0 },
 		center_of_mass: math::Point::origin(),
 		elasticity: 0.0,
 		friction: 0.0,
-		rotates: false,
+		rotates: dynamic,
 		gravity: true,
 		handle: test_handle(),
 		rest: Rest::default(),
@@ -49,25 +72,55 @@ fn make_ground_body() -> PhysicsBody {
 	}
 }
 
-fn make_dynamic_sphere_body(position: math::Point, linear_velocity: Vector, radius: f32) -> PhysicsBody {
-	PhysicsBody {
-		body_type: BodyTypes::Dynamic,
-		collision_shape: Shapes::Sphere { radius },
-		position,
-		orientation: Orientation::identity(),
-		scale: Scale::identity(),
-		linear_velocity,
-		angular_velocity: Vector::zero(),
-		inv_mass: 1.0,
-		center_of_mass: math::Point::origin(),
-		elasticity: 0.0,
-		friction: 0.0,
-		rotates: true,
-		gravity: true,
-		handle: test_handle(),
-		rest: Rest::default(),
-		driven: None,
+impl PhysicsBody {
+	fn at(mut self, position: math::Point) -> Self {
+		self.position = position;
+		self
 	}
+	fn with_vel(mut self, velocity: Vector) -> Self {
+		self.linear_velocity = velocity;
+		self
+	}
+	fn with_shape(mut self, shape: Shapes) -> Self {
+		self.collision_shape = shape;
+		self
+	}
+	fn with_friction(mut self, friction: f32) -> Self {
+		self.friction = friction;
+		self
+	}
+	fn with_rotates(mut self, rotates: bool) -> Self {
+		self.rotates = rotates;
+		self
+	}
+	fn with_inv_mass(mut self, inv_mass: f32) -> Self {
+		self.inv_mass = inv_mass;
+		self
+	}
+	fn with_orientation(mut self, orientation: Orientation) -> Self {
+		self.orientation = orientation;
+		self
+	}
+	fn as_static(mut self) -> Self {
+		self.body_type = BodyTypes::Static;
+		self.inv_mass = 0.0;
+		self
+	}
+}
+
+fn make_ground_body() -> PhysicsBody {
+	make_body(
+		BodyTypes::Static,
+		Shapes::Cube {
+			size: Vector::new(4.0, 1.0, 4.0),
+		},
+	)
+}
+
+fn make_dynamic_sphere_body(position: math::Point, linear_velocity: Vector, radius: f32) -> PhysicsBody {
+	make_body(BodyTypes::Dynamic, Shapes::Sphere { radius })
+		.at(position)
+		.with_vel(linear_velocity)
 }
 
 /// Advances `world` by `dt` `times` times on one lane, publishing to `transforms`.
@@ -80,17 +133,21 @@ fn step(world: &mut World, dt: MediaTime, times: usize, transforms: &DefaultChan
 	}
 }
 
+/// Advances `world` by `frames` sixtieths of a second on one lane, discarding published transforms.
+fn step_frames(world: &mut World, frames: usize) {
+	step(
+		world,
+		MediaTime::from_seconds_f32(FRAME_DT),
+		frames,
+		&crate::core::standalone::channel(),
+	);
+}
+
 /// Steps a world of `bodies` for `seconds` at sixty steps a second and returns it.
 fn stepped(bodies: Vec<PhysicsBody>, seconds: f32) -> World {
 	let mut world = make_world();
 	*world.bodies.get_mut() = bodies.into_iter().collect();
-	let steps = (seconds * 60.0).round() as usize;
-	step(
-		&mut world,
-		MediaTime::from_seconds_f32(1.0 / 60.0),
-		steps,
-		&crate::core::standalone::channel(),
-	);
+	step_frames(&mut world, (seconds * 60.0).round() as usize);
 	world
 }
 
@@ -124,9 +181,9 @@ fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
 	);
 	// The ground's top is at height one. A static one-meter box hovers over it with its top at 3.5.
 	let ground = make_ground_body();
-	let mut hovering = make_ground_body();
-	hovering.collision_shape = Shapes::cube(Vector::new(0.5, 0.5, 0.5));
-	hovering.position = math::Point::new(2.0, 3.0, 0.0);
+	let hovering = make_ground_body()
+		.with_shape(Shapes::cube(Vector::new(0.5, 0.5, 0.5)))
+		.at(math::Point::new(2.0, 3.0, 0.0));
 	let (ground_handle, hovering_handle) = (ground.handle, hovering.handle);
 	*world.bodies.get_mut() = [ground, hovering].into_iter().collect();
 
@@ -139,12 +196,7 @@ fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
 		queries.create(down_from(-2.0, 2.0)),
 	];
 	// Nothing moves in the step, which leaves the queries for after it.
-	step(
-		&mut world,
-		MediaTime::from_seconds_f32(1.0 / 60.0),
-		1,
-		&crate::core::standalone::channel(),
-	);
+	step_frames(&mut world, 1);
 
 	let answers = listener.to_vec();
 	assert_eq!(answers.iter().map(|answer| answer.data().query()).collect::<Vec<_>>(), asked);
@@ -152,39 +204,31 @@ fn ray_queries_are_answered_in_order_with_the_first_body_along_each() {
 	let hits = answers.iter().map(|answer| answer.data().hit()).collect::<Vec<_>>();
 	let on_box = hits[0].expect("the ray down onto the box meets it");
 	assert_eq!(on_box.body(), hovering_handle);
-	assert!((on_box.distance() - 6.5).abs() <= 1e-4, "{on_box:?}");
-	assert!(
-		(on_box.point() - math::Point::new(2.0, 3.5, 0.0)).length() <= 1e-4,
-		"{on_box:?}"
-	);
-	assert!(
-		(on_box.normal().into_vector() - Vector::new(0.0, 1.0, 0.0)).length() <= 1e-4,
-		"{on_box:?}"
-	);
+	assert_near(on_box.distance(), 6.5, 1e-4);
+	assert_point_near(on_box.point(), math::Point::new(2.0, 3.5, 0.0), 1e-4);
+	assert_vec_near(on_box.normal().into_vector(), Vector::new(0.0, 1.0, 0.0), 1e-4);
 	let on_ground = hits[1].expect("the ray beside the box meets the ground");
 	assert_eq!(on_ground.body(), ground_handle);
-	assert!((on_ground.distance() - 9.0).abs() <= 1e-4, "{on_ground:?}");
+	assert_near(on_ground.distance(), 9.0, 1e-4);
 	assert_eq!(hits[2], None, "the segment ends above the ground");
 
 	// Every query is answered once.
-	step(
-		&mut world,
-		MediaTime::from_seconds_f32(1.0 / 60.0),
-		1,
-		&crate::core::standalone::channel(),
-	);
+	step_frames(&mut world, 1);
 	assert!(listener.read().is_none());
 }
 
 /// Returns a dynamic one-meter box with friction.
 fn make_dynamic_box_body(position: math::Point, linear_velocity: Vector) -> PhysicsBody {
-	let mut body = make_dynamic_sphere_body(position, linear_velocity, 0.5);
-	body.collision_shape = Shapes::Cube {
-		size: Vector::new(0.5, 0.5, 0.5),
-	};
-	body.friction = 0.5;
-	body.rotates = false;
-	body
+	make_body(
+		BodyTypes::Dynamic,
+		Shapes::Cube {
+			size: Vector::new(0.5, 0.5, 0.5),
+		},
+	)
+	.at(position)
+	.with_vel(linear_velocity)
+	.with_friction(0.5)
+	.with_rotates(false)
 }
 
 /// The radius of the capsule [`make_dynamic_character_body`] returns.
@@ -193,10 +237,11 @@ const CHARACTER_RADIUS: f32 = 0.3;
 /// Returns a dynamic capsule 1.8 meters tall, as a character would use, with its origin at its feet.
 fn make_dynamic_character_body(position: math::Point, linear_velocity: Vector) -> PhysicsBody {
 	let middle = math::Point::new(0.0, 0.9, 0.0);
-	let mut body = make_dynamic_sphere_body(position, linear_velocity, CHARACTER_RADIUS);
-	body.collision_shape = Shapes::capsule(CHARACTER_RADIUS, 1.8, middle);
+	let mut body = make_body(BodyTypes::Dynamic, Shapes::capsule(CHARACTER_RADIUS, 1.8, middle))
+		.at(position)
+		.with_vel(linear_velocity)
+		.with_rotates(false);
 	body.center_of_mass = middle;
-	body.rotates = false;
 	body
 }
 
@@ -204,18 +249,15 @@ fn make_dynamic_character_body(position: math::Point, linear_velocity: Vector) -
 fn character_capsules_come_to_rest_upright_against_what_stops_them() {
 	// The ground's top is one unit up. A wall stands on it with its near face two and a half units ahead of a
 	// character, and a capsule that nothing moves stands three units ahead of a ball.
-	let mut wall = make_ground_body();
-	wall.collision_shape = Shapes::Cube {
-		size: Vector::new(0.5, 2.0, 2.0),
-	};
-	wall.position = math::Point::new(3.0, 3.0, 0.0);
-	let mut standing = make_dynamic_character_body(math::Point::new(3.0, 1.0, 0.0), Vector::zero());
-	standing.body_type = BodyTypes::Static;
-	standing.inv_mass = 0.0;
+	let wall = make_ground_body()
+		.with_shape(Shapes::Cube {
+			size: Vector::new(0.5, 2.0, 2.0),
+		})
+		.at(math::Point::new(3.0, 3.0, 0.0));
+	let standing = make_dynamic_character_body(math::Point::new(3.0, 1.0, 0.0), Vector::zero()).as_static();
 	let walking = |x: f32, speed: f32| make_dynamic_character_body(math::Point::new(x, 1.0, 0.0), Vector::new(speed, 0.0, 0.0));
-	let mut dropped = make_dynamic_character_body(math::Point::new(0.0, 1.5, 0.0), Vector::zero());
-	let mut rough_ground = make_ground_body();
-	(dropped.friction, rough_ground.friction) = (0.5, 0.5);
+	let dropped = make_dynamic_character_body(math::Point::new(0.0, 1.5, 0.0), Vector::zero()).with_friction(0.5);
+	let rough_ground = make_ground_body().with_friction(0.5);
 	let ball = make_dynamic_sphere_body(math::Point::new(0.0, 1.5, 0.0), Vector::new(2.0, 0.0, 0.0), 0.5);
 	// Each case, with its bodies, the slot of the body that stops, and where along x and y it rests. Nothing but the
 	// dropped character and its ground has friction, so only what each case names stops a body. Equal masses
@@ -313,8 +355,8 @@ fn a_sphere_sunk_into_the_ground_comes_to_rest_on_it_for_both_body_orders() {
 	// A resting body keeps a few millimeters of overlap, which holds it in contact from step to step.
 	assert!(overlap(&ground_first) <= 0.01);
 	assert!(overlap(&sphere_first) <= 0.01);
-	assert!((ground_first.bodies.all().get_slot(1).unwrap().position.y() - 1.5).abs() <= 0.01);
-	assert!((sphere_first.bodies.all().get_slot(0).unwrap().position.y() - 1.5).abs() <= 0.01);
+	assert_near(ground_first.bodies.all().get_slot(1).unwrap().position.y(), 1.5, 0.01);
+	assert_near(sphere_first.bodies.all().get_slot(0).unwrap().position.y(), 1.5, 0.01);
 }
 
 #[test]
@@ -337,7 +379,7 @@ fn bodies_outside_contacts_reach_the_end_of_the_step() {
 	);
 
 	let free_body = world.bodies.all().get_slot(2).expect("free test body");
-	assert!((free_body.position - math::Point::new(20.0, 0.0, 1.0)).length() <= 1e-4);
+	assert_point_near(free_body.position, math::Point::new(20.0, 0.0, 1.0), 1e-4);
 }
 
 /// The bodies along each side of the grid [`crowded_bodies`] returns.
@@ -435,8 +477,8 @@ fn fast_spheres_that_would_pass_through_each_other_meet_and_stop() {
 		world.bodies.all().get_slot(0).unwrap(),
 		world.bodies.all().get_slot(1).unwrap(),
 	);
-	assert!((first.position - math::Point::new(-0.5, 0.0, 0.0)).length() <= 1e-3);
-	assert!((second.position - math::Point::new(0.5, 0.0, 0.0)).length() <= 1e-3);
+	assert_point_near(first.position, math::Point::new(-0.5, 0.0, 0.0), 1e-3);
+	assert_point_near(second.position, math::Point::new(0.5, 0.0, 0.0), 1e-3);
 
 	// Once they touch, equal masses without elasticity cancel each other's approach.
 	step(&mut world, one_second, 1, &transforms);
@@ -452,21 +494,18 @@ fn fast_spheres_that_would_pass_through_each_other_meet_and_stop() {
 fn fast_bodies_stop_at_a_thin_wall_that_they_would_pass_through() {
 	// A wall a tenth of a meter thick, with the side the bodies come at where x is zero.
 	let wall = || {
-		let mut wall = make_ground_body();
-		wall.collision_shape = Shapes::Cube {
-			size: Vector::new(0.05, 4.0, 4.0),
-		};
-		wall.position = math::Point::new(0.05, 0.0, 0.0);
-		wall
+		make_ground_body()
+			.with_shape(Shapes::Cube {
+				size: Vector::new(0.05, 4.0, 4.0),
+			})
+			.at(math::Point::new(0.05, 0.0, 0.0))
 	};
 	// Each step carries a body 1.67 meters, which is more than the body and the wall are thick together.
 	let (start, velocity) = (math::Point::new(-3.0, 0.0, 0.0), Vector::new(100.0, 0.0, 0.0));
-	let mut turning_box = make_dynamic_box_body(start, velocity);
-	turning_box.rotates = true;
 	let bodies = [
 		("sphere", make_dynamic_sphere_body(start, velocity, 0.5)),
 		("box", make_dynamic_box_body(start, velocity)),
-		("box that contacts turn", turning_box),
+		("box that contacts turn", make_dynamic_box_body(start, velocity).with_rotates(true)),
 		("capsule", make_dynamic_character_body(start, velocity)),
 	];
 
@@ -479,12 +518,7 @@ fn fast_bodies_stop_at_a_thin_wall_that_they_would_pass_through() {
 		let mut world = make_world();
 		world.gravity = Vector::zero();
 		*world.bodies.get_mut() = [wall(), body].into_iter().collect();
-		step(
-			&mut world,
-			MediaTime::from_seconds_f32(1.0 / 60.0),
-			10,
-			&crate::core::standalone::channel(),
-		);
+		step_frames(&mut world, 10);
 
 		let body = world.bodies.all().get_slot(1).expect("the fast body");
 		assert!((body.position.x() + reach).abs() <= 0.01, "{name} is at {:?}", body.position);
@@ -541,12 +575,7 @@ fn overlapping_bodies_that_are_parting_are_left_to_part() {
 	.into_iter()
 	.collect();
 
-	step(
-		&mut world,
-		MediaTime::from_seconds_f32(1.0 / 60.0),
-		1,
-		&crate::core::standalone::channel(),
-	);
+	step_frames(&mut world, 1);
 
 	// The contact pushes the spheres apart a little faster and never pulls them back together.
 	let (first, second) = (
@@ -559,24 +588,20 @@ fn overlapping_bodies_that_are_parting_are_left_to_part() {
 #[test]
 fn sliding_boxes_stop_where_friction_brings_them_to_rest() {
 	for rotates in [false, true] {
-		let mut ground = make_ground_body();
-		ground.collision_shape = Shapes::Cube {
-			size: Vector::new(20.0, 1.0, 20.0),
-		};
-		ground.friction = 0.5;
-		let mut sliding = make_dynamic_box_body(math::Point::new(0.0, 1.5, 0.0), Vector::new(5.0, 0.0, 0.0));
-		sliding.rotates = rotates;
+		let ground = make_ground_body()
+			.with_shape(Shapes::Cube {
+				size: Vector::new(20.0, 1.0, 20.0),
+			})
+			.with_friction(0.5);
+		let sliding = make_dynamic_box_body(math::Point::new(0.0, 1.5, 0.0), Vector::new(5.0, 0.0, 0.0))
+			.with_rotates(rotates);
 		let world = stepped(vec![ground, sliding], 3.0);
 
 		// Friction of a quarter of the box's weight under gravity of 16 slows it by 4 units per second squared,
 		// which stops it from 5 units per second after 3.125 units. A box that rotates does not tumble.
 		let body = world.bodies.all().get_slot(1).unwrap();
 		assert!(body.linear_velocity.length() <= 0.01 && body.angular_velocity.length() <= 0.01);
-		assert!(
-			(body.position.x() - 3.125).abs() <= 0.15,
-			"the box stopped at {}",
-			body.position.x()
-		);
+		assert_near(body.position.x(), 3.125, 0.15);
 		assert!(uprightness(body) >= 0.9999);
 	}
 }
@@ -590,15 +615,15 @@ fn stacks_of_boxes_and_hulls_stay_stacked() {
 	// Boxes that do not rotate, hulls, and boxes that rotate, with how many layers each stack has.
 	let shapes = [(false, false, 6), (true, false, 4), (false, true, 4)];
 	for (hull, rotates, layers) in shapes {
-		let mut ground = make_ground_body();
-		ground.friction = 0.5;
+		let ground = make_ground_body().with_friction(0.5);
 		let stack = (0..layers).map(|layer| {
-			let mut body = make_dynamic_box_body(math::Point::new(0.0, 1.5 + layer as f32, 0.0), Vector::zero());
+			let body = make_dynamic_box_body(math::Point::new(0.0, 1.5 + layer as f32, 0.0), Vector::zero())
+				.with_rotates(rotates);
 			if hull {
-				body.collision_shape = box_hull([0.5; 3], [0.0; 3]);
+				body.with_shape(box_hull([0.5; 3], [0.0; 3]))
+			} else {
+				body
 			}
-			body.rotates = rotates;
-			body
 		});
 		let world = stepped(std::iter::once(ground).chain(stack).collect(), 5.0);
 
@@ -621,17 +646,13 @@ fn stacks_of_boxes_and_hulls_stay_stacked() {
 fn a_falling_hull_lands_on_every_other_shape() {
 	// A wedge-like hull whose lowest side is flat, dropped from a little above each kind of static body.
 	let hull = box_hull([0.5, 0.25, 0.5], [0.0, 0.25, 0.0]);
-	let mut sphere = make_dynamic_sphere_body(math::Point::origin(), Vector::zero(), 1.0);
-	sphere.body_type = BodyTypes::Static;
-	sphere.inv_mass = 0.0;
-	let mut capsule = make_ground_body();
-	capsule.collision_shape = Shapes::capsule(0.5, 2.0, math::Point::origin());
-	let mut static_hull = make_ground_body();
-	static_hull.collision_shape = box_hull([4.0, 1.0, 4.0], [0.0; 3]);
+	let sphere = make_dynamic_sphere_body(math::Point::origin(), Vector::zero(), 1.0).as_static();
+	let capsule = make_ground_body().with_shape(Shapes::capsule(0.5, 2.0, math::Point::origin()));
+	let static_hull = make_ground_body().with_shape(box_hull([4.0, 1.0, 4.0], [0.0; 3]));
 
 	for (ground, top) in [(make_ground_body(), 1.0), (sphere, 1.0), (capsule, 1.0), (static_hull, 1.0)] {
-		let mut falling = make_dynamic_box_body(math::Point::new(0.0, top + 0.5, 0.0), Vector::zero());
-		falling.collision_shape = hull.clone();
+		let falling =
+			make_dynamic_box_body(math::Point::new(0.0, top + 0.5, 0.0), Vector::zero()).with_shape(hull.clone());
 		let shape = format!("{:?}", ground.collision_shape).chars().take(12).collect::<String>();
 		let world = stepped(vec![ground, falling], 3.0);
 
@@ -647,9 +668,7 @@ fn a_falling_hull_lands_on_every_other_shape() {
 }
 /// Returns a dynamic box of one meter that rotates.
 fn make_rotating_box_body(position: math::Point) -> PhysicsBody {
-	let mut body = make_dynamic_box_body(position, Vector::zero());
-	body.rotates = true;
-	body
+	make_dynamic_box_body(position, Vector::zero()).with_rotates(true)
 }
 
 /// Returns how nearly one of a body's own axes points straight up or down: one when one does.
@@ -667,14 +686,12 @@ fn uprightness(body: &PhysicsBody) -> f32 {
 
 #[test]
 fn a_rotating_box_or_hull_dropped_on_an_edge_comes_to_rest_on_a_side() {
-	for (hull, tilt) in [(false, Vector::new(0.0, 0.0, 0.6)), (true, Vector::new(0.3, 0.0, 0.5))] {
-		let mut ground = make_ground_body();
-		ground.friction = 0.5;
-		let mut tilted = make_rotating_box_body(math::Point::new(0.0, 2.0, 0.0));
+	for (hull, tilt) in [(false, [0.0, 0.0, 0.6]), (true, [0.3, 0.0, 0.5])] {
+		let ground = make_ground_body().with_friction(0.5);
+		let mut tilted = make_rotating_box_body(math::Point::new(0.0, 2.0, 0.0)).with_orientation(rot_vec(tilt));
 		if hull {
-			tilted.collision_shape = box_hull([0.5; 3], [0.0; 3]);
+			tilted = tilted.with_shape(box_hull([0.5; 3], [0.0; 3]));
 		}
-		tilted.orientation = Orientation::try_from_rotation_vector::<math::WorldSpace>(tilt).unwrap();
 		let world = stepped(vec![ground, tilted], 3.0);
 
 		let body = world.bodies.all().get_slot(1).unwrap();
@@ -683,11 +700,7 @@ fn a_rotating_box_or_hull_dropped_on_an_edge_comes_to_rest_on_a_side() {
 			"hull {hull} lies {} from level",
 			uprightness(body)
 		);
-		assert!(
-			(body.position.y() - 1.5).abs() <= 0.01,
-			"hull {hull} rests at {}",
-			body.position.y()
-		);
+		assert_near(body.position.y(), 1.5, 0.01);
 		assert!(body.linear_velocity.length() <= 0.02 && body.angular_velocity.length() <= 0.02);
 	}
 }
@@ -696,10 +709,10 @@ fn a_rotating_box_or_hull_dropped_on_an_edge_comes_to_rest_on_a_side() {
 fn a_character_that_does_not_rotate_stays_upright_when_it_is_hit() {
 	// A heavy ball hits each capsule at head height. Only the one that rotates is knocked over.
 	let struck = |rotates: bool| {
-		let mut character = make_dynamic_character_body(math::Point::new(0.0, 1.0, 0.0), Vector::zero());
-		character.rotates = rotates;
-		let mut ball = make_dynamic_sphere_body(math::Point::new(-1.5, 2.6, 0.0), Vector::new(6.0, 0.0, 0.0), 0.3);
-		ball.inv_mass = 0.2;
+		let character =
+			make_dynamic_character_body(math::Point::new(0.0, 1.0, 0.0), Vector::zero()).with_rotates(rotates);
+		let ball = make_dynamic_sphere_body(math::Point::new(-1.5, 2.6, 0.0), Vector::new(6.0, 0.0, 0.0), 0.3)
+			.with_inv_mass(0.2);
 		let world = stepped(vec![make_ground_body(), character, ball], 0.5);
 		let character = world.bodies.all().get_slot(1).unwrap();
 		// How nearly the capsule's own length still points straight up: one when it does.
@@ -718,12 +731,11 @@ fn a_character_that_does_not_rotate_stays_upright_when_it_is_hit() {
 #[test]
 fn a_sphere_rolls_down_a_floor_that_is_turned() {
 	// The ground is static, and turned so that its top slopes down toward -x.
-	let mut ground = make_ground_body();
-	ground.rotates = true;
-	ground.friction = 0.5;
-	ground.orientation = Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.0, 0.2)).unwrap();
-	let mut sphere = make_dynamic_sphere_body(math::Point::new(0.0, 2.0, 0.0), Vector::zero(), 0.5);
-	sphere.friction = 0.5;
+	let ground = make_ground_body()
+		.with_rotates(true)
+		.with_friction(0.5)
+		.with_orientation(rot_vec([0.0, 0.0, 0.2]));
+	let sphere = make_dynamic_sphere_body(math::Point::new(0.0, 2.0, 0.0), Vector::zero(), 0.5).with_friction(0.5);
 	let world = stepped(vec![ground, sphere], 1.0);
 
 	let sphere = world.bodies.all().get_slot(1).unwrap();
@@ -742,10 +754,9 @@ fn a_sphere_rolls_down_a_floor_that_is_turned() {
 
 /// Returns a small body at `position` that nothing moves, for constraints to hang other bodies from.
 fn make_fixed_point(position: math::Point) -> PhysicsBody {
-	let mut body = make_ground_body();
-	body.collision_shape = Shapes::Sphere { radius: 0.05 };
-	body.position = position;
-	body
+	make_ground_body()
+		.with_shape(Shapes::Sphere { radius: 0.05 })
+		.at(position)
 }
 
 /// Returns a dynamic ball at `position` that is small enough to touch nothing in these tests.
@@ -767,7 +778,7 @@ fn a_constraint_holds_its_bodies_from_when_both_exist_until_it_is_deleted() {
 
 	scene.run(60);
 	let hanging = scene.body(bob);
-	assert!((hanging.position - math::Point::new(0.0, -1.0, 0.0)).length() <= 0.01);
+	assert_point_near(hanging.position, math::Point::new(0.0, -1.0, 0.0), 0.01);
 	assert!(hanging.linear_velocity.length() <= 0.01);
 	assert_eq!(scene.body(point).position, math::Point::origin());
 
@@ -796,8 +807,8 @@ fn a_pendulum_swings_at_the_length_of_its_constraint() {
 	// A rod that swings this fast is left a few centimeters off its length by every step, and takes up a share.
 	assert!(furthest_off <= 0.08, "the bob was {furthest_off} off the length");
 	// It falls two meters to the lowest point of its swing, which it passes at the speed that fall gives it.
-	assert!((lowest + 2.0).abs() <= 0.08, "the bob got down to {lowest}");
-	assert!((fastest - 8.0).abs() <= 0.4, "the bob got as fast as {fastest}");
+	assert_near(lowest, -2.0, 0.08);
+	assert_near(fastest, 8.0, 0.4);
 }
 
 #[test]
@@ -805,21 +816,21 @@ fn a_constraint_between_two_free_bodies_shares_their_momentum_along_it() {
 	let mut scene = Scene::new(1);
 	scene.world.gravity = Vector::zero();
 	// The light body leaves the heavy one, which is twice its mass, and the rod between them pulls it along.
-	let mut light = make_bob(math::Point::origin());
-	light.linear_velocity = Vector::new(-3.0, 1.0, 0.0);
-	let mut heavy = make_bob(math::Point::new(1.0, 0.0, 0.0));
-	heavy.inv_mass = 0.5;
-	heavy.linear_velocity = Vector::new(0.0, 1.0, 0.0);
-	let (light, heavy) = (scene.add(light), scene.add(heavy));
+	let light = scene.add(make_bob(math::Point::origin()).with_vel(Vector::new(-3.0, 1.0, 0.0)));
+	let heavy = scene.add(
+		make_bob(math::Point::new(1.0, 0.0, 0.0))
+			.with_inv_mass(0.5)
+			.with_vel(Vector::new(0.0, 1.0, 0.0)),
+	);
 	scene.rod(light, heavy, 1.0);
 
 	scene.run(60);
 
 	let (light, heavy) = (scene.body(light), scene.body(heavy));
 	for body in [light, heavy] {
-		assert!((body.linear_velocity - Vector::new(-1.0, 1.0, 0.0)).length() <= 1e-3);
+		assert_vec_near(body.linear_velocity, Vector::new(-1.0, 1.0, 0.0), 1e-3);
 	}
-	assert!(((heavy.position - light.position).length() - 1.0).abs() <= 1e-3);
+	assert_near((heavy.position - light.position).length(), 1.0, 1e-3);
 }
 
 #[test]
@@ -963,11 +974,9 @@ fn a_constraint_created_again_with_its_handle_replaces_the_one_before() {
 /// Returns a dynamic bar that contacts and constraints turn, 0.7 meters long along its own x axis, with its middle
 /// at `position`.
 fn make_bar(position: math::Point) -> PhysicsBody {
-	let mut body = make_rotating_box_body(position);
-	body.collision_shape = Shapes::Cube {
+	make_rotating_box_body(position).with_shape(Shapes::Cube {
 		size: Vector::new(0.35, 0.05, 0.05),
-	};
-	body
+	})
 }
 
 /// The point of a bar, half a meter from its middle, that the hinges of these tests go through.
@@ -1040,10 +1049,8 @@ fn a_hinge_keeps_its_bodies_turned_as_they_were_when_it_first_held_them() {
 	let pivot = math::Point::new(0.0, 5.0, 0.0);
 	let post = scene.add(make_fixed_point(pivot));
 	// The bar starts turned about another direction than the pin's, and the hinge may not turn at all.
-	let turned = Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.8, 0.0)).unwrap();
-	let mut bar = make_bar(pivot + turned.rotate_vector(Vector::new(0.5, 0.0, 0.0)));
-	bar.orientation = turned;
-	let bar = scene.add(bar);
+	let turned = rot_vec([0.0, 0.8, 0.0]);
+	let bar = scene.add(make_bar(pivot + turned.rotate_vector(Vector::new(0.5, 0.0, 0.0))).with_orientation(turned));
 	let locked = math::Radians::new(0.0)..=math::Radians::new(0.0);
 	scene.join(
 		Constraint::hinge(post, bar, math::UnitVector::z_axis(), Some(locked))
@@ -1099,19 +1106,17 @@ fn a_limb_of_hinged_bars_bends_no_further_than_the_limits_of_its_hinges() {
 #[test]
 fn a_limb_of_hinged_bars_that_falls_on_the_ground_comes_to_rest_in_one_piece() {
 	let mut scene = Scene::new(1);
-	let mut ground = make_ground_body();
-	ground.friction = 0.5;
-	scene.add(ground);
+	scene.add(make_ground_body().with_friction(0.5));
 	// Three bars in a row, each hinged to the one before it, that fall leaning, so that one end lands first and
 	// the ground folds the limb against its hinges.
-	let lean = Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.0, 0.9)).unwrap();
+	let lean = rot_vec([0.0, 0.0, 0.9]);
 	let foot = math::Point::new(-1.0, 1.6, 0.0);
 	let limit = || math::Radians::new(-0.5)..=math::Radians::new(0.5);
 	let mut bars: Vec<Handle> = Vec::new();
 	for bar in 0..3 {
-		let mut body = make_bar(foot + lean.rotate_vector(Vector::new(0.5 + bar as f32, 0.0, 0.0)));
-		body.orientation = lean;
-		let handle = scene.add(body);
+		let handle = scene.add(
+			make_bar(foot + lean.rotate_vector(Vector::new(0.5 + bar as f32, 0.0, 0.0))).with_orientation(lean),
+		);
 		if let Some(&before) = bars.last() {
 			scene.join(
 				Constraint::hinge(before, handle, math::UnitVector::z_axis(), Some(limit()))
@@ -1133,11 +1138,7 @@ fn a_limb_of_hinged_bars_that_falls_on_the_ground_comes_to_rest_in_one_piece() {
 	for (bar, &handle) in bars.iter().enumerate() {
 		let body = scene.body(handle);
 		// The ground's top is a meter up, and a bar that lies on it has its middle 5 cm above that.
-		assert!(
-			(body.position.y() - 1.05).abs() <= 0.02,
-			"bar {bar} rests at {}",
-			body.position.y()
-		);
+		assert_near(body.position.y(), 1.05, 0.02);
 		assert!(
 			body.linear_velocity.length() <= 0.05,
 			"bar {bar} moves at {}",
@@ -1179,7 +1180,7 @@ fn twist(bar: &PhysicsBody, turned: Orientation) -> f32 {
 
 /// Returns how a bar is turned that hangs down from the end that these tests hold it by.
 fn hanging() -> Orientation {
-	Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.0, -FRAC_PI_2)).unwrap()
+	rot_vec([0.0, 0.0, -FRAC_PI_2])
 }
 
 /// Returns how far, in radians, the length of a bar leans away from where it pointed when the bar was turned
@@ -1253,11 +1254,7 @@ fn a_joint_leans_a_bar_down_until_its_limit_or_its_resistance_holds_it() {
 		scene.run(240);
 
 		let bar = scene.body(bar);
-		assert!(
-			(lean(bar, level) - stop).abs() <= tolerance,
-			"the bar rests leaning {}, not {stop}",
-			lean(bar, level)
-		);
+		assert_near(lean(bar, level), stop, tolerance);
 		assert!(bar.position.y() < pivot.y() && bar.position.z().abs() <= 0.01);
 		assert!(bar.angular_velocity.length() <= 0.05);
 		assert!((bar.to_world(bar_end(-1.0)) - pivot).length() <= 0.03);
@@ -1307,17 +1304,10 @@ fn a_ball_joint_stops_its_body_at_its_limits() {
 			let twist = twist(scene.body(bar), level);
 			furthest = if twist.abs() > furthest.abs() { twist } else { furthest };
 		}
-		assert!(
-			(furthest - stop).abs() <= 0.03,
-			"the bar turned as far as {furthest}, not {stop}"
-		);
+		assert_near(furthest, stop, 0.03);
 
 		let bar = scene.body(bar);
-		assert!(
-			(lean(bar, level) - 0.5).abs() <= 0.03,
-			"the bar rests leaning {}",
-			lean(bar, level)
-		);
+		assert_near(lean(bar, level), 0.5, 0.03);
 		assert!((bar.to_world(bar_end(-1.0)) - pivot).length() <= 0.03);
 	}
 }
@@ -1325,20 +1315,17 @@ fn a_ball_joint_stops_its_body_at_its_limits() {
 /// Returns a dynamic box of `mass` kilograms that contacts and constraints turn, with its middle at `position`
 /// and sides twice as long as `half`.
 fn make_part(position: math::Point, half: [f32; 3], mass: f32) -> PhysicsBody {
-	let mut body = make_rotating_box_body(position);
-	body.collision_shape = Shapes::Cube {
-		size: Vector::from_array(half),
-	};
-	body.inv_mass = 1.0 / mass;
-	body
+	make_rotating_box_body(position)
+		.with_shape(Shapes::Cube {
+			size: Vector::from_array(half),
+		})
+		.with_inv_mass(1.0 / mass)
 }
 
 #[test]
 fn a_ragdoll_that_falls_over_comes_to_rest_on_the_ground_in_one_piece() {
 	let mut scene = Scene::new(1);
-	let mut ground = make_ground_body();
-	ground.friction = 0.5;
-	scene.add(ground);
+	scene.add(make_ground_body().with_friction(0.5));
 
 	// A figure that stands on the ground with its arms out to the sides, 1.9 meters tall. Its parts leave gaps
 	// at the joints, wide enough that two jointed parts do not touch however far the joint lets them turn.
@@ -1613,7 +1600,7 @@ fn a_body_that_has_come_to_rest_sleeps_where_it_lies() {
 	scene.run_to_rest(4);
 
 	let at_rest = scene.body(dropped).position;
-	assert!((at_rest.y() - 0.5).abs() <= 0.01, "the box rests at {}", at_rest.y());
+	assert_near(at_rest.y(), 0.5, 0.01);
 	assert_eq!(scene.body(dropped).linear_velocity.length(), 0.0);
 	// Nothing moves it from then on, and gravity does not pull it into the ground.
 	assert!(scene.run(600).is_empty());
@@ -1659,11 +1646,7 @@ fn a_body_that_lands_on_a_sleeping_body_pushes_it_no_further_than_one_that_is_aw
 			scene.run(1);
 			lowest = lowest.min(scene.height(lower));
 		}
-		assert!(
-			(scene.height(upper) - 1.5).abs() <= 0.02,
-			"the upper box is at {}",
-			scene.height(upper)
-		);
+		assert_near(scene.height(upper), 1.5, 0.02);
 		lowest
 	};
 
@@ -1727,15 +1710,9 @@ fn sleeping_bodies_fall_when_what_they_lie_on_is_pushed_moved_or_deleted() {
 		);
 		if case == "moved" {
 			let lower = scene.body(lower).position;
-			assert!(
-				(lower.y() - 0.5).abs() <= 0.02 && (lower.x() - 4.0).abs() <= 0.02,
-				"{lower:?}"
-			);
-			assert!(
-				(scene.height(upper) - 0.5).abs() <= 0.02,
-				"the upper box is at {}",
-				scene.height(upper)
-			);
+			assert_near(lower.y(), 0.5, 0.02);
+			assert_near(lower.x(), 4.0, 0.02);
+			assert_near(scene.height(upper), 0.5, 0.02);
 		}
 	}
 }
@@ -1897,25 +1874,22 @@ fn sleeping_bodies_wake_the_same_on_any_number_of_lanes() {
 #[test]
 fn boxes_stacked_on_a_slope_that_friction_holds_them_on_stay_where_they_are() {
 	// Ground that is tilted by half of what the boxes slide on it and on each other from.
-	let tilt = Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.0, -0.125)).unwrap();
-	let mut ground = make_ground_body();
-	ground.friction = 0.5;
-	ground.orientation = tilt;
-	ground.rotates = true;
+	let tilt = rot_vec([0.0, 0.0, -0.125]);
+	let ground = make_ground_body()
+		.with_friction(0.5)
+		.with_orientation(tilt)
+		.with_rotates(true);
 	let up = tilt.rotate_vector(Vector::<math::WorldSpace>::new(0.0, 1.0, 0.0));
 	let boxes = (0..2).map(|layer| {
-		let mut body = make_rotating_box_body(math::Point::origin() + up * (1.5 + layer as f32));
-		body.orientation = tilt;
-		body
+		make_rotating_box_body(math::Point::origin() + up * (1.5 + layer as f32)).with_orientation(tilt)
 	});
 	let mut world = make_world();
 	// Boxes that sleep would stay where they are whatever friction did.
 	world.set_sleeping(false);
 	*world.bodies.get_mut() = std::iter::once(ground).chain(boxes).collect();
-	let dt = MediaTime::from_seconds_f32(1.0 / 60.0);
-	step(&mut world, dt, 120, &crate::core::standalone::channel());
+	step_frames(&mut world, 120);
 	let settled: Vec<math::Point> = world.bodies.all().iter().map(|body| body.position).collect();
-	step(&mut world, dt, 600, &crate::core::standalone::channel());
+	step_frames(&mut world, 600);
 
 	// The upper box is only held by friction that the lower one passes on to the ground. Friction that started
 	// every step from nothing let both slide more than ten centimeters in these ten seconds.
@@ -1965,11 +1939,7 @@ fn a_kinematic_body_stops_one_skin_short_of_a_wall_in_its_way_and_publishes_wher
 	scene.place(walker, math::Point::new(5.0, 0.0, 0.0));
 	assert_eq!(scene.run(1), [walker]);
 	let stopped = scene.body(walker).position;
-	assert!(
-		(stopped.x() - BEFORE_WALL).abs() <= 0.002,
-		"the body stopped at {}",
-		stopped.x()
-	);
+	assert_near(stopped.x(), BEFORE_WALL, 0.002);
 	assert_eq!((stopped.y(), stopped.z()), (0.0, 0.0));
 
 	// Sent into the wall again, it stays where it is, and the step still says where that is.
@@ -1989,8 +1959,8 @@ fn a_kinematic_body_slides_along_a_wall_it_meets_at_an_angle() {
 	scene.run(1);
 	// The wall takes away the part of the move into it, and the body keeps all of the part along it.
 	let slid = scene.body(walker).position;
-	assert!((slid.x() - BEFORE_WALL).abs() <= 0.01, "the body stopped at x {}", slid.x());
-	assert!((slid.z() - 3.0).abs() <= 0.001, "the body slid to z {}", slid.z());
+	assert_near(slid.x(), BEFORE_WALL, 0.01);
+	assert_near(slid.z(), 3.0, 0.001);
 }
 
 #[test]
@@ -2022,11 +1992,7 @@ fn a_kinematic_body_with_gravity_falls_to_the_ground_and_one_without_stays() {
 	let floating = scene.spawn(character(false), math::Point::new(3.0, 2.0, 0.0));
 
 	scene.run(120);
-	assert!(
-		(scene.height(falling) - SKIN).abs() <= 0.002,
-		"the body fell to {}",
-		scene.height(falling)
-	);
+	assert_near(scene.height(falling), SKIN, 0.002);
 	assert_eq!(scene.height(floating), 2.0);
 	// On the ground, it stays put without a target, and no step has to move it.
 	assert!(scene.run(10).is_empty());
@@ -2043,19 +2009,11 @@ fn a_kinematic_body_with_gravity_walks_off_a_ledge_and_falls() {
 	let walker = scene.spawn(character(true), math::Point::new(0.0, 1.0, 0.0));
 	scene.place(walker, math::Point::new(0.0, 0.9, 0.0));
 	scene.run(10);
-	assert!(
-		(scene.height(walker) - (1.0 + SKIN)).abs() <= 0.002,
-		"the body stands at {}",
-		scene.height(walker)
-	);
+	assert_near(scene.height(walker), 1.0 + SKIN, 0.002);
 
 	scene.place(walker, math::Point::new(3.0, scene.height(walker), 0.0));
 	scene.run(120);
-	assert!(
-		(scene.height(walker) - SKIN).abs() <= 0.002,
-		"the body fell to {}",
-		scene.height(walker)
-	);
+	assert_near(scene.height(walker), SKIN, 0.002);
 	assert_eq!(scene.body(walker).position.x(), 3.0);
 }
 

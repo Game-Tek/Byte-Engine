@@ -2,10 +2,18 @@
 
 use super::*;
 
+fn indexed_lanes(count: u32) -> Vec<Lane> {
+	(0..count)
+		.map(|thread_idx| Lane {
+			thread_idx,
+			..Lane::default()
+		})
+		.collect()
+}
+
 #[test]
 fn compute_subgroup_collectives_partition_two_subgroups_and_preserve_masks() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Result: struct {
 			values: u32[64],
@@ -33,15 +41,9 @@ fn compute_subgroup_collectives_partition_two_subgroups_and_preserve_masks() {
 			}
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut result = executable.buffer(ResourceSlot::new(0));
-	let lanes = (0..64)
-		.map(|lane| Lane {
-			thread_idx: lane,
-			..Lane::default()
-		})
-		.collect::<Vec<_>>();
+	let lanes = indexed_lanes(64);
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
 	executable
@@ -77,8 +79,7 @@ fn compute_subgroup_collectives_partition_two_subgroups_and_preserve_masks() {
 /// subgroups.
 #[test]
 fn subgroup_exclusive_count_counts_earlier_active_lanes() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Result: struct {
 			values: u32[64],
@@ -91,15 +92,9 @@ fn subgroup_exclusive_count_counts_earlier_active_lanes() {
 			result.values[lane] = subgroup_exclusive_count((lane & 1) != 0 && (lane & 31) != 3);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut result = executable.buffer(ResourceSlot::new(0));
-	let lanes = (0..64)
-		.map(|lane| Lane {
-			thread_idx: lane,
-			..Lane::default()
-		})
-		.collect::<Vec<_>>();
+	let lanes = indexed_lanes(64);
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
 	executable
@@ -118,8 +113,7 @@ fn subgroup_exclusive_count_counts_earlier_active_lanes() {
 /// to each lane's caller.
 #[test]
 fn compute_collectives_in_called_functions_meet_their_peers() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Result: struct {
 			values: u32[64],
@@ -144,15 +138,9 @@ fn compute_collectives_in_called_functions_meet_their_peers() {
 			result.values[lane] = exchange(lane);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut result = executable.buffer(ResourceSlot::new(0));
-	let lanes = (0..64)
-		.map(|lane| Lane {
-			thread_idx: lane,
-			..Lane::default()
-		})
-		.collect::<Vec<_>>();
+	let lanes = indexed_lanes(64);
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
 	executable
@@ -172,8 +160,7 @@ fn compute_collectives_in_called_functions_meet_their_peers() {
 
 #[test]
 fn compute_subgroup_collectives_reject_divergent_lanes() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		main: fn () -> void {
 			when thread_idx() == 0 {
@@ -185,15 +172,8 @@ fn compute_subgroup_collectives_reject_divergent_lanes() {
 			}
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
-	let lanes = [
-		Lane::default(),
-		Lane {
-			thread_idx: 1,
-			..Lane::default()
-		},
-	];
+	let lanes = indexed_lanes(2);
 	let mut descriptors = executable.bindings();
 	let error = executable
 		.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
@@ -214,8 +194,7 @@ fn compute_subgroup_collectives_reject_divergent_lanes() {
 /// Verifies each lane reads the lane whose index differs by the mask, inside its own subgroup only.
 #[test]
 fn compute_subgroup_shuffle_xor_reads_the_masked_lane_of_each_subgroup() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Result: struct {
 			near: f32[64],
@@ -229,15 +208,9 @@ fn compute_subgroup_shuffle_xor_reads_the_masked_lane_of_each_subgroup() {
 			result.far[lane] = subgroup_shuffle_xor_f32(f32(lane) * 0.5, 18);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut result = executable.buffer(ResourceSlot::new(0));
-	let lanes = (0..64)
-		.map(|lane| Lane {
-			thread_idx: lane,
-			..Lane::default()
-		})
-		.collect::<Vec<_>>();
+	let lanes = indexed_lanes(64);
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
 	executable
@@ -258,18 +231,11 @@ fn compute_subgroup_shuffle_xor_reads_the_masked_lane_of_each_subgroup() {
 /// lane the subgroup does not run.
 #[test]
 fn compute_subgroup_shuffle_xor_rejects_divergent_masks_and_inactive_sources() {
-	let builtins = crate::Builtins::new();
 	let run = |mask: &str| {
-		let executable = compile_test_program(
-			&format!("main: fn () -> void {{ let shuffled: f32 = subgroup_shuffle_xor_f32(1.0, {mask}); shuffled; }}"),
-			crate::Program::new(&builtins),
-		);
-		let lanes = (0..4)
-			.map(|lane| Lane {
-				thread_idx: lane,
-				..Lane::default()
-			})
-			.collect::<Vec<_>>();
+		let executable = compile_source(&format!(
+			"main: fn () -> void {{ let shuffled: f32 = subgroup_shuffle_xor_f32(1.0, {mask}); shuffled; }}"
+		));
+		let lanes = indexed_lanes(4);
 		let mut descriptors = executable.bindings();
 		executable.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
 	};
@@ -291,8 +257,7 @@ fn compute_subgroup_shuffle_xor_rejects_divergent_masks_and_inactive_sources() {
 
 #[test]
 fn compute_workgroup_array_shares_values_across_a_barrier() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Result: struct {
 			values: u32[2],
@@ -307,16 +272,9 @@ fn compute_workgroup_array_shares_values_across_a_barrier() {
 			result.values[lane] = scratch[1 - lane];
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut result = executable.buffer(ResourceSlot::new(0));
-	let lanes = [
-		Lane::default(),
-		Lane {
-			thread_idx: 1,
-			..Lane::default()
-		},
-	];
+	let lanes = indexed_lanes(2);
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
 	executable
@@ -331,8 +289,7 @@ fn compute_workgroup_array_shares_values_across_a_barrier() {
 
 #[test]
 fn atomic_compare_exchange_returns_previous_value_on_success_and_failure() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Result: struct {
 			previous: u32[2],
@@ -354,16 +311,9 @@ fn atomic_compare_exchange_returns_previous_value_on_success_and_failure() {
 			result.observed[lane] = atomic_load(shared_value);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut result = executable.buffer(ResourceSlot::new(0));
-	let lanes = [
-		Lane::default(),
-		Lane {
-			thread_idx: 1,
-			..Lane::default()
-		},
-	];
+	let lanes = indexed_lanes(2);
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut result);
 	executable
@@ -400,8 +350,7 @@ fn atomic_compare_exchange_returns_previous_value_on_success_and_failure() {
 
 #[test]
 fn relaxed_integer_atomics_return_previous_values_for_signed_and_unsigned_storage() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Result: struct {
 			unsigned_previous: u32[10],
@@ -451,7 +400,6 @@ fn relaxed_integer_atomics_return_previous_values_for_signed_and_unsigned_storag
 			result.signed_final = atomic_load(shared_signed);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let slot = ResourceSlot::new(0);
 	let mut result = executable.buffer(slot);
@@ -485,8 +433,7 @@ fn relaxed_integer_atomics_return_previous_values_for_signed_and_unsigned_storag
 
 #[test]
 fn relaxed_integer_atomics_update_signed_and_unsigned_buffer_members() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		State: struct {
 			unsigned_value: atomicu32,
@@ -506,7 +453,6 @@ fn relaxed_integer_atomics_update_signed_and_unsigned_buffer_members() {
 			state.signed_previous[1] = atomic_compare_exchange(state.signed_value, negative_ten + negative_five, negative_ten);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let state = run_slot(&executable, 0);
 
@@ -520,15 +466,13 @@ fn relaxed_integer_atomics_update_signed_and_unsigned_buffer_members() {
 
 #[test]
 fn compute_workgroup_array_rejects_out_of_bounds_indices() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		scratch: workgroup<u32, 2>;
 		main: fn () -> void {
 			scratch[2] = 7;
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut descriptors = executable.bindings();
 	let error = executable
@@ -547,8 +491,7 @@ fn compute_workgroup_array_rejects_out_of_bounds_indices() {
 
 #[test]
 fn single_invocation_execution_preserves_barriers_in_called_functions() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		wait_for_peers: fn () -> void {
 			workgroup_barrier();
@@ -558,7 +501,6 @@ fn single_invocation_execution_preserves_barriers_in_called_functions() {
 			wait_for_peers();
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut descriptors = executable.bindings();
 	executable.run_main(&mut descriptors).expect(

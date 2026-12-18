@@ -1,7 +1,7 @@
 //! Tests of placement springs; see [Placement motion](/docs/reference/gui/layout#placement-motion).
 
 use super::*;
-use crate::{accessibility::MotionPreference, simulation::time::MediaTime, ui::Spring};
+use crate::{accessibility::MotionPreference, ui::Spring};
 
 /// Mounts a row with a placement spring holding `a`, as wide as the context says, then `b`, 20 wide, which holds
 /// `inner`. Every element is hit testable. The component waits only on the width, so it never asks for frames itself.
@@ -34,10 +34,7 @@ fn row() -> Engine<f32> {
 
 /// Evaluates and renders one frame `elapsed` after the last, and returns where `serial` is drawn and its paint clip.
 fn frame(engine: &mut Engine<f32>, elapsed: MediaTime, serial: u32) -> (f32, Option<Geometry>) {
-	let allocator = bumpalo::Bump::new();
-	engine.advance_clock(elapsed);
-	engine.evaluate(Size::new(128, 128), &allocator);
-	let render = engine.render();
+	let render = tick_frame(engine, Size::new(128, 128), elapsed);
 	let entry = render
 		.elements()
 		.find(|element| element.placement.id == serial)
@@ -47,10 +44,6 @@ fn frame(engine: &mut Engine<f32>, elapsed: MediaTime, serial: u32) -> (f32, Opt
 
 const B: u32 = 3;
 const INNER: u32 = 4;
-/// One frame at 60 frames a second, near enough.
-fn step() -> MediaTime {
-	MediaTime::from_millis(16)
-}
 
 #[test]
 fn a_moved_child_is_drawn_from_where_it_stood_and_springs_to_its_place() {

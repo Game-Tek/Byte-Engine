@@ -1,11 +1,13 @@
 //! Focused regressions for the VM's private instruction and numeric semantics.
 
+use std::sync::OnceLock;
+
 use super::{
 	Buffer, ExecutableProgram, ExecutionConfig, Lane, MeshOutputs, Place, ResourceSlot, Sampler,
 	SpecializationValues, TaskOutputs, Texture, Value, VmError, f16,
 };
 use crate::sampler::Reduction;
-use crate::{BindingTypes, Node, Program, compile_to_besl};
+use crate::{BindingTypes, Builtins, Node, Program, compile_to_besl};
 
 mod control_flow;
 mod stages;
@@ -23,9 +25,23 @@ fn read_f32s(buffer: &Buffer, count: usize) -> Vec<f32> {
 		.collect()
 }
 
+pub(super) fn builtins() -> &'static Builtins {
+	static BUILTINS: OnceLock<Builtins> = OnceLock::new();
+	BUILTINS.get_or_init(Builtins::new)
+}
+
 fn compile_test_program(script: &str, program: Program<'_>) -> ExecutableProgram {
 	let program = compile_to_besl(script, program).expect("Expected lexed program");
 	ExecutableProgram::compile(&program).expect("Expected runnable program")
+}
+
+pub(super) fn compile_result(script: &str) -> Result<ExecutableProgram, VmError> {
+	let program = compile_to_besl(script, Program::new(builtins())).expect("Expected lexed program");
+	ExecutableProgram::compile(&program)
+}
+
+pub(super) fn compile_source(script: &str) -> ExecutableProgram {
+	compile_result(script).expect("Expected runnable program")
 }
 
 fn run_with_buffer(executable: &ExecutableProgram, slot: ResourceSlot, buffer: &mut Buffer) {
@@ -35,8 +51,8 @@ fn run_with_buffer(executable: &ExecutableProgram, slot: ResourceSlot, buffer: &
 }
 
 /// Builds a program with one read-write buffer binding `name` at `slot`, whose members have the named built-in types.
-fn buffer_root<'b>(builtins: &'b crate::Builtins, name: &str, slot: u32, members: &[(&str, &str)]) -> Program<'b> {
-	let mut program = Program::new(builtins);
+fn buffer_root(name: &str, slot: u32, members: &[(&str, &str)]) -> Program<'static> {
+	let mut program = Program::new(builtins());
 	let members = members
 		.iter()
 		.map(|(member, type_name)| {
@@ -66,7 +82,6 @@ fn write_texture(texture: &mut Texture, texels: &[([u32; 2], [f32; 4])]) {
 
 #[test]
 fn executable_program_round_trips_f16_arithmetic_casts_and_packed_buffer_values() {
-	let builtins = crate::Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		let left: vec2f16 = vec2f16(1.25, 2.0);
@@ -84,7 +99,6 @@ fn executable_program_round_trips_f16_arithmetic_casts_and_packed_buffer_values(
 	"#;
 
 	let program = buffer_root(
-		&builtins,
 		"buff",
 		0,
 		&[
@@ -126,7 +140,6 @@ fn executable_program_round_trips_f16_arithmetic_casts_and_packed_buffer_values(
 
 #[test]
 fn executable_program_reads_and_writes_vector_components_by_runtime_index() {
-	let builtins = crate::Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		let words: vec4u = vec4u(1, 2, 3, 4);
@@ -137,12 +150,7 @@ fn executable_program_reads_and_writes_vector_components_by_runtime_index() {
 		result.selected = words[index];
 	}
 	"#;
-	let program = buffer_root(
-		&builtins,
-		"result",
-		0,
-		&[("index", "u32"), ("words", "vec4u"), ("selected", "u32")],
-	);
+	let program = buffer_root("result", 0, &[("index", "u32"), ("words", "vec4u"), ("selected", "u32")]);
 	let executable = compile_test_program(script, program);
 	let slot = ResourceSlot::new(0);
 	let mut result = executable.buffer(slot);
@@ -171,7 +179,6 @@ fn executable_program_reads_and_writes_vector_components_by_runtime_index() {
 
 #[test]
 fn executable_program_reads_and_writes_buffer_array_elements() {
-	let builtins = crate::Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		let index: u32 = 1;
@@ -180,7 +187,7 @@ fn executable_program_reads_and_writes_buffer_array_elements() {
 	}
 	"#;
 
-	let mut program = Program::new(&builtins);
+	let mut program = Program::new(builtins());
 	let float_type = program.get_child(program.root(), "f32").expect("Expected f32");
 
 	let values_name = program.intern("values");
@@ -214,8 +221,7 @@ fn executable_program_reads_and_writes_buffer_array_elements() {
 /// Verifies half FMA rounds the exact product and sum directly to binary16.
 #[test]
 fn executable_program_avoids_intermediate_f32_rounding_in_f16_fma() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		FmaCase: struct {
 			first: f16,
@@ -234,7 +240,6 @@ fn executable_program_avoids_intermediate_f32_rounding_in_f16_fma() {
 			fma_case.result_vector = fma(fma_case.first_vector, fma_case.second_vector, fma_case.third_vector);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let slot = ResourceSlot::new(0);
 	let mut buffer = executable.buffer(slot);
@@ -275,7 +280,6 @@ fn executable_program_avoids_intermediate_f32_rounding_in_f16_fma() {
 /// member of the case's type, and checks that each member holds the case's value. `f32` results may differ from it by
 /// rounding.
 fn assert_results(declarations: &str, prelude: &str, cases: &[(&str, &str, Value)]) {
-	let builtins = crate::Builtins::new();
 	let names: Vec<String> = (0..cases.len()).map(|index| format!("v{index}")).collect();
 	let members: Vec<(&str, &str)> = names.iter().zip(cases).map(|(name, case)| (name.as_str(), case.0)).collect();
 	let stores: String = names
@@ -284,7 +288,7 @@ fn assert_results(declarations: &str, prelude: &str, cases: &[(&str, &str, Value
 		.map(|(name, case)| format!("buff.{name} = {};\n", case.1))
 		.collect();
 	let script = format!("{declarations}\nmain: fn () -> void {{\n{prelude}\n{stores}}}");
-	let buffer = run_slot(&compile_test_program(&script, buffer_root(&builtins, "buff", 0, &members)), 0);
+	let buffer = run_slot(&compile_test_program(&script, buffer_root("buff", 0, &members)), 0);
 	for (name, (_, expression, expected)) in names.iter().zip(cases) {
 		match (buffer.read(name.as_str()).expect("Expected a result member"), expected) {
 			(Value::F32(found), Value::F32(expected)) => assert!(
@@ -534,14 +538,13 @@ main: fn (pipeline_input: interface { index: u32, uv: vec2f }) -> output { color
 
 #[test]
 fn specialization_values_select_x_and_y_components() {
-	let builtins = crate::Builtins::new();
 	for (axis, expected) in [([1.0, 0.0], 1.0), ([0.0, 1.0], 2.0)] {
 		let script = r#"
 		main: fn () -> void {
 			result.value = axis.x + axis.y * 2.0;
 		}
 		"#;
-		let mut program = buffer_root(&builtins, "result", 0, &[("value", "f32")]);
+		let mut program = buffer_root("result", 0, &[("value", "f32")]);
 		let vec2f = program.get_child(program.root(), "vec2f").expect("Expected vec2f");
 		let axis_name = program.intern("axis");
 		program.add_to_root(Node::specialization(axis_name, vec2f, 0));
@@ -561,8 +564,7 @@ fn specialization_values_select_x_and_y_components() {
 
 #[test]
 fn bool_members_pack_into_bits_in_declaration_order() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Flags: struct {
 			a: bool,
@@ -591,7 +593,6 @@ fn bool_members_pack_into_bits_in_declaration_order() {
 			many.f0 = local.a;
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut flags = executable.buffer(ResourceSlot::new(0));
 	let mut many = executable.buffer(ResourceSlot::new(1));
@@ -612,8 +613,7 @@ fn bool_members_pack_into_bits_in_declaration_order() {
 
 #[test]
 fn buffer_members_start_on_their_scalar_alignment() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Record: struct {
 			small: u8,
@@ -626,7 +626,6 @@ fn buffer_members_start_on_their_scalar_alignment() {
 			record.value = 3;
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let layout = executable
 		.buffer_layout(ResourceSlot::new(0))
@@ -635,4 +634,31 @@ fn buffer_members_start_on_their_scalar_alignment() {
 	let offsets = layout.members().iter().map(|member| member.offset()).collect::<Vec<_>>();
 	assert_eq!(offsets, [0, 4, 8, 12]);
 	assert_eq!(layout.size(), 24);
+}
+
+#[test]
+fn buffer_write_bytes_checks_length_and_overwrites_storage() {
+	let executable = compile_source(
+		r#"
+		Data: struct { first: u32, second: f32 }
+		data: descriptor<{ type: Data, binding: 0, access: read_write }>;
+		main: fn () -> void { data.first = 0; }
+		"#,
+	);
+	let mut buffer = executable.buffer(ResourceSlot::new(0));
+	let mut bytes = Vec::with_capacity(8);
+	bytes.extend(42u32.to_ne_bytes());
+	bytes.extend(3.5f32.to_ne_bytes());
+
+	buffer.write_bytes(&bytes).expect("matching byte length should succeed");
+	assert_eq!(buffer.read("first"), Ok(Value::U32(42)));
+	assert_eq!(buffer.read("second"), Ok(Value::F32(3.5)));
+	assert!(matches!(
+		buffer.write_bytes(&bytes[..4]),
+		Err(VmError::UnsupportedBufferLayout { .. })
+	));
+	assert!(matches!(
+		buffer.write_bytes(&[0u8; 12]),
+		Err(VmError::UnsupportedBufferLayout { .. })
+	));
 }

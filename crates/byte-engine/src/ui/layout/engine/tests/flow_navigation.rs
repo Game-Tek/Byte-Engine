@@ -3,9 +3,9 @@
 //! [Reveal](/docs/reference/gui/focus#reveal).
 
 use super::*;
-use crate::{
-	simulation::time::MediaTime,
-	ui::{ElementGeometry, Scroll, flow::{FlowInput, FlowOutput}},
+use crate::ui::{
+	ElementGeometry, Scroll,
+	flow::{FlowInput, FlowOutput},
 };
 
 /// What the cards and the ring tell the test.
@@ -57,14 +57,6 @@ fn shelf(
 	engine
 }
 
-/// Evaluates and renders one frame 16 ms after the last.
-fn frame(engine: &mut Engine<Log>) {
-	let allocator = bumpalo::Bump::new();
-	engine.advance_clock(MediaTime::from_millis(16));
-	engine.evaluate(Size::new(400, 200), &allocator);
-	engine.render();
-}
-
 /// Queues `direction`, renders frames until nothing asks for one, and returns the card that last gained focus.
 fn moved(engine: &mut Engine<Log>, direction: Direction) -> Option<&'static str> {
 	engine.move_focus(direction);
@@ -74,13 +66,7 @@ fn moved(engine: &mut Engine<Log>, direction: Direction) -> Option<&'static str>
 
 /// Renders frames until nothing asks for one, failing after two seconds of frames.
 fn settle(engine: &mut Engine<Log>) {
-	for _ in 0..120 {
-		frame(engine);
-		if engine.next_tick().is_none() {
-			return;
-		}
-	}
-	panic!("The engine still asks for frames after two seconds of them.");
+	settle_in(engine, Size::new(400, 200));
 }
 
 /// The logical box of the card `name`, which hits and moves use.

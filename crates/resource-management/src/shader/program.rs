@@ -557,3 +557,29 @@ impl PreparedBeslShader {
 
 /// The error [`ProgramGenerator`]'s assembled-shader methods report for a renderer that assembles no shaders.
 const NO_ASSEMBLED_SHADERS: &str = "This renderer assembles no evaluation shaders. The most likely cause is a bake of a `.uber` resource in a project whose renderer evaluates each material with its own shader. Bake only the resources the renderer's material evaluation mode names.";
+
+/// The `LinkingShaderCompiler` struct stands in for the platform toolchain in tests and keeps the interface reflection
+/// found, so tests depend only on BESL generation, linking, and lowering.
+#[cfg(test)]
+pub(crate) struct LinkingShaderCompiler;
+
+#[cfg(test)]
+impl ShaderCompiler for LinkingShaderCompiler {
+	fn compile<'a>(
+		&'a self,
+		shader: PreparedBeslShader,
+		id: &'a str,
+	) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>> {
+		Box::pin(async move {
+			Ok((
+				Shader {
+					id: id.to_string(),
+					stage: shader.stage(),
+					interface: shader.interface().clone(),
+					artifact: crate::resources::shading::material::ShaderArtifact::Spirv,
+				},
+				b"compiled-shader".to_vec().into_boxed_slice(),
+			))
+		})
+	}
+}

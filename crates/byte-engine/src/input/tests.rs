@@ -27,13 +27,15 @@ use crate::{
 	},
 };
 
-/// The `Fixture` struct runs sinks over one shared collector with a mouse and a keyboard.
+/// The `Fixture` struct runs sinks over one shared collector with a mouse, keyboard, and gamepad.
 struct Fixture {
 	collector: InputCollector,
 	mouse: DeviceHandle,
 	mouse_class: DeviceClassHandle,
 	keyboard: DeviceHandle,
 	keyboard_class: DeviceClassHandle,
+	gamepad: DeviceHandle,
+	gamepad_class: DeviceClassHandle,
 }
 
 /// The `Sink` struct is one consumer: its action factory, sink, and published events.
@@ -48,8 +50,10 @@ impl Fixture {
 		let mut collector = InputCollector::new();
 		let mouse_class = register_pointer_device_class(&mut collector);
 		let keyboard_class = register_keyboard_device_class(&mut collector);
+		let gamepad_class = register_gamepad_device_class(&mut collector);
 		let mouse = collector.create_device(&mouse_class);
 		let keyboard = collector.create_device(&keyboard_class);
+		let gamepad = collector.create_device(&gamepad_class);
 
 		Self {
 			collector,
@@ -57,6 +61,8 @@ impl Fixture {
 			mouse_class,
 			keyboard,
 			keyboard_class,
+			gamepad,
+			gamepad_class,
 		}
 	}
 
@@ -70,14 +76,23 @@ impl Fixture {
 		Sink { actions, sink, events }
 	}
 
-	fn record(&mut self, name: &'static str, value: impl Into<Value>) {
-		let device = if name.starts_with("Pointer.") {
+	fn device_for(&self, name: &str) -> DeviceHandle {
+		if name.starts_with("Pointer.") {
 			self.mouse
+		} else if name.starts_with("Gamepad.") {
+			self.gamepad
 		} else {
 			self.keyboard
-		};
+		}
+	}
+
+	fn record(&mut self, name: &'static str, value: impl Into<Value>) {
+		self.record_on(SeatHandle::stub(), self.device_for(name), name, value);
+	}
+
+	fn record_on(&mut self, seat: SeatHandle, device: DeviceHandle, name: &'static str, value: impl Into<Value>) {
 		self.collector
-			.record(SeatHandle::stub(), device, TriggerReference::Name(name), value.into(), None);
+			.record(seat, device, TriggerReference::Name(name), value.into(), None);
 	}
 
 	/// Sets the time of the next pulls, in milliseconds since the start.
@@ -86,13 +101,8 @@ impl Fixture {
 	}
 
 	fn value(&self, name: &'static str) -> Value {
-		let device = if name.starts_with("Pointer.") {
-			self.mouse
-		} else {
-			self.keyboard
-		};
 		self.collector
-			.value(SeatHandle::stub(), device, TriggerReference::Name(name))
+			.value(SeatHandle::stub(), self.device_for(name), TriggerReference::Name(name))
 			.expect("registered trigger")
 	}
 
@@ -109,12 +119,42 @@ impl Fixture {
 
 		resolved
 	}
+
+	/// Pulls `sink` once without capturing and returns the resolved values.
+	fn values(&mut self, sink: &mut Sink) -> Vec<Value> {
+		self.pull(sink, pass).into_iter().map(|action| action.value).collect()
+	}
+
+	/// Records `value` on `trigger` and returns what `sink` resolved from it.
+	fn send(&mut self, sink: &mut Sink, trigger: &'static str, value: impl Into<Value>) -> Vec<Value> {
+		self.record(trigger, value);
+		self.values(sink)
+	}
+
+	/// Ticks every millisecond from 1..=`up_to_ms` and returns the timestamps where `sink` repeated.
+	fn repeat_times(&mut self, sink: &mut Sink, up_to_ms: u64) -> Vec<u64> {
+		(1..=up_to_ms)
+			.filter(|&now| {
+				self.at(now);
+				!repeats(&self.pull(sink, pass)).is_empty()
+			})
+			.collect()
+	}
 }
 
 impl Sink {
+	fn action(&mut self, name: &'static str, bindings: &[ActionBindingDescription], kind: Types) -> Handle {
+		self.actions.create(Action::new(name, bindings, kind))
+	}
+
 	fn button(&mut self, trigger: &'static str, policy: TickPolicy) -> Handle {
 		self.actions
 			.create(Action::new("Action", &[ActionBindingDescription::new(trigger)], Types::Boolean).tick_policy(policy))
+	}
+
+	/// Declares a Boolean action under `name` with one default binding.
+	fn named(&mut self, name: &'static str, trigger: &'static str) -> Handle {
+		self.action(name, &[ActionBindingDescription::new(trigger)], Types::Boolean)
 	}
 
 	fn published(&mut self) -> Vec<ActionEvent> {
@@ -177,18 +217,16 @@ fn every_trigger_type_retains_its_last_value_and_rejects_other_types() {
 	let mut fixture = Fixture::new();
 	let headset_class = register_headset(&mut fixture.collector);
 	let funky_class = register_funky(&mut fixture.collector);
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
 	let headset = fixture.collector.create_device(&headset_class);
 	let funky = fixture.collector.create_device(&funky_class);
-	let gamepad = fixture.collector.create_device(&gamepad_class);
 	let seat = SeatHandle::stub();
 	let cases: [(DeviceHandle, &str, Value, Value, Value); 8] = [
 		(fixture.keyboard, "Keyboard.Up", false.into(), true.into(), 961f32.into()),
 		(fixture.keyboard, "Keyboard.Character", '\0'.into(), 'a'.into(), true.into()),
 		(funky, "Funky.Int", 0.into(), 1.into(), true.into()),
-		(gamepad, "Gamepad.LeftTrigger", 0f32.into(), 1f32.into(), true.into()),
+		(fixture.gamepad, "Gamepad.LeftTrigger", 0f32.into(), 1f32.into(), true.into()),
 		(
-			gamepad,
+			fixture.gamepad,
 			"Gamepad.LeftStick",
 			Circle::zero().into(),
 			Circle::new(0.6, 0.8).into(),
@@ -237,8 +275,8 @@ fn every_trigger_type_retains_its_last_value_and_rejects_other_types() {
 #[test]
 fn opposing_scalar_bindings_follow_the_most_recent_press() {
 	let mut fixture = Fixture::new();
-	let mut sink = InputSink::new(fixture.collector.add_sink(), crate::core::standalone::channel());
-	let action = sink.create_action(
+	let mut sink = fixture.sink();
+	let action = sink.sink.create_action(
 		&fixture.collector,
 		"Action",
 		Types::Float,
@@ -249,7 +287,7 @@ fn opposing_scalar_bindings_follow_the_most_recent_press() {
 		TickPolicy::OnChange,
 	);
 	let seat = SeatHandle::stub();
-	assert_eq!(sink.action_state(seat, action, fixture.keyboard), Value::Float(0.0));
+	assert_eq!(sink.sink.action_state(seat, action, fixture.keyboard), Value::Float(0.0));
 	for (name, pressed, expected) in [
 		("Keyboard.Up", true, 1.0),
 		("Keyboard.Up", false, 0.0),
@@ -263,16 +301,19 @@ fn opposing_scalar_bindings_follow_the_most_recent_press() {
 		("Keyboard.Down", false, 0.0),
 	] {
 		fixture.record(name, pressed);
-		sink.pull(&mut fixture.collector, |_| Capture::Passed);
-		assert_eq!(sink.action_state(seat, action, fixture.keyboard), Value::Float(expected));
+		fixture.pull(&mut sink, pass);
+		assert_eq!(
+			sink.sink.action_state(seat, action, fixture.keyboard),
+			Value::Float(expected)
+		);
 	}
 }
 
 #[test]
 fn directional_bindings_sum_and_normalize_the_active_keys() {
 	let mut fixture = Fixture::new();
-	let mut sink = InputSink::new(fixture.collector.add_sink(), crate::core::standalone::channel());
-	let action = sink.create_action(
+	let mut sink = fixture.sink();
+	let action = sink.sink.create_action(
 		&fixture.collector,
 		"Action",
 		Types::Vector2,
@@ -297,8 +338,11 @@ fn directional_bindings_sum_and_normalize_the_active_keys() {
 		for (name, pressed) in records {
 			fixture.record(name, pressed);
 		}
-		sink.pull(&mut fixture.collector, |_| Capture::Passed);
-		assert_eq!(sink.action_state(seat, action, fixture.keyboard), Value::Vector2(expected));
+		fixture.pull(&mut sink, pass);
+		assert_eq!(
+			sink.sink.action_state(seat, action, fixture.keyboard),
+			Value::Vector2(expected)
+		);
 	}
 }
 
@@ -390,13 +434,7 @@ fn resetting_a_seat_discards_interrupted_input_and_allows_a_new_press_without_a_
 	// A lost window may never receive this press's release. Its queued motion
 	// and retained press must disappear while another seat keeps its input.
 	fixture.record("Pointer.Position", Axis2::new(0.5, 0.5));
-	fixture.collector.record(
-		SeatHandle::from_index(1),
-		fixture.mouse,
-		TriggerReference::Name("Pointer.LeftButton"),
-		true.into(),
-		None,
-	);
+	fixture.record_on(SeatHandle::from_index(1), fixture.mouse, "Pointer.LeftButton", true);
 	fixture.collector.reset_seat(SeatHandle::stub());
 	sink.sink.cancel_seat(SeatHandle::stub());
 	assert!(sink.published()[0].is_cancelled());
@@ -559,14 +597,7 @@ fn an_exponential_repeat_speeds_up_to_its_shortest_interval() {
 	fixture.pull(&mut game, pass);
 
 	// Ticks every millisecond find each repeat at the delay, then at 100, 50, 25, and the shortest 20 ms apart.
-	let mut times = Vec::new();
-	for now in 1..=450 {
-		fixture.at(now);
-		if !repeats(&fixture.pull(&mut game, pass)).is_empty() {
-			times.push(now);
-		}
-	}
-	assert_eq!(times, [200, 300, 350, 375, 395, 415, 435]);
+	assert_eq!(fixture.repeat_times(&mut game, 450), [200, 300, 350, 375, 395, 415, 435]);
 }
 
 #[test]
@@ -591,14 +622,11 @@ fn a_device_class_sets_the_timing_an_action_leaves_unset() {
 	fixture.record("Keyboard.Down", true);
 	fixture.pull(&mut game, pass);
 
-	let mut times = Vec::new();
-	for now in 1..=340 {
-		fixture.at(now);
-		if !repeats(&fixture.pull(&mut game, pass)).is_empty() {
-			times.push(now);
-		}
-	}
-	assert_eq!(times, [250, 290, 330], "the class's delay, then the action's own interval");
+	assert_eq!(
+		fixture.repeat_times(&mut game, 340),
+		[250, 290, 330],
+		"the class's delay, then the action's own interval"
+	);
 
 	// A class whose repeating is off repeats only what the action times itself.
 	fixture.collector.set_repeat(fixture.keyboard_class, Some(RepeatTiming::OFF));
@@ -764,9 +792,8 @@ fn impulses_keep_their_order_and_never_repeat_on_later_ticks() {
 	fixture.record("Pointer.Scroll", -1.0f32);
 	fixture.record("Keyboard.Character", 'b');
 
-	let resolved = fixture.pull(&mut sink, pass);
 	assert_eq!(
-		resolved.iter().map(|resolved| resolved.value).collect::<Vec<_>>(),
+		fixture.values(&mut sink),
 		[
 			Value::Float(1.0),
 			Value::Unicode('a'),
@@ -795,16 +822,11 @@ fn a_passed_release_still_ends_its_captured_press_before_the_next_press() {
 	for pressed in [false, true, false] {
 		fixture.record("Pointer.LeftButton", pressed);
 	}
-	let resolved = fixture.pull(&mut ui, pass);
 	assert_eq!(
-		resolved.iter().map(|action| action.value).collect::<Vec<_>>(),
+		fixture.values(&mut ui),
 		[Value::Bool(false), Value::Bool(true), Value::Bool(false)]
 	);
-	let resolved = fixture.pull(&mut game, pass);
-	assert_eq!(
-		resolved.iter().map(|action| action.value).collect::<Vec<_>>(),
-		[Value::Bool(true), Value::Bool(false)]
-	);
+	assert_eq!(fixture.values(&mut game), [Value::Bool(true), Value::Bool(false)]);
 }
 
 #[test]
@@ -855,9 +877,8 @@ fn a_later_capture_cannot_change_an_earlier_direction_in_the_same_tick() {
 		}
 		false
 	});
-	let resolved = fixture.pull(&mut game, pass);
 	assert_eq!(
-		resolved.iter().map(|action| action.value).collect::<Vec<_>>(),
+		fixture.values(&mut game),
 		[
 			Axis2::new(1.0, 0.0),
 			Axis2::new(1.0, 1.0).normalized(),
@@ -881,9 +902,7 @@ fn cancelling_a_seat_preserves_other_seats_values_for_the_same_action() {
 		(SeatHandle::from_index(1), third),
 	];
 	for (seat, device) in sources {
-		fixture
-			.collector
-			.record(seat, device, TriggerReference::Name("Keyboard.W"), Value::Bool(true), None);
+		fixture.record_on(seat, device, "Keyboard.W", true);
 	}
 	fixture.pull(&mut sink, pass);
 	let _ = sink.published();
@@ -944,15 +963,8 @@ fn snapshot_bindings_sample_each_press_in_queue_order() {
 		)
 		.tick_policy(TickPolicy::Always),
 	);
-	let seat = SeatHandle::stub();
 	// Neither a missing sample nor another device's position supplies a snapshot.
-	fixture.collector.record(
-		seat,
-		other_mouse,
-		TriggerReference::Name("Pointer.Position"),
-		Value::Vector2(Axis2::new(99.0, 99.0)),
-		None,
-	);
+	fixture.record_on(SeatHandle::stub(), other_mouse, "Pointer.Position", Axis2::new(99.0, 99.0));
 	fixture.record("Pointer.LeftButton", true);
 	assert_eq!(sink.count(&mut fixture.collector), 0);
 	// The held button must be released first; a repeated press is not a new click.
@@ -983,13 +995,7 @@ fn snapshot_bindings_sample_each_press_in_queue_order() {
 	);
 	// Motion alone stays silent, and another seat cannot sample this seat's value.
 	fixture.record("Pointer.Position", Axis2::new(7.0, 8.0));
-	fixture.collector.record(
-		SeatHandle::from_index(42),
-		fixture.mouse,
-		TriggerReference::Name("Pointer.LeftButton"),
-		Value::Bool(true),
-		None,
-	);
+	fixture.record_on(SeatHandle::from_index(42), fixture.mouse, "Pointer.LeftButton", true);
 	assert_eq!(sink.count(&mut fixture.collector), 0);
 }
 
@@ -1166,13 +1172,7 @@ fn drags_require_a_sample_at_press_and_keep_devices_and_seats_separate() {
 	let other_seat = SeatHandle::from_index(12);
 	// A value from another seat or device cannot supply a start position.
 	for (seat, device) in [(SeatHandle::stub(), other), (other_seat, fixture.mouse)] {
-		fixture.collector.record(
-			seat,
-			device,
-			TriggerReference::Name("Pointer.Position"),
-			Axis2::new(8.0, 9.0).into(),
-			None,
-		);
+		fixture.record_on(seat, device, "Pointer.Position", Axis2::new(8.0, 9.0));
 	}
 	fixture.record("Pointer.LeftButton", true);
 	fixture.record("Pointer.Position", Axis2::new(1.0, 2.0));
@@ -1184,9 +1184,7 @@ fn drags_require_a_sample_at_press_and_keep_devices_and_seats_separate() {
 		(other_seat, fixture.mouse),
 	];
 	for (seat, device) in sources {
-		fixture
-			.collector
-			.record(seat, device, TriggerReference::Name("Pointer.LeftButton"), true.into(), None);
+		fixture.record_on(seat, device, "Pointer.LeftButton", true);
 	}
 	assert_eq!(
 		fixture
@@ -1200,16 +1198,8 @@ fn drags_require_a_sample_at_press_and_keep_devices_and_seats_separate() {
 	sink.sink.cancel_device(SeatHandle::stub(), fixture.mouse);
 	assert_eq!(sink.published().len(), 1);
 	for (seat, device) in sources {
-		fixture.collector.record(
-			seat,
-			device,
-			TriggerReference::Name("Pointer.Position"),
-			Axis2::new(3.0, 4.0).into(),
-			None,
-		);
-		fixture
-			.collector
-			.record(seat, device, TriggerReference::Name("Pointer.LeftButton"), false.into(), None);
+		fixture.record_on(seat, device, "Pointer.Position", Axis2::new(3.0, 4.0));
+		fixture.record_on(seat, device, "Pointer.LeftButton", false);
 	}
 	assert_eq!(
 		fixture
@@ -1233,34 +1223,36 @@ fn reflected_input_identities_reject_zero_and_round_trip_registered_seats() {
 
 #[test]
 fn unknown_seats_cannot_alias_retained_controls() {
-	let mut collector = InputCollector::new();
-	let class = collector.register_device_class("Bounds");
+	let mut fixture = Fixture::new();
+	let class = fixture.collector.register_device_class("Bounds");
 	let triggers: Vec<_> = (0..4)
 		.map(|i| {
-			collector.register_trigger(
-				&class,
-				&format!("Key{i}"),
-				crate::input::mapping::trigger::TriggerDescription::<bool>::default(),
-			)
+			fixture
+				.collector
+				.register_trigger(&class, &format!("Key{i}"), TriggerDescription::<bool>::default())
 		})
 		.collect();
-	let device = collector.create_device(&class);
-	let mut sink = InputSink::new(collector.add_sink(), crate::core::standalone::channel());
-	collector.record(
+	let device = fixture.collector.create_device(&class);
+	let mut sink = fixture.sink();
+	fixture.collector.record(
 		SeatHandle::stub(),
 		device,
 		TriggerReference::Handle(triggers[0]),
 		Value::Bool(true),
 		None,
 	);
-	sink.pull(&mut collector, |_| Capture::Passed);
-	sink.pull(&mut collector, |_| Capture::Passed);
+	fixture.pull(&mut sink, pass);
+	fixture.pull(&mut sink, pass);
 	assert_eq!(
-		collector.value(SeatHandle::stub(), device, TriggerReference::Handle(triggers[0])),
+		fixture
+			.collector
+			.value(SeatHandle::stub(), device, TriggerReference::Handle(triggers[0])),
 		Ok(Value::Bool(true))
 	);
 	assert_eq!(
-		collector.value(SeatHandle::from_index(1 << 30), device, TriggerReference::Handle(triggers[0])),
+		fixture
+			.collector
+			.value(SeatHandle::from_index(1 << 30), device, TriggerReference::Handle(triggers[0])),
 		Ok(Value::Bool(false))
 	);
 }
@@ -1268,8 +1260,8 @@ fn unknown_seats_cannot_alias_retained_controls() {
 #[test]
 fn repeated_actions_keep_the_registered_identity() {
 	let mut fixture = Fixture::new();
-	let mut sink = InputSink::new(fixture.collector.add_sink(), crate::core::standalone::channel());
-	let action = sink.create_action(
+	let mut sink = fixture.sink();
+	let action = sink.sink.create_action(
 		&fixture.collector,
 		"Action",
 		Types::Boolean,
@@ -1278,20 +1270,8 @@ fn repeated_actions_keep_the_registered_identity() {
 	);
 	fixture.record("Keyboard.Up", true);
 	for _ in 0..3 {
-		let mut identities = Vec::new();
-		sink.pull(&mut fixture.collector, |resolved| {
-			identities.push(resolved.action);
-			Capture::Passed
-		});
+		let identities: Vec<_> = fixture.pull(&mut sink, pass).iter().map(|r| r.action).collect();
 		assert_eq!(identities, [action]);
-	}
-}
-
-impl Sink {
-	/// Declares a Boolean action under `name` with one default binding.
-	fn named(&mut self, name: &'static str, trigger: &'static str) -> Handle {
-		self.actions
-			.create(Action::new(name, &[ActionBindingDescription::new(trigger)], Types::Boolean))
 	}
 }
 
@@ -1466,11 +1446,6 @@ fn bindings_documents_reject_unknown_members() {
 	}
 }
 
-/// Pulls `sink` once and returns the values it resolved for its actions.
-fn values(fixture: &mut Fixture, sink: &mut Sink) -> Vec<Value> {
-	fixture.pull(sink, pass).into_iter().map(|action| action.value).collect()
-}
-
 #[test]
 fn a_toggle_press_switches_the_action_and_its_release_changes_nothing() {
 	let mut fixture = Fixture::new();
@@ -1484,27 +1459,23 @@ fn a_toggle_press_switches_the_action_and_its_release_changes_nothing() {
 		.tick_policy(TickPolicy::WhileActive),
 	);
 
-	fixture.record("Keyboard.Space", true);
 	assert_eq!(
-		values(&mut fixture, &mut sink),
+		fixture.send(&mut sink, "Keyboard.Space", true),
 		[Value::Bool(true)],
 		"the first press turns it on"
 	);
-	fixture.record("Keyboard.Space", false);
 	assert_eq!(
-		values(&mut fixture, &mut sink),
+		fixture.send(&mut sink, "Keyboard.Space", false),
 		[Value::Bool(true)],
 		"the release changes nothing, and the held value repeats"
 	);
-	fixture.record("Keyboard.Space", true);
 	assert_eq!(
-		values(&mut fixture, &mut sink),
+		fixture.send(&mut sink, "Keyboard.Space", true),
 		[Value::Bool(false)],
 		"the next press turns it off"
 	);
-	fixture.record("Keyboard.Space", false);
 	assert!(
-		values(&mut fixture, &mut sink).is_empty(),
+		fixture.send(&mut sink, "Keyboard.Space", false).is_empty(),
 		"an action back at its default doesn't repeat"
 	);
 }
@@ -1513,11 +1484,11 @@ fn a_toggle_press_switches_the_action_and_its_release_changes_nothing() {
 fn cancelling_a_seat_returns_a_toggled_action_to_its_default() {
 	let mut fixture = Fixture::new();
 	let mut sink = fixture.sink();
-	sink.actions.create(Action::new(
+	sink.action(
 		"Crouch",
 		&[ActionBindingDescription::new("Keyboard.Space").toggled()],
 		Types::Boolean,
-	));
+	);
 	fixture.record("Keyboard.Space", true);
 	fixture.record("Keyboard.Space", false);
 	fixture.pull(&mut sink, pass);
@@ -1530,19 +1501,14 @@ fn cancelling_a_seat_returns_a_toggled_action_to_its_default() {
 	assert_eq!(events[0].value(), Value::Bool(false));
 
 	// The next press turns it on again, as the first one did.
-	fixture.record("Keyboard.Space", true);
-	assert_eq!(values(&mut fixture, &mut sink), [Value::Bool(true)]);
+	assert_eq!(fixture.send(&mut sink, "Keyboard.Space", true), [Value::Bool(true)]);
 }
 
 #[test]
 fn a_toggle_without_a_button_needs_a_boolean_source() {
 	let mut fixture = Fixture::new();
 	let mut sink = fixture.sink();
-	sink.actions.create(Action::new(
-		"Aim",
-		&[ActionBindingDescription::new("Pointer.Position")],
-		Types::Vector2,
-	));
+	sink.action("Aim", &[ActionBindingDescription::new("Pointer.Position")], Types::Vector2);
 	fixture.pull(&mut sink, pass);
 	let document =
 		Bindings::from_json(r#"{ "actions": { "Aim": [{ "source": "Pointer.Position", "on": "toggle" }] } }"#).unwrap();
@@ -1551,65 +1517,30 @@ fn a_toggle_without_a_button_needs_a_boolean_source() {
 	assert!(error.contains("Pointer.Position"), "{error}");
 }
 
-/// Records each Float of `pulls` on `trigger` of `device`, one pull each, and returns every value the sink published.
-fn trigger_sweep(
-	fixture: &mut Fixture,
-	sink: &mut Sink,
-	device: DeviceHandle,
-	trigger: &'static str,
-	pulls: &[f32],
-) -> Vec<Value> {
-	let mut published = Vec::new();
-	for &pull in pulls {
-		fixture.collector.record(
-			SeatHandle::stub(),
-			device,
-			TriggerReference::Name(trigger),
-			Value::Float(pull),
-			None,
-		);
-		published.extend(values(fixture, sink));
-	}
-	published
+/// Records each Float of `pulls` on `trigger`, one pull each, and returns every value the sink published.
+fn trigger_sweep(fixture: &mut Fixture, sink: &mut Sink, trigger: &'static str, pulls: &[f32]) -> Vec<Value> {
+	pulls
+		.iter()
+		.flat_map(|&pull| fixture.send(sink, trigger, Value::Float(pull)))
+		.collect()
 }
 
 #[test]
 fn an_analog_trigger_presses_once_per_pull_and_rearms_below_the_release_point() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let gamepad = fixture.collector.create_device(&gamepad_class);
 	let mut sink = fixture.sink();
-	sink.actions.create(Action::new(
-		"Fire",
-		&[ActionBindingDescription::new("Gamepad.RightTrigger")],
-		Types::Boolean,
-	));
+	sink.named("Fire", "Gamepad.RightTrigger");
 
 	// Noise below the press point never presses.
-	assert!(
-		trigger_sweep(
-			&mut fixture,
-			&mut sink,
-			gamepad,
-			"Gamepad.RightTrigger",
-			&[0.05, 0.3, 0.5, 0.2]
-		)
-		.is_empty()
-	);
+	assert!(trigger_sweep(&mut fixture, &mut sink, "Gamepad.RightTrigger", &[0.05, 0.3, 0.5, 0.2]).is_empty());
 	// One pull presses once, however the trigger moves while held; dropping to 0.5 stays between the points.
 	assert_eq!(
-		trigger_sweep(
-			&mut fixture,
-			&mut sink,
-			gamepad,
-			"Gamepad.RightTrigger",
-			&[0.6, 0.9, 0.5, 0.7]
-		),
+		trigger_sweep(&mut fixture, &mut sink, "Gamepad.RightTrigger", &[0.6, 0.9, 0.5, 0.7]),
 		[Value::Bool(true)]
 	);
 	// Releasing past 0.45 re-arms it, so the next pull presses again.
 	assert_eq!(
-		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4, 0.3, 0.6]),
+		trigger_sweep(&mut fixture, &mut sink, "Gamepad.RightTrigger", &[0.4, 0.3, 0.6]),
 		[Value::Bool(false), Value::Bool(true)]
 	);
 }
@@ -1617,34 +1548,28 @@ fn an_analog_trigger_presses_once_per_pull_and_rearms_below_the_release_point() 
 #[test]
 fn a_bindings_actuation_wins_over_its_device_classs_which_wins_over_the_default() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let gamepad = fixture.collector.create_device(&gamepad_class);
 	let mut sink = fixture.sink();
-	sink.actions.create(Action::new(
+	sink.action(
 		"Light",
 		&[ActionBindingDescription::new("Gamepad.LeftTrigger")
 			.mapped(ValueMapping::from(false).actuation(Actuation::new(0.2, 0.1).unwrap()))],
 		Types::Boolean,
-	));
-	sink.actions.create(Action::new(
-		"Fire",
-		&[ActionBindingDescription::new("Gamepad.RightTrigger")],
-		Types::Boolean,
-	));
+	);
+	sink.named("Fire", "Gamepad.RightTrigger");
 
 	// The default presses the right trigger at 0.55 only.
-	assert!(trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4]).is_empty());
+	assert!(trigger_sweep(&mut fixture, &mut sink, "Gamepad.RightTrigger", &[0.4]).is_empty());
 	fixture
 		.collector
-		.set_actuation(gamepad_class, Some(Actuation::new(0.35, 0.3).unwrap()));
+		.set_actuation(fixture.gamepad_class, Some(Actuation::new(0.35, 0.3).unwrap()));
 	assert_eq!(
-		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.RightTrigger", &[0.4]),
+		trigger_sweep(&mut fixture, &mut sink, "Gamepad.RightTrigger", &[0.4]),
 		[Value::Bool(true)],
 		"the class's press point"
 	);
 	// The left trigger's own press point, 0.2, wins over the class's 0.35.
 	assert_eq!(
-		trigger_sweep(&mut fixture, &mut sink, gamepad, "Gamepad.LeftTrigger", &[0.25]),
+		trigger_sweep(&mut fixture, &mut sink, "Gamepad.LeftTrigger", &[0.25]),
 		[Value::Bool(true)]
 	);
 }
@@ -1667,92 +1592,68 @@ fn an_actuation_needs_a_release_point_below_a_press_point_within_zero_to_one() {
 #[test]
 fn a_dead_zone_zeroes_small_values_and_rescales_the_rest_to_full() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let gamepad = fixture.collector.create_device(&gamepad_class);
 	let mut sink = fixture.sink();
 	let dead_zone = DeadZone::new(0.2, 0.8).unwrap();
-	sink.actions.create(Action::new(
+	sink.action(
 		"Move",
 		&[ActionBindingDescription::new("Gamepad.LeftStick").mapped(ValueMapping::from(Axis2::zero()).dead_zone(dead_zone))],
 		Types::Vector2,
-	));
-	sink.actions.create(Action::new(
+	);
+	sink.action(
 		"Fire",
 		&[ActionBindingDescription::new("Gamepad.LeftTrigger").mapped(ValueMapping::from(false).dead_zone(dead_zone))],
 		Types::Boolean,
-	));
-	let mut record = |fixture: &mut Fixture, trigger, value: Value| {
-		fixture
-			.collector
-			.record(SeatHandle::stub(), gamepad, TriggerReference::Name(trigger), value, None);
-		values(fixture, &mut sink)
-	};
+	);
 
 	assert_eq!(
-		record(&mut fixture, "Gamepad.LeftStick", Circle::new(0.1, 0.1).into()),
+		fixture.send(&mut sink, "Gamepad.LeftStick", Circle::new(0.1, 0.1)),
 		[Axis2::zero().into()]
 	);
 	// Halfway between the bounds is half the full value, along the stick's own direction.
-	let Value::Vector2(half) = record(&mut fixture, "Gamepad.LeftStick", Circle::new(0.0, -0.5).into())[0] else {
+	let Value::Vector2(half) = fixture.send(&mut sink, "Gamepad.LeftStick", Circle::new(0.0, -0.5))[0] else {
 		panic!("a vector");
 	};
 	assert!(half.x.abs() < 1e-6 && (half.y + 0.5).abs() < 1e-6, "{half:?}");
 	assert_eq!(
-		record(&mut fixture, "Gamepad.LeftStick", Circle::new(0.9, 0.0).into()),
+		fixture.send(&mut sink, "Gamepad.LeftStick", Circle::new(0.9, 0.0)),
 		[Axis2::new(1.0, 0.0).into()]
 	);
 	assert!(
-		record(&mut fixture, "Gamepad.LeftTrigger", Value::Float(0.15)).is_empty(),
+		fixture.send(&mut sink, "Gamepad.LeftTrigger", 0.15f32).is_empty(),
 		"a resting trigger stays released"
 	);
 	// 0.54 is short of the default press point, but the dead zone rescales it to about 0.57 before actuation reads it.
 	assert_eq!(
-		record(&mut fixture, "Gamepad.LeftTrigger", Value::Float(0.54)),
+		fixture.send(&mut sink, "Gamepad.LeftTrigger", 0.54f32),
 		[Value::Bool(true)]
 	);
-}
-
-/// Records `value` on a gamepad trigger and returns what `sink` resolved from it.
-fn gamepad(fixture: &mut Fixture, sink: &mut Sink, device: DeviceHandle, trigger: &'static str, value: Value) -> Vec<Value> {
-	fixture
-		.collector
-		.record(SeatHandle::stub(), device, TriggerReference::Name(trigger), value, None);
-	values(fixture, sink)
 }
 
 #[test]
 fn a_response_curve_raises_the_magnitude_after_the_dead_zone_and_inversion_flips_its_axes() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let device = fixture.collector.create_device(&gamepad_class);
 	let mut sink = fixture.sink();
 	let look = ValueMapping::from(Axis2::zero())
 		.dead_zone(DeadZone::new(0.2, 1.0).unwrap())
 		.response_curve(2.0)
 		.invert(Invert { x: false, y: true });
-	sink.actions.create(Action::new(
+	sink.action(
 		"Look",
 		&[ActionBindingDescription::new("Gamepad.RightStick").mapped(look)],
 		Types::Vector2,
-	));
-	sink.actions.create(Action::new(
+	);
+	sink.action(
 		"Throttle",
 		&[ActionBindingDescription::new("Gamepad.LeftTrigger").mapped(ValueMapping::from(0f32).response_curve(0.5))],
 		Types::Float,
-	));
+	);
 
 	// 0.6 is halfway through the dead zone's range, and half squared is a quarter; y then flips.
-	let Value::Vector2(look) = gamepad(
-		&mut fixture,
-		&mut sink,
-		device,
-		"Gamepad.RightStick",
-		Circle::new(0.0, 0.6).into(),
-	)[0] else {
+	let Value::Vector2(look) = fixture.send(&mut sink, "Gamepad.RightStick", Circle::new(0.0, 0.6))[0] else {
 		panic!("a vector");
 	};
 	assert!(look.x.abs() < 1e-6 && (look.y + 0.25).abs() < 1e-6, "{look:?}");
-	let Value::Float(throttle) = gamepad(&mut fixture, &mut sink, device, "Gamepad.LeftTrigger", Value::Float(0.25))[0] else {
+	let Value::Float(throttle) = fixture.send(&mut sink, "Gamepad.LeftTrigger", 0.25f32)[0] else {
 		panic!("a number");
 	};
 	assert!(
@@ -1764,40 +1665,39 @@ fn a_response_curve_raises_the_magnitude_after_the_dead_zone_and_inversion_flips
 #[test]
 fn bounded_actions_convert_as_their_vectors_do_and_stay_within_length_one() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let gamepad = fixture.collector.create_device(&gamepad_class);
 	let mut sink = fixture.sink();
-	sink.actions.create(Action::new(
-		"Aim",
-		&[ActionBindingDescription::new("Pointer.Position")],
-		Types::Circle,
-	));
-	sink.actions.create(Action::new(
+	sink.action("Aim", &[ActionBindingDescription::new("Pointer.Position")], Types::Circle);
+	sink.action(
 		"Fly",
 		&[
 			ActionBindingDescription::new("Keyboard.Up").mapped(Axis3::new(0.0, 1.0, 0.0).into()),
 			ActionBindingDescription::new("Keyboard.Right").mapped(Sphere::new(1.0, 0.0, 0.0).into()),
 		],
 		Types::Sphere,
-	));
-	sink.actions.create(Action::new(
+	);
+	sink.action(
 		"Look",
 		&[ActionBindingDescription::new("Gamepad.RightStick")
 			.mapped(ValueMapping::new(Function::Sphere, Axis3::new(1.0, 1.0, 1.0)))],
 		Types::Vector3,
-	));
+	);
 
 	// A pointer past the window's corner reaches the circle's edge along its own direction.
-	fixture.record("Pointer.Position", Axis2::new(3.0, 4.0));
-	assert_eq!(values(&mut fixture, &mut sink), [Value::Circle(Circle::new(0.6, 0.8))]);
-	fixture.record("Pointer.Position", Axis2::new(0.25, -0.5));
-	assert_eq!(values(&mut fixture, &mut sink), [Value::Circle(Circle::new(0.25, -0.5))]);
+	assert_eq!(
+		fixture.send(&mut sink, "Pointer.Position", Axis2::new(3.0, 4.0)),
+		[Value::Circle(Circle::new(0.6, 0.8))]
+	);
+	assert_eq!(
+		fixture.send(&mut sink, "Pointer.Position", Axis2::new(0.25, -0.5)),
+		[Value::Circle(Circle::new(0.25, -0.5))]
+	);
 
 	// Vector3 and Sphere directions sum and normalize alike.
-	fixture.record("Keyboard.Up", true);
-	assert_eq!(values(&mut fixture, &mut sink), [Value::Sphere(Sphere::new(0.0, 1.0, 0.0))]);
-	fixture.record("Keyboard.Right", true);
-	let [Value::Sphere(fly)] = values(&mut fixture, &mut sink)[..] else {
+	assert_eq!(
+		fixture.send(&mut sink, "Keyboard.Up", true),
+		[Value::Sphere(Sphere::new(0.0, 1.0, 0.0))]
+	);
+	let [Value::Sphere(fly)] = fixture.send(&mut sink, "Keyboard.Right", true)[..] else {
 		panic!("a sphere");
 	};
 	let diagonal = 1.0 / 2f32.sqrt();
@@ -1807,14 +1707,7 @@ fn bounded_actions_convert_as_their_vectors_do_and_stay_within_length_one() {
 	);
 
 	// A stick's Circle takes the spherical projection as a Vector2 does: halfway right faces along x.
-	fixture.collector.record(
-		SeatHandle::stub(),
-		gamepad,
-		TriggerReference::Name("Gamepad.RightStick"),
-		Circle::new(0.5, 0.0).into(),
-		None,
-	);
-	let [Value::Vector3(look)] = values(&mut fixture, &mut sink)[..] else {
+	let [Value::Vector3(look)] = fixture.send(&mut sink, "Gamepad.RightStick", Circle::new(0.5, 0.0))[..] else {
 		panic!("a vector");
 	};
 	assert!(
@@ -1829,14 +1722,15 @@ fn a_quaternion_action_follows_its_quaternion_trigger_unchanged() {
 	let headset_class = register_headset(&mut fixture.collector);
 	let headset = fixture.collector.create_device(&headset_class);
 	let mut sink = fixture.sink();
-	sink.actions.create(Action::new(
+	sink.action(
 		"View",
 		&[ActionBindingDescription::new("Headset.Orientation")],
 		Types::Quaternion,
-	));
+	);
 
 	let turned = Quaternion::from_euler_angles(0.2, -0.4, 0.1);
-	let resolved = gamepad(&mut fixture, &mut sink, headset, "Headset.Orientation", turned.into());
+	fixture.record_on(SeatHandle::stub(), headset, "Headset.Orientation", turned);
+	let resolved = fixture.values(&mut sink);
 	assert_eq!(resolved, [Value::Quaternion(turned)]);
 	let extracted: Quaternion = crate::input::Extract::extract(&resolved[0]);
 	assert_eq!(extracted, turned);
@@ -1845,26 +1739,24 @@ fn a_quaternion_action_follows_its_quaternion_trigger_unchanged() {
 #[test]
 fn a_device_class_dead_zone_and_curve_apply_where_a_binding_sets_none() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let device = fixture.collector.create_device(&gamepad_class);
 	fixture
 		.collector
-		.set_vector_dead_zone(gamepad_class, Some(DeadZone::new(0.3, 1.0).unwrap()));
-	fixture.collector.set_response_curve(gamepad_class, Some(2.0));
+		.set_vector_dead_zone(fixture.gamepad_class, Some(DeadZone::new(0.3, 1.0).unwrap()));
+	fixture.collector.set_response_curve(fixture.gamepad_class, Some(2.0));
 	let mut sink = fixture.sink();
 	let own = ValueMapping::from(Axis2::zero()).dead_zone(DeadZone::OFF).response_curve(1.0);
 	for (name, binding) in [
 		("Move", ActionBindingDescription::new("Gamepad.LeftStick")),
 		("Look", ActionBindingDescription::new("Gamepad.RightStick").mapped(own)),
 	] {
-		sink.actions.create(Action::new(name, &[binding], Types::Vector2));
+		sink.action(name, &[binding], Types::Vector2);
 	}
 
 	// The class's zone stops the left stick at 0.2, and 0.65 is halfway through it, which its curve squares. The right
 	// stick's own zone and curve, which are off, let both through as they are.
 	for (stick, class_shaped) in [("Gamepad.LeftStick", [0.0, 0.25]), ("Gamepad.RightStick", [0.2, 0.65])] {
 		for (value, expected) in [0.2, 0.65].into_iter().zip(class_shaped) {
-			let resolved = gamepad(&mut fixture, &mut sink, device, stick, Circle::new(value, 0.0).into());
+			let resolved = fixture.send(&mut sink, stick, Circle::new(value, 0.0));
 			let [Value::Vector2(resolved)] = resolved[..] else {
 				panic!("{stick}: {resolved:?}");
 			};
@@ -1879,45 +1771,29 @@ fn a_device_class_dead_zone_and_curve_apply_where_a_binding_sets_none() {
 #[test]
 fn a_device_class_keeps_its_triggers_dead_zone_apart_from_its_sticks() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let device = fixture.collector.create_device(&gamepad_class);
 	let mut sink = fixture.sink();
-	sink.actions.create(Action::new(
-		"Throttle",
-		&[ActionBindingDescription::new("Gamepad.RightTrigger")],
-		Types::Float,
-	));
-	sink.actions.create(Action::new(
-		"Walk",
-		&[ActionBindingDescription::new("Gamepad.LeftStick")],
-		Types::Vector2,
-	));
+	sink.action("Throttle", &[ActionBindingDescription::new("Gamepad.RightTrigger")], Types::Float);
+	sink.action("Walk", &[ActionBindingDescription::new("Gamepad.LeftStick")], Types::Vector2);
 
 	// A wide stick dead zone leaves the trigger's travel whole, and zeroes a resting stick's drift.
 	fixture
 		.collector
-		.set_vector_dead_zone(gamepad_class, Some(DeadZone::new(0.15, 1.0).unwrap()));
+		.set_vector_dead_zone(fixture.gamepad_class, Some(DeadZone::new(0.15, 1.0).unwrap()));
 	assert_eq!(
-		gamepad(&mut fixture, &mut sink, device, "Gamepad.RightTrigger", Value::Float(0.1)),
+		fixture.send(&mut sink, "Gamepad.RightTrigger", 0.1f32),
 		[Value::Float(0.1)]
 	);
 	assert_eq!(
-		gamepad(
-			&mut fixture,
-			&mut sink,
-			device,
-			"Gamepad.LeftStick",
-			Circle::new(0.03, -0.02).into()
-		),
+		fixture.send(&mut sink, "Gamepad.LeftStick", Circle::new(0.03, -0.02)),
 		[Axis2::zero().into()]
 	);
 
 	// The triggers' own dead zone applies to them alone.
 	fixture
 		.collector
-		.set_float_dead_zone(gamepad_class, Some(DeadZone::new(0.2, 1.0).unwrap()));
+		.set_float_dead_zone(fixture.gamepad_class, Some(DeadZone::new(0.2, 1.0).unwrap()));
 	assert_eq!(
-		gamepad(&mut fixture, &mut sink, device, "Gamepad.RightTrigger", Value::Float(0.15)),
+		fixture.send(&mut sink, "Gamepad.RightTrigger", 0.15f32),
 		[Value::Float(0.0)]
 	);
 }
@@ -1927,30 +1803,17 @@ fn a_device_class_keeps_its_triggers_dead_zone_apart_from_its_sticks() {
 fn stick_directions(sink: &mut Sink, margin: f32) -> [Handle; 4] {
 	[0.0, 90.0, 180.0, 270.0].map(|center| {
 		let field = AngularField::new(center, 45.0).unwrap().margin(margin).unwrap();
-		sink.actions.create(Action::new(
+		sink.action(
 			"Direction",
 			&[ActionBindingDescription::new("Gamepad.LeftStick").mapped(ValueMapping::from(false).field(field))],
 			Types::Boolean,
-		))
+		)
 	})
 }
 
 /// Records the left stick at (`x`, `y`) and returns which of `directions` changed, and to what.
-fn point(
-	fixture: &mut Fixture,
-	sink: &mut Sink,
-	device: DeviceHandle,
-	directions: [Handle; 4],
-	x: f32,
-	y: f32,
-) -> Vec<(usize, bool)> {
-	fixture.collector.record(
-		SeatHandle::stub(),
-		device,
-		TriggerReference::Name("Gamepad.LeftStick"),
-		Circle::new(x, y).into(),
-		None,
-	);
+fn point(fixture: &mut Fixture, sink: &mut Sink, directions: [Handle; 4], x: f32, y: f32) -> Vec<(usize, bool)> {
+	fixture.record("Gamepad.LeftStick", Circle::new(x, y));
 	fixture
 		.pull(sink, pass)
 		.into_iter()
@@ -1964,51 +1827,45 @@ fn point(
 #[test]
 fn four_angular_fields_turn_a_stick_into_four_directions() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let device = fixture.collector.create_device(&gamepad_class);
 	let mut sink = fixture.sink();
 	let directions = stick_directions(&mut sink, 0.0);
 	let (right, up, left, down) = (0, 1, 2, 3);
 
 	assert!(
-		point(&mut fixture, &mut sink, device, directions, 0.0, 0.5).is_empty(),
+		point(&mut fixture, &mut sink, directions, 0.0, 0.5).is_empty(),
 		"short of the press point"
 	);
-	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.1, 0.9), [(up, true)]);
+	assert_eq!(point(&mut fixture, &mut sink, directions, 0.1, 0.9), [(up, true)]);
 	assert!(
-		point(&mut fixture, &mut sink, device, directions, 0.0, 1.0).is_empty(),
+		point(&mut fixture, &mut sink, directions, 0.0, 1.0).is_empty(),
 		"a held field publishes only edges"
 	);
 	// Crossing into another field releases one and presses the other; the dominant axis decides.
 	assert_eq!(
-		point(&mut fixture, &mut sink, device, directions, -0.9, 0.3),
+		point(&mut fixture, &mut sink, directions, -0.9, 0.3),
 		[(up, false), (left, true)]
 	);
-	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.0, 0.0), [(left, false)]);
-	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.2, -0.8), [(down, true)]);
+	assert_eq!(point(&mut fixture, &mut sink, directions, 0.0, 0.0), [(left, false)]);
+	assert_eq!(point(&mut fixture, &mut sink, directions, 0.2, -0.8), [(down, true)]);
 	assert_eq!(
-		point(&mut fixture, &mut sink, device, directions, 0.4, 0.0),
+		point(&mut fixture, &mut sink, directions, 0.4, 0.0),
 		[(down, false)],
 		"below the release point"
 	);
 	// A value exactly on the border between two fields presses neither.
-	assert!(point(&mut fixture, &mut sink, device, directions, 0.7, 0.7).is_empty());
-	assert_eq!(point(&mut fixture, &mut sink, device, directions, 0.9, 0.0), [(right, true)]);
+	assert!(point(&mut fixture, &mut sink, directions, 0.7, 0.7).is_empty());
+	assert_eq!(point(&mut fixture, &mut sink, directions, 0.9, 0.0), [(right, true)]);
 }
 
 #[test]
 fn an_angular_margin_keeps_a_stick_on_a_border_from_switching_fields_back_and_forth() {
 	let mut fixture = Fixture::new();
-	let gamepad_class = register_gamepad_device_class(&mut fixture.collector);
-	let device = fixture.collector.create_device(&gamepad_class);
 	let mut sink = fixture.sink();
 	let directions = stick_directions(&mut sink, 10.0);
 	let (right, up) = (0, 1);
-	let at = |degrees: f32| (degrees.to_radians().cos(), degrees.to_radians().sin());
-
 	let mut turn = |degrees: f32| {
-		let (x, y) = at(degrees);
-		point(&mut fixture, &mut sink, device, directions, x, y)
+		let rad = degrees.to_radians();
+		point(&mut fixture, &mut sink, directions, rad.cos(), rad.sin())
 	};
 
 	// A released field presses only 10 degrees inside its 45 degree half-width.

@@ -458,7 +458,7 @@ mod tests {
 		WINDOWS_SETUP_DOCS_PATH, parse_shader_settings, parse_standalone_program, parse_workgroup_size,
 		shader_compilation_docs_path, shader_compilation_error_message, tile,
 	};
-	use crate::shader::program::{PreparedBeslShader, ShaderCompiler, prepare_besl_shader, prepare_shader};
+	use crate::shader::program::{LinkingShaderCompiler, prepare_besl_shader, prepare_shader};
 	use crate::{
 		asset::{
 			handler::LoadErrors,
@@ -467,12 +467,10 @@ mod tests {
 		},
 		r#async,
 		resource::{ReadStorageBackend, storage_backend::MemoryStorageBackend},
-		resources::shading::material::{Binding, BindingKind, SetInterface, Shader, ShaderArtifact, ShaderInterface, TextureView},
+		resources::shading::material::{BindingKind, Shader, TextureView},
 		shader::generator::{ShaderGenerationSettings, Stages},
 		types::ShaderTypes,
 	};
-
-	struct TestShaderCompiler;
 
 	/// The `TestStandaloneTransform` struct supplies one reusable helper to standalone shader bake tests.
 	struct TestStandaloneTransform;
@@ -496,47 +494,6 @@ mod tests {
 			node.add(helpers);
 
 			node
-		}
-	}
-
-	impl ShaderCompiler for TestShaderCompiler {
-		fn compile<'a>(
-			&'a self,
-			shader: PreparedBeslShader,
-			id: &'a str,
-		) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>> {
-			Box::pin(async move {
-				assert_eq!(id, "passes/resolve.besl");
-				assert_eq!(shader.stage(), ShaderTypes::Compute);
-				assert_eq!(shader.interface().workgroup_size, Some((8, 8, 1)));
-
-				Ok((
-					Shader {
-						id: id.to_string(),
-						stage: shader.stage(),
-						interface: ShaderInterface {
-							varyings: Vec::new(),
-							workgroup_size: Some((8, 8, 1)),
-							sets: vec![SetInterface::with_bindings(
-								"passes/resolve.besl",
-								vec![Binding::named(
-									"output",
-									1,
-									BindingKind::StorageImage { layered: false },
-									1,
-									None,
-									false,
-									true,
-								)],
-							)],
-							ray_payload: None,
-							tile: None,
-						},
-						artifact: ShaderArtifact::Spirv,
-					},
-					b"compiled-shader".to_vec().into_boxed_slice(),
-				))
-			})
 		}
 	}
 
@@ -576,7 +533,7 @@ mod tests {
 
 		let mut asset_manager = AssetManager::new(asset_storage, MemoryStorageBackend::new());
 
-		asset_manager.set_shader_compiler(TestShaderCompiler);
+		asset_manager.set_shader_compiler(LinkingShaderCompiler);
 		asset_manager.add_asset_handler(BESLShaderAssetHandler);
 
 		assert!(asset_manager.supports("passes/resolve.besl"));
@@ -594,7 +551,7 @@ mod tests {
 
 		let mut asset_manager = AssetManager::new(asset_storage, resource_storage);
 
-		asset_manager.set_shader_compiler(TestShaderCompiler);
+		asset_manager.set_shader_compiler(LinkingShaderCompiler);
 		asset_manager.add_asset_handler(BESLShaderAssetHandler);
 
 		let result = asset_manager.bake("passes/no-settings.besl").await;
@@ -624,7 +581,7 @@ mod tests {
 
 		let mut asset_manager = AssetManager::new(asset_storage, resource_storage);
 
-		asset_manager.set_shader_compiler(TestShaderCompiler);
+		asset_manager.set_shader_compiler(LinkingShaderCompiler);
 		asset_manager.set_program_transform(TestStandaloneTransform);
 		asset_manager.add_asset_handler(BESLShaderAssetHandler);
 
@@ -634,6 +591,15 @@ mod tests {
 			.expect(
 				"Failed to bake a transformed standalone shader. The most likely cause is that the configured program transform was not applied before compilation.",
 			);
+
+		let baked = asset_manager
+			.memory_storage()
+			.get_resource(crate::ResourceId::new("passes/resolve.besl"))
+			.expect("baked standalone shader should be stored");
+		let shader: Shader = crate::from_slice(&baked.resource).expect("baked resource should decode as Shader");
+		assert_eq!(shader.id, "passes/resolve.besl");
+		assert_eq!(shader.stage, ShaderTypes::Compute);
+		assert_eq!(shader.interface.workgroup_size, Some((8, 8, 1)));
 	}
 
 	/// Verifies a shader links the module files it declares, and that its bake depends on both files each module may
@@ -650,7 +616,7 @@ mod tests {
 
 		let resource_storage = MemoryStorageBackend::new();
 		let mut asset_manager = AssetManager::new(asset_storage, resource_storage);
-		asset_manager.set_shader_compiler(TestShaderCompiler);
+		asset_manager.set_shader_compiler(LinkingShaderCompiler);
 		asset_manager.add_asset_handler(BESLShaderAssetHandler);
 
 		let failed = Err(LoadMessages::FailedToBake {
@@ -710,7 +676,7 @@ mod tests {
 
 		let resource_storage = MemoryStorageBackend::new();
 		let mut asset_manager = AssetManager::new(asset_storage, resource_storage);
-		asset_manager.set_shader_compiler(TestShaderCompiler);
+		asset_manager.set_shader_compiler(LinkingShaderCompiler);
 		asset_manager.add_asset_handler(BESLShaderAssetHandler);
 
 		asset_manager

@@ -16,6 +16,124 @@ fn ready(result: Result<Option<AnimationGraphPose<'_>>, AnimationGraphPlayerErro
 		.expect("resident initial clip should produce a pose")
 }
 
+/// Admits clips into a pool sized for exactly them.
+fn pool_with(clips: impl IntoIterator<Item = (impl Into<String>, PackedAnimationData)>) -> AnimationPool {
+	let clips: Vec<(String, PackedAnimationData)> = clips.into_iter().map(|(id, c)| (id.into(), c)).collect();
+	let mut pool = AnimationPool::detached(clips.iter().map(|(_, clip)| clip.resident_bytes()).sum());
+	for (id, clip) in clips {
+		pool.admit(id.into(), clip);
+	}
+	pool
+}
+
+fn named_clips(specs: &[(&str, f32)]) -> Vec<(String, PackedAnimationData)> {
+	specs
+		.iter()
+		.map(|&(name, end)| (format!("{name}.animation"), test_animation(name, end)))
+		.collect()
+}
+
+fn clip_resource(
+	name: &str,
+	skeleton_name: &str,
+	skeleton: Skeleton,
+	tracks: Vec<NodeTrack>,
+	events: &[(&str, f32)],
+	frame_rate: Option<f32>,
+) -> Animation {
+	Animation {
+		name: Some(name.into()),
+		skeleton: Reference::in_memory(skeleton_name, skeleton),
+		duration: 1.0,
+		frame_rate,
+		tracks,
+		root_displacement: None,
+		events: events
+			.iter()
+			.map(|&(name, time)| ClipEvent { name: name.into(), time })
+			.collect(),
+	}
+}
+
+/// Four unit-speed cardinal clips (`forward`, `right`, `backward`, `left`).
+fn cardinal_clips() -> Vec<(&'static str, PackedAnimationData)> {
+	vec![
+		("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
+		("right.animation", test_motion("right", [1.0, 0.0, 0.0], 1.0)),
+		("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
+		("left.animation", test_motion("left", [-1.0, 0.0, 0.0], 1.0)),
+	]
+}
+
+fn cardinal_blend(playback: fn(&'static str) -> AnimationClip) -> AnimationBlend<[f32; 2]> {
+	AnimationBlend::new()
+		.sample([0.0, 1.0], playback("forward.animation"))
+		.sample([1.0, 0.0], playback("right.animation"))
+		.sample([0.0, -1.0], playback("backward.animation"))
+		.sample([-1.0, 0.0], playback("left.animation"))
+}
+
+struct PlayerHarness {
+	graph: AnimationGraph,
+	pool: AnimationPool,
+	player: AnimationGraphPlayer,
+}
+
+impl PlayerHarness {
+	fn new(graph: AnimationGraph, mut pool: AnimationPool, root_motion: Option<RootMotionSettings<'static>>) -> Self {
+		let player = pool.create_player(&graph, root_motion);
+		Self { graph, pool, player }
+	}
+
+	fn with_clips(
+		clips: impl IntoIterator<Item = (impl Into<String>, PackedAnimationData)>,
+		graph: AnimationGraph,
+		root_motion: Option<RootMotionSettings<'static>>,
+	) -> Self {
+		Self::new(graph, pool_with(clips), root_motion)
+	}
+
+	fn with_root_motion(
+		clips: impl IntoIterator<Item = (impl Into<String>, PackedAnimationData)>,
+		graph: AnimationGraph,
+	) -> Self {
+		Self::with_clips(clips, graph, Some(RootMotionSettings::full("root")))
+	}
+
+	fn advance(&mut self, delta: MediaTime, requested: impl Into<AnimationRequest>) -> AnimationGraphPose<'_> {
+		ready(self.player.advance(&mut self.graph, delta, requested, &mut self.pool))
+	}
+
+	fn advance_ms(&mut self, millis: i64, requested: impl Into<AnimationRequest>) -> AnimationGraphPose<'_> {
+		self.advance(MediaTime::from_millis(millis), requested)
+	}
+
+	fn try_advance(
+		&mut self,
+		delta: MediaTime,
+		requested: impl Into<AnimationRequest>,
+	) -> Result<Option<AnimationGraphPose<'_>>, AnimationGraphPlayerError> {
+		self.player.advance(&mut self.graph, delta, requested, &mut self.pool)
+	}
+
+	fn state(&self) -> Option<AnimationStateId> {
+		self.player.state()
+	}
+
+	fn waiting_for(&self) -> Option<AnimationStateId> {
+		self.player.waiting_for()
+	}
+
+	fn time_until_route(&self, target: AnimationStateId) -> Option<MediaTime> {
+		self.player.time_until_route(&self.graph, target)
+	}
+
+	fn time_until_route_ms(&self, target: AnimationStateId) -> Option<i64> {
+		self.time_until_route(target)
+			.map(|time| (time.as_seconds_f32() * 1000.0).round() as i64)
+	}
+}
+
 #[test]
 fn player_prefetches_direct_neighbors_as_it_enters_graph_states() {
 	let idle_animation = test_animation("idle", 0.0);
@@ -37,80 +155,59 @@ fn player_prefetches_direct_neighbors_as_it_enters_graph_states() {
 		.with(AnimationClip::once("start.animation"))
 		.when(MediaTime::ZERO);
 	idle.to(backward).when(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
+	let mut h = PlayerHarness::new(builder.build(idle).expect("graph should build"), pool, None);
 
-	assert!(!pool.entries.contains_key("start.animation"));
-	player
-		.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool)
+	assert!(!h.pool.entries.contains_key("start.animation"));
+	h.try_advance(MediaTime::ZERO, idle.id())
 		.expect("enters the initial idle state");
 
-	assert!(pool.entries.contains_key("start.animation"));
-	assert!(pool.entries.contains_key("backward.animation"));
-	assert!(!pool.entries.contains_key("walk.animation"));
-	assert!(!pool.entries.contains_key("unrelated.animation"));
+	assert!(h.pool.entries.contains_key("start.animation"));
+	assert!(h.pool.entries.contains_key("backward.animation"));
+	assert!(!h.pool.entries.contains_key("walk.animation"));
+	assert!(!h.pool.entries.contains_key("unrelated.animation"));
 
-	pool.admit("start.animation".into(), start_animation);
-	player
-		.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool)
+	h.pool.admit("start.animation".into(), start_animation);
+	h.try_advance(MediaTime::ZERO, walk.id())
 		.expect("starts the walk transition clip");
 
-	assert_eq!(player.state(), Some(start_walk.id()));
-	assert!(pool.entries.contains_key("walk.animation"));
-	assert!(!pool.entries.contains_key("unrelated.animation"));
+	assert_eq!(h.state(), Some(start_walk.id()));
+	assert!(h.pool.entries.contains_key("walk.animation"));
+	assert!(!h.pool.entries.contains_key("unrelated.animation"));
 }
 
 #[test]
 fn player_returns_root_motion_and_removes_it_from_the_visual_pose() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 1.0)),
-		("run.animation", test_animation("run", 3.0)),
-	]);
-
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let run = builder.state("run").with(AnimationClip::looping("run.animation"));
 	idle.to(run).when(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
-
-	let initial = ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-
-	assert_eq!(initial.local_pose[0], LocalTransform::identity());
-	let root_motion = ready(player.advance(&mut graph, MediaTime::from_millis(500), idle.id(), &mut pool)).root_motion;
-
-	assert_eq!(root_motion.translation, math::Vector::new(0.5, 0.0, 0.0));
-	assert_eq!(
-		ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool)).local_pose[0].translation,
-		math::Vector::zero()
+	let mut h = PlayerHarness::with_root_motion(
+		named_clips(&[("idle", 1.0), ("run", 3.0)]),
+		builder.build(idle).expect("graph should build"),
 	);
 
-	let switched = ready(player.advance(&mut graph, MediaTime::ZERO, run.id(), &mut pool));
-
-	assert_eq!(switched.root_motion.translation, math::Vector::zero());
-	assert_eq!(player.state(), Some(run.id()));
+	assert_eq!(h.advance_ms(0, idle.id()).local_pose[0], LocalTransform::identity());
 	assert_eq!(
-		ready(player.advance(&mut graph, MediaTime::from_millis(500), run.id(), &mut pool))
-			.root_motion
-			.translation,
+		h.advance_ms(500, idle.id()).root_motion.translation,
+		math::Vector::new(0.5, 0.0, 0.0)
+	);
+	assert_eq!(h.advance_ms(0, idle.id()).local_pose[0].translation, math::Vector::zero());
+
+	assert_eq!(h.advance_ms(0, run.id()).root_motion.translation, math::Vector::zero());
+	assert_eq!(h.state(), Some(run.id()));
+	assert_eq!(
+		h.advance_ms(500, run.id()).root_motion.translation,
 		math::Vector::new(1.5, 0.0, 0.0)
 	);
 	assert_eq!(
-		ready(player.advance(&mut graph, MediaTime::from_millis(750), run.id(), &mut pool))
-			.root_motion
-			.translation,
+		h.advance_ms(750, run.id()).root_motion.translation,
 		math::Vector::new(2.25, 0.0, 0.0)
 	);
 }
 
 #[test]
 fn players_sharing_a_graph_play_as_each_would_alone() {
-	let clips = || {
-		pool_with(vec![
-			("idle.animation", test_animation("idle", 1.0)),
-			("run.animation", test_animation("run", 3.0)),
-		])
-	};
+	let clips = || pool_with(named_clips(&[("idle", 1.0), ("run", 3.0)]));
 	let graph = || {
 		let builder = AnimationGraph::builder();
 		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
@@ -148,12 +245,7 @@ fn players_sharing_a_graph_play_as_each_would_alone() {
 
 #[test]
 fn round_robins_play_their_next_clip_each_time_a_player_enters_them() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 0.0)),
-		("first.animation", test_animation("first", 1.0)),
-		("second.animation", test_animation("second", 2.0)),
-		("third.animation", test_animation("third", 3.0)),
-	]);
+	let mut pool = pool_with(named_clips(&[("idle", 0.0), ("first", 1.0), ("second", 2.0), ("third", 3.0)]));
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let dead = builder.state("dead").round_robin([
@@ -185,10 +277,7 @@ fn round_robins_play_their_next_clip_each_time_a_player_enters_them() {
 
 #[test]
 fn players_advanced_together_match_each_player_advanced_alone() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 1.0)),
-		("run.animation", test_animation("run", 3.0)),
-	]);
+	let mut pool = pool_with(named_clips(&[("idle", 1.0), ("run", 3.0)]));
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let run = builder.state("run").with(AnimationClip::looping("run.animation"));
@@ -244,44 +333,28 @@ fn player_cancels_loading_transition_states_and_completes_loaded_ones() {
 		.to(walk)
 		.with(AnimationClip::once("start.animation"))
 		.when(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
+	let mut h = PlayerHarness::new(builder.build(idle).expect("graph should build"), pool, None);
 
-	player
-		.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool)
-		.expect("initial idle pose");
-	player
-		.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool)
+	h.try_advance(MediaTime::ZERO, idle.id()).expect("initial idle pose");
+	h.try_advance(MediaTime::ZERO, walk.id())
 		.expect("queues start-walk clip");
-
-	assert_eq!(player.state(), Some(idle.id()));
-	player
-		.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool)
+	assert_eq!(h.state(), Some(idle.id()));
+	h.try_advance(MediaTime::ZERO, idle.id())
 		.expect("cancels stale start-walk request");
+	assert_eq!(h.state(), Some(idle.id()));
 
-	assert_eq!(player.state(), Some(idle.id()));
-
-	pool.admit("start.animation".into(), start_animation);
-	pool.admit("walk.animation".into(), walk_animation);
-	player
-		.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool)
+	h.pool.admit("start.animation".into(), start_animation);
+	h.pool.admit("walk.animation".into(), walk_animation);
+	h.try_advance(MediaTime::ZERO, walk.id())
 		.expect("starts transition state");
-
-	assert_eq!(player.state(), Some(start_walk.id()));
-	player
-		.advance(&mut graph, MediaTime::from_seconds(1), idle.id(), &mut pool)
+	assert_eq!(h.state(), Some(start_walk.id()));
+	h.try_advance(MediaTime::from_seconds(1), idle.id())
 		.expect("finishes transition-state clip and enters its completion state despite the request changing");
-
-	assert_eq!(player.state(), Some(walk.id()));
+	assert_eq!(h.state(), Some(walk.id()));
 }
 
 #[test]
 fn player_enters_completion_states_in_the_frame_a_one_shot_ends() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 0.0)),
-		("start.animation", test_animation("start", 1.0)),
-		("walk.animation", test_animation("walk", 2.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -289,62 +362,55 @@ fn player_enters_completion_states_in_the_frame_a_one_shot_ends() {
 		.to(walk)
 		.with(AnimationClip::once("start.animation"))
 		.anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
+	let mut h = PlayerHarness::with_root_motion(
+		named_clips(&[("idle", 0.0), ("start", 1.0), ("walk", 2.0)]),
+		builder.build(idle).expect("graph should build"),
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-	assert_eq!(player.state(), Some(start_walk.id()));
-	ready(player.advance(&mut graph, MediaTime::from_millis(750), walk.id(), &mut pool));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(0, walk.id());
+	assert_eq!(h.state(), Some(start_walk.id()));
+	h.advance_ms(750, walk.id());
 
 	// The last 250 ms of the start clip move 0.25, and the 250 ms left over play the walk loop for another 0.5.
-	let crossing = ready(player.advance(&mut graph, MediaTime::from_millis(500), walk.id(), &mut pool));
+	let crossing = h.advance_ms(500, walk.id());
 	math::assert_float_eq!(crossing.root_motion.translation.x(), 0.75);
-	assert_eq!(player.state(), Some(walk.id()));
+	assert_eq!(h.state(), Some(walk.id()));
 
 	// Playback continues from the carried-over walk time instead of repeating the start clip's last pose.
-	let next = ready(player.advance(&mut graph, MediaTime::from_millis(250), walk.id(), &mut pool));
-	math::assert_float_eq!(next.root_motion.translation.x(), 0.5);
+	math::assert_float_eq!(h.advance_ms(250, walk.id()).root_motion.translation.x(), 0.5);
 }
 
 #[test]
 fn waiting_routes_start_in_the_frame_their_source_reaches_a_wait_frame() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 1.0)),
-		("walk.animation", test_animation("walk", 4.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
 	// Frame 5 of a 10 fps clip is half a second in.
 	idle.to(walk).at_frame(5).anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
+	let mut h = PlayerHarness::with_root_motion(
+		named_clips(&[("idle", 1.0), ("walk", 4.0)]),
+		builder.build(idle).expect("graph should build"),
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::from_millis(200), idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::from_millis(200), walk.id(), &mut pool));
-	assert_eq!(player.state(), Some(idle.id()), "the route must wait for frame 5");
-	assert_eq!(player.waiting_for(), Some(walk.id()));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(200, idle.id());
+	h.advance_ms(200, walk.id());
+	assert_eq!(h.state(), Some(idle.id()), "the route must wait for frame 5");
+	assert_eq!(h.waiting_for(), Some(walk.id()));
 
 	// Requesting another state cancels the wait.
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	assert_eq!(player.waiting_for(), None);
+	h.advance_ms(0, idle.id());
+	assert_eq!(h.waiting_for(), None);
 
 	// Idle plays the 100 ms up to frame 5, moving 0.1, and walk the 100 ms left over, moving 0.4.
-	let crossing = ready(player.advance(&mut graph, MediaTime::from_millis(200), walk.id(), &mut pool));
-	math::assert_float_eq!(crossing.root_motion.translation.x(), 0.5);
-	assert_eq!(player.state(), Some(walk.id()));
-	assert_eq!(player.waiting_for(), None);
+	math::assert_float_eq!(h.advance_ms(200, walk.id()).root_motion.translation.x(), 0.5);
+	assert_eq!(h.state(), Some(walk.id()));
+	assert_eq!(h.waiting_for(), None);
 }
 
 #[test]
 fn time_until_route_reports_the_nearest_wait_point_of_each_route() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 1.0)),
-		("walk.animation", test_animation("walk", 4.0)),
-		("run.animation", test_animation("run", 4.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -354,47 +420,43 @@ fn time_until_route_reports_the_nearest_wait_point_of_each_route() {
 	idle.to(walk).at_frame(5).anytime(MediaTime::ZERO);
 	idle.to(run).at_frames("idle.animation", [2, 8]).anytime(MediaTime::ZERO);
 	idle.to(crouch).anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
+	let mut h = PlayerHarness::with_root_motion(
+		named_clips(&[("idle", 1.0), ("walk", 4.0), ("run", 4.0)]),
+		builder.build(idle).expect("graph should build"),
+	);
 	assert_eq!(
-		player.time_until_route(&graph, walk.id()),
+		h.time_until_route(walk.id()),
 		None,
 		"nothing plays before the initial clip loads"
 	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::from_millis(300), idle.id(), &mut pool));
-	let millis = |time: Option<MediaTime>| time.map(|time| (time.as_seconds_f32() * 1000.0).round() as i64);
-	assert_eq!(millis(player.time_until_route(&graph, walk.id())), Some(200));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(300, idle.id());
+	assert_eq!(h.time_until_route_ms(walk.id()), Some(200));
 	assert_eq!(
-		millis(player.time_until_route(&graph, run.id())),
+		h.time_until_route_ms(run.id()),
 		Some(500),
 		"frame 2 has passed, so frame 8 is next"
 	);
 	assert_eq!(
-		player.time_until_route(&graph, crouch.id()),
+		h.time_until_route(crouch.id()),
 		Some(MediaTime::ZERO),
 		"a route that does not wait starts at once"
 	);
 	assert_eq!(
-		player.time_until_route(&graph, idle.id()),
+		h.time_until_route(idle.id()),
 		None,
 		"the playing state has no route to itself"
 	);
 
 	// A looping source wraps around to the first wait point.
-	ready(player.advance(&mut graph, MediaTime::from_millis(600), idle.id(), &mut pool));
-	assert_eq!(millis(player.time_until_route(&graph, run.id())), Some(300));
+	h.advance_ms(600, idle.id());
+	assert_eq!(h.time_until_route_ms(run.id()), Some(300));
 }
 
 #[test]
 fn matching_routes_choose_the_earliest_supported_stop_and_keep_the_blend_position() {
-	let mut pool = pool_with(vec![
-		("forward.animation", test_animation("forward", 1.0)),
-		("side.animation", test_animation("side", 1.0)),
-		("idle.animation", test_animation("idle", 1.0)),
-		("stop.animation", test_animation("stop", 1.0)),
-	]);
+	let mut pool = pool_with(named_clips(&[("forward", 1.0), ("side", 1.0), ("idle", 1.0), ("stop", 1.0)]));
 	let builder = AnimationGraph::builder();
 	let space = builder.planar_space("locomotion");
 	let walk = space.state("walk").planar(
@@ -452,11 +514,6 @@ fn matching_routes_choose_the_earliest_supported_stop_and_keep_the_blend_positio
 
 #[test]
 fn routes_enter_their_target_at_an_entry_frame() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 1.0)),
-		("stop.animation", test_animation("stop", 1.0)),
-		("walk.animation", test_animation("walk", 4.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -465,18 +522,21 @@ fn routes_enter_their_target_at_an_entry_frame() {
 		.entering_at_frame("idle.animation", 2)
 		.with(AnimationClip::once("stop.animation"))
 		.anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
+	let mut h = PlayerHarness::with_clips(
+		named_clips(&[("idle", 1.0), ("stop", 1.0), ("walk", 4.0)]),
+		builder.build(idle).expect("graph should build"),
+		None,
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	let entered = ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool)).local_pose[0];
-	assert_eq!(player.state(), Some(walk.id()));
+	h.advance_ms(0, idle.id());
+	let entered = h.advance_ms(0, walk.id()).local_pose[0];
+	assert_eq!(h.state(), Some(walk.id()));
 	math::assert_float_eq!(entered.translation.x(), 2.0);
 
 	// The stop clip's completion starts idle at frame 2 and plays the 100 ms left over from there.
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	let landed = ready(player.advance(&mut graph, MediaTime::from_millis(1100), idle.id(), &mut pool)).local_pose[0];
-	assert_eq!(player.state(), Some(idle.id()));
+	h.advance_ms(0, idle.id());
+	let landed = h.advance_ms(1100, idle.id()).local_pose[0];
+	assert_eq!(h.state(), Some(idle.id()));
 	math::assert_float_eq!(landed.translation.x(), 0.3);
 }
 
@@ -489,14 +549,6 @@ fn one_shot_routes_start_from_the_pose_and_pace_of_their_source() {
 	// its offset over the frame it was measured at.
 	for (stop_end, most) in [(3.0, 1e-3), (2.0, 0.06)] {
 		for waits in [true, false] {
-			let mut pool = pool_with(vec![
-				("idle.animation", test_animation("idle", 0.0)),
-				("walk.animation", test_animation("walk", 3.0)),
-				(
-					"stop.animation",
-					test_motion_from("stop", [1.5, 0.0, 0.0], [stop_end, 0.0, 0.0], 0.5),
-				),
-			]);
 			let builder = AnimationGraph::builder();
 			let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 			let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -506,11 +558,21 @@ fn one_shot_routes_start_from_the_pose_and_pace_of_their_source() {
 				.with(AnimationClip::once("stop.animation"))
 				.exit(MediaTime::from_millis(250))
 				.anytime(MediaTime::from_millis(250));
-			let mut graph = builder.build(walk).expect("graph should build");
-			let mut player = pool.create_player(&graph, None);
+			let mut h = PlayerHarness::with_clips(
+				vec![
+					("idle.animation", test_animation("idle", 0.0)),
+					("walk.animation", test_animation("walk", 3.0)),
+					(
+						"stop.animation",
+						test_motion_from("stop", [1.5, 0.0, 0.0], [stop_end, 0.0, 0.0], 0.5),
+					),
+				],
+				builder.build(walk).expect("graph should build"),
+				None,
+			);
 
 			let frame = MediaTime::from_seconds_f32(1.0 / 30.0);
-			ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
+			h.advance_ms(0, walk.id());
 			// The waiting route is asked for early and reaches frame 5 partway through a frame; the plain one is asked
 			// for on the frame the walk reaches x = 1.5.
 			let (lead, request_at) = if waits {
@@ -518,13 +580,11 @@ fn one_shot_routes_start_from_the_pose_and_pace_of_their_source() {
 			} else {
 				(MediaTime::from_millis(500), 3)
 			};
-			ready(player.advance(&mut graph, lead - frame * 3, walk.id(), &mut pool));
+			h.advance(lead - frame * 3, walk.id());
 			let positions: Vec<f32> = (0..12)
 				.map(|index| {
 					let requested = if index >= request_at { idle.id() } else { walk.id() };
-					ready(player.advance(&mut graph, frame, requested, &mut pool)).local_pose[0]
-						.translation
-						.x()
+					h.advance(frame, requested).local_pose[0].translation.x()
 				})
 				.collect();
 			let jolt = positions
@@ -542,11 +602,6 @@ fn one_shot_routes_start_from_the_pose_and_pace_of_their_source() {
 
 #[test]
 fn hand_over_near_a_frame_boundary_keeps_a_changing_blend_bounded() {
-	let mut pool = pool_with(vec![
-		("slow.animation", test_motion("slow", [1.0, 0.0, 0.0], 1.0)),
-		("fast.animation", test_motion("fast", [3.0, 0.0, 0.0], 1.0)),
-		("idle.animation", test_motion("idle", [0.0, 0.0, 0.0], 1.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let space = builder.linear_space("speed");
 	let idle = space.state("idle").with(AnimationClip::looping("idle.animation"));
@@ -563,24 +618,24 @@ fn hand_over_near_a_frame_boundary_keeps_a_changing_blend_bounded() {
 		)
 		.exit(MediaTime::from_millis(150))
 		.anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).unwrap();
-	let mut player = pool.create_player(&graph, None);
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at(1.0), &mut pool));
+	let mut h = PlayerHarness::with_clips(
+		vec![
+			("slow.animation", test_motion("slow", [1.0, 0.0, 0.0], 1.0)),
+			("fast.animation", test_motion("fast", [3.0, 0.0, 0.0], 1.0)),
+			("idle.animation", test_motion("idle", [0.0, 0.0, 0.0], 1.0)),
+		],
+		builder.build(idle).unwrap(),
+		None,
+	);
+	h.advance_ms(0, idle.id());
+	h.advance_ms(0, walk.id().at(1.0));
 	// A gait weight changes on the frame whose one-shot ends only a few microseconds into the frame.
-	ready(player.advance(
-		&mut graph,
-		MediaTime::from_seconds_f32(0.999994),
-		walk.id().at(1.0),
-		&mut pool,
-	));
-	let pose = ready(player.advance(
-		&mut graph,
-		MediaTime::from_seconds_f32(1.0 / 60.0),
-		walk.id().at(0.99),
-		&mut pool,
-	));
-	let x = pose.local_pose[0].translation.x();
+	h.advance(MediaTime::from_seconds_f32(0.999994), walk.id().at(1.0));
+	let x = h
+		.advance(MediaTime::from_seconds_f32(1.0 / 60.0), walk.id().at(0.99))
+		.local_pose[0]
+		.translation
+		.x();
 	assert!(
 		(0.0..=3.1).contains(&x),
 		"handover invented motion outside the authored poses: {x}"
@@ -589,11 +644,6 @@ fn hand_over_near_a_frame_boundary_keeps_a_changing_blend_bounded() {
 
 #[test]
 fn hand_over_blends_across_a_loop_wrap_without_a_lurch() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 0.0)),
-		("stop.animation", test_animation("stop", 1.0)),
-		("walk.animation", test_animation("walk", 4.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -602,19 +652,22 @@ fn hand_over_blends_across_a_loop_wrap_without_a_lurch() {
 		.with(AnimationClip::once("stop.animation"))
 		.exit(MediaTime::from_millis(1000))
 		.anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
+	let mut h = PlayerHarness::with_clips(
+		named_clips(&[("idle", 0.0), ("stop", 1.0), ("walk", 4.0)]),
+		builder.build(idle).expect("graph should build"),
+		None,
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-	let before = ready(player.advance(&mut graph, MediaTime::from_millis(900), walk.id(), &mut pool)).local_pose[0];
+	h.advance_ms(0, idle.id());
+	h.advance_ms(0, walk.id());
+	let before = h.advance_ms(900, walk.id()).local_pose[0];
 	math::assert_float_eq!(before.translation.x(), 0.9);
 
 	// The stop clip ends 100 ms in, and the walk, entered at its last frame, plays the 20 ms left over across its
 	// wrap, where its root jumps back from 4 to 0. The blend hides that jump, and its velocity, measured inside one
 	// cycle, moves the pose no faster than the walk does.
-	let after = ready(player.advance(&mut graph, MediaTime::from_millis(120), walk.id(), &mut pool)).local_pose[0];
-	assert_eq!(player.state(), Some(walk.id()));
+	let after = h.advance_ms(120, walk.id()).local_pose[0];
+	assert_eq!(h.state(), Some(walk.id()));
 	assert!(
 		(after.translation.x() - before.translation.x()).abs() < 0.12 * 4.0,
 		"the hand-over moved the root from {} to {}",
@@ -625,11 +678,7 @@ fn hand_over_blends_across_a_loop_wrap_without_a_lurch() {
 
 #[test]
 fn player_inertializes_one_shot_exits_and_keeps_their_root_motion() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 0.0)),
-		("start.animation", test_animation("start", 1.0)),
-		("walk.animation", test_animation("walk", 2.0)),
-	]);
+	let mut pool = pool_with(named_clips(&[("idle", 0.0), ("start", 1.0), ("walk", 2.0)]));
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -680,21 +729,9 @@ fn player_inertializes_one_shot_exits_and_keeps_their_root_motion() {
 	);
 }
 
-/// Admits clips into a pool sized for exactly them.
-fn pool_with(clips: Vec<(&str, PackedAnimationData)>) -> AnimationPool {
-	let mut pool = AnimationPool::detached(clips.iter().map(|(_, clip)| clip.resident_bytes()).sum());
-	for (id, clip) in clips {
-		pool.admit(id.into(), clip);
-	}
-	pool
-}
-
 #[test]
 fn linear_blends_mix_pose_and_root_motion_by_position() {
-	let mut pool = pool_with(vec![
-		("slow.animation", test_animation("slow", 1.0)),
-		("fast.animation", test_animation("fast", 3.0)),
-	]);
+	let mut pool = pool_with(named_clips(&[("slow", 1.0), ("fast", 3.0)]));
 	let builder = AnimationGraph::builder();
 	let speed = builder.state("speed").linear(
 		AnimationBlend::new()
@@ -718,89 +755,66 @@ fn linear_blends_mix_pose_and_root_motion_by_position() {
 
 #[test]
 fn blended_clips_share_one_phase_over_a_weighted_duration() {
-	let mut pool = pool_with(vec![
-		("short.animation", test_motion("short", [1.0, 0.0, 0.0], 1.0)),
-		("long.animation", test_motion("long", [1.0, 0.0, 0.0], 3.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let cycle = builder.state("cycle").linear(
 		AnimationBlend::new()
 			.sample(0.0, AnimationClip::looping("short.animation"))
 			.sample(1.0, AnimationClip::looping("long.animation")),
 	);
-	let mut graph = builder.build(cycle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
+	let mut h = PlayerHarness::with_clips(
+		vec![
+			("short.animation", test_motion("short", [1.0, 0.0, 0.0], 1.0)),
+			("long.animation", test_motion("long", [1.0, 0.0, 0.0], 3.0)),
+		],
+		builder.build(cycle).expect("graph should build"),
+		None,
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, cycle.id().at(0.5), &mut pool));
+	h.advance_ms(0, cycle.id().at(0.5));
 	// An even mix of 1 s and 3 s cycles lasts 2 s, so after 1 s both clips sit halfway through: x = 0.5 in each.
-	let pose = ready(player.advance(&mut graph, MediaTime::from_seconds(1), cycle.id().at(0.5), &mut pool));
-	math::assert_float_eq!(pose.local_pose[0].translation.x(), 0.5);
+	math::assert_float_eq!(
+		h.advance(MediaTime::from_seconds(1), cycle.id().at(0.5)).local_pose[0]
+			.translation
+			.x(),
+		0.5
+	);
 }
 
 #[test]
 fn planar_blends_move_toward_the_requested_direction() {
-	let mut pool = pool_with(vec![
-		("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
-		("right.animation", test_motion("right", [1.0, 0.0, 0.0], 1.0)),
-		("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
-		("left.animation", test_motion("left", [-1.0, 0.0, 0.0], 1.0)),
-	]);
 	let builder = AnimationGraph::builder();
-	let walk = builder.state("walk").planar(
-		AnimationBlend::new()
-			.sample([0.0, 1.0], AnimationClip::looping("forward.animation"))
-			.sample([1.0, 0.0], AnimationClip::looping("right.animation"))
-			.sample([0.0, -1.0], AnimationClip::looping("backward.animation"))
-			.sample([-1.0, 0.0], AnimationClip::looping("left.animation")),
-	);
-	let mut graph = builder.build(walk).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
+	let walk = builder.state("walk").planar(cardinal_blend(AnimationClip::looping));
+	let mut h = PlayerHarness::with_root_motion(cardinal_clips(), builder.build(walk).expect("graph should build"));
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at([0.5, 0.5]), &mut pool));
-	let root_motion =
-		ready(player.advance(&mut graph, MediaTime::from_millis(500), walk.id().at([0.5, 0.5]), &mut pool)).root_motion;
+	h.advance_ms(0, walk.id().at([0.5, 0.5]));
+	let root_motion = h.advance_ms(500, walk.id().at([0.5, 0.5])).root_motion;
 	// Halfway between forward and right walks diagonally, at the clips' shared speed of 1 m/s mixed evenly.
 	math::assert_float_eq!(root_motion.translation.x(), 0.25);
 	math::assert_float_eq!(root_motion.translation.z(), 0.25);
 
 	// Requesting the state without a position keeps the last one.
-	let root_motion = ready(player.advance(&mut graph, MediaTime::from_millis(500), walk.id(), &mut pool)).root_motion;
+	let root_motion = h.advance_ms(500, walk.id()).root_motion;
 	math::assert_float_eq!(root_motion.translation.x(), 0.25);
 	math::assert_float_eq!(root_motion.translation.z(), 0.25);
 }
 
 #[test]
 fn blends_entered_on_their_own_continue_at_their_space_position() {
-	let mut pool = pool_with(vec![
-		("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
-		("right.animation", test_motion("right", [1.0, 0.0, 0.0], 1.0)),
-		("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
-		("left.animation", test_motion("left", [-1.0, 0.0, 0.0], 1.0)),
-		("jump.animation", test_motion("jump", [0.0, 0.0, 0.0], 0.5)),
-	]);
+	let mut clips = cardinal_clips();
+	clips.push(("jump.animation", test_motion("jump", [0.0, 0.0, 0.0], 0.5)));
 	let builder = AnimationGraph::builder();
 	let moving = builder.planar_space("moving");
-	let directions = |name: &str| {
-		moving.state(name).planar(
-			AnimationBlend::new()
-				.sample([0.0, 1.0], AnimationClip::looping("forward.animation"))
-				.sample([1.0, 0.0], AnimationClip::looping("right.animation"))
-				.sample([0.0, -1.0], AnimationClip::looping("backward.animation"))
-				.sample([-1.0, 0.0], AnimationClip::looping("left.animation")),
-		)
-	};
-	let walk = directions("walk");
-	let landed = directions("landed");
+	let walk = moving.state("walk").planar(cardinal_blend(AnimationClip::looping));
+	let landed = moving.state("landed").planar(cardinal_blend(AnimationClip::looping));
 	walk.to(landed)
 		.with(AnimationClip::once("jump.animation"))
 		.when(MediaTime::ZERO);
-	let mut graph = builder.build(walk).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
+	let mut h = PlayerHarness::with_root_motion(clips, builder.build(walk).expect("graph should build"));
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at([1.0, 0.0]), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, landed.id(), &mut pool));
+	h.advance_ms(0, walk.id().at([1.0, 0.0]));
+	h.advance_ms(0, landed.id());
 	// The jump clip ends after 0.5 s and hands the rest of the frame to the landing, which nobody gave a position.
-	let root_motion = ready(player.advance(&mut graph, MediaTime::from_millis(750), landed.id(), &mut pool)).root_motion;
+	let root_motion = h.advance_ms(750, landed.id()).root_motion;
 
 	// The landing walks right like the walk did, rather than standing at the centre where the directions cancel.
 	math::assert_float_eq!(root_motion.translation.x(), 0.25);
@@ -809,54 +823,38 @@ fn blends_entered_on_their_own_continue_at_their_space_position() {
 
 #[test]
 fn one_shot_blends_follow_their_space_position_until_they_finish() {
-	let mut pool = pool_with(vec![
-		("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
-		("right.animation", test_motion("right", [1.0, 0.0, 0.0], 1.0)),
-		("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
-		("left.animation", test_motion("left", [-1.0, 0.0, 0.0], 1.0)),
-		("idle.animation", test_motion("idle", [0.0, 0.0, 0.0], 1.0)),
-	]);
-	let directions = |playback: fn(&'static str) -> AnimationClip| {
-		AnimationBlend::new()
-			.sample([0.0, 1.0], playback("forward.animation"))
-			.sample([1.0, 0.0], playback("right.animation"))
-			.sample([0.0, -1.0], playback("backward.animation"))
-			.sample([-1.0, 0.0], playback("left.animation"))
-	};
+	let mut clips = cardinal_clips();
+	clips.push(("idle.animation", test_motion("idle", [0.0, 0.0, 0.0], 1.0)));
 	let builder = AnimationGraph::builder();
 	let moving = builder.planar_space("moving");
-	let walk = moving.state("walk").planar(directions(AnimationClip::looping));
+	let walk = moving.state("walk").planar(cardinal_blend(AnimationClip::looping));
 	let idle = moving.state("idle").with(AnimationClip::looping("idle.animation"));
 	// The stop must complete, so requesting the walk again while it plays only moves the space's position.
-	let stop = walk.to(idle).with(directions(AnimationClip::once)).when(MediaTime::ZERO);
+	let stop = walk
+		.to(idle)
+		.with(cardinal_blend(AnimationClip::once))
+		.when(MediaTime::ZERO);
 	idle.to(walk).when(MediaTime::ZERO);
-	let mut graph = builder.build(walk).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
+	let mut h = PlayerHarness::with_root_motion(clips, builder.build(walk).expect("graph should build"));
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at([1.0, 0.0]), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	let root_motion =
-		ready(player.advance(&mut graph, MediaTime::from_millis(250), walk.id().at([0.0, 1.0]), &mut pool)).root_motion;
+	h.advance_ms(0, walk.id().at([1.0, 0.0]));
+	h.advance_ms(0, idle.id());
+	let root_motion = h.advance_ms(250, walk.id().at([0.0, 1.0])).root_motion;
 
 	// The stop set off to the right but follows the space forward as soon as the request points there.
-	assert_eq!(player.state(), Some(stop.id()));
+	assert_eq!(h.state(), Some(stop.id()));
 	math::assert_float_eq!(root_motion.translation.x(), 0.0);
 	math::assert_float_eq!(root_motion.translation.z(), 0.25);
 
 	// A request without a position leaves the weights alone, so the stop keeps heading forward.
-	let root_motion = ready(player.advance(&mut graph, MediaTime::from_millis(250), idle.id(), &mut pool)).root_motion;
-	assert_eq!(player.state(), Some(stop.id()));
+	let root_motion = h.advance_ms(250, idle.id()).root_motion;
+	assert_eq!(h.state(), Some(stop.id()));
 	math::assert_float_eq!(root_motion.translation.x(), 0.0);
 	math::assert_float_eq!(root_motion.translation.z(), 0.25);
 }
 
 #[test]
 fn position_blends_keep_their_source_weights_under_later_requests() {
-	let mut pool = pool_with(vec![
-		("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
-		("right.animation", test_motion("right", [1.0, 0.0, 0.0], 1.0)),
-		("left.animation", test_motion("left", [-1.0, 0.0, 0.0], 1.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let moving = builder.planar_space("moving");
 	let walk = moving.state("walk").planar(
@@ -865,25 +863,26 @@ fn position_blends_keep_their_source_weights_under_later_requests() {
 			.sample([1.0, 0.0], AnimationClip::looping("right.animation"))
 			.sample([-1.0, 0.0], AnimationClip::looping("left.animation")),
 	);
-	let mut graph = builder.build(walk).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
-	let frame = MediaTime::from_millis(100);
+	let mut h = PlayerHarness::with_root_motion(
+		vec![
+			("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
+			("right.animation", test_motion("right", [1.0, 0.0, 0.0], 1.0)),
+			("left.animation", test_motion("left", [-1.0, 0.0, 0.0], 1.0)),
+		],
+		builder.build(walk).expect("graph should build"),
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at([-1.0, 0.0]), &mut pool));
-	ready(player.advance(&mut graph, frame, walk.id().at([-1.0, 0.0]), &mut pool));
+	h.advance_ms(0, walk.id().at([-1.0, 0.0]));
+	h.advance_ms(100, walk.id().at([-1.0, 0.0]));
 
 	// A turnaround asks for the right loop with a 300 ms blend, then keeps asking for it plainly every frame, as
 	// an application does. The root motion ramps from left to right across the three frames instead of flipping
 	// once the plain requests arrive.
-	let first = ready(player.advance(
-		&mut graph,
-		frame,
-		walk.id().at([1.0, 0.0]).inertialized(MediaTime::from_millis(300)),
-		&mut pool,
-	))
-	.root_motion;
-	let second = ready(player.advance(&mut graph, frame, walk.id().at([1.0, 0.0]), &mut pool)).root_motion;
-	let third = ready(player.advance(&mut graph, frame, walk.id().at([1.0, 0.0]), &mut pool)).root_motion;
+	let first = h
+		.advance_ms(100, walk.id().at([1.0, 0.0]).inertialized(MediaTime::from_millis(300)))
+		.root_motion;
+	let second = h.advance_ms(100, walk.id().at([1.0, 0.0])).root_motion;
+	let third = h.advance_ms(100, walk.id().at([1.0, 0.0])).root_motion;
 	math::assert_float_eq!(first.translation.x(), -0.1 / 3.0);
 	math::assert_float_eq!(second.translation.x(), 0.1 / 3.0);
 	math::assert_float_eq!(third.translation.x(), 0.1);
@@ -891,12 +890,6 @@ fn position_blends_keep_their_source_weights_under_later_requests() {
 
 #[test]
 fn one_shot_blends_inertialize_to_a_new_position_while_they_have_time_left() {
-	let mut pool = pool_with(vec![
-		("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
-		("right.animation", test_motion("right", [1.0, 0.0, 0.0], 1.0)),
-		("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
-		("idle.animation", test_motion("idle", [0.0, 0.0, 0.0], 1.0)),
-	]);
 	let directions = |playback: fn(&'static str) -> AnimationClip| {
 		AnimationBlend::new()
 			.sample([0.0, 1.0], playback("forward.animation"))
@@ -909,41 +902,41 @@ fn one_shot_blends_inertialize_to_a_new_position_while_they_have_time_left() {
 	let idle = moving.state("idle").with(AnimationClip::looping("idle.animation"));
 	let stop = walk.to(idle).with(directions(AnimationClip::once)).when(MediaTime::ZERO);
 	idle.to(walk).when(MediaTime::ZERO);
-	let mut graph = builder.build(walk).expect("graph should build");
-	let mut player = pool.create_player(&graph, Some(RootMotionSettings::full("root")));
+	let mut h = PlayerHarness::with_root_motion(
+		vec![
+			("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
+			("right.animation", test_motion("right", [1.0, 0.0, 0.0], 1.0)),
+			("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
+			("idle.animation", test_motion("idle", [0.0, 0.0, 0.0], 1.0)),
+		],
+		builder.build(walk).expect("graph should build"),
+	);
 	let blend = MediaTime::from_millis(200);
-	let frame = MediaTime::from_millis(100);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at([1.0, 0.0]), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	h.advance_ms(0, walk.id().at([1.0, 0.0]));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(100, idle.id());
 
 	// With 900 ms of the stop left, an inertialized request blends it from heading right to heading forward over
 	// two frames, starting from the pose on screen: halfway through after the first.
 	let request = walk.id().at([0.0, 1.0]).inertialized(blend);
-	let halfway = ready(player.advance(&mut graph, frame, request, &mut pool)).root_motion;
-	assert_eq!(player.state(), Some(stop.id()));
+	let halfway = h.advance_ms(100, request).root_motion;
+	assert_eq!(h.state(), Some(stop.id()));
 	math::assert_float_eq!(halfway.translation.x(), 0.05);
 	math::assert_float_eq!(halfway.translation.z(), 0.05);
-	ready(player.advance(&mut graph, frame, request, &mut pool));
-	let settled = ready(player.advance(&mut graph, frame, idle.id(), &mut pool)).root_motion;
+	h.advance_ms(100, request);
+	let settled = h.advance_ms(100, idle.id()).root_motion;
 	math::assert_float_eq!(settled.translation.x(), 0.0);
 	math::assert_float_eq!(settled.translation.z(), 0.1);
 
 	// With 100 ms left, less than the blend, the weights move at once so the stop still ends on time.
-	ready(player.advance(&mut graph, MediaTime::from_millis(500), idle.id(), &mut pool));
-	let at_once = ready(player.advance(
-		&mut graph,
-		MediaTime::from_millis(50),
-		walk.id().at([1.0, 0.0]).inertialized(blend),
-		&mut pool,
-	))
-	.root_motion;
-	assert_eq!(player.state(), Some(stop.id()));
+	h.advance_ms(500, idle.id());
+	let at_once = h.advance_ms(50, walk.id().at([1.0, 0.0]).inertialized(blend)).root_motion;
+	assert_eq!(h.state(), Some(stop.id()));
 	math::assert_float_eq!(at_once.translation.x(), 0.05);
 	math::assert_float_eq!(at_once.translation.z(), 0.0);
-	ready(player.advance(&mut graph, MediaTime::from_millis(100), idle.id(), &mut pool));
-	assert_eq!(player.state(), Some(idle.id()), "the stop ends on time and hands over");
+	h.advance_ms(100, idle.id());
+	assert_eq!(h.state(), Some(idle.id()), "the stop ends on time and hands over");
 }
 
 #[test]
@@ -980,37 +973,30 @@ fn one_shot_blends_to_a_new_position_start_routes_whose_target_loaded_meanwhile(
 		.with(directions("", AnimationClip::once))
 		.anytime(MediaTime::ZERO);
 	walk.to(run).anytime(MediaTime::from_millis(200));
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
-	let frame = MediaTime::from_millis(100);
+	let mut h = PlayerHarness::new(builder.build(idle).expect("graph should build"), pool, None);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at([1.0, 0.0]), &mut pool));
-	ready(player.advance(&mut graph, frame, walk.id().at([1.0, 0.0]), &mut pool));
-	assert_eq!(player.state(), Some(start.id()));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(0, walk.id().at([1.0, 0.0]));
+	h.advance_ms(100, walk.id().at([1.0, 0.0]));
+	assert_eq!(h.state(), Some(start.id()));
 
 	// The start selects its route to the run, which waits for the run's clip, and blends to the run's position.
 	let request = run.id().at([0.0, 1.0]).inertialized(MediaTime::from_millis(200));
-	ready(player.advance(&mut graph, frame, request, &mut pool));
-	assert_eq!(player.state(), Some(start.id()));
+	h.advance_ms(100, request);
+	assert_eq!(h.state(), Some(start.id()));
 
 	// The run's clips load while the start blends, and the run starts once the blend lets it.
 	for (id, clip) in runs.drain(..) {
-		pool.admit(id.into(), clip);
+		h.pool.admit(id.into(), clip);
 	}
 	for _ in 0..8 {
-		ready(player.advance(&mut graph, frame, request, &mut pool));
+		h.advance_ms(100, request);
 	}
-	assert_eq!(player.state(), Some(run.id().into()));
+	assert_eq!(h.state(), Some(run.id().into()));
 }
 
 #[test]
 fn routes_wait_for_the_frames_of_the_heaviest_named_clip() {
-	let mut pool = pool_with(vec![
-		("slow.animation", test_animation("slow", 1.0)),
-		("fast.animation", test_animation("fast", 2.0)),
-		("idle.animation", test_animation("idle", 0.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let speed = builder.state("speed").linear(
 		AnimationBlend::new()
@@ -1024,19 +1010,16 @@ fn routes_wait_for_the_frames_of_the_heaviest_named_clip() {
 		.at_frames("slow.animation", [2])
 		.at_frames("fast.animation", [7])
 		.anytime(MediaTime::ZERO);
-	let mut graph = builder.build(speed).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
-	let millis = |player: &AnimationGraphPlayer, graph: &AnimationGraph, position: f32| {
-		player
-			.time_until_route(graph, idle.id())
-			.map(|time| (time.as_seconds_f32() * 1000.0).round() as i64)
-			.map(|time| (position, time))
-	};
+	let mut h = PlayerHarness::with_clips(
+		named_clips(&[("slow", 1.0), ("fast", 2.0), ("idle", 0.0)]),
+		builder.build(speed).expect("graph should build"),
+		None,
+	);
 
 	for (position, expected) in [(0.25, 200), (0.75, 700), (0.5, 200)] {
-		ready(player.advance(&mut graph, MediaTime::ZERO, speed.id().at(position), &mut pool));
+		h.advance_ms(0, speed.id().at(position));
 		assert_eq!(
-			millis(&player, &graph, position),
+			h.time_until_route_ms(idle.id()).map(|time| (position, time)),
 			Some((position, expected)),
 			"the clip that weighs the most, or the first named among equals, picks the frames"
 		);
@@ -1046,11 +1029,6 @@ fn routes_wait_for_the_frames_of_the_heaviest_named_clip() {
 #[test]
 fn anytime_direct_routes_cut_short_one_shot_clips_and_when_routes_wait() {
 	for interruptible in [true, false] {
-		let mut pool = pool_with(vec![
-			("idle.animation", test_animation("idle", 0.0)),
-			("start.animation", test_animation("start", 1.0)),
-			("walk.animation", test_animation("walk", 2.0)),
-		]);
 		let builder = AnimationGraph::builder();
 		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -1064,27 +1042,25 @@ fn anytime_direct_routes_cut_short_one_shot_clips_and_when_routes_wait() {
 		} else {
 			stop.when(MediaTime::ZERO);
 		}
-		let mut graph = builder.build(idle).expect("graph should build");
-		let mut player = pool.create_player(&graph, None);
+		let mut h = PlayerHarness::with_clips(
+			named_clips(&[("idle", 0.0), ("start", 1.0), ("walk", 2.0)]),
+			builder.build(idle).expect("graph should build"),
+			None,
+		);
 
-		ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-		ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-		ready(player.advance(&mut graph, MediaTime::from_millis(100), walk.id(), &mut pool));
-		assert_eq!(player.state(), Some(start.id()));
-		ready(player.advance(&mut graph, MediaTime::from_millis(100), idle.id(), &mut pool));
+		h.advance_ms(0, idle.id());
+		h.advance_ms(0, walk.id());
+		h.advance_ms(100, walk.id());
+		assert_eq!(h.state(), Some(start.id()));
+		h.advance_ms(100, idle.id());
 
 		let expected = if interruptible { idle.id() } else { start.id() };
-		assert_eq!(player.state(), Some(expected), "interruptible: {interruptible}");
+		assert_eq!(h.state(), Some(expected), "interruptible: {interruptible}");
 	}
 }
 
 #[test]
 fn one_shots_take_their_completions_matching_routes_without_waiting() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 0.0)),
-		("start.animation", test_animation("start", 1.0)),
-		("walk.animation", test_animation("walk", 2.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -1096,27 +1072,26 @@ fn one_shots_take_their_completions_matching_routes_without_waiting() {
 		.matching()
 		.at_frames("walk.animation", [9])
 		.anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
+	let mut h = PlayerHarness::with_clips(
+		named_clips(&[("idle", 0.0), ("start", 1.0), ("walk", 2.0)]),
+		builder.build(idle).expect("graph should build"),
+		None,
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::from_millis(100), walk.id(), &mut pool));
-	assert_eq!(player.state(), Some(start.id()));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(0, walk.id());
+	h.advance_ms(100, walk.id());
+	assert_eq!(h.state(), Some(start.id()));
 	// The walk's frames name moments of the walk, which is not playing, so the start is cut short at once.
-	assert_eq!(player.time_until_route(&graph, idle.id()), Some(MediaTime::ZERO));
-	ready(player.advance(&mut graph, MediaTime::from_millis(100), idle.id(), &mut pool));
-	assert_eq!(player.state(), Some(idle.id()));
+	assert_eq!(h.time_until_route(idle.id()), Some(MediaTime::ZERO));
+	h.advance_ms(100, idle.id());
+	assert_eq!(h.state(), Some(idle.id()));
 }
 
 #[test]
 fn anytime_routes_redirect_a_blend_in_progress_from_the_pose_on_screen_and_root_motion() {
 	for interruptible in [true, false] {
-		let mut pool = pool_with(vec![
-			("idle.animation", test_animation("idle", 0.0)),
-			("walk.animation", test_animation("walk", 2.0)),
-			("run.animation", test_animation("run", 4.0)),
-		]);
+		let mut pool = pool_with(named_clips(&[("idle", 0.0), ("walk", 2.0), ("run", 4.0)]));
 		let builder = AnimationGraph::builder();
 		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -1169,27 +1144,24 @@ fn anytime_routes_redirect_a_blend_in_progress_from_the_pose_on_screen_and_root_
 #[test]
 fn rings_with_a_centre_sample_cross_the_middle_without_side_clips() {
 	// The side clips also rise, so any share they get shows up in the pose's height.
-	let mut pool = pool_with(vec![
-		("still.animation", test_motion("still", [0.0, 0.0, 0.0], 1.0)),
-		("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
-		("right.animation", test_motion("right", [1.0, 1.0, 0.0], 1.0)),
-		("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
-		("left.animation", test_motion("left", [-1.0, 1.0, 0.0], 1.0)),
-	]);
 	let builder = AnimationGraph::builder();
-	let walk = builder.state("walk").planar(
-		AnimationBlend::new()
-			.sample([0.0, 1.0], AnimationClip::looping("forward.animation"))
-			.sample([1.0, 0.0], AnimationClip::looping("right.animation"))
-			.sample([0.0, 0.0], AnimationClip::looping("still.animation"))
-			.sample([0.0, -1.0], AnimationClip::looping("backward.animation"))
-			.sample([-1.0, 0.0], AnimationClip::looping("left.animation")),
+	let walk = builder
+		.state("walk")
+		.planar(cardinal_blend(AnimationClip::looping).sample([0.0, 0.0], AnimationClip::looping("still.animation")));
+	let mut h = PlayerHarness::with_clips(
+		vec![
+			("still.animation", test_motion("still", [0.0, 0.0, 0.0], 1.0)),
+			("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
+			("right.animation", test_motion("right", [1.0, 1.0, 0.0], 1.0)),
+			("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
+			("left.animation", test_motion("left", [-1.0, 1.0, 0.0], 1.0)),
+		],
+		builder.build(walk).expect("graph should build"),
+		None,
 	);
-	let mut graph = builder.build(walk).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at([0.0, -0.5]), &mut pool));
-	let pose = ready(player.advance(&mut graph, MediaTime::from_millis(500), walk.id().at([0.0, -0.5]), &mut pool));
+	h.advance_ms(0, walk.id().at([0.0, -0.5]));
+	let pose = h.advance_ms(500, walk.id().at([0.0, -0.5]));
 
 	// Halfway back mixes the backward clip and the centre evenly, and no side clip.
 	math::assert_float_eq!(pose.local_pose[0].translation.y(), 0.0);
@@ -1199,35 +1171,33 @@ fn rings_with_a_centre_sample_cross_the_middle_without_side_clips() {
 #[test]
 fn inertialized_requests_blend_a_position_jump_and_plain_ones_switch_at_once() {
 	for inertialized in [true, false] {
-		let mut pool = pool_with(vec![
-			("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
-			("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
-		]);
 		let builder = AnimationGraph::builder();
 		let walk = builder.state("walk").linear(
 			AnimationBlend::new()
 				.sample(-1.0, AnimationClip::looping("backward.animation"))
 				.sample(1.0, AnimationClip::looping("forward.animation")),
 		);
-		let mut graph = builder.build(walk).expect("graph should build");
-		let mut player = pool.create_player(&graph, None);
+		let mut h = PlayerHarness::with_clips(
+			vec![
+				("forward.animation", test_motion("forward", [0.0, 0.0, 1.0], 1.0)),
+				("backward.animation", test_motion("backward", [0.0, 0.0, -1.0], 1.0)),
+			],
+			builder.build(walk).expect("graph should build"),
+			None,
+		);
 		let frame = MediaTime::from_millis(16);
 
-		ready(player.advance(&mut graph, MediaTime::ZERO, walk.id().at(1.0), &mut pool));
+		h.advance_ms(0, walk.id().at(1.0));
 		let mut shown = 0.0;
 		for _ in 0..20 {
-			shown = ready(player.advance(&mut graph, frame, walk.id().at(1.0), &mut pool)).local_pose[0]
-				.translation
-				.z();
+			shown = h.advance(frame, walk.id().at(1.0)).local_pose[0].translation.z();
 		}
 		let turnaround = if inertialized {
 			walk.id().at(-1.0).inertialized(MediaTime::from_millis(200))
 		} else {
 			walk.id().at(-1.0)
 		};
-		let jumped = ready(player.advance(&mut graph, frame, turnaround, &mut pool)).local_pose[0]
-			.translation
-			.z();
+		let jumped = h.advance(frame, turnaround).local_pose[0].translation.z();
 
 		// Twenty frames into the forward clip sit at z = +0.32 and the backward clip at -0.34, a 0.66 jump. The
 		// inertialized blend starts moving toward it, front-loaded, but covers well under half of it in a frame.
@@ -1238,9 +1208,7 @@ fn inertialized_requests_blend_a_position_jump_and_plain_ones_switch_at_once() {
 		}
 		let mut settled = 0.0;
 		for _ in 0..15 {
-			settled = ready(player.advance(&mut graph, frame, walk.id().at(-1.0), &mut pool)).local_pose[0]
-				.translation
-				.z();
+			settled = h.advance(frame, walk.id().at(-1.0)).local_pose[0].translation.z();
 		}
 		// Once the blend is over, the pose is the backward clip's alone, which runs to -1 over the cycle.
 		let expected = -(36.0 * frame.as_seconds_f32());
@@ -1248,7 +1216,7 @@ fn inertialized_requests_blend_a_position_jump_and_plain_ones_switch_at_once() {
 			(settled - expected).abs() < 1.0e-3,
 			"settled at {settled}, expected {expected}"
 		);
-		assert_eq!(player.state(), Some(walk.id().into()));
+		assert_eq!(h.state(), Some(walk.id().into()));
 	}
 }
 
@@ -1296,12 +1264,6 @@ fn blend_and_round_robin_states_reject_overlapping_positions_empty_clip_lists_an
 
 #[test]
 fn player_interrupts_active_anytime_transition_states() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 0.0)),
-		("start.animation", test_animation("start", 1.0)),
-		("stop.animation", test_animation("stop", 1.0)),
-		("walk.animation", test_animation("walk", 2.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -1313,27 +1275,24 @@ fn player_interrupts_active_anytime_transition_states() {
 		.to(idle)
 		.with(AnimationClip::once("stop.animation"))
 		.anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
+	let mut h = PlayerHarness::with_clips(
+		named_clips(&[("idle", 0.0), ("start", 1.0), ("stop", 1.0), ("walk", 2.0)]),
+		builder.build(idle).expect("graph should build"),
+		None,
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-	assert_eq!(player.state(), Some(start_walk.id()));
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	assert_eq!(player.state(), Some(stop_walk.id()));
-	ready(player.advance(&mut graph, MediaTime::from_seconds(1), idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	assert_eq!(player.state(), Some(idle.id()));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(0, walk.id());
+	assert_eq!(h.state(), Some(start_walk.id()));
+	h.advance_ms(0, idle.id());
+	assert_eq!(h.state(), Some(stop_walk.id()));
+	h.advance_ms(1000, idle.id());
+	h.advance_ms(0, idle.id());
+	assert_eq!(h.state(), Some(idle.id()));
 }
 
 #[test]
 fn must_complete_one_shots_hold_other_requests_until_they_end() {
-	let mut pool = pool_with(vec![
-		("idle.animation", test_animation("idle", 0.0)),
-		("start.animation", test_animation("start", 1.0)),
-		("walk.animation", test_animation("walk", 2.0)),
-		("dead.animation", test_animation("dead", 3.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
@@ -1344,39 +1303,42 @@ fn must_complete_one_shots_hold_other_requests_until_they_end() {
 		.when(MediaTime::ZERO);
 	walk.to(idle).anytime(MediaTime::ZERO);
 	builder.any_state_to(dead, MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
+	let mut h = PlayerHarness::with_clips(
+		named_clips(&[("idle", 0.0), ("start", 1.0), ("walk", 2.0), ("dead", 3.0)]),
+		builder.build(idle).expect("graph should build"),
+		None,
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-	assert_eq!(player.state(), Some(start.id()));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(0, walk.id());
+	assert_eq!(h.state(), Some(start.id()));
 
 	// The walk's anytime route back to the idle would cut an interruptible start short; this one plays on.
-	ready(player.advance(&mut graph, MediaTime::from_millis(100), idle.id(), &mut pool));
+	h.advance_ms(100, idle.id());
 	assert_eq!(
-		player.state(),
+		h.state(),
 		Some(start.id()),
 		"the one-shot must play through another request"
 	);
 
 	// Once it ends, the request that held resolves from the walk it completed into.
-	ready(player.advance(&mut graph, MediaTime::from_seconds(1), idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
+	h.advance_ms(1000, idle.id());
+	h.advance_ms(0, idle.id());
 	assert_eq!(
-		player.state(),
+		h.state(),
 		Some(idle.id()),
 		"the held request resolves after the one-shot"
 	);
 
 	// An any-state route still cuts a must-complete one-shot short.
-	ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-	assert_eq!(player.state(), Some(start.id()));
-	ready(player.advance(&mut graph, MediaTime::from_millis(100), dead.id(), &mut pool));
-	assert_eq!(player.state(), Some(dead.id()), "an any-state route cuts the one-shot short");
+	h.advance_ms(0, walk.id());
+	assert_eq!(h.state(), Some(start.id()));
+	h.advance_ms(100, dead.id());
+	assert_eq!(h.state(), Some(dead.id()), "an any-state route cuts the one-shot short");
 }
 
-/// Builds a player on an idle clip over a Hips -> Spine -> Head hierarchy (with non-zero bone translations).
-fn layered_player(graph: &AnimationGraph) -> (AnimationGraphPlayer, AnimationPool) {
+/// Builds a harness on an idle clip over a Hips -> Spine -> Head hierarchy (with non-zero bone translations).
+fn layered_harness(graph: AnimationGraph) -> PlayerHarness {
 	let skeleton = Skeleton {
 		nodes: vec![
 			test_node(Some("Hips"), None, LocalTransform::identity()),
@@ -1399,19 +1361,10 @@ fn layered_player(graph: &AnimationGraph) -> (AnimationGraphPlayer, AnimationPoo
 		],
 		root_bone: None,
 	};
-	let idle = Animation {
-		name: Some("idle".into()),
-		skeleton: Reference::in_memory("layered.skeleton", skeleton),
-		duration: 1.0,
-		frame_rate: None,
-		tracks: Vec::new(),
-		root_displacement: None,
-		events: Vec::new(),
-	};
+	let idle = clip_resource("idle", "layered.skeleton", skeleton, Vec::new(), &[], None);
 	let mut pool = AnimationPool::detached(idle.estimated_resident_bytes());
 	pool.admit("idle.animation".into(), PackedAnimationData::from_resource(idle));
-	let player = pool.create_player(graph, None);
-	(player, pool)
+	PlayerHarness::new(graph, pool, None)
 }
 
 /// Returns the yaw about +Y and the pitch the node's global transform looks along.
@@ -1430,32 +1383,32 @@ fn additive_object_space_layer_distributes_rotation_by_mask_weights() {
 		.additive()
 		.in_object_space()
 		.id();
-	let mut graph = builder.build(idle).expect("graph should build");
-	let (mut player, mut pool) = layered_player(&graph);
-	let frame = MediaTime::from_millis(100);
+	let mut h = layered_harness(builder.build(idle).expect("graph should build"));
 
 	// Without a layer update, the pose follows the clip.
-	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	let pose = h.advance_ms(100, idle.id());
 	math::assert_float_eq!(node_angles(&pose, 2).0, 0.0);
 
 	// Spine takes 40% and Head takes 60% of the object-space yaw, composing to the full turn at Head.
-	player.set_layer(aim.rotation(yaw(0.5))).expect("layer update should succeed");
-	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	h.player
+		.set_layer(aim.rotation(yaw(0.5)))
+		.expect("layer update should succeed");
+	let pose = h.advance_ms(100, idle.id());
 	math::assert_float_eq!(node_angles(&pose, 0).0, 0.0);
 	math::assert_float_eq!(node_angles(&pose, 1).0, 0.2);
 	math::assert_float_eq!(node_angles(&pose, 2).0, 0.5);
 
 	// Layer weight scales the contribution uniformly.
-	player
+	h.player
 		.set_layer(aim.rotation(yaw(0.5)).weight(0.5))
 		.expect("weighted layer update should succeed");
-	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	let pose = h.advance_ms(100, idle.id());
 	math::assert_float_eq!(node_angles(&pose, 1).0, 0.1);
 	math::assert_float_eq!(node_angles(&pose, 2).0, 0.25);
 
 	// Clearing the layer restores the underlying pose at once.
-	player.set_layer(aim.clear()).expect("clear should succeed");
-	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	h.player.set_layer(aim.clear()).expect("clear should succeed");
+	let pose = h.advance_ms(100, idle.id());
 	math::assert_float_eq!(node_angles(&pose, 1).0, 0.0);
 	math::assert_float_eq!(node_angles(&pose, 2).0, 0.0);
 }
@@ -1470,15 +1423,13 @@ fn override_layer_preserves_untouched_channels_and_supports_subtree_masks() {
 		.overriding()
 		.in_object_space()
 		.id();
-	let mut graph = builder.build(idle).expect("graph should build");
-	let (mut player, mut pool) = layered_player(&graph);
-	let frame = MediaTime::from_millis(100);
+	let mut h = layered_harness(builder.build(idle).expect("graph should build"));
 
 	// Rotation-only override must not clobber Spine's or Head's rest translations.
-	player
+	h.player
 		.set_layer(upper.rotation(yaw(0.8)))
 		.expect("layer update should succeed");
-	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	let pose = h.advance_ms(100, idle.id());
 	math::assert_float_eq!(node_angles(&pose, 0).0, 0.0);
 	math::assert_float_eq!(node_angles(&pose, 1).0, 0.8);
 	// Head already inherited Spine's 0.8 yaw in object space, so blending 0.5 toward 0.8 stays at 0.8.
@@ -1504,22 +1455,20 @@ fn additive_local_layer_stacks_in_authored_order() {
 		.additive()
 		.in_local_space()
 		.id();
-	let mut graph = builder.build(idle).expect("graph should build");
-	let (mut player, mut pool) = layered_player(&graph);
-	let frame = MediaTime::from_millis(100);
+	let mut h = layered_harness(builder.build(idle).expect("graph should build"));
 
-	player.set_layer(first.rotation(yaw(0.3))).unwrap();
-	player
+	h.player.set_layer(first.rotation(yaw(0.3))).unwrap();
+	h.player
 		.set_layer(second.rotation(yaw(0.2)).with_translation(math::Vector::new(0.0, 0.25, 0.0)))
 		.unwrap();
-	let pose = ready(player.advance(&mut graph, frame, idle.id(), &mut pool));
+	let pose = h.advance_ms(100, idle.id());
 	math::assert_float_eq!(node_angles(&pose, 2).0, 0.5);
 	math::assert_float_eq!(pose.global_pose[2].columns()[3][1], 1.75);
 }
 
 /// Builds a graph whose idle turns in place by `TURN` into a twin idle, through a one-shot whose hips turn by as
 /// much. `interruptible` picks how the one-shot route is added.
-fn turning_player(interruptible: bool) -> (AnimationGraph, [AnimationStateId; 3], AnimationGraphPlayer, AnimationPool) {
+fn turning_player(interruptible: bool) -> (PlayerHarness, [AnimationStateId; 3]) {
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let turned = builder.state("turned").with(AnimationClip::looping("idle.animation"));
@@ -1530,8 +1479,7 @@ fn turning_player(interruptible: bool) -> (AnimationGraph, [AnimationStateId; 3]
 	} else {
 		route.when(MediaTime::ZERO)
 	};
-	let graph = builder.build(idle).expect("graph should build");
-	let (player, mut pool) = layered_player(&graph);
+	let mut h = layered_harness(builder.build(idle).expect("graph should build"));
 	let skeleton = Skeleton {
 		nodes: vec![
 			test_node(Some("Hips"), None, LocalTransform::identity()),
@@ -1540,12 +1488,11 @@ fn turning_player(interruptible: bool) -> (AnimationGraph, [AnimationStateId; 3]
 		],
 		root_bone: None,
 	};
-	let turn_clip = Animation {
-		name: Some("turn".into()),
-		skeleton: Reference::in_memory("layered.skeleton", skeleton),
-		duration: 1.0,
-		frame_rate: None,
-		tracks: vec![NodeTrack {
+	let turn_clip = clip_resource(
+		"turn",
+		"layered.skeleton",
+		skeleton,
+		vec![NodeTrack {
 			node: 0,
 			translation: None,
 			rotation: Some(RotationCurve::Linear {
@@ -1554,11 +1501,12 @@ fn turning_player(interruptible: bool) -> (AnimationGraph, [AnimationStateId; 3]
 			}),
 			scale: None,
 		}],
-		root_displacement: None,
-		events: Vec::new(),
-	};
-	pool.admit("turn.animation".into(), PackedAnimationData::from_resource(turn_clip));
-	(graph, [idle.id(), turned.id(), turn.id()], player, pool)
+		&[],
+		None,
+	);
+	h.pool
+		.admit("turn.animation".into(), PackedAnimationData::from_resource(turn_clip));
+	(h, [idle.id(), turned.id(), turn.id()])
 }
 
 /// The turn the one-shot of [`turning_player`] makes, in radians about +Y.
@@ -1579,13 +1527,12 @@ fn yaw_of(rotation: math::Orientation) -> f32 {
 
 #[test]
 fn completed_turns_hand_their_turn_to_root_motion() {
-	let (mut graph, [_, turned, turn], mut player, mut pool) = turning_player(false);
-	let frame = MediaTime::from_millis(100);
+	let (mut h, [_, turned, turn]) = turning_player(false);
 	let mut entity = 0.0;
 	let mut hips = 0.0;
 	let mut handed_over = false;
 	for step in 0..16 {
-		let pose = ready(player.advance(&mut graph, frame, turned, &mut pool));
+		let pose = h.advance_ms(100, turned);
 		let rotation = yaw_of(pose.root_motion.rotation);
 		// Only the step that hands over turns the entity, by the whole turn.
 		if pose.state == Some(turned) && !handed_over {
@@ -1611,15 +1558,12 @@ fn completed_turns_hand_their_turn_to_root_motion() {
 
 #[test]
 fn one_shots_cut_short_hand_over_no_turn() {
-	let (mut graph, [idle, turned, turn], mut player, mut pool) = turning_player(true);
-	let frame = MediaTime::from_millis(100);
-	let pose = ready(player.advance(&mut graph, frame, turned, &mut pool));
-	assert_eq!(pose.state, Some(turn));
+	let (mut h, [idle, turned, turn]) = turning_player(true);
+	assert_eq!(h.advance_ms(100, turned).state, Some(turn));
 	for _ in 0..4 {
-		let pose = ready(player.advance(&mut graph, frame, idle, &mut pool));
-		math::assert_float_eq!(yaw_of(pose.root_motion.rotation), 0.0);
+		math::assert_float_eq!(yaw_of(h.advance_ms(100, idle).root_motion.rotation), 0.0);
 	}
-	assert_eq!(player.state(), Some(idle));
+	assert_eq!(h.state(), Some(idle));
 }
 
 #[test]
@@ -1637,10 +1581,9 @@ fn pose_layer_validation_and_resolution_errors() {
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	builder.layer("missing").mask(BoneMask::weighted([("Pelvis", 1.0)]));
-	let mut graph = builder.build(idle).expect("graph should build");
-	let (mut player, mut pool) = layered_player(&graph);
+	let mut h = layered_harness(builder.build(idle).expect("graph should build"));
 	assert!(matches!(
-		player.advance(&mut graph, MediaTime::from_millis(100), idle.id(), &mut pool),
+		h.try_advance(MediaTime::from_millis(100), idle.id()),
 		Err(AnimationGraphPlayerError::LayerNodeNotFound { name }) if name == "Pelvis"
 	));
 
@@ -1655,13 +1598,13 @@ fn pose_layer_validation_and_resolution_errors() {
 	let layer_b = builder_b.layer("b").id();
 	let _graph_b = builder_b.build(idle_b).expect("graph should build");
 
-	let (mut player, _pool) = layered_player(&graph_a);
+	let mut h = layered_harness(graph_a);
 	assert_eq!(
-		player.set_layer(layer_b.rotation(yaw(0.2))),
+		h.player.set_layer(layer_b.rotation(yaw(0.2))),
 		Err(AnimationGraphPlayerError::LayerFromDifferentGraph)
 	);
 	assert_eq!(
-		player.set_layer(layer_a.rotation(yaw(0.2)).weight(1.5)),
+		h.player.set_layer(layer_a.rotation(yaw(0.2)).weight(1.5)),
 		Err(AnimationGraphPlayerError::InvalidLayerWeight)
 	);
 }
@@ -1670,25 +1613,22 @@ fn pose_layer_validation_and_resolution_errors() {
 fn player_waits_until_the_initial_clip_supplies_its_canonical_skeleton() {
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
-	let mut graph = builder.build(idle).expect("graph should build");
 	let animation = test_animation("idle", 0.0);
-	let mut pool = AnimationPool::detached(animation.resident_bytes());
-	let mut player = pool.create_player(&graph, None);
+	let pool = AnimationPool::detached(animation.resident_bytes());
+	let mut h = PlayerHarness::new(builder.build(idle).expect("graph should build"), pool, None);
 
-	assert!(matches!(
-		player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool),
-		Ok(None)
-	));
+	assert!(matches!(h.try_advance(MediaTime::ZERO, idle.id()), Ok(None)));
 
-	pool.admit("idle.animation".into(), animation);
-	let pose = ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	assert!(pose.local_pose.len() == 1 && graph.bound().skeleton.nodes.len() == 1);
+	h.pool.admit("idle.animation".into(), animation);
+	let pose_len = h.advance_ms(0, idle.id()).local_pose.len();
+	assert!(pose_len == 1 && h.graph.bound().skeleton.nodes.len() == 1);
 }
 
 #[test]
 fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled_loop() {
 	let root_rotation =
-		math::Orientation::try_from_rotation_vector(Vector::<ParentSpace>::new(0.0, std::f32::consts::FRAC_PI_2, 0.0)).unwrap();
+		math::Orientation::try_from_rotation_vector(Vector::<ParentSpace>::new(0.0, std::f32::consts::FRAC_PI_2, 0.0))
+			.unwrap();
 	let root_rest = LocalTransform {
 		rotation: root_rotation,
 		scale: math::Scale::from_array([0.01; 3]),
@@ -1716,12 +1656,11 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 		],
 		root_bone: None,
 	};
-	let animation = Animation {
-		name: Some("walk".into()),
-		skeleton: Reference::in_memory("scaled.skeleton", source),
-		duration: 1.0,
-		frame_rate: None,
-		tracks: vec![NodeTrack {
+	let animation = clip_resource(
+		"walk",
+		"scaled.skeleton",
+		source,
+		vec![NodeTrack {
 			node: 1,
 			translation: Some(TranslationCurve::Linear {
 				times: vec![0.0, 1.0],
@@ -1736,18 +1675,10 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 			}),
 			scale: None,
 		}],
-		root_displacement: None,
-		events: Vec::new(),
-	};
-	let idle_animation = Animation {
-		name: Some("idle".into()),
-		skeleton: Reference::in_memory("canonical.skeleton", target),
-		duration: 1.0,
-		frame_rate: None,
-		tracks: Vec::new(),
-		root_displacement: None,
-		events: Vec::new(),
-	};
+		&[],
+		None,
+	);
+	let idle_animation = clip_resource("idle", "canonical.skeleton", target, Vec::new(), &[], None);
 	let byte_budget = idle_animation.estimated_resident_bytes() + animation.estimated_resident_bytes();
 	let mut pool = AnimationPool::detached(byte_budget);
 	pool.admit("idle.animation".into(), PackedAnimationData::from_resource(idle_animation));
@@ -1756,9 +1687,9 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
 	idle.to(walk).when(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(
-		&graph,
+	let mut h = PlayerHarness::new(
+		builder.build(idle).expect("graph should build"),
+		pool,
 		Some(RootMotionSettings {
 			node_name: "Hips",
 			translation: RootMotionTranslation::Z,
@@ -1766,11 +1697,9 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 		}),
 	);
 
-	let initial = ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	assert_eq!(initial.root_motion.translation, math::Vector::zero());
-	let switched = ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-	assert_eq!(switched.root_motion.translation, math::Vector::zero());
-	let first = ready(player.advance(&mut graph, MediaTime::from_millis(750), walk.id(), &mut pool));
+	assert_eq!(h.advance_ms(0, idle.id()).root_motion.translation, math::Vector::zero());
+	assert_eq!(h.advance_ms(0, walk.id()).root_motion.translation, math::Vector::zero());
+	let first = h.advance_ms(750, walk.id());
 	math::assert_float_eq!(first.root_motion.translation.x(), -0.75);
 	math::assert_float_eq!(first.root_motion.translation.y(), 0.0);
 	math::assert_float_eq!(first.root_motion.translation.z(), 0.0);
@@ -1778,7 +1707,7 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 	assert_eq!(first.local_pose[3].translation, math::Vector::new(15.0, 107.5, 0.0));
 	assert_ne!(first.local_pose[3].rotation, LocalTransform::identity().rotation);
 
-	let wrapped = ready(player.advance(&mut graph, MediaTime::from_millis(500), walk.id(), &mut pool));
+	let wrapped = h.advance_ms(500, walk.id());
 	math::assert_float_eq!(wrapped.root_motion.translation.x(), -0.5);
 	math::assert_float_eq!(wrapped.root_motion.translation.y(), 0.0);
 	math::assert_float_eq!(wrapped.root_motion.translation.z(), 0.0);
@@ -1790,18 +1719,15 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 /// Packs a one-second clip at [`TEST_FRAME_RATE`] that moves its root from the origin to `end` along
 /// x, with each of `events` at its time in seconds.
 fn clip_with_events(name: &str, end: f32, events: &[(&str, f32)]) -> PackedAnimationData {
-	PackedAnimationData::from_resource(Animation {
-		name: Some(name.into()),
-		skeleton: Reference::in_memory(
-			"test.skeleton",
-			Skeleton {
-				nodes: vec![test_node(Some("root"), None, LocalTransform::identity())],
-				root_bone: None,
-			},
-		),
-		duration: 1.0,
-		frame_rate: Some(TEST_FRAME_RATE),
-		tracks: vec![NodeTrack {
+	let skeleton = Skeleton {
+		nodes: vec![test_node(Some("root"), None, LocalTransform::identity())],
+		root_bone: None,
+	};
+	PackedAnimationData::from_resource(clip_resource(
+		name,
+		"test.skeleton",
+		skeleton,
+		vec![NodeTrack {
 			node: 0,
 			translation: Some(TranslationCurve::Linear {
 				times: vec![0.0, 1.0],
@@ -1810,50 +1736,48 @@ fn clip_with_events(name: &str, end: f32, events: &[(&str, f32)]) -> PackedAnima
 			rotation: None,
 			scale: None,
 		}],
-		root_displacement: None,
-		events: events
-			.iter()
-			.map(|&(name, time)| ClipEvent { name: name.into(), time })
-			.collect(),
-	})
+		events,
+		Some(TEST_FRAME_RATE),
+	))
 }
 
 #[test]
 fn event_routes_wait_for_the_next_occurrence_of_their_event() {
-	let mut pool = pool_with(vec![
-		(
-			"idle.animation",
-			clip_with_events("idle", 1.0, &[("foot.left", 0.3), ("foot.right", 0.7)]),
-		),
-		("walk.animation", test_animation("walk", 4.0)),
-	]);
 	let builder = AnimationGraph::builder();
 	let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 	let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
 	let run = builder.state("run").with(AnimationClip::looping("walk.animation"));
 	idle.to(walk).at_event("foot.right").anytime(MediaTime::ZERO);
 	idle.to(run).at_event("foot.none").anytime(MediaTime::ZERO);
-	let mut graph = builder.build(idle).expect("graph should build");
-	let mut player = pool.create_player(&graph, None);
-	let millis = |time: Option<MediaTime>| time.map(|time| (time.as_seconds_f32() * 1000.0).round() as i64);
+	let mut h = PlayerHarness::with_clips(
+		vec![
+			(
+				"idle.animation",
+				clip_with_events("idle", 1.0, &[("foot.left", 0.3), ("foot.right", 0.7)]),
+			),
+			("walk.animation", test_animation("walk", 4.0)),
+		],
+		builder.build(idle).expect("graph should build"),
+		None,
+	);
 
-	ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool));
-	ready(player.advance(&mut graph, MediaTime::from_millis(400), idle.id(), &mut pool));
-	assert_eq!(millis(player.time_until_route(&graph, walk.id())), Some(300));
+	h.advance_ms(0, idle.id());
+	h.advance_ms(400, idle.id());
+	assert_eq!(h.time_until_route_ms(walk.id()), Some(300));
 	assert_eq!(
-		player.time_until_route(&graph, run.id()),
+		h.time_until_route(run.id()),
 		None,
 		"a clip without the event never reaches it"
 	);
 
 	// Past the event, the loop's next cycle has it again.
-	ready(player.advance(&mut graph, MediaTime::from_millis(400), idle.id(), &mut pool));
-	assert_eq!(millis(player.time_until_route(&graph, walk.id())), Some(900));
-	ready(player.advance(&mut graph, MediaTime::from_millis(800), walk.id(), &mut pool));
-	assert_eq!(player.state(), Some(idle.id()), "the route must wait for the event");
-	assert_eq!(player.waiting_for(), Some(walk.id()));
-	ready(player.advance(&mut graph, MediaTime::from_millis(200), walk.id(), &mut pool));
-	assert_eq!(player.state(), Some(walk.id()));
+	h.advance_ms(400, idle.id());
+	assert_eq!(h.time_until_route_ms(walk.id()), Some(900));
+	h.advance_ms(800, walk.id());
+	assert_eq!(h.state(), Some(idle.id()), "the route must wait for the event");
+	assert_eq!(h.waiting_for(), Some(walk.id()));
+	h.advance_ms(200, walk.id());
+	assert_eq!(h.state(), Some(walk.id()));
 }
 
 #[test]
@@ -1943,26 +1867,28 @@ fn synced_one_shots_keep_as_much_of_their_lead_in_as_the_source_allows() {
 			"unsynced, at its start",
 		),
 	] {
-		let mut pool = pool_with(vec![
-			(
-				"walk.animation",
-				clip_with_events("walk", 1.0, &[("foot.left", 0.2), ("foot.right", 0.6)]),
-			),
-			("stop.animation", clip_with_events("stop", 1.0, &stop_events)),
-			("idle.animation", test_animation("idle", 0.0)),
-		]);
 		let builder = AnimationGraph::builder();
 		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
 		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
 		let stop = walk.to(idle).with(AnimationClip::once("stop.animation"));
 		let stop = if synced { stop.playing_synced() } else { stop }.anytime(MediaTime::ZERO);
-		let mut graph = builder.build(walk).expect("graph should build");
-		let mut player = pool.create_player(&graph, None);
+		let mut h = PlayerHarness::with_clips(
+			vec![
+				(
+					"walk.animation",
+					clip_with_events("walk", 1.0, &[("foot.left", 0.2), ("foot.right", 0.6)]),
+				),
+				("stop.animation", clip_with_events("stop", 1.0, &stop_events)),
+				("idle.animation", test_animation("idle", 0.0)),
+			],
+			builder.build(walk).expect("graph should build"),
+			None,
+		);
 
-		ready(player.advance(&mut graph, MediaTime::ZERO, walk.id(), &mut pool));
-		ready(player.advance(&mut graph, MediaTime::from_millis(400), walk.id(), &mut pool));
-		let entered = ready(player.advance(&mut graph, MediaTime::ZERO, idle.id(), &mut pool)).local_pose[0];
-		assert_eq!(player.state(), Some(stop.id()));
+		h.advance_ms(0, walk.id());
+		h.advance_ms(400, walk.id());
+		let entered = h.advance_ms(0, idle.id()).local_pose[0];
+		assert_eq!(h.state(), Some(stop.id()));
 		// The stop moves its root 1 over its second, so where it starts shows as its root's x.
 		assert!(
 			(entered.translation.x() - expected).abs() < 1.0e-3,

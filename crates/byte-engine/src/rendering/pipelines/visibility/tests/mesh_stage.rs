@@ -100,6 +100,34 @@ const FIXTURE_WORK: u32 = WORK_HEADER as u32 + FIXTURE_WORK_KEY;
 /// The material word of the fixture instance in mesh-stage tests, which the masked stages pass on unchanged.
 pub(super) const FIXTURE_MATERIAL_WORD: u32 = 0x8000_0005;
 
+/// Returns the mesh-stage push constant buffer for a draw of `view_count` views from `view_base` and `layer_base` over
+/// `viewport`.
+fn mesh_push_constant(
+	program: &ExecutableProgram,
+	view_base: u32,
+	layer_base: u32,
+	view_count: u32,
+	viewport: [f32; 2],
+) -> Buffer {
+	let mut push_constant = program.push_constant_buffer();
+	write_pod(
+		&mut push_constant,
+		&[
+			0_u32,
+			view_base,
+			layer_base,
+			view_count,
+			0,
+			0,
+			0,
+			0,
+			viewport[0].to_bits(),
+			viewport[1].to_bits(),
+		],
+	);
+	push_constant
+}
+
 /// Executes one production mesh main over one triangle meshlet placed by `model` and verifies its complete output
 /// contract, including that the triangle winds on screen as it does under an identity model. Returns the clip position
 /// of each vertex.
@@ -194,46 +222,22 @@ pub(super) fn assert_triangle_mesh_program(
 		.has_normals()
 		.then(|| program.array_buffer(VERTEX_NORMALS, vertex_count));
 	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 3);
+	write_pod_slice(&mut vertex_indices, &[0_u16, 1, 2]);
 	let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, 3);
-	for index in 0..3 {
-		if let Some(vertex_uvs) = &mut vertex_uvs {
-			vertex_uvs
-				.write(base_vertex as usize + index, Value::Vec2F16([besl::vm::f16::ZERO; 2]))
-				.expect("mesh UV");
-		}
-		vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
-		meshlet_triangles
-			.write(index, Value::U8(index as u8))
-			.expect("triangle index");
-	}
+	write_pod_slice(&mut meshlet_triangles, &[0_u8, 1, 2]);
 	let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + 1);
 	let mut meshlet = ShaderMeshletData::new(0, 0, [3, 1], [0.0; 4], LEVEL_MIN, LEVEL_EXTENT, 2.0, [0.0, 0.0, 1.0], 2.0);
 	if local_vertices {
 		meshlet = meshlet.with_local_vertices();
 	}
 	write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, meshlet);
-	let mut push_constant = program.push_constant_buffer();
-	push_constant.write("work_range", Value::U32(0)).expect("mesh work range");
 	views
 		.write(
 			Place::from((view.view_base + view.view_offset) as usize).member("view_projection"),
 			Value::Mat4F(view.view_projection),
 		)
 		.expect("selected mesh view");
-	for (member, value) in [
-		("view_base", view.view_base),
-		("layer_base", view.layer_base),
-		("view_count", view.view_offset + 1),
-		("occlusion_phase", 0),
-		("shared_lanes", 0),
-	] {
-		push_constant.write(member, Value::U32(value)).expect("mesh view batch");
-	}
-	for member in ["minimum_caster_extent", "view_texels", "viewport_width", "viewport_height"] {
-		push_constant
-			.write(member, Value::F32(0.0))
-			.expect("mesh float push constant");
-	}
+	let mut push_constant = mesh_push_constant(&program, view.view_base, view.layer_base, view.view_offset + 1, [0.0; 2]);
 	let drawn_record = match view.level_steps {
 		0 => FIXTURE_LEVEL_INDEX,
 		steps => coarser_level_record(steps as usize - 1),
@@ -459,15 +463,12 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 	let mut positions = program.array_buffer(VERTEX_POSITIONS, 6);
 	let mut vertex_uvs = program.array_buffer(VERTEX_UVS, 6);
 	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 6);
+	write_pod_slice(&mut vertex_indices, &[0_u16, 1, 2, 3, 4, 5]);
 	let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, total * 3);
 	for (index, [x, y]) in GROUP_CORNERS.into_iter().cycle().take(6).enumerate() {
 		positions
 			.write(index, Value::Vec3F([x + 0.25 * (index / 3) as f32, y, 0.5]))
 			.expect("mesh vertex");
-		vertex_uvs
-			.write(index, Value::Vec2F16([besl::vm::f16::ZERO; 2]))
-			.expect("mesh UV");
-		vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
 	}
 	for index in 0..total * 3 {
 		meshlet_triangles
@@ -489,16 +490,7 @@ pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOut
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX + meshlet, record);
 	}
-	let mut push_constant = program.push_constant_buffer();
-	for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
-		push_constant.write(member, Value::U32(0)).expect("mesh push constant");
-	}
-	push_constant.write("view_count", Value::U32(1)).expect("mesh view count");
-	for member in ["minimum_caster_extent", "view_texels", "viewport_width", "viewport_height"] {
-		push_constant
-			.write(member, Value::F32(0.0))
-			.expect("mesh float push constant");
-	}
+	let mut push_constant = mesh_push_constant(&program, 0, 0, 1, [0.0; 2]);
 	// The lanes that kept the two meshlets, as one group.
 	let payload = [0, 1].map(|lane| PayloadEntry {
 		entry: group_entry(lane, 0, lane == 1),
@@ -615,19 +607,12 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 		let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
 		write_fixture_level(&mut primitive_lods, [0.0, 0.0, 0.0, 10.0], 1, 0);
 		let mut positions = program.array_buffer(VERTEX_POSITIONS, vertices.len());
+		write_pod_slice(&mut positions, vertices);
 		let mut vertex_indices = program.array_buffer(VERTEX_INDICES, vertices.len());
-		for (index, position) in vertices.iter().enumerate() {
-			positions.write(index, Value::Vec3F(*position)).expect("vertex position");
-			vertex_indices.write(index, Value::U16(index as u16)).expect("vertex index");
-		}
+		let indices: Vec<u16> = (0..vertices.len() as u16).collect();
+		write_pod_slice(&mut vertex_indices, &indices);
 		let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, triangles.len() * 3);
-		for (tri_index, tri) in triangles.iter().enumerate() {
-			for (corner, &vertex) in tri.iter().enumerate() {
-				meshlet_triangles
-					.write(tri_index * 3 + corner, Value::U8(vertex))
-					.expect("meshlet triangle");
-			}
-		}
+		write_pod_slice(&mut meshlet_triangles, triangles);
 		let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + 1);
 		let record = ShaderMeshletData::new(
 			0,
@@ -641,21 +626,7 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 			2.0,
 		);
 		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, record);
-		let mut push_constant = program.push_constant_buffer();
-		for member in ["work_range", "view_base", "layer_base", "occlusion_phase", "shared_lanes"] {
-			push_constant.write(member, Value::U32(0)).expect("mesh push constant");
-		}
-		push_constant.write("view_count", Value::U32(1)).expect("mesh view count");
-		push_constant
-			.write("minimum_caster_extent", Value::F32(0.0))
-			.expect("min caster");
-		push_constant.write("view_texels", Value::F32(0.0)).expect("view texels");
-		push_constant
-			.write("viewport_width", Value::F32(viewport[0]))
-			.expect("viewport width");
-		push_constant
-			.write("viewport_height", Value::F32(viewport[1]))
-			.expect("viewport height");
+		let mut push_constant = mesh_push_constant(&program, 0, 0, 1, viewport);
 
 		let payload = [PayloadEntry {
 			entry: group_entry(0, 0, true),

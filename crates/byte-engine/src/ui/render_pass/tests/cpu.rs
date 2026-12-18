@@ -1,6 +1,7 @@
 //! CPU preparation contracts across changing content, clipping, and painter order.
 
 use super::super::*;
+use super::{blur_draw_element, blurs_list, draw_element, elements_list};
 use crate::ui::{
 	ConcreteLayer, ConcreteStyle, ContainerContext, Context, CurvePath, CurveSegment, ElementContext, Engine, Size, Transform,
 	UiPoint, flow,
@@ -95,13 +96,7 @@ fn primitives_preserve_painter_order_for_equal_keys() {
 			..Default::default()
 		},
 		paint: UiPaint::flat([color, 0.0, 0.0, 1.0]),
-		corner_radii: [0.0; 4],
-		corner_exponent: 2.0,
-		sector: None,
-		trapezoid: None,
-		fade: EdgeFeather::none(),
-		layer_kind: LayerKind::Fill,
-		stroke_widths: [0.0; 4],
+		..draw_element(0.0, 2.0)
 	};
 	let curve = |depth, order, color: f32| UiCurveDrawElement {
 		place: UiDrawPlace {
@@ -178,28 +173,15 @@ fn image_primitives_resolve_visible_sources_and_versions() {
 /// Repeated and alternating radii must match independent blur preparation at each scale.
 #[test]
 fn blur_kernels_match_independent_items_after_radius_and_scale_changes() {
-	let data = UiDrawList {
-		layout_size: [100.0, 100.0],
-		blurs: [8.0, 8.0, 16.0, 8.0, 4.0, 4.0]
+	let data = blurs_list(
+		[100.0, 100.0],
+		[8.0, 8.0, 16.0, 8.0, 4.0, 4.0]
 			.map(|radius| UiBlurDrawElement {
-				place: UiDrawPlace {
-					position: [10.0, 10.0],
-					size: [20.0, 20.0],
-					..Default::default()
-				},
-				color: [1.0; 4],
 				corner_radii: [4.0; 4],
-				corner_exponent: 2.0,
-				sector: None,
-				trapezoid: None,
-				fade: EdgeFeather::none(),
-				radius,
-				path: None,
-				shadow: None,
+				..blur_draw_element([10.0, 10.0], [20.0, 20.0], radius)
 			})
 			.into(),
-		..UiDrawList::default()
-	};
+	);
 	for viewport in [Extent::square(100), Extent::square(200)] {
 		let arena = bumpalo::Bump::new();
 		let blurs = |data: &UiDrawList| -> Vec<UiBlurDispatch> {
@@ -215,11 +197,7 @@ fn blur_kernels_match_independent_items_after_radius_and_scale_changes() {
 		let combined = blurs(&data);
 		assert_eq!(combined.len(), data.blurs.len());
 		for (blur, actual) in data.blurs.iter().zip(&combined) {
-			let single = UiDrawList {
-				layout_size: data.layout_size,
-				blurs: vec![blur.clone()],
-				..UiDrawList::default()
-			};
+			let single = blurs_list(data.layout_size, vec![blur.clone()]);
 			let expected = blurs(&single);
 			assert_eq!(actual.full_kernel, expected[0].full_kernel);
 			assert_eq!(actual.half_kernel, expected[0].half_kernel);
@@ -477,13 +455,8 @@ fn shadow_element(shadow: crate::ui::Shadow) -> UiDrawElement {
 			..Default::default()
 		},
 		paint: UiPaint::flat([0.0, 0.0, 0.0, 0.5]),
-		corner_radii: [4.0; 4],
-		corner_exponent: 2.0,
-		sector: None,
-		trapezoid: None,
-		fade: EdgeFeather::none(),
 		layer_kind: LayerKind::Shadow(shadow),
-		stroke_widths: [0.0; 4],
+		..draw_element(4.0, 2.0)
 	}
 }
 
@@ -492,15 +465,14 @@ fn shadow_element(shadow: crate::ui::Shadow) -> UiDrawElement {
 #[test]
 fn shadow_primitives_cover_their_blur_reach() {
 	let arena = bumpalo::Bump::new();
-	let data = UiDrawList {
-		layout_size: [100.0, 100.0],
-		elements: vec![
+	let data = elements_list(
+		[100.0, 100.0],
+		vec![
 			shadow_element(crate::ui::Shadow::new([2.0, 4.0], 3.0).spread(1.0)),
 			shadow_element(crate::ui::Shadow::new([0.0, 0.0], 2.0).spread(-6.0)),
 			shadow_element(crate::ui::Shadow::new([2.0, 4.0], 3.0).inset()),
 		],
-		..UiDrawList::default()
-	};
+	);
 	let output = primitives(&data, Extent::square(100), &arena);
 	let [_, outer, inset] = output.primitives[..] else {
 		panic!("expected the clear quad and two shadows, found {}", output.primitives.len());
@@ -525,16 +497,11 @@ fn shadow_primitives_cover_their_blur_reach() {
 #[test]
 fn shadows_redraw_only_where_damaged() {
 	let arena = bumpalo::Bump::new();
-	let element = UiDrawList {
-		layout_size: [100.0, 100.0],
-		elements: vec![shadow_element(crate::ui::Shadow::new([0.0, 8.0], 4.0))],
-		..UiDrawList::default()
-	};
-	let sector = UiDrawList {
-		layout_size: [100.0, 100.0],
-		blurs: vec![sector_shadow(3.0)],
-		..UiDrawList::default()
-	};
+	let element = elements_list(
+		[100.0, 100.0],
+		vec![shadow_element(crate::ui::Shadow::new([0.0, 8.0], 4.0))],
+	);
+	let sector = blurs_list([100.0, 100.0], vec![sector_shadow(3.0)]);
 	let drawn = |data: &UiDrawList, bounds| {
 		let damage = [UiPixelRegion::from_bounds(bounds, 0.0, Extent::square(100)).unwrap()];
 		let output = build_ui_primitives(
@@ -564,28 +531,18 @@ fn shadows_redraw_only_where_damaged() {
 
 fn sector_shadow(sigma: f32) -> UiBlurDrawElement {
 	UiBlurDrawElement {
-		place: UiDrawPlace {
-			position: [20.0, 20.0],
-			size: [20.0, 20.0],
-			..Default::default()
-		},
 		color: [0.0, 0.0, 0.0, 0.5],
-		corner_radii: [0.0; 4],
-		corner_exponent: 2.0,
-		fade: EdgeFeather::none(),
 		sector: Some(Sector {
 			start: 0.0,
 			sweep: std::f32::consts::PI,
 			inner: 0.5,
 			inset: 0.0,
 		}),
-		trapezoid: None,
-		radius: 0.0,
-		path: None,
 		shadow: Some(UiShapeShadow {
 			offset: [2.0, 5.0],
 			sigma,
 		}),
+		..blur_draw_element([20.0, 20.0], [20.0, 20.0], 0.0)
 	}
 }
 
@@ -593,11 +550,7 @@ fn sector_shadow(sigma: f32) -> UiBlurDrawElement {
 #[test]
 fn sector_shadow_blurs_a_moved_white_caster() {
 	let arena = bumpalo::Bump::new();
-	let data = UiDrawList {
-		layout_size: [100.0, 100.0],
-		blurs: vec![sector_shadow(3.0)],
-		..UiDrawList::default()
-	};
+	let data = blurs_list([100.0, 100.0], vec![sector_shadow(3.0)]);
 	let output = primitives(&data, Extent::square(100), &arena);
 	let (caster, composite) = (output.primitives[1], output.primitives[2]);
 	assert_eq!(caster.kind(), UI_KIND_SECTOR);

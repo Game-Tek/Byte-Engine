@@ -253,6 +253,72 @@ impl Rays {
 	}
 }
 
+/// Builds the descriptor set layout shared by ray-tracing batches: TLAS at slot 0, origins at slot 1, results at
+/// slot 2.
+fn ray_batch_layout(name: &str) -> ghi::DescriptorSetLayout {
+	ghi::DescriptorSetLayout::new(
+		name,
+		[
+			ghi::ShaderResourceDescriptor::single(
+				ghi::ResourceSlot::new(0),
+				ghi::ResourceKind::AccelerationStructure,
+				ghi::AccessPolicies::READ,
+			),
+			ghi::ShaderResourceDescriptor::single(
+				ghi::ResourceSlot::new(1),
+				ghi::ResourceKind::StorageBuffer,
+				ghi::AccessPolicies::READ,
+			),
+			ghi::ShaderResourceDescriptor::single(
+				ghi::ResourceSlot::new(2),
+				ghi::ResourceKind::StorageBuffer,
+				ghi::AccessPolicies::WRITE,
+			),
+		],
+	)
+}
+
+/// Allocates padded ray origin and result buffers and binds them alongside `structure` in a new descriptor set.
+fn ray_batch<T: Pod>(
+	device: &mut impl ghi::context::Context,
+	layout: &ghi::DescriptorSetLayout,
+	structure: TopLevelAccelerationStructureHandle,
+	origins: &[[f32; 3]],
+) -> (DescriptorSetHandle, BufferHandle<[T]>) {
+	let origin_buffer = device.build_buffer::<[[f32; 4]]>(
+		ghi::resources::buffer::Builder::new(Uses::Storage)
+			.length(origins.len())
+			.host_access(HostAccess::Write),
+	);
+	for (padded, origin) in buffer_contents(device, origin_buffer).iter_mut().zip(origins) {
+		*padded = [origin[0], origin[1], origin[2], 0.0];
+	}
+	let results = device.build_buffer::<[T]>(
+		ghi::resources::buffer::Builder::new(Uses::Storage)
+			.length(origins.len())
+			.host_access(HostAccess::Read),
+	);
+	let set = device.create_descriptor_set(None, layout);
+	device.write(&[
+		ghi::DescriptorWrite::acceleration_structure(set, ghi::ResourceSlot::new(0), structure),
+		ghi::DescriptorWrite::buffer(set, ghi::ResourceSlot::new(1), origin_buffer.into()),
+		ghi::DescriptorWrite::buffer(set, ghi::ResourceSlot::new(2), results.into()),
+	]);
+	(set, results)
+}
+
+/// Records bottom-level and optional top-level acceleration structure builds into `recording`.
+fn build_acceleration_structures(
+	recording: &mut impl CommandBufferRecording,
+	bottom_levels: &[BottomLevelAccelerationStructureHandle],
+	top_level: Option<(TopLevelAccelerationStructureHandle, &[rt::Instance])>,
+) {
+	recording.build_bottom_level_acceleration_structures(bottom_levels);
+	if let Some((structure, instances)) = top_level {
+		recording.build_top_level_acceleration_structure(structure, instances);
+	}
+}
+
 /// The `Tracer` struct records the frames of a ray tracing scenario: their acceleration structure builds and the
 /// probe rays that trace the structures.
 struct Tracer {
@@ -263,26 +329,7 @@ struct Tracer {
 
 impl Tracer {
 	fn new(device: &mut impl ghi::context::Context, queue_handle: QueueHandle) -> Self {
-		let layout = ghi::DescriptorSetLayout::new(
-			"Ray Probe",
-			[
-				ghi::ShaderResourceDescriptor::single(
-					ghi::ResourceSlot::new(0),
-					ghi::ResourceKind::AccelerationStructure,
-					ghi::AccessPolicies::READ,
-				),
-				ghi::ShaderResourceDescriptor::single(
-					ghi::ResourceSlot::new(1),
-					ghi::ResourceKind::StorageBuffer,
-					ghi::AccessPolicies::READ,
-				),
-				ghi::ShaderResourceDescriptor::single(
-					ghi::ResourceSlot::new(2),
-					ghi::ResourceKind::StorageBuffer,
-					ghi::AccessPolicies::WRITE,
-				),
-			],
-		);
+		let layout = ray_batch_layout("Ray Probe");
 		let shader = native_shader(
 			device,
 			"Ray Probe",
@@ -309,27 +356,7 @@ impl Tracer {
 		structure: TopLevelAccelerationStructureHandle,
 		origins: &[[f32; 3]],
 	) -> Rays {
-		let origin_buffer = device.build_buffer::<[[f32; 4]]>(
-			ghi::resources::buffer::Builder::new(Uses::Storage)
-				.name("Ray Probe Origins")
-				.length(origins.len())
-				.host_access(HostAccess::Write),
-		);
-		for (padded, origin) in buffer_contents(device, origin_buffer).iter_mut().zip(origins) {
-			*padded = [origin[0], origin[1], origin[2], 0.0];
-		}
-		let hits = device.build_buffer::<[ProbeWords]>(
-			ghi::resources::buffer::Builder::new(Uses::Storage)
-				.name("Ray Probe Hits")
-				.length(origins.len())
-				.host_access(HostAccess::Read),
-		);
-		let set = device.create_descriptor_set(None, &self.layout);
-		device.write(&[
-			ghi::DescriptorWrite::acceleration_structure(set, ghi::ResourceSlot::new(0), structure),
-			ghi::DescriptorWrite::buffer(set, ghi::ResourceSlot::new(1), origin_buffer.into()),
-			ghi::DescriptorWrite::buffer(set, ghi::ResourceSlot::new(2), hits.into()),
-		]);
+		let (set, hits) = ray_batch(device, &self.layout, structure, origins);
 		Rays {
 			set,
 			hits,
@@ -348,10 +375,7 @@ impl Tracer {
 		batches: &[&Rays],
 	) {
 		record_frame!(device, self.frames, index, |recording| {
-			recording.build_bottom_level_acceleration_structures(bottom_levels);
-			if let Some((structure, instances)) = top_level {
-				recording.build_top_level_acceleration_structure(structure, instances);
-			}
+			build_acceleration_structures(recording, bottom_levels, top_level);
 			for rays in batches {
 				recording
 					.bind_compute_pipeline(self.pipeline)
@@ -1160,26 +1184,7 @@ impl ShadedRays {
 
 impl Shading {
 	fn new(device: &mut impl ghi::context::Context, queue_handle: QueueHandle) -> Self {
-		let rays_layout = ghi::DescriptorSetLayout::new(
-			"Shaded Rays",
-			[
-				ghi::ShaderResourceDescriptor::single(
-					ghi::ResourceSlot::new(0),
-					ghi::ResourceKind::AccelerationStructure,
-					ghi::AccessPolicies::READ,
-				),
-				ghi::ShaderResourceDescriptor::single(
-					ghi::ResourceSlot::new(1),
-					ghi::ResourceKind::StorageBuffer,
-					ghi::AccessPolicies::READ,
-				),
-				ghi::ShaderResourceDescriptor::single(
-					ghi::ResourceSlot::new(2),
-					ghi::ResourceKind::StorageBuffer,
-					ghi::AccessPolicies::WRITE,
-				),
-			],
-		);
+		let rays_layout = ray_batch_layout("Shaded Rays");
 		// Each set numbers its bindings from 0, so the materials' one buffer takes slot 0 of its own set.
 		let materials_layout = ghi::DescriptorSetLayout::new(
 			"Materials",
@@ -1254,33 +1259,19 @@ impl Shading {
 		origins: &[[f32; 3]],
 		material_values: &[u32],
 	) -> ShadedRays {
-		let origin_buffer = device.build_buffer::<[[f32; 4]]>(
-			ghi::resources::buffer::Builder::new(Uses::Storage)
-				.length(origins.len())
-				.host_access(HostAccess::Write),
-		);
-		for (padded, origin) in buffer_contents(device, origin_buffer).iter_mut().zip(origins) {
-			*padded = [origin[0], origin[1], origin[2], 0.0];
-		}
+		let (rays_set, payloads) = ray_batch(device, &self.rays_layout, structure, origins);
 		let material_buffer = device.build_buffer::<[u32]>(
 			ghi::resources::buffer::Builder::new(Uses::Storage)
 				.length(material_values.len())
 				.host_access(HostAccess::Write),
 		);
 		buffer_contents(device, material_buffer).copy_from_slice(material_values);
-		let payloads = device.build_buffer::<[Payload]>(
-			ghi::resources::buffer::Builder::new(Uses::Storage)
-				.length(origins.len())
-				.host_access(HostAccess::Read),
-		);
-		let rays_set = device.create_descriptor_set(None, &self.rays_layout);
 		let materials_set = device.create_descriptor_set(None, &self.materials_layout);
-		device.write(&[
-			ghi::DescriptorWrite::acceleration_structure(rays_set, ghi::ResourceSlot::new(0), structure),
-			ghi::DescriptorWrite::buffer(rays_set, ghi::ResourceSlot::new(1), origin_buffer.into()),
-			ghi::DescriptorWrite::buffer(rays_set, ghi::ResourceSlot::new(2), payloads.into()),
-			ghi::DescriptorWrite::buffer(materials_set, ghi::ResourceSlot::new(0), material_buffer.into()),
-		]);
+		device.write(&[ghi::DescriptorWrite::buffer(
+			materials_set,
+			ghi::ResourceSlot::new(0),
+			material_buffer.into(),
+		)]);
 		ShadedRays {
 			sets: [rays_set, materials_set],
 			payloads,
@@ -1301,8 +1292,7 @@ impl Shading {
 	) {
 		let (pipeline, table) = shading;
 		record_frame!(device, self.frames, index, |recording| {
-			recording.build_bottom_level_acceleration_structures(bottom_levels);
-			recording.build_top_level_acceleration_structure(top_level.0, top_level.1);
+			build_acceleration_structures(recording, bottom_levels, Some(top_level));
 			for rays in batches {
 				recording
 					.bind_ray_tracing_pipeline(pipeline)

@@ -60,13 +60,8 @@ pub(super) fn baked_asset(source: &str, features: super::super::VisibilityFeatur
 	compile(&program)
 }
 
-/// Runs `program`, the contact-shadow trace, as [`run_contact_shadows_toward`] describes.
-pub(super) fn run_contact_shadow_program(
-	program: &ExecutableProgram,
-	wall: bool,
-	directions_to_light: &[[f32; 3]],
-	pixel: [u32; 2],
-) -> [f32; 4] {
+/// Writes `contact_shadow_parameters` for `directions_to_light` over the [`CONTACT_SHADOW_EXTENT`] fixture image.
+fn contact_shadow_parameters(program: &ExecutableProgram, directions_to_light: &[[f32; 3]]) -> Buffer {
 	let extent = CONTACT_SHADOW_EXTENT;
 	let mut parameters = program.buffer("contact_shadow_parameters");
 	for (slot, [x, y, z]) in directions_to_light.iter().copied().enumerate() {
@@ -78,10 +73,8 @@ pub(super) fn run_contact_shadow_program(
 			)
 			.expect("contact shadow parameters");
 	}
-	parameters
-		.write("max_distance", Value::F32(CONTACT_SHADOW_TEST_DISTANCE))
-		.expect("contact shadow parameters");
 	for (member, value) in [
+		("max_distance", Value::F32(CONTACT_SHADOW_TEST_DISTANCE)),
 		("sun_count", Value::U32(directions_to_light.len() as u32)),
 		("later_suns", Value::U32(u32::from(directions_to_light.len() > 1))),
 		("pixel_to_ray", Value::Vec4F(fixture_pixel_to_ray(extent, extent))),
@@ -90,6 +83,18 @@ pub(super) fn run_contact_shadow_program(
 	] {
 		parameters.write(member, value).expect("contact shadow parameters");
 	}
+	parameters
+}
+
+/// Runs `program`, the contact-shadow trace, as [`run_contact_shadows_toward`] describes.
+pub(super) fn run_contact_shadow_program(
+	program: &ExecutableProgram,
+	wall: bool,
+	directions_to_light: &[[f32; 3]],
+	pixel: [u32; 2],
+) -> [f32; 4] {
+	let extent = CONTACT_SHADOW_EXTENT;
+	let mut parameters = contact_shadow_parameters(program, directions_to_light);
 	let device_depth = contact_shadow_linear_depth(wall)
 		.iter()
 		.map(|texel| [gtao_fixture_device_depth(texel[0]), 0.0, 0.0, 1.0])
@@ -142,26 +147,12 @@ pub(super) fn sun_cascade_view() -> crate::rendering::View {
 /// Returns the directional shadow depth pyramid of `cells` per first-level cell, `width` cells wide, with a mip per level
 /// through the last, each cell reduced by `reduce` from the 2x2 cells under it, as the level pass builds them.
 pub(super) fn shadow_depth_pyramid(width: u32, cells: &[[f32; 4]], reduce: fn(f32, f32) -> f32) -> Texture {
-	let mut pyramid = Texture::from_texels(width, cells.len() as u32 / width, cells);
-	let (mut level, mut level_width) = (cells.to_vec(), width);
-	for _ in DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL..DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL {
-		let (next_width, next_height) = (level_width / 2, level.len() as u32 / level_width / 2);
-		let at = |x: u32, y: u32| level[(y * level_width + x) as usize][0];
-		let next = (0..next_width * next_height)
-			.map(|index| {
-				let (x, y) = (index % next_width * 2, index / next_width * 2);
-				[
-					reduce(reduce(at(x, y), at(x + 1, y)), reduce(at(x, y + 1), at(x + 1, y + 1))),
-					0.0,
-					0.0,
-					1.0,
-				]
-			})
-			.collect::<Vec<_>>();
-		pyramid.add_mip(Texture::from_texels(next_width, next_height, &next));
-		(level, level_width) = (next, next_width);
-	}
-	pyramid
+	scalar_mip_pyramid(
+		width,
+		cells,
+		DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL - DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL + 1,
+		reduce,
+	)
 }
 
 /// Returns the cascades' shadow map, then the first level of its max-depth pyramid for the blocker search's gathers,
@@ -530,21 +521,7 @@ pub(super) fn sun_visibility_smooths_contact_dither_without_crossing_depth_edges
 	// Umbra early-out: when sun_visibility_input is 0 at a lit floor pixel, contact-shadows outputs 0 directly.
 	let program = asset!("contact-shadows.besl");
 	let open_floor_row = floor_row_at(3.0, CONTACT_SHADOW_WALL_Z - 0.3);
-	let mut parameters = program.buffer("contact_shadow_parameters");
-	let len = 2.0f32.sqrt();
-	parameters
-		.write(Place::from("suns").at(0), Value::Vec4F([0.0, 1.0 / len, 1.0 / len, 0.0]))
-		.expect("contact shadow parameters");
-	for (member, value) in [
-		("max_distance", Value::F32(CONTACT_SHADOW_TEST_DISTANCE)),
-		("sun_count", Value::U32(1)),
-		("later_suns", Value::U32(0)),
-		("pixel_to_ray", Value::Vec4F(fixture_pixel_to_ray(extent, extent))),
-		("depth_unproject_numerator", Value::F32(GTAO_DEPTH_NUMERATOR)),
-		("depth_unproject_denominator_offset", Value::F32(GTAO_DEPTH_OFFSET)),
-	] {
-		parameters.write(member, value).expect("contact shadow parameters");
-	}
+	let mut parameters = contact_shadow_parameters(&program, &[[0.0, 1.0, 1.0]]);
 	let device_depth: Vec<[f32; 4]> = contact_shadow_linear_depth(false)
 		.iter()
 		.map(|texel| [gtao_fixture_device_depth(texel[0]), 0.0, 0.0, 1.0])

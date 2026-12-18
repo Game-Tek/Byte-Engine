@@ -767,18 +767,18 @@ fn transform_direction(rows: &[[f32; 4]; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
 /// Its layout matches `LightmapBakeParameters` in `lightmaps/layouts/lightmap_bake.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct LightmapBakeParameters {
-	texel_count: u32,
-	sample_offset: u32,
-	samples_per_batch: u32,
-	samples: u32,
-	bounces: u32,
-	environment_intensity: f32,
-	extent: u32,
-	pass: u32,
-	learning_samples: u32,
-	group_count: u32,
-	launch_offset: u32,
+pub(super) struct LightmapBakeParameters {
+	pub(super) texel_count: u32,
+	pub(super) sample_offset: u32,
+	pub(super) samples_per_batch: u32,
+	pub(super) samples: u32,
+	pub(super) bounces: u32,
+	pub(super) environment_intensity: f32,
+	pub(super) extent: u32,
+	pub(super) pass: u32,
+	pub(super) learning_samples: u32,
+	pub(super) group_count: u32,
+	pub(super) launch_offset: u32,
 }
 
 /// The `Bake` struct holds the GPU state of one lightmap bake: the scene's sets, its acceleration structures, and the

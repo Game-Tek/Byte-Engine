@@ -47,9 +47,7 @@ mod tests {
 
 	/// Links a standalone BESL source and lowers its `main` to minified MSL.
 	fn lower_fixture(source: &str, settings: &ShaderGenerationSettings) -> String {
-		let builtins = besl::Builtins::new();
-		let mut program =
-			besl::compile_to_besl(source, besl::Program::new(&builtins)).expect("Expected fixture source to link");
+		let mut program = super::super::link_fixture(source);
 		generate(settings, &mut program)
 	}
 
@@ -105,20 +103,7 @@ mod tests {
 			),
 			(
 				"prefix-operators-and-if-values",
-				r#"
-				Body: struct { velocity: vec3f, color: vec4f, bits: u32, weight: f16 }
-				Frame: struct { projection: mat4f }
-				bodies: descriptor<{ type: Body[], binding: 0, access: read_write }>;
-				frame: descriptor<{ type: Frame, binding: 1, access: read }>;
-				main: fn (input: StageInput) -> void {
-					let item: u32 = input.thread_id.x;
-					let flag: bool = bodies[item].bits > 3;
-					bodies[item].bits = ~bodies[item].bits ^ (when flag { true => { 1 } false => { 2 } });
-					bodies[item].velocity = - -bodies[item].velocity - -bodies[item].velocity;
-					bodies[item].weight = when !flag { true => { bodies[item].weight } false => { 1.0 } };
-					bodies[item].color = frame.projection * -bodies[item].color + frame.projection * (when flag { true => { bodies[item].color } false => { bodies[item].color } });
-				}
-				"#,
+				PREFIX_OPERATORS_AND_IF_VALUES,
 				&[
 					"((~set0.bodies[item].bits)^(flag?1:2))",
 					// A nested negation keeps its parentheses, so `- -x` never prints as the decrement `--x`.
@@ -219,19 +204,7 @@ mod tests {
 			(
 				// A texture parameter arrives with its sampler, through a binding and through another parameter.
 				"texture-parameter-sampler",
-				r#"
-				array_depth_texture: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
-				quad_maximum: fn (depth_map: ArrayTexture2D, uv: vec2f, layer: u32) -> f32 {
-					let quad: vec4f = gather(depth_map, uv, layer);
-					return max(max(quad.x, quad.y), max(quad.z, quad.w));
-				}
-				first_layer_maximum: fn (depth_map: ArrayTexture2D, uv: vec2f) -> f32 {
-					return quad_maximum(depth_map, uv, 0);
-				}
-				main: fn () -> void {
-					first_layer_maximum(array_depth_texture, vec2f(0.5, 0.5));
-				}
-				"#,
+				TEXTURE_PARAMETER_SAMPLER,
 				&[
 					"float quad_maximum(texture2d_array<float> depth_map,sampler depth_map_sampler,float2 uv,uint layer)",
 					"quad_maximum(depth_map,depth_map_sampler,uv,0)",
@@ -267,15 +240,7 @@ mod tests {
 				// A fixed sampler is a constexpr sampler that takes no argument ID, so the next binding takes the ID after
 				// the texture.
 				"fixed-samplers",
-				r#"
-				nearest_texel: sampler<{ filter: nearest, mip_filter: nearest, address: repeat }>;
-				tiles: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: nearest_texel }>;
-				albedo: descriptor<{ type: Texture2D, binding: 1, access: read }>;
-				result: descriptor<{ type: f32[], binding: 2, access: write }>;
-				main: fn () -> void {
-					result[0] = texture_lod(tiles, vec2f(0.5, 0.5), 1.0).x + texture_lod(albedo, vec2f(0.5, 0.5), 0.0).x;
-				}
-				"#,
+				FIXED_SAMPLERS,
 				&[
 					"constexpr sampler _besl_tiles_sampler(coord::normalized, filter::nearest, mip_filter::nearest, address::repeat);",
 					"texture2d<float> tiles [[id(0)]];texture2d<float> albedo [[id(1)]];sampler albedo_sampler [[id(2)]];",
@@ -881,8 +846,8 @@ mod tests {
 	/// Verifies a compute shader that branches on `bool` and `u32` specializations compiles with the Metal toolchain.
 	#[compio::test]
 	async fn specialization_branch_compiles_natively() {
-		let builtins = besl::Builtins::new();
-		let mut root = besl::Program::new(&builtins);
+		let builtins = super::super::test_builtins();
+		let mut root = besl::Program::new(builtins);
 		for (name, r#type, id) in [("transparent", "bool", 0), ("fallback", "u32", 1)] {
 			let r#type = root.get_child(root.root(), r#type).unwrap();
 			let name = root.intern(name);
@@ -982,11 +947,11 @@ mod tests {
 
 	#[compio::test]
 	async fn each_used_layout_becomes_one_argument_buffer() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		// The shader takes a shared set, and a set it never reaches; a layer it doesn't take forms no set.
 		let mut program = besl::compile_to_besl(
 			"Scene: layer { views: descriptor<{ type: f32[], binding: 0, access: read }>; shadow_map: descriptor<{ type: Texture2D, binding: 1, access: read }>; meshes: descriptor<{ type: f32[], binding: 2, access: read }>; } History: layer { history: descriptor<{ type: Texture2D, binding: 0, access: read }>; } result: descriptor<{ type: f32[], binding: 0, access: write }>; scale: fn (scene: Scene) -> f32 { return scene.meshes[0]; } main: fn (scene: Scene, history: History) -> void { result[0] = scale(scene); }",
-			besl::Program::new(&builtins),
+			besl::Program::new(builtins),
 		)
 		.expect("Expected the layered fixture to link");
 		let shader = Generator::new(&mut program)
@@ -1018,10 +983,10 @@ mod tests {
 
 	#[test]
 	fn a_descriptor_set_keeps_the_bindings_its_shader_does_not_reach() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let mut program = besl::compile_to_besl(
 			"Payload: struct { value: f32, } Unused: struct { payload: Payload, } unused: descriptor<{ type: Unused, binding: 0, access: read, memory: constant }>; Used: struct { value: u32, } used: descriptor<{ type: Used, binding: 1, access: write, memory: device }>; main: fn () -> void { used.value = 7; }",
-			besl::Program::new(&builtins),
+			besl::Program::new(builtins),
 		)
 		.expect("Expected full-program resource ABI fixture to link");
 		let shader = Generator::new(&mut program)
@@ -1038,10 +1003,10 @@ mod tests {
 
 	#[test]
 	fn generating_the_same_program_twice_produces_identical_output() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		// Fresh node graphs get fresh addresses, which used to reorder independent declarations.
 		let generate = || {
-			let mut program = besl::compile_to_besl(crate::resources::image::mips::bc7::BC7_ENCODER, besl::Program::new(&builtins))
+			let mut program = besl::compile_to_besl(crate::resources::image::mips::bc7::BC7_ENCODER, besl::Program::new(builtins))
 				.expect("Expected the BC7 kernel to parse and link");
 			Generator::new(&mut program)
 				.generate_program(&ShaderGenerationSettings::compute(utils::Extent::square(8)))
@@ -1055,9 +1020,9 @@ mod tests {
 
 	#[test]
 	fn metal_argument_ids_cannot_overflow() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		// Each texture takes an argument ID for itself and one for its sampler, which overflows 32 bits.
-		let mut root = besl::Program::new(&builtins);
+		let mut root = besl::Program::new(builtins);
 		let textures_name = root.intern("textures");
 		root.add_to_root(besl::Node::binding_array(
 			textures_name,
@@ -1083,10 +1048,10 @@ mod tests {
 
 	#[test]
 	fn bindings() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let shader = generate(
 			&ShaderGenerationSettings::vertex(),
-			&mut generator::tests::bindings(&builtins),
+			&mut generator::tests::bindings(builtins),
 		);
 		assert_string_contains!(shader, "struct _buff{float member;};");
 		assert_string_contains!(shader, "device _buff* buff [[buffer(0)]];");
@@ -1098,10 +1063,10 @@ mod tests {
 
 	#[compio::test]
 	async fn vec4f_meshlet_record_keeps_its_52_byte_stride() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let mut shader = generate(
 			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
-			&mut generator::tests::vec4f_meshlet_binding(&builtins),
+			&mut generator::tests::vec4f_meshlet_binding(builtins),
 		);
 		assert_string_contains!(shader, "packed_float4 center_radius;packed_float4 cone_apex_cutoff;");
 		shader.push_str("\nstatic_assert(sizeof(Meshlet) == 52, \"Packed Meshlet stride must match the host\");\n");
@@ -1111,14 +1076,14 @@ mod tests {
 
 	#[test]
 	fn packed_u16_storage_vectors_preserve_tight_array_and_mixed_struct_layouts() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let vec2_array = generate(
 			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
-			&mut generator::tests::vec2u16_array_binding(&builtins),
+			&mut generator::tests::vec2u16_array_binding(builtins),
 		);
 		let mixed_vec4 = generate(
 			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
-			&mut generator::tests::mixed_vec4u16_binding(&builtins),
+			&mut generator::tests::mixed_vec4u16_binding(builtins),
 		);
 		assert_string_contains!(vec2_array, "device packed_ushort2* buff");
 		assert_string_contains!(mixed_vec4, "struct _buff{packed_ushort4 value;ushort tail;};");
@@ -1126,10 +1091,10 @@ mod tests {
 
 	#[compio::test]
 	async fn f16_storage_vectors_use_packed_msl_types() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let shader = generate(
 			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
-			&mut generator::tests::mixed_f16_storage_binding(&builtins),
+			&mut generator::tests::mixed_f16_storage_binding(builtins),
 		);
 		assert_string_contains!(
 			shader,
@@ -1149,10 +1114,10 @@ mod tests {
 
 	#[test]
 	fn compute_bindings_use_argument_buffers_by_default() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let shader = generate(
 			&ShaderGenerationSettings::compute(utils::Extent::square(8)),
-			&mut generator::tests::bindings(&builtins),
+			&mut generator::tests::bindings(builtins),
 		);
 		assert_string_contains!(
 			shader,
@@ -1167,20 +1132,9 @@ mod tests {
 
 	#[compio::test]
 	async fn anisotropic_fixed_sampler_arrays_sample_through_one_constexpr_sampler() {
-		let builtins = besl::Builtins::new();
 		let shader = generate(
 			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
-			&mut super::super::link_with_sample_grad(
-				&builtins,
-				r#"
-				grazing: sampler<{ address: repeat, anisotropy: 16 }>;
-				result: descriptor<{ type: f32[], binding: 0, access: write }>;
-				textures: descriptor<{ type: Texture2D, binding: 1, access: read, count: 4, sampler: grazing }>;
-				main: fn () -> void {
-					result[0] = sample_texture_2d_array_grad(textures, 2, vec2f(0.5, 0.5), vec2f(0.0, 0.0), vec2f(0.0, 0.0)).x;
-				}
-				"#,
-			),
+			&mut super::super::link_with_sample_grad(super::super::ANISOTROPIC_FIXED_SAMPLER_ARRAY),
 		);
 
 		assert_string_contains!(
@@ -1205,10 +1159,10 @@ mod tests {
 
 	#[test]
 	fn subgroup_intrinsics_are_limited_to_compute_stages() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let mut program = besl::compile_to_besl(
 			"main: fn () -> void { let mask: vec4u = subgroup_ballot(true); mask; }",
-			besl::Program::new(&builtins),
+			besl::Program::new(builtins),
 		)
 		.expect("Expected subgroup stage fixture source to link");
 		let main = program.get_main().expect("Expected subgroup stage fixture main function");
@@ -1458,13 +1412,13 @@ mod tests {
 			}
 		"#;
 		let settings = ShaderGenerationSettings::fragment();
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 
 		let msl = lower_fixture(source, &settings);
 		assert_string_contains!(msl, "dfdx(");
 		assert_string_contains!(msl, "dfdy(");
 
-		let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+		let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(builtins))
 			.expect("Expected derivative fixture to link for GLSL");
 		let glsl_main = glsl_program.get_main().expect("Expected main");
 		let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
@@ -1474,7 +1428,7 @@ mod tests {
 		assert_string_contains!(glsl, "dFdx(");
 		assert_string_contains!(glsl, "dFdy(");
 
-		let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+		let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(builtins))
 			.expect("Expected derivative fixture to link for HLSL");
 		let hlsl_main = hlsl_program.get_main().expect("Expected main");
 		let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
@@ -1487,7 +1441,7 @@ mod tests {
 
 	#[test]
 	fn mesh_stage_uses_mesh_entry_point_and_mesh_push_constants() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let script = r#"
 		push_constant: push_constant {
 			instance_index: u32,
@@ -1498,7 +1452,7 @@ mod tests {
 			set_mesh_triangle(0, vec3u(0, 1, 2));
 		}
 		"#;
-		let mut program = besl::lex(&builtins, besl::parse(script).expect("Expected mesh shader source to parse"))
+		let mut program = besl::lex(builtins, besl::parse(script).expect("Expected mesh shader source to parse"))
 			.expect("Expected mesh shader source to lex");
 
 		let shader = generate(
@@ -1536,12 +1490,12 @@ mod tests {
 			}
 		"#;
 		let settings = ShaderGenerationSettings::mesh(64, 126, utils::Extent::line(128));
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 
 		let msl = lower_fixture(source, &settings);
 		assert_string_contains!(msl, "threadgroup uint cached[8];");
 
-		let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+		let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(builtins))
 			.expect("Expected mesh workgroup fixture to link for GLSL");
 		let glsl_main = glsl_program.get_main().expect("Expected main");
 		let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
@@ -1550,7 +1504,7 @@ mod tests {
 			.expect("Expected GLSL generation");
 		assert_string_contains!(glsl, "shared uint32_t cached[8];");
 
-		let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+		let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(builtins))
 			.expect("Expected mesh workgroup fixture to link for HLSL");
 		let hlsl_main = hlsl_program.get_main().expect("Expected main");
 		let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
@@ -1593,7 +1547,7 @@ mod tests {
 		"#;
 		let task_settings = ShaderGenerationSettings::task(utils::Extent::line(32), 32);
 		let mesh_settings = ShaderGenerationSettings::mesh(3, 1, utils::Extent::line(32));
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 
 		for (source, settings, expected_msl, expected_glsl, expected_hlsl) in [
 			(
@@ -1614,7 +1568,7 @@ mod tests {
 			let msl = lower_fixture(source, settings);
 			assert_string_contains!(msl, expected_msl);
 
-			let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			let mut glsl_program = besl::compile_to_besl(source, besl::Program::new(builtins))
 				.expect("Expected fixture to link for GLSL");
 			let glsl_main = glsl_program.get_main().expect("Expected main");
 			let glsl = super::super::glsl::GLSLTranspiler::new(&mut glsl_program)
@@ -1623,7 +1577,7 @@ mod tests {
 				.expect("Expected GLSL generation");
 			assert_string_contains!(glsl, expected_glsl);
 
-			let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(&builtins))
+			let mut hlsl_program = besl::compile_to_besl(source, besl::Program::new(builtins))
 				.expect("Expected fixture to link for HLSL");
 			let hlsl_main = hlsl_program.get_main().expect("Expected main");
 			let hlsl = super::super::hlsl::Generator::new(&mut hlsl_program)
@@ -1636,7 +1590,7 @@ mod tests {
 
 	#[compio::test]
 	async fn compute_stage_inputs_lower_to_msl_builtins() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let source = r#"
 		main: fn (input: StageInput) -> void {
 			let coord: vec2u = input.thread_id;
@@ -1650,7 +1604,7 @@ mod tests {
 		}
 		"#;
 		let root = besl::parse(source).unwrap();
-		let mut program = besl::lex(&builtins, root).unwrap();
+		let mut program = besl::lex(builtins, root).unwrap();
 
 		let shader = generate(&ShaderGenerationSettings::compute(utils::Extent::line(128)), &mut program);
 		assert_string_contains!(shader, "// besl-threadgroup-size:128,1,1");
@@ -1665,10 +1619,10 @@ mod tests {
 	/// Verifies each specialization becomes a function constant at its declared id, with vector components after it.
 	#[test]
 	fn specializations_lower_to_function_constants() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let shader = generate(
 			&ShaderGenerationSettings::vertex(),
-			&mut generator::tests::specializations(&builtins),
+			&mut generator::tests::specializations(builtins),
 		);
 		assert_string_contains!(shader, "constant bool enabled [[function_constant(0)]];");
 		assert_string_contains!(shader, "constant uint count [[function_constant(1)]];");
@@ -1695,7 +1649,7 @@ mod tests {
 
 	#[test]
 	fn vertex_shader_generates_msl_entry_point() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let mut program = besl::compile_to_besl(
 			r#"
 			Camera: struct { view_projection: mat4f, }
@@ -1709,7 +1663,7 @@ mod tests {
 				out_instance_index = 0;
 			}
 			"#,
-			besl::Program::new(&builtins),
+			besl::Program::new(builtins),
 		)
 		.expect("Expected the vertex shader to lex");
 		let shader = generate(&ShaderGenerationSettings::vertex(), &mut program);
@@ -1733,7 +1687,7 @@ mod tests {
 	/// Verifies raster helpers retain binding access when lowered outside the Metal entry point.
 	#[test]
 	fn raster_helpers_receive_argument_buffer_context() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let mut program = besl::compile_to_besl(
 			r#"
 			Camera: struct { view_projection: mat4f, }
@@ -1748,7 +1702,7 @@ mod tests {
 				position = camera_matrix() * vec4f(in_position.x, in_position.y, in_position.z, 1.0);
 			}
 			"#,
-			besl::Program::new(&builtins),
+			besl::Program::new(builtins),
 		)
 		.expect("Failed to compile the raster helper fixture. The most likely cause is invalid BESL syntax.");
 		let shader = generate(&ShaderGenerationSettings::vertex(), &mut program);
@@ -1765,10 +1719,10 @@ mod tests {
 
 	#[test]
 	fn push_constant() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let shader = generate(
 			&ShaderGenerationSettings::vertex(),
-			&mut generator::tests::push_constant(&builtins),
+			&mut generator::tests::push_constant(builtins),
 		);
 		assert_string_contains!(shader, "struct PushConstant{uint material_id;};");
 		assert_string_contains!(shader, "constant PushConstant& push_constant [[buffer(15)]];");
@@ -1792,10 +1746,10 @@ mod tests {
 
 	#[test]
 	fn test_const_variable() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let shader = generate(
 			&ShaderGenerationSettings::vertex(),
-			&mut generator::tests::const_variable(&builtins),
+			&mut generator::tests::const_variable(builtins),
 		);
 		// The backend declares its own `PI`, so a BESL constant with that name must be prefixed.
 		assert_string_contains!(shader, "constant float besl_PI = 3.14;");
@@ -1804,7 +1758,7 @@ mod tests {
 
 	#[test]
 	fn mesh_intrinsics_emit_msl_mesh_commands() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let script = r#"
 		main: fn () -> void {
 			set_mesh_output_counts(4, 2);
@@ -1814,7 +1768,7 @@ mod tests {
 		"#;
 
 		let root = besl::parse(script).expect("Expected mesh shader source to parse");
-		let mut program = besl::lex(&builtins, root).expect("Expected mesh shader source to lex");
+		let mut program = besl::lex(builtins, root).expect("Expected mesh shader source to lex");
 
 		let shader = generate(
 			&ShaderGenerationSettings::mesh(64, 126, utils::Extent::line(128)),
@@ -1867,10 +1821,10 @@ mod tests {
 	/// Verifies `fetch` reads an exact texel with `read` instead of filtering through the sampler.
 	#[compio::test]
 	async fn fetch_intrinsic_lowers_to_msl() {
-		let builtins = besl::Builtins::new();
+		let builtins = super::super::test_builtins();
 		let shader = generate(
 			&ShaderGenerationSettings::compute(utils::Extent::square(8)),
-			&mut generator::tests::texel_fetch(&builtins),
+			&mut generator::tests::texel_fetch(builtins),
 		);
 		assert_string_contains!(shader, "float4 texel=set0.texture.read(coord);");
 
@@ -1896,8 +1850,7 @@ mod tests {
 
 	/// Stacks [`super::super::RAY_TRACING_LAYERS`] under `source` and lowers the program to minified MSL for `settings`.
 	fn lower_ray_tracing_fixture(source: &str, settings: &ShaderGenerationSettings) -> String {
-		let builtins = besl::Builtins::new();
-		let mut program = super::super::link_ray_tracing_fixture(&builtins, source);
+		let mut program = super::super::link_ray_tracing_fixture(source);
 		Generator::new(&mut program)
 			.minified(true)
 			.generate_program(settings)

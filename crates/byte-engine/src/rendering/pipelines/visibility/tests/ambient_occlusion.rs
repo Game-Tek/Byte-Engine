@@ -3,7 +3,7 @@
 use super::*;
 
 /// Creates compact camera data for one square GTAO shader fixture.
-pub(super) fn half_resolution_view_data(program: &ExecutableProgram, width: u32, height: u32) -> besl::vm::Buffer {
+pub(in super::super) fn half_resolution_view_data(program: &ExecutableProgram, width: u32, height: u32) -> besl::vm::Buffer {
 	screen_view_buffer(program, HALF_RESOLUTION_VIEW, width, height)
 }
 
@@ -38,21 +38,8 @@ pub(super) fn fixture_screen_view(width: u32, height: u32) -> super::super::rend
 /// Creates the screen-view constants of a `width` by `height` image seen through the fixture projection, for the
 /// `ScreenView` binding at `slot`.
 pub(super) fn screen_view_buffer(program: &ExecutableProgram, descriptor: &str, width: u32, height: u32) -> besl::vm::Buffer {
-	let constants = fixture_screen_view(width, height);
 	let mut view = program.buffer(descriptor);
-	for (member, value) in [
-		("pixel_to_ray_mul", Value::Vec2F(constants.pixel_to_ray_mul)),
-		("pixel_to_ray_add", Value::Vec2F(constants.pixel_to_ray_add)),
-		("projection_pixels_y", Value::F32(constants.projection_pixels_y)),
-		("view_z_sign", Value::F32(constants.view_z_sign)),
-		("depth_unproject_numerator", Value::F32(constants.depth_unproject_numerator)),
-		(
-			"depth_unproject_denominator_offset",
-			Value::F32(constants.depth_unproject_denominator_offset),
-		),
-	] {
-		view.write(member, value).expect("compact GTAO view data");
-	}
+	write_pod(&mut view, &fixture_screen_view(width, height));
 	view
 }
 
@@ -75,24 +62,7 @@ pub(in super::super) fn gtao_fixture_device_depth(linear_depth: f32) -> f32 {
 
 /// Reduces one positive-linear-depth image while ignoring zero-valued background texels.
 pub(super) fn reduce_nearest_nonzero_depth(source: &[[f32; 4]], width: u32, height: u32) -> (Vec<[f32; 4]>, u32, u32) {
-	let reduced_width = width.div_ceil(2).max(1);
-	let reduced_height = height.div_ceil(2).max(1);
-	let mut reduced = vec![[0.0, 0.0, 0.0, 1.0]; (reduced_width * reduced_height) as usize];
-	for y in 0..reduced_height {
-		for x in 0..reduced_width {
-			let mut nearest = 0.0f32;
-			for (offset_x, offset_y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-				let source_x = (x * 2 + offset_x).min(width - 1);
-				let source_y = (y * 2 + offset_y).min(height - 1);
-				let depth = source[(source_y * width + source_x) as usize][0];
-				if depth != 0.0 && (nearest == 0.0 || depth < nearest) {
-					nearest = depth;
-				}
-			}
-			reduced[(y * reduced_width + x) as usize][0] = nearest;
-		}
-	}
-	(reduced, reduced_width, reduced_height)
+	reduce_scalar_mip(source, width, height, nearest_nonzero_depth)
 }
 
 /// Runs the GTAO workgroup containing `coordinate` over a `width` by `height` image and reads that pixel.

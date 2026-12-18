@@ -8,39 +8,7 @@ pub(super) fn fog_light_parameters(
 	parameters: &super::super::render_pass::FogLightShaderParameters,
 ) -> besl::vm::Buffer {
 	let mut buffer = program.buffer(FOG_LIGHT_PARAMETERS);
-	for (field, value) in [
-		(
-			"pixel_to_camera_offset",
-			Value::Mat4F(bytemuck::cast(parameters.pixel_to_camera_offset)),
-		),
-		("view", Value::Mat4x3F(bytemuck::cast(parameters.view))),
-		("camera_position", Value::Vec4F(parameters.camera_position)),
-		("camera_forward", Value::Vec4F(parameters.camera_forward)),
-		("phase", Value::Vec4F(parameters.phase)),
-		("albedo", Value::Vec4F(parameters.albedo)),
-		("edge_slopes", Value::Vec2F(parameters.edge_slopes)),
-		("samples", Value::U32(parameters.samples)),
-	] {
-		buffer.write(field, value).expect("fog light parameter");
-	}
-	for index in 0..2 {
-		let layer = parameters.layers[index];
-		for (field, value) in [
-			("shape", layer.shape),
-			("bounds_min", layer.bounds_min),
-			("bounds_max", layer.bounds_max),
-		] {
-			buffer
-				.write(Place::from("layers").at(index).member(field), Value::Vec4F(value))
-				.expect("fog light layer");
-		}
-		let volume = parameters.volumes[index];
-		for (field, value) in [("min", volume.min), ("max", volume.max)] {
-			buffer
-				.write(Place::from("volumes").at(index).member(field), Value::Vec4F(value))
-				.expect("fog light volume");
-		}
-	}
+	write_pod(&mut buffer, parameters);
 	buffer
 }
 
@@ -50,29 +18,12 @@ pub(super) fn light_table(
 	lights: &[super::super::layout::shader_data::LightData],
 	exposure: f32,
 ) -> besl::vm::Buffer {
+	let mut data: super::super::layout::shader_data::LightingData = bytemuck::Zeroable::zeroed();
+	data.count = lights.len() as u32;
+	data.exposure = exposure;
+	data.lights[..lights.len()].copy_from_slice(lights);
 	let mut lighting = program.buffer(FOG_LIGHT_LIGHTING);
-	lighting
-		.write("light_count", Value::U32(lights.len() as u32))
-		.expect("light count");
-	lighting.write("exposure", Value::F32(exposure)).expect("exposure");
-	for (index, light) in lights.iter().enumerate() {
-		for (field, value) in [
-			("position", Value::Vec3F(light.position.into())),
-			("color", Value::Vec3F(light.color.into())),
-			("direction", Value::Vec3F(light.direction.into())),
-			("cone_cosines", Value::Vec2F(light.cone_cosines)),
-			("type", Value::U32(light.light_type)),
-			("shadow_view_0", Value::U32(light.shadow_views[0])),
-			("shadow_size_class", Value::U32(light.shadow_size_class)),
-			("shadow_layer", Value::U32(light.shadow_layer)),
-			("reach", Value::F32(light.reach)),
-			("blinds", Value::U8(light.blinds)),
-		] {
-			lighting
-				.write(Place::from("lights").at(index).member(field), value)
-				.expect("light field");
-		}
-	}
+	write_pod(&mut lighting, &data);
 	lighting
 }
 
@@ -640,14 +591,7 @@ pub(super) fn run_light_clusters(
 	let program = asset!("light-clusters.besl");
 	let parameters = super::super::layout::shader_data::LightClusterParameters::from(fixture_camera(1.0));
 	let mut cluster_parameters = program.buffer("light_cluster_parameters");
-	for (field, value) in [
-		("view", Value::Mat4x3F(bytemuck::cast(parameters.view))),
-		("edge_slopes", Value::Vec2F(parameters.edge_slopes)),
-		("near", Value::F32(parameters.near)),
-		("depth_slice_scale", Value::F32(parameters.depth_slice_scale)),
-	] {
-		cluster_parameters.write(field, value).expect("light cluster parameter");
-	}
+	write_pod(&mut cluster_parameters, &parameters);
 	let mut lighting = light_table(&program, lights, exposure);
 	let mut masks = program.buffer("light_cluster_masks");
 	let lanes: [Lane; 32] = std::array::from_fn(|lane| Lane {

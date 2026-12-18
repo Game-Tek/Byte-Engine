@@ -9,12 +9,12 @@ use crate::{
 	r#async,
 	resource::{resource_manager::ResourceManager, storage_backend::MemoryStorageBackend},
 	resources::{
-		shading::material::{Shader, ShaderArtifact, ShaderInterface},
+		shading::material::Shader,
 		image::flipbook::Flipbook,
 		shading::particle_system::ParticleSystem,
 		shading::pipeline::{Format, Pipeline, PipelineKind},
 	},
-	shader::program::{PreparedBeslShader, ShaderCompiler},
+	shader::program::LinkingShaderCompiler,
 };
 
 /// Sparks that leave a point emitter inside a cone whose half angle has a cosine of 0.9, with no forces.
@@ -73,36 +73,6 @@ const CAPACITY: usize = 4096;
 const EMITTER_SLOT: usize = 3;
 const EMITTER_POSITION: [f32; 3] = [1.0, 2.0, 3.0];
 
-/// The `LinkingCompiler` struct stands in for the platform toolchain, so the tests only depend on generated BESL
-/// linking and lowering, which the bake does before it compiles.
-struct LinkingCompiler;
-
-impl ShaderCompiler for LinkingCompiler {
-	fn compile<'a>(
-		&'a self,
-		shader: PreparedBeslShader,
-		id: &'a str,
-	) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>> {
-		Box::pin(async move {
-			Ok((
-				Shader {
-					id: id.to_string(),
-					stage: shader.stage(),
-					interface: ShaderInterface {
-						varyings: Vec::new(),
-						workgroup_size: None,
-						sets: Vec::new(),
-						ray_payload: None,
-						tile: None,
-					},
-					artifact: ShaderArtifact::Spirv,
-				},
-				b"compiled-shader".to_vec().into_boxed_slice(),
-			))
-		})
-	}
-}
-
 /// Pairs each named engine particle file with its asset-root path, which bakes read it from.
 macro_rules! engine_particle_files {
 	($($file:literal),* $(,)?) => {
@@ -141,7 +111,7 @@ fn asset_manager(assets: AssetTestStorageBackend, resources: MemoryStorageBacken
 		assets.add_file(path, source.as_bytes());
 	}
 	let mut asset_manager = AssetManager::new(assets, resources);
-	asset_manager.set_shader_compiler(LinkingCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(ParticleSystemAssetHandler);
 	asset_manager.add_asset_handler(FlipbookAssetHandler);
 	asset_manager

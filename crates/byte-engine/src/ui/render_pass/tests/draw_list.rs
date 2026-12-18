@@ -155,9 +155,9 @@ pub(super) fn a_rectangle_is_one_record_trimmed_to_its_clip_with_corners_the_sha
 #[test]
 pub(super) fn blur_builds_an_adaptive_composite_primitive_at_display_scale() {
 	let frame_allocator = bumpalo::Bump::new();
-	let list = UiDrawList {
-		layout_size: [100.0, 100.0],
-		blurs: vec![UiBlurDrawElement {
+	let list = blurs_list(
+		[100.0, 100.0],
+		vec![UiBlurDrawElement {
 			place: UiDrawPlace {
 				depth: 2,
 				order: 7,
@@ -167,16 +167,9 @@ pub(super) fn blur_builds_an_adaptive_composite_primitive_at_display_scale() {
 			},
 			color: [0.0, 0.0, 0.0, 0.45],
 			corner_radii: [8.0; 4],
-			corner_exponent: 2.0,
-			sector: None,
-			trapezoid: None,
-			fade: EdgeFeather::none(),
-			radius: 18.0,
-			path: None,
-			shadow: None,
+			..blur_draw_element([10.0, 20.0], [30.0, 40.0], 18.0)
 		}],
-		..UiDrawList::default()
-	};
+	);
 	let (primitives, output, ..) = build(&list, Extent::rectangle(200, 200), &frame_allocator);
 
 	let expected_sigma = blur_sigma(36.0);
@@ -230,14 +223,7 @@ pub(super) fn primitives_merge_every_element_type_in_painter_order() {
 				..Default::default()
 			},
 			color: [0.0; 4],
-			corner_radii: [0.0; 4],
-			corner_exponent: 2.0,
-			sector: None,
-			trapezoid: None,
-			fade: EdgeFeather::none(),
-			radius: 8.0,
-			path: None,
-			shadow: None,
+			..blur_draw_element([0.0, 0.0], [50.0, 50.0], 8.0)
 		}],
 		paths: Vec::new(),
 		curves: vec![UiCurveDrawElement {

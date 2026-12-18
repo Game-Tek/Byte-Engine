@@ -178,13 +178,15 @@ impl PixelStep<ExponentialHeightFogStep> for ExponentialHeightFogRenderPass {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{Place, Texture, Value};
+	use besl::vm::Texture;
 	use math::{Point, UnitVector};
 	use maths_rs::Vec3f;
 
 	use crate::rendering::{
 		ExponentialHeightFog, FogLayer,
-		shaders::shader_vm_test::{PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel},
+		shaders::shader_vm_test::{
+			PIXEL_TILE, assert_rgba_close, compile_pixel_chain, empty_image, rgba, run_pixel, write_pod,
+		},
 	};
 
 	/// The step shader, as a path under `assets/rendering`.
@@ -241,31 +243,7 @@ mod tests {
 			sink,
 		);
 		let mut parameters = program.buffer("fog_parameters");
-		for (name, value) in [
-			(
-				"pixel_to_camera_offset",
-				Value::Mat4F(bytemuck::cast(data.pixel_to_camera_offset)),
-			),
-			("scattering", Value::Vec4F(data.scattering)),
-			("sun_direction", Value::Vec4F(data.sun_direction)),
-			("ambient_inscattering", Value::Vec4F(data.ambient_inscattering)),
-			("sun_inscattering", Value::Vec4F(data.sun_inscattering)),
-		] {
-			parameters
-				.write(name, value)
-				.expect("Failed to initialize fog parameters. The most likely cause is a changed production buffer layout.");
-		}
-		for (index, layer) in data.layers.iter().enumerate() {
-			for (field, value) in [
-				("shape", layer.shape),
-				("bounds_min", layer.bounds_min),
-				("bounds_max", layer.bounds_max),
-			] {
-				parameters
-					.write(Place::from("layers").at(index).member(field), Value::Vec4F(value))
-					.expect("Failed to initialize fog layers. The most likely cause is a changed production buffer layout.");
-			}
-		}
+		write_pod(&mut parameters, &data);
 		// Every pixel holds the same depth and color, so only the view ray changes from pixel to pixel.
 		let (width, height) = (sink.extent().width(), sink.extent().height());
 		let texels = (width * height) as usize;

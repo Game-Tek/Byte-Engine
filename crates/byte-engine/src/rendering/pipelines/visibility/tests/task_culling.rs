@@ -209,27 +209,22 @@ pub(super) fn run_meshlet_task_workgroup(
 		write_meshlet(&mut meshlets, first_meshlet, meshlet);
 	}
 	let mut push_constant = program.push_constant_buffer();
-	for (member, value) in [
-		("work_range", 0),
-		("view_base", view_base),
-		("layer_base", 0),
-		("view_count", view_count),
-		(
-			"occlusion_phase",
-			occlusion
-				.as_ref()
-				.map_or(OcclusionPhase::Disabled, |occlusion| occlusion.phase) as u32,
-		),
-		("shared_lanes", u32::from(mesh.lane_meshlets.is_some())),
-	] {
-		push_constant.write(member, Value::U32(value)).expect("task push constant");
-	}
-	push_constant
-		.write("minimum_caster_extent", Value::F32(minimum_caster_extent))
-		.expect("task minimum caster extent");
-	push_constant
-		.write("view_texels", Value::F32(mesh.view_texels))
-		.expect("task view texels");
+	let occlusion_phase = occlusion
+		.as_ref()
+		.map_or(OcclusionPhase::Disabled, |occlusion| occlusion.phase) as u32;
+	write_pod(
+		&mut push_constant,
+		&[
+			0_u32,
+			view_base,
+			0,
+			view_count,
+			occlusion_phase,
+			minimum_caster_extent.to_bits(),
+			u32::from(mesh.lane_meshlets.is_some()),
+			mesh.view_texels.to_bits(),
+		],
+	);
 	let work_length = WORK_HEADER + FIXTURE_TABLE_LENGTH;
 	let mut mesh_dispatch_work = program.array_buffer(MESH_DISPATCH_WORK, work_length);
 	// The dispatch draws the first work range, whose items follow the ranges.

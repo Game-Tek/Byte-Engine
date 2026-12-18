@@ -748,7 +748,9 @@ mod tests {
 	use maths_rs::Vec3f;
 
 	use crate::configuration::{ConfigurationValue, apply_setting};
-	use crate::rendering::shaders::shader_vm_test::{assert_rgba_close, compile_source, empty_image, rgba, run_at};
+	use crate::rendering::shaders::shader_vm_test::{
+		assert_rgba_close, compile_source, empty_image, rgba, run_at, write_pod,
+	};
 
 	const SKY_SHADER_BESL: &str = include_str!("../../../assets/rendering/sky.besl");
 	const SKY_VIEW_SHADER_BESL: &str = include_str!("../../../assets/rendering/sky-view.besl");
@@ -799,24 +801,7 @@ mod tests {
 		let sink = crate::rendering::Sink::new(view, utils::Extent::square(1), 0).with_exposure_scale(exposure_scale);
 		let data = super::sky_shader_data(settings, &sun, &sink);
 		let mut parameters = program.buffer(descriptor);
-		for (name, value) in [
-			(
-				"inverse_view_projection",
-				Value::Mat4F(bytemuck::cast(data.inverse_view_projection)),
-			),
-			("camera_position", Value::Vec4F(data.camera_position)),
-			("sun_direction", Value::Vec4F(data.sun_direction)),
-			("planet_center", Value::Vec4F(data.planet_center)),
-			("atmosphere", Value::Vec4F(data.atmosphere)),
-			("misc", Value::Vec4F(data.misc)),
-			("haze", Value::Vec4F(data.haze)),
-			("sun_illuminance", Value::Vec4F(data.sun_illuminance)),
-			("sun_disk_radiance", Value::Vec4F(data.sun_disk_radiance)),
-		] {
-			parameters
-				.write(name, value)
-				.expect("Failed to initialize sky parameters. The most likely cause is a changed production buffer layout.");
-		}
+		write_pod(&mut parameters, &data);
 		parameters
 	}
 

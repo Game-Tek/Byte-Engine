@@ -12,7 +12,8 @@ use super::render_pass::{
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
 };
 use crate::rendering::shaders::shader_vm_test::{
-	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at,
+	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at, write_pod,
+	write_pod_slice,
 };
 
 const VIEWS: &str = "views";
@@ -160,6 +161,54 @@ fn read_vec3u(buffer: &besl::vm::Buffer, index: usize) -> [u32; 3] {
 
 fn read_vec2u16(buffer: &besl::vm::Buffer, index: usize) -> [u16; 2] {
 	buffer.read_as::<[u16; 2]>(index).expect("VM vec2u16 array element")
+}
+
+/// Returns the smaller of two positive depths, ignoring zero-valued background texels.
+pub(super) fn nearest_nonzero_depth(a: f32, b: f32) -> f32 {
+	if a == 0.0 {
+		b
+	} else if b == 0.0 {
+		a
+	} else {
+		a.min(b)
+	}
+}
+
+/// Reduces one 2D single-channel image by 2x2 blocks (clamping odd edges) using `reduce` on channel 0.
+pub(super) fn reduce_scalar_mip(
+	source: &[[f32; 4]],
+	width: u32,
+	height: u32,
+	reduce: fn(f32, f32) -> f32,
+) -> (Vec<[f32; 4]>, u32, u32) {
+	let next_width = width.div_ceil(2).max(1);
+	let next_height = height.div_ceil(2).max(1);
+	let at = |x: u32, y: u32| source[(y.min(height - 1) * width + x.min(width - 1)) as usize][0];
+	let next = (0..next_width * next_height)
+		.map(|index| {
+			let (x, y) = (index % next_width * 2, index / next_width * 2);
+			[
+				reduce(reduce(at(x, y), at(x + 1, y)), reduce(at(x, y + 1), at(x + 1, y + 1))),
+				0.0,
+				0.0,
+				1.0,
+			]
+		})
+		.collect();
+	(next, next_width, next_height)
+}
+
+/// Builds a 2D single-channel mip pyramid of `levels` mips from `base` (`width` texels wide), reducing each 2x2 block of
+/// channel 0 with `reduce`.
+pub(super) fn scalar_mip_pyramid(width: u32, base: &[[f32; 4]], levels: u32, reduce: fn(f32, f32) -> f32) -> Texture {
+	let mut height = base.len() as u32 / width;
+	let mut pyramid = Texture::from_texels(width, height, base);
+	let (mut level, mut level_width) = (base.to_vec(), width);
+	for _ in 1..levels {
+		(level, level_width, height) = reduce_scalar_mip(&level, level_width, height, reduce);
+		pyramid.add_mip(Texture::from_texels(level_width, height, &level));
+	}
+	pyramid
 }
 
 /// Returns the visibility ID a mesh stage writes for triangle `triangle` of the meshlet `lane` of the workgroup at work

@@ -4,7 +4,7 @@
 use accesskit::{Action, ActionData, ActionRequest, Affine, Node, NodeId, Orientation, Role, ScrollUnit, TreeId, TreeUpdate};
 
 use super::*;
-use crate::{simulation::time::MediaTime, ui::Scroll};
+use crate::ui::Scroll;
 
 /// What the buttons tell the test.
 #[derive(Default)]
@@ -55,23 +55,9 @@ fn menu() -> Engine<Log> {
 	engine
 }
 
-/// Evaluates and renders one frame 16 ms after the last.
-fn frame<C: 'static>(engine: &mut Engine<C>) {
-	let allocator = bumpalo::Bump::new();
-	engine.advance_clock(MediaTime::from_millis(16));
-	engine.evaluate(Size::new(400, 400), &allocator);
-	engine.render();
-}
-
 /// Renders frames until nothing asks for one, failing after two seconds of frames.
 fn settle<C: 'static>(engine: &mut Engine<C>) {
-	for _ in 0..120 {
-		frame(engine);
-		if engine.next_tick().is_none() {
-			return;
-		}
-	}
-	panic!("The engine still asks for frames after two seconds of them.");
+	settle_in(engine, Size::new(400, 400));
 }
 
 /// The tree a host would hold after applying `updates` in order, by node id.

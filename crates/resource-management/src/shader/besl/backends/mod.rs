@@ -48,10 +48,23 @@ const RAY_TRACING_PRELUDE: &str = r#"
 	Constants: layer { push_constant: push_constant { scale: f32, } }
 "#;
 
+/// Returns a shared [`besl::Builtins`] so backend tests do not rebuild the built-in table on every fixture.
+#[cfg(test)]
+pub(crate) fn test_builtins() -> &'static besl::Builtins {
+	static BUILTINS: std::sync::OnceLock<besl::Builtins> = std::sync::OnceLock::new();
+	BUILTINS.get_or_init(besl::Builtins::new)
+}
+
+/// Links a standalone BESL fixture source against the shared test built-ins.
+#[cfg(test)]
+fn link_fixture(source: &str) -> besl::Program<'static> {
+	besl::compile_to_besl(source, besl::Program::new(test_builtins())).expect("Expected fixture source to link")
+}
+
 /// Links `source` after the ray tracing fixture's shared declarations.
 #[cfg(test)]
-fn link_ray_tracing_fixture<'b>(builtins: &'b besl::Builtins, source: &str) -> besl::Program<'b> {
-	besl::compile_to_besl(&format!("{RAY_TRACING_PRELUDE}{source}"), besl::Program::new(builtins))
+fn link_ray_tracing_fixture(source: &str) -> besl::Program<'static> {
+	besl::compile_to_besl(&format!("{RAY_TRACING_PRELUDE}{source}"), besl::Program::new(test_builtins()))
 		.expect("Expected the ray tracing fixture to link")
 }
 
@@ -369,7 +382,7 @@ const TEXTURE_ARRAY_LAYER_FRAGMENT: &str = r#"
 /// Links `source` with the `sample_texture_2d_array_grad` intrinsic the visibility pipeline declares, which samples
 /// one element of a texture array with explicit derivatives. The linked program's `main` is the fixture's entry point.
 #[cfg(test)]
-fn link_with_sample_grad<'b>(builtins: &'b besl::Builtins, source: &str) -> besl::Program<'b> {
+fn link_with_sample_grad(source: &str) -> besl::Program<'static> {
 	use besl::parser::Node;
 
 	let mut root = besl::parse(source).expect("Expected the fixture source to parse");
@@ -385,7 +398,7 @@ fn link_with_sample_grad<'b>(builtins: &'b besl::Builtins, source: &str) -> besl
 		Node::sentence(vec![Node::member_expression("texture_array")]),
 		"vec4f",
 	)]);
-	besl::lex(builtins, root).expect("Expected the fixture source to link")
+	besl::lex(test_builtins(), root).expect("Expected the fixture source to link")
 }
 
 /// Uses every subgroup ballot, broadcast, and shuffle operation in a compute shader.
@@ -582,6 +595,93 @@ const MATCH_IN_LOOP: &str = r#"
 			65535 => n = 2,
 			_ => n = 3,
 		}
+	}
+"#;
+
+/// Exercises bitwise negation, nested unary negation, logical negation, and conditional `when` value expressions.
+#[cfg(test)]
+const PREFIX_OPERATORS_AND_IF_VALUES: &str = r#"
+	Body: struct { velocity: vec3f, color: vec4f, bits: u32, weight: f16 }
+	Frame: struct { projection: mat4f }
+	bodies: descriptor<{ type: Body[], binding: 0, access: read_write }>;
+	frame: descriptor<{ type: Frame, binding: 1, access: read }>;
+	main: fn (input: StageInput) -> void {
+		let item: u32 = input.thread_id.x;
+		let flag: bool = bodies[item].bits > 3;
+		bodies[item].bits = ~bodies[item].bits ^ (when flag { true => { 1 } false => { 2 } });
+		bodies[item].velocity = - -bodies[item].velocity - -bodies[item].velocity;
+		bodies[item].weight = when !flag { true => { bodies[item].weight } false => { 1.0 } };
+		bodies[item].color = frame.projection * -bodies[item].color + frame.projection * (when flag { true => { bodies[item].color } false => { bodies[item].color } });
+	}
+"#;
+
+/// Passes a texture binding through nested helper parameters and gathers from it.
+#[cfg(test)]
+const TEXTURE_PARAMETER_SAMPLER: &str = r#"
+	array_depth_texture: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
+	quad_maximum: fn (depth_map: ArrayTexture2D, uv: vec2f, layer: u32) -> f32 {
+		let quad: vec4f = gather(depth_map, uv, layer);
+		return max(max(quad.x, quad.y), max(quad.z, quad.w));
+	}
+	first_layer_maximum: fn (depth_map: ArrayTexture2D, uv: vec2f) -> f32 {
+		return quad_maximum(depth_map, uv, 0);
+	}
+	main: fn () -> void {
+		first_layer_maximum(array_depth_texture, vec2f(0.5, 0.5));
+	}
+"#;
+
+/// Gathers from a 2D and 2D-array texture and writes the sum to an `r16` unorm storage image.
+#[cfg(test)]
+const GATHER_AND_UNORM_IMAGES: &str = r#"
+	depth_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+	array_depth_texture: descriptor<{ type: Texture2DArray, binding: 1, access: read }>;
+	cells: descriptor<{ type: StorageImage<r16>, binding: 2, access: write }>;
+	main: fn () -> void {
+		let quad: vec4f = gather(depth_texture, vec2f(0.5, 0.5));
+		let layer_quad: vec4f = gather(array_depth_texture, vec2f(0.5, 0.5), 1);
+		write(cells, vec2u(0, 0), quad + layer_quad);
+	}
+"#;
+
+/// Samples one texture through a fixed sampler and a second through a dynamic sampler.
+#[cfg(test)]
+const FIXED_SAMPLERS: &str = r#"
+	nearest_texel: sampler<{ filter: nearest, mip_filter: nearest, address: repeat }>;
+	tiles: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: nearest_texel }>;
+	albedo: descriptor<{ type: Texture2D, binding: 1, access: read }>;
+	result: descriptor<{ type: f32[], binding: 2, access: write }>;
+	main: fn () -> void {
+		result[0] = texture_lod(tiles, vec2f(0.5, 0.5), 1.0).x + texture_lod(albedo, vec2f(0.5, 0.5), 0.0).x;
+	}
+"#;
+
+/// Samples a texture descriptor array with explicit derivatives through a fixed anisotropic sampler.
+#[cfg(test)]
+const ANISOTROPIC_FIXED_SAMPLER_ARRAY: &str = r#"
+	grazing: sampler<{ address: repeat, anisotropy: 16 }>;
+	result: descriptor<{ type: f32[], binding: 0, access: write }>;
+	textures: descriptor<{ type: Texture2D, binding: 1, access: read, count: 4, sampler: grazing }>;
+	main: fn () -> void {
+		result[0] = sample_texture_2d_array_grad(textures, 2, vec2f(0.5, 0.5), vec2f(0.0, 0.0), vec2f(0.0, 0.0)).x;
+	}
+"#;
+
+/// Runs `intersect` and `trace_occlusion` as ray queries in a compute shader and rebuilds a `Hit`.
+#[cfg(test)]
+const RAY_QUERY_COMPUTE_FIXTURE: &str = r#"
+	main: fn (input: StageInput, scene: Scene) -> void {
+		let origin: vec3f = vec3f(f32(input.thread_id.x), 0.0, 0.0);
+		let hit: Hit = intersect(scene.scene, 1, origin, vec3f(0.0, 0.0, 1.0), 0.0, 10.0);
+		let rebuilt: Hit = Hit(hit.record, hit.distance, 0, 0, 0, vec2f(0.0, 0.0), origin, vec3f(0.0, 0.0, 1.0));
+		let surface: SurfaceHit = SurfaceHit(vec3f(rebuilt.barycentrics.x, 0.0, 0.0), rebuilt.distance);
+		when trace_occlusion(scene.scene, 255, origin, vec3f(0.0, 0.0, 1.0), 0.0, 10.0) {
+			true => {
+				surface.distance = 0.0;
+			}
+			false => {}
+		}
+		scene.surfaces[input.thread_id.x] = surface;
 	}
 "#;
 

@@ -74,14 +74,28 @@ pub(crate) fn lex_with_root<'b>(mut program: Program<'b>, mut node: crate::parse
 
 #[cfg(test)]
 mod tests {
+	use std::sync::OnceLock;
+
 	use super::*;
+
+	fn builtins() -> &'static Builtins {
+		static BUILTINS: OnceLock<Builtins> = OnceLock::new();
+		BUILTINS.get_or_init(Builtins::new)
+	}
+
+	fn link(source: &str) -> Result<Program<'static>, crate::CompilationError> {
+		crate::compile_to_besl(source, Program::new(builtins()))
+	}
+
+	fn lex(source: &str) -> Program<'static> {
+		link(source).unwrap_or_else(|error| panic!("`{source}` should link: {error:?}"))
+	}
 
 	#[cfg(target_pointer_width = "64")]
 	#[test]
 	#[should_panic(expected = "resource array exceeds u32::MAX elements")]
 	fn binding_array_rejects_count_larger_than_flat_metadata() {
-		let builtins = crate::Builtins::new();
-		let mut program = Program::new(&builtins);
+		let mut program = Program::new(builtins());
 		let textures_name = program.intern("textures");
 		Node::binding_array(
 			textures_name,
@@ -101,7 +115,6 @@ mod tests {
 	/// layer member as the sprite renderer declares it, and selects the overload that takes a layer.
 	#[test]
 	fn sample_takes_a_layer_of_a_texture_array_descriptor_element() {
-		let builtins = crate::Builtins::new();
 		let source = r#"
 			SpriteTextures: layer {
 				sprite_textures: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 1024 }>;
@@ -112,7 +125,7 @@ mod tests {
 			}
 		"#;
 
-		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("layered sample should lex");
+		let program = lex(source);
 		let main = program.get_main().expect("Expected main");
 		let Nodes::Function { statements, .. } = program[main].node() else {
 			panic!("Expected function");
@@ -135,7 +148,6 @@ mod tests {
 
 	#[test]
 	fn source_descriptors_lower_to_existing_flat_binding_types() {
-		let builtins = crate::Builtins::new();
 		let source = r#"
 			Data: struct {
 				value: u32,
@@ -152,7 +164,7 @@ mod tests {
 			}
 		"#;
 
-		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("resource descriptors should lex");
+		let program = lex(source);
 		let root = program.root();
 		let data = program.get_child(root, "data").expect("data descriptor should exist");
 
@@ -240,8 +252,7 @@ mod tests {
 
 	#[test]
 	fn structural_sprite_entry_points_lower_to_the_flat_semantic_abi() {
-		let builtins = crate::Builtins::new();
-		let vertex = crate::compile_to_besl(
+		let vertex = lex(
 			r#"
 				main: fn (input: StageInput) -> interface { uv: vec2f, instance_index: u32 } {
 					let uv: vec2f = vec2f(
@@ -252,10 +263,8 @@ mod tests {
 					return { uv, instance_index: input.instance_index };
 				}
 			"#,
-			crate::Program::new(&builtins),
-		)
-		.expect("structural sprite vertex should link");
-		let fragment = crate::compile_to_besl(
+		);
+		let fragment = lex(
 			r#"
 				Instance: struct {
 					position: vec3f,
@@ -272,9 +281,7 @@ mod tests {
 					return { color };
 				}
 			"#,
-			crate::Program::new(&builtins),
-		)
-		.expect("structural sprite fragment should link");
+		);
 
 		fn io_location(program: &Program, name: &str) -> u8 {
 			let node = program
@@ -307,16 +314,13 @@ mod tests {
 	/// locations sorted field names give, so they still link to the mesh stage's outputs.
 	#[test]
 	fn primitive_interface_fields_lower_to_per_primitive_inputs() {
-		let builtins = crate::Builtins::new();
-		let fragment = crate::compile_to_besl(
+		let fragment = lex(
 			r#"
 				main: fn (pipeline_input: interface { uv: vec2f, instance_index: primitive<u32> }) -> output { color: vec4f } {
 					return { color: vec4f(pipeline_input.uv.x, f32(pipeline_input.instance_index), 0.0, 1.0) };
 				}
 			"#,
-			crate::Program::new(&builtins),
-		)
-		.expect("a fragment with a per-primitive input should link");
+		);
 
 		let input = |name: &str| {
 			let node = fragment
@@ -341,26 +345,21 @@ mod tests {
 	/// `position` leave the varying locations as a fragment stage that declares only the varyings sees them.
 	#[test]
 	fn render_target_array_index_lowers_to_a_layer_output_that_takes_no_varying_location() {
-		let builtins = crate::Builtins::new();
-		let vertex = crate::compile_to_besl(
+		let vertex = lex(
 			r#"
 				main: fn (input: StageInput) -> interface { position: vec4f, render_target_array_index: u32, uv: vec2f } {
 					let layer: u32 = input.instance_index;
 					return { position: vec4f(0.0, 0.0, 0.0, 1.0), render_target_array_index: layer, uv: vec2f(0.0, 1.0) };
 				}
 			"#,
-			crate::Program::new(&builtins),
-		)
-		.expect("a vertex stage that picks its layer should link");
-		let fragment = crate::compile_to_besl(
+		);
+		let fragment = lex(
 			r#"
 				main: fn (pipeline_input: interface { uv: vec2f }) -> output { color: vec4f } {
 					return { color: vec4f(pipeline_input.uv.x, pipeline_input.uv.y, 0.0, 1.0) };
 				}
 			"#,
-			crate::Program::new(&builtins),
-		)
-		.expect("a fragment stage that reads only the varyings should link");
+		);
 
 		let output = |program: &Program, name: &str| {
 			let node = program
@@ -385,12 +384,9 @@ mod tests {
 	/// can't be an array of descriptors.
 	#[test]
 	fn storage_image_arrays_are_one_layered_image() {
-		let builtins = crate::Builtins::new();
-		let root = crate::compile_to_besl(
+		let root = lex(
 			"faces: descriptor<{ type: StorageImageArray<rgba16f>, binding: 0, access: write }>; main: fn (input: StageInput) -> void { write(faces[input.thread_layer], input.thread_id, vec4f(1.0, 1.0, 1.0, 1.0)); }",
-			Program::new(&builtins),
-		)
-		.expect("A StorageImageArray written through a u32 layer should compile.");
+		);
 		let faces = root.get_child(root.root(), "faces").expect("faces descriptor should exist");
 		assert!(matches!(
 			root[faces].node(),
@@ -404,7 +400,6 @@ mod tests {
 
 	#[test]
 	fn texture_descriptors_take_the_state_of_the_sampler_they_name() {
-		let builtins = crate::Builtins::new();
 		let source = r#"
 			farthest_depth: sampler<{ filter: linear, mip_filter: nearest, reduction: min }>;
 			pyramid: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: farthest_depth }>;
@@ -420,7 +415,7 @@ mod tests {
 			}
 		"#;
 
-		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("sampled descriptors should lex");
+		let program = lex(source);
 		let sampler =
 			|name: &str| match program[program.get_child(program.root(), name).expect("descriptor should exist")].node() {
 				Nodes::Binding {
@@ -447,7 +442,6 @@ mod tests {
 	/// dimensions, and that a texture without one keeps floating-point texels.
 	#[test]
 	fn integer_texture_descriptors_carry_their_texel_format() {
-		let builtins = crate::Builtins::new();
 		let source = r#"
 			masks_texels: sampler<{ filter: nearest, mip_filter: nearest }>;
 			packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read }>;
@@ -464,7 +458,7 @@ mod tests {
 			}
 		"#;
 
-		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("integer textures should lex");
+		let program = lex(source);
 		let texture =
 			|name: &str| match program[program.get_child(program.root(), name).expect("descriptor should exist")].node() {
 				Nodes::Binding {
@@ -528,7 +522,6 @@ mod tests {
 	/// the overload of that kind.
 	#[test]
 	fn input_attachment_descriptors_carry_their_attachment_and_texels() {
-		let builtins = crate::Builtins::new();
 		let source = r#"
 			albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
 			packed_normal: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 3 }>;
@@ -539,7 +532,7 @@ mod tests {
 			}
 		"#;
 
-		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("input attachments should lex");
+		let program = lex(source);
 		let attachment =
 			|name: &str| match program[program.get_child(program.root(), name).expect("descriptor should exist")].node() {
 				Nodes::Binding { r#type, .. } => r#type.clone(),
@@ -629,10 +622,7 @@ mod tests {
 
 	/// Compiles invalid source and returns the plain-language linker diagnostic.
 	fn link_error(source: &str) -> String {
-		let builtins = crate::Builtins::new();
-		match crate::compile_to_besl(source, crate::Program::new(&builtins))
-			.expect_err("invalid source should fail while linking")
-		{
+		match link(source).expect_err("invalid source should fail while linking") {
 			crate::CompilationError::Lex(LexError::Invalid { message }) => message,
 			error => panic!("Expected a detailed linker error, found {error:?}"),
 		}
@@ -640,7 +630,6 @@ mod tests {
 
 	#[test]
 	fn source_task_storage_and_stage_interfaces_link_without_injected_rust_nodes() {
-		let builtins = crate::Builtins::new();
 		let source = r#"
 			instance_index: input<u32, 0>;
 			primitive_index: output<u32, 1>;
@@ -657,8 +646,7 @@ mod tests {
 			}
 		"#;
 
-		let program =
-			crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("standalone task shader should link");
+		let program = lex(source);
 		let root = program.root();
 		let payload = program
 			.get_child(root, "visible_meshlets")
@@ -697,12 +685,7 @@ mod tests {
 
 	#[test]
 	fn recursive_function_calls_link_to_their_function() {
-		let builtins = crate::Builtins::new();
-		let program = crate::compile_to_besl(
-			"count: fn (n: u32) -> u32 { return count(n); }",
-			crate::Program::new(&builtins),
-		)
-		.expect("Recursive functions should link");
+		let program = lex("count: fn (n: u32) -> u32 { return count(n); }");
 		let count = program.get_child(program.root(), "count").expect("Expected count function");
 		let Nodes::Function { statements, .. } = program[count].node() else {
 			panic!("Expected count function");
@@ -719,8 +702,7 @@ mod tests {
 
 	#[test]
 	fn declarations_use_only_the_declarations_before_them() {
-		let builtins = crate::Builtins::new();
-		let link = |declarations: &[&str]| crate::compile_to_besl(&declarations.join("\n"), crate::Program::new(&builtins));
+		let link_all = |declarations: &[&str]| link(&declarations.join("\n"));
 		let data = "Data: struct { count: u32, }\ndata: descriptor<{ type: Data, binding: 0, access: read }>;";
 
 		// Each case holds a declaration, the declarations it uses, and how the error starts when they come after it.
@@ -757,7 +739,7 @@ mod tests {
 			),
 		];
 		for (user, used, expected) in cases {
-			link(&[used, user]).unwrap_or_else(|error| panic!("`{user}` should link after `{used}`: {error:?}"));
+			link_all(&[used, user]).unwrap_or_else(|error| panic!("`{user}` should link after `{used}`: {error:?}"));
 			let message = link_error(&[user, used].join("\n"));
 			assert!(message.starts_with(expected), "{message}");
 		}
@@ -765,16 +747,16 @@ mod tests {
 		assert!(link_error(&[caller, helper].join("\n")).contains("Move `helper` above `caller`."));
 
 		// `main` links after every other declaration.
-		link(&["main: fn () -> f32 { return caller(); }", helper, caller]).expect("`main` should use later declarations");
+		link_all(&["main: fn () -> f32 { return caller(); }", helper, caller]).expect("`main` should use later declarations");
 
 		// A name that nothing declares is undeclared, not out of order.
 		assert!(matches!(
-			link(&[caller]),
+			link_all(&[caller]),
 			Err(crate::CompilationError::Lex(LexError::UndeclaredName { name })) if name == "helper"
 		));
 		// A type names only structs, so a later function by its name isn't one the type uses.
 		assert!(matches!(
-			link(&["make: fn () -> helper {}", helper]),
+			link_all(&["make: fn () -> helper {}", helper]),
 			Err(crate::CompilationError::Lex(LexError::ReferenceToUndefinedType { type_name })) if type_name == "helper"
 		));
 		// A member its owner lacks is misspelled, even when a later declaration has the member's name.
@@ -801,7 +783,6 @@ mod tests {
 	// This AST identity test keeps both same-named buffer scopes in one contiguous assertion tree.
 	#[allow(clippy::cognitive_complexity)]
 	fn lex_same_named_buffer_members_resolve_to_lowered_arrays() {
-		let builtins = crate::Builtins::new();
 		let script = r#"
 		main: fn () -> void {
 			let material_index: u32 = meshes.meshes[0].material_index;
@@ -809,7 +790,7 @@ mod tests {
 		}
 		"#;
 
-		let mut program = Program::new(&builtins);
+		let mut program = Program::new(builtins());
 		let u32_type = program.get_child(program.root(), "u32").expect("Expected u32");
 		let material_index_name = program.intern("material_index");
 		let material_index = program.add(Node::member(material_index_name, u32_type));
@@ -884,7 +865,6 @@ mod tests {
 
 	#[test]
 	fn lex_local_named_like_its_field_resolves_access_to_the_field() {
-		let builtins = crate::Builtins::new();
 		let script = r#"
 		Transform: struct { model: mat4f, }
 		transforms: descriptor<{ type: Transform[], binding: 0, access: read }>;
@@ -894,7 +874,7 @@ mod tests {
 		}
 		"#;
 
-		let program = crate::compile_to_besl(script, crate::Program::new(&builtins)).expect("Failed to lex");
+		let program = lex(script);
 		let main = program.get_descendant(program.root(), "main").expect("Expected main");
 		let Nodes::Function { statements, .. } = program[main].node() else {
 			panic!("Expected function");
@@ -925,12 +905,9 @@ mod tests {
 	/// A `when` lexes to distinct labels and one default, following Rust's first-match-wins rule.
 	#[test]
 	fn when_resolves_unreachable_patterns() {
-		let builtins = crate::Builtins::new();
-		let program = crate::compile_to_besl(
+		let program = lex(
 			"main: fn () -> void { let n: u32 = 0; when n { 0 | 1 => n = 1, 1 | 2 => n = 2, 0 => n = 3, 3 | _ => n = 4, 4 => n = 5 } }",
-			crate::Program::new(&builtins),
-		)
-		.expect("Expected the `when` to lex");
+		);
 		let main = program.get_child(program.root(), "main").expect("Expected main");
 		let Nodes::Function { statements, .. } = program[main].node() else {
 			panic!("Expected function");
@@ -953,18 +930,16 @@ mod tests {
 	/// Verifies `get_main` returns the entry-point function even when a struct declares a `main` member first.
 	#[test]
 	fn get_main_returns_the_entry_point_function() {
-		let builtins = crate::Builtins::new();
 		let source = r#"
 			Config: struct { main: u32, }
 			main: fn () -> void { }
 		"#;
 
-		let program = crate::compile_to_besl(source, crate::Program::new(&builtins)).expect("source should link");
+		let program = lex(source);
 		let main = program.get_main().expect("main function should be found");
 		assert!(matches!(program[main].node(), Nodes::Function { name, .. } if program.text(*name) == "main"));
 
-		let program = crate::compile_to_besl("Config: struct { main: u32, }", crate::Program::new(&builtins))
-			.expect("source should link");
+		let program = lex("Config: struct { main: u32, }");
 		assert!(program.get_main().is_none(), "a struct member is not an entry point");
 	}
 
@@ -1025,7 +1000,6 @@ mod tests {
 		const ATOMIC_DOCS: &str = "/docs/reference/besl/intrinsics#buffer-and-workgroup-atomics";
 		const BOOL_DOCS: &str = "reference/besl/language#bool-members";
 		const NEXT: &str = "next: fn () -> u32 { return 0; }";
-		let builtins = crate::Builtins::new();
 		let sampler_program = |declarations: &str, read: &str| {
 			format!(
 				"farthest_depth: sampler<{{ mip_filter: nearest, reduction: min }}>;\n{declarations}\nmain: fn () -> void {{ let value: f32 = {read}; value; }}"
@@ -1342,8 +1316,7 @@ mod tests {
 		}
 
 		for (source, expected) in cases {
-			let error = crate::compile_to_besl(&source, crate::Program::new(&builtins))
-				.expect_err(&format!("`{source}` should not link"));
+			let error = link(&source).expect_err(&format!("`{source}` should not link"));
 			let error = format!("{error:?}");
 			for part in expected {
 				assert!(error.contains(part), "`{source}` failed without `{part}`: {error}");
@@ -1354,7 +1327,6 @@ mod tests {
 	/// Verifies sources at the edges of the linking rules link.
 	#[test]
 	fn sources_within_the_linking_rules_link() {
-		let builtins = crate::Builtins::new();
 		let mut sources: Vec<String> = [
 			// A fragment stage reads the index of the primitive it shades through `StageInput`.
 			"main: fn (input: StageInput) -> output { id: u32 } { return { id: input.primitive_index }; }",
@@ -1401,8 +1373,7 @@ mod tests {
 		}
 
 		for source in sources {
-			crate::compile_to_besl(&source, crate::Program::new(&builtins))
-				.unwrap_or_else(|error| panic!("`{source}` should link: {error:?}"));
+			lex(&source);
 		}
 	}
 
@@ -1410,7 +1381,6 @@ mod tests {
 	/// not by the type of the index, and vectors by their vector type.
 	#[test]
 	fn intrinsic_calls_select_the_overload_of_their_argument_types() {
-		let builtins = crate::Builtins::new();
 		let script = r#"
 		shared_depth: workgroup<f32, 4>;
 		WEIGHTS: const f32[2] = f32[2](0.25, 0.75);
@@ -1423,7 +1393,7 @@ mod tests {
 		}
 		"#;
 
-		let program = crate::compile_to_besl(script, crate::Program::new(&builtins)).expect("Failed to lex");
+		let program = lex(script);
 		let main = program.get_main().expect("Expected main");
 		let Nodes::Function { statements, .. } = program[main].node() else {
 			panic!("Expected function");
@@ -1449,9 +1419,8 @@ mod tests {
 
 	/// Links `main` with `value` as the initializer of a local of type `r#type`.
 	fn link_value(r#type: &str, value: &str) -> Result<(), crate::CompilationError> {
-		let builtins = crate::Builtins::new();
 		let source = format!("main: fn () -> void {{ let x: {type} = {value}; }}", type = r#type);
-		crate::compile_to_besl(&source, crate::Program::new(&builtins)).map(drop)
+		link(&source).map(drop)
 	}
 
 	#[test]
@@ -1474,13 +1443,12 @@ mod tests {
 	fn bool_member_writes_through_nested_intrinsic_calls_link() {
 		// Writing a `bool` member checks its place for calls. A bodiless intrinsic call holds its arguments twice, as
 		// arguments and as their expansion, and the check used to walk both, so this depth would never finish.
-		let builtins = crate::Builtins::new();
 		let index = format!("{}1.0{}", "max(".repeat(30), ", 1.0)".repeat(30));
 		let source = format!(
 			"Flags: struct {{ ready: bool }} flags: descriptor<{{ type: Flags[], binding: 0, access: read_write }}>; main: fn () -> void {{ flags[u32({index})].ready = true; }}"
 		);
 
-		assert!(crate::compile_to_besl(&source, crate::Program::new(&builtins)).is_ok());
+		assert!(link(&source).is_ok());
 	}
 
 	#[test]

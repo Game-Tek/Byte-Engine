@@ -366,6 +366,34 @@ fn blur_region_push_constant(executable: &ExecutableProgram, origin: [u32; 2], e
 	push_constant
 }
 
+/// Builds a backdrop blur of `radius` over a `size`-pixel quad at `position`.
+fn blur_draw_element(position: [f32; 2], size: [f32; 2], radius: f32) -> UiBlurDrawElement {
+	UiBlurDrawElement {
+		place: UiDrawPlace {
+			position,
+			size,
+			..Default::default()
+		},
+		color: [1.0; 4],
+		corner_radii: [0.0; 4],
+		corner_exponent: 2.0,
+		sector: None,
+		trapezoid: None,
+		fade: EdgeFeather::none(),
+		radius,
+		path: None,
+		shadow: None,
+	}
+}
+
+fn blurs_list(layout_size: [f32; 2], blurs: Vec<UiBlurDrawElement>) -> UiDrawList {
+	UiDrawList {
+		layout_size,
+		blurs,
+		..UiDrawList::default()
+	}
+}
+
 mod blur;
 mod cpu;
 mod damage;

@@ -46,36 +46,10 @@ const REFLECTION_PYRAMID_MIP_COUNT: u32 = (REFLECTION_EXTENT / 2).ilog2() + 1;
 
 fn reflection_depth_pyramid(scene: ReflectionScene) -> Texture {
 	let half = REFLECTION_EXTENT / 2;
-	let mut depth: Vec<f32> = (0..half * half)
-		.map(|index| scene.surface(ssgi_ray_at(index % half, index / half, half)).0)
+	let base: Vec<[f32; 4]> = (0..half * half)
+		.map(|index| [scene.surface(ssgi_ray_at(index % half, index / half, half)).0, 0.0, 0.0, 1.0])
 		.collect();
-	let texels = |depth: &[f32]| depth.iter().map(|&z| [z, 0.0, 0.0, 1.0]).collect::<Vec<_>>();
-	let mut pyramid = Texture::from_texels(half, half, &texels(&depth));
-	let mut side = half;
-	for _ in 1..REFLECTION_PYRAMID_MIP_COUNT {
-		let nearest_nonzero = |a: f32, b: f32| {
-			if a == 0.0 {
-				b
-			} else if b == 0.0 {
-				a
-			} else {
-				a.min(b)
-			}
-		};
-		side /= 2;
-		depth = (0..side * side)
-			.map(|index| {
-				let [x, y] = [index % side * 2, index / side * 2];
-				let at = |x: u32, y: u32| depth[(y * side * 2 + x) as usize];
-				nearest_nonzero(
-					nearest_nonzero(at(x, y), at(x + 1, y)),
-					nearest_nonzero(at(x, y + 1), at(x + 1, y + 1)),
-				)
-			})
-			.collect();
-		pyramid.add_mip(Texture::from_texels(side, side, &texels(&depth)));
-	}
-	pyramid
+	scalar_mip_pyramid(half, &base, REFLECTION_PYRAMID_MIP_COUNT, nearest_nonzero_depth)
 }
 
 /// Renders `scene` into the previous frame's full-resolution images: the lit image, light multiplied by `exposure`, and
@@ -198,33 +172,27 @@ pub(super) fn trace_floor_reflection(
 	] {
 		inputs.write(member, value).expect("reflection inputs");
 	}
-	let mut parameters = executable.buffer("reflection_parameters");
-	for (member, value) in [
-		("world_to_previous_clip", Value::Mat4F(column_major(ssgi_projection()))),
-		("previous_exposure", Value::F32(PREVIOUS_EXPOSURE)),
-		("history_valid", Value::U32(previous_scene.is_some() as u32)),
-		("previous_depth_unproject_numerator", Value::F32(GTAO_DEPTH_NUMERATOR)),
-		("previous_depth_unproject_denominator_offset", Value::F32(GTAO_DEPTH_OFFSET)),
-		(
-			"max_steps",
-			Value::U32(crate::rendering::pipelines::visibility::render_pass::ReflectionSettings::default().max_steps),
-		),
-	] {
-		parameters.write(member, value).expect("reflection parameters");
-	}
 	// The fixture's pyramid starts at half of `REFLECTION_EXTENT` and halves exactly down to its last mip.
+	let mut pyramid_inverse_extents = [[0.0; 4]; 13];
 	for level in 0..REFLECTION_PYRAMID_MIP_COUNT {
 		let side = ((REFLECTION_EXTENT / 2) >> level) as f32;
-		parameters
-			.write(
-				Place::from("pyramid_inverse_extents").at(level as usize),
-				Value::Vec4F([1.0 / side, 1.0 / side, 0.5 / side, 0.5 / side]),
-			)
-			.expect("reflection pyramid scales");
+		pyramid_inverse_extents[level as usize] = [1.0 / side, 1.0 / side, 0.5 / side, 0.5 / side];
 	}
-	parameters
-		.write("last_pyramid_level", Value::U32(REFLECTION_PYRAMID_MIP_COUNT - 1))
-		.expect("reflection pyramid's last level");
+	let mut parameters = executable.buffer("reflection_parameters");
+	write_pod(
+		&mut parameters,
+		&crate::rendering::pipelines::visibility::layout::shader_data::ReflectionShaderParameters {
+			world_to_previous_clip: bytemuck::cast(column_major(ssgi_projection())),
+			previous_exposure: PREVIOUS_EXPOSURE,
+			history_valid: previous_scene.is_some() as u32,
+			previous_depth_unproject_numerator: GTAO_DEPTH_NUMERATOR,
+			previous_depth_unproject_denominator_offset: GTAO_DEPTH_OFFSET,
+			pyramid_inverse_extents,
+			max_steps: crate::rendering::pipelines::visibility::render_pass::ReflectionSettings::default().max_steps,
+			last_pyramid_level: REFLECTION_PYRAMID_MIP_COUNT - 1,
+			..Default::default()
+		},
+	);
 	let mut depth_pyramid = reflection_depth_pyramid(scene);
 	let (mut previous_lit, mut previous_depth) = reflection_previous_frame(previous_scene.unwrap_or(scene), PREVIOUS_EXPOSURE);
 	let mut results = executable.buffer("results");
@@ -367,21 +335,7 @@ pub(super) fn sample_indirect_diffuse(
 		inputs.write(member, value).expect("indirect diffuse inputs");
 	}
 	// The camera constants of the half-resolution images, as `screen_view_data` builds them.
-	let projection = ssgi_projection();
-	let size = low_extent as f32;
-	let mut view = executable.buffer("half_resolution_view");
-	for (member, value) in [
-		(
-			"pixel_to_ray_mul",
-			Value::Vec2F([2.0 / (size * projection[0]), -2.0 / (size * projection[5])]),
-		),
-		(
-			"pixel_to_ray_add",
-			Value::Vec2F([(1.0 / size - 1.0) / projection[0], (1.0 - 1.0 / size) / projection[5]]),
-		),
-	] {
-		view.write(member, value).expect("SSGI view");
-	}
+	let mut view = half_resolution_view_data(&executable, low_extent, low_extent);
 	let mut depth = Texture::from_texels(low_extent, low_extent, low_depth);
 	let mut normals = Texture::from_texels(low_extent, low_extent, low_normals);
 	let mut history = Texture::from_texels(low_extent, low_extent, history);

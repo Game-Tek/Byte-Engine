@@ -395,6 +395,92 @@ pub(super) fn multiframe_resources(device: &mut impl ghi::context::Context, queu
 	}
 }
 
+/// Uploads `source_bytes` as a 3D `source_format` image of `extent`, runs a compute shader reading slot 0 as a
+/// sampled `Texture3D` and writing slot 1 as an `RGBA8UNORM` storage `Texture3D`, and verifies readback against
+/// `expected`.
+fn volume_round_trip(
+	device: &mut impl ghi::context::Context,
+	queue_handle: QueueHandle,
+	name: &str,
+	source_format: Formats,
+	extent: Extent,
+	source_bytes: &[u8],
+	expected: &[u8],
+	shader_source: ShaderSource,
+) {
+	let source = device.build_image(
+		ghi::resources::image::Builder::new(source_format, Uses::Image | Uses::TransferDestination)
+			.name(name)
+			.extent(extent),
+	);
+	let copy_layout = ghi::ImageCopyLayout::new(source_format, extent, extent.depth() as usize).unwrap();
+	let staging = device.build_buffer::<[u8]>(
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
+			.name(name)
+			.host_access(ghi::HostAccess::Write)
+			.length(copy_layout.padded_size),
+	);
+	copy_layout.write_rows(buffer_contents(device, staging), source_bytes, copy_layout.compact_bytes_per_row);
+	device.record(queue_handle, None, |recording| {
+		recording.copy_buffer_to_images(&[copy_layout.copy(staging.into(), 0, source.into(), 0)]);
+	});
+	let destination = device.build_image(
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
+			.name(name)
+			.extent(extent),
+	);
+
+	let source_resource = ghi::ShaderResourceDescriptor::single(
+		ghi::ResourceSlot::new(0),
+		ghi::ResourceKind::SampledImage,
+		ghi::AccessPolicies::READ,
+	)
+	.texture_view_type(ghi::TextureViewTypes::Texture3D);
+	let destination_resource = ghi::ShaderResourceDescriptor::single(
+		ghi::ResourceSlot::new(1),
+		ghi::ResourceKind::StorageImage,
+		ghi::AccessPolicies::WRITE,
+	)
+	.texture_view_type(ghi::TextureViewTypes::Texture3D);
+	let layout = ghi::DescriptorSetLayout::new(name, [source_resource, destination_resource]);
+	let compute_shader = shader(
+		device,
+		name,
+		ShaderTypes::Compute,
+		shader_source,
+		[ghi::ShaderDescriptorSet::new(layout.clone())],
+	);
+	let pipeline = device.create_compute_pipeline(pipelines::compute::Builder::new(
+		&[],
+		ShaderParameter::new(&compute_shader, ShaderTypes::Compute),
+	));
+	let descriptor_set = device.create_descriptor_set(Some(name), &layout);
+	device.write(&[
+		ghi::DescriptorWrite::image(descriptor_set, source_resource.slot(), source, Layouts::Read),
+		ghi::DescriptorWrite::image(descriptor_set, destination_resource.slot(), destination, Layouts::General),
+	]);
+
+	let transfer = record_frame!(device, Frames::new(device, queue_handle), 0, |recording| {
+		recording
+			.bind_compute_pipeline(pipeline)
+			.bind_descriptor_sets(&[descriptor_set])
+			.dispatch(DispatchExtent::new(extent, Extent::new(1, 1, 1)));
+		transfer(recording, destination)
+	});
+	device.wait();
+
+	let readback = device.get_image_data(transfer).unwrap_or_else(|error| {
+		panic!(
+			"{name} mapping failed ({error:?}). The most likely cause is that the native 3D copy footprint was not retained through submission."
+		)
+	});
+	assert_eq!(readback.extent, extent);
+	assert_eq!(readback.bytes_per_row, 12);
+	assert_eq!(readback.bytes_per_image, 24);
+	assert_eq!(readback.bytes, expected);
+	assert!(!device.has_errors());
+}
+
 /// Uploads, reads, writes, and repacks a small 3D LUT through native Texture3D descriptors, so a copy from a buffer
 /// into the volume must fill every depth slice.
 pub(super) fn texture3d_lut_round_trip(device: &mut impl ghi::context::Context, queue_handle: QueueHandle) {
@@ -414,45 +500,14 @@ pub(super) fn texture3d_lut_round_trip(device: &mut impl ghi::context::Context, 
 		}
 	}
 
-	let source = device.build_image(
-		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::TransferDestination)
-			.name("3D LUT source")
-			.extent(extent),
-	);
-	let layout = ghi::ImageCopyLayout::new(Formats::RGBA8UNORM, extent, extent.depth() as usize).unwrap();
-	let staging = device.build_buffer::<[u8]>(
-		ghi::resources::buffer::Builder::new(Uses::TransferSource)
-			.name("3D LUT staging")
-			.host_access(ghi::HostAccess::Write)
-			.length(layout.padded_size),
-	);
-	layout.write_rows(buffer_contents(device, staging), &expected, layout.compact_bytes_per_row);
-	device.record(queue_handle, None, |recording| {
-		recording.copy_buffer_to_images(&[layout.copy(staging.into(), 0, source.into(), 0)]);
-	});
-	let destination = device.build_image(
-		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
-			.name("3D LUT destination")
-			.extent(extent),
-	);
-
-	let source_resource = ghi::ShaderResourceDescriptor::single(
-		ghi::ResourceSlot::new(0),
-		ghi::ResourceKind::SampledImage,
-		ghi::AccessPolicies::READ,
-	)
-	.texture_view_type(ghi::TextureViewTypes::Texture3D);
-	let destination_resource = ghi::ShaderResourceDescriptor::single(
-		ghi::ResourceSlot::new(1),
-		ghi::ResourceKind::StorageImage,
-		ghi::AccessPolicies::WRITE,
-	)
-	.texture_view_type(ghi::TextureViewTypes::Texture3D);
-	let layout = ghi::DescriptorSetLayout::new("Texture3D LUT descriptors", [source_resource, destination_resource]);
-	let compute_shader = shader(
+	volume_round_trip(
 		device,
+		queue_handle,
 		"Texture3D LUT round trip",
-		ShaderTypes::Compute,
+		Formats::RGBA8UNORM,
+		extent,
+		&expected,
+		&expected,
 		ShaderSource::PlatformNative {
 			glsl: r#"
 				#version 450
@@ -498,35 +553,7 @@ pub(super) fn texture3d_lut_round_trip(device: &mut impl ghi::context::Context, 
 			"#,
 			hlsl_entry_point: "compute_main",
 		},
-		[ghi::ShaderDescriptorSet::new(layout.clone())],
 	);
-	let pipeline = device.create_compute_pipeline(pipelines::compute::Builder::new(
-		&[],
-		ShaderParameter::new(&compute_shader, ShaderTypes::Compute),
-	));
-	let descriptor_set = device.create_descriptor_set(Some("Texture3D LUT descriptors"), &layout);
-	device.write(&[
-		ghi::DescriptorWrite::image(descriptor_set, source_resource.slot(), source, Layouts::Read),
-		ghi::DescriptorWrite::image(descriptor_set, destination_resource.slot(), destination, Layouts::General),
-	]);
-
-	let transfer = record_frame!(device, Frames::new(device, queue_handle), 0, |recording| {
-		recording
-			.bind_compute_pipeline(pipeline)
-			.bind_descriptor_sets(&[descriptor_set])
-			.dispatch(DispatchExtent::new(extent, Extent::new(1, 1, 1)));
-		transfer(recording, destination)
-	});
-	device.wait();
-
-	let readback = device.get_image_data(transfer).expect(
-		"Texture3D mapping failed. The most likely cause is that the native 3D copy footprint was not retained through submission.",
-	);
-	assert_eq!(readback.extent, extent);
-	assert_eq!(readback.bytes_per_row, 12);
-	assert_eq!(readback.bytes_per_image, 24);
-	assert_eq!(readback.bytes, expected);
-	assert!(!device.has_errors());
 }
 
 /// Uploads a small 3D image of 16-bit unsigned texels, such as a lookup table of bit masks, and has a compute shader
@@ -543,45 +570,14 @@ pub(super) fn unsigned_volume_round_trip(device: &mut impl ghi::context::Context
 		.flat_map(|texel| [texel.to_le_bytes()[0], texel.to_le_bytes()[1], 0, 255])
 		.collect();
 
-	let source = device.build_image(
-		ghi::resources::image::Builder::new(Formats::U16, Uses::Image | Uses::TransferDestination)
-			.name("Unsigned volume source")
-			.extent(extent),
-	);
-	let layout = ghi::ImageCopyLayout::new(Formats::U16, extent, extent.depth() as usize).unwrap();
-	let staging = device.build_buffer::<[u8]>(
-		ghi::resources::buffer::Builder::new(Uses::TransferSource)
-			.name("Unsigned volume staging")
-			.host_access(ghi::HostAccess::Write)
-			.length(layout.padded_size),
-	);
-	layout.write_rows(buffer_contents(device, staging), &source_bytes, layout.compact_bytes_per_row);
-	device.record(queue_handle, None, |recording| {
-		recording.copy_buffer_to_images(&[layout.copy(staging.into(), 0, source.into(), 0)]);
-	});
-	let destination = device.build_image(
-		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Storage | Uses::TransferSource)
-			.name("Unsigned volume destination")
-			.extent(extent),
-	);
-
-	let source_resource = ghi::ShaderResourceDescriptor::single(
-		ghi::ResourceSlot::new(0),
-		ghi::ResourceKind::SampledImage,
-		ghi::AccessPolicies::READ,
-	)
-	.texture_view_type(ghi::TextureViewTypes::Texture3D);
-	let destination_resource = ghi::ShaderResourceDescriptor::single(
-		ghi::ResourceSlot::new(1),
-		ghi::ResourceKind::StorageImage,
-		ghi::AccessPolicies::WRITE,
-	)
-	.texture_view_type(ghi::TextureViewTypes::Texture3D);
-	let layout = ghi::DescriptorSetLayout::new("Unsigned volume descriptors", [source_resource, destination_resource]);
-	let compute_shader = shader(
+	volume_round_trip(
 		device,
+		queue_handle,
 		"Unsigned volume round trip",
-		ShaderTypes::Compute,
+		Formats::U16,
+		extent,
+		&source_bytes,
+		&expected,
 		ShaderSource::PlatformNative {
 			glsl: r#"
 				#version 450
@@ -631,33 +627,7 @@ pub(super) fn unsigned_volume_round_trip(device: &mut impl ghi::context::Context
 			"#,
 			hlsl_entry_point: "compute_main",
 		},
-		[ghi::ShaderDescriptorSet::new(layout.clone())],
 	);
-	let pipeline = device.create_compute_pipeline(pipelines::compute::Builder::new(
-		&[],
-		ShaderParameter::new(&compute_shader, ShaderTypes::Compute),
-	));
-	let descriptor_set = device.create_descriptor_set(Some("Unsigned volume descriptors"), &layout);
-	device.write(&[
-		ghi::DescriptorWrite::image(descriptor_set, source_resource.slot(), source, Layouts::Read),
-		ghi::DescriptorWrite::image(descriptor_set, destination_resource.slot(), destination, Layouts::General),
-	]);
-
-	let transfer = record_frame!(device, Frames::new(device, queue_handle), 0, |recording| {
-		recording
-			.bind_compute_pipeline(pipeline)
-			.bind_descriptor_sets(&[descriptor_set])
-			.dispatch(DispatchExtent::new(extent, Extent::new(1, 1, 1)));
-		transfer(recording, destination)
-	});
-	device.wait();
-
-	let readback = device.get_image_data(transfer).expect(
-		"Unsigned volume mapping failed. The most likely cause is that the readback of the destination volume was not retained through submission.",
-	);
-	assert_eq!(readback.extent, extent);
-	assert_eq!(readback.bytes, expected);
-	assert!(!device.has_errors());
 }
 
 /// Checks whole and region copies from a buffer into an R8 image against GPU readback, including untouched texels and

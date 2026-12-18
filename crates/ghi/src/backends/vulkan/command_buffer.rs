@@ -97,23 +97,33 @@ use transitions::{PlannedTransitions, TransitionStateUpdates, buffer_image_heigh
 
 #[cfg(test)]
 mod tests {
+	use ash::vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+
 	use super::*;
 
 	type BufferStates = HashMap<Handles, Vec<BufferTransitionState>>;
 
-	fn transition(stage: vk::PipelineStageFlags2, access: vk::AccessFlags2, layout: vk::ImageLayout) -> TransitionState {
+	fn buf(index: usize) -> Handles {
+		Handles::Buffer(BufferHandle::from_index(index))
+	}
+
+	fn img(index: usize) -> Handles {
+		Handles::Image(ImageHandle::from_index(index))
+	}
+
+	fn transition(stage: S, access: A, layout: L) -> TransitionState {
 		TransitionState::new(stage, access, layout)
 	}
 
-	fn buffer_transition(stage: vk::PipelineStageFlags2, access: vk::AccessFlags2) -> TransitionState {
-		transition(stage, access, vk::ImageLayout::UNDEFINED)
+	fn buffer_transition(stage: S, access: A) -> TransitionState {
+		transition(stage, access, L::UNDEFINED)
 	}
 
-	/// Builds a state that is read after a transfer write it still has to order against.
-	fn read_after_write(stage: vk::PipelineStageFlags2, access: vk::AccessFlags2, layout: vk::ImageLayout) -> TransitionState {
+	/// Builds a state that is read after a write it still has to order against.
+	fn read_after_write(stage: S, access: A, layout: L, write_stage: S, write_access: A) -> TransitionState {
 		let mut state = transition(stage, access, layout);
-		state.last_write_stage = vk::PipelineStageFlags2::TRANSFER;
-		state.last_write_access = vk::AccessFlags2::TRANSFER_WRITE;
+		state.last_write_stage = write_stage;
+		state.last_write_access = write_access;
 		state
 	}
 
@@ -158,18 +168,36 @@ mod tests {
 		)
 	}
 
+	fn plan_buffer(prev: TransitionState, next: TransitionState) -> PlannedTransitions {
+		let handle = buf(1);
+		plan(
+			&[(handle, prev)],
+			&BufferStates::default(),
+			[consumption(handle, next)],
+			None,
+			Some(vk::Buffer::from_raw(1)),
+		)
+	}
+
+	fn plan_image(prev: TransitionState, next: TransitionState) -> PlannedTransitions {
+		let handle = img(1);
+		plan(
+			&[(handle, prev)],
+			&BufferStates::default(),
+			[consumption(handle, next)],
+			Some((vk::Image::from_raw(1), vk::Format::R8G8B8A8_UNORM)),
+			None,
+		)
+	}
+
+	fn plan_buffer_ranges(tracked: &BufferStates, next: VulkanConsumption) -> PlannedTransitions {
+		plan(&[], tracked, [next], None, Some(vk::Buffer::from_raw(1)))
+	}
+
 	#[test]
 	fn planner_barriers_equal_write_states() {
-		let handle = Handles::Buffer(BufferHandle::from_index(1));
-		let write = buffer_transition(vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
-
-		let planned = plan(
-			&[(handle, write)],
-			&BufferStates::default(),
-			[consumption(handle, write)],
-			None,
-			Some(vk::Buffer::from_raw(13)),
-		);
+		let write = buffer_transition(S::TRANSFER, A::TRANSFER_WRITE);
+		let planned = plan_buffer(write, write);
 
 		assert!(planned.image_barriers.is_empty());
 		assert_eq!(planned.buffer_barriers.len(), 1);
@@ -181,82 +209,38 @@ mod tests {
 
 	#[test]
 	fn planner_merges_read_after_read_buffer_state_without_a_barrier() {
-		let handle = Handles::Buffer(BufferHandle::from_index(11));
-		let fragment_read = buffer_transition(vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_READ);
-		let compute_read = buffer_transition(vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ);
-
-		let planned = plan(
-			&[(handle, fragment_read)],
-			&BufferStates::default(),
-			[consumption(handle, compute_read)],
-			None,
-			Some(vk::Buffer::from_raw(12)),
-		);
+		let fragment_read = buffer_transition(S::FRAGMENT_SHADER, A::SHADER_READ);
+		let compute_read = buffer_transition(S::COMPUTE_SHADER, A::SHADER_READ);
+		let planned = plan_buffer(fragment_read, compute_read);
 
 		assert!(planned.buffer_barriers.is_empty());
 		assert_eq!(planned.updates.states.len(), 1);
-		assert!(
-			planned.updates.states[0]
-				.1
-				.stage
-				.contains(fragment_read.stage | compute_read.stage)
-		);
+		assert!(planned.updates.states[0].1.stage.contains(fragment_read.stage | compute_read.stage));
 	}
 
 	#[test]
 	fn planner_barriers_read_after_read_for_stages_the_last_write_barrier_missed() {
-		let handle = Handles::Buffer(BufferHandle::from_index(20));
-		let fragment_read = read_after_write(
-			vk::PipelineStageFlags2::FRAGMENT_SHADER,
-			vk::AccessFlags2::SHADER_READ,
-			vk::ImageLayout::UNDEFINED,
-		);
-
-		let planned = plan(
-			&[(handle, fragment_read)],
-			&BufferStates::default(),
-			[consumption(
-				handle,
-				buffer_transition(vk::PipelineStageFlags2::VERTEX_SHADER, vk::AccessFlags2::SHADER_READ),
-			)],
-			None,
-			Some(vk::Buffer::from_raw(20)),
-		);
+		let fragment_read = read_after_write(S::FRAGMENT_SHADER, A::SHADER_READ, L::UNDEFINED, S::TRANSFER, A::TRANSFER_WRITE);
+		let planned = plan_buffer(fragment_read, buffer_transition(S::VERTEX_SHADER, A::SHADER_READ));
 
 		assert_eq!(planned.buffer_barriers.len(), 1);
 		let barrier = planned.buffer_barriers[0];
-		assert!(barrier.src_stage_mask.contains(vk::PipelineStageFlags2::TRANSFER));
-		assert!(barrier.src_access_mask.contains(vk::AccessFlags2::TRANSFER_WRITE));
-		assert_eq!(barrier.dst_stage_mask, vk::PipelineStageFlags2::VERTEX_SHADER);
-		let state = planned.updates.states[0].1;
-		assert!(
-			state
-				.stage
-				.contains(vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::VERTEX_SHADER)
-		);
+		assert!(barrier.src_stage_mask.contains(S::TRANSFER));
+		assert!(barrier.src_access_mask.contains(A::TRANSFER_WRITE));
+		assert_eq!(barrier.dst_stage_mask, S::VERTEX_SHADER);
+		assert!(planned.updates.states[0].1.stage.contains(S::FRAGMENT_SHADER | S::VERTEX_SHADER));
 	}
 
 	#[test]
 	fn planner_skips_read_after_read_already_visible_to_the_new_stage() {
-		let handle = Handles::Image(ImageHandle::from_index(21));
 		let sampled = read_after_write(
-			vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-			vk::AccessFlags2::SHADER_SAMPLED_READ,
-			vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+			S::FRAGMENT_SHADER | S::COMPUTE_SHADER,
+			A::SHADER_SAMPLED_READ,
+			L::SHADER_READ_ONLY_OPTIMAL,
+			S::TRANSFER,
+			A::TRANSFER_WRITE,
 		);
-		let compute_sample = transition(
-			vk::PipelineStageFlags2::COMPUTE_SHADER,
-			vk::AccessFlags2::SHADER_SAMPLED_READ,
-			vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-		);
-
-		let planned = plan(
-			&[(handle, sampled)],
-			&BufferStates::default(),
-			[consumption(handle, compute_sample)],
-			Some((vk::Image::from_raw(21), vk::Format::R8G8B8A8_UNORM)),
-			None,
-		);
+		let planned = plan_image(sampled, transition(S::COMPUTE_SHADER, A::SHADER_SAMPLED_READ, L::SHADER_READ_ONLY_OPTIMAL));
 
 		assert!(planned.image_barriers.is_empty());
 		assert_eq!(planned.updates.states.len(), 1);
@@ -264,59 +248,23 @@ mod tests {
 
 	#[test]
 	fn planner_barriers_first_reader_after_a_consumed_transfer_write() {
-		let handle = Handles::Image(ImageHandle::from_index(22));
 		// consume_last_resources leaves pending uploads as a TRANSFER/NONE state that only remembers the write.
-		let consumed_upload = read_after_write(
-			vk::PipelineStageFlags2::TRANSFER,
-			vk::AccessFlags2::NONE,
-			vk::ImageLayout::GENERAL,
-		);
-		let fragment_read = transition(
-			vk::PipelineStageFlags2::FRAGMENT_SHADER,
-			vk::AccessFlags2::SHADER_READ,
-			vk::ImageLayout::GENERAL,
-		);
-
-		let planned = plan(
-			&[(handle, consumed_upload)],
-			&BufferStates::default(),
-			[consumption(handle, fragment_read)],
-			Some((vk::Image::from_raw(22), vk::Format::R8G8B8A8_UNORM)),
-			None,
-		);
+		let consumed_upload = read_after_write(S::TRANSFER, A::NONE, L::GENERAL, S::TRANSFER, A::TRANSFER_WRITE);
+		let planned = plan_image(consumed_upload, transition(S::FRAGMENT_SHADER, A::SHADER_READ, L::GENERAL));
 
 		assert_eq!(planned.image_barriers.len(), 1);
 		let barrier = planned.image_barriers[0];
-		assert_eq!(
-			(barrier.old_layout, barrier.new_layout),
-			(vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
-		);
-		assert!(barrier.src_access_mask.contains(vk::AccessFlags2::TRANSFER_WRITE));
-		assert_eq!(barrier.dst_stage_mask, vk::PipelineStageFlags2::FRAGMENT_SHADER);
+		assert_eq!((barrier.old_layout, barrier.new_layout), (L::GENERAL, L::GENERAL));
+		assert!(barrier.src_access_mask.contains(A::TRANSFER_WRITE));
+		assert_eq!(barrier.dst_stage_mask, S::FRAGMENT_SHADER);
 	}
 
 	#[test]
 	fn planner_barriers_image_read_after_read_for_uncovered_stages_without_write_history() {
-		let handle = Handles::Image(ImageHandle::from_index(23));
 		// The layout transition into this state is itself a write the new stage must be ordered after.
-		let fragment_sample = transition(
-			vk::PipelineStageFlags2::FRAGMENT_SHADER,
-			vk::AccessFlags2::SHADER_SAMPLED_READ,
-			vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-		);
-		let vertex_sample = transition(
-			vk::PipelineStageFlags2::VERTEX_SHADER,
-			vk::AccessFlags2::SHADER_SAMPLED_READ,
-			vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-		);
-
-		let planned = plan(
-			&[(handle, fragment_sample)],
-			&BufferStates::default(),
-			[consumption(handle, vertex_sample)],
-			Some((vk::Image::from_raw(23), vk::Format::R8G8B8A8_UNORM)),
-			None,
-		);
+		let fragment_sample = transition(S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ, L::SHADER_READ_ONLY_OPTIMAL);
+		let vertex_sample = transition(S::VERTEX_SHADER, A::SHADER_SAMPLED_READ, L::SHADER_READ_ONLY_OPTIMAL);
+		let planned = plan_image(fragment_sample, vertex_sample);
 
 		assert_eq!(planned.image_barriers.len(), 1);
 		assert!(planned.image_barriers[0].src_stage_mask.contains(fragment_sample.stage));
@@ -324,63 +272,35 @@ mod tests {
 
 	#[test]
 	fn planner_keeps_pending_writes_for_untouched_parts_of_a_split_buffer_range() {
-		let handle = Handles::Buffer(BufferHandle::from_index(24));
-		let buffer = Some(vk::Buffer::from_raw(24));
-		let copy_write = buffer_transition(vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE);
-		let compute_read = buffer_transition(vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ);
+		let handle = buf(24);
+		let copy_write = buffer_transition(S::COPY, A::TRANSFER_WRITE);
+		let compute_read = buffer_transition(S::COMPUTE_SHADER, A::SHADER_READ);
 		let mut tracked = buffer_states(handle, &[(BufferRange::new(0, 128), copy_write)]);
 
-		let first = plan(
-			&[],
-			&tracked,
-			[ranged_consumption(handle, compute_read, BufferRange::new(64, 64))],
-			None,
-			buffer,
-		);
+		let first = plan_buffer_ranges(&tracked, ranged_consumption(handle, compute_read, BufferRange::new(64, 64)));
 		assert_eq!(first.buffer_barriers.len(), 1);
 		assert_eq!((first.buffer_barriers[0].offset, first.buffer_barriers[0].size), (64, 64));
 		tracked.extend(first.updates.buffer_states);
 
-		let second = plan(
-			&[],
-			&tracked,
-			[ranged_consumption(handle, compute_read, BufferRange::new(0, 64))],
-			None,
-			buffer,
-		);
-
+		let second = plan_buffer_ranges(&tracked, ranged_consumption(handle, compute_read, BufferRange::new(0, 64)));
 		assert_eq!(second.buffer_barriers.len(), 1);
 		let barrier = second.buffer_barriers[0];
 		assert_eq!((barrier.offset, barrier.size), (0, 64));
-		assert!(barrier.src_access_mask.contains(vk::AccessFlags2::TRANSFER_WRITE));
+		assert!(barrier.src_access_mask.contains(A::TRANSFER_WRITE));
 	}
 
 	#[test]
 	fn planner_clips_buffer_barriers_to_each_tracked_range() {
-		let handle = Handles::Buffer(BufferHandle::from_index(25));
-		let write = buffer_transition(vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE);
+		let handle = buf(25);
+		let write = buffer_transition(S::COPY, A::TRANSFER_WRITE);
 		let tracked = buffer_states(
 			handle,
-			&[
-				(BufferRange::new(0, 64), write),
-				(BufferRange::new(64, vk::WHOLE_SIZE), write),
-			],
+			&[(BufferRange::new(0, 64), write), (BufferRange::new(64, vk::WHOLE_SIZE), write)],
 		);
-		let vertex_read = buffer_transition(vk::PipelineStageFlags2::VERTEX_INPUT, vk::AccessFlags2::VERTEX_ATTRIBUTE_READ);
+		let vertex_read = buffer_transition(S::VERTEX_INPUT, A::VERTEX_ATTRIBUTE_READ);
 
-		let planned = plan(
-			&[],
-			&tracked,
-			[consumption(handle, vertex_read)],
-			None,
-			Some(vk::Buffer::from_raw(25)),
-		);
-
-		let ranges = planned
-			.buffer_barriers
-			.iter()
-			.map(|barrier| (barrier.offset, barrier.size))
-			.collect::<Vec<_>>();
+		let planned = plan_buffer_ranges(&tracked, consumption(handle, vertex_read));
+		let ranges: Vec<_> = planned.buffer_barriers.iter().map(|b| (b.offset, b.size)).collect();
 		assert_eq!(ranges, vec![(0, 64), (64, vk::WHOLE_SIZE)]);
 		let (_, states) = &planned.updates.buffer_states[0];
 		assert_eq!(states.len(), 1, "identical adjacent read states should coalesce");
@@ -389,50 +309,29 @@ mod tests {
 
 	#[test]
 	fn acquired_swapchain_image_barrier_is_sourced_from_its_first_use_stage() {
-		let handle = Handles::Image(ImageHandle::from_index(26));
+		let handle = img(26);
 		let acquired = vk::Image::from_raw(26);
-		let acquired_state = transition(
-			vk::PipelineStageFlags2::NONE,
-			vk::AccessFlags2::NONE,
-			vk::ImageLayout::UNDEFINED,
-		);
-		let compute_write = transition(
-			vk::PipelineStageFlags2::COMPUTE_SHADER,
-			vk::AccessFlags2::SHADER_STORAGE_WRITE,
-			vk::ImageLayout::GENERAL,
-		);
-
 		let mut planned = plan(
-			&[(handle, acquired_state)],
+			&[(handle, transition(S::NONE, A::NONE, L::UNDEFINED))],
 			&BufferStates::default(),
-			[consumption(handle, compute_write)],
+			[consumption(handle, transition(S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::GENERAL))],
 			Some((acquired, vk::Format::B8G8R8A8_UNORM)),
 			None,
 		);
 
 		let first_use_stage = CommandBufferRecording::chain_barriers_to_acquire(&mut planned.image_barriers, acquired);
-
-		assert_eq!(first_use_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+		assert_eq!(first_use_stage, S::COMPUTE_SHADER);
 		let barrier = planned.image_barriers[0];
-		assert_eq!(barrier.src_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
-		assert_eq!(
-			(barrier.old_layout, barrier.new_layout),
-			(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)
-		);
+		assert_eq!(barrier.src_stage_mask, S::COMPUTE_SHADER);
+		assert_eq!((barrier.old_layout, barrier.new_layout), (L::UNDEFINED, L::GENERAL));
 	}
 
 	#[test]
 	fn planner_skips_non_overlapping_buffer_ranges() {
-		let handle = Handles::Buffer(BufferHandle::from_index(12));
-		let copy_write = buffer_transition(vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE);
-
-		let planned = plan(
-			&[],
-			&buffer_states(handle, &[(BufferRange::new(0, 64), copy_write)]),
-			[ranged_consumption(handle, copy_write, BufferRange::new(128, 64))],
-			None,
-			Some(vk::Buffer::from_raw(14)),
-		);
+		let handle = buf(12);
+		let copy_write = buffer_transition(S::COPY, A::TRANSFER_WRITE);
+		let tracked = buffer_states(handle, &[(BufferRange::new(0, 64), copy_write)]);
+		let planned = plan_buffer_ranges(&tracked, ranged_consumption(handle, copy_write, BufferRange::new(128, 64)));
 
 		assert!(planned.buffer_barriers.is_empty());
 		assert_eq!(planned.updates.buffer_states.len(), 1);
@@ -440,53 +339,31 @@ mod tests {
 
 	#[test]
 	fn planner_includes_last_buffer_write_when_read_state_transitions_to_write() {
-		let handle = Handles::Buffer(BufferHandle::from_index(14));
-		let copy_write = buffer_transition(vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE);
-		let mut read_state = buffer_transition(vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ);
-		read_state.last_write_stage = copy_write.stage;
-		read_state.last_write_access = copy_write.access;
+		let handle = buf(14);
+		let copy_write = buffer_transition(S::COPY, A::TRANSFER_WRITE);
+		let read_state = read_after_write(S::COMPUTE_SHADER, A::SHADER_READ, L::UNDEFINED, copy_write.stage, copy_write.access);
 		let range = BufferRange::new(64, 64);
+		let tracked = buffer_states(handle, &[(range, read_state)]);
 
-		let planned = plan(
-			&[],
-			&buffer_states(handle, &[(range, read_state)]),
-			[ranged_consumption(handle, copy_write, range)],
-			None,
-			Some(vk::Buffer::from_raw(16)),
-		);
-
+		let planned = plan_buffer_ranges(&tracked, ranged_consumption(handle, copy_write, range));
 		assert_eq!(planned.buffer_barriers.len(), 1);
 		let barrier = planned.buffer_barriers[0];
 		assert!(barrier.src_stage_mask.contains(read_state.stage | copy_write.stage));
 		assert!(barrier.src_access_mask.contains(read_state.access | copy_write.access));
-		assert_eq!(
-			(barrier.dst_stage_mask, barrier.dst_access_mask),
-			(copy_write.stage, copy_write.access)
-		);
+		assert_eq!((barrier.dst_stage_mask, barrier.dst_access_mask), (copy_write.stage, copy_write.access));
 	}
 
 	#[test]
 	fn planner_merges_repeated_consumptions_of_one_resource_into_one_barrier() {
 		// Uploading several mips of one image consumes it once per mip in the same batch, and a mesh buffer read as
 		// vertices and indices needs one barrier, after which later writers wait for both reads.
-		let image = Handles::Image(ImageHandle::from_index(31));
-		let buffer = Handles::Buffer(BufferHandle::from_index(10));
-		let sampled = transition(
-			vk::PipelineStageFlags2::FRAGMENT_SHADER,
-			vk::AccessFlags2::SHADER_READ,
-			vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-		);
-		let upload = consumption(
-			image,
-			transition(
-				vk::PipelineStageFlags2::TRANSFER,
-				vk::AccessFlags2::TRANSFER_WRITE,
-				vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-			),
-		);
-		let source = buffer_transition(vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
-		let vertex_read = buffer_transition(vk::PipelineStageFlags2::VERTEX_INPUT, vk::AccessFlags2::VERTEX_ATTRIBUTE_READ);
-		let index_read = buffer_transition(vk::PipelineStageFlags2::INDEX_INPUT, vk::AccessFlags2::INDEX_READ);
+		let image = img(31);
+		let buffer = buf(10);
+		let sampled = transition(S::FRAGMENT_SHADER, A::SHADER_READ, L::SHADER_READ_ONLY_OPTIMAL);
+		let upload = consumption(image, transition(S::TRANSFER, A::TRANSFER_WRITE, L::TRANSFER_DST_OPTIMAL));
+		let source = buffer_transition(S::TRANSFER, A::TRANSFER_WRITE);
+		let vertex_read = buffer_transition(S::VERTEX_INPUT, A::VERTEX_ATTRIBUTE_READ);
+		let index_read = buffer_transition(S::INDEX_INPUT, A::INDEX_READ);
 
 		let planned = plan(
 			&[(image, sampled), (buffer, source)],
@@ -537,14 +414,11 @@ mod tests {
 
 	#[test]
 	fn planner_skips_resources_without_native_storage_and_does_not_update_state() {
-		let write = buffer_transition(vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
-		let image = consumption(Handles::Image(ImageHandle::from_index(5)), write);
-		let buffer = consumption(Handles::Buffer(BufferHandle::from_index(7)), write);
-
+		let write = buffer_transition(S::TRANSFER, A::TRANSFER_WRITE);
 		let planned = plan(
 			&[],
 			&BufferStates::default(),
-			[image, buffer],
+			[consumption(img(5), write), consumption(buf(7), write)],
 			Some((vk::Image::null(), vk::Format::R8G8B8A8_UNORM)),
 			Some(vk::Buffer::null()),
 		);

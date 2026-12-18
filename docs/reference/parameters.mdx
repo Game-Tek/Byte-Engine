@@ -33,6 +33,26 @@ Its own arguments are commands, not parameters.
 The final list is logged at the info level, values included. Lookup is an
 exact, case-sensitive match on the full name.
 
+## Notation
+
+The documentation writes a parameter's value as its full name, `=`, and the
+value:
+
+```
+render.subsurface.enabled = true
+resources.roots = ["scenes/*", "audio/music/*"]
+```
+
+| Source | The same value |
+| --- | --- |
+| `config.json` | `"render.subsurface.enabled": true`, or the same name split into nested objects. A list is a JSON array. |
+| Environment | `BE_RENDER__SUBSURFACE__ENABLED=true` |
+| Process argument | `--render.subsurface.enabled=true` |
+| Console | `set render.subsurface.enabled true` |
+| Inspector | The name and the value, as their own fields. |
+
+A list in brackets sets one name per element; see [Sources](#sources).
+
 ## Values
 
 A value is text that the reader converts:

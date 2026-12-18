@@ -39,10 +39,9 @@ indices leave 15 after the 16 that vertex buffers and push constants use.
 
 ## How Metal binds a set
 
-Each set is one argument buffer, written once per frame copy. The MSL
-generator declares set `n` as an entry-point parameter at `[[buffer(16 + n)]]`
-and gives its arguments IDs from 0 in binding order, so an array's elements
-take consecutive IDs. A set the shader takes but doesn't read keeps its
+Each set is one argument buffer, written once per frame copy. Set `n` is at
+buffer index `16 + n`, and its arguments take IDs from 0 in binding order, so an
+array's elements take consecutive IDs. A set the shader takes but doesn't read keeps its
 position. `build_pipeline_layout` in `ghi/src/backends/metal/pipeline.rs` binds only the
 sets a stage reads.
 
@@ -59,14 +58,15 @@ them and a pipeline never declares them.
 
 Each descriptor set reserves one range in each heap for every frame in flight,
 and one for recordings outside frames, which their synchronizer retires.
-The GLSL generator declares each image as a `descriptor_heap` array and reads
-element `i` at `_besl_sets[s].x + resource + i`, and an application-bound
-sampler at `_besl_sets[s].y + sampler + i`. The first 120 bytes of push data
-hold those two bases for each pipeline set, and the shader's own push constants
-start at byte 128.
+A shader reads image element `i` of set `s` at heap index
+`resource base + resource + i`, and an application-bound sampler at
+`sampler base + sampler + i`, where `resource` and `sampler` are the binding's
+[placement](/docs/develop/besl/compilation#place-descriptors) offsets. The first
+120 bytes of push data hold the two bases of each pipeline set, and the
+shader's own push constants start at byte 128.
 
-Buffers and acceleration structures are variables at `layout(set = s, binding =
-b)` instead, with `b` the binding's `resource` offset. Pipeline creation chains
+Buffers and acceleration structures are bound by set and binding instead, with
+the binding number at the binding's `resource` offset. Pipeline creation chains
 a `HEAP_WITH_PUSH_INDEX` mapping for each set that holds them, which reads the
 set's resource base from the push data, so their descriptors sit in the same
 slots as through the heap alias. NVIDIA drivers mishandle both through the
@@ -75,13 +75,9 @@ offset, and a ray query that traverses a structure loses the device.
 
 Stages number their sets locally, and two stages can take one layer at
 different positions. Specialization constant `1984 + s` holds the pipeline set
-of the stage's set `s`, so both stages read the same push data. The GLSL
-generator and `ghi/src/backends/vulkan/descriptor_heap.rs` each define this interface once and
+of the stage's set `s`, so both stages read the same push data. The shader
+compiler and `ghi/src/backends/vulkan/descriptor_heap.rs` each define this interface once and
 point to each other; a change to one must change the other.
-
-glslang can't pass a heap element to a function, so the generator lowers a
-texture parameter to two heap indices, `p` and `p_sampler`, and reads them
-through per-type aliases.
 
 Writes are retained and applied when a set is bound. Writing a set records the
 write and marks the element dirty in every frame copy. A reverse index from each
@@ -100,13 +96,11 @@ the same 36 fixed samplers, in the same order as Vulkan's.
 
 Each frame copy of a set leases its ranges when the set is created and fills
 them with null descriptors, so a shader can read an element the application
-never wrote. The HLSL generator declares a single descriptor as a `static`
-global read from `ResourceDescriptorHeap` or `SamplerDescriptorHeap`, and an
-array as a struct whose `operator[]` reads the element at
-`NonUniformResourceIndex(base + i)`.
+never wrote. A shader reads element `i` of a set's range at the set's base
+plus `i`.
 
-Each stage declares `uint4 _besl_sets[]` at `register(b1, space0)`, sized to
-the last set it reads. Set `s` keeps its resource base at value `2s` and its
+Each stage reads the bases from root constants at register `b1`, space 0, up
+to the last set it reads. Set `s` keeps its resource base at value `2s` and its
 sampler base at `2s + 1`. Binding writes the descriptors of each copy that
 changed since it was last bound, then each stage's bases with
 `SetGraphicsRoot32BitConstants` or `SetComputeRoot32BitConstants`. The root
@@ -122,8 +116,8 @@ signature holds no tables and no static samplers.
 - A shader reads at most 15 sets on every backend, and the BESL and GHI limits
   stay equal.
 - The fixed sampler order is `filter + 2 × mip filter + 4 × reduction +
-  12 × address`, in the GLSL and HLSL generators, the Vulkan and DX12 sampler
-  heaps, and the reference.
+  12 × address`, in the shader compiler, the Vulkan and DX12 sampler heaps,
+  and the reference.
 - Binding allocates nothing and does no work proportional to the number of
   sets the context holds.
 - Every element a stage uses is written before the set is bound.
@@ -138,9 +132,10 @@ signature holds no tables and no static samplers.
 
 - `crates/besl/tests/descriptor_sets.rs` covers placement: per-set numbering,
   arrays as one binding, set order, and the errors for gaps and repeats.
-- The MSL, GLSL, and HLSL generator tests in
-  `crates/resource-management/src/shader/besl/backends` check the declarations
-  each generator emits for layered sets, arrays, and fixed samplers.
+- The BESL backend tests in
+  `crates/resource-management/src/shader/besl/backends` check how each backend
+  lowers layered sets, arrays, and fixed samplers; see
+  [Place descriptors](/docs/develop/besl/compilation#place-descriptors).
 - `ghi/src/resources/shader.rs` tests check that a layout requires dense numbering.
 - `ghi/src/backends/vulkan/descriptor_heap.rs` tests check set merging across stages,
   specialization indices, and the fixed sampler order.

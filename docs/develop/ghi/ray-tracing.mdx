@@ -6,16 +6,14 @@ icon: Sparkles
 
 Read this page before you change acceleration structures, ray tracing
 pipelines, shader binding tables, or `trace_rays` in the graphics hardware
-interface (GHI), or the Metal Shading Language (MSL) and GLSL that the shader
-compiler generates for them. It explains how the Metal backend builds ray
+interface (GHI). It explains how the Metal backend builds ray
 tracing from compute pipelines and visible function tables, how the Vulkan
 backend builds it from callable shaders and pipeline libraries, how the DX12
 backend builds it from callable shaders in a state object, why the API has the
 shape it has, and which rules a change must keep. The
 [GHI reference](/docs/use/ghi#ray-tracing) defines what the API accepts,
 and the [BESL compilation note](/docs/develop/besl/compilation#generate-ray-tracing-shaders)
-describes the MSL, GLSL, and HLSL that the shader compiler generates to follow
-these rules.
+describes how BESL ray tracing shaders lower to follow these rules.
 
 <Callout type="info" title="Change the rules on purpose">
 	The rules on this page are the contract between the GHI and the shaders it
@@ -31,7 +29,7 @@ that Metal has.
 | GHI object | Metal object |
 | --- | --- |
 | Ray generation shader | A compute kernel. |
-| Closest-hit shader | A `[[visible]]` function, compiled once to an `MTL4BinaryFunction`. |
+| Closest-hit shader | A visible function, compiled once to an `MTL4BinaryFunction`. |
 | Ray tracing pipeline | The kernel's compute pipeline state, linked with the binary function of every hit group. |
 | Shader binding table | A visible function table of that pipeline state. Entry *i* calls the closest hit of the hit group that record *i* names. |
 | Trace | A compute dispatch over the launch size. |
@@ -40,40 +38,12 @@ A trace runs in three steps:
 
 1. `trace_rays` binds the table at buffer 14 and dispatches the kernel, one
    thread for each point of the launch size.
-2. The kernel intersects its ray with an inline intersector tagged
-   `intersection_function_buffer`. Only that tag makes the result report
-   `function_id`, which is the instance's hit group offset plus the geometry
-   index: the hit's record. Every triangle is opaque, so no geometry calls an
-   intersection function, and the default, empty function buffer is enough.
+2. The kernel intersects its ray with an inline intersector, which reports the
+   hit's record: the instance's hit group offset plus the geometry index. Every
+   triangle is opaque, so no geometry calls an intersection function.
 3. The kernel calls the table entry of the record, which runs the closest hit
    of its hit group. The closest hit fills the payload that the kernel passes
    it.
-
-In MSL, the two sides of that contract look like this:
-
-```cpp
-kernel void ray_generation(
-	uint index [[thread_position_in_grid]],
-	visible_function_table<ClosestHit> hits [[buffer(14)]],
-	constant Rays& rays [[buffer(16)]],
-	constant Materials& materials [[buffer(17)]]) {
-	intersector<instancing, triangle_data, intersection_function_buffer> trace;
-	const ray probe(rays.origins[index].xyz, float3(0.0, 0.0, 1.0), 0.0, 100.0);
-	const auto result = trace.intersect(probe, rays.scene, intersection_function_buffer_arguments());
-	Payload payload = {};
-	if (result.type != intersection_type::none) {
-		const HitAttributes hit = { result.function_id, result.user_instance_id, result.geometry_id, result.primitive_id };
-		const SetAddresses sets = { { &rays, &materials } };
-		hits[result.function_id](payload, hit, sets);
-	}
-	rays.payloads[index] = payload;
-}
-
-[[visible]] void closest_hit(thread Payload& payload, thread const HitAttributes& hit, thread const SetAddresses& sets) {
-	constant Materials& materials = *static_cast<constant Materials*>(sets.sets[1]);
-	payload.value = materials.values[hit.record];
-}
-```
 
 ## Rules for the argument table
 
@@ -192,39 +162,9 @@ A trace runs in three steps:
 2. The shader finds its hit with a ray query. The query reports the instance's
    shader binding table offset, which is its hit group offset, and the geometry
    index, and their sum is the hit's record.
-3. The shader writes the payload and the hit into its callable data and calls
-   `executeCallableEXT(record, 0)`, which runs the callable at that record of
+3. The shader passes the payload and the hit to the callable at that record of
    the callable region. The closest hit reads the hit and updates the payload
    in place.
-
-In GLSL, the two sides of that contract look like this:
-
-```glsl
-// raygen
-struct Call { Payload payload; HitAttributes hit; };
-layout(location = 0) callableDataEXT Call call;
-void main() {
-	rayQueryEXT query;
-	rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, 0xFF, origins[gl_LaunchIDEXT.x].xyz, 0.0, vec3(0.0, 0.0, 1.0), 100.0);
-	while (rayQueryProceedEXT(query)) {}
-	Payload payload = Payload(0u, 0u);
-	if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-		uint geometry = uint(rayQueryGetIntersectionGeometryIndexEXT(query, true));
-		uint record = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, true) + geometry;
-		call.payload = payload;
-		call.hit = HitAttributes(record, geometry);
-		executeCallableEXT(record, 0);
-		payload = call.payload;
-	}
-	payloads[gl_LaunchIDEXT.x] = payload;
-}
-
-// callable
-layout(location = 0) callableDataInEXT Call call;
-void main() {
-	call.payload.value = values[call.hit.record];
-}
-```
 
 Closest hits read resources through the same descriptor bindings as the ray
 generation shader, because every stage of a Vulkan pipeline reaches one set of
@@ -232,8 +172,8 @@ bindings, so the backend passes no addresses.
 
 ## Rules for Vulkan pipelines
 
-- **Closest hits are callable shaders.** No shader calls `traceRayEXT`, so a
-  pipeline has no miss, hit, intersection, or any-hit stage, its maximum
+- **Closest hits are callable shaders.** No shader traces rays through the
+  pipeline, so a pipeline has no miss, hit, intersection, or any-hit stage, its maximum
   recursion depth is 0, and its payload and hit attribute sizes are 0. The
   closest-hit stage maps to `VK_SHADER_STAGE_CALLABLE_BIT_KHR`.
 - **A shader compiles once.** A factory, or a context that creates pipelines
@@ -277,12 +217,11 @@ bindings, so the backend passes no addresses.
 
 ## Rules for Vulkan acceleration structures
 
-- **Shaders never read a structure from the heap alias.** NVIDIA drivers lose
-  the device when a ray query traverses a structure loaded from a
-  `GL_EXT_descriptor_heap` array, while one mapped from a set and binding traces
-  correctly. Shaders declare each structure at `layout(set = s, binding = b)`,
-  as they do buffers; see
-  [How Vulkan binds a set](/docs/develop/rendering/descriptor-sets#how-vulkan-binds-a-set).
+- **Structures are bound by set and binding, never through the descriptor
+  heap.** NVIDIA drivers lose the device when a ray query traverses a structure
+  loaded through the heap, while one mapped from a set and binding traces
+  correctly. The shader compiler binds structures the way it binds buffers; see
+  [How Vulkan binds a set](/docs/develop/ghi/descriptor-sets#how-vulkan-binds-a-set).
   The `compacted_structures_trace_like_the_original` GHI test stops responding
   when this breaks.
 - **Structures share storage.** Every structure lives at a 256-byte aligned
@@ -326,44 +265,22 @@ as a callable shader.
 
 | GHI object | DX12 object |
 | --- | --- |
-| Ray generation shader | A DXIL library compiled with the `lib_6_9` profile, whose `besl_main` is a `[shader("raygeneration")]` entry point. |
-| Closest-hit shader | A DXIL library whose `besl_main` is a `[shader("callable")]` entry point. |
+| Ray generation shader | A DXIL library compiled with the `lib_6_9` profile, with one ray generation entry point. |
+| Closest-hit shader | A DXIL library with one callable entry point. |
 | Ray tracing pipeline | A state object linked from the libraries of the ray generation shader and of every distinct closest hit, with the pipeline layout's root signature as its global root signature. It has no hit groups. |
 | Shader binding table | An upload buffer that holds the ray generation record, then the callable region. Record *i* of the callable region holds the identifier of the closest hit of the hit group that record *i* names. |
 | Trace | `DispatchRays` over the launch size, with empty miss and hit group tables. |
 | Bottom-level structure | A committed buffer of the size its build needs. |
 | Top-level structure | One structure and one upload instance buffer for each frame in flight. |
 
-In HLSL, the call looks like this; the
-[BESL compilation note](/docs/develop/besl/compilation#lower-ray-tracing-to-hlsl)
-has the full lowering:
-
-```hlsl
-struct Call { Payload payload; Hit hit; };
-
-[shader("raygeneration")]
-void ray_generation() {
-	RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
-	// ... TraceRayInline and Proceed find the hit ...
-	Call call;
-	call.hit.record = query.CommittedInstanceContributionToHitGroupIndex() + query.CommittedGeometryIndex();
-	CallShader(call.hit.record, call);
-}
-
-[shader("callable")]
-void closest_hit(inout Call call) {
-	call.payload.value = values[call.hit.record];
-}
-```
-
 ## Rules for DX12 pipelines
 
 - **Every library exports one renamed entry point.** Each library exports its
-  `besl_main` under a name of its own, `besl_ray_generation` or
-  `besl_closest_hit_<n>`, and nothing else, so the helpers that every generated
-  shader defines don't collide in the state object.
-- **Closest hits are callable shaders.** No shader calls `TraceRay`, so a
-  pipeline's maximum recursion depth is 0, and its payload and attribute sizes
+  entry point under a name of its own, `besl_ray_generation` or
+  `besl_closest_hit_<n>`, and nothing else, so names that several libraries
+  define don't collide in the state object.
+- **Closest hits are callable shaders.** No shader traces rays through the
+  pipeline, so a pipeline's maximum recursion depth is 0, and its payload and attribute sizes
   are the smallest D3D12 accepts. Callable parameters don't count toward the
   payload size.
 - **One root parameter holds every set's bases.** DXR shaders read one global
@@ -457,18 +374,10 @@ sorted hit through one would trace its ray again. A callable shader that the
 record selects needs nothing but the record, works on every driver that has
 ray tracing pipelines, and takes the hit as callable data.
 
-## Other backends
-
-Direct3D 12 reports no ray tracing support, and its ray tracing calls panic.
-The API maps to it as it maps to Vulkan: a hit's record is the instance's hit
-group offset plus the geometry index there too, a shader binding table becomes
-its callable records, and the kernel's call through the table becomes a call of
-the callable shader that the record selects.
-
 ## Tests that guard the rules
 
 These GPU scenarios in `crates/ghi/tests/rendering/ray_tracing.rs` run on Metal
-and Vulkan, with each shader in MSL and GLSL.
+and Vulkan.
 
 | Test | Guards |
 | --- | --- |

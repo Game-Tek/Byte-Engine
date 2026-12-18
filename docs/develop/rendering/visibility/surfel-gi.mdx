@@ -9,7 +9,7 @@ its buffers, the hit shaders materials bake for it, or how it shares the
 indirect diffuse images with SSGI. What an application can rely on is specified
 under [surfel GI](/docs/reference/rendering/visibility/indirect-light#surfel-gi) in the rendering
 reference, and the GHI's side of ray tracing is in the
-[ray tracing design note](/docs/develop/rendering/ray-tracing).
+[ray tracing design note](/docs/develop/ghi/ray-tracing).
 
 Surfel GI follows [webgiya](https://github.com/jure/webgiya) by Jure Triglav,
 which builds on "Global Illumination Based on Surfels" by Henrik Halén, Andreas
@@ -164,7 +164,7 @@ only need the near surfels before the limit, which the partition gives.
 
 The shade pass runs each hit's closest-hit shader through a visible function
 table, and rays that call different shaders side by side cost several times
-more than rays that call one; the [ray tracing design note](/docs/develop/rendering/ray-tracing#why-hits-are-sorted-before-theyre-shaded)
+more than rays that call one; the [ray tracing design note](/docs/develop/ghi/ray-tracing#why-hits-are-sorted-before-theyre-shaded)
 has the measurements. So the trace keys each hit by the material slot it hit,
 which the geometry table and the frame's mesh record name, and the counting sort
 orders the hits by that key. Materials that share a closest-hit shader still
@@ -734,6 +734,6 @@ and 9%.
 | `surfel_spatial_keeps_light_on_its_own_surface` | Next to a nearer wall's edge, pixels take their own wall's light. |
 | `hit_groups_keep_their_numbers_as_shaders_arrive`, `records_run_their_material_group_only_once_the_pipeline_has_it` | Hit groups keep their numbers, and a record runs the default group until the published pipeline has its material's. |
 | `ray_traced_gi_parameters_leave_out_every_asset_of_their_technique` | A bake without surfel GI leaves out every `surfel-*` pipeline and shader in the engine's assets, the shade pass's ray tracing shaders included, and a bake with it keeps them. |
-| `ray_tracing_shaders_lower_to_the_platform_shader_language` | The surfel and probe shade passes and the default hit lower to MSL with each layer in its own set, and to GLSL `raygen` and `callable` shaders, and compile. |
-| `material_hit_shaders_lower_to_the_platform_shader_language` | Material hit shaders lower to MSL closest hits and GLSL callable shaders, and compile. |
+| `ray_tracing_shaders_lower_to_the_platform_shader_language` | The surfel and probe shade passes and the default hit lower and compile for the platform's ray tracing stages, with each layer in its own set. |
+| `material_hit_shaders_lower_to_the_platform_shader_language` | Material hit shaders lower and compile as closest hits for the platform. |
 | `visibility_assets_lower_to_the_platform_shader_language` | Every surfel pass and visibility stage compiles for the platform, the ray queries of `surfel-trace` and the meshlet task and mesh stages included. |

@@ -96,7 +96,7 @@ app.setup_ui_render_pass(None, "editor", &editor_renders, &[]);
 ```
 
 Give every pass a different name. The name is how you hide one at runtime: set
-`render.pass.editor` to `bypassed` to hide the editor and keep the heads-up
+`render.pass.editor = bypassed` to hide the editor and keep the heads-up
 display. A second pass with a name already in use stops the application at
 startup.
 

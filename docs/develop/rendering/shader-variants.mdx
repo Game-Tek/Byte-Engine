@@ -144,9 +144,10 @@ The path works in four steps:
    `byte_engine/shader-variants.variants`, which a full bake bakes after every
    material. Its bake reads every `Variant` in the store, gathers the distinct
    sets of constants per shader, generates each shader's program again from its
-   material's stored program, and compiles it once per set, with a
-   `#define SPEC_CONSTANT_<id>` line for each value ahead of the HLSL. The
-   variants go through the bake's shader compiler, so they get the same DXC
+   material's stored program, and compiles it once per set, with each value
+   fixed at compile time; see
+   [Lower specialization values to HLSL](/docs/develop/besl/compilation#lower-specialization-values-to-hlsl).
+   The variants go through the bake's shader compiler, so they get the same DXC
    flags as the shader itself.
 3. The pipeline manager reads a shader's variants only when its artifact is
    DXIL, and passes them with the shader in `Sources::DXIL`.

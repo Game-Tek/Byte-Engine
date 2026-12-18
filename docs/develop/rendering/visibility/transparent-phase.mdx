@@ -54,9 +54,8 @@ depth. They use different mesh stages, so:
 
 - `forward-mesh.besl` computes the clip position with the same statements, in
   the same order, as `visibility-mesh.besl`.
-- Every backend marks raster positions invariant: `invariant gl_Position` in
-  GLSL, `precise` in HLSL, and `[[position, invariant]]` in MSL, whose
-  libraries compile with invariance preserved. See
+- A raster position is invariant on every backend, so the two draws compute it
+  bit for bit alike; see the
   [stage interface](/docs/reference/besl/interface).
 
 The test is `GreaterEqual`, near-or-equal under reversed depth, and not

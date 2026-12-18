@@ -325,7 +325,7 @@ shader is a [pixel shader](/docs/reference/besl/interface#pixel-shaders).
 | --- | --- |
 | Catalog read | When the first window opens, the renderer reads the catalog once. Development builds first bake every `.fusion` source that's missing or stale. Sinks initialize after the catalog is read, and draw nothing before. |
 | Matching | Going through the steps in registration order, a run starts at each step that isn't in a run yet. It takes the longest fusion whose steps are the pipelines of that step and the steps after it, in order. With no such fusion, the step is a run of its own on its own pipeline. |
-| Fusion off | With `render.fusion` set to `false`, every step is a run of its own. |
+| Fusion off | With `render.fusion = false`, every step is a run of its own. |
 | Output | A run writes one replacement for `main`, named like its last step's output and in its last step's output format. The run that ends the post-scene passes writes the sink's final target. The other steps' outputs don't exist. |
 | Precision | Inside a fused run, color passes from step to step as 32-bit floats. |
 | State | Each step keeps its own pass state and `render.pass.<name>` parameter. A run of one step that's bypassed or inactive is an idle pass. A fused run skips its bypassed and inactive steps, and when all of them are skipped, it's an idle pass. |
@@ -442,7 +442,7 @@ distance in pixels from p to a tap s, and z for the linear view depth in
 | Tap weight | front(p, s) × cone(d, l<sub>s</sub>) + front(s, p) × cone(d, l<sub>p</sub>) + 2 × cylinder(d, l<sub>s</sub>) × cylinder(d, l<sub>p</sub>). |
 | Result | (c<sub>p</sub> / l<sub>p</sub> + Σ w<sub>s</sub> c<sub>s</sub>) / (1 / l<sub>p</sub> + Σ w<sub>s</sub>), over the taps s with weights w<sub>s</sub>, in scene-linear light with each channel held to 65,504. Alpha is p's own. |
 | Closed shutter | An f of 0 leaves `main` unchanged. |
-| Reduced motion | While `accessibility.motion` is `reduced`, the shutter time is 0, so f is 0. See [Reduced motion](/docs/reference/gui/animation#reduced-motion). |
+| Reduced motion | While `accessibility.motion = reduced`, the shutter time is 0, so f is 0. See [Reduced motion](/docs/reference/gui/animation#reduced-motion). |
 
 The pass offers three debug views: `velocity`, v divided by R in red and
 green, mapped from −1 to 1 onto 0 to 1; `blur-length`, \|v\| divided by R in

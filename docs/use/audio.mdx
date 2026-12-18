@@ -174,8 +174,12 @@ Volumes are linear factors: `0` mutes and `1` plays as authored. `master` scales
 
 ## Choose the speakers
 
-Audio follows the device's speakers: mono, stereo, or 5.1. To force one, pass `--audio.speakers=stereo` or set
-`audio.speakers` in `config.json` to `mono`, `stereo`, or `5.1`.
+Audio follows the device's speakers: mono, stereo, or 5.1. To force one, set this
+[parameter](/docs/reference/parameters#notation) to `mono`, `stereo`, or `5.1`:
+
+```
+audio.speakers = stereo
+```
 
 ## Choose the output device
 

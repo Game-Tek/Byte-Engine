@@ -26,7 +26,7 @@ share the one destination.
 | Format | NDJSON: one JSON object per line, ended by a line feed. |
 | Order | One stream's records arrive in the order the system wrote them. Records of different streams interleave, but never within a line. |
 | Delivery | Every record is written as the system writes it. A writer that can't keep up stalls the system; no record is dropped. |
-| Changes only | With `debug.streams.changes-only` set to `true`, a system writes a record only when its key differs from the key of the last record it wrote to that stream. A stream's first record is always written. The Reference page of each system that writes records specifies its key. The default is `false`, which writes every record. |
+| Changes only | With `debug.streams.changes-only = true`, a system writes a record only when its key differs from the key of the last record it wrote to that stream. A stream's first record is always written. The Reference page of each system that writes records specifies its key. The default is `false`, which writes every record. |
 | Encoding | UTF-8. Numbers are JSON numbers; non-finite numbers are `null`. |
 | Retention | While streams are open, the inspector keeps the latest record of each entity's stream, whatever the destination. The console shows what it keeps. |
 

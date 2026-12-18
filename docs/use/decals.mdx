@@ -10,15 +10,11 @@ surface under it.
 
 ## Turn on deferred material evaluation
 
-Decals draw only in the `deferred` material evaluation mode. Set it in your project's `config.json`, so both the
-asset baker and your application read it:
+Decals draw only in the `deferred` material evaluation mode. Set this render feature; see
+[Leave render features out of the bake](/docs/use/resources/bake#leave-render-features-out-of-the-bake):
 
-```json
-{
-	"render": {
-		"material-evaluation": "deferred"
-	}
-}
+```
+render.material-evaluation = deferred
 ```
 
 Changing the mode makes every material stale, so bake again before you run the application. In the other modes the

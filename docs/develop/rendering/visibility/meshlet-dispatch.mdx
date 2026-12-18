@@ -165,7 +165,7 @@ every 32 meshlets of that level even when a view keeps only a few of them.
 ## Count the meshlets a view keeps
 
 To see what a change does to the meshlets each view draws, set
-`render.lod.count-meshlets` to `true`. The task shader then adds each meshlet
+`render.lod.count-meshlets = true`. The task shader then adds each meshlet
 it keeps to its view's entry of `kept_meshlets`, in the sink's occlusion set.
 `VisibilityRenderPass::prepare` clears the counts before the frame's first
 meshlet pass and copies them out after its last. Every 256 frames the

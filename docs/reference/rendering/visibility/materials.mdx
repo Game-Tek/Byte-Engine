@@ -132,7 +132,7 @@ same time.
 
 ## Variable rate shading
 
-While `render.shading-rate.enabled` was `true` at startup, the opaque phase
+While `render.shading-rate.enabled = true` at startup, the opaque phase
 shades parts of the sink at a coarser rate where the difference wouldn't
 show: flat regions, surfaces that a later pass blurs by motion or by the lens,
 and surfaces an overlay such as the UI hides or blurs. Each frame, the `shading-rate` stage picks a rate for every 8 × 8
@@ -315,7 +315,7 @@ channel, of `base_color` times the share of light that crosses the thickness
 
 A material whose graph sets BEMX
 [`subsurface_radius`](/docs/reference/assets/bemx#surface) is a subsurface material
-when `render.subsurface.enabled` was `true` at startup. Otherwise, and in the
+when `render.subsurface.enabled = true` at startup. Otherwise, and in the
 transparent phase, it shades as if it didn't scatter.
 
 Light spreads under the surface along Christensen and Burley's normalized

@@ -183,8 +183,16 @@ buffers and acceleration structures at `layout(set = n, binding = resource)`,
 and the VM keys resources by
 `ResourceSlot { set, slot }`, where `slot` is the `resource` offset. A shader
 reads at most `besl::MAX_DESCRIPTOR_SETS` sets, and each generator rejects a
-program past it. See [Descriptor sets](/docs/develop/rendering/descriptor-sets)
+program past it. See [Descriptor sets](/docs/develop/ghi/descriptor-sets)
 for how each backend binds them.
+
+How each generator declares what it places:
+
+| Backend | Declarations |
+| --- | --- |
+| MSL | Set `n` is an entry-point parameter at `[[buffer(16 + n)]]`. |
+| GLSL | Each image is a `descriptor_heap` array, read at `_besl_sets[s].x + resource + i`, and an application-bound sampler at `_besl_sets[s].y + sampler + i`. Buffers and acceleration structures are variables at `layout(set = s, binding = resource)`. glslang can't pass a heap element to a function, so a texture parameter lowers to two heap indices, `p` and `p_sampler`, read through per-type aliases. |
+| HLSL | A single descriptor is a `static` global read from `ResourceDescriptorHeap` or `SamplerDescriptorHeap`, and an array a struct whose `operator[]` reads the element at `NonUniformResourceIndex(base + i)`. Each stage declares `uint4 _besl_sets[]` at `register(b1, space0)`, sized to the last set it reads. |
 
 Shared layers live in modules from the asset root, which load once per shader
 and sit under a hidden scope named `::`. `write` prints each one as
@@ -408,6 +416,15 @@ reads a leading run of the vertex stage's locations.
 
 `pixel_inputs_line_up_with_the_vertex_outputs_they_read` guards the order.
 
+## Lower specialization values to HLSL
+
+HLSL has no specialization constants. The HLSL generator lowers each
+specialization value to a `static const` that reads a `SPEC_CONSTANT_<id>`
+macro, with the value's default behind `#ifndef`, so the shader compiles alone.
+To build a [DXIL variant](/docs/develop/rendering/shader-variants#specialize-shaders-on-dx12),
+the bake defines `SPEC_CONSTANT_<id>` for each value ahead of the source. The
+HLSL backend's specialization test guards the declarations.
+
 ## Lower atomics and array constructors to HLSL
 
 Two BESL expressions have no HLSL expression form, so the HLSL generator turns
@@ -487,7 +504,7 @@ That's what passing it up through each `?` does, without a check per call.
 
 The MSL, GLSL, and HLSL generators lower ray tracing. Each follows the contract
 between its GHI backend and the shaders it links, which the
-[ray tracing design note](/docs/develop/rendering/ray-tracing) defines. For
+[ray tracing design note](/docs/develop/ghi/ray-tracing) defines. For
 Metal, a ray generation shader becomes a compute kernel, and a closest-hit
 shader becomes a `[[visible]]` function that the kernel calls through the
 visible function table at buffer 14. For Vulkan and DX12, a ray generation

@@ -287,14 +287,19 @@ they cover, and the lights that don't fit stay lit without shadows. The
 the order.
 
 One directional light casts shadows by default, and the baked shaders hold the
-code for that one sun only. To shadow more, set
-`render.lights.directional.max` to a count up to 4 in `config.json`, then
-bake the resources again. Each extra sun costs shader time on every pixel, so
-raise the count only when a scene needs it.
+code for that one sun only. To shadow more, raise
+`render.lights.directional.max`, up to 4, then bake the resources again:
+
+```
+render.lights.directional.max = 2
+```
+
+Each extra sun costs shader time on every pixel, so raise the count only when
+a scene needs it.
 
 The sun can cast its shadow through virtual shadow maps instead of cascades.
 They keep sharp shadows from near the camera to far away, and redraw only what
-changed. Set `render.directional-shadows.technique` to `virtual` at application
+changed. Set `render.directional-shadows.technique = virtual` at application
 startup, and `render.directional-shadows.pool-pages` to the pages of 64 KiB the
 sun may hold, 4,096 by default. Only the first directional light casts a shadow
 this way, and transparent surfaces and fog are lit by it without a shadow. The
@@ -439,24 +444,19 @@ Surfel GI traces rays, so it lights the scene only on Metal and Vulkan, with a
 GPU that supports ray tracing. Elsewhere, and while its pipelines compile, SSGI
 lights the scene instead.
 
-1. Build surfel GI into the bake and select it. Add both to the project's
-   `config.json`:
+1. Build surfel GI into the bake and select it:
 
-   ```json
-   {
-     "render": {
-       "surfel-gi": { "enabled": true },
-       "gi": { "technique": "surfels" }
-     }
-   }
+   ```
+   render.surfel-gi.enabled = true
+   render.gi.technique = surfels
    ```
 
 2. Bake again with `beld bake --force`, so every material also gets the shader
    that rays run where they hit it. See
    [Leave render features out of the bake](/docs/use/resources/bake#leave-render-features-out-of-the-bake).
 
-3. Start the application. It reads the same `config.json`, so surfel GI lights
-   the scene from the first frame. To size it for your scene, set the most surfels and
+3. Start the application. It reads the same render features, so surfel GI
+   lights the scene from the first frame. To size it for your scene, set the most surfels and
    rays at startup:
 
    ```bash
@@ -475,8 +475,7 @@ lights the scene instead.
    dark there and brighten as their rays arrive. See
    [Show a debug view](/docs/use/debug-views).
 
-To switch back to SSGI while the application runs, set `render.gi.technique`
-to `ssgi`. To turn global illumination off, set `render.gi.enabled` to `false`:
+To switch back to SSGI while the application runs, set `render.gi.technique = ssgi`. To turn global illumination off, set `render.gi.enabled = false`:
 
 ```rust
 app.configuration().update("render.gi.technique", "ssgi");
@@ -504,15 +503,11 @@ from the first frames, and the cost doesn't grow with what the screen shows.
 Probes resolve light only as finely as they're spaced, so thin walls and small
 rooms need closer probes.
 
-1. Build probe GI into the bake and select it in the project's `config.json`:
+1. Build probe GI into the bake and select it:
 
-   ```json
-   {
-     "render": {
-       "probe-gi": { "enabled": true },
-       "gi": { "technique": "probes" }
-     }
-   }
+   ```
+   render.probe-gi.enabled = true
+   render.gi.technique = probes
    ```
 
 2. Bake again with `beld bake --force`.
@@ -559,16 +554,11 @@ light and its shadows, so a lightmap holds only the light that bounced.
 Baking traces rays, so it needs a GPU that supports ray tracing, on Metal or
 Vulkan. The application that reads the lightmap doesn't.
 
-1. Build baked lighting into the bake and select it in the project's
-   `config.json`:
+1. Build baked lighting into the bake and select it:
 
-   ```json
-   {
-     "render": {
-       "baked-gi": { "enabled": true },
-       "gi": { "technique": "baked" }
-     }
-   }
+   ```
+   render.baked-gi.enabled = true
+   render.gi.technique = baked
    ```
 
    This also gives every unskinned mesh a second set of texture coordinates

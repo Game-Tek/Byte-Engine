@@ -17,7 +17,7 @@ normal, the mean direction of that open part.
 
 | Rule | Value |
 | --- | --- |
-| Technique | `render.ambient-occlusion.technique` names the technique: `gtao` or `cortao`, among those the project builds in. One technique runs each frame, or none while `render.ambient-occlusion.enabled` is `false`. |
+| Technique | `render.ambient-occlusion.technique` names the technique: `gtao` or `cortao`, among those the project builds in. One technique runs each frame, or none while `render.ambient-occlusion.enabled = false`. |
 | Resolution | The technique evaluates at half the sink's size, and both values are filtered at that size. Material evaluation reads the visibility at full size, and the bent normal filtered from the half-size image. |
 | Bent normal range | The stored bent normal lies within a quarter turn of the view vector. A bent normal that leans farther away is mirrored across the plane that faces the view vector. |
 | Frames | Each pixel's random values change from frame to frame only while the sink is [jittered](/docs/reference/rendering#jitter). |
@@ -86,10 +86,10 @@ One source lights the indirect diffuse light of a frame's opaque surfaces:
 
 | Source | Lights the frame when |
 | --- | --- |
-| Surfel GI | `render.gi.enabled` is `true`, `render.gi.technique` is `surfels`, the device traces rays, and the surfel GI pipelines have compiled, the one that shades its rays included. |
-| Probe GI | `render.gi.enabled` is `true`, `render.gi.technique` is `probes`, the device traces rays, and the probe GI pipelines have compiled, the one that shades its rays included. |
-| Lightmaps | `render.gi.enabled` is `true`, `render.gi.technique` is `baked`, and `render.baked-gi.enabled` was `true` at startup. Each opaque pixel of an instance that a resident lightmap lights reads it; every other pixel is lit as under None. |
-| SSGI | `render.gi.enabled` is `true`, `render.ssgi.enabled` was `true` at startup, and either `render.gi.technique` is `ssgi`, or it's `surfels` or `probes` and that technique doesn't light the frame. |
+| Surfel GI | `render.gi.enabled = true`, `render.gi.technique = surfels`, the device traces rays, and the surfel GI pipelines have compiled, the one that shades its rays included. |
+| Probe GI | `render.gi.enabled = true`, `render.gi.technique = probes`, the device traces rays, and the probe GI pipelines have compiled, the one that shades its rays included. |
+| Lightmaps | `render.gi.enabled = true`, `render.gi.technique = baked`, and `render.baked-gi.enabled = true` at startup. Each opaque pixel of an instance that a resident lightmap lights reads it; every other pixel is lit as under None. |
+| SSGI | `render.gi.enabled = true`, `render.ssgi.enabled = true` at startup, and either `render.gi.technique = ssgi`, or it's `surfels` or `probes` and that technique doesn't light the frame. |
 | None | None of them does. The environment alone lights indirect diffuse light, darkened by ambient occlusion when it runs. |
 
 | Rule | Value |

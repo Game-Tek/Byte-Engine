@@ -4,7 +4,7 @@
 //! closest-hit shader is a callable shader, and a shader binding table is the pipeline's callable region: record `i`
 //! holds the group handle of the closest hit of hit group `i`'s entry. A ray generation shader calls it with
 //! `executeCallableEXT(record, 0)`, so a trace has no miss, hit, or traversal stage, and rays are found with ray
-//! queries. See the ray tracing design note, `docs/develop/rendering/ray-tracing.mdx`.
+//! queries. See the ray tracing design note, `docs/develop/ghi/ray-tracing.mdx`.
 //!
 //! Each shader compiles once, as a pipeline library of its own, the first time a pipeline uses it with a set of
 //! specialization constants. A pipeline is then only linked from libraries, which is what keeps a pipeline built again

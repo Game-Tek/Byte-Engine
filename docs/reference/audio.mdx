@@ -17,7 +17,7 @@ audio worker and the sample pool. To play a file, follow
 | --- | --- |
 | Layouts | Mono, stereo, and 5.1. A 5.1 frame is in Waveform Audio File Format (WAVE) speaker order: front left, front right, front center, Low-Frequency Effects (LFE), side left, side right. |
 | Choosing a layout | The `audio.speakers` startup parameter: `auto` (the default), `mono`, `stereo`, or `5.1`. Another value is reported in the log and treated as `auto`. |
-| `auto` | Follows the device's channel count: 1 plays mono, 2 to 5 play stereo, 6 or more play 5.1. Advanced Linux Sound Architecture (ALSA) devices behind PipeWire or PulseAudio don't report a fixed count, so `auto` plays stereo there; set `audio.speakers=5.1` to play 5.1 through them. |
+| `auto` | Follows the device's channel count: 1 plays mono, 2 to 5 play stereo, 6 or more play 5.1. Advanced Linux Sound Architecture (ALSA) devices behind PipeWire or PulseAudio don't report a fixed count, so `auto` plays stereo there; set `audio.speakers = 5.1` to play 5.1 through them. |
 | Device request | 48 kHz, 16-bit, in the chosen layout. The device may answer with a 16-bit or 32-bit float stream and another sample rate; the mix runs at the rate the device opened with. CoreAudio and WASAPI convert any layout to the device's speakers; an ALSA device whose channel range doesn't include the chosen layout plays in its own layout instead. |
 | Mixing | Every playback adds into one 32-bit float buffer of speaker frames per device period, then the buffer converts to the stream format. |
 | LFE | Nothing plays on the LFE channel. |

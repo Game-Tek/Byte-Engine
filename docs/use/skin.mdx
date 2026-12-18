@@ -12,16 +12,11 @@ shading softens.
 ## Build subsurface scattering in
 
 Subsurface scattering is off by default, because its images and its pass cost
-every frame. Turn it on in your project's `config.json`:
+every frame. Turn it on with this render feature, then bake again; see
+[Leave render features out of the bake](/docs/use/resources/bake#leave-render-features-out-of-the-bake):
 
-```json
-{
-	"render": {
-		"subsurface": {
-			"enabled": true
-		}
-	}
-}
+```
+render.subsurface.enabled = true
 ```
 
 The setting is read at startup and by the bake, so bake again after you change

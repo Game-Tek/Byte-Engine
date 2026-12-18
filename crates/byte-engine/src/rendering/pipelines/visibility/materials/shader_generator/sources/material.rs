@@ -20,23 +20,7 @@ decode_octahedral_normal: fn (encoded: vec2u16) -> vec3f {
 }
 "#;
 
-/// Picks the pixel a thread of a per-material evaluation pipeline shades from its slot's list, and the instance that
-/// covers it. The surface prefix follows.
-///
-/// Workgroups have 128 threads and are laid out in rows of 1,024, as `material-offset.besl` writes the indirect
-/// dispatch. A list holds the slot's tiles, then its pixels of other tiles. The first workgroups shade two tiles each,
-/// 64 threads a tile along its rows, and every other thread is idle and takes one of the slot's pixels. The
-/// `tile_threshold` specialization constant picks one of three shapes, and the compiler keeps only its code:
-///
-/// - Above 64, the lists hold no tiles, and a workgroup shades 128 consecutive pixels.
-/// - At 64, a listed tile is wholly the slot's, so its threads shade it without a test. The threads after the tiles'
-///   take the pixels in order, so the empty half of the last tile workgroup and every later workgroup take work
-///   without an atomic.
-/// - Below 64, a tile can hold other slots' pixels, and a thread whose pixel isn't this slot's is idle too. An idle
-///   thread claims the slot's next pixel, until the pixels run out.
-///
-/// Every shape reads the visibility image once, at one place, after the thread has its pixel. A second read on a path
-/// the compiler can't rule out duplicates the code after it.
+/// Picks the pixel and instance for a 128-thread per-material dispatch (`tile_threshold` >64: pixel list, ==64: full tiles + pixels, <64: partial tiles + subgroup work-stealing) with a single visibility read.
 pub(crate) const MATERIAL_EVALUATION_LIST_SOURCE: &str = r#"
 material_evaluation_list: fn (input: StageInput) -> void {
 	let group: u32 = input.thread_id.y * 1024 + input.thread_id.x / 128;
@@ -212,14 +196,7 @@ material_evaluation_list: fn (input: StageInput) -> void {
 }
 "#;
 
-/// Fills the opaque uber shader's workgroup window of indirect diffuse texels, then waits for every thread of the tile.
-///
-/// Each 8 x 8 tile's pixels read their indirect diffuse taps from one window of at most 6 x 6 half-resolution texels,
-/// so 36 threads fetch the window once instead of every pixel fetching its four taps. The window starts at the first
-/// texel the tile's first pixel reads, as `indirect_diffuse_window_origin` finds it, and holds texels clamped to the
-/// image the same way the taps clamp them, so every tap of the tile lands inside it. The fill reads
-/// `push_constant.indirect_diffuse`, so a project without an indirect diffuse source drops it. Under lightmaps, value 3,
-/// pixels read no window. Every thread reaches the barrier, those past the image's edge too.
+/// Preloads an 8x8 tile's 6x6 half-res indirect-diffuse window into workgroup memory (36 threads + barrier; skipped for lightmaps/none).
 pub(crate) const MATERIAL_EVALUATION_TILE_WINDOW_SOURCE: &str = r#"
 material_evaluation_tile_window: fn (input: StageInput) -> void {
 	when push_constant.indirect_diffuse != 0 && push_constant.indirect_diffuse != 3 {
@@ -247,10 +224,7 @@ material_evaluation_tile_window: fn (input: StageInput) -> void {
 }
 "#;
 
-/// Picks the pixel a thread of an uber evaluation shader shades: its own pixel of the 8 x 8 tile its workgroup
-/// covers. A pixel no surface covers returns; the shader that sets `clears_background`, one of the opaque phase's,
-/// first writes what the per-material mode's pixel mapping writes there: zeros, so the background and the next frame's
-/// rays never read light of an older frame, and the background's motion. The surface prefix follows.
+/// Picks an 8x8 uber-tile pixel; `clears_background` zeros empty pixels and writes background motion before returning.
 pub(crate) const MATERIAL_EVALUATION_TILE_SOURCE: &str = r#"
 material_evaluation_tile: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.thread_id;
@@ -328,8 +302,7 @@ material_evaluation_tile: fn (input: StageInput) -> void {
 }
 "#;
 
-/// Leaves an opaque uber shader's thread at a pixel the phase's other shader shades: `translucent_arm_bit` is the
-/// lowest bit of this shader's arm keys, which `uber_arm_key` sets for translucent materials alone.
+/// Exits opaque uber threads whose `material_arm` LSB does not match `translucent_arm_bit`.
 pub(crate) const MATERIAL_EVALUATION_TILE_KIND_SOURCE: &str = r#"
 material_evaluation_tile_kind: fn () -> void {
 	when (material_arm & 1) != translucent_arm_bit {
@@ -341,9 +314,7 @@ material_evaluation_tile_kind: fn () -> void {
 }
 "#;
 
-/// Rebuilds the pixel's surface from the visibility buffer: its triangle, perspective-correct barycentrics and their
-/// one-pixel differences, position, normal, and view vector. A pixel source declares `pixel_coordinates`,
-/// `image_extent`, `visibility_id`, `work_item`, `instance_index`, and `mesh` first.
+/// Reconstructs triangle barycentrics, screen-space derivatives, world position, normal, and view vector from visibility ID.
 pub(crate) const MATERIAL_EVALUATION_PREFIX_SOURCE: &str = r#"
 material_evaluation_prefix: fn (input: StageInput) -> void {
 	// The camera draws the level the instance record names, so the work item and the lane give the meshlet in it.
@@ -494,13 +465,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 }
 "#;
 
-/// Writes an opaque pixel's motion since the previous frame to `Velocity` and clears its reactive mask, in a frame where
-/// an enabled pass reads `Velocity`. It runs right after [`MATERIAL_EVALUATION_PREFIX_SOURCE`], which rebuilt the
-/// triangle, so its values are dead before the material code runs.
-///
-/// Both points come from the pixel's barycentrics: the current one on the prefix's jittered clip corners, the previous
-/// one on the previous frame's posed vertices, turned by the transform the previous frame stored, so rounding moves
-/// both alike and a still surface shows no motion. See the temporal antialiasing design note.
+/// Writes opaque pixel motion to `Velocity` and clears reactive mask right after [`MATERIAL_EVALUATION_PREFIX_SOURCE`] using barycentrics on current/previous corners so static surfaces have zero motion.
 pub(crate) const MATERIAL_EVALUATION_MOTION_SOURCE: &str = r#"
 material_evaluation_motion: fn () -> void {
 	when material_evaluation.motion_parameters.writes_motion != 0 {
@@ -542,12 +507,7 @@ material_evaluation_motion: fn () -> void {
 }
 "#;
 
-/// Reverses `normal` when the camera sees the back of the surface, as glTF requires for double-sided materials.
-///
-/// A compute pass has no front-facing signal. The pixel sees the back face when the camera and the interpolated
-/// normal lie on opposite sides of the surface plane, which any two vectors along it give, for any triangle winding.
-/// The material prefix passes the triangle's world-space edges, which decide the same way for every pixel of a
-/// triangle, even one seen almost edge-on.
+/// Flips `normal` for double-sided back faces in compute (where no front-facing builtin exists) using world-space triangle edges.
 pub(crate) const FACING_NORMAL_SOURCE: &str = r#"
 facing_normal: fn (normal: vec3f, to_camera: vec3f, surface_vector0: vec3f, surface_vector1: vec3f) -> vec3f {
 	let surface_normal: vec3f = cross(surface_vector0, surface_vector1);
@@ -561,12 +521,7 @@ facing_normal: fn (normal: vec3f, to_camera: vec3f, surface_vector0: vec3f, surf
 }
 "#;
 
-/// Returns the scale and bias of `F0` in a GGX lobe's directional albedo at `cosine`, the share of arriving light it
-/// reflects: `E = F0 · scale + bias`. Material evaluation weighs reflected light with it, and the diffuse terms take
-/// what it leaves.
-///
-/// It is Brian Karis's fit of the split-sum environment BRDF, based on Dimitar Lazarov's work. Epic permits use
-/// without attribution: https://www.unrealengine.com/en-US/blog/physically-based-shading-on-mobile
+/// Karis/Lazarov split-sum GGX directional albedo fit `(scale, bias)` for `E = F0 * scale + bias`.
 pub(crate) const ENVIRONMENT_BRDF_SOURCE: &str = r#"
 environment_brdf: fn (cosine: f16, roughness: f16) -> vec2f16 {
 	let c0: vec4f16 = vec4f16(0.0 - 1.0, 0.0 - 0.0275, 0.0 - 0.572, 0.022);
@@ -577,11 +532,7 @@ environment_brdf: fn (cosine: f16, roughness: f16) -> vec2f16 {
 }
 "#;
 
-/// Returns the share of light arriving at `cosine` that a dielectric surface's specular lobe leaves to diffuse, one
-/// minus its directional albedo with `F0` 0.04.
-///
-/// Diffuse light belongs to the dielectric layer, so metalness scales it apart from this. The fit overshoots one at
-/// grazing angles on mirror-smooth surfaces, which the clamp absorbs.
+/// Dielectric diffuse transmission `1 - E(F0=0.04)`, clamped to absorb grazing mirror overshoot.
 pub(crate) const DIFFUSE_TRANSMISSION_SOURCE: &str = r#"
 diffuse_transmission: fn (cosine: f16, roughness: f16) -> f16 {
 	let brdf: vec2f16 = environment_brdf(cosine, roughness);
@@ -589,12 +540,7 @@ diffuse_transmission: fn (cosine: f16, roughness: f16) -> f16 {
 }
 "#;
 
-/// Returns the share of the environment's reflection a mirror direction `reflection` keeps above the geometric surface
-/// whose normal is `geometric_normal`, `clamp(1 + 1.3·dot(R, Ng), 0, 1)²`.
-///
-/// Russell's horizon occlusion, "Horizon Occlusion for Normal Mapped Reflections" (Marmoset, 2015). A normal map can
-/// tilt the shading normal so its mirror direction points toward or into the surface, where the environment can't be
-/// seen; the share falls to zero once the direction is 0.77 below the surface's plane.
+/// Russell's horizon occlusion (`clamp(1 + 1.3 * dot(R, Ng), 0, 1)^2`) attenuating normal-mapped reflections pointing below the surface.
 pub(crate) const HORIZON_OCCLUSION_SOURCE: &str = r#"
 horizon_occlusion: fn (reflection: vec3f, geometric_normal: vec3f) -> f32 {
 	let horizon: f32 = clamp(1.0 + 1.3 * dot(reflection, geometric_normal), 0.0, 1.0);
@@ -602,22 +548,14 @@ horizon_occlusion: fn (reflection: vec3f, geometric_normal: vec3f) -> f32 {
 }
 "#;
 
-/// Returns the share of a traced source's light that ambient occlusion leaves: `ambient_visibility /
-/// source_visibility`, at most one.
-///
-/// Surfel GI, probe GI, and lightmaps trace rays, so their light already holds the occlusion those rays found, and
-/// `source_visibility` is the share of them that reached the environment. Multiplying that light by ambient occlusion's visibility
-/// would darken an occluder both saw twice. This is the rule the environment's visibility follows, the smaller of the
-/// two estimates, applied to light that already carries one of them; it is this engine's own rule, not a published
-/// one. See the lighting design note.
+/// Residual AO factor `min(ambient_visibility / source_visibility, 1)` so AO never double-darkens traced GI/lightmaps.
 pub(crate) const TRACED_LIGHT_OCCLUSION_SOURCE: &str = r#"
 traced_light_occlusion: fn (ambient_visibility: f32, source_visibility: f32) -> f32 {
 	return min(ambient_visibility / max(source_visibility, 0.0001), 1.0);
 }
 "#;
 
-/// Returns an arc cosine accurate to about 0.007 radians with one square root, Lagarde's fit as Intel's XeGTAO and
-/// Unity's HDRP use it, for [`CONE_SPECULAR_OCCLUSION_SOURCE`]'s cone angles.
+/// Lagarde's fast `acos` (~0.007 rad error) for [`CONE_SPECULAR_OCCLUSION_SOURCE`].
 pub(crate) const FAST_ACOS_SOURCE: &str = r#"
 fast_acos: fn (x: f32) -> f32 {
 	let magnitude: f32 = abs(x);
@@ -632,13 +570,7 @@ fast_acos: fn (x: f32) -> f32 {
 }
 "#;
 
-/// Returns the share of a reflection's lobe that the open directions around a pixel let through.
-///
-/// Jimenez, Wu, Pesce, and Jarabo's cone-cone specular occlusion, "Practical Realtime Strategies for Accurate Indirect
-/// Occlusion" (2016), as Unity's HDRP writes it in `GetSpecularOcclusionFromBentAO`. The open directions form a cone
-/// around `bent_normal` whose cosine `√(1 − visibility)` holds the cosine-weighted `visibility`; the lobe is a cone
-/// around `reflection` with a cosine of `2^(−3.32193·α²)`, where `alpha` is the roughness squared. The share is the
-/// cones' intersection, by a smoothstep fit of the solid angle two caps share, divided by the lobe's solid angle.
+/// Jimenez et al. (2016) cone-cone specular occlusion intersecting the `bent_normal` visibility cone with the GGX reflection lobe.
 pub(crate) const CONE_SPECULAR_OCCLUSION_SOURCE: &str = r#"
 cone_specular_occlusion: fn (bent_normal: vec3f, reflection: vec3f, visibility: f32, alpha: f32) -> f32 {
 	let visibility_cos: f32 = sqrt(clamp(1.0 - visibility, 0.0, 1.0));
@@ -669,21 +601,14 @@ cone_specular_occlusion: fn (bent_normal: vec3f, reflection: vec3f, visibility: 
 }
 "#;
 
-/// Returns the share of a reflection's lobe that the open directions around a pixel let through, from how open they
-/// are alone: Lagarde and de Rousiers' fit, "Moving Frostbite to Physically Based Rendering" (2014), as Unity's HDRP
-/// writes it in `GetSpecularOcclusionFromAmbientOcclusion`. `visibility` is the cosine-weighted share of the hemisphere
-/// left open and `alpha` the roughness squared. Material evaluation uses it where the lobe is too wide for
-/// [`CONE_SPECULAR_OCCLUSION_SOURCE`]'s direction to matter.
+/// Lagarde/de Rousiers (2014) directionless specular occlusion used on rough lobes where [`CONE_SPECULAR_OCCLUSION_SOURCE`] is unnecessary.
 pub(crate) const LAGARDE_SPECULAR_OCCLUSION_SOURCE: &str = r#"
 lagarde_specular_occlusion: fn (NdotV: f32, visibility: f32, alpha: f32) -> f32 {
 	return clamp(pow(NdotV + visibility, exp2(-16.0 * alpha - 1.0)) - 1.0 + visibility, 0.0, 1.0);
 }
 "#;
 
-/// Returns Christensen and Burley's per-channel profile scale `d = ℓ / s` for the mean free path `radius`, in meters,
-/// and the multiple-scattering `albedo`, with their searchlight fit `s = 1.85 − A + 7·|A − 0.8|³`.
-///
-/// "Approximate Reflectance Profiles for Efficient Subsurface Scattering", Christensen and Burley, 2015.
+/// Christensen & Burley (2015) per-channel subsurface profile scale `d = radius / s(albedo)`.
 pub(crate) const BURLEY_DISTANCE_SOURCE: &str = r#"
 burley_distance: fn (radius: vec3f16, albedo: vec3f16) -> vec3f16 {
 	let offset: vec3f16 = albedo - vec3f16(0.8, 0.8, 0.8);
@@ -693,9 +618,7 @@ burley_distance: fn (radius: vec3f16, albedo: vec3f16) -> vec3f16 {
 }
 "#;
 
-/// Returns the share of light per channel that crosses `thickness` meters of a material whose profile scale is
-/// `distance`, `¼·e^(−t/d) + ¾·e^(−t/(3d))`, the transmittance of Christensen and Burley's profile that Golubev's
-/// "Efficient Screen-Space Subsurface Scattering" (2018) uses for thin geometry.
+/// Christensen-Burley / Golubev (2018) thin-geometry transmittance `0.25*e^(-t/d) + 0.75*e^(-t/(3d))`.
 pub(crate) const BURLEY_TRANSMITTANCE_SOURCE: &str = r#"
 burley_transmittance: fn (thickness: f16, distance: vec3f16) -> vec3f16 {
 	let t: vec3f = vec3f(f32(thickness), f32(thickness), f32(thickness))
@@ -708,23 +631,14 @@ burley_transmittance: fn (thickness: f16, distance: vec3f16) -> vec3f16 {
 }
 "#;
 
-/// Returns the cosine-weighted average over the hemisphere of a dielectric GGX lobe's directional albedo, `E_avg`.
-///
-/// Direct diffuse light divides by `1 - E_avg`, so a surface lit evenly from every direction diffuses exactly the share
-/// [`DIFFUSE_TRANSMISSION_SOURCE`] leaves toward the viewer. The quadratic fits the average of
-/// [`ENVIRONMENT_BRDF_SOURCE`], integrated numerically, within 0.004 for every roughness.
+/// Quadratic fit of hemispherical average GGX albedo `E_avg` (for [`ENVIRONMENT_BRDF_SOURCE`]) so direct diffuse normalizes [`DIFFUSE_TRANSMISSION_SOURCE`].
 pub(crate) const AVERAGE_SPECULAR_ALBEDO_SOURCE: &str = r#"
 average_specular_albedo: fn (roughness: f16) -> f16 {
 	return f16(0.0939) + roughness * (f16(0.0146) * roughness - f16(0.0962));
 }
 "#;
 
-/// Returns the Trowbridge-Reitz (GGX) distribution toward `half_vector` for the lobe width `alpha`, roughness squared,
-/// which lights the direct specular lobe.
-///
-/// It follows Filament: `1 - (n·h)²` is written as `|n × h|²`, which doesn't cancel near the peak, and it runs in f32,
-/// because a smooth lobe peaks far past the half-float range. See "Smooth highlights stay finite" in the lighting design
-/// note.
+/// Filament-style f32 GGX NDF using `|n x h|^2` to avoid cancellation and half-float overflow on smooth highlights.
 pub(crate) const TROWBRIDGE_REITZ_SOURCE: &str = r#"
 trowbridge_reitz: fn (normal: vec3f, half_vector: vec3f, alpha: f32) -> f32 {
 	let normal_cross_half: vec3f = cross(normal, half_vector);
@@ -734,10 +648,7 @@ trowbridge_reitz: fn (normal: vec3f, half_vector: vec3f, alpha: f32) -> f32 {
 }
 "#;
 
-/// Returns the direct specular response of the Cook-Torrance BRDF to one light from direction `L`, which multiplies
-/// the light's irradiance. Material evaluation's sun and local light loops share it, so both lobes stay one formula.
-///
-/// Schlick's Fresnel is written as `F0 (1 - f) + f`, so `1 - F0` is not kept live through the light loops.
+/// Shared Cook-Torrance direct specular BRDF for sun and local light loops (avoids keeping `1 - F0` live).
 pub(crate) const DIRECT_SPECULAR_SOURCE: &str = r#"
 direct_specular: fn (
 	normal: vec3f16,
@@ -761,14 +672,7 @@ direct_specular: fn (
 }
 "#;
 
-/// Resolves the first shadowed sun's visibility for a blended surface, which lies in front of the depth the sun
-/// visibility pass resolved, so the transparent phase filters that sun's cascades itself, with that pass's filter.
-///
-/// It runs right after the surface is rebuilt and before the material body, as the sun visibility pass resolves its
-/// first sun outside its loop over suns. It reads only the rebuilt position, its derivatives, and the geometric
-/// normal, so the filter's registers compete with neither the material's outputs nor the BRDF terms, and only the one
-/// `first_sun_visibility` stays live through the body and into the light loop. A pixel the sun doesn't reach pays for
-/// a resolve it doesn't use, which the search settles in four gathers where nothing shadows it.
+/// Pre-resolves the first sun's cascade shadow for blended surfaces before the material body to minimize register pressure.
 pub(crate) const MATERIAL_EVALUATION_BLENDED_SUN_SOURCE: &str = r#"
 material_evaluation_blended_sun: fn () -> void {
 	let first_sun_visibility: f16 = 1.0;
@@ -907,11 +811,7 @@ sample_ies_profile: fn (
 }
 "#;
 
-/// Resolves what the lighting suffix reads of the surface beyond the material's outputs, from the triangle and the
-/// material alone: a lit instance's lightmap light, the albedo the diffuse light is weighted by, and the translucency
-/// a `thickness` sets. It also writes a subsurface pixel's shape and albedo images. The monolithic evaluation shaders
-/// run it right before the suffix, and the deferred surface shaders before they write the G-buffer, so both modes
-/// light the same values.
+/// Resolves lightmap radiance, diffuse/subsurface albedo, and thickness translucency (shared by monolithic and deferred surface shaders).
 pub(crate) const MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE: &str = r#"
 material_evaluation_surface_resolve: fn () -> void {
 	// Below zero in alpha, no lightmap lights the pixel. Every `lightmap_*` statement is stripped when `baked_gi` is off.
@@ -1296,9 +1196,7 @@ material_evaluation_suffix_direct: fn () -> void {
 "#
 );
 
-/// Returns the index of the light cluster that holds a pixel at view depth `perspective_w`: 16 columns, 8 rows, and 24
-/// depth slices that grow exponentially with depth, the grid the light-cluster pass fills. Local lights and decals both
-/// find their cluster masks through it.
+/// Maps pixel + view depth to its 16x8x24 exponential light/decal cluster index.
 pub(crate) const LIGHT_CLUSTER_OF_PIXEL_SOURCE: &str = r#"
 light_cluster_of_pixel: fn (pixel: vec2u, extent: vec2u, perspective_w: f32, near: f32, depth_slice_scale: f32) -> u32 {
 	let column: u32 = u32(min((f32(pixel.x) + 0.5) * 16.0 / f32(extent.x), 15.0));
@@ -1308,10 +1206,7 @@ light_cluster_of_pixel: fn (pixel: vec2u, extent: vec2u, perspective_w: f32, nea
 }
 "#;
 
-/// Evaluates the clustered local lights (point and cone) affecting this pixel, accumulating into `diffuse`, `specular`,
-/// and `total_irradiance`. Monolithic and transparent shaders inline this right after the sun loop; deferred mode moves
-/// it into a separate additive lighting draw (`material-lighting-local.uber`) so zero-local-light scenes never pay its
-/// register footprint.
+/// Evaluates clustered local lights into `diffuse`/`specular`/`total_irradiance` (inlined in monolithic/transparent; separate pass in deferred to save registers).
 pub(crate) const MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE: &str = r#"
 material_evaluation_local_lights: fn () -> void {
 	let local_light_count: u32 = material_evaluation.lighting_data.light_count;
@@ -1671,9 +1566,7 @@ material_reflection_inline: fn () -> void {
 }
 "#;
 
-/// Exports each 2x2 block's reflection ray, geometric normal, alpha-weighted specular weight, roughness, and the
-/// blended surface's reverse-Z depth for the transparent phase's half-resolution reflection trace, leaving specular
-/// reflection out of `lit` so the composite adds it afterward.
+/// Exports 2x2-block reflection inputs and reverse-Z depth for the transparent half-res SSR pass, omitting reflection from `lit`.
 pub(crate) const MATERIAL_REFLECTION_TRANSPARENT_SOURCE: &str = r#"
 material_reflection_transparent: fn () -> void {
 	when ((pixel_coordinates.x | pixel_coordinates.y) & 1) == 0 {
@@ -1720,8 +1613,7 @@ material_lit_storage_output: fn () -> void {
 }
 "#;
 
-/// Writes the lit pixel from a raster fragment shader into the `lit_output` color attachment, letting hardware
-/// premultiplied blending composite the transparent phase directly in tile memory.
+/// Writes fragment `lit_output` with premultiplied alpha for hardware transparent blending in tile memory.
 pub(crate) const MATERIAL_LIT_FRAGMENT_OUTPUT_SOURCE: &str = r#"
 material_lit_fragment_output: fn () -> void {
 	when transparent {
@@ -1740,11 +1632,9 @@ material_lit_fragment_output: fn () -> void {
 }
 "#;
 
-// Computes the projected receiver plane so cone PCF compares each texel against the depth at that texel's center.
-// Returning no correction for a degenerate projection keeps the existing bias as a safe fallback.
+// Receiver-plane slope bias for cone PCF; falls back to zero on degenerate projections.
 
-/// Samples a non-albedo, non-normal material texture (roughness, occlusion, metalness, opacity, translucency, etc.)
-/// isotropically via explicit mip LOD so scalar/auxiliary maps bypass anisotropic filtering on `scene.textures`.
+/// Isotropic explicit-LOD sample for scalar/auxiliary maps so they bypass anisotropic filtering on `scene.textures`.
 pub(crate) const SAMPLE_MATERIAL_ISOTROPIC_SOURCE: &str = r#"
 sample_material_isotropic: fn (
 	scene: Scene,

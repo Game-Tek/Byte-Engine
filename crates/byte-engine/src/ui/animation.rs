@@ -5,7 +5,7 @@
 //! state lives in the animation, which the component owns directly or through a handle, so an animation lives exactly
 //! as long as the component that owns it, and a motion you interrupt continues from where it stood.
 //!
-//! Run one on a container with [`crate::ui::EvaluationContext::animate`], which serves each frame's [`Values`] to
+//! Run one on a container with [`crate::ui::EvaluationContext::animation`], which serves each frame's [`Values`] to
 //! callbacks that write whichever properties they drive. For motion a loop heads somewhere new as things change, or
 //! that drives several elements, hand it to the engine with [`crate::ui::EvaluationContext::animation`] and keep the
 //! [`crate::ui::AnimationHandle`] it returns.

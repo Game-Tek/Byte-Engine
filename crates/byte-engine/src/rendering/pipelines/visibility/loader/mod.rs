@@ -1,12 +1,5 @@
-//! Pipeline-level loader-thread residency for every visibility resource.
-//!
-//! One request registry and one lane pool serve meshes, materials, textures, environments, and photometric
-//! images. Resource-specific work stays in focused methods. Each load requests the resources its metadata names as
-//! soon as it reads them, so meshes, materials, and textures load at the same time.
-//!
-//! The renderer interacts only with [`VisibilityLoaderClient`]. It submits domain requests and receives
-//! typed ready or unavailable events; generic keys, requests, worker residents, lane types, and material
-//! compilation state remain inside this module.
+//! Loader-thread residency for all visibility resources behind a shared registry and lane pool.
+//! The renderer uses only [`VisibilityLoaderClient`], keeping keys, worker state, and shader compilation internal.
 
 #![expect(
 	clippy::disallowed_types,
@@ -68,11 +61,9 @@ pub(crate) const IBL_SPECULAR_LEVEL_COUNT: usize =
 	resource_management::resources::image::IBL_PREFILTERED_SPECULAR_MIP_COUNT as usize;
 
 const VISIBILITY_LANE_COUNT: usize = 12;
-/// How many of the [`VISIBILITY_LANE_COUNT`] lanes also load finer mesh levels, full mip chains, and lightmaps, so
-/// the other two are always free for what a scene can't draw without.
+/// Background-eligible lanes out of [`VISIBILITY_LANE_COUNT`], reserving 2 lanes for required draw resources.
 const VISIBILITY_BACKGROUND_LANE_COUNT: usize = 10;
-/// The largest side, in texels, of the mips a material texture loads before its full chain, so its materials draw
-/// while full chains load. See [`coarse_first_level`].
+/// Max side in texels for initial coarse texture mips before streaming full chains; see [`coarse_first_level`].
 const COARSE_TEXTURE_EXTENT: u32 = 128;
 const VISIBILITY_RESULT_CAPACITY: usize = 64;
 
@@ -133,8 +124,7 @@ pub(crate) enum VisibilityLoadRequest {
 	Query(Query),
 	/// A mesh with each primitive's coarsest detail level.
 	Mesh(MeshSource),
-	/// Detail levels of some primitives of the resource mesh `source`, in ascending primitive order. Each primitive's
-	/// levels replace the ones its block held, from its finest listed one down to its coarsest.
+	/// Ascending primitive list replacing each primitive's finer LOD block up to its finest listed level.
 	MeshLevels {
 		source: MeshSource,
 		primitives: Vec<LodLoad>,
@@ -151,25 +141,19 @@ pub(crate) enum VisibilityLoadRequest {
 	Lightmap(String),
 	/// A terrain's node tree. Its node meshes load as meshes of their own.
 	Terrain(Arc<str>),
-	/// One of the uber material evaluation shaders. Requested again once a material the published shader lacks
-	/// arrived, a development build bakes it from every material the store now holds.
+	/// Uber material shader; reloads in dev builds rebake from all stored materials when an arm is missing.
 	UberShader {
 		variant: UberVariant,
 	},
-	/// Both coverage shaders, and the masked raster pipelines that take them as fragments. Requested again, they bake
-	/// again as [`Self::UberShader`] does.
+	/// Masked coverage shaders and raster pipelines; rebakes on reload like [`Self::UberShader`].
 	CoverageShaders,
-	/// The displacement shader, and the compute pipeline that runs it. Requested again, it bakes again as
-	/// [`Self::UberShader`] does.
+	/// Vertex displacement shader and compute pipeline; rebakes on reload like [`Self::UberShader`].
 	DisplacementShader,
-	/// The deferred lighting shader, and the raster pipeline that draws it. It reads no material, so it never bakes
-	/// again.
+	/// Deferred lighting raster shader/pipeline (material-independent, never rebaked).
 	LightingShader,
 }
 
-/// The `CoveragePipelines` struct holds the masked raster pipelines: each pass's one-sided and double-sided pipeline,
-/// with a coverage shader as its fragment. The loader holds them as their requests, `PipelineRef`, and the renderer as
-/// the compiled `ghi::PipelineHandle`.
+/// Masked and impostor raster pipelines (`PipelineRef` in loader, `ghi::PipelineHandle` in renderer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CoveragePipelines<P> {
 	/// The visibility pass's masked pipelines, one-sided then double-sided.
@@ -178,8 +162,7 @@ pub(crate) struct CoveragePipelines<P> {
 	pub(crate) directional: [P; 2],
 	/// The local shadow pass's masked pipelines, one-sided then double-sided.
 	pub(crate) local: [P; 2],
-	/// The impostor layer's pipelines, with an impostor raster shader as their fragment: the visibility pass's, the
-	/// directional shadow pass's, and the local shadow pass's. Impostors are never double-sided.
+	/// Impostor visibility, directional, and local shadow pipelines (always single-sided).
 	pub(crate) impostor: [P; 3],
 }
 
@@ -196,11 +179,7 @@ impl<P: Copy> CoveragePipelines<P> {
 	}
 }
 
-/// The `MaterialDisplacement` struct is what the displacement pass needs to know of a material whose graph moves its
-/// vertices.
-///
-/// [`describe_material`] reads it from the material variant; the pipeline manager gives each displaced instance its
-/// own vertices and lists its dispatch with it.
+/// Vertex-displacement metadata extracted by [`describe_material`] for per-instance deformation and bounds growth.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MaterialDisplacement {
 	/// The material's key in the displacement shader; see [`displacement_arm_key`].
@@ -209,8 +188,7 @@ pub(crate) struct MaterialDisplacement {
 	pub(crate) bound: f32,
 }
 
-/// The `MaterialEvaluator` enum names what evaluates a material, by the mode the project chose. The loader holds a
-/// pipeline as its request, `PipelineRef`, and the renderer as the compiled `ghi::PipelineHandle`.
+/// How a material is evaluated (`PipelineRef` in loader, `ghi::PipelineHandle` in renderer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MaterialEvaluator<P> {
 	/// The material's own specialized evaluation pipeline.
@@ -219,11 +197,7 @@ pub(crate) enum MaterialEvaluator<P> {
 	Arm(u32),
 }
 
-/// The `ResidentMaterial` struct carries one loaded material's table data from a loader lane to renderer-owned draw
-/// state.
-///
-/// The loader keeps it until its specialized pipeline compiles, then publishes it with that compiled pipeline in
-/// [`VisibilityLoaderEvent::MaterialReady`]. A material the uber shaders evaluate is published as soon as it loads.
+/// Loaded material table data; published via [`VisibilityLoaderEvent::MaterialReady`] once its pipeline compiles (or immediately for uber arms).
 #[derive(Clone)]
 pub(crate) struct ResidentMaterial {
 	pub(crate) id: String,
@@ -231,8 +205,7 @@ pub(crate) struct ResidentMaterial {
 	pub(crate) evaluation: MaterialEvaluator<PipelineRef>,
 	pub(crate) alpha_mode: AlphaMode,
 	pub(crate) double_sided: bool,
-	/// The material's key in the coverage shaders, when it is masked, or in the impostor raster shaders, for an
-	/// impostor; see [`MaterialDescription::coverage_arm`].
+	/// Coverage or impostor arm key; see [`MaterialDescription::coverage_arm`].
 	pub(crate) coverage_arm: Option<u32>,
 	/// Whether the material is an `Impostor` domain material, whose instances draw in the impostor layer.
 	pub(crate) impostor: bool,
@@ -243,8 +216,7 @@ pub(crate) struct ResidentMaterial {
 	pub(crate) parameters: Box<[DynamicParameter]>,
 	/// The hit group rays that hit the material run, when its bake built a closest-hit shader.
 	pub(crate) hit_group: Option<HitGroupShader>,
-	/// Whether the material's graph reads the opaque scene behind its surface, which the transparent phase copies only
-	/// for such materials.
+	/// Triggers the opaque backdrop copy during the transparent phase when true.
 	pub(crate) reads_backdrop: bool,
 	/// Whether the material's graph sets `subsurface_radius`.
 	pub(crate) scatters: bool,
@@ -258,8 +230,7 @@ pub(crate) struct DynamicParameter {
 	pub(crate) default: bemx::Value,
 }
 
-/// The `TextureArray` enum names the texture arrays of the scene set. Each has its own slots and the sampler its
-/// shader declaration fixes.
+/// Scene-set texture arrays, each with its own slot table and fixed sampler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TextureArray {
 	/// Material textures, which repeat outside their bounds.
@@ -303,9 +274,7 @@ pub(crate) struct ResidentTexture {
 	pub(crate) photometry: Option<ImagePhotometry>,
 }
 
-/// The `ResidentLightmap` struct carries an upload-complete lightmap: where each primitive of its level lies in it, and
-/// its pages, which the render thread binds in the slots of the scene set's `lightmaps` that
-/// [`super::lightmaps::Lightmaps::adopt`] hands out.
+/// Upload-complete lightmap metadata and page images bound into slots assigned by [`super::lightmaps::Lightmaps::adopt`].
 pub(crate) struct ResidentLightmap {
 	pub(crate) id: String,
 	/// The spawn index of the level entity that holds the `lightmap` kind.
@@ -321,8 +290,7 @@ pub(crate) struct ResidentEnvironment {
 	pub(crate) irradiance_image: ghi::BaseImageHandle,
 	pub(crate) specular_image: ghi::BaseImageHandle,
 	pub(crate) sampler: ghi::SamplerHandle,
-	/// The illuminance, in the map's own units, that the environment delivers to an upward-facing surface. It's what
-	/// [`crate::rendering::Environment::with_illuminance`] scales to the requested lux.
+	/// Upward-facing illuminance in map units, used by [`crate::rendering::Environment::with_illuminance`] to scale to target lux.
 	pub(crate) upward_illuminance: f32,
 	/// The physical scale factor applied to samples when no requested illuminance overrides it.
 	pub(crate) intensity: f32,
@@ -334,8 +302,7 @@ pub(crate) enum VisibilityResident {
 	Routed,
 	/// A resident mesh and the key it was requested by.
 	Mesh(MeshKey, MeshData),
-	/// Finer detail levels of some primitives of a mesh: the requested primitives, each with its block when the
-	/// geometry buffers had room for it.
+	/// Finer primitive LOD blocks (each `None` when geometry buffers lacked room).
 	MeshLevels {
 		key: MeshKey,
 		primitives: Vec<LodLoad>,
@@ -399,10 +366,7 @@ pub(crate) enum VisibilityLoaderEvent {
 	MeshReady {
 		key: MeshKey,
 	},
-	/// A load of finer levels of `key`'s primitives finished. Each primitive with a block now holds its levels from its
-	/// finest listed one down; read its table with [`VisibilityLoaderClient::primitive_lods`]. The geometry buffers had
-	/// no room for the primitives without one, which placed nothing. Hand the list back to the residencies, which reuse
-	/// it.
+	/// Finer LOD load finished (read via [`VisibilityLoaderClient::primitive_lods`]; `None` blocks lacked buffer room; return `primitives` for reuse).
 	MeshLevelsLoaded {
 		key: MeshKey,
 		primitives: Vec<LodLoad>,
@@ -430,8 +394,7 @@ pub(crate) enum VisibilityLoaderEvent {
 		variant: UberVariant,
 		error: LoadError,
 	},
-	/// The coverage shaders compiled into every masked raster pipeline. They hold the arms of `keys`, in ascending
-	/// order.
+	/// Masked/impostor raster pipelines compiled with sorted arm `keys`.
 	CoverageShadersReady {
 		keys: Box<[u32]>,
 		pipelines: CoveragePipelines<ghi::PipelineHandle>,
@@ -481,8 +444,7 @@ pub(crate) enum VisibilityLoaderEvent {
 /// The `VisibilityLoader` struct owns all resource loading and GPU placement for the visibility pipeline.
 pub(crate) struct VisibilityLoader {
 	resource_manager: EntityHandle<ResourceManager>,
-	/// Proof that the client loads again each material whose variant a rebake replaces, so material variants load
-	/// from the store without waiting for their fresh bakes.
+	/// Proof that rebaked variants reload, letting loads read stored variants without waiting on fresh bakes.
 	material_refreshes: resource_management::resource::Refreshes,
 	/// Requests each material's specialized material-evaluation pipeline.
 	pipeline_manager: PipelineManagerClient,
@@ -504,13 +466,11 @@ pub(crate) struct VisibilityLoader {
 pub(crate) struct VisibilityLoaderClient {
 	client: LoaderClient<VisibilityLoader>,
 	pipeline_manager: PipelineManagerClient,
-	/// Resident meshes, which every renderable that uses them reads through [`Self::mesh`]. Each holds its primitives'
-	/// coarsest detail levels.
+	/// Resident meshes holding coarsest LODs, read via [`Self::mesh`].
 	meshes: HashMap<MeshKey, MeshData>,
 	/// Each resident resource mesh's source, which its detail levels load from.
 	mesh_sources: HashMap<MeshKey, MeshSource>,
-	/// Meshes released since they were last requested, which the client still counts as requested, so a request
-	/// loads them again.
+	/// Released mesh keys so re-requests trigger reloads instead of being deduplicated by the client.
 	released: utils::hash::HashSet<MeshKey>,
 	/// The finer detail levels of primitives some instance wanted, by mesh and primitive index, in ranges of their own.
 	refined: HashMap<(MeshKey, u32), PrimitiveBlock>,
@@ -536,8 +496,7 @@ pub(crate) struct VisibilityLoaderClient {
 	lighting_shader: Option<[PipelineRef; 2]>,
 	/// Reports rebaked material variants, so their materials load again.
 	resource_updates: resource_management::resource::ResourceUpdateListener,
-	/// Variants a rebake replaced while their materials were still loading, so each loads again once it is resident.
-	/// A material loads from the stored variant, which may be the one the rebake replaces.
+	/// Variants rebaked mid-load so they reload once resident (avoiding stale stored data).
 	rebaked_while_loading: HashSet<String>,
 	/// Samples environment maps across their prefiltered roughness levels, and the one-level fallback environment.
 	pub(super) environment_sampler: ghi::SamplerHandle,
@@ -580,8 +539,7 @@ enum TextureMips {
 	Full,
 }
 
-/// Returns the first mip of an `extent` image with `mip_count` mips whose larger side is at most
-/// [`COARSE_TEXTURE_EXTENT`] texels, or 0 when the base level already is or no mip gets that small.
+/// First mip level with max dimension <= [`COARSE_TEXTURE_EXTENT`], or `0` if already small or chain ends earlier.
 pub(super) fn coarse_first_level(extent: [u32; 3], mip_count: u32) -> u32 {
 	let largest = extent[0].max(extent[1]);
 	(0..mip_count)
@@ -589,10 +547,7 @@ pub(super) fn coarse_first_level(extent: [u32; 3], mip_count: u32) -> u32 {
 		.unwrap_or(0)
 }
 
-/// Builds the default sampler used by visibility material textures.
-///
-/// Anisotropic filtering keeps surfaces seen at grazing angles, like floors, sharp instead of blurring them to the mip
-/// their steepest direction needs.
+/// Default repeating anisotropic (4x) material sampler to keep grazing angles sharp.
 pub(crate) fn material_sampler() -> ghi::resources::sampler::Builder {
 	ghi::resources::sampler::Builder::new()
 		.addressing_mode(ghi::SamplerAddressingModes::Repeat)
@@ -638,11 +593,7 @@ impl VisibilityLoaderClient {
 		self.meshes.get(&key)
 	}
 
-	/// Stops publishing `key`'s mesh and frees its geometry, finer levels included, once no frame in flight reads it.
-	/// The next [`Self::request_mesh`] of it loads it again.
-	///
-	/// Call it only after every renderable that draws the mesh left the scene, since their instances still name its
-	/// ranges, and while no load of its finer levels is in flight. Does nothing for a mesh that isn't resident.
+	/// Retires `key`'s mesh and finer LOD geometry once in-flight frames finish; caller must ensure no active renderables or LOD loads remain.
 	pub(crate) fn release_mesh(&mut self, key: MeshKey) {
 		let Some(mesh) = self.meshes.remove(&key) else {
 			return;
@@ -658,11 +609,7 @@ impl VisibilityLoaderClient {
 		self.released.insert(key);
 	}
 
-	/// Loads finer detail levels of some of `key`'s primitives in one load: each listed primitive from its finest listed
-	/// level down to its coarsest, replacing the finer levels it holds.
-	///
-	/// The result arrives as [`VisibilityLoaderEvent::MeshLevelsLoaded`]. Returns `false`, and loads nothing, for a mesh
-	/// that isn't a resident resource mesh.
+	/// Requests finer LODs for `primitives` of resident resource mesh `key` (arrives as [`VisibilityLoaderEvent::MeshLevelsLoaded`]); returns `false` if unavailable.
 	pub(crate) fn request_mesh_levels(&mut self, key: MeshKey, mut primitives: Vec<LodLoad>) -> bool {
 		let (Some(source), Some(mesh)) = (self.mesh_sources.get(&key), self.meshes.get(&key)) else {
 			return false;
@@ -685,9 +632,7 @@ impl VisibilityLoaderClient {
 		true
 	}
 
-	/// Releases the finer detail levels of one primitive of `key`, which frees their ranges once no frame in flight
-	/// reads them. The primitive keeps its coarsest level. Update the primitive's scene mesh instances from
-	/// [`Self::primitive_lods`] before the next frame draws.
+	/// Retires finer LODs of `(key, primitive)`, keeping coarsest; refresh instances from [`Self::primitive_lods`] before drawing.
 	pub(crate) fn release_mesh_levels(&mut self, key: MeshKey, primitive: u32) {
 		if let Some(block) = self.refined.remove(&(key, primitive)) {
 			self.retired_ranges.retire(block.ranges, self.next_frame);
@@ -703,58 +648,49 @@ impl VisibilityLoaderClient {
 		Some(lods)
 	}
 
-	/// Requests a texture by resource ID outside any material, such as a decal's image. It reaches the renderer as a
-	/// [`VisibilityLoaderEvent::TextureReady`] in [`TextureArray::Material`], unless a material already loaded it.
+	/// Requests a standalone texture into [`TextureArray::Material`] (arrives as [`VisibilityLoaderEvent::TextureReady`]).
 	pub(crate) fn request_texture(&mut self, id: String) {
 		self.client.request(VisibilityLoadRequest::Texture(id));
 	}
 
-	/// Requests a light's IES intensity profile. It reaches the renderer as a [`VisibilityLoaderEvent::TextureReady`] in
-	/// [`TextureArray::IesProfile`].
+	/// Requests a light's IES profile into [`TextureArray::IesProfile`] ([`VisibilityLoaderEvent::TextureReady`]).
 	pub(crate) fn request_ies_profile(&mut self, id: String) {
 		self.client.request(VisibilityLoadRequest::IesProfile(id));
 	}
 
-	/// Requests the uber material evaluation shader of `variant`. It reaches the renderer as
-	/// [`VisibilityLoaderEvent::UberShaderReady`] once its pipeline compiles.
+	/// Requests uber shader `variant` (arrives as [`VisibilityLoaderEvent::UberShaderReady`]).
 	pub(crate) fn request_uber_shader(&mut self, variant: UberVariant) {
 		self.client.request(VisibilityLoadRequest::UberShader { variant });
 	}
 
-	/// Requests both coverage shaders. They reach the renderer as [`VisibilityLoaderEvent::CoverageShadersReady`] once
-	/// every masked raster pipeline compiles.
+	/// Requests coverage and impostor shaders (arrives as [`VisibilityLoaderEvent::CoverageShadersReady`]).
 	pub(crate) fn request_coverage_shaders(&mut self) {
 		self.client.request(VisibilityLoadRequest::CoverageShaders);
 	}
 
-	/// Requests both coverage shaders again, which bakes them from every material the store now holds. Development
-	/// builds call it when a masked material the published shaders lack is ready.
+	/// Rebakes coverage shaders from all stored materials when a new masked arm arrives (dev builds).
 	#[cfg(debug_assertions)]
 	pub(crate) fn rebake_coverage_shaders(&mut self) {
 		self.client.reload(VisibilityLoadRequest::CoverageShaders);
 	}
 
-	/// Requests the displacement shader. It reaches the renderer as [`VisibilityLoaderEvent::DisplacementShaderReady`]
-	/// once its pipeline compiles.
+	/// Requests the displacement shader (arrives as [`VisibilityLoaderEvent::DisplacementShaderReady`]).
 	pub(crate) fn request_displacement_shader(&mut self) {
 		self.client.request(VisibilityLoadRequest::DisplacementShader);
 	}
 
-	/// Requests the deferred lighting shader. It reaches the renderer as [`VisibilityLoaderEvent::LightingShaderReady`]
-	/// once its pipeline compiles.
+	/// Requests the deferred lighting shaders (arrives as [`VisibilityLoaderEvent::LightingShaderReady`]).
 	pub(crate) fn request_lighting_shader(&mut self) {
 		self.client.request(VisibilityLoadRequest::LightingShader);
 	}
 
-	/// Requests the displacement shader again, which bakes it from every material the store now holds. Development
-	/// builds call it when a displacing material the published shader lacks is ready.
+	/// Rebakes the displacement shader when a new displacing arm arrives (dev builds).
 	#[cfg(debug_assertions)]
 	pub(crate) fn rebake_displacement_shader(&mut self) {
 		self.client.reload(VisibilityLoadRequest::DisplacementShader);
 	}
 
-	/// Requests one uber material evaluation shader again, which bakes it from every material the store now holds.
-	/// Development builds call it when a material the published shader lacks is ready.
+	/// Rebakes uber shader `variant` when a new material arm arrives (dev builds).
 	#[cfg(debug_assertions)]
 	pub(crate) fn rebake_uber_shader(&mut self, variant: UberVariant) {
 		self.client.reload(VisibilityLoadRequest::UberShader { variant });
@@ -778,12 +714,7 @@ impl VisibilityLoaderClient {
 		resident
 	}
 
-	/// Interns a loaded image for slot `index` of `array` and returns its handle, or frees it and returns `None` when the
-	/// slot already holds an image with more mips.
-	///
-	/// `first_level` is the resource mip that is the image's base level. An image that replaces the slot's image
-	/// queues the old one for [`Self::delete_replaced_images`]. A coarser image than the resident one, such as coarse
-	/// mips that arrive after their full chain, is dropped before interning, since no frame ever bound it.
+	/// Interns a loaded texture image if finer than the slot's current mip (`first_level`), queuing replaced images for [`Self::delete_replaced_images`].
 	fn adopt_texture_image(
 		&mut self,
 		frame: &mut ghi::implementation::Frame,
@@ -806,20 +737,14 @@ impl VisibilityLoaderClient {
 		Some(image)
 	}
 
-	/// Deletes the images that finer ones replaced in their slots this frame.
-	///
-	/// Call it after writing every replacement into its slot, since a context refuses to delete an image a descriptor
-	/// set still binds. The context frees each image once the frames in flight that may sample it complete.
+	/// Deletes replaced texture images after descriptor rewrites so no bound image is deleted while referenced.
 	pub(crate) fn delete_replaced_images(&mut self, frame: &mut ghi::implementation::Frame) {
 		for image in self.replaced_images.drain(..) {
 			frame.delete_image(image);
 		}
 	}
 
-	/// Appends readiness changes once per frame, after pipeline publication.
-	///
-	/// Interns every image that finished loading into `frame`'s context, and frees the geometry of released meshes no
-	/// frame in flight reads. Drain and retain `events` after renderer adoption to reuse its allocation next frame.
+	/// Polls loader/pipeline completions, interns images, reclaims completed geometry ranges, and appends to `events`.
 	pub(crate) fn update(&mut self, frame: &mut ghi::implementation::Frame, events: &mut Vec<VisibilityLoaderEvent>) {
 		// `frame` started after the fence of the frame that last used its resources, so older frames finished.
 		let frame_index = frame.key().frame_index();
@@ -847,8 +772,7 @@ impl VisibilityLoaderClient {
 						VisibilityLoaderEvent::MeshLevelsLoaded { key, primitives }
 					}
 					VisibilityResident::Material(material) => {
-						// A material an uber shader evaluates has no pipeline of its own to wait for. It stays listed, so a
-						// rebake of its variant loads it again.
+						// Uber materials have no per-material pipeline to wait on; keep listed so rebakes still reload them.
 						let ready = match material.evaluation {
 							MaterialEvaluator::Arm(key) => Some(VisibilityLoaderEvent::MaterialReady(
 								material.clone(),
@@ -956,8 +880,7 @@ impl VisibilityLoaderClient {
 			});
 		}
 
-		// Visit each material once, even when many compilation results arrive together. A reloaded material replaced
-		// its publication, so it reports its new state here too. One read lock covers every material's poll.
+		// Poll all pending pipelines under one read lock, visiting each material once.
 		let pipelines = self.pipeline_manager.compute_pipelines();
 		for (variant, slot) in UberVariant::ALL.into_iter().zip(&mut self.uber_shaders) {
 			let Some(publication) = slot else {
@@ -1069,11 +992,7 @@ impl VisibilityLoaderClient {
 		}
 	}
 
-	/// Loads every resident material whose variant was rebaked again.
-	///
-	/// The reloaded material replaces the resident one once its pipeline is ready, so its textures, alpha mode,
-	/// coverage, and pipeline all follow the new variant. A material that is still loading may be loading the replaced
-	/// variant, so it loads again once it is resident.
+	/// Reloads resident materials whose variants were rebaked, and flags in-flight loads to reload once resident.
 	fn reload_rebaked_materials(&mut self) {
 		while let Some(update) = self.resource_updates.read() {
 			if update.class() != "Variant" {
@@ -1092,11 +1011,7 @@ impl VisibilityLoaderClient {
 	}
 }
 
-/// Creates the visibility pipeline's single loader client and lane pool.
-///
-/// `render` is the context that created `geometry` and renders the loaded resources. The loader imports the
-/// geometry streams so lanes append to them. `pipeline_manager` compiles each material's evaluation pipeline, or the
-/// uber shaders when `material_evaluation` selects them. Run every returned lane on the loading thread.
+/// Spawns the visibility loader client and lane pool, importing `geometry` streams for worker uploads.
 pub(crate) fn spawn(
 	loader: &mut Loader,
 	render: &mut ghi::implementation::Context,
@@ -1218,8 +1133,7 @@ impl VisibilityLoader {
 	/// Requests one mesh's materials, then resolves, converts, places, and uploads its geometry.
 	async fn load_mesh(&self, source: MeshSource, lane: &LoaderLane<Self>) -> Result<VisibilityResident, LoadError> {
 		let key = source.key();
-		// Every primitive gets its material's stable table slot, and materials load while this mesh is read, converted,
-		// and uploaded.
+		// Assign stable slots and kick off material loads concurrently with mesh preparation.
 		let mut slots = SmallVec::<[u32; 8]>::new();
 		// The base mesh holds each primitive's coarsest level, so every instance can draw from the start.
 		let prepared = prepare_mesh_source(
@@ -1251,13 +1165,7 @@ impl VisibilityLoader {
 		})
 	}
 
-	/// Loads finer detail levels of the listed primitives of resource mesh `id`, each from its finest listed level down
-	/// to, but not including, its coarsest, with every vertex they index, and places each primitive in ranges of its
-	/// own.
-	///
-	/// Every listed primitive loads from one read of each level stream. The base mesh already holds the coarsest levels,
-	/// which rays hit, so these blocks keep no flat triangles. A primitive without room places nothing and comes back
-	/// without a block, which lets the renderer free other primitives' levels and ask again; the others still land.
+	/// Loads finer LODs for `primitives` of `source` (skipping flat triangles; primitives lacking buffer room return `None`).
 	async fn load_mesh_levels(
 		&self,
 		source: MeshSource,
@@ -1306,8 +1214,7 @@ impl VisibilityLoader {
 		self.place_mesh_levels(key, &id, prepared, primitives, lane).await
 	}
 
-	/// Places each listed primitive's levels of `prepared`, the mesh `key` read from `id`, in ranges of its own and
-	/// uploads them.
+	/// Allocates and uploads finer LOD ranges for `prepared` primitives.
 	async fn place_mesh_levels(
 		&self,
 		key: MeshKey,
@@ -1390,9 +1297,7 @@ impl VisibilityLoader {
 				.find(|shader| shader.resource().stage == stage)
 				.map(|shader| shader.id().to_string())
 		};
-		// The pipelines modes compile an opaque material's own evaluation shader. Every other material is keyed into the
-		// uber shader of its phase, which the bake built from the same program and static values: every mode draws the
-		// transparent phase with its uber shaders.
+		// Pipelines mode compiles opaque materials individually; all transparent and uber materials key into uber shaders.
 		let blended = matches!(alpha_mode, AlphaMode::Blend);
 		let evaluation = match self.material_evaluation {
 			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } if !blended => {
@@ -1457,10 +1362,7 @@ impl VisibilityLoader {
 		}))
 	}
 
-	/// Loads one uber material evaluation shader and requests its pipeline.
-	///
-	/// The stored materials are an input of the shader's bake, so in a development build the request bakes it again
-	/// when a material was baked after it.
+	/// Loads an uber shader and requests its pipeline (rebaking in dev builds if materials changed).
 	async fn load_uber_shader(&self, variant: UberVariant) -> Result<VisibilityResident, LoadError> {
 		let id = variant.shader();
 		let reference: Reference<AssembledShader> = self.resource_manager.request(id).await.map_err(|error| {
@@ -1469,8 +1371,7 @@ impl VisibilityLoader {
 			))
 		})?;
 		let assembled = reference.resource();
-		// The transparent phase draws its shaders forward, and a deferred bake draws its opaque surface shaders, as the
-		// fragments of raster pipelines.
+		// Transparent and deferred opaque uber shaders run as raster fragments; compute uber shaders run as compute.
 		let pipeline = if variant.transparent {
 			self.pipeline_manager
 				.request_pipeline_with_fragment(super::render_pass::TRANSPARENT_FORWARD_PIPELINE, &assembled.shader)
@@ -1496,10 +1397,7 @@ impl VisibilityLoader {
 		})
 	}
 
-	/// Loads the displacement shader and requests its compute pipeline.
-	///
-	/// As with [`Self::load_uber_shader`], a development build's request bakes the shader again when a material was baked
-	/// after it.
+	/// Loads the displacement shader and requests its compute pipeline (rebaking in dev builds like [`Self::load_uber_shader`]).
 	async fn load_displacement_shader(&self) -> Result<VisibilityResident, LoadError> {
 		let reference: Reference<AssembledShader> =
 			self.resource_manager
@@ -1528,8 +1426,7 @@ impl VisibilityLoader {
 		})
 	}
 
-	/// Loads the deferred lighting shaders (primary and additive local lights) and requests their raster pipelines,
-	/// which draw after the surface shaders in the deferred render pass.
+	/// Loads primary and additive local deferred lighting shaders and requests their raster pipelines.
 	async fn load_lighting_shader(&self) -> Result<VisibilityResident, LoadError> {
 		let reference: Reference<AssembledShader> = self.resource_manager.request(LIGHTING_SHADER).await.map_err(|error| {
 			LoadError(format!(
@@ -1558,11 +1455,7 @@ impl VisibilityLoader {
 		})
 	}
 
-	/// Loads both coverage shaders and both impostor raster shaders, and requests every masked raster pipeline, each
-	/// pass's solid pipelines with a coverage shader as their fragment, and every impostor pipeline.
-	///
-	/// As with [`Self::load_uber_shader`], a development build's requests bake the shaders again when a material was
-	/// baked after them.
+	/// Loads coverage and impostor shaders and requests all masked/impostor raster pipelines (rebaking like [`Self::load_uber_shader`]).
 	async fn load_coverage_shaders(&self) -> Result<VisibilityResident, LoadError> {
 		let mut shaders = Vec::with_capacity(COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len());
 		for id in COVERAGE_SHADERS.into_iter().chain(IMPOSTOR_SHADERS) {
@@ -1575,8 +1468,7 @@ impl VisibilityLoader {
 		}
 		let [visibility, depth, impostor_visibility, impostor_depth] =
 			<[AssembledShader; 4]>::try_from(shaders).expect("Two coverage and two impostor shaders were loaded.");
-		// Each pair is baked from the same materials; a material is tested only where both of its pair hold its arm.
-		// Coverage and impostor keys are salted apart, so one list holds both.
+		// Only advertise arms present in both raster and shadow shaders; coverage/impostor keys are salted apart.
 		let mut keys = [(&visibility, &depth), (&impostor_visibility, &impostor_depth)]
 			.into_iter()
 			.flat_map(|(raster, shadow)| {
@@ -1620,11 +1512,7 @@ impl VisibilityLoader {
 		})
 	}
 
-	/// Loads one image, places it in a slot of `array`, and completes its transfer before returning.
-	///
-	/// With [`TextureMips::CoarseFirst`], an image larger than [`COARSE_TEXTURE_EXTENT`] loads only its mips from
-	/// [`coarse_first_level`] on, then requests its full chain as [`VisibilityLoadRequest::TextureDetail`], which
-	/// replaces the coarse image in the same slot. Only material textures load coarse mips first.
+	/// Loads and uploads a texture into `array`; [`TextureMips::CoarseFirst`] loads from [`coarse_first_level`] then queues [`VisibilityLoadRequest::TextureDetail`].
 	async fn load_texture(
 		&self,
 		id: String,
@@ -1666,8 +1554,7 @@ impl VisibilityLoader {
 			.await
 			.map_err(|error| LoadError(format!("Visibility texture transfer failed for {id}. {error}")))?;
 		if first_level != 0 {
-			// Requested only once the coarse mips are uploaded, so the full chain queues behind the coarse mips of the
-			// textures already waiting, and normally reaches the render thread after its own coarse image.
+			// Queue full chain after coarse upload so other pending coarse mips finish first.
 			lane.request(VisibilityLoadRequest::TextureDetail(id.clone()));
 		}
 
@@ -1712,8 +1599,7 @@ impl VisibilityLoader {
 		})
 	}
 
-	/// Loads a terrain's node tree. Its node meshes aren't requested: the terrains that draw it request the ones the
-	/// camera needs.
+	/// Loads a terrain's node tree (node meshes stream on demand per camera).
 	async fn load_terrain(&self, id: Arc<str>) -> Result<VisibilityResident, LoadError> {
 		let terrain: Reference<Terrain> = self.resource_manager.request(&id).await.map_err(|error| {
 			LoadError(format!(
@@ -1743,8 +1629,7 @@ impl VisibilityLoader {
 	}
 }
 
-/// Returns the GHI specialization constants of a material variant's evaluation shader, for the project's
-/// `tile_threshold`, which [`evaluation_specializations`] lists for the bake too.
+/// Builds GHI specialization entries matching [`evaluation_specializations`] for `tile_threshold`.
 fn evaluation_specialization_map(
 	variant: &ResourceVariant,
 	tile_threshold: u32,
@@ -1756,13 +1641,7 @@ fn evaluation_specialization_map(
 		.collect()
 }
 
-/// Reads or generates the geometry of `source` and converts it into the visibility geometry formats, holding the
-/// detail `levels`, the flat triangle lists rays hit when `flat_triangles` is set, and the meshlet vertex stream the
-/// mesh stages read when `meshlet_vertices` is.
-///
-/// Calls `material` with the material ID of each primitive, in primitive order, before the geometry loads, so the
-/// caller can assign table slots and start loading the materials. The visibility loader and the lightmap bake both
-/// prepare meshes here. Next, place and upload the result with [`place_mesh`].
+/// Reads/generates and converts `source` into visibility geometry (invoking `material` per primitive first so loads overlap); finish with [`place_mesh`].
 pub(crate) async fn prepare_mesh_source(
 	resource_manager: &ResourceManager,
 	source: &MeshSource,
@@ -1798,8 +1677,7 @@ pub(crate) async fn prepare_mesh_source(
 	})
 }
 
-/// Places `prepared` in the geometry buffers with the material table slot of each primitive in `slots`, uploads it
-/// through `lane`, and returns where it landed.
+/// Appends `prepared` into `geometry` with material `slots` and uploads through `lane`.
 pub(crate) async fn place_mesh<P: LoadPipeline>(
 	geometry: &Mutex<GeometryBuffers>,
 	mut prepared: PreparedMesh,
@@ -1822,11 +1700,7 @@ pub(crate) async fn place_mesh<P: LoadPipeline>(
 	Ok(mesh)
 }
 
-/// The `MaterialDescription` struct is what a material variant tells every pass that shades its surfaces, apart from
-/// how material evaluation runs it.
-///
-/// [`describe_material`] reads it. The visibility loader adds the evaluation pipeline; the lightmap bake uses it as it
-/// is, to shade its rays' hits.
+/// Evaluation-independent shading metadata extracted by [`describe_material`] (shared by visibility loader and lightmap bake).
 pub(crate) struct MaterialDescription {
 	pub(crate) alpha_mode: AlphaMode,
 	/// The image each variable names, by variable, which take texture slots in the material record.
@@ -1835,8 +1709,7 @@ pub(crate) struct MaterialDescription {
 	pub(crate) hit_group: Option<HitGroupShader>,
 	pub(crate) parameters: Box<[DynamicParameter]>,
 	pub(crate) double_sided: bool,
-	/// The material's key in the coverage shaders, when it is masked, see [`coverage_arm_key`], or in the impostor
-	/// raster shaders, for an impostor, see [`impostor_arm_key`].
+	/// Masked [`coverage_arm_key`] or [`impostor_arm_key`].
 	pub(crate) coverage_arm: Option<u32>,
 	/// Whether the material is an `Impostor` domain material, whose instances draw in the impostor layer.
 	pub(crate) impostor: bool,
@@ -1880,8 +1753,7 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 		hit_group,
 		parameters: dynamic_parameters(&variant.variables),
 		double_sided: variant.double_sided,
-		// The bake keys a masked material by the stored variant's static values, which solving keeps. An impostor, which
-		// is always masked, is keyed in the impostor raster shaders instead.
+		// Key masked and impostor variants by static values matching their respective baked shaders.
 		coverage_arm: match variant.alpha_mode {
 			AlphaMode::Mask(_) if impostor => Some(impostor_arm_key(material.program.identity, static_values())),
 			AlphaMode::Mask(_) => Some(coverage_arm_key(material.program.identity, static_values())),
@@ -1920,11 +1792,7 @@ fn dynamic_parameters(
 		.collect()
 }
 
-/// Returns the illuminance that a baked diffuse irradiance cube delivers to an upward-facing surface.
-///
-/// The cube holds six tightly packed RGBA16F faces of irradiance divided by π, with +Y as the third face. The center
-/// of that face is the irradiance for a normal pointing straight up, so the luminance there times π is the upward
-/// illuminance. Even-sized faces have no center texel, so the four texels around the center are averaged.
+/// Computes upward illuminance by averaging the center texels of the +Y face (face 2, RGBA16F irradiance/π) times π.
 fn upward_illuminance(diffuse_cube: &[u8], face_width: u32, face_height: u32) -> f32 {
 	const BYTES_PER_TEXEL: usize = 8;
 	const POSITIVE_Y_FACE: usize = 2;
@@ -1968,11 +1836,7 @@ impl LoadPipeline for VisibilityLoader {
 		}
 	}
 
-	/// Ranks the requests that only refine something that already draws as background.
-	///
-	/// A mesh draws with its coarsest levels and a texture with its coarse mips, so their finer levels and full mip
-	/// chains wait. An instance draws once its renderable, materials, and textures are ready, and adopts its lightmap
-	/// whenever it arrives, so lightmaps wait too.
+	/// Demotes refinements (finer LODs, full mip chains, lightmaps) to background so coarse drawables load first.
 	fn priority(request: &Self::Request) -> Priority {
 		match request {
 			VisibilityLoadRequest::MeshLevels { .. }

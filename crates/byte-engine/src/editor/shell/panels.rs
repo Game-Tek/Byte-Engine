@@ -148,7 +148,7 @@ pub struct Button {
 
 impl Button {
 	/// Waits for the next click, lighting the button while the pointer is over it. It can wait in a `select!` beside
-	/// [`crate::ui::Context::render`].
+	/// [`crate::ui::EvaluationContext::render`].
 	pub fn clicked(&mut self) -> impl FusedFuture<Output = ()> + '_ {
 		self.button.clicked()
 	}

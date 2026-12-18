@@ -89,9 +89,9 @@ fn register<K: PartialEq>(waits: &mut Vec<Registration<K>>, key: K, poll: u64) {
 /// Wait for one with [`ContainerContext::on`], [`ContainerContext::on_key`], or [`ContainerContext::on_text_edit`];
 /// each returns an [`InputFuture`] that resolves with the next matching input for its element.
 ///
-/// [`ContainerContext::on`]: crate::ui::ContainerContext::on
-/// [`ContainerContext::on_key`]: crate::ui::ContainerContext::on_key
-/// [`ContainerContext::on_text_edit`]: crate::ui::ContainerContext::on_text_edit
+/// [`ContainerContext::on`]: crate::ui::EvaluationContext::on
+/// [`ContainerContext::on_key`]: crate::ui::EvaluationContext::on_key
+/// [`ContainerContext::on_text_edit`]: crate::ui::EvaluationContext::on_text_edit
 pub trait UiInput: Clone + 'static {
 	/// What a wait selects among the inputs for its element, such as the pointer event kind.
 	type Filter: PartialEq + Copy;
@@ -732,7 +732,7 @@ impl Runtime {
 // `animations`.
 
 /// The `AnimationFrame` struct lets an animation's every-frame callback edit the elements its value drives, any number
-/// of them, by id; get an element's id from [`Context::id`].
+/// of them, by id; get an element's id from [`EvaluationContext::id`].
 pub struct AnimationFrame<'a> {
 	tree: &'a mut RetainedTree,
 }

@@ -1,53 +1,5 @@
-//! Code-authored skeletal animation state machines and asynchronous clip pooling.
-//!
-//! Build an [`AnimationGraph`] with [`AnimationGraphBuilder`], then create an
-//! [`AnimationGraphPlayer`] for each animated skeleton. The player evaluates
-//! synchronously from retained pose buffers while [`AnimationPool`] loads clip
-//! resources on an application-owned async worker. Client code selects one
-//! durable [`AnimationStateId`] with normal Rust control flow, then the player
-//! reconciles its current playback toward that requested state. A state plays
-//! one clip, or blends several placed on a line or a plane: build those with
-//! [`AnimationGraphStateBuilder::linear`] and
-//! [`AnimationGraphStateBuilder::planar`], and request them with a position
-//! through [`LinearStateId::at`] and [`PlanarStateId::at`]. Group states that
-//! share one position, like a walk and its starts and stops, into a space with
-//! [`AnimationGraphBuilder::planar_space`]. A matched state, built with
-//! [`AnimationGraphStateBuilder::matched`], instead plays a motion database's
-//! clips from the frames its searches find; request it with a velocity and a
-//! facing through [`MatchedStateId::toward`]. Connect state
-//! handles with [`AnimationGraphState::to`], then use
-//! [`AnimationGraphTransitionConditionBuilder::when`] or
-//! [`AnimationGraphTransitionConditionBuilder::anytime`] to choose whether a
-//! one-shot transition clip can be interrupted.
-//!
-//! # Connection order
-//!
-//! 1. During application setup, build the immutable graph and create one
-//!    [`AnimationPool`] with the application's [`ResourceManager`].
-//! 2. Spawn the [`AnimationLoadWorker`] returned by [`AnimationPool::new`] on
-//!    the same async runtime that serves resource requests. The pool only
-//!    enqueues work, so clips remain in `Loading` until this worker runs.
-//! 3. Create one [`AnimationGraphPlayer`] per animated instance with
-//!    [`AnimationPool::create_player`]. The pool loads the initial clip, whose
-//!    skeleton becomes the canonical target for every graph clip. As the player
-//!    enters each state, it also requests clips in directly reachable states.
-//! 4. Each application tick, call [`AnimationPool::update`] once, select an
-//!    authored [`AnimationStateId`] (or an [`AnimationRequest`] that places a
-//!    blend state), call [`AnimationGraphPlayer::advance`],
-//!    apply its root motion to the owning object, and send
-//!    [`AnimationGraphPose::global_pose`] to rendering. For many characters,
-//!    set each player's request with [`AnimationGraphPlayer::request`] and
-//!    advance them together with [`AnimationPool::advance_players`], which
-//!    spreads them over the alley's lanes; then read each one's
-//!    [`AnimationGraphPlayer::pose`].
-//!
-//! Players share everything that isn't their own playback: the graph, the
-//! clips' bindings to the canonical skeleton, the pool's clips, and the poses a
-//! frame fills and reads, which belong to the thread that evaluates. The
-//! renderer's `UpdatePose` message owns its transform vector, so copying at
-//! that cross-system boundary is currently intentional. See
-//! `crates/byte-engine/examples/animation_graph.rs` for the complete headed
-//! application sequence.
+//! Code-authored skeletal animation state machines (clips, blends, spaces, motion-matched states) and async clip pooling.
+//! Build an [`AnimationGraph`], spawn [`AnimationLoadWorker`] from [`AnimationPool::new`], and advance [`AnimationGraphPlayer`]s each tick after [`AnimationPool::update`].
 
 #![expect(
 	clippy::disallowed_types,
@@ -78,10 +30,7 @@ pub enum AnimationPlayback {
 	Once,
 }
 
-/// The `AnimationClip` struct identifies the resource and playback behavior used by one state.
-///
-/// [`AnimationPool`] keys clips by their resource ID, so a clip keeps a stable identity across arena residency and
-/// eviction.
+/// Clip resource ID (keyed stably across [`AnimationPool`] evictions) and playback mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnimationClip {
 	/// Shared, so the players that list the clip as missing hold it without copying the ID.
@@ -125,8 +74,7 @@ impl AnimationClip {
 struct StateTransition {
 	/// Competes with other matching routes by wait time; every fitted, contributing source clip must have frames.
 	matching: bool,
-	// `target` may be an internal one-shot state, while `destination` is the
-	// persistent state requested by client code.
+	// `target` may be an internal one-shot state while `destination` is the client-requested state.
 	target: AnimationStateId,
 	destination: AnimationStateId,
 	/// The critically damped inertialization duration. [`MediaTime::ZERO`] switches immediately.
@@ -152,10 +100,7 @@ struct SelectedRoute<'graph> {
 	origin: RouteOrigin,
 }
 
-/// The `RoutePoints` enum names a selected route's wait or entry points by where the graph keeps them, so a player
-/// that waits for a route keeps it small and without borrowing the graph.
-///
-/// Resolve it with [`AnimationGraph::points`]. A route with no points of a kind names [`Self::None`].
+/// Compact index handle to wait/entry points stored on [`AnimationGraph`] (resolved via [`AnimationGraph::points`]) so players don't borrow the graph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RoutePoints {
 	None,
@@ -173,8 +118,7 @@ enum RoutePoints {
 	CompletionEntry(u32),
 }
 
-/// The `RouteOrigin` enum names where a blend or pending route came from, so a player's data stream can say why it
-/// took it.
+/// Diagnostic origin of a transition or blend for the player's data stream.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RouteOrigin {
 	/// A route of the state at this index.
@@ -204,21 +148,18 @@ struct AnimationGraphStateData {
 	space: Option<usize>,
 	/// Set only for one-shot transition states: the state entered after the clip finishes.
 	completion: Option<AnimationStateId>,
-	/// Whether a request for another state cuts a playing one-shot short along its completion state's `.anytime`
-	/// routes. A one-shot that must complete plays to its end; only any-state routes cut it short.
+	/// Whether a one-shot can be cut short by its completion state's `.anytime` routes (any-state routes always interrupt).
 	interruptible: bool,
 	/// How long a finished one-shot inertializes into its completion state; zero cuts straight to it.
 	completion_blend: MediaTime,
 	/// Where in its clips the completion state starts after the one-shot.
 	completion_entry: Box<[ClipPoint]>,
-	/// The angle about +Y, in radians, the entity takes over through root motion when the one-shot hands over to its
-	/// completion state; zero for none.
+	/// Root-motion yaw (+Y radians) applied when a one-shot hands over to its completion state.
 	completion_turn: f32,
 	transitions: Vec<StateTransition>,
 }
 
-/// The `AnimationSpaceData` struct is a group of states that share one blend position, and the routes every one of
-/// them can take.
+/// Group of states sharing one blend position and space-wide fallback routes.
 struct AnimationSpaceData {
 	name: String,
 	kind: SpaceKind,
@@ -226,9 +167,7 @@ struct AnimationSpaceData {
 	transitions: Vec<StateTransition>,
 }
 
-/// Selects the first of `transitions` whose persistent destination was requested.
-///
-/// When `interrupting` an active transition clip, only `.anytime` routes qualify.
+/// Selects the first transition matching `requested` (requiring `.anytime` when `interrupting`).
 fn select_route(
 	transitions: &[StateTransition],
 	origin: RouteOrigin,
@@ -261,17 +200,8 @@ fn select_route(
 		})
 }
 
-/// The `AnimationGraph` struct stores immutable routes used to reconcile requested animation states.
-///
-/// Build the graph once with [`AnimationGraphBuilder`], then share it between
-/// any number of [`AnimationGraphPlayer`] instances. Client code selects one of
-/// the graph's durable [`AnimationStateId`] values before each evaluation.
-///
-/// The graph also keeps its clips' pose maps, durations, and frame rates,
-/// resolved against its canonical skeleton once the clips are resident, so
-/// players that share a graph share that work too. Lend it mutably to
-/// [`AnimationGraphPlayer::advance`] and [`AnimationPool::advance_players`],
-/// which bind newly resident clips before players evaluate.
+/// Immutable state-reconciliation graph shared across [`AnimationGraphPlayer`]s, plus cached canonical-skeleton clip bindings.
+/// Built via [`AnimationGraphBuilder`] and lent mutably to `advance` / `advance_players` to bind newly resident clips.
 pub struct AnimationGraph {
 	id: std::num::NonZeroU64,
 	states: Vec<AnimationGraphStateData>,
@@ -284,16 +214,14 @@ pub struct AnimationGraph {
 	round_robins: usize,
 	/// The name of every event a route point names, which the data stream reports the point by.
 	event_names: Box<[(AnimationEventId, Box<str>)]>,
-	/// Clip data resolved against the canonical skeleton, which every player of the graph shares; `None` until the
-	/// initial clip is resident.
+	/// Shared canonical-skeleton clip bindings; `None` until the initial clip is resident.
 	binding: Option<runtime::GraphBinding>,
 	/// The pool admission count [`Self::bind`] last bound against.
 	bound_at: u64,
 }
 
 impl AnimationGraph {
-	/// Returns the number that tells this graph from every other, which its state IDs and the animators that play it
-	/// carry.
+	/// Unique graph ID embedded in state/layer IDs to catch cross-graph mismatches.
 	pub const fn id(&self) -> std::num::NonZeroU64 {
 		self.id
 	}
@@ -302,9 +230,7 @@ impl AnimationGraph {
 	pub fn builder() -> AnimationGraphBuilder {
 		use std::hash::BuildHasher as _;
 
-		// Each `RandomState` gets fresh keys from the standard library, so every
-		// builder gets a distinct 64-bit identity without an engine-owned counter.
-		// The identity only guards against mixing state IDs from different graphs.
+		// Fresh `RandomState` gives a unique 64-bit ID without a global counter (only guards against cross-graph IDs).
 		let graph =
 			std::num::NonZeroU64::new(std::hash::RandomState::new().hash_one(0u64)).unwrap_or(std::num::NonZeroU64::MIN);
 		AnimationGraphBuilder {
@@ -384,8 +310,7 @@ impl AnimationGraph {
 			};
 		};
 
-		// A one-shot's space only gives its blend a position: it takes its own routes, then, if it may be interrupted,
-		// its completion's `.anytime` routes. Any-state routes cut either kind short.
+		// One-shots check own routes, then completion's `.anytime` routes if interruptible, then any-state routes.
 		if let Some(transition) = select_route(&source_state.transitions, RouteOrigin::State(source.index), requested, false) {
 			return Some(transition);
 		}
@@ -420,9 +345,7 @@ impl AnimationGraph {
 		})
 	}
 
-	/// Selects an `.anytime` route that cuts short a blend into `destination` toward the requested state.
-	///
-	/// A one-shot destination is left to the routes [`Self::select_transition`] finds once it plays on its own.
+	/// Selects an `.anytime` route interrupting a blend into `destination` (one-shot destinations wait until solo playback).
 	fn select_interruption(&self, destination: AnimationStateId, requested: AnimationStateId) -> Option<SelectedRoute<'_>> {
 		let state = self.state(destination);
 		if destination == requested || state.completion.is_some() {
@@ -432,8 +355,7 @@ impl AnimationGraph {
 			.or_else(|| self.select_any_state_route(requested))
 	}
 
-	/// Selects a route every state can take toward the requested state, added with
-	/// [`AnimationGraphBuilder::any_state_to`].
+	/// Selects a graph-wide route registered via [`AnimationGraphBuilder::any_state_to`].
 	fn select_any_state_route(&self, requested: AnimationStateId) -> Option<SelectedRoute<'_>> {
 		self.any_state_routes
 			.iter()
@@ -465,9 +387,7 @@ impl AnimationGraph {
 	}
 }
 
-/// The `AnimationGraphBuilder` struct assembles named clip states and their ordered reconciliation routes.
-///
-/// Start one with [`AnimationGraph::builder`], then name states with [`Self::state`].
+/// Builder for assembling named states, spaces, layers, and ordered routes; start via [`AnimationGraph::builder`].
 pub struct AnimationGraphBuilder {
 	graph: std::num::NonZeroU64,
 	data: RefCell<Option<AnimationGraphBuilderData>>,
@@ -485,14 +405,12 @@ struct AnimationGraphBuilderData {
 	round_robins: usize,
 	/// The name of every event a route point names, which the data stream reports the point by.
 	event_names: Vec<(AnimationEventId, Box<str>)>,
-	/// Problems found while authoring, like a rejected blend or a route point naming a clip its state does not play,
-	/// which [`AnimationGraphBuilder::build`] reports, the first one first.
+	/// Deferred authoring errors reported first-error-first by [`AnimationGraphBuilder::build`].
 	errors: Vec<AnimationGraphBuildError>,
 }
 
 impl AnimationGraphBuilderData {
-	/// Resolves a moment of `state`'s clip named `clip`, or of its only clip when `clip` is `None`, recording an error
-	/// for [`AnimationGraphBuilder::build`] when the state has no such clip.
+	/// Resolves a point on `state`'s `clip` (or sole clip if `None`), recording a build error on mismatch.
 	fn clip_point(&mut self, state: AnimationStateId, clip: Option<&str>, time: ClipTime) -> Option<ClipPoint> {
 		if matches!(self.states[state.index].motion, StateMotion::Matched { .. }) {
 			self.errors
@@ -520,8 +438,7 @@ impl AnimationGraphBuilderData {
 }
 
 impl AnimationGraphBuilderData {
-	/// Places `time` on every clip of `state`, recording an error for [`AnimationGraphBuilder::build`] when the state
-	/// is matched, whose clips are known only once it plays.
+	/// Places `time` on every clip of `state`, recording a build error if `state` is motion-matched.
 	fn every_clip_point(&mut self, state: AnimationStateId, time: ClipTime) -> impl Iterator<Item = ClipPoint> + use<> {
 		let clips = if matches!(self.states[state.index].motion, StateMotion::Matched { .. }) {
 			self.errors
@@ -581,8 +498,7 @@ impl AnimationGraphBuilderData {
 		self.spaces.len() - 1
 	}
 
-	/// Unwraps an authored motion, recording a rejected blend for [`AnimationGraphBuilder::build`] against the state
-	/// about to be pushed.
+	/// Unwraps `motion`, recording a build error and returning a placeholder clip if blend validation failed.
 	fn motion(&mut self, motion: AnimationMotion) -> StateMotion {
 		motion.0.unwrap_or_else(|error| {
 			self.errors.push(AnimationGraphBuildError::InvalidBlend {
@@ -604,14 +520,7 @@ pub struct AnimationGraphStateBuilder<'builder> {
 	space: Option<usize>,
 }
 
-/// The `AnimationGraphSpace` struct groups states that share one blend position, like the idle, walk, starts, and
-/// stops of a character moving in one direction.
-///
-/// Create one with [`AnimationGraphBuilder::planar_space`] or [`AnimationGraphBuilder::linear_space`], then add its
-/// states with [`Self::state`]. Requesting any blend state of the space with a position, like
-/// [`PlanarStateId::at`], moves the position for every blend of the space, and a one-shot blend on a route into the
-/// space, like a stop, plays at the position the space had when it starts. Add routes every state of the space takes
-/// with [`Self::any_state_to`].
+/// Groups states sharing a blend position (via [`AnimationGraphBuilder::planar_space`]/[`AnimationGraphBuilder::linear_space`]) and space-wide routes.
 #[derive(Clone, Copy)]
 pub struct AnimationGraphSpace<'builder> {
 	graph: std::num::NonZeroU64,
@@ -619,10 +528,7 @@ pub struct AnimationGraphSpace<'builder> {
 	index: usize,
 }
 
-/// The `AnimationLayerBuilder` struct configures one pose layer on an [`AnimationGraphBuilder`].
-///
-/// Start one with [`AnimationGraphBuilder::layer`], optionally set its mask, blend mode, and coordinate space, then
-/// call [`Self::id`] to keep its [`AnimationLayerId`].
+/// Configures one pose layer's mask, blend mode, and space on an [`AnimationGraphBuilder`].
 pub struct AnimationLayerBuilder<'builder> {
 	data: &'builder RefCell<Option<AnimationGraphBuilderData>>,
 	id: AnimationLayerId,
@@ -731,13 +637,7 @@ impl<'builder> AnimationGraphStateBuilder<'builder> {
 		AnimationGraphState { data: self.data, id }
 	}
 
-	/// Plays one of `clips` at a time, the next one each time a player enters the state, starting with the first and
-	/// wrapping after the last. Use it to vary a state that plays again and again, like a death or a hit reaction,
-	/// without picking the clip in application code.
-	///
-	/// Every clip must loop, or every one must play once. Each player keeps its own turn. Request the state like a clip
-	/// state, with [`AnimationGraphState::id`], and connect it with [`AnimationGraphState::to`] or
-	/// [`AnimationGraphBuilder::any_state_to`].
+	/// Cycles through `clips` per player on each entry (all clips must share `Loop` or `Once` playback).
 	pub fn round_robin(self, clips: impl IntoIterator<Item = AnimationClip>) -> AnimationGraphState<'builder> {
 		let mut builder = self.data.borrow_mut();
 		let builder = builder.as_mut().expect("the animation graph has already been built");
@@ -752,12 +652,7 @@ impl<'builder> AnimationGraphStateBuilder<'builder> {
 		AnimationGraphState { data: self.data, id }
 	}
 
-	/// Plays the clips of the motion database `database`, the ID of a baked `.motion.bead` file, one at a time from
-	/// the frames its searches find. Use it for locomotion that follows the input without a route for every start,
-	/// stop, and turn.
-	///
-	/// Request it with a velocity and a facing through [`MatchedStateId::toward`]. A matched state belongs to no space,
-	/// routes from it start at once, and no route names a wait or entry point on it.
+	/// Motion-matched state backed by a `.motion.bead` `database`; request via [`MatchedStateId::toward`] (cannot join a space or use route points).
 	pub fn matched(self, database: impl Into<Arc<str>>) -> MatchedGraphState<'builder> {
 		let mut builder = self.data.borrow_mut();
 		let builder = builder.as_mut().expect("the animation graph has already been built");
@@ -773,25 +668,17 @@ impl<'builder> AnimationGraphStateBuilder<'builder> {
 		MatchedGraphState(AnimationGraphState { data: self.data, id })
 	}
 
-	/// Plays a blend of clips placed on a line. Request it with a position through [`LinearStateId::at`].
-	///
-	/// Named through [`AnimationGraphSpace::state`], it weighs its clips at the space's position, which must be linear.
-	/// Otherwise it forms a space of its own, named after the state.
+	/// 1D blend state requested via [`LinearStateId::at`]; uses its linear space or creates its own.
 	pub fn linear(self, blend: AnimationBlend<f32>) -> LinearGraphState<'builder> {
 		LinearGraphState(self.with_blend(blend.into()))
 	}
 
-	/// Plays a blend of clips placed on a plane, like locomotion directions. Request it with a position through
-	/// [`PlanarStateId::at`].
-	///
-	/// Named through [`AnimationGraphSpace::state`], it weighs its clips at the space's position, which must be planar.
-	/// Otherwise it forms a space of its own, named after the state.
+	/// 2D blend state requested via [`PlanarStateId::at`]; uses its planar space or creates its own.
 	pub fn planar(self, blend: AnimationBlend<[f32; 2]>) -> PlanarGraphState<'builder> {
 		PlanarGraphState(self.with_blend(blend.into()))
 	}
 
-	/// Adds a blend state to its space, or to a new space of its own, recording a rejected blend or a blend of the
-	/// wrong kind for [`AnimationGraphBuilder::build`] to report.
+	/// Registers a blend state in its space (or a new one), deferring validation errors to [`AnimationGraphBuilder::build`].
 	fn with_blend(self, motion: AnimationMotion) -> AnimationGraphState<'builder> {
 		let mut builder = self.data.borrow_mut();
 		let builder = builder.as_mut().expect("the animation graph has already been built");
@@ -815,8 +702,7 @@ impl<'builder> AnimationGraphStateBuilder<'builder> {
 }
 
 impl<'builder> AnimationGraphSpace<'builder> {
-	/// Names a state of this space. Call [`AnimationGraphStateBuilder::with`] next for a clip, or
-	/// [`AnimationGraphStateBuilder::planar`] or [`AnimationGraphStateBuilder::linear`] for a blend of the space's kind.
+	/// Names a state in this space; finish with `with`, `linear`, or `planar`.
 	pub fn state(self, name: impl Into<String>) -> AnimationGraphStateBuilder<'builder> {
 		AnimationGraphStateBuilder {
 			graph: self.graph,
@@ -826,12 +712,7 @@ impl<'builder> AnimationGraphSpace<'builder> {
 		}
 	}
 
-	/// Adds a route from every state of this space to `target`, taken when the playing state has no route of its own
-	/// to it. Use it for a state the whole space leads to the same way, like settling back into the idle.
-	///
-	/// Like [`AnimationGraphBuilder::any_state_to`], it cuts short a one-shot clip leading into the space or a blend in
-	/// progress, inertializing over `inertialization` from the pose on screen. The graph's any-state routes come after
-	/// it.
+	/// Adds an interruptible fallback route from every state in this space to `target` (checked after state routes, before graph any-state routes).
 	pub fn any_state_to(self, target: impl Into<AnimationGraphState<'builder>>, inertialization: MediaTime) {
 		let target = target.into();
 		assert!(
@@ -894,37 +775,19 @@ impl<'builder> AnimationGraphState<'builder> {
 }
 
 impl<'builder> AnimationGraphTransitionBuilder<'builder> {
-	/// Makes this route one of several fitted alternatives to the same destination, so a single request, such as
-	/// idle, picks the stop that fits the playing blend soonest, like a stop off either foot.
-	///
-	/// An alternative is eligible only when it names wait points on every contributing source clip that any
-	/// alternative names points on; clips no alternative names don't constrain the choice, and an event point names
-	/// only the clips that have the event. The eligible alternative whose point comes first wins, and equal times keep
-	/// authoring order. While the source blends in, the route waits for it to settle instead of taking a route of its
-	/// space.
-	///
-	/// Next, name the points with [`Self::at_event`] or [`Self::at_frames`], then assign the stop with [`Self::with`].
+	/// Marks this route as a fitted alternative competing by earliest wait point among alternatives covering the active clips.
 	pub fn matching(mut self) -> Self {
 		self.matching = true;
 		self
 	}
 
-	/// Waits for the source's playback to reach `frame` of its clip before taking the route. Use it to start a clip
-	/// at the point of a loop it fits, like a jump off the right foot.
-	///
-	/// Frames count from the clip's first frame at its authored frame rate. The source must play one clip; for a blend,
-	/// use [`Self::at_frames`]. A route that plays a one-shot through [`Self::with`] waits before playing it. Requesting
-	/// another state while the route waits cancels it.
+	/// Waits for `frame` of a single-clip source before transitioning (canceled if another state is requested; use [`Self::at_frames`] for blends).
 	pub fn at_frame(mut self, frame: u32) -> Self {
 		self.wait.extend(self.source.point(None, ClipTime::Frame(frame)));
 		self
 	}
 
-	/// Waits for the source's playback to reach any of `frames` of its clip `clip`, the resource ID of one of the
-	/// source's clips. For a blend, its clips share one phase, so the frames of one clip place the moments for all.
-	///
-	/// Call it for several clips of a blend to fit each, like the walk loops a stop blend's clips were measured
-	/// against: the route waits for the frames of the named clip that weighs the most, the first named among equals.
+	/// Waits for any of `frames` on `clip` (in blends, follows the heaviest named clip).
 	pub fn at_frames(mut self, clip: &str, frames: impl IntoIterator<Item = u32>) -> Self {
 		for frame in frames {
 			self.wait.extend(self.source.point(Some(clip), ClipTime::Frame(frame)));
@@ -932,60 +795,37 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 		self
 	}
 
-	/// Waits for the source's playback to reach the next occurrence of the [event](crate::animation::event) `event`,
-	/// like a foot landing, in its clip that weighs the most among those that have it. Use it instead of frames
-	/// wherever the moment is an event of the clips, so the route follows the clips when they change.
-	///
-	/// A clip without the event never reaches the point, and a fitted alternative fits only the clips that have it.
+	/// Waits for the next occurrence of [event](crate::animation::event) `event` on the heaviest clip that has it.
 	pub fn at_event(mut self, event: &str) -> Self {
 		self.wait.extend(self.source.every_clip_point(Some(event)));
 		self
 	}
 
-	/// Waits for the source's playback to reach `time` into its clip, for clips without an authored frame rate. The
-	/// source must play one clip.
+	/// Waits for `time` on a single-clip source (for clips without an authored frame rate).
 	pub fn at_time(mut self, time: MediaTime) -> Self {
 		self.wait
 			.extend(self.source.point(None, ClipTime::Seconds(time.as_seconds_f32())));
 		self
 	}
 
-	/// Starts the target at `frame` of its clip `clip` instead of at its beginning. Use it to pick up a loop at the
-	/// point that fits the pose the route leaves from. On a route that plays a one-shot through [`Self::with`], the
-	/// target starts there once the one-shot hands over, like landing into a walk mid-stride.
-	///
-	/// Call it for several clips of a blend to fit each: the named clip that weighs the most where the target starts
-	/// picks the frame, the first named among equals.
+	/// Starts the target (or completion target after a one-shot) at `frame` of `clip` (heaviest named clip wins in blends).
 	pub fn entering_at_frame(mut self, clip: &str, frame: u32) -> Self {
 		self.entry.extend(self.target.point(Some(clip), ClipTime::Frame(frame)));
 		self
 	}
 
-	/// Starts the target [in sync](/docs/reference/animation/graphs#sync) with the source: as far between two of its events
-	/// as the source is between the same events, like a loop picked up on the foot the source last landed on. On a
-	/// route that plays a one-shot through [`Self::with`], the target starts so once the one-shot hands over.
-	///
-	/// A target that can't place the source's position starts at the frame [`Self::entering_at_frame`] names, or at its
-	/// beginning.
+	/// Starts the target in sync with the source's event phase (falls back to [`Self::entering_at_frame`] or start).
 	pub fn entering_synced(mut self) -> Self {
 		self.entry.extend(self.target.every_clip_point(None));
 		self
 	}
 
-	/// Adds a direct route without playing an intermediate clip, taken only once the source has settled.
-	///
-	/// `inertialization` smooths the switch with critically damped inertialization for that duration.
-	/// Pass [`MediaTime::ZERO`] to switch immediately. Use [`Self::anytime`] for a route that may also cut short a
-	/// blend into the source or a one-shot clip that leads to it.
+	/// Direct route taken only once settled, inertializing over `inertialization` (`ZERO` cuts immediately; see [`Self::anytime`]).
 	pub fn when(self, inertialization: MediaTime) -> AnimationGraphState<'builder> {
 		self.add(inertialization, false)
 	}
 
-	/// Adds a direct route that is also taken while the source is still being blended in, or while a one-shot clip
-	/// that leads to the source plays, cutting either short from the pose on screen.
-	///
-	/// `inertialization` works as in [`Self::when`]. Responsive locomotion uses these routes so a change of input
-	/// never waits for a blend or a start clip to finish.
+	/// Direct route that can also interrupt an active blend or lead-in one-shot from the displayed pose.
 	pub fn anytime(self, inertialization: MediaTime) -> AnimationGraphState<'builder> {
 		self.add(inertialization, true)
 	}
@@ -1009,13 +849,7 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 		self.target
 	}
 
-	/// Assigns the one-shot played between the source and target states: an [`AnimationClip`], or an
-	/// [`AnimationBlend`] of clips that play once.
-	///
-	/// A blend joins the target's space, or the source's when the target's space is of the other kind, and weighs its
-	/// clips at that space's position and follows the position while it plays, like a loop. Use it for a start or
-	/// a stop that follows the walk's direction; keep requesting it without a position to hold the direction it set
-	/// off in.
+	/// Assigns a one-shot clip or blend played between source and target (a blend inherits target's or source's matching space).
 	pub fn with(self, motion: impl Into<AnimationMotion>) -> AnimationGraphTransitionConditionBuilder<'builder> {
 		AnimationGraphTransitionConditionBuilder {
 			matching: self.matching,
@@ -1032,41 +866,30 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 }
 
 impl<'builder> AnimationGraphTransitionConditionBuilder<'builder> {
-	/// Inertializes from the one-shot clip's last pose into the target state over `inertialization` once the clip
-	/// ends, which hides small pose mismatches between the two clips. Without it the target starts immediately.
+	/// Inertializes from the one-shot's final pose into the target over `inertialization` (default cuts immediately).
 	pub fn exit(mut self, inertialization: MediaTime) -> Self {
 		self.completion_blend = inertialization;
 		self
 	}
 
-	/// Starts the one-shot [in sync](/docs/reference/animation/graphs#sync) with the route's source, like a stop whose next
-	/// foot lands when the walk's would. It skips only as much of its beginning as that takes, and a one-shot that
-	/// can't place the source's position starts at its beginning.
+	/// Starts the one-shot in sync with the source's event phase (falls back to start if events don't match).
 	pub fn playing_synced(mut self) -> Self {
 		self.synced = true;
 		self
 	}
 
-	/// Hands `yaw`, in radians about +Y, to the entity through root motion when the one-shot completes. Use it for a
-	/// turn in place: pass the angle the clip turns the body in its pose, and make the target a state whose pose
-	/// faces where the clip started, so the entity takes over the turn in the frame the pose gives it up. A one-shot
-	/// cut short hands over no turn.
+	/// Applies `yaw` (+Y radians) via root motion when the one-shot completes so the entity takes over an in-place turn (skipped if interrupted).
 	pub fn turning(mut self, yaw: f32) -> Self {
 		self.turn = yaw;
 		self
 	}
 
-	/// Adds a one-shot route that must complete before reconciling another request. Only an any-state route, added
-	/// with [`AnimationGraphBuilder::any_state_to`], cuts its clip short.
-	///
-	/// `inertialization` works as in [`AnimationGraphTransitionBuilder::when`].
+	/// One-shot route that must finish before other requests reconcile (only any-state routes interrupt it).
 	pub fn when(self, inertialization: MediaTime) -> AnimationGraphState<'builder> {
 		self.add(inertialization, false)
 	}
 
-	/// Adds a one-shot route that can reconcile another request before it completes.
-	///
-	/// `inertialization` works as in [`AnimationGraphTransitionBuilder::when`].
+	/// One-shot route that may be interrupted by its completion state's `.anytime` routes.
 	pub fn anytime(self, inertialization: MediaTime) -> AnimationGraphState<'builder> {
 		self.add(inertialization, true)
 	}
@@ -1151,14 +974,12 @@ impl AnimationGraphBuilder {
 		}
 	}
 
-	/// Starts a space whose states share one position on a plane, like the direction and speed a character moves at.
-	/// Add its states with [`AnimationGraphSpace::state`].
+	/// Creates a 2D blend space sharing one planar position; add states via [`AnimationGraphSpace::state`].
 	pub fn planar_space(&self, name: impl Into<String>) -> AnimationGraphSpace<'_> {
 		self.space(name.into(), SpaceKind::Planar)
 	}
 
-	/// Starts a space whose states share one position on a line, like a speed. Add its states with
-	/// [`AnimationGraphSpace::state`].
+	/// Creates a 1D blend space sharing one scalar position; add states via [`AnimationGraphSpace::state`].
 	pub fn linear_space(&self, name: impl Into<String>) -> AnimationGraphSpace<'_> {
 		self.space(name.into(), SpaceKind::Linear)
 	}
@@ -1173,10 +994,7 @@ impl AnimationGraphBuilder {
 		}
 	}
 
-	/// Adds a named pose layer applied after graph evaluation in the order layers are created.
-	///
-	/// Configure its mask, blend mode, and coordinate space on the returned [`AnimationLayerBuilder`], then keep its
-	/// [`AnimationLayerId`] to send per-entity [`AnimationLayerRequest`] updates.
+	/// Adds a pose layer applied after graph evaluation in creation order; keep its [`AnimationLayerId`] for updates.
 	pub fn layer(&self, name: impl Into<String>) -> AnimationLayerBuilder<'_> {
 		let mut data = self.data.borrow_mut();
 		let data = data.as_mut().expect("the animation graph has already been built");
@@ -1196,11 +1014,7 @@ impl AnimationGraphBuilder {
 		}
 	}
 
-	/// Adds a route from every state to `target`, taken when the playing state has no route of its own to it. Use it for
-	/// a state any moment can lead to, like a death, instead of a route from each state.
-	///
-	/// Like an [`AnimationGraphTransitionBuilder::anytime`] route, it cuts short a one-shot clip or a blend in
-	/// progress, inertializing over `inertialization` from the pose on screen.
+	/// Adds an interruptible fallback route from every state to `target` (lowest priority after state and space routes).
 	pub fn any_state_to<'builder>(
 		&'builder self,
 		target: impl Into<AnimationGraphState<'builder>>,
@@ -1355,8 +1169,7 @@ pub enum AnimationGraphBuildError {
 		/// The index of the blend state.
 		state: usize,
 	},
-	/// A one-shot blend has no position to weigh its clips at because neither end of its route is in a space of its
-	/// kind.
+	/// One-shot blend has neither endpoint in a space of its kind.
 	BlendOutsideSpace {
 		/// The index of the one-shot blend's state.
 		state: usize,

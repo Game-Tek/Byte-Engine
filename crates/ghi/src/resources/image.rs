@@ -4,10 +4,7 @@ use utils::Extent;
 
 use crate::{BaseBufferHandle, ClearValue, Copies, Formats, ImageGroupHandle, PrivateHandle, Uses};
 
-/// The `Region` struct selects a rectangle in the base level of a 2D image, so a copy can update part of an image
-/// that GPU work already uses.
-///
-/// Pass it to [`crate::BufferImageCopyDescriptor::region`].
+/// Base-level 2D rectangle for partial updates via [`crate::BufferImageCopyDescriptor::region`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Region {
 	pub offset: [u32; 2],
@@ -48,13 +45,7 @@ pub(crate) fn mip_extent(extent: Extent, level: u32) -> Extent {
 	extent.mip(level)
 }
 
-/// Returns how many mips an image of `extent` holds when its [`Builder::mip_levels`] asks for `requested`.
-///
-/// The image holds `min(requested, floor(log2(largest side)) + 1)` mips, so its chain never runs past one texel.
-/// The largest side is the largest of the width, the height, and, for a 3D image, the depth; a zero side counts as
-/// one. A request of zero counts as one mip. Use it to learn how many mips an image holds at an extent, such as the
-/// length of a depth pyramid at a new window size, before calling
-/// [`crate::submission::frame::Frame::resize_image`].
+/// Clamps `requested` mips to `floor(log2(max_side)) + 1` (at least 1) so the chain never passes 1 texel.
 pub fn mip_count(extent: Extent, requested: u32) -> u32 {
 	// A 2D image's depth is zero or one, so it never raises the largest side.
 	let largest_side = extent.width().max(extent.height()).max(extent.depth()).max(1);
@@ -77,10 +68,7 @@ pub struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-	/// Creates an image builder for the given format and resource uses.
-	///
-	/// The default image has one copy and one mip level. Its name and array-layer count are `None`, and its extent is
-	/// zero.
+	/// Creates an image builder (defaults: 1 copy, 1 mip, zero extent, no name or array layers).
 	pub fn new(format: Formats, resource_uses: Uses) -> Self {
 		Self {
 			name: None,
@@ -113,21 +101,13 @@ impl<'a> Builder<'a> {
 		self
 	}
 
-	/// Declares how many copies of the image exist.
-	///
-	/// Use [`Copies::PerFrame`] for images that later frames read at a negative frame offset, such as history,
-	/// through [`crate::DescriptorWrite::with_frame_offset`].
+	/// Sets copy count; use [`Copies::PerFrame`] for history images read via [`crate::DescriptorWrite::with_frame_offset`].
 	pub fn copies(mut self, copies: Copies) -> Self {
 		self.copies = copies;
 		self
 	}
 
-	/// Asks for up to `mip_levels` mips.
-	///
-	/// The image holds as many of them as fit its extent, at most one mip per halving of its largest side down to one
-	/// texel; see [`mip_count`]. The count is taken again whenever the image is resized, so a request longer than any
-	/// extent, such as `u32::MAX`, always holds the full chain. A descriptor that views one mip past the last views the
-	/// last mip; see [`crate::DescriptorWrite::image_mip`].
+	/// Requests up to `mip_levels` mips (clamped by [`mip_count`] on every resize; `u32::MAX` keeps a full chain).
 	pub fn mip_levels(mut self, mip_levels: u32) -> Self {
 		self.mip_levels = mip_levels;
 		self
@@ -157,19 +137,13 @@ impl<'a> Builder<'a> {
 		self
 	}
 
-	/// Declares the clear value the renderer normally uses for this attachment.
-	///
-	/// DX12 uses this value when allocating render-target and depth-stencil resources.
+	/// Declares the usual attachment clear value so DX12 can enable fast clears.
 	pub fn optimized_clear_value(mut self, clear_value: ClearValue) -> Self {
 		self.optimized_clear_value = Some(clear_value);
 		self
 	}
 
-	/// Makes the image a member of `group`, so it may share device memory with other members.
-	///
-	/// A member has no usable memory until [`crate::submission::frame::Frame::place_image_group`] places the group. Only images
-	/// with one copy can join a group. Next, build the image with
-	/// [`crate::context::ContextCreate::build_image`].
+	/// Adds this single-copy image to `group` for aliased memory; unusable until [`crate::submission::frame::Frame::place_image_group`].
 	pub fn group(mut self, group: ImageGroupHandle) -> Self {
 		self.group = Some(group);
 		self
@@ -258,25 +232,16 @@ mod tests {
 	}
 }
 
-/// The row-pitch alignment of buffer-to-texture and texture-to-buffer copies.
-///
-/// Upload preparation pads each row of a staged texture to it, and backends read and write copy buffers with it.
+/// Row-pitch alignment shared by staging uploaders and backend buffer-texture copies.
 pub const TEXTURE_COPY_PITCH_ALIGNMENT: usize = 256;
 
-/// Returns the row and image pitches of a copy whose compact rows are padded to [`TEXTURE_COPY_PITCH_ALIGNMENT`].
-///
-/// Take `bytes_per_row` and `row_count` from [`Formats::copy_layout`]. Returns `None` when a pitch overflows.
+/// Pads compact row/image pitches to [`TEXTURE_COPY_PITCH_ALIGNMENT`], returning `None` on overflow.
 pub(crate) fn aligned_copy_pitches(bytes_per_row: usize, row_count: usize) -> Option<(usize, usize)> {
 	let aligned_bytes_per_row = bytes_per_row.checked_next_multiple_of(TEXTURE_COPY_PITCH_ALIGNMENT)?;
 	Some((aligned_bytes_per_row, aligned_bytes_per_row.checked_mul(row_count)?))
 }
 
-/// The `ImageCopyLayout` struct keeps the compact CPU rows of an image level and the padded rows a copy from a buffer
-/// reads in agreement, so every caller that stages pixels derives the same pitches.
-///
-/// Size a staging buffer with [`Self::padded_size`], fill it with [`Self::write_rows`], or expand rows already read
-/// into it with [`Self::pack_rows`]. Next, record [`Self::copy`] with
-/// [`crate::submission::command_buffer::CommandBufferRecording::copy_buffer_to_images`].
+/// Keeps compact CPU rows and padded GPU staging pitches in agreement for [`crate::submission::command_buffer::CommandBufferRecording::copy_buffer_to_images`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageCopyLayout {
 	/// The bytes of one row without padding.
@@ -296,9 +261,7 @@ pub struct ImageCopyLayout {
 }
 
 impl ImageCopyLayout {
-	/// Returns the layout of `image_count` images of `extent` in `format`, or `None` when a size overflows.
-	///
-	/// `image_count` counts every 2D image the copy writes: the array layers times the depth slices of a volume.
+	/// Computes layout for `image_count` (layers × depth) 2D slices, or `None` on overflow.
 	pub fn new(format: Formats, extent: utils::Extent, image_count: usize) -> Option<Self> {
 		let (compact_bytes_per_row, row_count, compact_bytes_per_image) = format.copy_layout(extent)?;
 		let (padded_bytes_per_row, padded_bytes_per_image) = aligned_copy_pitches(compact_bytes_per_row, row_count)?;
@@ -313,10 +276,7 @@ impl ImageCopyLayout {
 		})
 	}
 
-	/// Copies every row of every image from `source` into the padded rows of `destination`.
-	///
-	/// Source rows start `source_bytes_per_row` apart, so `source` can be a rectangle inside a larger CPU image; pass
-	/// [`Self::compact_bytes_per_row`] for compact pixels. `destination` holds at least [`Self::padded_size`] bytes.
+	/// Copies rows from `source` (strided by `source_bytes_per_row` for sub-rects) into `destination` (`>= padded_size`).
 	pub fn write_rows(&self, destination: &mut [u8], source: &[u8], source_bytes_per_row: usize) {
 		let rows = destination[..self.padded_size].chunks_exact_mut(self.padded_bytes_per_row);
 		// Images follow each other without padding between them, so every staged row follows the previous one.
@@ -325,9 +285,7 @@ impl ImageCopyLayout {
 		}
 	}
 
-	/// Expands compact rows at the start of `bytes` into their padded places in the same range.
-	///
-	/// Use it when pixels are read straight into staging. `bytes` holds exactly [`Self::padded_size`] bytes.
+	/// Expands compact rows in place into padded pitches when data was read straight into staging (`bytes.len() == padded_size`).
 	pub fn pack_rows(&self, bytes: &mut [u8]) {
 		assert_eq!(bytes.len(), self.padded_size);
 		// Compact rows already on the copy pitch sit where the GPU reads them, so every move would be onto itself.
@@ -360,11 +318,7 @@ impl ImageCopyLayout {
 	}
 }
 
-/// The `BufferImageCopyDescriptor` struct configures one copy from a buffer into a mip of an image, or into a region
-/// of its base level.
-///
-/// Pass it to [`crate::submission::command_buffer::CommandBufferRecording::copy_buffer_to_images`]. Build a whole-mip copy with
-/// [`ImageCopyLayout::copy`], which also pads each source row to [`TEXTURE_COPY_PITCH_ALIGNMENT`].
+/// Configures a buffer-to-image copy (whole mip or base-level region); prefer [`ImageCopyLayout::copy`] for aligned pitches.
 #[derive(Clone, Copy, Debug)]
 pub struct BufferImageCopyDescriptor {
 	pub source_buffer: BaseBufferHandle,
@@ -398,9 +352,7 @@ impl BufferImageCopyDescriptor {
 		}
 	}
 
-	/// Restricts the copy to `region` of the base level, so it updates part of an image and keeps the rest.
-	///
-	/// The source then holds only the region's rows, and its pitches follow the region's width and height.
+	/// Restricts the copy to a base-level `region`, where source pitches match the region's dimensions.
 	pub fn region(mut self, region: crate::resources::image::Region) -> Self {
 		assert_eq!(
 			self.destination_mip_level, 0,
@@ -411,8 +363,7 @@ impl BufferImageCopyDescriptor {
 		self
 	}
 
-	/// Validates `self` against the destination image's dimensions and source buffer's size, and returns the resolved
-	/// copy extent, origin, and byte pitches.
+	/// Validates `self` against destination dimensions and source buffer bounds, returning resolved pitches.
 	pub(crate) fn resolve(
 		&self,
 		backend: &str,
@@ -495,8 +446,7 @@ impl BufferImageCopyDescriptor {
 	}
 }
 
-/// The `ResolvedImageCopy` struct holds the validated extent, origin, and byte pitches of a
-/// [`BufferImageCopyDescriptor`].
+/// Validated extent, origin, and byte pitches of a [`BufferImageCopyDescriptor`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResolvedImageCopy {
 	pub(crate) extent: Extent,

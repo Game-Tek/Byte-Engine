@@ -1,7 +1,6 @@
 /// The `Device` struct exists to own DX12 GPU resources for the shared GHI device API.
 pub struct Device {
-	/// The XR display, started on first use from `xr_connection`. Declared first so it ends before the device and
-	/// queues it was created on.
+	/// Lazily started XR session; declared first so it drops before the device and queues.
 	#[cfg(feature = "xr")]
 	pub(crate) xr_session: crate::backends::openxr::LazySession<openxr::D3D12>,
 	/// The runtime the device was created for, when `Features::xr` found one; see [`Self::xr_session`].
@@ -17,8 +16,7 @@ pub struct Device {
 	direct_storage_runtime: Result<crate::backends::dx12::io::DirectStorageRuntime, String>,
 	// Descriptor strides are immutable for the lifetime of an ID3D12Device, so query them once.
 	descriptor_handle_increment_sizes: [u32; 4],
-	// Native format support is immutable for a device, so creation queries every DXGI format GHI maps to once and
-	// image validation reads the table. Sorted by format, for a binary search.
+	// Immutable per-device DXGI format support table, sorted by format for binary search.
 	format_support: Box<[windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_FORMAT_SUPPORT]>,
 	settings: Features,
 	info_queue: Option<ID3D12InfoQueue>,
@@ -54,22 +52,18 @@ pub struct Device {
 	last_frame_synchronizers: [Option<SynchronizerHandle>; crate::MAX_FRAMES_IN_FLIGHT],
 	texture_readbacks: crate::context::TextureReadbackRegistry<TextureReadback>,
 	counters: crate::submission::counters::Counters,
-	/// The timestamp query heap and the mapped readback buffer it resolves into, created by the first counter write.
-	/// Stays `None` when counters are disabled, because no counter writes.
+	/// Lazily created timestamp query heap and readback buffer (`None` when counters are disabled).
 	counter_storage: Option<QueryStorage>,
 	/// The pipeline statistics query heap and its mapped readback buffer, created by the first statistics counter.
 	statistics_storage: Option<QueryStorage>,
-	/// The statistics counters a recording opened and hasn't ended, with the command buffer each began in, since a
-	/// statistics query must begin and end in one command list.
+	/// Open pipeline-statistics counters with their originating command buffer (must begin and end in one list).
 	open_statistics: SmallVec<[(crate::CounterHandle, CommandBufferHandle); 4]>,
 	/// The timestamp frequency of the queue each frame sequence last recorded counters on.
 	counter_frequencies: [u64; crate::MAX_FRAMES_IN_FLIGHT],
 	untracked_present_work: bool,
-	/// The RTVs or DSVs of each attachment image, by native resource and format; see
-	/// [`Device::materialize_attachment_views`].
+	/// Cached RTVs/DSVs per (resource, format, read_only); see [`Device::materialize_attachment_views`].
 	attachment_views: HashMap<AttachmentViewKey, DescriptorHeap>,
-	/// A null RTV for each DXGI format, which fills the slot of an attachment a render pass reads, so the bound
-	/// render-target formats still match the pass's pipelines; see [`Device::read_attachments_native`].
+	/// Null RTVs per DXGI format to fill read-only attachment slots so pipeline RT formats still match; see [`Device::read_attachments_native`].
 	null_render_target_views: HashMap<i32, DescriptorHeap>,
 	retained_clear_uav_descriptors: HashMap<usize, RetainedCpuDescriptor>,
 	clear_uav_descriptor_pages: Vec<DescriptorHeapArena>,
@@ -77,25 +71,17 @@ pub struct Device {
 	buffer_states: HashMap<usize, BufferBarrierState>,
 	image_states: HashMap<usize, TextureBarrierState>,
 	pub(crate) image_groups: crate::resources::image_group::ImageGroups,
-	/// The image-group members whose memory an image reused when it got new contents, by the image's native resource
-	/// key. The image's next transition deactivates each of them, flushing their writes, before it activates the image.
+	/// Aliased image-group predecessors whose writes must be flushed before activating this resource.
 	image_deactivations: HashMap<usize, SmallVec<[ID3D12Resource; 4]>>,
-	/// The native resource keys transitioned so far in the open unordered group of
-	/// [`crate::submission::command_buffer::CommandBufferRecording::unordered`], while one is open. A resource's later
-	/// unordered-access uses in the group get no UAV barrier, because the group's caller promised its commands touch
-	/// disjoint memory.
+	/// Resource keys already transitioned in the open [`crate::submission::command_buffer::CommandBufferRecording::unordered`] group; later UAV uses skip barriers.
 	pub(super) unordered_group: Option<SmallVec<[usize; 16]>>,
-	/// Whether the unordered accesses of each resource since its last barrier in the open recording include a write,
-	/// by native resource key. Two reads in a row need no UAV barrier between them, so a use only waits on a write.
-	/// A resource the recording has not touched is missing, and counts as written, since an earlier recording may
-	/// have left a write unordered. Cleared when a recording starts.
+	/// Tracks whether a resource had a UAV write since its last barrier in this recording (absent = assumed written; cleared on recording start).
 	pub(super) unordered_writes: HashMap<usize, bool>,
 	/// The heaps backing each image group's members, indexed by group.
 	image_group_heaps: Vec<SmallVec<[ID3D12Heap; 2]>>,
 	/// Whether the device was created with the ray tracing feature on a GPU with DXR tier 1.1.
 	ray_tracing_supported: bool,
-	/// How render passes read a shading-rate attachment, or `None` unless the device was created with the variable
-	/// rate shading feature on a GPU with variable rate shading tier 2.
+	/// VRS tier-2 shading-rate support when enabled, else `None`.
 	shading_rate: Option<crate::ShadingRateSupport>,
 	acceleration_structures: crate::backends::dx12::acceleration_structures::AccelerationStructures,
 	shader_binding_tables: Vec<crate::backends::dx12::ray_tracing::ShaderBindingTable>,
@@ -124,8 +110,7 @@ impl Drop for Device {
 impl Device {
 	/// Retains every object that queued GPU work may still reference when shutdown cannot prove completion.
 	fn retain_gpu_state_after_failed_shutdown(&mut self) {
-		// Child objects do not make the application's resource lifetime implicit. Keep one device reference and
-		// every potentially referenced allocation alive until process teardown instead of risking a GPU use-after-free.
+		// Leak device and live allocations on failed idle-wait to avoid GPU use-after-free before process exit.
 		std::mem::forget(self.device.clone());
 
 		macro_rules! retain_field {
@@ -206,9 +191,7 @@ pub(crate) struct StoredQueue {
 	timestamp_frequency: u64,
 }
 
-/// Validates that a queue workload can use the backend's unified DIRECT command-list path, which serves raster,
-/// ray-tracing, compute, and transfer work. Enhanced layouts persist across submissions, and DIRECT lists can legally
-/// consume layouts left by any of them.
+/// Validates that `requested` fits the unified DIRECT command-list path (raster, RT, compute, transfer).
 pub(crate) fn validate_d3d12_workloads(requested: WorkloadTypes) -> Result<(), &'static str> {
 	if requested.is_empty() {
 		Err("Invalid DX12 workload selection. The most likely cause is that the queue was created without a workload.")
@@ -240,8 +223,7 @@ struct CommandBufferFrame {
 	recorded_readbacks: SmallVec<[TextureCopyHandle; 4]>,
 	/// What the recording did to acceleration structures, which the context settles when the recording executes.
 	recorded_builds: crate::backends::dx12::acceleration_structures::RecordedBuilds,
-	/// The vertex buffer views the recording bound, kept so binding a raster pipeline afterwards can give them its
-	/// strides.
+	/// Bound vertex buffer views, kept so a later raster pipeline bind can patch their strides.
 	vertex_buffer_views: SmallVec<[D3D12_VERTEX_BUFFER_VIEW; 4]>,
 	/// The vertex strides of the raster pipeline the recording bound last, by input slot.
 	vertex_strides: SmallVec<[u32; 4]>,
@@ -251,11 +233,9 @@ struct CommandBufferFrame {
 	clear_descriptors: Option<DescriptorLease>,
 	/// Clear descriptor ranges outgrown during the recording, given back once its submission completes.
 	retired_clear_descriptors: SmallVec<[std::ops::Range<usize>; 2]>,
-	/// Descriptor set ranges this recording read before their set moved away from them, as (sampler heap, range).
-	/// They go back once the recording's submission completes.
+	/// Superseded descriptor-set ranges `(is_sampler_heap, range)` freed once this submission completes.
 	retired_set_descriptors: SmallVec<[(bool, std::ops::Range<usize>); 2]>,
-	/// Counts the recordings this frame started, so a set copy can tell whether the recording that bound it finished:
-	/// a frame starts a new recording only after its previous submission completed.
+	/// Recording counter per frame slot so descriptor copies know whether their last reader has finished.
 	generation: u64,
 	is_open: bool,
 	recorded_work: bool,
@@ -471,8 +451,7 @@ struct EnhancedBarrierBatch {
 	global: SmallVec<[D3D12_GLOBAL_BARRIER; 4]>,
 	buffer: SmallVec<[D3D12_BUFFER_BARRIER; 32]>,
 	texture: SmallVec<[D3D12_TEXTURE_BARRIER; 32]>,
-	/// Transitions of images another API moves with legacy barriers, such as an XR runtime's view images, which an
-	/// enhanced barrier can't move out of a layout other than common.
+	/// Legacy barriers for externally managed images (e.g., XR views) that enhanced barriers can't transition from non-COMMON layouts.
 	legacy: SmallVec<[windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER; 2]>,
 }
 
@@ -532,8 +511,7 @@ impl Drop for EnhancedBarrierBatch {
 			unsafe { std::mem::ManuallyDrop::drop(&mut barrier.pResource) };
 		}
 		for barrier in &mut self.legacy {
-			// SAFETY: Each barrier is a transition built once by `legacy_texture_barrier`, whose resource is dropped
-			// exactly here.
+			// SAFETY: Built once by `legacy_texture_barrier`; dropped exclusively here.
 			unsafe { std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource) };
 		}
 	}
@@ -547,11 +525,7 @@ struct DescriptorHeap {
 	gpu_start: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
 }
 
-/// The `ShaderVisibleHeaps` struct owns the two descriptor heaps that shaders index directly, and keeps track of
-/// the ranges of them that descriptor sets and UAV clears lease.
-///
-/// The sampler heap starts with the [`FIXED_SAMPLER_COUNT`] fixed samplers, which shaders index by their state; set
-/// ranges come after them.
+/// Shader-visible resource and sampler heaps (sampler heap reserves the first [`FIXED_SAMPLER_COUNT`] slots for fixed samplers) plus their range allocators.
 struct ShaderVisibleHeaps {
 	resources: DescriptorHeap,
 	samplers: DescriptorHeap,
@@ -561,19 +535,16 @@ struct ShaderVisibleHeaps {
 	resource_capacity: u32,
 }
 
-/// How many CBV, SRV, and UAV descriptors the shader-visible resource heap holds, across every descriptor set and
-/// frame copy of a rendering context.
+/// Shader-visible CBV/SRV/UAV heap capacity for a rendering context.
 pub(crate) const RESOURCE_HEAP_CAPACITY: u32 = 1 << 18;
 
-/// How many descriptors a factory's resource heap holds. A factory only compiles, so it never leases one, and this is
-/// the least D3D12 creates.
+/// Minimum D3D12 resource heap capacity for compile-only factories that never lease descriptors.
 pub(crate) const FACTORY_RESOURCE_HEAP_CAPACITY: u32 = 1;
 
 /// How many samplers the shader-visible sampler heap holds, the most a D3D12 shader-visible sampler heap may hold.
 const SAMPLER_HEAP_CAPACITY: u32 = 2048;
 
-/// The `DescriptorLease` struct is one range of the shader-visible resource heap that a command-buffer frame fills
-/// from its start, one descriptor at a time.
+/// Bump-allocated range of the shader-visible resource heap for a command-buffer frame's UAV clears.
 struct DescriptorLease {
 	range: std::ops::Range<usize>,
 	used: u32,
@@ -619,11 +590,7 @@ struct RenderTargetAttachment {
 	depth: bool,
 }
 
-/// The `Buffer` struct keeps one logical DX12 buffer: the storage of each of its copies, which GPU work and the CPU
-/// both use directly.
-///
-/// A buffer with [`crate::Copies::PerFrame`] has one copy for each frame sequence, all created with the buffer, so a
-/// frame never shares storage with another frame in flight.
+/// Logical DX12 buffer holding copy 0 plus per-frame copies when [`crate::Copies::PerFrame`].
 pub(crate) struct Buffer {
 	/// The storage of copy 0, which every sequence uses when the buffer has one copy.
 	memory: BufferMemory,
@@ -648,11 +615,7 @@ impl Buffer {
 		}
 	}
 
-	/// Returns the typed CPU view of the copy `sequence_index` uses.
-	///
-	/// # Panics
-	///
-	/// Panics when the copy has no CPU mapping, which only buffers with host access have.
+	/// Returns the typed CPU view for `sequence_index`; panics if the buffer has no CPU mapping.
 	fn typed_pointer<T: ?Sized + crate::resources::buffer::BufferContents>(&self, sequence_index: u8) -> *mut T {
 		let memory = self.memory(sequence_index);
 		let data = if self.size == 0 {
@@ -671,8 +634,7 @@ impl Buffer {
 	}
 }
 
-/// The `BufferMemory` struct is the native resource of one copy of a buffer, and its persistent CPU mapping when the
-/// buffer has host access.
+/// Native resource for one buffer copy plus its persistent CPU mapping (when host-accessible).
 pub(crate) struct BufferMemory {
 	resource: Option<ID3D12Resource>,
 	/// The CPU address of the whole resource, mapped for its lifetime, or null for GPU-local memory.
@@ -722,17 +684,13 @@ struct TextureReadback {
 pub(crate) enum BufferHeapKind {
 	/// GPU-local memory the CPU can't map, for buffers with [`crate::HostAccess::None`].
 	Default,
-	/// Write-combined system memory the CPU writes, for buffers with [`crate::HostAccess::Write`]. It's the memory an
-	/// upload heap uses on a discrete GPU, in a custom heap, so shaders and copies may also write it, which an upload
-	/// heap allows neither of.
+	/// Write-combined custom heap for [`crate::HostAccess::Write`] (unlike upload heaps, allows GPU/copy writes too).
 	Upload,
-	/// CPU-cached system memory the CPU reads, for buffers with [`crate::HostAccess::Read`]. A custom heap rather than
-	/// a readback heap, so shaders may write it and copies may read it; GPU access to it crosses the bus.
+	/// CPU-cached custom heap for [`crate::HostAccess::Read`] (allows shader writes and copy reads; GPU access crosses bus).
 	Readback,
 }
 
-// SAFETY: `mapped` points into the mapping of the value's own resource, which it unmaps on drop and shares with no
-// other value, so moving the memory to another thread is sound.
+// SAFETY: `mapped` belongs exclusively to this value's resource and is unmapped on drop.
 unsafe impl Send for BufferMemory {}
 
 impl Drop for BufferMemory {
@@ -780,17 +738,12 @@ struct Sampler {
 	max_lod: f32,
 }
 
-/// The `DescriptorSet` struct is one frame's copy of a descriptor set: the retained writes of its layout's
-/// descriptors, and the ranges of the shader-visible heaps that hold their native descriptors.
-///
-/// A shader finds the set through two root constants, its resource and sampler bases, so binding the set writes only
-/// those. A write changes the retained descriptor and queues its element in `stale`; the native descriptor follows at
-/// the copy's next bind, which records for the copy's own frame sequence, so the heap never changes under queued work.
+/// One frame's copy of a descriptor set: retained writes plus shader-visible heap ranges addressed via two root constants.
+/// Writes mark `stale` elements; native descriptors materialize on bind without mutating ranges read by in-flight work.
 pub(crate) struct DescriptorSet {
 	pub(crate) next: Option<crate::resources::descriptors::DescriptorSetHandle>,
 	sequence_index: u8,
-	/// The recording that bound this copy last. While its work may still run, a changed copy moves to new heap ranges
-	/// at its next bind instead of overwriting the ones that work reads.
+	/// Last recording that bound this copy; if still live, a dirty bind moves to fresh heap ranges instead of overwriting.
 	reader: Option<SetReader>,
 	layout: crate::resources::shader::DescriptorSetLayout,
 	/// The heap index of the set's first descriptor; the set holds `layout.element_count()` of them.
@@ -803,8 +756,7 @@ pub(crate) struct DescriptorSet {
 	stale: Vec<u32>,
 }
 
-/// The `SetReader` struct names one recording of a command buffer frame, so a descriptor set copy can tell whether
-/// work that reads its heap ranges may still run.
+/// Identifies a frame recording so a descriptor set copy knows if its heap ranges may still be in flight.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SetReader {
 	command_buffer: CommandBufferHandle,
@@ -819,8 +771,7 @@ struct RetainedDescriptor {
 	frame_offset: i32,
 }
 
-/// The `PipelineSet` struct is one descriptor set layout a pipeline's stages read, which the bound set created from
-/// the same layout fills.
+/// One descriptor set layout read by a pipeline's stages.
 struct PipelineSet {
 	layout: crate::resources::shader::DescriptorSetLayout,
 	/// The layout's resources any stage uses, as a mask over [`crate::resources::shader::DescriptorSetLayout::resources`].
@@ -830,8 +781,7 @@ struct PipelineSet {
 /// The `StageSets` struct is the root-constant parameter that gives one shader stage the bases of its sets.
 struct StageSets {
 	root_parameter: u32,
-	/// For each set position of the stage's shader, up to the last one it reads, the set's index in
-	/// [`NativePipelineLayout::sets`], or `None` when the stage reads nothing from it.
+	/// Maps each shader set position to its [`NativePipelineLayout::sets`] index, or `None` if unused.
 	sets: SmallVec<[Option<u8>; 8]>,
 }
 
@@ -843,8 +793,7 @@ struct RootSignatureKey {
 	stages: SmallVec<[(i32, u32); 3]>,
 }
 
-/// The `NativePipelineLayout` struct is how one pipeline finds its descriptor sets: its root signature, the set
-/// layouts its stages read, and where each stage's set bases go.
+/// Pipeline root signature, set layouts, and per-stage root-constant base bindings.
 pub(crate) struct NativePipelineLayout {
 	root_signature: ID3D12RootSignature,
 	sets: SmallVec<[PipelineSet; 4]>,
@@ -858,15 +807,11 @@ pub(crate) struct Pipeline {
 	pub(crate) kind: PipelineKind,
 	native: NativePipeline,
 	has_mesh_shader: bool,
-	/// The bytes one vertex takes in each input slot, by slot. D3D12 reads the stride from the vertex buffer view, not
-	/// from the pipeline, so binding the pipeline puts these in the bound views.
+	/// Per-slot vertex strides patched onto bound vertex buffer views (D3D12 stores strides on views, not PSOs).
 	vertex_strides: SmallVec<[u32; 4]>,
 }
 
-/// The `NativePipeline` enum is the native object that binding a pipeline sets on a command list.
-///
-/// A pipeline can't exist without one, so a bound raster or compute pipeline always records its draws and dispatches.
-/// Creation panics instead of producing a pipeline with no native object; see [`Device::create_compute_pipeline`].
+/// Native pipeline object bound on a command list (creation panics rather than leaving an empty state; see [`Device::create_compute_pipeline`]).
 pub(crate) enum NativePipeline {
 	/// The pipeline state of a raster, mesh, or compute pipeline.
 	State(ID3D12PipelineState),
@@ -874,8 +819,7 @@ pub(crate) enum NativePipeline {
 	RayTracing(Box<crate::backends::dx12::ray_tracing::RayTracingState>),
 }
 
-/// The `CompiledPipeline` struct is a pipeline no context owns yet: its layout and its native state, which a factory
-/// thread or the owning context compiled. Compiled objects belong to the device, so any context of it can intern one.
+/// Context-independent compiled pipeline ready to be interned by any context of the same device.
 pub(crate) struct CompiledPipeline {
 	layout: NativePipelineLayout,
 	kind: PipelineKind,
@@ -927,9 +871,7 @@ struct Shader {
 	descriptor_sets: Box<[crate::resources::shader::ShaderDescriptorSet]>,
 }
 
-/// The `DxcCompiler` struct keeps the validated compiler and cache identity available to runtime HLSL compilation.
-///
-/// Each value owns its own native compiler, so a clone given to another context never shares one with it.
+/// Validated DXC compiler and cache identity; each clone owns a separate COM instance to stay thread-safe.
 pub(crate) struct DxcCompiler {
 	native: IDxcCompiler3,
 	identity: Box<str>,
@@ -961,34 +903,26 @@ impl Clone for DxcCompiler {
 	}
 }
 
-// SAFETY: DXC compilers are free-threaded COM objects, and each value owns its own instance (see `Clone`), so moving
-// one to another thread never lets two threads use the same compiler at once.
+// SAFETY: DXC compilers are free-threaded COM objects and each value owns its own instance (see `Clone`).
 unsafe impl Send for DxcCompiler {}
 
-/// Returns how many DXGI buffers a swapchain holds: the desired count, but never fewer than one more than the frames in
-/// flight, nor more than the eight tracked backbuffers.
-///
-/// Each frame sequence may queue a present while another buffer stays on screen, so the extra buffer lets the
-/// swapchain's frame latency match the frames in flight without `Present` blocking. See [`super::pacing::frame_latency`].
+/// Clamps DXGI swapchain buffer count to `[max(frames + 1, 2), 8]` so `Present` doesn't block; see [`super::pacing::frame_latency`].
 pub(crate) fn swapchain_image_count(frames: u8, desired_image_count: Option<u8>) -> u8 {
 	let minimum = (frames + 1).max(2);
 	desired_image_count.unwrap_or(minimum).clamp(minimum, 8)
 }
 
-/// The `Native` enum names what a swapchain shows its images on, so the DXGI calls only windows make stay with the
-/// windows and XR views reach the runtime instead.
+/// Distinguishes DXGI window swapchains from XR runtime view swapchains.
 pub(crate) enum Native {
 	/// A window's DXGI swapchain.
 	Window {
 		/// The window, which the swapchain only queries for its client extent.
 		handles: window::Handles,
 		swapchain: IDXGISwapChain3,
-		/// Signals when the swapchain's present queue has room for another frame. Acquisition waits on it, so each
-		/// tick starts when the display takes a frame instead of blocking inside `Present` after the tick simulated.
+		/// Waitable latency handle so acquisition paces ticks instead of blocking inside `Present`.
 		latency_waitable: windows::core::Owned<HANDLE>,
 	},
-	/// View `view` of the XR display. Its images, in `backbuffers`, belong to the runtime, which hands one out at
-	/// acquisition and takes it back at presentation. See [XR](/docs/reference/xr).
+	/// XR display view index whose backbuffers are owned by the runtime.
 	XrView(usize),
 }
 
@@ -1011,8 +945,7 @@ pub(crate) struct Swapchain {
 	queue_handle: QueueHandle,
 	/// The minimum time between presented frames; `None` presents on the next refresh.
 	pub(crate) present_interval: Option<std::time::Duration>,
-	/// The earliest time the next acquisition may start when `present_interval` is set and no sync interval can hold
-	/// it.
+	/// Earliest next acquisition time when `present_interval` cannot be expressed as a sync interval.
 	pub(crate) next_present_slot: Option<std::time::Instant>,
 	/// The flags the swapchain was created with, which every `ResizeBuffers` call must repeat.
 	flags: DXGI_SWAP_CHAIN_FLAG,
@@ -1022,23 +955,16 @@ pub(crate) struct Swapchain {
 	frame_latency: u32,
 	/// The sync interval the next present uses, chosen at acquisition from the mode and `present_interval`.
 	sync_interval: u32,
-	/// The refresh interval of the window's monitor, with the monitor and when it was read; see
-	/// [`Self::refresh_interval`].
+	/// Cached monitor refresh interval; see [`Self::refresh_interval`].
 	refresh: Option<(HMONITOR, std::time::Instant, Option<std::time::Duration>)>,
-	/// The `SyncQPCTime` last converted to an `Instant`, with the result. Converting reads two clocks, so converting an
-	/// unchanged time again would land on a slightly different instant.
+	/// Last `(SyncQPCTime, Instant)` conversion, cached to avoid two-clock jitter on repeated reads.
 	shown_instant: Option<(i64, std::time::Instant)>,
 	/// The time the previous acquisition predicted its frame would be shown.
 	last_target: Option<std::time::Instant>,
 }
 
 impl Swapchain {
-	/// Releases the backbuffers, which DXGI requires before `ResizeBuffers`, and resizes the swapchain to
-	/// `image_count` buffers of `extent`.
-	///
-	/// # Panics
-	///
-	/// Panics when DXGI rejects the resize.
+	/// Releases backbuffers (required by DXGI) and resizes the swapchain; panics if DXGI rejects it.
 	fn resize_buffers(&mut self, image_count: u8, extent: Extent) {
 		let Native::Window { swapchain, .. } = &self.native else {
 			unreachable!("XR views keep the extent the runtime recommended");
@@ -1064,10 +990,7 @@ impl Swapchain {
 	/// How often the refresh interval of an unchanged monitor is read again, so a display mode change is picked up.
 	const REFRESH_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-	/// Returns the refresh interval of the monitor that shows most of the window.
-	///
-	/// Reading a display mode is slow, so the result is kept until the window moves to another monitor or
-	/// [`Self::REFRESH_RECHECK`] passes.
+	/// Returns the window's monitor refresh interval, cached until monitor change or [`Self::REFRESH_RECHECK`].
 	fn refresh_interval(&mut self) -> Option<std::time::Duration> {
 		let Native::Window { handles, .. } = &self.native else {
 			return None;
@@ -1086,8 +1009,7 @@ impl Swapchain {
 	}
 }
 
-// SAFETY: The window handles are identifiers, and the only call made with them, `GetClientRect`, is valid from any
-// thread. Every other field is a free-threaded D3D12/DXGI interface or plain data.
+// SAFETY: Window handles are only passed to thread-safe `GetClientRect`; all other fields are free-threaded or plain data.
 unsafe impl Send for Swapchain {}
 
 pub(crate) struct Synchronizer {
@@ -1197,11 +1119,7 @@ impl crate::context::ContextCreate for Device {
 	) -> Result<ShaderHandle, ()> {
 		Device::create_shader(self, name, shader_source_type, stage, descriptor_sets)
 	}
-	/// Creates a descriptor set from `layout`, with one copy for each frame in flight.
-	///
-	/// Each copy leases its ranges of the shader-visible heaps now and holds them for its lifetime, so binding it
-	/// only writes two root constants. Next, fill it with [`Self::write`] and bind it with a pipeline whose shaders
-	/// declare `layout`.
+	/// Creates per-frame descriptor set copies with permanent heap leases so binding only writes two root constants.
 	fn create_descriptor_set(
 		&mut self,
 		_name: Option<&str>,
@@ -1244,10 +1162,7 @@ impl crate::context::ContextCreate for Device {
 		});
 		crate::ShaderBindingTableHandle::from_index(self.shader_binding_tables.len() as u64 - 1)
 	}
-	/// Fills a new buffer with one record per entry of `hit_groups` for `pipeline`, and makes it the table's.
-	///
-	/// Recordings that traced with the table's old buffer keep it alive until they complete, so their traces keep their
-	/// records.
+	/// Replaces `table`'s records in a fresh upload buffer so in-flight recordings keep reading their old records.
 	fn write_shader_binding_table(
 		&mut self,
 		table: crate::ShaderBindingTableHandle,
@@ -1310,8 +1225,7 @@ impl crate::context::ContextCreate for Device {
 		);
 		BufferHandle(BaseBufferHandle::from_index(handle), std::marker::PhantomData)
 	}
-	/// Builds a buffer the CPU writes and writes every copy with `initialize`; see
-	/// [`crate::context::ContextCreate::build_buffer_with`].
+	/// Builds and initializes a host-writable buffer; see [`crate::context::ContextCreate::build_buffer_with`].
 	fn build_buffer_with<T: ?Sized + crate::resources::buffer::BufferContents>(
 		&mut self,
 		builder: buffer::Builder,
@@ -1437,8 +1351,7 @@ impl crate::context::ContextCreate for Device {
 		});
 		BottomLevelAccelerationStructureHandle::from_bits(handle)
 	}
-	/// Creates a top-level structure with one copy for each frame in flight, each sized for `max_instance_count`
-	/// instances and with instance records of its own.
+	/// Creates a per-frame top-level structure with dedicated upload instance buffers per copy.
 	fn create_top_level_acceleration_structure(
 		&mut self,
 		name: Option<&str>,
@@ -1487,8 +1400,7 @@ impl crate::context::ContextCreate for Device {
 		});
 		self.retire_after_recorded_frames(bottom_level.resource);
 	}
-	/// Destroys the top-level structure `handle` names, and every copy, once the frames recorded before this call
-	/// complete.
+	/// Retires the top-level structure and its copies after previously recorded frames complete.
 	fn destroy_top_level_acceleration_structure(&mut self, handle: TopLevelAccelerationStructureHandle) {
 		let top_level = self.acceleration_structures.top_levels.remove(handle.bits()).unwrap_or_else(|| {
 			panic!(
@@ -1500,8 +1412,7 @@ impl crate::context::ContextCreate for Device {
 			self.retire_after_recorded_frames(copy.instances);
 		}
 	}
-	/// DX12 counters share one timestamp heap and one statistics heap, so a counter is only a slot owner and needs no
-	/// native object.
+	/// Allocates a counter slot (DX12 shares one timestamp heap and one statistics heap across all counters).
 	fn create_counter(&mut self, _name: Option<&str>, kind: crate::CounterKind) -> crate::CounterHandle {
 		self.counters.create(kind)
 	}
@@ -1647,8 +1558,7 @@ impl crate::context::Context for Device {
 			}
 		}
 
-		// A buffer with a copy per frame gets copies for new sequences and drops those of removed ones, which no queued
-		// work uses now that the queues are idle.
+		// Per-frame buffers grow/shrink to `frames` now that queues are idle.
 		let mut retired_buffer_keys = SmallVec::<[usize; 8]>::new();
 		for index in 0..self.buffers.len() {
 			let buffer = &self.buffers[index];
@@ -1683,12 +1593,7 @@ impl crate::context::Context for Device {
 			.unwrap_or(0)
 	}
 
-	/// Gives the whole mapping of a one-copy buffer to the caller; see
-	/// [`crate::context::Context::map_unsynchronized`].
-	///
-	/// # Safety
-	///
-	/// The caller must keep the buffer alive and prevent concurrent access for the lifetime of the returned mapping.
+	/// Maps a single-copy buffer unsynchronized; see [`crate::context::Context::map_unsynchronized`] for safety contract.
 	unsafe fn map_unsynchronized<T: ?Sized + crate::resources::buffer::BufferContents>(
 		&mut self,
 		buffer_handle: BufferHandle<T>,
@@ -1700,16 +1605,8 @@ impl crate::context::Context for Device {
 		unsafe { crate::resources::buffer::Mapping::from_typed(pointer) }
 	}
 
-	/// Applies retained descriptor writes to every frame copy of their sets.
-	///
-	/// Each copy keeps the write and queues its element; the native descriptor follows at the copy's next bind. Work
-	/// recorded before that bind keeps reading the old descriptors: when a recording that may still run read the copy,
-	/// the bind moves the copy to new heap ranges instead of overwriting them.
-	///
-	/// # Panics
-	///
-	/// Panics when a write doesn't fit its set's layout (see [`crate::resources::descriptors::DescriptorWrite::target`]), or when
-	/// a frame offset's magnitude reaches the resource's copy count.
+	/// Records descriptor writes across every frame copy (deferred to bind; dirty in-flight copies relocate heap ranges).
+	/// Panics if a write mismatches layout ([`crate::resources::descriptors::DescriptorWrite::target`]) or its frame offset exceeds copy count.
 	fn write(&mut self, descriptor_set_writes: &[DescriptorWrite]) {
 		for write in descriptor_set_writes {
 			if let Some(frame_offset) = write.frame_offset {
@@ -1763,8 +1660,7 @@ impl crate::context::Context for Device {
 			panic!("Failed to create a DXGI factory. The most likely cause is that the DXGI runtime is unavailable.");
 		});
 
-		// Tearing lets a variable-refresh display show each frame as soon as it is ready. Only immediate presentation
-		// asks for it, and only where the display and driver support it.
+		// Request tearing only for immediate presentation when supported (enables VRR).
 		let allows_tearing = matches!(presentation_mode, PresentationModes::Inmediate) && supports_tearing(&factory);
 		// The waitable object moves the wait for queue room from `Present` to acquisition. See `latency_waitable`.
 		let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
@@ -1800,8 +1696,7 @@ impl crate::context::Context for Device {
 
 		let _ = unsafe { factory.MakeWindowAssociation(window_os_handles.hwnd, DXGI_MWA_NO_ALT_ENTER) };
 
-		// SAFETY: The swapchain was created with the waitable flag, which this call requires. The returned handle is
-		// owned by the caller and closed when `Owned` drops.
+		// SAFETY: Swapchain was created with the waitable flag; `Owned` closes the handle on drop.
 		let latency_waitable = unsafe { windows::core::Owned::new(swapchain.GetFrameLatencyWaitableObject()) };
 
 		self.swapchains.push(Swapchain {
@@ -1840,11 +1735,7 @@ impl crate::context::Context for Device {
 		SwapchainHandle::from_index((self.swapchains.len() - 1) as u64)
 	}
 
-	/// Acquires the backbuffer that `frame` will present before the frame is started.
-	///
-	/// The sequence's fences are waited first so `ResizeBuffers` and backbuffer reuse see released resources,
-	/// matching the guarantee `start_frame` gives for in-frame acquisition. Fences are monotonic, so the later
-	/// `start_frame` wait returns immediately.
+	/// Acquires `frame`'s backbuffer, waiting on sequence fences first so `ResizeBuffers` sees released resources (monotonic fences make `start_frame`'s later wait a no-op).
 	fn acquire_swapchain_image(
 		&mut self,
 		frame: crate::submission::queue::FrameRequest<'_>,
@@ -1939,10 +1830,7 @@ impl crate::context::Context for Device {
 		Ok(readback.data)
 	}
 
-	/// Replaces every copy of an array buffer with zero-initialized copies of `length` elements; see
-	/// [`crate::context::Context::resize_buffer`].
-	///
-	/// The retired copies stay alive until every frame recorded before the resize completes.
+	/// Replaces slice buffer copies with zeroed storage of `length` elements, deferring old copy retirement for in-flight frames.
 	fn resize_buffer<T: ?Sized + crate::resources::buffer::BufferContents>(&mut self, buffer_handle: BufferHandle<T>, length: usize) {
 		let size = T::layout(Some(length)).size();
 		let buffer_handle: BaseBufferHandle = buffer_handle.into();

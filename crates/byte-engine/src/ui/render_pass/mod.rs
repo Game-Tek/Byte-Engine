@@ -94,9 +94,7 @@ const UI_BLUR_HALF_SCRATCH: usize = 4;
 /// The half resolution result the ubershader samples.
 const UI_BLUR_HALF_OUTPUT: usize = 5;
 
-/// Stages of the backdrop blur chain as (descriptor set name, source image, output image), indexing [`UI_BLUR_IMAGES`].
-///
-/// The full resolution path filters the backdrop along x, then y. The half resolution path downsamples it first.
+/// Blur stages as `(label, source, output)` indexing [`UI_BLUR_IMAGES`] (full X/Y and half downsample + X/Y).
 const UI_BLUR_STAGES: [(&str, usize, usize); 5] = [
 	("UI Backdrop Blur Half Downsample", UI_BLUR_BACKDROP, UI_BLUR_HALF_SOURCE),
 	("UI Backdrop Blur Full X", UI_BLUR_BACKDROP, UI_BLUR_FULL_SCRATCH),
@@ -110,11 +108,7 @@ const UI_BLUR_FULL_Y: usize = 2;
 const UI_BLUR_HALF_X: usize = 3;
 const UI_BLUR_HALF_Y: usize = 4;
 
-/// The `UiRenderPass` struct draws the UI into a persistent layer and composites the scene under it.
-///
-/// Every UI primitive is one record in a storage buffer that a single ubershader draws without
-/// vertex or index buffers. A frame is one draw per damaged region, plus one more for each
-/// backdrop blur, because a blur reads the layer drawn below it.
+/// Draws UI primitives from a storage buffer via one ubershader into a persistent damaged layer, splitting draws at backdrop blurs.
 pub struct UiRenderPass {
 	/// The pass's name, which its state, GPU counter, and render targets go by.
 	name: &'static str,
@@ -125,8 +119,7 @@ pub struct UiRenderPass {
 	pipeline: crate::rendering::PipelineRef,
 	/// The ubershader with blending disabled: a scissored quad is the hardware clear for one damaged region.
 	clear_pipeline: crate::rendering::PipelineRef,
-	/// The ubershader for moving primitives, which averages them over the shutter. Still primitives never pay
-	/// for its loop.
+	/// Shutter-averaged ubershader for moving primitives (still primitives skip its loop).
 	moving_pipeline: crate::rendering::PipelineRef,
 	/// The application's UI material loader, which every UI pass shares.
 	materials: crate::ui::material::UiMaterials,
@@ -135,16 +128,14 @@ pub struct UiRenderPass {
 	/// The prepared frame's material parameter entries, which material records index through their paint's `axis.z`.
 	material_parameters: Vec<[f32; 4]>,
 	material_parameter_buffer: ghi::BufferHandle<[[f32; 4]; MAX_UI_MATERIAL_PARAMETERS]>,
-	/// Whether the prepared frame left out a material that wasn't read or compiled yet. The layer is redrawn once
-	/// every such material can draw.
+	/// Redraws the layer once pending/compiling UI materials settle.
 	material_waiting: bool,
 	reported_material_capacity: bool,
 	/// One copy per frame in flight, so a rebuild never rewrites records an earlier frame still draws.
 	primitive_buffer: ghi::BufferHandle<[UiPrimitive; MAX_UI_PRIMITIVES]>,
 	mask_buffer: ghi::BufferHandle<[UiClipMaskEntry; MAX_UI_MASKS]>,
 	paint_buffer: ghi::BufferHandle<[UiPaintEntry; MAX_UI_PAINTS]>,
-	/// The prepared frame's primitive records, kept so each frame's buffer copy can receive them on its own frame.
-	/// Rebuilds write into this storage directly.
+	/// Prepared records kept across frames so each frame-in-flight copy uploads on its own turn.
 	primitives: Vec<UiPrimitive>,
 	/// Which frame sequences' copies of the primitive and mask buffers hold the prepared frame's records.
 	primitive_copies_current: [bool; ghi::MAX_FRAMES_IN_FLIGHT],
@@ -176,13 +167,11 @@ pub struct UiRenderPass {
 	blur_resolve_descriptor_set: ghi::DescriptorSetHandle,
 	/// How the layer reaches the sink's frame.
 	presentation: Presentation,
-	/// The record whose quad clears a damaged region of the layer: the transparent first record, or an opaque one
-	/// after the frame's records when the layer is the frame.
+	/// Quad record clearing damaged regions (transparent record 0, or trailing opaque record when layer is the frame).
 	layer_clear: u32,
 	/// Whether a scene lies under the UI, so every visible backdrop blur must follow it each frame.
 	follows_scene: bool,
-	/// The full-resolution extent of the blur images, from [`blur_image_extent`]; the half-resolution ones hold
-	/// half of it.
+	/// Full-res blur target extent from [`blur_image_extent`] (half-res targets use half).
 	blur_extent: Extent,
 	/// This sink's copy of the adopted UI, so each sink draws it on its own schedule.
 	adopted: AdoptedRender,
@@ -222,12 +211,10 @@ pub(super) enum UiRun {
 	Material(u32),
 }
 
-/// The `Presentation` enum is how a sink's frame receives the UI layer, chosen once from where the pass sits in the
-/// sink's graph. Only the last way writes a second full-screen image, so the pass takes it only when it must.
+/// How the UI layer reaches the sink's frame (avoids a full-screen composite image unless required).
 #[derive(Clone, Copy)]
 enum Presentation {
-	/// The layer is blended onto `main` where it lies, an image or the sink's final target, every frame, by one draw
-	/// limited to the pixels the UI paints.
+	/// Blends the layer in place onto `main` over only the painted region.
 	Over {
 		pipeline: crate::rendering::PipelineRef,
 		descriptor_set: ghi::DescriptorSetHandle,
@@ -235,17 +222,11 @@ enum Presentation {
 	},
 	/// The sink has no scene, so the layer is `main`: it is cleared to opaque black, and later passes read it directly.
 	Layer,
-	/// A compute pass writes the scene under the layer into a replacement `main`. A pass whose `main` is in no format
-	/// it can blend onto presents this way, and so does the terminal pass of a sink without a `main`, over black.
+	/// Compute-composites scene + layer into a replacement `main` (used when `main` is unblendable or terminal without a scene).
 	Composite { descriptor_set: ghi::DescriptorSetHandle },
 }
 
-/// The `AdoptedRender` struct keeps a published UI render in drawable form, so sinks can draw it without holding the
-/// render itself.
-///
-/// A [`engine::Render`] shares the UI engine's buffers, and the engine only rewrites them in place while no clone is
-/// alive. Convert each published render once with [`Self::adopt`] and drop it. Then pass this to every sink's
-/// [`UiRenderPass::update`], including sinks created after the render was published.
+/// Drawable UI snapshot converted via [`Self::adopt`] so [`engine::Render`] drops immediately and returns buffers to the engine; pass to [`UiRenderPass::update`].
 #[derive(Default)]
 pub struct AdoptedRender {
 	data: UiDrawList,
@@ -289,9 +270,7 @@ impl Clone for AdoptedRender {
 }
 
 impl AdoptedRender {
-	/// Converts `render` into drawable form and returns `true`, or returns `false` when its revision is already adopted.
-	///
-	/// Next, drop `render` and give this to [`UiRenderPass::update`].
+	/// Converts `render` into drawable form (`false` if revision already adopted); drop `render` and pass to [`UiRenderPass::update`].
 	pub fn adopt(&mut self, render: &engine::Render) -> bool {
 		if self.revision == Some(render.revision()) {
 			return false;
@@ -333,12 +312,7 @@ impl AdoptedRender {
 		self.revision
 	}
 
-	/// Returns what the adopted UI hides of the scene under it: the rectangles it paints fully opaque and the ones
-	/// where the scene shows only through a backdrop blur, as fractions of the frame; see
-	/// [Render output](/docs/reference/gui/rendering#render-output).
-	///
-	/// The UI pass hints it through [`crate::rendering::render_pass::PassHints::coverage`], so variable rate shading
-	/// skips or coarsens the scene there at whatever extent the scene renders.
+	/// Opaque and backdrop-blurred scene coverage fractions hinted via [`crate::rendering::render_pass::PassHints::coverage`] for VRS.
 	pub(crate) fn coverage(&self) -> crate::rendering::ScreenCoverage {
 		self.coverage
 	}
@@ -371,33 +345,23 @@ impl UiRenderPass {
 		]
 	}
 
-	/// Creates a UI pass and all GPU resources used to draw layout primitives.
-	// Keep the UI pipeline and fixed buffer setup together because every handle is required by frame preparation.
+	/// Creates a UI pass named `name` (targets `<name>` / `<name> layer`) using [`crate::ui::Fonts`] matching [`crate::ui::Engine`] and `materials`.
+	// Keep pipeline and fixed-buffer setup together since every handle is needed by frame preparation.
 	#[allow(clippy::too_many_lines)]
-	///
-	/// `name` names the pass and its render targets, so several UI passes can draw over one another, each its own
-	/// layer: `render.pass.<name>` enables or bypasses it, the inspector reports its GPU time under it, and its
-	/// output and persistent layer are the targets `<name>` and `<name> layer`. `fonts` are the fonts to draw text
-	/// with, the first being the default, or empty for a system font. They must match the fonts the UI
-	/// [`crate::ui::Engine`] measured with; see [`crate::ui::Fonts`]. `materials` is the application's UI material
-	/// loader, which reads the materials elements paint with on the loading thread.
 	pub fn new(
 		render_pass_builder: &mut RenderPassBuilder<'_>,
 		name: &'static str,
 		fonts: crate::ui::Fonts<'_>,
 		materials: crate::ui::material::UiMaterials,
 	) -> Self {
-		// Where the pass can blend onto `main`, it draws over it where it lies, and its blurs read it there. After the
-		// sink's terminal pass that `main` is the final target.
+		// Blend over `main` in place when possible (including final target post-terminal).
 		let over = render_pass_builder.draw_over_main(&[MAIN_ATTACHMENT_FORMAT]);
 		// A sink without a scene pipeline has no `main`; the UI then composites over black.
 		let scene: Option<ghi::ImageOrSwapchain> = match over {
 			Some(main) => Some(main.into()),
 			None => render_pass_builder.try_read_from("main").map(Into::into),
 		};
-		// The layer outlives frames: damaged regions are redrawn into it and the scene is composited under it every frame.
-		// Only draws write it and the composite only reads it, so it takes no storage usage and Metal keeps it compressed.
-		// The name outlives the builder, which keeps it for the alias below; a sink builds its pass once.
+		// Persistent layer omits `Storage` so Metal keeps compression; leaked name outlives the builder.
 		let layer_name: &'static str = format!("{name} layer").leak();
 		// A layer presented on its own clears to opaque black. Every composited layer clears to transparent black.
 		let layer_is_frame = scene.is_none() && !render_pass_builder.is_terminal();
@@ -517,9 +481,7 @@ impl UiRenderPass {
 				.into()
 		});
 		let main_attachment_image: ghi::BaseImageHandle = main_attachment.into();
-		// On platforms with tile functions, a direct-to-drawable swapchain is created without `Uses::Storage` and
-		// cannot be bound into compute descriptor sets. Fall back to layer-only blur resolution while keeping
-		// `Presentation::Over` blending directly onto the swapchain render target.
+		// Tile-function swapchains lack `Uses::Storage`; fall back to layer-only blur while keeping `Presentation::Over`.
 		let scene_image = match scene {
 			Some(ghi::ImageOrSwapchain::Swapchain(_)) if context.supports_tile_functions() => None,
 			other => other,
@@ -565,9 +527,7 @@ impl UiRenderPass {
 				}
 			};
 		write_composite_set(context, blur_resolve_descriptor_set, blur_images[UI_BLUR_BACKDROP].into());
-		// A scene-linear `main` holds too few bits for the UI's colors, and its format isn't a blend pipeline's, so over
-		// one the pass composites into a new image in the layer's format. So does the terminal pass of a sink with no
-		// `main`, which must replace `main` to receive the sink's final target.
+		// Composite into a new `main` when incoming `main` isn't blendable or a terminal pass has no `main`.
 		let presentation = match (over, scene_image) {
 			(Some(main), _) => {
 				// The final target has the swapchain's format, which the same blend is built for.
@@ -686,11 +646,7 @@ impl UiRenderPass {
 		}
 	}
 
-	/// Makes an image resident and returns the element of the ubershader's texture array it is bound to, and the
-	/// owned image its texels must be copied into, when they changed.
-	///
-	/// A GPU image is bound where it is and never copied into. Returns `None` when every element holds an image the
-	/// UI still shows.
+	/// Binds an image to a texture slot and returns `(slot, Option<owned_to_upload>)`, or `None` if all slots are active.
 	fn ensure_image_texture(
 		&mut self,
 		frame: &mut ghi::implementation::Frame,
@@ -712,8 +668,7 @@ impl UiRenderPass {
 				let slot = match free {
 					Some(slot) => slot,
 					None => {
-						// Every element is taken. An image the UI no longer shows hands over its element, and its
-						// owned texture waits for the next bitmap.
+						// Evict an unused slot and recycle its owned texture.
 						let shown = &self.adopted.data.images;
 						let stale = self
 							.image_textures
@@ -785,9 +740,7 @@ impl UiRenderPass {
 		}
 	}
 
-	/// Stages the image texels that changed, for the copies this frame records before its draws.
-	///
-	/// `images` pairs each image to copy with the index of its source in the adopted draw list.
+	/// Stages changed bitmap texels for pre-draw buffer-to-image copies.
 	fn stage_uploads(&mut self, frame: &mut ghi::implementation::Frame, images: &[(ghi::BaseImageHandle, usize)]) {
 		let sources = &self.adopted.data.images;
 		let image_region = |source: usize| ghi::resources::image::Region {
@@ -814,11 +767,7 @@ impl UiRenderPass {
 		}
 	}
 
-	/// Takes the adopted UI for drawing; every sink can take the same [`AdoptedRender`].
-	///
-	/// Adopted renders carry a revision; taking the same revision again leaves the
-	/// prepared frame valid, so unchanged UI never rebuilds geometry. Revisions
-	/// are unique only within one [`engine::Engine`], so feed a render pass from a single engine.
+	/// Adopts an [`AdoptedRender`] (revisions are per-[`engine::Engine`]; unchanged revisions skip geometry rebuilds).
 	pub fn update(&mut self, adopted: &AdoptedRender) {
 		if self.adopted.revision == adopted.revision {
 			return;
@@ -829,18 +778,14 @@ impl UiRenderPass {
 		self.adopted.clone_from(adopted);
 	}
 
-	/// Returns the pixels of a sink of `extent` that hold everything the adopted render paints, with the margin damage
-	/// takes for antialiasing and glyph padding, or `None` when it paints nothing.
+	/// Pixel bounds of all painted UI (plus damage margin), or `None` if empty.
 	fn painted_region(&self, extent: Extent) -> Option<UiPixelRegion> {
 		let rect = self.adopted.painted?;
 		let [sx, sy] = pixel_scale(extent, self.adopted.data.layout_size);
 		UiPixelRegion::from_bounds(scaled_bounds(rect, sx, sy), UI_DAMAGE_MARGIN_PIXELS, extent)
 	}
 
-	/// Computes this frame's pixel damage: engine damage when the layer holds its base revision, else everything.
-	///
-	/// Over a scene, visible backdrop blurs are always damaged because they sample the scene rendered this frame.
-	/// Without one, a blur is damaged only when other damage reaches the pixels it reads.
+	/// Computes pixel damage (incremental when layer matches `damage_base`, else full; always includes active blurs/GPU images).
 	fn frame_damage(&mut self, extent: Extent) {
 		self.damage.clear();
 		let relative = self.layer_revision.is_some()
@@ -971,8 +916,7 @@ impl UiRenderPass {
 		self.primitives = primitives.primitives;
 		self.primitive_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
 
-		// Which resolution paths this frame's blurs filter through, and the largest backdrop the images must hold. A
-		// blur between the two quality ranges uses both paths.
+		// Track needed blur resolution paths and largest backdrop extent.
 		let (uses_full, uses_half, needed) =
 			primitives
 				.steps
@@ -989,8 +933,7 @@ impl UiRenderPass {
 					UiStep::Draw { .. } => (full, half, needed),
 				});
 		if uses_full || uses_half {
-			// The images hold one blur at a time, so they grow to the largest backdrop, not to the viewport. Only the
-			// paths a frame uses grow; one no blur has used keeps its earlier size, which the ubershader never samples.
+			// Grow blur images only to the largest active backdrop (not full viewport) and only for active paths.
 			self.blur_extent = blur_image_extent(self.blur_extent, needed, extent);
 			frame.resize_image(self.blur_images[UI_BLUR_BACKDROP], self.blur_extent);
 			if uses_full {
@@ -1033,8 +976,7 @@ impl UiRenderPass {
 		steps.clear();
 		steps.extend_from_slice(&primitives.steps);
 		damage.clone_from(&self.damage);
-		// Moving elements and material fills draw with their own pipelines, so the records they own are listed as runs.
-		// A material fill draws still, so it never joins a moving run.
+		// Record moving and material runs (materials always draw still).
 		runs.clear();
 		for &(index, slot) in &material_pipelines.records {
 			match runs.last_mut() {
@@ -1058,9 +1000,7 @@ impl UiRenderPass {
 			runs.sort_unstable_by_key(|&(first, ..)| first);
 		}
 
-		// A layer that is the frame clears its damage to opaque black. The first record stays transparent, because a
-		// shadow's caster clears its footprint with it, so the opaque quad follows the frame's records, past every
-		// draw. A frame with no room left for it falls back to the transparent one.
+		// Keep record 0 transparent for shadow casters; append an opaque clear quad when `Presentation::Layer`.
 		self.layer_clear = 0;
 		if matches!(self.presentation, Presentation::Layer) && self.primitives.len() < MAX_UI_PRIMITIVES {
 			self.layer_clear = self.primitives.len() as u32;
@@ -1082,11 +1022,7 @@ impl UiRenderPass {
 		});
 	}
 
-	/// Writes each material fill's element scale and parameter entries into its record, and returns the pipelines the
-	/// material fills draw with and which record draws with which.
-	///
-	/// A material that isn't read or compiled yet, or can't be drawn, leaves its records empty, so they rasterize
-	/// nothing; the first waits for the frame that redraws the layer once it can draw.
+	/// Packs material-fill scale/parameters into records and returns their pipelines (unready materials zero their bounds and set `material_waiting`).
 	fn place_materials(&mut self, primitives: &mut UiPrimitives<'_>, extent: Extent) -> UiMaterialPlacement {
 		self.material_parameters.clear();
 		let mut placement = UiMaterialPlacement::default();
@@ -1202,10 +1138,7 @@ impl UiRenderPass {
 		})
 	}
 
-	/// Brings this frame's copies of the primitive, clip mask, and outline buffers up to the prepared frame.
-	///
-	/// Every frame in flight reads its own copies, so the CPU only writes the copies of the frame it prepares,
-	/// never ones an earlier frame may still read. Copies that already hold the data are left as they are.
+	/// Uploads primitives, masks, paints, and outlines into the current frame-in-flight copy if dirty.
 	fn upload_frame_copies(&mut self, frame: &mut ghi::implementation::Frame) {
 		self.text
 			.glyphs
@@ -1232,10 +1165,7 @@ impl UiRenderPass {
 	}
 }
 
-/// Records one compute dispatch that covers `region` with `push` as its push constant.
-///
-/// The composite, backdrop resolve, and blur shaders share one workgroup size, [`UI_REGION_WORKGROUP`].
-/// A storage buffer the CPU rewrites while earlier frames may still read it, so every frame in flight gets a copy.
+/// Per-frame host-writable storage buffer so CPU updates never clobber in-flight GPU reads.
 fn per_frame_storage(name: &str) -> ghi::resources::buffer::Builder<'_> {
 	ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 		.name(name)
@@ -1274,9 +1204,7 @@ fn draw_records(
 	}
 }
 
-/// Splits the draw of `count` records from `first` into consecutive runs by the pipeline they draw with, as
-/// `(first, count, run)`, in record order. `runs` lists the records that don't draw with the still ubershader as
-/// sorted, disjoint `[first, end)` ranges; every record between them is still.
+/// Splits `[first, first + count)` into consecutive pipeline runs against sorted, disjoint non-still `runs`.
 fn draw_runs(first: u32, count: u32, runs: &[(u32, u32, UiRun)]) -> impl Iterator<Item = (u32, u32, UiRun)> + '_ {
 	let end = first + count;
 	// The first range that ends past the draw's start; earlier ones lie before it.
@@ -1312,9 +1240,7 @@ fn separable_blur(
 	}
 }
 
-/// Records how the frame receives the layer: one blended triangle onto `main`, nothing when the layer is the frame,
-/// or the compute composite into the replacement `main`. `pipeline` is the resolved pipeline of that way, and
-/// `painted` the pixels the layer holds anything in, which the blend is limited to; `None` blends nothing.
+/// Presents the UI layer (`Over` blends `painted` in place, `Layer` is a no-op, `Composite` dispatches compute).
 fn record_present(
 	command_buffer: &mut ghi::implementation::CommandBufferRecording,
 	presentation: Presentation,
@@ -1362,13 +1288,7 @@ fn record_present(
 	}
 }
 
-/// The `UiOverlay` struct is a UI drawn over every sink its registration reaches: it adopts each render the UI engine
-/// publishes once, and every sink's [`UiRenderPass`] draws the adopted render on its own schedule, including sinks
-/// created after it was published.
-///
-/// Register it with [`crate::rendering::Renderer::add_render_pass`], or with
-/// `crate::application::graphics::GraphicsApplication::setup_ui_render_pass`. Give it motion blur settings through
-/// [`Self::new`].
+/// Shared [`RenderFeature`] adopting published UI renders once for all sinks' [`UiRenderPass`]es (register via [`crate::rendering::Renderer::add_render_pass`]).
 pub struct UiOverlay {
 	name: &'static str,
 	/// The fonts every sink's pass draws text with, the first being the default.
@@ -1381,10 +1301,7 @@ pub struct UiOverlay {
 }
 
 impl UiOverlay {
-	/// Creates the overlay named `name` that draws the renders `listener` receives with `fonts` and the materials
-	/// `materials` reads; see [`UiRenderPass::new`] for what the name, the fonts, and the materials mean. It blurs
-	/// moving elements with the settings `motion_blur` holds, which the overlay drains once a frame, or draws them
-	/// still with `None`.
+	/// Creates an overlay receiving renders from `listener` with `fonts`, `materials` ([`UiRenderPass::new`]), and optional `motion_blur`.
 	pub fn new(
 		name: &'static str,
 		fonts: crate::ui::Fonts<'_>,
@@ -1402,11 +1319,7 @@ impl UiOverlay {
 		}
 	}
 
-	/// Adopts the newest published render and reports whether it differs from the one adopted before.
-	///
-	/// Only the newest pending render is drawn, so older ones are dropped without converting them. A republished
-	/// unchanged render keeps its revision, so no sink rebuilds its draw list for it. Each render drops here, which hands
-	/// the UI engine its buffers back.
+	/// Adopts only the newest queued render (dropping older ones to return buffers to the UI engine) and reports whether it changed.
 	pub(crate) fn adopt(&mut self) -> bool {
 		let mut newest = None;
 		while let Some(message) = crate::core::messaging::listener::Listener::read(&mut self.listener) {
@@ -1451,8 +1364,7 @@ impl RenderFeature for UiOverlay {
 }
 
 impl RenderPass<UiOverlay> for UiRenderPass {
-	/// Tells the sink what the UI hides of the scene it draws over, the render this frame's prepare adopts. A pass that
-	/// draws in place of a scene hides none.
+	/// Reports UI scene coverage for VRS (none when `Presentation::Layer`).
 	fn hints(&self, feature: &UiOverlay) -> PassHints {
 		PassHints {
 			coverage: match self.presentation {
@@ -1497,11 +1409,7 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 }
 
 impl UiRenderPass {
-	/// Prepares a frame that shows no UI, for a bypassed pass or one that never drew.
-	///
-	/// A pass that blends onto `main` records nothing. A pass whose layer is the frame blanks the layer once and
-	/// forgets what it held, so the next enabled frame redraws all of it. A pass that replaces `main` records nothing
-	/// either, and the renderer forwards the scene into its output, or clears the output without one.
+	/// Bypass path: no-op for `Over`/`Composite` (renderer forwards `main`), blanks `Layer` once.
 	pub(crate) fn bypass_ui<'a>(&mut self, sink: &Sink, frame_allocator: &'a bumpalo::Bump) -> Option<RenderPassReturn<'a>> {
 		match self.presentation {
 			Presentation::Over { .. } | Presentation::Composite { .. } => None,
@@ -1542,13 +1450,11 @@ impl UiRenderPass {
 				self.prepared = None;
 			}
 		}
-		// The layer lags the adopted render until a recorded frame brings it up to date. An empty UI that never
-		// drew anything has nothing to show.
+		// Lagging until drawn, unless an empty UI has never drawn anything.
 		self.layer_revision != self.adopted.revision && !(self.adopted.data.is_empty() && self.layer_revision.is_none())
 	}
 
-	/// Prepares the frame that draws the adopted UI over the sink's `main`, blurring moving elements with
-	/// `motion_blur`, as the [UI reference](/docs/reference/gui/rendering#motion-blur) specifies, or drawing them still with `None`.
+	/// Prepares GPU commands drawing the adopted UI with optional `motion_blur`.
 	// Keep ordered UI step recording in one function so clears, blur barriers, and painter order cannot diverge.
 	#[allow(clippy::too_many_lines)]
 	pub(crate) fn prepare_ui<'a>(
@@ -1599,8 +1505,7 @@ impl UiRenderPass {
 		let name = self.name;
 		let painted = self.painted_region(extent);
 		if self.damage.is_empty() {
-			// The layer already shows this revision; only the scene underneath may have changed, and a layer that is
-			// the frame has none.
+			// Layer is already current; skip presentation if standalone or empty overlay.
 			if layer_is_frame || (painted.is_none() && matches!(presentation, Presentation::Over { .. })) {
 				return None;
 			}
@@ -1652,8 +1557,7 @@ impl UiRenderPass {
 						};
 						// Where the blur images held the last blur, which the draws after it sample.
 						let mut blur_origin = [0, 0];
-						// Damaged pixels start transparent; everything intersecting them is redrawn in painter order.
-						// Damage that covers the viewport is the attachment's own clear, which also skips loading the layer.
+						// Full-viewport damage uses hardware attachment clear instead of a clear quad.
 						let redraws_everything = damage == [UiPixelRegion::full(extent)];
 
 						for (index, step) in steps.iter().enumerate() {
@@ -1666,8 +1570,7 @@ impl UiRenderPass {
 											UiBlurSource::Shape { .. } => label.write_str("UI Shadow Blur"),
 										},
 										|command_buffer| {
-											// The images hold this blur alone, starting at its window; the half
-											// lattice starts at half of it.
+											// Blur images are windowed to this blur's footprint (half-res at half origin).
 											let window = blur_window(blur.backdrop, extent, blur_extent);
 											let half_window = window.map(|origin| origin / UI_BLUR_HALF_DOWNSCALE);
 											blur_origin = window;
@@ -1756,8 +1659,7 @@ impl UiRenderPass {
 								}
 							};
 
-							// Each draw is its own pass because the blur before it reads the layer from compute.
-							// The first one always runs, since it clears the damage.
+							// Separate pass per draw so intervening compute blurs read the layer; first pass clears damage.
 							let clears = index == 0;
 							let attachments = [ghi::AttachmentInformation::color(
 								layer,

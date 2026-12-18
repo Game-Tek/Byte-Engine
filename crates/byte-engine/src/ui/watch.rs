@@ -78,7 +78,7 @@ impl<T> Watch<T> {
 
 	/// Starts watching with nothing seen, so the first wait resolves at once with the current value.
 	///
-	/// Await [`Subscriber::changed`] in a loop, or hand the subscriber to [`crate::ui::Context::reactive`].
+	/// Await [`Subscriber::changed`] in a loop, or hand the subscriber to [`crate::ui::EvaluationContext::reactive`].
 	pub fn subscribe(&self) -> Subscriber<T> {
 		Subscriber {
 			watch: self.clone(),

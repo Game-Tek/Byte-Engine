@@ -34,18 +34,10 @@ use crate::{
 	simulation::time::{MediaTime, Time},
 };
 
-/// The fewest contacts a batch needs before [`World::update`] shares it between lanes.
-///
-/// Sharing a batch costs one more stage in every pass over the contacts, which every lane has to meet at. That is
-/// more than a very small batch takes to solve on one lane. On an Apple M4, piles of 1,000 to 16,000 mixed boxes and
-/// spheres stepped fastest with batches shared from about this size, and up to a third slower with none shared.
+/// Minimum contacts per batch to justify a parallel barrier stage (smaller batches solve faster serially).
 const SHARED_BATCH_CONTACTS: usize = 32;
 
-/// How far apart, in meters, the bounds of a sleeping body may be from a body that moves for the sleeping body to
-/// wake, or from where a body was moved from or to, created, or removed.
-///
-/// Bodies that lie on each other can be a little apart. A body that falls away from under a sleeping body is
-/// still this near when it has fallen for two steps, which is when it is fast enough to wake it.
+/// Margin (meters) around sleeping bodies for waking on nearby movement or disturbance (catches supports falling away).
 const WAKE_REACH: f32 = 0.05;
 
 /// The `World` struct owns Dynabit simulation state and synchronizes it with entity handles.
@@ -88,41 +80,28 @@ pub struct World {
 	sleep: Sleep,
 	/// Whether bodies that have come to rest go to sleep.
 	sleeps: bool,
-	/// The bounds of every body without mass before and after its author moved it, and of those that were added or
-	/// removed, since the last step. Bodies that sleep near them wake as the next step begins.
+	/// AABBs of bodies added, removed, or externally moved since last step; wakes nearby sleepers next step.
 	disturbed: Vec<AABB>,
-	/// The slots of sleeping bodies that are about to be woken. Empty between uses, and kept so that waking does
-	/// not allocate.
+	/// Reusable scratch list of sleeping slots queued to wake.
 	roused: Vec<u32>,
-	/// The slots of the bodies that were created since the last step, in order, while their transforms are adopted.
-	/// Kept so that it does not allocate.
+	/// Reusable sorted list of body slots created since last step (suppresses pre-move disturbance bounds).
 	created: Vec<u32>,
-	/// The manifolds that the last step made or recycled, by the lane that kept them. Every lane reads them while it
-	/// searches for contacts.
+	/// Previous step's per-lane contact manifolds, read across lanes for manifold recycling.
 	manifolds: Vec<ManifoldPart>,
-	/// The slots of every pair of bodies that a constraint holds, the lower slot first, in order, from the start of a
-	/// step until the next one. The pairs' contacts are not recycled, because the constraint can press the bodies
-	/// into each other however little they move, and the pairs make islands of the bodies that sleep together.
+	/// Sorted constrained body-slot pairs; bypasses manifold recycling and defines sleep islands.
 	held: Vec<[usize; 2]>,
-	/// What the world keeps between steps about each kinematic body, in the order they were created, so that they
-	/// move in that order.
+	/// Kinematic movers in creation order (determines sweep order).
 	movers: Vec<Mover>,
-	/// The slots of the bodies that a kinematic body may meet in its move. Empty between uses, and kept so that
-	/// finding them does not allocate.
+	/// Reusable scratch list of candidate obstacle slots for kinematic sweeps.
 	obstacles: Vec<u32>,
 	/// Working storage for the sweeps of kinematic bodies.
 	scratch: ContactScratch,
-	/// The entities an outside driver places that have no body yet, which are driven from their body's creation.
-	/// A body that exists keeps whether it is driven itself, in [`PhysicsBody::driven`]. See [`Self::set_driven`].
+	/// Handles marked driven before their body exists (applied on creation; existing bodies store state in [`PhysicsBody::driven`]).
 	driven_without_body: Vec<Handle>,
 }
 
 impl World {
-	/// Creates a Dynabit world that listens for the bodies, constraints, and ray queries that are created, and for
-	/// the handles that are deleted. The world answers each ray query by creating a response in `ray_responses`.
-	///
-	/// Next, create [`Body`] and [`Constraint`] values through the factories the listeners come from, and call
-	/// [`Self::update`] every step.
+	/// Creates a Dynabit world listening for bodies, constraints, deletions, and ray queries; step via [`Self::update`].
 	pub fn new(
 		body_listener: DefaultListener<CreateMessage<Body>>,
 		constraint_listener: DefaultListener<CreateMessage<Constraint>>,
@@ -165,10 +144,7 @@ impl World {
 		}
 	}
 
-	/// Makes the body created with `handle` follow its transformation updates exactly while `driven`, as a
-	/// [driven body](/docs/reference/physics#driven-bodies): no velocity, no gravity, and no mass for contacts to
-	/// move. Releasing it gives its mass and gravity back, at rest. A handle without a body yet is driven from its
-	/// body's creation.
+	/// Toggles externally driven mode (zero velocity/gravity/inv_mass, exact transform tracking); restores mass/gravity on release, or defers until creation.
 	pub fn set_driven(&mut self, handle: Handle, driven: bool) {
 		let Some(&slot) = self.handles_to_bodies.get(&handle) else {
 			// Without a body, only remember whether to hold the body once it is created.
@@ -208,36 +184,12 @@ impl World {
 		}
 	}
 
-	/// Replaces how many lanes [`Self::update`] runs a step on, which starts as
-	/// [`StepLanes::for_machine`].
-	///
-	/// Use this when measurements on a machine show that other lane counts step faster there.
+	/// Overrides the [`StepLanes`] lane-count policy (defaults to [`StepLanes::for_machine`]).
 	pub fn set_step_lanes(&mut self, step_lanes: StepLanes) {
 		self.step_lanes = step_lanes;
 	}
 
-	/// Replaces whether bodies that have come to rest go to sleep, which they do to start with. With `false`, every
-	/// sleeping body wakes and every step simulates every body.
-	///
-	/// A step does nothing for a sleeping body: it does not move it and publishes no transform for it. A world
-	/// whose bodies all sleep takes no time to step.
-	///
-	/// A body sleeps once it has stayed where it is for half a second, whatever the bodies that touch it do. A body
-	/// counts as staying while it moves less than two and a half centimeters and turns less than a twentieth of a
-	/// radian in that time, so a body that moves slower than that stops. Bodies that a [`Constraint`] holds
-	/// together sleep as one island, once all of them have stayed.
-	///
-	/// To the bodies that are awake, a sleeping body is as fixed as one without mass: they lie on it and lean on it
-	/// without moving it. It wakes in the step in which a body comes within five centimeters of it that moves faster
-	/// than half a meter a second, or that has moved more than a body at rest may since the current half second
-	/// began. So it is knocked away by a body that hits it, and falls once what it lies on moves away. A body that
-	/// pushes into it slower than that is stopped by it, as by a wall.
-	///
-	/// A sleeping body also wakes when it is pushed with [`Self::apply_impulse`], given a transform that moves it,
-	/// or taken hold of or let go by a constraint, and when a body near it is given a transform that moves it,
-	/// created, or removed.
-	///
-	/// Keep bodies awake to measure what a step costs, or to compare a simulation step by step with another.
+	/// Enables or disables resting-body sleep (disabling wakes all bodies; sleeping bodies behave as static until disturbed, pushed, or approached).
 	pub fn set_sleeping(&mut self, sleeps: bool) {
 		self.sleeps = sleeps;
 		if !sleeps {
@@ -247,11 +199,7 @@ impl World {
 		}
 	}
 
-	/// Applies a world-space linear impulse to the simulated body identified by `handle`.
-	///
-	/// Returns `false` when `handle` is not registered with this world, such as before
-	/// creation is processed or after deletion. Use the lifecycle handle from the body's
-	/// creation message; [`Self::update`] registers pending creations.
+	/// Applies a world-space linear impulse to `handle` (waking it); returns `false` if not yet registered or deleted.
 	pub fn apply_impulse(&mut self, handle: Handle, impulse: Vector) -> bool {
 		debug_assert!(
 			impulse.x().is_finite() && impulse.y().is_finite() && impulse.z().is_finite(),
@@ -275,9 +223,7 @@ impl World {
 		self.sleep.wake(self.bodies.get_mut(), slot, 0, |_, _| ());
 	}
 
-	/// Wakes the bodies of the constraints that hold the body that was created with `handle`. Call it when that
-	/// body appears, or is one without mass that moves or goes away, which the bodies it is held to sleep through
-	/// otherwise.
+	/// Wakes bodies constrained to `handle` when it appears, moves, or is removed.
 	fn wake_held_to(&mut self, handle: Handle) {
 		for bodies in self.constraints.bodies().filter(|bodies| bodies.contains(&handle)) {
 			for index in bodies.iter().filter_map(|body| self.handles_to_bodies.get(body)) {
@@ -286,8 +232,7 @@ impl World {
 		}
 	}
 
-	/// Wakes the bodies that sleep near where a body was moved from or to, appeared, or went away since the last
-	/// step. They may lie on it, or be in its way.
+	/// Wakes sleeping bodies within [`WAKE_REACH`] of any disturbed AABB since last step.
 	fn wake_disturbed(&mut self) {
 		if self.sleep.asleep() != 0 && !self.disturbed.is_empty() {
 			let near = |bounds: AABB| {
@@ -309,40 +254,8 @@ impl World {
 		self.disturbed.clear();
 	}
 
-	/// Processes entity updates, advances physics as one execution of `alley`, and publishes resulting transforms.
-	///
-	/// The world's [`StepLanes`] decide from the number of bodies how many of `alley`'s lanes run the step; the
-	/// other lanes stay asleep. A step they give one lane runs on the calling thread, because waking a lane would
-	/// cost more than it saves. Before the lanes start, the calling thread moves every kinematic body that has a new
-	/// target or falls, sliding it along the static and kinematic bodies in its way, and publishes where each ends.
-	/// Every running lane then runs the same step:
-	///
-	/// 1. Every lane applies gravity to its share of the bodies, gives the solver what it needs of them, and works
-	///    out the bounds they sweep through.
-	/// 2. One lane gathers the bounds while the others wait, every lane repairs its part of their order, one lane
-	///    splits the order into the parts that every lane then merges, one lane lays out grid cells over the bounds,
-	///    and every lane lists its part of the bounds in those cells.
-	/// 3. Every lane finds the contacts in its share of the bounds, and one lane batches them. That lane also gets
-	///    the constraints ready. Where a body that moves comes near a sleeping one, that lane first wakes the
-	///    sleeping body's island, and every lane finds the contacts of the bodies that woke, in a second round. A
-	///    pair whose contacts take a search over its shapes gets the contacts it had in the last step instead, moved
-	///    with its bodies, for as long as they hardly move relative to each other.
-	/// 4. The lanes prepare the contacts and pass over them several times, sharing every batch that is large
-	///    enough, one batch to a stage. One lane takes the small ones. Before each pass, one lane solves the
-	///    constraints in turn, so that the contacts have the last word on where bodies may be. After the last pass
-	///    it keeps what the constraints start the next step from.
-	/// 5. Every lane keeps the impulses of its contacts for the next step, gives its share of the bodies their new
-	///    velocities, moves them, and publishes their transforms.
-	///
-	/// A step leaves out the bodies that sleep, and a step of a world in which no body with mass is awake does
-	/// nothing after moving the kinematic bodies. After a step, the bodies that have come to rest go to sleep. See [`Self::set_sleeping`].
-	///
-	/// Contacts are prepared and solved in the same order whatever the number of lanes, so the simulation does not
-	/// depend on it. The order transforms are published in does: each lane publishes the bodies of its share in slot
-	/// order, and the lanes' runs follow each other as they finish.
-	///
-	/// After the step, even one that does nothing, the world answers the [`RayQuery`] values created since the last
-	/// update, in the order they were created, against the bodies where the step left them.
+	/// Adopts entity updates, sweeps kinematics, runs one lane-count-deterministic physics step on `alley`, then answers ray queries and sensor overlaps.
+	/// Pipeline: gravity/bounds -> broadphase -> narrowphase (+ wake round) -> batched contact/constraint solver -> integrate/publish -> sleep settle.
 	pub fn update(
 		&mut self,
 		time: Time,
@@ -363,8 +276,7 @@ impl World {
 	fn step(&mut self, time: Time, transforms_tx: &(impl Channel<TransformationUpdate> + Sync), alley: &mut Alley) {
 		let step = time.delta();
 		let bodies = self.bodies.get_mut();
-		// Nothing moves in a world whose bodies all sleep or have no mass. The search ends at the first body that
-		// is awake, so it only takes long when it saves the step.
+		// Skip the entire step if no dynamic body is awake.
 		if !bodies.iter().any(|body| body.active_since() == 0) {
 			return;
 		}
@@ -390,8 +302,7 @@ impl World {
 				let _ = lane.each_ref(world, |world, lane| world.bounds.fill(lane));
 				lane.broadcast_mut(world, |world| world.bounds.share_cells());
 			}
-			// The second round finds the contacts of the bodies that the first one woke. Those did not begin the step
-			// moving, so they wake no others.
+			// Round 1 detects contacts for islands woken in round 0 (newly woken bodies don't wake further islands).
 			let mut round = 0;
 			let (shared_batches, rest) = loop {
 				let _ = lane.each_ref(world, |world, lane| world.detect_share_contacts(lane, lanes, step, round));
@@ -464,8 +375,7 @@ impl World {
 		}
 	}
 
-	/// Tests every [`BodyTypes::Sensor`] against non-sensor bodies at their current transforms and publishes
-	/// [`OverlapEvent`] transitions since the previous step.
+	/// Tests all [`BodyTypes::Sensor`] bodies against non-sensors and emits [`OverlapEvent`] enter/exit diffs.
 	fn detect_overlaps(&mut self) {
 		if self.sensors.is_empty() && self.active_overlaps.is_empty() {
 			return;
@@ -520,8 +430,7 @@ impl World {
 		std::mem::swap(&mut self.active_overlaps, &mut self.current_overlaps);
 	}
 
-	/// Ends a watch for bodies at rest: puts the bodies to sleep that stayed where they were through it, with the
-	/// islands they make, and begins the next watch.
+	/// Puts stationary bodies and their constrained islands to sleep and starts the next rest watch.
 	fn settle(&mut self) {
 		// The step that ends the watch listed the pairs that constraints hold.
 		let solver = &mut self.solver;
@@ -531,9 +440,7 @@ impl World {
 			});
 	}
 
-	/// Moves every kinematic body that has a target or falls, in the order they were created, by `seconds` of
-	/// gravity and toward its target, and publishes where each ends to `transforms_tx`. Notes where each was and
-	/// is, so that the step wakes the bodies sleeping near there.
+	/// Advances non-driven kinematic movers in creation order, publishes their transforms, and records disturbance bounds.
 	fn move_kinematic(&mut self, seconds: f32, transforms_tx: &impl Channel<TransformationUpdate>) {
 		for mover in 0..self.movers.len() {
 			let mover = &mut self.movers[mover];
@@ -619,8 +526,7 @@ impl World {
 			let Some(before) = before else {
 				continue;
 			};
-			// What lay on the body where it was has to fall, and what is in its way where it is now has to move. A
-			// body that was only just created was nowhere before.
+			// Disturb both old and new AABBs (skip old for newly created bodies) so resting neighbors wake.
 			let after = body.bounds();
 			let created = self.created.binary_search(&(index.index() as u32)).is_ok();
 			self.disturb(handle, (!created).then_some(before).into_iter().chain([after]));
@@ -639,9 +545,7 @@ impl World {
 		}
 	}
 
-	/// Notes that the body that was created with `handle` appeared in, moved between, or went away from `bounds`,
-	/// so that the next step begins by waking the bodies that sleep near them. Wakes the bodies that a constraint
-	/// holds to that body right away.
+	/// Records disturbed AABBs to wake nearby sleepers next step and immediately wakes constrained partners.
 	fn disturb(&mut self, handle: Handle, bounds: impl IntoIterator<Item = AABB>) {
 		if self.sleep.asleep() != 0 {
 			self.disturbed.extend(bounds);
@@ -649,8 +553,7 @@ impl World {
 		}
 	}
 
-	/// Starts the step for the bodies in one lane's share of the body slots: applies gravity, gives the solver what
-	/// the step's contacts need of each body, and keeps the bounds each sweeps through in that lane's storage.
+	/// Per-lane pre-step: applies gravity, snapshots solver body state, and collects swept bounds.
 	fn start_share(&self, lane: &ConcreteLane<'_>, dt: MediaTime) {
 		let mut share = self.shares.own(lane);
 		let mut taken = self.solver.take_bodies(lane);
@@ -659,8 +562,7 @@ impl World {
 		let sleepers = self.sleep.asleep() != 0;
 		for (slot, body) in self.bodies.own(lane).items() {
 			let Rest::Awake { strayed, .. } = body.rest else {
-				// A sleeping body stays as it is, and the solver keeps it as it was when it fell asleep. Its bounds,
-				// out to where a body that moves wakes it, are how bodies that are awake find it.
+				// Sleepers keep their fixed solver state; inflate bounds by `WAKE_REACH` so moving bodies detect them.
 				let (bounds, reach) = (body.bounds(), Vector::new(WAKE_REACH, WAKE_REACH, WAKE_REACH));
 				share
 					.bounds
@@ -668,8 +570,7 @@ impl World {
 				continue;
 			};
 			if sleepers {
-				// How fast the body moves before gravity pulls it, which a body at rest only meets with what it lies
-				// on, tells whether it wakes the sleeping bodies near it.
+				// Check pre-gravity speed so resting bodies don't falsely stir neighbors.
 				let moving = strayed || body.speed() > WAKE_SPEED;
 				if let Rest::Awake { stirs, .. } = &mut body.rest {
 					*stirs = moving;
@@ -683,11 +584,7 @@ impl World {
 		}
 	}
 
-	/// Gathers the bounds that [`Self::start_share`] kept, and leaves their order to be repaired as `parts` parts,
-	/// with [`SweepBounds::repair`]. From here until the contacts are batched, every lane reads every body.
-	///
-	/// Shares are consecutive ranges of the body slots, so taking them in lane order gives the bounds in slot order
-	/// whatever the number of lanes.
+	/// Stages per-lane bounds in deterministic slot order, joins bodies for shared reads, and collects constrained pairs.
 	fn stage_shares(&mut self, parts: usize) {
 		let bounds = self.shares.iter_mut().flat_map(|share| share.bounds.drain(..));
 		self.bounds.stage(bounds, parts);
@@ -702,12 +599,7 @@ impl World {
 		self.held.sort_unstable();
 	}
 
-	/// Finds the contacts that `round` of the step's search is for in the share of the swept bounds that one of
-	/// `lanes` lanes has, and keeps them in that lane's storage, with the sleeping bodies that the search wakes.
-	///
-	/// Bodies in a dense part of a pile, or with shapes that cost more to test, take longer than others. The shares
-	/// are sized by how long each took in the last step, so that no lane keeps the others waiting. The contacts come
-	/// out in the same order whatever the shares are.
+	/// Detects contacts and woken sleepers in this lane's dynamically balanced broadphase share for `round`.
 	fn detect_share_contacts(&self, lane: &ConcreteLane<'_>, lanes: usize, dt: MediaTime, round: u32) {
 		let mut share = self.shares.own(lane);
 		let share = &mut *share;
@@ -736,15 +628,9 @@ impl World {
 		}
 	}
 
-	/// Gathers the contacts that `round` of the step's search found in every share, and wakes the islands of the
-	/// sleeping bodies that the search found a body that moves near. Returns whether any woke, which have contacts
-	/// for the next round to find.
-	///
-	/// A body that wakes starts the step as the bodies that were awake did: gravity pulls it, the solver takes it as
-	/// it is then, and the contacts that were found with it change it.
+	/// Gathers per-lane contacts in lane order and wakes roused islands (applying gravity + retaking solver state); returns whether any woke.
 	fn gather_share_contacts(&mut self, lanes: usize, round: u32, dt: MediaTime) -> bool {
-		// Shares are consecutive ranges of the swept bounds, so taking them in lane order keeps the order one scan
-		// finds, round after round. Each share gets the storage its contacts had in an earlier step.
+		// Swap per-lane parts in lane order to preserve deterministic contact ordering and reuse allocations.
 		let first_part = round as usize * lanes;
 		for (lane, share) in self.shares.iter_mut().take(lanes).enumerate() {
 			std::mem::swap(self.contacts.part_mut(first_part + lane), &mut share.contacts);
@@ -770,9 +656,7 @@ impl World {
 		woke
 	}
 
-	/// Sorts the contacts that were gathered into the first `parts` parts into batches. Returns how many batches
-	/// lanes should share, and whether any contacts are left for one lane to prepare and solve. From here on, each
-	/// of `lanes` lanes has its own bodies again.
+	/// Seals contacts, builds solver batches, splits bodies back per lane, and returns `(shared_batch_count, has_rest)`.
 	fn batch_contacts(&mut self, lanes: usize, parts: usize) -> (u32, bool) {
 		self.contacts.clear_from(parts);
 		// A lane that did not run this step leaves nothing, which changes no share.
@@ -788,8 +672,7 @@ impl World {
 		(shared as u32, self.solver.has_rest(shared))
 	}
 
-	/// Prepares one lane's share of the groups of the stage's batch and keeps them in that lane's storage, after the
-	/// groups of the batches before it.
+	/// Prepares this lane's groups for `stage`'s batch, recording the batch boundary in `batch_ends`.
 	fn prepare_share(&self, stage: &Stage<'_, '_>, dt: MediaTime) {
 		let mut share = self.shares.own(stage.lane());
 		self.solver
@@ -823,11 +706,7 @@ impl World {
 		self.solver.solve(stage, &share.groups[start..share.batch_ends[batch]]);
 	}
 
-	/// Ends the step for one lane's share of the work that follows the passes over the contacts.
-	///
-	/// The lane keeps the impulses of the contacts it prepared for the next step to start from. It then gives the
-	/// bodies in its share of the body slots the velocities the passes left them with, moves the dynamic ones to
-	/// where they are after `dt`, and publishes their transforms to `transforms_tx`, in slot order.
+	/// Per-lane post-step: saves warm-start impulses, applies solved velocities, integrates dynamic bodies, and batch-publishes transforms.
 	fn finish_share(&self, lane: &ConcreteLane<'_>, dt: MediaTime, transforms_tx: &impl Channel<TransformationUpdate>) {
 		let mut share = self.shares.own(lane);
 		self.solver.keep_pushes(&share.groups);
@@ -862,8 +741,7 @@ impl World {
 	}
 
 	fn create_body(&mut self, handle: Handle, body: Body) {
-		// Creation messages are upserts so one entity handle always owns at most one simulated body. A driven
-		// body's handle stays driven for the body that replaces it.
+		// Upsert semantics: replace any existing body while preserving its driven flag.
 		self.remove_body(handle);
 
 		let Body {
@@ -909,8 +787,7 @@ impl World {
 		self.solver.forget(index.index());
 		self.handles_to_bodies.insert(handle, index);
 		self.created.push(index.index() as u32);
-		// A constraint that waited for the body acts from now on. The transform that places the body wakes what
-		// sleeps where it is.
+		// Wake constrained partners; the incoming transform will wake nearby sleepers.
 		if self.sleep.asleep() != 0 {
 			self.wake_held_to(handle);
 		}
@@ -933,9 +810,7 @@ impl World {
 		}
 	}
 
-	/// Removes and returns the physics body for `handle`.
-	///
-	/// The bodies that slept with it wake, and so do those that sleep near it, which may lie on it.
+	/// Removes and returns the body for `handle`, waking its sleep island and nearby sleepers.
 	pub fn remove_body(&mut self, handle: Handle) -> Option<PhysicsBody> {
 		let index = *self.handles_to_bodies.get(&handle)?;
 		if let Some(body) = self.bodies.get_mut().get(index)
@@ -957,18 +832,7 @@ impl World {
 	}
 }
 
-/// Adds to `found` the contacts that `round` of a step's search is for, between each body in `range` of the swept
-/// `bounds` and the bodies after it. Adds to `roused` the slot of every sleeping body whose bounds reach a body that
-/// stirs, as [`Rest::Awake`] tells, which may be there more than once.
-///
-/// A contact changes nothing unless one of its bodies is awake and has mass. The first round, zero, tests the pairs
-/// with such a body. Each later round tests the pairs that only have one since the round before it woke bodies, so
-/// every pair is tested once.
-///
-/// Ranges that cover every scan position find each contact once, in the same order whatever the ranges are.
-///
-/// A pair whose contacts take a search over its shapes gets the contacts that `recycled` keeps for it instead, when
-/// they are close enough. `share` keeps the manifold of every such pair for the next step.
+/// Scans `range` of `bounds` for pairs active in `round`, recycling manifolds when valid and recording nearby sleepers stirred by moving bodies.
 fn detect_contacts(
 	bounds: &SweepBounds,
 	bodies: &StableVec<PhysicsBody>,
@@ -986,8 +850,7 @@ fn detect_contacts(
 		..
 	} = share;
 	bounds.overlaps(range, |[first, second]| {
-		// The body in the lower slot comes first, so that a pair's contacts are the same from step to step whichever
-		// way the scan finds it.
+		// Canonicalize slot order so contacts are identical regardless of broadphase scan order.
 		let [first, second] = if first < second { [first, second] } else { [second, first] };
 		let (Some(a), Some(b)) = (bodies.get_slot(first), bodies.get_slot(second)) else {
 			return;
@@ -1013,8 +876,7 @@ fn detect_contacts(
 			}
 		};
 		found.find(find, mobilities);
-		// A body that moves may be about to push into a sleeping body, or to leave it without what it lies on, so it
-		// wakes it whether they touch yet or not.
+		// Stirring bodies wake nearby sleepers even before touching (e.g. moving out from under them).
 		for (sleeper, slot, other) in [(a, first, b), (b, second, a)] {
 			if sleeper.is_asleep() && matches!(other.rest, Rest::Awake { stirs: true, .. }) {
 				roused.push(slot as u32);
@@ -1023,12 +885,7 @@ fn detect_contacts(
 	});
 }
 
-/// Returns where the ray of `query` first meets one of `bodies` within its length, sleeping ones included, skipping
-/// sensors and the body the query ignores.
-///
-/// Every body is tested in turn. Each hit shortens how far the ray reaches, so the bodies whose bounds it no longer
-/// reaches are passed over without casting against their shapes. A query with a radius sweeps a ball, which meets a
-/// body where a point meets the body grown by that radius, so both the bounds and the shape grow by it.
+/// Nearest hit for `query` across all non-sensor bodies (including sleepers), tightening `reach` and inflating bounds by `radius`.
 fn first_hit(bodies: &StableVec<PhysicsBody>, query: &RayQuery) -> Option<RayHit> {
 	let ray = query.ray();
 	let radius = query.radius();
@@ -1065,17 +922,12 @@ struct Recycled<'a> {
 	manifolds: &'a [ManifoldPart],
 	/// The lane that searches.
 	lane: usize,
-	/// The slots of the pairs that a constraint holds, the lower first, in order. Their contacts are found again in
-	/// every step.
+	/// Sorted constrained slot pairs (excluded from manifold recycling).
 	held: &'a [[usize; 2]],
 }
 
 impl Recycled<'_> {
-	/// Adds the contacts between `a`, in slot `i`, and `b`, in slot `j`, whose contacts take a search, to
-	/// `contacts`: the ones of the last step's manifold of the pair, moved with the bodies, when they are close
-	/// enough, and otherwise the ones a search finds. Keeps the pair's manifold in `kept` for the next step.
-	// Made part of the search for contacts, where most pairs do not take this way, this made that search's steps
-	// of every pile slower.
+	/// Reuses last step's manifold if still valid, else runs `intersect` and caches static (`toi == 0`) manifolds; outlined to keep fast-path detection compact.
 	#[inline(never)]
 	fn contacts(
 		&self,
@@ -1091,9 +943,7 @@ impl Recycled<'_> {
 		}
 		let before = contacts.len();
 		intersect((a, i), (b, j), dt, contacts, scratch);
-		// Bodies that only meet later in the step have contacts that change with how fast they move, so only
-		// contacts where the bodies are now are kept. Bodies that move far enough in a step not to touch again where
-		// they are move too far for them to be recycled.
+		// Only cache static (`toi == 0`) manifolds; speculative TOI contacts depend on velocity.
 		if contacts.get(before).is_some_and(|contact| contact.toi == 0.0) {
 			kept.keep([i, j], Manifold::of(a, b, &contacts[before..]));
 		}
@@ -1108,9 +958,7 @@ impl Recycled<'_> {
 	}
 }
 
-/// The `Share` struct holds what one lane produces from its share of a stage until one lane collects it.
-///
-/// The storage is kept between steps so lanes do not allocate.
+/// Per-lane reusable scratch storage for each stage of a step (zero per-step allocations).
 #[derive(Default)]
 struct Share {
 	/// The contacts found in a share of the swept bounds.
@@ -1119,8 +967,7 @@ struct Share {
 	roused: Vec<u32>,
 	/// Working storage for finding those contacts.
 	scratch: ContactScratch,
-	/// The manifolds of the pairs whose contacts the lane found with a search or recycled in this step, for the next
-	/// step to recycle.
+	/// Contact manifolds kept by this lane for next step's recycling.
 	manifolds: ManifoldPart,
 	/// How many scan positions of the swept bounds that share had, and how long it took, in nanoseconds.
 	detection: (usize, u64),

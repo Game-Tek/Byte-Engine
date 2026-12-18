@@ -194,7 +194,7 @@ impl Properties<'_, Container> {
 	/// Sets the width the container is painted and clips its descendants at, resolved against its logical width.
 	///
 	/// The logical [`width`](Self::width) still places the container, sizes its children, and takes pointer hits, so
-	/// animate this one, such as with [`crate::ui::EvaluationContext::animate`], to resize what is seen without reflowing. Pass
+	/// animate this one, such as with [`crate::ui::EvaluationContext::animation`], to resize what is seen without reflowing. Pass
 	/// [`Sizing::full`] to match the logical width again.
 	pub fn display_width(self, width: Sizing) -> Self {
 		self.target.display_width = width;
@@ -247,7 +247,7 @@ impl Properties<'_, Container> {
 	/// Selects whether a directional focus move can focus this container, such as a menu tile a gamepad's D-pad moves
 	/// between. Containers start with it off. Children keep their own policy. Next, have the host call
 	/// [`crate::ui::Engine::move_focus`] for each direction pressed, and await
-	/// [`crate::ui::Context::focus_change`] to draw the focused state. See
+	/// [`crate::ui::EvaluationContext::focus_change`] to draw the focused state. See
 	/// [Directional moves](/docs/reference/gui/focus#directional-moves).
 	pub fn focusable(self, enabled: bool) -> Self {
 		self.target.focusable = enabled;
@@ -370,7 +370,7 @@ impl Properties<'_, Container> {
 	/// Lets the player and components scroll the flow children along `scroll`'s axes, such as a list longer than its
 	/// panel: the wheel, a drag, and a fling move them, with momentum and an elastic edge. `None` keeps them in place
 	/// and forgets the position. A scroll makes the container hit testable. Next, follow the position with
-	/// [`Context::scroll_change`](crate::ui::Context::scroll_change). See
+	/// [`Context::scroll_change`](crate::ui::EvaluationContext::scroll_change). See
 	/// [Scrolling](/docs/reference/gui/layout#scrolling).
 	pub fn scroll(self, scroll: impl Into<Option<crate::ui::Scroll>>) -> Self {
 		self.target.scroll = scroll.into();

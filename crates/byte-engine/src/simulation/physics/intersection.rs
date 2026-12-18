@@ -18,38 +18,20 @@ use crate::core::execution::alley::{Alley, AlleyId, ConcreteLane, Lane as _, Lan
 /// The number of bounds one sweep step tests at once.
 const WIDTH: usize = 4;
 
-/// The edge of a grid cell along an axis, in extents of a typical box along that axis.
-///
-/// Smaller cells leave each box fewer neighbors to scan, and larger ones leave fewer boxes straddling several
-/// cells. On an Apple M4, piles of 1,000 to 16,000 one-meter bodies stepped fastest at about this size.
+/// Grid cell edge size in multiples of typical box extent (balances per-cell neighbors vs. multi-cell straddling).
 const CELL_EXTENTS: f32 = 4.0;
 
-/// The cells a box may reach across along one axis before it is scanned on its own instead of through the grid.
-///
-/// A box as wide as a floor would otherwise be listed in every cell it covers.
+/// Max cell-widths a box may span on either grid axis before bypassing the grid into `wide` (avoids listing floors in every cell).
 const WIDE_BOX_CELLS: f32 = 2.0;
 
 /// The most cells the grid has along one axis.
 const MAX_AXIS_CELLS: u32 = 1024;
 
-/// The number of boxes from which they are split into cells.
-///
-/// Listing the boxes in cells takes time that only a long scan gives back. On an Apple M4, cells made steps of
-/// 2,000 one-meter bodies about 4% slower, left 4,000 about even, and made 8,000 12% to 26% faster and 16,000 25%
-/// to 33% faster, depending on how far the pile had spread.
+/// Box count threshold for switching from pure 1D sweep to 2D grid + sweep (below this, grid setup costs more than it saves).
 const GRID_BOXES: usize = 4096;
 
-/// The `SweepBounds` struct keeps a step's world bounds sorted along one axis and split into the cells of a grid
-/// over the other two, so the pairs that overlap are found by scanning each box's neighbors in its cells instead of
-/// testing every pair.
-///
-/// Call [`Self::rebuild`] with the step's bounds, then [`Self::overlaps`] to read the overlapping pairs. To spread
-/// the scan over lanes, give each lane its own range of `0..`[`Self::count`].
-///
-/// To make the rebuild a part of a dispatch of your own, call [`Self::lend`] before the dispatch. Then call
-/// [`Self::stage`], have every lane [`Self::repair`], call [`Self::share_order`], have every lane [`Self::merge`],
-/// and call [`Self::lay_out`]. If that splits the boxes into cells, have every lane [`Self::fill`] and call
-/// [`Self::share_cells`].
+/// Broadphase sweep-and-prune over the least-crowded axis with a 2D spatial grid on the other two axes.
+/// Rebuild via [`Self::rebuild`] (or phased `lend` -> `stage` -> `repair` -> `share_order` -> `merge` -> `lay_out`, optionally `fill` -> `share_cells`), then query [`Self::overlaps`].
 #[derive(Default)]
 pub struct SweepBounds {
 	/// Every box, sorted along the sweep axis. Lanes write it side by side, each the boxes of its part.
@@ -58,38 +40,31 @@ pub struct SweepBounds {
 	wide: Vec<u32>,
 	/// The grid over the two axes that are not swept.
 	grid: Grid,
-	/// The boxes of the grid's cells, split into parts that each hold a run of neighboring cells, so that lanes can
-	/// each fill one.
+	/// Per-lane cell partitions holding disjoint runs of neighboring grid cells.
 	parts: LaneOwned<CellPart>,
-	/// One past the last cell of each part that the last [`Self::stage`] laid out. A part starts where the one
-	/// before it ends, and no part is laid out while the boxes are not split into cells.
+	/// Exclusive end cell index for each laid-out part (empty when not using grid cells).
 	part_ends: Vec<usize>,
 	/// The boxes as they were received, kept between rebuilds so staging them does not allocate.
 	staged: Vec<StagedBounds>,
-	/// The order the last rebuild sorted `staged` into, as runs that follow each other. Boxes move little between
-	/// steps, so the next rebuild usually only has to repair it, and lanes can each repair one run.
+	/// Retained sorted key runs from the last rebuild so lanes can incrementally repair temporal coherence.
 	runs: LaneOwned<OrderRun>,
 	/// What each lane merged of the repaired runs, until [`Self::lay_out`] takes it.
 	merged: LaneOwned<MergedRun>,
 	/// How many of `runs` hold the order of the last rebuild. None before the first one.
 	ordered_runs: usize,
-	/// How many of `runs` the last [`Self::stage`] left to be repaired and merged. None once [`Self::lay_out`] has
-	/// taken them.
+	/// Active staged run count between [`Self::stage`] and [`Self::lay_out`].
 	staged_runs: usize,
 	/// Working storage for sorting boxes that have no order to repair.
 	unordered: Vec<SweepKey>,
-	/// Where the repaired runs start, in order, which is where the parts that lanes merge start too. Working storage
-	/// of [`Self::share_order`].
+	/// Sorted run-start splitters used by [`Self::share_order`] to partition merges across lanes.
 	splitters: Vec<SweepKey>,
 	/// The keys each part takes of each run, for every part in turn, as [`Self::share_order`] worked them out.
 	takes: Vec<Range<usize>>,
-	/// Where each part's boxes start among the sorted boxes, followed by the number of boxes. Working storage of
-	/// [`Self::share_order`].
+	/// Exclusive start offsets per merge part in `sorted`, terminated by total box count.
 	starts: Vec<usize>,
 	/// The number of boxes.
 	boxes: usize,
-	/// How long a grid cell is along each of the two axes that are not swept, for the boxes of the last
-	/// [`Self::stage`].
+	/// Cell edge lengths along the two non-sweep axes from the last [`Self::stage`].
 	edges: [f32; 2],
 	/// The axis the last rebuild sorted along.
 	axis: usize,
@@ -116,11 +91,7 @@ impl Boxes<'_> {
 	}
 }
 
-/// The `SortedBounds` struct holds every box in sweep order, as arrays that lanes write side by side: each lane
-/// merges one part of the order and writes the boxes of that part.
-///
-/// Size it with [`Self::resize`]. Give each lane its boxes with [`Self::split_at`], which the lane reaches with
-/// [`Self::own`]. Call [`Self::join`] before reading the boxes with [`Self::boxes`] and [`Self::is_wide`].
+/// SoA sorted AABB storage written in parallel per lane (`resize` -> `split_at` -> `own` -> `join`).
 #[derive(Default)]
 struct SortedBounds {
 	ids: LaneRanges<LaneCells<u32>>,
@@ -152,14 +123,12 @@ impl SortedBounds {
 		self.corners_mut().for_each(|corner| corner.lend(alley));
 	}
 
-	/// Makes room for `count` boxes. The entries that were there keep what they held, so every box has to be written
-	/// again.
+	/// Resizes for `count` boxes plus `WIDTH` NaN padding entries; caller must overwrite all `count` slots.
 	fn resize(&mut self, count: usize) {
 		self.ids.get_mut().resize(count, 0);
 		self.is_wide.get_mut().resize(count, false);
 		for corner in self.corners_mut() {
-			// The padding lets a scan read whole groups past the last box. A comparison with NaN is never true, so
-			// it overlaps nothing, not even an unbounded box.
+			// NaN padding lets SIMD scans read full `WIDTH` lanes past the end without false overlaps.
 			let corner = corner.get_mut();
 			corner.resize(count + WIDTH, f32::NAN);
 			corner[count..].fill(f32::NAN);
@@ -205,8 +174,7 @@ impl SortedBounds {
 	}
 }
 
-/// The `BoundsArrays` struct holds boxes as one array per corner coordinate, so a scan reads the same coordinate
-/// of several boxes at once.
+/// SoA box arrays enabling SIMD comparison of one coordinate across `WIDTH` boxes at once.
 #[derive(Default)]
 struct BoundsArrays {
 	/// The identifier each box was staged with.
@@ -223,8 +191,7 @@ impl BoundsArrays {
 		self.ids.len()
 	}
 
-	/// Makes room for `count` entries. The ones that were there keep what they held, so every entry has to be
-	/// written again, with [`Self::set`] or [`Self::set_empty`].
+	/// Resizes for `count` entries; caller must overwrite every entry via [`Self::set`] or [`Self::set_empty`].
 	fn resize(&mut self, count: usize) {
 		self.ids.resize(count, 0);
 		for corner in self.min.iter_mut().chain(&mut self.max) {
@@ -267,8 +234,7 @@ struct OrderRun {
 	repaired: bool,
 }
 
-/// The `MergedRun` struct holds what one lane found while it merged its part of the repaired runs, until one lane
-/// collects it.
+/// Per-lane merge output collected by [`SweepBounds::lay_out`].
 #[derive(Default)]
 struct MergedRun {
 	/// The keys of the part, in order. They become the run its lane repairs in the next rebuild.
@@ -284,16 +250,14 @@ struct MergedRun {
 	merged: bool,
 }
 
-/// The `CellPart` struct holds the boxes of a run of neighboring grid cells, so that the cells of a grid can be
-/// filled as several parts at the same time.
+/// Contiguous run of grid cells filled independently by one lane.
 #[derive(Default)]
 struct CellPart {
 	/// The cells the part holds.
 	cells: Range<usize>,
 	/// Where each cell's boxes start in `boxes`, followed by where the last cell's end.
 	starts: Vec<u32>,
-	/// The boxes of every cell, cell after cell, in sweep order within a cell. A box is listed in every cell it
-	/// reaches into, and the boxes of a cell are followed by `WIDTH` entries that overlap nothing.
+	/// Cell-grouped boxes in sweep order, each non-empty cell followed by `WIDTH` NaN sentinel entries.
 	boxes: BoundsArrays,
 	/// The number of boxes placed in each cell so far, kept between rebuilds so filling the cells does not allocate.
 	fills: Vec<u32>,
@@ -317,14 +281,9 @@ impl CellPart {
 		}
 	}
 
-	/// Replaces the part's boxes with the ones that `members`, indices into `sorted` in sweep order, have in `cells`
-	/// of `grid`.
-	///
-	/// It counts the boxes of each cell, gives each cell its stretch of entries, then writes the boxes in sweep
-	/// order, which leaves every cell sorted like the whole.
+	/// Two-pass counting sort of `members` into `cells`, preserving sweep order and NaN-padding each non-empty cell.
 	fn list(&mut self, sorted: Boxes<'_>, grid: Grid, cells: Range<usize>, members: impl Iterator<Item = usize> + Clone) {
-		/// Calls `entry` with each of `cells` that a member reaches into, counted from the first of them, and the
-		/// member's sorted index.
+		/// Invokes `entry(local_cell, sorted_index)` for each cell in `cells` overlapped by `members`.
 		fn for_each_entry(
 			sorted: Boxes<'_>,
 			grid: Grid,
@@ -396,8 +355,7 @@ impl Default for Grid {
 }
 
 impl Grid {
-	/// Returns the cell that holds `position` along one of the grid's axes. Positions outside the grid belong to
-	/// its first or last cell.
+	/// Clamped grid coordinate for `position` along `axis` (outside positions map to edge cells).
 	fn coordinate(&self, axis: usize, position: f32) -> u32 {
 		// The conversion turns a negative or NaN offset into the first cell and saturates large ones.
 		(((position - self.origin[axis]) * self.cells_per_unit[axis]) as u32).min(self.cells[axis] - 1)
@@ -438,17 +396,14 @@ struct SweepKey {
 }
 
 impl SweepKey {
-	/// Orders keys by where their boxes start. Identifiers break ties, so equal boxes come out in the same order
-	/// whatever order they were staged in and whatever order an earlier rebuild left.
+	/// Orders by sweep `start`, breaking ties by `id` for deterministic order across rebuilds and lane counts.
 	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
 		self.start.total_cmp(&other.start).then_with(|| self.id.cmp(&other.id))
 	}
 }
 
 impl SweepBounds {
-	/// Returns the number of scan positions [`Self::overlaps`] takes ranges of.
-	///
-	/// A box that reaches into several cells has a position in each, so this is not the number of boxes.
+	/// Total scan positions for [`Self::overlaps`] (may exceed box count when multi-cell boxes appear in several cells).
 	pub fn count(&self) -> usize {
 		if self.in_cells() {
 			self.wide.len() + self.laid_out_parts().map(|part| part.boxes.len()).sum::<usize>()
@@ -472,13 +427,7 @@ impl SweepBounds {
 		self.boxes() >= GRID_BOXES
 	}
 
-	/// Replaces the stored boxes with `bounds`, each identified by the distinct `usize` it comes with, as one
-	/// dispatch on every lane of `alley`.
-	///
-	/// The boxes are sorted along the axis on which the fewest of them share a stretch and split into cells along
-	/// the other two, which keeps each box's scan in [`Self::overlaps`] short. When `bounds` yields the boxes of
-	/// the last rebuild again, in the same order, the sort starts from the order they had then, which is quick
-	/// when they have moved little. The pairs come out in the same sequence whatever the number of lanes.
+	/// Rebuilds the sweep-and-grid structure across `alley`, reusing prior order for temporal coherence and deterministic pair output.
 	pub fn rebuild(&mut self, bounds: impl Iterator<Item = (usize, AABB)>, alley: &mut Alley) {
 		let parts = alley.parallelism();
 		self.lend(alley.id());
@@ -497,8 +446,7 @@ impl SweepBounds {
 		}
 	}
 
-	/// Lets the lanes of `alley` do their parts of the rebuilds that follow. Call it before a dispatch on that alley
-	/// that calls [`Self::stage`].
+	/// Binds internal per-lane buffers to `alley` before a phased rebuild dispatch.
 	pub fn lend(&mut self, alley: AlleyId) {
 		self.sorted.lend(alley);
 		self.runs.lend(alley);
@@ -506,12 +454,7 @@ impl SweepBounds {
 		self.parts.lend(alley);
 	}
 
-	/// Replaces the stored boxes like [`Self::rebuild`], but leaves their order to be repaired and merged, and then
-	/// the grid's cells to be filled, as `parts` parts each, by a dispatch on `parts` lanes of the alley that
-	/// [`Self::lend`] was called with.
-	///
-	/// Have every lane call [`Self::repair`] next, then call [`Self::share_order`]. The pairs come out in the same
-	/// sequence whatever the number of parts.
+	/// Stages `bounds` for a `parts`-lane phased rebuild (choosing sweep axis and cell sizes); follow with [`Self::repair`] then [`Self::share_order`].
 	pub fn stage(&mut self, bounds: impl Iterator<Item = (usize, AABB)>, parts: usize) {
 		debug_assert!(
 			parts != 0,
@@ -554,8 +497,7 @@ impl SweepBounds {
 		self.merged.grow(parts);
 		// Each lane repairs its own run, whatever the last rebuild left the runs as.
 		self.runs.split();
-		// Boxes that keep moving one way along the axis gather in the runs at that end, which would leave most of the
-		// work to few lanes.
+		// Rebalance if drifting boxes piled up in one run (over 2x average) and starved other lanes.
 		let longest = self.runs.iter_mut().take(parts).map(|run| run.keys.len()).max();
 		let uneven = longest.is_some_and(|longest| longest > 2 * count.div_ceil(parts));
 		if !repairable || uneven {
@@ -590,9 +532,7 @@ impl SweepBounds {
 
 		// Lanes write the sorted boxes, each a range of them, so the room for all of them is made here.
 		self.sorted.resize(count);
-		// Cells are a few typical boxes wide, so a box shares its cells with few others. A cell edge that is not a
-		// positive length, as when the boxes are flat along an axis, means one cell along that axis that no box is
-		// too wide for.
+		// Size grid cells to `CELL_EXTENTS` times median box extent (use infinity for degenerate flat axes).
 		self.edges = [axes[1], axes[2]].map(|axis| {
 			let extent = |index: usize| self.staged[index].max[axis] - self.staged[index].min[axis];
 			let edge = CELL_EXTENTS * typical(count, extent);
@@ -600,11 +540,7 @@ impl SweepBounds {
 		});
 	}
 
-	/// Brings this lane's run of the last order up to date with the boxes that [`Self::stage`] received, and sorts
-	/// it. Call [`Self::share_order`] once every lane has.
-	///
-	/// This only reads what [`Self::stage`] left and writes the lane's own run, so every lane can repair its run at
-	/// the same time. A lane whose run was not staged does nothing.
+	/// Per-lane stage: updates and repairs this lane's sorted key run; follow with [`Self::share_order`].
 	pub fn repair(&self, lane: &ConcreteLane<'_>) {
 		if lane.idx() >= self.staged_runs {
 			return;
@@ -619,12 +555,7 @@ impl SweepBounds {
 		run.repaired = true;
 	}
 
-	/// Splits the order that [`Self::repair`] left as runs into the parts lanes merge, and lets every lane read every
-	/// run. Call it once every lane repaired its run, and then have every lane call [`Self::merge`].
-	///
-	/// A box that moved past the end of its run belongs in another one. Each part takes the boxes from where one
-	/// run starts to where the next one does, out of every run, so that the parts follow each other in order and
-	/// every lane can merge one at the same time.
+	/// Serial stage: partitions repaired runs by splitter keys into disjoint ordered merge ranges for [`Self::merge`].
 	pub fn share_order(&mut self) {
 		let runs = self.staged_runs;
 		self.splitters.clear();
@@ -668,11 +599,7 @@ impl SweepBounds {
 		self.runs.join();
 	}
 
-	/// Merges this lane's part of the runs that [`Self::share_order`] split into the sorted boxes. Call
-	/// [`Self::lay_out`] once every lane has.
-	///
-	/// This only reads the runs and writes the lane's own part of the sorted boxes, so every lane can merge its part
-	/// at the same time. The parts are the runs of the next rebuild. A lane whose run was not staged does nothing.
+	/// Per-lane stage: merges this lane's key slices into `sorted` and tracks wide boxes/grid bounds; follow with [`Self::lay_out`].
 	pub fn merge(&self, lane: &ConcreteLane<'_>) {
 		let (part, runs) = (lane.idx(), self.staged_runs);
 		if part >= runs {
@@ -693,8 +620,7 @@ impl SweepBounds {
 			sorted.max.each_mut().map(|corner| &mut corner[..]),
 		);
 
-		// Most of the part's boxes come from one run, and the others are few, so they are sorted among themselves
-		// and the two are merged.
+		// Fast path: merge the dominant run with the small sorted set of strays from other runs.
 		let longest = (0..taken.len()).max_by_key(|run| taken[*run].len()).unwrap_or(0);
 		merged.keys.clear();
 		merged.keys.reserve(count);
@@ -752,11 +678,7 @@ impl SweepBounds {
 		merged.merged = true;
 	}
 
-	/// Takes what every lane's [`Self::merge`] left, lets every lane read the sorted boxes, and lays the grid's
-	/// cells out as `parts` parts.
-	///
-	/// Returns whether the boxes are split into cells. If they are, have every lane call [`Self::fill`], and then
-	/// call [`Self::share_cells`], before reading [`Self::count`] or [`Self::overlaps`].
+	/// Serial stage: joins `sorted`, collects wide boxes, and lays out grid cell partitions; returns whether [`Self::fill`]/[`Self::share_cells`] are needed.
 	pub fn lay_out(&mut self, parts: usize) -> bool {
 		let runs = std::mem::take(&mut self.staged_runs);
 		self.sorted.join();
@@ -783,11 +705,7 @@ impl SweepBounds {
 		self.in_cells()
 	}
 
-	/// Lists in this lane's part the boxes of the cells that [`Self::lay_out`] gave it. Call [`Self::share_cells`]
-	/// once every lane has.
-	///
-	/// This only reads what [`Self::lay_out`] left and writes the lane's own part, so every lane can fill its part
-	/// at the same time. A lane whose part was not laid out does nothing.
+	/// Per-lane stage: populates this lane's grid cell partition; follow with [`Self::share_cells`].
 	pub fn fill(&self, lane: &ConcreteLane<'_>) {
 		let part = lane.idx();
 		let Some(end) = self.part_ends.get(part).copied() else {
@@ -797,14 +715,12 @@ impl SweepBounds {
 		self.parts.own(lane).fill(self, start..end);
 	}
 
-	/// Lets every lane read the cells that the lanes filled, which [`Self::count`] and [`Self::overlaps`] do. Call
-	/// it once every lane has called [`Self::fill`].
+	/// Serial stage: joins filled cell partitions for shared reading by [`Self::count`] and [`Self::overlaps`].
 	pub fn share_cells(&mut self) {
 		self.parts.join();
 	}
 
-	/// Lays a grid over the two axes that are not swept, from `low` to `high`, which hold every box that is not too
-	/// wide for it. Splits its cells into `parts` runs that hold about as many of the sorted boxes each.
+	/// Configures the 2D grid over `low..high` (capped at `count` total cells) and partitions cells into `parts` balanced runs.
 	fn lay_out_cells(&mut self, low: [f32; 2], high: [f32; 2], parts: usize) {
 		let (count, edges) = (self.boxes, self.edges);
 		let mut cells = [0, 1].map(|axis| {
@@ -815,8 +731,7 @@ impl SweepBounds {
 				1
 			}
 		});
-		// Boxes spread thinly over a large area would leave most cells empty, so there are never more cells than
-		// boxes.
+		// Cap total cells at box count so sparse scenes don't waste work on empty cells.
 		let most = count.max(1) as f32;
 		let total = (cells[0] * cells[1]) as f32;
 		if total > most {
@@ -845,14 +760,11 @@ impl SweepBounds {
 		self.part_ends.push(self.grid.count());
 	}
 
-	/// Chooses where each part but the last ends, so that the `parts` parts hold about as many of the `count`
-	/// sorted boxes each, wherever the boxes crowd.
+	/// Partitions grid cells into `parts` balanced runs using a 1024-box quantile sample.
 	fn split_cells(&mut self, count: usize, parts: usize) {
-		/// Enough boxes to place the ends within a few percent of an even split, and few enough to sort on every
-		/// rebuild.
+		/// Sample size balancing split accuracy against per-rebuild sort cost.
 		const SAMPLES: usize = 1024;
-		// Each part ends at the cell where the next share of the boxes starts, judged from the cells that an evenly
-		// spaced sample of the boxes start in.
+		// Sample box start cells to pick quantile cell boundaries per part.
 		let samples = count.min(SAMPLES);
 		let mut sample = [0u32; SAMPLES];
 		let (grid, sorted) = (self.grid, self.sorted.boxes());
@@ -866,19 +778,14 @@ impl SweepBounds {
 			.extend((1..parts).map(|part| sample[part * samples / parts] as usize));
 	}
 
-	/// Replaces `members` with the indices of the boxes in `sorted` that the grid holds and that may reach into
-	/// `cells`, in sweep order. `is_wide` tells which boxes the grid does not hold.
-	///
-	/// Every box that reaches into one of `cells` is a member. A box that reaches around them, into cells before
-	/// and after, is one too.
+	/// Collects sorted indices of non-wide boxes whose cell range intersects `cells` (SIMD-filtered in sweep order).
 	fn cell_members(&self, sorted: Boxes<'_>, is_wide: &[bool], cells: &Range<usize>, members: &mut Vec<u32>) {
 		members.clear();
 		if cells.is_empty() {
 			return;
 		}
 		let (grid, count) = (self.grid, self.boxes());
-		// The same arithmetic as `Grid::coordinate` and `Grid::cell`, four boxes at a time, so that a box has the
-		// cells here that it is listed in.
+		// Mirror `Grid::coordinate`/`Grid::cell` in 4-wide SIMD so membership matches insertion exactly.
 		let coordinate = |axis: usize, positions: &[f32]| {
 			let offset = f32x4::from_slice(positions) - f32x4::splat(grid.origin[axis]);
 			(offset * f32x4::splat(grid.cells_per_unit[axis]))
@@ -890,8 +797,7 @@ impl SweepBounds {
 		};
 		let (start, end) = (u32x4::splat(cells.start as u32), u32x4::splat(cells.end as u32));
 		for group in (0..count).step_by(WIDTH) {
-			// The sorted boxes end in entries that are not boxes, so the last group can be read whole. A box's
-			// cells lie between the cell of its smallest corner and the cell of its largest.
+			// NaN tail padding allows full `WIDTH` loads; a box overlaps `cells` if `[min_cell, max_cell]` intersects `[start, end)`.
 			let group_range = group..group + WIDTH;
 			let reaches = cell(&sorted.max, group_range.clone()).simd_ge(start) & cell(&sorted.min, group_range).simd_lt(end);
 			let mut lanes = reaches.to_bitmask();
@@ -905,10 +811,7 @@ impl SweepBounds {
 		}
 	}
 
-	/// Calls `found` with every pair of overlapping boxes whose first box has its scan position in `range`.
-	///
-	/// Boxes that only touch count as overlapping. Ranges that together cover `0..`[`Self::count`] report every pair
-	/// exactly once, and reading them in ascending order gives the same sequence as one scan of the whole range.
+	/// Reports overlapping/touching box pairs starting in `range`; partitioning `0..Self::count` reports each pair once in deterministic order.
 	pub fn overlaps(&self, range: Range<usize>, mut found: impl FnMut([usize; 2])) {
 		let sorted = self.sorted.boxes();
 		if !self.in_cells() {
@@ -950,10 +853,8 @@ impl SweepBounds {
 		}
 	}
 
-	/// Calls `found` with the pairs each box in `range` of `boxes` forms with the boxes after it, up to `boxes_end`.
-	///
-	/// `boxes` are sorted along the sweep axis. When they are the entries of a grid cell, `cell` names it.
-	// Inlined so the scan without cells is compiled without the checks that only cells need.
+	/// SIMD sweep scan over `range` within `boxes[..boxes_end]` (deduplicating multi-cell pairs when `cell` is `Some`).
+	// Forced inline so the cell-less path compiles without deduplication checks.
 	#[inline(always)]
 	fn scan_cell(
 		&self,
@@ -982,8 +883,7 @@ impl SweepBounds {
 				while lanes != 0 {
 					let second = next + lanes.trailing_zeros() as usize;
 					lanes &= lanes - 1;
-					// Two boxes that both reach into several cells meet in each cell they share. Only the cell
-					// that holds the lowest corner of their overlap reports them.
+					// Deduplicate multi-cell pairs by reporting only in the cell containing their overlap's min corner.
 					let reports = cell.is_none_or(|cell| {
 						let corner = [
 							min_second[first].max(min_second[second]),
@@ -997,8 +897,7 @@ impl SweepBounds {
 						found([boxes.ids[first] as usize, boxes.ids[second] as usize]);
 					}
 				}
-				// Boxes are sorted by where they start on the sweep axis, so the first one that starts past this
-				// box's end is followed only by boxes that do too.
+				// Sweep-sorted order guarantees no subsequent box can overlap once `min_sweep > reach`.
 				if !within_reach.all() {
 					break;
 				}
@@ -1007,9 +906,7 @@ impl SweepBounds {
 		}
 	}
 
-	/// Calls `found` with the pairs the wide box at `index` of the `sorted` boxes forms with every other box.
-	///
-	/// A pair of wide boxes is reported by the one that comes first in the sweep order.
+	/// Tests wide box `index` against all boxes (wide-wide pairs report only from the lower index).
 	fn scan_wide(&self, sorted: Boxes<'_>, index: usize, found: &mut impl FnMut([usize; 2])) {
 		let (count, is_wide) = (self.boxes(), self.sorted.is_wide());
 		let (min, max) = sorted.get(index);
@@ -1034,10 +931,7 @@ impl SweepBounds {
 	}
 }
 
-/// Returns a typical value among the `count` extents that `extent` returns by index: the median of an evenly spaced
-/// sample of them, or zero when there are none.
-///
-/// A median ignores the few boxes that are far larger than the rest, such as a floor under a pile.
+/// Median of 64 evenly-spaced extents (robust to outlier floors), or 0 if empty.
 fn typical(count: usize, extent: impl Fn(usize) -> f32) -> f32 {
 	/// Enough boxes to find the usual size, and few enough to sort on every rebuild.
 	const SAMPLES: usize = 64;
@@ -1054,10 +948,7 @@ fn typical(count: usize, extent: impl Fn(usize) -> f32) -> f32 {
 	sample[samples / 2]
 }
 
-/// Sorts `keys` that are already nearly in order and returns whether it finished.
-///
-/// It moves each key back past the keys that belong after it, which is quick while keys are close to their places.
-/// It gives up, leaving the keys in some other order, once that has taken more moves than a full sort is worth.
+/// Insertion-sort repair for nearly-sorted `keys`; aborts and returns `false` if moves exceed `8 * len`.
 fn repair(keys: &mut [SweepKey]) -> bool {
 	/// The moves allowed for each key on average before a full sort is the better choice.
 	const MOVES_PER_KEY: usize = 8;
@@ -1079,10 +970,7 @@ fn repair(keys: &mut [SweepKey]) -> bool {
 	true
 }
 
-/// Returns the axis on which the fewest boxes overlap each other, judged from an evenly spaced sample of `boxes`.
-///
-/// Counting real overlaps, instead of measuring how far the boxes spread, keeps a few distant boxes from picking an
-/// axis that the rest are stacked along. Ties go to the lower axis.
+/// Picks the axis with fewest sampled pairwise overlaps (tie-breaking to lower axis) so outliers don't skew sweep choice.
 fn least_crowded_axis(boxes: &[StagedBounds]) -> usize {
 	/// Enough boxes to tell a crowded axis from a sparse one, and few enough to compare every pair of them.
 	const SAMPLES: usize = 64;

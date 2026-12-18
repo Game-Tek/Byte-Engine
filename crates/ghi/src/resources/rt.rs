@@ -1,12 +1,5 @@
-//! The `rt` module describes the geometry and instances of the acceleration structures rays traverse.
-//!
-//! Check [`crate::context::Context::supports_ray_tracing`] first. Then create bottom-level structures from
-//! [`TriangleGeometry`] with [`crate::context::ContextCreate::create_bottom_level_acceleration_structure`], build each
-//! once with [`crate::submission::command_buffer::CommandBufferRecording::build_bottom_level_acceleration_structures`], and place
-//! them every frame with [`Instance`] through
-//! [`crate::submission::command_buffer::CommandBufferRecording::build_top_level_acceleration_structure`]. Shade the hits with a
-//! [`crate::resources::pipelines::ray_tracing::Builder`] pipeline, whose hit groups a shader binding table maps the hit records
-//! to.
+//! Ray-tracing acceleration structure geometry ([`TriangleGeometry`]) and per-frame instances ([`Instance`]).
+//! Check [`crate::context::Context::supports_ray_tracing`], build bottom-level structures once, then place them in per-frame top-level structures.
 
 use crate::graphics_hardware_interface::slots::Slots;
 use crate::{
@@ -14,23 +7,13 @@ use crate::{
 	TopLevelAccelerationStructureHandle, Uses,
 };
 
-/// One more than the largest custom index or hit group offset an [`Instance`] can carry.
-///
-/// Vulkan stores both in 24 bits, so every backend keeps them below this value.
+/// Exclusive upper bound for [`Instance`] custom indices and hit group offsets (Vulkan's 24-bit limit).
 pub const INSTANCE_INDEX_LIMIT: u32 = 1 << 24;
 
-/// The `TriangleGeometry` struct describes one run of indexed triangles that a bottom-level acceleration structure
-/// holds, read from buffers the application already filled.
-///
-/// Pass one for each opaque primitive of a mesh to
-/// [`crate::context::ContextCreate::create_bottom_level_acceleration_structure`]. The order you pass them in numbers
-/// them, and a hit reports that number as its geometry index. Both buffers need [`crate::Uses::AccelerationStructureBuild`].
-/// Positions start at a multiple of 4 bytes, at a stride of at least 12 bytes that is a multiple of 4, and indices
-/// start at a multiple of their size.
+/// Indexed triangles for one bottom-level geometry (ordered as geometry index); buffers need [`crate::Uses::AccelerationStructureBuild`], 4-byte-aligned positions (`stride >= 12`), and index-aligned indices.
 #[derive(Clone, Copy)]
 pub struct TriangleGeometry {
-	/// The vertex positions: three `f32` each, a stride apart. The range's size divided by its stride is the vertex
-	/// count.
+	/// `[f32; 3]` positions separated by `stride`; vertex count is `size / stride`.
 	pub positions: BufferStridedRange,
 	/// Where the first index of the first triangle is. Indices count from the start of `positions`.
 	pub indices: BufferDescriptor,
@@ -39,17 +22,12 @@ pub struct TriangleGeometry {
 	pub triangle_count: u32,
 }
 
-/// The `Instance` struct places one bottom-level acceleration structure in the world a top-level structure covers.
-///
-/// Pass a frame's instances to [`crate::submission::command_buffer::CommandBufferRecording::build_top_level_acceleration_structure`].
-/// A hit on the instance reports `custom_index`, and its record is `hit_group_offset` plus the hit geometry's index.
+/// Places one bottom-level structure in a top-level build; hits report `custom_index` and SBT record `hit_group_offset + geometry_index`.
 #[derive(Clone, Copy)]
 pub struct Instance {
-	/// Three rows of four floats that map object space to world space, applied to the object position extended with a
-	/// fourth component of 1.
+	/// 3×4 row-major object-to-world affine transform.
 	pub transform: [[f32; 4]; 3],
-	/// A value below [`INSTANCE_INDEX_LIMIT`] that hits on this instance report, such as the index of its first
-	/// geometry in an application table.
+	/// Hit-reported custom index (`< INSTANCE_INDEX_LIMIT`).
 	pub custom_index: u32,
 	/// A ray hits this instance only when the ray's mask and this mask share a bit.
 	pub mask: u8,
@@ -74,11 +52,7 @@ pub(crate) enum BuildState {
 /// The smallest scratch buffer an arena creates, so a frame of small builds does not grow it build by build.
 pub(crate) const SMALLEST_SCRATCH_BUFFER: u64 = 1 << 20;
 
-/// The `ScratchArena` struct hands acceleration-structure builds the scratch memory they need, from one buffer that
-/// grows to the most its frame sequence needed.
-///
-/// A context keeps one arena per frame sequence and rewinds it once that sequence's previous frame completed. Builds
-/// in one frame take separate ranges, so they need no barrier between them.
+/// Per-frame-sequence bump arena handing disjoint scratch ranges to builds so they need no barriers between them.
 pub(crate) struct ScratchArena<B> {
 	pub(crate) buffer: Option<B>,
 	base: u64,
@@ -109,8 +83,7 @@ impl<B> ScratchArena<B> {
 		self.size - self.cursor
 	}
 
-	/// Returns the address of `size` bytes at `alignment` that one build may use, apart from every other range handed
-	/// out since the last reset, or `None` when the buffer has no room for them.
+	/// Allocates a disjoint aligned address of `size` bytes, or `None` if the buffer is full.
 	pub(crate) fn allocate(&mut self, size: u64, alignment: u64) -> Option<u64> {
 		if self.size == 0 {
 			return None;
@@ -132,8 +105,7 @@ impl<B> ScratchArena<B> {
 			.max(SMALLEST_SCRATCH_BUFFER)
 	}
 
-	/// Puts `buffer` of `size` bytes at `base` in place of the arena's buffer, rewound, and returns the buffer it
-	/// replaced.
+	/// Swaps in a new backing buffer, rewinds the cursor, and returns the old buffer.
 	pub(crate) fn replace(&mut self, buffer: Option<B>, base: u64, size: u64) -> Option<B> {
 		self.base = base;
 		self.size = size;
@@ -149,15 +121,13 @@ struct CompactionSource<S> {
 	epoch: u64,
 }
 
-/// The `PendingCompaction` struct pairs an executed compaction size query with the completion token that tells when it
-/// is readable.
+/// Pairs an executed compaction size query with its completion token.
 pub(crate) struct PendingCompaction<Q, C> {
 	pub(crate) query: Q,
 	pub(crate) completion: C,
 }
 
-/// The `AccelerationStructureStore` struct holds a context's bottom-level and top-level acceleration structures by
-/// handle, together with the compaction epoch and replaced storage that older top-level copies may still reference.
+/// Stores bottom/top-level structures by handle plus replaced compaction sources kept alive for older top-level copies.
 pub(crate) struct AccelerationStructureStore<B, T, S, P = (), C = ()> {
 	pub(crate) bottom_levels: Slots<B>,
 	pub(crate) top_levels: Slots<T>,
@@ -191,8 +161,7 @@ impl<B, T, S, P, C> AccelerationStructureStore<B, T, S, P, C> {
 			.unwrap_or_else(|| stale_handle("bottom-level"))
 	}
 
-	/// Returns the bottom-level structure `handle` names for a recording to change its build state, or panics when it
-	/// was destroyed.
+	/// Mutable lookup for changing build state; panics if destroyed.
 	pub(crate) fn bottom_level_mut(&mut self, handle: BottomLevelAccelerationStructureHandle) -> &mut B {
 		self.bottom_levels
 			.get_mut(handle.bits())
@@ -206,8 +175,7 @@ impl<B, T, S, P, C> AccelerationStructureStore<B, T, S, P, C> {
 			.unwrap_or_else(|| stale_handle("top-level"))
 	}
 
-	/// Returns the top-level structure `handle` names for a recording to mark the frame that builds a copy, or panics
-	/// when it was destroyed.
+	/// Mutable lookup for recording a frame build; panics if destroyed.
 	#[cfg(not(target_os = "macos"))]
 	pub(crate) fn top_level_mut(&mut self, handle: TopLevelAccelerationStructureHandle) -> &mut T {
 		self.top_levels
@@ -215,8 +183,7 @@ impl<B, T, S, P, C> AccelerationStructureStore<B, T, S, P, C> {
 			.unwrap_or_else(|| stale_handle("top-level"))
 	}
 
-	/// Advances the compaction epoch and records `storage` as replaced bottom-level storage to retain until every
-	/// top-level copy built before this epoch is built again.
+	/// Bumps the compaction epoch and retains replaced `storage` until older top-level copies are rebuilt.
 	pub(crate) fn record_compaction_source(&mut self, storage: S) {
 		self.epoch += 1;
 		self.compaction_sources.push(CompactionSource {
@@ -225,8 +192,7 @@ impl<B, T, S, P, C> AccelerationStructureStore<B, T, S, P, C> {
 		});
 	}
 
-	/// Takes every replaced storage item no top-level copy names anymore, where `oldest_epoch` returns the oldest
-	/// executed build epoch of a top-level structure's copies.
+	/// Releases replaced compaction storage once every top-level copy's `oldest_epoch` has passed it.
 	pub(crate) fn take_released_compaction_sources<'a>(
 		&'a mut self,
 		oldest_epoch: impl Fn(&T) -> Option<u64>,
@@ -272,8 +238,7 @@ pub(crate) fn stale_handle(level: &str) -> ! {
 	)
 }
 
-/// Panics because `backend`'s context can't trace rays. `operation` names what needed ray tracing, such as "create a
-/// shader binding table".
+/// Panics when `backend` cannot ray-trace for `operation`.
 // DX12 names the DXR tier it needs in its own message.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn unsupported(backend: &str, operation: &str) -> ! {
@@ -282,10 +247,7 @@ pub(crate) fn unsupported(backend: &str, operation: &str) -> ! {
 	)
 }
 
-/// Panics unless `geometries` can make a bottom-level structure: at least one geometry, each with 16- or 32-bit
-/// indices and a position stride of at least 12 bytes that is a multiple of 4.
-///
-/// Check each geometry's buffer ranges next with [`check_geometry_range`].
+/// Validates non-empty geometries, U16/U32 indices, and 4-byte-aligned `stride >= 12`; follow with [`check_geometry_range`].
 pub(crate) fn check_bottom_level_geometries(backend: &str, geometries: &[TriangleGeometry]) {
 	assert!(
 		!geometries.is_empty(),
@@ -304,11 +266,7 @@ pub(crate) fn check_bottom_level_geometries(backend: &str, geometries: &[Triangl
 	}
 }
 
-/// Panics unless `size` bytes from `range` lie in a buffer that geometry may be built from, at a multiple of
-/// `alignment`.
-///
-/// `buffer` is the uses and size of the buffer `range` names, as the backend looked them up, or `None` when the
-/// backend has no such buffer. Positions use an alignment of 4, and indices [`index_size`].
+/// Validates `range` exists, has `AccelerationStructureBuild` use, fits in `buffer`, and meets `alignment` (4 for positions, [`index_size`] for indices).
 pub(crate) fn check_geometry_range(
 	backend: &str,
 	range: &BufferDescriptor,
@@ -375,8 +333,7 @@ pub(crate) fn check_instance_count(backend: &str, instance_count: usize, max_ins
 	);
 }
 
-/// Panics unless this is the frame's first build of a top-level copy. `first` is false when the frame built it
-/// already.
+/// Panics if a top-level copy is built more than once in the same frame.
 // Only Vulkan and DX12 check this.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn check_first_build_this_frame(backend: &str, first: bool) {
@@ -386,8 +343,7 @@ pub(crate) fn check_first_build_this_frame(backend: &str, first: bool) {
 	);
 }
 
-/// Panics unless `instance` may be written to an instance record. `bottom_level_built` is false when no recording
-/// claimed the build of the structure it places.
+/// Panics if `instance` exceeds 24-bit index limits or references an unbuilt bottom-level structure.
 pub(crate) fn check_instance(backend: &str, instance: &Instance, bottom_level_built: bool) {
 	assert!(
 		instance.custom_index < INSTANCE_INDEX_LIMIT && instance.hit_group_offset < INSTANCE_INDEX_LIMIT,

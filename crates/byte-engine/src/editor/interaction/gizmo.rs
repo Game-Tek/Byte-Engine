@@ -1,15 +1,5 @@
-//! The transform gizmo, which moves, turns, and scales the selection, one [`Tool`] at a time.
-//!
-//! The move tool has three arrows, three plane handles, and a center dot. The rotate tool has a ring around each world
-//! axis and a wider ring that turns around the view. The scale tool has a square-capped handle along each of the
-//! selection's own axes, the same plane handles, and the center dot, which scales evenly.
-//!
-//! The gizmo draws in its own render pass, a pixel step that draws the vector shapes in `editor/gizmo.besl` over the
-//! frame. This module places the gizmo on the screen, measures the same shapes on the CPU, so the part the pointer
-//! grabs is the part the pixel shows, and turns pointer motion into a new transform for the grabbed part.
-//!
-//! The step and the editor share a [`State`]: the editor says where the gizmo stands, which tool it shows, and which
-//! parts are lit, and the step reports the view it drew through, which the editor picks and drags through.
+//! Transform gizmo (`Move`, `Rotate`, `Scale`) drawn via `editor/gizmo.besl` with matching CPU hit-testing and drag math.
+//! Shares [`State`] with the editor per [`Tool`]: the editor sets target/highlights and the pass reports the view it drew through.
 
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
@@ -34,24 +24,18 @@ pub(crate) const PIPELINE: &str = "byte_engine/editor/gizmo.pipeline";
 const ARROW_PIXELS: f32 = 110.0;
 /// How close to a part, in pixels, the pointer grabs it. Wider than the part, so thin shafts are easy to grab.
 const GRAB_PIXELS: f32 = 5.0;
-/// How visible a part must be for the pointer to grab it. Fainter parts still draw, but are seen too edge-on to drag
-/// precisely.
+/// Minimum visibility to allow grabbing; fainter edge-on parts still draw but are too imprecise to drag.
 const GRAB_VISIBILITY: f32 = 0.5;
-/// The shortest an arrow is drawn, in pixels, so an arrow pointing nearly at the camera still has room for its head
-/// and can be grabbed.
+/// Minimum drawn arrow length in pixels so foreshortened arrows still have a grabbable head.
 const MIN_ARROW_PIXELS: f32 = 50.0;
-/// How short, in pixels, an arrow's true projection may be before it fades out entirely, and the length over which it
-/// fades in. Below this, the camera looks straight down the axis and the arrow has no direction on screen.
+/// Projected-length fade range (pixels) where an arrow pointing straight down the view fades out.
 const ARROW_FADE_START: f32 = 4.0;
 const ARROW_FADE_LENGTH: f32 = 8.0;
-/// The shortest true projection, in pixels, a drag along an arrow scales by, so dragging an arrow that points nearly
-/// at the camera doesn't fling the selection.
+/// Minimum projected arrow length (pixels) for drag scaling so foreshortened drags don't fling the entity.
 const MIN_DRAG_PIXELS: f32 = 30.0;
-/// The fewest pixels the pointer must move along a ring to turn the selection one radian, so grabbing a ring where it
-/// runs toward the camera doesn't spin the selection.
+/// Minimum pixels per radian on a ring drag so edge-on grabs don't spin wildly.
 const MIN_TURN_PIXELS: f32 = 60.0;
-/// The shortest distance from the center, in pixels, a scale drag measures its stretch against, so grabbing a handle
-/// near the center doesn't scale by leaps.
+/// Minimum distance from center (pixels) for scale drags so near-center grabs don't jump.
 const MIN_STRETCH_PIXELS: f32 = 10.0;
 /// The smallest factor a scale drag scales by, so the selection never collapses to nothing or turns inside out.
 const MIN_STRETCH: f32 = 0.01;
@@ -106,10 +90,7 @@ impl Tool {
 		}
 	}
 
-	/// The world directions the gizmo's three axes point along for a selection turned by `orientation`.
-	///
-	/// Moving and turning work along the world's axes. Scaling works along the selection's own, since those are the
-	/// axes a transform's scale stretches.
+	/// World-space gizmo axes: world axes for move/rotate, and the entity's local axes for scale (matching `Transform` scale).
 	fn axes(self, orientation: Orientation) -> [Vec3f; 3] {
 		match self {
 			Tool::Move | Tool::Rotate => [
@@ -163,11 +144,7 @@ impl Part {
 	}
 }
 
-/// The `State` struct is what the editor and the gizmo's render pass exchange each frame: the editor writes where the
-/// gizmo stands, which tool it shows, and which parts are lit, and the pass writes the view it drew through, so the
-/// editor picks what it shows.
-///
-/// The editor keeps its own and copies it into the [`Gizmo`] feature with [`Gizmo::show`] once a frame.
+/// Per-frame state exchanged between the editor and [`GizmoStep`] via [`Gizmo::show`] (editor sets target/highlights, pass reports view).
 #[derive(Clone, Default)]
 pub(crate) struct State {
 	/// The selection's transform, which the gizmo stands at, or `None` to draw nothing.
@@ -187,16 +164,14 @@ pub(crate) struct State {
 }
 
 impl State {
-	/// Places the gizmo for the current tool at `target` in the view it was last drawn through, or returns `None`
-	/// before it was drawn or while `target` is behind the camera.
+	/// Projects the gizmo at `target` in the last-drawn view, or `None` if undrawn or behind the camera.
 	pub(crate) fn placement(&self, target: &Transform) -> Option<Placement> {
 		let (view, extent) = self.view?;
 		Placement::new(view, extent, target, self.tool)
 	}
 }
 
-/// The `Placement` struct is where the gizmo lands in one view, which both the shader and picking measure the gizmo
-/// through, so they agree on what the pointer is over.
+/// Screen-space gizmo layout shared by the shader and CPU picking so visuals and hit-testing match.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Placement {
 	/// The view the gizmo is drawn through.
@@ -232,10 +207,7 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
-	/// Places the gizmo of `tool` at `target` in `view`, drawn at `extent`, so an arrow across the view is
-	/// [`ARROW_PIXELS`] long.
-	///
-	/// Returns `None` when `target` is behind the camera, where there's nothing to draw or grab.
+	/// Computes screen-space gizmo placement of `tool` at `target` ([`ARROW_PIXELS`] across the view), or `None` behind the camera.
 	pub(crate) fn new(view: View, extent: Extent, target: &Transform, tool: Tool) -> Option<Self> {
 		let height = extent.height() as f32;
 		let target_maths = target.get_position().into_maths();
@@ -246,8 +218,7 @@ impl Placement {
 		if distance <= view.near() {
 			return None;
 		}
-		// On screen, things shrink with their depth along the view, not their distance from the camera, so the gizmo
-		// scales with its depth to keep one size anywhere on the screen.
+		// Scale by view-space depth (not Euclidean distance) so the gizmo keeps constant screen size off-center.
 		let depth = (view.view() * Vec4f::new(target_maths.x, target_maths.y, target_maths.z, 1.0))
 			.z
 			.abs();
@@ -258,16 +229,14 @@ impl Placement {
 		rotation.set_column(3, Vec4f::new(0.0, 0.0, 0.0, 1.0));
 		let pixel_to_offset = math::inverse(view.projection() * rotation) * pixel_to_ndc(extent.width() as f32, height);
 
-		// How squarely the camera looks along each axis. A plane handle fades as the camera sees its edge, and an arrow
-		// only once it points so straight at the camera that it has no direction on screen.
+		// Fade plane handles edge-on and arrows only when pointing nearly straight down the view.
 		let axes = tool.axes(target.get_orientation());
 		let view_direction = offset / distance;
 		let facing = axes.map(|axis| maths_rs::dot(view_direction, axis));
 		let mut visibility = [0.0; 6];
 		let mut screen_axes = [Vec2f::new(0.0, 0.0); 3];
 		let mut tips = [center; 3];
-		// Each axis follows the projection's slope at the center, so perspective doesn't stretch an arrow that points
-		// toward the camera: an arrow only shortens by how much it turns toward the view.
+		// Project a tiny step so foreshortening follows local slope rather than perspective stretch toward the camera.
 		const STEP: f32 = 0.001;
 		for axis in 0..3 {
 			let projected = to_pixel(view, extent, target_maths + axes[axis] * (size * STEP))
@@ -282,8 +251,7 @@ impl Placement {
 
 		let rect = match tool {
 			Tool::Move | Tool::Scale => handle_bounds(center, tips, quadrant),
-			// A ring `center + u cos t + v sin t` reaches `sqrt(u.x² + v.x²)` either side of the center across, and
-			// likewise down; the view ring reaches its radius.
+			// Exact ellipse extent `sqrt(u² + v²)` per axis, bounded by the outer view ring.
 			Tool::Rotate => {
 				let mut reach = Vec2f::new(VIEW_RING_PIXELS, VIEW_RING_PIXELS);
 				for axis in 0..3 {
@@ -313,8 +281,7 @@ impl Placement {
 		})
 	}
 
-	/// Converts a pointer position in normalized window coordinates, -1 to 1 with y up, to a pixel of the image the
-	/// gizmo is drawn into, as [`Self::pick`] and [`grab`] take it.
+	/// Converts normalized window coordinates (`[-1, 1]`, y-up) to image pixels for [`Self::pick`] and [`Self::grab`].
 	pub(crate) fn pixel(&self, pointer: [f32; 2]) -> [f32; 2] {
 		pixel(pointer, self.extent)
 	}
@@ -326,17 +293,14 @@ impl Placement {
 		maths_rs::normalize(Vec3f::from(far) / far.w)
 	}
 
-	/// The signed distance from `p` to the ring around `axis`, and how far the ring's nearest point lies behind the
-	/// center, along the view, as a fraction of the ring's radius; with the angle of that point around the axis.
+	/// Returns `(signed_distance, depth_behind_center, angle)` from `p` to the ring around `axis`.
 	fn ring(&self, p: Vec2f, axis: usize) -> (f32, f32, f32) {
 		let [u, v] = ring_axes(&self.screen_axes, axis);
 		let [first, second] = ring_basis(axis);
 		ring(p, self.center, u, v, self.facing[first], self.facing[second])
 	}
 
-	/// Returns the part within [`GRAB_PIXELS`] of `pixel`, taking them in the order the shader draws them from the
-	/// top: the center, then the nearest axis handle, then the nearest plane handle; or, for the rotate tool, the
-	/// nearest ring.
+	/// Returns the grabbable part within [`GRAB_PIXELS`] of `pixel` in shader draw order (center, axis, plane; or nearest ring).
 	pub(crate) fn pick(&self, pixel: [f32; 2]) -> Option<Part> {
 		let p = Vec2f::new(pixel[0], pixel[1]);
 		let nearest = |parts: &mut dyn Iterator<Item = (f32, Part)>| {
@@ -376,8 +340,7 @@ impl Placement {
 		nearest(&mut handles).or_else(|| nearest(&mut planes))
 	}
 
-	/// The motion of turning around `axis` by the ring point `point`, grabbed at `pixel`: the pointer turns the
-	/// selection by how far it moves along the direction the point moves on screen as the ring turns.
+	/// Builds a tangent-following rotation [`Motion`] around `axis` from the screen-space motion of ring point `point`.
 	fn turn(&self, axis: Vec3f, origin: Vec3f, point: Vec3f, pixel: Vec2f) -> Option<Motion> {
 		const STEP: f32 = 0.01;
 		let turned = origin + Quatf::from_axis_angle(axis, STEP) * (point - origin);
@@ -402,11 +365,7 @@ fn ring_axes(screen_axes: &[Vec2f; 3], axis: usize) -> [Vec2f; 2] {
 	ring_basis(axis).map(|basis| screen_axes[basis] * RING_RADIUS)
 }
 
-/// Returns the pixel rectangle the move and scale gizmos cover, as [`Placement::rect`] holds it: the arrows from
-/// `center` to `tips`, and the plane handles between each pair of arrows.
-///
-/// A plane handle sits on the camera's side of each axis, the sides `quadrant` holds, so it can lie opposite an arrow,
-/// outside the arrows' own hull. Each handle lies within the parallelogram its two arms span from the center.
+/// Computes [`Placement::rect`] covering arrows and camera-facing plane-handle parallelograms (which can sit opposite arrows).
 fn handle_bounds(center: Vec2f, tips: [Vec2f; 3], quadrant: [f32; 3]) -> [f32; 4] {
 	let reach = PLANE_CENTER + PLANE_HALF;
 	let arms = [0, 1, 2].map(|axis| (tips[axis] - center) * (reach * quadrant[axis]));
@@ -420,8 +379,7 @@ fn handle_bounds(center: Vec2f, tips: [Vec2f; 3], quadrant: [f32; 3]) -> [f32; 4
 	)
 }
 
-/// Returns the pixel rectangle around `points`, widened by [`MARGIN_PIXELS`] for the shapes' widths: left, top, right,
-/// bottom.
+/// Axis-aligned pixel bounding box `[left, top, right, bottom]` of `points` padded by [`MARGIN_PIXELS`].
 fn bounds(points: impl Iterator<Item = Vec2f>) -> [f32; 4] {
 	let [mut left, mut top, mut right, mut bottom] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
 	for point in points {
@@ -442,8 +400,7 @@ fn to_pixel(view: View, extent: Extent, point: Vec3f) -> Option<Vec2f> {
 	Some(Vec2f::new(x, y))
 }
 
-/// Returns the matrix that takes a pixel's coordinate to the normalized device coordinates of its center, whose y
-/// points up, for an image `width` by `height` pixels. The z and w components pass through.
+/// Matrix mapping pixel coordinates to y-up NDC pixel centers (passing z/w through).
 fn pixel_to_ndc(width: f32, height: f32) -> math::Matrix {
 	math::Matrix::from((
 		Vec4f::new(2.0 / width, 0.0, 0.0, 1.0 / width - 1.0),
@@ -465,8 +422,7 @@ fn segment(p: Vec2f, a: Vec2f, b: Vec2f) -> f32 {
 	maths_rs::length(pa - ba * h)
 }
 
-/// The signed distance from `p` to the convex quadrilateral `corners`, negative inside, whichever way its corners
-/// wind. Mirrors `quadrilateral` in `gizmo.besl`.
+/// Signed distance from `p` to convex quad `corners` (negative inside, winding-independent); mirrors `gizmo.besl`.
 fn quadrilateral(p: Vec2f, corners: [Vec2f; 4]) -> f32 {
 	let edges = (0..4).map(|index| (corners[index], corners[(index + 1) % 4]));
 	let distance = edges.clone().map(|(a, b)| segment(p, a, b)).fold(f32::MAX, f32::min);
@@ -493,8 +449,7 @@ fn arrow(p: Vec2f, center: Vec2f, tip: Vec2f, half_width: f32) -> f32 {
 	smooth_min(shaft, head, HEAD_TAPER)
 }
 
-/// The signed distance from `p` to the scale handle from `center` to `tip`: a shaft ending in a rounded square that
-/// `tip` closes. Mirrors `scale_handle` in `gizmo.besl`.
+/// Signed distance from `p` to the square-capped scale handle; mirrors `scale_handle` in `gizmo.besl`.
 fn scale_handle(p: Vec2f, center: Vec2f, tip: Vec2f, half_width: f32) -> f32 {
 	let axis = tip - center;
 	let direction = axis / maths_rs::length(axis).max(0.0001);
@@ -510,15 +465,13 @@ fn scale_handle(p: Vec2f, center: Vec2f, tip: Vec2f, half_width: f32) -> f32 {
 	shaft.min(cap)
 }
 
-/// The polynomial smooth minimum of `a` and `b`, which fillets where they meet over a width of `k`. Mirrors
-/// `smooth_min` in `gizmo.besl`.
+/// Polynomial smooth minimum filleting `a` and `b` over width `k`; mirrors `smooth_min` in `gizmo.besl`.
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
 	let h = (k - (a - b).abs()).max(0.0) / k;
 	a.min(b) - h * h * k * 0.25
 }
 
-/// The signed distance from `p` to the handle in the plane of `arrows`, given from the center, on their `sides`.
-/// Mirrors `plane` in `gizmo.besl`.
+/// Signed distance from `p` to a plane handle on `sides` of `arrows`; mirrors `plane` in `gizmo.besl`.
 fn plane(p: Vec2f, center: Vec2f, [first, second]: [Vec2f; 2], sides: [f32; 2]) -> f32 {
 	let near_first = first * ((PLANE_CENTER - PLANE_HALF) * sides[0]);
 	let far_first = first * ((PLANE_CENTER + PLANE_HALF) * sides[0]);
@@ -535,9 +488,7 @@ fn plane(p: Vec2f, center: Vec2f, [first, second]: [Vec2f; 2], sides: [f32; 2]) 
 	) - PLANE_ROUNDING
 }
 
-/// The distance from `p` to the ring `center + u cos t + v sin t`, traced as [`RING_SEGMENTS`] segments; how far its
-/// nearest point lies behind the center, from the view's direction along the ring's basis, `first` and `second`; and
-/// that point's angle `t`. Mirrors `ring` in `gizmo.besl`.
+/// Traces the ellipse in [`RING_SEGMENTS`] segments, returning `(distance, depth_behind_center, angle)`; mirrors `gizmo.besl`.
 fn ring(p: Vec2f, center: Vec2f, u: Vec2f, v: Vec2f, first: f32, second: f32) -> (f32, f32, f32) {
 	let (step_sin, step_cos) = (TAU / RING_SEGMENTS as f32).sin_cos();
 	let (mut cos, mut sin) = (1.0f32, 0.0f32);
@@ -558,8 +509,7 @@ fn ring(p: Vec2f, center: Vec2f, u: Vec2f, v: Vec2f, first: f32, second: f32) ->
 	nearest
 }
 
-/// The `Snap` enum says whether a drag moves freely or in whole steps, which the editor picks from the keys held while
-/// it drags, so a drag can change between them partway through. See [`Drag::transform`].
+/// Drag snapping mode selected from held keys so snapping can toggle mid-drag; see [`Drag::transform`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Snap {
 	Free,
@@ -585,14 +535,10 @@ impl Snap {
 	}
 }
 
-/// The `Motion` enum is how a drag turns pointer motion into a new transform: moving along an axis or across a plane,
-/// turning around an axis, or stretching along some axes.
+/// Strategy mapping pointer motion to a transform delta during a gizmo drag.
 #[derive(Clone, Copy, Debug)]
 enum Motion {
-	/// Moves along `axis` by how far the pointer moves along the arrow on screen from where it grabbed it, `pixel`.
-	///
-	/// Measuring on screen keeps the drag steady however squarely the arrow points at the camera, where the pointer's
-	/// ray barely crosses the axis.
+	/// Screen-space projection along `axis` so drags stay steady even when the arrow points nearly at the camera.
 	Axis {
 		axis: Vec3f,
 		pixel: Vec2f,
@@ -601,30 +547,21 @@ enum Motion {
 		/// How far the selection moves for each pixel the pointer moves along `direction`.
 		world_per_pixel: f32,
 	},
-	/// Moves within the plane through `origin` facing `normal`, keeping under the pointer the point it grabbed, `grab`.
-	///
-	/// The pointer's ray starts from where the camera stood at the grab, `camera`, so a camera that moves along with the
-	/// selection doesn't move it further.
+	/// Ray-plane intersection using the grab-time `camera` so carry-dragging the camera doesn't double-count motion.
 	Plane {
 		origin: Vec3f,
 		normal: Vec3f,
 		grab: Vec3f,
 		camera: Vec3f,
 	},
-	/// Turns around `axis` by how far the pointer moves along `tangent`, the grabbed ring's direction on screen, from
-	/// where it grabbed it, `pixel`.
-	///
-	/// Following the ring's direction where it was grabbed turns steadily wherever the ring is grabbed, even seen
-	/// edge-on, where the angle around the center on screen says nothing.
+	/// Screen-space tangent drag around `axis`, staying well-behaved even when the ring is viewed edge-on.
 	Turn {
 		axis: Vec3f,
 		pixel: Vec2f,
 		tangent: Vec2f,
 		radians_per_pixel: f32,
 	},
-	/// Scales the axes `mask` holds by the factor the pointer stretches: how far it moves along `direction` from where
-	/// it grabbed, `pixel`, against `base`, the grab's distance from the center along it, so the handle follows the
-	/// pointer.
+	/// Scales masked axes by pointer travel along `direction` relative to grab distance `base` so the handle tracks the pointer.
 	Stretch {
 		mask: Vec3f,
 		pixel: Vec2f,
@@ -633,8 +570,7 @@ enum Motion {
 	},
 }
 
-/// Returns where the ray from `camera` along `direction` meets the plane through `origin` facing `normal`, or `None`
-/// when it runs parallel to the plane or meets it behind the camera.
+/// Ray-plane intersection, returning `None` if parallel or behind `camera`.
 fn plane_hit(origin: Vec3f, normal: Vec3f, camera: Vec3f, direction: Vec3f) -> Option<Vec3f> {
 	let facing = maths_rs::dot(direction, normal);
 	if facing.abs() < 1e-4 {
@@ -644,8 +580,7 @@ fn plane_hit(origin: Vec3f, normal: Vec3f, camera: Vec3f, direction: Vec3f) -> O
 	(t > 0.0).then(|| camera + direction * t)
 }
 
-/// The `Drag` struct is one drag of a gizmo part, from the press that grabbed it to the release, which changes the
-/// selection's transform by how far the pointer moved along the part.
+/// Active gizmo drag from grab to release, computing transforms relative to `start`.
 #[derive(Clone, Debug)]
 pub(crate) struct Drag {
 	pub(crate) part: Part,
@@ -655,9 +590,7 @@ pub(crate) struct Drag {
 }
 
 impl Drag {
-	/// Returns the selection's transform after the pointer moved to `pixel`, or `None` while the pointer's ray misses
-	/// the drag's plane, during which the selection should stay as it is. A snapped drag changes the transform it began
-	/// with by whole steps: a move along each world axis, a turn, or a scale factor.
+	/// Computes the dragged transform at `pixel` with `snap`, or `None` if the pointer ray misses the drag plane.
 	pub(crate) fn transform(&self, placement: &Placement, pixel: [f32; 2], snap: Snap) -> Option<Transform> {
 		let p = Vec2f::new(pixel[0], pixel[1]);
 		let mut transform = self.start.clone();
@@ -706,8 +639,7 @@ impl Drag {
 		Some(transform)
 	}
 
-	/// While scaling, how much each axis handle stretches on screen with the pointer at `pixel`, for
-	/// [`State::stretch`]; `None` for the other tools.
+	/// Per-axis handle stretch for [`State::stretch`] while scaling, or `None` for other tools.
 	pub(crate) fn stretch(&self, pixel: [f32; 2], snap: Snap) -> Option<[f32; 3]> {
 		let Motion::Stretch { mask, .. } = self.motion else {
 			return None;
@@ -716,8 +648,7 @@ impl Drag {
 		Some([0, 1, 2].map(|axis| 1.0 + mask[axis] * (factor - 1.0)))
 	}
 
-	/// The factor a stretch scales by with the pointer at `p`, 1 where it grabbed. A snapped factor never rounds to
-	/// nothing: it stops one step above it.
+	/// Computes scale factor at `p` (1 at grab), clamping snapped values to at least one step so scale never hits zero.
 	fn stretch_factor(&self, p: Vec2f, snap: Snap) -> f32 {
 		let Motion::Stretch {
 			pixel, direction, base, ..
@@ -732,8 +663,7 @@ impl Drag {
 }
 
 impl Placement {
-	/// Begins dragging the part under `pixel` of the gizmo standing at `target`, or returns `None` when the pointer is over
-	/// no part.
+	/// Starts a [`Drag`] on the gizmo part under `pixel`, or `None` if nothing is hit.
 	pub(crate) fn grab(&self, target: &Transform, pixel: [f32; 2]) -> Option<Drag> {
 		let placement = self;
 		let part = placement.pick(pixel)?;
@@ -765,8 +695,7 @@ impl Placement {
 			// The dot moves in the plane facing the pointer's ray, so it stays under the pointer.
 			(Tool::Move, Part::Center) => plane(ray)?,
 			(Tool::Rotate, Part::RingView) => {
-				// The view ring turns around the view's direction, through the point under the pointer in the plane facing
-				// the view.
+				// Rotate around view direction via the grabbed point on the view-facing plane.
 				let normal = placement.view_direction;
 				let point = plane_hit(origin, normal, placement.camera, ray)?;
 				placement.turn(normal, origin, point, p)?
@@ -801,8 +730,7 @@ impl Placement {
 					base: distance.max(MIN_STRETCH_PIXELS),
 				}
 			}
-			// The dot sits under the pointer, so it scales evenly as the pointer moves right or up: an arrow's length on
-			// screen doubles the size.
+			// Center dot scales uniformly along right/up; moving one arrow length doubles scale.
 			(Tool::Scale, Part::Center) => Motion::Stretch {
 				mask: Vec3f::new(1.0, 1.0, 1.0),
 				pixel: p,
@@ -844,10 +772,7 @@ struct Parameters {
 	facing: [f32; 4],
 }
 
-/// The `Gizmo` struct is the gizmo's render feature: it holds the state every sink's [`GizmoStep`] draws, which the
-/// editor reaches with [`crate::rendering::Renderer::render_feature_mut`].
-///
-/// Register it with [`register`] before the game opens its first window.
+/// Gizmo render feature holding shared [`State`] for [`GizmoStep`]; register via [`register`] and update via [`crate::rendering::Renderer::render_feature_mut`].
 #[derive(Default)]
 pub(crate) struct Gizmo {
 	state: State,
@@ -874,17 +799,13 @@ impl RenderFeature for Gizmo {
 	}
 }
 
-/// The `GizmoStep` struct is one sink's gizmo pass, a pixel step that draws the gizmo over the frame of the view the
-/// editor edits through.
+/// Per-sink pixel step that draws the gizmo over the active editor view.
 pub(crate) struct GizmoStep {
 	resources: [Resource; 1],
 	parameters: ghi::BufferHandle<Parameters>,
 }
 
-/// Adds the gizmo's render pass to `renderer` and returns the id the editor shows its state through.
-///
-/// Register it after the game's passes, so the gizmo draws over the finished frame, and before the editor's UI, so
-/// the panels draw over the gizmo.
+/// Registers the gizmo pass on `renderer`; call after game passes and before the editor UI so layering is correct.
 pub(crate) fn register(renderer: &mut crate::rendering::Renderer) -> RenderFeatureId<Gizmo> {
 	renderer.add_pixel_step(PIPELINE, Gizmo::default())
 }
@@ -938,8 +859,7 @@ impl PixelStep<Gizmo> for GizmoStep {
 			mut rect,
 			..
 		} = placement;
-		// A scale drag stretches the handles, and the plane handles between them, with the scale it applies, so the
-		// drawing area follows them.
+		// Stretch handles during a scale drag and recompute bounds so the shader rect covers them.
 		if let Some(stretch) = state.stretch {
 			for axis in 0..3 {
 				tips[axis] = center + (tips[axis] - center) * stretch[axis];
@@ -1026,8 +946,7 @@ mod tests {
 					let (view, extent) = view_from(Point::new(x, y, z));
 					for tool in [Tool::Move, Tool::Scale, Tool::Rotate] {
 						let placement = Placement::new(view, extent, &at(Point::origin()), tool).unwrap();
-						// A part is grabbed up to `GRAB_PIXELS` outside its shape, so its grab area may reach that far
-						// past the drawn area.
+						// Pad rect by `GRAB_PIXELS` since picking extends that far outside the drawn shape.
 						let [left, top, right, bottom] = placement.rect;
 						let [left, top, right, bottom] = [
 							left - GRAB_PIXELS,
@@ -1058,8 +977,7 @@ mod tests {
 
 	#[test]
 	fn an_arrow_pointing_nearly_at_the_camera_can_be_grabbed_and_dragged() {
-		// From above and behind, the camera looks about 14 degrees off the Z axis, so the Z arrow's true projection
-		// is only about 26 pixels long.
+		// ~14° off Z makes the Z arrow's true projection ~26 px, exercising foreshortened grabs.
 		let (view, extent) = view_from(Point::new(0.0, 3.0, -12.0));
 		let placement = Placement::new(view, extent, &at(Point::origin()), Tool::Move).unwrap();
 		assert!(maths_rs::length(placement.screen_axes[2]) < 30.0);
@@ -1093,8 +1011,7 @@ mod tests {
 		// The Z arrow points straight away from the camera, so it has no direction on screen and fades out.
 		assert_ne!(placement.pick(along(0.0, 0.0, 0.9)), Some(Part::AxisZ));
 
-		// The rotate tool's view ring lies outside its axis rings; inside the Z ring and off the edge-on X and Y
-		// rings, nothing is grabbed.
+		// View ring sits outside axis rings; inside Z ring and off edge-on X/Y rings hits nothing.
 		let placement = placement_for(Point::origin(), Tool::Rotate);
 		let outside = [placement.center.x + VIEW_RING_PIXELS, placement.center.y];
 		assert_eq!(placement.pick(outside), Some(Part::RingView));
@@ -1160,15 +1077,13 @@ mod tests {
 
 	#[test]
 	fn dragging_a_ring_turns_around_its_axis_only() {
-		// Looking along +Z, the Z ring faces the camera as a circle, and the X and Y rings are seen edge-on, as lines
-		// through the center; between them, the Z ring is alone.
+		// Looking along +Z, Z ring faces the camera while X/Y are edge-on, isolating RingZ at 45°.
 		let placement = placement_for(Point::origin(), Tool::Rotate);
 		let radius = placement.size * RING_RADIUS * std::f32::consts::FRAC_1_SQRT_2;
 		let top = pixel_of(Point::new(radius, radius, 0.0));
 		assert_eq!(placement.pick(top), Some(Part::RingZ));
 
-		// Dragging the ring along the direction it turns, a quarter of its circumference, turns a quarter turn around
-		// Z, leaving the position and scale.
+		// Dragging a quarter circumference along the tangent rotates 90° around Z without moving or scaling.
 		let drag = placement.grab(&at(Point::origin()), top).unwrap();
 		let Motion::Turn { tangent, .. } = drag.motion else {
 			panic!("{:?}", drag.motion)
@@ -1282,8 +1197,7 @@ mod tests {
 
 	#[test]
 	fn a_plane_drag_measures_from_where_the_camera_stood_at_the_grab() {
-		// A camera that follows the selection moves as far as it does, so the pointer stays over the same pixel; the
-		// drag must not count that move again.
+		// Carry-moving camera and target keeps pointer pixel fixed; drag must not double-count the camera move.
 		let placement = placement(Point::origin());
 		let center = [placement.center.x, placement.center.y];
 		let drag = placement.grab(&at(Point::origin()), center).unwrap();

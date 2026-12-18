@@ -1,5 +1,4 @@
-//! UI draw-list data and text-overlay preparation; blur sizing lives in `blur`, damage in `damage`, and snapshot
-//! adoption in `snapshot`.
+//! UI draw-list records, GPU primitive/mask/paint tables, and motion-blur kernels (`blur`, `damage`, `snapshot` live in sibling modules).
 
 #![expect(
 	clippy::disallowed_types,
@@ -16,8 +15,7 @@ use crate::ui::components::image::ImageSource;
 pub(super) const MAIN_ATTACHMENT_FORMAT: ghi::Formats = ghi::Formats::RGBA16F;
 /// The pipeline that blends the layer over `main`, built for the layer's format unless a request names another.
 pub(super) const LAYER_OVER_PIPELINE: &str = "byte_engine/rendering/ui/layer-over.pipeline";
-/// The layer that declares the descriptor set of the UI ubershader, in `ui/layouts/ui.besl`. Its resources are bound
-/// by the names that layer gives them.
+/// Descriptor-set layer for the UI ubershader (`ui/layouts/ui.besl`).
 pub(super) const UI_LAYER: &str = "::byte_engine::rendering::ui::layouts::ui::Ui";
 /// The layer that declares the descriptor set of the composite pass, in `ui/layouts/composite.besl`.
 pub(super) const UI_COMPOSITE_LAYER: &str = "::byte_engine::rendering::ui::layouts::composite::Composite";
@@ -33,8 +31,7 @@ pub(super) const UI_FIRST_IMAGE_TEXTURE_SLOT: u32 = 1;
 pub(super) const UI_BLUR_HALF_DOWNSCALE: u32 = 2;
 /// The most integer taps a Gaussian reaches on each side of its center, which the strongest blur needs.
 pub(super) const UI_BLUR_GAUSSIAN_SUPPORT: u32 = 22;
-/// Standard deviations a Gaussian keeps before it is cut off and renormalized: OpenCV's `getGaussianKernel` rule for
-/// floating-point images. Cut there, the kernel keeps 99.9% of its variance, so the blur strength mapping holds.
+/// Gaussian cutoff in standard deviations (OpenCV float rule; retains 99.9% variance).
 pub(super) const UI_BLUR_GAUSSIAN_SIGMAS: f32 = 4.0;
 pub(super) const UI_BLUR_GAUSSIAN_PAIR_COUNT: usize = 11;
 pub(super) const UI_BLUR_SIGMA_SCALE: f32 = crate::ui::style::BACKDROP_BLUR_SIGMA_SCALE;
@@ -47,8 +44,7 @@ pub(super) const UI_DAMAGE_MARGIN_PIXELS: f32 = 4.0;
 pub(super) const MAX_UI_DAMAGE_REGIONS: usize = 4;
 /// Damage covering this share of the viewport becomes one full redraw.
 pub(super) const UI_FULL_REDRAW_AREA_SHARE: f32 = 0.6;
-/// Workgroup edge shared by the composite (which also resolves the backdrop) and the backdrop blur downsample and
-/// filter compute shaders; see [`super::dispatch_region`].
+/// Shared compute workgroup edge for composite and backdrop-blur shaders ([`super::dispatch_region`]).
 pub(super) const UI_REGION_WORKGROUP: u32 = 16;
 
 /// Vertices the ubershader pulls per primitive: two triangles with no index buffer.
@@ -66,10 +62,7 @@ pub(super) const CURVE_PIECE_BULGE_PIXELS: f32 = 4.0;
 pub(super) const MAX_CURVE_PIECES: u32 = 64;
 pub(super) const CURVE_AA_WIDTH_PIXELS: f32 = 1.0;
 
-/// The `UiDrawPlace` struct is where one draw list entry draws, whatever its kind: its place in painter order, its box
-/// in layout units, and the clip and mask it draws under.
-///
-/// Every entry kind carries one, so the merge, the damage tests, and the clip mask table treat all kinds alike.
+/// Shared painter-order placement, layout box, and clip/mask for all draw-list entry kinds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct UiDrawPlace {
 	pub(super) depth: u32,
@@ -146,15 +139,11 @@ pub(super) struct UiBlurDrawElement {
 	pub(super) radius: f32,
 	/// A path outline instead of the rectangle or sector; the path geometry pass builds its primitive.
 	pub(super) path: Option<UiPathShape>,
-	/// Blurs this shape itself instead of the backdrop behind it. `radius` is unused and zero, and
-	/// `color` is the shadow's.
+	/// Blurs the shape itself as a shadow caster instead of the backdrop (`radius` is 0; `color` is shadow color).
 	pub(super) shadow: Option<UiShapeShadow>,
 }
 
-/// The `UiShapeShadow` struct is an outer shadow of a sector or a path, in layout units.
-///
-/// Neither shape has a closed-form blur, so its caster is drawn offscreen and put through the
-/// backdrop blur's filter. The filter's widest Gaussian caps `sigma`, and `spread` is not supported.
+/// Offscreen-blurred outer shadow for sectors/paths (no closed-form blur; `sigma` capped by blur filter, no `spread`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct UiShapeShadow {
 	pub(super) offset: [f32; 2],
@@ -253,10 +242,7 @@ pub(super) struct DrawClipMask {
 	pub(super) motion: u32,
 }
 
-/// The `UiDrawMotion` struct carries how far one moving element travelled since the previous render, so the mask
-/// table can turn it into the motion record its primitives blur along.
-///
-/// Every value is in layout units, in the element's current unrotated frame, where its primitives are laid out.
+/// Per-element motion in layout units (current unrotated frame) used to build GPU motion-blur records.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct UiDrawMotion {
 	/// Maps a current point to where it was drawn in the previous render, as `[m00, m01, m10, m11]`.
@@ -286,8 +272,7 @@ impl UiDrawMotion {
 		let (ratio_x, ratio_y) = (ratio(0), ratio(1));
 		let current = placement.rotation.unwrap_or(Rotation::IDENTITY);
 		let before = previous.rotation.unwrap_or(Rotation::IDENTITY);
-		// A current unrotated point keeps its place in the box, is drawn where the previous turn put it, and is
-		// brought back into the current unrotated frame, so every primitive can be warped where it is laid out.
+		// Map current unrotated point through previous rotation back into current unrotated frame.
 		let map = |x: f32, y: f32| {
 			let (x, y) = before.apply(
 				previous.position[0] + (x - position[0]) * ratio_x,
@@ -328,8 +313,7 @@ impl UiDrawMotion {
 	}
 }
 
-/// The outline of a path element, shared by its fill layers and its backdrop blur. The path
-/// geometry pass packs it once per key.
+/// Shared path outline deduplicated once per key by the path geometry pass.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct UiPathShape {
 	pub(super) path_id: u64,
@@ -415,20 +399,17 @@ impl Clone for UiDrawList {
 	}
 }
 
-/// A layer's paint resolved for drawing: the color at each end of the gradient axis, and the
-/// axis in the element's own units. A flat color has equal ends and a zero axis.
+/// Resolved gradient endpoints and axis in element units (flat colors have equal ends and zero axis).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct UiPaint {
 	pub(super) color: [f32; 4],
 	pub(super) color_end: [f32; 4],
 	pub(super) gradient: [f32; 4],
-	/// The index of the [`UiMaterialFill`] that paints the layer instead, in [`UiDrawList::materials`]. Its color is
-	/// then white at the element's opacity, which the material's alpha is multiplied by.
+	/// Index into [`UiDrawList::materials`] when material-painted (`color` then carries element opacity).
 	pub(super) material: Option<u32>,
 }
 
-/// The `UiMaterialFill` struct is one layer painted with a UI material: the material and the values the element gives
-/// it, and the element's inherited scale, so the material can measure in the element's own units.
+/// Material fill and inherited element scale for evaluating material coordinates in element units.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct UiMaterialFill {
 	pub(super) material: crate::ui::style::Material,
@@ -436,8 +417,7 @@ pub(super) struct UiMaterialFill {
 }
 
 impl UiPaint {
-	/// Resolves a layer color with the element's opacity folded into both ends. A relative gradient's points become
-	/// positions in `size`, the element's box in its own units.
+	/// Resolves layer color with `opacity` folded in, converting relative gradients to element `size`.
 	pub(super) fn resolve(color: &Color, opacity: f32, size: [f32; 2]) -> Self {
 		let faded = |mut rgba: RGBA| {
 			rgba.a *= opacity;
@@ -478,15 +458,13 @@ impl UiPaint {
 		self.color[3].max(self.color_end[3])
 	}
 
-	/// Whether the record's `color` alone paints it, so it needs no [`UiPaintTable`] entry: its axis has no length or
-	/// both ends have the same color.
+	/// True when `color` alone suffices (zero-length axis or equal ends), needing no [`UiPaintTable`] entry.
 	pub(super) fn is_flat(&self) -> bool {
 		let [x0, y0, x1, y1] = self.gradient;
 		(x0 == x1 && y0 == y1) || self.color == self.color_end
 	}
 
-	/// The paint with its axis mapped from the element's units to laid-out pixels: `origin` in
-	/// pixels and `scale` in pixels per unit. A flat paint's zero axis lands on the origin twice, which stays flat.
+	/// Maps gradient axis from element units to laid-out pixels (flat zero axis stays flat).
 	pub(super) fn placed(self, origin: [f32; 2], scale: [f32; 2]) -> Self {
 		let [x0, y0, x1, y1] = self.gradient;
 		Self {
@@ -501,21 +479,14 @@ impl UiPaint {
 	}
 }
 
-/// The most gradient and material paints one frame's primitives can name, including the unused entry zero. A
-/// primitive's header has room for 16 bits of index, but few frames paint more than a handful of gradients, and the
-/// buffer has one copy per frame in flight.
+/// Max gradient/material paint entries per frame (including unused entry 0).
 pub(super) const MAX_UI_PAINTS: usize = 1 << 12;
 
-/// The `UiPaintEntry` struct is one paint a primitive names when its `color` alone can't paint it: a gradient's axis and
-/// end color, or a material fill's placement.
-///
-/// It mirrors `Paint` in `layouts/ui.besl`. Keeping these values out of [`UiPrimitive`] lets a flat fill, the common
-/// case, read one cache line.
+/// Gradient axis/end-color or material placement (`Paint` in `layouts/ui.besl`), kept out of [`UiPrimitive`] so flat fills stay 64 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct UiPaintEntry {
-	/// The gradient axis as x0, y0, x1, y1 in laid-out pixels. A material fill keeps its pixels per element unit along x
-	/// and y, and the first of its material parameter entries.
+	/// Gradient `[x0, y0, x1, y1]` in pixels, or material `[px_per_unit_x, px_per_unit_y, first_param, 0]`.
 	pub(super) axis: [f32; 4],
 	/// The color at the end of the gradient axis.
 	pub(super) color_end: [f16; 4],
@@ -523,11 +494,7 @@ pub(super) struct UiPaintEntry {
 	pub(super) unused: [f16; 4],
 }
 
-/// The `UiPaintTable` struct collects the gradient and material paints of one frame's primitives, which they name by
-/// index in their header.
-///
-/// Entry zero stands for a flat paint and is never read. Build the frame's primitives against it, then upload
-/// [`Self::entries`] beside the [`UiMaskTable`] entries.
+/// Per-frame gradient/material paint table (entry 0 = flat); upload [`Self::entries`] alongside [`UiMaskTable`].
 pub(super) struct UiPaintTable {
 	entries: Vec<UiPaintEntry>,
 	pub(super) truncated: bool,
@@ -553,8 +520,7 @@ impl UiPaintTable {
 		&self.entries
 	}
 
-	/// Returns the index a primitive painted with `paint` names: zero for a flat paint, else its entry. A full table
-	/// also returns zero, which paints the start color alone, and marks the frame truncated.
+	/// Returns paint table index (0 for flat or when full, marking `truncated`).
 	pub(super) fn index(&mut self, paint: &UiPaint) -> u32 {
 		if paint.is_flat() {
 			return 0;
@@ -566,8 +532,7 @@ impl UiPaintTable {
 		})
 	}
 
-	/// Adds an entry and returns its index. The pieces of one curve and the layers of one element repeat the same paint,
-	/// so a repeat of the last entry shares it.
+	/// Appends `entry` (deduplicating against the previous entry for repeated curve pieces/layers).
 	pub(super) fn push(&mut self, entry: UiPaintEntry) -> u32 {
 		if self.entries.len() > 1 && self.entries.last() == Some(&entry) {
 			return self.entries.len() as u32 - 1;
@@ -581,8 +546,7 @@ impl UiPaintTable {
 	}
 }
 
-/// The size of a box drawn at `size` under the inherited `scale`, in its own units before that scale. A zero scale
-/// leaves the size as it is, since nothing of the box shows.
+/// Divides `size` by inherited `scale` to recover element-local units (zero scale leaves `size` unchanged).
 pub(super) fn unscaled(size: crate::ui::Size, scale: [f32; 2]) -> [f32; 2] {
 	let unscale = |extent: f32, scale: f32| if scale != 0.0 { extent / scale } else { extent };
 	[unscale(size.x(), scale[0]), unscale(size.y(), scale[1])]
@@ -599,11 +563,9 @@ pub(super) const UI_KIND_SECTOR_BLUR: u32 = 7;
 pub(super) const UI_KIND_PATH: u32 = 8;
 /// A backdrop blur shaped by a path. Its resolution mix rides in `color.w`, since a backdrop blur paints no color.
 pub(super) const UI_KIND_PATH_BLUR: u32 = 9;
-/// A Gaussian-blurred rounded rectangle. `a` is the element's rectangle already moved by the offset and grown by the
-/// spread, `radii` its grown corners, and `sides.x` the sigma in pixels.
+/// Gaussian outer shadow: `a` = offset/grown rect, `radii` = grown corners, `sides.x` = pixel sigma.
 pub(super) const UI_KIND_SHADOW: u32 = 10;
-/// An inset shadow. `a` is the element's rectangle, `radii` its corners, and `sides` the sigma, the spread, and the
-/// offset in pixels; the shader moves and shrinks the hole.
+/// Inset shadow: `a` = rect, `radii` = corners, `sides` = sigma/spread/offset (shader shifts hole).
 pub(super) const UI_KIND_INSET_SHADOW: u32 = 11;
 /// A shadow read back from a blurred caster. `radii.x` holds the resolution mix.
 pub(super) const UI_KIND_SAMPLED_SHADOW: u32 = 12;
@@ -617,8 +579,7 @@ pub(super) const UI_MAX_SAMPLED_SHADOW_SIGMA: f32 = UI_BLUR_SIGMA_SCALE * 8.0;
 pub(super) const UI_CURVE_CAP_START: u32 = 1;
 pub(super) const UI_CURVE_CAP_END: u32 = 2;
 
-/// Bits of a [`UiPrimitive`] header: the kind in the low 4, the mask index in the next 12, and the paint index in the
-/// high 16. The widths hold [`MAX_UI_MASKS`] and [`MAX_UI_PAINTS`] indices; `layouts/ui.besl` decodes the same bits.
+/// [`UiPrimitive`] header bit layout (`kind:4 | mask:12 | paint:16`), matching `layouts/ui.besl` ([`MAX_UI_MASKS`], [`MAX_UI_PAINTS`]).
 const HEADER_MASK_SHIFT: u32 = 4;
 const HEADER_PAINT_SHIFT: u32 = 16;
 const HEADER_KIND_BITS: u32 = (1 << HEADER_MASK_SHIFT) - 1;
@@ -632,8 +593,7 @@ const SHAPE_FADE_BITS: u32 = (1 << 12) - 1;
 pub(super) const SECTOR_FULL_TURN: u32 = 1 << 12;
 /// A trapezoid's or trapezoid blur's `data0` flag for vertical parallel edges instead of horizontal ones.
 pub(super) const TRAPEZOID_VERTICAL: u32 = 1 << 12;
-/// Where a rectangle's, its blur's, or a shadow's corner exponent starts in `data0`, its fixed point steps per unit
-/// above 1, and its width in bits. 18 bits reach past the exponent's limit of 8 and hold every integer exactly.
+/// Corner-exponent bitfield in `data0` (18 bits at 1/32768 steps above 1.0, exact for integers up to 8).
 const SHAPE_EXPONENT_SHIFT: u32 = 12;
 const SHAPE_EXPONENT_SCALE: f32 = 32_768.0;
 const SHAPE_EXPONENT_BITS: u32 = (1 << 18) - 1;
@@ -642,49 +602,21 @@ const SHAPE_ROUNDED: u32 = 1 << 30;
 pub(super) const SHAPE_STROKED: u32 = 1 << 31;
 const _: () = assert!(MAX_UI_MASKS - 1 <= SHAPE_FADE_BITS as usize);
 
-/// Packs the `data0` of a rectangle, its blur, or a shadow with no edge fade: the corner exponent and whether any
-/// corner is rounded or the rectangle stroked. [`UiPrimitive::set_fade`] adds the fade once the frame's mask table
-/// names it.
+/// Packs shape `data0` (corner exponent + rounded/stroked flags); [`UiPrimitive::set_fade`] adds fade later.
 pub(super) fn shape_bits(corner_exponent: f32, rounded: bool, stroked: bool) -> u32 {
 	let exponent = (((corner_exponent - 1.0) * SHAPE_EXPONENT_SCALE).round().max(0.0) as u32).min(SHAPE_EXPONENT_BITS);
 	exponent << SHAPE_EXPONENT_SHIFT | if rounded { SHAPE_ROUNDED } else { 0 } | if stroked { SHAPE_STROKED } else { 0 }
 }
 
-/// Packs a curve piece's `data0`: the piece, the piece count, and its [`UI_CURVE_CAP_START`] and [`UI_CURVE_CAP_END`]
-/// flags. A count fits 8 bits because [`MAX_CURVE_PIECES`] does.
+/// Packs curve piece `data0` (`piece | count<<8 | caps<<16` using [`UI_CURVE_CAP_START`]/[`UI_CURVE_CAP_END`], [`MAX_CURVE_PIECES`] <= 255).
 pub(super) fn curve_bits(piece: u32, count: u32, caps: u32) -> u32 {
 	debug_assert!(piece < count && count <= MAX_CURVE_PIECES && caps <= 3);
 	piece | count << 8 | caps << 16
 }
 const _: () = assert!(MAX_CURVE_PIECES <= 255);
 
-/// The `UiPrimitive` struct is one quad of the UI: a rectangle layer, a glyph, an image, a backdrop blur, or a curve piece.
-///
-/// The vertex shader pulls six vertices from each record, so the UI needs no vertex or index
-/// buffer and every primitive between two backdrop blurs shares one draw.
-///
-/// | Kind | `bounds` | `a` | `data0` | `radii` | `sides` |
-/// | --- | --- | --- | --- | --- | --- |
-/// | Rectangle | clipped quad | unclipped x, y, width, height | [`shape_bits`] and edge fade mask index | corner radii | stroke widths |
-/// | Rectangle blur | clipped quad | unclipped x, y, width, height | [`shape_bits`] and edge fade mask index | corner radii | |
-/// | Sector, sector blur | clipped quad | unclipped x, y, width, height | [`SECTOR_FULL_TURN`] and edge fade mask index | edge inset | inner radius ratio, start angle, sweep angle, stroke width |
-/// | Shadow, inset shadow | clipped quad | see [`UI_KIND_SHADOW`] and [`UI_KIND_INSET_SHADOW`] | [`shape_bits`] | corner radii | sigma, and an inset shadow's spread and offset |
-/// | Sampled shadow | quad | | | resolution mix | |
-/// | Curve piece | control points 0 and 1 | control points 2 and 3 | [`curve_bits`] | half width | |
-/// | Image | clipped quad | texture rectangle | texture slot | | |
-/// | Slug glyph, path, path blur | clipped quad | origin x, origin y, pixels per outline unit on x and y | band data location | | |
-///
-/// `header` holds the kind, the index into the frame's [`UiMaskTable`], and the index into its [`UiPaintTable`]. A bare
-/// `UI_KIND_*` value is the header of a record with no mask and a flat paint; set the rest with [`Self::set_mask`] and
-/// [`UiPaint::apply`]. A Slug outline's band scale and offset and its last bands live in the outline's band data, which
-/// every glyph drawn from it shares. A backdrop blur paints no color of its own, so every backdrop blur keeps its
-/// resolution mix in `color.w`.
-///
-/// A record takes 64 bytes, one cache line, and every redrawn frame copies each one to the GPU. Positions and the shape
-/// rectangle are single precision, because a pixel coordinate needs more than the 11 bits a half holds. Colors, corner
-/// radii, stroke widths, and the other per-kind values are half precision: the layer the UI draws to holds half floats,
-/// and a half resolves a radius under 512 pixels to a quarter pixel or better. `layouts/ui.besl` declares the same
-/// members in the same order.
+/// 64-byte (one cache line) GPU quad record matching `layouts/ui.besl`, pulled as 6 vertices without vertex/index buffers.
+/// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct UiPrimitive {
@@ -738,9 +670,7 @@ impl UiPrimitive {
 	}
 }
 
-/// Narrows four values to the half precision a [`UiPrimitive`] stores its colors, corner radii, and stroke widths in.
-///
-/// Positions stay single precision; see the layout notes on [`UiPrimitive`].
+/// Narrows 4 floats to f16 for [`UiPrimitive`] colors, radii, and sides.
 #[inline]
 pub(super) fn half(values: [f32; 4]) -> [f16; 4] {
 	values.map(|value| value as f16)
@@ -750,8 +680,7 @@ pub(super) fn half(values: [f32; 4]) -> [f16; 4] {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct UiClipMaskEntry {
-	/// Hard clip as x0, y0, x1, y1. Only curves need it; every other quad is trimmed on the CPU.
-	/// The clip and the mask are tested before the turn, where the primitive is laid out.
+	/// Pre-rotation hard clip `[x0, y0, x1, y1]` (curves and moving quads; other quads are CPU-trimmed).
 	pub(super) clip: [f32; 4],
 	/// Mask rectangle as x, y, width, height. A zero size disables the mask.
 	pub(super) rect: [f32; 4],
@@ -778,10 +707,7 @@ impl UiClipMaskEntry {
 	};
 }
 
-/// The `UiMaskTable` struct deduplicates the clips and masks of one frame's primitives.
-///
-/// A mask belongs to a container, so most primitives share a handful of entries instead of each
-/// carrying its own copy.
+/// Deduplicates per-frame clip/mask/motion entries shared across container children.
 pub(super) struct UiMaskTable {
 	entries: Vec<UiClipMaskEntry>,
 	// Every element of a list can carry its own mask, so the lookup has to stay cheap next to building a primitive.
@@ -819,8 +745,7 @@ impl UiMotionBlur {
 		interval: f32,
 	) -> Self {
 		let shutter = settings.shutter.as_seconds_f32();
-		// A motion that took no longer than the shutter, such as under a manual clock that wasn't advanced, is
-		// covered whole.
+		// Cap shutter fraction at 1.0 when interval <= shutter (e.g. unadvanced manual clock).
 		let shutter_fraction = if shutter > 0.0 { (shutter / interval).min(1.0) } else { 0.0 };
 		Self {
 			shutter_fraction,
@@ -850,13 +775,8 @@ impl Default for UiMaskTable {
 /// Points that travel less than this many pixels during the shutter draw still.
 const UI_MIN_MOTION_PIXELS: f32 = 0.05;
 
-/// The `UiMotionRecord` struct is one motion in pixels, as the fragment shader warps by it. It is stored in the clip
-/// mask buffer, in an entry of its own, so moving primitives need no other buffer; see `motion_warp` in
-/// `ui-fragment.besl`.
-///
-/// At shutter time `t` from 0, now, to 1, the shutter's start, a point `x` was drawn at
-/// `center + R(t * angle) * (I + t * scale) * (x - center) + t * translation`, in the element's current unrotated
-/// frame, where `R` turns clockwise and `scale` holds the change of the linear part beside the turn.
+/// Pixel-space motion-blur warp stored in a clip-mask slot (`motion_warp` in `ui-fragment.besl`):
+/// `x(t) = center + R(t*angle)*(I + t*scale)*(x - center) + t*translation` for shutter `t in [0, 1]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct UiMotionRecord {
 	pub(super) center: [f32; 2],
@@ -928,8 +848,7 @@ impl UiMotionRecord {
 			cos * l[2] - sin * l[0],
 			cos * l[3] - sin * l[1],
 		];
-		// A turn sweeps every point along an arc about the motion's fixed point, which is the exponential map of a
-		// rigid motion. Without a turn, or without a fixed point, points travel straight from the element's middle.
+		// Rotate about the rigid fixed point when turning, else translate from element center.
 		let (a, b, c, d) = (1.0 - l[0], -l[1], -l[2], 1.0 - l[3]);
 		let determinant = a * d - b * c;
 		let center = if angle.abs() > 1.0e-4 && determinant.abs() > 1.0e-8 {
@@ -1080,8 +999,7 @@ impl UiMaskTable {
 		&self.entries
 	}
 
-	/// Returns the index of a layout-space clip and mask in viewport pixels. Pass the clip only for
-	/// primitives the CPU does not trim.
+	/// Returns deduplicated pixel-space clip/mask index (pass `clip` only for un-trimmed primitives).
 	pub(super) fn index(&mut self, clip: Option<DrawClip>, mask: Option<DrawClipMask>, sx: f32, sy: f32) -> u32 {
 		if clip.is_none() && mask.is_none() {
 			return 0;
@@ -1195,11 +1113,9 @@ pub(super) struct UiBlurKernel {
 }
 
 impl UiBlurKernel {
-	// Generates the normalized integer taps out to the kernel's support first, then packs adjacent positive
-	// taps for bilinear filtering without scaling their weighted offsets.
+	// Generates normalized integer taps and packs adjacent pairs for bilinear sampling.
 	pub(super) fn gaussian(sigma: f32) -> Self {
-		// Support is even, so every bilinear pair reads two weighted taps. A pair whose second tap weighed nothing
-		// would sample on a texel center, where UV rounding can reach one texel past the planned regions.
+		// Keep support even so every bilinear pair reads two weighted taps without UV-rounding past planned regions.
 		let support = if sigma.is_finite() && sigma > 0.0 {
 			((sigma * UI_BLUR_GAUSSIAN_SIGMAS / 2.0).ceil() as u32 * 2).min(UI_BLUR_GAUSSIAN_SUPPORT)
 		} else {
@@ -1313,23 +1229,16 @@ pub(super) enum UiBlurSource {
 	Shape { first: u32, count: u32 },
 }
 
-/// The `UiStep` enum is one recorded step of a UI frame, in painter order.
-///
-/// A frame's steps alternate between draws and blurs, and both begin and end with a draw. Only the
-/// first draw can be empty, when the frame starts with a blur or draws nothing.
+/// Alternating painter-order draw and blur steps (begins and ends with `Draw`; first may be empty).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum UiStep {
 	/// One draw of consecutive primitives, recorded as its own pass.
 	Draw { first: u32, count: u32 },
-	/// A backdrop blur reads the layer drawn so far, so it ends the draw before it. Its own quad
-	/// is the first primitive of the draw that follows.
+	/// Backdrop blur ending the preceding draw; its quad starts the following draw.
 	Blur(UiBlurDispatch),
 }
 
-/// The `UiPrimitives` struct carries one frame's primitives in painter order and the steps that draw them.
-///
-/// The primitive records live in the storage the caller passed to `build_ui_primitives`, so the render pass can keep
-/// them across frames without another copy. The steps and images live in the frame arena.
+/// Frame primitives (caller-owned `Vec` reused across frames) and arena-allocated steps/images/materials.
 #[derive(Debug)]
 pub(super) struct UiPrimitives<'a> {
 	/// The first record is the quad that clears damaged regions; the steps start after it.
@@ -1337,8 +1246,7 @@ pub(super) struct UiPrimitives<'a> {
 	pub(super) steps: Vec<UiStep, &'a bumpalo::Bump>,
 	/// Each image primitive and the draw-list image it shows. The pass writes the texture slot into it.
 	pub(super) images: Vec<(u32, u32), &'a bumpalo::Bump>,
-	/// Each material fill's primitive and the [`UiMaterialFill`] it paints with, in record order. The pass writes the
-	/// element's scale and parameter entries into it, and draws it with the material's pipeline.
+	/// `(primitive, material_fill)` pairs in record order for parameter/pipeline placement.
 	pub(super) materials: Vec<(u32, u32), &'a bumpalo::Bump>,
 	pub(super) truncated: bool,
 	pub(super) dropped_glyphs: usize,
@@ -1355,8 +1263,7 @@ pub(super) struct UiImageTexture {
 	pub(super) slot: u32,
 }
 
-/// The `UiImageBinding` enum tells whether a texture slot samples an image the pass owns and fills from pixels or one
-/// the application's GPU work writes, which the pass must never write or resize.
+/// Distinguishes pass-owned bitmap textures from external GPU images (never written or resized by the pass).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum UiImageBinding {
 	/// An `RGBA8UNORM` image the pass created and copies pixels into.
@@ -1374,11 +1281,7 @@ impl UiImageBinding {
 	}
 }
 
-/// The `UiPreparedFrame` struct retains the steps recorded for one render revision, viewport, and damage set.
-///
-/// Geometry, uploads, and glyph residency are only redone when the render
-/// revision, the viewport extent, the text renderer's glyph generation, or the damaged
-/// regions change. Frames that repeat the same key reuse the GPU buffers already in place.
+/// Cached draw steps for `(revision, extent, glyph_generation, path_generation, damage)` so identical frames reuse GPU buffers.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct UiPreparedFrame {
 	pub(super) revision: Option<engine::RenderRevision>,
@@ -1388,15 +1291,13 @@ pub(super) struct UiPreparedFrame {
 	/// Only elements touching these regions have primitives in this frame.
 	pub(super) damage: Vec<UiPixelRegion>,
 	pub(super) steps: Vec<UiStep>,
-	/// The ranges of primitive records, as `[first, end)`, that draw with a pipeline other than the still ubershader:
-	/// the moving one, or a material's. Sorted and disjoint; see `draw_runs`.
+	/// Sorted, disjoint `[first, end)` ranges using non-still pipelines (`draw_runs`).
 	pub(super) runs: Vec<(u32, u32, super::UiRun)>,
 	/// The pipelines of the materials [`super::UiRun::Material`] indexes.
 	pub(super) material_pipelines: Vec<crate::rendering::PipelineRef>,
 }
 
-/// The `UiMaterialPlacement` struct is what placing a frame's material fills decided: the pipelines they draw with, and
-/// which record draws with which, in record order.
+/// Resolved material pipelines and `(record, pipeline_slot)` pairs in record order.
 #[derive(Default)]
 pub(super) struct UiMaterialPlacement {
 	pub(super) pipelines: Vec<crate::rendering::PipelineRef>,
@@ -1535,10 +1436,7 @@ pub(super) fn draw_clip_from_geometry(clip: Option<Geometry>) -> Option<DrawClip
 	})
 }
 
-/// Resolves the mask that fades a layer's own paint inward from its element's box, following the element's corners.
-///
-/// The fragment shader reads it through the primitive's `data0` and never turns by it, so it carries no turn and
-/// equal fades share one table entry.
+/// Builds an unrotated per-layer edge-fade mask (indexed via `data0` so equal fades deduplicate).
 pub(super) fn layer_fade_mask(
 	position: [f32; 2],
 	size: [f32; 2],
@@ -1577,8 +1475,7 @@ pub(super) fn draw_clip_mask_from_layout(
 	})
 }
 
-/// Returns the clip mask every draw entry of a render entry shares, listing the entry's motion in `motions` when it
-/// moved.
+/// Resolves a render entry's shared clip mask, appending its motion to `motions` when moving.
 #[inline]
 pub(super) fn placement_clip_mask(
 	render: &engine::Render,
@@ -1592,9 +1489,7 @@ pub(super) fn placement_clip_mask(
 	draw_clip_mask_from_layout(placement.clip_mask, placement.rotation, motion)
 }
 
-/// Lists the motion of a moving render entry in `motions` and returns its [`DrawClipMask::motion`].
-// Kept out of line: each entry kind's loop in `update_from_render` calls it, and inlining it into all of them slows
-// adopting renders where nothing moves.
+/// Appends a moving entry to `motions` and returns its [`DrawClipMask::motion`] (out-of-line so still renders stay fast).
 #[inline(never)]
 fn push_draw_motion(
 	previous: &crate::ui::layout::RenderMotion,
@@ -1627,11 +1522,7 @@ pub(super) fn turned_bounds(bounds: [f32; 4], mask: Option<DrawClipMask>, sx: f3
 	}
 }
 
-/// Converts a layout rectangle to viewport pixels with its edges on whole pixels, as `[x0, y0, x1, y1]`.
-///
-/// Every rectangle, clip, and mask goes through here, so shared edges stay shared
-/// and a one pixel border covers one pixel instead of straddling two. Edges round
-/// rather than sizes, and a visible span never rounds away.
+/// Snaps layout rect edges to whole pixels `[x0, y0, x1, y1]` so shared borders align and visible spans stay >= 1 px.
 pub(super) fn snapped_rect(position: [f32; 2], size: [f32; 2], sx: f32, sy: f32) -> [f32; 4] {
 	let span = |position: f32, size: f32, scale: f32| {
 		let start = (position * scale).round();

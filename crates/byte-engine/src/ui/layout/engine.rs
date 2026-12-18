@@ -5,14 +5,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-/// The [`Engine`] struct owns UI evaluation state, text shaping, and pointer
-/// interaction for one viewport.
-///
-/// Create an engine with [`Self::new`] or [`Self::with_context`], mount the root
-/// component with [`Self::mount`], then call [`Self::evaluate`] and
-/// [`Self::render`] for each frame.
-/// See [Build a user interface](/docs/use/gui)
-/// for component, event, focus, and render-pass integration.
+/// Owns UI evaluation, text shaping, and input for one viewport ([`Self::new`]/[`Self::with_context`] -> [`Self::mount`] -> [`Self::evaluate`] -> [`Self::render`]).
 pub struct Engine<C = ()> {
 	cursor_position: UiPoint,
 	/// Whether a press is down, from [`Self::pointer_pressed`] until its release or a cancel.
@@ -35,11 +28,9 @@ pub struct Engine<C = ()> {
 	text_edits: VecDeque<TextEdit>,
 	/// Directional focus moves queued since the last evaluation, applied in order; see [`Self::move_focus`].
 	focus_moves: VecDeque<Direction>,
-	/// Each layer's last placed focused element, its box center, and whether it was a focusable container, which
-	/// kept focus hands over from; see [Kept focus](/docs/reference/gui/focus#kept-focus).
+	/// Per-layer last placed focus (center + focusable flag) for kept-focus handoff.
 	focus_memory: Vec<FocusMemory>,
-	/// Each layer's focused element as the last reveal saw it, so only focus that's new scrolls into view. See
-	/// [Reveal](/docs/reference/gui/focus#reveal).
+	/// Last revealed focus per layer so only new focus triggers scroll-into-view.
 	revealed: Vec<runtime::Focus>,
 	/// The boxes of the element keys reach after the last evaluation, so a focus box change wakes its waits.
 	focus_box: Option<ElementGeometry>,
@@ -47,8 +38,7 @@ pub struct Engine<C = ()> {
 	focus_layers: Vec<Option<Id>>,
 	/// Reused by directional moves for their breadth-first walks.
 	focus_walk: VecDeque<usize>,
-	/// Enter presses (`true`) and releases (`false`) queued since the last evaluation, which accept the focused
-	/// element; see [Accept](/docs/reference/gui/focus#accept).
+	/// Queued Enter presses (`true`) and releases (`false`) for focused-element accept.
 	accepts: VecDeque<bool>,
 	/// The element the routed accept press marked, which its release actuates while it keeps focus.
 	accept_target: Option<Id>,
@@ -83,26 +73,21 @@ pub struct Engine<C = ()> {
 	hit_offsets: Vec<u32>,
 	/// The revision the next changed render receives. Each engine numbers its own renders.
 	next_render_revision: u64,
-	/// Tree indices of the elements the retained render shows moving, with the area their blur covers. The next
-	/// render revisits them and repairs that area, so they settle.
+	/// Moving elements and their swept blur areas from the retained render so next frame settles and repairs them.
 	moving: Vec<(usize, Option<Geometry>)>,
-	/// Where visual edits first found each element since the retained render, by tree index, which the next render's
-	/// motions start from. Only records of [`Self::moved_generation`] are current.
+	/// Earliest box per element since the retained render (valid only for [`Self::moved_generation`]).
 	moved_boxes: Vec<clipping::MovedBox>,
 	/// The generation of current [`Self::moved_boxes`] records. Advancing it forgets every record without a write.
 	moved_generation: u64,
 	/// The previous render's `moving`, kept so listing moving elements allocates nothing while they keep moving.
 	moving_scratch: Vec<(usize, Option<Geometry>)>,
-	/// Whether an evaluation ran since the retained render was built while it showed motion; the next
-	/// [`Self::render`] then rebuilds it, so still elements draw sharp.
+	/// Triggers a rebuild on next [`Self::render`] so previously moving elements settle sharp.
 	settle_motion: bool,
 	/// Frame time evaluated since the retained render was built, which its successor's motion spans.
 	motion_interval: crate::simulation::time::MediaTime,
-	/// The springs that move children of containers with a placement spring; see
-	/// [Placement motion](/docs/reference/gui/layout#placement-motion).
+	/// Placement-motion springs for children of spring-animated containers.
 	placement_motion: placement_motion::PlacementMotion,
-	/// The nodes the host last received, so each accessibility update sends what changed; see
-	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	/// Retained accessibility tree for incremental host updates.
 	accessibility: accessibility_tree::AccessibilityTree,
 }
 
@@ -118,10 +103,7 @@ struct RetainedLayout {
 	acceleration: MouseClickAcceleration,
 }
 
-/// Lends a host the retained layout.
-///
-/// It takes the field rather than the engine, so input routing can hit-test while it keeps changing the engine's
-/// other state.
+/// Borrows the retained layout separately from `Engine` so input routing can hit-test while mutating other fields.
 fn snapshot_of(retained: &RetainedLayout) -> Snapshot<'_> {
 	Snapshot {
 		#[cfg(test)]
@@ -141,10 +123,7 @@ struct RetainedRender {
 	render: Render,
 }
 
-/// The `Footprint` struct records everything that decides one element's pixels.
-///
-/// Two equal footprints draw identically, so a render only damages elements whose
-/// footprint changed, appeared, or disappeared since the previous render.
+/// Visual fingerprint of one rendered element so unchanged elements emit no damage.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Footprint {
 	id: u32,
@@ -174,8 +153,7 @@ impl<C> Drop for Engine<C> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointerState {
-	/// Where the pointer is in layout units of the frame being evaluated, so it compares directly with
-	/// [`Geometry`].
+	/// Pointer position in layout units (compares directly with [`Geometry`]).
 	pub position: UiPoint,
 	pub pressed: bool,
 }
@@ -229,28 +207,20 @@ impl Default for Engine<()> {
 }
 
 impl Engine<()> {
-	/// Creates a UI engine without application-specific shared context.
-	///
-	/// Next, call [`Self::mount`] with the root asynchronous component.
+	/// Creates a UI engine without shared context; next call [`Self::mount`].
 	pub fn new() -> Self {
 		Self::with_context(())
 	}
 }
 
 impl<C: 'static> Engine<C> {
-	/// Measures text with `fonts` instead of a system font: the first is the default, and text picks another by name
-	/// with [`Properties::font`](crate::ui::Properties::font).
-	///
-	/// Give the UI render pass the same list, so layout and drawing agree on glyph sizes. See [`crate::ui::Fonts`].
+	/// Uses custom [`crate::ui::Fonts`] (first = default; pass the same list to the UI render pass, select via [`Properties::font`](crate::ui::Properties::font)).
 	pub fn with_fonts(mut self, fonts: crate::ui::Fonts<'_>) -> Self {
 		self.text_system = TextSystem::with_fonts(fonts);
 		self
 	}
 
-	/// Creates a UI engine with shared application context available to components.
-	///
-	/// Next, call [`Self::mount`] with the root component, then begin the per-frame
-	/// [`Self::evaluate`] and [`Self::render`] sequence.
+	/// Creates a UI engine with shared context `ctx`; next call [`Self::mount`], then [`Self::evaluate`]/[`Self::render`].
 	pub fn with_context(ctx: C) -> Self {
 		let (sender, commands) = std::sync::mpsc::channel();
 		Self {
@@ -313,23 +283,12 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Sets the waker that runs the tick in which this engine evaluates.
-	///
-	/// A component woken from another thread, such as by a worker that finished loading, wakes this waker so the
-	/// host runs the tick that polls it. Pass `GraphicsApplication::waker` converted into a [`Waker`].
+	/// Sets the host [`Waker`] notified when a background task wakes a UI component.
 	pub fn set_waker(&mut self, waker: Waker) {
 		self.core.runtime.tasks.set_host_waker(waker);
 	}
 
-	/// Returns when this engine next needs an evaluation, or `None` when it only reacts to events.
-	///
-	/// The engine needs one now while a component waits for a frame, which includes every running animation, or a
-	/// woken component waits to be polled, or a component waits on a polled value and the application context was
-	/// written since it last read it. It needs one too when input arrived since the last evaluation, or when a
-	/// component changed the tree after the last layout, as one does in response to an event, so the change is laid
-	/// out. Otherwise the earliest UI timer decides. Hand the answer to the host that drives the engine, such as
-	/// `GraphicsApplication::schedule_tick`, or skip [`Self::evaluate`] until it comes; evaluate anyway when the
-	/// viewport's size changes.
+	/// Earliest instant this engine needs [`Self::evaluate`] (now if input, animations, motion, focus, context writes, or unlaid edits are pending; else next timer or `None`).
 	pub fn next_tick(&self) -> Option<std::time::Instant> {
 		let runtime = &self.core.runtime;
 		let unlaid = self
@@ -351,29 +310,17 @@ impl<C: 'static> Engine<C> {
 		runtime.next_deadline()
 	}
 
-	/// Moves the engine's clock on by `elapsed`, which the next evaluation's frame takes as its time. From the first
-	/// call on, frames take only the time advanced this way instead of the wall clock, so a test can step to any frame
-	/// of an animation run; see [`EvaluationContext::animate`]. Timers keep the wall clock.
+	/// Switches animation frames ([`EvaluationContext::animation`]) to a manual clock advanced by `elapsed` (timers keep wall clock).
 	pub fn advance_clock(&mut self, elapsed: crate::simulation::time::MediaTime) {
 		self.core.runtime.clock.advance(elapsed);
 	}
 
-	/// Sets whether animations move or jump to their targets, from the player's preference. Under
-	/// [`MotionPreference::Reduced`](crate::accessibility::MotionPreference::Reduced), every animation run and every
-	/// animation handle reaches its target in the next frame it moves; callbacks still run, so components need no
-	/// change.
-	///
-	/// Pass `GraphicsApplication::motion` each frame
-	/// before [`Self::evaluate`], as you pass its layout size. See [Reduced motion](/docs/reference/gui/animation#reduced-motion).
+	/// Sets [`MotionPreference::Reduced`](crate::accessibility::MotionPreference::Reduced) before [`Self::evaluate`] so animations snap to targets while keeping callbacks.
 	pub fn set_motion(&mut self, motion: crate::accessibility::MotionPreference) {
 		self.core.runtime.motion = motion;
 	}
 
-	/// Sets the factor every text's font size is multiplied by, from the player's preference, so text reads larger
-	/// without the rest of the UI growing. A new scale measures and draws every text again in the next evaluation.
-	///
-	/// Pass `GraphicsApplication::text_scale` each
-	/// frame before [`Self::evaluate`], as you pass its layout size. See [Text scale](/docs/reference/gui#text-scale).
+	/// Scales all font sizes before [`Self::evaluate`], invalidating cached text measurements on change.
 	pub fn set_text_scale(&mut self, text_scale: f32) {
 		if self.text_scale != text_scale {
 			self.text_scale = text_scale;
@@ -381,25 +328,18 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Returns the application context components read through [`Context::with`].
+	/// Returns the application context components read through [`EvaluationContext::with`].
 	pub fn ctx(&self) -> &C {
 		&self.core.ctx
 	}
 
-	/// Returns the application context for the host to change between evaluations.
-	///
-	/// Components waiting on polled values read it again in the next evaluation, so change it before
-	/// [`Self::evaluate`]: a change made after asks for one more evaluation through [`Self::next_tick`]. Read with
-	/// [`Self::ctx`] when you don't change it.
+	/// Mutably borrows context and marks it written so polled readers re-evaluate (prefer [`Self::ctx`] when reading; call before [`Self::evaluate`] to avoid extra [`Self::next_tick`]).
 	pub fn ctx_mut(&mut self) -> &mut C {
 		self.core.written = true;
 		&mut self.core.ctx
 	}
 
-	/// Mounts the root asynchronous component into the retained UI tree.
-	///
-	/// Pass an async function or closure, such as `async |ctx| { ... }`. Next, call [`Self::evaluate`] once per frame
-	/// after updating pointer, key, and text input state.
+	/// Mounts the root async component; call [`Self::evaluate`] each frame after updating input.
 	pub fn mount<F>(&mut self, root: F)
 	where
 		F: AsyncFnOnce(&mut EvaluationContext<C>) + 'static,
@@ -413,11 +353,7 @@ impl<C: 'static> Engine<C> {
 		self.core.runtime.spawn(ScopeId::ROOT, ROOT_PATH, future);
 	}
 
-	/// Evaluates mounted UI tasks and returns a snapshot of the resulting layout.
-	///
-	/// A changed viewport size first ends the interaction in progress as
-	/// [`Self::cancel`] does. The snapshot borrows the engine, so inspect or hit-test it, then drop it.
-	/// Next, call [`Self::render`] and submit the returned render data through [`crate::ui::UiRenderPass`].
+	/// Evaluates UI tasks/layout/input for `size` (cancelling active gestures via [`Self::cancel`] on resize) and returns a snapshot; next call [`Self::render`] for [`crate::ui::UiRenderPass`].
 	pub fn evaluate(&mut self, size: Size, frame_allocator: &bumpalo::Bump) -> Snapshot<'_> {
 		// Layout distances and the held source's place change with the viewport.
 		if self.retained_layout.as_ref().is_some_and(|retained| retained.size != size) {
@@ -466,8 +402,7 @@ impl<C: 'static> Engine<C> {
 				.and_then(|retained| snapshot_of(retained).hit(self.cursor_position, None))
 		};
 		let tree = &mut self.core.tree;
-		// Scrolls move before layout, from the last layout's ranges, so this frame draws where they stand. See
-		// [Scrolling](/docs/reference/gui/layout#scrolling).
+		// Step scroll and placement springs before layout so placement sees current offsets.
 		let runtime = &mut self.core.runtime;
 		let (elapsed, motion) = (runtime.frame_time, runtime.motion);
 		let pointer = runtime.drag.capture().map(|capture| capture.position);
@@ -480,8 +415,7 @@ impl<C: 'static> Engine<C> {
 		if runtime.scroll.step(tree, &layout, input, elapsed, motion) {
 			runtime.wake_state_waits();
 		}
-		// Placement springs move before layout, as visual edits, so a replayed layout retargets them from this frame's
-		// place. See [Placement motion](/docs/reference/gui/layout#placement-motion).
+		// Step placement springs as visual edits so a replayed layout retargets from their current pose.
 		self.placement_motion.step(tree, elapsed, motion);
 		let mut revisions = tree.revisions;
 		let unchanged = self
@@ -492,8 +426,7 @@ impl<C: 'static> Engine<C> {
 			let placement_unchanged = self.retained_layout.as_ref().is_some_and(|retained| {
 				retained.tree.placement == revisions.placement
 					&& retained.size == size
-					// Only edited text needs checking. Keep the refreshed measurement if a
-					// changed size falls through to full placement, so it is not measured twice.
+					// Re-measure only edited texts, keeping cached sizes if full layout runs.
 					&& tree.text_changes.iter().all(|&index| {
 						let cached = &mut self.measurements[index];
 						let Some((_, available, previous_size)) = *cached else {
@@ -504,8 +437,7 @@ impl<C: 'static> Engine<C> {
 					})
 			});
 			let visuals_changed = !tree.visual_changes.is_empty();
-			// Unchanged placement reuses the retained elements. They are moved out while the rest of the retained
-			// layout is updated, and moved back once this evaluation no longer reads them.
+			// Move retained elements out while updating layout metadata, then restore them.
 			let previous = self
 				.retained_layout
 				.as_mut()
@@ -556,8 +488,7 @@ impl<C: 'static> Engine<C> {
 				for (offset, element) in self.placement.iter().enumerate() {
 					self.placement_indices[element.index] = offset;
 				}
-				// The new places head each placement spring somewhere new; the shifts they leave are visual edits the
-				// pass below draws, so the revisions this layout is retained with include them.
+				// Retarget placement springs to the new boxes; their shifts are included in retained revisions.
 				self.placement_motion
 					.retarget(tree, &self.placement, &self.placement_indices);
 				// A new layout can shrink a scroll's range, so each position is kept within it before the pass below.
@@ -592,8 +523,7 @@ impl<C: 'static> Engine<C> {
 					&& (placement_unchanged || retained.elements.as_slice() == elements)
 			});
 			if !geometry_unchanged {
-				// Resizing changes geometry without a tree mutation. Give each changed
-				// geometry its own revision so older snapshots keep distinct cache keys.
+				// Advance revision on resize so cached snapshots stay distinct.
 				let layout_revision = self.retained_layout.as_ref().map_or(1, |retained| retained.revision + 1);
 				// Only the transformed subtrees moved, so appearance outside them is still current.
 				let transformed_from = self
@@ -612,8 +542,7 @@ impl<C: 'static> Engine<C> {
 					size,
 					transformed_from,
 				);
-				// Moved subtrees patch the retained hit index in place while nothing else holds it
-				// and the topology is stable; anything else rebuilds the index from every element.
+				// Patch retained hit index in place when only visual subtrees moved and topology is unchanged.
 				let refreshed = transformed_from.is_some()
 					&& self.hit_offsets.len() == tree.elements.len()
 					&& self.retained_layout.as_mut().is_some_and(|retained| {
@@ -643,9 +572,7 @@ impl<C: 'static> Engine<C> {
 					debug_assert_eq!(previous.elements.len(), elements.len());
 					for (previous, element) in previous.elements.iter().zip(elements.iter()) {
 						debug_assert_eq!(previous.id, element.id);
-						// A changed logical size also changes the transformed one, short of a transform that collapses
-						// the element, which hides it anyway. Transforms never touch the content extent, so a change
-						// there is a placement change, such as a child that grew inside a fixed-size container.
+						// Skip unchanged bounds; transforms never alter content extent.
 						if previous.position != element.position
 							|| previous.size != element.size
 							|| previous.display_size != element.display_size
@@ -704,13 +631,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Reuses inherited appearance only for the same tree inputs and snapshot geometry.
-	///
-	/// `transformed_from` names the layout this geometry differs from by visual transforms
-	/// alone, within [`Self::dirty`]; appearance prepared for that layout is then refreshed
-	/// for those elements only, since state inherits strictly from the parent.
-	/// Refreshes inherited clipping and opacity for `elements`, or keeps them while the tree's appearance and the
-	/// layout are unchanged. Takes the engine's fields apart so callers can keep borrowing the tree.
+	/// Refreshes inherited clipping/opacity (incrementally over [`Self::dirty`] when only `transformed_from` visual transforms changed); split args let callers keep borrowing `tree`.
 	#[allow(clippy::too_many_arguments)]
 	fn prepare_appearance(
 		visual_state: &mut Vec<VisualState>,
@@ -776,10 +697,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Takes focus from the layer a press landed in, `target`'s or the base layer's when it hit nothing, unless it
-	/// landed on or inside the focused element, such as a button in a focused modal, or on the nearest hit-testable
-	/// element holding it, such as a text field's well, or the focused element is a focusable container, which a
-	/// gamepad needs to move from.
+	/// Releases focus in `target`'s layer unless the press hit inside the focused element, its holder, or a focusable container.
 	fn release_pressed_focus(&mut self, target: Option<Id>) {
 		let tree = &self.core.tree;
 		let runtime = &mut self.core.runtime;
@@ -797,10 +715,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Tells surfaces the pointer entered or left them, from this frame's geometry.
-	///
-	/// A held source is skipped so the surface beneath a dragged item is the one
-	/// that hears about the pointer, and the capture records it as its drop preview.
+	/// Routes pointer enter/exit events; skips `held` so surfaces underneath dragged items receive hover and drop previews.
 	// Kept small so the unchanged-hover comparison stays inline in every idle evaluation.
 	#[inline]
 	fn route_hover(&mut self, hovered: Option<Id>, held: Option<Id>) {
@@ -832,10 +747,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Takes the pointer shape from `target` or its nearest ancestor that sets one, or the default when none does.
-	///
-	/// It runs every evaluation rather than on hover changes only, so an edit to the hovered surface's shape, such as a
-	/// button that turns [`Pointer::NotAllowed`], shows without the pointer moving. The walk is as deep as the tree.
+	/// Resolves pointer shape from `target` and ancestors every evaluation so style edits (e.g. [`Pointer::NotAllowed`]) update without mouse motion.
 	fn resolve_pointer(&mut self, target: Option<Id>) {
 		let tree = &self.core.tree;
 		let pointer = target
@@ -852,10 +764,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Tells a dragged source where it is, once per evaluation and only after it moved.
-	///
-	/// The offset is in the units of the source's parent, through the transforms placed around it in the last
-	/// evaluated frame, so a source inside a zoomed layer moves by the layer's units and stays under the pointer.
+	/// Emits drag motion once per evaluation in the source parent's local units so zoomed layers track the pointer.
 	fn route_drag(&mut self) {
 		let UiPoll { runtime, tree, .. } = &mut self.core;
 		let Some(capture) = runtime.drag.report_motion() else {
@@ -882,8 +791,7 @@ impl<C: 'static> Engine<C> {
 		Some(normalized_to_layout(position, size))
 	}
 
-	/// Returns the frontmost surface at normalized window coordinates in the
-	/// last evaluated frame, without running layout.
+	/// Frontmost surface at normalized window coordinates in the last evaluated frame (no layout).
 	pub fn hit(&self, position: UiPoint) -> Option<Id> {
 		snapshot_of(self.retained_layout.as_ref()?).hit(position, None)
 	}
@@ -901,8 +809,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Applies the directional focus moves queued since the last evaluation, each from the focus the one before left,
-	/// against the boxes the last layout placed.
+	/// Applies queued directional focus moves sequentially against the last layout.
 	fn route_focus_moves(&mut self) {
 		if self.focus_moves.is_empty() {
 			return;
@@ -918,8 +825,7 @@ impl<C: 'static> Engine<C> {
 			let source = runtime
 				.focused()
 				.and_then(|id| Some((id, runtime.geometry.get(&id)?.geometry.logical)));
-			// A move stays in the source's layer. With no source, the frontmost focusable container names the layer:
-			// the highest depth rank, then the later layout index, which `max_by_key` keeps on ties.
+			// Stay in source's layer, or pick the frontmost focusable container's layer (`max_by_key` keeps later ties).
 			let layer = match source {
 				Some((id, _)) => tree.layer_of(id),
 				None => {
@@ -950,8 +856,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Scrolls each layer's newly focused element into view, in the containers with a scroll that hold it. See
-	/// [Reveal](/docs/reference/gui/focus#reveal).
+	/// Scrolls newly focused elements into view within their scroll containers.
 	fn reveal_focus(&mut self) {
 		let runtime = &mut self.core.runtime;
 		if runtime.focus == self.revealed {
@@ -967,8 +872,7 @@ impl<C: 'static> Engine<C> {
 		self.revealed.extend_from_slice(&runtime.focus);
 	}
 
-	/// Wakes focus box waits when the boxes of the element keys reach changed since the last evaluation. See
-	/// [Focus](/docs/reference/gui/focus).
+	/// Wakes focus-box waiters when the focused element's geometry changes.
 	fn follow_focus_box(&mut self) {
 		let runtime = &mut self.core.runtime;
 		let focus_box = runtime.focus_box();
@@ -978,8 +882,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Keeps a focused element in every layer that has a placed focusable container, and takes focus from elements
-	/// the last layout didn't place. See [Kept focus](/docs/reference/gui/focus#kept-focus).
+	/// Releases unplaced focus and keeps one focusable container focused per layer that has any.
 	fn keep_focus(&mut self) {
 		let Some(layout) = self.retained_layout.as_ref() else {
 			return;
@@ -1042,8 +945,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Publishes which elements a release would actuate now, by the pointer and by Enter, after focus settled. See
-	/// [Pressed state](/docs/reference/gui/interaction#pressed-state).
+	/// Publishes pointer/Enter pressed targets that would actuate on release.
 	fn update_pressed(&mut self) {
 		let runtime = &mut self.core.runtime;
 		let retained = self
@@ -1063,8 +965,7 @@ impl<C: 'static> Engine<C> {
 		runtime.set_pressed([pointer, enter]);
 	}
 
-	/// Actuates the element each Enter press marked when its release finds it still focused, as a click actuates
-	/// the surface it presses.
+	/// Actuates the Enter-marked element on release if it is still focused.
 	fn route_accepts(&mut self) {
 		let runtime = &mut self.core.runtime;
 		while let Some(pressed) = self.accepts.pop_front() {
@@ -1096,14 +997,7 @@ impl<C: 'static> Engine<C> {
 		});
 	}
 
-	/// Builds render data from the layout the last [`Self::evaluate`] produced.
-	///
-	/// Next, give the returned data to [`crate::ui::UiRenderPass`] for GPU drawing.
-	/// The render is retained by the engine: while the tree, its layout, and the
-	/// viewport are unchanged, the same render with the same [`Render::revision`]
-	/// is returned again. Cloning shares its contents; publish a clone only when
-	/// the revision changed, since a retained clone forces the next build to
-	/// allocate fresh buffers instead of reusing the engine's.
+	/// Returns retained render data for [`crate::ui::UiRenderPass`] (same [`Render::revision`] while unchanged; only clone on change so the engine can reuse buffers).
 	pub fn render(&mut self) -> &Render {
 		let layout = self
 			.retained_layout
@@ -1138,8 +1032,7 @@ impl<C: 'static> Engine<C> {
 		let mut visibility_unchanged = self.retained_render.as_ref().is_some_and(|retained| {
 			retained.tree.clip == tree.revisions.clip && retained.layout_revision == layout_revision && retained.size == size
 		});
-		// Geometry that moved by visual transforms alone, with appearance and clipping as
-		// the retained render saw them, leaves every entry outside the dirty subtrees as it is.
+		// Patch only dirty subtrees when solely visual transforms changed.
 		let incremental = self
 			.retained_render
 			.as_ref()
@@ -1162,8 +1055,7 @@ impl<C: 'static> Engine<C> {
 			.map(|retained| retained.render.revision);
 		let render_revision = RenderRevision(self.next_render_revision);
 		self.next_render_revision += 1;
-		// Reuse the engine-owned contents in place, allocation included. A consumer still holding the previous render
-		// keeps it, and every entry is then written into fresh contents.
+		// Reuse buffers in place if no consumer still holds the previous Arc.
 		let placement_unchanged = self
 			.retained_render
 			.as_ref()
@@ -1182,8 +1074,7 @@ impl<C: 'static> Engine<C> {
 			shared = std::sync::Arc::new(fresh);
 		}
 		let contents = std::sync::Arc::get_mut(&mut shared).expect("The render contents were just reclaimed or made.");
-		// Keep live identities independently of culling so sinks retain hidden canvas data.
-		// Placement edits are a conservative boundary for refreshing membership.
+		// Track live surface IDs independent of culling so sinks retain hidden canvases.
 		if !placement_unchanged {
 			// Refilled in place, so a changed screen keeps the list's storage.
 			let ids = &mut contents.surface_ids;
@@ -1192,8 +1083,7 @@ impl<C: 'static> Engine<C> {
 			ids.sort_unstable();
 			contents.surface_revision = render_revision;
 		}
-		// Motion is measured against the previous render only while it shows the same placement at the same size, so a
-		// layout replay, a resize, or a first render draws still.
+		// Only measure motion across identical placement and viewport size.
 		let motion_allowed = placement_unchanged && damage_base.is_some();
 		contents.motion_interval =
 			std::mem::replace(&mut self.motion_interval, crate::simulation::time::MediaTime::ZERO).as_seconds_f32();
@@ -1214,20 +1104,16 @@ impl<C: 'static> Engine<C> {
 		damage.clear();
 		motions.clear();
 		*painted = None;
-		// Elements shown moving last time are revisited even when nothing else changed, so they settle, and the area
-		// their blur covered is repaired.
+		// Revisit previously moving elements so they settle sharp and repair their blur area.
 		let previously_moving = std::mem::replace(&mut self.moving, std::mem::take(&mut self.moving_scratch));
-		// The earliest box each element had since the last render is where its motion starts. The records are read
-		// here and forgotten for the next render.
+		// Consume earliest boxes since last render and advance generation for the next.
 		let moved_generation = self.moved_generation;
 		self.moved_generation += 1;
 		damage.extend(previously_moving.iter().filter_map(|&(_, swept)| swept));
 		let spares = &mut self.render_spares;
 		// Entries can only be kept where they are when the previous lists were reclaimed.
 		let incremental = incremental && reclaimed;
-		// Rewrite the live prefix while reusing each entry's owned buffers. Entries left
-		// beyond that prefix are dropped after the walk, so removed content cannot escape.
-		// The live prefix length of each list, in the order of [`render_list`].
+		// Overwrite live prefix in place (recycling entry buffers) and drain tails after the walk.
 		let mut counts = [0usize; 5];
 		let previous_footprints = std::mem::take(&mut self.rendered_footprints);
 		let mut next_footprints = std::mem::take(&mut self.footprint_scratch);
@@ -1248,8 +1134,7 @@ impl<C: 'static> Engine<C> {
 		let stamp = layout_revision;
 		if incremental {
 			self.dirty_stamps.resize(tree.elements.len(), 0);
-			// Depth is a placement property, so order holds; only membership can flip, and a
-			// flip shifts entry slots, which the full walk below then rewrites.
+			// Depth is fixed by placement; if clip visibility flipped, fall back to a full rebuild.
 			let mut flipped = false;
 			for &(index, _) in &previously_moving {
 				self.dirty_stamps[index] = stamp;
@@ -1270,10 +1155,7 @@ impl<C: 'static> Engine<C> {
 		}
 		let incremental = incremental && visibility_unchanged;
 		if !visibility_unchanged {
-			// Stable depth order is shared by every primitive list. Keep it with visibility
-			// so paint-only rebuilds neither sort nor allocate scratch for larger render entries.
-			// Offsets are unique, so an unstable sort of (depth, offset) keeps layout order
-			// at equal depth without the scratch buffer a stable element sort would allocate.
+			// Unstable sort on `(depth, offset)` preserves layout order on ties without allocating scratch.
 			self.depth_order.clear();
 			self.depth_order
 				.extend(layout_elements.iter().enumerate().filter_map(|(offset, element)| {
@@ -1367,10 +1249,8 @@ impl<C: 'static> Engine<C> {
 				.and_then(|(previous, before)| element_motion(previous, before, &footprint, element.display_geometry()));
 			let motion = match moved {
 				Some((motion, swept)) => {
-					// The blur draws between the two places, so the damage of a moving element is the area both
-					// span, which already covers each place.
+					// Motion blur spans both endpoints, so `swept` covers both damage and painted area.
 					damage.extend(swept);
-					// The blur of a moving element paints everywhere between its two places.
 					join(painted, swept);
 					self.moving.push((index, swept));
 					motions.push(motion);
@@ -1403,8 +1283,7 @@ impl<C: 'static> Engine<C> {
 				scale: state.scale,
 				motion,
 			};
-			// Each arm writes its kind's next slot. Only layered geometry retains a style copy; images and text borrow
-			// what they need.
+			// Write next slot for this primitive kind; only layered geometry clones style.
 			let count = &mut counts[render_list(&retained_element.primitive)];
 			match &retained_element.primitive {
 				Primitives::Container(container) => write_entry(elements, count, local_unchanged, placement, |previous| {
@@ -1436,8 +1315,7 @@ impl<C: 'static> Engine<C> {
 					}
 				}),
 				Primitives::Path(path) => write_entry(path_elements, count, local_unchanged, placement, |previous| {
-					// The outline is shared with every draw list entry that shows it, and only copied here when the
-					// element changed.
+					// Share path outline across draws; only copy when id/version changed.
 					let segments = previous
 						.as_ref()
 						.filter(|entry| entry.path_id == path.id() && entry.version == path.version())
@@ -1542,12 +1420,7 @@ impl<C: 'static> Engine<C> {
 		self.scrolls.push(delta);
 	}
 
-	/// Reports `key` held or let go, such as from a keyboard or a gamepad button the host maps to a key.
-	///
-	/// A press reaches the focused element's [`on_key`](crate::ui::ContainerContext::on_key) waits. [`Key::Enter`]
-	/// is also the accept key: its press marks the focused element, and its release gives that element
-	/// [`Events::Actuated`], as a click does, if it's still focused. Map a gamepad's A button to Enter so one
-	/// Actuated wait answers the pointer, the keyboard, and the gamepad. See [Accept](/docs/reference/gui/focus#accept).
+	/// Updates `key` state for focused [`on_key`](crate::ui::EvaluationContext::on_key) waits; [`Key::Enter`] also actuates via [`Events::Actuated`] on release.
 	pub fn update_key_state(&mut self, key: Key, pressed: bool) {
 		self.input = true;
 		let was_pressed = self.key_states.insert(key, pressed).unwrap_or(false);
@@ -1562,10 +1435,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Presses a held key again for the focused element, as a platform key repeat does, without letting it go first.
-	///
-	/// Its [`on_key`](crate::ui::ContainerContext::on_key) future resolves once per repeat. See
-	/// [Key repeat](/docs/reference/input/actions#key-repeat).
+	/// Re-fires a held key for focused [`on_key`](crate::ui::EvaluationContext::on_key) waits without releasing it.
 	pub fn repeat_key(&mut self, key: Key) {
 		debug_assert!(
 			self.key_states.get(&key).copied().unwrap_or(false),
@@ -1575,12 +1445,7 @@ impl<C: 'static> Engine<C> {
 		self.key_presses.push_back(key);
 	}
 
-	/// Moves focus to the nearest focusable container in `direction`, such as for a D-pad press or an arrow key.
-	///
-	/// The move applies in the next [`Self::evaluate`], against the boxes its layout places, and leaves focus where
-	/// it is when nothing lies that way. With nothing focused, it focuses the first focusable container instead.
-	/// Mark the containers it can reach with [`Properties::focusable`](crate::ui::Properties::focusable). See
-	/// [Directional moves](/docs/reference/gui/focus#directional-moves).
+	/// Queues a directional focus move among [`Properties::focusable`](crate::ui::Properties::focusable) containers for next [`Self::evaluate`].
 	pub fn move_focus(&mut self, direction: Direction) {
 		self.input = true;
 		self.focus_moves.push_back(direction);
@@ -1600,10 +1465,7 @@ impl<C: 'static> Engine<C> {
 		}
 	}
 
-	/// Moves the pointer to normalized window coordinates, and a held source's capture with it.
-	///
-	/// Hover follows from the next [`Self::evaluate`]. Returns whether a source is held, so a host can keep a gesture
-	/// the UI took away from what's behind it. Next, end a held gesture with [`Self::pointer_released`].
+	/// Updates pointer position (normalized coords) and active capture; returns whether a source is held (end with [`Self::pointer_released`]).
 	pub fn pointer_moved(&mut self, position: UiPoint) -> bool {
 		self.input |= self.cursor_position != position;
 		self.cursor_position = position;
@@ -1615,9 +1477,7 @@ impl<C: 'static> Engine<C> {
 		held
 	}
 
-	/// Turns the held press into a scroll once the pointer has moved past the drag threshold, when the source or one of
-	/// its ancestors scrolls along the axis the pointer moved further along. The innermost such container takes it.
-	/// See [Scrolling](/docs/reference/gui/layout#scrolling).
+	/// Promotes a held press past the drag threshold into a scroll on the innermost matching scroll container.
 	fn begin_scroll_gesture(&mut self) {
 		let runtime = &mut self.core.runtime;
 		let Some((x, y)) = runtime.drag.may_scroll() else {
@@ -1639,15 +1499,7 @@ impl<C: 'static> Engine<C> {
 		runtime.drag.start_scrolling();
 	}
 
-	/// Presses the pointer at normalized window coordinates, and holds the surface it lands on until the release.
-	///
-	/// The surface comes from the last evaluated frame and receives [`Events::Grabbed`]. Only a surface with
-	/// [`Properties::draggable`](crate::ui::Properties::draggable) on can turn the press into a drag;
-	/// on any other, the press stays a click however far the pointer moves. Returns `false` when the UI
-	/// didn't take the press: it hit nothing, no frame was evaluated yet, or another source is held; give such a press
-	/// to what's behind the UI. Either way, the press takes focus from the layer it landed in; see
-	/// [Focus](/docs/reference/gui/focus). Next, forward motion through [`Self::pointer_moved`] and the release
-	/// through [`Self::pointer_released`].
+	/// Presses at normalized `position`, capturing the hit surface ([`Events::Grabbed`], draggable via [`Properties::draggable`](crate::ui::Properties::draggable)) and clearing layer focus; returns `false` if unhandled.
 	pub fn pointer_pressed(&mut self, position: UiPoint) -> bool {
 		self.cursor_position = position;
 		self.is_clicking = true;
@@ -1663,22 +1515,14 @@ impl<C: 'static> Engine<C> {
 			return false;
 		}
 		runtime.push_event(bare_event(source, Events::Grabbed));
-		// A press on moving content stops it where it's drawn and scrolls it from here, so it never actuates the
-		// surface it stopped on.
+		// Pressing moving scroll content stops it and starts scrolling instead of clicking it.
 		if let Some(owner) = runtime.scroll.moving_owner(&self.core.tree, source) {
 			self.start_scroll(owner, point);
 		}
 		true
 	}
 
-	/// Releases the pointer at normalized window coordinates and ends the held gesture as a click or a drop.
-	///
-	/// A gesture that never moved the drag threshold is a click: when the release lands on the held source in the last
-	/// evaluated frame, the source gets [`Events::Actuated`] when the next [`Self::evaluate`] routes input. An activated
-	/// gesture returns its drop, which also goes out as [`Events::Dropped`] to the surface under the release position,
-	/// so either the caller or a component can apply it. The source gets [`Events::DragEnded`] either way, last.
-	/// Components hear all of them from the next [`Self::evaluate`]. See
-	/// [Press, click, and drag](/docs/reference/gui/interaction#press-click-and-drag).
+	/// Releases the held gesture as a click ([`Events::Actuated`]) or drop ([`Events::Dropped`]), always emitting [`Events::DragEnded`] for next [`Self::evaluate`].
 	pub fn pointer_released(&mut self, position: UiPoint) -> Option<DragDrop> {
 		self.cursor_position = position;
 		self.is_clicking = false;
@@ -1697,8 +1541,7 @@ impl<C: 'static> Engine<C> {
 		if dropped.is_none() && !scrolling && self.hit(position) == Some(held) {
 			self.clicks.push(held);
 		}
-		// The target is any surface under the release point other than the source, in the frame the caller measured
-		// the release against. Both events go out now, so a cancel or resize before the next evaluation can't lose them.
+		// Resolve drop target now against the last layout so a cancel/resize before evaluate cannot lose events.
 		let target = dropped.and_then(|dropped| {
 			let point = crate::ui::flow::Location::new(dropped.position.x, dropped.position.y);
 			self.retained_layout
@@ -1719,12 +1562,7 @@ impl<C: 'static> Engine<C> {
 		dropped
 	}
 
-	/// Finds the element at the key `path`, the keys of every slot from the root context down to it, components
-	/// included, and returns its geometry from the last evaluated frame.
-	///
-	/// Use it where code outside the components needs an element's place, such as a test that clicks a button through
-	/// [`Self::pointer_pressed`] at the element's center. Returns `None` when no element at that path was laid out.
-	/// See [Finding an element](/docs/reference/gui#finding-an-element).
+	/// Looks up an element's last-evaluated geometry by key `path` (e.g. for test clicks via [`Self::pointer_pressed`]).
 	pub fn find<K: Into<ElementKey>>(&self, path: impl IntoIterator<Item = K>) -> Option<ElementGeometry> {
 		// An element's id is its path, so the lookup hashes the keys and needs no walk of the tree.
 		// No slot has the root's path, so an empty path finds nothing.
@@ -1734,33 +1572,24 @@ impl<C: 'static> Engine<C> {
 		self.geometry(Id::new(path)?)
 	}
 
-	/// Returns the geometry of element `id` from the last evaluated frame, or `None` when it wasn't laid out; see
-	/// [`Self::find`].
+	/// Last-evaluated geometry of element `id`; see [`Self::find`].
 	pub fn geometry(&self, id: Id) -> Option<ElementGeometry> {
 		self.core.runtime.geometry.get(&id).map(|published| published.geometry)
 	}
 
-	/// Returns the whole accessibility tree, for a host whose platform adapter just started reading, such as when a
-	/// screen reader turns on. `window` maps layout units to the window's pixels, such as a scale by the display's
-	/// pixels per layout unit. Next, send [`Self::accessibility_update`] after each evaluation, and pass the actions the
-	/// adapter reports to [`Self::accessibility_action`]. See
-	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	/// Builds the full AccessKit tree mapped by `window`; follow up with [`Self::accessibility_update`] and [`Self::accessibility_action`].
 	pub fn accessibility_tree(&mut self, window: accesskit::Affine) -> accesskit::TreeUpdate {
 		let sources = accessibility_sources(&self.core, self.retained_layout.as_ref(), window);
 		self.accessibility.full(&sources)
 	}
 
-	/// Returns the accessibility tree's changes since the last update, or `None` when nothing changed. The first one is
-	/// the whole tree. The engine builds the tree only here, so call it only while the platform's adapter is active;
-	/// `window` is as [`Self::accessibility_tree`] takes it.
+	/// Returns incremental AccessKit changes since the last update (or full tree first time); call only while an adapter is active (see [`Self::accessibility_tree`]).
 	pub fn accessibility_update(&mut self, window: accesskit::Affine) -> Option<accesskit::TreeUpdate> {
 		let sources = accessibility_sources(&self.core, self.retained_layout.as_ref(), window);
 		self.accessibility.update(&sources)
 	}
 
-	/// Applies an action a screen reader asked for, such as a click, a focus, or a scroll, against the last layout;
-	/// the next evaluation delivers its effects. An action on an element the tree doesn't show, or one its node doesn't
-	/// list, changes nothing. See [Accessibility tree](/docs/reference/gui/accessibility).
+	/// Applies a screen-reader action against the last layout for delivery on the next evaluation.
 	pub fn accessibility_action(&mut self, request: accesskit::ActionRequest) {
 		use accesskit::{Action, ActionData, ScrollUnit};
 		/// How far a scroll by one item moves, in layout units: the 40-point line a macOS mouse wheel scrolls.
@@ -1826,23 +1655,12 @@ impl<C: 'static> Engine<C> {
 		self.hovered
 	}
 
-	/// Returns the pointer shape the UI asks for, once after an evaluation changed it, and `None` until it changes
-	/// again.
-	///
-	/// The shape comes from the held source, or else the hovered surface: the nearest of it and its ancestors that set
-	/// one with [`crate::ui::Properties::pointer`], or [`Pointer::Default`]. Next, send it to the window with
-	/// [`crate::rendering::SetWindowPointer`]; see [Pointer shape](/docs/reference/gui/interaction#pointer-shape).
+	/// Returns the active [`Pointer`] shape ([`crate::ui::Properties::pointer`] or [`Pointer::Default`]) once per change for [`crate::rendering::SetWindowPointer`].
 	pub fn take_pointer_change(&mut self) -> Option<Pointer> {
 		std::mem::take(&mut self.pointer_changed).then_some(self.pointer)
 	}
 
-	/// Ends the interaction in progress and returns the source of a cancelled drag.
-	///
-	/// Queued clicks, scrolls, key presses, accepts, and text edits are discarded,
-	/// held keys and the pointer are released, and a held source is restored
-	/// without a drop. The source gets [`Events::DragEnded`]. Call this when the
-	/// window loses focus or the user cancels; a changed viewport size calls it
-	/// from [`Self::evaluate`].
+	/// Discards queued input, cancels any active scroll/drag (emitting [`Events::DragEnded`]), and returns the cancelled drag source; called on focus loss or [`Self::evaluate`] resize.
 	pub fn cancel(&mut self) -> Option<Id> {
 		self.is_clicking = false;
 		self.clicks.clear();
@@ -1912,11 +1730,7 @@ placed!(
 	RenderTextElement
 );
 
-/// Writes the entry at slot `*count` of a render list and advances the count.
-///
-/// While the element is `unchanged` and the slot already shows it, only its placement is patched, so its content and
-/// buffers stay. Otherwise `build` makes the entry from the slot's previous occupant, whose buffers it may take, and
-/// the entry replaces that occupant or joins the end of the list.
+/// Writes slot `*count` of a render list, patching only placement when `unchanged` and matching `id`, else recycling the old entry's buffers via `build`.
 fn write_entry<T: Placed>(
 	list: &mut Vec<T>,
 	count: &mut usize,
@@ -1941,9 +1755,7 @@ fn write_entry<T: Placed>(
 	}
 }
 
-/// Returns where a move from `source` in `direction` lands: it climbs the tree from `source`, and at each level compares
-/// the branch holding `source` with the level's other children that have an entry, and focuses the winner's entry.
-/// See [Tree order](/docs/reference/gui/focus#tree-order).
+/// Climbs the tree from `source` to find the next focusable entry in `direction` (sequence order or nearest sibling).
 fn tree_move(
 	tree: &RetainedTree,
 	placed: &utils::hash::HashMap<Id, runtime::Published>,
@@ -2019,9 +1831,7 @@ fn accessibility_sources<'a, C>(
 	}
 }
 
-/// Returns, for a move in `direction` at a level whose parent is the container at `parent`, whether the move walks its
-/// children forward and whether it wraps past the ends, or `None` when that container isn't a sequence along the
-/// move's axis. See [Sequences](/docs/reference/gui/focus#sequences).
+/// Returns `(forward, wraps)` if `parent` is a single-axis sequence along `direction`, else `None`.
 fn sequence_order(
 	tree: &RetainedTree,
 	placed: &utils::hash::HashMap<Id, runtime::Published>,
@@ -2041,9 +1851,7 @@ fn sequence_order(
 	(along == axis).then_some((positive == flow_positive, container.focus_wraps))
 }
 
-/// Returns the axis the flow of the container at `index` moves its cursor along, 0 for x and 1 for y, and whether it
-/// moves toward larger values, or `None` when the container isn't placed or isn't a sequence because its flow moves
-/// along both axes or neither. See [Sequences](/docs/reference/gui/focus#sequences).
+/// Probes `index`'s container flow to return `(axis, positive)` for single-axis sequences, else `None`.
 fn sequence_axis(
 	tree: &RetainedTree,
 	placed: &utils::hash::HashMap<Id, runtime::Published>,
@@ -2065,9 +1873,7 @@ fn sequence_axis(
 	}
 }
 
-/// Returns the first focusable container in `layer` that a breadth-first walk of the subtree at `root` reaches, `root`
-/// first, skipping subtrees the last layout didn't place. At each parent the walk visits only the children in line
-/// with `origin`'s box for a move in its direction, when any is; otherwise all of them.
+/// BFS for the first placed focusable container in `layer` under `root`, narrowing to children in line with `origin` when any exist.
 fn entry(
 	tree: &RetainedTree,
 	placed: &utils::hash::HashMap<Id, runtime::Published>,
@@ -2099,8 +1905,7 @@ fn entry(
 	None
 }
 
-/// The `FocusMemory` struct is what kept focus remembers of a layer's last placed focused element, so it can hand focus
-/// to the focusable container nearest where that element was.
+/// Last placed focus per layer for kept-focus nearest-neighbor handoff.
 struct FocusMemory {
 	layer: Option<Id>,
 	element: Id,
@@ -2124,14 +1929,8 @@ where
 	}
 }
 
-/// Returns where an element was drawn in the previous render and the area both places span, or `None` when the
-/// element didn't move.
-///
-/// `previous` is the element's footprint in the previous render, `before` its box and turn before its first visual
-/// edit since then, and `footprint` and `display` its footprint and display box now. It moved when its box, turn,
-/// clip, or mask differs.
-// Kept out of line: inlined, it grows `build_render` past the size the compiler inlines small helpers into, which
-// slows every render, moving or not.
+/// Computes previous-frame motion and swept damage bounds when an element's box, rotation, clip, or mask changed.
+// Kept out of line so `build_render` stays small enough for the compiler to inline hot helpers.
 #[inline(never)]
 fn element_motion(
 	previous: Footprint,
@@ -2185,24 +1984,14 @@ fn collapse_damage(damage: &mut Vec<Geometry>) {
 	}
 }
 
-/// The `RenderRevision` struct identifies the content of one [`Render`].
-///
-/// Revisions are unique within one [`Engine`]. Two renders from the same engine
-/// with equal revisions describe identical visuals, so consumers keep the revision they last adopted
-/// and skip work while it repeats.
+/// Per-[`Engine`] unique identity of a [`Render`] so consumers skip work when unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RenderRevision(u64);
 
-/// The `Render` struct preserves the visual data derived from a snapshot so UI primitives can be submitted to the renderer.
-///
-/// Its contents are shared, so cloning a render costs a reference count instead of
-/// copying every element. The engine reuses the buffers of a render nobody else
-/// holds; a consumer that retains a clone keeps it intact while the next one is built.
+/// Ref-counted render snapshot; the engine reuses buffers in place via `Arc::get_mut` once no consumer holds a clone.
 #[derive(Clone)]
 pub struct Render {
-	// Shared, not owned: the engine keeps the render it built to patch the next one in place, while the render pass
-	// reads it until it adopts the frame. `Arc::get_mut` hands the buffers back to the engine once the pass lets go,
-	// which a move-and-return exchange would only do after a round trip.
+	// Arc lets the engine patch in place via `Arc::get_mut` as soon as the render pass drops its clone.
 	contents: std::sync::Arc<RenderContents>,
 }
 
@@ -2272,41 +2061,22 @@ impl Render {
 		self.revision
 	}
 
-	/// Returns the base revision and the layout-unit regions that differ from it.
-	///
-	/// A consumer holding pixels for the base revision only needs to redraw inside these
-	/// rectangles. `None` means everything changed. Rectangles cover element bounds plus any
-	/// outward stroke and are already intersected with the element clip; consumers add their own
-	/// pixel-space margins such as anti-aliasing, glyph padding, and blur kernels.
+	/// Base revision and layout-unit damaged rects (clipped, excluding pixel margins), or `None` on full redraw.
 	pub fn damage(&self) -> Option<(RenderRevision, &[Geometry])> {
 		self.damage_base.map(|base| (base, self.damage.as_slice()))
 	}
 
-	/// Returns the layout-unit rectangle that holds everything this render paints, or `None` when it paints nothing.
-	///
-	/// It covers what [`Self::damage`] rectangles cover for every element that draws: its bounds, outward stroke or
-	/// shadow, and the path of its motion, inside its clip. A consumer that places the render over another picture only
-	/// needs to touch this rectangle, plus its own pixel-space margins.
+	/// Layout-unit union of all painted elements (bounds, strokes/shadows, motion, like [`Self::damage`]), or `None` if empty.
 	pub fn painted(&self) -> Option<Geometry> {
 		self.painted
 	}
 
-	/// Returns layout-unit rectangles inside the viewport that this render paints fully opaque, at most
-	/// [`MAX_COVERAGE_RECTS`].
-	///
-	/// A renderer drawing a scene under the UI can skip shading there. The list never reports a pixel the UI leaves
-	/// partly see-through, so it may miss covered areas; see [Render output](/docs/reference/gui/rendering#render-output) for
-	/// which layers count.
+	/// Up to [`MAX_COVERAGE_RECTS`] conservative fully-opaque layout-unit rects so underlying scene passes can skip shading.
 	pub fn opaque(&self) -> &[Geometry] {
 		&self.opaque
 	}
 
-	/// Returns layout-unit rectangles inside the viewport where what lies under this render only shows through a
-	/// backdrop blur, at most [`MAX_COVERAGE_RECTS`].
-	///
-	/// A renderer drawing a scene under the UI can shade it coarsely there. The list may cover more than the blurs do,
-	/// such as their rounded corners or the gaps between blurs it merged; see
-	/// [Render output](/docs/reference/gui/rendering#render-output).
+	/// Up to [`MAX_COVERAGE_RECTS`] backdrop-blurred layout-unit rects so underlying scene passes can shade coarsely.
 	pub fn blurred(&self) -> &[Geometry] {
 		&self.blurred
 	}
@@ -2325,10 +2095,7 @@ impl Render {
 			+ self.text_elements.len()
 	}
 
-	/// Returns where a moving entry was drawn in the previous render, or `None` when it didn't move.
-	///
-	/// The render pass blurs the entry from there to its current [`RenderPlacement`]; see
-	/// [`Self::motion_interval`] for the time the motion took.
+	/// Previous-render motion for `placement` (blurred over [`Self::motion_interval`] into [`RenderPlacement`]), or `None`.
 	pub(crate) fn motion(&self, placement: &RenderPlacement) -> Option<&super::RenderMotion> {
 		placement
 			.motion
@@ -2366,11 +2133,9 @@ impl Render {
 pub struct UiEvent {
 	pub target: Id,
 	pub kind: Events,
-	/// The scroll delta of an [`Events::Scrolled`] event, or the offset from the
-	/// press point of an [`Events::Dragged`] event in the units of the source's parent.
+	/// Scroll delta for [`Events::Scrolled`], or parent-space drag offset for [`Events::Dragged`].
 	pub delta: Option<UiVector>,
-	/// The released drag source of an [`Events::Dropped`] event, or the surface
-	/// dropped on of an [`Events::DragEnded`] event.
+	/// Drag source for [`Events::Dropped`], or drop target for [`Events::DragEnded`].
 	pub source: Option<Id>,
 }
 

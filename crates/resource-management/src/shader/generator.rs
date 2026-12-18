@@ -26,19 +26,15 @@ pub enum Stages {
 		local_size: Extent,
 	},
 	Fragment {
-		/// Whether the depth and stencil tests run before the shader, so it runs, and its storage writes land, only
-		/// for fragments that pass them. A stage with them can't write a `depth` output.
+		/// Runs depth/stencil tests before the shader so storage writes only hit visible fragments (forbids `depth` output).
 		early_fragment_tests: bool,
 	},
-	/// A compute-like stage for screen passes whose results are color attachments. It runs once per `tile` x `tile`
-	/// pixel tile of its outputs, with `local_size` threads per tile. Metal runs it as a tile function inside a render
-	/// pass, so its outputs never need shader-write usage; other platforms run it as a compute shader.
+	/// Per-tile screen stage (`tile`×`tile` pixels, `local_size` threads): Metal tile function (no UAV needed) or compute elsewhere.
 	Tile {
 		tile: u32,
 		local_size: Extent,
 	},
-	/// The shader a ray tracing pipeline launches once for each point of a grid. It finds hits with `intersect` and
-	/// shades them with `invoke`.
+	/// Ray generation shader launched per grid point (`intersect` + `invoke`).
 	RayGeneration,
 	/// The shader a ray tracing pipeline's hit group runs when `invoke` shades a hit. It takes and returns the payload.
 	ClosestHit,
@@ -61,9 +57,7 @@ impl Stages {
 		matches!(self, Stages::RayGeneration | Stages::ClosestHit)
 	}
 
-	/// Reports whether the stage reads interpolated inputs, so backends mark integer inputs as flat.
-	///
-	/// Only fragment inputs and raster-producing outputs participate in interpolation.
+	/// Reports whether the stage reads interpolated inputs (fragment only) so integer inputs get flat qualifiers.
 	pub(crate) fn interpolates_inputs(self) -> bool {
 		matches!(self, Stages::Fragment { .. })
 	}
@@ -126,33 +120,18 @@ impl ShaderFormatting {
 	}
 }
 
-/// The prefix a backend adds to a BESL name that would collide with its target shader language.
-///
-/// BESL already rejects its own keywords, but names such as `float`, `sampler`, or `half` are valid BESL
-/// identifiers and reserved words in GLSL, HLSL, or MSL. See [`Identifier`] for how backends apply it.
+/// Prefix escaping BESL identifiers that are reserved in GLSL/HLSL/MSL (see [`Identifier`]).
 pub(crate) const RESERVED_IDENTIFIER_PREFIX: &str = "besl_";
 
-/// Starts the name of the global that holds a binding in a backend that declares bindings as globals, so no local
-/// hides it.
-///
-/// A shader may name a local like a binding it reads through its set, such as
-/// `let albedo_root: vec4f = fetch(subsurface.albedo_root, pixel);`, and a local hides a global of the same name. The
-/// prefix starts with [`RESERVED_IDENTIFIER_PREFIX`], which [`Identifier`] escapes in every BESL name, so no BESL name
-/// is written as one of these.
+/// Prefix for global bindings so same-named locals never shadow them (starts with [`RESERVED_IDENTIFIER_PREFIX`], so unreachable by user names).
 pub(crate) const BINDING_GLOBAL_PREFIX: &str = "besl_binding_";
 
-/// Returns the name of the global that holds the binding `name`, in a backend that declares bindings as globals; see
-/// [`BINDING_GLOBAL_PREFIX`]. Every declaration and every use of a binding writes it, so they always agree.
+/// Formats a global binding name with [`BINDING_GLOBAL_PREFIX`] so declarations and uses agree.
 pub(crate) fn binding_global(name: &str) -> impl std::fmt::Display + '_ {
 	std::fmt::from_fn(move |formatter| write!(formatter, "{BINDING_GLOBAL_PREFIX}{name}"))
 }
 
-/// The `Identifier` struct exists so every backend writes a BESL name the same way at its declaration and at
-/// each use, keeping names that collide with the target language's reserved words valid after lowering.
-///
-/// Backends build it through [`NodeEmitter::identifier`] and write it with [`Identifier::push_to`] or
-/// `format!`. Names that already start with [`RESERVED_IDENTIFIER_PREFIX`] are prefixed too, so a BESL name
-/// such as `besl_float` cannot collide with the escaped form of `float`.
+/// Escaped BESL identifier built via [`NodeEmitter::identifier`]; also prefixes names starting with [`RESERVED_IDENTIFIER_PREFIX`] to prevent collisions.
 #[derive(Clone, Copy)]
 pub(crate) struct Identifier<'a> {
 	name: &'a str,
@@ -178,9 +157,7 @@ impl std::fmt::Display for Identifier<'_> {
 	}
 }
 
-/// Optimizes `program` from its `main`, as every backend expects before it emits, and returns it for reading.
-///
-/// Backend generators call it when they are created, so that emission only reads the program.
+/// Optimizes `program` from `main` upfront so backend emission only needs a shared borrow.
 pub(crate) fn optimized_for_emission<'p, 'b>(program: &'p mut besl::Program<'b>) -> &'p besl::Program<'b> {
 	if let Some(main) = program.get_main() {
 		besl::optimization::optimize(program, &main);
@@ -188,8 +165,7 @@ pub(crate) fn optimized_for_emission<'p, 'b>(program: &'p mut besl::Program<'b>)
 	program
 }
 
-/// Returns the reachable non-leaf shader nodes in emission order. `program` must already be optimized; see
-/// [`optimized_for_emission`].
+/// Returns reachable non-leaf shader nodes in emission order for an already-optimized `program` ([`optimized_for_emission`]).
 pub(crate) fn ordered_shader_nodes(
 	program: &besl::Program,
 	main_function_node: &besl::NodeId,
@@ -231,11 +207,7 @@ pub(crate) fn validate_workgroup_storage_stage(
 	}
 }
 
-/// Recovers the indexed mesh output that a member expression names, so backends can address its vertex or primitive
-/// structure field.
-///
-/// Passes the output name and whether the output is per-vertex to `target`, so each backend copies only the name it
-/// emits.
+/// If `member` references an indexed mesh output, passes `(output_name, per_vertex)` to `target`.
 pub(crate) fn mesh_output_target<R>(
 	program: &besl::Program,
 	member: &besl::NodeId,
@@ -263,8 +235,7 @@ pub(crate) fn is_vertex_builtin_input(name: &str) -> bool {
 	matches!(name, besl::VERTEX_INDEX_BUILTIN | besl::INSTANCE_INDEX_BUILTIN)
 }
 
-/// Reports whether a BESL input is an implicit raster value, which backends read from a native builtin instead of a
-/// stage attribute.
+/// Reports whether `name` is an implicit raster builtin rather than a stage attribute.
 pub(crate) fn is_raster_builtin_input(name: &str) -> bool {
 	is_vertex_builtin_input(name) || is_fragment_builtin_input(name)
 }
@@ -274,10 +245,7 @@ pub(crate) fn is_fragment_builtin_input(name: &str) -> bool {
 	matches!(name, besl::PRIMITIVE_INDEX_BUILTIN | besl::PIXEL_BUILTIN)
 }
 
-/// Rejects raster builtins outside the stage that supplies them or with another representation than their own.
-///
-/// Vertex invocation indices and the layer output belong to the vertex stage, and the primitive index and the pixel to
-/// the fragment stage. The pixel is a `vec2u`, and every other builtin a `u32`.
+/// Validates stage and type (`vec2u` for pixel, `f32` for depth, `u32` for indices/layer) of raster builtins.
 pub(crate) fn validate_raster_builtins(program: &besl::Program, stage: &Stages, order: &[besl::NodeId]) -> Result<(), ()> {
 	for node in order {
 		let node = &program[node];
@@ -321,8 +289,7 @@ fn breaks_enclosing_loop(program: &besl::Program, statement: &besl::NodeId) -> b
 	}
 }
 
-/// Writes one `switch` case label for a match value. `i32` scrutinees use signed labels and every other type
-/// uses unsigned labels, matching the 32-bit value the `switch` tests.
+/// Writes a `switch` case label matching the 32-bit signed (`i32`) or unsigned (`u32`) scrutinee.
 fn push_switch_label(string: &mut String, value: i64, signed: bool) {
 	string.push_str("case ");
 	let _ = match (signed, value) {
@@ -350,8 +317,7 @@ pub(crate) fn emit_statement_block<F>(
 	}
 }
 
-/// Reports whether the BESL type `name` is a texture, which a function parameter can take. Backends whose textures
-/// carry no sampler of their own pair each such parameter with one.
+/// True for BESL texture types (backends without combined image-samplers pair these parameters with a sampler).
 pub(crate) fn is_texture_besl_type(name: &str) -> bool {
 	matches!(
 		name,
@@ -359,10 +325,7 @@ pub(crate) fn is_texture_besl_type(name: &str) -> bool {
 	)
 }
 
-/// Returns the value a specialization constant of the scalar BESL type `name` takes when the host passes none.
-///
-/// The spelling is valid in GLSL, HLSL, and MSL. The types match the ones `ghi::resources::pipelines::SpecializationConstant`
-/// carries.
+/// Default literal (valid in GLSL/HLSL/MSL) for a scalar specialization constant type.
 fn specialization_default(name: &str) -> &'static str {
 	match name {
 		"bool" => "false",
@@ -417,10 +380,7 @@ fn texture_parameter_name(program: &besl::Program, parameter: &besl::NodeId) -> 
 		.map(|_| program.text(*name).to_owned())
 }
 
-/// Reports whether the BESL type `name` holds integers, which stage interfaces must pass without interpolation.
-///
-/// Backends call it with the BESL type name, before translating it, to add `flat`, `nointerpolation`, or `[[flat]]`
-/// to integer stage inputs and outputs.
+/// True for integer BESL types that require `flat`/`nointerpolation`/`[[flat]]` on stage I/O.
 pub(crate) fn is_integer_besl_type(name: &str) -> bool {
 	matches!(
 		name,
@@ -428,20 +388,13 @@ pub(crate) fn is_integer_besl_type(name: &str) -> bool {
 	)
 }
 
-/// Splits an array type name into its element type and its element count.
-///
-/// BESL writes an array type as `element[count]`, so `vec4f[3]` splits into `vec4f` and `3`. A backend whose
-/// language declares arrays in C position uses this to place the count after the variable name. Returns
-/// `None` for a type that is not an array.
+/// Splits `element[count]` into `(element, count)`, or `None` for non-arrays.
 pub(crate) fn array_type_parts(source: &str) -> Option<(&str, &str)> {
 	let (element_type, count) = source.split_once('[')?;
 	Some((element_type, count.trim_end_matches(']')))
 }
 
-/// Splits an array type that stays an array in generated code into its element type and element count.
-///
-/// Returns `None` for types that aren't arrays and for short scalar arrays, which lower to vectors through
-/// [`scalar_array_vector_type`]. Backends use it to spell local, parameter, and constructed arrays.
+/// Like [`array_type_parts`], but returns `None` for short scalar arrays lowered to vectors ([`scalar_array_vector_type`]).
 pub(crate) fn value_array_parts(source: &str) -> Option<(&str, &str)> {
 	if scalar_array_vector_type(source).is_some() {
 		return None;
@@ -491,10 +444,7 @@ impl Settings {
 		})
 	}
 
-	/// Returns the settings of a tile shader that runs on `tile` x `tile` pixel tiles with `local_size` threads each.
-	///
-	/// Each thread writes a block of `tile / local_size` pixels along each axis. `.besl.bead` parsing checks the tile
-	/// and the workgroup against the stage's rules before calling this.
+	/// Settings for a `tile`×`tile` tile shader with `local_size` threads (pre-validated by `.besl.bead` parsing).
 	pub fn tile(tile: u32, local_size: Extent) -> Settings {
 		Self::from_stage(Stages::Tile {
 			tile,
@@ -527,9 +477,7 @@ impl Settings {
 		})
 	}
 
-	/// Returns the settings of a fragment shader that runs only for fragments that pass the depth and stencil tests,
-	/// so its storage writes land only at visible fragments. Use it for a pass that writes per-pixel data beside
-	/// its color, such as the transparent phase's forward draws.
+	/// Settings for a fragment shader with early depth/stencil tests so storage writes only hit visible fragments.
 	pub fn fragment_with_early_tests() -> Settings {
 		Self::from_stage(Stages::Fragment {
 			early_fragment_tests: true,
@@ -540,8 +488,7 @@ impl Settings {
 		Self::from_stage(Stages::Vertex)
 	}
 
-	/// Returns the settings of a ray generation shader. Next, generate the closest hits its pipeline runs with
-	/// [`Self::closest_hit`].
+	/// Settings for a ray generation shader (pair with [`Self::closest_hit`]).
 	pub fn ray_generation() -> Settings {
 		Self::from_stage(Stages::RayGeneration)
 	}
@@ -564,8 +511,7 @@ impl Settings {
 		self
 	}
 
-	/// Collapses all placed descriptor sets into set 0, used by fused pixel chains whose step layers have distinct
-	/// descriptor names.
+	/// Collapses all descriptor sets into set 0 for fused pixel chains with distinct descriptor names.
 	pub(crate) fn flatten_sets(mut self, flatten_sets: bool) -> Self {
 		self.flatten_sets = flatten_sets;
 		self
@@ -634,14 +580,9 @@ fn is_numeric_literal(program: &besl::Program, node: &besl::NodeId) -> bool {
 	}
 }
 
-/// The `NodeEmitter` trait provides shared code generation helpers for shader language backends.
-///
-/// Backends implement the required methods and inherit default implementations for
-/// common emit operations like `emit_wrapped_expression`, `emit_type_name`, and
-/// `emit_call_arguments`.
+/// Shared code-generation helpers for GLSL, HLSL, and MSL backends.
 pub(crate) trait NodeEmitter<'p> {
-	/// Returns the linked program the emitter writes. The reference outlives any borrow of the emitter, so callers can
-	/// hold nodes they read while they emit.
+	/// Returns the linked program with lifetime `'p` so callers can hold node refs across `&mut self` emissions.
 	fn program(&self) -> &'p besl::Program<'p>;
 
 	/// Maps a BESL type name to the backend's native type name.
@@ -650,25 +591,16 @@ pub(crate) trait NodeEmitter<'p> {
 	/// Whether the backend uses minified output.
 	fn minified(&self) -> bool;
 
-	/// Reports whether a BESL name collides with a reserved word of the target shader language.
-	///
-	/// Include keywords, reserved words, built-in type names, and names the backend itself emits into user
-	/// scopes. BESL keywords never reach this check because the BESL compiler rejects them. Backends call
-	/// [`Self::identifier`] instead of this method when they write a name.
+	/// True if `name` collides with a target-language keyword, builtin type, or emitter-injected name; call via [`Self::identifier`].
 	fn is_reserved_identifier(name: &str) -> bool;
 
-	/// Wraps a BESL name so it is written without colliding with the target language.
-	///
-	/// Use it at every declaration and every reference of a user name so both sides stay in sync.
+	/// Escapes a user identifier consistently at declarations and uses so it never collides with target keywords.
 	fn identifier(name: &str) -> Identifier<'_> {
 		let prefixed = name.starts_with(RESERVED_IDENTIFIER_PREFIX) || Self::is_reserved_identifier(name);
 		Identifier { name, prefixed }
 	}
 
-	/// Maps a non-array BESL type name to its backend spelling.
-	///
-	/// Built-in BESL types translate through [`Self::type_from_besl`]. User structs, and user functions reached
-	/// through call syntax, go through [`Self::identifier`] so they match their escaped declarations.
+	/// Maps a non-array BESL type to its backend spelling (built-ins via [`Self::type_from_besl`], user structs/calls via [`Self::identifier`]).
 	fn type_identifier(source: &str) -> Identifier<'_> {
 		let translated = Self::type_from_besl(source);
 		if translated != source || is_builtin_struct_type(source) {
@@ -681,23 +613,13 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 	}
 
-	/// Returns the depth of the flagged match whose arm is being emitted, or `None` inside a loop body.
-	///
-	/// A `switch` case can't `break` its enclosing loop, so a `break` in a flagged `when` arm sets that `when`'s
-	/// flag instead. Backends store an `Option<usize>` field, starting at `None`, and return it here.
-	/// [`Self::emit_when_node`] and [`Self::emit_for_loop_node`] update it.
+	/// Depth of the enclosing flagged `when` (`None` inside a loop), so `break` inside a `switch` can break the enclosing loop via a flag.
 	fn when_break_depth(&mut self) -> &mut Option<usize>;
 
-	/// Appends the string representation of a BESL node to the output buffer.
-	///
-	/// Backends match the nodes whose lowering is their own, such as bindings and stage interfaces, and pass every
-	/// other node to [`Self::emit_common_node`].
+	/// Emits one BESL node; backends handle stage/binding nodes and delegate the rest to [`Self::emit_common_node`].
 	fn emit_node(&mut self, string: &mut String, node: &besl::NodeId);
 
-	/// Writes the nodes every backend lowers alike: declarations that emit nothing, functions, structs,
-	/// specializations, members, parameters, and statements and expressions.
-	///
-	/// Panics on a node that only the backend's [`Self::emit_node`] lowers.
+	/// Emits backend-independent nodes (functions, structs, specializations, statements, expressions); panics on backend-specific declarations.
 	fn emit_common_node(&mut self, string: &mut String, this_node: &besl::NodeId) {
 		let program = self.program();
 		match program[this_node].node() {
@@ -790,8 +712,7 @@ pub(crate) trait NodeEmitter<'p> {
 		string.push_str(ShaderFormatting::new(self.minified()).break_str());
 	}
 
-	/// Writes the struct `name` that task and mesh stages share as their one payload, with a member for each
-	/// `task_payload` array of `payloads`, in order, so both stages agree on its layout.
+	/// Emits the shared task/mesh payload struct with each `task_payload` array in order so both stages match layouts.
 	fn emit_task_payload_struct<'a>(
 		&self,
 		string: &mut String,
@@ -831,17 +752,14 @@ pub(crate) trait NodeEmitter<'p> {
 		string.push_str("discard");
 	}
 
-	/// Writes `return ();`, without the final `;`: the platform discard, then the ordinary exit of a function that
-	/// returns `return_type`. The exit is needed because a discard can demote the invocation to a helper lane that keeps
-	/// running instead of ending it. See [`Self::emit_bail_exit`].
+	/// Emits `return ();` (discard + [`Self::emit_bail_exit`]) because discard may demote to a helper lane instead of exiting.
 	fn emit_bail(&mut self, string: &mut String, return_type: &besl::NodeId) {
 		self.emit_discard(string);
 		string.push_str("; ");
 		self.emit_bail_exit(string, return_type);
 	}
 
-	/// Writes the `return` that follows the discard of a bail-out: a bare `return` from a `void` function, otherwise
-	/// the return of a zero value of `return_type`, which the caller computes with but whose effects never land.
+	/// Emits the `return` after a bail-out discard (zero-valued for non-void helpers).
 	fn emit_bail_exit(&mut self, string: &mut String, return_type: &besl::NodeId) {
 		self.emit_zero_return(string, return_type);
 	}
@@ -855,8 +773,7 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 	}
 
-	/// Writes a zero value of the type `type`, for the return of a helper that bailed out. Every member, component,
-	/// and element is zero.
+	/// Emits a zero-initialized value of `r#type` for a bailed-out helper's return.
 	fn emit_zero_value(&mut self, string: &mut String, r#type: &besl::NodeId);
 
 	fn emit_function_extra_parameters(
@@ -870,8 +787,7 @@ pub(crate) trait NodeEmitter<'p> {
 
 	fn emit_function_attributes(&mut self, _string: &mut String, _node: &besl::NodeId, _name: &str) {}
 
-	/// Writes statements that run before the body of the function `name`, right after its opening brace, such as an
-	/// entry point copying a stage value its helpers read into a global. Backends without any keep the default.
+	/// Emits optional statements right after a function's `{` (e.g., copying stage inputs to globals for helpers).
 	fn emit_function_prologue(&mut self, _string: &mut String, _node: &besl::NodeId, _name: &str) {}
 
 	fn emit_function_statement_block(&mut self, string: &mut String, statements: &[besl::NodeId], indent: usize) {
@@ -889,12 +805,10 @@ pub(crate) trait NodeEmitter<'p> {
 	) {
 	}
 
-	/// Emits the sampler a backend pairs with the texture parameter `name`, right after that parameter. Backends
-	/// whose texture types carry their sampler emit nothing.
+	/// Emits the paired sampler parameter after texture parameter `name` for backends without combined image-samplers.
 	fn emit_texture_parameter_sampler(&mut self, _string: &mut String, _name: &str) {}
 
-	/// Emits the sampler paired with `argument`, a texture passed to a function, right after that argument, so it
-	/// matches what [`Self::emit_texture_parameter_sampler`] declared.
+	/// Emits the paired sampler argument after texture `argument`, matching [`Self::emit_texture_parameter_sampler`].
 	fn emit_texture_argument_sampler(&mut self, _string: &mut String, _argument: &besl::NodeId) {}
 
 	/// Gives a backend the opportunity to replace call syntax for callable types such as aggregate structs.
@@ -906,8 +820,7 @@ pub(crate) trait NodeEmitter<'p> {
 		false
 	}
 
-	/// Writes `left.right` or `left[right]`. A compound base such as `(a + b)` keeps its parentheses, because member
-	/// access and indexing bind tighter than any operator.
+	/// Emits `left.right` or `left[right]`, parenthesizing compound `left` since postfix ops bind tighter.
 	fn emit_accessor_expression(&mut self, string: &mut String, left: &besl::NodeId, right: &besl::NodeId) {
 		let program = self.program();
 		self.emit_wrapped_expression(string, left);
@@ -947,11 +860,7 @@ pub(crate) trait NodeEmitter<'p> {
 	/// The qualifier that declares a specialization aggregate, such as `const` or `static const`.
 	const SPECIALIZATION_QUALIFIER: &'static str;
 
-	/// Writes the declaration of one scalar specialization constant, without the line break.
-	///
-	/// `type_name` is already translated, `name` is the constant's name, `id` is the pipeline constant index, and
-	/// `default` is the value, spelled for the target language, that backends without a host override use.
-	/// [`Self::emit_specialization_node`] calls it.
+	/// Emits one scalar specialization constant (no trailing newline) using already-translated `type_name` and `default`.
 	fn emit_specialization_constant(
 		&self,
 		string: &mut String,
@@ -961,13 +870,7 @@ pub(crate) trait NodeEmitter<'p> {
 		default: &str,
 	);
 
-	/// Writes a specialization block.
-	///
-	/// A scalar becomes one constant at `id`. A vector becomes one constant per component, named `<name>_<field>`, at
-	/// `id + component`, followed by an aggregate named `name` that collects them.
-	///
-	/// Backends call it for [`besl::Nodes::Specialization`] and customize it through
-	/// [`Self::emit_specialization_constant`] and [`Self::SPECIALIZATION_QUALIFIER`].
+	/// Emits a scalar specialization constant at `id`, or per-component constants at `id + component` assembled into a `SPECIALIZATION_QUALIFIER` vector.
 	fn emit_specialization_node(&self, string: &mut String, name: &str, r#type: &besl::NodeId, id: u32) {
 		let program = self.program();
 		let r#type = &program[r#type];
@@ -1045,20 +948,14 @@ pub(crate) trait NodeEmitter<'p> {
 		self.emit_struct_declaration_end(string);
 	}
 
-	/// Emits a local variable's or a parameter's type and name.
-	///
-	/// The default places an array dimension on the type, as GLSL writes `float[3] values`. A backend whose
-	/// language declares arrays in C position overrides this to write `float values[3]` instead.
+	/// Emits a local/parameter declaration (default GLSL-style `T[N] x`; override for C-style `T x[N]`).
 	fn emit_variable_declaration(&mut self, string: &mut String, name: &str, type_name: &str) {
 		Self::emit_type_name(string, type_name);
 		string.push(' ');
 		Self::identifier(name).push_to(string);
 	}
 
-	/// Writes a type and a name with an array count after the name, as C-like languages declare arrays.
-	///
-	/// HLSL declares every array this way, and MSL declares module constants this way. Short scalar arrays are
-	/// vectors, so they keep their vector type before the name.
+	/// Emits a C-style declaration (`T name[N]` for non-vector arrays, used by HLSL and MSL constants).
 	fn emit_c_declaration(string: &mut String, name: &str, type_name: &str) {
 		if let Some((element_type, count)) = value_array_parts(type_name) {
 			let _ = write!(
@@ -1088,8 +985,7 @@ pub(crate) trait NodeEmitter<'p> {
 		let formatting = ShaderFormatting::new(self.minified());
 		match expression {
 			besl::Expressions::Operator { operator, left, right } => {
-				// A numeric literal beside an f16 value is cast, because GLSL does not implicitly narrow float literals to
-				// float16_t. The f16 walks run only for literal operands.
+				// Cast numeric literals paired with `f16` (GLSL doesn't implicitly narrow literals to `float16_t`).
 				let left_as_f16 = *operator != besl::Operators::Assignment
 					&& is_numeric_literal(program, left)
 					&& expression_uses_f16(program, right);
@@ -1110,8 +1006,7 @@ pub(crate) trait NodeEmitter<'p> {
 				if_true,
 				if_false,
 			} => {
-				// As with binary operators, a numeric literal branch beside an f16 branch is cast, because GLSL does not
-				// implicitly narrow float literals to float16_t and both branches must have one type.
+				// Cast numeric literal branch paired with `f16` so both ternary branches share one type in GLSL.
 				let true_as_f16 = is_numeric_literal(program, if_true) && expression_uses_f16(program, if_false);
 				let false_as_f16 = is_numeric_literal(program, if_false) && expression_uses_f16(program, if_true);
 				self.emit_wrapped_expression(string, condition);
@@ -1249,10 +1144,7 @@ pub(crate) trait NodeEmitter<'p> {
 		string.push_str("break");
 	}
 
-	/// Emits a `when` on an integer as a `switch` whose cases never fall through.
-	///
-	/// When an arm holds a `break` for an enclosing loop, the `switch` is wrapped in a block with a flag.
-	/// The arm sets the flag and leaves the `switch`, and the code after it breaks the loop, as Rust does.
+	/// Emits a non-fallthrough `switch`, wrapping with a break flag if any arm breaks an enclosing loop.
 	fn emit_when_node(
 		&mut self,
 		string: &mut String,
@@ -1349,8 +1241,7 @@ pub(crate) trait NodeEmitter<'p> {
 		self.emit_block_end(string);
 	}
 
-	/// Wraps a node's string representation in parentheses when the node is an operator or
-	/// expression, otherwise emits it directly.
+	/// Parenthesizes compound expressions so operator precedence and unary chains (`-(-x)`) stay intact.
 	fn emit_wrapped_expression(&mut self, string: &mut String, node: &besl::NodeId) {
 		let program = self.program();
 		match program[node].node() {
@@ -1369,8 +1260,7 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 	}
 
-	/// Writes one operand of an operator or a branch of a conditional value, cast to `f16` when `as_f16` is set and
-	/// wrapped in parentheses when it is compound.
+	/// Emits an operand/branch, explicitly casting to `f16` when `as_f16` is set.
 	fn emit_operand(&mut self, string: &mut String, value: &besl::NodeId, as_f16: bool) {
 		if as_f16 {
 			Self::emit_type_name(string, "f16");
@@ -1382,8 +1272,7 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 	}
 
-	/// Emits a type name with optional array dimension suffix, delegating type mapping to
-	/// [`Self::type_from_besl`].
+	/// Emits a type name (including short-array vector lowering and array suffixes) via [`Self::type_from_besl`].
 	fn emit_type_name(string: &mut String, source: &str) {
 		if let Some(vector_type) = scalar_array_vector_type(source) {
 			string.push_str(Self::type_from_besl(vector_type));
@@ -1394,8 +1283,7 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 	}
 
-	/// Emits a function's comma-separated parameter declarations, each texture parameter followed by the sampler the
-	/// backend pairs with it.
+	/// Emits comma-separated parameters, appending paired samplers after texture parameters.
 	fn emit_function_parameters(&mut self, string: &mut String, params: &[besl::NodeId]) {
 		let program = self.program();
 		for (index, parameter) in params.iter().enumerate() {
@@ -1419,13 +1307,7 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 	}
 
-	/// Writes an intrinsic lowering spelled as `template`, target-language text with placeholders: `$0` to `$9` write
-	/// that argument, `$*` writes every argument as [`Self::emit_call_arguments`] does, and `$,` writes the separator.
-	/// `$` followed by a letter and a digit, such as `$s0`, writes that argument through
-	/// [`Self::emit_template_argument`].
-	///
-	/// Backends write every lowering whose shape doesn't depend on the program this way, so each one reads as the
-	/// code it emits.
+	/// Expands an intrinsic `template` (`$0`–`$9` arg, `$*` all args, `$,` separator, `$<kind><digit>` via [`Self::emit_template_argument`]).
 	fn emit_template(&mut self, string: &mut String, template: &str, arguments: &[besl::NodeId]) {
 		let mut rest = template;
 		while let Some(start) = rest.find('$') {
@@ -1455,8 +1337,7 @@ pub(crate) trait NodeEmitter<'p> {
 		string.push_str(rest);
 	}
 
-	/// Writes `arguments[index]` the way the template placeholder `$<kind><index>` asks, such as the sampler paired
-	/// with a texture. See [`Self::emit_template`]; backends without such placeholders keep the default.
+	/// Handles custom `$<kind><index>` placeholders for [`Self::emit_template`] (e.g., paired samplers).
 	fn emit_template_argument(&mut self, _string: &mut String, kind: u8, _arguments: &[besl::NodeId], _index: usize) {
 		unreachable!("The backend's intrinsic templates use no `${}` placeholder.", kind as char)
 	}
@@ -1542,8 +1423,7 @@ pub mod tests {
 		)
 	}
 
-	/// Builds the 52-byte meshlet record, whose `vec4f` members follow 16 bytes of scalars and are followed by a
-	/// `vec2u16`, to verify scalar-aligned vector storage across backends.
+	/// 52-byte meshlet fixture to verify scalar-aligned `vec4f`/`vec2u16` storage across backends.
 	pub fn vec4f_meshlet_binding<'b>(builtins: &'b besl::Builtins) -> besl::Program<'b> {
 		link(
 			r#"
@@ -1625,8 +1505,7 @@ pub mod tests {
 		)
 	}
 
-	/// Builds a mesh shader that writes one per-vertex and one per-primitive output array, used to verify where each
-	/// backend declares mesh outputs.
+	/// Mesh shader fixture with per-vertex and per-primitive outputs to verify backend output declarations.
 	pub fn vertex_and_primitive_mesh_outputs<'b>(builtins: &'b besl::Builtins) -> besl::Program<'b> {
 		besl::compile_to_besl(
 			r#"
@@ -1684,8 +1563,7 @@ pub mod tests {
 		)
 	}
 
-	/// Builds a `main` that reads one specialization of each supported shape: `bool`, `u32`, and `f32` scalars at ids 0,
-	/// 1, and 2, and a `vec3f` whose components start at id 4.
+	/// Fixture exercising `bool`/`u32`/`f32` (ids 0–2) and `vec3f` (id 4) specialization constants.
 	pub fn specializations<'b>(builtins: &'b besl::Builtins) -> besl::Program<'b> {
 		let script = r#"
 		main: fn () -> void {

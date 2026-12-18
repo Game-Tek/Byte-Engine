@@ -2,36 +2,17 @@
 	clippy::disallowed_types,
 	reason = "A synchronization primitive: lanes write disjoint parts of this storage through shared references, which these cells implement, and its checks keep each lane to its own part"
 )]
-/// The `Alley` struct provides reusable parallel execution across a fixed number of owned lanes.
-///
-/// The execution model follows Ryan Fleury's [Multi-Core By Default](https://www.dgtlgrove.com/p/multi-core-by-default):
-/// lanes run the same function, narrow to serial work, and share results before continuing in parallel.
-///
-/// A dispatch runs one function on every lane, and the lanes meet in collective sections such as
-/// [`ConcreteLane::each`] and [`ConcreteLane::broadcast`]. Sections cost far less than dispatches, which wake
-/// threads, and a dispatch allocates nothing for its sections, so prefer one dispatch that runs a whole algorithm
-/// over many small dispatches. Call [`Self::execute`] or [`Self::execute_phased`] to dispatch work.
-///
-/// Every lane must run the same sections in the same order, with the same kind, value type, key, and claim limit.
-/// Lanes that differ fail the dispatch where they meet: at the end of an `each` section or stage, or at a broadcast.
-/// A panic in a lane also fails it. A failed dispatch returns once every lane and the caller finished, with the
-/// panic of the lane that failed it first, and the alley stays usable.
-///
-/// A section's value is at most 64 bytes, aligned to at most 64 bytes, and a dispatch keeps the values of at most 32
-/// sections; sections whose value has no size don't count. A claim runs on at most 65,535 lanes.
+/// Reusable multi-lane parallel executor (Fleury's Multi-Core By Default): lanes run one function and coordinate via lock-free collective sections.
+/// All lanes must enter identical sections in the same order (max 32 valued sections <= 64B/64-align per dispatch); mismatches or panics fail the dispatch cleanly.
 pub struct Alley {
 	pool: LanePool,
-	/// Where the lanes of a dispatch meet. It lives as long as the alley, so a dispatch allocates nothing for it. Its
-	/// allocations also tell this alley's lanes from those of any other; see [`Sections::alley`].
+	/// Persistent collective rendezvous storage (avoids per-dispatch allocation and identifies this alley via [`Sections::alley`]).
 	sections: Sections,
-	/// The number of the next dispatch's first section. Sections are numbered across dispatches, so nothing that
-	/// lanes posted in an earlier dispatch reads as part of a later one.
+	/// Monotonic first section index for the next dispatch so stale posts from earlier dispatches are ignored.
 	next_section: u64,
 }
 
-/// The `AlleyFunction` trait defines value-producing work that every lane runs during an [`Alley`] dispatch.
-///
-/// Every lane calls the same function, so the lanes share it instead of each taking a copy.
+/// Shared value-producing function executed by every lane during an [`Alley`] dispatch.
 pub trait AlleyFunction<R> = for<'dispatch> Fn(&mut ConcreteLane<'dispatch>) -> R + Sync;
 
 /// The `Lane` trait identifies a logical parallel path through an [`Alley`].
@@ -54,25 +35,16 @@ impl<'value, T> LaneMut<'value, T> {
 	}
 }
 
-// SAFETY: `only_one_runs_mut` dereferences the resource only on its stable owner lane.
-// The blocking dispatch prevents that access from outliving the original `&mut T`.
+// SAFETY: Only `owner_lane` dereferences `value` in `only_one_runs_mut`, and the blocking dispatch bounds its lifetime.
 #[allow(unsafe_code, reason = "A stable owner lane provides exclusive mutable resource access.")]
 unsafe impl<T: Send> Sync for LaneMut<'_, T> {}
 
-/// The `LanePhased` struct gives every lane access to one resource in alternating exclusive and shared phases.
-///
-/// Use it when one lane function runs a whole algorithm: serial stages mutate the resource through
-/// [`ConcreteLane::broadcast_mut`] while the other lanes wait, and parallel stages read it from every lane through
-/// [`ConcreteLane::each_ref`]. Create one by dispatching with [`Alley::execute_phased`].
+/// Grants lanes alternating exclusive ([`ConcreteLane::broadcast_mut`]) and shared ([`ConcreteLane::each_ref`]) access to one resource via [`Alley::execute_phased`].
 pub struct LanePhased<'value, T> {
 	value: UnsafeCell<&'value mut T>,
 }
 
-// SAFETY: Lanes only reach the resource inside collective sections. A broadcast section admits only the lane that took
-// it, once no other lane reaches the resource, while the others wait. An `each` section that reaches the resource
-// admits only shared references, once no broadcast runs, and no lane leaves it before every lane's work there
-// returned. `Sections` explains why a lane never enters one while another runs the other. The blocking dispatch
-// prevents either access from outliving the original `&mut T`.
+// SAFETY: Collective sections strictly separate exclusive (`broadcast_mut`) and shared (`each_ref`) access (see `Sections`), and the blocking dispatch bounds lifetimes to `&mut T`.
 #[allow(unsafe_code, reason = "Collective sections separate exclusive and shared resource access.")]
 unsafe impl<T: Send + Sync> Sync for LanePhased<'_, T> {}
 
@@ -81,9 +53,7 @@ mod lane_resources_private {
 	pub struct BindToken;
 }
 
-/// The `IntoLaneResources` trait binds mutable resources to stable owner lanes for an [`Alley`] dispatch.
-///
-/// Pass one mutable reference or a tuple containing 1 through 8 distinct mutable references.
+/// Binds 1 to 8 mutable references to stable owner lanes for an [`Alley`] dispatch.
 pub trait IntoLaneResources {
 	/// The wrappers shared with every lane during the blocking dispatch.
 	type Bound: Sync;
@@ -160,8 +130,7 @@ impl_into_lane_resources_for_tuple!(
 
 /// The `LaneValues` struct provides lane-ordered iteration over completed collective values.
 pub struct LaneValues<'dispatch, T> {
-	/// The first lane's value. Every other lane keeps its value one lane's storage further on. Only read for values
-	/// with a size.
+	/// Lane 0's value pointer (strided by `size_of::<LaneBlock>()`); unused for ZSTs.
 	first: *const u8,
 	next_lane: usize,
 	lane_count: usize,
@@ -185,15 +154,12 @@ impl<'dispatch, T> LaneValues<'dispatch, T> {
 		T: Copy,
 	{
 		if size_of::<T>() == 0 {
-			// SAFETY: A section makes these values only after the lanes' work returned a `T`, which this copies. A
-			// read of no bytes is valid at any aligned address.
+			// SAFETY: Every lane produced a `T`, and reading a ZST from any aligned dangling pointer is valid.
 			return unsafe { NonNull::<T>::dangling().as_ptr().read() };
 		}
-		// SAFETY: The lane index is below the lane count, and each lane's storage follows the one before it, so the
-		// address stays within the alley's sections.
+		// SAFETY: `lane_idx < lane_count` and lane blocks are contiguous within `Sections::lanes`.
 		let lane = unsafe { self.first.add(lane_idx * size_of::<LaneBlock>()) };
-		// SAFETY: The section checked that a `T` fits a slot, that every lane wrote one there before the section
-		// ended, and that every lane wrote the same type. No lane writes the slot again in this dispatch.
+		// SAFETY: Section validated size/alignment/type, all lanes wrote before barrier, and slots are write-once per dispatch.
 		unsafe { lane.cast::<T>().read() }
 	}
 }
@@ -231,26 +197,20 @@ impl<T: Copy> Iterator for LaneValues<'_, T> {
 impl<T: Copy> ExactSizeIterator for LaneValues<'_, T> {}
 impl<T: Copy> std::iter::FusedIterator for LaneValues<'_, T> {}
 
-/// The `ConcreteLane` struct provides lane-local operations during an [`Alley`] dispatch.
-///
-/// No lane leads the dispatch's collective sections. The first lane to reach a broadcast or a claim runs it, so a
-/// busy lane holds the others up only where they need it: at the end of an `each` section, and at a broadcast that
-/// it runs. No section takes a lock or allocates, so a lane function can run any number of sections without values.
+/// Lane-local collective context; lock-free and allocation-free, with the first arriving lane running claims/broadcasts.
 pub struct ConcreteLane<'dispatch> {
 	lane_idx: usize,
 	lane_count: usize,
 	/// The alley that runs the dispatch.
 	alley: AlleyId,
 	sections: &'dispatch Sections,
-	/// The number of the dispatch's first section. It tells what lanes post in this dispatch from what they posted
-	/// in earlier ones.
+	/// Dispatch's starting section number; distinguishes this dispatch's posts from earlier ones.
 	first_section: u64,
 	/// The collective section this lane runs next.
 	next_section: u64,
 	/// The slot that the next collective section with values keeps them in.
 	next_slot: usize,
-	/// Keeps a shared reference to a lane on the lane's own thread. Storage that is split between lanes, such as
-	/// [`LaneOwned`], takes one as proof that the lane itself is asking.
+	/// Makes `ConcreteLane` `!Sync` so `&ConcreteLane` proves the caller is on this lane's thread (used by [`LaneOwned`]).
 	on_its_thread: PhantomData<Cell<()>>,
 }
 
@@ -268,17 +228,12 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		}
 	}
 
-	/// Returns what tells the alley that runs this lane from any other.
-	///
-	/// [`LaneOwned`] and [`LaneRanges`] compare it with the alley they were lent to.
+	/// Unique identity of this lane's alley, checked by [`LaneOwned`] and [`LaneRanges`].
 	pub fn alley(&self) -> AlleyId {
 		self.alley
 	}
 
-	/// Runs `f` on the first lane to reach this claim section, while the other lanes go on at once.
-	///
-	/// Every lane must reach claim sections such as this one in the same order. Lanes do not wait for each other
-	/// here, so a dispatch runs any number of them.
+	/// Runs `f` on the first lane to reach this claim section without blocking other lanes; all lanes must reach it in order.
 	pub fn only_one_runs<F>(&mut self, f: F)
 	where
 		F: FnOnce(),
@@ -286,9 +241,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		self.with_limited_parallelism(1, f);
 	}
 
-	/// Runs `f` with the mutable resource only when this lane is its stable owner.
-	///
-	/// This operation performs one lane-index branch without synchronization or allocation.
+	/// Runs `f` with `resource` only on its stable owner lane (single branch, no synchronization).
 	#[allow(
 		unsafe_code,
 		reason = "The resource owner lane exclusively dereferences its bound mutable value."
@@ -298,26 +251,18 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 			return None;
 		}
 
-		// SAFETY: `LaneMut` has one private owner index, and only that lane enters
-		// this branch. One lane executes its calls in source order before dispatch returns.
+		// SAFETY: Only `owner_lane` enters this branch and executes calls sequentially before dispatch returns.
 		let value = unsafe { &mut **resource.value.get() };
 		Some(f(value))
 	}
 
-	/// Runs `f` on the first `limit` lanes to reach this claim section, while the other lanes go on at once.
-	///
-	/// Every lane must reach claim sections in the same order and with the same limit. A limit of zero runs `f` on no
-	/// lane, and one of at least the lane count runs it on every lane. Lanes do not wait for each other here, so a
-	/// dispatch runs any number of these sections. A lane that reaches one only after a lane ahead of it took a later
-	/// broadcast or claim does not run `f`, so lanes that drift apart may leave it to fewer than `limit` lanes, but
-	/// always to one at least.
+	/// Runs `f` on up to the first `limit` lanes to reach this claim section without blocking; all lanes must pass the same `limit` in order.
 	pub fn with_limited_parallelism<F>(&mut self, limit: usize, f: F)
 	where
 		F: FnOnce(),
 	{
 		if limit >= self.lane_count {
-			// Every lane runs it, so there is nothing to claim. A lane that caught the panic of a failed dispatch runs no
-			// further section.
+			// All lanes run it so no claim is needed; still abort if the dispatch already failed.
 			self.check_failure();
 			f();
 		} else if limit > 0 && self.claim(limit) {
@@ -325,14 +270,8 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		}
 	}
 
-	/// Runs `f` with exclusive access to the resource on the first lane to reach this section, and returns its value
-	/// to every lane.
-	///
-	/// Every other lane waits until `f` finishes, so a following [`Self::each_ref`] sees everything `f` wrote.
-	/// Every lane must encounter this section in the same order and with the same result type.
-	///
-	/// Return `()` from stages that run in a loop. A dispatch runs any number of sections that return a value without
-	/// size, but it keeps other values until it ends and has room for those of 32 sections.
+	/// Runs `f` exclusively on `resource` on the first arriving lane and broadcasts its result; other lanes wait so later [`Self::each_ref`] sees all writes.
+	/// Return `()` in loops so it does not consume the 32-slot valued-section limit.
 	#[allow(
 		unsafe_code,
 		reason = "The lane that runs the broadcast exclusively dereferences the phased resource."
@@ -344,23 +283,14 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 	{
 		let section = self.next_section::<R>();
 		self.run_broadcast(section, true, || {
-			// SAFETY: Only the lane that runs this broadcast runs this closure, and only once it saw that no other lane
-			// reaches the resource. A lane that enters a section to reach the resource from now on sees this broadcast
-			// and fails before it does, as `Sections` explains, and no lane passes this section before the closure
-			// returned.
+			// SAFETY: Only the winning broadcast lane runs this after verifying no lane holds shared access; concurrent entrants fail before touching `resource`.
 			let value = unsafe { &mut **resource.value.get() };
 			f(value)
 		})
 	}
 
-	/// Runs `f` on every lane with shared access to the resource and returns lane-ordered values after every
-	/// lane finished.
-	///
-	/// `f` also receives this lane, for [`Lane::idx`] and [`Self::share`]. Every lane must encounter this section
-	/// in the same order and with the same result type.
-	///
-	/// Return `()` from stages that run in a loop, as with [`Self::broadcast_mut`]: only sections that return a
-	/// value with a size count toward the 32 a dispatch has room for.
+	/// Runs `f` on every lane with shared access to `resource` and returns lane-ordered results after all lanes finish.
+	/// Return `()` in loops to avoid the 32-slot valued-section limit.
 	#[allow(unsafe_code, reason = "Every lane shares the phased resource for one collective section.")]
 	pub fn each_ref<T, R, F>(&mut self, resource: &LanePhased<'_, T>, f: F) -> LaneValues<'dispatch, R>
 	where
@@ -370,22 +300,13 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		let section = self.next_section::<R>();
 		let lane = &*self;
 		lane.run_each(section, Some(0), || {
-			// SAFETY: This closure runs once this lane posted that it entered this section to reach the resource, and
-			// saw no broadcast in it or running before it, so no lane holds exclusive access. A lane that takes a
-			// broadcast from now on sees the post and fails before it reaches the resource, as `Sections` explains. This
-			// lane leaves the section only once every lane's closure returned, so no shared reference reaches a later
-			// exclusive section.
+			// SAFETY: Entry post verified no active broadcast; any concurrent broadcast sees our post and fails; barrier ensures shared borrows end before later exclusive sections.
 			let value = unsafe { &**resource.value.get() };
 			f(value, lane)
 		})
 	}
 
-	/// Runs `f` on every lane like [`Self::each_ref`], as a stage that every lane says works on the same `key`, such
-	/// as one batch of a list of batches.
-	///
-	/// `f` receives a [`Stage`], which proves to storage that every lane is in this stage with this key. Storage
-	/// that is only safe to write while all lanes work on the same batch asks for one, such as
-	/// [`LaneRanges::batch`]. Lanes that pass different keys fail the dispatch, and never run `f` side by side.
+	/// Like [`Self::each_ref`], passing a [`Stage`] proving all lanes entered this stage with the same `key` (mismatched keys fail the dispatch).
 	#[allow(unsafe_code, reason = "Every lane shares the phased resource for one collective section.")]
 	pub fn each_ref_keyed<T, R, F>(&mut self, resource: &LanePhased<'_, T>, key: u32, f: F) -> LaneValues<'dispatch, R>
 	where
@@ -395,34 +316,23 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		let section = self.next_section::<R>();
 		let stage = Stage { lane: &*self, key };
 		stage.lane.run_each(section, Some(key), || {
-			// SAFETY: As in `each_ref`: this closure runs once this lane posted its entry with this key and saw no
-			// broadcast in this section or running before it, and no lane holds exclusive access until this section
-			// ended for every lane.
+			// SAFETY: Same as `each_ref`: entry post with `key` verified no active broadcast, and barrier bounds shared borrows to this section.
 			let value = unsafe { &**resource.value.get() };
 			f(value, &stage)
 		})
 	}
 
-	/// Returns this lane's balanced partition of `values`, the one [`Self::each_shared`] passes to its closure.
-	///
-	/// Every lane must pass the same slice so the partitions cover it exactly once.
+	/// Returns this lane's balanced slice partition; all lanes must pass the same slice to cover it once.
 	pub fn share<'values, T>(&self, values: &'values [T]) -> &'values [T] {
 		&values[self.share_range(values.len())]
 	}
 
-	/// Returns this lane's balanced range of `len` items, the indices [`Self::share`] covers in a slice of that length.
-	///
-	/// Use it to partition data that is not one slice, such as parallel arrays. Every lane must pass the same length
-	/// so the ranges cover it exactly once.
+	/// Returns this lane's balanced index range of `len` items for partitioning parallel arrays; all lanes must pass the same `len`.
 	pub fn share_range(&self, len: usize) -> Range<usize> {
 		shared_range(len, self.lane_idx, self.lane_count)
 	}
 
-	/// Runs `f` on the first lane to reach this section and returns its value to every lane once it finished.
-	///
-	/// Every lane must encounter broadcast sections in the same order and with the same types. A dispatch keeps the
-	/// values of at most 32 collective sections, and runs any number of sections whose value has no size, such as
-	/// `()`.
+	/// Runs `f` on the first arriving lane and broadcasts its result to all lanes (max 32 valued sections per dispatch; ZSTs unlimited).
 	pub fn broadcast<T, F>(&mut self, f: F) -> T
 	where
 		T: Copy + Send + Sync + 'static,
@@ -432,11 +342,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		self.run_broadcast(section, false, f)
 	}
 
-	/// Runs `f` on every lane and returns lane-ordered values after every result is published.
-	///
-	/// Every lane must encounter `each` sections in the same order and with the same types. A dispatch keeps the
-	/// values of at most 32 collective sections, and runs any number of sections whose value has no size, such as
-	/// `()`.
+	/// Runs `f` on every lane and returns lane-ordered values once all finish (max 32 valued sections per dispatch; ZSTs unlimited).
 	pub fn each<T, F>(&mut self, f: F) -> LaneValues<'dispatch, T>
 	where
 		T: Copy + Send + Sync + 'static,
@@ -446,9 +352,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		self.run_each(section, None, f)
 	}
 
-	/// Runs `f` on each lane's balanced partition and returns all lane results.
-	///
-	/// Every lane must provide the same shared slice and encounter this collective in the same order.
+	/// Runs `f` on each lane's balanced partition of `values` and returns all lane results in order.
 	pub fn each_shared<T, R, F>(&mut self, values: &[T], f: F) -> LaneValues<'dispatch, R>
 	where
 		T: Sync,
@@ -492,8 +396,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		section.index - self.first_section + 1
 	}
 
-	/// Runs `f` as the broadcast `section` on the first lane to reach it, and returns its value on every lane once it
-	/// finished. `f` has exclusive access to the dispatch's resource when `exclusive`.
+	/// Runs broadcast `section` on the first arriving lane (`exclusive` guards `LanePhased` access) and returns its value to all lanes.
 	fn run_broadcast<T, F>(&self, section: Section, exclusive: bool, f: F) -> T
 	where
 		T: Copy + Send + Sync + 'static,
@@ -506,10 +409,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		self.meet_at_broadcast(section, exclusive, f)
 	}
 
-	/// Runs the broadcast `section` as [`Self::run_broadcast`] does, on one of several lanes.
-	///
-	/// It stays out of line, like [`Self::meet_at_each`], so that broadcasts on one lane keep the code around them
-	/// small.
+	/// Multi-lane broadcast slow path; kept out of line so single-lane callers stay small.
 	#[inline(never)]
 	#[allow(
 		unsafe_code,
@@ -528,9 +428,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		}
 		let value = self.guarded(f);
 		if section.valued {
-			// SAFETY: `Self::next_section` checked that a `T` fits a slot. Only the lane that takes a broadcast writes its
-			// slot, which no other section of the dispatch takes, and the other lanes read it once the turn below says that
-			// the section ended.
+			// SAFETY: `next_section` validated `T` fits; only the broadcast winner writes this unique slot before releasing `turn`.
 			unsafe { self.sections.values[section.slot].keep(section.index, value) };
 		}
 		let ended = Turn::broadcast(self.number(&section), section.valued).ended();
@@ -538,8 +436,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		value
 	}
 
-	/// Returns whether this lane is the first to reach the broadcast `section`, which makes it the lane that runs it,
-	/// with exclusive access to the resource when `exclusive`.
+	/// Attempts to claim broadcast `section` for this lane; returns `true` if this lane won.
 	fn take_broadcast(&self, section: &Section, exclusive: bool) -> bool {
 		let number = self.number(section);
 		let taken = Turn::broadcast(number, section.valued);
@@ -550,8 +447,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 			if !turn.has_ended() {
 				self.mismatch(section);
 			}
-			// Sequentially consistent for exclusive access, so that this lane and one that enters a section to reach the
-			// resource cannot both miss each other, as `Sections` explains. Other broadcasts publish nothing with it.
+			// `SeqCst` for exclusive broadcasts pairs with `enter_shared` so neither side can miss the other.
 			let order = if exclusive { Ordering::SeqCst } else { Ordering::Acquire };
 			match turns.compare_exchange_weak(turn.0, taken.0, order, Ordering::Acquire) {
 				Ok(_) => return true,
@@ -561,13 +457,9 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		false
 	}
 
-	/// Fails the dispatch if another lane reaches the resource in an `each` section, other than one that it left before
-	/// the broadcast `section`, which this lane took to run with exclusive access to the resource.
-	///
-	/// A lane that enters such a section after this check sees that this lane took `section`, and fails instead.
+	/// Fails the dispatch if any other lane currently holds shared resource access; later entrants see our turn and fail instead.
 	fn check_exclusive(&self, section: &Section) {
-		// Orders the turn this lane took before the posts it reads, as `Sections` explains. The reads need no order
-		// among themselves, so they overlap.
+		// Orders our turn write before reading other lanes' posts (see `Sections`).
 		fence(Ordering::SeqCst);
 		for (lane_idx, block) in self.sections.lanes[..self.lane_count].iter().enumerate() {
 			if lane_idx != self.lane_idx
@@ -578,9 +470,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		}
 	}
 
-	/// Returns the value that the lane that took the broadcast `section` gave it, once that lane finished, and fails
-	/// unless that lane ran the section as this lane does: as a broadcast, with a value of the same type or without
-	/// one.
+	/// Waits for the broadcast `section` winner to finish and reads its value, failing on operation or type mismatch.
 	#[allow(unsafe_code, reason = "Reads the value the lane that ran the broadcast kept in its slot.")]
 	fn receive_broadcast<T: Copy + 'static>(&self, section: &Section) -> T {
 		let number = self.number(section);
@@ -589,8 +479,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		let kept = loop {
 			let turn = Turn(self.sections.turn.0.load(Ordering::Acquire));
 			if turn.section() > number {
-				// Lanes pass a broadcast only once it ended. Whether its lane kept a value shows in the slot that a
-				// broadcast with a value takes next: only one of this section leaves this section's number there.
+				// Turn advanced past us; slot holds `section.index` iff the winner stored a value for this section.
 				break slot.is_some_and(|slot| slot.holds(section.index));
 			}
 			// A lane that took this section took it before this lane looked, and the turn never goes back.
@@ -606,12 +495,10 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 			self.mismatch(section);
 		}
 		let Some(slot) = slot.filter(|_| section.valued) else {
-			// SAFETY: The lane that ran this section returned a `T` from it, which this copies. A read of no bytes is
-			// valid at any aligned address.
+			// SAFETY: Winner returned a `T` and ZST reads are valid at any aligned address.
 			return unsafe { NonNull::<T>::dangling().as_ptr().read() };
 		};
-		// SAFETY: The lane that ran this section kept its value with its type in the slot before the turn said that the
-		// section ended, which this lane saw, and no lane writes the slot again in this dispatch.
+		// SAFETY: Winner wrote value + type before releasing `turn` (acquired above), and slot is write-once per dispatch.
 		if unsafe { slot.value_type() } != TypeId::of::<T>() {
 			self.type_mismatch(section);
 		}
@@ -619,8 +506,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		unsafe { slot.read() }
 	}
 
-	/// Takes the next section as a claim that the first `limit` lanes to reach it run, and returns whether this lane
-	/// is one of them.
+	/// Claims a spot in the next claim section (up to `limit` lanes); returns whether this lane won a spot.
 	#[inline(never)]
 	fn claim(&mut self, limit: usize) -> bool {
 		let section = self.next_section::<()>();
@@ -654,13 +540,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		}
 	}
 
-	/// Runs `f` on every lane as the `each` section `section`, and returns the lanes' values in lane order once every
-	/// lane finished.
-	///
-	/// A section that reaches the dispatch's resource passes its key as `entry`: a lane posts that it entered it before
-	/// it runs `f`, and checks that no lane entered it another way, with another key, or runs a broadcast that has not
-	/// ended. No lane waits for another to enter, and each lane leaves the section as soon as it saw every other lane
-	/// arrive.
+	/// Runs `each` section `section` on every lane (`entry` = `Some(key)` guards shared resource access) and returns lane-ordered values.
 	#[allow(
 		unsafe_code,
 		reason = "Each lane writes its value to its own slot, which the other lanes read once it arrived."
@@ -682,9 +562,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		self.meet_at_each(section, entry, f)
 	}
 
-	/// Runs the `each` section `section` as [`Self::run_each`] does, on one of several lanes.
-	///
-	/// It stays out of line, so that sections on one lane, which skip it, keep the code around them small.
+	/// Multi-lane `each` slow path; kept out of line so single-lane callers stay small.
 	#[inline(never)]
 	#[allow(
 		unsafe_code,
@@ -701,8 +579,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		}
 		let value = self.guarded(f);
 		if section.valued {
-			// SAFETY: `Self::next_section` checked that a `T` fits a slot. Only this lane writes its slots, each one once
-			// in a dispatch, and the other lanes read this one once this lane posted its arrival.
+			// SAFETY: `next_section` validated `T` fits; only this lane writes its slot once before releasing arrival.
 			unsafe { block.slots[section.slot].put(value) };
 		}
 		let shared = entry.is_some();
@@ -713,12 +590,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		self.values(&section)
 	}
 
-	/// Posts that this lane enters the `each` section `section` to reach the resource with `key`, and fails unless no
-	/// lane entered it another way or with another key, and no lane took a broadcast in it or one that has not ended.
-	///
-	/// This lane reads the other lanes' posts after its own, and a lane that takes a broadcast reads every post after it
-	/// took it, so of two lanes that disagree, at least one sees the other and fails before it reaches the resource. A
-	/// lane that has not posted yet checks this lane's post once it does.
+	/// Posts shared-resource entry with `key` (SeqCst) and checks `turn`/other posts so conflicting broadcasts or keys fail before touching the resource.
 	fn enter_shared(&self, section: &Section, key: u32) {
 		let entered = LaneBlock::entered(section.index, section.valued);
 		self.sections.lanes[self.lane_idx].enter(entered, key);
@@ -739,18 +611,13 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 					self.mismatch(section);
 				}
 			} else if LaneBlock::posted(posted).0 >= section.index {
-				// A lane leaves this section only once this lane arrived, so one that posted anything else here or later
-				// runs something else in it.
+				// No lane can leave before we arrive, so any other post at or past this section is a mismatch.
 				self.mismatch(section);
 			}
 		}
 	}
 
-	/// Waits until every other lane arrived at the `each` section `section`, which reaches the resource when `shared`,
-	/// and fails unless each ran it as this lane did, with a value of the same type or without one.
-	///
-	/// A lane that already left the section saw this lane's arrival and checked it, so this lane takes its word that
-	/// the section ended.
+	/// Waits for all other lanes to arrive at `each` section `section`, verifying matching kind/type (trusts a lane that already completed it).
 	#[allow(unsafe_code, reason = "Reads the types the other lanes kept with their values.")]
 	fn await_others<T: 'static>(&self, section: &Section, shared: bool) {
 		let arrived = LaneBlock::arrived_at(section.index, shared, section.valued);
@@ -768,8 +635,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 			loop {
 				let posted = block.post.load(Ordering::Acquire);
 				if posted == arrived {
-					// SAFETY: The lane kept its value with its type before it posted its arrival, and changes the slot no
-					// more in this dispatch.
+					// SAFETY: Peer wrote value + type before releasing arrival, and slots are write-once per dispatch.
 					if section.valued && unsafe { block.slots[section.slot].value_type() } != TypeId::of::<T>() {
 						self.type_mismatch(section);
 					}
@@ -779,8 +645,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 				// What lanes posted in an earlier dispatch numbers sections before this one's.
 				if posted_section >= self.first_section {
 					if posted_section > section.index || finished {
-						// The lane left this section, or ran out of sections. It left only if it saw every lane arrive
-						// here, which it recorded before it posted anything later.
+						// Peer advanced or finished; it could only legally leave if it recorded completing this section.
 						if block.completed.load(Ordering::Acquire) != section.index {
 							self.mismatch(section);
 						}
@@ -806,10 +671,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		LaneValues::new(first, self.lane_count)
 	}
 
-	/// Waits briefly for other lanes, and fails if a lane failed the dispatch.
-	///
-	/// Sections of one dispatch follow each other within microseconds, so a lane spins at first, and only yields its
-	/// thread once it has waited long.
+	/// Spins briefly then yields while waiting for peers, aborting if any lane failed the dispatch.
 	fn pause(&self, waits: &mut u32) {
 		self.check_failure();
 		if *waits < SECTION_SPINS {
@@ -850,8 +712,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 		self.fail();
 	}
 
-	/// Posts that this lane ran its last section, so that a lane that waits for it in a later one fails instead of
-	/// waiting forever.
+	/// Posts lane completion so peers waiting in a later section fail instead of hanging.
 	fn finish(&self) {
 		self.sections.lanes[self.lane_idx].finish(self.next_section);
 	}
@@ -877,8 +738,7 @@ impl<'dispatch> ConcreteLane<'dispatch> {
 	}
 }
 
-/// The `FailOnUnwind` struct fails a dispatch when lane work that it guards panics, while the panic leaves the
-/// section, so that no lane waits for the panicking one and no lane goes on if the panic is caught.
+/// Drop guard that fails the dispatch if lane work unwinds, preventing peers from hanging.
 struct FailOnUnwind<'lane, 'dispatch>(&'lane ConcreteLane<'dispatch>);
 
 impl Drop for FailOnUnwind<'_, '_> {
@@ -887,10 +747,7 @@ impl Drop for FailOnUnwind<'_, '_> {
 	}
 }
 
-/// The `Stage` struct proves that a lane is in a stage that every lane of its dispatch runs with the same key.
-///
-/// [`ConcreteLane::each_ref_keyed`] makes one for the work it runs. It cannot be kept past that work, so whatever
-/// borrows it ends with the stage.
+/// Scoped token from [`ConcreteLane::each_ref_keyed`] proving all lanes are in the same keyed stage.
 pub struct Stage<'lane, 'dispatch> {
 	lane: &'lane ConcreteLane<'dispatch>,
 	key: u32,
@@ -919,9 +776,7 @@ impl<'dispatch, 'values, T> SharedLane<'dispatch, 'values, T> {
 		Self { lane, values }
 	}
 
-	/// Mutates this lane's partition and returns all lane results after publication.
-	///
-	/// Every lane must encounter this collective in the same order and with the same result type.
+	/// Mutates this lane's partition and returns all lane results in order; all lanes must enter in order with the same `R`.
 	pub fn each_shared_mut<R, F>(&mut self, f: F) -> LaneValues<'dispatch, R>
 	where
 		R: Copy + Send + Sync + 'static,
@@ -966,17 +821,12 @@ fn shared_range(value_count: usize, lane_idx: usize, lane_count: usize) -> Range
 	start..start + minimum_len + usize::from(lane_idx < larger_partition_count)
 }
 
-/// The most collective sections of one dispatch that can return a value with a size.
-///
-/// A dispatch keeps those values until it ends, so it has storage for a fixed number of them. Sections that return
-/// a value without size, such as `()`, are not counted.
+/// Max valued collective sections per dispatch (ZSTs like `()` are unlimited).
 const COLLECTIVE_SECTION_COUNT: usize = 32;
 const COLLECTIVE_VALUE_SIZE: usize = 64;
 const COLLECTIVE_VALUE_ALIGNMENT: usize = 64;
 
-/// How many times a lane checks for the lanes it waits on in a section before it starts to yield its thread, about
-/// ten microseconds. Lanes of one dispatch run side by side, so the lane they wait for usually arrives within that,
-/// and a lane that waits longer lets other threads use its core.
+/// Spin iterations (~10 us) before yielding while waiting on peer lanes in a section.
 const SECTION_SPINS: u32 = 1 << 10;
 
 /// The `Section` struct names one lane's turn at a collective section.
@@ -985,28 +835,14 @@ struct Section {
 	index: u64,
 	/// Whether the section's value has a size, so that lanes keep it in a slot.
 	valued: bool,
-	/// The slot the section keeps its values in. For a section without values, the slot that one with values would
-	/// take, which is [`COLLECTIVE_SECTION_COUNT`] when none is left.
+	/// Value slot index (or [`COLLECTIVE_SECTION_COUNT`] when full for unvalued sections).
 	slot: usize,
 }
 
-/// The `Sections` struct holds where the lanes of an [`Alley`] dispatch meet in collective sections.
-///
-/// No lane leads, so a lane waits only for what a section needs: every lane at the end of an `each` section, and
-/// the lane that runs a broadcast. Every lane posts its arrival at an `each` section to its own [`LaneBlock`] and
-/// reads every other lane's, so no two lanes write one cache line there. The first lane to reach a broadcast or a
-/// claim takes it by raising [`Self::turn`], the only read-modify-write of shared memory a section makes, and a
-/// lane that runs a broadcast with a value keeps it in [`Self::values`].
-///
-/// A broadcast with exclusive access to the dispatch's resource must never run while a lane reaches the resource in
-/// an `each` section. A lane that enters such a section posts it and only then reads the turn, and a lane that takes
-/// a broadcast with exclusive access raises the turn and only then reads every lane's post, each side with
-/// sequentially consistent order between its write and its reads. So of two such lanes, at least one sees the other
-/// and fails the dispatch before it reaches the resource. Lanes that enter such a section with different keys find
-/// each other the same way, through each other's posts. A lane never waits for another lane to enter a section.
+/// Lock-free collective rendezvous state: per-lane [`LaneBlock`]s avoid false sharing, and [`Self::turn`] arbitrates broadcasts/claims.
+/// SeqCst store-then-load between `enter_shared` and exclusive `take_broadcast` guarantees conflicting resource accesses detect each other.
 struct Sections {
-	/// The broadcast or claim that a lane took last. It numbers sections within the dispatch, which clears it before
-	/// it starts.
+	/// Latest claimed/broadcast section within this dispatch (reset before each dispatch).
 	turn: TurnLine,
 	failure: FailureLine,
 	/// The values of the dispatch's broadcasts, one slot for each section with values.
@@ -1016,8 +852,7 @@ struct Sections {
 }
 
 impl Sections {
-	/// Returns what tells the alley that owns these sections from any other: the address of its broadcast slots, which
-	/// the alley keeps on the heap for its whole life.
+	/// Stable alley identity derived from the heap-pinned broadcast slots address.
 	fn alley(&self) -> AlleyId {
 		AlleyId::owning(&*self.values)
 	}
@@ -1039,8 +874,7 @@ impl Sections {
 		self.turn.0.store(Turn::NONE.0, Ordering::Relaxed);
 	}
 
-	/// Fails the dispatch whose first section is `first_section`, as `lane`'s doing unless another lane failed it
-	/// first.
+	/// Records `lane` as the first failure for `first_section` if none was recorded yet.
 	fn fail(&self, first_section: u64, lane: usize) {
 		if self.failure.dispatch.fetch_max(first_section, Ordering::AcqRel) < first_section {
 			self.failure.lane.store(lane, Ordering::Relaxed);
@@ -1052,19 +886,16 @@ impl Sections {
 		self.failure.dispatch.load(Ordering::Relaxed) == first_section
 	}
 
-	/// Returns the lane that failed the dispatch whose first section is `first_section` first. Call it once every
-	/// lane of the dispatch finished.
+	/// Returns the first lane that failed `first_section`; call only after all lanes finish.
 	fn failed_lane(&self, first_section: u64) -> Option<usize> {
 		self.failed(first_section).then(|| self.failure.lane.load(Ordering::Relaxed))
 	}
 
-	/// Returns a section number past every one that the first `lane_count` lanes of the dispatch whose first section is
-	/// `first_section` posted or kept, so that the next dispatch starts after them. Call it once every lane finished.
+	/// Returns the next dispatch's starting section number past all posts/turns of this dispatch; call after all lanes finish.
 	fn after(&self, first_section: u64, lane_count: usize) -> u64 {
 		// Every lane finishes with a post of the section after its last one.
 		let finished = |block: &LaneBlock| LaneBlock::posted(block.post.load(Ordering::Relaxed)).0;
-		// The lanes of a dispatch that did not fail all reached every `each` section, so the first lane's post is past
-		// those. Lanes pass broadcasts and claims without each other, and the turn names the last of them.
+		// Healthy dispatches reach the same final section on every lane; failed ones may diverge.
 		let last = if self.failed(first_section) {
 			self.lanes[..lane_count].iter().map(finished).max().unwrap_or(first_section)
 		} else {
@@ -1080,10 +911,7 @@ impl Sections {
 #[repr(align(128))]
 struct TurnLine(AtomicU64);
 
-/// The `Turn` struct packs the broadcast or claim that a lane of a dispatch took last: the section's number within
-/// the dispatch, counted from one, whether it is a claim, whether it ended, whether it keeps a value, and how many
-/// lanes took a claim. A lane takes a section by raising the turn to it, so the turn's section never goes back
-/// within a dispatch.
+/// Packed atomic turn state (1-based section, claim/ended/valued flags, claim count); section monotonically increases within a dispatch.
 #[derive(Clone, Copy)]
 struct Turn(u64);
 
@@ -1148,14 +976,12 @@ struct FailureLine {
 	lane: AtomicUsize,
 }
 
-/// The `LaneBlock` struct holds what one lane posts and keeps during a dispatch, on cache lines that only that lane
-/// writes.
+/// Per-lane cache-line-isolated state; written only by its owning lane during a dispatch.
 #[repr(C, align(128))]
 struct LaneBlock {
 	/// The lane's last post: the `each` section it entered or arrived at and how it runs it, or that it finished.
 	post: AtomicU64,
-	/// The key of the last section the lane entered to reach the resource. Other lanes read it once they saw that
-	/// entry posted.
+	/// Stage key of the last shared-resource entry; published by `post`.
 	key: AtomicU32,
 	/// The last `each` section the lane left, which it left once it saw every other lane arrive there.
 	completed: AtomicU64,
@@ -1182,14 +1008,12 @@ impl LaneBlock {
 		}
 	}
 
-	/// Returns what the lane posts when it enters `section` to reach the resource, a section that keeps values when
-	/// `valued`.
+	/// Encodes a shared-resource entry post for `section`.
 	fn entered(section: u64, valued: bool) -> u64 {
 		section << Self::SECTION_SHIFT | Self::SHARED | if valued { Self::VALUED } else { 0 }
 	}
 
-	/// Returns what the lane posts when it arrives at `section`, a section that reaches the resource when `shared`
-	/// and keeps values when `valued`.
+	/// Encodes an arrival post for `section`.
 	fn arrived_at(section: u64, shared: bool, valued: bool) -> u64 {
 		let shared = if shared { Self::SHARED } else { 0 };
 		section << Self::SECTION_SHIFT | Self::ARRIVED | shared | if valued { Self::VALUED } else { 0 }
@@ -1200,8 +1024,7 @@ impl LaneBlock {
 		(posted >> Self::SECTION_SHIFT, posted & Self::FINISHED != 0)
 	}
 
-	/// Returns whether a lane whose post is `posted` reaches the resource in an `each` section of the dispatch whose
-	/// first section is `first_section`, other than one that it left before `section`.
+	/// Returns whether `posted` indicates active shared-resource access in this dispatch at or overlapping `section`.
 	fn reaches(posted: u64, first_section: u64, section: u64) -> bool {
 		let (posted_section, _) = Self::posted(posted);
 		posted_section >= first_section
@@ -1209,8 +1032,7 @@ impl LaneBlock {
 			&& (posted & Self::ARRIVED == 0 || posted_section >= section)
 	}
 
-	/// Posts `entered`, that the lane enters a section to reach the resource with `key`, before any other lane can
-	/// read anything the lane reads afterwards.
+	/// Publishes `key` and `entered` with `SeqCst` ordering before subsequent resource/turn reads.
 	fn enter(&self, entered: u64, key: u32) {
 		// Lanes read the key only after they saw the post below, which publishes it.
 		self.key.store(key, Ordering::Relaxed);
@@ -1233,22 +1055,14 @@ impl LaneBlock {
 			.store(next_section << Self::SECTION_SHIFT | Self::FINISHED, Ordering::Release);
 	}
 
-	/// Returns whether the lane panicked in the last dispatch.
-	///
-	/// # Safety
-	///
-	/// The lane must have finished.
+	/// Returns whether the lane panicked; SAFETY: the lane must have finished.
 	#[allow(unsafe_code, reason = "Reads a lane's panic once it finished.")]
 	unsafe fn panicked(&self) -> bool {
 		// SAFETY: The caller guarantees that the lane finished, so it writes its panic no more.
 		unsafe { (*self.panic.get()).is_some() }
 	}
 
-	/// Takes what the lane panicked with in the last dispatch.
-	///
-	/// # Safety
-	///
-	/// The lane must have finished.
+	/// Takes the lane's panic payload; SAFETY: the lane must have finished.
 	#[allow(unsafe_code, reason = "Takes a lane's panic once it finished.")]
 	unsafe fn take_panic(&self) -> Option<Box<dyn Any + Send>> {
 		// SAFETY: The caller guarantees that the lane finished, so it writes its panic no more.
@@ -1256,14 +1070,11 @@ impl LaneBlock {
 	}
 }
 
-// SAFETY: A lane writes the slots and the panic of its own block, and of no other, while it runs. Other lanes read a
-// slot only after the lane posted it with release ordering, which they observe with acquire ordering, and a lane
-// writes each of its slots once in a dispatch. The caller reads panics once every lane finished.
+// SAFETY: Only the owning lane writes its slots/panic; peers read slots after Release/Acquire arrival, and caller reads panics after all lanes finish.
 #[allow(unsafe_code, reason = "Section posts order every access to a lane's block.")]
 unsafe impl Sync for LaneBlock {}
 
-/// The `Slot` struct keeps the value of one collective section until the dispatch ends: a lane's value for an
-/// `each` section, or the value of a broadcast.
+/// Inline cache-line-aligned slot holding one collective section's value and `TypeId` for the dispatch.
 #[repr(C, align(128))]
 struct Slot {
 	/// The broadcast section whose value the slot holds. Only broadcasts record it.
@@ -1273,9 +1084,7 @@ struct Slot {
 	value: UnsafeCell<CollectiveStorage>,
 }
 
-// SAFETY: One lane writes a slot once in a dispatch, and other lanes read it only after a post with release ordering
-// that they observe with acquire ordering: a lane's arrival for its own slots, and the turn or the slot's section
-// for a broadcast's.
+// SAFETY: Written once per dispatch by one lane; peers read only after Release/Acquire synchronization on arrival, turn, or `section`.
 #[allow(unsafe_code, reason = "Section posts order every access to a slot.")]
 unsafe impl Sync for Slot {}
 
@@ -1288,22 +1097,14 @@ impl Slot {
 		}
 	}
 
-	/// Keeps `value` as the lane's value for its section, without its type.
-	///
-	/// # Safety
-	///
-	/// `T` must fit the slot in size and alignment, and no other lane may read or write the slot during the call.
+	/// Writes `value` without its type; SAFETY: `T` must fit the slot and no other lane may access it concurrently.
 	#[allow(unsafe_code, reason = "Collective values occupy cache-line-sized inline slots.")]
 	unsafe fn write<T>(&self, value: T) {
 		// SAFETY: The caller checked that a `T` fits, and keeps other lanes away.
 		unsafe { self.value.get().cast::<T>().write(value) };
 	}
 
-	/// Keeps `value` with its type, as a lane's value for an `each` section.
-	///
-	/// # Safety
-	///
-	/// As for [`Self::write`].
+	/// Writes `value` and its `TypeId`; SAFETY: same as [`Self::write`].
 	#[allow(unsafe_code, reason = "Collective values occupy cache-line-sized inline slots.")]
 	unsafe fn put<T: 'static>(&self, value: T) {
 		// SAFETY: The caller keeps other lanes away.
@@ -1312,11 +1113,7 @@ impl Slot {
 		unsafe { self.write(value) };
 	}
 
-	/// Keeps `value` with its type as the value of the broadcast `section`.
-	///
-	/// # Safety
-	///
-	/// As for [`Self::write`].
+	/// Writes broadcast `value`, its `TypeId`, and releases `section`; SAFETY: same as [`Self::write`].
 	#[allow(unsafe_code, reason = "Collective values occupy cache-line-sized inline slots.")]
 	unsafe fn keep<T: 'static>(&self, section: u64, value: T) {
 		// SAFETY: The caller checked that a `T` fits, and keeps other lanes away.
@@ -1330,22 +1127,14 @@ impl Slot {
 		self.section.load(Ordering::Acquire) == section
 	}
 
-	/// Returns the type of the value the slot holds.
-	///
-	/// # Safety
-	///
-	/// A lane must have kept a value in the slot with its type, which the caller saw, and must not be keeping another.
+	/// Reads the stored `TypeId`; SAFETY: a value+type must have been published and not concurrently mutated.
 	#[allow(unsafe_code, reason = "Reads the type a lane kept with its value.")]
 	unsafe fn value_type(&self) -> TypeId {
 		// SAFETY: The caller guarantees that the type was written and that nothing writes it now.
 		unsafe { self.value_type.get().read().assume_init() }
 	}
 
-	/// Returns a copy of the value the slot holds.
-	///
-	/// # Safety
-	///
-	/// A lane must have written a `T` to the slot, which the caller saw, and must not be writing it.
+	/// Copies the stored `T`; SAFETY: a `T` must have been published and not concurrently mutated.
 	#[allow(unsafe_code, reason = "Reads a value a lane published.")]
 	unsafe fn read<T: Copy>(&self) -> T {
 		// SAFETY: The caller guarantees that a `T` was written and that nothing writes it now.
@@ -1370,39 +1159,25 @@ impl CollectiveStorage {
 	}
 }
 
-/// The `LaneParts` struct lets every lane of a dispatch reach its own part of one array, such as its entry of the
-/// results or its partition of the values.
+/// Raw pointer wrapper letting each lane access its disjoint slice/entry of an array.
 struct LaneParts<T>(*mut T);
 
 impl<T> LaneParts<T> {
-	/// Writes `value` as entry `index`.
-	///
-	/// # Safety
-	///
-	/// The array must have room for the entry, and no other lane may reach it.
+	/// Writes `value` at `index`; SAFETY: in-bounds and exclusive to this lane.
 	#[allow(unsafe_code, reason = "Each lane writes only its own entry.")]
 	unsafe fn write(&self, index: usize, value: T) {
 		// SAFETY: The caller guarantees that the entry is within the array and that only this lane reaches it.
 		unsafe { self.0.add(index).write(value) };
 	}
 
-	/// Drops entry `index`.
-	///
-	/// # Safety
-	///
-	/// The entry must hold a value that nothing else owns.
+	/// Drops entry `index`; SAFETY: initialized and uniquely owned.
 	#[allow(unsafe_code, reason = "Drops a result that a lane wrote.")]
 	unsafe fn drop_entry(&self, index: usize) {
 		// SAFETY: The caller guarantees that the entry holds a value that nothing else owns.
 		unsafe { self.0.add(index).drop_in_place() };
 	}
 
-	/// Returns the entries in `range`.
-	///
-	/// # Safety
-	///
-	/// The range must lie within the array, which must be borrowed mutably for the returned lifetime, and no other
-	/// lane may reach the entries.
+	/// Borrows `range` mutably; SAFETY: in-bounds, valid for `'a`, and disjoint from other lanes.
 	#[allow(unsafe_code, reason = "Each lane reaches only its own range.")]
 	unsafe fn slice<'a>(&self, range: Range<usize>) -> &'a mut [T] {
 		// SAFETY: The caller guarantees that the range is within the array and that only this lane reaches it.
@@ -1410,8 +1185,7 @@ impl<T> LaneParts<T> {
 	}
 }
 
-// SAFETY: Each lane reaches only its own entries, and the dispatch hands them back only once every lane finished.
-// Entries move to other threads that way, so they have to be `Send`.
+// SAFETY: Lanes only access disjoint entries, and `T: Send` allows cross-thread transfer back to the caller.
 #[allow(unsafe_code, reason = "Each lane reaches only its own entries.")]
 unsafe impl<T: Send> Sync for LaneParts<T> {}
 
@@ -1423,22 +1197,14 @@ impl<T> TakeOnce<T> {
 		Self(UnsafeCell::new(value))
 	}
 
-	/// Takes the value.
-	///
-	/// # Safety
-	///
-	/// No other thread may reach the value during the call.
+	/// Takes the inner value; SAFETY: no concurrent access.
 	#[allow(unsafe_code, reason = "One worker takes the value.")]
 	unsafe fn take(&self) -> Option<T> {
 		// SAFETY: The caller keeps other threads away.
 		unsafe { (*self.0.get()).take() }
 	}
 
-	/// Puts `value` in place of the value.
-	///
-	/// # Safety
-	///
-	/// No other thread may reach the value during the call.
+	/// Stores `value`; SAFETY: no concurrent access.
 	#[allow(unsafe_code, reason = "One worker puts the value.")]
 	unsafe fn put(&self, value: T) {
 		// SAFETY: The caller keeps other threads away.
@@ -1455,16 +1221,12 @@ impl<T> TakeOnce<T> {
 unsafe impl<T: Send> Sync for TakeOnce<T> {}
 
 impl Alley {
-	/// Creates an alley with one lane for each available hardware thread.
-	///
-	/// Call [`Self::execute`] or [`Self::execute_shared_mut`] to dispatch work.
+	/// Creates an alley with one lane per hardware thread.
 	pub fn new() -> Self {
 		Self::with_pool(LanePool::new())
 	}
 
 	/// Creates an alley with `count` persistent worker lanes.
-	///
-	/// Call [`Self::execute`] or [`Self::execute_shared_mut`] to dispatch work.
 	pub fn with_parallelism(count: usize) -> Self {
 		Self::with_pool(LanePool::with_parallelism(count))
 	}
@@ -1477,26 +1239,17 @@ impl Alley {
 		}
 	}
 
-	/// Returns the number of lanes every full dispatch runs.
-	///
-	/// Use it to size per-lane storage before a dispatch indexes it by [`Lane::idx`].
+	/// Number of lanes in a full dispatch (use to size per-lane storage indexed by [`Lane::idx`]).
 	pub fn parallelism(&self) -> usize {
 		self.pool.parallelism()
 	}
 
-	/// Returns what tells this alley's lanes from those of any other.
-	///
-	/// Pass it to [`LaneOwned::lend`] or [`LaneRanges::lend`] before a dispatch, so that this alley's lanes can write
-	/// their own parts of that storage.
+	/// Unique alley identity for [`LaneOwned::lend`] and [`LaneRanges::lend`].
 	pub fn id(&self) -> AlleyId {
 		self.sections.alley()
 	}
 
-	/// Runs worker work alongside work confined to the calling thread, then returns both results.
-	///
-	/// Neither caller work nor its result needs to be `Send`. Both jobs finish before a captured panic
-	/// is returned, so their borrowed inputs remain valid. The alley can then run another [`Self::join`]
-	/// or a collective [`Self::execute`] dispatch.
+	/// Runs `worker` on one lane alongside `!Send` `caller` work on this thread; both finish before any panic is returned.
 	#[allow(unsafe_code, reason = "The one worker of the dispatch takes the job and puts its result.")]
 	pub fn join<R: Send, C>(
 		&mut self,
@@ -1522,13 +1275,7 @@ impl Alley {
 		Ok((worker, caller))
 	}
 
-	/// Executes `f` once on every lane and returns after all lanes finish.
-	///
-	/// The calling thread runs the first lane, so a dispatch wakes one worker fewer than it has lanes. Mutable access
-	/// prevents overlapping or nested dispatches on this `Alley`. Gang-scheduled lane collectives require exclusive
-	/// access to its worker set and could otherwise deadlock. On success, the lane-ordered vector contains exactly
-	/// one value per alley lane, and a vector of values without size allocates nothing. Returns the first captured
-	/// panic if any lane panics. The alley remains available for later dispatches.
+	/// Runs `f` on every lane (calling thread runs lane 0) and returns lane-ordered results or the first panic; `&mut self` prevents nested deadlocks.
 	pub fn execute<R>(&mut self, f: impl AlleyFunction<R>) -> std::thread::Result<Vec<R>>
 	where
 		R: Send,
@@ -1537,12 +1284,7 @@ impl Alley {
 		self.dispatch(lanes, true, f, || ()).map(|(values, ())| values)
 	}
 
-	/// Executes `f` once on every lane alongside work confined to the calling thread, then returns both results.
-	///
-	/// Lanes follow the rules of [`Self::execute`], except that every lane runs on a worker. The caller and its result
-	/// stay on this thread and need not be `Send`, as with [`Self::join`]. Every lane and the caller finish before a
-	/// captured panic is returned, so their borrowed inputs remain valid. Use this to overlap lane work with a caller
-	/// that owns thread-bound state; without one, [`Self::execute`] lets the calling thread run a lane instead.
+	/// Runs `f` on worker lanes alongside `!Send` `caller` work on this thread; all finish before any panic is returned.
 	pub fn execute_with_caller<R, C>(
 		&mut self,
 		f: impl AlleyFunction<R>,
@@ -1555,12 +1297,7 @@ impl Alley {
 		self.dispatch(lanes, false, f, caller)
 	}
 
-	/// Executes every lane with mutable resources assigned to stable owner lanes.
-	///
-	/// Resources are assigned by tuple position in round-robin order across this alley's
-	/// lanes. The blocking dispatch keeps every mutable borrow bound until all lanes finish.
-	/// Mutable access to the `Alley` prevents another dispatch from overlapping those borrows.
-	/// Use [`ConcreteLane::only_one_runs_mut`] to access each resource without synchronization.
+	/// Runs every lane with round-robin bound mutable resources accessed lock-free via [`ConcreteLane::only_one_runs_mut`].
 	pub fn execute_with_mut<Resources, R, F>(&mut self, resources: Resources, f: F) -> std::thread::Result<Vec<R>>
 	where
 		Resources: IntoLaneResources,
@@ -1574,18 +1311,8 @@ impl Alley {
 		self.execute(move |lane| f(lane, resources))
 	}
 
-	/// Executes up to `lanes` lanes with one resource that they access in alternating exclusive and shared phases.
-	///
-	/// Use this to run a whole algorithm as one lane function: [`ConcreteLane::broadcast_mut`] runs a serial stage
-	/// on the first lane to reach it while the others wait, and [`ConcreteLane::each_ref`] runs a parallel stage on
-	/// every running lane. The blocking dispatch keeps the mutable borrow bound until all lanes finish.
-	///
-	/// Pass [`Self::parallelism`] to run every lane. Pass fewer when the work is too small to pay for all of them:
-	/// every stage ends only once each running lane has reached it, so lanes with little to do slow a small job
-	/// down. The lanes left out stay asleep, [`ConcreteLane::share`] splits work among the running lanes only, and
-	/// the result holds one value for each of them. The calling thread runs the first lane, so a count of one runs
-	/// `f` on the calling thread alone. A count above [`Self::parallelism`] runs every lane, and a count of zero runs
-	/// none, so `f` is never called.
+	/// Runs up to `lanes` lanes (calling thread = lane 0; excess lanes stay asleep) with phased exclusive/shared access to `resource`.
+	/// Use [`ConcreteLane::broadcast_mut`] for serial stages and [`ConcreteLane::each_ref`] for parallel stages.
 	pub fn execute_phased<T, R, F>(&mut self, resource: &mut T, lanes: usize, f: F) -> std::thread::Result<Vec<R>>
 	where
 		T: Send + Sync,
@@ -1605,11 +1332,7 @@ impl Alley {
 			.map(|(values, ())| values)
 	}
 
-	/// Runs resource-owning lanes alongside caller-bound work, then joins every lane.
-	///
-	/// Resources follow the ownership rules of [`Self::execute_with_mut`]. The caller and its result
-	/// stay on this thread; all jobs finish before a panic is returned. Use this to overlap CPU setup
-	/// with graphics work that must remain on the caller.
+	/// Runs resource-owning worker lanes alongside `!Send` `caller` work (overlapping CPU setup with thread-bound graphics work).
 	pub fn join_with_mut<Resources, F, C>(
 		&mut self,
 		resources: Resources,
@@ -1630,10 +1353,7 @@ impl Alley {
 			.map(|(_, caller)| caller)
 	}
 
-	/// Executes every lane with exclusive access to a balanced mutable partition.
-	///
-	/// Mutable access prevents overlapping or nested dispatches on this `Alley`. Gang-scheduled
-	/// lane collectives require exclusive access to its worker set and could otherwise deadlock.
+	/// Runs every lane with an exclusive balanced partition of `values`; `&mut self` prevents nested collective deadlocks.
 	#[allow(unsafe_code, reason = "Each lane borrows its own balanced range of the values.")]
 	pub fn execute_shared_mut<T, F>(&mut self, values: &mut [T], f: F)
 	where
@@ -1643,14 +1363,12 @@ impl Alley {
 		let lane_count = self.parallelism();
 		let len = values.len();
 		let parts = LaneParts(values.as_mut_ptr());
-		// Every lane runs, including lanes whose partition is empty when there are fewer values than lanes, so that
-		// every lane reaches the collectives.
+		// Run all lanes even with empty partitions so every lane participates in collectives.
 		let executed = self.dispatch(
 			lane_count,
 			true,
 			|lane| {
-				// SAFETY: Balanced ranges of different lanes do not overlap and stay within `values`, which this
-				// dispatch borrows mutably until every lane finished.
+				// SAFETY: Balanced ranges are disjoint and in-bounds for the duration of this blocking dispatch.
 				let partition = unsafe { parts.slice(shared_range(len, lane.idx(), lane_count)) };
 				f(&mut SharedLane::new(lane, partition));
 			},
@@ -1661,13 +1379,7 @@ impl Alley {
 		}
 	}
 
-	/// Distributes `items` evenly over up to `lanes` lanes and gives each lane exclusive access to one partition.
-	///
-	/// Pass [`Self::parallelism`] to run every lane, or fewer when the items are too few to pay for waking them all.
-	/// At most one lane runs for each item. The calling thread runs the first lane, so a count of one runs `f` on
-	/// the calling thread alone, and a count of zero runs none, so `f` is never called. Mutable access prevents
-	/// overlapping or nested dispatches on this `Alley`. Gang-scheduled lane collectives require exclusive access to
-	/// its worker set and could otherwise deadlock.
+	/// Splits `items` across `min(lanes, items.len(), parallelism)` lanes (calling thread = lane 0) with exclusive mutable slices.
 	#[allow(unsafe_code, reason = "Each lane borrows its own balanced range of the items.")]
 	pub fn for_each_mut<T, F>(&mut self, items: &mut [T], lanes: usize, f: F)
 	where
@@ -1682,8 +1394,7 @@ impl Alley {
 			lane_count,
 			true,
 			|lane| {
-				// SAFETY: Balanced ranges of different lanes do not overlap and stay within `items`, which this
-				// dispatch borrows mutably until every lane finished.
+				// SAFETY: Balanced ranges are disjoint and in-bounds for the duration of this blocking dispatch.
 				let chunk = unsafe { parts.slice(shared_range(len, lane.idx(), lane_count)) };
 				f(lane, chunk);
 			},
@@ -1694,12 +1405,7 @@ impl Alley {
 		}
 	}
 
-	/// Runs `f` on lanes `0..lane_count` alongside `caller` on the calling thread, and returns their results once all
-	/// of them finished.
-	///
-	/// With `caller_leads`, the calling thread runs the first lane before `caller`, so the dispatch wakes one worker
-	/// fewer. Otherwise every lane runs on a worker, so that `caller` runs alongside all of them. The lane that failed
-	/// the dispatch first says why it failed, so its panic is returned before the others and before the caller's.
+	/// Core dispatch: runs `lane_count` lanes (`caller_leads` puts lane 0 on the calling thread) alongside `caller`, prioritizing the first failing lane's panic.
 	#[allow(unsafe_code, reason = "Lanes write their results to the vector's spare capacity.")]
 	fn dispatch<R, C>(
 		&mut self,

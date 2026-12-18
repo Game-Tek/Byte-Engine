@@ -5,8 +5,8 @@
 //! from the application context. Await [`Reactive::next`] in a loop or a `select!` beside events: the first wait
 //! resolves at once with the current value, and later ones each time the value changed.
 //!
-//! [`Context::reactive`]: crate::ui::Context::reactive
-//! [`Context::proactive`]: crate::ui::Context::proactive
+//! [`Context::reactive`]: crate::ui::EvaluationContext::reactive
+//! [`Context::proactive`]: crate::ui::EvaluationContext::proactive
 
 use std::{
 	future::Future,
@@ -22,7 +22,7 @@ use crate::core::execution::tasks::lent_state;
 
 /// The `Source` trait lets a UI component wait for a value that changes outside it.
 ///
-/// Hand one to [`Context::reactive`](crate::ui::Context::reactive). Implement it for anything that can tell a
+/// Hand one to [`Context::reactive`](crate::ui::EvaluationContext::reactive). Implement it for anything that can tell a
 /// waiting task that its value may have changed, such as a channel's latest message. A
 /// [`Subscriber`](crate::ui::Subscriber) and [`Polled`] implement it.
 pub trait Source<C: 'static = ()> {
@@ -37,7 +37,7 @@ pub trait Source<C: 'static = ()> {
 /// The `Polled` struct is the [`Source`] for a value the UI has to read from the application context to notice a
 /// change.
 ///
-/// Get one through [`Context::proactive`](crate::ui::Context::proactive). It reads in evaluations that run anyway,
+/// Get one through [`Context::proactive`](crate::ui::EvaluationContext::proactive). It reads in evaluations that run anyway,
 /// only after the context was written, and never asks for a tick of its own, so an idle interface stays idle. Keep
 /// the value small, such as a flag, a count, or a position: every read builds it and compares it with the last.
 /// Follow large state through a [`Watch`](crate::ui::Watch) instead.
@@ -58,8 +58,8 @@ impl<C: 'static, T: PartialEq + 'static, F: FnMut(&C) -> T> Source<C> for Polled
 
 /// The `Reactive` struct keeps a component's view of one changing value.
 ///
-/// Get one from [`Context::reactive`](crate::ui::Context::reactive) or
-/// [`Context::proactive`](crate::ui::Context::proactive), then await [`Self::next`] in a loop or a `select!` beside
+/// Get one from [`Context::reactive`](crate::ui::EvaluationContext::reactive) or
+/// [`Context::proactive`](crate::ui::EvaluationContext::proactive), then await [`Self::next`] in a loop or a `select!` beside
 /// events, and update the elements that show the value. Changes that land while the component is busy collapse into
 /// the newest value; none is queued.
 pub struct Reactive<S: Source<C>, C: 'static = ()> {

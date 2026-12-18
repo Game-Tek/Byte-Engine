@@ -1,10 +1,5 @@
-//! Owns the visibility scene, adopts asynchronously loaded resources, and prepares each frame's passes.
-//!
-//! Loading completion is not the same as scene readiness: a renderable enters a frame only when its mesh, every
-//! material, and every texture those materials sample are resident. [`VisibilityPipelineManager`] tracks that
-//! closure in [`readiness::ResourceReadiness`] and rebuilds the frame's instance lists from it.
-//! It requests resources through the visibility loader façade and consumes only ready or unavailable domain
-//! events; worker protocol and compilation state do not cross into this renderer-owned scene layer.
+//! Owns the visibility scene, adopts loaded resources, and prepares per-frame passes.
+//! [`VisibilityPipelineManager`] gates renderables on full mesh/material/texture closure in [`readiness::ResourceReadiness`] via the loader façade.
 
 #![expect(
 	clippy::disallowed_types,
@@ -109,78 +104,41 @@ use crate::rendering::{
 };
 use crate::simulation::space::Transform;
 
-/// The startup parameter, inside the `render` subtree, that sets the shadow-map memory every light shares, in
-/// mebibytes. It must not be zero, which would leave every light without shadows.
-///
-/// The first directional light takes its cascades first, cone and point lights then share what remains by how much of
-/// the screen they light, and other directional lights take what is left after them. Lights that do not fit stay lit
-/// without shadows. One sun takes 32 MiB at the default cascade resolution, four times that per doubling of
-/// [`DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER`]. A cone light takes 32 KiB to 8 MiB and a point light 192 KiB to 48 MiB,
-/// by how large it looks in the largest sink that sees it.
+/// `render` param: non-zero shared shadow-map memory budget in MiB (first sun, then cones/points by screen share, then extra suns; see [`DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER`]).
 pub const SHADOW_MAP_BUDGET_PARAMETER: &str = "shadow-maps.budget-mb";
-/// The startup parameter, inside the `render` subtree, that sets how many shadow-map texels each frame draws: a cascade
-/// costs its resolution squared, and a cone map or point cube face its size class's texels per side squared. It must
-/// not be zero.
-///
-/// Cascades 0 and 1 of every shadowed sun draw every frame and count first. The other cascades, cone maps, and point
-/// cube faces then draw by need within what's left, so a smaller budget spreads their updates over more frames. Texels
-/// a frame leaves unspent carry over to the next. The rules are specified in the
-/// [shadow map updates](/docs/reference/rendering/visibility/lights-and-shadows#shadow-map-updates) of the visibility pipeline reference.
+/// `render` param: non-zero per-frame shadow-map texel update budget; cascades 0–1 draw every frame, remainder updates by need with carryover.
 pub const SHADOW_UPDATE_TEXELS_PARAMETER: &str = "shadow-maps.update-texels";
-/// The prefix, inside the `render` subtree, of the startup parameters that set each scene-wide geometry buffer's
-/// element count, such as `render.geometry.triangle-capacity`. Meshes that would overflow a buffer are rejected at
-/// upload, so size them for the largest resident scene. See [`GeometryCapacity`].
+/// `render` param prefix for scene-wide geometry buffer capacities; overflowing meshes are rejected at upload. See [`GeometryCapacity`].
 pub const GEOMETRY_CAPACITY_PARAMETER_PREFIX: &str = "geometry.";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that turns the meshlet vertex stream on or off:
-/// `render.geometry.meshlet-vertices`. See [`GeometryCapacity::meshlet_vertices`].
+/// [`RENDER_PARAMETERS`] toggle for the meshlet vertex stream; see [`GeometryCapacity::meshlet_vertices`].
 pub const MESHLET_VERTICES_PARAMETER: &str = "geometry.meshlet-vertices";
-/// The prefix, inside the `render` subtree, of the startup parameters that size the per-frame instance tables:
-/// `render.instances.capacity` and `render.instances.meshlet-group-capacity`. Instances past the capacity are left out
-/// of the frame, so size them for the most instances shown at once. See [`InstanceCapacity`].
+/// `render` param prefix for per-frame instance table sizes (`capacity`, `meshlet-group-capacity`); excess instances are omitted. See [`InstanceCapacity`].
 pub const INSTANCE_CAPACITY_PARAMETER_PREFIX: &str = "instances.";
-/// The startup parameter, inside the `render` subtree, that caps how many lanes rebuild the frame's instances. One
-/// keeps the rebuild on the render thread. By default the rebuild takes a lane for every 8,192 scene mesh instances, up to
-/// the machine's performance cores.
+/// `render` param capping instance-rebuild worker lanes (`1` stays on render thread; default scales per 8,192 instances).
 pub const INSTANCE_REBUILD_LANES_PARAMETER: &str = "instances.rebuild-lanes";
-/// The startup parameters, inside the `render` subtree, that set how far directional shadows reach, in meters, and
-/// the share of their cascade splits that is logarithmic. See [`CascadeSplits`].
+/// `render` params for directional shadow distance (meters) and logarithmic split blend; see [`CascadeSplits`].
 pub const DIRECTIONAL_SHADOW_DISTANCE_PARAMETER: &str = "directional-shadows.distance";
 pub const DIRECTIONAL_SHADOW_SPLIT_BLEND_PARAMETER: &str = "directional-shadows.split-blend";
-/// The startup parameter, inside the `render` subtree, that sets what directional shadow cascades cover:
-/// `receivers` or `frustum`. See [`CascadeFitting`].
+/// `render` param selecting directional cascade fitting (`receivers` or `frustum`); see [`CascadeFitting`].
 pub const DIRECTIONAL_SHADOW_FITTING_PARAMETER: &str = "directional-shadows.fitting";
-/// The startup parameter, inside the `render` subtree, that sets the directional cascades' resolution in texels per
-/// side, a positive multiple of 32, which every level of the cascade depth pyramids reduces in whole cells. Halving it quarters the
-/// shadow map raster and depth pyramid work and doubles the size of a shadow texel on the ground.
+/// `render` param for cascade resolution in texels/side (positive multiple of 32 so depth pyramids divide evenly).
 pub const DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER: &str = "directional-shadows.resolution";
-/// The startup parameter, inside the `render` subtree, that chooses how directional lights cast shadows: `cascades` or
-/// `virtual`. See [`DirectionalShadowTechnique`].
+/// `render` param selecting directional shadow technique (`cascades` or `virtual`); see [`DirectionalShadowTechnique`].
 pub const DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER: &str = "directional-shadows.technique";
-/// The startup parameters, inside the `render` subtree, that size a virtual shadow map: its finest level's side in
-/// meters, the scale on the distance receivers pick their level by, and the pages its pool holds. See
-/// [`VirtualShadowSettings`].
+/// `render` params sizing virtual shadow maps (finest level meters, level bias, pool pages); see [`VirtualShadowSettings`].
 pub const VIRTUAL_SHADOW_LEVEL_SIZE_PARAMETER: &str = "directional-shadows.first-level-size";
 pub const VIRTUAL_SHADOW_LEVEL_BIAS_PARAMETER: &str = "directional-shadows.level-bias";
 pub const VIRTUAL_SHADOW_POOL_PAGES_PARAMETER: &str = "directional-shadows.pool-pages";
-/// The startup parameter, inside the `render` subtree, that sets how many surfels surfel GI keeps alive at once: a
-/// power of two from 1,024 through 16,777,216. More surfels cover more of what the camera sees in finer detail, and
-/// take more memory.
+/// `render` param: live surfel GI capacity (power of two, 1,024..=16,777,216).
 pub const SURFEL_CAPACITY_PARAMETER: &str = "surfel-gi.surfel-capacity";
-/// The startup parameter, inside the `render` subtree, that sets how many rays surfels trace each frame: a multiple of
-/// 1,024 from 1,024 through 1,048,576. A larger budget converges faster after the camera or the lighting changes.
+/// `render` param: surfel GI rays per frame (multiple of 1,024, 1,024..=1,048,576).
 pub const SURFEL_RAY_BUDGET_PARAMETER: &str = "surfel-gi.ray-budget";
-/// The startup parameter, inside the `render` subtree, that sets how many rays probes trace each frame: a multiple of
-/// 128, the rays of one probe update, from 128 through 1,048,576. A larger budget follows lighting changes faster.
+/// `render` param: probe GI rays per frame (multiple of 128, 128..=1,048,576).
 pub const PROBE_RAY_BUDGET_PARAMETER: &str = "probe-gi.ray-budget";
-/// The startup parameter, inside the `render` subtree, that sets how far apart the finest probe cascade's probes stand:
-/// from 0.05 through 100 meters. Each coarser cascade doubles it. Closer probes resolve smaller rooms and keep light from
-/// leaking through thinner walls; the four cascades then reach less far.
+/// `render` param: finest probe cascade spacing in meters (0.05..=100; each coarser cascade doubles).
 pub const PROBE_SPACING_PARAMETER: &str = "probe-gi.spacing";
 
-/// The `VisibilityPipelineSettings` struct configures memory limits and shadow coverage for the visibility rendering
-/// pipeline.
-///
-/// Read it with [`Self::from_parameters`], then hand it to the visibility pipeline manager.
+/// Memory limits, shadow coverage, and baked features for the visibility pipeline; load via [`Self::from_parameters`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibilityPipelineSettings {
 	geometry_capacity: GeometryCapacity,
@@ -197,8 +155,7 @@ pub struct VisibilityPipelineSettings {
 	surfel_ray_budget: u32,
 	probe_ray_budget: u32,
 	probe_spacing: f32,
-	/// The optional features built into this project's shaders, the same ones BELD baked the material shaders with. A
-	/// left-out feature creates no pass, and runtime configuration cannot turn it on.
+	/// Shader features baked by BELD; omitted features create no passes and cannot be enabled at runtime.
 	features: VisibilityFeatures,
 }
 
@@ -225,12 +182,7 @@ impl Default for VisibilityPipelineSettings {
 }
 
 impl VisibilityPipelineSettings {
-	/// Reads the settings from the `render` subtree of the startup parameters, such as
-	/// `app.parameters().scope("render")`, panicking on any value it cannot use.
-	///
-	/// Every setting rejects a value it cannot parse or use instead of silently keeping its default. The features read
-	/// here are the ones BELD baked from the same parameters, so the runtime creates exactly the passes the shaders
-	/// expect.
+	/// Parses and validates `render` startup parameters, panicking on invalid values so runtime passes match BELD-baked shaders.
 	pub fn from_parameters(parameters: impl Parameters) -> Self {
 		fn parse<T: std::str::FromStr>(parameters: &impl Parameters, name: &str) -> Option<T>
 		where
@@ -267,9 +219,7 @@ impl VisibilityPipelineSettings {
 		) {
 			geometry_capacity.deformed_vertices = value;
 		} else {
-			// When a scene raises `vertex-capacity` without setting `deformed-vertex-capacity`, scale the deformed
-			// prefix to a quarter of `vertices` (at least the default) so existing configs with displaced foliage or
-			// many skinned characters keep working out of the box.
+			// Scale default deformed prefix to 1/4 of raised `vertex-capacity` so skinned/displaced scenes still fit.
 			geometry_capacity.deformed_vertices = geometry_capacity.deformed_vertices.max(geometry_capacity.vertices / 4);
 		}
 		if let Some(kept) = parse(&parameters, MESHLET_VERTICES_PARAMETER) {
@@ -326,8 +276,7 @@ impl VisibilityPipelineSettings {
 		settings
 	}
 
-	/// Checks every value the defaults or the parameters can't hold on their own, and explains the first one out of
-	/// range.
+	/// Validates cross-field and range invariants, returning an error on the first violation.
 	fn validate(&self) -> Result<(), String> {
 		self.geometry_capacity.validate()?;
 		self.instance_capacity.validate()?;
@@ -414,13 +363,11 @@ impl VisibilityPipelineSettings {
 
 use self::readiness::ResourceReadiness;
 
-/// The `PublishedArms` struct tracks an assembled shader that every evaluation mode shares, the coverage shaders or the
-/// displacement shader, so the manager draws a material only once that shader holds the material's arm.
+/// Tracks a shared assembled shader (coverage or displacement) so materials wait until their arm is published.
 struct PublishedArms {
 	/// The arm keys of the published shader, in ascending order, once it compiled.
 	keys: Option<Box<[u32]>>,
-	/// Whether the shader is loading, or baking again, so materials it lacks wait for it instead of starting another
-	/// bake.
+	/// Prevents duplicate rebakes while the shader is already loading or baking.
 	loading: bool,
 }
 
@@ -442,8 +389,7 @@ impl PublishedArms {
 		self.loading
 	}
 
-	/// Marks the shader as baking again, until [`Self::publish`] or [`Self::abandon`]. Only development builds bake
-	/// shaders again.
+	/// Marks the shader as rebaking until [`Self::publish`] or [`Self::abandon`] (dev builds only).
 	#[cfg(debug_assertions)]
 	fn start_loading(&mut self) {
 		self.loading = true;
@@ -480,8 +426,7 @@ struct LoadedMaterial {
 	scatters: bool,
 }
 
-/// The `UberShader` struct is one phase's compiled uber material evaluation shader, which evaluates the materials whose
-/// arm keys it holds.
+/// Compiled uber material-evaluation shader for one phase and its sorted arm keys.
 struct UberShader {
 	/// The keys of its arms, in ascending order.
 	keys: Box<[u32]>,
@@ -506,8 +451,7 @@ pub(crate) fn create_fallback_environment(
 	queue: ghi::QueueHandle,
 	sampler: ghi::SamplerHandle,
 ) -> ResidentEnvironment {
-	// Opaque alpha keeps material evaluation on this black environment instead of the analytical fallback reserved for
-	// explicitly transparent environment texels.
+	// Opaque alpha keeps evaluation on this black map instead of the transparent-texel analytical fallback.
 	const FACE: [u8; 4] = [0, 0, 0, u8::MAX];
 	let image = create_lookup_texture(
 		context,
@@ -528,13 +472,11 @@ pub(crate) fn create_fallback_environment(
 	}
 }
 
-/// The `EnvironmentState` struct keeps the environment the scene selected and the one bound, which shows the selected
-/// one once its upload finishes.
+/// Tracks the scene's requested and currently bound IBL environment while uploads complete.
 struct EnvironmentState {
 	requested: Option<RequestedEnvironment>,
 	bound: ResidentEnvironment,
-	/// The lux `bound` should deliver to an upward-facing surface, if its request was calibrated. It changes only with
-	/// `bound`, so a selected environment's lux never scales the map of the one it replaces.
+	/// Target upward lux tied to `bound` so a pending request never scales the previous map.
 	illuminance: Option<f32>,
 	/// The bound environment changed and existing sinks must be rewritten.
 	descriptors_dirty: bool,
@@ -554,10 +496,7 @@ impl EnvironmentState {
 		self.descriptors_dirty = true;
 	}
 
-	/// Returns the factor material evaluation applies to the bound environment map, which makes it deliver the
-	/// requested lux to an upward-facing surface.
-	///
-	/// Without a request, or for a black map that can't be scaled, the map's own values are used unchanged.
+	/// Scale factor delivering requested upward lux, or the map's own intensity if uncalibrated or black.
 	fn intensity(&self) -> f32 {
 		match self.illuminance {
 			Some(lux) if self.bound.upward_illuminance > 0.0 => lux / self.bound.upward_illuminance,
@@ -571,8 +510,7 @@ impl EnvironmentState {
 struct SkinningFrame {
 	matrices: Vec<math::AffineMatrix>,
 	dual_quaternions: Vec<DualQuaternion>,
-	/// The palette uploaded this frame for each renderable, mesh, and skin index into that mesh's bindings, shared by
-	/// every primitive that uses it.
+	/// Per-frame uploaded palette cache keyed by `(renderable, mesh, skin)` so primitives share one upload.
 	cache: HashMap<(Handle, MeshKey, u32), (u32, SkinningPaletteKind)>,
 }
 
@@ -589,10 +527,7 @@ impl SkinningFrame {
 		self.cache.clear();
 	}
 
-	/// Returns the palette range for one renderable's binding, uploading it once per frame. `key` names the binding as
-	/// its mesh and its index in that mesh's bindings, and `binding` is that binding.
-	///
-	/// Rigid poses are converted to dual quaternions; everything else keeps the matrix palette.
+	/// Uploads a renderable's skin palette once per frame (dual quaternions for rigid poses, matrices otherwise).
 	fn palette(
 		&mut self,
 		handle: Handle,
@@ -633,10 +568,7 @@ impl SkinningFrame {
 	}
 }
 
-/// Resolves one light's IES profile to its intensity scale and, once resident, its texture with the dimmer applied.
-///
-/// Analytic lights scale by one. A profile light scales by its dimmer while its texture is pending, then by the
-/// texture's dimmed calibrated candela scale.
+/// Resolves a light's IES profile to `(intensity_scale, Option<texture>)`, falling back to its dimmer while loading.
 fn resolve_ies_profile(light: &Lights, profiles: &HashMap<String, IesProfileTexture>) -> (f32, Option<IesProfileTexture>) {
 	let Some(profile) = light.local().and_then(LocalEmission::ies_profile) else {
 		return (1.0, None);
@@ -653,8 +585,7 @@ fn resolve_ies_profile(light: &Lights, profiles: &HashMap<String, IesProfileText
 	}
 }
 
-/// Returns whether a runtime-enabled feature can run: a feature the project left out of its shaders stays off, with a
-/// warning, because `enabled` was turned on after startup.
+/// Keeps a runtime-enabled feature off (with a warning) if it was stripped from the baked shaders.
 fn built_in_or_off(enabled: bool, built_in: bool, parameter: &str) -> bool {
 	if enabled && !built_in {
 		log::warn!(
@@ -668,9 +599,7 @@ fn built_in_or_off(enabled: bool, built_in: bool, parameter: &str) -> bool {
 /// The frames between two logs of the surfel pool's counts, of the probe volume's, and of the kept meshlets.
 const GI_LOG_INTERVAL: u64 = 256;
 
-/// Logs how many meshlets the task stage kept for each view of `sink` in one frame, as `render.lod.count-meshlets`
-/// asks: its camera's, at `camera_view`, the shadow views' together, and each shadow view that kept any, by its index
-/// in the scene's views.
+/// Logs kept meshlet counts for `sink`'s camera and shadow views (`render.lod.count-meshlets`).
 fn log_kept_meshlets(sink: usize, camera_view: usize, kept: &[u32]) {
 	use std::fmt::Write as _;
 
@@ -686,8 +615,7 @@ fn log_kept_meshlets(sink: usize, camera_view: usize, kept: &[u32]) {
 	);
 }
 
-/// The debug views of a sink a resolve can light: material evaluation's, then the resolve's two, which the resolve
-/// writes from the range after material evaluation's.
+/// Material debug views followed by two GI resolve debug views.
 type ResolveDebugViewNames = [&'static str; super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES.len() + 2];
 
 /// Returns material evaluation's debug view names followed by a resolve's `views`.
@@ -709,11 +637,7 @@ const SURFEL_DEBUG_VIEW_NAMES: ResolveDebugViewNames = resolve_debug_view_names(
 /// The debug views of a sink that probe GI, and not surfel GI, can light.
 const PROBE_DEBUG_VIEW_NAMES: ResolveDebugViewNames = resolve_debug_view_names(["probes", "probe-light"]);
 
-/// Chooses the source that lights this frame's indirect diffuse light, or `None` when the environment lights it alone.
-///
-/// `gi` selects the technique, which lights the frame only when `features` built it in. Surfel GI and probe GI need a
-/// device that traces rays, `ray_tracing`; elsewhere SSGI lights frames in their place when it is built in, so selecting
-/// either never takes away the light SSGI gives.
+/// Picks the active indirect-diffuse source, falling back from ray-traced GI to SSGI when the device lacks ray tracing.
 fn indirect_diffuse_source(gi: GiSettings, features: VisibilityFeatures, ray_tracing: bool) -> Option<IndirectDiffuseSource> {
 	if !gi.enabled {
 		return None;
@@ -731,10 +655,7 @@ struct SinkState {
 	render_pass: VisibilityRenderPass,
 }
 
-/// The `VisibilityPipelineManager` struct provides the visibility-buffer implementation of the world render domain.
-///
-/// Register it through [`crate::rendering::Renderer::add_pipeline_manager`]. Scene changes arrive through the
-/// world listeners it subscribes to when created; frames flow through the [`PipelineManager`] callbacks.
+/// Visibility-buffer world [`PipelineManager`]; register via [`crate::rendering::Renderer::add_pipeline_manager`].
 pub struct VisibilityPipelineManager {
 	/// Domain façade for requesting resources and consuming readiness changes.
 	loader: VisibilityLoaderClient,
@@ -779,23 +700,18 @@ pub struct VisibilityPipelineManager {
 	/// Canonical material table, copied into each frame-local buffer after it changes.
 	materials: Box<[MaterialData; MAX_MATERIALS]>,
 	materials_buffer: ghi::BufferHandle<[MaterialData; MAX_MATERIALS]>,
-	/// Canonical evaluation slot of every material table entry, which [`Self::rebuild_material_lists`] assigns. It is
-	/// copied into each frame-local buffer together with `materials`.
+	/// Evaluation slot per material assigned by [`Self::rebuild_material_lists`], uploaded alongside `materials`.
 	material_evaluations: Box<[u32; MAX_MATERIALS]>,
 	material_evaluations_buffer: ghi::BufferHandle<[u32; MAX_MATERIALS]>,
-	/// Which frame sequences' copies of the material and evaluation buffers hold the current tables. Every frame
-	/// sequence keeps its own copy, so a change reaches each copy on a frame of that copy's sequence.
+	/// Per-frame-in-flight dirty flags for material/evaluation buffer copies.
 	materials_copies_current: [bool; ghi::MAX_FRAMES_IN_FLIGHT],
-	/// The instance table, which every frame sequence's copy is brought up to date from. Keeping it lets a frame patch
-	/// the instances that changed instead of writing them all.
+	/// Canonical instance table so frames can patch changed ranges instead of rewriting every record.
 	instance_records: Vec<ShaderMeshInstance>,
 	/// What the instances were rebuilt with, which following the camera reads; see [`super::geometry::instance_rebuild`].
 	instance_kept: Vec<Kept>,
-	/// Whether something the instances are rebuilt from changed, other than where the camera is: the scene, the
-	/// loaded resources, the materials, or the detail view's error scale. The next frame rebuilds them.
+	/// Set when scene, resource, material, or LOD error-scale changes require a full instance rebuild.
 	instances_stale: bool,
-	/// Whether a primitive moved, or its mesh's resident detail levels changed, since the instances were last brought
-	/// up to date. The next frame follows them, which picks those primitives again.
+	/// Set when a primitive moved or changed resident LODs so next frame follows and re-picks only those slots.
 	instances_moved: bool,
 	/// The mesh primitives whose resident detail levels changed this frame, kept across frames to reuse its room.
 	refreshed_lods: HashSet<(MeshKey, u32)>,
@@ -818,11 +734,9 @@ pub struct VisibilityPipelineManager {
 	posed_uv_copies_recorded: bool,
 	/// Adopted materials indexed by material table slot.
 	loaded_materials: Vec<Option<LoadedMaterial>>,
-	/// Each uber material evaluation shader, in the order of [`UberVariant::ALL`], once one compiled. Only the uber
-	/// material evaluation mode loads them.
+	/// Compiled uber shaders in [`UberVariant::ALL`] order (uber evaluation mode only).
 	uber_shaders: [Option<UberShader>; 4],
-	/// The variants whose uber shader is loading, or baking again, so materials it lacks wait for it instead of starting
-	/// another bake.
+	/// Prevents duplicate uber rebakes while a variant is already loading/baking.
 	uber_shaders_loading: [bool; 4],
 	/// The coverage shaders, which test masked materials.
 	coverage_arms: PublishedArms,
@@ -830,8 +744,7 @@ pub struct VisibilityPipelineManager {
 	displacement_arms: PublishedArms,
 	/// Calibrated IES profile textures that completed their GPU upload, keyed by resource ID.
 	loaded_ies_profiles: HashMap<String, IesProfileTexture>,
-	/// The `textures` slot of every material texture that completed its GPU upload, keyed by resource ID, which decals
-	/// name their images by.
+	/// Bindless `textures` slots of uploaded material textures (for decal lookups).
 	resident_textures: HashMap<String, u32>,
 	readiness: ResourceReadiness,
 	environment: EnvironmentState,
@@ -843,15 +756,13 @@ pub struct VisibilityPipelineManager {
 	virtual_shadow_maps: VirtualShadowMaps,
 	/// How many maps of each kind the shadow-map images hold, kept across frames by [`retain_layout`].
 	shadow_layout: ShadowLayout,
-	/// Where each shadowed cone and point light's map lived last frame, which keeps its size class steady while its
-	/// span hovers at a power of two, and its layer while it keeps its class.
+	/// Prior shadow-map slot assignments to stabilize size classes and layers across frames.
 	shadow_slots: ShadowSlots,
 	/// What every shadow map was drawn with, so maps that don't draw this frame keep their view.
 	shadow_states: ShadowMapStates,
 	/// The virtual shadow map's level placement the GPU last recorded, which the next placement scrolls from.
 	virtual_shadow_levels: Option<VirtualShadowLevels>,
-	/// The instance records that changed since the virtual shadow map last recorded, and how many records there were
-	/// then, so its invalidation also sees the records that left.
+	/// Instance range and prior count changed since the last VSM update so removals also invalidate pages.
 	virtual_shadow_changes: std::ops::Range<usize>,
 	virtual_shadow_records: usize,
 	/// Whether a technique evaluates ambient occlusion, and which one.
@@ -863,34 +774,25 @@ pub struct VisibilityPipelineManager {
 	probe_gi: Configured<ProbeGiSettings>,
 	/// Whether the device traces rays, which surfel GI and probe GI need to light a frame.
 	ray_tracing: bool,
-	/// The surfels that surfel GI lights every sink from. Absent when the project left surfel GI out of its shaders or
-	/// the device doesn't trace rays.
+	/// Shared surfel GI pool; `None` if stripped from shaders or ray tracing is unavailable.
 	surfel_pool: Option<SurfelPool>,
-	/// The probes that probe GI lights every sink from. Absent when the project left probe GI out of its shaders or
-	/// the device doesn't trace rays.
+	/// Shared probe GI volume; `None` if stripped from shaders or ray tracing is unavailable.
 	probe_volume: Option<ProbeVolume>,
-	/// The acceleration structures surfel GI and probe GI trace rays through. Absent without a surfel pool or a probe
-	/// volume.
+	/// Ray-tracing acceleration structures for surfel/probe GI.
 	acceleration_structures: Option<SceneAccelerationStructures>,
-	/// The hits of the rays of whichever of surfel GI and probe GI lights the frame. Absent without a surfel pool or a
-	/// probe volume.
+	/// Shared ray-hit buffer for whichever ray-traced GI technique is active.
 	ray_hits: Option<RayHits>,
-	/// The ray tracing pipeline that shades surfel hits with each material's closest-hit shader. Absent without
-	/// acceleration structures or a surfel pool.
+	/// Ray-tracing closest-hit pipeline for surfel GI hits.
 	surfel_shading: Option<HitShading>,
 	/// The ray tracing pipeline that shades probe hits. Absent without acceleration structures or a probe volume.
 	probe_shading: Option<HitShading>,
-	/// The primitives the frame draws, as the acceleration structures place them. Kept across frames for its
-	/// allocation.
+	/// Reusable scratch buffer of primitives placed in acceleration structures.
 	traced_primitives: Vec<TracedPrimitive>,
 	/// What each instance rebuild lane lists, kept so frames reuse the room.
 	rebuild_scratch: Vec<LaneScratch>,
-	/// The instances [`Self::deform_instances`] finishes every frame, in slot order: the skinned and displaced ones,
-	/// and for one frame those that wait for their parameter block. A rebuild fills it, and following replaces the
-	/// entries it picks again.
+	/// Slot-ordered instances finished per frame by [`Self::deform_instances`] (skinned, displaced, or pending parameter blocks).
 	deformed: Vec<Deferred>,
-	/// Whether the warning that a ray-traced GI technique can't light frames on this device was reported while one stays
-	/// selected.
+	/// Suppresses duplicate ray-traced GI fallback warnings while selected.
 	reported_surfel_gi_fallback: bool,
 	contact_shadow: Configured<ContactShadowSettings>,
 	reflections: Configured<ReflectionSettings>,
@@ -898,8 +800,7 @@ pub struct VisibilityPipelineManager {
 	lod: Configured<LodSettings>,
 	/// Decides which meshes load finer detail levels and whose finer levels to release for room.
 	mesh_residencies: MeshResidencies,
-	/// The sinks whose visibility pass recorded in the previous frame, with the view and extent they used. Only their
-	/// per-frame images hold usable history, and only while the extent is unchanged.
+	/// Sinks recorded last frame with their view/extent; per-frame history is only valid while extent matches.
 	recorded_sinks: SmallVec<[Sink; 4]>,
 	/// Whether a scene showed in more sinks than it has camera views for, so that's logged once.
 	warned_sink_cameras: bool,
@@ -907,8 +808,7 @@ pub struct VisibilityPipelineManager {
 	recorded_exposure: f32,
 	/// The exposure the surfel pool's light was stored at by the last frame surfel GI lit.
 	surfel_exposure: f32,
-	/// The source that lit the previous frame's indirect diffuse light in every recorded sink, which decides whose
-	/// history their images hold.
+	/// Previous frame's indirect-diffuse source, determining which history images are valid.
 	recorded_indirect_diffuse: Option<IndirectDiffuseSource>,
 	/// Whether the light-count, shadow-budget, and left-out-feature warnings were reported while their condition holds.
 	reported_limits: [bool; 3],
@@ -926,10 +826,7 @@ pub struct VisibilityPipelineManager {
 }
 
 impl VisibilityPipelineManager {
-	/// Creates the scene buffers and base descriptor set around an already running resource client.
-	///
-	/// The manager subscribes to `world`'s resources, lights, meshes, environments, poses, transforms, and
-	/// deletions here, so it sees every message published after setup.
+	/// Creates scene buffers, base descriptor set, and `world` message listeners around an active loader client.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		queue: ghi::QueueHandle,
@@ -1012,8 +909,7 @@ impl VisibilityPipelineManager {
 		if settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
 			loader.request_lighting_shader();
 		}
-		// Every mode tests masked materials in the coverage shaders, and moves displaced vertices in the displacement
-		// shader.
+		// All modes share coverage and displacement shaders.
 		loader.request_coverage_shaders();
 		loader.request_displacement_shader();
 		let skinning_pass = SkinningPass::new(context, &pipeline_manager, &geometry);
@@ -1242,13 +1138,11 @@ impl VisibilityPipelineManager {
 
 	/* Scene changes */
 
-	/// Applies the frame's scene edits before anything is drawn: poses, then the transforms the frame shows, then
-	/// deletions.
+	/// Applies per-frame scene edits (poses, transforms, deletions) before drawing.
 	fn adopt_scene_updates(&mut self, transforms: &ShownTransforms) {
 		// Whether anything the instances are rebuilt from changed.
 		let mut changed = false;
-		// Skinned instances stay in `self.deformed` and read their poses every frame in `deform_instances`, so a pose
-		// update does not require rebuilding the scene's instance list.
+		// Skinned poses are read each frame in `deform_instances`, so pose updates do not stale instance lists.
 		while let Some(message) = self.pose_listener.read() {
 			self.scene.write_skinned_pose(message.handle(), message.global_matrices());
 		}
@@ -1293,8 +1187,7 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Records that something the frame's instances are rebuilt from changed, so the next frame rebuilds them. Call
-	/// it wherever the scene's entities, their resources, or their materials change.
+	/// Marks instance lists stale for full rebuild next frame (call on entity/resource/material changes).
 	fn instances_changed(&mut self) {
 		self.instances_stale = true;
 	}
@@ -1322,10 +1215,7 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Writes this frame's decal table from the decals whose images are resident, and returns how many it holds.
-	///
-	/// It warns once while more decals exist than the table holds, and once while decals exist in a mode that doesn't
-	/// draw them.
+	/// Uploads resident decals to the frame's decal table and returns the count (warns once on overflow or non-deferred mode).
 	fn write_decals(&mut self, frame: &mut ghi::implementation::Frame) -> u32 {
 		let decals = self.scene.decals.len();
 		crate::rendering::warn_once(&mut self.reported_decal_overflow, decals > MAX_DECALS, || {
@@ -1384,8 +1274,7 @@ impl VisibilityPipelineManager {
 	/// Removes only the lifecycle state this handle owns; new handles need no cleanup.
 	fn remove_mesh_instance(&mut self, handle: Handle) {
 		let ranges = &self.geometry.ranges;
-		// Nothing reads a range after its instance leaves the frame, except frames still in flight, and the backends
-		// order the next owner's writes after those reads.
+		// Deformed ranges can return immediately; backends order future writes after in-flight reads.
 		let Some(materials) = self.scene.remove_renderable(handle, |range| {
 			ranges
 				.lock()
@@ -1401,14 +1290,12 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Gives the scene mesh instances of every primitive in `refreshed_lods` the detail levels they hold now, after finer
-	/// levels arrived or left, and has the next frame pick those entities again.
+	/// Updates entity LOD tables for `refreshed_lods` and marks those slots for re-picking next frame.
 	fn refresh_entity_lods(&mut self) {
 		if self.refreshed_lods.is_empty() {
 			return;
 		}
-		// One pass over the entities serves every primitive refreshed this frame. Each refreshed entity gives up its
-		// pick, so the next frame follows it like a moved one and rewrites only its record.
+		// Release kept picks so next frame follows and patches only refreshed entities.
 		let (refreshed, loader, kept) = (&self.refreshed_lods, &self.loader, &mut self.instance_kept);
 		for (slot, entity) in self.scene.scene_mesh_instances.indexed_iter_mut() {
 			if !refreshed.contains(&(entity.mesh, entity.primitive)) {
@@ -1484,8 +1371,7 @@ impl VisibilityPipelineManager {
 		self.terrain_changes = changes;
 	}
 
-	/// Selects every terrain's nodes for frame `frame` from `lod_view`'s camera, adds and removes their instances,
-	/// requests the node meshes they want, and releases the node meshes no terrain needed for a while.
+	/// Selects terrain nodes for `lod_view`, requests needed node meshes, and releases idle ones.
 	fn stream_terrains(&mut self, frame: u64, lod_view: Option<LodView>, transforms: &ShownTransforms) {
 		let Some(lod_view) = lod_view else {
 			return;
@@ -1507,8 +1393,7 @@ impl VisibilityPipelineManager {
 		self.apply_terrain_changes(&mut changes, transforms);
 		self.terrain_changes = changes;
 
-		// Rays hit a mesh through acceleration structures that stay built while the mesh is resident, so meshes that
-		// rays may hit stay.
+		// Keep meshes while ray-tracing BLASes reference them.
 		if self.acceleration_structures.is_some() {
 			return;
 		}
@@ -1516,8 +1401,7 @@ impl VisibilityPipelineManager {
 		// Each release moves the last requested mesh into its slot, so slots go from the highest down.
 		idle.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
 		for (slot, key) in idle {
-			// A mesh that isn't resident yet, that a renderable still draws, or whose finer levels are loading, stays
-			// until a later frame.
+			// Skip meshes that are pending, still drawn, or have finer LODs in flight.
 			if self.loader.mesh(key).is_none()
 				|| self.scene.scene_mesh_instances.iter().any(|entity| entity.mesh == key)
 				|| !self.mesh_residencies.release(key)
@@ -1547,8 +1431,7 @@ impl VisibilityPipelineManager {
 
 	/* Frame preparation */
 
-	/// Answers the screen scene queries the frame of `sequence` read when it last ran, which completed before this one
-	/// started, then queues the queries the world created since and answers those no sink of `sinks` shows.
+	/// Completes prior `sequence` screen queries, queues newly created ones, and answers unshown cameras immediately.
 	fn adopt_screen_queries(&mut self, frame: &ghi::implementation::Frame, sequence: usize, sinks: &[Sink]) {
 		let hits = &self.screen_query_hits;
 		if self.screen_queries.has_recorded(sequence) {
@@ -1581,8 +1464,7 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Applies queued ambient occlusion, GI, surfel GI, probe GI, contact-shadow, and detail level controls before any
-	/// sink records this frame's commands.
+	/// Drains runtime AO/GI/shadow/LOD configuration ports before sink recording.
 	fn apply_runtime_settings(&mut self) {
 		self.lod.drain();
 		self.ambient_occlusion.drain();
@@ -1615,19 +1497,8 @@ impl VisibilityPipelineManager {
 		);
 	}
 
-	/// Rebuilds the frame's instance lists from whole renderables whose dependencies are ready, and uploads skin palettes.
-	///
-	/// Each instance draws the detail level `lod_view` picks for it when it is resident, or the finest resident level
-	/// coarser than it. Without a camera it draws the finest resident level. The levels instances want go to
-	/// [`MeshResidencies`], which decides what loads next. Large scenes rebuild on several of `alley`'s lanes, with the
-	/// same result as one; see [`super::geometry::instance_rebuild`].
-	///
-	/// With `follow`, nothing but the camera changed since the instances were rebuilt or last followed, so they are
-	/// brought up to date by picking again only the ones whose pick expired; an entity that can't be followed
-	/// rebuilds them all after all.
-	///
-	/// Returns what changed in the kept instances, which the caller copies to the frame's buffers. The instances that
-	/// need finishing go to [`Self::deformed`]; next, call [`Self::deform_instances`], which every frame does.
+	/// Rebuilds or incrementally follows active instance lists from ready renderables across `alley` lanes ([`super::geometry::instance_rebuild`]),
+	/// feeding [`MeshResidencies`] and populating [`Self::deformed`] for [`Self::deform_instances`].
 	fn update_active_instances(&mut self, lod_view: Option<LodView>, follow: bool, alley: &mut Alley) -> Followed {
 		let _span = debug_span!(
 			"Visibility::rebuild_active_instances",
@@ -1765,13 +1636,8 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Finishes the instances in [`Self::deformed`], in slot order: gives each its parameter block, and records the
-	/// skinning and displacement dispatches that move the vertices of the posed and displaced ones visible in at least
-	/// one of `active_views`. Instances outside every view skip vertex deformation until they re-enter a view. Instances
-	/// that only waited for their parameter block leave the list.
-	///
-	/// Returns the slots whose records changed, which every frame sequence's copy of the instance table takes, and the
-	/// slots of the instances whose vertices moved, from the first to one past the last.
+	/// Resolves parameter blocks and queues skinning/displacement for visible [`Self::deformed`] instances, returning
+	/// `(rewritten_slots, moved_vertex_slots)` and pruning non-deforming entries.
 	fn deform_instances(
 		&mut self,
 		frame: &mut ghi::implementation::Frame,
@@ -1858,14 +1724,12 @@ impl VisibilityPipelineManager {
 					break 'finish;
 				}
 				shader_mesh_instance.set_hidden(false);
-				// A posed skinned instance's range holds its skin's vertices; a displaced one's the finest level's, which
-				// holds the most.
+				// Allocate enough vertices for the skin or the finest LOD (which holds the most vertices).
 				let vertex_count = match skin_binding {
 					Some((skin, ..)) => skin.vertex_count,
 					None => entity.lods.levels()[0].vertex_count,
 				};
-				// The first deformed frame takes the instance's own vertices, which every later stage reads in place of the
-				// mesh's rest pose. Without room it keeps drawing the rest pose; the allocator logged why.
+				// Lazily allocate a per-instance deformed vertex range; keep rest pose if full.
 				if entity.own_vertices == OwnVertices::Unallocated && vertex_count > 0 {
 					entity.own_vertices =
 						allocate_deformed_vertices(&self.geometry.ranges, vertex_count, "a deformed instance")
@@ -1875,8 +1739,7 @@ impl VisibilityPipelineManager {
 					entity.deformed_last_frame = false;
 					break 'finish;
 				};
-				// Skinning and displacement write only positions and normals, so the rest UVs are copied beside them. A
-				// level's vertices start with every coarser level's, so a finer level drawn later copies only the ones it adds.
+				// Deformation only writes positions/normals; copy only newly reached rest UVs since LOD vertices are prefix-ordered.
 				let drawn = deferred.vertex_count.min(vertex_count);
 				if drawn > *uvs {
 					let uv_stride = VERTEX_UV_BUFFER_STRIDE as usize;
@@ -1913,8 +1776,7 @@ impl VisibilityPipelineManager {
 					});
 					posed = true;
 				}
-				// Displacement moves what skinning posed in place, or else the drawn level's rest vertices into the range.
-				// An instance the displacement pass has no room for keeps its rest shape; the frame logged why.
+				// Displace posed vertices in place or rest vertices into the range; keep rest pose if dispatch table is full.
 				let displaced = deferred
 					.displacement
 					.filter(|_| self.scene.render_info.displacement_pipeline.is_some())
@@ -2004,10 +1866,7 @@ impl VisibilityPipelineManager {
 		probes
 	}
 
-	/// Returns each shadowed sun's cascades, fitted to the camera frustum, by sun slot, and the view every map of
-	/// `shadows` would be drawn from this frame. A sun under a virtual shadow map has no cascades.
-	///
-	/// `ies_scales` holds each light's IES intensity scale by light index.
+	/// Computes frustum-fitted sun cascades (empty for VSM suns) and per-map shadow views using `ies_scales`.
 	fn shadow_views(
 		&self,
 		sink: &Sink,
@@ -2064,13 +1923,7 @@ impl VisibilityPipelineManager {
 		(cascades, views)
 	}
 
-	/// Writes the first sink's camera to view 0, which frame-wide work follows, each sink's camera to its own view, and
-	/// every shadow view: the view each map was drawn from, so a map that doesn't draw this frame is sampled as it was
-	/// drawn, or this frame's view for a map that holds nothing yet. Writes nothing without a sink.
-	///
-	/// With receivers fitting, cascades get this frame's CPU fit instead; the cascade fit pass then puts in each
-	/// cascade's drawn view, see [`super::render_pass::CascadeFitPass`]. Without it, a cascade that holds nothing gets a
-	/// view no receiver falls in.
+	/// Uploads camera views (view 0 = first sink) and shadow views (drawn view for cached maps, or CPU fit for [`super::render_pass::CascadeFitPass`]).
 	fn write_views(
 		&self,
 		frame: &mut ghi::implementation::Frame,
@@ -2081,8 +1934,7 @@ impl VisibilityPipelineManager {
 		if sinks.is_empty() {
 			return;
 		}
-		// Scene geometry rasterizes, and materials rebuild their pixels, through each sink's jittered view; see
-		// `layout::CAMERA_VIEW_OFFSET`.
+		// Rasterize and shade through each sink's jittered view (`layout::CAMERA_VIEW_OFFSET`).
 		let views = frame.map(self.scene.views_buffer);
 		let sink_views = &mut views[CAMERA_VIEW_OFFSET..];
 		for (view, sink) in sink_views.iter_mut().zip(sinks) {

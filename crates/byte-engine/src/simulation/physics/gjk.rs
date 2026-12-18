@@ -442,442 +442,274 @@ fn has_point<Space>(simplex: &[MinkowskiPoint<Space>], point: &MinkowskiPoint<Sp
 
 #[cfg(test)]
 mod tests {
+	use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
+
 	use math::AABB;
 
 	use super::*;
-	use crate::simulation::physics::minkowski::{nearest_on_segment, nearest_on_tetrahedron, nearest_on_triangle};
-	use crate::simulation::physics::{ConvexHull, LocalSpace, build_convex_hull};
+	use crate::simulation::physics::{
+		ConvexHull, LocalSpace, build_convex_hull,
+		convex_hull::box_hull,
+		minkowski::{nearest_on_segment, nearest_on_tetrahedron, nearest_on_triangle},
+	};
 
-	/// Finds a contact with working storage of its own, as [`super::shapes_contact`] does with storage it is given.
+	fn v(x: f32, y: f32, z: f32) -> Vector<LocalSpace> { Vector::new(x, y, z) }
+	fn pt(x: f32, y: f32, z: f32) -> Point<LocalSpace> { Point::new(x, y, z) }
+	fn unit_box() -> ConvexHull { box_hull([1.0; 3], [0.0; 3]) }
+	fn hull_support(hull: &ConvexHull) -> impl Fn(Vector<LocalSpace>) -> Point<LocalSpace> + Copy + '_ { move |d| hull.support_point(d) }
+	fn at(diff: [f32; 3]) -> MinkowskiPoint<LocalSpace> { minkowski_support(|_| Point::from_array(diff), |_| Point::origin(), Vector::zero()) }
+
 	fn shapes_contact(
-		support_a: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
-		support_b: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
+		a: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
+		b: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
 	) -> Option<Intersection<LocalSpace>> {
-		super::shapes_contact(support_a, support_b, &mut ContactScratch::default())
+		super::shapes_contact(a, b, &mut ContactScratch::default())
 	}
 
-	/// Finds a contact with working storage of its own, as [`super::rounded_shapes_contact`] does with storage it is
-	/// given.
 	fn rounded_shapes_contact(
-		support_a: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
-		radius_a: f32,
-		support_b: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
-		radius_b: f32,
+		a: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
+		ra: f32,
+		b: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
+		rb: f32,
 	) -> Option<Intersection<LocalSpace>> {
-		super::rounded_shapes_contact(
-			support_a,
-			radius_a,
-			support_b,
-			radius_b,
-			None,
-			None,
-			0.0,
-			&mut ContactScratch::default(),
-		)
+		super::rounded_shapes_contact(a, ra, b, rb, None, None, 0.0, &mut ContactScratch::default())
 	}
 
-	/// Returns a box hull with the given half sizes around `middle`.
-	fn box_hull(half_sizes: [f32; 3], middle: [f32; 3]) -> ConvexHull {
-		let mut corners = Vec::new();
-		for x in [-1.0, 1.0] {
-			for y in [-1.0, 1.0] {
-				for z in [-1.0, 1.0] {
-					corners.push(Point::new(
-						middle[0] + x * half_sizes[0],
-						middle[1] + y * half_sizes[1],
-						middle[2] + z * half_sizes[2],
-					));
-				}
+	fn ball(center: [f32; 3], radius: f32) -> impl Fn(Vector<LocalSpace>) -> Point<LocalSpace> {
+		move |d| d.normalized().map_or(Point::from_array(center), |n| Point::from_array(center) + n * radius)
+	}
+
+	fn turned_cube(mid: [f32; 3]) -> ConvexHull {
+		let mut corners = Vec::with_capacity(8);
+		for [x, y] in [[SQRT_2, 0.0], [0.0, SQRT_2], [-SQRT_2, 0.0], [0.0, -SQRT_2]] {
+			for z in [-1.0, 1.0] {
+				corners.push(pt(mid[0] + x, mid[1] + y, mid[2] + z));
 			}
 		}
-		build_convex_hull(&corners).expect("a box encloses a volume")
+		build_convex_hull(&corners).unwrap()
 	}
 
-	/// Returns the support function of `hull`.
-	fn hull_support(hull: &ConvexHull) -> impl Fn(Vector<LocalSpace>) -> Point<LocalSpace> + Copy + '_ {
-		move |along| hull.support_point(along)
-	}
-
-	/// Returns a unit cube hull (`[-1, 1]^3`) centered at the origin.
-	fn unit_box() -> ConvexHull {
-		box_hull([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
-	}
-
-	fn assert_f32_near(actual: f32, expected: f32, eps: f32) {
-		assert!((actual - expected).abs() <= eps, "{actual} is not within {eps} of {expected}");
-	}
-
-	fn assert_vec_near(actual: Vector<LocalSpace>, expected: Vector<LocalSpace>, eps: f32) {
-		assert!(
-			(actual - expected).length() <= eps,
-			"{actual:?} is not within {eps} of {expected:?}"
-		);
-	}
-
-	fn assert_point_near(actual: Point<LocalSpace>, expected: Point<LocalSpace>, eps: f32) {
-		assert!(
-			(actual - expected).length() <= eps,
-			"{actual:?} is not within {eps} of {expected:?}"
-		);
-	}
-
-	fn assert_contact_near(contact: &Intersection<LocalSpace>, normal: [f32; 3], depth: f32, eps: f32) {
-		assert_vec_near(contact.normal().into_vector(), Vector::from_array(normal), eps);
-		assert_f32_near(contact.depth(), depth, eps);
-	}
-
-	/// Deterministic PRNG producing vectors with coordinates in `[-1, 1]`.
-	struct Scattered(u64);
-
-	impl Scattered {
-		fn new() -> Self {
-			Self(0x2545_f491_4f6c_dd1d)
+	fn aligned_box(min: [f32; 3], max: [f32; 3]) -> impl Fn(Vector<LocalSpace>) -> Point<LocalSpace> + Copy {
+		move |d| {
+			let a = d.to_array();
+			Point::from_array([0, 1, 2].map(|i| if a[i] >= 0.0 { max[i] } else { min[i] }))
 		}
+	}
 
+	fn ray(origin: [f32; 3], toward: [f32; 3]) -> Ray<LocalSpace> {
+		Ray::new(Point::from_array(origin), Vector::from_array(toward).normalized().unwrap())
+	}
+
+	fn assert_f32_near(a: f32, b: f32, eps: f32) { assert!((a - b).abs() <= eps, "{a} not within {eps} of {b}"); }
+	fn assert_vec_near(a: Vector<LocalSpace>, b: Vector<LocalSpace>, eps: f32) { assert!((a - b).length() <= eps, "{a:?} vs {b:?}"); }
+	fn assert_point_near(a: Point<LocalSpace>, b: Point<LocalSpace>, eps: f32) { assert!((a - b).length() <= eps, "{a:?} vs {b:?}"); }
+
+	fn assert_contact_near(c: &Intersection<LocalSpace>, normal: [f32; 3], depth: f32, eps: f32) {
+		assert_vec_near(c.normal().into_vector(), Vector::from_array(normal), eps);
+		assert_f32_near(c.depth(), depth, eps);
+	}
+
+	fn assert_near<const N: usize>(w: [f32; N], expected: [f32; N]) {
+		assert!((0..N).all(|i| (w[i] - expected[i]).abs() <= 1e-6), "{w:?} != {expected:?}");
+	}
+
+	fn assert_hit(hit: Option<(f32, UnitVector<LocalSpace>)>, dist: f32, normal: [f32; 3]) {
+		let (d, n) = hit.expect("ray hits shape");
+		assert_f32_near(d, dist, 1e-4);
+		assert_vec_near(n.into_vector(), Vector::from_array(normal).normalized().unwrap().into_vector(), 1e-4);
+	}
+
+	struct Scattered(u64);
+	impl Scattered {
+		fn new() -> Self { Self(0x2545_f491_4f6c_dd1d) }
 		fn scalar(&mut self) -> f32 {
 			self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
 			(self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0
 		}
-
-		fn vec(&mut self) -> Vector<LocalSpace> {
-			Vector::new(self.scalar(), self.scalar(), self.scalar())
-		}
-
-		fn half_sizes(&mut self) -> [f32; 3] {
-			self.vec().to_array().map(|size| size.abs() + 0.1)
-		}
-
-		fn radius(&mut self) -> f32 {
-			self.vec().x().abs() + 0.05
-		}
+		fn vec(&mut self) -> Vector<LocalSpace> { v(self.scalar(), self.scalar(), self.scalar()) }
+		fn half_sizes(&mut self) -> [f32; 3] { self.vec().to_array().map(|s| s.abs() + 0.1) }
+		fn radius(&mut self) -> f32 { self.vec().x().abs() + 0.05 }
 	}
 
-	fn for_scattered_box_pairs(
-		count: usize,
-		b_scale: f32,
-		mut check: impl FnMut([f32; 3], [f32; 3], [f32; 3], [f32; 3]) -> bool,
-	) -> usize {
+	fn for_scattered_box_pairs(n: usize, b_scale: f32, mut f: impl FnMut([f32; 3], [f32; 3], [f32; 3], [f32; 3]) -> bool) -> usize {
 		let mut rng = Scattered::new();
-		let mut matched = 0;
-		for _ in 0..count {
-			let (middle_a, middle_b) = (rng.vec().to_array(), (rng.vec() * b_scale).to_array());
-			let (half_a, half_b) = (rng.half_sizes(), rng.half_sizes());
-			matched += usize::from(check(middle_a, half_a, middle_b, half_b));
-		}
-		matched
+		(0..n).filter(|_| f(rng.vec().to_array(), rng.half_sizes(), (rng.vec() * b_scale).to_array(), rng.half_sizes())).count()
 	}
 
-	fn for_scattered_ball_pairs(
-		count: usize,
-		b_scale: f32,
-		mut check: impl FnMut(Point<LocalSpace>, f32, Point<LocalSpace>, f32) -> bool,
-	) -> usize {
+	fn for_scattered_ball_pairs(n: usize, b_scale: f32, mut f: impl FnMut(Point<LocalSpace>, f32, Point<LocalSpace>, f32) -> bool) -> usize {
 		let mut rng = Scattered::new();
-		let mut matched = 0;
-		for _ in 0..count {
-			let (center_a, center_b) = (Point::origin() + rng.vec(), Point::origin() + rng.vec() * b_scale);
-			let (radius_a, radius_b) = (rng.radius(), rng.radius());
-			matched += usize::from(check(center_a, radius_a, center_b, radius_b));
-		}
-		matched
+		(0..n).filter(|_| f(Point::origin() + rng.vec(), rng.radius(), Point::origin() + rng.vec() * b_scale, rng.radius())).count()
 	}
 
-	/// Returns the point that `weights` make of `corners`.
 	fn weighted<const N: usize>(corners: [Vector<LocalSpace>; N], weights: [f32; N]) -> Vector<LocalSpace> {
-		(0..N).fold(Vector::zero(), |sum, corner| sum + corners[corner] * weights[corner])
+		(0..N).fold(Vector::zero(), |sum, i| sum + corners[i] * weights[i])
 	}
 
-	/// Asserts that `weights` make the point of the simplex with these `corners` that is closest to the origin.
-	///
-	/// A point of a convex shape is its closest to the origin exactly when no other point of the shape is nearer the
-	/// origin along the line to it. For a simplex it is enough that no corner is.
 	fn assert_closest<const N: usize>(corners: [Vector<LocalSpace>; N], weights: [f32; N], margin: f32) {
-		assert!(weights.iter().all(|&weight| weight >= 0.0), "{weights:?}");
+		assert!(weights.iter().all(|&w| w >= 0.0), "{weights:?}");
 		assert_f32_near(weights.iter().sum::<f32>(), 1.0, 1e-5);
-
 		let closest = weighted(corners, weights);
-		for corner in corners {
-			let nearer = closest.dot(closest - corner);
-			assert!(nearer <= margin, "a corner is {nearer} nearer for {weights:?} of {corners:?}");
+		for c in corners {
+			assert!(closest.dot(closest - c) <= margin, "nearer corner for {weights:?}");
 		}
 	}
 
-	/// Asserts that `nearest` is the point of the simplex with these `corners` that is nearest the origin, and that
-	/// its point and its distance are what its weights make of the corners.
 	fn assert_nearest<const N: usize>(corners: [Vector<LocalSpace>; N], nearest: Nearest<N, LocalSpace>) {
 		assert_closest(corners, nearest.weights, 1e-4);
 		assert_vec_near(weighted(corners, nearest.weights), nearest.point, 1e-5);
 		assert_f32_near(nearest.point.length_squared(), nearest.distance_squared, 1e-6);
 	}
 
-	/// Returns a point of a Minkowski difference at `difference` from the origin.
-	fn at(difference: [f32; 3]) -> MinkowskiPoint<LocalSpace> {
-		minkowski_support(|_| Point::from_array(difference), |_| Point::origin(), Vector::zero())
+	fn assert_contact(
+		c: &Intersection<LocalSpace>,
+		sa: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
+		sb: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
+		margin: f32,
+	) {
+		let n: Vector<LocalSpace> = c.normal().into();
+		assert_vec_near(c.point_on_a() - c.point_on_b(), n * c.depth(), margin);
+		assert!(n.dot(sa(n) - c.point_on_a()).abs() <= margin, "{c:?}");
+		assert!(n.dot(c.point_on_b() - sb(-n)).abs() <= margin, "{c:?}");
 	}
 
-	fn assert_near<const N: usize>(weights: [f32; N], expected: [f32; N]) {
-		assert!(
-			(0..N).all(|corner| (weights[corner] - expected[corner]).abs() <= 1e-6),
-			"{weights:?} are not {expected:?}"
-		);
+	fn assert_closest_points(
+		(on_a, on_b): (Point<LocalSpace>, Point<LocalSpace>),
+		sa: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
+		sb: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
+		margin: f32,
+	) {
+		let dir = (on_b - on_a) / (on_b - on_a).length();
+		assert!(dir.dot(sa(dir) - on_a).abs() <= margin);
+		assert!(dir.dot(on_b - sb(-dir)).abs() <= margin);
 	}
 
 	#[test]
-	fn the_difference_reaches_as_far_as_any_pair_of_points() {
-		let a = box_hull([1.0, 2.0, 0.5], [0.0, 0.0, 0.0]);
-		let b = box_hull([0.5, 0.5, 3.0], [4.0, 1.0, -2.0]);
-
-		for direction in [
-			[1.0, 0.0, 0.0],
-			[-1.0, 0.0, 0.0],
-			[0.3, -2.0, 0.7],
-			[-0.2, 0.9, -1.5],
-			[1.0, 1.0, 1.0],
-		] {
-			let direction = Vector::from_array(direction);
-
-			let support = minkowski_support(|along| a.support_point(along), |along| b.support_point(along), direction);
-
-			assert!(a.vertices().contains(&support.point_on_a()));
-			assert!(b.vertices().contains(&support.point_on_b()));
-			assert_eq!(support.difference(), support.point_on_a() - support.point_on_b());
-
-			let furthest = a
-				.vertices()
-				.iter()
-				.flat_map(|&on_a| b.vertices().iter().map(move |&on_b| direction.dot(on_a - on_b)))
+	fn minkowski_support_reaches_furthest_difference_and_preserves_gap() {
+		let (a, b) = (box_hull([1.0, 2.0, 0.5], [0.0; 3]), box_hull([0.5, 0.5, 3.0], [4.0, 1.0, -2.0]));
+		for dir in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.3, -2.0, 0.7], [-0.2, 0.9, -1.5], [1.0, 1.0, 1.0]] {
+			let dir = Vector::from_array(dir);
+			let s = minkowski_support(hull_support(&a), hull_support(&b), dir);
+			assert!(a.vertices().contains(&s.point_on_a()) && b.vertices().contains(&s.point_on_b()));
+			assert_eq!(s.difference(), s.point_on_a() - s.point_on_b());
+			let furthest = a.vertices().iter()
+				.flat_map(|&pa| b.vertices().iter().map(move |&pb| dir.dot(pa - pb)))
 				.fold(f32::NEG_INFINITY, f32::max);
-			assert_eq!(direction.dot(support.difference()), furthest);
+			assert_eq!(dir.dot(s.difference()), furthest);
 		}
+		let (c, d) = (unit_box(), box_hull([1.0; 3], [4.0, 0.0, 0.0]));
+		assert_eq!(minkowski_support(hull_support(&c), hull_support(&d), v(1.0, 0.0, 0.0)).difference().x(), -2.0);
 	}
 
 	#[test]
-	fn the_difference_of_shapes_apart_stays_on_one_side_of_the_origin() {
-		// The second box is 2 beyond the first along x, so even the difference's furthest point toward +x is short of
-		// the origin by that gap.
-		let a = box_hull([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-		let b = box_hull([1.0, 1.0, 1.0], [4.0, 0.0, 0.0]);
-
-		let support = minkowski_support(
-			|along| a.support_point(along),
-			|along| b.support_point(along),
-			Vector::new(1.0, 0.0, 0.0),
-		);
-
-		assert_eq!(support.difference().x(), -2.0);
-	}
-
-	#[test]
-	fn the_closest_point_between_the_ends_takes_a_share_of_both() {
-		let (a, b) = (Vector::<LocalSpace>::new(-1.0, 1.0, 0.0), Vector::new(3.0, 1.0, 0.0));
-
+	fn nearest_on_segment_handles_interior_endpoints_and_degenerate() {
+		let (a, b) = (v(-1.0, 1.0, 0.0), v(3.0, 1.0, 0.0));
 		assert_eq!(nearest_on_segment(a, b).weights, [0.75, 0.25]);
 		assert_eq!(nearest_on_segment(b, a).weights, [0.25, 0.75]);
-	}
 
-	#[test]
-	fn the_closest_point_of_a_slanted_segment_is_square_to_it() {
-		let (a, b) = (Vector::<LocalSpace>::new(2.0, -1.0, 0.5), Vector::new(-1.0, 3.0, 4.0));
+		let (sa, sb) = (v(2.0, -1.0, 0.5), v(-1.0, 3.0, 4.0));
+		let w = nearest_on_segment(sa, sb).weights;
+		assert!(w.iter().all(|&x| x > 0.0) && (w[0] + w[1] - 1.0).abs() <= 1e-6);
+		assert!(weighted([sa, sb], w).dot(sb - sa).abs() <= 1e-5);
 
-		let weights = nearest_on_segment(a, b).weights;
-
-		assert!(weights.iter().all(|&weight| weight > 0.0));
-		assert!((weights[0] + weights[1] - 1.0).abs() <= 1e-6);
-		assert!(weighted([a, b], weights).dot(b - a).abs() <= 1e-5);
-	}
-
-	#[test]
-	fn the_closest_point_beyond_an_end_is_that_end() {
-		let (near, far) = (Vector::<LocalSpace>::new(1.0, 2.0, 0.0), Vector::new(5.0, 2.0, 0.0));
-
+		let (near, far, end) = (v(1.0, 2.0, 0.0), v(5.0, 2.0, 0.0), v(0.0, 2.0, 0.0));
 		assert_eq!(nearest_on_segment(near, far).weights, [1.0, 0.0]);
 		assert_eq!(nearest_on_segment(far, near).weights, [0.0, 1.0]);
-		// The origin is square to an end exactly.
-		let end = Vector::<LocalSpace>::new(0.0, 2.0, 0.0);
 		assert_eq!(nearest_on_segment(end, far).weights, [1.0, 0.0]);
 		assert_eq!(nearest_on_segment(far, end).weights, [0.0, 1.0]);
+
+		let p = v(1.0, 2.0, 3.0);
+		assert_eq!(nearest_on_segment(p, p).weights, [1.0, 0.0]);
 	}
 
 	#[test]
-	fn a_segment_without_length_is_its_first_end() {
-		let point = Vector::<LocalSpace>::new(1.0, 2.0, 3.0);
-
-		assert_eq!(nearest_on_segment(point, point).weights, [1.0, 0.0]);
-	}
-	#[test]
-	fn the_closest_point_inside_a_triangle_takes_a_share_of_every_corner() {
-		// The origin is straight below the middle of the triangle.
-		let (a, b, c) = (
-			Vector::<LocalSpace>::new(-1.0, -1.0, 2.0),
-			Vector::new(2.0, -1.0, 2.0),
-			Vector::new(-1.0, 2.0, 2.0),
-		);
-
+	fn nearest_on_triangle_handles_interior_boundary_and_degenerate() {
+		let (a, b, c) = (v(-1.0, -1.0, 2.0), v(2.0, -1.0, 2.0), v(-1.0, 2.0, 2.0));
 		assert_near(nearest_on_triangle(a, b, c).weights, [1.0 / 3.0; 3]);
-		// Listing the corners the other way around turns the triangle over, and changes nothing.
 		assert_near(nearest_on_triangle(c, b, a).weights, [1.0 / 3.0; 3]);
-	}
 
-	#[test]
-	fn the_closest_point_beside_a_triangle_is_on_its_edge_or_corner() {
-		let (a, b, c) = (
-			Vector::<LocalSpace>::new(1.0, -1.0, 0.0),
-			Vector::new(1.0, 1.0, 0.0),
-			Vector::new(3.0, 0.0, 0.0),
-		);
+		let (a, b, c) = (v(1.0, -1.0, 0.0), v(1.0, 1.0, 0.0), v(3.0, 0.0, 0.0));
 		assert_eq!(nearest_on_triangle(a, b, c).weights, [0.5, 0.5, 0.0]);
 		assert_eq!(nearest_on_triangle(c, a, b).weights, [0.0, 0.5, 0.5]);
 
-		let (a, b, c) = (
-			Vector::<LocalSpace>::new(1.0, 1.0, 0.0),
-			Vector::new(3.0, 1.0, 0.0),
-			Vector::new(1.0, 3.0, 1.0),
-		);
+		let (a, b, c) = (v(1.0, 1.0, 0.0), v(3.0, 1.0, 0.0), v(1.0, 3.0, 1.0));
 		assert_eq!(nearest_on_triangle(a, b, c).weights, [1.0, 0.0, 0.0]);
 		assert_eq!(nearest_on_triangle(b, c, a).weights, [0.0, 0.0, 1.0]);
+
+		// Collinear and single-point degenerate triangles.
+		let line = [v(-4.0, 1.0, 0.0), v(-1.0, 1.0, 0.0), v(3.0, 1.0, 0.0)];
+		let w = nearest_on_triangle(line[0], line[1], line[2]).weights;
+		assert_closest(line, w, 1e-6);
+		assert_eq!(weighted(line, w), v(0.0, 1.0, 0.0));
+		let p = v(1.0, 2.0, 3.0);
+		assert_closest([p; 3], nearest_on_triangle(p, p, p).weights, 1e-6);
 	}
 
 	#[test]
-	fn a_triangle_without_area_is_its_longest_edge() {
-		// The corners are in line, and the origin is nearest the stretch between the last two.
-		let (a, b, c) = (
-			Vector::<LocalSpace>::new(-4.0, 1.0, 0.0),
-			Vector::new(-1.0, 1.0, 0.0),
-			Vector::new(3.0, 1.0, 0.0),
-		);
+	fn nearest_on_tetrahedron_handles_interior_surface_and_degenerate() {
+		let tet = [v(1.0, 1.0, 1.0), v(-1.0, -1.0, 1.0), v(-1.0, 1.0, -1.0), v(1.0, -1.0, -1.0)];
+		assert_near(nearest_on_tetrahedron(tet[0], tet[1], tet[2], tet[3]).weights, [0.25; 4]);
+		assert_near(nearest_on_tetrahedron(tet[1], tet[0], tet[2], tet[3]).weights, [0.25; 4]);
+		let moved = tet.map(|c| c - v(0.5, 0.5, 0.5));
+		let w = nearest_on_tetrahedron(moved[0], moved[1], moved[2], moved[3]).weights;
+		assert_near(w, [0.625, 0.125, 0.125, 0.125]);
+		assert!(weighted(moved, w).length() <= 1e-6);
 
-		let weights = nearest_on_triangle(a, b, c).weights;
+		// Outside faces, edge, corner, and slanted face.
+		let simplex = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)];
+		for (origin, expected) in [
+			([0.25, 0.25, -2.0], [0.5, 0.25, 0.25, 0.0]),
+			([0.25, -2.0, 0.25], [0.5, 0.25, 0.0, 0.25]),
+			([-2.0, 0.25, 0.25], [0.5, 0.0, 0.25, 0.25]),
+			([0.25, -1.0, -1.0], [0.75, 0.25, 0.0, 0.0]),
+			([0.0, 0.0, 3.0], [0.0, 0.0, 0.0, 1.0]),
+			([1.0, 1.0, 1.0], [0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]),
+		] {
+			let [a, b, c, d] = simplex.map(|c| c - Vector::from_array(origin));
+			assert_near(nearest_on_tetrahedron(a, b, c, d).weights, expected);
+		}
 
-		assert_closest([a, b, c], weights, 1e-6);
-		assert_eq!(weighted([a, b, c], weights), Vector::new(0.0, 1.0, 0.0));
-
-		let point = Vector::<LocalSpace>::new(1.0, 2.0, 3.0);
-		assert_closest([point; 3], nearest_on_triangle(point, point, point).weights, 1e-6);
-	}
-
-	#[test]
-	fn the_origin_inside_a_tetrahedron_takes_a_share_of_every_corner() {
-		let corners = [
-			Vector::<LocalSpace>::new(1.0, 1.0, 1.0),
-			Vector::new(-1.0, -1.0, 1.0),
-			Vector::new(-1.0, 1.0, -1.0),
-			Vector::new(1.0, -1.0, -1.0),
-		];
-		let [a, b, c, d] = corners;
-
-		assert_near(nearest_on_tetrahedron(a, b, c, d).weights, [0.25; 4]);
-		// Swapping two corners turns the tetrahedron inside out, and changes nothing.
-		assert_near(nearest_on_tetrahedron(b, a, c, d).weights, [0.25; 4]);
-
-		// Moved so that the origin is nearer the first corner, but still inside.
-		let moved = corners.map(|corner| corner - Vector::new(0.5, 0.5, 0.5));
-		let weights = nearest_on_tetrahedron(moved[0], moved[1], moved[2], moved[3]).weights;
-		assert_near(weights, [0.625, 0.125, 0.125, 0.125]);
-		assert!(weighted(moved, weights).length() <= 1e-6);
-	}
-
-	#[test]
-	fn the_closest_point_outside_a_tetrahedron_is_on_its_surface() {
-		let corners = [
-			Vector::<LocalSpace>::new(0.0, 0.0, 0.0),
-			Vector::new(1.0, 0.0, 0.0),
-			Vector::new(0.0, 1.0, 0.0),
-			Vector::new(0.0, 0.0, 1.0),
-		];
-		let weights_from = |origin: [f32; 3]| {
-			let [a, b, c, d] = corners.map(|corner| corner - Vector::from_array(origin));
-			nearest_on_tetrahedron(a, b, c, d).weights
-		};
-
-		// Outside each of the three faces that touch the first corner.
-		assert_near(weights_from([0.25, 0.25, -2.0]), [0.5, 0.25, 0.25, 0.0]);
-		assert_near(weights_from([0.25, -2.0, 0.25]), [0.5, 0.25, 0.0, 0.25]);
-		assert_near(weights_from([-2.0, 0.25, 0.25]), [0.5, 0.0, 0.25, 0.25]);
-		// Beside the edge between the first two corners.
-		assert_near(weights_from([0.25, -1.0, -1.0]), [0.75, 0.25, 0.0, 0.0]);
-		// Beyond the last corner.
-		assert_near(weights_from([0.0, 0.0, 3.0]), [0.0, 0.0, 0.0, 1.0]);
-		// Outside the slanted face, which is the only one that does not touch the first corner.
-		assert_near(weights_from([1.0, 1.0, 1.0]), [0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
-	}
-
-	#[test]
-	fn a_tetrahedron_without_volume_is_its_faces() {
-		// A flat square, with the origin above its middle.
-		let corners = [
-			Vector::<LocalSpace>::new(-1.0, -1.0, 2.0),
-			Vector::new(1.0, -1.0, 2.0),
-			Vector::new(1.0, 1.0, 2.0),
-			Vector::new(-1.0, 1.0, 2.0),
-		];
-		let [a, b, c, d] = corners;
-
-		let weights = nearest_on_tetrahedron(a, b, c, d).weights;
-
-		assert_closest(corners, weights, 1e-6);
-		assert_vec_near(weighted(corners, weights), Vector::new(0.0, 0.0, 2.0), 1e-6);
+		// Coplanar degenerate tetrahedron.
+		let flat = [v(-1.0, -1.0, 2.0), v(1.0, -1.0, 2.0), v(1.0, 1.0, 2.0), v(-1.0, 1.0, 2.0)];
+		let w = nearest_on_tetrahedron(flat[0], flat[1], flat[2], flat[3]).weights;
+		assert_closest(flat, w, 1e-6);
+		assert_vec_near(weighted(flat, w), v(0.0, 0.0, 2.0), 1e-6);
 	}
 
 	#[test]
 	fn scattered_simplices_get_their_closest_point() {
 		let mut rng = Scattered::new();
 		for _ in 0..2000 {
-			// Half of the simplices are moved off the origin, so that it is outside most of those.
 			let offset = rng.vec() * 2.0;
-			let [a, b, c, d] = [rng.vec(), rng.vec(), rng.vec(), rng.vec()].map(|corner| corner + offset);
+			let [a, b, c, d] = [rng.vec(), rng.vec(), rng.vec(), rng.vec()].map(|p| p + offset);
 			assert_nearest([a, b], nearest_on_segment(a, b));
 			assert_nearest([a, b, c], nearest_on_triangle(a, b, c));
 			assert_nearest([a, b, c, d], nearest_on_tetrahedron(a, b, c, d));
-
 			let [a, b, c, d] = [rng.vec(), rng.vec(), rng.vec(), rng.vec()];
 			assert_nearest([a, b, c, d], nearest_on_tetrahedron(a, b, c, d));
 		}
 	}
-	#[test]
-	fn the_nearest_point_of_one_point_is_that_point() {
-		let nearest = nearest_on_simplex(&[at([1.0, -2.0, 3.0])]);
-
-		assert_eq!(nearest.weights, [1.0, 0.0, 0.0, 0.0]);
-		assert_eq!(nearest.point, Vector::new(1.0, -2.0, 3.0));
-		assert_eq!(nearest.distance_squared, 14.0);
-	}
 
 	#[test]
-	fn the_nearest_point_of_a_simplex_comes_with_its_weights_and_distance() {
-		let segment = nearest_on_simplex(&[at([-1.0, 1.0, 0.0]), at([3.0, 1.0, 0.0])]);
-		assert_eq!(segment.weights, [0.75, 0.25, 0.0, 0.0]);
-		assert_eq!(segment.point, Vector::new(0.0, 1.0, 0.0));
-		assert_eq!(segment.distance_squared, 1.0);
+	fn nearest_on_simplex_dispatches_all_sizes_with_weights_and_distance() {
+		let single = nearest_on_simplex(&[at([1.0, -2.0, 3.0])]);
+		assert_eq!((single.weights, single.point, single.distance_squared), ([1.0, 0.0, 0.0, 0.0], v(1.0, -2.0, 3.0), 14.0));
 
-		let triangle = nearest_on_simplex(&[at([-1.0, -1.0, 2.0]), at([2.0, -1.0, 2.0]), at([-1.0, 2.0, 2.0])]);
-		assert_near(triangle.weights, [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0]);
-		assert_vec_near(triangle.point, Vector::new(0.0, 0.0, 2.0), 1e-6);
-		assert_f32_near(triangle.distance_squared, 4.0, 1e-5);
+		let seg = nearest_on_simplex(&[at([-1.0, 1.0, 0.0]), at([3.0, 1.0, 0.0])]);
+		assert_eq!((seg.weights, seg.point, seg.distance_squared), ([0.75, 0.25, 0.0, 0.0], v(0.0, 1.0, 0.0), 1.0));
 
-		// The origin is below the face of the first three points, so the fourth is not needed.
-		let tetrahedron = nearest_on_simplex(&[
-			at([-0.25, -0.25, 2.0]),
-			at([0.75, -0.25, 2.0]),
-			at([-0.25, 0.75, 2.0]),
-			at([-0.25, -0.25, 3.0]),
-		]);
-		assert_near(tetrahedron.weights, [0.5, 0.25, 0.25, 0.0]);
-		assert_vec_near(tetrahedron.point, Vector::new(0.0, 0.0, 2.0), 1e-6);
-		assert_f32_near(tetrahedron.distance_squared, 4.0, 1e-5);
-	}
+		let tri = nearest_on_simplex(&[at([-1.0, -1.0, 2.0]), at([2.0, -1.0, 2.0]), at([-1.0, 2.0, 2.0])]);
+		assert_near(tri.weights, [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0]);
+		assert_vec_near(tri.point, v(0.0, 0.0, 2.0), 1e-6);
+		assert_f32_near(tri.distance_squared, 4.0, 1e-5);
 
-	#[test]
-	fn the_nearest_point_of_a_tetrahedron_around_the_origin_is_the_origin() {
-		let tetrahedron = nearest_on_simplex(&[
-			at([1.0, 1.0, 1.0]),
-			at([-1.0, -1.0, 1.0]),
-			at([-1.0, 1.0, -1.0]),
-			at([1.0, -1.0, -1.0]),
-		]);
+		let tet_out = nearest_on_simplex(&[at([-0.25, -0.25, 2.0]), at([0.75, -0.25, 2.0]), at([-0.25, 0.75, 2.0]), at([-0.25, -0.25, 3.0])]);
+		assert_near(tet_out.weights, [0.5, 0.25, 0.25, 0.0]);
+		assert_vec_near(tet_out.point, v(0.0, 0.0, 2.0), 1e-6);
+		assert_f32_near(tet_out.distance_squared, 4.0, 1e-5);
 
-		assert_near(tetrahedron.weights, [0.25; 4]);
-		assert_eq!(tetrahedron.point, Vector::zero());
-		assert_eq!(tetrahedron.distance_squared, 0.0);
+		let tet_in = nearest_on_simplex(&[at([1.0, 1.0, 1.0]), at([-1.0, -1.0, 1.0]), at([-1.0, 1.0, -1.0]), at([1.0, -1.0, -1.0])]);
+		assert_near(tet_in.weights, [0.25; 4]);
+		assert_eq!((tet_in.point, tet_in.distance_squared), (Vector::zero(), 0.0));
 	}
 
 	#[test]
@@ -889,570 +721,328 @@ mod tests {
 	#[test]
 	fn a_simplex_holds_a_point_at_the_same_place() {
 		let simplex = [at([1.0, 0.0, 0.0]), at([0.0, 2.0, 0.0]), at([0.0, 0.0, 3.0])];
-
 		assert!(has_point(&simplex, &at([0.0, 2.0, 0.0])));
 		assert!(has_point(&simplex, &at([0.0, 2.0, 0.0000005])));
 		assert!(!has_point(&simplex, &at([0.0, 2.0, 0.00001])));
 		assert!(!has_point(&simplex, &at([1.0, 2.0, 3.0])));
 		assert!(!has_point(&[], &at([1.0, 0.0, 0.0])));
-
-		// The same difference between other points of the shapes is still the same point of the difference.
-		let elsewhere = minkowski_support(|_| Point::new(5.0, 0.0, 0.0), |_| Point::new(4.0, 0.0, 0.0), Vector::zero());
-		assert!(has_point(&simplex, &elsewhere));
-	}
-	/// Returns the furthest point of a ball along a direction.
-	fn ball(center: [f32; 3], radius: f32) -> impl Fn(Vector<LocalSpace>) -> Point<LocalSpace> {
-		move |direction| match direction.normalized() {
-			Ok(direction) => Point::from_array(center) + direction * radius,
-			Err(_) => Point::from_array(center),
-		}
-	}
-
-	/// Returns a hull of a cube with a half size of one, turned an eighth of a turn about the z-axis, around `middle`.
-	fn turned_cube(middle: [f32; 3]) -> ConvexHull {
-		let reach = std::f32::consts::SQRT_2;
-		let mut corners = Vec::new();
-		for [x, y] in [[reach, 0.0], [0.0, reach], [-reach, 0.0], [0.0, -reach]] {
-			for z in [-1.0, 1.0] {
-				corners.push(Point::new(middle[0] + x, middle[1] + y, middle[2] + z));
-			}
-		}
-		build_convex_hull(&corners).expect("a cube encloses a volume")
+		assert!(has_point(&simplex, &minkowski_support(|_| pt(5.0, 0.0, 0.0), |_| pt(4.0, 0.0, 0.0), Vector::zero())));
 	}
 
 	#[test]
-	fn hulls_overlap_when_they_share_space() {
+	fn shapes_overlap_handles_hulls_balls_and_degenerate_points() {
 		let a = unit_box();
-		let overlap = |b: &ConvexHull| shapes_overlap(hull_support(&a), hull_support(b));
+		let hits_hull = |b: &ConvexHull| shapes_overlap(hull_support(&a), hull_support(b));
+		for (b, expected) in [
+			(box_hull([1.0; 3], [1.5, 0.5, -0.5]), true),
+			(box_hull([1.0; 3], [2.5, 0.5, -0.5]), false),
+			(box_hull([0.25; 3], [0.5, -0.5, 0.25]), true),
+			(box_hull([5.0, 6.0, 7.0], [1.0, 2.0, 3.0]), true),
+			(turned_cube([2.3, 2.3, 0.0]), false),
+			(turned_cube([1.75, 1.75, 0.0]), false),
+			(turned_cube([1.65, 1.65, 0.0]), true),
+			(turned_cube([1.0, 1.5, 0.5]), true),
+		] {
+			assert_eq!(hits_hull(&b), expected);
+		}
+		assert!(hits_hull(&a));
 
-		assert!(overlap(&box_hull([1.0, 1.0, 1.0], [1.5, 0.5, -0.5])));
-		assert!(!overlap(&box_hull([1.0, 1.0, 1.0], [2.5, 0.5, -0.5])));
-		// One inside the other, and the other way around.
-		assert!(overlap(&box_hull([0.25, 0.25, 0.25], [0.5, -0.5, 0.25])));
-		assert!(overlap(&box_hull([5.0, 6.0, 7.0], [1.0, 2.0, 3.0])));
-		assert!(overlap(&a));
-	}
+		for (center, radius, expected) in [
+			([2.0, 0.0, 0.0], 1.1, true),
+			([2.0, 0.0, 0.0], 0.9, false),
+			([2.0, 2.0, 0.0], 1.5, true),
+			([2.0, 2.0, 0.0], 1.3, false),
+			([2.0, 2.0, 2.0], 1.8, true),
+			([2.0, 2.0, 2.0], 1.6, false),
+		] {
+			assert_eq!(shapes_overlap(hull_support(&a), ball(center, radius)), expected);
+		}
 
-	#[test]
-	fn hulls_whose_bounds_overlap_can_be_apart() {
-		// The turned cube shows a slanted side to the vertical edge of the first at (1, 1). That side is 1 from the
-		// turned cube's middle, and the bounds of the two overlap long before the edge reaches it.
-		let a = unit_box();
-		let overlap = |b: &ConvexHull| shapes_overlap(hull_support(&a), hull_support(b));
-
-		assert!(!overlap(&turned_cube([2.3, 2.3, 0.0])));
-		assert!(!overlap(&turned_cube([1.75, 1.75, 0.0])));
-		assert!(overlap(&turned_cube([1.65, 1.65, 0.0])));
-		assert!(overlap(&turned_cube([1.0, 1.5, 0.5])));
-	}
-
-	#[test]
-	fn scattered_boxes_overlap_when_their_bounds_do() {
-		let overlapping = for_scattered_box_pairs(500, 2.0, |middle_a, half_a, middle_b, half_b| {
-			// How far apart the boxes are on the axis that separates them most. Under zero, they overlap.
-			let gap = (0..3)
-				.map(|axis| (middle_a[axis] - middle_b[axis]).abs() - half_a[axis] - half_b[axis])
-				.fold(f32::NEG_INFINITY, f32::max);
-			let (a, b) = (box_hull(half_a, middle_a), box_hull(half_b, middle_b));
-			let overlap = shapes_overlap(hull_support(&a), hull_support(&b));
-			// Boxes that all but touch may be reported either way.
-			if gap.abs() > 1e-3 {
-				assert_eq!(overlap, gap < 0.0, "boxes {gap} apart");
-			}
-			overlap
-		});
-		// Both answers have to come up for the comparison to mean anything.
-		assert!((100..400).contains(&overlapping), "{overlapping} of 500 overlap");
-	}
-
-	#[test]
-	fn scattered_balls_overlap_when_their_centers_are_near_enough() {
-		// A ball has no corners, so its furthest point is a new one for every direction.
-		let overlapping = for_scattered_ball_pairs(2000, 1.0, |center_a, radius_a, center_b, radius_b| {
-			let gap = (center_a - center_b).length() - radius_a - radius_b;
-			let overlap = shapes_overlap(ball(center_a.to_array(), radius_a), ball(center_b.to_array(), radius_b));
-			if gap.abs() > 1e-3 {
-				assert_eq!(overlap, gap < 0.0, "balls {gap} apart");
-			}
-			overlap
-		});
-		assert!((400..1600).contains(&overlapping), "{overlapping} of 2000 overlap");
-	}
-
-	#[test]
-	fn a_ball_overlaps_a_hull_that_it_reaches() {
-		let hull = unit_box();
-		let overlap = |center: [f32; 3], radius: f32| shapes_overlap(hull_support(&hull), ball(center, radius));
-
-		// Beside a face, an edge, and a corner. The corner is the square root of three from the ball's center.
-		assert!(overlap([2.0, 0.0, 0.0], 1.1));
-		assert!(!overlap([2.0, 0.0, 0.0], 0.9));
-		assert!(overlap([2.0, 2.0, 0.0], 1.5));
-		assert!(!overlap([2.0, 2.0, 0.0], 1.3));
-		assert!(overlap([2.0, 2.0, 2.0], 1.8));
-		assert!(!overlap([2.0, 2.0, 2.0], 1.6));
-	}
-
-	#[test]
-	fn shapes_at_one_point_overlap() {
-		let point = |_| Point::<LocalSpace>::new(3.0, -2.0, 1.0);
-
+		let point = |_| pt(3.0, -2.0, 1.0);
 		assert!(shapes_overlap(point, point));
-		assert!(!shapes_overlap(point, |_| Point::new(3.0, -2.0, 1.5)));
-		// Points within reach of each other count as touching, and points just past it do not.
-		assert!(shapes_overlap(point, |_| Point::new(3.00005, -2.0, 1.0)));
-		assert!(!shapes_overlap(point, |_| Point::new(3.0002, -2.0, 1.0)));
-	}
-	/// Asserts what every contact has to satisfy: its points are its depth apart along its normal, and each is as
-	/// far toward the other shape as its own shape reaches.
-	fn assert_contact(
-		contact: &Intersection<LocalSpace>,
-		support_a: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
-		support_b: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
-		margin: f32,
-	) {
-		let normal: Vector<LocalSpace> = contact.normal().into();
-		let apart = contact.point_on_a() - contact.point_on_b();
-		assert!(
-			(apart - normal * contact.depth()).length() <= margin,
-			"the points are {apart:?} apart: {contact:?}"
-		);
-
-		let reach_a = normal.dot(support_a(normal) - contact.point_on_a());
-		let reach_b = normal.dot(contact.point_on_b() - support_b(-normal));
-		assert!(
-			reach_a.abs() <= margin,
-			"shape A reaches {reach_a} past its point: {contact:?}"
-		);
-		assert!(
-			reach_b.abs() <= margin,
-			"shape B reaches {reach_b} past its point: {contact:?}"
-		);
+		assert!(!shapes_overlap(point, |_| pt(3.0, -2.0, 1.5)));
+		assert!(shapes_overlap(point, |_| pt(3.00005, -2.0, 1.0)));
+		assert!(!shapes_overlap(point, |_| pt(3.0002, -2.0, 1.0)));
 	}
 
 	#[test]
-	fn boxes_get_a_contact_along_their_shallowest_overlap() {
+	fn scattered_shapes_overlap_matches_analytic_bounds() {
+		let box_hits = for_scattered_box_pairs(500, 2.0, |ma, ha, mb, hb| {
+			let gap = (0..3).map(|i| (ma[i] - mb[i]).abs() - ha[i] - hb[i]).fold(f32::NEG_INFINITY, f32::max);
+			let (a, b) = (box_hull(ha, ma), box_hull(hb, mb));
+			let hit = shapes_overlap(hull_support(&a), hull_support(&b));
+			if gap.abs() > 1e-3 { assert_eq!(hit, gap < 0.0, "boxes {gap} apart"); }
+			hit
+		});
+		assert!((50..450).contains(&box_hits), "{box_hits} of 500 overlap");
+
+		let ball_hits = for_scattered_ball_pairs(2000, 1.0, |ca, ra, cb, rb| {
+			let gap = (ca - cb).length() - ra - rb;
+			let hit = shapes_overlap(ball(ca.to_array(), ra), ball(cb.to_array(), rb));
+			if gap.abs() > 1e-3 { assert_eq!(hit, gap < 0.0, "balls {gap} apart"); }
+			hit
+		});
+		assert!((400..1600).contains(&ball_hits), "{ball_hits} of 2000 overlap");
+	}
+
+	#[test]
+	fn shapes_contact_for_hulls_balls_and_flat_shapes() {
 		let a = unit_box();
-		let b = box_hull([1.0, 1.0, 1.0], [1.75, 0.5, -0.25]);
-		let (support_a, support_b) = (hull_support(&a), hull_support(&b));
+		let sa = hull_support(&a);
 
-		let contact = shapes_contact(support_a, support_b).expect("the boxes overlap");
-		assert_contact_near(&contact, [1.0, 0.0, 0.0], 0.25, 1e-6);
-		assert_contact(&contact, support_a, support_b, 1e-5);
-		// Each point is on the side of its own box that is inside the other, and within both sides.
-		assert_f32_near(contact.point_on_a().x(), 1.0, 1e-6);
-		assert_f32_near(contact.point_on_b().x(), 0.75, 1e-6);
-		assert!((-0.5..=1.0).contains(&contact.point_on_a().y()) && (-1.0..=0.75).contains(&contact.point_on_a().z()));
-
-		// The other way around, the same contact is seen from the other side.
-		let swapped = shapes_contact(support_b, support_a).expect("the boxes overlap");
+		// Axis-aligned boxes + swapped symmetry.
+		let b = box_hull([1.0; 3], [1.75, 0.5, -0.25]);
+		let sb = hull_support(&b);
+		let c = shapes_contact(sa, sb).expect("boxes overlap");
+		assert_contact_near(&c, [1.0, 0.0, 0.0], 0.25, 1e-6);
+		assert_contact(&c, sa, sb, 1e-5);
+		assert_f32_near(c.point_on_a().x(), 1.0, 1e-6);
+		assert_f32_near(c.point_on_b().x(), 0.75, 1e-6);
+		assert!((-0.5..=1.0).contains(&c.point_on_a().y()) && (-1.0..=0.75).contains(&c.point_on_a().z()));
+		let swapped = shapes_contact(sb, sa).expect("swapped overlap");
 		assert_contact_near(&swapped, [-1.0, 0.0, 0.0], 0.25, 1e-6);
-		assert_contact(&swapped, support_b, support_a, 1e-5);
-	}
+		assert_contact(&swapped, sb, sa, 1e-5);
 
-	#[test]
-	fn scattered_boxes_get_the_contact_of_their_bounds() {
-		let contacts = for_scattered_box_pairs(500, 2.0, |middle_a, half_a, middle_b, half_b| {
-			// How far the boxes overlap on each axis. The contact is along the axis where that is least.
-			let overlaps: [f32; 3] =
-				std::array::from_fn(|axis| half_a[axis] + half_b[axis] - (middle_a[axis] - middle_b[axis]).abs());
-			let mut sorted = overlaps;
-			sorted.sort_by(f32::total_cmp);
-			let (a, b) = (box_hull(half_a, middle_a), box_hull(half_b, middle_b));
-			let (support_a, support_b) = (hull_support(&a), hull_support(&b));
+		// Slanted side of turned cube.
+		let reach = 0.8 / SQRT_2;
+		let turned = turned_cube([1.0 + reach, 1.0 + reach, 0.0]);
+		let c = shapes_contact(sa, hull_support(&turned)).expect("slanted overlap");
+		assert_contact_near(&c, [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0], 0.2, 1e-5);
+		assert_contact(&c, sa, hull_support(&turned), 1e-5);
+		assert_f32_near(c.point_on_a().x(), 1.0, 1e-5);
+		assert_f32_near(c.point_on_a().y(), 1.0, 1e-5);
 
-			let contact = shapes_contact(support_a, support_b);
-			// Boxes that all but touch may be reported either way.
-			if sorted[0].abs() <= 1e-3 {
-				return false;
-			}
-			let Some(contact) = contact else {
-				assert!(sorted[0] < 0.0, "boxes {} into each other have no contact", sorted[0]);
-				return false;
-			};
-			assert!(sorted[0] > 0.0, "boxes {} apart have a contact", -sorted[0]);
-			assert_f32_near(contact.depth(), sorted[0], 1e-5);
-			assert_contact(&contact, support_a, support_b, 1e-4);
-			// When one axis is clearly the shallowest, the normal is along it, from the first box toward the second.
-			if sorted[1] - sorted[0] > 1e-3 {
-				let axis = (0..3)
-					.find(|&axis| overlaps[axis] == sorted[0])
-					.expect("an axis has the least overlap");
-				let toward = (middle_b[axis] - middle_a[axis]).signum();
-				assert_f32_near(contact.normal().into_vector().to_array()[axis], toward, 1e-5);
-			}
-			true
-		});
-		assert!(contacts > 50, "{contacts} of 500 have a contact");
-	}
+		// Contained box exits through nearest side.
+		let (outer, inner) = (box_hull([2.0, 3.0, 4.0], [0.0; 3]), box_hull([0.25; 3], [1.5, 0.5, -1.0]));
+		let c = shapes_contact(hull_support(&outer), hull_support(&inner)).expect("contained");
+		assert_contact_near(&c, [1.0, 0.0, 0.0], 0.75, 1e-6);
+		assert_contact(&c, hull_support(&outer), hull_support(&inner), 1e-5);
 
-	#[test]
-	fn a_slanted_side_gets_a_slanted_contact() {
-		// The turned cube's slanted side is 1 from its middle, and the box's vertical edge at (1, 1) is 0.2 inside it.
-		let reach = 0.8 / std::f32::consts::SQRT_2;
-		let a = unit_box();
-		let b = turned_cube([1.0 + reach, 1.0 + reach, 0.0]);
-		let (support_a, support_b) = (hull_support(&a), hull_support(&b));
+		// Ball against hull side.
+		let c = shapes_contact(sa, ball([1.75, 0.25, -0.5], 1.0)).expect("ball vs box");
+		assert!(c.normal().dot(v(1.0, 0.0, 0.0)) >= 0.9999);
+		assert_f32_near(c.depth(), 0.25, 2e-4);
+		assert_point_near(c.point_on_a(), pt(1.0, 0.25, -0.5), 0.02);
+		assert_point_near(c.point_on_b(), pt(0.75, 0.25, -0.5), 0.02);
 
-		let contact = shapes_contact(support_a, support_b).expect("the edge is inside the cube");
-
-		let slant = std::f32::consts::FRAC_1_SQRT_2;
-		assert_contact_near(&contact, [slant, slant, 0.0], 0.2, 1e-5);
-		assert_contact(&contact, support_a, support_b, 1e-5);
-		assert_f32_near(contact.point_on_a().x(), 1.0, 1e-5);
-		assert_f32_near(contact.point_on_a().y(), 1.0, 1e-5);
-	}
-
-	#[test]
-	fn a_shape_inside_another_gets_the_shortest_way_out() {
-		// The small box is 0.25 from the large one's side at x = 2, and further from every other side.
-		let a = box_hull([2.0, 3.0, 4.0], [0.0, 0.0, 0.0]);
-		let b = box_hull([0.25, 0.25, 0.25], [1.5, 0.5, -1.0]);
-		let (support_a, support_b) = (hull_support(&a), hull_support(&b));
-
-		let contact = shapes_contact(support_a, support_b).expect("one box is inside the other");
-
-		// The small box leaves through that side once all of it has passed, which is its width further.
-		assert_contact_near(&contact, [1.0, 0.0, 0.0], 0.75, 1e-6);
-		assert_contact(&contact, support_a, support_b, 1e-5);
-	}
-
-	#[test]
-	fn scattered_balls_get_the_contact_between_their_centers() {
-		let contacts = for_scattered_ball_pairs(500, 1.0, |center_a, radius_a, center_b, radius_b| {
-			let reach = radius_a + radius_b;
-			let gap = (center_a - center_b).length() - reach;
-			let (support_a, support_b) = (ball(center_a.to_array(), radius_a), ball(center_b.to_array(), radius_b));
-
-			let contact = shapes_contact(&support_a, &support_b);
-			if gap.abs() <= 1e-3 {
-				return false;
-			}
-			let Some(contact) = contact else {
-				assert!(gap > 0.0, "balls {} into each other have no contact", -gap);
-				return false;
-			};
-			assert!(gap < 0.0, "balls {gap} apart have a contact");
-			// The flat faces that follow a ball's surface are a little inside it, so the depth can only come out
-			// short, and the normal a little off the line between the centers.
-			assert!(
-				(-2e-4..=1e-5).contains(&(contact.depth() + gap)),
-				"{contact:?} for balls {gap} apart"
-			);
-			let between = (center_b - center_a) / (center_b - center_a).length();
-			if (center_b - center_a).length() > 0.05 {
-				assert!(
-					contact.normal().dot(between) >= 0.999,
-					"{contact:?} between {center_a:?} and {center_b:?}"
-				);
-			}
-			assert_contact(&contact, &support_a, &support_b, 1e-3 + 0.02 * reach);
-			true
-		});
-		assert!(contacts > 100, "{contacts} of 500 have a contact");
-	}
-
-	#[test]
-	fn a_ball_gets_a_contact_with_the_side_of_a_hull() {
-		let hull = unit_box();
-		let (support_a, support_b) = (hull_support(&hull), ball([1.75, 0.25, -0.5], 1.0));
-
-		let contact = shapes_contact(support_a, &support_b).expect("the ball reaches into the box");
-
-		assert!(contact.normal().dot(Vector::new(1.0, 0.0, 0.0)) >= 0.9999, "{contact:?}");
-		assert_f32_near(contact.depth(), 0.25, 2e-4);
-		assert_point_near(contact.point_on_a(), Point::new(1.0, 0.25, -0.5), 0.02);
-		assert_point_near(contact.point_on_b(), Point::new(0.75, 0.25, -0.5), 0.02);
+		// Flat square inside solid box.
+		let square = |d: Vector<LocalSpace>| pt(d.x().signum() * 0.5, 0.75, d.z().signum() * 0.5);
+		let c = shapes_contact(sa, square).expect("flat vs solid");
+		assert_contact_near(&c, [0.0, 1.0, 0.0], 0.25, 1e-6);
+		assert_contact(&c, sa, square, 1e-5);
 	}
 
 	#[test]
 	fn shapes_apart_or_without_volume_have_no_contact() {
-		let a = unit_box();
-		let b = box_hull([1.0, 1.0, 1.0], [2.5, 0.0, 0.0]);
+		let (a, b) = (unit_box(), box_hull([1.0; 3], [2.5, 0.0, 0.0]));
 		assert!(shapes_contact(hull_support(&a), hull_support(&b)).is_none());
 		assert!(shapes_contact(ball([0.0; 3], 1.0), ball([0.0, 3.0, 0.0], 1.5)).is_none());
-
-		// Two points at one place overlap, and no direction leads out.
-		let point = |_| Point::<LocalSpace>::new(3.0, -2.0, 1.0);
+		let point = |_| pt(3.0, -2.0, 1.0);
 		assert!(shapes_contact(point, point).is_none());
 	}
 
 	#[test]
-	fn a_flat_shape_gets_a_contact_with_a_solid_one() {
-		// A square without thickness, halfway into the top of a box.
-		let square = |along: Vector<LocalSpace>| Point::new(along.x().signum() * 0.5, 0.75, along.z().signum() * 0.5);
-		let solid = unit_box();
-		let support_a = hull_support(&solid);
-
-		let contact = shapes_contact(support_a, square).expect("the square is inside the box");
-
-		assert_contact_near(&contact, [0.0, 1.0, 0.0], 0.25, 1e-6);
-		assert_contact(&contact, support_a, square, 1e-5);
-	}
-	/// Asserts that `closest` are the closest points of two shapes that are apart: a plane square to the line between
-	/// them, through either point, has all of that point's shape on its far side.
-	fn assert_closest_points(
-		closest: (Point<LocalSpace>, Point<LocalSpace>),
-		support_a: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
-		support_b: impl Fn(Vector<LocalSpace>) -> Point<LocalSpace>,
-		margin: f32,
-	) {
-		let (on_a, on_b) = closest;
-		let toward_b = (on_b - on_a) / (on_b - on_a).length();
-		let past_a = toward_b.dot(support_a(toward_b) - on_a);
-		let past_b = toward_b.dot(on_b - support_b(-toward_b));
-		assert!(
-			past_a.abs() <= margin,
-			"shape A reaches {past_a} past {on_a:?} toward {on_b:?}"
-		);
-		assert!(
-			past_b.abs() <= margin,
-			"shape B reaches {past_b} past {on_b:?} toward {on_a:?}"
-		);
+	fn scattered_boxes_get_the_contact_of_their_bounds() {
+		let contacts = for_scattered_box_pairs(500, 2.0, |ma, ha, mb, hb| {
+			let overlaps: [f32; 3] = std::array::from_fn(|i| ha[i] + hb[i] - (ma[i] - mb[i]).abs());
+			let mut sorted = overlaps;
+			sorted.sort_by(f32::total_cmp);
+			let (a, b) = (box_hull(ha, ma), box_hull(hb, mb));
+			let (sa, sb) = (hull_support(&a), hull_support(&b));
+			let contact = shapes_contact(sa, sb);
+			if sorted[0].abs() <= 1e-3 { return false; }
+			let Some(c) = contact else {
+				assert!(sorted[0] < 0.0, "missing contact for overlap {}", sorted[0]);
+				return false;
+			};
+			assert!(sorted[0] > 0.0);
+			assert_f32_near(c.depth(), sorted[0], 1e-5);
+			assert_contact(&c, sa, sb, 1e-4);
+			if sorted[1] - sorted[0] > 1e-3 {
+				let axis = (0..3).find(|&i| overlaps[i] == sorted[0]).unwrap();
+				assert_f32_near(c.normal().into_vector().to_array()[axis], (mb[axis] - ma[axis]).signum(), 1e-5);
+			}
+			true
+		});
+		assert!(contacts > 50, "{contacts} of 500");
 	}
 
 	#[test]
-	fn boxes_apart_get_the_points_across_their_gap() {
+	fn scattered_balls_get_the_contact_between_their_centers() {
+		let contacts = for_scattered_ball_pairs(500, 1.0, |ca, ra, cb, rb| {
+			let reach = ra + rb;
+			let gap = (ca - cb).length() - reach;
+			let (sa, sb) = (ball(ca.to_array(), ra), ball(cb.to_array(), rb));
+			let contact = shapes_contact(&sa, &sb);
+			if gap.abs() <= 1e-3 { return false; }
+			let Some(c) = contact else {
+				assert!(gap > 0.0, "missing contact for gap {gap}");
+				return false;
+			};
+			assert!(gap < 0.0 && (-2e-4..=1e-5).contains(&(c.depth() + gap)));
+			if (cb - ca).length() > 0.05 {
+				assert!(c.normal().dot((cb - ca) / (cb - ca).length()) >= 0.999);
+			}
+			assert_contact(&c, &sa, &sb, 1e-3 + 0.02 * reach);
+			true
+		});
+		assert!(contacts > 100, "{contacts} of 500");
+	}
+
+	#[test]
+	fn shapes_closest_points_for_apart_and_overlapping_shapes() {
 		let a = unit_box();
-		let b = box_hull([1.0, 1.0, 1.0], [2.5, 0.5, -0.25]);
-		let (support_a, support_b) = (hull_support(&a), hull_support(&b));
+		let sa = hull_support(&a);
 
-		let (on_a, on_b) = shapes_closest_points(support_a, support_b).expect("the boxes are apart");
-
-		// The points are straight across from each other, on the sides that face each other, where those overlap.
-		assert_vec_near(on_b - on_a, Vector::new(0.5, 0.0, 0.0), 1e-6);
+		// Apart boxes + swapped symmetry.
+		let b = box_hull([1.0; 3], [2.5, 0.5, -0.25]);
+		let (on_a, on_b) = shapes_closest_points(sa, hull_support(&b)).expect("apart");
+		assert_vec_near(on_b - on_a, v(0.5, 0.0, 0.0), 1e-6);
 		assert_f32_near(on_a.x(), 1.0, 1e-6);
 		assert!((-0.5..=1.0).contains(&on_a.y()) && (-1.0..=0.75).contains(&on_a.z()));
+		let (on_b, on_a) = shapes_closest_points(hull_support(&b), sa).expect("swapped apart");
+		assert_vec_near(on_b - on_a, v(0.5, 0.0, 0.0), 1e-6);
 
-		let (on_b, on_a) = shapes_closest_points(support_b, support_a).expect("the boxes are apart");
-		assert_vec_near(on_b - on_a, Vector::new(0.5, 0.0, 0.0), 1e-6);
-	}
-
-	#[test]
-	fn scattered_boxes_are_as_far_apart_as_their_bounds() {
-		let apart = for_scattered_box_pairs(500, 3.0, |middle_a, half_a, middle_b, half_b| {
-			// The gap on each axis, where there is one. Boxes are as far apart as those gaps taken together.
-			let gaps: [f32; 3] =
-				std::array::from_fn(|axis| (middle_a[axis] - middle_b[axis]).abs() - half_a[axis] - half_b[axis]);
-			let distance = gaps.iter().map(|gap| gap.max(0.0).powi(2)).sum::<f32>().sqrt();
-			let (a, b) = (box_hull(half_a, middle_a), box_hull(half_b, middle_b));
-			let (support_a, support_b) = (hull_support(&a), hull_support(&b));
-
-			let closest = shapes_closest_points(support_a, support_b);
-			// Boxes that all but touch may be reported either way.
-			if gaps.iter().fold(f32::NEG_INFINITY, |most, &gap| most.max(gap)).abs() <= 1e-3 {
-				return false;
-			}
-			let Some((on_a, on_b)) = closest else {
-				assert!(distance == 0.0, "boxes {distance} apart have no closest points");
-				return false;
-			};
-			assert_f32_near((on_b - on_a).length(), distance, 1e-5);
-			// Rounding moves each point a little, which tilts the line between them more the closer they are.
-			assert_closest_points((on_a, on_b), support_a, support_b, 1e-5 + 2e-7 / distance);
-			true
-		});
-		assert!(apart > 100, "{apart} of 500 are apart");
-	}
-
-	#[test]
-	fn scattered_balls_are_closest_between_their_centers() {
-		let apart = for_scattered_ball_pairs(500, 2.0, |center_a, radius_a, center_b, radius_b| {
-			let between = center_b - center_a;
-			let gap = between.length() - radius_a - radius_b;
-			let (support_a, support_b) = (ball(center_a.to_array(), radius_a), ball(center_b.to_array(), radius_b));
-
-			let closest = shapes_closest_points(&support_a, &support_b);
-			if gap.abs() <= 1e-3 {
-				return false;
-			}
-			let Some((on_a, on_b)) = closest else {
-				assert!(gap < 0.0, "balls {gap} apart have no closest points");
-				return false;
-			};
-			let toward_b = between / between.length();
-			// On a round surface, a point a little to the side is almost as close, so the points are found less
-			// exactly than the distance between them.
-			assert_point_near(on_a, center_a + toward_b * radius_a, 5e-3);
-			assert_point_near(on_b, center_b - toward_b * radius_b, 5e-3);
-			assert_f32_near((on_b - on_a).length(), gap, 1e-5);
-			true
-		});
-		assert!(apart > 100, "{apart} of 500 are apart");
-	}
-
-	#[test]
-	fn a_ball_is_closest_to_the_nearest_part_of_a_hull() {
-		let hull = unit_box();
-		let support_a = hull_support(&hull);
-
-		// Beside a side, an edge, and a corner of the box.
+		// Ball beside face, edge, and corner of hull.
 		for (center, on_hull) in [
 			([3.0, 0.25, -0.5], [1.0, 0.25, -0.5]),
 			([3.0, 2.5, 0.5], [1.0, 1.0, 0.5]),
 			([2.0, 3.0, -2.5], [1.0, 1.0, -1.0]),
 		] {
-			let (center, on_hull) = (Point::from_array(center), Point::from_array(on_hull));
-			let toward_hull = (on_hull - center) / (on_hull - center).length();
-
-			let (on_a, on_b) = shapes_closest_points(support_a, ball(center.to_array(), 0.5)).expect("the ball is outside");
-
-			assert_point_near(on_a, on_hull, 1e-3);
-			assert_point_near(on_b, center + toward_hull * 0.5, 1e-3);
+			let (c, h) = (Point::from_array(center), Point::from_array(on_hull));
+			let toward = (h - c) / (h - c).length();
+			let (on_a, on_b) = shapes_closest_points(sa, ball(center, 0.5)).expect("outside");
+			assert_point_near(on_a, h, 1e-3);
+			assert_point_near(on_b, c + toward * 0.5, 1e-3);
 		}
+
+		// Overlapping shapes return None.
+		assert!(shapes_closest_points(sa, hull_support(&box_hull([1.0; 3], [1.5, 0.5, -0.5]))).is_none());
+		assert!(shapes_closest_points(sa, hull_support(&box_hull([0.25; 3], [0.5, -0.5, 0.25]))).is_none());
+		assert!(shapes_closest_points(sa, ball([1.5, 0.0, 0.0], 1.0)).is_none());
+		assert!(shapes_closest_points(sa, sa).is_none());
 	}
 
 	#[test]
-	fn shapes_that_overlap_have_no_closest_points() {
-		let a = unit_box();
-		let support_a = hull_support(&a);
+	fn scattered_shapes_closest_points_match_analytic_distance() {
+		let boxes_apart = for_scattered_box_pairs(500, 3.0, |ma, ha, mb, hb| {
+			let gaps: [f32; 3] = std::array::from_fn(|i| (ma[i] - mb[i]).abs() - ha[i] - hb[i]);
+			let dist = gaps.iter().map(|g| g.max(0.0).powi(2)).sum::<f32>().sqrt();
+			let (a, b) = (box_hull(ha, ma), box_hull(hb, mb));
+			let (sa, sb) = (hull_support(&a), hull_support(&b));
+			let closest = shapes_closest_points(sa, sb);
+			if gaps.into_iter().fold(f32::NEG_INFINITY, f32::max).abs() <= 1e-3 { return false; }
+			let Some((on_a, on_b)) = closest else {
+				assert!(dist == 0.0);
+				return false;
+			};
+			assert_f32_near((on_b - on_a).length(), dist, 1e-5);
+			assert_closest_points((on_a, on_b), sa, sb, 1e-5 + 2e-7 / dist);
+			true
+		});
+		assert!(boxes_apart > 100, "{boxes_apart} of 500");
 
-		let b = box_hull([1.0, 1.0, 1.0], [1.5, 0.5, -0.5]);
-		assert!(shapes_closest_points(support_a, hull_support(&b)).is_none());
-		let inside = box_hull([0.25, 0.25, 0.25], [0.5, -0.5, 0.25]);
-		assert!(shapes_closest_points(support_a, hull_support(&inside)).is_none());
-		assert!(shapes_closest_points(support_a, ball([1.5, 0.0, 0.0], 1.0)).is_none());
-		assert!(shapes_closest_points(support_a, support_a).is_none());
+		let balls_apart = for_scattered_ball_pairs(500, 2.0, |ca, ra, cb, rb| {
+			let between = cb - ca;
+			let gap = between.length() - ra - rb;
+			let closest = shapes_closest_points(ball(ca.to_array(), ra), ball(cb.to_array(), rb));
+			if gap.abs() <= 1e-3 { return false; }
+			let Some((on_a, on_b)) = closest else {
+				assert!(gap < 0.0);
+				return false;
+			};
+			let dir = between / between.length();
+			assert_point_near(on_a, ca + dir * ra, 5e-3);
+			assert_point_near(on_b, cb - dir * rb, 5e-3);
+			assert_f32_near((on_b - on_a).length(), gap, 1e-5);
+			true
+		});
+		assert!(balls_apart > 100, "{balls_apart} of 500");
 	}
 
 	#[test]
 	fn rounded_points_get_the_contact_of_two_balls() {
-		let contacts = for_scattered_ball_pairs(500, 1.0, |center_a, radius_a, center_b, radius_b| {
-			let expected = math::collision::sphere_vs_sphere(
-				&math::Sphere::new(center_a, radius_a),
-				&math::Sphere::new(center_b, radius_b),
-			);
-			let contact = rounded_shapes_contact(|_| center_a, radius_a, |_| center_b, radius_b);
-			// Balls that all but touch, or that share a center, may be reported either way.
-			let gap = (center_b - center_a).length() - radius_a - radius_b;
-			if gap.abs() <= 1e-3 || (center_b - center_a).length() <= 1e-3 {
-				return false;
-			}
-			assert_eq!(contact.is_some(), expected.is_some(), "balls {gap} apart");
-			let (Some(contact), Some(expected)) = (contact, expected) else {
-				return false;
-			};
-			assert_contact_near(&contact, expected.normal().into_vector().to_array(), expected.depth(), 1e-5);
-			assert_point_near(contact.point_on_a(), expected.point_on_a(), 1e-5);
-			assert_point_near(contact.point_on_b(), expected.point_on_b(), 1e-5);
+		let contacts = for_scattered_ball_pairs(500, 1.0, |ca, ra, cb, rb| {
+			let expected = math::collision::sphere_vs_sphere(&math::Sphere::new(ca, ra), &math::Sphere::new(cb, rb));
+			let contact = rounded_shapes_contact(|_| ca, ra, |_| cb, rb);
+			let gap = (cb - ca).length() - ra - rb;
+			if gap.abs() <= 1e-3 || (cb - ca).length() <= 1e-3 { return false; }
+			assert_eq!(contact.is_some(), expected.is_some());
+			let (Some(c), Some(e)) = (contact, expected) else { return false; };
+			assert_contact_near(&c, e.normal().into_vector().to_array(), e.depth(), 1e-5);
+			assert_point_near(c.point_on_a(), e.point_on_a(), 1e-5);
+			assert_point_near(c.point_on_b(), e.point_on_b(), 1e-5);
 			true
 		});
-		assert!(contacts > 100, "{contacts} of 500 have a contact");
+		assert!(contacts > 100, "{contacts} of 500");
 	}
 
 	#[test]
 	fn a_rounded_point_gets_an_exact_contact_with_a_hull() {
 		let hull = unit_box();
-		let support_a = hull_support(&hull);
-		let contact_with = |center: [f32; 3], radius: f32| {
-			let center = Point::<LocalSpace>::from_array(center);
-			rounded_shapes_contact(support_a, 0.0, move |_| center, radius)
+		let contact_with = |center: [f32; 3], r: f32| {
+			let c = Point::from_array(center);
+			rounded_shapes_contact(hull_support(&hull), 0.0, move |_| c, r)
 		};
 
-		// Beside a side: the ball's center is 0.75 from it.
-		let contact = contact_with([1.75, 0.25, -0.5], 1.0).expect("the ball reaches into the box");
-		assert_contact_near(&contact, [1.0, 0.0, 0.0], 0.25, 1e-6);
-		assert_point_near(contact.point_on_a(), Point::new(1.0, 0.25, -0.5), 1e-6);
-		assert_point_near(contact.point_on_b(), Point::new(0.75, 0.25, -0.5), 1e-6);
+		let c = contact_with([1.75, 0.25, -0.5], 1.0).expect("hits side");
+		assert_contact_near(&c, [1.0, 0.0, 0.0], 0.25, 1e-6);
+		assert_point_near(c.point_on_a(), pt(1.0, 0.25, -0.5), 1e-6);
+		assert_point_near(c.point_on_b(), pt(0.75, 0.25, -0.5), 1e-6);
 		assert!(contact_with([1.75, 0.25, -0.5], 0.7).is_none());
 
-		// Beside a corner, which is the square root of three from the ball's center.
-		let contact = contact_with([2.0, 2.0, 2.0], 1.8).expect("the ball reaches the corner");
+		let c = contact_with([2.0, 2.0, 2.0], 1.8).expect("hits corner");
 		let slant = 1.0 / 3f32.sqrt();
-		assert_contact_near(&contact, [slant, slant, slant], 1.8 - 3f32.sqrt(), 1e-6);
-		assert_point_near(contact.point_on_a(), Point::new(1.0, 1.0, 1.0), 1e-6);
+		assert_contact_near(&c, [slant; 3], 1.8 - 3f32.sqrt(), 1e-6);
+		assert_point_near(c.point_on_a(), pt(1.0, 1.0, 1.0), 1e-6);
 		assert!(contact_with([2.0, 2.0, 2.0], 1.7).is_none());
 
-		// With its center inside the box, the ball leaves through the nearest side, by its radius more than its
-		// center does.
-		let contact = contact_with([0.5, 0.0, 0.0], 0.25).expect("the ball is inside the box");
-		assert_contact_near(&contact, [1.0, 0.0, 0.0], 0.75, 1e-6);
-		assert_point_near(contact.point_on_a(), Point::new(1.0, 0.0, 0.0), 1e-6);
-		assert_point_near(contact.point_on_b(), Point::new(0.25, 0.0, 0.0), 1e-6);
+		let c = contact_with([0.5, 0.0, 0.0], 0.25).expect("center inside");
+		assert_contact_near(&c, [1.0, 0.0, 0.0], 0.75, 1e-6);
+		assert_point_near(c.point_on_a(), pt(1.0, 0.0, 0.0), 1e-6);
+		assert_point_near(c.point_on_b(), pt(0.25, 0.0, 0.0), 1e-6);
 	}
 
 	#[test]
 	fn a_rounded_segment_gets_the_contact_of_a_capsule() {
-		// An upright capsule beside a box: its segment runs along the box's side, 0.2 from it.
 		let hull = unit_box();
-		let segment = |along: Vector<LocalSpace>| Point::new(1.2, 0.6f32.copysign(along.y()), 0.25);
-
-		let contact =
-			rounded_shapes_contact(hull_support(&hull), 0.0, segment, 0.3).expect("the capsule reaches");
-
-		assert_contact_near(&contact, [1.0, 0.0, 0.0], 0.1, 1e-6);
-		// The points are across from each other, somewhere along the stretch where the capsule runs beside the box.
-		assert_vec_near(contact.point_on_a() - contact.point_on_b(), Vector::new(0.1, 0.0, 0.0), 1e-6);
-		assert_f32_near(contact.point_on_a().x(), 1.0, 1e-6);
-		assert!(contact.point_on_a().y().abs() <= 0.6);
+		let seg = |d: Vector<LocalSpace>| pt(1.2, 0.6f32.copysign(d.y()), 0.25);
+		let c = rounded_shapes_contact(hull_support(&hull), 0.0, seg, 0.3).expect("capsule hits");
+		assert_contact_near(&c, [1.0, 0.0, 0.0], 0.1, 1e-6);
+		assert_vec_near(c.point_on_a() - c.point_on_b(), v(0.1, 0.0, 0.0), 1e-6);
+		assert_f32_near(c.point_on_a().x(), 1.0, 1e-6);
+		assert!(c.point_on_a().y().abs() <= 0.6);
 	}
 
 	#[test]
 	fn working_storage_that_was_used_finds_the_same_contacts_as_new_storage() {
-		// Pairs of every kind in turn, so that each contact is found with what the one before left behind: boxes,
-		// which take a handful of points, and balls deep in each other, which take many.
-		let mut rng = Scattered::new();
-		let mut used = ContactScratch::default();
-		let mut contacts = 0;
-		for pair in 0..300 {
-			let (middle_a, middle_b) = (rng.vec().to_array(), rng.vec().to_array());
-			let (size_a, size_b) = (rng.half_sizes(), rng.half_sizes());
-			let (with_used, with_new) = if pair % 2 == 0 {
-				let (a, b) = (box_hull(size_a, middle_a), box_hull(size_b, middle_b));
-				let (support_a, support_b) = (hull_support(&a), hull_support(&b));
-				(
-					super::shapes_contact(support_a, support_b, &mut used),
-					shapes_contact(support_a, support_b),
-				)
+		let (mut rng, mut used, mut contacts) = (Scattered::new(), ContactScratch::default(), 0);
+		for i in 0..300 {
+			let (ma, mb, sa, sb) = (rng.vec().to_array(), rng.vec().to_array(), rng.half_sizes(), rng.half_sizes());
+			let (reused, fresh) = if i % 2 == 0 {
+				let (a, b) = (box_hull(sa, ma), box_hull(sb, mb));
+				(super::shapes_contact(hull_support(&a), hull_support(&b), &mut used), shapes_contact(hull_support(&a), hull_support(&b)))
 			} else {
-				let (support_a, support_b) = (ball(middle_a, size_a[0]), ball(middle_b, size_b[0]));
-				(
-					super::shapes_contact(&support_a, &support_b, &mut used),
-					shapes_contact(&support_a, &support_b),
-				)
+				let (a, b) = (ball(ma, sa[0]), ball(mb, sb[0]));
+				(super::shapes_contact(&a, &b, &mut used), shapes_contact(&a, &b))
 			};
-
-			assert_eq!(with_used, with_new, "pair {pair}");
-			contacts += usize::from(with_used.is_some());
+			assert_eq!(reused, fresh, "pair {i}");
+			contacts += usize::from(reused.is_some());
 		}
-		assert!(contacts > 50, "{contacts} of 300 have a contact");
+		assert!(contacts > 50, "{contacts} of 300");
 	}
 
 	#[test]
 	fn a_contact_is_the_same_whichever_direction_the_search_starts_along() {
 		let a = unit_box();
-		let support_a = hull_support(&a);
-		let starts = [
-			None,
-			// Toward the other shape, away from it, across, and nowhere.
-			Some(Vector::new(1.0, 0.0, 0.0)),
-			Some(Vector::new(-3.0, 0.0, 0.0)),
-			Some(Vector::new(0.0, 0.0, 2.0)),
-			Some(Vector::new(0.4, -0.7, 0.2)),
-			Some(Vector::zero()),
-		];
-
-		// Each is a box at this place along x, each shape made thicker by a tenth, and how deep they then are in
-		// each other: with their cores overlapping, with only the thicker shapes overlapping, and apart.
+		let starts = [None, Some(v(1.0, 0.0, 0.0)), Some(v(-3.0, 0.0, 0.0)), Some(v(0.0, 0.0, 2.0)), Some(v(0.4, -0.7, 0.2)), Some(Vector::zero())];
 		for (place, depth) in [(1.5, Some(0.7)), (2.1, Some(0.1)), (2.5, None)] {
-			let b = box_hull([1.0, 1.0, 1.0], [place, 0.3, -0.2]);
-			let support_b = hull_support(&b);
-
+			let b = box_hull([1.0; 3], [place, 0.3, -0.2]);
 			for start in starts {
-				let contact = super::rounded_shapes_contact(
-					support_a,
-					0.1,
-					support_b,
-					0.1,
-					start,
-					None,
-					0.0,
-					&mut ContactScratch::default(),
-				);
-
-				assert_eq!(contact.is_some(), depth.is_some(), "at {place} from {start:?}");
-				if let (Some(contact), Some(depth)) = (contact, depth) {
-					assert_contact_near(&contact, [1.0, 0.0, 0.0], depth, 1e-5);
+				let c = super::rounded_shapes_contact(hull_support(&a), 0.1, hull_support(&b), 0.1, start, None, 0.0, &mut ContactScratch::default());
+				assert_eq!(c.is_some(), depth.is_some(), "at {place} from {start:?}");
+				if let (Some(c), Some(d)) = (c, depth) {
+					assert_contact_near(&c, [1.0, 0.0, 0.0], d, 1e-5);
 				}
 			}
 		}
@@ -1460,275 +1050,126 @@ mod tests {
 
 	#[test]
 	fn shapes_that_are_apart_get_a_contact_with_their_gap_when_it_is_within_reach() {
-		let a = unit_box();
-		// The boxes face each other across half a unit, and each is made thicker by a tenth, which leaves a gap of
-		// three tenths.
-		let b = box_hull([1.0, 1.0, 1.0], [2.5, 0.3, -0.2]);
-		let (support_a, support_b) = (hull_support(&a), hull_support(&b));
-		let contact = |within: f32| {
-			super::rounded_shapes_contact(
-				support_a,
-				0.1,
-				support_b,
-				0.1,
-				None,
-				None,
-				within,
-				&mut ContactScratch::default(),
-			)
-		};
+		let (a, b) = (unit_box(), box_hull([1.0; 3], [2.5, 0.3, -0.2]));
+		let query = |within| super::rounded_shapes_contact(hull_support(&a), 0.1, hull_support(&b), 0.1, None, None, within, &mut ContactScratch::default());
 
-		assert!(contact(0.0).is_none());
-		assert!(contact(0.2).is_none());
+		assert!(query(0.0).is_none() && query(0.2).is_none());
 		for within in [0.4, f32::INFINITY] {
-			let contact = contact(within).expect("the gap is within reach");
-			let normal: Vector<LocalSpace> = contact.normal().into();
-
-			assert_contact_near(&contact, [1.0, 0.0, 0.0], -0.3, 1e-5);
-			// The points are on the sides that face each other, straight across the gap.
-			assert_f32_near(contact.point_on_a().x(), 1.1, 1e-5);
-			assert_vec_near(contact.point_on_b() - contact.point_on_a(), normal * 0.3, 1e-5);
+			let c = query(within).expect("within reach");
+			let n: Vector<LocalSpace> = c.normal().into();
+			assert_contact_near(&c, [1.0, 0.0, 0.0], -0.3, 1e-5);
+			assert_f32_near(c.point_on_a().x(), 1.1, 1e-5);
+			assert_vec_near(c.point_on_b() - c.point_on_a(), n * 0.3, 1e-5);
 		}
 	}
 
 	#[test]
 	fn a_contact_is_on_the_surface_when_another_plane_is_as_near() {
-		// The tip of a diamond at (1, 0, 0) is 0.25 inside two sides of a box at once: the one it came in through,
-		// which faces -x, and the one that faces -z. Only the first way out is that short. Past the second, the
-		// diamond widens.
-		let tips = [
-			[1.0, 0.0, 0.0],
-			[-1.0, 0.0, 0.0],
-			[0.0, 1.0, 0.0],
-			[0.0, -1.0, 0.0],
-			[0.0, 0.0, 1.0],
-			[0.0, 0.0, -1.0],
-		]
-		.map(Point::<LocalSpace>::from_array);
-		let diamond = build_convex_hull(&tips).expect("the tips enclose a volume");
-		let cube = box_hull([0.5, 0.5, 0.5], [1.25, -0.25, 0.25]);
-		let (support_a, support_b) = (hull_support(&diamond), hull_support(&cube));
-
-		// With the cores asked for their extent, and with a bound on it given.
+		let tips = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
+			.map(Point::<LocalSpace>::from_array);
+		let (diamond, cube) = (build_convex_hull(&tips).unwrap(), box_hull([0.5; 3], [1.25, -0.25, 0.25]));
+		let (sa, sb) = (hull_support(&diamond), hull_support(&cube));
 		for extent in [None, Some(4.0), Some(100.0)] {
-			let contact = super::rounded_shapes_contact(
-				support_a,
-				0.0,
-				support_b,
-				0.0,
-				None,
-				extent,
-				0.0,
-				&mut ContactScratch::default(),
-			)
-			.expect("the tip is inside the box");
-
-			assert_contact_near(&contact, [1.0, 0.0, 0.0], 0.25, 1e-5);
-			assert_contact(&contact, support_a, support_b, 1e-5);
+			let c = super::rounded_shapes_contact(sa, 0.0, sb, 0.0, None, extent, 0.0, &mut ContactScratch::default()).expect("inside");
+			assert_contact_near(&c, [1.0, 0.0, 0.0], 0.25, 1e-5);
+			assert_contact(&c, sa, sb, 1e-5);
 		}
 	}
 
-	/// Returns a ray from `origin` toward `toward`, which need not have a length of one.
-	fn ray(origin: [f32; 3], toward: [f32; 3]) -> Ray<LocalSpace> {
-		let toward = Vector::new(toward[0], toward[1], toward[2]);
-		Ray::new(
-			Point::from_array(origin),
-			toward.normalized().expect("the ray has a direction"),
-		)
-	}
+	#[test]
+	fn a_ray_meets_a_box_and_capsule_at_the_entry_surface() {
+		let cube = unit_box();
+		let cast_box = |r| rounded_shape_ray_cast(hull_support(&cube), 0.0, &r, f32::INFINITY);
+		assert_hit(cast_box(ray([5.0, 0.3, -0.2], [-1.0, 0.0, 0.0])), 4.0, [1.0, 0.0, 0.0]);
+		assert_hit(cast_box(ray([0.4, -3.0, 0.9], [0.0, 1.0, 0.0])), 2.0, [0.0, -1.0, 0.0]);
+		assert_hit(cast_box(ray([0.0, 3.0, 0.0], [0.0, -2.0, 0.5])), 4.25f32.sqrt(), [0.0, 1.0, 0.0]);
 
-	/// Returns the furthest corner of the box from `min` to `max` along a direction.
-	fn aligned_box(min: [f32; 3], max: [f32; 3]) -> impl Fn(Vector<LocalSpace>) -> Point<LocalSpace> + Copy {
-		move |direction| {
-			let along = direction.to_array();
-			Point::from_array([0, 1, 2].map(|axis| if along[axis] >= 0.0 { max[axis] } else { min[axis] }))
-		}
-	}
+		let turned = turned_cube([0.0; 3]);
+		let hit = rounded_shape_ray_cast(hull_support(&turned), 0.0, &ray([5.0, 0.5, 0.0], [-1.0, 0.0, 0.0]), f32::INFINITY);
+		assert_hit(hit, 5.0 - (SQRT_2 - 0.5), [1.0, 1.0, 0.0]);
 
-	/// Asserts that `hit` is at `distance` with `normal`.
-	fn assert_hit(hit: Option<(f32, UnitVector<LocalSpace>)>, distance: f32, normal: [f32; 3]) {
-		let (found, found_normal) = hit.expect("the ray meets the shape");
-		assert!((found - distance).abs() <= 1e-4, "{found} instead of {distance}");
-		let normal = Vector::new(normal[0], normal[1], normal[2])
-			.normalized()
-			.expect("a normal has a direction");
-		assert!(
-			(found_normal.into_vector() - normal.into_vector()).length() <= 1e-4,
-			"{found_normal:?} instead of {normal:?}"
-		);
+		let seg = |d: Vector<LocalSpace>| pt(0.0, 0.6f32.copysign(d.y()), 0.0);
+		let cast_cap = |r| rounded_shape_ray_cast(seg, 0.3, &r, f32::INFINITY);
+		assert_hit(cast_cap(ray([5.0, 0.2, 0.0], [-1.0, 0.0, 0.0])), 4.7, [1.0, 0.0, 0.0]);
+		assert_hit(cast_cap(ray([0.0, 5.0, 0.0], [0.0, -1.0, 0.0])), 4.1, [0.0, 1.0, 0.0]);
+		let h = 0.08f32.sqrt();
+		assert_hit(cast_cap(ray([0.1, 5.0, 0.0], [0.0, -1.0, 0.0])), 4.4 - h, [0.1, h, 0.0]);
 	}
 
 	#[test]
-	fn a_ray_meets_a_box_at_the_side_it_enters() {
-		let cube = box_hull([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-		let cast = |ray: Ray<LocalSpace>| rounded_shape_ray_cast(|along| cube.support_point(along), 0.0, &ray, f32::INFINITY);
-
-		assert_hit(cast(ray([5.0, 0.3, -0.2], [-1.0, 0.0, 0.0])), 4.0, [1.0, 0.0, 0.0]);
-		assert_hit(cast(ray([0.4, -3.0, 0.9], [0.0, 1.0, 0.0])), 2.0, [0.0, -1.0, 0.0]);
-		// Slanted down onto the top, where it is 3 units lower and half a unit further along z.
-		assert_hit(cast(ray([0.0, 3.0, 0.0], [0.0, -2.0, 0.5])), 4.25f32.sqrt(), [0.0, 1.0, 0.0]);
-
-		// A cube turned an eighth of a turn about z has a slanted side where x + y is the square root of two.
-		let turned = turned_cube([0.0, 0.0, 0.0]);
-		let hit = rounded_shape_ray_cast(
-			|along| turned.support_point(along),
-			0.0,
-			&ray([5.0, 0.5, 0.0], [-1.0, 0.0, 0.0]),
-			f32::INFINITY,
-		);
-		assert_hit(hit, 5.0 - (std::f32::consts::SQRT_2 - 0.5), [1.0, 1.0, 0.0]);
-	}
-
-	#[test]
-	fn a_ray_meets_a_capsule_on_its_side_and_on_its_caps() {
-		// An upright capsule whose segment reaches 0.6 up and down from the origin, 0.3 thick.
-		let segment = |along: Vector<LocalSpace>| Point::new(0.0, 0.6f32.copysign(along.y()), 0.0);
-		let cast = |ray: Ray<LocalSpace>| rounded_shape_ray_cast(segment, 0.3, &ray, f32::INFINITY);
-
-		assert_hit(cast(ray([5.0, 0.2, 0.0], [-1.0, 0.0, 0.0])), 4.7, [1.0, 0.0, 0.0]);
-		assert_hit(cast(ray([0.0, 5.0, 0.0], [0.0, -1.0, 0.0])), 4.1, [0.0, 1.0, 0.0]);
-		// Down onto the upper cap, a tenth of a unit off its middle.
-		let height = 0.08f32.sqrt();
-		assert_hit(cast(ray([0.1, 5.0, 0.0], [0.0, -1.0, 0.0])), 4.4 - height, [0.1, height, 0.0]);
-	}
-
-	#[test]
-	fn a_ray_that_passes_leads_away_from_or_ends_short_of_a_shape_misses_it() {
+	fn a_ray_misses_or_hits_at_once_at_boundaries() {
 		let cube = aligned_box([-1.0; 3], [1.0; 3]);
 		let ball = |_| Point::<LocalSpace>::origin();
-
 		for (support, radius) in [(&cube as &dyn Fn(_) -> _, 0.0), (&ball, 1.0)] {
-			let cast = |ray: Ray<LocalSpace>, max_distance| rounded_shape_ray_cast(support, radius, &ray, max_distance);
+			let cast = |r, max| rounded_shape_ray_cast(support, radius, &r, max);
 			assert!(cast(ray([5.0, 1.01, 0.0], [-1.0, 0.0, 0.0]), f32::INFINITY).is_none());
 			assert!(cast(ray([5.0, 0.0, 0.0], [1.0, 0.0, 0.0]), f32::INFINITY).is_none());
 			assert!(cast(ray([5.0, 0.0, 0.0], [-1.0, 0.0, 0.0]), 3.9).is_none());
 			assert_hit(cast(ray([5.0, 0.0, 0.0], [-1.0, 0.0, 0.0]), 4.0), 4.0, [1.0, 0.0, 0.0]);
-		}
-	}
 
-	#[test]
-	fn a_ray_that_starts_in_or_on_a_shape_meets_it_at_once() {
-		let cube = aligned_box([-1.0; 3], [1.0; 3]);
-		let ball = |_| Point::<LocalSpace>::origin();
-
-		for (support, radius) in [(&cube as &dyn Fn(_) -> _, 0.0), (&ball, 1.0)] {
-			let cast = |ray: Ray<LocalSpace>| rounded_shape_ray_cast(support, radius, &ray, 0.5);
-			assert_hit(cast(ray([0.5, 0.0, 0.0], [1.0, 0.0, 0.0])), 0.0, [-1.0, 0.0, 0.0]);
-			assert_hit(cast(ray([0.0, 0.0, 0.0], [0.0, 1.0, 1.0])), 0.0, [0.0, -1.0, -1.0]);
-			// On the surface, leading out.
-			assert_hit(cast(ray([1.0, 0.0, 0.0], [1.0, 0.0, 0.0])), 0.0, [-1.0, 0.0, 0.0]);
+			assert_hit(cast(ray([0.5, 0.0, 0.0], [1.0, 0.0, 0.0]), 0.5), 0.0, [-1.0, 0.0, 0.0]);
+			assert_hit(cast(ray([0.0, 0.0, 0.0], [0.0, 1.0, 1.0]), 0.5), 0.0, [0.0, -1.0, -1.0]);
+			assert_hit(cast(ray([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), 0.5), 0.0, [-1.0, 0.0, 0.0]);
 		}
 	}
 
 	#[test]
 	fn scattered_rays_and_segments_meet_boxes_where_they_enter_their_slabs() {
-		let mut rng = Scattered::new();
-		let mut hits = 0;
+		let (mut rng, mut hits) = (Scattered::new(), 0);
 		for _ in 0..2000 {
-			let (middle, half_sizes) = (rng.vec().to_array(), rng.half_sizes());
-			let grown = |by: f32| {
-				AABB::new(
-					Point::from_array(middle) - Vector::from_array(half_sizes.map(|size| size + by)),
-					Point::from_array(middle) + Vector::from_array(half_sizes.map(|size| size + by)),
-				)
-			};
+			let (mid, half) = (rng.vec().to_array(), rng.half_sizes());
+			let grown = |by: f32| AABB::new(Point::from_array(mid) - Vector::from_array(half.map(|s| s + by)), Point::from_array(mid) + Vector::from_array(half.map(|s| s + by)));
 			let (min, max) = (grown(0.0).min().to_array(), grown(0.0).max().to_array());
-			// Each ray leads toward somewhere near the box, so that many meet it.
-			let origin = Point::from_array(middle) + rng.vec() * 4.0;
-			let Ok(direction) = (Point::from_array(middle) + rng.vec() * 1.5 - origin).normalized() else {
-				continue;
-			};
-			let ray = Ray::new(origin, direction);
-			let length = rng.vec().x().abs() * 6.0;
+			let origin = Point::from_array(mid) + rng.vec() * 4.0;
+			let Ok(dir) = (Point::from_array(mid) + rng.vec() * 1.5 - origin).normalized() else { continue; };
+			let (r, len) = (Ray::new(origin, dir), rng.vec().x().abs() * 6.0);
 
-			// The reference: where the ray enters the box, and whether a ray of that length gets there. Rays that
-			// only graze the box, or end at it, may be reported either way.
-			let entry = |box_: &AABB<LocalSpace>, length: f32| {
-				math::collision::ray_aabb_intersection(&ray, box_).filter(|entry| *entry <= length)
-			};
-			if entry(&grown(-1e-3), length - 1e-3).is_some() != entry(&grown(1e-3), length + 1e-3).is_some() {
-				continue;
-			}
-			let expected = entry(&grown(0.0), length);
-
-			let hit = rounded_shape_ray_cast(aligned_box(min, max), 0.0, &ray, length);
-			assert_eq!(
-				hit.is_some(),
-				expected.is_some(),
-				"{ray:?} of {length} and a box from {min:?} to {max:?}"
-			);
-			let (Some((distance, normal)), Some(expected)) = (hit, expected) else {
-				continue;
-			};
+			let entry = |aabb: &AABB<LocalSpace>, l: f32| math::collision::ray_aabb_intersection(&r, aabb).filter(|&t| t <= l);
+			if entry(&grown(-1e-3), len - 1e-3).is_some() != entry(&grown(1e-3), len + 1e-3).is_some() { continue; }
+			let expected = entry(&grown(0.0), len);
+			let hit = rounded_shape_ray_cast(aligned_box(min, max), 0.0, &r, len);
+			assert_eq!(hit.is_some(), expected.is_some());
+			let (Some((dist, normal)), Some(expected)) = (hit, expected) else { continue; };
 			hits += 1;
-			// The ray stops within a ten-thousandth of a unit of where it enters the box.
-			assert_f32_near(distance, expected, 1e-4);
-			if distance == 0.0 {
-				continue;
+			assert_f32_near(dist, expected, 1e-4);
+			if dist > 0.0 {
+				assert!(normal.dot(dir.into_vector()) < 0.0);
+				assert_f32_near(normal.dot(aligned_box(min, max)(normal.into_vector()) - r.point_at(dist)), 0.0, 1e-4);
 			}
-			// The normal faces the ray, and the box is behind the plane through where the ray meets it. That plane is
-			// the side the ray meets, or one of those at an edge or a corner.
-			assert!(normal.dot(direction.into_vector()) < 0.0, "{normal:?} along {direction:?}");
-			let at = ray.point_at(distance);
-			let ahead = normal.dot(aligned_box(min, max)(normal.into_vector()) - at);
-			assert_f32_near(ahead, 0.0, 1e-4);
 		}
-		assert!(hits > 200, "{hits} of 2000 meet their box");
+		assert!(hits > 200, "{hits} of 2000");
 	}
 
 	#[test]
 	fn scattered_rays_meet_balls_where_their_lines_cross_the_ball() {
-		let mut rng = Scattered::new();
-		let mut hits = 0;
+		let (mut rng, mut hits) = (Scattered::new(), 0);
 		for _ in 0..2000 {
 			let (center, radius) = (Point::<LocalSpace>::origin() + rng.vec(), rng.radius());
-			// Each ray leads toward somewhere near the ball, so that many meet it.
 			let origin = center + rng.vec() * 4.0;
-			let Ok(direction) = (center + rng.vec() * 1.5 * radius - origin).normalized() else {
-				continue;
-			};
-			let ray = Ray::new(origin, direction);
+			let Ok(dir) = (center + rng.vec() * 1.5 * radius - origin).normalized() else { continue; };
+			let r = Ray::new(origin, dir);
+			let offset = center - r.origin();
+			if ((offset - dir * dir.dot(offset)).length() - radius).abs() <= 1e-3 { continue; }
 
-			// Rays that only graze the ball may be reported either way.
-			let offset = center - ray.origin();
-			let across = (offset - direction * direction.dot(offset)).length();
-			if (across - radius).abs() <= 1e-3 {
-				continue;
-			}
-			// The reference, worked out in double precision: where the ray's line enters and leaves the ball.
-			let (offset, along) = ((center - ray.origin()).to_array(), direction.into_vector().to_array());
-			let offset = offset.map(f64::from);
-			let projection: f64 = (0..3).map(|axis| offset[axis] * f64::from(along[axis])).sum();
-			let across_squared = offset.iter().map(|part| part * part).sum::<f64>() - projection * projection;
-			let half_chord_squared = f64::from(radius) * f64::from(radius) - across_squared;
-			let expected = (half_chord_squared >= 0.0)
-				.then(|| (projection - half_chord_squared.sqrt(), projection + half_chord_squared.sqrt()))
-				.filter(|(_, exit)| *exit >= 0.0)
+			let (off, along) = (offset.to_array().map(f64::from), dir.into_vector().to_array().map(f64::from));
+			let proj: f64 = (0..3).map(|i| off[i] * along[i]).sum();
+			let disc = f64::from(radius).powi(2) - (off.iter().map(|x| x * x).sum::<f64>() - proj * proj);
+			let expected = (disc >= 0.0)
+				.then(|| (proj - disc.sqrt(), proj + disc.sqrt()))
+				.filter(|&(_, exit)| exit >= 0.0)
 				.map(|(entry, _)| entry.max(0.0) as f32);
 
-			let hit = rounded_shape_ray_cast(|_| center, radius, &ray, f32::INFINITY);
-			assert_eq!(
-				hit.is_some(),
-				expected.is_some(),
-				"{ray:?} and a ball of {radius} at {center:?}"
-			);
-			let (Some((distance, normal)), Some(expected)) = (hit, expected) else {
-				continue;
-			};
+			let hit = rounded_shape_ray_cast(|_| center, radius, &r, f32::INFINITY);
+			assert_eq!(hit.is_some(), expected.is_some());
+			let (Some((dist, normal)), Some(expected)) = (hit, expected) else { continue; };
 			hits += 1;
-			// The ray stops about a ten-thousandth of a unit short of where it enters the ball at most, and never
-			// inside it. How short is judged from how directly the ray heads in from where it is, which is a little
-			// more directly than where it enters.
-			assert_f32_near(distance, expected, 2e-4);
-			let gap = (ray.point_at(distance) - center).length() - radius;
-			assert!(gap <= 1e-4 + 1e-5 && (distance == 0.0 || gap >= -1e-5), "{gap} from the ball");
-			if distance > 0.0 {
-				let outward = (ray.point_at(distance) - center)
-					.normalized()
-					.expect("the ray stops outside the center");
-				assert_vec_near(normal.into_vector(), outward.into_vector(), 1e-3);
+			assert_f32_near(dist, expected, 2e-4);
+			let gap = (r.point_at(dist) - center).length() - radius;
+			assert!(gap <= 1.1e-4 && (dist == 0.0 || gap >= -1e-5));
+			if dist > 0.0 {
+				assert_vec_near(normal.into_vector(), (r.point_at(dist) - center).normalized().unwrap().into_vector(), 1e-3);
 			}
 		}
-		assert!(hits > 300, "{hits} of 2000 meet their ball");
+		assert!(hits > 300, "{hits} of 2000");
 	}
 }

@@ -101,6 +101,7 @@ pub const KINDS: &[NodeKind] = &[
 	),
 	node("scenecolor", &[unset("texcoord")], &[]),
 	node("sceneposition", &[unset("texcoord")], &[]),
+	node("field", &[unset("position")], &[required("field", SettingKind::Text)]),
 	node(
 		"image",
 		&[unset("texcoord")],

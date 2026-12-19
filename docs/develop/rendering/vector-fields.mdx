@@ -1,0 +1,100 @@
+---
+title: Vector fields
+description: Learn how the renderer keeps the application's vector fields, drives them before the scene, and hands them to shaders, and what a change to them must keep true.
+icon: Wind
+---
+
+Read this page before you change the renderer's `rendering/fields` module, the BESL in
+`assets/rendering/layouts/field_records.besl`, `fields.besl`, and `field_update.besl`, or the `field` node of a
+material graph. What a field is and what a read returns are specified in the
+[vector fields reference](/docs/reference/rendering/vector-fields).
+
+## Who owns what
+
+The renderer owns one `Fields` value, and nothing else holds field state.
+
+- `slots.rs` is bookkeeping only: which handle and name hold which slot of the field table. It knows nothing about
+  images. The first 16 slots are 2D fields and the next 16 are 3D fields, so a slot alone says which image array to
+  read and at which index.
+- `mod.rs` applies that bookkeeping to the GPU: it builds each field's image, writes the table, and returns the
+  commands that bring the images up to date.
+- `field.rs` is the application's side: the `VectorField` entity and the `SetVectorFieldTexels` message.
+- `shader_data.rs` holds the Rust mirrors of the BESL records.
+
+`SetVectorFieldTexels` carries its texels in an `Arc`. The message bus clones a message for each listener, so owned
+texels would be copied every frame; the `#[expect]` on the field says so.
+
+## How a frame drives the fields
+
+`Renderer` calls `Fields::prepare` at the start of the frame and records the commands it returns before any scene
+pipeline's commands, so every shader reads this frame's fields. In order, `prepare`:
+
+1. frees the slots of deleted fields;
+2. gives each created field a slot and an image, or, for a field published again with the same name, extent, and
+   pipeline, only takes its new inputs;
+3. keeps the newest texels sent to each field;
+4. follows moved transforms into the table, and writes the whole table to this frame's copy;
+5. for each field, chooses a clear, an upload, or an update dispatch.
+
+A field without an update pipeline has one image, which keeps what was uploaded. A field with one has an image for
+each frame in flight: the update reads the last frame's copy as `previous` and writes this frame's as `field`. This
+frame's copy holds what an older frame wrote, so every frame must write all of it. That's why the field is cleared
+while the pipeline isn't ready, and why texels the application sends are uploaded again each frame until the
+pipeline is ready.
+
+The update is an ordinary compute pipeline that the renderer's pipeline compiler loads by asset ID. `Fields` binds
+its three descriptors by the names the reference gives them, and dispatches it over the field's extent.
+
+## How shaders reach a field
+
+`field_records.besl` declares the record, the table, and `field_coordinate`, which places a world position in a
+field's box. Two layers declare the table and the two image arrays over it:
+
+- `Fields` in `fields.besl`, for shaders outside the visibility pipeline. `Fields` owns its descriptor set and hands
+  it, its layout, and name lookups to each `PipelineManager::prepare`.
+- The visibility pipeline's `Scene` layer, which mirrors the same three bindings so material shaders don't take one
+  more set. `follow_fields` in the visibility manager's `adoption.rs` writes them whenever `Fields::generation`
+  changes.
+
+A material's graph lists the field names it reads, in the order it first reads them, and the bake stores that list
+in the material's program. The material's record carries one slot for each name. `follow_fields` resolves every
+material's names to slots when the generation changes, and writes the slot of a name no field has as `u32::MAX`,
+which reads zero. So a material never waits for a field, and a field created later reaches materials that already
+draw.
+
+The `field` node lowers through the stage's `field` hook in the BEMX lowering. Stages without a world, the UI and
+impostor domains and masked coverage, keep the default, which refuses the node.
+
+## Rules a change must keep
+
+- `FieldRecord` and `FieldTable` in `field_records.besl` and their mirrors in `shader_data.rs` describe the same
+  bytes, as do `FieldUpdate` in `field_update.besl` and `FieldUpdateData`.
+- `FIELDS_PER_KIND` in `field_records.besl`, `MAX_FIELDS_PER_KIND` in `slots.rs`, and the `count` of every field
+  image array are the same number.
+- `scene_field_vector` in the visibility pipeline's `scene.besl` and `field_vector` in `fields.besl` return the same
+  value for the same table and images.
+- The field commands are recorded before every command that reads a field.
+- Every frame writes all of an updated field's copy for that frame: by clear, by upload, or by the update shader.
+- A slot's meaning changes only together with `Fields::generation`. Anything that stores a slot or a field image
+  resolves it again when the generation changes.
+- A read of an unbound slot, of `u32::MAX`, or outside the box is zero, and reads nothing out of range.
+- The update pipeline's descriptor names, `update`, `previous`, and `field`, are part of the reference. Change them
+  there first.
+
+## Tests
+
+- `slots.rs` tests the bookkeeping: names resolve only while held, each shape has its own slots, taken names and
+  full shapes are refused, and the generation reports every change.
+- `fields/tests.rs` runs `field_vector` in the BESL VM against a table and images: a volume and a plane read where
+  the world position lies in the box, a face reads the edge texel, and outside the box and an empty slot read zero.
+  It also runs a volume and a plane update shader, which guard `field_update.besl`: each texel is told its world
+  position and reads last frame's value there.
+- `a_graph_lists_the_fields_it_reads_once_each_in_first_use_order` in the BEMX tests guards the list the bake
+  stores.
+- `field_reads_link_in_evaluation_and_displacement_and_too_many_are_refused` in the material shader generator's
+  tests guards the two stage hooks and the limit of fields in one material.
+- The lowering of `StorageImage3D` is tested by each BESL backend; see
+  [Lower 3D storage images](/docs/develop/besl/compilation#lower-3d-storage-images).
+
+Not covered by a test: the GPU path of `Fields::prepare`. Check it by running a scene with a CPU-filled field and an
+updated one.

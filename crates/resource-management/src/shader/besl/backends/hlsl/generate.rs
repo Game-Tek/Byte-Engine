@@ -591,15 +591,17 @@ impl<'p> Generator<'p> {
 							count,
 						);
 					}
-					besl::BindingTypes::Image { format, layered } => {
+					besl::BindingTypes::Image { format, shape } => {
 						// A UAV (unordered access view) for images the shader writes, and an SRV (shader resource view) for
-						// images it only reads, which binds as a sampled image. Both read with `image[coord]`, and a layered
-						// image with `image[uint3(coord, layer)]`.
-						let texture_type = match (read_only, layered) {
-							(true, false) => "Texture2D",
-							(false, false) => "RWTexture2D",
-							(true, true) => "Texture2DArray",
-							(false, true) => "RWTexture2DArray",
+						// images it only reads, which binds as a sampled image. Both read with `image[coord]`, a layered
+						// image with `image[uint3(coord, layer)]`, and a volume with its `uint3` coordinate.
+						let texture_type = match (read_only, shape) {
+							(true, besl::ImageShape::Flat) => "Texture2D",
+							(false, besl::ImageShape::Flat) => "RWTexture2D",
+							(true, besl::ImageShape::Layered) => "Texture2DArray",
+							(false, besl::ImageShape::Layered) => "RWTexture2DArray",
+							(true, besl::ImageShape::Volume) => "Texture3D",
+							(false, besl::ImageShape::Volume) => "RWTexture3D",
 						};
 						let element_type = match format.as_deref() {
 							Some(format) if besl::UnsignedTexels::from_token(format).is_some() => "uint",
@@ -742,7 +744,8 @@ impl<'p> Generator<'p> {
 			// used as anywhere. An array texture writes its layer count too, which the size leaves out.
 			hlsl_block.push_str(
 				"template<typename T> uint2 _besl_texture_size(T texture) { uint2 size; texture.GetDimensions(size.x, size.y); return size; }\n\
-				 template<typename T> uint2 _besl_array_texture_size(T texture) { uint3 size; texture.GetDimensions(size.x, size.y, size.z); return size.xy; }\n",
+				 template<typename T> uint2 _besl_array_texture_size(T texture) { uint3 size; texture.GetDimensions(size.x, size.y, size.z); return size.xy; }\n\
+				 template<typename T> uint3 _besl_volume_size(T texture) { uint3 size; texture.GetDimensions(size.x, size.y, size.z); return size; }\n",
 			);
 		}
 		if requirements.uses_subgroup_intrinsics {

@@ -32,6 +32,9 @@ pub(crate) type ActiveEvaluationMask = [u64; MAX_MATERIALS / u64::BITS as usize]
 /// Materials use a small indirection table so generated shaders can use stable per-material slots into the
 /// larger scene-wide bindless texture pool.
 pub(crate) const MAX_MATERIAL_TEXTURES: usize = 16;
+/// How many distinct vector fields one material's graph can read, which is how many slots `Material::fields` has in
+/// `layouts/scene.besl`.
+pub(crate) const MAX_MATERIAL_FIELDS: usize = 2;
 pub(crate) const MAX_BINDLESS_TEXTURES: usize = 1024;
 /// The distinct IES profiles the scene's lights can have resident at once. Lights that share a profile share its slot.
 pub(crate) const MAX_IES_PROFILES: usize = 64;

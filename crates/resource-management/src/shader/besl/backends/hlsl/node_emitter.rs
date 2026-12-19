@@ -570,6 +570,8 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 				string.push(')');
 				return;
 			}
+			// A volume's size keeps the depth `GetDimensions` writes.
+			"image_size" if besl::is_volume_image(program, &arguments[0]) => "_besl_volume_size($0)",
 			"image_size" | "texture_size" => {
 				// `GetDimensions` also writes an array texture's layer count. Both texture kinds have the type `Texture2D`,
 				// so the binding's format tells them apart, or the overload the call resolved to for a texture parameter.

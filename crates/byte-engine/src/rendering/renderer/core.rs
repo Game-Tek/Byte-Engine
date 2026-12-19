@@ -422,6 +422,9 @@ pub struct Renderer {
 	debug_view_configuration: ConfigurationPort,
 	pending_debug_view_configuration: PendingUpdates<PendingDebugView>,
 
+	/// The application's vector fields, lent to every scene pipeline and brought up to date before any of them records.
+	fields: crate::rendering::fields::Fields,
+
 	/// Every scene pipeline with the scene it draws. A manager's index is its [`PipelineManagerId`].
 	pipeline_managers: SmallVec<[(SceneId, Box<dyn PipelineManager>); 16]>,
 	pipeline_compilation_client: crate::rendering::PipelineManagerClient,
@@ -551,6 +554,7 @@ impl Renderer {
 			);
 
 		let graphics_queue_handle = device.graphics_queue();
+		let fields = crate::rendering::fields::Fields::new(&mut context, world, pipeline_compilation_client.clone());
 
 		let render_command_buffer = context.queue(graphics_queue_handle).create_command_buffer(Some("Render"));
 		let render_finished_synchronizer = context.create_synchronizer(Some("Render Finisished"), true);
@@ -596,6 +600,7 @@ impl Renderer {
 			debug_view_configuration,
 			pending_debug_view_configuration: VecDeque::new(),
 
+			fields,
 			pipeline_managers: SmallVec::with_capacity(8),
 			pipeline_compilation_client,
 			pipeline_compilation_manager,
@@ -1071,6 +1076,10 @@ impl Renderer {
 					}
 				}
 
+				// Fields come up to date first, so every scene pipeline and pass reads what this frame shows.
+				let fields_command = self.fields.prepare(frame, transforms, time, frame_allocator);
+				let fields = &self.fields;
+
 				// Per-manager sink slice and prepared commands.
 				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, RenderPassReturn<'a>); 16]>);
 				let pipeline_manager_commands: SmallVec<[ManagerCommands<'_>; 16]> = {
@@ -1108,6 +1117,7 @@ impl Renderer {
 								alley,
 								time,
 								&mut scene_background,
+								fields,
 							);
 							(start..end, commands)
 						})
@@ -1201,6 +1211,9 @@ impl Renderer {
 					let _span = debug_span!("Renderer::record_commands", sinks = sinks.len()).entered();
 					if let Some((counter, _)) = frame_counter {
 						command_buffer_recording.start_counter(counter);
+					}
+					if let Some(fields_command) = fields_command {
+						fields_command(command_buffer_recording);
 					}
 					{
 						let _span = debug_span!("Renderer::record_pipeline_manager_commands").entered();

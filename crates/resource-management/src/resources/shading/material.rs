@@ -69,6 +69,9 @@ pub struct MaterialProgram {
 	/// Whether the graph sets the surface's displacement, see [`crate::formats::bemx::Graph::displaces`]. A renderer moves the
 	/// vertices of such a material before it draws them.
 	pub displaces: bool,
+	/// The names of the vector fields the graph reads, see [`crate::formats::bemx::Graph::fields`]. A renderer resolves
+	/// each to the field that has the name while the material draws.
+	pub fields: Vec<String>,
 }
 
 /// The `ProgramParameter` struct declares one parameter of a [`MaterialProgram`], as a `.bema` variable declares it.

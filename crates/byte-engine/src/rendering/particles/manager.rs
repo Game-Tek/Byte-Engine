@@ -441,6 +441,7 @@ impl PipelineManager for ParticleManager {
 		_alley: &mut crate::core::execution::alley::Alley,
 		time: MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
+		_fields: &crate::rendering::fields::Fields,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
 		let mut commands = SmallVec::new();
 		self.adopt_messages(transforms);

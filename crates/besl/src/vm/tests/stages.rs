@@ -597,3 +597,30 @@ fn divergent_screen_derivative_fails_in_workgroup() {
 		.expect_err("divergent quad derivative must fail");
 	assert!(matches!(error, VmError::DivergentScreenDerivative { lane: 0, .. }));
 }
+
+/// A name two layers share means the descriptor in the later set, whichever layer the source declares first, so a host
+/// that binds by name gets the same descriptor however the layers' modules were attached.
+#[test]
+fn a_descriptor_name_two_layers_share_means_the_one_in_the_later_set() {
+	const READS: &str = "Reads: layer { values: descriptor<{ type: f32[], binding: 0, access: read }>; }";
+	const WRITES: &str = "Writes: layer { values: descriptor<{ type: f32[], binding: 0, access: write }>; }";
+	const MAIN: &str = "main: fn (reads: Reads, writes: Writes) -> void { writes.values[0] = reads.values[0] + 1.0; }";
+
+	for layers in [[READS, WRITES], [WRITES, READS]] {
+		let executable = compile_source(&format!("{}\n{}\n{MAIN}", layers[0], layers[1]));
+		let read_slot = ResourceSlot::in_set(0, 0);
+		let mut read = executable.array_buffer(read_slot, 1);
+		read.write(0, Value::F32(2.0)).expect("Expected the read buffer to hold a float");
+		// The name resolves to the write layer's descriptor: it sizes and binds that one.
+		let mut written = executable.array_buffer("values", 1);
+
+		let mut descriptors = executable.bindings();
+		descriptors.bind_buffer(read_slot, &mut read);
+		descriptors.bind_buffer("values", &mut written);
+		executable
+			.run_main(&mut descriptors)
+			.expect("Expected the shared name to bind the later set's descriptor");
+
+		assert_eq!(written.read(0), Ok(Value::F32(3.0)));
+	}
+}

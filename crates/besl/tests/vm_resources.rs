@@ -877,3 +877,27 @@ fn call_results_expose_their_members() {
 	assert_eq!(intrinsic, Value::F32(0.6));
 	assert_eq!(function, Value::F32(3.0));
 }
+
+/// Verifies a `StorageImage3D` reports three sizes and loads and writes the texel a `vec3u` names.
+#[test]
+fn storage_image_3d_reads_and_writes_the_texel_a_vec3u_names() {
+	let executable = compile(
+		r#"
+		cells: descriptor<{ type: StorageImage3D<rgba16f>, binding: 0, access: read_write }>;
+		main: fn () -> void {
+			let size: vec3u = image_size(cells);
+			let last: vec3u = vec3u(size.x - 1, size.y - 1, size.z - 1);
+			let old: vec4f = image_load(cells, vec3u(0, 1, 2));
+			write(cells, last, vec4f(old.x + 1.0, f32(size.x), f32(size.y), f32(size.z)));
+		}
+		"#,
+	);
+
+	let mut cells = Texture::new_3d(2, 3, 4).expect("Expected a volume");
+	cells.write_3d([0, 1, 2], [5.0, 0.0, 0.0, 0.0]).expect("Expected a texel write");
+	let mut descriptors = executable.bindings();
+	descriptors.bind_image("cells", &mut cells);
+	executable.run_main(&mut descriptors).expect("Expected volume execution");
+
+	assert_eq!(cells.fetch_3d([1, 2, 3]).expect("Expected the written texel"), [6.0, 2.0, 3.0, 4.0]);
+}

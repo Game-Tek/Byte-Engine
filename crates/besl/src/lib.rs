@@ -34,7 +34,7 @@ pub use lexer::UnaryOperators;
 pub use lexer::infer_expression_type;
 
 pub use crate::lexer::{
-	BindingTypes, BufferMemoryClass, ElseBranch, FixedArray, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, WhenArm, Placement,
+	BindingTypes, BufferMemoryClass, ElseBranch, FixedArray, ImageShape, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, WhenArm, Placement,
 	UnsignedTexels, place_descriptors,
 };
 pub use crate::lexer::{Builtins, Name, NodeId, NodeMap, NodeSet, Program};
@@ -185,6 +185,24 @@ pub fn referenced_binding(program: &Program, expression: &NodeId) -> Option<Node
 	}
 }
 
+/// Reports whether `expression`, an image intrinsic's resource argument, names a `StorageImage3D`.
+///
+/// Backends call this to give the intrinsic a three-component texel coordinate and size.
+pub fn is_volume_image(program: &Program, expression: &NodeId) -> bool {
+	referenced_binding(program, expression).is_some_and(|binding| {
+		matches!(
+			program[binding].node(),
+			Nodes::Binding {
+				r#type: BindingTypes::Image {
+					shape: ImageShape::Volume,
+					..
+				},
+				..
+			}
+		)
+	})
+}
+
 /// Splits `expression` into a layered storage image and the layer it selects, when it indexes a `StorageImageArray`
 /// as `image[layer]`, or returns `None` for any other expression.
 ///
@@ -201,7 +219,7 @@ pub fn layered_image_access(program: &Program, expression: &NodeId) -> Option<(N
 			let layered = matches!(
 				program[binding].node(),
 				Nodes::Binding {
-					r#type: BindingTypes::Image { layered: true, .. },
+					r#type: BindingTypes::Image { shape: crate::ImageShape::Layered, .. },
 					..
 				}
 			);

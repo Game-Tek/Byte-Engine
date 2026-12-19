@@ -39,6 +39,8 @@ pub(crate) const ENGINE_MODULES: &[(&str, &str)] = engine_modules![
 	"layouts/acescct.besl",
 	"layouts/color.besl",
 	"layouts/environment_cube.besl",
+	"layouts/field_records.besl",
+	"layouts/fields.besl",
 	"layouts/fog.besl",
 	"layouts/lut.besl",
 	"layouts/sky_parameters.besl",
@@ -348,24 +350,20 @@ fn binding_to_descriptor(binding: &Binding) -> ghi::ShaderResourceDescriptor {
 				None => descriptor(ghi::ResourceKind::CombinedImageSampler).texture_view_type(view),
 			}
 		}
-		BindingKind::StorageImage { layered } => {
-			descriptor(ghi::ResourceKind::StorageImage).texture_view_type(image_view(layered))
-		}
-		BindingKind::SampledImage { layered } => {
-			descriptor(ghi::ResourceKind::SampledImage).texture_view_type(image_view(layered))
-		}
+		BindingKind::StorageImage { shape } => descriptor(ghi::ResourceKind::StorageImage).texture_view_type(image_view(shape)),
+		BindingKind::SampledImage { shape } => descriptor(ghi::ResourceKind::SampledImage).texture_view_type(image_view(shape)),
 		BindingKind::AccelerationStructure => descriptor(ghi::ResourceKind::AccelerationStructure),
 		BindingKind::InputAttachment { .. } => descriptor(ghi::ResourceKind::InputAttachment),
 	}
 }
 
-/// Returns the view a storage or sampled image binding reads its image through: one 2D-array view of every layer for
-/// a `StorageImageArray`, which `layered` marks, and a 2D view otherwise.
-const fn image_view(layered: bool) -> ghi::TextureViewTypes {
-	if layered {
-		ghi::TextureViewTypes::Texture2DArray
-	} else {
-		ghi::TextureViewTypes::Texture2D
+/// Returns the view a storage or sampled image binding reads its image through: a 2D view, one 2D-array view of
+/// every layer for a `StorageImageArray`, or a 3D view for a `StorageImage3D`.
+const fn image_view(shape: besl::ImageShape) -> ghi::TextureViewTypes {
+	match shape {
+		besl::ImageShape::Flat => ghi::TextureViewTypes::Texture2D,
+		besl::ImageShape::Layered => ghi::TextureViewTypes::Texture2DArray,
+		besl::ImageShape::Volume => ghi::TextureViewTypes::Texture3D,
 	}
 }
 
@@ -519,16 +517,18 @@ impl Resource {
 	/// arrayed storage image it fits in, and a single resource only to a binding of one element.
 	fn matches(&self, kind: BindingKind, count: u32) -> bool {
 		match (kind, self) {
-			(BindingKind::StorageImage { layered: false } | BindingKind::SampledImage { layered: false }, Self::ImageArray(_, images)) => {
+			(BindingKind::StorageImage { shape: besl::ImageShape::Flat } | BindingKind::SampledImage { shape: besl::ImageShape::Flat }, Self::ImageArray(_, images)) => {
 				count > 1 && images.iter().flatten().count() <= count as usize
 			}
 			// A storage image the shader only reads binds as a sampled image. A cube's mip binds every face through one
 			// `StorageImageArray`.
-			(BindingKind::StorageImage { layered: true } | BindingKind::SampledImage { layered: true }, Self::CubeMip(..)) => count == 1,
+			(BindingKind::StorageImage { shape: besl::ImageShape::Layered } | BindingKind::SampledImage { shape: besl::ImageShape::Layered }, Self::CubeMip(..)) => count == 1,
 			(BindingKind::StorageBuffer, Self::Buffer(..))
-			// A texture whose sampler the shader fixes binds only its image.
+			// A texture whose sampler the shader fixes binds only its image. A volume binds the one 3D image.
 			| (
-				BindingKind::StorageImage { layered: false } | BindingKind::SampledImage { layered: false } | BindingKind::CombinedImageSampler { sampler: Some(_), .. },
+				BindingKind::StorageImage { shape: besl::ImageShape::Flat | besl::ImageShape::Volume }
+				| BindingKind::SampledImage { shape: besl::ImageShape::Flat | besl::ImageShape::Volume }
+				| BindingKind::CombinedImageSampler { sampler: Some(_), .. },
 				Self::Image(..),
 			)
 			| (
@@ -615,7 +615,11 @@ fn validate_binding_schema(sets: &[SetLayout]) -> Result<(), &'static str> {
 		if binding.count != 1
 			&& !matches!(
 				binding.kind,
-				BindingKind::StorageImage { layered: false } | BindingKind::SampledImage { layered: false }
+				BindingKind::StorageImage {
+					shape: besl::ImageShape::Flat
+				} | BindingKind::SampledImage {
+					shape: besl::ImageShape::Flat
+				}
 			) {
 			return Err(
 				"Descriptor arrays are unsupported in simple compute passes. The most likely cause is that the BESL shader requires multiple resources for one binding.",
@@ -720,16 +724,49 @@ mod tests {
 		let array = Resource::image_array("pool", &[image, image]);
 		let single = Resource::image("pool", image);
 
-		assert!(array.matches(BindingKind::StorageImage { layered: false }, 15));
-		assert!(array.matches(BindingKind::StorageImage { layered: false }, 2));
-		assert!(!array.matches(BindingKind::StorageImage { layered: false }, 1));
-		assert!(!single.matches(BindingKind::StorageImage { layered: false }, 15));
-		assert!(single.matches(BindingKind::StorageImage { layered: false }, 1));
+		assert!(array.matches(
+			BindingKind::StorageImage {
+				shape: besl::ImageShape::Flat
+			},
+			15
+		));
+		assert!(array.matches(
+			BindingKind::StorageImage {
+				shape: besl::ImageShape::Flat
+			},
+			2
+		));
+		assert!(!array.matches(
+			BindingKind::StorageImage {
+				shape: besl::ImageShape::Flat
+			},
+			1
+		));
+		assert!(!single.matches(
+			BindingKind::StorageImage {
+				shape: besl::ImageShape::Flat
+			},
+			15
+		));
+		assert!(single.matches(
+			BindingKind::StorageImage {
+				shape: besl::ImageShape::Flat
+			},
+			1
+		));
 		assert!(!array.matches(BindingKind::StorageBuffer, 15));
 
 		let arrayed = layouts(&[Binding {
 			count: 15,
-			..binding("pool", BindingKind::StorageImage { layered: false }, 0, false, true)
+			..binding(
+				"pool",
+				BindingKind::StorageImage {
+					shape: besl::ImageShape::Flat,
+				},
+				0,
+				false,
+				true,
+			)
 		}]);
 		assert!(validate_binding_schema(&arrayed).is_ok());
 		assert!(validate_resources(&arrayed, &[array]).is_ok());
@@ -746,11 +783,35 @@ mod tests {
 				ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Storage).copies(ghi::Copies::PerFrame),
 			)
 			.into();
-		let layered = layouts(&[binding("faces", BindingKind::StorageImage { layered: true }, 0, false, true)]);
-		let flat = layouts(&[binding("faces", BindingKind::StorageImage { layered: false }, 0, false, true)]);
+		let layered = layouts(&[binding(
+			"faces",
+			BindingKind::StorageImage {
+				shape: besl::ImageShape::Layered,
+			},
+			0,
+			false,
+			true,
+		)]);
+		let flat = layouts(&[binding(
+			"faces",
+			BindingKind::StorageImage {
+				shape: besl::ImageShape::Flat,
+			},
+			0,
+			false,
+			true,
+		)]);
 		let per_face = layouts(&[Binding {
 			count: super::CUBE_FACES,
-			..binding("faces", BindingKind::StorageImage { layered: false }, 0, false, true)
+			..binding(
+				"faces",
+				BindingKind::StorageImage {
+					shape: besl::ImageShape::Flat,
+				},
+				0,
+				false,
+				true,
+			)
 		}]);
 
 		assert!(validate_resources(&layered, &[Resource::cube_mip("faces", image, 1)]).is_ok());
@@ -773,7 +834,15 @@ mod tests {
 				true,
 				false,
 			),
-			binding("result", BindingKind::StorageImage { layered: false }, 2, false, true),
+			binding(
+				"result",
+				BindingKind::StorageImage {
+					shape: besl::ImageShape::Flat,
+				},
+				2,
+				false,
+				true,
+			),
 		];
 		let mut device = ghi::debug::Device::new();
 		let buffer = device.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage));

@@ -61,6 +61,10 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 }
 
 /// Records the slot of every placed descriptor the program, or a layer under it, declares, by name.
+///
+/// Two layers may give a descriptor the same name, such as a scene set's read-only `vertex_positions` and the copy a
+/// pass writes. The name then means the one in the later set, whatever order the layers' modules were attached in, so
+/// what a name binds doesn't change when a module gains a `use`. Bind the other one by its slot.
 fn collect_descriptor_slots(program: &Program, node: &NodeId, slots: &mut HashMap<String, ResourceSlot>) {
 	let borrowed = &program[node];
 	match borrowed.node() {
@@ -74,7 +78,15 @@ fn collect_descriptor_slots(program: &Program, node: &NodeId, slots: &mut HashMa
 			placement: Some(placement),
 			..
 		} => {
-			slots.insert(program.text(*name).to_string(), ResourceSlot::placed(*placement));
+			let slot = ResourceSlot::placed(*placement);
+			let name = program.text(*name);
+			match slots.get_mut(name) {
+				Some(named) if named.set() <= slot.set() => *named = slot,
+				Some(_) => {}
+				None => {
+					slots.insert(name.to_string(), slot);
+				}
+			}
 		}
 		_ => {}
 	}

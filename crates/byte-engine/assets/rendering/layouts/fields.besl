@@ -1,0 +1,41 @@
+// The application's vector fields for shaders outside the scene pipeline: the field table and the images its records
+// name, as `rendering/fields` binds them, and the read of a field. The scene pipeline's shaders read the same table and
+// images through their `Scene` layer.
+
+use ::byte_engine::rendering::layouts::field_records::*;
+
+// A field ends at its box, so a read near a face must not blend in the opposite face.
+field_texel: sampler<{ address: clamp }>;
+
+Fields: layer {
+	field_table: descriptor<{ type: FieldTable, binding: 0, access: read, memory: constant }>;
+	fields_2d: descriptor<{ type: Texture2D, binding: 1, access: read, count: 16, sampler: field_texel }>;
+	fields_3d: descriptor<{ type: Texture3D, binding: 2, access: read, count: 16, sampler: field_texel }>;
+}
+
+// Returns the texel of the field in `slot` at the world position `position`, filtered between the texels around it, or
+// zero when the slot is `NO_FIELD`, holds no field, or the position is outside the field's box. A field with a 2D
+// image spans its box's x and z axes and is constant along y.
+field_vector: fn (fields: Fields, slot: u32, position: vec3f) -> vec4f {
+	let result: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	when slot < FIELDS_PER_KIND * 2 {
+		true => {
+			let coordinate: vec4f = field_coordinate(fields.field_table.fields[slot], position);
+			when coordinate.w > 0.5 {
+				true => {
+					when slot < FIELDS_PER_KIND {
+						true => {
+							result = texture_lod(fields.fields_2d[slot], vec2f(coordinate.x, coordinate.z), 0.0);
+						}
+						false => {
+							result = texture_lod(fields.fields_3d[slot - FIELDS_PER_KIND], vec3f(coordinate.x, coordinate.y, coordinate.z));
+						}
+					}
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+	return result;
+}

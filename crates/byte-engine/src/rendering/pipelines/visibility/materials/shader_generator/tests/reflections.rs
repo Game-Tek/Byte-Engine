@@ -453,6 +453,47 @@ fn displacement_shader_produces_valid_besl() {
 	besl::lex(&builtins, program).expect("empty displacement link");
 }
 
+/// A graph that reads vector fields generates evaluation and displacement shaders that link, and a graph that reads
+/// more fields than a material table entry holds is refused.
+#[test]
+fn field_reads_link_in_evaluation_and_displacement_and_too_many_are_refused() {
+	let builtins = besl::Builtins::new();
+	let wind = r#"{ nodes: [
+		{ name: "wind", node: "field", field: "wind" },
+		{ name: "ground", node: "position" },
+		{ name: "flow", node: "field", field: "flow", position: "ground" },
+		{ name: "both", node: "add", in1: "wind", in2: "flow" },
+		{ name: "push", node: "swizzle", in: "both", channels: "xyz" },
+		{ name: "surface", node: "surface", base_color: "push", displacement: "push" },
+	] }"#;
+	with_displacement_program(wind, "7", 0.5, |p| {
+		besl::lex(&builtins, p).expect("displacement link");
+	});
+	let g = graph(wind);
+	let modules = embedded_modules();
+	let (evaluation, _) = material_generator()
+		.generate(&g, &[], &modules)
+		.expect("evaluation program")
+		.expect("a material evaluation shader of its own");
+	besl::lex(&builtins, evaluation).expect("evaluation link");
+
+	let crowded = graph(
+		r#"{ nodes: [
+			{ name: "a", node: "field", field: "wind" },
+			{ name: "b", node: "field", field: "flow" },
+			{ name: "c", node: "field", field: "heat" },
+			{ name: "ab", node: "add", in1: "a", in2: "b" },
+			{ name: "abc", node: "add", in1: "ab", in2: "c" },
+			{ name: "push", node: "swizzle", in: "abc", channels: "xyz" },
+			{ name: "surface", node: "surface", base_color: "push" },
+		] }"#,
+	);
+	let Err(error) = material_generator().generate(&crowded, &[], &modules) else {
+		panic!("a third field should be refused");
+	};
+	assert!(error.contains("'heat'") && error.contains("already reads 2"), "{error}");
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[compio::test]
 async fn displacement_shader_lowers_to_the_platform_shader_language() {

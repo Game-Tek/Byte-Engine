@@ -59,12 +59,14 @@ impl PipelineManager for VisibilityPipelineManager {
 		alley: &mut Alley,
 		time: crate::simulation::time::MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
+		fields: &Fields,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
 		debug_span!("Visibility::adopt_scene_updates").in_scope(|| self.adopt_scene_updates(transforms));
 		self.apply_runtime_settings();
 		let generated_environment = background.environment_maps();
 		debug_span!("Visibility::adopt_resource_completions")
 			.in_scope(|| self.adopt_resource_completions(frame, transforms, generated_environment));
+		self.follow_fields(frame, fields);
 		// A jittered frame reads textures one level finer, since the temporal blend averages away the aliasing the finer
 		// level would bring, and a scene rendered below its output extent reads them as fine as the output's pixels; see
 		// the jitter rules in the rendering reference.

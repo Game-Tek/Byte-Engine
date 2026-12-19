@@ -63,12 +63,13 @@ pub enum BindingKind {
 		view: TextureView,
 		sampler: Option<besl::SamplerState>,
 	},
-	/// An image the shader writes, and may also read, without a sampler. `layered` marks a `StorageImageArray`, which
-	/// binds every layer of one mip as a 2D-array view.
-	StorageImage { layered: bool },
+	/// An image the shader writes, and may also read, without a sampler. `shape` picks the view an application binds:
+	/// a 2D view, every layer of one mip as a 2D-array view for a `StorageImageArray`, or a 3D view for a
+	/// `StorageImage3D`.
+	StorageImage { shape: besl::ImageShape },
 	/// An image the shader only reads, without a sampler. It binds without storage usage, so Metal can keep it
-	/// losslessly compressed. `layered` marks a `StorageImageArray`, as for [`Self::StorageImage`].
-	SampledImage { layered: bool },
+	/// losslessly compressed. `shape` picks the view, as for [`Self::StorageImage`].
+	SampledImage { shape: besl::ImageShape },
 	/// A top-level acceleration structure that ray queries test rays against. Shaders only read it.
 	AccelerationStructure,
 	/// A color attachment of the render pass that draws the fragment shader, which the shader reads at its own pixel.
@@ -488,10 +489,10 @@ fn reflect_binding(program: &besl::Program, node: &besl::NodeId) -> Result<Bindi
 			},
 			None,
 		),
-		&besl::BindingTypes::Image { layered, .. } if r#type.is_sampled_image(*read, *write) => {
-			(BindingKind::SampledImage { layered }, None)
+		&besl::BindingTypes::Image { shape, .. } if r#type.is_sampled_image(*read, *write) => {
+			(BindingKind::SampledImage { shape }, None)
 		}
-		&besl::BindingTypes::Image { layered, .. } => (BindingKind::StorageImage { layered }, None),
+		&besl::BindingTypes::Image { shape, .. } => (BindingKind::StorageImage { shape }, None),
 		besl::BindingTypes::AccelerationStructure => (BindingKind::AccelerationStructure, None),
 		&besl::BindingTypes::InputAttachment { attachment, .. } => (BindingKind::InputAttachment { attachment }, None),
 	};

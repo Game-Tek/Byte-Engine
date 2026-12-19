@@ -374,6 +374,24 @@ It rejects distinct bindings that take one binding number of one set.
 Express resources and outputs in BESL whenever possible. Reachable declarations
 let Byte Engine validate, reflect, optimize, and test the program consistently.
 
+## Lower 3D storage images
+
+A [`StorageImage3D`](/docs/reference/besl/interface#descriptors) descriptor is
+an image binding whose shape is a volume. The lexer gives it a type of its own,
+so `image_load`, `image_size`, and `write` resolve to their `vec3u` overloads,
+and each generator asks `besl::is_volume_image` whether an intrinsic's image
+argument is one. A descriptor with `read` access lowers to the read-only type.
+
+| | GLSL | HLSL | MSL |
+| --- | --- | --- | --- |
+| Descriptor | `image3D`, or `texture3D` to read | `RWTexture3D`, or `Texture3D` to read | `texture3d` with its access |
+| `image_load` | `imageLoad(image, ivec3(coord))`, or `texelFetch` to read | `image[coord]` | `image.read(coord)` |
+| `write` | `imageStore(image, ivec3(coord), value)` | `image[coord] = value` | `image.write(value, coord)` |
+| `image_size` | `uvec3(imageSize(image))` | `GetDimensions` with three sizes | `uint3` of `get_width`, `get_height`, `get_depth` |
+
+The VM holds the volume as one image with a depth and runs the three
+intrinsics as their own instructions.
+
 ## Lower static samplers
 
 A [sampler declaration](/docs/reference/besl/interface#samplers) isn't a node of

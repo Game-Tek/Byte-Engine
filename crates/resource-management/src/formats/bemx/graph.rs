@@ -442,6 +442,10 @@ pub enum Node {
 	/// The world-space position of the nearest opaque surface behind the shaded one, a `vector3`, at the screen
 	/// position `texcoord` gives, which defaults to [`Node::ScreenPosition`]. Only blended materials can read it.
 	ScenePosition { texcoord: Option<NodeId> },
+	/// A read of one of the application's vector fields, a `vector4`: the vector in its first three components and the
+	/// field's fourth channel. `name` is the field's name and `position` the world-space position to read at, which
+	/// defaults to [`Node::Position`]. See [vector fields](/docs/reference/rendering/vector-fields).
+	Field { name: String, position: Option<NodeId> },
 	/// A texture sample. `texture` names the material texture parameter to sample, `type` how many of its channels
 	/// to keep, and `texcoord` the coordinates, which default to set zero.
 	Image {
@@ -559,6 +563,7 @@ impl Node {
 			Node::Image { texcoord, .. } | Node::SceneColor { texcoord } | Node::ScenePosition { texcoord } => {
 				texcoord.iter().copied().for_each(visit);
 			}
+			Node::Field { position, .. } => position.iter().copied().for_each(visit),
 			Node::Unary { value, .. }
 			| Node::Magnitude { value }
 			| Node::Extract { value, .. }
@@ -682,6 +687,21 @@ impl Graph {
 		self.nodes
 			.iter()
 			.any(|node| matches!(node, Node::SceneColor { .. } | Node::ScenePosition { .. }))
+	}
+
+	/// Returns the name of every vector field the graph reads, once each, in the order its nodes first name them. A
+	/// renderer numbers a material's fields in this order.
+	pub fn fields(&self) -> impl Iterator<Item = &str> {
+		let names = self.nodes.iter().filter_map(|node| match node {
+			Node::Field { name, .. } => Some(name.as_str()),
+			_ => None,
+		});
+		// A graph names a handful of fields at most, so looking back over the earlier ones is cheaper than a set.
+		names
+			.clone()
+			.enumerate()
+			.filter(move |(index, name)| !names.clone().take(*index).any(|earlier| earlier == *name))
+			.map(|(_, name)| name)
 	}
 
 	/// Returns every node, in an order in which each node comes after the nodes it reads.
@@ -900,6 +920,17 @@ fn infer(id: NodeId, node: &Node, types: &[Option<Type>]) -> Result<Option<Type>
 			}
 
 			Type::Vector3
+		}
+		Node::Field { name, position } => {
+			if name.is_empty() {
+				return Err(GraphError::UnnamedParameter { node: id });
+			}
+
+			if let Some(position) = position {
+				exactly(*position, "position", Type::Vector3)?;
+			}
+
+			Type::Vector4
 		}
 		Node::Image {
 			texture,
@@ -1156,7 +1187,7 @@ pub enum GraphError {
 	InvalidWidth { node: NodeId, width: usize },
 	/// A switch has nothing to choose from.
 	EmptySwitch { node: NodeId },
-	/// A parameter, image, or geometric property names nothing.
+	/// A parameter, image, geometric property, or field names nothing.
 	UnnamedParameter { node: NodeId },
 	/// The node a graph finishes with is not a surface.
 	NotASurface { node: NodeId },
@@ -1220,7 +1251,7 @@ impl GraphError {
 			),
 			GraphError::UnnamedParameter { .. } => write!(
 				f,
-				"Node {node} names no material parameter. The most likely cause is an empty 'parameter', 'texture', or 'geomprop' field."
+				"Node {node} names no material parameter. The most likely cause is an empty 'parameter', 'texture', 'geomprop', or 'field' field."
 			),
 			GraphError::NotASurface { .. } => write!(
 				f,

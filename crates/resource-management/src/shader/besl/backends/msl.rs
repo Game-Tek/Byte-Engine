@@ -151,6 +151,19 @@ mod tests {
 				true,
 			),
 			(
+				"volume-storage-image",
+				VOLUME_STORAGE_IMAGE_COMPUTE,
+				&[
+					"texture3d<float, access::write>",
+					"texture3d<float, access::read>",
+					"set0.source.read(cell)",
+					"set0.cells.write(texel*float(extent.z),cell)",
+					"uint3(set0.cells.get_width(),set0.cells.get_height(),set0.cells.get_depth())",
+				],
+				&[],
+				true,
+			),
+			(
 				"texture-lod-level-shadowing",
 				"depth_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>; sample_depth: fn (uv: vec2f, level: u32) -> f32 { return texture_lod(depth_texture, uv, f32(level)).x; } main: fn () -> void { sample_depth(vec2f(0.5, 0.5), 1); }",
 				&["metal::level(float(level))"],

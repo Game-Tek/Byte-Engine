@@ -5,7 +5,9 @@
 
 use ghi::pod::{Mat4f, Mat4x3f, Vec3f};
 
-use super::super::layout::{LIGHT_CLUSTER_SLICES, MAX_DECALS, MAX_LIGHTS, MAX_MATERIAL_TEXTURES, RuntimeUnitVector};
+use super::super::layout::{
+	LIGHT_CLUSTER_SLICES, MAX_DECALS, MAX_LIGHTS, MAX_MATERIAL_FIELDS, MAX_MATERIAL_TEXTURES, RuntimeUnitVector,
+};
 use crate::rendering::View;
 
 /// The `ShaderMeshInstance` struct is one entry of the per-frame instance table read by culling, rasterization, and material
@@ -445,7 +447,8 @@ impl From<View> for LightClusterParameters {
 }
 
 /// The `MaterialData` struct is one entry of the material table: bindless texture slots, the material's arm in the
-/// coverage shaders, and the cutoff the masked passes test its opacity against.
+/// coverage shaders, the cutoff the masked passes test its opacity against, and the slots of the vector fields its
+/// graph reads.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct MaterialData {
@@ -453,7 +456,9 @@ pub(crate) struct MaterialData {
 	/// The material's key in the coverage shaders, or `u32::MAX` for a material they don't test.
 	pub(crate) coverage_arm: u32,
 	pub(crate) alpha_cutoff: f32,
-	pub(crate) _padding: [u32; 2],
+	/// The field-table slot of each vector field the material's graph reads, in the order the graph first names them,
+	/// or `u32::MAX` where no field has the name.
+	pub(crate) fields: [u32; MAX_MATERIAL_FIELDS],
 }
 
 impl Default for MaterialData {
@@ -461,6 +466,7 @@ impl Default for MaterialData {
 		Self {
 			textures: [u32::MAX; MAX_MATERIAL_TEXTURES],
 			coverage_arm: u32::MAX,
+			fields: [u32::MAX; MAX_MATERIAL_FIELDS],
 			..bytemuck::Zeroable::zeroed()
 		}
 	}

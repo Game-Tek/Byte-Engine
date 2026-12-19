@@ -183,6 +183,12 @@ impl<'a> Compiler<'a> {
 					src: value as u32,
 				}))
 			}
+			// A `StorageImage3D` takes a `vec3u` texel coordinate.
+			"image_load" if crate::is_volume_image(self.program, &arguments[0]) => {
+				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Read)?;
+				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec3U)?;
+				Ok(self.emit_cold_to(|register| ImageInstruction::LoadVolume { register, slot, coord }))
+			}
 			"image_load" | "image_load_u32" => {
 				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Read)?;
 				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
@@ -221,6 +227,10 @@ impl<'a> Compiler<'a> {
 			"texture_size" => {
 				let slot = self.resolve_texture_slot(&arguments[0], RequiredAccess::Read)?;
 				Ok(self.emit_cold_to(|register| TextureInstruction::TextureSize { register, slot }))
+			}
+			"image_size" if crate::is_volume_image(self.program, &arguments[0]) => {
+				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Any)?;
+				Ok(self.emit_cold_to(|register| ImageInstruction::VolumeSize { register, slot }))
 			}
 			"image_size" => {
 				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Any)?;
@@ -624,6 +634,12 @@ impl<'a> Compiler<'a> {
 			}
 			// A tile shader writes one of its outputs, bound as an image at its output slot, where other stages write a
 			// storage image.
+			"write" if crate::is_volume_image(self.program, &arguments[0]) => {
+				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Write)?;
+				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec3U)?;
+				let value = self.compile_value_expression(&arguments[2], &ValueType::Vec4F)?;
+				self.emit_cold(ImageInstruction::WriteVolume { slot, coord, value });
+			}
 			"write" => {
 				let output_location = crate::referenced_output(self.program, &arguments[0]).and_then(|output| {
 					match self.program[output].node() {

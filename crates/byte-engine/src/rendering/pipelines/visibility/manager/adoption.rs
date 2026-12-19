@@ -300,6 +300,40 @@ impl VisibilityPipelineManager {
 		}
 	}
 
+	/// Points the scene set at the application's vector fields and gives every material that reads fields the slots
+	/// its names resolve to, whenever a field was created or removed or such a material loaded.
+	///
+	/// A removed field's image stays bound, which is harmless: its record in the table says no field holds the slot.
+	pub(super) fn follow_fields(&mut self, frame: &mut ghi::implementation::Frame, fields: &Fields) {
+		if self.fields_generation == Some(fields.generation()) {
+			return;
+		}
+		self.fields_generation = Some(fields.generation());
+
+		let scene = self.scene.binder();
+		let mut writes = SmallVec::<[ghi::DescriptorWrite; 8]>::new();
+		writes.push(scene.buffer("vector_field_table", fields.table()));
+		for (slot, image) in fields.images() {
+			let array = match FieldKind::of_slot(slot) {
+				FieldKind::Plane => "vector_fields_2d",
+				FieldKind::Volume => "vector_fields_3d",
+			};
+			writes.push(scene.texture_element(array, image, FieldKind::image_index(slot)));
+		}
+		frame.write(&writes);
+
+		for (material, names) in &self.material_fields {
+			let slots = &mut self.materials[*material as usize].fields;
+			// The shader generator refuses a graph that reads more fields than an entry holds.
+			for (slot, name) in slots.iter_mut().zip(names) {
+				*slot = fields.slot(name).unwrap_or(u32::MAX);
+			}
+		}
+		if !self.material_fields.is_empty() {
+			self.materials_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
+		}
+	}
+
 	/// Adopts material metadata and its `evaluation` into the canonical table and wires its texture dependencies. A
 	/// material the uber shaders evaluate becomes available once its phase's uber shader holds its arm.
 	///
@@ -318,6 +352,7 @@ impl VisibilityPipelineManager {
 			hit_group,
 			reads_backdrop,
 			scatters,
+			fields,
 			..
 		} = material;
 		for shading in [&mut self.surfel_shading, &mut self.probe_shading].into_iter().flatten() {
@@ -330,6 +365,12 @@ impl VisibilityPipelineManager {
 			);
 		}
 		self.materials[index as usize] = record;
+		// A reloaded material may read other fields than before. Its slots are resolved with the next frame's fields.
+		self.material_fields.retain(|(material, _)| *material != index);
+		if !fields.is_empty() {
+			self.material_fields.push((index, fields));
+			self.fields_generation = None;
+		}
 
 		let name: Arc<str> = id.into();
 		let covered = self.drawable(evaluation, alpha_mode, coverage_arm, displacement, &name);

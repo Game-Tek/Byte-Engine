@@ -35,7 +35,6 @@ impl GLTFAssetHandler {
 		settings: MeshSettings,
 	) -> Result<MeshProcessorSession, LoadErrors> {
 		let skin_joint_counts = skin_bindings.iter().map(|skin| skin.entries.len()).collect::<Vec<_>>();
-		let primitive_attributes = GltfPrimitiveAttributes::from_layout(&vertex_layout);
 		let mut mesh_processor = MeshProcessorSession::new(vertex_layout, skeleton, skin_bindings, settings);
 
 		for ((primitive, transform, transform_node, skin), material_slot) in primitives.iter().zip(material_slots) {
@@ -60,7 +59,6 @@ impl GLTFAssetHandler {
 				transform_node: *transform_node,
 				skin: *skin,
 				skin_joint_count: skin.map(|skin| skin_joint_counts[skin as usize]),
-				attributes: primitive_attributes,
 			};
 			mesh_processor.push_primitive(&source).map_err(|error| {
 				match error {
@@ -110,22 +108,7 @@ impl GLTFAssetHandler {
 			LoadErrors::FailedToProcess
 		})?;
 		declare_root_bone(&context, spec, &mut graph.skeleton)?;
-		let vertex_layouts = gltf
-			.meshes()
-			.flat_map(|mesh| {
-				mesh.primitives().map(|primitive| {
-					primitive
-						.attributes()
-						.filter_map(|(semantic, _)| gltf_vertex_component(semantic))
-						.collect::<Vec<VertexComponent>>()
-				})
-			})
-			.collect::<Vec<_>>();
-		let vertex_layout =
-			include_skin_vertex_layout(normalize_vertex_layouts(&vertex_layouts), &vertex_layouts).map_err(|error| {
-				log::error!("Failed to import glTF vertex layout '{}': {error}", url.as_ref());
-				LoadErrors::FailedToProcess
-			})?;
+		let vertex_layout = gltf_vertex_layout(gltf);
 
 		// Preserve the existing all-scenes traversal order while sourcing transforms from the canonical node graph.
 		let mut flat_tree = Vec::with_capacity(gltf.nodes().len());

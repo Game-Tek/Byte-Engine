@@ -8,7 +8,7 @@ use crate::{
 	processing::processors::{
 		image::{ImageProcessorSettings, ImageSource, Semantic, gamma_from_semantic},
 		impostor::{IMPOSTOR_FRAGMENT, ImpostorLayer, ImpostorProjection, ImpostorSettings},
-		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshSettings},
+		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshPrecision, MeshSettings},
 	},
 	resources::geometry::mesh::MAX_PRIMITIVE_LODS,
 };
@@ -154,7 +154,24 @@ pub(crate) fn mesh_settings(spec: Option<&BEADType>, lightmap_uvs: bool) -> Resu
 			},
 			resolution: manifest.resolution,
 		}),
+		precision: mesh_precision(spec)?,
 	})
+}
+
+/// Reads how finely a BEAD manifest asks its meshes to be stored, or the default when it doesn't say.
+pub(crate) fn mesh_precision(spec: Option<&BEADType>) -> Result<MeshPrecision, String> {
+	let precision = match spec.and_then(|spec| spec.get("precision")) {
+		Some(value) => <MeshPrecision as serde::Deserialize>::deserialize(value)
+			.map_err(|error| format!("`precision` is invalid: {error}"))?,
+		None => MeshPrecision::default(),
+	};
+	if !(precision.position_step.is_finite() && precision.position_step > 0.0) {
+		return Err(format!(
+			"`precision.position_step` is {}, but it must be a length above zero",
+			precision.position_step
+		));
+	}
+	Ok(precision)
 }
 
 /// The `ImpostorManifest` struct is the `impostor` object of a model's BEAD manifest, before it is checked.
@@ -640,7 +657,7 @@ impl<'f> ContainerRequest<'f> {
 	}
 }
 
-/// Writes a processed container mesh into resource storage and commits it.
+/// Finishes a processed container mesh and stores it whole, which lets storage compress its payload.
 ///
 /// `materials` holds the resolved material of each slot the mesh's primitives reference.
 pub(crate) async fn commit_mesh(
@@ -649,19 +666,25 @@ pub(crate) async fn commit_mesh(
 	mesh: crate::processing::processors::mesh::MeshProcessorSession,
 	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
 ) -> Result<(), handler::LoadErrors> {
-	let mut transaction = context.begin_resource(url, mesh.payload_size(materials)).await?;
-	let (mesh, stream_descriptions) = mesh
-		.finish_into_resource(materials, &mut transaction)
-		.await
-		.map_err(|_| handler::LoadErrors::FailedToStore)?;
+	let (mesh, payload) = finish_mesh(url, mesh, materials);
 
-	context
-		.commit(
-			transaction,
-			crate::ProcessedAsset::new(url, mesh).with_streams(stream_descriptions),
-		)
-		.await
-		.map(drop)
+	context.store_owned(mesh, payload).await.map(drop)
+}
+
+/// Finishes a processed mesh as the resource `url` and its payload, ready to store.
+///
+/// A bake that stores many meshes collects them and passes them to
+/// [`BakeContext::store_group`](handler::BakeContext::store_group). Any other calls [`commit_mesh`].
+pub(crate) fn finish_mesh(
+	url: ResourceId<'_>,
+	mesh: crate::processing::processors::mesh::MeshProcessorSession,
+	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
+) -> (crate::ProcessedAsset, Box<[u8]>) {
+	let mesh = mesh.finish(materials);
+	(
+		crate::ProcessedAsset::new(url, mesh.mesh).with_streams(mesh.stream_descriptions),
+		mesh.buffer,
+	)
 }
 
 /// Stores one generated model and returns the serialized reference used by its parent resource.
@@ -927,6 +950,41 @@ mod mesh_lod_settings_tests {
 	}
 
 	#[test]
+	fn bead_precision_fills_in_defaults_and_rejects_what_it_does_not_know() {
+		let parse = |source: &str| {
+			let spec = super::parse_json(source).unwrap();
+			super::mesh_settings(Some(&spec), false).map(|settings| settings.precision)
+		};
+		let default = super::MeshPrecision::default();
+
+		assert_eq!(parse("{}"), Ok(default));
+		assert_eq!(parse("{ precision: {} }"), Ok(default));
+		assert_eq!(
+			parse("{ precision: { position_step: 0.01 } }"),
+			Ok(super::MeshPrecision {
+				position_step: 0.01,
+				..default
+			})
+		);
+		assert_eq!(
+			parse("{ precision: { normals: \"full\" } }"),
+			Ok(super::MeshPrecision {
+				normals: crate::processing::processors::mesh::NormalPrecision::Full,
+				..default
+			})
+		);
+		for source in [
+			"{ precision: { position_step: 0 } }",
+			"{ precision: { position_step: -1 } }",
+			"{ precision: { normals: \"half\" } }",
+			"{ precision: { tangents: \"full\" } }",
+		] {
+			let error = parse(source).expect_err(source);
+			assert!(error.contains("`precision"), "{error} should name what to fix");
+		}
+	}
+
+	#[test]
 	fn bead_lightmap_uvs_follow_the_bake_and_the_manifest() {
 		let parse = |source: &str, built_in| super::mesh_settings(Some(&super::parse_json(source).unwrap()), built_in);
 		let resolution = |resolution| {
@@ -1008,28 +1066,25 @@ pub async fn read_asset_from_source<'a>(
 pub(crate) fn path_has_exact_case(base: &std::path::Path, relative: &str) -> std::io::Result<bool> {
 	use std::path::Component;
 
-	// Fast path: on case-insensitive filesystems, `canonicalize` returns the exact on-disk casing in one syscall
-	// instead of enumerating every directory along the path with `read_dir`. If all relative components are normal and
-	// match the canonical suffix byte-for-byte, the casing is exact; symlinks and mismatches fall through below.
-	let relative_path = std::path::Path::new(relative);
-	if relative_path.components().all(|component| matches!(component, Component::Normal(_))) {
-		match std::fs::canonicalize(base.join(relative_path)) {
-			Ok(canonical) => {
-				let mut expected = relative_path.components().rev();
-				let mut actual = canonical.components().rev();
-				let exact = expected.by_ref().all(|want| actual.next() == Some(want));
-				if exact {
-					return Ok(true);
-				}
-			}
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-			Err(_) => {}
-		}
-	}
-
 	let mut directory = base.to_path_buf();
+	let mut components = std::path::Path::new(relative).components();
 
-	for component in std::path::Path::new(relative).components() {
+	loop {
+		// Canonicalizing a path returns the spelling on disk in one call, instead of listing every directory along it. A
+		// path that matches it is spelled exactly. One that goes through a symbolic link doesn't match, so the directory
+		// that holds the link is listed below, and the rest of the path tries again from inside the link.
+		let rest = components.as_path();
+		if rest.components().all(|component| matches!(component, Component::Normal(_))) {
+			match std::fs::canonicalize(directory.join(rest)) {
+				Ok(canonical) if canonical.ends_with(rest) => return Ok(true),
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+				_ => {}
+			}
+		}
+
+		let Some(component) = components.next() else {
+			return Ok(true);
+		};
 		match component {
 			Component::Normal(name) => {
 				let listed = if directory.as_os_str().is_empty() {
@@ -1055,8 +1110,6 @@ pub(crate) fn path_has_exact_case(base: &std::path::Path, relative: &str) -> std
 			Component::RootDir | Component::Prefix(_) => directory = std::path::PathBuf::from(component.as_os_str()),
 		}
 	}
-
-	Ok(true)
 }
 
 /// Maps source bytes when possible, falling back to an allocated asynchronous read.

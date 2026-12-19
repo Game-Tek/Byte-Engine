@@ -17,7 +17,7 @@ use crate::{
 		image::Image,
 		thumbnail::{THUMBNAIL_EXTENT, THUMBNAIL_RGBA_BYTES},
 	},
-	types::{Formats, Gamma, IndexStreamTypes, Streams, VertexSemantics},
+	types::{Formats, Gamma, Streams, VertexSemantics},
 };
 
 /// The `ThumbnailError` struct reports why a thumbnail couldn't be drawn, as a sentence for the bake's log.
@@ -214,71 +214,83 @@ pub(crate) fn append_texture(
 	})
 }
 
+/// The most triangles one flat draw holds, whose corners 16-bit indices can still count.
+const FLAT_DRAW_TRIANGLES: usize = (u16::MAX as usize + 1) / 3;
+
 /// Appends to `input` every primitive of `mesh` at full detail, from the mesh's stored `payload`: first the vertices,
 /// as a position and a normal of three floats each, then the triangles' 16-bit indices. Returns the ranges of both and
-/// each primitive's draw.
+/// the draws that cover every primitive.
+///
+/// A primitive without normals is drawn flat: each triangle gets vertices of its own, with the triangle's normal.
 pub(crate) fn append_mesh(
 	mesh: &Mesh,
 	payload: &[u8],
 	input: &mut Vec<u8>,
 ) -> Result<(Range<usize>, Range<usize>, Vec<MeshDraw>), String> {
-	/// The bytes of one `vec3f` vertex element.
-	const VEC3F: usize = 12;
-
-	// A stream's range in the payload: the mesh's stream of its type, then the primitive's part of it.
-	let range = |primitive: &crate::resources::geometry::mesh::Primitive, stream_type: Streams| {
-		let whole = mesh.stream(stream_type, 0)?;
-		let part = primitive.stream(stream_type, 0)?;
-		let start = whole.offset + part.offset;
-		Some((start..start + part.size, part.stride))
-	};
-	let missing = |what: &str| {
-		format!(
-			"A primitive of the mesh has no {what} stream. The most likely cause is a mesh baked without normals, which thumbnails shade with."
-		)
+	const TRUNCATED: &str =
+		"The mesh's streams don't hold what it describes. The most likely cause is a truncated payload. Bake the mesh again.";
+	let push = |input: &mut Vec<u8>, position: [f32; 3], normal: [f32; 3]| {
+		input.extend_from_slice(
+			[position, normal]
+				.map(|vector| vector.map(f32::to_le_bytes))
+				.as_flattened()
+				.as_flattened(),
+		);
 	};
 
 	let vertices_start = input.len();
-	let mut layouts = Vec::with_capacity(mesh.primitives.len());
+	let mut indices = Vec::<u16>::new();
+	let mut draws = Vec::with_capacity(mesh.primitives.len());
 	for primitive in mesh.primitives() {
-		let (positions, position_stride) =
-			range(primitive, Streams::Vertices(VertexSemantics::Position)).ok_or_else(|| missing("Vertex.Position"))?;
-		let (normals, normal_stride) =
-			range(primitive, Streams::Vertices(VertexSemantics::Normal)).ok_or_else(|| missing("Vertex.Normal"))?;
-		if position_stride != VEC3F || normal_stride != VEC3F {
-			return Err("The mesh's positions or normals aren't three floats each. The most likely cause is a mesh baked by another engine version.".to_string());
+		// Each level's streams hold the vertices it adds to the coarser levels, which come first in the primitive's order.
+		let levels = || (0..primitive.lods.len() as u8).rev();
+		let positions = levels().filter_map(|level| mesh.positions(primitive, payload, level));
+		let positions = positions.flatten().collect::<Vec<_>>();
+		let normals = levels().filter_map(|level| mesh.normals(primitive, payload, level));
+		let normals = normals.flatten().collect::<Vec<_>>();
+		let mut triangles = Vec::new();
+		mesh.visit_triangles(primitive, payload, 0, |triangle| triangles.push(triangle))
+			.ok_or(TRUNCATED)?;
+		let flat = normals.is_empty();
+		if positions.len() != primitive.vertex_count as usize
+			|| !(flat || normals.len() == positions.len())
+			|| triangles
+				.as_flattened()
+				.iter()
+				.any(|&vertex| usize::from(vertex) >= positions.len())
+		{
+			return Err(TRUNCATED.to_string());
 		}
-		let (positions, normals) = payload.get(positions).zip(payload.get(normals)).ok_or_else(|| {
-			"The mesh's vertex streams lie past its payload. The most likely cause is a truncated payload.".to_string()
-		})?;
-		let vertex_count = positions.len() / VEC3F;
-		for (position, normal) in positions.as_chunks::<VEC3F>().0.iter().zip(normals.as_chunks::<VEC3F>().0) {
-			input.extend_from_slice(position);
-			input.extend_from_slice(normal);
+
+		let draw_triangles = if flat { FLAT_DRAW_TRIANGLES } else { triangles.len().max(1) };
+		for triangles in triangles.chunks(draw_triangles) {
+			draws.push(MeshDraw {
+				index_count: (triangles.len() * 3) as u32,
+				first_index: indices.len() as u32,
+				vertex_offset: ((input.len() - vertices_start) / 24) as i32,
+			});
+			if flat {
+				for triangle in triangles {
+					let [a, b, c] = triangle.map(|vertex| positions[usize::from(vertex)]);
+					let edge = |to: [f32; 3]| std::array::from_fn(|axis| to[axis] - a[axis]);
+					// The shader turns the normal toward the viewer, so its sign doesn't matter.
+					let normal = normalize(cross(edge(b), edge(c)));
+					for corner in [a, b, c] {
+						push(input, corner, normal);
+					}
+				}
+				indices.extend(0..(triangles.len() * 3) as u16);
+			} else {
+				for (&position, &normal) in positions.iter().zip(&normals) {
+					push(input, position, normal);
+				}
+				indices.extend(triangles.as_flattened());
+			}
 		}
-		layouts.push(vertex_count);
 	}
 	let vertices = vertices_start..input.len();
-
-	let indices_start = input.len();
-	let mut draws = Vec::with_capacity(layouts.len());
-	let mut vertex_offset = 0;
-	for (primitive, vertex_count) in mesh.primitives().zip(layouts) {
-		let (triangles, _) = range(primitive, Streams::Indices(IndexStreamTypes::FlatTriangles))
-			.ok_or_else(|| missing("Indices.FlatTriangles"))?;
-		let triangles = payload.get(triangles).ok_or_else(|| {
-			"The mesh's triangle stream lies past its payload. The most likely cause is a truncated payload.".to_string()
-		})?;
-		let first_index = ((input.len() - indices_start) / 2) as u32;
-		input.extend_from_slice(triangles);
-		draws.push(MeshDraw {
-			index_count: (triangles.len() / 2) as u32,
-			first_index,
-			vertex_offset,
-		});
-		vertex_offset += vertex_count as i32;
-	}
-	Ok((vertices, indices_start..input.len(), draws))
+	input.extend(indices.iter().flat_map(|index| index.to_le_bytes()));
+	Ok((vertices.clone(), vertices.end..input.len(), draws))
 }
 
 /// The `MeshCamera` struct is how a mesh thumbnail looks at its mesh, as the vertex shader reads it: the transform from
@@ -384,6 +396,55 @@ mod tests {
 	fn project(camera: &MeshCamera, point: [f32; 3]) -> [f32; 3] {
 		let m = &camera.view_projection;
 		[0, 1, 2].map(|row| m[row] * point[0] + m[4 + row] * point[1] + m[8 + row] * point[2] + m[12 + row])
+	}
+
+	#[test]
+	fn a_mesh_with_coarser_levels_draws_every_full_detail_triangle_from_its_own_vertices() {
+		let (mesh, payload, triangles) = crate::processing::processors::mesh::tests::detailed_mesh();
+		let mut input = Vec::new();
+		let (vertices, indices, draws) = append_mesh(&mesh, &payload, &mut input).unwrap();
+
+		let primitive = &mesh.primitives[0];
+		assert_eq!(
+			vertices.len(),
+			primitive.vertex_count as usize * 24,
+			"a position and a normal per vertex"
+		);
+		assert_eq!(draws.len(), 1);
+		assert_eq!((draws[0].index_count as usize, indices.len()), (triangles * 3, triangles * 6));
+		let mut used = vec![false; primitive.vertex_count as usize];
+		for index in input[indices].as_chunks::<2>().0 {
+			used[u16::from_le_bytes(*index) as usize] = true;
+		}
+		assert!(used.iter().all(|used| *used), "the grid's triangles use every vertex");
+	}
+
+	#[test]
+	fn a_mesh_without_normals_draws_each_triangle_flat() {
+		let (mesh, payload, triangles) = crate::processing::processors::mesh::tests::mesh_without_normals();
+		let mut input = Vec::new();
+		let (vertices, indices, draws) = append_mesh(&mesh, &payload, &mut input).unwrap();
+
+		assert!(triangles > FLAT_DRAW_TRIANGLES, "the mesh should need more than one draw");
+		assert_eq!(
+			draws.iter().map(|draw| draw.index_count as usize).sum::<usize>(),
+			triangles * 3
+		);
+		let vertices: &[[[f32; 3]; 2]] = &bytemuck::pod_collect_to_vec(&input[vertices]);
+		let indices: &[u16] = &bytemuck::pod_collect_to_vec(&input[indices]);
+		for draw in &draws {
+			for triangle in indices[draw.first_index as usize..][..draw.index_count as usize]
+				.as_chunks::<3>()
+				.0
+			{
+				let [[a, normal], [b, _], [c, _]] =
+					triangle.map(|index| vertices[draw.vertex_offset as usize + usize::from(index)]);
+				for to in [b, c] {
+					let along = dot(normal, std::array::from_fn(|axis| to[axis] - a[axis]));
+					assert!(along.abs() < 1.0e-5, "the normal should be square to the triangle");
+				}
+			}
+		}
 	}
 
 	#[test]

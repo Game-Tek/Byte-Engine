@@ -26,13 +26,17 @@ pub struct AuthoredLevel {
 /// Implement each method with a concrete iterator over source-format data. The returned iterators are statically dispatched and
 /// may normalize values while they are read. After creating a source, pass a shared reference to
 /// [`MeshProcessorSession::push_primitive`](super::MeshProcessorSession::push_primitive).
+///
+/// Only indices and positions are required. Leave every other property the source format doesn't hold at its default,
+/// `None`, instead of making values up: the mesh then stores nothing for it, and each reader
+/// [fills it in](/docs/reference/assets#vertex-properties).
 pub trait MeshPrimitiveSource {
 	type Error;
 
 	/// Returns the index of this primitive's material in the list the importer passes when it finishes the mesh.
 	///
 	/// Geometry doesn't depend on material contents, so an importer can process primitives while their materials
-	/// still bake and resolve the slots only at [`MeshProcessorSession::finish_into`](super::MeshProcessorSession::finish_into).
+	/// still bake and resolve the slots only at [`MeshProcessorSession::finish`](super::MeshProcessorSession::finish).
 	/// Finishing the mesh panics when a slot is outside that list.
 	fn material_slot(&self) -> usize;
 

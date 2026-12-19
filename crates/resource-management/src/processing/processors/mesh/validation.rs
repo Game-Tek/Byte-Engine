@@ -14,6 +14,11 @@ pub enum MeshProcessingError {
 		meshlets: usize,
 	},
 	AttributeLengthMismatch(VertexSemantics),
+	/// A triangle names a vertex the primitive doesn't have.
+	IndexOutOfRange {
+		index: u32,
+		vertices: usize,
+	},
 	InvalidTriangleIndexCount,
 	InvalidPositionData,
 	FailedToBuildMeshlets,
@@ -24,7 +29,8 @@ impl std::fmt::Display for MeshProcessingError {
 		match self {
 			Self::TooManyVertices { primitive, vertices } => write!(
 				f,
-				"Primitive {primitive} has {vertices} vertices, more than the 65,536 a primitive holds. The most likely cause is a glTF primitive that large: the importer splits large FBX primitives, but not glTF ones. Split the primitive in the source model."
+				"Primitive {primitive} has {vertices} vertices, more than the 65,536 a primitive holds. The most likely cause is a primitive with authored detail levels, which mesh processing can't split. Split the primitive and its levels in the source model. See {}.",
+				crate::online_docs_url("reference/assets#primitive-limits")
 			),
 			Self::TooManyLightmapVertices { primitive, vertices } => write!(
 				f,
@@ -43,6 +49,10 @@ impl std::fmt::Display for MeshProcessingError {
 			Self::AttributeLengthMismatch(semantic) => write!(
 				f,
 				"Mesh attribute length does not match the position stream. The most likely cause is that {semantic:?} does not contain one value per vertex."
+			),
+			Self::IndexOutOfRange { index, vertices } => write!(
+				f,
+				"A triangle names vertex {index}, but the primitive has {vertices} vertices. The most likely cause is a corrupt or truncated index stream in the source model. Re-export the model."
 			),
 			Self::InvalidTriangleIndexCount => write!(
 				f,

@@ -336,6 +336,13 @@ impl AssetVersion {
 		self
 	}
 
+	/// Returns whether this recorded version already holds the content hash of the file `current` describes: it
+	/// has one, and the file's size and modification time didn't change since.
+	pub(crate) fn holds_content_of(&self, current: &AssetVersion) -> bool {
+		self.source.as_ref().is_some_and(|source| source.content_hash.is_some())
+			&& self.compare(current) == VersionChange::Unchanged
+	}
+
 	/// Compares this recorded version with the file's `current` one, using only what both already hold.
 	pub(crate) fn compare(&self, current: &AssetVersion) -> VersionChange {
 		match (&self.source, &current.source) {
@@ -839,6 +846,35 @@ pub mod tests {
 			let id = ResourceId::new(id);
 			assert_eq!(storage_backend.version(id).await, Ok(AssetVersion::missing()), "{id:?}");
 			assert!(storage_backend.resolve(id, &Global).await.is_err(), "{id:?}");
+		}
+
+		fs::remove_dir_all(directory).unwrap();
+	}
+
+	/// A directory that's a symbolic link, as an application's `byte_engine` often is, holds its files under the link's
+	/// own name, whatever the directory it leads to is called.
+	#[cfg(unix)]
+	#[crate::r#async::test]
+	async fn ids_through_a_linked_directory_are_case_sensitive() {
+		let directory = temporary_asset_directory();
+		fs::create_dir_all(directory.join("Elsewhere/Rocks")).unwrap();
+		fs::write(directory.join("Elsewhere/Rocks/rock.jpg"), b"pixels").unwrap();
+		let assets = directory.join("assets");
+		fs::create_dir_all(&assets).unwrap();
+		std::os::unix::fs::symlink(directory.join("Elsewhere"), assets.join("engine")).unwrap();
+
+		let storage_backend = FileStorageBackend::new(assets);
+		let exact = ResourceId::new("engine/Rocks/rock.jpg");
+		assert_ne!(storage_backend.version(exact).await, Ok(AssetVersion::missing()));
+		for id in [
+			"Engine/Rocks/rock.jpg",
+			"engine/rocks/rock.jpg",
+			"engine/Rocks/Rock.jpg",
+			"Elsewhere/Rocks/rock.jpg",
+			"engine/Rocks/moss.jpg",
+		] {
+			let id = ResourceId::new(id);
+			assert_eq!(storage_backend.version(id).await, Ok(AssetVersion::missing()), "{id:?}");
 		}
 
 		fs::remove_dir_all(directory).unwrap();

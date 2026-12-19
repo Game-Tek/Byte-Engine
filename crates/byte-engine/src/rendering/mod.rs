@@ -64,6 +64,7 @@ pub use renderer::Renderer;
 pub use resources::resource::{Query, Resource};
 pub use scene::SceneId;
 pub use scene::pose::UpdatePose;
+pub use scene::ready_query::{DrawReady, DrawReadyQuery};
 pub use scene::renderable::{mesh::RenderableMesh, terrain::RenderableTerrain};
 pub use scene::shown_transforms::ShownTransforms;
 pub(crate) use shaders::material_parameter::MaterialParameterTarget;

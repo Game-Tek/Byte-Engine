@@ -616,7 +616,7 @@ fn direct_storage_queue_capacity(max_commands_in_flight: usize) -> Result<u16, R
 /// Selects the physical file range, stored size, and request compression used by one DirectStorage request.
 ///
 /// A GDeflate file may hold blocks that did not shrink. Such a block stores exactly its decoded bytes, so a stored
-/// range as large as the decoded size is read without decompression. This is the same convention CPU LZ4 payloads use.
+/// range as large as the decoded size is read without decompression. This is the same convention CPU-compressed payloads use.
 fn native_source_range(
 	request: usize,
 	source: ResourceIoFileRegion,

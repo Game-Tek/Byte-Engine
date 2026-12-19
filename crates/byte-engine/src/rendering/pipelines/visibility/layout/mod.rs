@@ -383,8 +383,9 @@ pub(crate) struct ShaderPrimitiveLod {
 	/// mesh, and geometry with one level. Every level coarser than a resident one is resident, so the record it names
 	/// always names resident geometry.
 	pub(crate) coarser: u32,
-	/// Rounds the record up to one 64-byte cache line.
-	pub(crate) padding: u32,
+	/// One when the mesh has no normals for the primitive, zero otherwise. The shaders then shade each triangle with its
+	/// own plane's normal. The vertices still hold normals, smoothed over the triangles, for displacement to move along.
+	pub(crate) face_normals: u32,
 }
 
 impl ShaderPrimitiveLod {

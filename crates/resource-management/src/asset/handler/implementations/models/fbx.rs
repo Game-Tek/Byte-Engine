@@ -45,6 +45,7 @@ mod tests {
 			},
 			image::Image,
 			shading::material::{MaterialModel, ValueModel, VariantModel},
+			geometry::streams::{decode_position, visit_triangles},
 		},
 		types::{AlphaMode, Formats, Gamma, IndexStreamTypes, Streams, VertexSemantics},
 	};
@@ -179,10 +180,41 @@ mod tests {
 		assert_eq!(bounds.min().to_array(), [0.0, 0.0, 0.0]);
 		assert_close([bounds.max().x(), bounds.max().y()], [0.01, 0.01]);
 		assert_eq!(bounds.max().z(), 0.0);
-		assert_eq!(
-			primitive_f32_values::<2>(&processed, 0, VertexSemantics::UV),
-			[[0.0, 1.0], [1.0, 0.75], [0.25, 0.0]]
-		);
+		// FBX UVs start at the bottom left; texture coordinates start at the top left. Importing turns the triangle's
+		// winding around, and vertices are stored in the order its corners use them.
+		let uvs = primitive_f32_values::<2>(&processed, 0, VertexSemantics::UV);
+		assert_eq!(uvs, [[0.0, 1.0], [0.25, 0.0], [1.0, 0.75]]);
+	}
+
+	#[test]
+	fn a_mesh_without_normals_stores_them_only_where_the_file_marks_smoothing() {
+		let source = std::str::from_utf8(SHARED_EDGE_UV_SEAM_FBX).unwrap();
+		let start = source.find("LayerElementNormal: 0").unwrap();
+		let end = source.find("LayerElementUV: 0").unwrap();
+		for (smoothing, stores_normals) in [(None, false), (Some("0,0"), false), (Some("1,1"), true)] {
+			let layer = smoothing.map_or(String::new(), |faces| {
+				format!(
+					"LayerElementSmoothing: 0 {{\nVersion: 102\nName: \"\"\nMappingInformationType: \"ByPolygon\"\nReferenceInformationType: \"Direct\"\nSmoothing: *2 {{\na: {faces}\n}}\n}}\n"
+				)
+			});
+			let kind = if smoothing.is_some() {
+				"LayerElementSmoothing"
+			} else {
+				"LayerElementUnknown"
+			};
+			let source = [&source[..start], &layer, &source[end..]]
+				.concat()
+				.replace("\"LayerElementNormal\"", &format!("\"{kind}\""));
+			let scene = load_fbx_scene(source.as_bytes(), "bare.fbx").expect("the edited fixture should parse");
+
+			let processed = import_test_fbx_meshes(&scene, None, &[], &Global).expect("a mesh without normals should import");
+
+			let stores = |semantic| processed.mesh.primitives[0].stream(Streams::Vertices(semantic), 0).is_some();
+			assert_eq!(stores(VertexSemantics::Normal), stores_normals, "smoothing {smoothing:?}");
+			assert!(stores(VertexSemantics::UV));
+			// The faces share the vertices that only a normal could have split.
+			assert_eq!(processed.mesh.primitives[0].vertex_count, 5);
+		}
 	}
 
 	#[test]
@@ -190,13 +222,7 @@ mod tests {
 		let scene = load(DEGENERATE_QUAD_FBX, "degenerate_quad.fbx");
 		let processed = import_test_fbx_meshes(&scene, None, &[], &Global).unwrap();
 		assert_eq!(processed.mesh.primitives[0].vertex_count, 3);
-		assert_eq!(
-			processed.mesh.primitives[0]
-				.stream(Streams::Indices(IndexStreamTypes::FlatTriangles), 0)
-				.unwrap()
-				.size,
-			6
-		);
+		assert_eq!(primitive_triangle_indices(&processed, 0).len(), 3);
 	}
 
 	#[test]
@@ -771,7 +797,14 @@ mod tests {
 
 	fn first_clockwise_triangle_area(scene: &ufbx::Scene) -> f32 {
 		let processed = import_test_fbx_meshes(scene, None, &[], &Global).unwrap();
-		let positions = primitive_f32_values::<3>(&processed, 0, VertexSemantics::Position);
+		let stored = primitive_stream(&processed, 0, Streams::Vertices(VertexSemantics::Position));
+		let step = processed.mesh.position_step;
+		let positions = stored
+			.as_chunks()
+			.0
+			.iter()
+			.map(|stored| decode_position(stored, step))
+			.collect::<Vec<_>>();
 		let indices = primitive_triangle_indices(&processed, 0);
 		let (a, b, c) = (
 			positions[indices[0] as usize],
@@ -808,13 +841,19 @@ mod tests {
 			.collect()
 	}
 
+	/// Returns the vertices one primitive's full-detail triangles name, for a mesh whose primitives have one level each.
 	fn primitive_triangle_indices(processed: &ProcessedMesh, primitive_index: usize) -> Vec<u16> {
-		primitive_stream(processed, primitive_index, Streams::Indices(IndexStreamTypes::FlatTriangles))
-			.as_chunks::<2>()
-			.0
-			.iter()
-			.map(|bytes| u16::from_le_bytes(*bytes))
-			.collect()
+		let stream = |stream_type| primitive_stream(processed, primitive_index, stream_type);
+		let mut indices = Vec::new();
+		visit_triangles(
+			&stream(Streams::Meshlets),
+			&stream(Streams::Indices(IndexStreamTypes::VertexIndices)),
+			&stream(Streams::Indices(IndexStreamTypes::MeshletTriangles)),
+			0,
+			|triangle| indices.extend(triangle),
+		)
+		.expect("a processed mesh's streams should agree");
+		indices
 	}
 
 	fn material_values(material: &ImportedMaterial) -> ([f32; 4], f32, f32, [f32; 3]) {

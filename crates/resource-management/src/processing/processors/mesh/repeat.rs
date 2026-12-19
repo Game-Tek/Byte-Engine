@@ -1,21 +1,25 @@
-//! Repeating one baked primitive at many placements, as the source of one primitive that holds every copy.
+//! Reading a baked primitive back, and repeating it at many placements as the source of one primitive that holds
+//! every copy.
 //!
 //! A level bake stores each cluster of placements as a mesh of its own: it reads the placed mesh's full detail back
 //! with [`BakedPrimitive::read`], and pushes a [`ClusterPrimitive`] for each primitive into a
 //! [`MeshProcessorSession`](super::MeshProcessorSession), which bakes the copies as one primitive with detail levels
-//! simplified across the whole cluster.
+//! simplified across the whole cluster. A cell's [proxy](super::ProxyGeometry) reads any detail level back the same way.
 
 use std::convert::Infallible;
 
-use math::{Orientation, Point, Vector};
+use math::{AABB, Orientation, Point, Vector};
 
 use super::{MeshPrimitiveSource, VertexSkin};
 use crate::{
 	resources::{
 		ModelSpace,
-		geometry::mesh::{Mesh, Primitive},
+		geometry::{
+			mesh::{Mesh, Primitive},
+			streams::decode_position,
+		},
 	},
-	types::{IndexStreamTypes, Streams, VertexSemantics},
+	types::{Streams, VertexSemantics},
 };
 
 /// The `Placement` struct places one copy of a mesh, as a level's `transform` payload does: scaled axis by axis, then
@@ -28,8 +32,30 @@ pub struct Placement {
 }
 
 impl Placement {
+	/// Leaves a mesh where its own space puts it.
+	pub const IDENTITY: Self = Self {
+		position: [0.0; 3],
+		orientation: Orientation::identity(),
+		scale: [1.0; 3],
+	};
+
+	/// Returns the smallest box around the eight corners of `bounds` once placed.
+	pub fn bounds(&self, bounds: &AABB<ModelSpace>) -> AABB<ModelSpace> {
+		let corners = [bounds.min().to_array(), bounds.max().to_array()];
+		let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+		for corner in 0..8 {
+			// Each bit of the corner's number picks the low or the high side of one axis.
+			let placed = self.point(std::array::from_fn(|axis| corners[corner >> axis & 1][axis]));
+			for axis in 0..3 {
+				min[axis] = min[axis].min(placed[axis]);
+				max[axis] = max[axis].max(placed[axis]);
+			}
+		}
+		AABB::new(Point::new(min[0], min[1], min[2]), Point::new(max[0], max[1], max[2]))
+	}
+
 	/// Returns where the placement puts the model-space point `point`.
-	fn point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+	pub(super) fn point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
 		let [sx, sy, sz] = self.scale;
 		let turned = self
 			.orientation
@@ -40,7 +66,7 @@ impl Placement {
 
 	/// Returns which way the model-space direction `direction` points once placed: scaled by `scale`, turned, and
 	/// made unit length again. A direction that scales to nothing stays as it is.
-	fn direction(&self, [x, y, z]: [f32; 3], [sx, sy, sz]: [f32; 3]) -> [f32; 3] {
+	pub(super) fn direction(&self, [x, y, z]: [f32; 3], [sx, sy, sz]: [f32; 3]) -> [f32; 3] {
 		let turned = self
 			.orientation
 			.rotate_vector(Vector::<ModelSpace>::new(x * sx, y * sy, z * sz));
@@ -48,100 +74,105 @@ impl Placement {
 	}
 
 	/// Returns whether the placement mirrors the mesh, which an odd number of negative scale axes does.
-	fn mirrors(&self) -> bool {
+	pub(super) fn mirrors(&self) -> bool {
 		self.scale.iter().filter(|axis| **axis < 0.0).count() % 2 == 1
 	}
 
 	/// Returns the largest factor the placement scales any length by.
-	fn largest_scale(&self) -> f32 {
+	pub fn largest_scale(&self) -> f32 {
 		self.scale.iter().map(|axis| axis.abs()).fold(0.0, f32::max)
 	}
 }
 
-/// The `BakedPrimitive` struct holds the full detail of one primitive of a baked mesh, read back so it can be baked
+/// The `BakedPrimitive` struct holds one detail level of one primitive of a baked mesh, read back so it can be baked
 /// again, such as repeated at a cluster's placements.
 ///
-/// Read it with [`Self::read`], then repeat it with [`ClusterPrimitive`].
+/// Read it with [`Self::read`], then repeat it with [`ClusterPrimitive`] or merge it with
+/// [`ProxyGeometry::place`](super::ProxyGeometry::place).
 pub struct BakedPrimitive {
 	/// Index of the primitive's material in [`Mesh::materials`].
-	material: u32,
-	/// Radius of the primitive's bounding sphere, which a copy's caster radius scales.
-	radius: f32,
-	positions: Vec<[f32; 3]>,
-	normals: Option<Vec<[f32; 3]>>,
-	tangents: Option<Vec<[f32; 4]>>,
-	bitangents: Option<Vec<[f32; 3]>>,
-	uvs: Option<Vec<[f32; 2]>>,
-	colors: Option<Vec<[f32; 4]>>,
-	/// Full detail's triangles as the mesh stores them, already wound as the engine's front faces are.
-	triangles: Vec<[u16; 3]>,
+	pub(super) material: u32,
+	/// Radius of the largest thing the primitive draws, which a copy's caster radius scales.
+	pub(super) radius: f32,
+	pub(super) positions: Vec<[f32; 3]>,
+	pub(super) normals: Option<Vec<[f32; 3]>>,
+	pub(super) tangents: Option<Vec<[f32; 4]>>,
+	pub(super) bitangents: Option<Vec<[f32; 3]>>,
+	pub(super) uvs: Option<Vec<[f32; 2]>>,
+	pub(super) colors: Option<Vec<[f32; 4]>>,
+	/// The level's triangles as the mesh stores them, already wound as the engine's front faces are.
+	pub(super) triangles: Vec<[u16; 3]>,
+}
+
+/// Why a primitive that doesn't hold what its mesh describes can't be read, and how to fix it.
+const UNREADABLE: &str = "The most likely cause is a mesh baked by another engine version. Bake the mesh again.";
+
+/// Joins the values each detail level adds, coarsest level first, into one for each of `count` vertices, or returns
+/// `None` when no level has any.
+fn gather<T>(levels: impl Iterator<Item = impl Iterator<Item = T>>, count: usize) -> Result<Option<Vec<T>>, &'static str> {
+	let mut values: Vec<T> = levels.flatten().collect();
+	if values.is_empty() {
+		return Ok(None);
+	}
+	if values.len() < count {
+		return Err(UNREADABLE);
+	}
+	// Full detail's streams end with the vertices no triangle uses.
+	values.truncate(count);
+	Ok(Some(values))
+}
+
+/// Reads stored elements of `N` floats each.
+fn floats<const N: usize>(stored: &[u8]) -> impl Iterator<Item = [f32; N]> {
+	let components = stored.as_chunks::<4>().0.as_chunks::<N>().0.iter();
+	components.map(|components| components.map(f32::from_le_bytes))
 }
 
 impl BakedPrimitive {
-	/// Reads `primitive` of `mesh` from the mesh's whole loaded `payload`.
+	/// Reads detail level `level` of `primitive` of `mesh` from the mesh's whole loaded `payload`. Level 0 is full
+	/// detail.
 	///
-	/// Every vertex stream the mesh stores is read, except generated lightmap UVs, which a bake generates again for
+	/// Every vertex stream the primitive stores is read, except generated lightmap UVs, which a bake generates again for
 	/// the geometry it makes. Returns the most likely cause and its fix for a primitive that can't be read: one that is
 	/// skinned or animated by a node, or one whose payload doesn't hold what the mesh describes.
-	pub fn read(mesh: &Mesh, primitive: &Primitive, payload: &[u8]) -> Result<Self, &'static str> {
+	pub fn read(mesh: &Mesh, primitive: &Primitive, payload: &[u8], level: u8) -> Result<Self, &'static str> {
 		if primitive.skin.is_some() || primitive.transform_node.is_some() {
 			return Err(
 				"The most likely cause is that the mesh is skinned or animated, and repeated geometry never moves. Use a static mesh.",
 			);
 		}
-		const UNREADABLE: &str = "The most likely cause is a mesh baked by another engine version. Bake the mesh again.";
-		// A primitive's range of a stream is relative to the mesh's stream of that type and level.
-		let bytes = |stream_type: Streams, level: u8| -> Option<&[u8]> {
-			let block = mesh.stream(stream_type, level)?;
-			let range = primitive.stream(stream_type, level)?;
-			let start = block.offset.checked_add(range.offset)?;
-			payload.get(start..start.checked_add(range.size)?)
+		let detail = primitive.lods.get(level as usize).ok_or(UNREADABLE)?;
+		let count = detail.vertex_count as usize;
+		// Each level's vertex streams hold the vertices it adds to the coarser levels, so they are read coarsest first,
+		// up to the level itself.
+		let levels = || (level..primitive.lods.len() as u8).rev();
+		let stored = |semantic| {
+			levels().filter_map(move |level| mesh.stream_bytes(primitive, payload, Streams::Vertices(semantic), level))
 		};
-		// Each level's vertex streams hold the vertices it adds to the coarser levels, so they are read coarsest first.
-		let vertices = |semantic: VertexSemantics| -> Result<Option<Vec<f32>>, &'static str> {
-			if !mesh.vertex_components.iter().any(|component| component.semantic == semantic) {
-				return Ok(None);
-			}
-			let mut values = Vec::new();
-			for level in (0..primitive.lods.len() as u8).rev() {
-				let Some(level_bytes) = bytes(Streams::Vertices(semantic), level) else {
-					// A level that adds no vertices has no streams.
-					continue;
-				};
-				values.extend(level_bytes.as_chunks::<4>().0.iter().map(|value| f32::from_le_bytes(*value)));
-			}
-			Ok(Some(values))
+		// A level that keeps its pieces' area has positions of its own, for the same vertices.
+		let own = mesh
+			.stream_bytes(primitive, payload, Streams::LevelPositions, level)
+			.map(|own| {
+				let own = own.as_chunks().0.iter();
+				own.map(|position| decode_position(position, mesh.position_step))
+			});
+		let positions = match own {
+			Some(own) => gather(std::iter::once(own), count)?,
+			None => gather(levels().filter_map(|level| mesh.positions(primitive, payload, level)), count)?,
 		};
-		let count = primitive.vertex_count as usize;
-		// Every stream is stored as f32 components, so a stream of the right length has `N` components a vertex.
-		fn group<const N: usize>(values: Option<Vec<f32>>, count: usize) -> Result<Option<Vec<[f32; N]>>, &'static str> {
-			values
-				.map(|values| match values.as_chunks::<N>() {
-					(chunks, []) if chunks.len() == count => Ok(chunks.to_vec()),
-					_ => Err("The most likely cause is a mesh baked by another engine version. Bake the mesh again."),
-				})
-				.transpose()
-		}
-		let positions = group::<3>(vertices(VertexSemantics::Position)?, count)?.ok_or(UNREADABLE)?;
-		let triangles = bytes(Streams::Indices(IndexStreamTypes::FlatTriangles), 0).ok_or(UNREADABLE)?;
-		let triangles: Vec<[u16; 3]> = triangles
-			.as_chunks::<6>()
-			.0
-			.iter()
-			.map(|triangle| std::array::from_fn(|corner| u16::from_le_bytes([triangle[corner * 2], triangle[corner * 2 + 1]])))
-			.collect();
-		if triangles.iter().flatten().any(|&index| index as usize >= count) {
-			return Err(UNREADABLE);
-		}
+		let mut triangles = Vec::new();
+		mesh.visit_triangles(primitive, payload, level, |triangle| triangles.push(triangle))
+			.filter(|()| triangles.as_flattened().iter().all(|&vertex| (vertex as usize) < count))
+			.ok_or(UNREADABLE)?;
 		Ok(Self {
 			material: primitive.material,
-			radius: primitive.bounding_sphere[3],
-			positions,
-			normals: group::<3>(vertices(VertexSemantics::Normal)?, count)?,
-			tangents: group::<4>(vertices(VertexSemantics::Tangent)?, count)?,
-			bitangents: group::<3>(vertices(VertexSemantics::BiTangent)?, count)?,
-			uvs: group::<2>(vertices(VertexSemantics::UV)?, count)?,
-			colors: group::<4>(vertices(VertexSemantics::Color)?, count)?,
+			radius: primitive.caster_radius.unwrap_or(primitive.bounding_sphere[3]),
+			positions: positions.ok_or(UNREADABLE)?,
+			normals: gather(levels().filter_map(|level| mesh.normals(primitive, payload, level)), count)?,
+			tangents: gather(stored(VertexSemantics::Tangent).map(floats), count)?,
+			bitangents: gather(stored(VertexSemantics::BiTangent).map(floats), count)?,
+			uvs: gather(stored(VertexSemantics::UV).map(floats), count)?,
+			colors: gather(stored(VertexSemantics::Color).map(floats), count)?,
 			triangles,
 		})
 	}
@@ -275,11 +306,11 @@ mod tests {
 
 	use math::{Orientation, Point, Vector};
 
-	use super::{BakedPrimitive, Placement, ClusterPrimitive};
+	use super::{BakedPrimitive, ClusterPrimitive, Placement};
 	use crate::{
 		ReferenceModel,
 		processing::processors::mesh::{MeshPrimitiveSource, MeshProcessorSession, MeshSettings},
-		resources::{ModelSpace, shading::material::VariantModel, geometry::mesh::Mesh},
+		resources::{ModelSpace, geometry::mesh::Mesh, shading::material::VariantModel},
 		types::{AlphaMode, VertexComponent, VertexSemantics},
 	};
 
@@ -322,6 +353,11 @@ mod tests {
 			.to_vec();
 		let mut session = MeshProcessorSession::new(layout, None, Vec::new(), MeshSettings::default());
 		push(&mut session);
+		finish(session)
+	}
+
+	/// Finishes `session` with one opaque material, and returns the mesh with its payload.
+	fn finish(session: MeshProcessorSession) -> (Mesh, Box<[u8]>) {
 		let variant = VariantModel {
 			material: ReferenceModel::new_serialized("quad.material", 0, 0, Vec::new(), None),
 			variables: Vec::new(),
@@ -336,6 +372,7 @@ mod tests {
 			skeleton: None,
 			skins: model.skins,
 			vertex_components: model.vertex_components,
+			position_step: model.position_step,
 			streams: model.streams,
 			materials: model.materials,
 			primitives: model.primitives,
@@ -367,10 +404,42 @@ mod tests {
 			.collect()
 	}
 
+	/// The quad with positions alone.
+	struct BareQuad;
+
+	impl MeshPrimitiveSource for BareQuad {
+		type Error = Infallible;
+
+		fn material_slot(&self) -> usize {
+			0
+		}
+
+		fn indices(&self) -> Result<impl ExactSizeIterator<Item = Result<u32, Self::Error>> + '_, Self::Error> {
+			Quad.indices().map(|indices| indices.collect::<Vec<_>>().into_iter())
+		}
+
+		fn positions(&self) -> Result<impl ExactSizeIterator<Item = Result<Point<ModelSpace>, Self::Error>> + '_, Self::Error> {
+			Quad.positions().map(|positions| positions.collect::<Vec<_>>().into_iter())
+		}
+	}
+
+	#[test]
+	fn each_primitive_reads_back_the_attributes_it_has() {
+		let (mesh, payload) = bake(|session| {
+			session.push_primitive(&Quad).unwrap();
+			session.push_primitive(&BareQuad).unwrap();
+		});
+		let [quad, bare] =
+			[0, 1].map(|index| BakedPrimitive::read(&mesh, &mesh.primitives[index], &payload, 0).expect("it should read back"));
+		assert_eq!([quad.normals.is_some(), quad.tangents.is_some()], [true; 2]);
+		assert_eq!([bare.normals.is_some(), bare.tangents.is_some()], [false; 2]);
+		assert_eq!(bare.positions.len(), 4);
+	}
+
 	#[test]
 	fn copies_are_placed_and_mirrored_copies_keep_facing_out() {
 		let (quad, payload) = bake(|session| session.push_primitive(&Quad).unwrap());
-		let source = BakedPrimitive::read(&quad, &quad.primitives[0], &payload).unwrap();
+		let source = BakedPrimitive::read(&quad, &quad.primitives[0], &payload, 0).unwrap();
 		let turned = Orientation::try_from_axis_angle(
 			Vector::<ModelSpace>::new(0.0, 1.0, 0.0).normalized().unwrap(),
 			math::Radians::new(std::f32::consts::PI),
@@ -392,7 +461,7 @@ mod tests {
 		let repeated = ClusterPrimitive::new(&source, &placements);
 		assert_eq!(repeated.caster_radius(), Some(2.0 * source.radius));
 		let (cluster, payload) = bake(|session| session.push_primitive(&repeated).unwrap());
-		let cluster = BakedPrimitive::read(&cluster, &cluster.primitives[0], &payload).unwrap();
+		let cluster = BakedPrimitive::read(&cluster, &cluster.primitives[0], &payload, 0).unwrap();
 
 		assert_eq!(cluster.vertex_count(), 2 * source.vertex_count());
 		assert_eq!(cluster.triangles.len(), 2 * source.triangles.len());
@@ -409,8 +478,9 @@ mod tests {
 			corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
 			corners
 		};
+		// Stored positions and normals are rounded, to far less than this.
 		let near =
-			|a: &[[f32; 3]], b: &[[f32; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-5);
+			|a: &[[f32; 3]], b: &[[f32; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4);
 		assert!(near(
 			&corners(|p| p[0] >= 9.0),
 			&[[10.0, 0.0, 0.0], [10.0, 1.0, 0.0], [11.0, 0.0, 0.0], [11.0, 1.0, 0.0]]
@@ -432,6 +502,184 @@ mod tests {
 					near(&[[tangent[0], tangent[1], tangent[2]]], &[[1.0, 0.0, 0.0]]) && tangent[3] == -1.0,
 					"{tangent:?}"
 				);
+			}
+		}
+	}
+
+	/// The `Dome` struct is a smooth bump over a grid, with enough triangles to have coarser levels.
+	struct Dome;
+
+	const DOME_SIDE: u32 = 33;
+
+	impl MeshPrimitiveSource for Dome {
+		type Error = Infallible;
+
+		fn material_slot(&self) -> usize {
+			0
+		}
+
+		fn indices(&self) -> Result<impl ExactSizeIterator<Item = Result<u32, Self::Error>> + '_, Self::Error> {
+			let quads = DOME_SIDE - 1;
+			Ok((0..quads * quads * 6).map(move |index| {
+				let (quad, corner) = (index / 6, index % 6);
+				let first = quad / quads * DOME_SIDE + quad % quads;
+				Ok(first + [0, 1, DOME_SIDE + 1, 0, DOME_SIDE + 1, DOME_SIDE][corner as usize])
+			}))
+		}
+
+		fn positions(&self) -> Result<impl ExactSizeIterator<Item = Result<Point<ModelSpace>, Self::Error>> + '_, Self::Error> {
+			Ok((0..DOME_SIDE * DOME_SIDE).map(|vertex| {
+				let [x, y] = [vertex % DOME_SIDE, vertex / DOME_SIDE].map(|index| index as f32 / (DOME_SIDE - 1) as f32);
+				Ok(Point::new(
+					x,
+					y,
+					(x * std::f32::consts::PI).sin() * (y * std::f32::consts::PI).sin() * 0.3,
+				))
+			}))
+		}
+
+		fn normals(
+			&self,
+		) -> Result<Option<impl ExactSizeIterator<Item = Result<Vector<ModelSpace>, Self::Error>> + '_>, Self::Error> {
+			Ok(Some((0..DOME_SIDE * DOME_SIDE).map(|_| Ok(Vector::new(0.0, 0.0, 1.0)))))
+		}
+	}
+
+	#[test]
+	fn every_detail_level_reads_back_as_its_own_surface() {
+		let (dome, payload) = bake(|session| session.push_primitive(&Dome).unwrap());
+		let primitive = &dome.primitives[0];
+		assert!(primitive.lods.len() > 2, "the dome should have coarser levels");
+
+		let mut finer = usize::MAX;
+		for (level, lod) in primitive.lods.iter().enumerate() {
+			let read = BakedPrimitive::read(&dome, primitive, &payload, level as u8).unwrap();
+			assert_eq!(read.vertex_count(), lod.vertex_count as usize);
+			assert!(
+				read.triangles.len() < finer,
+				"level {level} should have fewer triangles than the one before"
+			);
+			finer = read.triangles.len();
+			// The surface covers the whole grid at every level, and faces the same way.
+			let area: f32 = facing(&read).iter().sum::<f32>() / 2.0;
+			assert!((area.abs() - 1.0).abs() < 1e-3, "level {level} covers {area}");
+			// Every vertex lies on the dome.
+			assert!(read.positions.iter().all(|&[x, y, z]| {
+				let height = (x * std::f32::consts::PI).sin() * (y * std::f32::consts::PI).sin() * 0.3;
+				(z - height).abs() < 1e-5
+			}));
+		}
+		let coarsest = primitive.lods.len() as u8;
+		assert!(BakedPrimitive::read(&dome, primitive, &payload, coarsest).is_err());
+	}
+
+	/// The `Faceted` struct is the dome with a flat normal for each triangle, so no two triangles share a vertex.
+	struct Faceted;
+
+	impl MeshPrimitiveSource for Faceted {
+		type Error = Infallible;
+
+		fn material_slot(&self) -> usize {
+			0
+		}
+
+		fn indices(&self) -> Result<impl ExactSizeIterator<Item = Result<u32, Self::Error>> + '_, Self::Error> {
+			Ok((0..Dome.indices()?.len() as u32).map(Ok))
+		}
+
+		fn positions(&self) -> Result<impl ExactSizeIterator<Item = Result<Point<ModelSpace>, Self::Error>> + '_, Self::Error> {
+			let positions: Vec<_> = Dome.positions()?.map(|position| position.unwrap()).collect();
+			Ok(Dome.indices()?.map(move |index| Ok(positions[index.unwrap() as usize])))
+		}
+
+		fn normals(
+			&self,
+		) -> Result<Option<impl ExactSizeIterator<Item = Result<Vector<ModelSpace>, Self::Error>> + '_>, Self::Error> {
+			let corners: Vec<_> = self.positions()?.map(|position| position.unwrap()).collect();
+			Ok(Some((0..corners.len()).map(move |corner| {
+				let triangle = &corners[corner / 3 * 3..][..3];
+				// The processor takes triangles whose edges' cross product points into the surface.
+				let normal = (triangle[2] - triangle[0]).cross(triangle[1] - triangle[0]);
+				Ok(normal.normalized().unwrap().into_vector())
+			})))
+		}
+	}
+
+	#[test]
+	fn a_flat_shaded_primitive_has_coarser_levels() {
+		let (dome, _) = bake(|session| session.push_primitive(&Faceted).unwrap());
+		let levels = &dome.primitives[0].lods;
+		assert!(levels.len() > 2, "{levels:?}");
+		assert!(levels.last().unwrap().vertex_count * 4 < levels[0].vertex_count, "{levels:?}");
+	}
+
+	#[test]
+	fn merged_placements_face_out_mirrored_or_not() {
+		let (quad, payload) = bake(|session| session.push_primitive(&Quad).unwrap());
+		let source = BakedPrimitive::read(&quad, &quad.primitives[0], &payload, 0).unwrap();
+		let mut geometry = super::super::ProxyGeometry::default();
+		for scale in [[1.0, 1.0, 1.0], [-1.0, 2.0, 1.0]] {
+			let placement = Placement {
+				position: [scale[0] * 5.0, 0.0, 0.0],
+				orientation: Orientation::identity(),
+				scale,
+			};
+			geometry.place(0, &source, &placement);
+		}
+		geometry.simplify(0.01);
+		assert_eq!(geometry.triangle_count(), 4);
+
+		let session = geometry.into_session(MeshSettings::default()).unwrap();
+		let (proxy, payload) = finish(session);
+		let proxy = BakedPrimitive::read(&proxy, &proxy.primitives[0], &payload, 0).unwrap();
+		let expected = facing(&source)[0].signum();
+		assert!(
+			facing(&proxy).iter().all(|facing| facing.signum() == expected),
+			"{:?}",
+			facing(&proxy)
+		);
+	}
+
+	#[test]
+	fn a_reduced_surface_is_shaded_as_the_triangles_it_has_left() {
+		let (dome, payload) = bake(|session| session.push_primitive(&Faceted).unwrap());
+		let source = BakedPrimitive::read(&dome, &dome.primitives[0], &payload, 0).unwrap();
+		let mut geometry = super::super::ProxyGeometry::default();
+		for x in 0..3 {
+			let position = [x as f32, 0.0, 0.0];
+			geometry.place(
+				0,
+				&source,
+				&Placement {
+					position,
+					..Placement::IDENTITY
+				},
+			);
+		}
+		let placed = geometry.triangle_count();
+		geometry.simplify(0.02);
+		geometry.join(0.1);
+		assert!(
+			(1..placed / 4).contains(&geometry.triangle_count()),
+			"{}",
+			geometry.triangle_count()
+		);
+
+		let (proxy, payload) = finish(geometry.into_session(MeshSettings::default()).unwrap());
+		let proxy = BakedPrimitive::read(&proxy, &proxy.primitives[0], &payload, 0).unwrap();
+		let normals = proxy.normals.as_ref().unwrap();
+		let outward = facing(&source)[0].signum();
+		for triangle in &proxy.triangles {
+			let [a, b, c] = triangle.map(|vertex| {
+				let [x, y, z] = proxy.positions[vertex as usize];
+				Point::<ModelSpace>::new(x, y, z)
+			});
+			let face = (b - a).cross(c - a);
+			for &corner in triangle {
+				let [x, y, z] = normals[corner as usize];
+				let cosine = Vector::new(x, y, z).dot(face) / face.length() * outward;
+				// Only triangles within 45 degrees add to a corner's normal, so it never leans further than that.
+				assert!(cosine > 0.7, "{cosine}");
 			}
 		}
 	}

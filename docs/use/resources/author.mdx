@@ -254,6 +254,23 @@ Every key is optional. Set `lock_borders` to `true` when a model's primitives
 meet along a border, as when one surface is split by material, and gaps show
 between them at a distance. Locked borders simplify less.
 
+Baked positions and normals are rounded to save disk space. The defaults are
+finer than the renderer draws. When your application reads the mesh itself, for example to
+measure or deform it, keep more precision with a `precision` object:
+
+```json5
+{
+  precision: {
+    position_step: 0.0001, // meters between neighboring positions, at most
+    normals: "full",       // three floats; "octahedral" is the default
+  },
+}
+```
+
+To keep it for every model in a folder, put the same object in a file named
+`.bead` in that folder. [Precision](/docs/reference/assets#precision) lists the
+exact rules.
+
 ## Declare a character's root bone
 
 To know how far each of a character's clips travels, such as to match a walk's

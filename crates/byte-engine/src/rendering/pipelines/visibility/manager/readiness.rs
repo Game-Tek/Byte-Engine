@@ -6,6 +6,8 @@
 
 use smallvec::SmallVec;
 
+use super::super::loader::FailedSlot;
+
 /// The `BitSet` struct tracks boolean readiness for dense indices `0..capacity`, sized once at startup.
 struct BitSet {
 	words: Box<[u64]>,
@@ -74,10 +76,13 @@ pub enum RenderableMaterials {
 ///
 /// A material is ready when it is drawable (its shaders are published and it did not fail to load) and every texture
 /// it samples is ready. A renderable is ready when every material in its [`RenderableMaterials`] set is ready.
+/// Materials and textures that failed are tracked apart, for whoever must not wait for them.
 pub struct ResourceReadiness {
 	ready_textures: BitSet,
 	material_drawable: BitSet,
 	ready_materials: BitSet,
+	failed_textures: BitSet,
+	failed_materials: BitSet,
 	material_textures: Box<[SmallVec<[u32; 4]>]>,
 	multi_materials: Vec<SmallVec<[u32; 4]>>,
 	free_multi_slots: Vec<u32>,
@@ -90,14 +95,25 @@ impl ResourceReadiness {
 			ready_textures: BitSet::new(texture_capacity),
 			material_drawable: BitSet::new(material_capacity),
 			ready_materials: BitSet::new(material_capacity),
+			failed_textures: BitSet::new(texture_capacity),
+			failed_materials: BitSet::new(material_capacity),
 			material_textures: vec![SmallVec::new(); material_capacity].into_boxed_slice(),
 			multi_materials: Vec::new(),
 			free_multi_slots: Vec::new(),
 		}
 	}
 
+	/// Marks `slot` as failed until it loads after all, so [`Self::is_renderable_settled`] doesn't wait for it.
+	pub(crate) fn set_failed(&mut self, slot: FailedSlot) {
+		match slot {
+			FailedSlot::Material(material) => self.failed_materials.set(material, true),
+			FailedSlot::Texture(texture) => self.failed_textures.set(texture, true),
+		};
+	}
+
 	/// Marks `texture` ready or not ready and returns whether any material's readiness changed.
 	pub fn set_texture_ready(&mut self, texture: u32, ready: bool) -> bool {
+		self.failed_textures.set(texture, false);
 		if !self.ready_textures.set(texture, ready) {
 			return false;
 		}
@@ -122,6 +138,7 @@ impl ResourceReadiness {
 		};
 		slot.clear();
 		slot.extend(textures);
+		self.failed_materials.set(material, false);
 		self.material_drawable.set(material, drawable);
 		self.recompute_material(material)
 	}
@@ -130,6 +147,9 @@ impl ResourceReadiness {
 	pub fn set_material_drawable(&mut self, material: u32, drawable: bool) -> bool {
 		if (material as usize) >= self.material_textures.len() {
 			return false;
+		}
+		if drawable {
+			self.failed_materials.set(material, false);
 		}
 		self.material_drawable.set(material, drawable);
 		self.recompute_material(material)
@@ -186,11 +206,29 @@ impl ResourceReadiness {
 	/// Returns whether every material in `materials` is ready.
 	#[inline]
 	pub fn is_renderable_ready(&self, materials: RenderableMaterials) -> bool {
+		self.materials(&materials)
+			.iter()
+			.all(|&material| self.is_material_ready(material))
+	}
+
+	/// Returns whether waiting for `materials` is over: every one of them is ready, or one can't become ready since it
+	/// or a texture it samples failed, so the renderable never draws.
+	pub(crate) fn is_renderable_settled(&self, materials: RenderableMaterials) -> bool {
+		self.is_renderable_ready(materials)
+			|| self.materials(&materials).iter().any(|&material| {
+				self.failed_materials.contains(material)
+					|| self.material_textures[material as usize]
+						.iter()
+						.any(|&texture| self.failed_textures.contains(texture))
+			})
+	}
+
+	/// Returns the distinct materials `materials` names.
+	#[inline]
+	fn materials<'a>(&'a self, materials: &'a RenderableMaterials) -> &'a [u32] {
 		match materials {
-			RenderableMaterials::Single(material) => self.ready_materials.contains(material),
-			RenderableMaterials::Multi(slot) => self.multi_materials[slot as usize]
-				.iter()
-				.all(|&material| self.ready_materials.contains(material)),
+			RenderableMaterials::Single(material) => std::slice::from_ref(material),
+			RenderableMaterials::Multi(slot) => &self.multi_materials[*slot as usize],
 		}
 	}
 }
@@ -229,6 +267,32 @@ mod tests {
 		assert!(readiness.set_material_drawable(7, false));
 		assert!(readiness.is_renderable_ready(single));
 		assert!(!readiness.is_renderable_ready(multi));
+	}
+
+	#[test]
+	fn failed_materials_and_textures_settle_a_renderable_without_making_it_ready() {
+		let mut readiness = ResourceReadiness::new(16, 16);
+		let failed_material = readiness.add_renderable([1, 2]).unwrap();
+		let failed_texture = readiness.add_renderable([3]).unwrap();
+		readiness.set_material(2, [], true);
+		readiness.set_material(3, [5, 6], true);
+		assert!(!readiness.is_renderable_settled(failed_material));
+		assert!(!readiness.is_renderable_settled(failed_texture));
+
+		readiness.set_failed(FailedSlot::Material(1));
+		readiness.set_failed(FailedSlot::Texture(6));
+		for renderable in [failed_material, failed_texture] {
+			assert!(readiness.is_renderable_settled(renderable));
+			assert!(!readiness.is_renderable_ready(renderable));
+		}
+
+		// Both load on a later try, so only the texture that never failed is still waited for.
+		readiness.set_material(1, [], true);
+		readiness.set_texture_ready(6, true);
+		assert!(readiness.is_renderable_ready(failed_material));
+		assert!(!readiness.is_renderable_settled(failed_texture));
+		readiness.set_texture_ready(5, true);
+		assert!(readiness.is_renderable_settled(failed_texture));
 	}
 
 	#[test]

@@ -262,6 +262,146 @@ async fn a_resource_stored_with_a_producer_is_tied_to_it_in_both_records() {
 	}
 }
 
+#[crate::r#async::test]
+async fn a_group_is_published_in_one_write_with_the_records_that_tie_it_to_its_producer() {
+	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
+		let backend = backend_with_mode(storage_mode);
+		let ids = ["scene.usd#mesh/a", "scene.usd#mesh/b", "scene.usd#mesh/c"];
+		let mut group = Vec::new();
+		for id in ids {
+			let resource_id = crate::ResourceId::new(id);
+			let mut transaction = WriteStorageBackend::begin_resource(&*backend, resource_id, id.len())
+				.await
+				.unwrap();
+			transaction.write_all(id.as_bytes()).await.unwrap();
+			let mut resource = ProcessedAsset::new(resource_id, MockShaderModel { stage: id.into() });
+			resource.set_producer("scene.usd#meshes");
+			group.push((transaction, resource));
+		}
+		for id in ids {
+			assert!(
+				backend.read(crate::ResourceId::new(id)).await.is_none(),
+				"'{id}' before the group"
+			);
+		}
+
+		let stored = crate::resource::ResourceTransaction::commit_all(group, &std::alloc::Global)
+			.await
+			.unwrap();
+
+		assert_eq!(stored.iter().map(|resource| resource.id()).collect::<Vec<_>>(), ids);
+		for id in ids {
+			let (_, reader) = backend.read(crate::ResourceId::new(id)).await.unwrap();
+			assert_eq!(reader.into_backing_storage().await.unwrap().as_slice(), id.as_bytes());
+			let record = backend.read_provenance(crate::ResourceId::new(id)).unwrap().unwrap();
+			assert_eq!(record.producers(), ["scene.usd#meshes"]);
+		}
+		let producer = backend
+			.read_provenance(crate::ResourceId::new("scene.usd#meshes"))
+			.unwrap()
+			.unwrap();
+		assert_eq!(producer.outputs(), ids);
+
+		std::fs::remove_dir_all(&backend.base_path).unwrap();
+	}
+}
+
+#[crate::r#async::test]
+async fn a_group_with_an_incomplete_payload_publishes_none_of_its_resources() {
+	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
+		let backend = backend_with_mode(storage_mode);
+		let whole = crate::ResourceId::new("scene.usd#mesh/whole");
+		let short = crate::ResourceId::new("scene.usd#mesh/short");
+		let mut first = WriteStorageBackend::begin_resource(&*backend, whole, 5).await.unwrap();
+		first.write_all(b"whole").await.unwrap();
+		// One byte fewer than it reserved.
+		let mut second = WriteStorageBackend::begin_resource(&*backend, short, 5).await.unwrap();
+		second.write_all(b"shor").await.unwrap();
+		let group = [(first, whole), (second, short)]
+			.map(|(transaction, id)| (transaction, ProcessedAsset::new(id, MockShaderModel { stage: "mesh".into() })));
+
+		let stored = crate::resource::ResourceTransaction::commit_all(group, &std::alloc::Global).await;
+
+		assert!(stored.is_err());
+		assert!(backend.read(whole).await.is_none());
+		assert!(backend.read(short).await.is_none());
+
+		std::fs::remove_dir_all(&backend.base_path).unwrap();
+	}
+}
+
+#[crate::r#async::test]
+async fn the_resources_of_one_file_are_listed_together() {
+	let backend = backend();
+	// Stored in turns, so only their IDs can bring the resources of a file together.
+	for index in 0..8 {
+		for file in ["props/crate.usd", "props/barrel.usd", "terrain.usd"] {
+			store_mock(
+				&backend,
+				&format!("{file}#mesh/{index}"),
+				MockShaderModel { stage: "mesh".into() },
+			)
+			.await;
+		}
+	}
+
+	let listed = backend.list().await.unwrap();
+
+	let files: Vec<&str> = listed
+		.iter()
+		.map(|resource| resource.id().split_once('#').unwrap().0)
+		.collect();
+	let mut runs = files.clone();
+	runs.dedup();
+	assert_eq!(files.len(), 24);
+	assert_eq!(runs.len(), 3, "each file's resources should follow one another: {files:?}");
+
+	std::fs::remove_dir_all(&backend.base_path).unwrap();
+}
+
+#[crate::r#async::test]
+async fn a_bakes_outputs_are_listed_apart_from_other_bakes_and_shrink_with_its_record() {
+	let backend = backend_with_mode(ResourceStorageMode::Files);
+	for (producer, id) in [
+		("b.fbx", "b.fbx#two"),
+		("a.fbx", "a.fbx#only"),
+		("b.fbx", "b.fbx#one"),
+		("b.fbx", "b.fbx#three"),
+	] {
+		let model = MockMaterialModel {
+			group: "opaque".into(),
+			tag: "variant".into(),
+		};
+		let mut resource = ProcessedAsset::new(crate::ResourceId::new(id), model);
+		resource.set_producer(producer);
+		backend.store(resource, b"variant").await.unwrap();
+	}
+	let outputs = |id| {
+		backend
+			.read_provenance(crate::ResourceId::new(id))
+			.unwrap()
+			.unwrap()
+			.outputs()
+			.to_vec()
+	};
+	assert_eq!(outputs("b.fbx"), ["b.fbx#one", "b.fbx#three", "b.fbx#two"]);
+
+	backend
+		.update_provenance(crate::ResourceId::new("b.fbx"), &mut |record| {
+			record.outputs.retain(|output| output != "b.fbx#two");
+			true
+		})
+		.unwrap();
+	assert_eq!(outputs("b.fbx"), ["b.fbx#one", "b.fbx#three"]);
+	assert_eq!(outputs("a.fbx"), ["a.fbx#only"]);
+
+	let listed = backend.provenances().unwrap();
+	let (_, listed) = listed.iter().find(|(id, _)| id == "b.fbx").unwrap();
+	assert_eq!(listed.outputs(), ["b.fbx#one", "b.fbx#three"]);
+
+	std::fs::remove_dir_all(&backend.base_path).unwrap();
+}
+
 #[test]
 fn direct_texture_selection_excludes_environment_images() {
 	use crate::{
@@ -777,6 +917,29 @@ async fn references_are_stored_with_the_resource_and_removed_with_it() {
 
 	backend.clear().await.unwrap();
 	assert!(backend.references().unwrap().is_empty());
+}
+
+// Windows locks the open database against other readers, so its file can't be copied there.
+#[cfg(not(windows))]
+#[crate::r#async::test]
+async fn a_store_its_program_never_closed_opens_without_checking_every_page() {
+	let backend = backend();
+	store_mock(&backend, "materials/kept", material("opaque", "kept")).await;
+	backend.persist().await.unwrap();
+	// Stored after the last durable commit, as a program that stops in the middle of a bake leaves it.
+	store_mock(&backend, "materials/unsaved", material("opaque", "unsaved")).await;
+
+	// The copy is the store as the disk holds it while its program still has it open.
+	let copy = unique_temp_dir("byte-engine-redb-tests").join("resources.db");
+	std::fs::copy(backend.base_path.join("resources.db"), &copy).unwrap();
+	let opened = redb::Builder::new()
+		.set_repair_callback(|_| panic!("opening the store checked every page"))
+		.create(&copy)
+		.unwrap();
+
+	use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
+	let resources = opened.begin_read().unwrap().open_table(super::RESOURCES_TABLE).unwrap();
+	assert_eq!(resources.len().unwrap(), 1, "only what was made durable is there");
 }
 
 #[crate::r#async::test]

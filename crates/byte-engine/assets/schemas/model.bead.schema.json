@@ -70,6 +70,24 @@
       },
       "additionalProperties": false
     },
+    "precision": {
+      "type": "object",
+      "description": "How far the model's meshes round positions and normals, which makes them smaller on disk.",
+      "properties": {
+        "position_step": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 0.0005,
+          "description": "The largest distance between neighboring positions a coordinate can take, in meters."
+        },
+        "normals": {
+          "enum": ["octahedral", "full"],
+          "default": "octahedral",
+          "description": "octahedral stores a normal as two 16-bit integers, which turns it by less than 0.01 degrees. full stores it as three 32-bit floats, as authored."
+        }
+      },
+      "additionalProperties": false
+    },
     "images": {
       "type": "object",
       "description": "Which optional processing steps every image the model contains gets. A key left out keeps the default for each image's semantic.",

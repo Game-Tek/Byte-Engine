@@ -466,6 +466,9 @@ before the lighting statements of the compute evaluation shaders.
 - **Read the instance image once.** Find the thread's pixel in every shape
   first, then read its instance in one place. Only the slot test below 64 reads
   it earlier, and the shared read skips a thread that already has it.
+- **Shade by face where the mesh has no normals.** When the level record sets
+  `face_normals`, take `N` from the triangle's plane before anything reads it.
+  The vertex normals there are smoothed, for displacement only.
 - **List only whole tiles at 64.** The full-tile shape shades every pixel of a
   listed tile without a test. A tile listed at 64 with a pixel of another slot,
   or with none, would write that pixel.

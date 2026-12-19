@@ -2,6 +2,7 @@
 
 pub mod mesh;
 pub mod skeleton;
+pub mod streams;
 pub mod animation;
 pub mod motion_database;
 pub mod terrain;

@@ -43,6 +43,13 @@ material_hit_prefix: fn (input: StageInput) -> void {
 	// The triangle's plane, turned to the side its vertex normals face, tells the front of the surface from its back
 	// for any winding. Both normals then turn to the side the ray came from.
 	let surface_normal: vec3f = normalize(cross(world_edge1, world_edge2));
+	// Without vertex normals the winding tells the front, which a mirroring model matrix swaps.
+	when scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK].face_normals != 0 {
+		true => {
+			N = surface_normal * (1.0 - f32((mesh_instance.level >> 23) & 1) * 2.0);
+		}
+		false => {}
+	}
 	surface_normal = surface_normal * (step(0.0, dot(surface_normal, N)) * 2.0 - 1.0);
 	let front_face: f32 = step(0.0, dot(surface_normal, V));
 	surface_normal = surface_normal * (front_face * 2.0 - 1.0);

@@ -2,6 +2,7 @@
 
 pub mod resource_manager;
 
+pub(crate) mod array;
 pub(crate) mod compression;
 
 pub mod gpu_payload;

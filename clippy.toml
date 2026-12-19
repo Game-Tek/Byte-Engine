@@ -17,6 +17,9 @@ disallowed-types = [
 	{ path = "std::sync::OnceLock", reason = "lazy global state hides when it lives; build it where its owner is built" },
 	{ path = "std::sync::LazyLock", reason = "lazy global state hides when it lives; use a `const`, or build it where its owner is built" },
 ]
+disallowed-methods = [
+	{ path = "kanal::AsyncReceiver::stream", reason = "kanal 0.1.1 reads an item again, which frees it twice, once the stream had to wait for one; call `recv` in a loop or in `stream::unfold`" },
+]
 disallowed-macros = [
 	{ path = "std::thread_local", reason = "thread-local storage is global state; keep the state in its owner and lend it to the thread" },
 ]

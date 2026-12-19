@@ -93,6 +93,7 @@ The standard graphics setup bakes these formats:
 - `.motion.bead` motion databases of skeletal animation clips
 - glTF and GLB meshes, embedded images, skeletons, and skeletal animation clips
 - FBX meshes, skeletons, and skeletal animation clips
+- [OpenUSD](/docs/reference/assets/usd) `.usd`, `.usda`, and `.usdc` stages, which bake into levels, meshes, and display color materials
 - `.bema` materials and variants
 - `.bemx` material graphs, which `.bema` materials name
 - `.pipeline` GPU pipeline descriptions
@@ -214,7 +215,26 @@ keeps only the levels that some instance needs; the
 [detail level rules](/docs/reference/rendering/visibility#detail-levels) define
 which. Skinned primitives keep full detail only.
 
+Seams limit how far a primitive simplifies. Where vertices at one position have
+different texture coordinates or colors, the seam stays in place at every level.
+A primitive whose vertices differ there only in normals or tangents, as flat
+faces and hard edges do, simplifies across its seams.
+
 A level holds at most 4,096 meshlets of 64 vertices and 124 triangles. A primitive that needs more for any level fails to bake. That happens when its triangles share few vertices, so each meshlet runs out of vertices first.
+
+### Primitive limits
+
+A primitive holds at most 65,536 vertices. A model's primitive with more becomes several primitives before mesh processing:
+
+| Rule | Behavior |
+| --- | --- |
+| Split | Triangles are taken in source order. Each new primitive takes triangles until the next one would bring in its 65,537th vertex, then the next primitive starts. |
+| Vertices | A vertex that triangles of several primitives use is copied into each of them, with every attribute. |
+| Kept | Each primitive keeps the source primitive's material, skin, transform node, and level count. |
+| Order | The primitives take the source primitive's place, in split order. |
+| Not split | A primitive with [authored detail levels](#authored-detail-levels) fails to bake instead. |
+
+Each primitive is simplified on its own, so the split seams can open at coarser levels, as between any two primitives; set `lock_borders` to keep them closed.
 
 A model's BEAD file tunes its levels with a `lods` object:
 
@@ -269,6 +289,49 @@ every model below it.
 | Gap levels | Each level number without a file before an authored level: levels simplified from the level before the gap as [Detail levels](#detail-levels) specifies, each with that level's error added to its own. Consecutive authored levels have no gap between them, so the bake adds none. A gap level is kept while its error is less than the authored level's and the authored level has at most 75% of its triangles; the first that isn't ends the gap, and the levels after it take the places it leaves. |
 | Coarser levels | The places the levels before them leave: simplified from the last authored level as [Detail levels](#detail-levels) specifies, each with that level's error added to its own. |
 | Baking | The level files are read as sources of the model and don't need to be baked themselves, so [excluded assets](#excluded-assets) can hold them. |
+
+## Vertex properties
+
+A primitive stores its positions and the properties its source gives it. Every
+other property is left out of the baked mesh, and each reader decides what a
+vertex without it has. The visibility renderer's rules are under
+[Vertex properties](/docs/reference/rendering/visibility#vertex-properties).
+
+| Property | Stored when |
+| --- | --- |
+| Positions | Always. A primitive without them fails the bake. |
+| Normals | The source has them. An FBX mesh without normals that marks an edge or a face as smooth also stores them, computed from that smoothing. |
+| Tangents, texture coordinates, colors | The source has them. |
+| Joints and weights | The primitive is skinned. |
+| Lightmap UVs | The model bakes with [lightmap UVs](#lightmap-uvs). |
+
+Primitives of one mesh can store different properties.
+
+## Precision
+
+Baked meshes round positions and normals, which makes them smaller on disk. A
+model's BEAD file sets how much with a `precision` object:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `position_step` | `0.0005` | The largest distance between neighboring positions a coordinate can take, in meters, above zero. |
+| `normals` | `octahedral` | `octahedral` stores a normal as two 16-bit integers, which turns it by less than 0.01°. `full` stores it as three 32-bit floats, as authored. |
+
+Every key is optional.
+
+| Rule | Value |
+| --- | --- |
+| Step | The largest power of two that's at most `position_step` and at most the mesh's largest extent at full detail over 65,536. An extent of 0 sets no limit. A mesh whose coordinates don't fit 32-bit integers at that step takes the smallest power of two at which they do. |
+| Grid | Coordinates are whole multiples of the step, counted from the model's origin. All the primitives and detail levels of a mesh share the step, so vertices at one position stay at one position. |
+| Rounding | Each coordinate moves to the nearest multiple, so by at most half the step. |
+| Between meshes | A position that two meshes share stays shared when their steps are the same, which holds for meshes of 32 meters or more at the default. Otherwise the two lie within half of each step of each other. |
+| Bounds | Boxes are measured after rounding. Spheres grow by the farthest a vertex moved. |
+| Other attributes | Tangents, texture coordinates, colors, and weights are stored as authored. |
+| Generated meshes | [Cluster meshes](/docs/reference/assets/levels#merged-placements) take the settings of the mesh they merge, [proxies](/docs/reference/assets/levels#cells) those of their level, and [terrain](/docs/reference/assets/terrain) nodes the defaults. |
+
+The [resource store](/docs/reference/resource-store#resource-classes) defines
+the stored form. A renderer can round further when it loads a mesh; see
+[meshlet drawing](/docs/reference/rendering/visibility#meshlet-drawing).
 
 ## Lightmap UVs
 
@@ -587,8 +650,8 @@ no CPU fallback.
 | Material sphere | A sphere of radius 1 seen orthographically along −Z, with +Y up, 120 pixels across and centered. Material variants show with their variables' values and materials with their parameters' own. A pixel's position and geometric normal are the sphere's at the point, its view direction is +Z, its texture coordinates are `u = atan2(n.x, n.z) / 2π + 0.5` and `v = acos(n.y) / π`, its tangent points along increasing `u`, its bitangent is `n × tangent`, its time is zero, and its screen position is its pixel center over 128. Images sample the level an image's own thumbnail shows. A graph that reads the scene behind the surface can't be shown, and fails the thumbnail. |
 | Material light | One directional light toward `normalize(−1, 1, 1)` delivering an irradiance of π, and an ambient light of `0.15 × occlusion × base color × (1 − metalness)`. The surface reflects it with a Lambertian diffuse lobe of `base color × (1 − metalness) / π` and a specular microfacet lobe with `α = roughness²`: the Trowbridge-Reitz (GGX) normal distribution (Walter et al. 2007), the height-correlated Smith visibility term (Heitz 2014), and Schlick's Fresnel approximation (Schlick 1994) with `F0 = mix(0.04, base color, metalness)`. Emission adds on top. Transmission, translucency, subsurface, and displacement don't show. Each channel `c` of the result shows as `c / (1 + c)`, sRGB encoded, mixed over the background by the surface's opacity. |
 | Mesh view | Orthographic, looking along `(cos p · sin y, sin p, cos p · cos y)` with `y = π + 0.6` and `p = −0.35`, the editor preview's view, with +Y up. The sphere around the mesh's [bounding box](https://docs.rs/byte-engine-resource-management/latest/resource_management/resources/geometry/mesh/struct.Mesh.html#method.bounding_box) spans 120 pixels, centered. Node transforms and skins aren't applied. |
-| Mesh drawing | Every primitive's full-detail triangles, from its `FlatTriangles` stream, nearest surface in front, both faces. A primitive without a `Vertex.Normal` stream fails the thumbnail. |
-| Mesh shading | Gray, unlit by materials: `0.8 × (0.5 × dot(n, l) + 0.5)²`, sRGB encoded, where `n` is the interpolated normal turned toward the viewer and `l` is `normalize(−1, 1, 1)` in view space, where x points right, y up, and z toward the viewer. |
+| Mesh drawing | Every primitive's full-detail triangles, nearest surface in front, both faces. |
+| Mesh shading | Gray, unlit by materials: `0.8 × (0.5 × dot(n, l) + 0.5)²`, sRGB encoded, where `n` is the interpolated normal, or the triangle's own in a primitive without normals, turned toward the viewer and `l` is `normalize(−1, 1, 1)` in view space, where x points right, y up, and z toward the viewer. |
 
 ## Sequences and setups
 
@@ -710,8 +773,10 @@ Only these handlers read sidecars:
 | --- | --- | --- |
 | glTF, GLB, FBX | `default_resource` | `mesh` or `animation`, which the bare ID bakes as. Skeletons always need the `#skeleton` fragment. |
 | glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
+| glTF, GLB, FBX, `.level`, `.usd`, `.usda`, `.usdc` | `precision` | The rounding settings listed under [Precision](#precision). Unknown keys fail the bake. |
 | glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/rendering/impostors#asset-description) settings. Unknown keys fail the bake. |
 | glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |
+| `.level`, `.usd`, `.usda`, `.usdc` | `cells` | The settings that cut a level into [cells](/docs/reference/assets/levels#cells). Unknown keys fail the bake. |
 | `.mov`, `.mp4` | `flipbook` | The [video settings](#video-files) for the flipbook. Unknown keys fail the bake. |
 | PNG, JPEG, EXR | `image` | The [image settings](#image-settings) for the image. Unknown keys fail the bake. |
 | PNG, JPEG | `spritesheet` | The grid that makes the image a [spritesheet](#spritesheets), which bakes as a flipbook. Unknown keys fail the bake. |
@@ -799,7 +864,7 @@ earlier candidate, so creating one rebakes the model.
 Every hand-written format has a JSON schema under the engine's
 `assets/schemas` directory: `bema.schema.json`, `bemx.schema.json`, `besl.bead.schema.json`,
 `environment.bead.schema.json`, `fusion.schema.json`, `image.bead.schema.json` for the image
-sidecar, `lut.bead.schema.json` for the LUT sidecar, `model.bead.schema.json` for the model sidecar,
+sidecar, `level.bead.schema.json` for the sidecar of a level or an OpenUSD stage, `lut.bead.schema.json` for the LUT sidecar, `model.bead.schema.json` for the model sidecar,
 `motion.bead.schema.json`,
 `particles.schema.json`, and `terrain.bead.schema.json`.
 
@@ -1007,7 +1072,7 @@ poses are specified in the [animation reference](/docs/reference/animation).
 
 An FBX asset ID that defaults to a mesh bakes every polygon-mesh instance into one `Mesh` resource.
 The importer normalizes axes and authored units, triangulates polygon faces, preserves material parts, transforms instance geometry, and emits position, normal, tangent-frame, color, UV, joint, and weight streams when the source provides them.
-Meshes without authored UVs receive a zero-filled UV stream because the visibility renderer requires that stream even for untextured materials.
+A mesh without normals gets normals only when the file marks edges or faces as smooth; see [Vertex properties](#vertex-properties).
 Polygon corners of one mesh whose position, normal, tangent, bitangent, UV, and color are exactly equal, and in a skinned mesh share a control point, become one vertex. Corners that differ in any of them, as along a UV or normal seam, stay separate vertices.
 
 An FBX model's sidecar binds its materials to variants as [Material bindings](#material-bindings) specifies.

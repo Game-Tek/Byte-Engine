@@ -538,7 +538,7 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	let (local, source_base, destination_base) = (67u32, 1u32, 10u32);
 	let (source, destination) = (source_base + local, destination_base + local);
 	let rest = [1.0, 2.0, 0.0];
-	let normal = super::super::super::super::geometry::encode_octahedral_unit_vector((0.0, 0.0, 1.0));
+	let normal = resource_management::resources::geometry::streams::encode_octahedral_normal([0.0, 0.0, 1.0]);
 	let (mut positions, mut normals, mut previous, mut uvs) = (
 		executable.array_buffer("vertex_positions", VERTICES),
 		executable.array_buffer("vertex_normals", VERTICES),

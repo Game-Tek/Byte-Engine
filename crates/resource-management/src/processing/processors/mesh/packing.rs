@@ -65,10 +65,10 @@ impl Clone for MeshProcessorSession {
 impl MeshProcessorSession {
 	/// Starts a short-lived processing session that borrows one source primitive at a time.
 	///
-	/// Call [`Self::push_primitive`] for each imported primitive, then call [`Self::finish_into`] to write the payload
-	/// directly, or [`Self::finish`] when the caller needs an owned payload. Each primitive names its material by its
-	/// slot in the list the finish call receives. `settings` sets how many coarser detail levels each primitive gets
-	/// and whether unskinned primitives get lightmap UVs, which the session adds to `vertex_layout` itself.
+	/// Call [`Self::push_primitive`] for each imported primitive, then call [`Self::finish`] for the payload to
+	/// store. Each primitive names its material by its slot in the list the finish call receives. `settings` sets how
+	/// many coarser detail levels each primitive gets, how precisely the mesh is stored, and whether unskinned primitives
+	/// get lightmap UVs, which the session adds to `vertex_layout` itself.
 	///
 	/// The model handler guarantees what the session packs: a canonical `vertex_layout`, skins whose joints name nodes
 	/// of `skeleton`, and primitives whose skin and transform node match them.
@@ -83,6 +83,11 @@ impl MeshProcessorSession {
 			vertex_layout.push(VertexComponent::canonical(VertexSemantics::LightmapUV));
 		}
 		debug_assert!(is_canonical_layout(&vertex_layout), "mesh vertex layout should be canonical");
+		for component in &mut vertex_layout {
+			if component.semantic == VertexSemantics::Normal {
+				component.format = settings.precision.normals.format().to_string();
+			}
+		}
 		debug_assert!(
 			skins.is_empty() || skeleton.is_some(),
 			"skins should come with their skeleton"
@@ -93,7 +98,6 @@ impl MeshProcessorSession {
 		semantics.sort_by_key(|semantic| *semantic as usize);
 		let stream_order = semantics.into_iter().map(Streams::Vertices).chain([
 			Streams::Indices(IndexStreamTypes::VertexIndices),
-			Streams::Indices(IndexStreamTypes::FlatTriangles),
 			Streams::Indices(IndexStreamTypes::MeshletTriangles),
 			Streams::Meshlets,
 			Streams::LevelPositions,
@@ -132,16 +136,44 @@ impl MeshProcessorSession {
 
 	/// Processes one borrowed primitive immediately so the handler can reuse its source-format scratch afterward.
 	///
-	/// Every fallible step runs before the primitive writes to the payload blocks, so a failed primitive leaves them
-	/// untouched.
+	/// A primitive with more vertices than one primitive holds becomes several, as
+	/// [primitive limits](/docs/reference/assets#primitive-limits) specifies. Every fallible step of a primitive runs
+	/// before it writes to the payload blocks, so a failed primitive leaves them untouched, though the parts of a split
+	/// primitive pushed before the failure stay.
 	pub fn push_primitive<P: MeshPrimitiveSource>(
 		&mut self,
 		primitive: &P,
 	) -> Result<(), MeshPrimitiveProcessingError<P::Error>> {
+		let vertex_count = primitive.positions().map_err(MeshPrimitiveProcessingError::Source)?.len();
+		if vertex_count > MAX_PRIMITIVE_VERTICES && primitive.authored_levels().is_empty() {
+			return self.push_split_primitive(primitive);
+		}
 		for block in &mut self.source_blocks {
 			block.bytes.clear();
 		}
 		self.push_primitive_inner(primitive)
+	}
+
+	/// Splits `primitive` into parts that each fit a primitive and pushes them in order.
+	fn push_split_primitive<P: MeshPrimitiveSource>(
+		&mut self,
+		primitive: &P,
+	) -> Result<(), MeshPrimitiveProcessingError<P::Error>> {
+		let source = SplitPrimitive::read(primitive).map_err(MeshPrimitiveProcessingError::Source)?;
+		if !source.indices.len().is_multiple_of(3) {
+			return Err(MeshProcessingError::InvalidTriangleIndexCount.into());
+		}
+		let parts = partition_triangles(&source.indices, source.vertex_count(), MAX_PRIMITIVE_VERTICES)?;
+		for part in &parts {
+			for block in &mut self.source_blocks {
+				block.bytes.clear();
+			}
+			self.push_primitive_inner(&source.part(part)).map_err(|error| match error {
+				MeshPrimitiveProcessingError::Processing(error) => MeshPrimitiveProcessingError::Processing(error),
+				MeshPrimitiveProcessingError::Source(never) => match never {},
+			})?;
+		}
+		Ok(())
 	}
 
 	/// Packs one primitive into aggregate stream writers while using scratch only for meshopt's random-access inputs.
@@ -253,6 +285,7 @@ impl MeshProcessorSession {
 		// not follow the animation, so a renderer could not tell when a coarser level is safe to draw.
 		let coarser_levels = if primitive.skin().is_none() {
 			read_normals(&self.source_blocks, &source_streams, &mut self.scratch.normals);
+			let cross_seams = seams_only_shade(&self.source_blocks, &source_streams, &positions);
 			let full = &self.scratch.indices[..full_end];
 			let max_levels = primitive.level_count().map_or(self.settings.lods.max_levels, |count| {
 				count.min(self.settings.lods.max_levels)
@@ -288,6 +321,7 @@ impl MeshProcessorSession {
 						finer_error,
 						&positions,
 						&self.scratch.normals,
+						cross_seams,
 						&mut self.scratch.vertex_locks,
 						MeshLodSettings {
 							max_levels: (room + 1) as u8,
@@ -311,6 +345,7 @@ impl MeshProcessorSession {
 				base_error,
 				&positions,
 				&self.scratch.normals,
+				cross_seams,
 				&mut self.scratch.vertex_locks,
 				MeshLodSettings {
 					max_levels: (max_levels - levels.len()) as u8,
@@ -355,7 +390,6 @@ impl MeshProcessorSession {
 				.iter()
 				.map(|level| level.iter().flat_map(|meshlet| meshlet.vertices.iter().copied())),
 			vertex_count,
-			&mut self.scratch.vertex_levels,
 			&mut self.scratch.vertex_order,
 			&mut self.scratch.vertex_remap,
 		);
@@ -412,18 +446,20 @@ impl MeshProcessorSession {
 		}
 		let remap = &self.scratch.vertex_remap;
 		for (level, meshlets) in levels.iter().enumerate() {
+			let coarser_vertices = vertex_counts.get(level + 1).copied().unwrap_or(0);
+			let vertex_count = vertex_counts[level] as usize;
 			let level = level as u8;
-			let vertex_count = vertex_counts[level as usize] as usize;
 			primitive_streams.push(append_generated_stream(
 				level_block(&mut self.blocks, &self.source_blocks, Streams::Indices(IndexStreamTypes::VertexIndices), level),
 				|bytes| {
+					let mut distances = IndexDistances::new(coarser_vertices);
 					for &index in meshlets.iter().flat_map(|meshlet| meshlet.vertices) {
 						let index = remap[index as usize] as usize;
 						debug_assert!(
 							index < vertex_count,
 							"Meshlet vertex index leaves its level's vertex prefix. The most likely cause is a vertex order that does not put a level's vertices before the finer levels' vertices."
 						);
-						bytes.extend((index as u16).to_le_bytes());
+						bytes.extend(distances.encode(index as u16).to_le_bytes());
 					}
 				},
 			));
@@ -444,27 +480,13 @@ impl MeshProcessorSession {
 				level_block(&mut self.blocks, &self.source_blocks, Streams::Meshlets, level),
 				|bytes| {
 					for meshlet in meshlets.iter() {
-						// Bounds read the source positions, which the meshlet still indexes in source order.
-						let bounds = meshopt::clusterize::compute_meshlet_bounds(meshlet, &positions);
-						write_meshlet_record(bytes, meshlet, &bounds);
+						// Bounds enclose the positions as they are stored, which are only known once the mesh finishes.
+						let counts = [meshlet.vertices.len(), meshlet.triangles.len() / 3].map(|count| count as u8);
+						bytes.extend_from_slice(&MeshletRecord::unbounded(counts[0], counts[1]).to_bytes());
 					}
 				},
 			));
 		}
-		// The plain triangle list holds full detail, for renderers that draw without meshlets.
-		primitive_streams.push(append_generated_stream(
-			level_block(
-				&mut self.blocks,
-				&self.source_blocks,
-				Streams::Indices(IndexStreamTypes::FlatTriangles),
-				0,
-			),
-			|bytes| {
-				for &index in &self.scratch.indices[..full_end] {
-					bytes.extend((remap[index as usize] as u16).to_le_bytes());
-				}
-			},
-		));
 
 		self.primitives.push(Primitive {
 			material: primitive.material_slot() as u32,
@@ -550,13 +572,7 @@ impl MeshProcessorSession {
 		);
 		let sphere = enclosing_sphere(self.primitives.iter());
 		let error = super::super::impostor::takeover_error(sphere[3], switch_size);
-		let has = |semantic| self.vertex_layout.iter().any(|component| component.semantic == semantic);
-		let streams = super::super::impostor::ProxyStreams {
-			normals: has(VertexSemantics::Normal),
-			tangents: has(VertexSemantics::Tangent),
-			uvs: has(VertexSemantics::UV),
-		};
-		let proxy = super::super::impostor::ProxyBox::new(sphere, material_slot, streams);
+		let proxy = super::super::impostor::ProxyBox::new(sphere, material_slot);
 		let replaced = self.primitives.len();
 		self.push_primitive(&proxy)
 			.unwrap_or_else(|error| panic!("The proxy box is valid geometry, so packing it can't fail: {error:?}"));
@@ -573,33 +589,25 @@ impl MeshProcessorSession {
 	/// Appends the full-detail surface of a processed `primitive`, read back from the payload blocks: its vertices to
 	/// `positions` and its triangles, as indices of `positions`, to `indices`.
 	fn append_full_detail(&self, primitive: &Primitive, positions: &mut Vec<[f32; 3]>, indices: &mut Vec<u32>) {
-		let bytes = |stream_type: Streams, level: u8| {
-			let stream = primitive.stream(stream_type, level)?;
-			let block = self
-				.blocks
-				.iter()
-				.find(|block| block.stream_type == stream_type && block.level == level)?;
-			block.bytes.get(stream.offset..stream.offset + stream.size)
-		};
 		let first = positions.len() as u32;
 		// Each level's stream holds the vertices it adds to the coarser levels, so they are read coarsest first.
 		for level in (0..primitive.lods.len() as u8).rev() {
-			if let Some(level_positions) = bytes(Streams::Vertices(VertexSemantics::Position), level) {
-				positions.extend(level_positions.as_chunks::<12>().0.iter().map(|position| {
-					let components: &[[u8; 4]; 3] = bytemuck::cast_ref(position);
-					components.map(f32::from_le_bytes)
-				}));
-			}
+			let level_positions = stored_stream(&self.blocks, primitive, Streams::Vertices(VertexSemantics::Position), level);
+			positions.extend(level_positions.as_chunks().0.iter().map(read_vec3));
 		}
-		if let Some(triangles) = bytes(Streams::Indices(IndexStreamTypes::FlatTriangles), 0) {
-			indices.extend(
-				triangles
-					.as_chunks::<2>()
-					.0
-					.iter()
-					.map(|index| first + u32::from(u16::from_le_bytes(*index))),
-			);
-		}
+		visit_triangles(
+			stored_stream(&self.blocks, primitive, Streams::Meshlets, 0),
+			stored_stream(&self.blocks, primitive, Streams::Indices(IndexStreamTypes::VertexIndices), 0),
+			stored_stream(
+				&self.blocks,
+				primitive,
+				Streams::Indices(IndexStreamTypes::MeshletTriangles),
+				0,
+			),
+			primitive.coarser_vertex_count(0),
+			|triangle| indices.extend(triangle.map(|vertex| first + u32::from(vertex))),
+		)
+		.expect("the session packed these streams itself");
 	}
 
 	/// Appends the authored vertex streams for one primitive.
@@ -678,20 +686,6 @@ impl MeshProcessorSession {
 		Ok(streams)
 	}
 
-	/// Returns the exact number of bytes that [`Self::finish_into`] will write with the same `materials`.
-	///
-	/// The materials decide which primitives keep their [preserved area](MeshLodSettings::preserve_area) positions.
-	pub fn payload_size(&self, materials: &[ReferenceModel<VariantModel>]) -> usize {
-		let preserves_area = self.primitives_preserving_area(materials);
-		let area_bytes: usize = self
-			.area_levels
-			.iter()
-			.filter(|level| preserves_area[level.primitive])
-			.map(|level| level.positions.len() * size_of::<[f32; 3]>())
-			.sum();
-		self.blocks.iter().map(|block| block.bytes.len()).sum::<usize>() + area_bytes
-	}
-
 	/// Returns whether each primitive preserves area: as the settings say, or, when they leave it to the material,
 	/// when its material in `slot_materials` is alpha-masked. Call it while primitives still hold material slots.
 	fn primitives_preserving_area(&self, slot_materials: &[ReferenceModel<VariantModel>]) -> Vec<bool> {
@@ -708,48 +702,18 @@ impl MeshProcessorSession {
 			.collect()
 	}
 
-	/// Finishes stream offsets and writes each completed stream directly to `writer`.
+	/// Finishes the mesh: its metadata, its stream descriptions, and the payload that holds every stream.
 	///
-	/// `materials` holds the material of each slot primitives referenced. `W` remains generic so stream writes do not
-	/// use dynamic dispatch. Reserve [`Self::payload_size`] bytes before calling this method.
-	pub fn finish_into<W: std::io::Write>(
-		self,
-		materials: &[ReferenceModel<VariantModel>],
-		writer: &mut W,
-	) -> std::io::Result<(MeshModel, Vec<StreamDescription>)> {
-		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials);
-		for block in blocks {
-			std::io::Write::write_all(writer, &block.bytes)?;
-		}
-		Ok((mesh, stream_descriptions))
-	}
-
-	/// Finishes stream offsets and asynchronously writes each completed stream into resource storage.
-	///
-	/// `materials` holds the material of each slot primitives referenced. Reserve [`Self::payload_size`] bytes before
-	/// calling this method. Use [`Self::finish_into`] for a synchronous non-resource sink.
-	pub async fn finish_into_resource(
-		self,
-		materials: &[ReferenceModel<VariantModel>],
-		writer: &mut crate::resource::ResourceTransaction<'_>,
-	) -> std::io::Result<(MeshModel, Vec<StreamDescription>)> {
-		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials);
-		for block in blocks {
-			let compio::buf::BufResult(result, _) = compio::io::AsyncWriteExt::write_all(&mut *writer, block.bytes).await;
-			result?;
-		}
-		Ok((mesh, stream_descriptions))
-	}
-
-	/// Finishes aggregate stream offsets and moves final metadata into the stored mesh resource.
-	///
-	/// `materials` holds the material of each slot primitives referenced. Use [`Self::finish_into`] when the payload
-	/// can go directly to resource storage.
+	/// `materials` holds the material of each slot primitives referenced, as its bake returned it: the mesh stores
+	/// their IDs, and reads their alpha modes to decide which primitives preserve area. Store the payload whole, with
+	/// [`BakeContext::store_owned`](crate::asset::handler::BakeContext::store_owned), so storage can compress it.
 	pub fn finish(self, materials: &[ReferenceModel<VariantModel>]) -> ProcessedMesh {
-		let mut buffer = Vec::with_capacity(self.payload_size(materials));
-		let (mesh, stream_descriptions) = self
-			.finish_into(materials, &mut buffer)
-			.expect("Writing to a Vec never fails");
+		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials);
+		let mut buffer = Vec::with_capacity(blocks.iter().map(|block| block.bytes.len()).sum());
+		// Each block is freed once copied, so a large mesh isn't held twice.
+		for block in blocks {
+			buffer.extend_from_slice(&block.bytes);
+		}
 
 		ProcessedMesh {
 			mesh,
@@ -758,7 +722,7 @@ impl MeshProcessorSession {
 		}
 	}
 
-	/// Builds final stream metadata once before a caller moves each completed block to its selected sink.
+	/// Builds the final metadata and returns the completed blocks in payload order.
 	fn finish_parts(
 		mut self,
 		slot_materials: &[ReferenceModel<VariantModel>],
@@ -788,6 +752,8 @@ impl MeshProcessorSession {
 			primitive.streams.push(stream);
 			primitive.lods[area_level.level as usize].error += area_level.displacement;
 		}
+		let position_step = self.round_positions();
+		self.measure_bounds(position_step);
 		for primitive in &mut self.primitives {
 			// Selection assumes error never falls as levels get coarser.
 			let mut error: f32 = 0.0;
@@ -797,9 +763,9 @@ impl MeshProcessorSession {
 			}
 		}
 
-		// The stored mesh lists each distinct variant once, in first-use order, and primitives index that list.
+// The stored mesh names each distinct variant once, in first-use order, and primitives index that list.
 		// Meshes use few distinct materials, so a linear search beats hashing each variant ID.
-		let mut materials: Vec<ReferenceModel<VariantModel>> = Vec::with_capacity(slot_materials.len());
+		let mut materials: Vec<crate::Link> = Vec::with_capacity(slot_materials.len());
 		for primitive in &mut self.primitives {
 			let slot = primitive.material as usize;
 			let material = slot_materials.get(slot).unwrap_or_else(|| {
@@ -814,7 +780,7 @@ impl MeshProcessorSession {
 			{
 				Some(index) => index as u32,
 				None => {
-					materials.push(material.clone());
+					materials.push(crate::Link::new(material.id().as_ref()));
 					(materials.len() - 1) as u32
 				}
 			};
@@ -845,11 +811,14 @@ impl MeshProcessorSession {
 				level: block.level,
 				stride: block.stride,
 			});
-			stream_descriptions.push(StreamDescription::new(
-				mesh_stream_name(block.stream_type, block.level),
-				size,
-				offset,
-			));
+			let description = StreamDescription::new(mesh_stream_name(block.stream_type, block.level), size, offset);
+			stream_descriptions.push(match block.stream_type {
+				// Indices are a byte or two each, which the store compresses as plain bytes.
+				Streams::Indices(_) => description,
+				Streams::Vertices(_) | Streams::Meshlets | Streams::LevelPositions => {
+					description.with_element_size(block.stride)
+				}
+			});
 			offset += size;
 		}
 		(
@@ -857,6 +826,7 @@ impl MeshProcessorSession {
 				skeleton: self.skeleton,
 				skins: self.skins,
 				vertex_components: active_vertex_components,
+				position_step,
 				streams,
 				materials,
 				primitives: self.primitives,
@@ -865,6 +835,154 @@ impl MeshProcessorSession {
 			self.blocks,
 		)
 	}
+
+	/// Rounds every position to a whole multiple of the mesh's position step, stores it as that multiple, and returns
+	/// the step.
+	///
+	/// The step depends on the mesh's size, so positions stay floats until the mesh finishes. Bounding spheres grow by the
+	/// farthest a vertex moved. They all grow alike, so primitives that share one keep sharing it.
+	fn round_positions(&mut self) -> f32 {
+		let is_position = |block: &&mut PackedStreamBlock| {
+			matches!(
+				block.stream_type,
+				Streams::Vertices(VertexSemantics::Position) | Streams::LevelPositions
+			)
+		};
+		let largest = self
+			.blocks
+			.iter_mut()
+			.filter(is_position)
+			.flat_map(|block| block.bytes.as_chunks().0)
+			.flat_map(read_vec3)
+			.fold(0.0_f32, |largest, coordinate| largest.max(coordinate.abs()));
+		let extent = self
+			.primitives
+			.iter()
+			.map(|primitive| primitive.bounding_box)
+			.reduce(|bounds, next| bounds.union(&next))
+			.map_or(0.0, |bounds| {
+				let (min, max) = (bounds.min().to_array(), bounds.max().to_array());
+				(0..3).map(|axis| max[axis] - min[axis]).fold(0.0, f32::max)
+			});
+		let step = self.settings.precision.step(extent, largest);
+		let mut moved = 0.0_f32;
+		for block in self.blocks.iter_mut().filter(is_position) {
+			for bytes in block.bytes.as_chunks_mut().0 {
+				let exact = read_vec3(bytes);
+				*bytes = encode_position(exact, step);
+				let rounded = decode_position(bytes, step);
+				moved = moved.max((0..3).map(|axis| (rounded[axis] - exact[axis]).powi(2)).sum::<f32>().sqrt());
+			}
+		}
+		for primitive in &mut self.primitives {
+			primitive.bounding_sphere[3] += moved;
+		}
+		step
+	}
+
+	/// Measures each primitive's box and each meshlet's sphere and normal cone around the positions as they are stored.
+	fn measure_bounds(&mut self, position_step: f32) {
+		let position = |stored: &[u8; POSITION_SIZE]| decode_position(stored, position_step);
+		let mut shared = Vec::<[f32; 3]>::new();
+		let mut own = Vec::<[f32; 3]>::new();
+		let mut vertices = Vec::<u32>::new();
+		let mut records = Vec::<[u8; MESHLET_RECORD_SIZE]>::new();
+		for primitive in &mut self.primitives {
+			shared.clear();
+			for level in (0..primitive.lods.len() as u8).rev() {
+				let stored = stored_stream(&self.blocks, primitive, Streams::Vertices(VertexSemantics::Position), level);
+				shared.extend(stored.as_chunks().0.iter().map(position));
+			}
+			for (number, lod) in primitive.lods.iter().enumerate() {
+				let level = number as u8;
+				// A level that preserves area draws its vertices at positions of its own.
+				own.clear();
+				let stored = stored_stream(&self.blocks, primitive, Streams::LevelPositions, level);
+				own.extend(stored.as_chunks().0.iter().map(position));
+				let drawn = if own.is_empty() {
+					&shared[..lod.vertex_count as usize]
+				} else {
+					&own[..]
+				};
+				let Some(bounds) = bounding_box_from_positions(drawn) else {
+					continue;
+				};
+				let corners = (bounds.min().to_array(), bounds.max().to_array());
+				let adapter = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(drawn), size_of::<[f32; 3]>(), 0)
+					.expect("a slice of positions holds three floats each");
+
+				let mut distances = IndexDistances::new(primitive.coarser_vertex_count(number));
+				let indices = stored_stream(
+					&self.blocks,
+					primitive,
+					Streams::Indices(IndexStreamTypes::VertexIndices),
+					level,
+				);
+				vertices.clear();
+				vertices.extend(
+					indices
+						.as_chunks::<2>()
+						.0
+						.iter()
+						.map(|distance| u32::from(distances.decode(u16::from_le_bytes(*distance)))),
+				);
+				let mut vertices = &vertices[..];
+				let mut triangles = stored_stream(
+					&self.blocks,
+					primitive,
+					Streams::Indices(IndexStreamTypes::MeshletTriangles),
+					level,
+				);
+				records.clear();
+				for record in stored_stream(&self.blocks, primitive, Streams::Meshlets, level).as_chunks().0 {
+					let counts = MeshletRecord::from_bytes(record);
+					let meshlet = meshopt::clusterize::Meshlet {
+						vertices: split_front(&mut vertices, counts.vertex_count as usize),
+						triangles: split_front(&mut triangles, counts.triangle_count as usize * 3),
+					};
+					let bounds = meshopt::clusterize::compute_meshlet_bounds(meshlet, &adapter);
+					let record = MeshletRecord::new(
+						[counts.vertex_count, counts.triangle_count],
+						meshlet.vertices.iter().map(|&vertex| drawn[vertex as usize]),
+						bounds.center,
+						(bounds.cone_axis_s8, bounds.cone_cutoff_s8),
+						corners,
+					);
+					records.push(record.to_bytes());
+				}
+				if let Some(stream) = primitive.stream(Streams::Meshlets, level) {
+					let block = self
+						.blocks
+						.iter_mut()
+						.find(|block| block.stream_type == Streams::Meshlets && block.level == level)
+						.expect("a primitive's meshlets are in their level's block");
+					block.bytes[stream.offset..][..stream.size].copy_from_slice(records.as_flattened());
+				}
+			}
+			if let Some(bounds) = bounding_box_from_positions(&shared) {
+				primitive.bounding_box = bounds;
+			}
+		}
+	}
+}
+
+/// Returns `primitive`'s range of one stored stream of `blocks`, which is empty for a level that has none.
+fn stored_stream<'a>(blocks: &'a [PackedStreamBlock], primitive: &Primitive, stream_type: Streams, level: u8) -> &'a [u8] {
+	let Some(stream) = primitive.stream(stream_type, level) else {
+		return &[];
+	};
+	let block = blocks
+		.iter()
+		.find(|block| block.stream_type == stream_type && block.level == level)
+		.expect("a primitive's stream is in its level's block");
+	&block.bytes[stream.offset..][..stream.size]
+}
+
+/// Takes the first `count` values off the front of `values`.
+fn split_front<'a, T>(values: &mut &'a [T], count: usize) -> &'a [T] {
+	let (front, rest) = values.split_at(count);
+	*values = rest;
+	front
 }
 
 /// The `ProcessedMesh` struct stores the packed mesh resource and its stream payload.
@@ -883,8 +1001,6 @@ struct MeshProcessingScratch {
 	normals: Vec<f32>,
 	/// Lock storage the simplifier requires alongside attributes.
 	vertex_locks: Vec<bool>,
-	/// The coarsest detail level that uses each source vertex.
-	vertex_levels: Vec<u8>,
 	/// Source vertex of each output vertex.
 	vertex_order: Vec<u32>,
 	/// Output vertex of each source vertex.
@@ -914,6 +1030,7 @@ struct PackedStreamBlock {
 	level: u8,
 	/// Position of the stream type in the payload's stream order, within its level.
 	order: usize,
+	/// The size of one stored element. While a primitive's normals wait in a source block, they are still three floats.
 	stride: usize,
 	bytes: Vec<u8>,
 }
@@ -946,7 +1063,7 @@ where
 		size: block.bytes.len() - offset,
 		stream_type,
 		level: 0,
-		stride: block.stride,
+		stride: size_of::<[f32; N]>(),
 	});
 	Ok(())
 }
@@ -1052,43 +1169,49 @@ fn level_block<'a>(
 ///
 /// `levels` yields each level's meshlet vertex indices, finest first. A level then uses only vertices that it or a
 /// coarser level introduces, which is a prefix of the order, so a renderer holding a level holds every coarser level's
-/// vertices and loads a finer level by appending. Vertices no level uses go last, with full detail. Ties keep source
-/// order, which the vertex cache optimization chose. `order` receives the source vertex of each output vertex and
-/// `remap` the output vertex of each source vertex.
+/// vertices and loads a finer level by appending. Within a level, vertices follow the order its meshlets first name them
+/// in, which keeps neighbors together and lets [`IndexDistances`] store most names in few bits. Vertices no level uses go
+/// last, with full detail. `order` receives the source vertex of each output vertex and `remap` the output vertex of each
+/// source vertex.
 fn order_vertices_by_level<L: Iterator<Item = u32>>(
-	levels: impl ExactSizeIterator<Item = L>,
+	levels: impl DoubleEndedIterator<Item = L> + ExactSizeIterator,
 	vertex_count: usize,
-	vertex_levels: &mut Vec<u8>,
 	order: &mut Vec<u32>,
 	remap: &mut Vec<u32>,
 ) -> Vec<u32> {
-	let level_count = levels.len();
-	vertex_levels.clear();
-	vertex_levels.resize(vertex_count, 0);
-	// Levels arrive finest first, so the last level to name a vertex is the coarsest that uses it.
-	for (level, indices) in levels.enumerate() {
-		for index in indices {
-			vertex_levels[index as usize] = level as u8;
-		}
-	}
+	const UNPLACED: u32 = u32::MAX;
 	order.clear();
-	order.extend(0..vertex_count as u32);
-	order.sort_by_key(|&vertex| std::cmp::Reverse(vertex_levels[vertex as usize]));
 	remap.clear();
-	remap.resize(vertex_count, 0);
-	for (output, &source) in order.iter().enumerate() {
-		remap[source as usize] = output as u32;
+	remap.resize(vertex_count, UNPLACED);
+	let mut place = |vertex: u32, order: &mut Vec<u32>| {
+		let output = &mut remap[vertex as usize];
+		if *output == UNPLACED {
+			*output = order.len() as u32;
+			order.push(vertex);
+		}
+	};
+	let mut counts = Vec::with_capacity(levels.len());
+	for indices in levels.rev() {
+		for vertex in indices {
+			place(vertex, order);
+		}
+		counts.push(order.len() as u32);
 	}
-	// The order puts coarser vertices first, so level k's prefix is every vertex whose coarsest level is k or coarser.
-	(0..level_count)
-		.map(|level| vertex_levels.iter().filter(|&&coarsest| coarsest as usize >= level).count() as u32)
-		.collect()
+	for vertex in 0..vertex_count as u32 {
+		place(vertex, order);
+	}
+	counts.reverse();
+	if let Some(full) = counts.first_mut() {
+		*full = vertex_count as u32;
+	}
+	counts
 }
 
 /// Moves one primitive vertex stream from its source block into the payload's level blocks, in level order.
 ///
 /// Level k receives the vertices it adds to the coarser levels: output vertices `vertex_counts[k + 1]..vertex_counts[k]`.
-/// A stream that only some primitives carry, such as skin joints, follows the same split.
+/// A stream that only some primitives carry, such as skin joints, follows the same split. Normals are encoded on the way
+/// when the mesh stores them as octahedral ones.
 fn split_vertex_stream(
 	source_blocks: &[PackedStreamBlock],
 	blocks: &mut Vec<PackedStreamBlock>,
@@ -1109,9 +1232,17 @@ fn split_vertex_stream(
 			continue;
 		}
 		let block = level_block(blocks, source_blocks, source.stream_type, level as u8);
+		let octahedral =
+			source.stream_type == Streams::Vertices(VertexSemantics::Normal) && block.stride == OCTAHEDRAL_NORMAL_SIZE;
 		primitive_streams.push(append_generated_stream(block, |bytes| {
 			for &vertex in &order[first..last] {
-				bytes.extend_from_slice(&source_bytes[vertex as usize * source.stride..][..source.stride]);
+				let value = &source_bytes[vertex as usize * source.stride..][..source.stride];
+				if octahedral {
+					let normal = read_vec3(value.first_chunk().expect("a source normal is three floats"));
+					bytes.extend_from_slice(encode_octahedral_normal(normal).map(u16::to_le_bytes).as_flattened());
+				} else {
+					bytes.extend_from_slice(value);
+				}
 			}
 		}));
 	}
@@ -1188,8 +1319,45 @@ fn read_normals(blocks: &[PackedStreamBlock], primitive_streams: &[Stream], scra
 	scratch.extend(bytes.iter().map(|bytes| f32::from_le_bytes(*bytes)));
 }
 
+/// Returns whether vertices at the same position differ in nothing but the directions they shade with, as those of flat
+/// faces and hard edges do.
+///
+/// The simplifier keeps every seam by default, so a flat-shaded primitive, where each edge is one, would get no coarser
+/// levels. A collapse across a seam in shading only changes shading, which the simplifier weighs, while one across a
+/// seam in texture coordinates smears the texture.
+fn seams_only_shade(
+	blocks: &[PackedStreamBlock],
+	primitive_streams: &[Stream],
+	positions: &meshopt::VertexDataAdapter<'_>,
+) -> bool {
+	let welded = meshopt::generate_position_remap(positions);
+	let mapped = primitive_streams.iter().filter(|stream| {
+		matches!(
+			stream.stream_type,
+			Streams::Vertices(VertexSemantics::UV | VertexSemantics::LightmapUV | VertexSemantics::Color)
+		)
+	});
+	mapped.into_iter().all(|stream| {
+		let block = blocks
+			.iter()
+			.find(|block| block.stream_type == stream.stream_type)
+			.expect("a primitive stream is appended to a block of its type");
+		let bytes = &block.bytes[stream.offset..stream.offset + stream.size];
+		let value = |vertex: usize| &bytes[vertex * stream.stride..][..stream.stride];
+		welded
+			.iter()
+			.enumerate()
+			.all(|(vertex, &first)| value(vertex) == value(first as usize))
+	})
+}
+
 fn write_f32_components<const N: usize>(bytes: &mut Vec<u8>, value: &[f32; N]) {
 	bytes.extend_from_slice(value.map(f32::to_le_bytes).as_flattened());
+}
+
+fn read_vec3(bytes: &[u8; size_of::<[f32; 3]>()]) -> [f32; 3] {
+	let components: &[[u8; 4]; 3] = bytemuck::cast_ref(bytes);
+	components.map(f32::from_le_bytes)
 }
 
 fn bounding_box_from_positions(positions: &[[f32; 3]]) -> Option<AABB<ModelSpace>> {
@@ -1218,25 +1386,6 @@ pub(super) fn rewind_triangles_to_clockwise(indices: &mut [u32]) {
 	}
 }
 
-/// Appends one meshlet record: vertex and triangle counts, two padding bytes, then the bounding sphere, cone apex and
-/// cutoff, and cone axis as little-endian floats. Keep [`crate::tools::inspect`]'s meshlet decoder in step with this layout.
-fn write_meshlet_record(bytes: &mut Vec<u8>, meshlet: meshopt::clusterize::Meshlet<'_>, bounds: &meshopt::clusterize::Bounds) {
-	let offset = bytes.len();
-	bytes.push(meshlet.vertices.len() as u8);
-	bytes.push((meshlet.triangles.len() / 3) as u8);
-	bytes.extend([0u8; 2]);
-	for value in bounds.center.iter().copied().chain([bounds.radius]) {
-		bytes.extend(value.to_le_bytes());
-	}
-	for value in bounds.cone_apex.iter().copied().chain([bounds.cone_cutoff]) {
-		bytes.extend(value.to_le_bytes());
-	}
-	for value in bounds.cone_axis.iter().copied().chain([0.0]) {
-		bytes.extend(value.to_le_bytes());
-	}
-	debug_assert_eq!(bytes.len() - offset, MESHLET_STREAM_STRIDE);
-}
-
 /// Returns the element stride of `stream_type`. Vertex streams take it from their declared format.
 fn stream_stride(vertex_layout: &[VertexComponent], stream_type: Streams) -> usize {
 	match stream_type {
@@ -1245,10 +1394,10 @@ fn stream_stride(vertex_layout: &[VertexComponent], stream_type: Streams) -> usi
 			.find(|component| component.semantic == semantic)
 			.and_then(VertexComponent::size)
 			.expect("validated vertex layouts declare a sized format for every stream"),
-		Streams::Indices(IndexStreamTypes::VertexIndices | IndexStreamTypes::FlatTriangles) => size_of::<u16>(),
+		Streams::Indices(IndexStreamTypes::VertexIndices) => size_of::<u16>(),
 		Streams::Indices(IndexStreamTypes::MeshletTriangles) => size_of::<u8>(),
-		Streams::Meshlets => MESHLET_STREAM_STRIDE,
-		Streams::LevelPositions => size_of::<[f32; 3]>(),
+		Streams::Meshlets => MESHLET_RECORD_SIZE,
+		Streams::LevelPositions => POSITION_SIZE,
 	}
 }
 
@@ -1269,7 +1418,6 @@ fn stream_name(stream_type: Streams) -> &'static str {
 		Streams::Vertices(VertexSemantics::Weights) => "Vertex.Weights",
 		Streams::Vertices(VertexSemantics::LightmapUV) => "Vertex.LightmapUV",
 		Streams::Indices(IndexStreamTypes::VertexIndices) => "VertexIndices",
-		Streams::Indices(IndexStreamTypes::FlatTriangles) => "FlatTriangles",
 		Streams::Indices(IndexStreamTypes::MeshletTriangles) => "MeshletTriangles",
 		Streams::Meshlets => "Meshlets",
 		Streams::LevelPositions => "LevelPositions",
@@ -1280,8 +1428,6 @@ const MESHLET_MAX_VERTICES: usize = 64;
 use super::MESHLET_MAX_TRIANGLES;
 use crate::resources::geometry::mesh::MAX_PRIMITIVE_VERTICES;
 const MESHLET_CONE_WEIGHT: f32 = 0.25;
-/// The byte size of one record in a mesh's `Meshlets` stream. [`crate::tools::inspect`] decodes the same layout.
-pub(crate) const MESHLET_STREAM_STRIDE: usize = 52;
 
 use math::{AABB, Point, Vector};
 
@@ -1291,6 +1437,7 @@ use super::{
 	lightmap_uvs::{LightmapUvSource, LightmapUvs, generate_lightmap_uvs},
 	lod::{LOD_MIN_REDUCTION, SimplifiedLod, MeshLodSettings, level_distance, simplify_levels},
 	source::{AuthoredLevel, MeshPrimitiveSource, VertexSkin},
+	split::{SplitPrimitive, partition_triangles},
 	validation::{MeshProcessingError, is_canonical_layout, is_normalized_vertex_skin},
 };
 use crate::{
@@ -1299,6 +1446,10 @@ use crate::{
 		ModelSpace,
 		shading::material::VariantModel,
 		geometry::mesh::{MAX_LEVEL_MESHLETS, MAX_PRIMITIVE_LODS, MeshModel, Primitive, PrimitiveLod},
+		geometry::streams::{
+			IndexDistances, MESHLET_RECORD_SIZE, MeshletRecord, OCTAHEDRAL_NORMAL_SIZE, POSITION_SIZE, decode_position,
+			encode_octahedral_normal, encode_position, visit_triangles,
+		},
 		geometry::skeleton::{SkeletonModel, SkinBinding},
 	},
 	types::{AlphaMode, IndexStreamTypes, Stream, Streams, VertexComponent, VertexSemantics},

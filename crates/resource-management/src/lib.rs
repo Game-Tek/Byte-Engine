@@ -301,6 +301,8 @@ pub struct StreamDescription {
 	size: usize,
 	/// The subresource offset.
 	offset: usize,
+	/// The size of each of the subresource's elements, when it is an array of like elements.
+	element_size: Option<usize>,
 }
 
 impl StreamDescription {
@@ -310,7 +312,24 @@ impl StreamDescription {
 			name: name.into(),
 			size,
 			offset,
+			element_size: None,
 		}
+	}
+
+	/// Records that the stream is an array of like elements of `element_size` bytes each, such as positions, which the
+	/// store then compresses element against element.
+	///
+	/// `element_size` is a multiple of 4, at most 256, that the stream's size is a multiple of. See
+	/// [array streams](/docs/reference/resource-store#array-streams).
+	pub fn with_element_size(mut self, element_size: usize) -> Self {
+		debug_assert!(
+			resource::array::is_supported(self.size, element_size),
+			"Stream `{}` of {} bytes can't hold elements of {element_size} bytes. The most likely cause is an element size that isn't a multiple of 4 or doesn't divide the stream's size. Record the size of one whole element.",
+			self.name,
+			self.size
+		);
+		self.element_size = Some(element_size);
+		self
 	}
 
 	pub fn name(&self) -> &str {
@@ -323,6 +342,11 @@ impl StreamDescription {
 
 	pub fn offset(&self) -> usize {
 		self.offset
+	}
+
+	/// Returns the size of each element, when the stream is an array of like elements.
+	pub fn element_size(&self) -> Option<usize> {
+		self.element_size
 	}
 }
 

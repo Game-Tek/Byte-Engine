@@ -233,12 +233,17 @@ impl<T: Model> ReferenceModel<T> {
 	}
 }
 
-/// The `Link` struct lets a resource name another resource without waiting for that resource's bake.
+/// The `Link` struct lets a resource name another resource by its ID alone, so the named resource is stored once
+/// however many resources name it.
 ///
 /// A handler gets one from [`BakeContext::link`](crate::BakeContext::link), which starts the named resource's bake
 /// and returns at once, and stores it in its model where it only needs the ID, such as the image a material variant
-/// samples. A link isn't an input of the bake that stores it, and solving a model leaves its links as IDs. See
-/// [links](/docs/reference/resource-management#links).
+/// samples. That link isn't an input of the bake that stores it.
+///
+/// A model also holds one for a dependency its bake read but its consumers request themselves, such as the material
+/// variants of a mesh. That dependency is an input, which
+/// [`BakeContext::bake_dependency`](crate::BakeContext::bake_dependency) records. Solving a model leaves its links as
+/// IDs either way. See [links](/docs/reference/resource-management#links).
 ///
 /// Next, request the linked resource through [`ResourceManager::request`](crate::ResourceManager::request) with
 /// [`Self::id`] when your system needs it.
@@ -251,9 +256,10 @@ pub struct Link {
 }
 
 impl Link {
-	/// Names `id` without starting its bake, for a model laid out apart from its bake, such as a level's links, whose
-	/// handler then starts each one with [`BakeContext::link`](crate::BakeContext::link). Every other link comes from
-	/// that call, so every stored link had its bake started.
+	/// Names `id` without starting its bake. Use it for a model laid out apart from its bake, such as a level's links,
+	/// whose handler then starts each one with [`BakeContext::link`](crate::BakeContext::link), and for a dependency
+	/// the bake already read, such as a mesh's material variants. Every other link comes from `BakeContext::link`, so
+	/// every stored link had its bake started.
 	pub(crate) fn new(id: impl Into<String>) -> Self {
 		Self { id: id.into() }
 	}

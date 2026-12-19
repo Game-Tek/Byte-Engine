@@ -44,13 +44,15 @@ pub(super) struct SimplifiedLod {
 /// Each level is simplified from `indices` itself instead of from the level before it, so its error measures the
 /// distance to `indices` directly. `base_error` is how far `indices` already lies from full detail, zero when it is
 /// full detail; each level's error adds it, which bounds the level's distance to full detail. `normals` holds three
-/// components per vertex, or nothing; with them, shading changes no more than the surface does. `vertex_locks` is
-/// scratch storage.
+/// components per vertex, or nothing; with them, shading changes no more than the surface does. `cross_seams` lets edges
+/// collapse where vertices at one position differ in an attribute, which the caller allows only when the difference is
+/// in shading. `vertex_locks` is scratch storage.
 pub(super) fn simplify_levels(
 	indices: &[u32],
 	base_error: f32,
 	positions: &meshopt::VertexDataAdapter<'_>,
 	normals: &[f32],
+	cross_seams: bool,
 	vertex_locks: &mut Vec<bool>,
 	settings: MeshLodSettings,
 ) -> Vec<SimplifiedLod> {
@@ -58,6 +60,9 @@ pub(super) fn simplify_levels(
 	let mut options = meshopt::SimplifyOptions::Prune;
 	if settings.lock_borders {
 		options |= meshopt::SimplifyOptions::LockBorder;
+	}
+	if cross_seams {
+		options |= meshopt::SimplifyOptions::Permissive;
 	}
 	// The simplifier reports error relative to the mesh extent; this converts it to model-space units.
 	let scale = meshopt::simplify_scale(positions);

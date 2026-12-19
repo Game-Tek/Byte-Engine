@@ -43,7 +43,7 @@ mod tests {
 			image::Image,
 			shading::material::{MaterialModel, Shader, ValueModel, VariantModel},
 		},
-		types::{AlphaMode, Formats},
+		types::{AlphaMode, Formats, Streams, VertexSemantics},
 	};
 
 	#[derive(Default)]
@@ -475,6 +475,40 @@ mod tests {
 		assert_eq!(mesh.primitives.len(), 2);
 		assert_eq!((mesh.primitives[0].transform_node, mesh.primitives[0].skin), (Some(2), Some(0)));
 		assert_eq!((mesh.primitives[1].transform_node, mesh.primitives[1].skin), (Some(3), None));
+	}
+
+	#[r#async::test]
+	async fn each_primitive_stores_the_attributes_it_has() {
+		let mut builder = GlbBuilder::default();
+		let (position, indices) = builder.push_triangle();
+		let normal = builder.push_f32(&[0.0, 0.0, 1.0].repeat(3), Some(34962), 3, "VEC3");
+		let tangent = builder.push_f32(&[1.0, 0.0, 0.0, 1.0].repeat(3), Some(34962), 3, "VEC4");
+		let uv = builder.push_f32(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0], Some(34962), 3, "VEC2");
+		let glb = builder.finish_glb(json!({
+			"scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "name": "Triangle", "mesh": 0 }],
+			"meshes": [{ "primitives": [
+				{ "attributes": { "POSITION": position }, "indices": indices },
+				{ "attributes": { "POSITION": position, "NORMAL": normal, "TANGENT": tangent, "TEXCOORD_0": uv }, "indices": indices },
+				// glTF ignores tangents without normals.
+				{ "attributes": { "POSITION": position, "TANGENT": tangent }, "indices": indices },
+			] }],
+		}));
+		let mesh: ReferenceModel<MeshModel> = gltf_asset_manager(&[("mixed.glb", &glb)])
+			.bake_if_not_exists("mixed.glb")
+			.await
+			.expect("primitives with different attributes should bake together");
+
+		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).expect("generated mesh should deserialize");
+		let optional = [VertexSemantics::Normal, VertexSemantics::Tangent, VertexSemantics::UV];
+		let stored = mesh
+			.primitives
+			.iter()
+			.map(|primitive| optional.map(|semantic| primitive.stream(Streams::Vertices(semantic), 0).is_some()));
+		assert_eq!(
+			stored.collect::<Vec<_>>(),
+			[[false; 3], [true; 3], [false; 3]],
+			"normals, tangents, and UVs of each primitive"
+		);
 	}
 
 	fn binding_graph(masked: bool) -> &'static str {

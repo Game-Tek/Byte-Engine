@@ -24,7 +24,7 @@ pub struct ResourceTransaction<'a> {
 	guard: ResourceReservationGuard<'a>,
 	resource_id: ResourceId,
 	writer: ResourceWriter,
-	/// The size clients receive after CPU decompression, when the written bytes are a CPU LZ4 payload.
+	/// The size clients receive after CPU decompression, when the written bytes are a CPU payload.
 	decoded_size: Option<usize>,
 }
 
@@ -100,23 +100,80 @@ impl<'a> ResourceTransaction<'a> {
 		resource: ProcessedAsset,
 		allocator: &dyn std::alloc::Allocator,
 	) -> Result<SerializableResource, ()> {
+		let (mut guard, id, writer, decoded_size) = self.reserved_for(&resource)?;
+		let output = writer.finish(decoded_size).await.map_err(|_| ())?;
+		let written = WrittenResource {
+			id,
+			reservation: guard.reservation,
+			resource,
+			output,
+		};
+		let stored = guard.backend.commit_resources(vec![written], allocator)?.pop().ok_or(())?;
+		guard.reservation = None;
+		Ok(stored)
+	}
+
+	/// Publishes the metadata of several resources in one write of the store, each after its exact reserved payload
+	/// has been written, and returns them in the order given.
+	///
+	/// A bake that stores many small resources calls it, because a store's index takes one write at a time and each
+	/// write has a fixed cost. Either every resource is published or none is. Every transaction must come from the
+	/// same store. It fails as [`Self::commit`] does.
+	pub async fn commit_all(
+		group: impl IntoIterator<Item = (Self, ProcessedAsset)>,
+		allocator: &dyn std::alloc::Allocator,
+	) -> Result<Vec<SerializableResource>, ()> {
+		let mut guards = Vec::new();
+		let mut written = Vec::new();
+		for (transaction, resource) in group {
+			let (guard, id, writer, decoded_size) = transaction.reserved_for(&resource)?;
+			let output = writer.finish(decoded_size).await.map_err(|_| ())?;
+			written.push(WrittenResource {
+				id,
+				reservation: guard.reservation,
+				resource,
+				output,
+			});
+			guards.push(guard);
+		}
+		let Some(backend) = guards.first().map(|guard| guard.backend) else {
+			return Ok(Vec::new());
+		};
+		let stored = backend.commit_resources(written, allocator)?;
+		// The reserved storage now belongs to the published resources.
+		for guard in &mut guards {
+			guard.reservation = None;
+		}
+		Ok(stored)
+	}
+
+	/// Takes the transaction apart to publish `resource`: the guard that still returns its storage if nothing
+	/// publishes it, its ID, and the writer to finish. Fails when `resource` isn't the one the storage was reserved
+	/// for.
+	///
+	/// The callers finish the writer themselves, so a bake's future holds the transaction and the resource once.
+	fn reserved_for(
+		self,
+		resource: &ProcessedAsset,
+	) -> Result<(ResourceReservationGuard<'a>, ResourceId, ResourceWriter, Option<usize>), ()> {
 		let Self {
-			mut guard,
+			guard,
 			resource_id,
 			writer,
 			decoded_size,
 		} = self;
-		if ResourceId::from(resource.id()) != resource_id {
-			return Err(());
-		}
-
-		let output = writer.finish(decoded_size).await.map_err(|_| ())?;
-		let stored = guard
-			.backend
-			.commit_resource(resource_id, guard.reservation, resource, output, allocator)?;
-		guard.reservation = None;
-		Ok(stored)
+		(ResourceId::from(resource.id()) == resource_id)
+			.then_some((guard, resource_id, writer, decoded_size))
+			.ok_or(())
 	}
+}
+
+/// The `WrittenResource` struct is one resource whose payload is written and whose metadata waits to be published.
+pub(super) struct WrittenResource {
+	pub(super) id: ResourceId,
+	pub(super) reservation: Option<ResourceReservation>,
+	pub(super) resource: ProcessedAsset,
+	pub(super) output: ResourceWriteOutput,
 }
 
 impl AsyncWrite for ResourceTransaction<'_> {
@@ -169,19 +226,17 @@ where
 pub(super) trait ResourceTransactionCommit: Sync {
 	fn abort_resource(&self, _reservation: ResourceReservation) {}
 
-	/// Publishes `resource` with the payload `output` wrote.
+	/// Publishes each of `resources` with the payload its writer wrote, all in one write, and returns them in the
+	/// order given. Either every resource is published or none is.
 	///
-	/// When the resource has a [producer](ProcessedAsset::take_producer), the same write lists the producer among the
+	/// When a resource has a [producer](ProcessedAsset::take_producer), the same write lists the producer among the
 	/// resource's producers and the resource among the producer's outputs, so no read finds the resource before the
 	/// records that tie it to the bake that stored it.
-	fn commit_resource(
+	fn commit_resources(
 		&self,
-		resource_id: ResourceId,
-		backend_reservation: Option<ResourceReservation>,
-		resource: ProcessedAsset,
-		output: ResourceWriteOutput,
+		resources: Vec<WrittenResource>,
 		allocator: &dyn std::alloc::Allocator,
-	) -> Result<SerializableResource, ()>;
+	) -> Result<Vec<SerializableResource>, ()>;
 }
 
 /// The `ResourceWriter` struct enforces one reservation while routing bytes to a concrete storage target.
@@ -312,7 +367,7 @@ impl ResourceWriter {
 		let target = self.target.finish().await?;
 		let hash = self.hash.finish();
 		let (size, encoding) = if let Some(decoded_size) = decoded_size {
-			(decoded_size, ResourcePayloadEncoding::CpuLz4)
+			(decoded_size, ResourcePayloadEncoding::Cpu)
 		} else {
 			(self.written_size, ResourcePayloadEncoding::Raw)
 		};

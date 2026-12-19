@@ -199,6 +199,15 @@ impl Loaded {
 		None
 	}
 
+	/// How many handles a spawn of the loaded level or prefab takes: its root, then every entity, its prefabs' included.
+	/// `None` when a prefab it reaches isn't held, so it can't spawn.
+	///
+	/// They run from the root that [`Spawner::spawn`] returns. Next, pass both to
+	/// [`DrawReadyQuery::new`](crate::rendering::DrawReadyQuery::new) to learn when the spawn draws.
+	pub fn handle_count(&self) -> Option<u32> {
+		self.spawned(&self.templates.first()?.id, 0)?.checked_add(1)
+	}
+
 	/// The spawn index of the loaded level's or prefab's own entity whose `id` is `id`, or `None` when none has it.
 	///
 	/// Turn it into the spawned entity's handle with [`level_entity_handle_from_root`]. It scans the ids, so look an

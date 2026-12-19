@@ -92,6 +92,16 @@ pub(crate) enum VisibilityLoadKey {
 	DisplacementShader,
 	/// The deferred lighting shader and its pipeline.
 	LightingShader,
+	/// The report that the resource of a slot failed.
+	Failed(FailedSlot),
+}
+
+/// The `FailedSlot` enum names the shader-table slot of a material or texture that can't be drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FailedSlot {
+	Material(u32),
+	/// A slot of [`TextureArray::Material`].
+	Texture(u32),
 }
 
 impl std::fmt::Display for VisibilityLoadKey {
@@ -112,6 +122,7 @@ impl std::fmt::Display for VisibilityLoadKey {
 			Self::CoverageShaders => write!(formatter, "coverage shaders {COVERAGE_SHADERS:?}"),
 			Self::DisplacementShader => write!(formatter, "displacement shader {DISPLACEMENT_SHADER}"),
 			Self::LightingShader => write!(formatter, "lighting shader {LIGHTING_SHADER}"),
+			Self::Failed(slot) => write!(formatter, "failed slot {slot:?}"),
 		}
 	}
 }
@@ -151,6 +162,9 @@ pub(crate) enum VisibilityLoadRequest {
 	DisplacementShader,
 	/// Deferred lighting raster shader/pipeline (material-independent, never rebaked).
 	LightingShader,
+	/// Reports the slot of a material or texture whose load failed. The lane whose load fails requests it, since only
+	/// the lanes know the slots.
+	Failed(FailedSlot),
 }
 
 /// Masked and impostor raster pipelines (`PipelineRef` in loader, `ghi::PipelineHandle` in renderer).
@@ -300,6 +314,8 @@ pub(crate) struct ResidentEnvironment {
 pub(crate) enum VisibilityResident {
 	/// A routed resource; its family request travels as the only dependency.
 	Routed,
+	/// The slot of a material or texture whose load failed.
+	Failed(FailedSlot),
 	/// A resident mesh and the key it was requested by.
 	Mesh(MeshKey, MeshData),
 	/// Finer primitive LOD blocks (each `None` when geometry buffers lacked room).
@@ -424,6 +440,8 @@ pub(crate) enum VisibilityLoaderEvent {
 	MaterialUnavailable {
 		index: u32,
 	},
+	/// A material or texture failed, so nothing that needs it draws unless it loads again.
+	SlotFailed(FailedSlot),
 	TextureReady(ResidentTexture),
 	LightmapReady(ResidentLightmap),
 	/// A terrain's node tree, which the terrains that draw it select nodes from.
@@ -756,6 +774,7 @@ impl VisibilityLoaderClient {
 			events.push(match event {
 				LoaderEvent::Ready { resident, .. } => match resident {
 					VisibilityResident::Routed => continue,
+					VisibilityResident::Failed(slot) => VisibilityLoaderEvent::SlotFailed(slot),
 					VisibilityResident::Mesh(key, mesh) => {
 						self.meshes.insert(key, mesh);
 						VisibilityLoaderEvent::MeshReady { key }
@@ -985,9 +1004,13 @@ impl VisibilityLoaderClient {
 					publication.material.clone(),
 					MaterialEvaluator::Pipeline(pipeline),
 				)),
-				PipelineState::Pending | PipelineState::Failed => events.push(VisibilityLoaderEvent::MaterialUnavailable {
-					index: publication.material.index,
-				}),
+				PipelineState::Pending | PipelineState::Failed => {
+					let index = publication.material.index;
+					events.push(VisibilityLoaderEvent::MaterialUnavailable { index });
+					if state == PipelineState::Failed {
+						events.push(VisibilityLoaderEvent::SlotFailed(FailedSlot::Material(index)));
+					}
+				}
 			}
 		}
 	}
@@ -1163,6 +1186,14 @@ impl VisibilityLoader {
 					.to_string(),
 			)
 		})
+	}
+
+	/// Returns the slot of texture `id` in `array`, assigning the next free one the first time.
+	fn texture_slot(&self, id: &str, array: TextureArray) -> Option<u32> {
+		let mut table = self.texture_slots[array as usize]
+			.lock()
+			.unwrap_or_else(|error| error.into_inner());
+		assign_slot(&mut table, id, array.capacity(), array.kind())
 	}
 
 	/// Loads finer LODs for `primitives` of `source` (skipping flat triangles; primitives lacking buffer room return `None`).
@@ -1530,14 +1561,7 @@ impl VisibilityLoader {
 		let photometry = texture.photometry.clone().filter(|photometry| {
 			array == TextureArray::IesProfile && photometric_profile_metadata_is_valid(texture, photometry)
 		});
-		// The slot guard drops at the end of this statement, before the transfer awaits.
-		let index = assign_slot(
-			&mut self.texture_slots[array as usize].lock().unwrap_or_else(|error| error.into_inner()),
-			&id,
-			array.capacity(),
-			array.kind(),
-		)
-		.ok_or_else(|| {
+		let index = self.texture_slot(&id, array).ok_or_else(|| {
 			let kind = array.kind();
 			LoadError(format!(
 				"Visibility {kind} limit exceeded. The most likely cause is that the scene referenced more than the {} {kind}s the visibility pipeline can hold at once.",
@@ -1833,6 +1857,7 @@ impl LoadPipeline for VisibilityLoader {
 			VisibilityLoadRequest::CoverageShaders => VisibilityLoadKey::CoverageShaders,
 			VisibilityLoadRequest::DisplacementShader => VisibilityLoadKey::DisplacementShader,
 			VisibilityLoadRequest::LightingShader => VisibilityLoadKey::LightingShader,
+			VisibilityLoadRequest::Failed(slot) => VisibilityLoadKey::Failed(*slot),
 		}
 	}
 
@@ -1853,7 +1878,8 @@ impl LoadPipeline for VisibilityLoader {
 			| VisibilityLoadRequest::UberShader { .. }
 			| VisibilityLoadRequest::CoverageShaders
 			| VisibilityLoadRequest::DisplacementShader
-			| VisibilityLoadRequest::LightingShader => Priority::Needed,
+			| VisibilityLoadRequest::LightingShader
+			| VisibilityLoadRequest::Failed(_) => Priority::Needed,
 		}
 	}
 
@@ -1864,10 +1890,25 @@ impl LoadPipeline for VisibilityLoader {
 			VisibilityLoadRequest::Query(query) => self.load_query(query, lane).await,
 			VisibilityLoadRequest::Mesh(source) => self.load_mesh(source, lane).await,
 			VisibilityLoadRequest::MeshLevels { source, primitives } => self.load_mesh_levels(source, primitives, lane).await,
-			VisibilityLoadRequest::Material(id) => self.load_material(id, lane).await,
+			VisibilityLoadRequest::Material(id) => {
+				let loaded = self.load_material(id.clone(), lane).await;
+				if loaded.is_err()
+					&& let Ok(slot) = self.material_slot(&id)
+				{
+					lane.request(VisibilityLoadRequest::Failed(FailedSlot::Material(slot)));
+				}
+				loaded
+			}
 			VisibilityLoadRequest::Texture(id) => {
-				self.load_texture(id, TextureArray::Material, TextureMips::CoarseFirst, lane)
-					.await
+				let loaded = self
+					.load_texture(id.clone(), TextureArray::Material, TextureMips::CoarseFirst, lane)
+					.await;
+				if loaded.is_err()
+					&& let Some(slot) = self.texture_slot(&id, TextureArray::Material)
+				{
+					lane.request(VisibilityLoadRequest::Failed(FailedSlot::Texture(slot)));
+				}
+				loaded
 			}
 			VisibilityLoadRequest::TextureDetail(id) => {
 				self.load_texture(id, TextureArray::Material, TextureMips::Full, lane).await
@@ -1882,6 +1923,7 @@ impl LoadPipeline for VisibilityLoader {
 			VisibilityLoadRequest::CoverageShaders => self.load_coverage_shaders().await,
 			VisibilityLoadRequest::DisplacementShader => self.load_displacement_shader().await,
 			VisibilityLoadRequest::LightingShader => self.load_lighting_shader().await,
+			VisibilityLoadRequest::Failed(slot) => Ok(VisibilityResident::Failed(slot)),
 		}
 	}
 }

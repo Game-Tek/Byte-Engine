@@ -22,7 +22,7 @@ pub(crate) struct LightmapTexel {
 	pub(crate) position: [f32; 3],
 	/// The texel's index in the image, row after row.
 	pub(crate) pixel: u32,
-	/// The triangle's face normal, turned to the side its vertex normals face.
+	/// The normal of the triangle's front face.
 	pub(crate) normal: [f32; 3],
 	/// How far above the surface the paths leave from, in meters: a quarter of the texel's width there.
 	pub(crate) offset: f32,
@@ -33,8 +33,11 @@ pub(crate) struct LightmapTexel {
 pub(crate) struct TexelSurface<'a> {
 	/// Each vertex's position, in world space.
 	pub(crate) positions: &'a [[f32; 3]],
-	/// Each vertex's normal, in world space. Only its side of the triangle matters.
-	pub(crate) normals: &'a [[f32; 3]],
+	/// Each vertex's normal, in world space, which tells each triangle's front. `None` for a mesh without normals, whose
+	/// triangles' winding tells it.
+	pub(crate) normals: Option<&'a [[f32; 3]]>,
+	/// Whether the surface's transform mirrors it, which swaps the winding of its triangles.
+	pub(crate) mirrored: bool,
 	/// Each vertex's lightmap UV, from 0 through 1.
 	pub(crate) uvs: &'a [[f32; 2]],
 	pub(crate) triangles: &'a [[u32; 3]],
@@ -162,9 +165,12 @@ fn surface_texel(surface: &TexelSurface<'_>, candidate: &Candidate, scale: f32) 
 		std::array::from_fn::<f32, 3, _>(|axis| (0..3).map(|vertex| values[vertex][axis] * candidate.weights[vertex]).sum())
 	};
 	let position = weighted([p0, p1, p2]);
-	let vertex_normal = weighted(vertices.map(|vertex| surface.normals[vertex]));
 	let mut normal = face.map(|value| value / world_area);
-	if dot(normal, vertex_normal) < 0.0 {
+	let faces_back = match surface.normals {
+		Some(normals) => dot(normal, weighted(vertices.map(|vertex| normals[vertex]))) < 0.0,
+		None => surface.mirrored,
+	};
+	if faces_back {
 		normal = normal.map(|value| -value);
 	}
 	// A texel's width on the surface: the square root of the triangle's world area per texel of area.
@@ -288,7 +294,8 @@ mod tests {
 		let (positions, normals, uvs, triangles) = floor();
 		let surface = TexelSurface {
 			positions: &positions,
-			normals: &normals,
+			normals: Some(&normals),
+			mirrored: false,
 			uvs: &uvs,
 			triangles: &triangles,
 		};
@@ -333,6 +340,33 @@ mod tests {
 	}
 
 	#[test]
+	fn a_surface_without_normals_faces_where_its_winding_does_in_a_mirrored_mesh_too() {
+		let (positions, _, uvs, triangles) = floor();
+		for (mirrored, up) in [(false, 1.0), (true, -1.0)] {
+			let surface = TexelSurface {
+				positions: &positions,
+				normals: None,
+				mirrored,
+				uvs: &uvs,
+				triangles: &triangles,
+			};
+			let mut texels = Vec::new();
+			let rectangle = Rectangle {
+				page: 0,
+				x: 0,
+				y: 0,
+				side: 4,
+			};
+			TexelRaster::default().rasterize(&surface, rectangle, 4, &mut texels, &mut [NO_LIGHTMAP_TEXEL; 16]);
+			assert_eq!(texels.len(), 16);
+			assert!(
+				texels.iter().all(|texel| texel.normal == [0.0, up, 0.0]),
+				"mirrored: {mirrored}"
+			);
+		}
+	}
+
+	#[test]
 	fn a_texel_a_triangle_only_crosses_takes_the_triangles_point_nearest_its_center() {
 		// A thin triangle that crosses texel (0, 0) of a 4-texel rectangle below its center.
 		let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.1]];
@@ -341,7 +375,8 @@ mod tests {
 		let triangles = [[0, 1, 2]];
 		let surface = TexelSurface {
 			positions: &positions,
-			normals: &normals,
+			normals: Some(&normals),
+			mirrored: false,
 			uvs: &uvs,
 			triangles: &triangles,
 		};

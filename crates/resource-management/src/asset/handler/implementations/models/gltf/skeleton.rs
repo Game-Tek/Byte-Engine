@@ -262,7 +262,6 @@ pub(crate) fn validate_affine_matrix(matrix: &math::Matrix, context: &'static st
 pub(crate) enum GltfImportError {
 	MissingIndices,
 	MissingPositions,
-	MissingAttribute(VertexSemantics),
 	MultipleNodeParents,
 	CyclicNodeHierarchy,
 	AnimationNotFound(String),
@@ -299,10 +298,6 @@ impl std::fmt::Display for GltfImportError {
 			Self::MissingPositions => write!(
 				formatter,
 				"glTF positions are missing. The most likely cause is a missing or malformed POSITION accessor."
-			),
-			Self::MissingAttribute(semantic) => write!(
-				formatter,
-				"glTF vertex data is incomplete. The most likely cause is a missing {semantic:?} accessor required by the shared mesh layout."
 			),
 			Self::MultipleNodeParents => write!(
 				formatter,
@@ -808,34 +803,4 @@ pub(crate) fn validate_gltf_skin_attribute_sets(primitive: &gltf::Primitive<'_>)
 	}
 
 	Ok(())
-}
-
-/// Keeps the existing shared-layout policy for rendering attributes while retaining aligned skin streams for mixed meshes.
-pub(crate) fn include_skin_vertex_layout(
-	mut normalized: Vec<VertexComponent>,
-	vertex_layouts: &[Vec<VertexComponent>],
-) -> Result<Vec<VertexComponent>, GltfImportError> {
-	let has_joints = vertex_layouts
-		.iter()
-		.flatten()
-		.any(|component| component.semantic == VertexSemantics::Joints);
-
-	let has_weights = vertex_layouts
-		.iter()
-		.flatten()
-		.any(|component| component.semantic == VertexSemantics::Weights);
-
-	if has_joints != has_weights {
-		return Err(GltfImportError::UnpairedSkinAttributes(0));
-	}
-
-	if has_joints {
-		for component in [VertexSemantics::Joints, VertexSemantics::Weights].map(VertexComponent::canonical) {
-			if !normalized.iter().any(|existing| existing.semantic == component.semantic) {
-				normalized.push(component);
-			}
-		}
-	}
-
-	Ok(normalized)
 }

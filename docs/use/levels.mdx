@@ -99,6 +99,32 @@ thread, such as from a tick. A level that
 can't spawn, such as one that names a kind the spawner doesn't know, publishes nothing and returns a message that
 names the entity and kind.
 
+## Wait until a level draws
+
+A spawned level's meshes and materials load while the application runs, so the level appears piece by piece. To keep
+a loading screen up until all of it draws, create a `DrawReadyQuery` right after the spawn, and keep its handle:
+
+```rust
+let answers = app.world().factory::<DrawReady>().listener();
+let count = courtyard.handle_count().expect("a level that spawned holds its prefabs");
+let query = app.world().create(DrawReadyQuery::new(level, count)).handle();
+```
+
+The answer arrives on the world's `DrawReady` factory in the first frame that draws the whole level:
+
+```rust
+// Each tick:
+while let Some(message) = answers.read() {
+    if message.data().query() == query {
+        loading_screen.close();
+    }
+}
+```
+
+Only the visibility pipeline answers, so don't wait in a build without rendering. A mesh or texture that fails to load
+doesn't hold the answer back. [Draw ready queries](/docs/reference/rendering/visibility#draw-ready-queries) lists every
+rule.
+
 ## Add your own kinds
 
 Register a component type under the kind name your levels use. The payload decodes with serde, so derive
@@ -167,6 +193,8 @@ The handle that a spawn returns is the level's scene. Create a `SceneGraph` befo
 app.world().channel::<DeleteMessage>().send(DeleteMessage::new(level));
 ```
 
+When a level is too large to keep loaded whole, [divide it into segments](/docs/use/segments).
+
 ## Rust API
 
 - [`gameplay::level` module](/docs/api/latest/byte_engine/gameplay/level)
@@ -174,3 +202,5 @@ app.world().channel::<DeleteMessage>().send(DeleteMessage::new(level));
 - [`EntityRef`](/docs/api/latest/byte_engine/gameplay/level/EntityRef)
 - [`Loaded`](/docs/api/latest/byte_engine/gameplay/level/Loaded)
 - [`Placement`](/docs/api/latest/byte_engine/gameplay/level/Placement)
+- [`DrawReadyQuery`](/docs/api/latest/byte_engine/rendering/scene/ready_query/DrawReadyQuery)
+- [`DrawReady`](/docs/api/latest/byte_engine/rendering/scene/ready_query/DrawReady)

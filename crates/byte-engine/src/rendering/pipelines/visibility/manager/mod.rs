@@ -47,7 +47,7 @@ use super::layout::{
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
-	MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
+	FailedSlot, MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
 	VisibilityLoaderClient, VisibilityLoaderEvent,
 };
 use super::materials::features::{
@@ -56,6 +56,7 @@ use super::materials::features::{
 };
 use super::materials::material_parameters::MaterialParameters;
 use super::ray_tracing::{HitShading, PROBE_SHADE_SHADER, SURFEL_SHADE_SHADER};
+use super::ready_queries::ReadyQueries;
 use super::render_pass::{
 	AmbientOcclusion, AmbientOcclusionSettings, AmbientOcclusionTechnique, ContactShadowSettings, CortaoSettings, CortaoTables,
 	DEFAULT_PROBE_RAY_BUDGET, DEFAULT_PROBE_SPACING, DEFAULT_SURFEL_CAPACITY, DEFAULT_SURFEL_RAY_BUDGET,
@@ -400,6 +401,11 @@ impl PublishedArms {
 		self.loading = false;
 	}
 
+	/// Returns whether the shader lacks `arm` and isn't loading, so it won't hold it.
+	fn failed(&self, arm: Option<u32>) -> bool {
+		!self.loading && !self.holds(arm)
+	}
+
 	/// Returns whether the published shader holds `arm`: always for a material without one.
 	fn holds(&self, arm: Option<u32>) -> bool {
 		arm.is_none_or(|arm| self.keys.as_ref().is_some_and(|keys| keys.binary_search(&arm).is_ok()))
@@ -683,6 +689,11 @@ pub struct VisibilityPipelineManager {
 	screen_queries: ScreenQueries,
 	/// Where the answers to screen scene queries are created.
 	screen_query_hits: Factory<crate::rendering::ScreenSceneHit>,
+	/// The draw ready queries the world creates, which [`ReadyQueries`] keeps until their entities draw.
+	ready_query_listener: DefaultListener<CreateMessage<crate::rendering::DrawReadyQuery>>,
+	ready_queries: ReadyQueries,
+	/// Where the answers to draw ready queries are created.
+	ready_answers: Factory<crate::rendering::DrawReady>,
 	/// The lightmap the world names, and where each lit primitive lies in it once it loaded.
 	lightmaps: Lightmaps,
 	/// The page each slot of the scene set's `lightmaps` binds, so binding another page there deletes it.
@@ -1033,6 +1044,9 @@ impl VisibilityPipelineManager {
 			screen_query_listener: world.factory::<crate::rendering::ScreenSceneQuery>().listener(),
 			screen_queries: ScreenQueries::default(),
 			screen_query_hits: world.factory(),
+			ready_query_listener: world.factory::<crate::rendering::DrawReadyQuery>().listener(),
+			ready_queries: ReadyQueries::default(),
+			ready_answers: world.factory(),
 			lightmaps: Lightmaps::default(),
 			lightmap_pages: [None; MAX_LIGHTMAPS],
 			fog_listener: world.factory::<crate::rendering::ExponentialHeightFog>().listener(),
@@ -1264,7 +1278,7 @@ impl VisibilityPipelineManager {
 		let source = renderable.source().clone();
 		let mesh_key = self.loader.request_mesh(source);
 		if self.loader.mesh(mesh_key).is_some() {
-			self.scene.renderables.insert_resident(handle);
+			self.scene.renderables.insert_resident(handle, mesh_key);
 			self.add_renderable(handle, mesh_key, model_of(handle, transforms));
 		} else {
 			self.scene.renderables.wait(handle, mesh_key);
@@ -1371,7 +1385,8 @@ impl VisibilityPipelineManager {
 		self.terrain_changes = changes;
 	}
 
-	/// Selects terrain nodes for `lod_view`, requests needed node meshes, and releases idle ones.
+	/// Selects every terrain's nodes for frame `frame` from `lod_view`'s camera, adds and removes their instances,
+	/// and requests the node meshes they want.
 	fn stream_terrains(&mut self, frame: u64, lod_view: Option<LodView>, transforms: &ShownTransforms) {
 		let Some(lod_view) = lod_view else {
 			return;
@@ -1386,30 +1401,30 @@ impl VisibilityPipelineManager {
 			|key| loader.mesh(key).is_some(),
 			&mut changes,
 		);
+		// A wanted node uses its mesh without an instance, since it may be refined or still loading.
 		for source in requests.drain(..) {
-			self.loader.request_mesh(source);
+			let mesh = self.loader.request_mesh(source);
+			self.scene.renderables.uses.add(mesh);
 		}
 		self.terrain_requests = requests;
 		self.apply_terrain_changes(&mut changes, transforms);
 		self.terrain_changes = changes;
+	}
 
-		// Keep meshes while ray-tracing BLASes reference them.
-		if self.acceleration_structures.is_some() {
-			return;
-		}
-		let mut idle = self.terrains.idle_meshes(frame).collect::<SmallVec<[(usize, MeshKey); 16]>>();
-		// Each release moves the last requested mesh into its slot, so slots go from the highest down.
-		idle.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
-		for (slot, key) in idle {
-			// Skip meshes that are pending, still drawn, or have finer LODs in flight.
-			if self.loader.mesh(key).is_none()
-				|| self.scene.scene_mesh_instances.iter().any(|entity| entity.mesh == key)
-				|| !self.mesh_residencies.release(key)
-			{
+	/// Releases every mesh nothing used for a while before frame `frame`.
+	fn release_unused_meshes(&mut self, frame: u64) {
+		while let Some(mesh) = self.scene.renderables.uses.expired(frame) {
+			// Rays hit a mesh through acceleration structures that stay built while the mesh is resident, so meshes that
+			// rays may hit stay.
+			if self.acceleration_structures.is_some() {
 				continue;
 			}
-			self.loader.release_mesh(key);
-			self.terrains.released(slot);
+			// A mesh that's still loading, or whose finer levels are, waits again.
+			if self.loader.mesh(mesh).is_none() || !self.mesh_residencies.release(mesh) {
+				self.scene.renderables.uses.wait(mesh);
+				continue;
+			}
+			self.loader.release_mesh(mesh);
 		}
 	}
 
@@ -1418,11 +1433,12 @@ impl VisibilityPipelineManager {
 		for change in changes.drain(..) {
 			match change {
 				TerrainChange::Remove(instance) => self.remove_mesh_instance(instance),
+				TerrainChange::GiveBack(mesh) => self.scene.renderables.uses.remove(mesh),
 				TerrainChange::Add { terrain, instance, mesh } => {
 					if self.loader.mesh(mesh).is_none() {
 						continue;
 					}
-					self.scene.renderables.insert_resident(instance);
+					self.scene.renderables.insert_resident(instance, mesh);
 					self.add_renderable(instance, mesh, model_of(terrain, transforms));
 				}
 			}

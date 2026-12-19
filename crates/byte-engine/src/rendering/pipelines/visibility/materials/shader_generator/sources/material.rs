@@ -437,22 +437,10 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 		+ barycentric.x * (model_space_vertex_normals[1] - model_space_vertex_normals[0])
 		+ barycentric.y * (model_space_vertex_normals[2] - model_space_vertex_normals[0]);
 	let world_space_normal: vec3f = transform_normal(model[0], model[1], model[2], model_space_normal);
-	let world_space_vertex_normal: vec3f = normalize(world_space_normal);
-	let N: vec3f = world_space_vertex_normal;
+	let N: vec3f = normalize(world_space_normal);
 	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
 	let camera_position: vec3f = inverse_view[3];
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
-	// Only double-sided materials rasterize back faces, so only they need the check.
-	when (mesh_instance.level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0 {
-		true => {
-			N = facing_normal(N, V, world_edge1, world_edge2);
-		}
-		false => {}
-	}
-	// Shading reads the view vector and the interpolated normal at half precision. The triangle normal below stays
-	// at full precision for reflection visibility and the world-space ray offset.
-	let V_material: vec3f16 = vec3f16(V);
-	let base_normal: vec3f16 = vec3f16(N);
 	// Reflection visibility and ray offsets follow the triangle plane, not its interpolated shading normals.
 	// Point toward the camera so a visible back face of a double-sided surface offsets into the visible half-space.
 	let geometric_normal: vec3f = normalize(cross(world_edge1, world_edge2));
@@ -462,6 +450,23 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 		}
 		false => {}
 	}
+	when level.face_normals != 0 {
+		true => {
+			N = geometric_normal;
+		}
+		false => {}
+	}
+	// Only double-sided materials rasterize back faces, so only they need the check.
+	when (mesh_instance.level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0 {
+		true => {
+			N = facing_normal(N, V, world_edge1, world_edge2);
+		}
+		false => {}
+	}
+	// Shading reads the view vector and the interpolated normal at half precision. The triangle normal stays
+	// at full precision for reflection visibility and the world-space ray offset.
+	let V_material: vec3f16 = vec3f16(V);
+	let base_normal: vec3f16 = vec3f16(N);
 }
 "#;
 

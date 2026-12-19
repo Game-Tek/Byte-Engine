@@ -1,0 +1,74 @@
+---
+title: World segments
+description: Learn how the segment system swaps a proxy and a level without a hole, what it leaves to other systems, and what a change must keep true.
+icon: Layers
+---
+
+A segment draws one proxy mesh from afar and spawns a level in its place up
+close. Its fields and rules are specified under
+[Segments](/docs/reference/assets/levels#segments), and the steps an
+application takes are in [Stream a large world](/docs/use/segments). This note
+explains how `gameplay/segment.rs` follows those rules, and why.
+
+## Who does what
+
+| Part | Knows | Does |
+| --- | --- | --- |
+| `SegmentSystem` | Every segment, and where the world is viewed from | Decides what each segment should be, and creates and deletes entities |
+| `SegmentLoadWorker` | Resources | Loads levels and their prefabs on the loading thread |
+| `Spawner` | Kinds | Spawns a loaded level on the calling thread |
+| `SceneGraph` | Membership | Deletes everything under a deleted level's root |
+| Visibility pipeline | Which resources are resident | Answers a [draw ready query](/docs/reference/rendering/visibility#draw-ready-queries) |
+
+The renderer doesn't know segments exist. It draws the meshes it's told to and
+answers when a run of entities can draw, so which part of the world is loaded
+stays a decision of gameplay.
+
+The application passes viewpoints to each step instead of the system finding
+the camera. A cutscene, split screen, or a headset then works without the
+system knowing about windows.
+
+## The states
+
+Each segment is in one state, and the proxy exists in all but `Near`:
+
+| State | Leaves it when | Goes to |
+| --- | --- | --- |
+| `Far` | The level is wanted and the load queue has room | `Loading` |
+| `Loading` | The load arrives | `Arriving` if the level is still wanted, `Far` if not, `Failed` on an error |
+| `Arriving` | The renderer answers about the level, or the level is no longer wanted | `Near`, or `Far` with the level deleted |
+| `Near` | The level is no longer wanted | `Leaving`, with a new proxy |
+| `Leaving` | The renderer answers about the proxy, or the level is wanted again | `Far` with the level deleted, or `Near` with the proxy deleted |
+| `Failed` | The level is no longer wanted | `Far` |
+
+The proxy is an entity of its own under the segment, since deleting an entity
+is the only way to stop drawing it.
+
+## Waiting for nested segments
+
+A level's own segments draw proxies that the level's spawn doesn't create. The
+system creates them right after the spawn, in the same step, so their handles
+follow the level's. One query over the run from the level's root to the last of
+those proxies covers both. Another thread can create entities in between; those
+only make the query wait for them too.
+
+## Rules a change must keep
+
+- **No hole.** Delete what a segment draws only after the renderer answered
+  about its replacement, and never in the step that creates the replacement.
+- **One level per step.** Spawning runs on the application's thread, so two
+  levels that finish loading together spawn in two steps.
+- **Never wait.** A step uses `try_send` and `try_recv`. A full queue leaves a
+  segment unchanged until the next step.
+- **Deletion through membership.** Delete a level by its root and let the scene
+  graph find its entities. Nested segments end the same way, and the system
+  learns of each from its deletion message.
+- **Ignore stale answers.** A load or a query answer may arrive after its
+  segment changed state or is gone. Match it against the state that asked.
+
+## Tests
+
+`gameplay/segment/tests.rs` steps the system in a standalone scope and plays the
+load worker and the renderer, then checks which entities exist after each step.
+`headless_tests.rs` covers a build without rendering, so run it with
+`cargo nextest run -p byte-engine --lib --no-default-features --features network -E 'test(segment)'`.

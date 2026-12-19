@@ -115,11 +115,16 @@ pub struct VertexComponent {
 impl VertexComponent {
 	/// Returns the stream every importer declares for `semantic`: its canonical format on channel 0.
 	///
+	/// Positions are whole multiples of the mesh's position step, and normals octahedral, unless the asset asks for
+	/// [full normals](crate::processing::processors::mesh::NormalPrecision::Full).
+	///
 	/// Build importer vertex layouts from these, then pass them to
 	/// [`MeshProcessorSession::new`](crate::processing::processors::mesh::MeshProcessorSession::new).
 	pub fn canonical(semantic: VertexSemantics) -> Self {
 		let format = match semantic {
-			VertexSemantics::Position | VertexSemantics::Normal | VertexSemantics::BiTangent => "vec3f",
+			VertexSemantics::Position => "vec3i",
+			VertexSemantics::Normal => "vec2u16",
+			VertexSemantics::BiTangent => "vec3f",
 			VertexSemantics::UV | VertexSemantics::LightmapUV => "vec2f",
 			VertexSemantics::Joints => "vec4u16",
 			VertexSemantics::Tangent | VertexSemantics::Color | VertexSemantics::Weights => "vec4f",
@@ -150,13 +155,12 @@ impl VertexComponent {
 	Clone, Copy, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, PartialEq, Eq,
 )]
 pub enum IndexStreamTypes {
-	/// Each meshlet's vertices, as 16-bit indices into its primitive's vertices.
+	/// Each meshlet's vertices, as 16-bit [distances](crate::resources::geometry::streams::IndexDistances) that name its
+	/// primitive's vertices.
 	VertexIndices,
 	/// Each meshlet's triangles, as three 8-bit indices per triangle into the meshlet's entries in
 	/// [`Self::VertexIndices`].
 	MeshletTriangles,
-	/// Full detail as a plain triangle list, three 16-bit indices into the primitive's vertices per triangle.
-	FlatTriangles,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]

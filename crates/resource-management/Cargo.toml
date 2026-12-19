@@ -56,6 +56,9 @@ gltf = { version = "1.4.1" }
 base64 = "0.13.1"
 urlencoding = "2.1.3"
 ufbx = "0.11.2"
+# OpenUSD layers and composition, and the UsdGeom transform rules, in pure Rust.
+openusd = { version = "0.9.0", default-features = false }
+openusd-schemas = { version = "0.9.0", default-features = false, features = ["geom"] }
 image = { version = "0.25.10", default-features = false, features = ["ff", "hdr", "jpeg", "png", "pnm", "tiff"] }
 zune-jpeg = "0.5.15"
 meshopt = "0.6.2"
@@ -74,6 +77,7 @@ bumpalo = { version = "3.20.0", features = ["allocator_api"] }
 memmap2 = "0.9.5"
 lz4_flex = { version = "0.14.0", default-features = false, features = ["checked-decode", "safe-decode", "safe-encode"] }
 announcement = "0.1.0"
+event-listener = "5.4.1"
 flume = { version = "0.12.0", default-features = false, features = ["async"] }
 notify-debouncer-full = "0.7.0"
 

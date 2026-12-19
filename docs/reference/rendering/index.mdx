@@ -41,7 +41,7 @@ terms for mesh geometry.
 | Meshlet | A group of at most 64 vertices and 124 triangles of one detail level, culled and drawn as a unit. |
 | Vertex indices | A meshlet's vertices, as indices into its primitive's vertices. |
 | Meshlet triangles | A meshlet's triangles, as three indices per triangle into the meshlet's vertex indices. |
-| Flat triangles | A primitive's full detail as a plain triangle list, three indices into the primitive's vertices per triangle. |
+| Flat triangles | The triangles of one detail level as a plain list for rays, three indices into the primitive's vertices per triangle. |
 | Mesh instance | One primitive of a renderable mesh placed in a scene, with its transform, material, and the detail level it draws. |
 | Cluster mesh | A mesh a level bake makes from many placements of one mesh; see [merged placements](/docs/reference/assets/levels#merged-placements). |
 

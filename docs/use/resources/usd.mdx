@@ -1,0 +1,100 @@
+---
+title: Load an OpenUSD stage
+description: Bake an OpenUSD stage into a level, spawn its meshes, and fix stages that place nothing or the wrong things.
+icon: Layers
+---
+
+Use this page to draw a scene authored in OpenUSD's Universal Scene Description (USD) format, such as one exported from a content creation tool or a published data set, without converting it first. A stage bakes into
+a [level](/docs/use/levels): one entity for each mesh the stage renders, each
+drawing a mesh baked from the layer that authors it.
+
+## Spawn a stage
+
+1. Put the stage's root layer and every layer it reaches under your assets
+   directory, keeping their relative paths, since a stage names its layers by
+   path.
+2. Load the root layer by its asset ID and spawn it as you would a `.level` file:
+
+   ```rust
+   let spawner = Spawner::with_engine_kinds();
+   let island = build_single_threaded_async_runtime()
+   	.block_on(Loaded::load(app.resource_manager(), "caldera/caldera.usda"))?;
+   let world = app.world().clone();
+   let level = spawner.spawn(&world, &island, Placement::default(), app.alley_mut())?;
+   ```
+
+Baking the stage composes it and stores the level. The level links each mesh,
+so the meshes bake in parallel while the level spawns, and placements of one
+referenced asset share one mesh. Stages carry no lights the engine reads, so
+add a [directional light](/docs/use/lighting) of your own.
+
+## Pick what the stage shows
+
+The bake reads the variant selections and activations the stage authors. To
+draw another variant, such as a coarse level of detail, or to hide part of the
+stage, author it in a layer of your own that sublayers the stage, and spawn that
+layer:
+
+```text
+#usda 1.0
+(
+    subLayers = [@./caldera.usda@]
+)
+
+over "world" {
+    over "district" (variants = { string districtLod = "proxy" }) {}
+    over "occlusion" (active = false) {}
+}
+```
+
+Prims whose purpose is `guide` or `proxy`, and invisible prims, place nothing,
+so collision shapes and annotations tagged that way stay hidden.
+
+## Fit a large stage
+
+A stage with many meshes can outgrow the renderer's capacities, which drop what
+doesn't fit. Raise them at startup to the totals the bake reports:
+
+```
+render.geometry.vertex-capacity = 67108864
+render.geometry.triangle-capacity = 134217728
+render.geometry.meshlet-capacity = 1048576
+render.instances.capacity = 1048576
+messages.capacity = 4194304
+```
+
+[Startup parameters](/docs/reference/parameters) lists what each one accepts.
+
+When the stage is too large to keep loaded at all, cut it into cells that load as the player comes near. Add a settings
+file next to the root layer, such as `caldera.usda.bead`:
+
+```json5
+{
+	"$schema": "byte_engine/schemas/level.bead.schema.json",
+	cells: { size: 32 },
+}
+```
+
+Then step the segments from your application's tick, as [Stream a large world](/docs/use/segments#step-the-segments)
+shows.
+
+## Fix a stage that places nothing
+
+- **A layer is missing:** the bake fails and names the layer. Copy it to the
+  path the referencing layer names, relative to that layer's directory.
+- **The meshes are elsewhere:** every placed mesh has a `transform` converted to
+  the engine's axes from the stage's `upAxis` and `metersPerUnit`. A stage that
+  authors neither is read as Y-up centimeters, so set them in the root layer.
+- **Shapes are missing:** only `Mesh` prims draw, on their own or scattered by a
+  `PointInstancer`. Cubes, spheres, and points don't.
+- **Scattered copies are missing:** look for a warning that names the
+  instancer. It needs one element of `positions` for each element of
+  `protoIndices`, and a target of `prototypes` for every index.
+
+The [OpenUSD reference](/docs/reference/assets/usd) lists every prim, attribute, and
+rule the bake applies.
+
+## Rust API
+
+- [`Loaded`](/docs/api/latest/byte_engine/gameplay/level/Loaded)
+- [`Spawner`](/docs/api/latest/byte_engine/gameplay/level/Spawner)

@@ -7,7 +7,7 @@ mod transaction;
 pub use memory::MemoryStorageBackend;
 pub use transaction::ResourceTransaction;
 pub(crate) use transaction::write_complete_owned_resource;
-use transaction::{ResourceTransactionCommit, ResourceWriteOutput, ResourceWriter, StagedResourceFile};
+use transaction::{ResourceTransactionCommit, ResourceWriteOutput, ResourceWriter, StagedResourceFile, WrittenResource};
 
 /// The `StorageBackend` trait composes resource reads and writes for one storage implementation.
 pub trait StorageBackend: ReadStorageBackend + WriteStorageBackend {}

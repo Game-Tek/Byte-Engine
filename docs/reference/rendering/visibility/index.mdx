@@ -74,6 +74,21 @@ A displaced instance's bounding sphere grows by its material's
 `displacement_bound`, in meters, rounded up to a millimeter, wherever the rules
 below test the sphere against a view or a page.
 
+## Mesh residency
+
+Creating the first renderable of a mesh loads the mesh, and every renderable of
+the same mesh shares it.
+
+| Mesh residency rule | Value |
+| --- | --- |
+| Use | A renderable uses its mesh from its creation until its deletion, whether or not it's in view. A [terrain](#terrains) uses the mesh of each node it wants. |
+| Release | A mesh is released after 120 frames in which nothing used it. Its geometry becomes free once no frame in flight reads it. |
+| Loading | A mesh that's still loading isn't released. It's released 120 frames or more after its last use, once it's resident and its finer detail levels aren't loading. |
+| Preloading | A mesh a [`Resource`](/docs/api/latest/byte_engine/rendering/Resource) message loaded stays resident until something uses it, and then follows the rules above. |
+| Loading again | A released mesh loads again when something uses it. |
+| Ray tracing | While the pipeline traces rays, no mesh is released. |
+| What stays | Releasing a mesh doesn't release its materials or their textures. |
+
 ## Detail levels
 
 | Detail level rule | Value |
@@ -105,7 +120,24 @@ below test the sphere against a view or a page.
 | Culling groups | Meshlets are culled 32 at a time. An instance that draws more than 8 meshlets has groups of its own, one for each 32 of its meshlets. The meshlets of smaller instances fill groups together, in instance order. |
 | Shared draws | The meshlets a group keeps are drawn together while they fit: consecutive kept meshlets share one draw of up to 128 vertices and 252 triangles, two full meshlets. They may belong to different instances, and to different views of one shadow batch. A meshlet that doesn't fit starts the next draw. |
 | Capacity | Each culling group of a large instance, and each meshlet of a small one, takes one of the `render.instances.meshlet-group-capacity` groups. |
-| Meshlet vertices | With `render.geometry.meshlet-vertices` on, the camera and shadow passes draw each meshlet from its own copy of its vertices' positions, UVs, and normals, and material evaluation shades from the same copy. A position there is rounded to 16 bits on each axis within its detail level's bounding sphere, so it lies within the sphere's radius over 65,535 of the vertex. Rays and lightmaps read the exact vertices. An instance that receives poses is drawn from its own posed vertices. |
+| Meshlet vertices | With `render.geometry.meshlet-vertices` on, the camera and shadow passes draw each meshlet from its own copy of its vertices' positions, UVs, and normals, and material evaluation shades from the same copy. On each axis, a position there is rounded to the nearest of 16,384 steps across its detail level's box, and the two axes of its octahedral normal to 2,048 steps. Rays and lightmaps read the mesh's own vertices, whose normals round to 65,536 steps on each axis whatever [precision](/docs/reference/assets#precision) the mesh is baked with. An instance that receives poses is drawn from its own posed vertices. |
+
+## Vertex properties
+
+A mesh needs positions alone. A primitive whose mesh has no value for another
+[vertex property](/docs/reference/assets#vertex-properties) draws as if it had
+this one:
+
+| Property | Without it |
+| --- | --- |
+| Normals, for shading and lightmaps | The normal of the triangle's plane, on its front, at every point of the triangle. |
+| Normals, for a [`displacement`](/docs/reference/assets/bemx#surface) that reads them | The sum of the normals of the triangles that use the vertex, each weighted by its area, normalized. |
+| Texture coordinates | 0, 0 at every vertex. |
+| Lightmap UVs | None, so no lightmap lights the primitive. |
+
+Tangents always follow from the positions, the normals, and the texture
+coordinates, and vertex colors aren't drawn, so a mesh that stores either draws
+the same without them.
 
 ## Terrains
 
@@ -125,7 +157,7 @@ camera, as detail levels do.
 | Covered | A node is covered when its mesh is resident, or when it has children and every child is covered. Nothing draws until the root is covered. |
 | Drawn | From the root, a covered node draws its children by this rule when it's refined and every child is covered, or when its mesh isn't resident; otherwise it draws itself. So a node keeps drawing until its children can replace it, and finer nodes keep drawing until a coarser node that replaces them is resident. |
 | Drawn balance | While a drawn node borders, on the other side of an edge, a node of its own level whose child along that edge draws its own children, and that child's mesh is resident, the child draws itself instead. Seams whose closing meshes aren't resident yet can show gaps until they load. |
-| Release | A node's mesh is released after 120 frames in which no terrain of that resource wanted or drew it, unless it's the root, or a renderable still draws it. A released mesh loads again when it's wanted. While the pipeline traces rays, no terrain node mesh is released. |
+| Release | A node's mesh is released as any [mesh](#mesh-residency) is. A terrain uses the mesh of every node it wants or draws, so the root's mesh stays while a terrain of that resource exists. |
 | Node renderables | Each drawn node is a renderable of its own, with the detail levels, culling, shadows, and ray tracing of any renderable. Material parameters set on the terrain entity don't reach them, and they have no lightmap. |
 | Transform | A change to the terrain entity's transform moves every node it draws. Deleting the entity removes them. |
 
@@ -168,6 +200,28 @@ pipeline answers it by creating a `ScreenSceneHit` in the world.
 | Pipelines | Only the visibility pipeline answers queries. |
 
 The reads record no stage metric.
+
+## Draw ready queries
+
+A draw ready query asks when a run of entities can draw, such as everything a
+level spawned. The application creates a `DrawReadyQuery` in the world, and the
+visibility pipeline answers it by creating a `DrawReady` in the world.
+
+| Field | Definition |
+| --- | --- |
+| `DrawReadyQuery::first` | The handle of the first entity of the run. |
+| `DrawReadyQuery::count` | How many consecutive handles the run holds. |
+| `DrawReady::query` | The handle the query was created with. |
+
+| Rule | Value |
+| --- | --- |
+| Ready renderable | A renderable mesh is ready once its mesh is resident and every material it draws with is ready: loaded, with its shaders compiled and its textures resident. Coarse detail levels and coarse texture mips are enough. |
+| Failed renderable | A renderable mesh also counts as ready once its mesh, one of its materials, or one of their textures failed to load, or a shader that one of its materials needs failed to compile. It never draws, so waiting for it would wait for good. |
+| Other entities | Every other entity is ready at once, such as a light, a [terrain](#terrains), a deleted entity, or one with no components. |
+| Order | Create the query after the entities it names. An entity created later may not be waited for. |
+| Answer | Every query gets exactly one answer, in the first frame that draws all of its ready renderables. Once a renderable counted as ready, the query doesn't look at it again. |
+| Frames without a scene | A frame that draws no scene answers nothing, such as one without a window, or one at startup while the pipeline's own shaders compile. |
+| Pipelines | Only the visibility pipeline answers queries. |
 
 ## Stages and targets
 

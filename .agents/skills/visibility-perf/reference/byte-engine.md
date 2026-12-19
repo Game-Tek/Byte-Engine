@@ -292,8 +292,9 @@ How to prove a change pixel-identical in the model viewer, and how to measure in
   binary that reads the resources, and wait for the bake before capturing.
 - Check what the bake compiled before trusting a shader A/B. The precompiled MSL prelude
   (`$TMPDIR/byte-engine-msl-prelude-<key>.pch`) is built lazily, and shaders compiled while it builds go without it.
-  Extract each metallib's options with `xcrun metal-source --extract=raw`. Payloads ending in `-cpu-lz4` are raw LZ4
-  blocks with no frame header; material-evaluation shaders are stored that way, engine shaders as `-raw`.
+  Extract each metallib's options with `xcrun metal-source --extract=raw`. Payloads ending in `-cpu` start with a
+  block table, as the resource store reference defines, and hold raw LZ4 blocks with no frame header;
+  material-evaluation shaders are stored that way, engine shaders as `-raw`.
 
 ### Release runs
 

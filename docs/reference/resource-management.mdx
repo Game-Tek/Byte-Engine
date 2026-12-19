@@ -79,12 +79,17 @@ typed contract seen by consumers.
 
 ## Links
 
-A resource names another resource in one of two ways:
+A resource names another resource in one of three ways:
 
 | Way | The bake | The stored resource holds | Solving the resource |
 | --- | --- | --- | --- |
 | Dependency | Waits until the named resource is current and reads it. | The named resource's ID and what the bake read of it. | Solves the named resource too. |
+| Dependency by ID | Waits until the named resource is current and reads it. | The named resource's ID only. | Leaves the ID for the consumer to request. |
 | Link | Starts the named resource's bake and doesn't wait for it. | The named resource's ID only. | Leaves the ID for the consumer to request. |
+
+A dependency by ID is an [input](#inputs), as a dependency is. A mesh names its
+material variants this way: its bake reads each variant, and the mesh stores
+only their IDs, however many meshes share a variant.
 
 A resource links what it only needs the ID of, such as the textures of a
 material variant or the meshes a level places. A link follows these rules:
@@ -117,7 +122,8 @@ baked again.
 | --- | --- |
 | A resource whose ID was baked by request | Checking the inputs of its own bake. |
 | A resource only a producer stores | Making the producer current. |
-| A resource the store has no provenance for | Baking its ID. |
+| A resource the store has no provenance for, of an asset type that names a producer for its ID | Making that producer current. When the producer doesn't store the resource, baking its ID. |
+| Any other resource the store has no provenance for | Baking its ID. |
 
 A bake that fails or is interrupted leaves its ID stale, whatever it stored
 before it stopped. When a bake finishes, each resource its previous bake stored

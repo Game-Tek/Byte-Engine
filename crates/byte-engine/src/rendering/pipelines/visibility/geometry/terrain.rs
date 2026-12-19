@@ -1,5 +1,5 @@
 //! Terrain streaming: which nodes of each renderable terrain the camera wants, which ones the frame can draw from the
-//! meshes that are resident, and which node meshes nobody needs anymore.
+//! meshes that are resident, and which node meshes no terrain wants anymore.
 //!
 //! [`TerrainCuts`] makes both selections from a node tree alone, so the rules are testable without a GPU.
 //! [`TerrainStreams`] keeps every terrain's state across frames and reports what the manager must change in the scene.
@@ -20,9 +20,6 @@ use crate::{
 	core::handle::Handle,
 	rendering::scene::renderable::mesh::{MeshKey, MeshSource},
 };
-
-/// Frames a node mesh stays resident after the last frame a terrain wanted or drew it.
-pub(crate) const TERRAIN_RELEASE_FRAMES: u64 = 120;
 
 /// The `NodeCut` enum places one node relative to a cut through a terrain's tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,10 +250,10 @@ fn index(terrain: &Terrain, key: TerrainNodeKey) -> usize {
 }
 
 /// The `TerrainStreams` struct keeps every renderable terrain's node tree, cuts, and drawn instances across frames, and
-/// when each node mesh was last needed, so the visibility pipeline loads and releases node meshes as the camera moves.
+/// which node meshes are wanted, so the visibility pipeline loads and releases node meshes as the camera moves.
 ///
 /// Add each terrain entity with [`Self::add`], adopt each loaded tree with [`Self::adopt`], and each frame call
-/// [`Self::select`], then try [`Self::idle_meshes`] for meshes to release.
+/// [`Self::select`].
 #[derive(Default)]
 pub(crate) struct TerrainStreams {
 	/// Each terrain resource's tree and node meshes, which every entity of the resource shares.
@@ -264,8 +261,8 @@ pub(crate) struct TerrainStreams {
 	/// Each resource's index in `resources`, by resource ID.
 	resource_indices: HashMap<Arc<str>, usize>,
 	entities: HashMap<Handle, TerrainEntity>,
-	/// Every node mesh some terrain requested and that wasn't released since, as its resource and node index.
-	requested: Vec<(u32, u32)>,
+	/// Every node mesh some terrain wants, as its resource and node index.
+	wanted: Vec<(u32, u32)>,
 }
 
 /// The `TerrainResource` struct is one loaded terrain tree and the mesh of each of its nodes.
@@ -275,12 +272,12 @@ struct TerrainResource {
 	meshes: Vec<NodeMesh>,
 }
 
-/// The `NodeMesh` struct follows one node's mesh: what to request it by and when it was last needed.
+/// The `NodeMesh` struct follows one node's mesh: what to request it by and when it was last wanted.
 struct NodeMesh {
 	id: Arc<str>,
 	key: MeshKey,
-	/// The last frame a terrain wanted or drew the node, or `None` while it isn't requested.
-	last_needed: Option<u64>,
+	/// The last frame a terrain wanted the node, or `None` while none does.
+	last_wanted: Option<u64>,
 }
 
 /// The `TerrainEntity` struct is one renderable terrain: its resource, its cuts, and the instance of each node it
@@ -303,6 +300,8 @@ pub(crate) enum TerrainChange {
 	},
 	/// Remove the renderable `instance`.
 	Remove(Handle),
+	/// No terrain wants the mesh [`TerrainStreams::select`] requested under this key anymore.
+	GiveBack(MeshKey),
 }
 
 impl TerrainStreams {
@@ -341,7 +340,7 @@ impl TerrainStreams {
 	/// [`Self::select`].
 	///
 	/// A tree that replaces one, as a rebake's reload does, can name other nodes, so the entities that drew the old
-	/// one give back their instances through `changes` and select again.
+	/// one give back their instances and meshes through `changes` and select again.
 	pub(crate) fn adopt(&mut self, id: &str, terrain: Terrain, changes: &mut Vec<TerrainChange>) {
 		let Some(&resource) = self.resource_indices.get(id) else {
 			return;
@@ -356,16 +355,24 @@ impl TerrainStreams {
 				NodeMesh {
 					key: MeshSource::Resource(id.clone()).key(),
 					id,
-					last_needed: None,
+					last_wanted: None,
 				}
 			})
 			.collect();
-		self.resources[resource] = TerrainResource {
-			terrain: Some(terrain),
-			meshes,
-		};
-		// A reloaded tree can name other nodes, so every entity of it starts over.
-		self.requested.retain(|(requested, _)| *requested as usize != resource);
+		let replaced = std::mem::replace(
+			&mut self.resources[resource],
+			TerrainResource {
+				terrain: Some(terrain),
+				meshes,
+			},
+		);
+		self.wanted.retain(|&(wanted, node)| {
+			let keep = wanted as usize != resource;
+			if !keep {
+				changes.push(TerrainChange::GiveBack(replaced.meshes[node as usize].key));
+			}
+			keep
+		});
 	}
 
 	/// Returns the instances the terrain entity `entity` draws, which follow its transform.
@@ -380,9 +387,9 @@ impl TerrainStreams {
 	/// remove.
 	///
 	/// `space` returns the camera in a terrain entity's space, or `None` to skip it. `request` asks for a node mesh by
-	/// its source, once each time a terrain starts needing a mesh that isn't resident; `resident` says whether a mesh is
-	/// resident now. A node mesh whose load fails isn't asked for again until it is released or its tree is adopted
-	/// again.
+	/// its source, once each time terrains start wanting it, and [`TerrainChange::GiveBack`] follows once none does;
+	/// `resident` says whether a mesh is resident now. A node mesh whose load fails isn't asked for again until it was
+	/// given back.
 	pub(crate) fn select(
 		&mut self,
 		frame: u64,
@@ -400,12 +407,10 @@ impl TerrainStreams {
 			for node in entity.cuts.wanted() {
 				let mesh = &mut resource.meshes[node];
 				// The loader keeps a requested mesh loading until it is resident, so a node is asked for only when it
-				// starts being needed, and frames that keep wanting it clone nothing.
-				if mesh.last_needed.replace(frame).is_none() {
-					self.requested.push((entity.resource as u32, node as u32));
-					if !resident(mesh.key) {
-						request(MeshSource::Resource(mesh.id.clone()));
-					}
+				// starts being wanted, and frames that keep wanting it clone nothing.
+				if mesh.last_wanted.replace(frame).is_none() {
+					self.wanted.push((entity.resource as u32, node as u32));
+					request(MeshSource::Resource(mesh.id.clone()));
 				}
 			}
 			entity.cuts.draw(terrain, |node| resident(resource.meshes[node].key));
@@ -419,44 +424,28 @@ impl TerrainStreams {
 				keep
 			});
 			for node in cuts.drawn() {
-				let mesh = &mut resource.meshes[node];
-				// A drawn node finer than the wanted ones is still needed, so it isn't released under the frame.
-				if mesh.last_needed.replace(frame).is_none() {
-					self.requested.push((entity.resource as u32, node as u32));
-				}
 				entity.instances.entry(node as u32).or_insert_with(|| {
 					let instance = Handle::new();
 					changes.push(TerrainChange::Add {
 						terrain: handle,
 						instance,
-						mesh: mesh.key,
+						mesh: resource.meshes[node].key,
 					});
 					instance
 				});
 			}
 		}
-	}
-
-	/// Returns each requested node mesh that no terrain needed for [`TERRAIN_RELEASE_FRAMES`] frames before `frame`, other
-	/// than a root, as its slot and mesh. Release it, then report it with [`Self::released`].
-	pub(crate) fn idle_meshes(&self, frame: u64) -> impl Iterator<Item = (usize, MeshKey)> + '_ {
-		self.requested
-			.iter()
-			.enumerate()
-			.filter_map(move |(slot, &(resource, node))| {
-				let resource = &self.resources[resource as usize];
-				let terrain = resource.terrain.as_ref()?;
-				let mesh = &resource.meshes[node as usize];
-				let idle = mesh.last_needed? + TERRAIN_RELEASE_FRAMES < frame;
-				(idle && node as usize != terrain.index(terrain.root())?).then_some((slot, mesh.key))
-			})
-	}
-
-	/// Forgets the requested node mesh in `slot`, from [`Self::idle_meshes`], once it was released, so it is requested
-	/// again when a terrain wants it. Report released slots from the highest down, since each report moves the last one.
-	pub(crate) fn released(&mut self, slot: usize) {
-		let (resource, node) = self.requested.swap_remove(slot);
-		self.resources[resource as usize].meshes[node as usize].last_needed = None;
+		// A drawn node no terrain wants, such as one finer than the wanted ones, is kept by the instance that draws it.
+		let resources = &mut self.resources;
+		self.wanted.retain(|&(resource, node)| {
+			let mesh = &mut resources[resource as usize].meshes[node as usize];
+			let keep = mesh.last_wanted == Some(frame);
+			if !keep {
+				mesh.last_wanted = None;
+				changes.push(TerrainChange::GiveBack(mesh.key));
+			}
+			keep
+		});
 	}
 }
 
@@ -466,7 +455,7 @@ mod tests {
 
 	use resource_management::resources::geometry::terrain::{Terrain, TerrainLevel, TerrainNode, TerrainNodeKey};
 
-	use super::{TERRAIN_RELEASE_FRAMES, TerrainChange, TerrainCuts, TerrainStreams};
+	use super::{TerrainChange, TerrainCuts, TerrainStreams};
 	use crate::{
 		core::handle::Handle,
 		rendering::{pipelines::visibility::geometry::lod::LodSpace, scene::renderable::mesh::MeshSource},
@@ -758,36 +747,48 @@ mod tests {
 	}
 
 	#[test]
-	fn meshes_nobody_needs_go_idle_after_the_release_frames_except_the_root() {
+	fn meshes_no_terrain_wants_are_given_back_once_and_requested_again() {
 		let mut streams = TerrainStreams::default();
-		streams.add(Handle::new(), "hills".into(), &mut Vec::new());
+		let entity = Handle::new();
+		streams.add(entity, "hills".into(), &mut Vec::new());
 		streams.adopt("hills", square(), &mut Vec::new());
-		let everything = streams.resources[0]
-			.meshes
-			.iter()
-			.map(|mesh| mesh.id.to_string())
-			.collect::<HashSet<_>>();
-		select(&mut streams, 0, [0.5, 0.0, 0.5], 0.1, &everything);
+		let given_back = |changes: Vec<TerrainChange>| {
+			changes
+				.into_iter()
+				.filter_map(|change| match change {
+					TerrainChange::GiveBack(mesh) => Some(mesh),
+					_ => None,
+				})
+				.collect::<HashSet<_>>()
+		};
+		let keys = |ids: &HashSet<String>| {
+			ids.iter()
+				.map(|id| MeshSource::Resource(id.as_str().into()).key())
+				.collect::<HashSet<_>>()
+		};
+		let root = ids("hills", &["3/0/0"]);
 
-		// From frame 1 the camera is far away, so only the root stays needed.
-		for frame in 1..=TERRAIN_RELEASE_FRAMES {
-			select(&mut streams, frame, [1000.0, 0.0, 1000.0], 0.1, &everything);
-			assert_eq!(streams.idle_meshes(frame).count(), 0);
-		}
-		let frame = TERRAIN_RELEASE_FRAMES + 1;
-		let idle = streams.idle_meshes(frame).collect::<Vec<_>>();
-		let root = MeshSource::Resource("hills#nodes/3/0/0".into()).key();
-		assert!(!idle.is_empty() && idle.iter().all(|(_, mesh)| *mesh != root));
+		// Near the camera many nodes are wanted; far away only the root is, so every other one is given back.
+		let (near, changes) = select(&mut streams, 0, [0.5, 0.0, 0.5], 0.1, &HashSet::new());
+		assert!(given_back(changes).is_empty());
+		let (requested, changes) = select(&mut streams, 1, [1000.0, 0.0, 1000.0], 0.1, &HashSet::new());
+		assert!(requested.is_empty());
+		assert_eq!(given_back(changes), keys(&near.difference(&root).cloned().collect()));
+		let (_, changes) = select(&mut streams, 2, [1000.0, 0.0, 1000.0], 0.1, &HashSet::new());
+		assert!(given_back(changes).is_empty());
 
-		// Released meshes are requested again when the camera returns.
-		let mut slots = idle.iter().map(|(slot, _)| *slot).collect::<Vec<_>>();
-		slots.sort_unstable_by(|a, b| b.cmp(a));
-		for slot in slots {
-			streams.released(slot);
-		}
-		assert_eq!(streams.idle_meshes(frame).count(), 0);
-		let (requested, _) = select(&mut streams, frame, [0.5, 0.0, 0.5], 0.1, &ids("hills", &["3/0/0"]));
-		assert!(requested.contains("hills#nodes/0/0/0"));
+		// The returning camera wants them again.
+		let (requested, _) = select(&mut streams, 3, [0.5, 0.0, 0.5], 0.1, &HashSet::new());
+		assert_eq!(requested, near.difference(&root).cloned().collect::<HashSet<_>>());
+
+		// A replaced tree gives back every mesh of the old one, and so does deleting the last terrain.
+		let mut changes = Vec::new();
+		streams.adopt("hills", square(), &mut changes);
+		assert_eq!(given_back(changes), keys(&near));
+		select(&mut streams, 4, [0.5, 0.0, 0.5], 0.1, &HashSet::new());
+		streams.remove(entity, &mut Vec::new());
+		let (_, changes) = select(&mut streams, 5, [0.5, 0.0, 0.5], 0.1, &HashSet::new());
+		assert_eq!(given_back(changes), keys(&near));
 	}
 
 	#[test]
@@ -811,7 +812,7 @@ mod tests {
 			.into_iter()
 			.map(|change| match change {
 				TerrainChange::Remove(instance) => instance,
-				TerrainChange::Add { .. } => panic!("a removal adds nothing"),
+				TerrainChange::Add { .. } | TerrainChange::GiveBack(_) => panic!("a removal only removes instances"),
 			})
 			.collect::<HashSet<_>>();
 		assert_eq!(removed, instances);

@@ -142,8 +142,9 @@ impl AssetHandler for DelayedDependencyAssetHandler {
 }
 
 /// Bakes `.script` sources line-by-line: `dep`, `try`, `link`, `setting`, `query`, `list`, `load`, `out`, `sidecar`,
-/// `resolve`, `info`, `warn`, `error`, `store_only`, `variant`, `marked`, `owned`, `stream`, `payload`, `zeros`,
-/// `fail`, `wait`, and `at <fragment|-> <cmd>`.
+/// `resolve`, `info`, `warn`, `error`, `store_only`, `variant`, `marked`, `owned`, `stream`, `group`, `payload`,
+/// `zeros`, `fail`, `wait`, and `at <fragment|-> <cmd>`. `group` stores the resource in a group after a one-byte
+/// `#part`.
 #[derive(Default)]
 struct ScriptedAssetHandler {
 	invocations: Mutex<HashMap<String, usize>>,
@@ -161,6 +162,7 @@ enum StoreMode {
 	Slice,
 	Owned,
 	Stream,
+	Group,
 }
 
 impl ScriptedAssetHandler {
@@ -176,6 +178,15 @@ impl ScriptedAssetHandler {
 impl AssetHandler for ScriptedAssetHandler {
 	fn can_handle(&self, id: &str) -> bool {
 		id == "script"
+	}
+
+	/// The file's own bake stores each fragment named `held…`.
+	fn producer(&self, id: ResourceId<'_>) -> Option<String> {
+		let fragment = id.get_fragment()?;
+		fragment
+			.as_ref()
+			.starts_with("held")
+			.then(|| id.get_base().as_ref().to_string())
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
@@ -244,6 +255,7 @@ impl AssetHandler for ScriptedAssetHandler {
 				"marked" => kind = ScriptKind::Marked,
 				"owned" => store_mode = StoreMode::Owned,
 				"stream" => store_mode = StoreMode::Stream,
+				"group" => store_mode = StoreMode::Group,
 				"payload" => payload.extend_from_slice(arg.as_bytes()),
 				"zeros" => payload.resize(arg.parse().unwrap(), 0),
 				"fail" => return Err(LoadErrors::FailedToProcess),
@@ -260,6 +272,11 @@ impl AssetHandler for ScriptedAssetHandler {
 				let mut tx = context.begin_resource(id, payload.len()).await?;
 				tx.write_all(&payload).await.map_err(|_| LoadErrors::FailedToStore)?;
 				context.commit(tx, asset).await.map(drop)
+			}
+			StoreMode::Group => {
+				let part = format!("{}#part", id.as_ref());
+				let part = Self::asset(ResourceId::new(&part), kind);
+				context.store_group(vec![(part, vec![0u8]), (asset, payload)]).await
 			}
 		}
 	}
@@ -595,6 +612,21 @@ async fn a_resource_a_running_bake_stored_waits_for_that_bake() {
 	});
 	assert!(part.is_ok(), "{part:?}");
 	assert_eq!(s.bakes("container.script#part"), 0);
+}
+
+#[r#async::test]
+async fn a_new_resource_bakes_through_the_producer_its_handler_names() {
+	let scripted = Scripted::new();
+	scripted.sources().add_file("container.script", b"at - out held");
+
+	scripted.manager.bake_if_stale("container.script#held").await.unwrap();
+	assert_eq!(scripted.bakes("container.script"), 1);
+	assert_eq!(scripted.bakes("container.script#held"), 0, "the container stored it");
+
+	// The container stores no such resource, so its own ID bakes it.
+	scripted.manager.bake_if_stale("container.script#held-other").await.unwrap();
+	assert_eq!(scripted.bakes("container.script"), 1);
+	assert_eq!(scripted.bakes("container.script#held-other"), 1);
 }
 
 #[r#async::test]
@@ -1237,6 +1269,7 @@ async fn validators_reject_oversized_resources_on_every_store_path_without_stori
 		("1024.slice.script", "2048.slice.script", ""),
 		("1024.owned.script", "2048.owned.script", "owned\n"),
 		("1024.stream.script", "2048.stream.script", "stream\n"),
+		("1024.group.script", "2048.group.script", "group\n"),
 	] {
 		s.add(accepted, &format!("{prefix}zeros 1024"));
 		s.bake(accepted).await.unwrap();
@@ -1252,6 +1285,18 @@ async fn validators_reject_oversized_resources_on_every_store_path_without_stori
 		);
 		assert!(!s.stored(rejected).await);
 	}
+
+	// A group is stored whole or not at all, and its bake is the producer of what it stores besides the requested ID.
+	assert!(s.stored("1024.group.script#part").await);
+	assert!(!s.stored("2048.group.script#part").await, "a part beside a rejected resource");
+	assert_eq!(
+		s.resources()
+			.read_provenance(ResourceId::new("1024.group.script"))
+			.unwrap()
+			.unwrap()
+			.outputs(),
+		["1024.group.script#part"]
+	);
 
 	s.add("parent.script", "dep 2048.slice.script");
 	assert!(matches!(

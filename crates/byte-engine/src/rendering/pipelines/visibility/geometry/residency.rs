@@ -34,6 +34,8 @@ struct MeshResidency {
 	loading: bool,
 	/// Whether the mesh's finer levels failed for a reason more room won't fix, so none is asked for again.
 	unavailable: bool,
+	/// Whether the mesh isn't resident, because it was released and hasn't loaded again.
+	released: bool,
 }
 
 /// The `PrimitiveResidency` struct follows one primitive's resident detail levels and what its instances want.
@@ -74,29 +76,47 @@ pub(crate) struct MeshResidencies {
 }
 
 impl MeshResidencies {
-	/// Starts following a resident mesh whose primitives' coarsest levels are `coarsest`, in primitive order.
-	pub(crate) fn add_mesh(&mut self, key: MeshKey, coarsest: impl IntoIterator<Item = u8>) {
-		if self.mesh_indices.contains_key(&key) {
+	/// Starts following a resident mesh whose primitives' coarsest levels are `coarsest`, in primitive order. Does
+	/// nothing for a mesh that's followed already, unless it was released.
+	pub(crate) fn add_mesh(&mut self, key: MeshKey, coarsest: impl IntoIterator<Item = u8, IntoIter: ExactSizeIterator>) {
+		let coarsest = coarsest.into_iter();
+		let mesh = *self.mesh_indices.entry(key).or_insert_with(|| {
+			self.meshes.push(MeshResidency {
+				key,
+				primitives: 0..0,
+				loading: false,
+				unavailable: false,
+				released: true,
+			});
+			self.meshes.len() as u32 - 1
+		});
+		let followed = &mut self.meshes[mesh as usize];
+		if !std::mem::replace(&mut followed.released, false) {
 			return;
 		}
-		let mesh = self.meshes.len() as u32;
-		let first = self.primitives.len();
-		self.primitives.extend(coarsest.into_iter().map(|base| PrimitiveResidency {
-			mesh,
-			base,
-			finest: base,
-			wanted: AtomicU8::new(u8::MAX),
-			last_wanted: u8::MAX,
-			last_wanted_finer: None,
-			retry_frame: 0,
-		}));
-		self.mesh_indices.insert(key, mesh);
-		self.meshes.push(MeshResidency {
-			key,
-			primitives: first..self.primitives.len(),
-			loading: false,
-			unavailable: false,
-		});
+		followed.unavailable = false;
+		// No instance holds a released mesh's slots, so it starts over in them. A rebake may have changed its levels
+		// while it was gone, and only a mesh with another primitive count needs other slots.
+		if followed.primitives.len() != coarsest.len() {
+			let first = self.primitives.len();
+			followed.primitives = first..first + coarsest.len();
+		}
+		let first = followed.primitives.start;
+		for (index, base) in coarsest.enumerate() {
+			let primitive = PrimitiveResidency {
+				mesh,
+				base,
+				finest: base,
+				wanted: AtomicU8::new(u8::MAX),
+				last_wanted: u8::MAX,
+				last_wanted_finer: None,
+				retry_frame: 0,
+			};
+			match self.primitives.get_mut(first + index) {
+				Some(slot) => *slot = primitive,
+				None => self.primitives.push(primitive),
+			}
+		}
 	}
 
 	/// Returns the slot of a followed primitive, or `None` when it has nothing finer to load.
@@ -139,7 +159,7 @@ impl MeshResidencies {
 	fn close_frame(&mut self, repeat: bool, mut request: impl FnMut(MeshKey, Vec<LodLoad>) -> bool) {
 		let frame = self.frame;
 		self.frame += 1;
-		for mesh in &mut self.meshes {
+		for mesh in self.meshes.iter_mut().filter(|mesh| !mesh.released) {
 			let mut loads = Vec::new();
 			for (primitive, residency) in self.primitives[mesh.primitives.clone()].iter_mut().enumerate() {
 				if !repeat {
@@ -196,6 +216,7 @@ impl MeshResidencies {
 				candidate.finest < candidate.base
 					&& candidate.last_wanted_finer < last_frame
 					&& !self.meshes[candidate.mesh as usize].loading
+					&& !self.meshes[candidate.mesh as usize].released
 			})
 			.min_by_key(|(_, candidate)| candidate.last_wanted_finer)
 			.map(|(index, _)| index);
@@ -228,11 +249,8 @@ impl MeshResidencies {
 		}
 	}
 
-	/// Returns whether `key` can be released now: true when no load of its finer levels is in flight, and then its
-	/// primitives go back to their base levels, as a mesh that loads again starts. False when a load is in flight, so
-	/// the caller tries again on a later frame.
-	///
-	/// The mesh's slots stay valid for scene mesh instances added after it loads again.
+	/// Stops following `key` until [`Self::add_mesh`] adds it again, and returns whether it can be released now. Returns
+	/// false while a load of its finer levels is in flight, so the caller tries again on a later frame.
 	pub(crate) fn release(&mut self, key: MeshKey) -> bool {
 		let Some(&mesh) = self.mesh_indices.get(&key) else {
 			return true;
@@ -241,14 +259,7 @@ impl MeshResidencies {
 		if mesh.loading {
 			return false;
 		}
-		mesh.unavailable = false;
-		for primitive in &mut self.primitives[mesh.primitives.clone()] {
-			primitive.finest = primitive.base;
-			*primitive.wanted.get_mut() = u8::MAX;
-			primitive.last_wanted = u8::MAX;
-			primitive.last_wanted_finer = None;
-			primitive.retry_frame = 0;
-		}
+		mesh.released = true;
 		true
 	}
 
@@ -405,6 +416,24 @@ mod tests {
 		assert_eq!(residencies.slot(NEAR, 0), Some(slot));
 		residencies.want(slot, 1);
 		assert_eq!(end_frame(&mut residencies), [load(NEAR, &[(0, 1)])]);
+	}
+
+	#[test]
+	fn a_mesh_rebaked_while_released_streams_the_levels_it_has_now() {
+		let mut residencies = MeshResidencies::default();
+		residencies.add_mesh(NEAR, [3]);
+		assert!(residencies.release(NEAR));
+		residencies.add_mesh(NEAR, [1]);
+		residencies.want(residencies.slot(NEAR, 0).unwrap(), 0);
+		assert_eq!(end_frame(&mut residencies), [load(NEAR, &[(0, 0)])]);
+		residencies.loaded(NEAR, 0, 0);
+		residencies.load_finished(NEAR, Vec::new());
+
+		assert!(residencies.release(NEAR));
+		residencies.add_mesh(NEAR, [0, 2]);
+		assert_eq!(residencies.slot(NEAR, 0), None);
+		residencies.want(residencies.slot(NEAR, 1).unwrap(), 0);
+		assert_eq!(end_frame(&mut residencies), [load(NEAR, &[(1, 1)])]);
 	}
 
 	#[test]

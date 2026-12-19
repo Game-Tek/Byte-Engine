@@ -1,9 +1,9 @@
 use crate::{
-	Reference, ReferenceModel, Solver, resource,
-	resources::shading::material::VariantModel,
+	Link, Reference, ReferenceModel, Solver, resource,
+	resource::solver::SolveError,
 	resources::geometry::skeleton::{Skeleton, SkeletonModel, SkinBinding, SkinJoint},
 	resources::geometry::streams::{decode_normal, decode_position, visit_triangles},
-	resource::solver::SolveError,
+	resources::shading::material::VariantModel,
 	types::{IndexStreamTypes, Stream, Streams, VertexComponent, VertexSemantics},
 };
 
@@ -97,8 +97,8 @@ super::super::impl_resource_model!(Primitive, Primitive, "Primitive");
 ///
 /// Decode stream elements with [`streams`](super::streams).
 ///
-/// Material variants stay unsolved: request each one by its ID when it is needed, which lets renderers load and
-/// deduplicate materials on their own schedule instead of once per primitive.
+/// The mesh holds only the IDs of its material variants: request each one when it is needed, which lets renderers
+/// load and deduplicate materials on their own schedule instead of once per primitive.
 #[derive(Debug, serde::Serialize)]
 pub struct Mesh {
 	pub skeleton: Option<Reference<Skeleton>>,
@@ -109,7 +109,7 @@ pub struct Mesh {
 	pub position_step: f32,
 	pub streams: Vec<Stream>,
 	/// The distinct material variants the primitives draw with.
-	pub materials: Vec<ReferenceModel<VariantModel>>,
+	pub materials: Vec<Link>,
 	pub primitives: Vec<Primitive>,
 }
 
@@ -118,8 +118,9 @@ impl Mesh {
 		self.primitives.iter()
 	}
 
-	/// Returns the material variant a primitive draws with.
-	pub fn material(&self, primitive: &Primitive) -> &ReferenceModel<VariantModel> {
+	/// Returns the material variant a primitive draws with. Request it as a
+	/// [`Variant`](crate::resources::shading::material::Variant) by its ID.
+	pub fn material(&self, primitive: &Primitive) -> &Link {
 		&self.materials[primitive.material as usize]
 	}
 
@@ -213,8 +214,9 @@ pub struct MeshModel {
 	pub vertex_components: Vec<VertexComponent>,
 	pub position_step: f32,
 	pub streams: Vec<Stream>,
-	/// The distinct material variants, each stored once however many primitives use it.
-	pub materials: Vec<ReferenceModel<VariantModel>>,
+	/// The distinct material variants, each named once however many primitives use it. Only their IDs are stored,
+	/// so a store with many meshes holds each variant once.
+	pub materials: Vec<Link>,
 	pub primitives: Vec<Primitive>,
 }
 

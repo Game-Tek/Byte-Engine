@@ -15,6 +15,7 @@ use crate::{
 			shaders::bema::tests::MinimalTestShaderGenerator,
 		},
 		manager::AssetManager,
+		provenance::BakeInput,
 	},
 	r#async,
 	processing::processors::mesh::MeshPrecision,
@@ -290,6 +291,33 @@ async fn cells_and_proxies_bake_when_requested_before_their_level() {
 			"{bounds:?}"
 		);
 	}
+}
+
+#[r#async::test]
+async fn a_proxys_material_variants_are_inputs_of_its_bake() {
+	let source = stage([([1.0, 0.0, 1.0], 1.0), ([3.0, 0.0, 1.0], 1.0)]);
+	let manager = asset_manager(&[("town.usda", &source), ("town.usda.bead", "{ cells: { size: 10 } }")]);
+	let id = "town.usda#proxies/0/0/-1";
+	manager.bake(id).await.expect("the proxy should bake");
+
+	let storage = manager.into_storage().1;
+	let provenance = storage
+		.read_provenance(crate::ResourceId::new(id))
+		.expect("the store reads")
+		.expect("the proxy's bake left a record");
+	let inputs: Vec<String> = provenance
+		.inputs()
+		.expect("the proxy was asked for, so its bake recorded inputs")
+		.iter()
+		.map(BakeInput::key)
+		.collect();
+
+	// The proxy stores only its variants' IDs, so reading a variant for its alpha mode is what makes the proxy bake
+	// again when the variant changes.
+	let proxy = mesh(&ResourceManager::from_boxed(storage), id).await;
+	assert_eq!(proxy.materials.len(), 1);
+	let variant = format!("resource:{}", proxy.materials[0].id().as_ref());
+	assert!(inputs.contains(&variant), "{variant} should be among {inputs:#?}");
 }
 
 #[r#async::test]

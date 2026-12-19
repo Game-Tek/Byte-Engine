@@ -220,10 +220,14 @@ impl TrackingStorageBackend<'_> {
 			return Err(asset::SourceError::Unreadable);
 		}
 
-		// Records the latest observed version once when handlers resolve the same source repeatedly.
-		let version = match content(&resolved) {
-			Some(bytes) => after.with_content(bytes),
-			None => after,
+		// A source this bake already read keeps the hash it recorded while its size and modification time stand, which
+		// is what a freshness check trusts too. A parser that reads one file many times, like a USD stage composed in
+		// parts, then hashes it once.
+		let recorded = recorded_source(&self.inputs.lock(), id.get_base().as_ref()).cloned();
+		let version = match (content(&resolved), recorded) {
+			(Some(_), Some(recorded)) if recorded.holds_content_of(&after) => return Ok(resolved),
+			(Some(bytes), _) => after.with_content(bytes),
+			(None, _) => after,
 		};
 		self.record(id, version);
 
@@ -790,6 +794,45 @@ impl<'a> BakeContext<'a> {
 		self.commit_validated(transaction, resource).await
 	}
 
+	/// Stores several resources of this bake with one write of the store's index.
+	///
+	/// Call it from a bake that stores many small resources, such as every mesh of a file: the index takes one write at
+	/// a time and each write has a fixed cost, so a write for each resource makes that the limit of the whole bake.
+	/// Pass at most [`STORE_GROUP_RESOURCES`] at once, so the payloads waiting to be published stay few.
+	///
+	/// Either every resource is published or none is, and one that fails its validators fails the group.
+	pub async fn store_group<T: compio::buf::IoBuf>(&self, resources: Vec<(ProcessedAsset, T)>) -> Result<(), LoadErrors> {
+		use utils::r#async::StreamExt as _;
+
+		let storage = self.asset_manager.resource_storage_backend.as_ref();
+		// Each payload waits on the disk, so several are written at once. They're published together afterwards.
+		let writes = resources.into_iter().map(|(mut resource, data)| async move {
+			self.prepare(&mut resource, data.buf_len())?;
+			let transaction = resource::storage_backend::write_complete_owned_resource(
+				data,
+				resource.streams.as_deref(),
+				storage.cpu_compression_policy(&resource),
+				|size| storage.begin_resource(ResourceId::new(resource.id()), size),
+			)
+			.await
+			.map_err(|_| LoadErrors::FailedToStore)?;
+			Ok((transaction, resource))
+		});
+		let written: Vec<Result<_, LoadErrors>> = utils::r#async::stream::iter(writes)
+			.buffered(PAYLOAD_WRITES_AT_ONCE)
+			.collect()
+			.await;
+		let written = written.into_iter().collect::<Result<Vec<_>, _>>()?;
+
+		let stored = resource::ResourceTransaction::commit_all(written, self.allocator)
+			.await
+			.map_err(|_| LoadErrors::FailedToStore)?;
+		for stored in stored {
+			self.record_stored(stored);
+		}
+		Ok(())
+	}
+
 	/// Readies a resource of this bake to be stored: runs its post-processes, names this bake as its producer when it
 	/// isn't the requested resource, and runs the project validators on the result.
 	fn prepare(&self, resource: &mut ProcessedAsset, payload_size: usize) -> Result<(), LoadErrors> {
@@ -1111,6 +1154,13 @@ impl resource::WriteStorageBackend for RecordingStorage<'_> {
 impl resource::StorageBackend for RecordingStorage<'_> {}
 
 /// The error of a write through the reader a handler reads stored resources with.
+/// The most resources a bake passes to [`BakeContext::store_group`] at once. A larger group gains little, since most
+/// of a write's fixed cost is already shared, and holds more payloads before any is published.
+pub(crate) const STORE_GROUP_RESOURCES: usize = 256;
+
+/// How many payloads of a group are written to the store at once.
+const PAYLOAD_WRITES_AT_ONCE: usize = 8;
+
 const READ_ONLY_DURING_BAKE: &str = "The resource store is read-only through a bake's reads. The most likely cause is a handler that stores or deletes through a resource manager it got from `BakeContext::with_resource_thread`. Store resources with `BakeContext::store`.";
 
 /// Returns the setting that holds the identity of the manager's [`ProgramGenerator`] for the material domain `domain`.
@@ -1150,7 +1200,7 @@ use crate::asset::{
 	bake_memory::BakeAllocator,
 	manager::{AssetManager, BakeDispatch},
 	post_process::post_process_setting,
-	provenance::{BakeInput, MISSING_RESOURCE, insert_sorted, resource_fingerprint, upsert_input},
+	provenance::{BakeInput, MISSING_RESOURCE, insert_sorted, recorded_source, resource_fingerprint, upsert_input},
 	storage_backend::AssetVersion,
 };
 use crate::{

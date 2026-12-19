@@ -422,6 +422,7 @@ dependencies = [
  "clap",
  "colored",
  "compio",
+ "event-listener",
  "exr",
  "flume",
  "gltf",

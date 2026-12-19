@@ -238,38 +238,43 @@ impl WriteStorageBackend for MemoryStorageBackend {
 }
 
 impl ResourceTransactionCommit for MemoryStorageBackend {
-	fn commit_resource(
+	fn commit_resources(
 		&self,
-		_resource_id: crate::resource::ResourceId,
-		_backend_reservation: Option<super::transaction::ResourceReservation>,
-		resource: ProcessedAsset,
-		output: ResourceWriteOutput,
+		resources: Vec<WrittenResource>,
 		allocator: &dyn std::alloc::Allocator,
-	) -> Result<SerializableResource, ()> {
-		let mut resource = resource;
-		let id = resource.id().to_string();
-		let producer = resource.take_producer();
-		let hash = output.hash();
-		let size = output.size();
-		let stored_size = output.stored_size();
-		let encoding = output.encoding();
-		let data = output.into_memory()?;
-		let container = resource.into_serializable(hash, size, stored_size, encoding);
-		let serialized_container = crate::to_vec_in(&container, allocator).map_err(|_| ())?;
+	) -> Result<Vec<SerializableResource>, ()> {
+		// Everything that can fail runs before anything is published, so a group publishes whole or not at all.
+		let mut prepared = Vec::with_capacity(resources.len());
+		for WrittenResource {
+			mut resource, output, ..
+		} in resources
+		{
+			let producer = resource.take_producer();
+			let hash = output.hash();
+			let size = output.size();
+			let stored_size = output.stored_size();
+			let encoding = output.encoding();
+			let data = output.into_memory()?;
+			let container = resource.into_serializable(hash, size, stored_size, encoding);
+			let serialized_container = crate::to_vec_in(&container, allocator).map_err(|_| ())?;
+			let stored = (serialized_container.to_vec().into(), data.into_boxed_slice());
+			prepared.push((producer, stored, container));
+		}
 
-		let stored = (serialized_container.to_vec().into(), data.into_boxed_slice());
+		// The records lock first and stay locked, so a reader that finds a resource finds its records too.
+		let mut records = self.provenance.lock();
+		let mut stored_resources = self.resources.lock();
+		let mut containers = Vec::with_capacity(prepared.len());
+		for (producer, stored, container) in prepared {
+			if let Some(producer) = &producer {
+				update_record(&mut records, container.id(), &mut |record| record.add_producer(producer));
+				update_record(&mut records, producer, &mut |record| record.add_output(container.id()));
+			}
+			stored_resources.insert(container.id().to_string(), stored);
+			containers.push(container);
+		}
 
-		// The records lock first and stay locked, so a reader that finds the resource finds them too.
-		let records = producer.as_ref().map(|producer| {
-			let mut records = self.provenance.lock();
-			update_record(&mut records, &id, &mut |record| record.add_producer(producer));
-			update_record(&mut records, producer, &mut |record| record.add_output(&id));
-			records
-		});
-		self.resources.lock().insert(id, stored);
-		drop(records);
-
-		Ok(container)
+		Ok(containers)
 	}
 }
 

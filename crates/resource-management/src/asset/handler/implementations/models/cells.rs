@@ -13,13 +13,13 @@ use utils::r#async::StreamExt as _;
 
 use super::super::{
 	ResourceId, commit_mesh,
-	handler::{BakeContext, LoadErrors},
+	handler::{BakeContext, LoadErrors, STORE_GROUP_RESOURCES},
 };
 use super::level::{
 	EntitySource, LaidOut, Object, RESOURCE_REFERENCE, Value, lay_out, segment_proxy, static_placement, stored_components,
 };
 use crate::{
-	ProcessedAsset, ReferenceModel,
+	ProcessedAsset,
 	asset::{BEADType, mesh_precision},
 	processing::processors::mesh::{BakedPrimitive, MeshPrecision, MeshSettings, Placement, ProxyGeometry, level_within},
 	resource::reader::read_target::ReadTargetsMut,
@@ -255,6 +255,8 @@ pub(super) async fn cut(
 	);
 	// The segments of the step before, which the cells of this one hold.
 	let mut segments = Vec::<Option<EntitySource>>::new();
+	// Cells are stored in groups, each with one write of the store's index, since a large level has thousands.
+	let mut group = Vec::new();
 	for (step, cells) in steps.iter().enumerate() {
 		let step = step as u32;
 		for cell in cells {
@@ -269,9 +271,10 @@ pub(super) async fn cut(
 				context.error(format_args!("Cell '{id}' couldn't be laid out as a level. {cause}"));
 				LoadErrors::FailedToProcess
 			})?;
-			context
-				.store_owned(ProcessedAsset::new(ResourceId::new(&id), level), payload)
-				.await?;
+			group.push((ProcessedAsset::new(ResourceId::new(&id), level), payload));
+			if group.len() == STORE_GROUP_RESOURCES {
+				context.store_group(std::mem::take(&mut group)).await?;
+			}
 		}
 		let settings = settings.at_step(step);
 		segments = cells
@@ -279,6 +282,7 @@ pub(super) async fn cut(
 			.map(|cell| Some(segment(level.as_ref(), settings, step, cell)))
 			.collect();
 	}
+	context.store_group(group).await?;
 	Ok(kept.into_iter().map(entity).chain(segments.into_iter().flatten()).collect())
 }
 
@@ -474,7 +478,7 @@ async fn bake_proxy(
 	// Raise the error until the proxy fits its budget, and fall back to the smallest one when none does.
 	let limit = diagonal(&bounds);
 	let mut error = settings.error;
-	let mut best: Option<(f32, usize, ProxyGeometry, Vec<ReferenceModel<VariantModel>>)> = None;
+	let mut best: Option<(f32, usize, ProxyGeometry, Vec<String>)> = None;
 	loop {
 		let (mut geometry, materials) = merge(&context, &meshes, error).await.map_err(|cause| fail(&cause))?;
 		geometry.simplify(error * REDUCTION_SHARE);
@@ -510,6 +514,11 @@ async fn bake_proxy(
 			"geometry the mesh processor rejects: {cause}. Lower `cells.proxy.triangles`"
 		))
 	})?;
+	// A stored mesh names its variants by ID. Finishing the proxy reads their alpha modes, so each is read here, which
+	// also makes it an input of the proxy.
+	let materials = context
+		.bake_dependencies::<VariantModel>(&materials, MESH_CONCURRENCY)
+		.await?;
 	commit_mesh(context, id, session, &materials).await
 }
 
@@ -544,17 +553,14 @@ async fn placed_meshes(context: &BakeContext<'_>, cell: &str) -> Result<Vec<Plac
 	Ok(meshes)
 }
 
-/// Merges the placements of `meshes`, each at the coarsest detail level its share of `error` allows, and returns the geometry with the material of each of its slots.
+/// Merges the placements of `meshes`, each at the coarsest detail level its share of `error` allows, and returns the
+/// geometry with the ID of the material variant of each of its slots.
 ///
 /// Meshes load one at a time, so only the merged geometry stays in memory.
-async fn merge(
-	context: &BakeContext<'_>,
-	meshes: &[PlacedMesh],
-	error: f32,
-) -> Result<(ProxyGeometry, Vec<ReferenceModel<VariantModel>>), String> {
+async fn merge(context: &BakeContext<'_>, meshes: &[PlacedMesh], error: f32) -> Result<(ProxyGeometry, Vec<String>), String> {
 	let longest = meshes.iter().flat_map(|mesh| &mesh.diagonals).copied().fold(0.0, f32::max);
 	let mut geometry = ProxyGeometry::default();
-	let mut materials = Vec::<ReferenceModel<VariantModel>>::new();
+	let mut materials = Vec::<String>::new();
 	let mut levels = Vec::<Option<BakedPrimitive>>::new();
 	for placed in meshes {
 		// Reducing the geometry would fold a smaller placement into a point. A larger one can still be part of something
@@ -581,9 +587,9 @@ async fn merge(
 			// A cell draws with few distinct materials, so a search beats hashing every ID.
 			let slot = materials
 				.iter()
-				.position(|known| known.id() == material.id())
+				.position(|known| known == material.id().as_ref())
 				.unwrap_or_else(|| {
-					materials.push(material.clone());
+					materials.push(material.id().to_string());
 					materials.len() - 1
 				});
 			levels.clear();

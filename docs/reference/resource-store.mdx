@@ -144,7 +144,7 @@ A `dstorage-gdeflate` payload holds these parts in order, every value little end
 | Value | Rule |
 | --- | --- |
 | ID | The public resource ID, a path relative to the assets directory with an optional fragment. |
-| UID | The MD5 of the ID, as 32 lowercase hexadecimal characters. Listing a store yields IDs in UID order. |
+| UID | 32 lowercase hexadecimal characters: the first 16 of the MD5 of the ID up to its fragment, then the first 16 of the MD5 of the rest, which is the fragment with its `#`, or nothing. The resources of one source file therefore have neighboring UIDs. Listing a store yields IDs in UID order. |
 | Hash | A rapidhash of the decoded bytes, so re-encoding a payload doesn't change the resource's identity. |
 
 ## Metadata
@@ -240,7 +240,7 @@ incompatible and leaves the directory unchanged in every build.
 | `Flipbook` | Frames per second and the frame image, whose layers are the frames and whose layer count is the frame count. | None | None | Its frame image. |
 | `Material` | Double-sidedness, alpha mode, coverage, shaders, render model, parameters; an image parameter holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its shaders; parameter images are linked, not loaded with it. |
 | `Variant` | Parent material, variable values, alpha mode; an image value holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its material; images are linked, not loaded with it. |
-| `Mesh` | Optional skeleton, skin bindings, vertex components, position step, streams, material variants by reference, primitives. | Packed vertex, index, and meshlet data, grouped by detail level. | `level[N].` streams per detail level, listed after this table. | Its skeleton; materials are listed but not loaded with the mesh. |
+| `Mesh` | Optional skeleton, skin bindings, vertex components, position step, streams, the IDs of its material variants, primitives. | Packed vertex, index, and meshlet data, grouped by detail level. | `level[N].` streams per detail level, listed after this table. | Its skeleton; materials are listed but not loaded with the mesh. |
 | `Skeleton` | Nodes with optional names, parents, and rest transforms. | None | None | None |
 | `Animation` | Optional name, skeleton, duration, optional frame rate, per-node curves. | None; curves live in the metadata. | None | Its skeleton. |
 | `Lightmap` | The spawn index of the level entity that holds the `lightmap` kind, the image by reference, and, for each primitive with a rectangle, its entity's spawn index, its primitive index, and its rectangle as a scale and an offset that map lightmap UVs into the image. | None | None | Its image. |

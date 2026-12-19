@@ -20,10 +20,10 @@ use super::super::{ResourceId, commit_model_mesh, mesh_settings};
 use super::cells;
 use super::level::{EntitySource, LaidOut, Object, Value, lay_out, start_linked_bakes};
 use crate::{
-	ProcessedAsset,
-	asset::BEADType,
+	ProcessedAsset, ReferenceModel,
 	asset::handler::shaders::bema::{GeneratedMaterial, MaterialSource, resolve_container_materials},
-	asset::handler::{AssetHandler, BakeContext, LoadErrors},
+	asset::handler::{AssetHandler, BakeContext, LoadErrors, STORE_GROUP_RESOURCES},
+	asset::{BEADType, finish_mesh},
 	formats::bemx::usd::{display_color_material, display_color_name, linear_to_srgb8, parse_display_color_name},
 	processing::processors::mesh::{MeshPrimitiveProcessingError, MeshProcessorSession, MeshSettings},
 	resources::shading::material::VariantModel,
@@ -35,6 +35,10 @@ const MESH_FRAGMENT_PREFIX: &str = "mesh";
 
 /// The fragment whose bake stores every mesh of a layer.
 const LAYER_MESHES_FRAGMENT: &str = "meshes";
+
+/// The payload bytes of a layer's meshes that wait to be stored before a group is stored early, so a layer of large
+/// meshes holds few of them at once.
+const GROUP_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// The asset type of a display color material, which names its color instead of a file.
 const DISPLAY_COLOR_TYPE: &str = "display_color";
@@ -216,15 +220,40 @@ async fn bake_layer_meshes(context: BakeContext<'_>, id: ResourceId<'_>) -> Resu
 		}
 		meshes
 	};
+	// The meshes are stored in groups, each with one write of the store's index. A write for each mesh would make the
+	// index the limit of a bake with many small meshes.
+	let mut group = Vec::new();
+	let mut group_bytes = 0;
+	// The variant of each display color met so far. A layer has few, so a search beats hashing.
+	let mut materials = Vec::<([u8; 3], ReferenceModel<VariantModel>)>::new();
 	for (mesh_id, mesh) in meshes {
-		match pack_mesh(&mesh, settings) {
-			Ok(session) => store_mesh(&context, ResourceId::new(&mesh_id), session, mesh.color).await?,
-			Err(cause) => log::debug!("USD layer '{}' leaves out a mesh, because {cause}.", base.as_ref()),
+		let session = match pack_mesh(&mesh, settings) {
+			Ok(session) => session,
+			Err(cause) => {
+				log::debug!("USD layer '{}' leaves out a mesh, because {cause}.", base.as_ref());
+				continue;
+			}
+		};
+		let material = match materials.iter().position(|(color, _)| *color == mesh.color) {
+			Some(material) => material,
+			None => {
+				materials.push((mesh.color, display_color_variant(&context, mesh.color).await?));
+				materials.len() - 1
+			}
+		};
+		let (mesh, payload) = finish_mesh(ResourceId::new(&mesh_id), session, std::slice::from_ref(&materials[material].1));
+		group_bytes += payload.len();
+		group.push((mesh, payload));
+		if group.len() == STORE_GROUP_RESOURCES || group_bytes >= GROUP_PAYLOAD_BYTES {
+			context.store_group(std::mem::take(&mut group)).await?;
+			group_bytes = 0;
 		}
 	}
 
+	// The layer's own resource goes last, so it's only there once every mesh is.
 	let LaidOut { level, payload, .. } = lay_out(&[], None).map_err(|_| LoadErrors::FailedToProcess)?;
-	context.store_owned(ProcessedAsset::new(id, level), payload).await.map(drop)
+	group.push((ProcessedAsset::new(id, level), payload.into_boxed_slice()));
+	context.store_group(group).await
 }
 
 /// Bakes the mesh spec at `path` in the layer `id` names by itself, for one that [`bake_layer_meshes`] didn't store. It
@@ -282,9 +311,14 @@ async fn store_mesh(
 	session: MeshProcessorSession,
 	color: [u8; 3],
 ) -> Result<(), LoadErrors> {
-	let material = format!("{}#material.variant", display_color_name(color));
-	let material = context.bake_dependency::<VariantModel>(&material).await?;
+	let material = display_color_variant(context, color).await?;
 	commit_model_mesh(*context, id, None, session, &[material]).await
+}
+
+/// Bakes the display color material of `color`, in sRGB, and returns its variant.
+async fn display_color_variant(context: &BakeContext<'_>, color: [u8; 3]) -> Result<ReferenceModel<VariantModel>, LoadErrors> {
+	let material = format!("{}#material.variant", display_color_name(color));
+	context.bake_dependency::<VariantModel>(&material).await
 }
 
 /// Bakes the display color material `id` names.

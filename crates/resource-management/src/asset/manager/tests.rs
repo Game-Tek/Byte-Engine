@@ -1848,7 +1848,8 @@ async fn a_post_process_installed_or_reconfigured_makes_its_class_stale() {
 /// The `PayloadAssetHandler` struct stores a payload whose size and store path the asset ID selects.
 ///
 /// `<size>.slice.payload` stores borrowed bytes, `<size>.owned.payload` stores an owned buffer,
-/// `<size>.stream.payload` writes through a transaction, and `parent.payload` depends on `2048.slice.payload`.
+/// `<size>.stream.payload` writes through a transaction, `<size>.group.payload` stores it in a group after a one-byte
+/// `#part`, and `parent.payload` depends on `2048.slice.payload`.
 struct PayloadAssetHandler;
 
 impl AssetHandler for PayloadAssetHandler {
@@ -1873,6 +1874,11 @@ impl AssetHandler for PayloadAssetHandler {
 		match parts.next() {
 			Some("slice") => context.store(resource, &data).await.map(drop),
 			Some("owned") => context.store_owned(resource, data).await.map(drop),
+			Some("group") => {
+				let part = format!("{}#part", id.as_ref());
+				let part = ProcessedAsset::new(ResourceId::new(&part), TestResource {});
+				context.store_group(vec![(part, vec![0u8]), (resource, data)]).await
+			}
 			_ => {
 				let mut transaction = context.begin_resource(id, data.len()).await?;
 				transaction.write_all(&data).await.map_err(|_| LoadErrors::FailedToStore)?;
@@ -1903,7 +1909,7 @@ async fn validators_reject_oversized_resources_on_every_store_path_without_stori
 	asset_manager.add_asset_handler(PayloadAssetHandler);
 	asset_manager.add_resource_validator(MaxPayloadSize(1024));
 
-	for path in ["slice", "owned", "stream"] {
+	for path in ["slice", "owned", "stream", "group"] {
 		let accepted = format!("1024.{path}.payload");
 		asset_manager
 			.bake(&accepted)
@@ -1933,6 +1939,23 @@ async fn validators_reject_oversized_resources_on_every_store_path_without_stori
 				.is_none()
 		);
 	}
+
+	// A group is stored whole or not at all, and its bake is the producer of what it stores besides the requested ID.
+	let stored = |id: &'static str| {
+		let storage = asset_manager.memory_storage();
+		async move { storage.read(ResourceId::new(id)).await.is_some() }
+	};
+	assert!(stored("1024.group.payload#part").await);
+	assert!(!stored("2048.group.payload#part").await, "a part beside a rejected resource");
+	assert_eq!(
+		asset_manager
+			.memory_storage()
+			.read_provenance(ResourceId::new("1024.group.payload"))
+			.unwrap()
+			.unwrap()
+			.outputs(),
+		["1024.group.payload#part"]
+	);
 
 	// A rejected dependency fails the resource that needs it.
 	assert!(matches!(

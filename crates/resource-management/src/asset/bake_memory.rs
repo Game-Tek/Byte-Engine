@@ -12,8 +12,8 @@ const BAKE_MEMORY_RESERVATION_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) struct BakeMemoryBudget {
 	byte_limit: usize,
 	state: Mutex<BudgetState>,
-	/// The release that paused roots wait for, replaced each time one is announced.
-	release: Mutex<(Announcer<()>, Announcement<()>)>,
+	/// Wakes the roots that wait for memory, oldest first, as it returns.
+	release: event_listener::Event,
 }
 
 /// The `BudgetState` struct is what the budget charged, in total and per bake tree.
@@ -43,7 +43,7 @@ impl BakeMemoryBudget {
 				trees: Vec::with_capacity(16),
 				free: Vec::with_capacity(16),
 			}),
-			release: Mutex::new(Announcement::new()),
+			release: event_listener::Event::new(),
 		}
 	}
 
@@ -52,12 +52,17 @@ impl BakeMemoryBudget {
 		self.byte_limit.min(BAKE_MEMORY_RESERVATION_BYTES)
 	}
 
-	/// Returns `bytes` to the budget and wakes every paused root, so the first to retry is admitted as soon as memory
-	/// returns rather than at a polling interval.
+	/// Returns `bytes` to the budget and wakes as many paused roots as now fit, oldest first, so a root is admitted as
+	/// soon as memory returns rather than at a polling interval.
+	///
+	/// Waking every paused root instead costs the square of their number: a stage that links thousands of meshes has
+	/// that many roots paused, and each one that finished would wake them all to find the budget full again.
 	fn return_bytes(&self, state: &mut BudgetState, bytes: usize) {
 		state.retained_bytes = state.retained_bytes.saturating_sub(bytes);
-		let (released, _) = std::mem::replace(&mut *self.release.lock(), Announcement::new());
-		let _ = released.announce(());
+		let room = self.byte_limit.saturating_sub(state.retained_bytes) / self.reservation().max(1);
+		// One root is always admitted, so an empty budget has room for one whatever its limit. The count includes
+		// roots woken earlier that haven't run yet, and a woken root that stopped waiting passes its turn on.
+		self.release.notify(room.max(usize::from(state.retained_bytes == 0)));
 	}
 
 	/// Reserves admission capacity when the soft budget has room for another independent bake tree.
@@ -97,7 +102,7 @@ impl BakeMemoryBudget {
 
 		loop {
 			// Listen before trying, so a release between a failed try and the wait still wakes this root.
-			let release = self.release.lock().1.listener();
+			let release = self.release.listen();
 			match self.try_acquire() {
 				Ok(lease) => {
 					if reported_pause {
@@ -115,7 +120,8 @@ impl BakeMemoryBudget {
 				}
 				Err(_) => {}
 			}
-			let _ = release.listen().await;
+			// A root that finds the room taken when it wakes listens again, behind the roots already waiting.
+			release.await;
 		}
 	}
 
@@ -307,6 +313,38 @@ mod tests {
 	}
 
 	#[test]
+	fn paused_roots_are_admitted_one_at_a_time_as_room_returns_even_when_one_stops_waiting() {
+		use std::{future::Future as _, pin::pin, task::Context};
+
+		let budget = BakeMemoryBudget::new(BAKE_MEMORY_RESERVATION_BYTES);
+		let running = budget.try_acquire().unwrap();
+		let mut context = Context::from_waker(std::task::Waker::noop());
+
+		let mut first = Box::pin(budget.acquire());
+		let mut second = pin!(budget.acquire());
+		let mut third = pin!(budget.acquire());
+		assert!(first.as_mut().poll(&mut context).is_pending());
+		assert!(second.as_mut().poll(&mut context).is_pending());
+		assert!(third.as_mut().poll(&mut context).is_pending());
+
+		// The room that returns goes to the oldest root. It stops waiting, so the next oldest takes it.
+		drop(running);
+		drop(first);
+		let second = second.as_mut().poll(&mut context);
+		assert!(
+			second.is_ready(),
+			"the turn of a root that stopped waiting passes to the next"
+		);
+		assert!(
+			third.as_mut().poll(&mut context).is_pending(),
+			"the budget has room for one root"
+		);
+
+		drop(second);
+		assert!(third.as_mut().poll(&mut context).is_ready());
+	}
+
+	#[test]
 	fn allocator_charges_retained_arena_growth_and_releases_it_on_drop() {
 		let budget = BakeMemoryBudget::new(1024);
 		let lease = budget.try_acquire().unwrap();
@@ -345,5 +383,4 @@ use std::{
 	sync::atomic::{AtomicUsize, Ordering},
 };
 
-use announcement::{Announcement, Announcer};
 use utils::sync::Mutex;

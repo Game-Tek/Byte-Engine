@@ -397,6 +397,13 @@ impl AssetVersion {
 		self
 	}
 
+	/// Returns whether this recorded version already holds the content hash of the file `current` describes: it
+	/// has one, and the file's size and modification time didn't change since.
+	pub(crate) fn holds_content_of(&self, current: &AssetVersion) -> bool {
+		self.source.as_ref().is_some_and(|source| source.content_hash.is_some())
+			&& self.compare(current) == VersionChange::Unchanged
+	}
+
 	/// Compares this recorded version with the file's `current` one, using only what both already hold.
 	pub(crate) fn compare(&self, current: &AssetVersion) -> VersionChange {
 		match (&self.source, &current.source) {

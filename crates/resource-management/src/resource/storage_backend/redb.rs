@@ -1216,57 +1216,70 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 		}
 	}
 
-	/// Publishes payload location and metadata only after the writer satisfies its exact-size reservation.
-	fn commit_resource(
+	/// Publishes payload locations and metadata only after each writer satisfies its exact-size reservation.
+	///
+	/// Each payload takes its final place and each record is serialized before the write begins, so the database's
+	/// one writer is held only while the tables change. A group costs one database commit, which is what makes storing
+	/// many small resources fast: a commit writes every page it changed, however little changed in each.
+	fn commit_resources(
 		&self,
-		resource_id: ResourceId,
-		backend_reservation: Option<ResourceReservation>,
-		resource: ProcessedAsset,
-		output: ResourceWriteOutput,
+		resources: Vec<WrittenResource>,
 		allocator: &dyn std::alloc::Allocator,
-	) -> Result<SerializableResource, ()> {
-		let mut resource = resource;
-		let producer = resource.take_producer();
-		let hash = output.hash();
-		let size = output.size();
-		let prepared_stored_size = output.stored_size();
-		let encoding = self.payload_encoding_for(&resource, output.encoding());
-		let packed_range = backend_reservation.map(|reservation| PackedRange::new(reservation.offset, reservation.size));
+	) -> Result<Vec<SerializableResource>, ()> {
+		let mut prepared = Vec::with_capacity(resources.len());
+		for WrittenResource {
+			id: resource_id,
+			reservation,
+			mut resource,
+			output,
+		} in resources
+		{
+			let producer = resource.take_producer();
+			let hash = output.hash();
+			let size = output.size();
+			let prepared_stored_size = output.stored_size();
+			let encoding = self.payload_encoding_for(&resource, output.encoding());
+			let packed_range = reservation.map(|reservation| PackedRange::new(reservation.offset, reservation.size));
 
-		let stored_size = match self.storage_mode {
-			ResourceStorageMode::Files => {
-				if packed_range.is_some() {
-					return Err(());
-				}
-				let destination = resource_payload_path(&self.base_path, resource_id.0, hash, encoding);
-				let stored_size = match encoding {
-					ResourcePayloadEncoding::MetalIoLz4 | ResourcePayloadEncoding::DirectStorageGDeflate => {
-						output.persist_compressed_file(&destination, encoding, &resource)?
+			let stored_size = match self.storage_mode {
+				ResourceStorageMode::Files => {
+					if packed_range.is_some() {
+						return Err(());
 					}
-					ResourcePayloadEncoding::Raw | ResourcePayloadEncoding::Cpu => {
-						output.persist_staged_file(&destination)?;
-						prepared_stored_size
-					}
-				};
-				self.unsynced_payloads.lock().unwrap().push(destination);
-				stored_size
-			}
-			ResourceStorageMode::Packed => {
-				if packed_range.is_none() || encoding.is_gpu_backed() {
-					return Err(());
+					let destination = resource_payload_path(&self.base_path, resource_id.0, hash, encoding);
+					let stored_size = match encoding {
+						ResourcePayloadEncoding::MetalIoLz4 | ResourcePayloadEncoding::DirectStorageGDeflate => {
+							output.persist_compressed_file(&destination, encoding, &resource)?
+						}
+						ResourcePayloadEncoding::Raw | ResourcePayloadEncoding::Cpu => {
+							output.persist_staged_file(&destination)?;
+							prepared_stored_size
+						}
+					};
+					self.unsynced_payloads.lock().unwrap().push(destination);
+					stored_size
 				}
-				output.finish_reserved_file()?;
-				prepared_stored_size
-			}
-		};
-		// The references are written in the same transaction as the record, so the two never disagree.
-		#[cfg(debug_assertions)]
-		let references = (!resource.references().is_empty())
-			.then(|| crate::to_vec(&(resource.id().to_string(), resource.references().to_vec())))
-			.transpose()
-			.map_err(|_| ())?;
-		let resource = resource.into_serializable(hash, size, stored_size, encoding);
-		let serialized_resource = crate::to_vec_in(&resource, allocator).map_err(|_| ())?;
+				ResourceStorageMode::Packed => {
+					if packed_range.is_none() || encoding.is_gpu_backed() {
+						return Err(());
+					}
+					output.finish_reserved_file()?;
+					prepared_stored_size
+				}
+			};
+			// The references are written in the same transaction as the record, so the two never disagree.
+			#[cfg(debug_assertions)]
+			let references = (!resource.references().is_empty())
+				.then(|| crate::to_vec(&(resource.id().to_string(), resource.references().to_vec())))
+				.transpose()
+				.map_err(|_| ())?;
+			#[cfg(not(debug_assertions))]
+			let references = ();
+			let resource = resource.into_serializable(hash, size, stored_size, encoding);
+			let serialized = crate::to_vec_in(&resource, allocator).map_err(|_| ())?;
+			prepared.push((resource_id, packed_range, producer, references, resource, serialized));
+		}
+
 		let packed_allocator = self.packed_allocator.as_ref();
 		let mut allocator_state = packed_allocator.map(|allocator| allocator.lock_state());
 
@@ -1274,63 +1287,75 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 			RedbDatabase::Writable(db) => db.begin_write().map_err(|_| ())?,
 			RedbDatabase::ReadOnly(_) => return Err(()),
 		};
-		// A durable commit per resource costs a full disk flush each; `persist` makes a whole bake durable at once.
-		// The record stays consistent after a crash either way, because redb rolls back to the last durable commit.
+		// A durable commit per write costs a full disk flush each; `persist` makes a whole bake durable at once.
+		// The records stay consistent after a crash either way, because redb rolls back to the last durable commit.
 		write.set_durability(redb::Durability::None).map_err(|_| ())?;
 
-		let mut replaced_range = None;
+		// The packed range each resource replaces, which is free once the write commits.
+		let mut replaced_ranges = Vec::new();
 		{
 			let mut resources_table = write.open_table(RESOURCES_TABLE).map_err(|_| ())?;
 			let mut class_table = write.open_table(RESOURCE_CLASS_INDEX_TABLE).map_err(|_| ())?;
 			let mut property_table = write.open_table(RESOURCE_PROPERTY_INDEX_TABLE).map_err(|_| ())?;
 			let mut packed_offsets = write.open_table(PACKED_RESOURCE_OFFSETS_TABLE).map_err(|_| ())?;
-
-			if let Some(existing) = resources_table.get(&resource_id).map_err(|_| ())? {
-				let existing: SerializableResource = crate::from_slice(existing.value()).map_err(|_| ())?;
-				if self.storage_mode == ResourceStorageMode::Packed {
-					let offset = packed_offsets.get(&resource_id).map_err(|_| ())?.ok_or(())?.value();
-					replaced_range = Some(PackedRange::new(
-						offset,
-						u64::try_from(existing.stored_size()).map_err(|_| ())?,
-					));
-				}
-				remove_indexes(&mut class_table, &mut property_table, &existing, resource_id.0);
-			}
-
-			resources_table
-				.insert(&resource_id, serialized_resource.as_slice())
-				.map_err(|_| ())?;
-			if let Some(range) = packed_range {
-				packed_offsets.insert(&resource_id, range.offset).map_err(|_| ())?;
-			} else {
-				let _ = packed_offsets.remove(&resource_id);
-			}
-			insert_indexes(&mut class_table, &mut property_table, &resource, resource_id.0);
-
-			// In the same write as the resource, so a query never finds it before the records that tie it to its producer.
-			if let Some(producer) = &producer {
-				ProvenanceTables::open(&write)
-					.and_then(|mut tables| tables.tie(resource.id(), producer))
-					.map_err(|error| log::warn!("{error}"))?;
-			}
-
 			#[cfg(debug_assertions)]
-			{
-				let mut references_table = write.open_table(RESOURCE_REFERENCES_TABLE).map_err(|_| ())?;
-				match &references {
+			let mut references_table = write.open_table(RESOURCE_REFERENCES_TABLE).map_err(|_| ())?;
+			// Opened for the first resource that has a producer.
+			let mut provenance = None;
+
+			for (resource_id, packed_range, producer, references, resource, serialized) in &prepared {
+				let mut replaced_range = None;
+				if let Some(existing) = resources_table.get(resource_id).map_err(|_| ())? {
+					let existing: SerializableResource = crate::from_slice(existing.value()).map_err(|_| ())?;
+					if self.storage_mode == ResourceStorageMode::Packed {
+						let offset = packed_offsets.get(resource_id).map_err(|_| ())?.ok_or(())?.value();
+						replaced_range = Some(PackedRange::new(
+							offset,
+							u64::try_from(existing.stored_size()).map_err(|_| ())?,
+						));
+					}
+					remove_indexes(&mut class_table, &mut property_table, &existing, resource_id.0);
+				}
+				replaced_ranges.push(replaced_range);
+
+				resources_table.insert(resource_id, serialized.as_slice()).map_err(|_| ())?;
+				if let Some(range) = packed_range {
+					packed_offsets.insert(resource_id, range.offset).map_err(|_| ())?;
+				} else {
+					let _ = packed_offsets.remove(resource_id);
+				}
+				insert_indexes(&mut class_table, &mut property_table, resource, resource_id.0);
+
+				// In the same write as the resource, so a query never finds it before the records that tie it to its
+				// producer.
+				if let Some(producer) = producer {
+					if provenance.is_none() {
+						provenance = Some(ProvenanceTables::open(&write).map_err(|error| log::warn!("{error}"))?);
+					}
+					let tables = provenance.as_mut().expect("the tables were just opened");
+					tables.tie(resource.id(), producer).map_err(|error| log::warn!("{error}"))?;
+				}
+
+				#[cfg(debug_assertions)]
+				match references {
 					Some(references) => {
-						references_table.insert(&resource_id, references.as_slice()).map_err(|_| ())?;
+						references_table.insert(resource_id, references.as_slice()).map_err(|_| ())?;
 					}
 					None => {
-						references_table.remove(&resource_id).map_err(|_| ())?;
+						references_table.remove(resource_id).map_err(|_| ())?;
 					}
 				}
+				#[cfg(not(debug_assertions))]
+				let () = references;
 			}
 		}
-
 		write.commit().map_err(|_| ())?;
-		if let (Some(state), Some(packed_range)) = (allocator_state.as_mut(), packed_range) {
-			state.publish(packed_range, replaced_range);
+		if let Some(state) = allocator_state.as_mut() {
+			for ((_, packed_range, ..), replaced_range) in prepared.iter().zip(replaced_ranges) {
+				if let Some(packed_range) = packed_range {
+					state.publish(*packed_range, replaced_range);
+				}
+			}
 		}
 		drop(allocator_state);
 		if let Some(allocator) = packed_allocator {
@@ -1339,7 +1364,7 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 
 		// File mode retains replaced content-addressed extents so a reader that
 		// observed old metadata can still open its payload.
-		Ok(resource)
+		Ok(prepared.into_iter().map(|(.., resource, _)| resource).collect())
 	}
 }
 
@@ -2109,7 +2134,7 @@ use self::packed_allocator::{PackedRange, PackedResourceAllocator};
 use super::transaction::ResourceReservation;
 use super::{
 	Query, QueryCursor, QueryError, QueryPage, ReadStorageBackend, ResourceTransaction, ResourceTransactionCommit,
-	ResourceWriteOutput, ResourceWriter, StagedResourceFile, StorageBackend, WriteStorageBackend,
+	ResourceWriteOutput, ResourceWriter, StagedResourceFile, StorageBackend, WriteStorageBackend, WrittenResource,
 };
 #[cfg(debug_assertions)]
 use crate::ResourceTraceItem;

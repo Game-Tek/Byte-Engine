@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Breaking: large bakes are much faster and their stores smaller: a map of 850,000 meshes bakes in 19 minutes instead of 52, and its index takes 3.7 GB instead of 11.2 GB. Bake your assets again. Three things changed:
+  - A stored mesh names its material variants by ID instead of holding a copy of each, with its material and shaders. `Mesh::materials` and `MeshModel::materials` hold `Link`s, and `Mesh::material` returns one; request the variant by `Link::id`. See [links](docs/reference/resource-management.mdx#links).
+  - The resources of one source file have neighboring [UIDs](docs/reference/resource-store.mdx#identity): a UID's first half comes from the ID up to its fragment, and its second half from the fragment. Payload files have new names.
+  - A bake stores many resources in one write with `BakeContext::store_group`. OpenUSD layers and level cells do. Use it in a handler of your own that stores more than a few resources; see [the storage backend's rules](docs/develop/resource-management/resources.mdx#redb-storage-backend).
+- A bake that links thousands of resources no longer slows down while they wait for bake memory: an OpenUSD layer with 5,853 meshes bakes in 5 seconds instead of 12.
+- When the Metal compiler can't be started, the error names the system's reason. It used to say only that the Xcode command line tools may be missing, which a busy bake showed to be wrong.
 - Breaking: baked meshes take much less room on disk: a large OpenUSD scene went from 2.3 GB to 594 MB, and bakes in half the time. Bake your assets again. Four things changed:
   - A mesh stores only the [vertex properties](docs/reference/assets/index.mdx#vertex-properties) its source has, and only positions are required. Importers no longer make up normals or texture coordinates. The renderer shades a mesh without normals by its triangles' planes and reads missing texture coordinates as zero; see [its rules](docs/reference/rendering/visibility/index.mdx#vertex-properties). An FBX mesh without normals still gets smooth ones where the file marks smoothing.
   - Positions are rounded to a step, at most half a millimeter by default, and normals take 4 bytes. Set `precision: { position_step: 0.0001, normals: "full" }` in a model's BEAD file when you need more; see [precision](docs/reference/assets/index.mdx#precision).

@@ -253,6 +253,103 @@ async fn a_resource_stored_with_a_producer_is_tied_to_it_in_both_records() {
 }
 
 #[crate::r#async::test]
+async fn a_group_is_published_in_one_write_with_the_records_that_tie_it_to_its_producer() {
+	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
+		let backend = backend_with_mode(storage_mode);
+		let ids = ["scene.usd#mesh/a", "scene.usd#mesh/b", "scene.usd#mesh/c"];
+		let mut group = Vec::new();
+		for id in ids {
+			let resource_id = crate::ResourceId::new(id);
+			let mut transaction = WriteStorageBackend::begin_resource(&backend, resource_id, id.len())
+				.await
+				.unwrap();
+			transaction.write_all(id.as_bytes()).await.unwrap();
+			let mut resource = ProcessedAsset::new(resource_id, MockShaderModel { stage: id.into() });
+			resource.set_producer("scene.usd#meshes");
+			group.push((transaction, resource));
+		}
+		for id in ids {
+			assert!(
+				backend.read(crate::ResourceId::new(id)).await.is_none(),
+				"'{id}' before the group"
+			);
+		}
+
+		let stored = crate::resource::ResourceTransaction::commit_all(group, &std::alloc::Global)
+			.await
+			.unwrap();
+
+		assert_eq!(stored.iter().map(|resource| resource.id()).collect::<Vec<_>>(), ids);
+		for id in ids {
+			let (_, reader) = backend.read(crate::ResourceId::new(id)).await.unwrap();
+			assert_eq!(reader.into_backing_storage().await.unwrap().as_slice(), id.as_bytes());
+			let record = backend.read_provenance(crate::ResourceId::new(id)).unwrap().unwrap();
+			assert_eq!(record.producers(), ["scene.usd#meshes"]);
+		}
+		let producer = backend
+			.read_provenance(crate::ResourceId::new("scene.usd#meshes"))
+			.unwrap()
+			.unwrap();
+		assert_eq!(producer.outputs(), ids);
+
+		std::fs::remove_dir_all(&backend.base_path).unwrap();
+	}
+}
+
+#[crate::r#async::test]
+async fn a_group_with_an_incomplete_payload_publishes_none_of_its_resources() {
+	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
+		let backend = backend_with_mode(storage_mode);
+		let whole = crate::ResourceId::new("scene.usd#mesh/whole");
+		let short = crate::ResourceId::new("scene.usd#mesh/short");
+		let mut first = WriteStorageBackend::begin_resource(&backend, whole, 5).await.unwrap();
+		first.write_all(b"whole").await.unwrap();
+		// One byte fewer than it reserved.
+		let mut second = WriteStorageBackend::begin_resource(&backend, short, 5).await.unwrap();
+		second.write_all(b"shor").await.unwrap();
+		let group = [(first, whole), (second, short)]
+			.map(|(transaction, id)| (transaction, ProcessedAsset::new(id, MockShaderModel { stage: "mesh".into() })));
+
+		let stored = crate::resource::ResourceTransaction::commit_all(group, &std::alloc::Global).await;
+
+		assert!(stored.is_err());
+		assert!(backend.read(whole).await.is_none());
+		assert!(backend.read(short).await.is_none());
+
+		std::fs::remove_dir_all(&backend.base_path).unwrap();
+	}
+}
+
+#[crate::r#async::test]
+async fn the_resources_of_one_file_are_listed_together() {
+	let backend = backend();
+	// Stored in turns, so only their IDs can bring the resources of a file together.
+	for index in 0..8 {
+		for file in ["props/crate.usd", "props/barrel.usd", "terrain.usd"] {
+			store_mock(
+				&backend,
+				&format!("{file}#mesh/{index}"),
+				MockShaderModel { stage: "mesh".into() },
+			)
+			.await;
+		}
+	}
+
+	let listed = backend.list().await.unwrap();
+
+	let files: Vec<&str> = listed
+		.iter()
+		.map(|resource| resource.id().split_once('#').unwrap().0)
+		.collect();
+	let mut runs = files.clone();
+	runs.dedup();
+	assert_eq!(files.len(), 24);
+	assert_eq!(runs.len(), 3, "each file's resources should follow one another: {files:?}");
+
+	std::fs::remove_dir_all(&backend.base_path).unwrap();
+}
+
+#[crate::r#async::test]
 async fn a_bakes_outputs_are_listed_apart_from_other_bakes_and_shrink_with_its_record() {
 	let backend = backend_with_mode(ResourceStorageMode::Files);
 	for (producer, id) in [

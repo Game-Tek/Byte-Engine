@@ -552,11 +552,12 @@ fn error(message: &str, cause: &str) -> String {
 	format!("{message}. {cause}.")
 }
 
-/// Reports that the Metal compiler process could not be started or awaited.
-fn invoke_error<E>(_: E) -> String {
-	error(
-		"Failed to invoke the Metal compiler",
-		"The Xcode command line tools may be missing",
+/// Reports that the Metal compiler process could not be started or awaited, with the system's reason.
+///
+/// A busy bake has seen this with the tools installed, so the message names the reason instead of only guessing one.
+fn invoke_error(reason: std::io::Error) -> String {
+	format!(
+		"Failed to invoke the Metal compiler: {reason}. The most likely cause is that the Xcode command line tools are missing, or that the system couldn't start or wait for another process while the bake kept it busy. Install the tools with `xcode-select --install`, or bake again."
 	)
 }
 

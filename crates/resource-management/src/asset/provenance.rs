@@ -106,6 +106,13 @@ pub(crate) fn upsert_input(inputs: &mut Vec<BakeInput>, input: BakeInput) {
 	}
 }
 
+/// Returns the version `inputs`, sorted by key, record for the source file `id`.
+pub(crate) fn recorded_source<'a>(inputs: &'a [BakeInput], id: &str) -> Option<&'a AssetVersion> {
+	let key = format!("source:{id}");
+	let index = inputs.binary_search_by(|existing| existing.key().cmp(&key)).ok()?;
+	inputs[index].source_version()
+}
+
 /// Inserts `id` into the sorted `ids` unless it is there already, and returns whether it inserted it.
 ///
 /// Lists of IDs in a record, and the outputs a running bake collects, stay sorted and hold each ID once, so readers

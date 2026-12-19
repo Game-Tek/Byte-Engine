@@ -1,6 +1,6 @@
 # Caldera: pending issues
 
-Reference for whoever fixes what is left after baking and streaming all of Activision's Caldera map. Written 2026-12-18 at commit `99f915cf3` on branch `claude/scene-to-screen-041055`. Line numbers are from that commit.
+Reference for whoever fixes what is left after baking and streaming all of Activision's Caldera map. Written 2026-12-18 at commit `99f915cf3` on branch `claude/scene-to-screen-041055`. Line numbers are from that commit. Issues 1 and 2 were fixed afterward, and their sections say what changed and what limits the bake now.
 
 Every number is marked by where it comes from:
 
@@ -10,8 +10,8 @@ Every number is marked by where it comes from:
 
 | # | Issue | Effect | State |
 | --- | --- | --- | --- |
-| [1](#1-the-index-limits-large-bakes) | The store's index limits large bakes | The whole map bakes in 52 min, on about one core | Cause measured, fix benchmarked, not built |
-| [2](#2-mesh-records-hold-a-copy-of-their-material) | Mesh records hold a copy of their material | About 5 KB a mesh in the index | Fix known. The user said "not now" when asked, then that the slowdowns get fixed later |
+| [1](#1-the-index-limited-large-bakes-fixed) | The store's index limited large bakes | The whole map baked in 52 min, on about one core | Fixed: about 19 min. See [what limits the bake now](#what-limits-the-bake-now) |
+| [2](#2-mesh-records-held-a-copy-of-their-material-fixed) | Mesh records held a copy of their material | About 5 KB a mesh in the index | Fixed: a mesh stores its variants' IDs |
 | [3](#3-meshes-go-missing-when-geometry-buffers-are-full) | Meshes go missing when geometry buffers are full | 14 warnings in one flight | Deferred by the user |
 | [4](#4-large-segments-cause-hitches) | Large segments cause hitches | Ticks of up to 54 ms | Deferred by the user |
 | [5](#5-development-builds-recheck-the-whole-stage) | Development builds recheck the whole stage | About 30 s to settle instead of 4 | In `todo.md` |
@@ -20,143 +20,82 @@ Every number is marked by where it comes from:
 | [8](#8-stage-cameras-are-ignored) | Stage cameras are ignored | Views are typed in by hand | In `todo.md` |
 | [9](#9-smaller-findings) | Smaller findings | Misleading messages, unplaced meshes, one folder with 905,548 files | Noticed, not investigated |
 
-Start with 1 and 2 together: they touch the same records, and both invalidate existing stores.
+Issues 1 and 2 are fixed. For bake time, start with composing the stage, in [what limits the bake now](#what-limits-the-bake-now).
 
-## 1. The index limits large bakes
+## 1. The index limited large bakes (fixed)
 
-### Symptom
+The whole map took 52 minutes to bake on about one core, because every mesh was saved to the store's index in a write of its own, at a key unrelated to its neighbors', in an index 11 times its cache. Three changes fixed it together:
 
-Measured on the whole map, Mac M4 with 16 GB:
+- **Neighboring keys.** A UID is 8 bytes of the MD5 of the ID up to its fragment, then 8 bytes of the MD5 of the fragment (`resource_id.rs`). The resources of one source file sit together in every table.
+- **One write for a group.** `BakeContext::store_group` stores up to `STORE_GROUP_RESOURCES` (256) resources through `ResourceTransaction::commit_all`, which publishes them and the records that tie them to their producer in one ReDB write. `bake_layer_meshes` (`usd/mod.rs`) and `cells::cut` use it.
+- **Small records.** See [issue 2](#2-mesh-records-held-a-copy-of-their-material-fixed).
 
-| | Before layers were read once | Now |
+A fourth fault showed once the index stopped limiting the bake: `BakeMemoryBudget` woke every paused root bake each time any bake returned memory. A stage links thousands of meshes, so thousands of roots woke, found the budget full, and waited again. The budget now wakes only as many as fit, oldest first (`bake_memory.rs`).
+
+Measured on the whole map, Mac M4 with 16 GB, files mode:
+
+| | Before | Now |
 | --- | --- | --- |
-| Time | 2,746 s (46 min) | 3,115 s (52 min) |
-| Peak resident memory | 6,293 MB | 4,437 MB |
-| `resources.db` | 9 GB | 11.2 GB |
-| Payload files | About 700,000 | 905,548, 7.5 GB |
-| One layer of 5,853 meshes (`hotel.json`) | 68.2 s, 405 CPU-s | 12.9 s, 22 CPU-s |
+| Time | 3,115 s (52 min) | 1,111 and 1,152 s in two runs (about 19 min) |
+| Composing the stage | 434 s | 395 to 434 s |
+| Storing | 2,650 s, about 1 core | 677 and 757 s, 8 to 10 cores |
+| Layers baked each minute | 3,500, falling to about 250 | 3,300 to 5,800 until the last two minutes |
+| Peak resident memory | 4,437 MB | 4,909 and 5,203 MB |
+| `resources.db` | 11.2 GB | 3.7 GB |
+| Store | 19 GB | 13 GB |
+| One layer of 5,853 meshes (`hotel.json`) | 12.4 s, 23 CPU-s | 5.1 s, 7 CPU-s |
+| A second bake with nothing changed | Not measured | 3 s |
 
-The two whole-map runs aren't a clean comparison. The new one stores about 200,000 more resources (about 160,000 [meshes nothing places](#9-smaller-findings) and an empty level for each of 38,081 layers), and the Mac was short of memory: swap reached 4.4 of 5.1 GB, and 3.2 GB of the baker's memory was compressed.
+Both bakes store the same resources: 38,081 layers, 9,135 cells, proxies, and others, 20,672 proxy tries, 6,120 warnings. The viewer shows the same pictures: the island within 2 s at 985 MB, the ruins settled in 6 s at 1,253 MB, and the flight peaking at 1,295 MB, against 1,674 MB before.
 
-Composing the stage takes the first 7 minutes or so on one thread. Storage then starts fast and collapses as the index grows. Resources stored per second, from payload modification times (measured):
+## 2. Mesh records held a copy of their material (fixed)
 
-| Clock | 18:03 | 18:04 | 18:05 | 18:06 | 18:07 | 18:08 | 18:10 | 18:13 | 18:17 and later |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Per second | 719 | 847 | 1,088 | 1,043 | 754 | 504 | 405 | 312 | 160 to 300, mostly 240 |
+A stored mesh named each material variant with a `ReferenceModel`, which holds the variant's whole record, and that record holds its material's, with its shaders'. The median mesh record was 5,062 bytes. `Mesh::materials` and `MeshModel::materials` now hold `Link`s, which store the ID alone. A bake that needs a variant's alpha mode reads it with `BakeContext::bake_dependencies`, as `bake_proxy` (`cells.rs`) does, which also makes the variant an input.
 
-### Cause
+Every other `ReferenceModel` field stores a copy in the same way: a variant's material, a material's shaders, a mesh's skeleton. There are few of those records, so they cost little here. Not changed.
 
-**The index writer is saturated.** A 4-second profile at about 18:24 showed, as a share of wall time (measured):
+## What limits the bake now
 
-| Where | Share |
+Measured on the 1,111 s bake, from the log and from profiles of the running baker. The second run stored for 757 s while other programs ran.
+
+| Part | Time | What limits it |
+| --- | --- | --- |
+| Composing the stage | 395 to 434 s | One thread |
+| Storing | 677 s | The processors: 7.4 of 10 cores simplify meshes (`meshopt`) |
+| Of storing: creating payload files | About 1.6 cores | `openat`, `rename`, `fstat`, `close` |
+| Of storing: writing the index | 0.3 cores | Nothing |
+| Proxies after the last layer | 47 s | In the last minute, proxies take about 3.5 of 12 busy cores: 1.6 simplify, 1.1 read stored meshes, 0.8 pack. Layers still take 7.7 |
+
+**Composing** is the largest part left. Four 20 s profiles of its thread, at 50, 150, 250, and 350 s (measured):
+
+- 40% composes prims inside the `openusd` crate (`Stage::filtered_children`, `IndexCache`).
+- 25% waits for a layer's bytes. `SourceReader::read` (`asset_handler.rs`) sends each read to the bake and blocks. The bake checks the file's version twice, maps it, hashes it, and copies it. The worker is busy for two thirds of that wait, and the rest is the round trip.
+- 22% reads attributes: tokens, transforms, and whether a value is authored.
+- 3% reads points to measure meshes. Taking bounds from baked meshes instead would save little.
+
+The baker's memory grows from 0.8 GB to 3.7 GB in the first 230 s of composing and stays there. What holds it wasn't measured: the 6.4 million placements found so far, or the part of the stage in memory.
+
+The bake now hashes a source it reads more than once only the first time (`TrackingStorageBackend::tracked`), which saved about 20 s.
+
+**Direction (not built):** walk the stage on several threads. `place_meshes` (`usd/stage.rs`) already closes the stage and opens it again every 131,072 prims, carrying only the paths left to visit, so those paths can be shared out. Each thread needs a stage and a `Walk` of its own, the distinct meshes merged by ID afterward, and the placements put back in one fixed order, because a level's bytes depend on it. Measure what one part of the stage holds in memory first, because several at once must fit.
+
+**Packed mode** (`--storage-mode packed`) baked the map in 870 s, with 456 s of storing against 677 s, and a 10 GB store. One run each, so treat the gap as a sign and not a size. An application can't open that store: `GraphicsApplication` asks for files mode (`application/graphics/mod.rs:354`), and packed mode can't hold GPU-loaded encodings. Reading a packed resource also takes the allocator's lock (`ReDBStorageBackend::read_location`), where 0.4 cores waited.
+
+**A busy bake can fail to start the Metal compiler.** The packed run failed two engine shaders with "Failed to invoke the Metal compiler", and a second bake compiled both. The other runs didn't show it. The error now names the system's reason (`msl_shader_compiler.rs`), so the next occurrence says why. Not reproduced.
+
+**Meshes nothing places** are about 19% of the mesh work. See [smaller findings](#9-smaller-findings).
+
+## What limits the viewer now
+
+A 6 s profile of the ruins view while it settles, in a release build (measured). One thread loads every mesh, the lane of `rendering/resources/loading`, and it's busy 86% of that time:
+
+| Share of the thread | Work |
 | --- | --- |
-| Holding the write lock | 98% |
-| of that, inside `commit`, in `pwrite` | 73% of wall time |
-| of that, reading and changing tables, mostly `pread` | 25% of wall time |
-| Threads waiting in `begin_write` | 6.9 on average |
+| 55% | Preparing meshes for the GPU: `PreparedMesh::from_loaded` (`visibility/geometry/prepare.rs`). Walking triangles is 26%, of which 8% makes face normals for meshes that store none, and writing meshlet vertices is 7% |
+| 13% | Reading the store: mapping each payload file is 7.6%, and reading mesh records 5.4% |
+| 12% | Waiting |
 
-The process used about one core and read about 45 to 55 MB/s from disk.
-
-Three facts combine to make each write expensive:
-
-1. **One write for each resource.** `commit_resource` (`crates/resource-management/src/resource/storage_backend/redb.rs:1220`) opens a transaction, stores one resource, and commits. ReDB allows one writer at a time.
-2. **`Durability::None` doesn't make a commit cheap.** It skips only the flush. The commit still writes every changed page, and ReDB's own `write_barrier` has a TODO that says so (`redb-4.1.0/src/tree_store/page_store/cached_file.rs:406`).
-3. **Keys are random.** A resource's key is the MD5 of its whole ID (`crates/resource-management/src/resource/resource_id.rs:13`). Two meshes of one file therefore land in unrelated places of each table, so each write touches pages of its own in the resource, class, property, and provenance tables. The index is many times ReDB's default cache of 1 GB, so most of those pages come from disk.
-
-**Memory pressure makes it worse.** The bake settled near 240 resources a second, while the benchmark of the same pattern reaches about 1,080 with the system's file cache dropped and 2,950 with it. The rest of the gap isn't explained. Candidates: payload writes competing for the disk, concurrent readers that keep pages from being reused, and `pwrite` into pages the system evicted, which must be read first.
-
-### Grouping writes alone doesn't fix it
-
-An earlier version of the `todo.md` entry proposed only grouping. The benchmark shows grouping and neighboring keys are needed **together** (benchmark, on a copy of the finished 11.2 GB index, with the file cache dropped):
-
-| Group | Record | Keys | Records/s | Written each | Read each |
-| --- | --- | --- | --- | --- | --- |
-| 1 (today) | 5,000 B | Random (today) | 1,090 | 84 KB | 120 KB |
-| 1 | 5,000 B | Neighbors | 1,059 | 100 KB | 126 KB |
-| 24 | 5,000 B | Random | 1,269 | 63 KB | 96 KB |
-| 256 | 5,000 B | Random | 1,332 | 75 KB | 103 KB |
-| **24** | 5,000 B | **Neighbors** | **13,668** | 5.4 KB | 5.2 KB |
-| **256** | 5,000 B | **Neighbors** | **9,642** | 10 KB | 0.5 KB |
-| **24** | 1,000 B | **Neighbors** | **16,773** | 2.3 KB | 2.3 KB |
-| **256** | 1,000 B | **Neighbors** | **32,490** | 2.4 KB | 0.4 KB |
-
-24 is this map's average: 905,548 resources over 38,081 layers. The 24 rows ran while another program read the disk, so compare them with each other, not with the 256 rows.
-
-### Proposed fix
-
-**Part A: keep one file's resources together.** Build the UID from two hashes instead of one: the first 8 bytes from the base of the ID (before `#`), the last 8 from the fragment.
-
-- Change `From<&str> for ResourceId`. It is the only place a UID is computed; `transaction.rs:109` recomputes it as a check.
-- The UID stays 16 bytes and 32 hexadecimal digits, so payload names, `beld inspect <uid>`, and every table key keep their shape.
-- The class index, property index, and `resource-outputs` keys end in the UID, so they cluster too.
-- Cells and proxies of one stage also become neighbors, which may help reads while streaming (hypothesis).
-- Two files share a prefix only when their 64-bit base hashes collide, which is negligible at this scale. `commit_resource` already reads an existing record before replacing it, so it can assert that the stored ID is the same.
-- Spec first: the UID row in `docs/reference/resource-store.mdx:147` says "The MD5 of the ID". Update the test `string_ids_use_stable_md5_bytes_and_hex_round_trip` in the same file as the type.
-
-**Part B: store a layer's meshes in one write.** `bake_layer_meshes` (`crates/resource-management/src/asset/handler/implementations/models/usd/mod.rs:197`) has every mesh of a layer in hand and stores them one by one.
-
-- Give the storage backend a commit that takes several finished payloads, and make the single commit a group of one, so there is one code path. The per-resource body of `commit_resource` already works inside one open transaction.
-- Write payloads first, concurrently, then commit their records together. Today each store waits for the one before it.
-- Cap a group, for example at 256, so memory stays bounded by the cap and not by the layer.
-- A leader that commits whatever other threads have queued ("group commit") needs no new API, but it mixes files. By the table above, that gains little.
-
-**Keep these rules** (from `docs/develop/resource-management/assets.mdx` and `resources.mdx`):
-
-- A resource and the records that tie it to its producer are published in the same write.
-- A bake that fails or is cancelled still lists what it stored. Guarded by `a_resource_a_failed_bake_stored_is_removed_once_its_bake_no_longer_stores_it`.
-- A request for a resource that a running bake stored waits for that bake. Guarded by `a_resource_a_running_bake_stored_waits_for_that_bake`.
-- Provenance tables change only through `ProvenanceTables` (`redb.rs:1707`), and durable writes start with `begin_durable_write` (`redb.rs:1699`).
-- The packed mode reserves and replaces ranges inside `commit_resource`. A group must do it for each resource.
-- `MemoryStorageBackend` implements the same trait and must behave the same.
-
-**Also worth a look**
-
-- The bake of a layer with one mesh can't group. How many of the 38,081 layers are like that wasn't measured.
-- Reading the same layers without storing anything took 31 CPU-s (measured), so storage is nearly all of the remaining time.
-- A larger ReDB cache only moves the point where the rate drops, and memory is what this Mac lacks.
-
-### How to check it
-
-1. `hotel.json` (one layer, 5,853 meshes) bakes in about 13 s today. Most of the rest is one payload file per mesh, so expect a modest gain.
-2. The whole map is the real test. Compare resources per second over time, not only the total: the rate should stay flat as the index grows.
-3. At 38,081 commits instead of 905,548, and at today's 4 ms a commit, the index would take minutes instead of most of an hour (estimate).
-4. Existing stores must be baked again. The store's code fingerprint already forces this for any change to the crate.
-
-## 2. Mesh records hold a copy of their material
-
-### Problem
-
-`MeshModel::materials` (`crates/resource-management/src/resources/geometry/mesh.rs:217`) is a `Vec<ReferenceModel<VariantModel>>`. A `ReferenceModel` holds the whole serialized resource it names, so each mesh record contains its variant, that variant's material, and the interfaces of the material's shaders.
-
-Measured: the median record is 5,062 bytes in the hotel store and 5,110 in the earlier whole-map store. Nearly every mesh of this map uses the same gray material, stored once as `767676.display_color#material.variant`. The resource table held 3.9 GB of records and 2.2 GB of empty page space for about 700,000 resources.
-
-In the finished store, 905,547 records take 4.8 GB plus 2.9 GB of empty page space. A 5 KB record doesn't fit ReDB's 4 KB page, so it takes 8 KB. Records that fit several to a page would save more than the size of the copy.
-
-### Who reads the copy
-
-| Reader | Uses |
-| --- | --- |
-| `visibility/loader/mod.rs:1808` | Only the ID. The renderer requests each variant itself. |
-| `gameplay/level/lightmap.rs:110` | Only the ID |
-| `editor/shell/mesh_view.rs:170` | Only the ID |
-| `mesh_references`, `resources/geometry/mesh.rs:228` | Only the ID |
-| `cells.rs:582` (`merge`) | The ID, and it clones the reference into the proxy |
-| `packing.rs:695` (`primitives_preserving_area`) | **The alpha mode**, from the materials passed to `finish` |
-
-Only the last one needs the contents. For an ordinary mesh, those come straight from `bake_dependency` in the same bake. For a proxy, they come from the copy in the stored mesh, through `merge` and `commit_mesh` (`cells.rs:513`).
-
-### Proposed fix
-
-- Store only IDs in `Mesh::materials` and `MeshModel::materials`.
-- Keep `finish` taking full references, since it needs the alpha mode, and write only their IDs.
-- In `bake_proxy`, read each distinct variant with `BakeContext::bake_dependency::<VariantModel>` before `commit_mesh`. That also records the variant as an input of the proxy, so a changed alpha mode rebakes it.
-- Update the `Mesh` row in `docs/reference/resource-store.mdx:243` first. It says "material variants by reference".
-
-### Watch for
-
-- `mesh_references` must still list the variants. Reachability, `beld bake --prune`, and the catalog depend on it.
-- A mesh bake still depends on its variant, because it reads the alpha mode. That input must stay.
-- A variant holds a copy of its material in the same way, and a material holds its shaders. Those are few per store, so they matter much less here.
+In this view the store doesn't limit the viewer: one thread of mesh preparation does. With the old store, a profile of the flight showed that thread blocked in file calls 47% of the time; the flight wasn't profiled again. **Direction (not built):** prepare meshes on more than one thread.
 
 ## 3. Meshes go missing when geometry buffers are full
 
@@ -227,9 +166,10 @@ Noticed while working. None was investigated unless it says so.
 
 - **Errors when an application closes.** The viewer logged 352 errors in the second it closed, one for each waiting segment: "Segment level '…' could not be loaded, so its proxy stays. The most likely cause is that the segment load worker isn't running." (`crates/byte-engine/src/gameplay/segment.rs:369`). `try_send` fails because the worker stopped before the system did. Likely fix: don't report a closed queue as an error while shutting down, and log once instead of once per segment.
 - **Meshes nothing places are baked.** A request for one mesh stores every mesh of its layer. The layers hold 849,300 mesh specs, against about 690,000 meshes the old bake stored, so about 160,000 are extra, mostly in `cliffs_set_*` files. This is specified in `docs/reference/assets/usd.mdx` ("Unplaced meshes"), so treat it as a tradeoff. If disk use matters, the stage knows which meshes it places.
-- **One folder holds 905,548 payload files.** Listing it with file details took 73 s, and deleting the previous store took about 3 minutes (measured). During the bake, about 1.4 threads were always inside `openat`. `--storage-mode packed` puts payloads in one file and wasn't tried on this map.
+- **One folder holds 905,548 payload files.** Listing it with file details took 73 s, and deleting the previous store took about 3 minutes (measured). During the bake, about 1.4 threads were always inside `openat`. `--storage-mode packed` puts payloads in one file; see [what limits the bake now](#what-limits-the-bake-now).
 - **The baker's memory.** Its footprint was about 5 GB late in the bake, long after the stage was composed. What holds it wasn't measured. ReDB's cache explains 1 GB. Others to check: the `stored` and `checked` sets in `manager.rs`, and `unsynced_payloads` (`redb.rs:34`), which keeps a path for each payload until the final `persist`.
 - **A large layer is held in memory whole.** `bake_layer_meshes` triangulates every mesh of a layer before it stores any, because the parsed layer can't cross an `await`. It caused no problem here.
+- **A store reads as corrupt after a writer exits uncleanly.** After the viewer or another writer exits without a durable commit, `beld inspect` and other read-only opens report the store as corrupt and say to delete it ("Database repair aborted"). A writable open repairs it in 3 s and the data is intact (measured on a clone of an 11 GB index). A read-only open can't repair, so the message is wrong about the cause and the fix. Not fixed.
 - **Lint warnings in code this work didn't touch:** `editor/shell.rs:1159`, `editor/shell/graph_view.rs:614`, and `visibility/manager/mod.rs:2033`, all in `byte-engine`.
 
 ## Decisions not to reopen
@@ -272,14 +212,14 @@ Run it as `beld --config whole.json -s assets -d store bake`.
 
 **Before a run:**
 
-- Allow 20 GB of free disk and an hour.
+- Allow 15 GB of free disk and 20 minutes.
 - Cap the baker's memory, and close what you can. Memory pressure changes the result.
 - Set `RUST_LOG=info,resource_management::asset::manager=trace` to log each finished bake.
 - A store opens only in a program built from the same `resource-management` code, tests included.
 
 **Views** (position, then direction): the whole island from `0,1500,-2600` toward `0,-0.55,1`, and the ruins from `-1010,62,300` toward `0.3,-0.15,1`. The flight starts at `-1500,200,-500`, looks toward `0.9,-0.3,0.43`, and ends at `1000,280,700` after 36 s.
 
-**Reference results** for this commit: the island appears within 2 s at 990 MB, the ruins settle in 6 s at 1,304 MB, and the flight peaks at 1,674 MB.
+**Reference results:** the island appears within 2 s at 985 MB, the ruins settle in 6 s at 1,253 MB, and the flight peaks at 1,295 MB.
 
 ## Appendix B: index write benchmark
 

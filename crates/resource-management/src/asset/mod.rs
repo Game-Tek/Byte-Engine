@@ -666,15 +666,25 @@ pub(crate) async fn commit_mesh(
 	mesh: crate::processing::processors::mesh::MeshProcessorSession,
 	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
 ) -> Result<(), handler::LoadErrors> {
-	let mesh = mesh.finish(materials);
+	let (mesh, payload) = finish_mesh(url, mesh, materials);
 
-	context
-		.store_owned(
-			crate::ProcessedAsset::new(url, mesh.mesh).with_streams(mesh.stream_descriptions),
-			mesh.buffer,
-		)
-		.await
-		.map(drop)
+	context.store_owned(mesh, payload).await.map(drop)
+}
+
+/// Finishes a processed mesh as the resource `url` and its payload, ready to store.
+///
+/// A bake that stores many meshes collects them and passes them to
+/// [`BakeContext::store_group`](handler::BakeContext::store_group). Any other calls [`commit_mesh`].
+pub(crate) fn finish_mesh(
+	url: ResourceId<'_>,
+	mesh: crate::processing::processors::mesh::MeshProcessorSession,
+	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
+) -> (crate::ProcessedAsset, Box<[u8]>) {
+	let mesh = mesh.finish(materials);
+	(
+		crate::ProcessedAsset::new(url, mesh.mesh).with_streams(mesh.stream_descriptions),
+		mesh.buffer,
+	)
 }
 
 /// Stores one generated model and returns the serialized reference used by its parent resource.

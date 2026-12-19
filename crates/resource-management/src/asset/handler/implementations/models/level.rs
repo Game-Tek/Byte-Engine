@@ -200,6 +200,12 @@ async fn merge_group(context: &BakeContext<'_>, level: &str, group: &MergeGroup,
 		.map(crate::types::VertexComponent::canonical)
 		.collect();
 
+	// The merged mesh names its variants by ID. Finishing a cluster reads their alpha modes, so each is read once here.
+	let variants: Vec<String> = mesh.materials.iter().map(|material| material.id().to_string()).collect();
+	let Ok(materials) = context.bake_dependencies(&variants, variants.len().max(1)).await else {
+		return leave(UNBAKED);
+	};
+
 	let positions: Vec<[f32; 3]> = group.placements.iter().map(|placement| placement.position).collect();
 	let (order, clusters) = cluster_placements(&positions, capacity);
 	// One buffer holds each cluster's placements in turn, in the order neighbors follow each other.
@@ -208,7 +214,7 @@ async fn merge_group(context: &BakeContext<'_>, level: &str, group: &MergeGroup,
 		placements.clear();
 		placements.extend(order[cluster.clone()].iter().map(|&member| group.placements[member as usize]));
 		let id = cluster_mesh_id(level, number);
-		if let Err(cause) = bake_cluster(context, &id, &layout, settings, mesh, &primitives, &placements).await {
+		if let Err(cause) = bake_cluster(context, &id, &layout, settings, &materials, &primitives, &placements).await {
 			return leave(&cause);
 		}
 	}
@@ -227,7 +233,7 @@ async fn bake_cluster(
 	id: &str,
 	layout: &[crate::types::VertexComponent],
 	settings: crate::processing::processors::mesh::MeshSettings,
-	mesh: &Mesh,
+	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
 	primitives: &[BakedPrimitive],
 	placements: &[Placement],
 ) -> Result<(), String> {
@@ -237,7 +243,7 @@ async fn bake_cluster(
 			.push_primitive(&ClusterPrimitive::new(primitive, placements))
 			.map_err(|error| format!("The most likely cause is geometry the mesh processor rejects: {error:?}."))?;
 	}
-	let cluster = session.finish(&mesh.materials);
+	let cluster = session.finish(materials);
 	context
 		.store_owned(
 			ProcessedAsset::new(ResourceId::new(id), cluster.mesh).with_streams(cluster.stream_descriptions),
@@ -1284,12 +1290,13 @@ mod tests {
 	/// The triangles of the mesh a `.leaf` file bakes into. None share a vertex, so 36 copies fit one primitive.
 	const LEAF_TRIANGLES: u32 = 600;
 
-	/// The `LeafHandler` struct bakes any `.leaf` file into a mesh of separate triangles, for levels to place.
+	/// The `LeafHandler` struct bakes any `.leaf` file into a mesh of separate triangles, for levels to place, and
+	/// `leaf.variant` into the alpha-masked variant that mesh draws with.
 	struct LeafHandler;
 
 	impl asset::handler::AssetHandler for LeafHandler {
 		fn can_handle(&self, r#type: &str) -> bool {
-			r#type == "leaf"
+			r#type == "leaf" || r#type == "variant"
 		}
 
 		async fn bake<'a>(
@@ -1298,7 +1305,19 @@ mod tests {
 			id: crate::ResourceId<'a>,
 		) -> Result<(), asset::handler::LoadErrors> {
 			use crate::processing::processors::mesh::{MeshPrimitiveSource, MeshProcessorSession, MeshSettings};
+			use crate::resources::shading::material::VariantModel;
 			use crate::types::{VertexComponent, VertexSemantics};
+
+			if id.get_extension() == "variant" {
+				let variant = VariantModel {
+					material: crate::ReferenceModel::new_serialized("leaf.material", 0, 0, Vec::new(), None),
+					variables: Vec::new(),
+					alpha_mode: crate::types::AlphaMode::Mask(0.5),
+					double_sided: true,
+					displacement_bound: 0.0,
+				};
+				return context.store(crate::ProcessedAsset::new(id, variant), &[]).await.map(drop);
+			}
 
 			struct Triangle;
 			impl MeshPrimitiveSource for Triangle {
@@ -1331,20 +1350,7 @@ mod tests {
 			session
 				.push_primitive(&Triangle)
 				.map_err(|_| asset::handler::LoadErrors::FailedToProcess)?;
-			let material = crate::ReferenceModel::new_serialized(
-				"leaf.variant",
-				0,
-				0,
-				crate::to_vec(&crate::resources::shading::material::VariantModel {
-					material: crate::ReferenceModel::new_serialized("leaf.material", 0, 0, Vec::new(), None),
-					variables: Vec::new(),
-					alpha_mode: crate::types::AlphaMode::Mask(0.5),
-					double_sided: true,
-					displacement_bound: 0.0,
-				})
-				.expect("variant should serialize"),
-				None,
-			);
+			let material = context.bake_dependency::<VariantModel>("leaf.variant").await?;
 			asset::commit_mesh(context, id, session, &[material]).await
 		}
 	}

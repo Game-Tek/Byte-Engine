@@ -704,7 +704,8 @@ impl MeshProcessorSession {
 
 	/// Finishes the mesh: its metadata, its stream descriptions, and the payload that holds every stream.
 	///
-	/// `materials` holds the material of each slot primitives referenced. Store the payload whole, with
+	/// `materials` holds the material of each slot primitives referenced, as its bake returned it: the mesh stores
+	/// their IDs, and reads their alpha modes to decide which primitives preserve area. Store the payload whole, with
 	/// [`BakeContext::store_owned`](crate::asset::handler::BakeContext::store_owned), so storage can compress it.
 	pub fn finish(self, materials: &[ReferenceModel<VariantModel>]) -> ProcessedMesh {
 		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials);
@@ -762,9 +763,9 @@ impl MeshProcessorSession {
 			}
 		}
 
-		// The stored mesh lists each distinct variant once, in first-use order, and primitives index that list.
+// The stored mesh names each distinct variant once, in first-use order, and primitives index that list.
 		// Meshes use few distinct materials, so a linear search beats hashing each variant ID.
-		let mut materials: Vec<ReferenceModel<VariantModel>> = Vec::with_capacity(slot_materials.len());
+		let mut materials: Vec<crate::Link> = Vec::with_capacity(slot_materials.len());
 		for primitive in &mut self.primitives {
 			let slot = primitive.material as usize;
 			let material = slot_materials.get(slot).unwrap_or_else(|| {
@@ -779,7 +780,7 @@ impl MeshProcessorSession {
 			{
 				Some(index) => index as u32,
 				None => {
-					materials.push(material.clone());
+					materials.push(crate::Link::new(material.id().as_ref()));
 					(materials.len() - 1) as u32
 				}
 			};

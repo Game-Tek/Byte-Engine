@@ -4,6 +4,7 @@ use super::*;
 
 #[test]
 fn bail_out_ends_the_invocation_across_function_calls() {
+	let builtins = Builtins::new();
 	let script = r#"
 	bail_after_write: fn () -> void | () {
 		buff.value = 1.0;
@@ -18,7 +19,7 @@ fn bail_out_ends_the_invocation_across_function_calls() {
 	}
 	"#;
 
-	let program = buffer_root("buff", 0, &[("value", "f32")]);
+	let program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
 
 	let executable = compile_test_program(script, program);
 	let buffer = run_slot(&executable, 0);
@@ -29,6 +30,7 @@ fn bail_out_ends_the_invocation_across_function_calls() {
 
 #[test]
 fn a_value_helper_that_does_not_bail_returns_its_value_through_question_mark() {
+	let builtins = Builtins::new();
 	let script = r#"
 	opacity_or_bail: fn (opacity: f32) -> f32 | () {
 		when opacity < 0.5 {
@@ -46,7 +48,7 @@ fn a_value_helper_that_does_not_bail_returns_its_value_through_question_mark() {
 	}
 	"#;
 
-	let program = buffer_root("buff", 0, &[("value", "f32")]);
+	let program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
 
 	let executable = compile_test_program(script, program);
 	let buffer = run_slot(&executable, 0);
@@ -57,6 +59,7 @@ fn a_value_helper_that_does_not_bail_returns_its_value_through_question_mark() {
 
 #[test]
 fn bail_out_rules_are_checked_when_linking() {
+	let builtins = Builtins::new();
 	let cases = [
 		(
 			"main: fn () -> void { return (); }",
@@ -84,7 +87,7 @@ fn bail_out_rules_are_checked_when_linking() {
 	];
 
 	for (script, expected) in cases {
-		let program = buffer_root("buff", 0, &[("value", "f32")]);
+		let program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
 		let error = crate::compile_to_besl(script, program).expect_err(script);
 		assert!(format!("{error:?}").contains(expected), "{script}: {error:?}");
 	}
@@ -92,12 +95,14 @@ fn bail_out_rules_are_checked_when_linking() {
 
 #[test]
 fn discard_is_no_longer_a_keyword() {
-	let program = buffer_root("buff", 0, &[("value", "f32")]);
+	let builtins = Builtins::new();
+	let program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
 	assert!(crate::compile_to_besl("main: fn () -> void { discard; }", program).is_err());
 }
 
 #[test]
 fn loops_and_whens_take_the_expected_paths() {
+	let builtins = Builtins::new();
 	let cases = [
 		// `continue` skips the rest of the body for i = 2..4.
 		(
@@ -132,7 +137,7 @@ fn loops_and_whens_take_the_expected_paths() {
 	];
 	for (body, expected) in cases {
 		let script = format!("main: fn () -> void {{ let sum: u32 = 0; {body} buff.sum = sum; }}");
-		let executable = compile_test_program(&script, buffer_root("buff", 0, &[("sum", "u32")]));
+		let executable = compile_test_program(&script, buffer_root(&builtins, "buff", 0, &[("sum", "u32")]));
 		assert_eq!(
 			run_slot(&executable, 0).read("sum").expect("Expected sum value"),
 			Value::U32(expected),
@@ -171,6 +176,7 @@ fn execution_limit_stops_an_infinite_loop() {
 /// taken branch runs its statements.
 #[test]
 fn when_values_run_their_statements_only_in_the_taken_branch() {
+	let builtins = Builtins::new();
 	let script = r#"
 	pick: fn (selector: u32, value: f32) -> f32 {
 		return when selector {
@@ -244,7 +250,7 @@ fn when_values_run_their_statements_only_in_the_taken_branch() {
 		result.total = total;
 	}
 	"#;
-	let program = buffer_root(
+	let program = buffer_root(&builtins,
 		"result",
 		0,
 		&[
@@ -281,6 +287,7 @@ fn when_values_run_their_statements_only_in_the_taken_branch() {
 /// before it read, and that the right side of `&&` and `||` still runs only when needed.
 #[test]
 fn values_with_statements_keep_left_to_right_order() {
+	let builtins = Builtins::new();
 	let script = r#"
 	combine: fn (left: u32, right: u32) -> u32 {
 		return left * 10 + right;
@@ -305,7 +312,7 @@ fn values_with_statements_keep_left_to_right_order() {
 		result.or = when zero == 0 || when zero { _ => { let q: u32 = four / zero; q > 1 } } { true => { 3 } false => { 4 } };
 	}
 	"#;
-	let program = buffer_root(
+	let program = buffer_root(&builtins,
 		"result",
 		0,
 		&[
@@ -331,12 +338,13 @@ fn values_with_statements_keep_left_to_right_order() {
 
 #[test]
 fn prefix_operators_reject_operands_they_do_not_apply_to() {
+	let builtins = Builtins::new();
 	for (body, operand) in [
 		("let x: f32 = 1.0; result.value = ~x;", "f32"),
 		("let x: u32 = 1; result.value = !x;", "u32"),
 	] {
 		let script = format!("main: fn () -> void {{ {body} }}");
-		let program = buffer_root("result", 0, &[("value", operand)]);
+		let program = buffer_root(&builtins, "result", 0, &[("value", operand)]);
 		let program = compile_to_besl(&script, program).expect("Expected lexed program");
 		let Err(error) = ExecutableProgram::compile(&program) else {
 			panic!("Expected the VM to reject the operand of `{body}`");

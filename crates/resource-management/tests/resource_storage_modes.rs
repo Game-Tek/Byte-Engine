@@ -20,17 +20,26 @@ impl Model for StoredFixture {
 struct TempStore(std::path::PathBuf);
 
 impl TempStore {
+	/// Names a store that doesn't exist yet, inside an empty folder of its own. Creating that folder fails when it
+	/// exists, so trying again with a new timestamp gives each store its own folder without a shared counter.
 	fn new() -> Self {
-		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-		let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		Self(std::env::temp_dir().join(format!(
-			"byte-engine-packed-resource-store-{}-{id}-{}",
-			std::process::id(),
-			std::time::SystemTime::now()
+		loop {
+			let nanos = std::time::SystemTime::now()
 				.duration_since(std::time::UNIX_EPOCH)
 				.unwrap()
-				.as_nanos()
-		)))
+				.as_nanos();
+			let folder = std::env::temp_dir().join(format!(
+				"byte-engine-packed-resource-store-{}-{nanos}",
+				std::process::id()
+			));
+			match std::fs::create_dir(&folder) {
+				Ok(()) => return Self(folder.join("store")),
+				Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+				Err(error) => {
+					panic!("Failed to create a test folder: {error}. The most likely cause is an unwritable temp directory.")
+				}
+			}
+		}
 	}
 
 	fn path(&self) -> &std::path::Path {
@@ -81,7 +90,8 @@ impl TempStore {
 
 impl Drop for TempStore {
 	fn drop(&mut self) {
-		let _ = std::fs::remove_dir_all(&self.0);
+		// The store's folder holds nothing else.
+		let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
 	}
 }
 

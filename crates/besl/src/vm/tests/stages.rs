@@ -4,13 +4,14 @@ use super::*;
 
 #[test]
 fn executable_program_requires_bound_push_constant() {
+	let builtins = Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		buff.value = push_constant.material_id;
 	}
 	"#;
 
-	let mut program = buffer_root("buff", 0, &[("value", "f32")]);
+	let mut program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
 	let float_type = program.get_child(program.root(), "f32").expect("Expected f32");
 	let material_id_name = program.intern("material_id");
 	let material_id = program.add(Node::member(material_id_name, float_type));
@@ -84,6 +85,7 @@ fn stage_interfaces_enforce_direction_and_transfer_between_stages() {
 
 #[test]
 fn mesh_intrinsics_capture_geometry_and_indexed_outputs() {
+	let builtins = Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		set_mesh_output_counts(1, 1);
@@ -93,7 +95,7 @@ fn mesh_intrinsics_capture_geometry_and_indexed_outputs() {
 		out_index[0] = 17;
 	}
 	"#;
-	let mut program = Program::new(builtins());
+	let mut program = Program::new(&builtins);
 	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32");
 	let out_index_name = program.intern("out_index");
 	program.add_to_root(Node::output_array(

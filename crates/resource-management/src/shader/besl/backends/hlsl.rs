@@ -66,7 +66,7 @@ pub(crate) fn hlsl_wrapped_element(element_type: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use super::super::{assert_fragments, link_fixture, link_ray_tracing_fixture, link_with_sample_grad, test_builtins};
+	use super::super::{assert_fragments, link_fixture, link_ray_tracing_fixture, link_with_sample_grad};
 	use crate::{
 		shader::generator::{self, ShaderGenerationSettings},
 		types::ShaderTypes,
@@ -78,7 +78,8 @@ mod tests {
 	}
 
 	fn lower_fixture(source: &str, settings: &ShaderGenerationSettings) -> String {
-		generate(settings, &mut link_fixture(source))
+		let builtins = besl::Builtins::new();
+		generate(settings, &mut link_fixture(&builtins, source))
 	}
 
 	fn compile_dxil(shader: &str, name: &str, stage: ShaderTypes) {
@@ -784,13 +785,13 @@ mod tests {
 
 	#[test]
 	fn generator_program_fixtures_lower_to_hlsl() {
-		let b = test_builtins();
+		let b = &besl::Builtins::new();
 		let compute1 = ShaderGenerationSettings::compute(utils::Extent::line(1));
 		let compute8 = ShaderGenerationSettings::compute(utils::Extent::square(8));
 		let vertex = ShaderGenerationSettings::vertex();
 		let mesh = ShaderGenerationSettings::mesh(3, 1, utils::Extent::line(32));
 
-		let cases: [(&str, besl::Program<'static>, &ShaderGenerationSettings, &[&str], &[&str], Option<ShaderTypes>); 8] = [
+		let cases: [(&str, besl::Program<'_>, &ShaderGenerationSettings, &[&str], &[&str], Option<ShaderTypes>); 8] = [
 			(
 				"bindings",
 				generator::tests::bindings(b),
@@ -900,6 +901,7 @@ mod tests {
 
 	#[test]
 	fn sample_grad_descriptor_arrays_lower_to_hlsl() {
+		let builtins = besl::Builtins::new();
 		let compute = ShaderGenerationSettings::compute(utils::Extent::line(1));
 		for (name, source, present) in [
 			(
@@ -917,7 +919,7 @@ mod tests {
 				],
 			),
 		] {
-			let shader = generate(&compute, &mut link_with_sample_grad(source));
+			let shader = generate(&compute, &mut link_with_sample_grad(&builtins, source));
 			assert_fragments("HLSL", name, &shader, present, &[]);
 			compile_dxil(&shader, name, ShaderTypes::Compute);
 		}
@@ -1040,6 +1042,7 @@ mod tests {
 
 	#[test]
 	fn array_texture_binding_declares_single_hlsl_template_argument() {
+		let builtins = besl::Builtins::new();
 		let mut root = besl::parse("main: fn () -> void { shadow_map; }").unwrap();
 		root.add(vec![besl::parser::Node::binding(
 			"shadow_map",
@@ -1048,7 +1051,7 @@ mod tests {
 			true,
 			false,
 		)]);
-		let mut program = besl::lex(test_builtins(), root).unwrap();
+		let mut program = besl::lex(&builtins, root).unwrap();
 		let shader = generate(&ShaderGenerationSettings::compute(utils::Extent::line(1)), &mut program);
 		assert_string_contains!(shader, "static Texture2DArray<float4> besl_binding_shadow_map = ResourceDescriptorHeap[_besl_sets[0].x];");
 		assert_string_does_not_contain!(shader, "Texture2DArray<float4><float4>");
@@ -1077,7 +1080,8 @@ mod tests {
 
 	#[test]
 	fn packed_integer_vector_stage_io_uses_nointerpolation_only_across_rasterization() {
-		let mut program = generator::tests::packed_u16_stage_io(test_builtins());
+		let builtins = besl::Builtins::new();
+		let mut program = generator::tests::packed_u16_stage_io(&builtins);
 		let vertex = generate(&ShaderGenerationSettings::vertex(), &mut program);
 		let fragment = generate(&ShaderGenerationSettings::fragment(), &mut program);
 		assert_fragments("HLSL", "packed-vertex", &vertex, &["uint16_t2 packed_input : TEXCOORD0", "nointerpolation out uint16_t4 packed_output : TEXCOORD1"], &["nointerpolation uint16_t2 packed_input"]);
@@ -1145,6 +1149,7 @@ mod tests {
 
 	#[test]
 	fn ray_tracing_fixtures_lower_to_hlsl() {
+		let builtins = besl::Builtins::new();
 		use super::super::*;
 		let cases: [(&str, ShaderTypes, &str, ShaderGenerationSettings, &[&str], &[&str]); 3] = [
 			(
@@ -1197,7 +1202,7 @@ mod tests {
 		];
 
 		for (name, stage, source, settings, present, absent) in cases {
-			let shader = generate(&settings, &mut link_ray_tracing_fixture(source));
+			let shader = generate(&settings, &mut link_ray_tracing_fixture(&builtins, source));
 			assert_fragments("HLSL", name, &shader, present, absent);
 			if stage == ShaderTypes::ClosestHit {
 				assert_eq!(shader.matches("struct Hit{").count(), 1, "{shader}");

@@ -6,7 +6,7 @@ pub use generator::Generator;
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use super::super::{assert_fragments, link_fixture, link_ray_tracing_fixture, test_builtins};
+	use super::super::{assert_fragments, link_fixture, link_ray_tracing_fixture};
 	use crate::shader::generator::{self, ShaderGenerationSettings};
 
 	fn generate(settings: &ShaderGenerationSettings, program: &mut besl::Program) -> String {
@@ -15,7 +15,8 @@ mod tests {
 	}
 
 	fn lower_fixture(source: &str, settings: &ShaderGenerationSettings) -> String {
-		generate(settings, &mut link_fixture(source))
+		let builtins = besl::Builtins::new();
+		generate(settings, &mut link_fixture(&builtins, source))
 	}
 
 	fn compile(shader: &str, name: &str) {
@@ -476,13 +477,13 @@ mod tests {
 
 	#[test]
 	fn generator_program_fixtures_lower_to_glsl() {
-		let b = test_builtins();
+		let b = &besl::Builtins::new();
 		let compute1 = ShaderGenerationSettings::compute(utils::Extent::line(1));
 		let compute8 = ShaderGenerationSettings::compute(utils::Extent::square(8));
 		let vertex = ShaderGenerationSettings::vertex();
 		let mesh = ShaderGenerationSettings::mesh(3, 1, utils::Extent::line(32));
 
-		let cases: [(&str, besl::Program<'static>, &ShaderGenerationSettings, &[&str], &[&str], bool); 10] = [
+		let cases: [(&str, besl::Program<'_>, &ShaderGenerationSettings, &[&str], &[&str], bool); 10] = [
 			(
 				"bindings",
 				generator::tests::bindings(b),
@@ -602,13 +603,14 @@ mod tests {
 
 	#[test]
 	fn raster_builtins_are_rejected_outside_their_stage() {
+		let builtins = besl::Builtins::new();
 		for (source, settings) in [
 			("main: fn (input: StageInput) -> interface { position: vec4f } { return { position: vec4f(f32(input.primitive_index), 0.0, 0.0, 1.0) }; }", ShaderGenerationSettings::vertex()),
 			("main: fn () -> interface { render_target_array_index: u32 } { let layer: u32 = 1; return { render_target_array_index: layer }; }", ShaderGenerationSettings::fragment()),
 			("main: fn (input: StageInput) -> output { color: vec4f } { let color: vec4f = vec4f(f32(input.vertex_index), 0.0, 0.0, 1.0); return { color }; }", ShaderGenerationSettings::fragment()),
 			("main: fn (input: StageInput) -> interface { position: vec4f } { return { position: vec4f(f32(input.pixel.x), 0.0, 0.0, 1.0) }; }", ShaderGenerationSettings::vertex()),
 		] {
-			let mut program = link_fixture(source);
+			let mut program = link_fixture(&builtins, source);
 			let main = program.get_main().expect("Expected fixture main function");
 			Generator::new(&mut program)
 				.minified(true)
@@ -619,7 +621,8 @@ mod tests {
 
 	#[test]
 	fn specializations_narrow_to_f16_vectors_at_run_time() {
-		let mut root = besl::Program::new(test_builtins());
+		let builtins = besl::Builtins::new();
+		let mut root = besl::Program::new(&builtins);
 		let vec3f = root.get_child(root.root(), "vec3f").unwrap();
 		let color_name = root.intern("color");
 		root.add_to_root(besl::Node::specialization(color_name, vec3f, 1));
@@ -651,7 +654,8 @@ mod tests {
 
 	#[test]
 	fn packed_integer_vector_stage_io_travels_widened_and_flat_only_across_rasterization() {
-		let mut program = generator::tests::packed_u16_stage_io(test_builtins());
+		let builtins = besl::Builtins::new();
+		let mut program = generator::tests::packed_u16_stage_io(&builtins);
 		let vertex = generate(&ShaderGenerationSettings::vertex(), &mut program);
 		let fragment = generate(&ShaderGenerationSettings::fragment(), &mut program);
 		assert_fragments("GLSL", "packed-vertex", &vertex, &["layout(location=0)in uvec2 packed_input;", "layout(location=1)flat out uvec4 packed_output;"], &[]);
@@ -727,6 +731,7 @@ mod tests {
 
 	#[test]
 	fn ray_tracing_fixtures_lower_to_glsl() {
+		let builtins = besl::Builtins::new();
 		use super::super::*;
 		let cases: [(&str, &str, ShaderGenerationSettings, &[&str], &[&str]); 3] = [
 			(
@@ -776,7 +781,7 @@ mod tests {
 		];
 
 		for (name, source, settings, present, absent) in cases {
-			let shader = generate(&settings, &mut link_ray_tracing_fixture(source));
+			let shader = generate(&settings, &mut link_ray_tracing_fixture(&builtins, source));
 			assert_fragments("GLSL", name, &shader, present, absent);
 			compile(&shader, name);
 		}

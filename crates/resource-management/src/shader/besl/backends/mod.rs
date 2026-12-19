@@ -23,19 +23,13 @@ pub mod tile;
 pub(crate) use stage_rules::validate_stage;
 
 #[cfg(test)]
-pub(crate) fn test_builtins() -> &'static besl::Builtins {
-	static BUILTINS: std::sync::OnceLock<besl::Builtins> = std::sync::OnceLock::new();
-	BUILTINS.get_or_init(besl::Builtins::new)
-}
-
-#[cfg(test)]
 mod fixtures {
-	pub(super) fn link_fixture(source: &str) -> besl::Program<'static> {
-		besl::compile_to_besl(source, besl::Program::new(super::test_builtins())).expect("Expected fixture source to link")
+	pub(super) fn link_fixture<'a>(builtins: &'a besl::Builtins, source: &str) -> besl::Program<'a> {
+		besl::compile_to_besl(source, besl::Program::new(builtins)).expect("Expected fixture source to link")
 	}
 
-	pub(super) fn link_ray_tracing_fixture(source: &str) -> besl::Program<'static> {
-		besl::compile_to_besl(&format!("{RAY_TRACING_PRELUDE}{source}"), besl::Program::new(super::test_builtins()))
+	pub(super) fn link_ray_tracing_fixture<'a>(builtins: &'a besl::Builtins, source: &str) -> besl::Program<'a> {
+		besl::compile_to_besl(&format!("{RAY_TRACING_PRELUDE}{source}"), besl::Program::new(builtins))
 			.expect("Expected the ray tracing fixture to link")
 	}
 
@@ -61,7 +55,7 @@ mod fixtures {
 		}
 	}
 
-	pub(super) fn link_with_sample_grad(source: &str) -> besl::Program<'static> {
+	pub(super) fn link_with_sample_grad<'a>(builtins: &'a besl::Builtins, source: &str) -> besl::Program<'a> {
 		use besl::parser::Node;
 		let mut root = besl::parse(source).expect("Expected the fixture source to parse");
 		root.add(vec![Node::intrinsic_with_parameters(
@@ -76,7 +70,7 @@ mod fixtures {
 			Node::sentence(vec![Node::member_expression("texture_array")]),
 			"vec4f",
 		)]);
-		besl::lex(super::test_builtins(), root).expect("Expected the fixture source to link")
+		besl::lex(builtins, root).expect("Expected the fixture source to link")
 	}
 
 	pub(super) const RAY_TRACING_PRELUDE: &str = r#"

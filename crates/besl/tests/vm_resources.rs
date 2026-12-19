@@ -1,13 +1,6 @@
-use std::sync::OnceLock;
-
 use besl::sampler::Reduction;
 use besl::vm::{ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Sampler, Texture, Value, VmError};
 use besl::{BindingTypes, Builtins, Node, Program, compile_to_besl};
-
-fn builtins() -> &'static Builtins {
-	static BUILTINS: OnceLock<Builtins> = OnceLock::new();
-	BUILTINS.get_or_init(Builtins::new)
-}
 
 fn compile_program(source: &str, program: Program) -> Result<ExecutableProgram, VmError> {
 	let program = compile_to_besl(source, program).expect("Expected lexed program");
@@ -15,7 +8,8 @@ fn compile_program(source: &str, program: Program) -> Result<ExecutableProgram, 
 }
 
 fn compile(source: &str) -> ExecutableProgram {
-	compile_program(source, Program::new(builtins())).expect("Expected source to compile")
+	let builtins = Builtins::new();
+	compile_program(source, Program::new(&builtins)).expect("Expected source to compile")
 }
 
 #[test]
@@ -60,9 +54,10 @@ fn fragment_depth_output_is_the_fragment_depth_not_a_color() {
 /// Verifies a fragment `depth` of another type than `f32` fails to link, since every backend writes depth as one float.
 #[test]
 fn fragment_depth_output_must_be_f32() {
+	let builtins = Builtins::new();
 	let result = compile_to_besl(
 		"main: fn () -> output { depth: u32 } { return { depth: 1 }; }",
-		Program::new(builtins()),
+		Program::new(&builtins),
 	);
 	assert!(result.is_err(), "A `u32` depth should fail to link.");
 }
@@ -117,7 +112,8 @@ fn stage_input_pixel_reads_the_pixel_the_fragment_runs_at() {
 
 #[test]
 fn a_resource_numbered_like_the_push_constant_does_not_alias_it() {
-	let mut program = Program::new(builtins());
+	let builtins = Builtins::new();
+	let mut program = Program::new(&builtins);
 	let f32_type = program.get_child(program.root(), "f32").expect("Expected f32 type");
 	let value_name = program.intern("value");
 	let descriptor_value = program.add(Node::member(value_name, f32_type));
@@ -487,6 +483,7 @@ fn array_fields_of_nested_structs_read_in_place_and_through_copies() {
 
 #[test]
 fn buffer_layout_rejects_unsupported_member_shapes() {
+	let builtins = Builtins::new();
 	let add_result = |program: &mut Program| {
 		let u32_type = program.get_child(program.root(), "u32").unwrap();
 		let value_name = program.intern("value");
@@ -504,7 +501,7 @@ fn buffer_layout_rejects_unsupported_member_shapes() {
 	};
 
 	// Overflowing array element count.
-	let mut overflow = Program::new(builtins());
+	let mut overflow = Program::new(&builtins);
 	let u32_type = overflow.get_child(overflow.root(), "u32").unwrap();
 	let values_name = overflow.intern("values");
 	let values = overflow.add(Node::array(values_name, u32_type, usize::MAX));
@@ -516,7 +513,7 @@ fn buffer_layout_rejects_unsupported_member_shapes() {
 	));
 
 	// Resource handle stored inside a buffer.
-	let mut handle = Program::new(builtins());
+	let mut handle = Program::new(&builtins);
 	let texture_type = handle.get_child(handle.root(), "Texture2D").unwrap();
 	let resource_name = handle.intern("resource");
 	let resource = handle.add(Node::member(resource_name, texture_type));

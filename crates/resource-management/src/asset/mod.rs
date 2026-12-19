@@ -620,7 +620,8 @@ impl<'f> ContainerRequest<'f> {
 	/// Picks the resource an unfragmented request bakes.
 	///
 	/// A BEAD `default_resource` wins. Otherwise a container with a mesh bakes the mesh, and one with no mesh and
-	/// exactly one animation bakes that animation. `format` and `clips` name the container format and its animations
+	/// exactly one animation bakes that animation. A mesh chosen that way leaves the container's animations out, which
+	/// the bake's trace notes. `format` and `clips` name the container format and its animations
 	/// in errors.
 	pub(crate) fn unfragmented(
 		context: &handler::BakeContext<'_>,
@@ -636,7 +637,17 @@ impl<'f> ContainerRequest<'f> {
 				"BEAD selects animation, but the {format} contains {animation_count} {clips}; use an explicit animation fragment"
 			)),
 			Ok(Some(selected)) => Ok(selected),
-			Ok(None) if has_mesh => Ok(ContainerDefaultResource::Mesh),
+			Ok(None) if has_mesh => {
+				// The file's settings choose nothing, so its animations are left out without anyone asking for that.
+				if animation_count > 0 {
+					context.info(format_args!(
+						"'{}' bakes as a mesh, which leaves its animation out ({clips}: {animation_count}). The most likely cause is that the {format} carries both and has no `default_resource` setting; an animation export then also bakes its own copy of the character and skeleton. To bake the animation, set `default_resource` to `animation` in the file's sidecar or its directory's `.bead` file. To keep the mesh, set `default_resource` to `mesh`. See {}.",
+						url.as_ref(),
+						crate::online_docs_url("use/animation#import-clips-for-one-skeleton")
+					));
+				}
+				Ok(ContainerDefaultResource::Mesh)
+			}
 			Ok(None) if animation_count == 1 => Ok(ContainerDefaultResource::Animation),
 			Ok(None) => Err(format!(
 				"the {format} contains no mesh and {animation_count} {clips}; use an explicit fragment"

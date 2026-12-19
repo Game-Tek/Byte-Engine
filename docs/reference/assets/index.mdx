@@ -1017,6 +1017,15 @@ A sibling BEAD manifest can override the first two choices with `"default_resour
 `"default_resource": "animation"`. An animation override still requires exactly one clip. Skeleton resources never
 become the unfragmented default and must always be requested through `#skeleton`.
 
+A container that bakes as `Mesh` by the first choice leaves its animations out: none bakes until an ID names its
+fragment. When such a container has at least one animation, the bake records a note in the mesh's trace. A manifest
+that names either value records no note.
+
+| FBX file | Without the `skeleton` setting | With the `skeleton` setting |
+| --- | --- | --- |
+| Baked as `Mesh` | The mesh stores and uses the file's own `#skeleton`. | The same; the setting applies to animations only. |
+| Baked as `Animation` | The clip stores and uses the file's own `#skeleton`. | The clip uses the named skeleton, and the file stores no skeleton. |
+
 ### Root bone
 
 A model's `root_bone` setting names the node of its skeleton whose travel moves

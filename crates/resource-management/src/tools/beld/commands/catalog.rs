@@ -63,7 +63,7 @@ pub(super) struct Row {
 	pub(super) reachable: bool,
 	/// The stored size of this resource and of everything it references, each counted once.
 	pub(super) total: u64,
-	/// Whether another resource has the same non-empty payload.
+	/// Whether another resource has the same non-empty payload, or the same class and metadata and no payload.
 	pub(super) duplicate: bool,
 }
 
@@ -477,24 +477,10 @@ impl Catalog {
 		self.index.get(id).copied()
 	}
 
-	/// Returns the number of duplicate groups and the stored bytes all but one resource in each group waste.
+	/// Returns the number of duplicate groups and the bytes all but one resource in each group waste.
 	pub(super) fn duplicate_waste(&self) -> (usize, u64) {
-		// Each group keeps its smallest stored copy; the others are waste.
-		let mut groups: HashMap<u64, (u64, u64)> = HashMap::new();
-		for resource in self
-			.rows
-			.iter()
-			.filter(|row| row.duplicate)
-			.filter_map(|row| row.resource.as_ref())
-		{
-			let stored = resource.stored_size() as u64;
-			let group = groups.entry(resource.hash()).or_insert((0, u64::MAX));
-			group.0 += stored;
-			group.1 = group.1.min(stored);
-		}
-		groups.values().fold((0, 0), |(count, wasted), (sum, smallest)| {
-			(count + 1, wasted + sum - smallest)
-		})
+		let duplicates = duplicates(self.rows.iter().filter_map(|row| row.resource.as_ref()));
+		(duplicates.groups, duplicates.wasted)
 	}
 
 	/// Returns the number and total size of payload files whose UID, hash, and encoding match no resource.
@@ -688,20 +674,105 @@ fn link_references(rows: &mut [Row], edges: &[Vec<usize>]) {
 	}
 }
 
-/// Marks every resource whose non-empty payload has the same hash as another resource's.
-fn mark_duplicates(rows: &mut [Row]) {
-	let mut counts: HashMap<u64, usize> = HashMap::new();
-	let payload_hash = |row: &Row| {
-		row.resource
-			.as_ref()
-			.filter(|resource| resource.size() > 0)
-			.map(SerializableResource::hash)
-	};
-	for hash in rows.iter().filter_map(payload_hash) {
-		*counts.entry(hash).or_default() += 1;
+/// The `DuplicateKey` enum is what two resources share when one of them is redundant, so every tool that reports
+/// duplicates applies the same rule.
+///
+/// Get it from [`duplicate_key`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DuplicateKey<'a> {
+	/// The hash of a non-empty payload.
+	Payload(u64),
+	/// The class and metadata of a resource that has no payload, such as a skeleton.
+	Metadata(&'a str, &'a [u8]),
+}
+
+/// Returns what another resource must share with `resource` to duplicate it, or `None` when it stores nothing to
+/// compare: neither a payload nor metadata.
+pub(super) fn duplicate_key(resource: &SerializableResource) -> Option<DuplicateKey<'_>> {
+	if resource.size() > 0 {
+		Some(DuplicateKey::Payload(resource.hash()))
+	} else if !resource.resource().is_empty() {
+		Some(DuplicateKey::Metadata(resource.class(), resource.resource()))
+	} else {
+		None
 	}
-	for row in rows.iter_mut() {
-		row.duplicate = payload_hash(row).is_some_and(|hash| counts[&hash] > 1);
+}
+
+/// Returns the bytes a duplicate of `resource` wastes: its stored payload, or its metadata when it has no payload.
+fn duplicate_cost(resource: &SerializableResource) -> u64 {
+	if resource.size() > 0 {
+		resource.stored_size() as u64
+	} else {
+		resource.resource().len() as u64
+	}
+}
+
+/// The `Duplicates` struct sums up the redundant resources of a store, so a bake and the usage report can say how
+/// much a project would save by baking shared content once.
+///
+/// Get it from [`duplicates`].
+pub(super) struct Duplicates<'a> {
+	/// The number of groups of two or more duplicate resources.
+	pub(super) groups: usize,
+	/// The bytes of all but the smallest resource of each group.
+	pub(super) wasted: u64,
+	/// The resources of the group that wastes the most, in the order given. Empty without duplicates.
+	pub(super) largest: Vec<&'a SerializableResource>,
+}
+
+/// Groups `resources` by [`duplicate_key`] and measures what each group of two or more wastes.
+pub(super) fn duplicates<'a>(resources: impl Iterator<Item = &'a SerializableResource> + Clone) -> Duplicates<'a> {
+	// Per key: the resource count, the summed cost, and the smallest cost, which is the copy a project keeps.
+	let mut groups: HashMap<DuplicateKey<'a>, (usize, u64, u64)> = HashMap::new();
+	for resource in resources.clone() {
+		let Some(key) = duplicate_key(resource) else { continue };
+		let cost = duplicate_cost(resource);
+		let group = groups.entry(key).or_insert((0, 0, u64::MAX));
+		group.0 += 1;
+		group.1 += cost;
+		group.2 = group.2.min(cost);
+	}
+
+	let mut summary = Duplicates {
+		groups: 0,
+		wasted: 0,
+		largest: Vec::new(),
+	};
+	let mut largest = None;
+	for (key, (count, sum, smallest)) in &groups {
+		if *count < 2 {
+			continue;
+		}
+		let wasted = sum - smallest;
+		summary.groups += 1;
+		summary.wasted += wasted;
+		if largest.is_none_or(|(most, _)| wasted > most) {
+			largest = Some((wasted, *key));
+		}
+	}
+	if let Some((_, key)) = largest {
+		summary.largest = resources.filter(|resource| duplicate_key(resource) == Some(key)).collect();
+	}
+	summary
+}
+
+/// Marks every resource that [duplicates](duplicate_key) another.
+fn mark_duplicates(rows: &mut [Row]) {
+	let mut counts: HashMap<DuplicateKey<'_>, usize> = HashMap::new();
+	for key in rows.iter().filter_map(|row| row.resource.as_ref().and_then(duplicate_key)) {
+		*counts.entry(key).or_default() += 1;
+	}
+	let duplicate = rows
+		.iter()
+		.map(|row| {
+			row.resource
+				.as_ref()
+				.and_then(duplicate_key)
+				.is_some_and(|key| counts[&key] > 1)
+		})
+		.collect::<Vec<_>>();
+	for (row, duplicate) in rows.iter_mut().zip(duplicate) {
+		row.duplicate = duplicate;
 	}
 }
 

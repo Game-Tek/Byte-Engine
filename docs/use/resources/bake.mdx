@@ -195,10 +195,38 @@ If any asset fails to bake, `--prune` deletes nothing. To review what it would
 delete first, follow
 [Find resources nothing uses](/docs/use/resources/beld#find-resources-nothing-uses).
 
+Without roots, `beld bake` bakes every asset it finds, including files your
+application never loads, and warns you that it did.
+
 If an asset matches both a root and a pattern in `assets.exclude`, BELD
 stops before it bakes anything and names the asset. Remove it from one of the
 two lists. The [Roots reference](/docs/api/beld#roots) specifies how roots
 select assets.
+
+## Find duplicate resources
+
+When several source files carry the same content, each one bakes its own
+copy. The usual case is a folder of animation exports where every file also
+holds the character: each bakes a mesh, a skeleton, materials, and shaders that
+nothing loads.
+
+After a bake, BELD warns you when the duplicates in the store add up to 1 MiB
+or more, and names the largest group. To list all of them, run:
+
+```bash
+beld query is:duplicate --group class
+```
+
+Then remove the copies at the source:
+
+| Duplicate | Fix |
+| --- | --- |
+| Meshes and skeletons from animation files | Bake the files as clips for one skeleton. See [Import clips for one skeleton](/docs/use/animation#import-clips-for-one-skeleton). |
+| The same texture or sound under two paths | Keep one file and use its ID everywhere. |
+| Files your application never loads | Set `resources.roots`, as in [Bake only what your application uses](#bake-only-what-your-application-uses), or list them in `assets.exclude`. |
+
+The [BELD reference](/docs/api/beld#usage) specifies what counts as a
+duplicate.
 
 ## Keep assets out of the bake
 

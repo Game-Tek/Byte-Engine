@@ -244,6 +244,36 @@ a run doesn't step twice. `weight()` says how much that clip plays, which can
 scale an effect. The full rules are in the
 [animation reference](/docs/reference/animation/animators#events).
 
+## Import clips for one skeleton
+
+To play many clips on one character, bake every clip against that character's
+skeleton. Animation tools usually export the character with each clip, and a
+file that holds a mesh bakes as a mesh unless you say otherwise. Left alone,
+each export becomes another copy of the character with its own skeleton, and
+its clip never bakes.
+
+Put the clips in one directory and add a file named `.bead` to it. Its
+settings apply to every file in that directory and below:
+
+```json5
+{
+	// Bake each file as its clip, on the character's skeleton.
+	default_resource: 'animation',
+	skeleton: 'hero/hero.fbx#skeleton',
+}
+```
+
+Each file then bakes as one clip that uses `hero/hero.fbx#skeleton`, and no
+mesh or skeleton of its own. To set one file apart, give it its own sidecar,
+such as `wave.fbx.bead`.
+
+When a bake leaves a file's animation out this way, BELD says so in the bake
+output and in the mesh's trace, which `beld inspect` prints. If the mesh is what
+you want from that file, add `default_resource: 'mesh'` to its sidecar and the
+note goes away. To find copies that already baked, see
+[Find duplicate resources](/docs/use/resources/bake#find-duplicate-resources).
+The [asset reference](/docs/reference/assets#sidecars) specifies each setting.
+
 ## Layer procedural motion
 
 Define a masked additive or override pose layer on the graph and send per-entity

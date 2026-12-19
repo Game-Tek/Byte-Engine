@@ -209,7 +209,7 @@ type a filter to narrow it, `g` to group it, and `s` to change the sort. Press
 | --- | --- |
 | The source files that produce the most data | Press `g` and pick `source`. |
 | Large textures stored uncompressed | Filter `class=Image stored>1MiB -is:compressed`. |
-| Identical payloads stored more than once | Filter `is:duplicate`, then press `g` and pick `hash`. |
+| Identical resources stored more than once | Filter `is:duplicate`, then press `g` and pick `class`. See [Find duplicate resources](/docs/use/resources/bake#find-duplicate-resources). |
 | Resources the next bake processes again | Filter `is:stale`. |
 | Resources no part of your application uses, in development builds | Filter `is:unreachable`, then press `g` and pick `source`. See [Find resources nothing uses](#find-resources-nothing-uses). |
 | Resources that use an ID the store doesn't have, in development builds | Filter `is:dangling`. |

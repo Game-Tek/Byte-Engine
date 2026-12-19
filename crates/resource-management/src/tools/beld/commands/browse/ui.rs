@@ -1072,7 +1072,7 @@ fn usage_lines(catalog: &mut Catalog) -> Vec<Line<'static>> {
 	let (duplicate_groups, wasted) = catalog.duplicate_waste();
 	lines.push(Line::default());
 	lines.push(Line::from(format!(
-		"duplicates: {} of identical payloads, {} wasted",
+		"duplicates: {} of identical resources, {} wasted",
 		plural(duplicate_groups, "group"),
 		size(wasted)
 	)));

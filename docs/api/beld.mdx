@@ -60,6 +60,15 @@ does. Without `--prune`, a bake
 never deletes a resource, so resources that earlier bakes stored stay in the
 store, reachable or not.
 
+A bake that isn't a dry run reports what may make the store larger than the
+application needs. A report never changes the exit code.
+
+| Report | Level | Condition |
+| --- | --- | --- |
+| No roots | Warning | The bake has no IDs and the configuration has no [roots](#roots), so every discovered asset is selected. It gives the number of selected assets. |
+| Duplicates | Warning | After the bake, the [duplicates](#usage) of the whole store waste 1 MiB or more. It gives the wasted bytes, the number of groups, and, for the group that wastes the most, its size, its class, and up to three of its IDs. |
+| Animation left out | Information, and an entry in the resource's bake trace | A glTF, GLB, or FBX file with a mesh and at least one animation bakes as a mesh because no [`default_resource`](/docs/reference/assets#sidecars) setting chooses. A file whose settings name either value isn't reported. |
+
 ### Pruning
 
 `bake --prune` deletes, after the bake, every stored resource that isn't
@@ -187,7 +196,7 @@ group, and sort as described in
 | --- | --- |
 | Classes | For each class, the resource count and the summed decoded and stored sizes. |
 | Database | The size of `resources.db`, and the summed `metadata` of every resource. |
-| Duplicates | Each group of two or more resources with the same hash and a non-empty payload. The wasted bytes are the stored sizes of all but one resource in each group. |
+| Duplicates | Each group of two or more resources with the same hash and a non-empty payload, or with an empty payload and the same class and non-empty metadata. The wasted bytes are the stored sizes of all but the smallest resource in each group, or their metadata sizes in a group without payloads. |
 | Orphaned payloads | In files mode, the count and size of payload files whose name doesn't match the UID, hash, and encoding of a stored resource. See the store's [files](/docs/reference/resource-store#files). |
 | Staging files | The count and size of `.resource-write-*` files. |
 | Pack | In packed mode, the pack file's size, the bytes resources occupy, the free bytes, the number of free ranges, the largest free range, and whether the pack meets the [fragmentation rule](/docs/reference/resource-store#storage-modes). |
@@ -283,7 +292,7 @@ A failed bake has only `id`, `source`, and `status`.
 | `is:failed` | The status is `failed`. Debug. |
 | `is:stale` | The status is `stale`. |
 | `is:compressed` | The encoding isn't `raw`. |
-| `is:duplicate` | Another resource has the same hash, and neither payload is empty. |
+| `is:duplicate` | Another resource is its [duplicate](#usage): the same hash and a non-empty payload, or an empty payload and the same class and non-empty metadata. |
 | `is:root` | The ID matches a [root](#roots) pattern. |
 | `is:unreachable` | The resource isn't [reachable](#roots) from a root. A failed bake isn't unreachable. Debug. |
 | `is:dangling` | The resource references an ID that has neither a resource nor a failed bake in the store. Debug. |

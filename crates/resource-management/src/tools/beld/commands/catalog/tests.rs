@@ -157,6 +157,43 @@ fn identical_payloads_are_duplicates_and_all_but_the_smallest_copy_is_waste() {
 	assert_eq!(catalog.duplicate_waste(), (1, 4096));
 }
 
+#[test]
+fn resources_without_a_payload_are_duplicates_when_their_class_and_metadata_match() {
+	// Two sounds with the same description and no samples, and one with another channel count.
+	let mono = Audio {
+		bit_depth: BitDepths::Sixteen,
+		channel_count: 1,
+		sample_rate: 48_000,
+		sample_count: 1,
+	};
+	let mut resources = vec![audio("a.wav", 0, 0), audio("b.wav", 0, 0)];
+	let metadata = resources[0].resource().len() as u64;
+	resources.push(ProcessedAsset::new(ResourceId::new("c.wav"), mono).into_serializable(0, 0, 0, ResourcePayloadEncoding::Raw));
+	let stale = Some(vec![Vec::new(); resources.len()]);
+	let mut catalog = Catalog::new(resources, stale, Vec::new(), &[], StorageUsage::default(), 0);
+
+	assert_eq!(ids(&mut catalog, "is:duplicate"), ["a.wav", "b.wav"]);
+	assert_eq!(catalog.duplicate_waste(), (1, metadata));
+}
+
+#[test]
+fn the_duplicate_summary_names_the_group_that_wastes_the_most() {
+	let resources = [
+		image("small-a.png", Formats::RGBA8, 1, 16, 16),
+		image("large-a.png", Formats::RGBA8, 2, 4096, 4096),
+		image("small-b.png", Formats::RGBA8, 1, 16, 16),
+		image("large-b.png", Formats::RGBA8, 2, 4096, 4096),
+		image("large-c.png", Formats::RGBA8, 2, 4096, 4096),
+		audio("music.wav", 3, 8192),
+	];
+
+	let duplicates = super::duplicates(resources.iter());
+
+	assert_eq!((duplicates.groups, duplicates.wasted), (2, 16 + 2 * 4096));
+	let largest = duplicates.largest.iter().map(|resource| resource.id()).collect::<Vec<_>>();
+	assert_eq!(largest, ["large-a.png", "large-b.png", "large-c.png"]);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn total_counts_a_resource_referenced_twice_once() {

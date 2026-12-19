@@ -89,10 +89,18 @@ pub async fn bake(
 			log::error!("Failed to discover assets. {error}");
 			1
 		})?;
-		select_discovered(ids, &roots, |id| asset_manager.is_excluded(id)).map_err(|error| {
+		let ids = select_discovered(ids, &roots, |id| asset_manager.is_excluded(id)).map_err(|error| {
 			log::error!("{error}");
 			1
-		})?
+		})?;
+		if roots.is_empty() && !ids.is_empty() {
+			log::warn!(
+				"The bake selects every discovered asset: {}. The most likely cause is that the configuration has no `resources.roots` patterns, so assets the application never loads bake too. Add the IDs the application loads to `resources.roots` to bake only what they use. See {}.",
+				plural(ids.len(), "asset"),
+				utils::online_docs_url("use/resources/bake#bake-only-what-your-application-uses")
+			);
+		}
+		ids
 	} else {
 		ids
 	};
@@ -112,6 +120,7 @@ pub async fn bake(
 		bake_thumbnails(workers).await;
 		failures
 	});
+	report_duplicates(&asset_manager).await;
 
 	if !failures.is_empty() {
 		if prune {
@@ -132,6 +141,45 @@ pub async fn bake(
 	}
 
 	Ok(())
+}
+
+/// The wasted bytes from which a bake reports the store's duplicate resources.
+const DUPLICATE_REPORT_THRESHOLD: u64 = 1024 * 1024;
+
+/// The most resource IDs the duplicate report names from its largest group.
+const DUPLICATE_REPORT_IDS: usize = 3;
+
+/// Warns when the store's duplicate resources waste [`DUPLICATE_REPORT_THRESHOLD`] bytes or more, naming the group
+/// that wastes the most.
+///
+/// It reads the whole store, not only what this bake wrote, because a duplicate of an older resource wastes as much.
+async fn report_duplicates(manager: &AssetManager) {
+	// A store that can't be listed has already failed the bakes that needed it, which reported why.
+	let Ok(resources) = manager.resource_storage().list().await else {
+		return;
+	};
+	let duplicates = super::catalog::duplicates(resources.iter());
+	let Some(first) = duplicates.largest.first() else {
+		return;
+	};
+	if duplicates.wasted < DUPLICATE_REPORT_THRESHOLD {
+		return;
+	}
+	let ids = duplicates
+		.largest
+		.iter()
+		.take(DUPLICATE_REPORT_IDS)
+		.map(|resource| format!("'{}'", resource.id()))
+		.collect::<Vec<_>>();
+	log::warn!(
+		"The store holds {} of duplicate resources in {}. The most likely cause is that several source files carry the same content, such as animation exports that each bake their own copy of a character: the largest group is {} identical {} resources, including {}. Bake the shared content from one file and make the others use it, or run `beld query is:duplicate --group class` to list every duplicate. See {}.",
+		utils::ByteSize(duplicates.wasted),
+		plural(duplicates.groups, "group"),
+		duplicates.largest.len(),
+		first.class(),
+		ids.join(", "),
+		utils::online_docs_url("use/resources/bake#find-duplicate-resources")
+	);
 }
 
 /// Returns why `bake --prune` can't run with these `ids` and `roots`, if it can't.

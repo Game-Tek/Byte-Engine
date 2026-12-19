@@ -723,7 +723,9 @@ impl<'a> BakeContext<'a> {
 		use utils::r#async::StreamExt as _;
 
 		let storage = self.asset_manager.resource_storage_backend.as_ref();
-		// Each payload waits on the disk, so several are written at once. They're published together afterwards.
+		// Each payload waits on the disk, so several are written at once. Each is closed as soon as it's written: bakes
+		// run many groups at once, and a group that kept its payloads open would use up the process's file handles.
+		// They're published together afterwards.
 		let writes = resources.into_iter().map(|(mut resource, data)| async move {
 			self.prepare(&mut resource, data.buf_len()).await?;
 			let transaction = resource::storage_backend::write_complete_owned_resource(
@@ -734,7 +736,7 @@ impl<'a> BakeContext<'a> {
 			)
 			.await
 			.map_err(|_| LoadErrors::FailedToStore)?;
-			Ok((transaction, resource))
+			transaction.finish(resource).await.map_err(|_| LoadErrors::FailedToStore)
 		});
 		let written: Vec<Result<_, LoadErrors>> = utils::r#async::stream::iter(writes)
 			.buffered(PAYLOAD_WRITES_AT_ONCE)
@@ -742,9 +744,8 @@ impl<'a> BakeContext<'a> {
 			.await;
 		let written = written.into_iter().collect::<Result<Vec<_>, _>>()?;
 
-		let stored = resource::ResourceTransaction::commit_all(written, self.allocator)
-			.await
-			.map_err(|_| LoadErrors::FailedToStore)?;
+		let stored =
+			resource::ResourceTransaction::commit_all(written, self.allocator).map_err(|_| LoadErrors::FailedToStore)?;
 		for stored in stored {
 			self.record_stored(stored);
 		}

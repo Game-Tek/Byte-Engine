@@ -3,7 +3,7 @@
 //! The [impostors reference](/docs/reference/rendering/impostors) specifies the resources a bake stores.
 
 use crate::{
-	ProcessedAsset, ReferenceModel, ResourceId, ResourceManager,
+	ProcessedAsset, Link, ResourceId, ResourceManager,
 	asset::handler::{BakeContext, LoadErrors, implementations::shaders::bema::assemble_shader},
 	processing::processors::{
 		ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding,
@@ -74,7 +74,7 @@ pub(crate) async fn commit_model_mesh(
 	url: ResourceId<'_>,
 	impostor: Option<ImpostorSettings>,
 	mesh: MeshProcessorSession,
-	materials: &[ReferenceModel<VariantModel>],
+	materials: &[Link<VariantModel>],
 ) -> Result<(), LoadErrors> {
 	let Some(settings) = impostor else {
 		return super::commit_mesh(context, url, mesh, materials).await;
@@ -199,13 +199,14 @@ pub(crate) async fn commit_model_mesh(
 	}
 	let variant = VariantModel {
 		material: parent,
+		domain,
 		variables,
 		alpha_mode: AlphaMode::Mask(settings.alpha_cutoff),
 		double_sided: false,
 		displacement_bound: 0.0,
 	};
 	let variant_id = impostor_variant_id(base.as_ref());
-	let variant: ReferenceModel<VariantModel> = context
+	let variant: Link<VariantModel> = context
 		.store(ProcessedAsset::new(ResourceId::new(&variant_id), variant), &[])
 		.await?
 		.into();

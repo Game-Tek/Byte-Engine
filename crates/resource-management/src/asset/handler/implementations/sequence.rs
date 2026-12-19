@@ -76,7 +76,7 @@ async fn bake_linked<T: Model>(
 		LoadErrors::FailedToProcess
 	})?;
 	for link in links(&baked) {
-		context.link(link.id().as_ref());
+		context.link::<()>(link.id().as_ref());
 	}
 	context.store(ProcessedAsset::new(id, baked), &[]).await.map(drop)
 }
@@ -112,7 +112,7 @@ pub fn bake_sequence(source: &[u8]) -> Result<Sequence, String> {
 		let reference = resource_reference(&value).map_err(|cause| format!("Setup '{name}' doesn't fit. {cause}"))?;
 		let source = if let Some(id) = reference {
 			resources.add(id);
-			SetupSource::Resource(id.to_string())
+			SetupSource::Resource(Link::new(id))
 		} else {
 			let setup = setup_from(value).map_err(|cause| format!("Setup '{name}' doesn't fit. {cause}"))?;
 			for slot in &setup.slots {
@@ -340,7 +340,7 @@ fn setup_from(value: Value) -> Result<Setup, String> {
 	}
 
 	Ok(Setup {
-		prefab,
+		prefab: prefab.map(Link::new),
 		transform: source.transform.unwrap_or_default(),
 		parameters: parameters.to_string(),
 		overrides,

@@ -42,14 +42,17 @@ const STACK_TIMELINES: usize = 16;
 pub(crate) struct PackedAnimationData {
 	pub(crate) contents: PackedContents,
 	pub(crate) data: Box<[u32]>,
+	/// The skeleton a staged clip names, when the pool may not hold it yet. Clips share skeletons, so the load worker
+	/// sends each one once and the pool keeps one copy; see [`AnimationPool`](super::AnimationPool).
+	pub(crate) skeleton: Option<Skeleton>,
 }
 
 /// The `PackedContents` enum keeps what a packed resource needs beside its arena words, staged and resident alike.
 #[derive(Debug)]
 pub(crate) enum PackedContents {
-	/// A clip, with the skeleton it was authored for and its events, sorted by phase.
+	/// A clip, with the ID of the skeleton it was authored for and its events, sorted by phase.
 	Clip {
-		skeleton: Skeleton,
+		skeleton: Box<str>,
 		events: Box<[super::event::ClipMark]>,
 	},
 	/// A motion database, with its clips and its search settings.
@@ -63,13 +66,16 @@ impl PackedAnimationData {
 	}
 
 	/// Consumes a loaded clip and combines its tracks, timelines, and values into one allocation.
-	pub(crate) fn from_resource(animation: Animation) -> Self {
+	///
+	/// Pass the skeleton the clip names unless the pool that will admit the clip already holds it.
+	pub(crate) fn from_resource(animation: Animation, skeleton: Option<Skeleton>) -> Self {
 		Self {
 			contents: PackedContents::Clip {
 				events: super::event::pack_marks(&animation.events, animation.duration),
-				skeleton: animation.skeleton.into_resource(),
+				skeleton: animation.skeleton.as_str().into(),
 			},
 			data: pack_data(animation.duration, animation.frame_rate, animation.tracks),
+			skeleton,
 		}
 	}
 
@@ -79,6 +85,7 @@ impl PackedAnimationData {
 		Self {
 			data,
 			contents: PackedContents::Database(Box::new(info)),
+			skeleton: None,
 		}
 	}
 }
@@ -424,7 +431,7 @@ fn stored_key<V: CurveValue<N>, const N: usize>(key: V) -> [f32; N] {
 #[cfg(test)]
 mod tests {
 	use resource_management::{
-		Reference,
+		Link,
 		resources::{
 			geometry::animation::{Animation, NodeTrack, RotationCurve, ScaleCurve, TranslationCurve},
 			geometry::skeleton::{LocalTransform, Skeleton},
@@ -529,7 +536,7 @@ mod tests {
 			let skeleton = chain_skeleton(node_count);
 			let animation = |tracks| Animation {
 				name: None,
-				skeleton: Reference::in_memory("mixed.skeleton", chain_skeleton(node_count)),
+				skeleton: Link::new("mixed.skeleton"),
 				duration: 1.0,
 				frame_rate: None,
 				tracks,
@@ -537,7 +544,7 @@ mod tests {
 				events: Vec::new(),
 			};
 			let resource = animation(mixed_tracks(own_timelines));
-			let packed = PackedAnimationData::from_resource(animation(mixed_tracks(own_timelines)));
+			let packed = PackedAnimationData::from_resource(animation(mixed_tracks(own_timelines)), None);
 			let clip = PackedAnimation::from_words(&packed.data);
 			let targets = TrackTargets::by_name(clip, &skeleton, &skeleton);
 			let mut expected = Vec::new();
@@ -545,7 +552,7 @@ mod tests {
 			let mut nodes = [LocalTransform::identity(); 3];
 
 			for time in [-0.5, 0.0, 0.13, 0.25, 0.4, 0.77, 1.0, 1.5] {
-				sample_local_pose(&resource, time, &mut expected);
+				sample_local_pose(&skeleton, &resource, time, &mut expected);
 				clip.sample_pose(time, &targets, &mut pose);
 				clip.sample_nodes(time, &targets, &[3, 0, 2], &mut nodes);
 
@@ -574,7 +581,7 @@ mod tests {
 		};
 		let animation = Animation {
 			name: None,
-			skeleton: Reference::in_memory("duplicate-source.skeleton", source),
+			skeleton: Link::new("duplicate-source.skeleton"),
 			duration: 1.0,
 			frame_rate: None,
 			tracks: vec![NodeTrack {
@@ -589,12 +596,9 @@ mod tests {
 			root_displacement: None,
 			events: Vec::new(),
 		};
-		let packed = PackedAnimationData::from_resource(animation);
+		let packed = PackedAnimationData::from_resource(animation, None);
 		let clip = PackedAnimation::from_words(&packed.data);
-		let super::PackedContents::Clip { skeleton, .. } = &packed.contents else {
-			unreachable!("a packed animation holds a clip");
-		};
-		let targets = TrackTargets::by_name(clip, skeleton, &target);
+		let targets = TrackTargets::by_name(clip, &source, &target);
 		let mut output = [LocalTransform::identity()];
 
 		clip.sample_pose(0.0, &targets, &mut output);

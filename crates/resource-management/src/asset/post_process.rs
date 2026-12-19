@@ -6,6 +6,7 @@
 use crate::{
 	Model, ProcessedAsset, ResourceHighDeserializer, ResourceHighValidator, ResourceId,
 	asset::handler::{BakeContext, LoadErrors},
+	r#async::BoxedFuture,
 };
 
 /// The `PostProcess` trait lets an application add data to every resource of one class, whichever source format
@@ -27,9 +28,15 @@ pub trait PostProcess: Send + Sync + 'static {
 
 	/// Changes `model`, the resource `id` names, before it is stored.
 	///
-	/// Use `context` to log or to read settings. Returning an error fails the bake; log why with
+	/// Use `context` to log, to read settings, or to read a resource the model links with [`BakeContext::model`],
+	/// which makes that resource an input of the bake. Returning an error fails the bake; log why with
 	/// [`BakeContext::error`] first.
-	fn process(&self, context: &BakeContext<'_>, id: ResourceId<'_>, model: &mut Self::Model) -> Result<(), LoadErrors>;
+	fn process<'a, 'c: 'a>(
+		&'a self,
+		context: &'a BakeContext<'c>,
+		id: ResourceId<'a>,
+		model: &'a mut Self::Model,
+	) -> BoxedFuture<'a, Result<(), LoadErrors>>;
 }
 
 /// The `DynPostProcess` trait lets the asset manager keep post-processes of different models in one list.
@@ -40,7 +47,11 @@ pub(crate) trait DynPostProcess: Send + Sync {
 	fn identity(&self) -> u64;
 
 	/// Runs the post-process over the serialized `resource`, which must be of [`Self::class`].
-	fn process(&self, context: &BakeContext<'_>, resource: &mut ProcessedAsset) -> Result<(), LoadErrors>;
+	fn process<'a, 'c: 'a>(
+		&'a self,
+		context: &'a BakeContext<'c>,
+		resource: &'a mut ProcessedAsset,
+	) -> BoxedFuture<'a, Result<(), LoadErrors>>;
 }
 
 impl<P: PostProcess> DynPostProcess for P {
@@ -52,18 +63,24 @@ impl<P: PostProcess> DynPostProcess for P {
 		PostProcess::identity(self)
 	}
 
-	fn process(&self, context: &BakeContext<'_>, resource: &mut ProcessedAsset) -> Result<(), LoadErrors> {
-		let mut model = crate::from_slice::<P::Model>(resource.serialized_metadata()).map_err(|error| {
-			context.error(format_args!(
-				"Post-process could not read resource '{}'. The most likely cause is that the handler stored metadata that doesn't match its class '{}': {error}.",
-				resource.id(),
-				resource.class()
-			));
-			LoadErrors::FailedToProcess
-		})?;
-		PostProcess::process(self, context, ResourceId::new(resource.id()), &mut model)?;
-		resource.replace_model(model);
-		Ok(())
+	fn process<'a, 'c: 'a>(
+		&'a self,
+		context: &'a BakeContext<'c>,
+		resource: &'a mut ProcessedAsset,
+	) -> BoxedFuture<'a, Result<(), LoadErrors>> {
+		Box::pin(async move {
+			let mut model = crate::from_slice::<P::Model>(resource.serialized_metadata()).map_err(|error| {
+				context.error(format_args!(
+					"Post-process could not read resource '{}'. The most likely cause is that the handler stored metadata that doesn't match its class '{}': {error}.",
+					resource.id(),
+					resource.class()
+				));
+				LoadErrors::FailedToProcess
+			})?;
+			PostProcess::process(self, context, ResourceId::new(resource.id()), &mut model).await?;
+			resource.replace_model(model);
+			Ok(())
+		})
 	}
 }
 

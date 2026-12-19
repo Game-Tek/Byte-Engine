@@ -237,7 +237,7 @@ impl Baker<'_> {
 				));
 			}
 			Function::Sample(resource_id) => AudioGraphNode::Sample {
-				resource_id: resource_id.to_string(),
+				resource_id: crate::Link::new(resource_id),
 			},
 			Function::Graph(resource_id) if resource_id == self.id => {
 				return Err(format!(
@@ -245,7 +245,7 @@ impl Baker<'_> {
 				));
 			}
 			Function::Graph(resource_id) => AudioGraphNode::Graph {
-				resource_id: resource_id.to_string(),
+				resource_id: crate::Link::new(resource_id),
 			},
 			Function::Select(_, []) => {
 				return Err(format!(

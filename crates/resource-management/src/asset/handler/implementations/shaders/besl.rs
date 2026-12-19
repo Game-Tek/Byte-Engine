@@ -597,7 +597,6 @@ mod tests {
 			.get_resource(crate::ResourceId::new("passes/resolve.besl"))
 			.expect("baked standalone shader should be stored");
 		let shader: Shader = crate::from_slice(&baked.resource).expect("baked resource should decode as Shader");
-		assert_eq!(shader.id, "passes/resolve.besl");
 		assert_eq!(shader.stage, ShaderTypes::Compute);
 		assert_eq!(shader.interface.workgroup_size, Some((8, 8, 1)));
 	}

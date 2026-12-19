@@ -545,7 +545,6 @@ impl PreparedBeslShader {
 
 		Ok((
 			Shader {
-				id: id.to_string(),
 				stage: self.stage,
 				interface: self.interface,
 				artifact,
@@ -568,12 +567,11 @@ impl ShaderCompiler for LinkingShaderCompiler {
 	fn compile<'a>(
 		&'a self,
 		shader: PreparedBeslShader,
-		id: &'a str,
+		_id: &'a str,
 	) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>> {
 		Box::pin(async move {
 			Ok((
 				Shader {
-					id: id.to_string(),
 					stage: shader.stage(),
 					interface: shader.interface().clone(),
 					artifact: crate::resources::shading::material::ShaderArtifact::Spirv,

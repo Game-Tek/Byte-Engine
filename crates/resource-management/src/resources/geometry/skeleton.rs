@@ -1,6 +1,6 @@
 use math::{AffineMatrix, Orientation, Scale, Vector};
 
-use crate::{Reference, ReferenceModel, Solver, resource, resources::ParentSpace, resource::solver::SolveError};
+use crate::{Reference, Link, Solver, resource, resources::ParentSpace, resource::solver::SolveError};
 
 /// The `LocalTransform` struct preserves the blendable local pose used by skeleton nodes and animation tracks.
 #[derive(

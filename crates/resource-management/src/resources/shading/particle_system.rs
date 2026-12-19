@@ -1,5 +1,7 @@
 //! Baked GPU particle systems.
 
+use crate::{Link, resources::{image::flipbook::FlipbookModel, shading::pipeline::Pipeline}};
+
 /// The `ParticleSystem` struct lets the renderer run a particle system authored as a `.particles` asset.
 ///
 /// Baking the asset also stores the system's generated shaders and the two pipelines named here, so the renderer
@@ -22,17 +24,17 @@ pub struct ParticleSystem {
 	/// Whether the simulation bounces particles off the first view's depth, so the renderer binds that depth for it.
 	pub collides: bool,
 	/// The ID of the compute pipeline that spawns, moves, and packs this system's particles.
-	pub simulate_pipeline: String,
+	pub simulate_pipeline: Link<Pipeline>,
 	/// The ID of the raster pipeline that draws this system's particles.
-	pub draw_pipeline: String,
+	pub draw_pipeline: Link<Pipeline>,
 	/// The ID of the raster pipeline that draws this system's particles and also writes their motion into a sink's
 	/// `Velocity`, between its color and depth attachments. Only lit systems have one: emissive particles leave the
 	/// motion of what is behind them.
-	pub motion_draw_pipeline: Option<String>,
+	pub motion_draw_pipeline: Option<Link<Pipeline>>,
 	/// The ID of the [`crate::resources::image::flipbook::Flipbook`] whose frames the draw pipeline samples, or `None`
 	/// when the particles draw the shape's own coverage. Load its image as a texture array and bind it as `flipbook`.
 	#[serde(default)]
-	pub flipbook: Option<String>,
+	pub flipbook: Option<Link<FlipbookModel>>,
 }
 
 super::super::impl_direct_resource!(ParticleSystem, "ParticleSystem", references = particle_system_references);
@@ -43,8 +45,8 @@ fn particle_system_references(system: &ParticleSystem) -> Vec<&str> {
 	[
 		Some(system.simulate_pipeline.as_str()),
 		Some(system.draw_pipeline.as_str()),
-		system.motion_draw_pipeline.as_deref(),
-		system.flipbook.as_deref(),
+		system.motion_draw_pipeline.as_ref().map(Link::as_str),
+		system.flipbook.as_ref().map(Link::as_str),
 	]
 	.into_iter()
 	.flatten()

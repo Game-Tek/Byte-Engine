@@ -294,9 +294,7 @@ fn material_layout(
 		));
 	}
 	let shader = material
-		.shaders()
-		.iter()
-		.find(|shader| shader.resource().stage == resource_management::types::ShaderTypes::Fragment)
+		.shader(resource_management::types::ShaderTypes::Fragment)
 		.ok_or_else(|| {
 			format!(
 				"UI material '{id}' has no fragment shader. The most likely cause is a material baked before the UI domain existed. Bake it again with `beld bake --force`. See {docs}."
@@ -317,7 +315,7 @@ fn material_layout(
 		})
 		.collect();
 	Ok(UiMaterialLayout {
-		shader: shader.id().to_string(),
+		shader: shader.to_string(),
 		entries,
 	})
 }

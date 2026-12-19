@@ -10,7 +10,7 @@ use super::super::{
 };
 use crate::resources::{
 	image::{Image, flipbook::FlipbookModel},
-	shading::particle_system::ParticleSystem,
+	shading::{material::Shader, particle_system::ParticleSystem},
 	shading::pipeline::{
 		Attachment, BlendMode, CullMode, FaceWinding, FillMode, Format, Pipeline, PipelineKind, PushConstantRange,
 	},
@@ -51,6 +51,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 		let lit = matches!(system.render.shading, schema::Shading::Lit { .. });
 
 		// The draw stages bake the flipbook's frame count and rate in, so the flipbook bakes first.
+		let mut flipbook_link = None;
 		let flipbook = match &system.render.flipbook {
 			Some(playback) => {
 				let reference = context.bake_dependency::<FlipbookModel>(&playback.asset).await.inspect_err(|_| {
@@ -59,8 +60,9 @@ impl AssetHandler for ParticleSystemAssetHandler {
 						playback.asset
 					));
 				})?;
-				let model: FlipbookModel = crate::from_slice(&reference.resource).map_err(|_| LoadErrors::FailedToProcess)?;
-				let image: Image = crate::from_slice(&model.image.resource).map_err(|_| LoadErrors::FailedToProcess)?;
+				let model = context.model(&reference).await?;
+				let image = context.model(&model.image).await?;
+				flipbook_link = Some(reference);
 				let [width, height, _] = image.extent;
 				Some(generator::FlipbookFrames {
 					frames: image.array_layers,
@@ -78,6 +80,8 @@ impl AssetHandler for ParticleSystemAssetHandler {
 		let files = utils::r#async::join_all(stages.iter().map(|stage| read_stage_file(&context, &stage.file))).await;
 
 		let shader = |stage: &str| format!("{container}#shaders/{stage}");
+		// This bake stores the stage shaders itself, so nothing else has to start their bakes.
+		let shader_link = |stage: &str| Link::<Shader>::new(shader(stage));
 		// The stages are independent, so their platform compiles overlap. Storing them in stage order keeps the stored
 		// resources and the reported error the same as compiling one stage at a time.
 		let compiled = utils::r#async::join_all(stages.into_iter().zip(&files).map(|(stage, file)| async move {
@@ -135,7 +139,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 		};
 		// Every draw shares one push constant and one rasterizer state; only the shaders and attachments differ.
 		let raster = |vertex: &str, fragment: &str, attachments: Vec<Attachment>| PipelineKind::Raster {
-			shaders: vec![shader(vertex), shader(fragment)],
+			shaders: vec![shader_link(vertex), shader_link(fragment)],
 			push_constants: vec![PushConstantRange {
 				offset: 0,
 				size: generator::DRAW_PUSH_CONSTANT_SIZE,
@@ -149,23 +153,24 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			depth_compare: Default::default(),
 		};
 
-		let simulate_pipeline = format!("{container}#simulate");
-		let draw_pipeline = format!("{container}#draw");
-		let motion_draw_pipeline = lit.then(|| format!("{container}#draw-motion"));
-		let mut pipelines = vec![
-			(
-				simulate_pipeline.clone(),
-				PipelineKind::Compute {
-					shader: shader("simulate"),
-					push_constants: Vec::new(),
-				},
-			),
-			(
-				draw_pipeline.clone(),
-				raster("vertex", "fragment", vec![color, depth]),
-			),
-		];
-		if let Some(id) = &motion_draw_pipeline {
+		// Stores one of the system's pipelines and returns how the system names it.
+		let store_pipeline = |fragment: &'static str, kind: PipelineKind| async move {
+			let id = format!("{container}#{fragment}");
+			context
+				.store(ProcessedAsset::new(ResourceId::new(&id), Pipeline { name: id.clone(), kind }), &[])
+				.await
+				.map(Link::<Pipeline>::from)
+		};
+		let simulate_pipeline = store_pipeline(
+			"simulate",
+			PipelineKind::Compute {
+				shader: shader_link("simulate"),
+				push_constants: Vec::new(),
+			},
+		)
+		.await?;
+		let draw_pipeline = store_pipeline("draw", raster("vertex", "fragment", vec![color, depth])).await?;
+		let motion_draw_pipeline = if lit {
 			// The motion attachment sits between color and depth, where the fragment's second output lands.
 			let motion = Attachment {
 				format: Format::Rg16Float,
@@ -173,19 +178,11 @@ impl AssetHandler for ParticleSystemAssetHandler {
 				blend: BlendMode::None,
 				writes: true,
 			};
-			pipelines.push((
-				id.clone(),
-				raster("vertex-motion", "fragment-motion", vec![color, motion, depth]),
-			));
-		}
-		for (id, kind) in pipelines {
-			context
-				.store(
-					ProcessedAsset::new(ResourceId::new(&id), Pipeline { name: id.clone(), kind }),
-					&[],
-				)
-				.await?;
-		}
+			let kind = raster("vertex-motion", "fragment-motion", vec![color, motion, depth]);
+			Some(store_pipeline("draw-motion", kind).await?)
+		} else {
+			None
+		};
 
 		let system = ParticleSystem {
 			capacity: system.capacity,
@@ -197,7 +194,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			simulate_pipeline,
 			draw_pipeline,
 			motion_draw_pipeline,
-			flipbook: system.render.flipbook.as_ref().map(|playback| playback.asset.clone()),
+			flipbook: flipbook_link,
 		};
 		context
 			.store(ProcessedAsset::new(ResourceId::new(container), system), &[])
@@ -221,4 +218,4 @@ async fn read_stage_file(context: &BakeContext<'_>, file: &str) -> Result<(Strin
 #[cfg(test)]
 mod tests;
 
-use crate::ProcessedAsset;
+use crate::{Link, ProcessedAsset};

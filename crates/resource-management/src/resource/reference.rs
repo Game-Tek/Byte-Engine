@@ -3,9 +3,8 @@ use std::hash::Hasher;
 use serde::{Serialize, ser::SerializeStruct};
 
 use crate::{
-	DataStorage, LoadResults, Model, Resource, ResourceId, StreamDescription,
+	LoadResults, Model, Resource, ResourceId, StreamDescription,
 	resource::{ReadTargets, ReadTargetsMut, resource_handler::MultiResourceReader},
-	to_vec,
 };
 
 #[derive(Debug)]
@@ -172,100 +171,139 @@ impl<T: Resource> std::hash::Hash for Reference<T> {
 	}
 }
 
-#[derive(Debug, serde::Deserialize, Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-/// The `ReferenceModel` struct stores the serializable form of a [`Reference`].
+/// The `Link` struct lets a resource name another resource by its ID alone, typed by the class it names.
 ///
-/// Await [`Solver::solve`](crate::Solver::solve) before you load binary data or
-/// access dependent resources.
-pub struct ReferenceModel<T: Model> {
+/// `Link<VariantModel>` names a material variant; a plain `Link` names a resource of any class, for a list that mixes
+/// classes, such as the resources a level places. A model stores a link as the ID string and nothing else of the named
+/// resource, so resources that share one never copy it.
+///
+/// A handler gets one from [`BakeContext::bake_dependency`](crate::BakeContext::bake_dependency), which waits for the
+/// named resource and makes it an input of the bake, or from [`BakeContext::link`](crate::BakeContext::link), which
+/// starts the named resource's bake and returns at once. See [links](/docs/reference/resource-management#links).
+///
+/// Next, await [`Solver::solve`](crate::Solver::solve) to load the named resource, or request it through
+/// [`ResourceManager::request`](crate::ResourceManager::request) with [`Self::id`] when your system needs it.
+pub struct Link<M = ()> {
 	id: String,
-	hash: u64,
-	size: usize,
-	pub(crate) resource: DataStorage, // TODO: remove this visibility and use proper methods
-	#[serde(skip)]
-	#[rkyv(with = rkyv::with::Skip)]
-	phantom: std::marker::PhantomData<T>,
-	streams: Option<Vec<StreamDescription>>,
+	/// The class the link names. A function pointer, so the link is `Send` and `Sync` whatever the model is.
+	class: std::marker::PhantomData<fn() -> M>,
 }
 
-impl<T: Model> Clone for ReferenceModel<T> {
-	fn clone(&self) -> Self {
+impl<M> Link<M> {
+	/// Names `id` without starting its bake, for a resource built in memory or a model laid out apart from its bake,
+	/// such as a level's links, whose handler then starts each one with
+	/// [`BakeContext::link`](crate::BakeContext::link). A handler takes every other link from its
+	/// [`BakeContext`](crate::BakeContext), so a stored link names a resource whose bake was started.
+	pub fn new(id: impl Into<String>) -> Self {
 		Self {
-			id: self.id.clone(),
-			hash: self.hash,
-			size: self.size,
-			resource: self.resource.clone(),
-			phantom: std::marker::PhantomData,
-			streams: self.streams.clone(),
+			id: id.into(),
+			class: std::marker::PhantomData,
 		}
-	}
-}
-
-impl<T: Model> ReferenceModel<T> {
-	pub fn new(id: &str, hash: u64, size: usize, resource: &T, streams: Option<Vec<StreamDescription>>) -> Self {
-		Self::new_serialized(id, hash, size, to_vec(resource).unwrap(), streams)
-	}
-
-	pub fn new_serialized(
-		id: &str,
-		hash: u64,
-		size: usize,
-		resource: DataStorage,
-		streams: Option<Vec<StreamDescription>>,
-	) -> Self {
-		ReferenceModel {
-			id: id.to_string(),
-			hash,
-			size,
-			resource,
-			phantom: std::marker::PhantomData,
-			streams,
-		}
-	}
-
-	pub fn id(&self) -> ResourceId<'_> {
-		ResourceId::new(&self.id)
-	}
-
-	/// Returns the stored class of the referenced resource, which is always its model's class.
-	pub fn class(&self) -> &'static str {
-		T::get_class()
-	}
-}
-
-/// The `Link` struct lets a resource name another resource by its ID alone, so the named resource is stored once
-/// however many resources name it.
-///
-/// A handler gets one from [`BakeContext::link`](crate::BakeContext::link), which starts the named resource's bake
-/// and returns at once, and stores it in its model where it only needs the ID, such as the image a material variant
-/// samples. That link isn't an input of the bake that stores it.
-///
-/// A model also holds one for a dependency its bake read but its consumers request themselves, such as the material
-/// variants of a mesh. That dependency is an input, which
-/// [`BakeContext::bake_dependency`](crate::BakeContext::bake_dependency) records. Solving a model leaves its links as
-/// IDs either way. See [links](/docs/reference/resource-management#links).
-///
-/// Next, request the linked resource through [`ResourceManager::request`](crate::ResourceManager::request) with
-/// [`Self::id`] when your system needs it.
-#[derive(
-	Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-#[serde(transparent)]
-pub struct Link {
-	id: String,
-}
-
-impl Link {
-	/// Names `id` without starting its bake. Use it for a model laid out apart from its bake, such as a level's links,
-	/// whose handler then starts each one with [`BakeContext::link`](crate::BakeContext::link), and for a dependency
-	/// the bake already read, such as a mesh's material variants. Every other link comes from `BakeContext::link`, so
-	/// every stored link had its bake started.
-	pub(crate) fn new(id: impl Into<String>) -> Self {
-		Self { id: id.into() }
 	}
 
 	/// Returns the ID of the linked resource.
 	pub fn id(&self) -> ResourceId<'_> {
 		ResourceId::new(&self.id)
+	}
+
+	/// Returns the ID of the linked resource as text, for a key, a comparison, or a message.
+	pub fn as_str(&self) -> &str {
+		&self.id
+	}
+
+	/// Names the same resource as a link of class `N`, for code that learned the class another way, such as from
+	/// [`BakeContext::stored_class`](crate::BakeContext::stored_class).
+	pub fn cast<N>(self) -> Link<N> {
+		Link::new(self.id)
+	}
+}
+
+/// A link reads as the ID it names, so it passes wherever a resource ID string is expected, such as
+/// [`ResourceManager::request`](crate::ResourceManager::request).
+impl<M> std::ops::Deref for Link<M> {
+	type Target = str;
+
+	fn deref(&self) -> &str {
+		&self.id
+	}
+}
+
+impl<M: Model> Link<M> {
+	/// Returns the stored class of the linked resource, which is its model's class.
+	pub fn class(&self) -> &'static str {
+		M::get_class()
+	}
+}
+
+// The implementations below are written out instead of derived so none of them asks anything of `M`: a model can link
+// its own class, as a fused pipeline links its step pipelines, and a derive's bound on `M` would never resolve.
+
+impl<M> std::fmt::Debug for Link<M> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_tuple("Link").field(&self.id).finish()
+	}
+}
+
+impl<M> std::fmt::Display for Link<M> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.id)
+	}
+}
+
+impl<M> Clone for Link<M> {
+	fn clone(&self) -> Self {
+		Self::new(self.id.clone())
+	}
+}
+
+impl<M> PartialEq for Link<M> {
+	fn eq(&self, other: &Self) -> bool {
+		self.id == other.id
+	}
+}
+
+impl<M> Eq for Link<M> {}
+
+impl<M> std::hash::Hash for Link<M> {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.id.hash(state);
+	}
+}
+
+impl<M> Serialize for Link<M> {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str(&self.id)
+	}
+}
+
+impl<'de, M> serde::Deserialize<'de> for Link<M> {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		String::deserialize(deserializer).map(Self::new)
+	}
+}
+
+// A link is archived as its ID string, so the archive holds nothing else of it.
+
+impl<M> rkyv::Archive for Link<M> {
+	type Archived = rkyv::string::ArchivedString;
+	type Resolver = rkyv::string::StringResolver;
+
+	fn resolve(&self, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+		self.id.resolve(resolver, out);
+	}
+}
+
+impl<M, S: rkyv::rancor::Fallible + ?Sized> rkyv::Serialize<S> for Link<M>
+where
+	String: rkyv::Serialize<S>,
+{
+	fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+		rkyv::Serialize::serialize(&self.id, serializer)
+	}
+}
+
+impl<M, D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<Link<M>, D> for rkyv::string::ArchivedString {
+	fn deserialize(&self, _: &mut D) -> Result<Link<M>, D::Error> {
+		Ok(Link::new(self.as_str()))
 	}
 }

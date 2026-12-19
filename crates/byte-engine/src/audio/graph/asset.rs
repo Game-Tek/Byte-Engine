@@ -123,7 +123,7 @@ fn expand_into<'a>(
 				AudioNode::Loop { input }
 			}
 			AudioGraphNode::Sample { resource_id } => AudioNode::Sample {
-				resource_id: resource_id.clone(),
+				resource_id: resource_id.to_string(),
 			},
 			AudioGraphNode::RoundRobin { inputs } => AudioNode::RoundRobin(Box::new(RoundRobinNode {
 				inputs: selector_inputs(inputs)?,

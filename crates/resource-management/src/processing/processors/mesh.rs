@@ -47,7 +47,7 @@ pub(crate) mod tests {
 		VertexSkin,
 	};
 	use crate::{
-		ReferenceModel,
+		Link,
 		resources::{
 			ModelSpace,
 			shading::material::VariantModel,
@@ -78,7 +78,7 @@ pub(crate) mod tests {
 				.push_primitive(&TestPrimitive::triangle().with_material_slot(slot))
 				.unwrap();
 		}
-		let processed = session.finish(&materials);
+		let processed = session.finish(&materials, &[]);
 
 		let material_ids = processed
 			.mesh
@@ -314,7 +314,7 @@ pub(crate) mod tests {
 
 	#[test]
 	fn alpha_masked_materials_preserve_area_unless_the_settings_say_otherwise() {
-		let level_positions = |preserve_area: Option<bool>, material: ReferenceModel<VariantModel>| {
+		let level_positions = |preserve_area: Option<bool>, masked: bool| {
 			let settings = MeshSettings {
 				lods: MeshLodSettings {
 					preserve_area,
@@ -329,8 +329,7 @@ pub(crate) mod tests {
 				settings,
 			);
 			session.push_primitive(&TestPrimitive::discs(10, 32)).unwrap();
-			let materials = [material];
-			let processed = session.finish(&materials);
+			let processed = session.finish(&[test_material()], &[masked]);
 			processed
 				.mesh
 				.streams
@@ -338,10 +337,10 @@ pub(crate) mod tests {
 				.any(|stream| stream.stream_type == Streams::LevelPositions)
 		};
 
-		assert!(level_positions(None, masked_material()));
-		assert!(!level_positions(None, test_material()));
-		assert!(level_positions(Some(true), test_material()));
-		assert!(!level_positions(Some(false), masked_material()));
+		assert!(level_positions(None, true));
+		assert!(!level_positions(None, false));
+		assert!(level_positions(Some(true), false));
+		assert!(!level_positions(Some(false), true));
 	}
 
 	/// Returns a mesh of one rippled grid with normals and several detail levels, as a reader loads it, its payload, and how
@@ -929,7 +928,7 @@ pub(crate) mod tests {
 		let skinned = process_with(
 			skinned_layout(),
 			&[grid.with_skin(0, skin)],
-			Some(test_skeleton(1)),
+			Some(test_skeleton()),
 			vec![test_skin(SkinJoint::Node(0))],
 			settings,
 		)
@@ -951,7 +950,7 @@ pub(crate) mod tests {
 	fn process(
 		layout: Vec<VertexComponent>,
 		primitives: &[TestPrimitive],
-		skeleton: Option<ReferenceModel<SkeletonModel>>,
+		skeleton: Option<Link<SkeletonModel>>,
 		skins: Vec<SkinBinding>,
 	) -> Result<ProcessedMesh, MeshProcessingError> {
 		process_with(layout, primitives, skeleton, skins, MeshSettings::default())
@@ -960,7 +959,7 @@ pub(crate) mod tests {
 	fn process_with(
 		layout: Vec<VertexComponent>,
 		primitives: &[TestPrimitive],
-		skeleton: Option<ReferenceModel<SkeletonModel>>,
+		skeleton: Option<Link<SkeletonModel>>,
 		skins: Vec<SkinBinding>,
 		settings: MeshSettings,
 	) -> Result<ProcessedMesh, MeshProcessingError> {
@@ -971,7 +970,7 @@ pub(crate) mod tests {
 				MeshPrimitiveProcessingError::Processing(error) => error,
 			})?;
 		}
-		Ok(processor.finish(&[test_material()]))
+		Ok(processor.finish(&[test_material()], &[]))
 	}
 
 	/// Processes one primitive with the skinned layout, a one-node skeleton, and one skin bound to that node.
@@ -979,7 +978,7 @@ pub(crate) mod tests {
 		process(
 			skinned_layout(),
 			&[primitive],
-			Some(test_skeleton(1)),
+			Some(test_skeleton()),
 			vec![test_skin(SkinJoint::Node(0))],
 		)
 	}
@@ -999,23 +998,8 @@ pub(crate) mod tests {
 		}
 	}
 
-	fn test_skeleton(node_count: usize) -> ReferenceModel<SkeletonModel> {
-		ReferenceModel::new(
-			"skeletons/test.skeleton",
-			0,
-			0,
-			&SkeletonModel {
-				nodes: (0..node_count)
-					.map(|index| SkeletonNode {
-						name: None,
-						parent: index.checked_sub(1).map(|parent| parent as u32),
-						rest_local: LocalTransform::identity(),
-					})
-					.collect(),
-				root_bone: None,
-			},
-			None,
-		)
+	fn test_skeleton() -> Link<SkeletonModel> {
+		Link::new("skeletons/test.skeleton")
 	}
 
 	fn test_skin(joint: SkinJoint) -> SkinBinding {
@@ -1027,43 +1011,12 @@ pub(crate) mod tests {
 		}
 	}
 
-	fn test_material() -> ReferenceModel<VariantModel> {
+	fn test_material() -> Link<VariantModel> {
 		variant("materials/test.variant")
 	}
 
-	/// Returns a material that cuts out the surface where its opacity falls below half, as foliage does.
-	fn masked_material() -> ReferenceModel<VariantModel> {
-		ReferenceModel::new_serialized(
-			"materials/leaf.variant",
-			0,
-			0,
-			crate::to_vec(&VariantModel {
-				material: ReferenceModel::new_serialized("materials/leaf.material", 0, 0, Vec::new(), None),
-				variables: Vec::new(),
-				alpha_mode: AlphaMode::Mask(0.5),
-				double_sided: true,
-				displacement_bound: 0.0,
-			})
-			.expect("variant should serialize"),
-			None,
-		)
-	}
-
-	fn variant(id: &str) -> ReferenceModel<VariantModel> {
-		ReferenceModel::new_serialized(
-			id,
-			0,
-			0,
-			crate::to_vec(&VariantModel {
-				material: ReferenceModel::new_serialized("materials/test.material", 0, 0, Vec::new(), None),
-				variables: Vec::new(),
-				alpha_mode: AlphaMode::Opaque,
-				double_sided: false,
-				displacement_bound: 0.0,
-			})
-			.expect("variant should serialize"),
-			None,
-		)
+	fn variant(id: &str) -> Link<VariantModel> {
+		Link::new(id)
 	}
 
 	struct TestPrimitive {

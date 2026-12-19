@@ -317,23 +317,19 @@ impl BEMAAssetHandler {
 		// Each variant with its material, owned here so the gathered sets below can borrow the shader IDs.
 		let mut materials = Vec::with_capacity(variants.len());
 		for (id, variant) in ids.iter().zip(&variants) {
-			let read_error = |error: crate::ResourceArchiveError| {
+			let read_error = |_| {
 				fail(format!(
-					"Failed to read variant '{id}': {error}. The most likely cause is a resource baked by another engine version. Bake again with `beld bake --force`."
+					"Failed to read variant '{id}' or its material. The most likely cause is a resource baked by another engine version. Bake again with `beld bake --force`."
 				))
 			};
-			let variant: VariantModel = crate::from_slice(&variant.resource).map_err(read_error)?;
-			let material: MaterialModel = crate::from_slice(&variant.material.resource).map_err(read_error)?;
+			// Reading the variant's material makes it an input too, so a change to its program bakes the variants again.
+			let variant = context.model(variant).await.map_err(read_error)?;
+			let material = context.model(&variant.material).await.map_err(read_error)?;
 			let shaders = material
 				.shaders
 				.iter()
-				.map(|shader| {
-					Ok((
-						crate::from_slice::<Shader>(&shader.resource).map_err(read_error)?.stage,
-						shader.id().to_string(),
-					))
-				})
-				.collect::<Result<Vec<_>, LoadErrors>>()?;
+				.map(|shader| (shader.stage, shader.shader.id().to_string()))
+				.collect::<Vec<_>>();
 			materials.push((variant, material, shaders));
 		}
 		let specialization_sets = materials
@@ -395,7 +391,7 @@ impl BEMAAssetHandler {
 			store_model_owned(context, &shader_variants_id(shader), ShaderVariants { variants }, payload).await?;
 		}
 
-		let shaders = gathered.keys().map(|shader| shader.to_string()).collect();
+		let shaders = gathered.keys().map(|shader| Link::new(shader.to_string())).collect();
 		context
 			.store(ProcessedAsset::new(url, SpecializedShaders { shaders }), &[])
 			.await
@@ -416,7 +412,7 @@ impl BEMAAssetHandler {
 		generator: &dyn ProgramGenerator,
 		path: ResourceId<'_>,
 		parameters: &[MaterialParameter],
-	) -> Result<(Vec<ReferenceModel<Shader>>, MaterialProgram), LoadErrors> {
+	) -> Result<(Vec<MaterialShader>, MaterialProgram), LoadErrors> {
 		let source = context.resolve(path).await?;
 		let format = path.get_asset_type();
 
@@ -465,7 +461,7 @@ impl BEMAAssetHandler {
 				prepared.link_fragment(producer.resource()).map_err(compile_error)?;
 			}
 			let (shader, bytes) = context.compile_prepared(&shader_id, prepared).await.map_err(compile_error)?;
-			store_model_owned(context, &shader_id, shader, bytes).await.map(Some)
+			store_shader(context, &shader_id, shader, bytes).await.map(Some)
 		};
 		let hit_shader = async {
 			let Some(program) = hit_program else {
@@ -475,7 +471,7 @@ impl BEMAAssetHandler {
 				.compile_shader(program, closest_hit_material_stage(&hit_shader_id))
 				.await
 				.map_err(hit_compile_error)?;
-			store_model_owned(context, &hit_shader_id, shader, bytes).await.map(Some)
+			store_shader(context, &hit_shader_id, shader, bytes).await.map(Some)
 		};
 		let (shader, hit_shader) = std::future::join!(shader, hit_shader).await;
 
@@ -722,7 +718,7 @@ pub(crate) async fn resolve_container_materials(
 	container_id: ResourceId<'_>,
 	image_ids: &[String],
 	materials: Vec<MaterialSource>,
-) -> Result<Vec<ReferenceModel<VariantModel>>, LoadErrors> {
+) -> Result<Vec<Link<VariantModel>>, LoadErrors> {
 	/// Which of the three lists below holds each material, in material order.
 	#[derive(Clone, Copy)]
 	enum Origin {
@@ -787,7 +783,7 @@ async fn store_generated_materials(
 	container_id: ResourceId<'_>,
 	image_ids: &[String],
 	materials: Vec<GeneratedMaterial>,
-) -> Result<Vec<ReferenceModel<VariantModel>>, LoadErrors> {
+) -> Result<Vec<Link<VariantModel>>, LoadErrors> {
 	if materials.is_empty() {
 		return Ok(Vec::new());
 	}
@@ -796,7 +792,7 @@ async fn store_generated_materials(
 	let generator = context.program_generator(WORLD_DOMAIN)?;
 
 	// Each sampled image is linked once, in first-use order, however many materials sample it.
-	let mut linked_images: Vec<(u32, Link)> = Vec::new();
+	let mut linked_images: Vec<(u32, Link<crate::resources::image::Image>)> = Vec::new();
 
 	for &image_index in materials.iter().flat_map(|generated| &generated.material.images) {
 		if !linked_images.iter().any(|(linked, _)| *linked == image_index) {
@@ -844,10 +840,10 @@ async fn store_generated_materials(
 async fn store_generated_variant(
 	context: BakeContext<'_>,
 	GeneratedMaterial { base_id, material }: GeneratedMaterial,
-	shaders: Vec<ReferenceModel<Shader>>,
+	shaders: Vec<MaterialShader>,
 	program: MaterialProgram,
 	variables: Vec<VariantVariableModel>,
-) -> Result<ReferenceModel<VariantModel>, LoadErrors> {
+) -> Result<Link<VariantModel>, LoadErrors> {
 	let (alpha_mode, double_sided) = (material.alpha_mode, material.double_sided);
 
 	let model = MaterialModel {
@@ -868,6 +864,7 @@ async fn store_generated_variant(
 
 	let variant = VariantModel {
 		material: model.into(),
+		domain: WORLD_DOMAIN.to_string(),
 		variables,
 		alpha_mode,
 		double_sided,
@@ -906,7 +903,7 @@ async fn store_generated_shaders(
 	generator: &dyn ProgramGenerator,
 	container_id: ResourceId<'_>,
 	materials: &[&ImportedMaterial],
-) -> Result<Vec<(Vec<ReferenceModel<Shader>>, MaterialProgram)>, LoadErrors> {
+) -> Result<Vec<(Vec<MaterialShader>, MaterialProgram)>, LoadErrors> {
 	// Every generated shader of a container shares one compiler name, so the name never depends on the key it feeds.
 	let compiler_name = format!("{}#shaders", container_id.as_ref());
 
@@ -1006,7 +1003,7 @@ pub(crate) async fn assemble_shader(
 	assembled: &str,
 	generators: &[(&str, &dyn ProgramGenerator)],
 	ids: &[String],
-	variants: &[ReferenceModel<VariantModel>],
+	variants: &[Link<VariantModel>],
 	shader_prefix: &str,
 ) -> Result<AssembledShader, LoadErrors> {
 	let fail = |error: String| {
@@ -1016,13 +1013,14 @@ pub(crate) async fn assemble_shader(
 	// Each variant's program, parameters, and static values, owned here so the materials below can borrow them.
 	let mut programs = Vec::with_capacity(variants.len());
 	for (id, variant) in ids.iter().zip(variants) {
-		let read_error = |error: crate::ResourceArchiveError| {
+		let read_error = |_| {
 			fail(format!(
-				"Failed to read variant '{id}': {error}. The most likely cause is a resource baked by another engine version. Bake again with `beld bake --force`."
+				"Failed to read variant '{id}' or its material. The most likely cause is a resource baked by another engine version. Bake again with `beld bake --force`."
 			))
 		};
-		let variant: VariantModel = crate::from_slice(&variant.resource).map_err(read_error)?;
-		let material: MaterialModel = crate::from_slice(&variant.material.resource).map_err(read_error)?;
+		// Reading the variant's material makes it an input too, so a change to its program assembles the shader again.
+		let variant = context.model(variant).await.map_err(read_error)?;
+		let material = context.model(&variant.material).await.map_err(read_error)?;
 		// A variant of a domain no claiming generator draws is no arm of the shader.
 		let Some(generator) = generators.iter().position(|(domain, _)| *domain == material.domain) else {
 			continue;
@@ -1085,9 +1083,9 @@ pub(crate) async fn assemble_shader(
 	let prepared = context.prepare_shader(program, &settings).map_err(fail)?;
 	let compiler_identity = context.shader_compiler_identity().await.map_err(fail)?;
 	let shader_id = format!("{shader_prefix}{:016x}", prepared.cache_key(&compiler_identity));
-	store_generated_shader(context, &shader_id, prepared).await?;
+	let shader = store_generated_shader(context, &shader_id, prepared).await?.shader;
 
-	Ok(AssembledShader { shader: shader_id, keys })
+	Ok(AssembledShader { shader, keys })
 }
 
 /// Compiles and stores one generated shader under `shader_id`, unless a stored one can be reused.
@@ -1095,11 +1093,17 @@ async fn store_generated_shader(
 	context: BakeContext<'_>,
 	shader_id: &str,
 	prepared: PreparedBeslShader,
-) -> Result<ReferenceModel<Shader>, LoadErrors> {
+) -> Result<MaterialShader, LoadErrors> {
 	// A stored shader under this key came from the same platform source and compiler, so compiling again cannot
 	// change it. This is what keeps iterating on a mesh from waiting on the platform compiler.
 	if let Some(stored) = context.reusable_resource(ResourceId::new(shader_id)).await {
-		return Ok(stored.into());
+		let stage = crate::from_slice::<Shader>(stored.resource())
+			.map_err(|_| LoadErrors::FailedToProcess)?
+			.stage;
+		return Ok(MaterialShader {
+			stage,
+			shader: stored.into(),
+		});
 	}
 
 	let (shader, shader_bytes) = context.compile_prepared(shader_id, prepared).await.map_err(|error| {
@@ -1107,7 +1111,19 @@ async fn store_generated_shader(
 		LoadErrors::FailedToProcess
 	})?;
 
-	store_model_owned::<Shader, _>(context, shader_id, shader, shader_bytes).await
+	store_shader(context, shader_id, shader, shader_bytes).await
+}
+
+/// Stores a material's compiled `shader` as `shader_id` and returns how the material names it: its stage and its ID.
+async fn store_shader<T: compio::buf::IoBuf>(
+	context: BakeContext<'_>,
+	shader_id: &str,
+	shader: Shader,
+	bytes: T,
+) -> Result<MaterialShader, LoadErrors> {
+	let stage = shader.stage;
+	let shader = store_model_owned(context, shader_id, shader, bytes).await?;
+	Ok(MaterialShader { stage, shader })
 }
 
 /// Fails a material of `alpha_mode` whose graph `reads_backdrop`, the scene behind its surface, unless it blends: only
@@ -1138,13 +1154,13 @@ enum VariantSource {
 /// Problems are reported through `invalid`.
 async fn variant_model<'v>(
 	context: BakeContext<'_>,
-	material: ReferenceModel<MaterialModel>,
+	material: Link<MaterialModel>,
 	value_of: &dyn Fn(&str) -> Option<&'v Value>,
 	asset: &Value,
 	source: VariantSource,
 	invalid: &dyn Fn(&str) -> LoadErrors,
 ) -> Result<VariantModel, LoadErrors> {
-	let material_repr: MaterialModel = crate::from_slice(&material.resource).map_err(|_| LoadErrors::FailedToProcess)?;
+	let material_repr = context.model(&material).await?;
 	let value_requests = material_repr.parameters.iter().map(|parameter| async move {
 		let value = value_of(&parameter.name);
 		if value.is_none() && (parameter.dynamic || source == VariantSource::Inline) {
@@ -1189,6 +1205,7 @@ async fn variant_model<'v>(
 
 	Ok(VariantModel {
 		material,
+		domain: material_repr.domain,
 		variables,
 		alpha_mode,
 		double_sided,
@@ -1206,7 +1223,7 @@ async fn bake_inline_variant(
 	container_id: ResourceId<'_>,
 	id: &str,
 	binding: &InlineBinding,
-) -> Result<ReferenceModel<VariantModel>, LoadErrors> {
+) -> Result<Link<VariantModel>, LoadErrors> {
 	let mut resolved = Vec::with_capacity(binding.variables.len());
 
 	for (name, value) in &binding.variables {
@@ -1361,11 +1378,11 @@ use crate::shader::program::{
 	uses,
 };
 use crate::{
-	Link, ProcessedAsset, ReferenceModel, asset,
+	Link, ProcessedAsset, asset,
 	r#async::spawn_cpu_task,
 	online_docs_url, resource,
 	resources::shading::material::{
-		AssembledShader, MaterialModel, MaterialProgram, ParameterModel, ProgramParameter, RenderModel, Shader, ShaderVariant,
+		AssembledShader, MaterialModel, MaterialProgram, MaterialShader, ParameterModel, ProgramParameter, RenderModel, Shader, ShaderVariant,
 		ShaderVariants, SpecializationConstant, SpecializedShaders, ValueModel, VariantModel, VariantVariableModel,
 	},
 	shader::{

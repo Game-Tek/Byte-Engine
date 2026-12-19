@@ -28,7 +28,7 @@ pub(crate) async fn resolve_gltf_materials(
 	mesh_url: ResourceId<'_>,
 	gltf: &gltf::Gltf,
 	materials: &[gltf::Material<'_>],
-) -> Result<Vec<ReferenceModel<VariantModel>>, LoadErrors> {
+) -> Result<Vec<Link<VariantModel>>, LoadErrors> {
 	let image_semantics = gltf_image_semantics(gltf);
 	let sources = materials
 		.iter()

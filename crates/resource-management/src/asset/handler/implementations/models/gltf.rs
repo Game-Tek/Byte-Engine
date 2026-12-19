@@ -28,7 +28,7 @@ mod tests {
 		import_gltf_node_graph, import_gltf_skin_binding, load_gltf_buffers, validate_gltf_skin_attribute_sets,
 	};
 	use crate::{
-		ReferenceModel,
+		Link,
 		asset::{ResourceId, manager::AssetManager, storage_backend::tests::TestStorageBackend as AssetTestStorageBackend},
 		r#async,
 		formats::bemx::{self, import::ImportedMaterial},
@@ -36,7 +36,7 @@ mod tests {
 		resource::storage_backend::MemoryStorageBackend,
 		resources::{
 			geometry::{
-				animation::{AnimationModel, RotationCurve, TranslationCurve},
+				animation::{Animation, RotationCurve, TranslationCurve},
 				mesh::MeshModel,
 				skeleton::{SkeletonModel, SkinJoint},
 			},
@@ -295,7 +295,7 @@ mod tests {
 	fn imports_pose_curves_with_dense_targets_and_preserved_cubic_derivatives() {
 		let (gltf, buffers) = parse_skeletal_fixture();
 		let graph = import_gltf_node_graph(&gltf).unwrap();
-		let skeleton = ReferenceModel::<SkeletonModel>::new("fixture.glb#skeleton", 0, 0, &graph.skeleton, None);
+		let skeleton = Link::<SkeletonModel>::new("fixture.glb#skeleton");
 		let animation = import_gltf_animation(&gltf, &buffers, "animations/Walk", &graph.source_to_dense, skeleton).unwrap();
 
 		assert_eq!(animation.name.as_deref(), Some("Walk"));
@@ -330,7 +330,7 @@ mod tests {
 		assert_eq!(out_tangents, &[[-4.0, 0.0, 0.0, 0.0], [-8.0, 0.0, 0.0, 0.0]]);
 	}
 
-	async fn bake_animation_only_with_sidecar(sidecar: Option<&[u8]>) -> Option<(AnimationModel, SkeletonModel)> {
+	async fn bake_animation_only_with_sidecar(sidecar: Option<&[u8]>) -> Option<(Animation, SkeletonModel)> {
 		let glb = generated_animation_only_glb();
 		let mut files: Vec<(&'static str, &[u8])> = vec![("animation_only.glb", &glb)];
 		if let Some(sidecar) = sidecar {
@@ -393,7 +393,7 @@ mod tests {
 			("generated_skeletal.glb", &glb),
 			("generated_skeletal.glb.bead", b"{ // JSON5 comment\ndefault_resource: 'animation', }"),
 		]);
-		let animation: ReferenceModel<AnimationModel> = asset_manager
+		let animation: Link<Animation> = asset_manager
 			.bake_if_not_exists("generated_skeletal.glb")
 			.await
 			.unwrap();
@@ -427,7 +427,7 @@ mod tests {
 		let document = serde_json::to_vec(&document).unwrap();
 		let asset_manager = gltf_asset_manager(&[("characters/generated_skeletal.gltf", &document)]);
 
-		let skeleton: ReferenceModel<SkeletonModel> = asset_manager
+		let skeleton: Link<SkeletonModel> = asset_manager
 			.bake_if_not_exists("characters/generated_skeletal.gltf#skeleton")
 			.await
 			.unwrap();
@@ -436,11 +436,11 @@ mod tests {
 		asset_manager.test_sources().add_file("characters/timeline", times);
 		asset_manager.test_sources().add_file("characters/animation values", values);
 
-		let animation: ReferenceModel<AnimationModel> = asset_manager
+		let animation: Link<Animation> = asset_manager
 			.bake_if_not_exists("characters/generated_skeletal.gltf#animations/Walk")
 			.await
 			.unwrap();
-		let animation = crate::from_slice::<AnimationModel>(&animation.resource).unwrap();
+		let animation = stored_model::<Animation>(&asset_manager, &animation);
 		assert_eq!(animation.duration, 2.0);
 		assert_eq!(animation.skeleton.id().as_ref(), "characters/generated_skeletal.gltf#skeleton");
 	}
@@ -467,8 +467,8 @@ mod tests {
 	async fn bakes_base_skeletal_mesh_with_primitive_node_and_skin_bindings() {
 		let glb = generated_skeletal_glb();
 		let asset_manager = gltf_asset_manager(&[("generated_skeletal.glb", &glb)]);
-		let mesh: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists("generated_skeletal.glb").await.unwrap();
-		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).unwrap();
+		let mesh: Link<MeshModel> = asset_manager.bake_if_not_exists("generated_skeletal.glb").await.unwrap();
+		let mesh = stored_model::<MeshModel>(&asset_manager, &mesh);
 
 		assert_eq!(mesh.skeleton.as_ref().unwrap().id().as_ref(), "generated_skeletal.glb#skeleton");
 		assert_eq!(mesh.skins.len(), 1);
@@ -493,12 +493,13 @@ mod tests {
 				{ "attributes": { "POSITION": position, "TANGENT": tangent }, "indices": indices },
 			] }],
 		}));
-		let mesh: ReferenceModel<MeshModel> = gltf_asset_manager(&[("mixed.glb", &glb)])
+		let asset_manager = gltf_asset_manager(&[("mixed.glb", &glb)]);
+		let mesh: Link<MeshModel> = asset_manager
 			.bake_if_not_exists("mixed.glb")
 			.await
 			.expect("primitives with different attributes should bake together");
 
-		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).expect("generated mesh should deserialize");
+		let mesh = stored_model::<MeshModel>(&asset_manager, &mesh);
 		let optional = [VertexSemantics::Normal, VertexSemantics::Tangent, VertexSemantics::UV];
 		let stored = mesh
 			.primitives
@@ -599,7 +600,7 @@ mod tests {
 	async fn a_directory_bead_binds_every_model_to_files_next_to_it() {
 		let asset_manager = binding_asset_manager(bound_collection());
 		for id in ["quarry/rock/rock_LOD0.glb", "quarry/fern/fern_LOD0.glb"] {
-			let _: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists(id).await.unwrap();
+			let _: Link<MeshModel> = asset_manager.bake_if_not_exists(id).await.unwrap();
 		}
 
 		let (rock, parent, images) = stored_binding(&asset_manager, "quarry/rock/rock_LOD0.glb#materials/Test_Material.variant");
@@ -622,7 +623,7 @@ mod tests {
 	#[r#async::test]
 	async fn an_earlier_candidate_appearing_makes_the_model_stale() {
 		let asset_manager = binding_asset_manager(bound_collection());
-		let _: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await.unwrap();
+		let _: Link<MeshModel> = asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await.unwrap();
 		let stored = crate::resource::ReadStorageBackend::read_provenance(
 			asset_manager.memory_storage(),
 			ResourceId::new("quarry/rock/rock_LOD0.glb"),
@@ -648,7 +649,7 @@ mod tests {
 		assets.add_file("quarry/fern/fern_LOD0.png", &png_4x4([1, 2, 3, 255]));
 		let asset_manager = binding_asset_manager(assets);
 
-		let _: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists("quarry/fern/fern_LOD0.glb").await.unwrap();
+		let _: Link<MeshModel> = asset_manager.bake_if_not_exists("quarry/fern/fern_LOD0.glb").await.unwrap();
 		let (_, parent, images) = stored_binding(&asset_manager, "quarry/fern/fern_LOD0.glb#materials/Test_Material.variant");
 		assert_eq!(parent, "materials/surface.bema");
 		assert_eq!(images, [("base_color".into(), "quarry/fern/fern_LOD0.png".into())]);
@@ -662,7 +663,7 @@ mod tests {
 			br#"{ asset: { "*": { select: [{ requires: ["opacity"], parent: "materials/masked.bema" }], variables: { opacity: "./missing.png" } } } }"#,
 		);
 		let asset_manager = binding_asset_manager(assets);
-		let mesh: Result<ReferenceModel<MeshModel>, _> = asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await;
+		let mesh: Result<Link<MeshModel>, _> = asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await;
 		assert!(mesh.is_err());
 	}
 
@@ -691,7 +692,7 @@ mod tests {
 				.as_bytes(),
 			);
 			let asset_manager = binding_asset_manager(assets);
-			let mesh: Result<ReferenceModel<MeshModel>, _> =
+			let mesh: Result<Link<MeshModel>, _> =
 				asset_manager.bake_if_not_exists("quarry/rock/rock_LOD0.glb").await;
 			assert_eq!(mesh.is_ok(), bakes, "tint {tint}");
 		}
@@ -702,7 +703,7 @@ mod tests {
 		let (document, binary) = generated_triangle_gltf();
 		let glb = package_fixture_glb(&document, binary);
 		let asset_manager = gltf_asset_manager(&[("triangle.glb", &glb), ("triangle.glb.bead", b"{ lods: { levels: 2 } }")]);
-		let mesh: Result<ReferenceModel<MeshModel>, _> = asset_manager.bake_if_not_exists("triangle.glb").await;
+		let mesh: Result<Link<MeshModel>, _> = asset_manager.bake_if_not_exists("triangle.glb").await;
 		assert!(mesh.is_err());
 	}
 
@@ -888,8 +889,8 @@ mod tests {
 		asset_manager.bake_if_stale("iterated.glb").await.unwrap();
 
 		let variant: VariantModel = crate::from_slice(&first_of_class(&asset_manager, "Variant").resource).unwrap();
-		let material: MaterialModel = crate::from_slice(&variant.material.resource).unwrap();
-		assert_eq!(material.shaders[0].id().as_ref(), shader_id);
+		let material: MaterialModel = stored_model(&asset_manager, &variant.material);
+		assert_eq!(material.shaders[0].shader.as_str(), shader_id);
 		assert_eq!(
 			asset_manager.memory_storage().get_resource_data_by_name(ResourceId::new(&shader_id)).as_deref(),
 			Some(&b"reused"[..])
@@ -942,7 +943,7 @@ use crate::asset::handler::implementations::shaders::bema::{
 	GeneratedMaterial, MaterialBinding, MaterialSource, TemplateScope, material_binding, resolve_container_materials,
 };
 use crate::{
-	ProcessedAsset, ReferenceModel,
+	ProcessedAsset, Link,
 	asset::{self},
 	formats::bemx::{self, gltf::material_from_gltf, import::ImportedMaterial},
 	processing::processors::{
@@ -954,7 +955,7 @@ use crate::{
 	},
 	resources::{
 		ModelSpace,
-		geometry::animation::{AnimationModel, Curve, NodeTrack},
+		geometry::animation::{Animation, Curve, NodeTrack},
 		shading::material::VariantModel,
 		geometry::skeleton::{LocalTransform, SkeletonModel, SkeletonNode, SkinBinding, SkinJoint, SkinPaletteEntry},
 	},

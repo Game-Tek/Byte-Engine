@@ -15,7 +15,7 @@ pub(crate) async fn resolve_fbx_materials(
 	url: ResourceId<'_>,
 	scene: &ufbx::Scene,
 	keys: &[MaterialKey],
-) -> Result<Vec<ReferenceModel<VariantModel>>, LoadErrors> {
+) -> Result<Vec<Link<VariantModel>>, LoadErrors> {
 	let sources = keys
 		.iter()
 		.map(|&key| {

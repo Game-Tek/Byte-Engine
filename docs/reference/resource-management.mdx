@@ -79,20 +79,24 @@ typed contract seen by consumers.
 
 ## Links
 
-A resource names another resource in one of three ways:
+A resource names another resource with a **link**: the named resource's ID,
+typed by the class it names. The stored resource holds the ID and nothing else
+of the named resource, whichever way its bake came by the link:
 
-| Way | The bake | The stored resource holds | Solving the resource |
-| --- | --- | --- | --- |
-| Dependency | Waits until the named resource is current and reads it. | The named resource's ID and what the bake read of it. | Solves the named resource too. |
-| Dependency by ID | Waits until the named resource is current and reads it. | The named resource's ID only. | Leaves the ID for the consumer to request. |
-| Link | Starts the named resource's bake and doesn't wait for it. | The named resource's ID only. | Leaves the ID for the consumer to request. |
+| Way | The bake | The named resource |
+| --- | --- | --- |
+| Dependency | Waits until the named resource is current and reads it. | Is an [input](#inputs) of the bake. |
+| Link only | Starts the named resource's bake and doesn't wait for it. | Isn't an input. |
 
-A dependency by ID is an [input](#inputs), as a dependency is. A mesh names its
-material variants this way: its bake reads each variant, and the mesh stores
-only their IDs, however many meshes share a variant.
+A request for a resource loads some of the resources it links with it and
+leaves the others as IDs for the consumer to request. The dependencies column
+of the [resource classes](/docs/reference/resource-store#resource-classes)
+says which, per class. A mesh leaves its material variants as IDs, however
+many meshes share a variant, and a variant loads its material.
 
-A resource links what it only needs the ID of, such as the textures of a
-material variant or the meshes a level places. A link follows these rules:
+A resource only links what its bake needs nothing but the ID of, such as the
+textures of a material variant or the meshes a level places. A resource a bake
+only links follows these rules:
 
 | Rule | Behavior |
 | --- | --- |
@@ -144,8 +148,16 @@ An input is a key and a fingerprint. The key's prefix names its kind.
 | `setting:<name>` | Reads a setting. | The value declared under that name, or zero when none is. | The declared value changes, or the name is no longer declared. |
 
 Checking a `resource` or `query` input first makes the resources it names
-current, which can bake them. A [link](#links) isn't an input, so checking a
-resource never checks what it links.
+current, which can bake them. A resource a bake [only links](#links) isn't an
+input, so checking a resource never checks what it only links.
+
+A `resource` input covers the named resource's own metadata and payload, not
+the resources that one links. A bake that uses a resource two links away
+reads that resource too, which records it as an input of its own. So a
+resource stays current when a resource it names bakes to the same result,
+whatever changed further along: a mesh stays current when the shader of one of
+its materials changes, because the material's variant, which the mesh's bake
+read, is stored as it was.
 
 ### Settings
 

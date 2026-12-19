@@ -7,7 +7,7 @@ use super::super::{
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
 use crate::{
-	ProcessedAsset, ReferenceModel,
+	ProcessedAsset, Link,
 	processing::processors::{
 		mesh::{MeshLodSettings, MeshProcessorSession, MeshSettings, ProcessedMesh},
 		terrain::{HeightField, NodeGeometry, TerrainLayout, TerrainPlan, TerrainSpace, decode_height_map_in, plan_terrain},
@@ -60,6 +60,7 @@ impl AssetHandler for TerrainAssetHandler {
 		})?;
 
 		let material = context.bake_dependency::<VariantModel>(&manifest.material).await?;
+		let masked = crate::asset::masked_slots(&context, std::slice::from_ref(&material)).await?[0];
 		let encoded = context.resolve(ResourceId::new(&manifest.height_map)).await.inspect_err(|error| {
 			if error.blames_source() {
 				context.error(format_args!(
@@ -91,6 +92,7 @@ impl AssetHandler for TerrainAssetHandler {
 			plan: &plan,
 			space: TerrainSpace::new(field.extent(), manifest.spacing),
 			material: &material,
+			masked,
 		};
 		// Mesh processing errors come back as text, since the bake context can't cross to the threads that build them.
 		let report = |error: String| {
@@ -108,7 +110,7 @@ impl AssetHandler for TerrainAssetHandler {
 				return Err(LoadErrors::AssetCouldNotBeLoaded);
 			}
 			let (node, mesh) = nodes.process(&mut NodeGeometry::new(), key).map_err(report)?;
-			let resource = ProcessedAsset::new(ResourceId::new(&node.mesh), mesh.mesh).with_streams(mesh.stream_descriptions);
+			let resource = ProcessedAsset::new(node.mesh.id(), mesh.mesh).with_streams(mesh.stream_descriptions);
 			return context.store_owned(resource, mesh.buffer).await.map(drop);
 		}
 
@@ -119,7 +121,7 @@ impl AssetHandler for TerrainAssetHandler {
 		for batch in keys.chunks(threads * NODES_PER_THREAD) {
 			for result in nodes.process_all(batch, threads) {
 				let (node, mesh) = result.map_err(report)?;
-				store_mesh(context, &node.mesh, mesh).await?;
+				store_mesh(context, node.mesh.as_str(), mesh).await?;
 				terrain_nodes.push(node);
 			}
 		}
@@ -151,7 +153,9 @@ struct NodeMeshes<'a> {
 	layout: &'a TerrainLayout,
 	plan: &'a TerrainPlan,
 	space: TerrainSpace,
-	material: &'a ReferenceModel<VariantModel>,
+	material: &'a Link<VariantModel>,
+	/// Whether the material is alpha-masked, which the mesh processor reads to decide whether nodes preserve area.
+	masked: bool,
 }
 
 impl NodeMeshes<'_> {
@@ -199,13 +203,14 @@ impl NodeMeshes<'_> {
 				)
 			})?;
 		}
-		let mesh = session.finish(std::slice::from_ref(self.material));
+		let mesh = session.finish(std::slice::from_ref(self.material), std::slice::from_ref(&self.masked));
 
 		let (min, max) = self.layout.bounds(self.space, key, self.plan);
 		let error = self.plan.nodes[self.layout.index(key).expect("the key belongs to the layout")].error;
 		Ok((
 			TerrainNode {
-				mesh: id,
+				// The terrain's bake stores the mesh itself, so nothing else has to start its bake.
+				mesh: Link::new(id),
 				min,
 				max,
 				error,

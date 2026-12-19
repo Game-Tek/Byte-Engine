@@ -64,7 +64,6 @@ pub use processing::gpu_worker::GpuWorkerError;
 pub use resource::model::Model;
 pub use resource::model::{QueryableProperty, QueryableValue};
 pub use resource::reference::Reference;
-pub use resource::reference::ReferenceModel;
 pub use resource::reference::Link;
 pub use resource::Resource;
 pub use resource::resource_manager::{RequestError, ResourceManager};
@@ -441,9 +440,10 @@ impl SerializableResource {
 	}
 }
 
-impl<M: Model> From<SerializableResource> for ReferenceModel<M> {
+impl<M> From<SerializableResource> for Link<M> {
+	/// Names the stored resource, keeping only its ID.
 	fn from(val: SerializableResource) -> Self {
-		ReferenceModel::new_serialized(&val.id, val.hash, val.size, val.resource, val.streams)
+		Link::new(val.id)
 	}
 }
 

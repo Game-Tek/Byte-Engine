@@ -523,6 +523,7 @@ impl SequenceSystem {
 		let decoding = |form| Decoding {
 			form,
 			animations: &loaded.animations,
+			skeletons: &loaded.skeletons,
 			world: &self.world,
 		};
 		let decode = |track: &resource_management::resources::sequence::Track,
@@ -917,7 +918,7 @@ impl SequenceSystem {
 		let registered = self.registered(self.player(index));
 		let loaded = &registered.loaded;
 		let source = &loaded.setups[setup];
-		let root = match source.prefab.as_ref().and_then(|prefab| loaded.prefabs.get(prefab)) {
+		let root = match source.prefab.as_ref().and_then(|prefab| loaded.prefabs.get(prefab.as_str())) {
 			Some(prefab) => {
 				let placement = Placement::at(transform_of(&source.transform))
 					.under(player)
@@ -970,6 +971,7 @@ impl SequenceSystem {
 			place,
 			world: &self.world,
 			animations: &self.registered(player).loaded.animations,
+			skeletons: &self.registered(player).loaded.skeletons,
 			latest: &self.latest,
 			transforms: &self.transforms,
 			placements: &self.placements,
@@ -989,7 +991,7 @@ fn target(loaded: &LoadedSequence, reference: &str) -> Result<Target, String> {
 		let prefab = loaded.setups[index]
 			.prefab
 			.as_ref()
-			.and_then(|prefab| loaded.prefabs.get(prefab))
+			.and_then(|prefab| loaded.prefabs.get(prefab.as_str()))
 			.ok_or_else(|| {
 				format!(
 					"The most likely cause is that setup '{setup}' spawns no prefab, so '{reference}' names nothing. Give the setup a prefab."

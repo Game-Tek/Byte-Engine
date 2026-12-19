@@ -1,7 +1,7 @@
 use math::{Orientation, Scale, Vector};
 
 use crate::{
-	Reference, ReferenceModel, Solver, resource,
+	Reference, Link, Solver, resource,
 	resources::ParentSpace,
 	resources::geometry::skeleton::{LocalTransform, Skeleton, SkeletonModel, SkeletonNode},
 	resource::solver::SolveError,
@@ -84,30 +84,6 @@ impl<V, T> Curve<V, T> {
 		})
 	}
 
-	/// Counts the heap bytes this curve's key storage owns.
-	fn estimated_bytes(&self) -> usize {
-		let (times, key_bytes) = match self {
-			Self::Step { times, values } | Self::Linear { times, values } => (times, heap_bytes(values)),
-			Self::CubicSpline {
-				times,
-				values,
-				in_tangents,
-				out_tangents,
-			} => (
-				times,
-				heap_bytes(values)
-					.saturating_add(heap_bytes(in_tangents))
-					.saturating_add(heap_bytes(out_tangents)),
-			),
-		};
-
-		heap_bytes(times).saturating_add(key_bytes)
-	}
-}
-
-/// Counts the heap bytes a vector's allocation reserves.
-fn heap_bytes<X>(items: &Vec<X>) -> usize {
-	items.capacity().saturating_mul(std::mem::size_of::<X>())
 }
 
 /// The `CurveComponents` trait lets samplers read a curve value or tangent as its `N` raw components.
@@ -265,11 +241,15 @@ pub struct ClipEvent {
 	pub time: f32,
 }
 
-/// The `Animation` struct supplies a validated clip and target skeleton to a CPU animation graph.
-#[derive(Debug, serde::Serialize)]
+/// The `Animation` struct supplies a validated clip to a CPU animation graph, with the ID of the skeleton it targets.
+///
+/// The clip names its skeleton without loading it, so clips that share a skeleton load it once: request
+/// [`Self::skeleton`] as a [`Skeleton`] the first time a clip names it. The bake that stored the clip guarantees its
+/// tracks target that skeleton's nodes in ascending order with valid curves.
+#[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Animation {
 	pub name: Option<String>,
-	pub skeleton: Reference<Skeleton>,
+	pub skeleton: Link<SkeletonModel>,
 	pub duration: f32,
 	/// The frames per second the clip was authored at, so code can address its moments by frame number. `None` when
 	/// the source format does not record one, like glTF.
@@ -283,154 +263,23 @@ pub struct Animation {
 	pub events: Vec<ClipEvent>,
 }
 
-impl Animation {
-	/// Estimates the heap storage retained while this clip is resident in an animation pool.
-	///
-	/// The estimate includes decoded curve, string, and skeleton storage owned by
-	/// this resource. It deliberately excludes allocator bookkeeping and mapped
-	/// reader internals, which are not part of the current animation payload.
-	/// Use this value with a pool byte budget instead of [`Reference::size`],
-	/// because imported animation clips currently store their curves as resource
-	/// metadata rather than binary payload bytes.
-	pub fn estimated_resident_bytes(&self) -> usize {
-		let track_bytes = self
-			.tracks
-			.iter()
-			.map(estimated_track_bytes)
-			.fold(0usize, usize::saturating_add);
-		let skeleton = self.skeleton.resource();
-		// `Animation` already contains the `Reference<Skeleton>` and `Skeleton`
-		// headers. Count only the allocations they own here.
-		let skeleton_bytes = self
-			.skeleton
-			.id
-			.capacity()
-			.saturating_add(heap_bytes(&skeleton.nodes))
-			.saturating_add(
-				skeleton
-					.nodes
-					.iter()
-					.filter_map(|node| node.name.as_ref())
-					.map(|name| name.capacity())
-					.fold(0usize, usize::saturating_add),
-			);
-
-		std::mem::size_of::<Self>()
-			.saturating_add(self.name.as_ref().map_or(0, String::capacity))
-			.saturating_add(heap_bytes(&self.tracks))
-			.saturating_add(heap_bytes(&self.events))
-			.saturating_add(
-				self.events
-					.iter()
-					.map(|event| event.name.capacity())
-					.fold(0usize, usize::saturating_add),
-			)
-			.saturating_add(track_bytes)
-			.saturating_add(skeleton_bytes)
-	}
-}
-
-/// Counts curve allocations beyond the [`NodeTrack`] storage counted by its parent vector.
-fn estimated_track_bytes(track: &NodeTrack) -> usize {
-	track
-		.translation
-		.as_ref()
-		.map_or(0, Curve::estimated_bytes)
-		.saturating_add(track.rotation.as_ref().map_or(0, Curve::estimated_bytes))
-		.saturating_add(track.scale.as_ref().map_or(0, Curve::estimated_bytes))
-}
-
-/// The `AnimationModel` struct preserves a serializable pose-oriented clip and its skeleton dependency.
-#[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct AnimationModel {
-	pub name: Option<String>,
-	pub skeleton: ReferenceModel<SkeletonModel>,
-	pub duration: f32,
-	/// The frames per second the clip was authored at, as [`Animation::frame_rate`].
-	pub frame_rate: Option<f32>,
-	pub tracks: Vec<NodeTrack>,
-	/// The root bone's travel over the clip, as [`Animation::root_displacement`]. Importers fill it with
-	/// `Self::measure_root_displacement`.
-	pub root_displacement: Option<RootMotionDelta>,
-	/// The clip's named moments, as [`Animation::events`]. Importers fill it from the sidecar's `events` setting.
-	pub events: Vec<ClipEvent>,
-}
-
-super::super::impl_resource_model!(Animation, AnimationModel, "Animation", references = animation_references);
+super::super::impl_direct_resource!(Animation, "Animation", references = animation_references);
 
 /// Lists the skeleton the clip animates.
-fn animation_references(animation: &AnimationModel) -> Vec<&str> {
+fn animation_references(animation: &Animation) -> Vec<&str> {
 	vec![animation.skeleton.id().as_str()]
 }
 
-impl AnimationModel {
+impl Animation {
 	/// Stores how far the referenced skeleton's root bone travels over the clip in [`Self::root_displacement`], or
 	/// clears it when the skeleton declares no root bone.
 	///
-	/// Importers call it once [`Self::tracks`] target [`Self::skeleton`], after the skeleton is stored, so a clip that
+	/// Importers call it once [`Self::tracks`] target `skeleton`, the model [`Self::skeleton`] names, so a clip that
 	/// shares another file's skeleton measures that skeleton's root bone.
-	pub(crate) fn measure_root_displacement(&mut self) -> Result<(), String> {
-		let skeleton = self.skeleton_model()?;
+	pub(crate) fn measure_root_displacement(&mut self, skeleton: &SkeletonModel) {
 		self.root_displacement = skeleton
 			.root_bone
 			.map(|root_bone| root_displacement(&skeleton.nodes, root_bone, &self.tracks));
-		Ok(())
-	}
-}
-
-impl AnimationModel {
-	/// Returns the skeleton the clip animates, as baked into the clip, for bake steps that measure the clip's motion,
-	/// like a [post-process](crate::PostProcess) that finds where the feet land.
-	pub fn skeleton_model(&self) -> Result<SkeletonModel, String> {
-		crate::from_slice::<SkeletonModel>(&self.skeleton.resource).map_err(|error| {
-			format!(
-				"Animation skeleton could not be read. The most likely cause is that '{}' contains invalid skeleton metadata: {error}. Bake the skeleton again.",
-				self.skeleton.id().as_str()
-			)
-		})
-	}
-}
-
-impl<'de> Solver<'de, Animation> for AnimationModel {
-	/// Resolves the target skeleton. The bake that stored the clip guarantees its tracks target that skeleton's nodes in
-	/// ascending order with valid curves.
-	fn solve(
-		self,
-		storage_backend: &'de dyn resource::ReadStorageBackend,
-	) -> crate::r#async::BoxedFuture<'de, Result<Animation, SolveError>> {
-		crate::r#async::future(async move {
-			let skeleton = self.skeleton.solve(storage_backend).await?;
-			Ok(Animation {
-				name: self.name,
-				skeleton,
-				duration: self.duration,
-				frame_rate: self.frame_rate,
-				tracks: self.tracks,
-				root_displacement: self.root_displacement,
-				events: self.events,
-			})
-		})
-	}
-}
-
-impl crate::StoredModel for AnimationModel {
-	type Resource = Animation;
-
-	/// Resolves a stored clip and its skeleton dependency for CPU pose sampling and blending.
-	fn solve_stored<'de>(
-		stored: crate::SerializableResource,
-		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::ReadStorageBackend,
-	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Animation>, SolveError>> {
-		crate::r#async::future(async move {
-			let model: AnimationModel = crate::from_slice(stored.resource()).map_err(|error| {
-				SolveError::DeserializationFailed(format!(
-					"Animation resource could not be deserialized. The most likely cause is incompatible or corrupted clip data: {error}."
-				))
-			})?;
-			let animation = model.solve(storage_backend).await?;
-			Ok(Reference::from_stored(stored, animation, reader))
-		})
 	}
 }
 
@@ -438,9 +287,9 @@ impl crate::StoredModel for AnimationModel {
 mod tests {
 	use math::{Orientation, Scale, Vector};
 
-	use super::{AnimationModel, NodeTrack, RootMotionDelta, RotationCurve, ScaleCurve, TranslationCurve, root_displacement};
+	use super::{Animation, NodeTrack, RootMotionDelta, RotationCurve, ScaleCurve, TranslationCurve, root_displacement};
 	use crate::{
-		ProcessedAsset, ReferenceModel, ResourceId, Solver,
+		ProcessedAsset, Link, ResourceId, Solver,
 		resource::{WriteStorageBackend, storage_backend::MemoryStorageBackend},
 		resources::{
 			ParentSpace,

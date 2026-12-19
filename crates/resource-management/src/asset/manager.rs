@@ -257,7 +257,7 @@ impl AssetManager {
 
 	/// Returns the stored `id` after baking it when stale, in a worker scope of its own.
 	#[cfg(test)]
-	pub(crate) async fn bake_if_not_exists<M: Model>(&self, id: &str) -> Result<ReferenceModel<M>, LoadMessages> {
+	pub(crate) async fn bake_if_not_exists<M: Model>(&self, id: &str) -> Result<Link<M>, LoadMessages> {
 		self.with_workers(async |workers| workers.bake_if_not_exists(id).await)
 	}
 
@@ -684,7 +684,7 @@ impl<'s> AssetWorkers<'s> {
 	}
 
 	/// Returns the stored asset, after baking it when it is missing or stale; see [`Self::bake_if_stale`].
-	pub async fn bake_if_not_exists<M: Model>(&self, id: &str) -> Result<ReferenceModel<M>, LoadMessages> {
+	pub async fn bake_if_not_exists<M: Model>(&self, id: &str) -> Result<Link<M>, LoadMessages> {
 		self.bake_if_not_exists_serialized(id).await.map(Into::into)
 	}
 
@@ -1719,7 +1719,7 @@ use super::{
 	workers::AssetWorkers,
 };
 use crate::{
-	Model, PostProcess, ProcessedAsset, ReferenceModel,
+	Model, PostProcess, ProcessedAsset, Link,
 	asset::{
 		self, ResourceId,
 		handler::{

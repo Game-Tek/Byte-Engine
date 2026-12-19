@@ -350,7 +350,7 @@ impl MeshPrimitiveSource for MergedPrimitive {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{ReferenceModel, resources::shading::material::VariantModel, types::Streams};
+	use crate::{Link, resources::shading::material::VariantModel, types::Streams};
 
 	#[test]
 	fn surfaces_with_and_without_normals_stay_in_primitives_of_their_own() {
@@ -374,8 +374,8 @@ mod tests {
 		geometry.place(0, &source(None), &placement(2.0));
 		geometry.place(0, &source(None), &placement(4.0));
 
-		let material = ReferenceModel::<VariantModel>::new_serialized("gray.variant", 0, 0, Vec::new(), None);
-		let proxy = geometry.into_session(MeshSettings::default()).unwrap().finish(&[material]);
+		let material = Link::<VariantModel>::new("gray.variant");
+		let proxy = geometry.into_session(MeshSettings::default()).unwrap().finish(&[material], &[]);
 
 		let primitives = proxy.mesh.primitives.iter().map(|primitive| {
 			let normals = primitive.stream(Streams::Vertices(VertexSemantics::Normal), 0);

@@ -432,7 +432,7 @@ const ROOT_BONE_DOCS_PATH: &str = "reference/assets#root-bone";
 ///
 /// glTF and FBX importers call it on every skeleton they import, so a skeleton and the clips that animate it agree on
 /// the root bone. Clips then measure its travel with
-/// [`AnimationModel::measure_root_displacement`](crate::resources::geometry::animation::AnimationModel::measure_root_displacement).
+/// [`Animation::measure_root_displacement`](crate::resources::geometry::animation::Animation::measure_root_displacement).
 pub(crate) fn declare_root_bone(
 	context: &handler::BakeContext<'_>,
 	spec: Option<&BEADType>,
@@ -476,7 +476,7 @@ pub(crate) const EVENTS_KEY: &str = "events";
 /// The reference section that specifies the `events` key.
 const EVENTS_DOCS_PATH: &str = "reference/assets#clip-events";
 
-/// Sets [`AnimationModel::events`](crate::resources::geometry::animation::AnimationModel::events) from the model
+/// Sets [`Animation::events`](crate::resources::geometry::animation::Animation::events) from the model
 /// sidecar's `events` key. `clips` is how many animations the source file holds; the key applies only to a file with one.
 ///
 /// glTF and FBX importers call it on every clip they bake, after the clip's duration and frame rate are known.
@@ -484,7 +484,7 @@ pub(crate) fn declare_clip_events(
 	context: &handler::BakeContext<'_>,
 	spec: Option<&BEADType>,
 	clips: usize,
-	animation: &mut crate::resources::geometry::animation::AnimationModel,
+	animation: &mut crate::resources::geometry::animation::Animation,
 ) -> Result<(), handler::LoadErrors> {
 	let Some(value) = spec.and_then(|spec| spec.get(EVENTS_KEY)) else {
 		return Ok(());
@@ -659,28 +659,45 @@ impl<'f> ContainerRequest<'f> {
 
 /// Finishes a processed container mesh and stores it whole, which lets storage compress its payload.
 ///
-/// `materials` holds the resolved material of each slot the mesh's primitives reference.
+/// `materials` holds the material of each slot the mesh's primitives reference.
 pub(crate) async fn commit_mesh(
 	context: handler::BakeContext<'_>,
 	url: ResourceId<'_>,
 	mesh: crate::processing::processors::mesh::MeshProcessorSession,
-	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
+	materials: &[crate::Link<crate::resources::shading::material::VariantModel>],
 ) -> Result<(), handler::LoadErrors> {
-	let (mesh, payload) = finish_mesh(url, mesh, materials);
+	let masked = masked_slots(&context, materials).await?;
+	let (mesh, payload) = finish_mesh(url, mesh, materials, &masked);
 
 	context.store_owned(mesh, payload).await.map(drop)
+}
+
+/// Reads whether each of `materials` is alpha-masked, which a mesh bake passes to [`finish_mesh`]. Each variant
+/// becomes an input of the bake, so the mesh bakes again when a variant's alpha mode changes.
+pub(crate) async fn masked_slots(
+	context: &handler::BakeContext<'_>,
+	materials: &[crate::Link<crate::resources::shading::material::VariantModel>],
+) -> Result<Vec<bool>, handler::LoadErrors> {
+	let mut masked = Vec::with_capacity(materials.len());
+	for material in materials {
+		let variant = context.model(material).await?;
+		masked.push(matches!(variant.alpha_mode, crate::types::AlphaMode::Mask(_)));
+	}
+	Ok(masked)
 }
 
 /// Finishes a processed mesh as the resource `url` and its payload, ready to store.
 ///
 /// A bake that stores many meshes collects them and passes them to
-/// [`BakeContext::store_group`](handler::BakeContext::store_group). Any other calls [`commit_mesh`].
+/// [`BakeContext::store_group`](handler::BakeContext::store_group). Any other calls [`commit_mesh`]. `masked` is what
+/// [`masked_slots`] returns for `materials`.
 pub(crate) fn finish_mesh(
 	url: ResourceId<'_>,
 	mesh: crate::processing::processors::mesh::MeshProcessorSession,
-	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
+	materials: &[crate::Link<crate::resources::shading::material::VariantModel>],
+	masked: &[bool],
 ) -> (crate::ProcessedAsset, Box<[u8]>) {
-	let mesh = mesh.finish(materials);
+	let mesh = mesh.finish(materials, masked);
 	(
 		crate::ProcessedAsset::new(url, mesh.mesh).with_streams(mesh.stream_descriptions),
 		mesh.buffer,
@@ -693,7 +710,7 @@ pub(crate) async fn store_model<M: crate::Model>(
 	id: &str,
 	model: M,
 	data: &[u8],
-) -> Result<crate::ReferenceModel<M>, handler::LoadErrors> {
+) -> Result<crate::Link<M>, handler::LoadErrors> {
 	context
 		.store(crate::ProcessedAsset::new(ResourceId::new(id), model), data)
 		.await
@@ -706,7 +723,7 @@ pub(crate) async fn store_model_owned<M: crate::Model, T: compio::buf::IoBuf>(
 	id: &str,
 	model: M,
 	data: T,
-) -> Result<crate::ReferenceModel<M>, handler::LoadErrors> {
+) -> Result<crate::Link<M>, handler::LoadErrors> {
 	context
 		.store_owned(crate::ProcessedAsset::new(ResourceId::new(id), model), data)
 		.await

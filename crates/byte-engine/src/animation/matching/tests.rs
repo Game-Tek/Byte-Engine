@@ -2,7 +2,7 @@
 //! sections.
 
 use resource_management::{
-	Reference,
+	Link,
 	resources::{
 		geometry::animation::{Animation, NodeTrack, RotationCurve, TranslationCurve},
 		geometry::motion_database::MotionDatabase,
@@ -40,6 +40,40 @@ pub(crate) fn skeleton() -> Skeleton {
 	}
 }
 
+/// [`skeleton`] under a `root` node half a unit up, so its hips have a parent.
+fn rooted_skeleton() -> Skeleton {
+	let mut nodes = vec![node("root", None, [0.0, 0.5, 0.0])];
+	nodes.extend(skeleton().nodes.into_iter().map(|mut node| {
+		node.parent = Some(node.parent.map_or(0, |parent| parent + 1));
+		node
+	}));
+	Skeleton { nodes, root_bone: None }
+}
+
+/// The skeleton a test clip names, as the resource store would return it for the clip's link.
+pub(crate) fn skeleton_of(animation: &Animation) -> Skeleton {
+	match animation.skeleton.as_str() {
+		"biped.skeleton" => skeleton(),
+		"rooted.skeleton" => rooted_skeleton(),
+		"duplicate.skeleton" => Skeleton {
+			nodes: vec![node("hips", None, [0.0; 3]), node("hips", Some(0), [0.0; 3])],
+			root_bone: None,
+		},
+		other => panic!("no test skeleton is named '{other}'"),
+	}
+}
+
+/// Builds a database from `source` and `clips`, each with the test skeleton it names.
+pub(crate) fn database_of(source: &str, clips: &[(&str, &Animation)]) -> Result<MotionDatabase, String> {
+	let skeletons: Vec<Skeleton> = clips.iter().map(|(_, clip)| skeleton_of(clip)).collect();
+	let clips: Vec<(String, &Animation, &Skeleton)> = clips
+		.iter()
+		.zip(&skeletons)
+		.map(|((id, clip), skeleton)| (id.to_string(), *clip, skeleton))
+		.collect();
+	database_from_clips(source, &clips)
+}
+
 /// A clip of `duration` seconds keyed [`KEY_RATE`] times a second: the hips at the position and yaw `hips` gives for a
 /// time, and the foot where `foot` places it below the hips.
 pub(crate) fn clip(duration: f32, hips: impl Fn(f32) -> ([f32; 3], f32), foot: impl Fn(f32) -> [f32; 3]) -> Animation {
@@ -47,7 +81,7 @@ pub(crate) fn clip(duration: f32, hips: impl Fn(f32) -> ([f32; 3], f32), foot: i
 	let times: Vec<f32> = (0..keys).map(|key| (key as f32 / KEY_RATE).min(duration)).collect();
 	Animation {
 		name: None,
-		skeleton: Reference::in_memory("test.skeleton", skeleton()),
+		skeleton: Link::new("biped.skeleton"),
 		duration,
 		frame_rate: Some(KEY_RATE),
 		tracks: vec![
@@ -103,12 +137,7 @@ pub(crate) fn circle_walk(duration: f32, speed: f32, turn_rate: f32) -> Animatio
 
 /// `animation` with its skeleton under a `root` node half a unit up, which no track moves, so its hips have a parent.
 pub(crate) fn rooted(mut animation: Animation) -> Animation {
-	let mut nodes = vec![node("root", None, [0.0, 0.5, 0.0])];
-	nodes.extend(skeleton().nodes.into_iter().map(|mut node| {
-		node.parent = Some(node.parent.map_or(0, |parent| parent + 1));
-		node
-	}));
-	animation.skeleton = Reference::in_memory("rooted.skeleton", Skeleton { nodes, root_bone: None });
+	animation.skeleton = Link::new("rooted.skeleton");
 	for track in &mut animation.tracks {
 		track.node += 1;
 	}
@@ -126,8 +155,7 @@ fn settings(extra: &str) -> String {
 }
 
 fn database(extra: &str, clips: &[(&str, &Animation)]) -> Result<MotionDatabase, String> {
-	let clips: Vec<(String, &Animation)> = clips.iter().map(|(id, clip)| (id.to_string(), *clip)).collect();
-	database_from_clips(&settings(extra), &clips)
+	database_of(&settings(extra), clips)
 }
 
 /// Returns a frame's feature vector before normalization.
@@ -184,10 +212,9 @@ fn ground_roots_project_the_root_node_and_follow_its_yaw() {
 #[test]
 fn smoothing_keeps_steady_motion_and_pulls_the_clip_ends_inward() {
 	let walking = walk(2.0, 1.0);
-	let clips: Vec<(String, &Animation)> = vec![("walk.animation".into(), &walking)];
-	let database = database_from_clips(
+	let database = database_of(
 		r#"{ clips: ["walk.animation"], root: { node: "hips", position_smoothing: 0.1 } }"#,
-		&clips,
+		&[("walk.animation", &walking)],
 	)
 	.expect("the clip should form a database");
 
@@ -235,18 +262,13 @@ fn features_measure_nodes_and_the_trajectory_in_each_frames_root_frame() {
 fn databases_that_cannot_be_searched_and_settings_out_of_their_range_are_rejected() {
 	let walking = walk(2.0, 1.0);
 	let duplicated = Animation {
-		skeleton: Reference::in_memory(
-			"duplicate.skeleton",
-			Skeleton {
-				nodes: vec![node("hips", None, [0.0; 3]), node("hips", Some(0), [0.0; 3])],
-				root_bone: None,
-			},
-		),
+		skeleton: Link::new("duplicate.skeleton"),
 		tracks: Vec::new(),
 		..walk(2.0, 1.0)
 	};
 	let error = |extra: &str, clip: &Animation| {
-		let clips: Vec<(String, &Animation)> = vec![("clip.animation".into(), clip)];
+		let skeleton = skeleton_of(clip);
+		let clips: Vec<(String, &Animation, &Skeleton)> = vec![("clip.animation".into(), clip, &skeleton)];
 		super::features::build_database(
 			&super::bead::MotionBead::parse(settings(extra).as_bytes()).expect("the settings should parse"),
 			&clips,
@@ -541,10 +563,9 @@ fn the_playing_frame_sets_the_bar_and_frames_near_it_are_no_candidates() {
 /// A database whose only clip is a one-second walk loop, in which the foot swings through one whole stride.
 fn walk_loop(extra: &str) -> MotionDatabase {
 	let walking = walk(1.0, 1.4);
-	let clips: Vec<(String, &Animation)> = vec![("walk.animation".into(), &walking)];
-	database_from_clips(
+	database_of(
 		&format!(r#"{{ clips: ["placeholder"], loops: ["*.animation"], root: {{ node: "hips" }}, {extra} }}"#),
-		&clips,
+		&[("walk.animation", &walking)],
 	)
 	.expect("the loop should form a database")
 }
@@ -642,9 +663,9 @@ fn a_prediction_stepped_toward_its_goal_travels_the_queried_trajectory() {
 fn ground_roots_face_where_the_facing_node_faces() {
 	// The hips turn while a `root` node above them keeps facing -Z.
 	let turning = rooted(clip(2.0, |time| ([0.5 * time, 1.0, -time], 0.8 * time), |_| [0.0, -1.0, 0.0]));
-	let database = database_from_clips(
+	let database = database_of(
 		r#"{ clips: ["placeholder"], root: { node: "hips", facing: "root", position_smoothing: 0, facing_smoothing: 0 } }"#,
-		&[("turn.animation".into(), &turning)],
+		&[("turn.animation", &turning)],
 	)
 	.expect("the clip should form a database");
 

@@ -5,7 +5,7 @@
 //! rectangle of a page and records which and where, so a renderer maps each spawned primitive's lightmap UVs into its
 //! page. Request the baked [`Lightmap`] by the asset's ID, then load its [`Lightmap::pages`].
 
-use crate::{Reference, ReferenceModel, resource, resources::image::Image, resource::solver::SolveError};
+use crate::{Reference, Link, resource, resources::image::Image, resource::solver::SolveError};
 
 /// The `LightmapInstance` struct records where one primitive of a level's entity lies in its lightmap.
 ///
@@ -43,7 +43,7 @@ pub struct Lightmap {
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct LightmapModel {
 	pub holder: u32,
-	pub pages: Vec<ReferenceModel<Image>>,
+	pub pages: Vec<Link<Image>>,
 	pub instances: Vec<LightmapInstance>,
 }
 super::super::impl_resource_model!(Lightmap, LightmapModel, "Lightmap", references = lightmap_references);

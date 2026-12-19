@@ -466,8 +466,8 @@ pub(crate) fn import_gltf_animation(
 	buffers: &[Cow<'_, [u8]>],
 	fragment: &str,
 	source_to_dense: &[u32],
-	skeleton: ReferenceModel<SkeletonModel>,
-) -> Result<AnimationModel, GltfImportError> {
+	skeleton: Link<SkeletonModel>,
+) -> Result<Animation, GltfImportError> {
 	let animation = select_gltf_animation(gltf, fragment)?;
 
 	let mut tracks = Vec::<NodeTrack>::with_capacity(animation.channels().count());
@@ -561,14 +561,14 @@ pub(crate) fn import_gltf_animation(
 		}
 	}
 
-	Ok(AnimationModel {
+	Ok(Animation {
 		name: animation.name().map(ToString::to_string),
 		skeleton,
 		duration,
 		// glTF stores key times in seconds without a frame rate.
 		frame_rate: None,
 		tracks,
-		// Measured once the skeleton is stored, through `AnimationModel::measure_root_displacement`.
+		// Measured once the skeleton is stored, through `Animation::measure_root_displacement`.
 		root_displacement: None,
 		events: Vec::new(),
 	})

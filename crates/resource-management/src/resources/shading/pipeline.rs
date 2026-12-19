@@ -1,5 +1,7 @@
 //! Persisted graphics pipeline descriptions.
 
+use crate::{Link, resources::shading::material::Shader};
+
 /// The `Pipeline` struct exists to let render dependants request complete GPU pipelines by resource ID.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Pipeline {
@@ -12,12 +14,12 @@ pub struct Pipeline {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PipelineKind {
 	Compute {
-		shader: String,
+		shader: Link<Shader>,
 		#[serde(default)]
 		push_constants: Vec<PushConstantRange>,
 	},
 	Raster {
-		shaders: Vec<String>,
+		shaders: Vec<Link<Shader>>,
 		#[serde(default)]
 		push_constants: Vec<PushConstantRange>,
 		#[serde(default)]
@@ -37,7 +39,7 @@ pub enum PipelineKind {
 	/// A screen pass whose shader is a `Tile` stage shader. The pass that runs it supplies its outputs' formats, which
 	/// the pipeline is compiled for on platforms that run the shader as a tile function.
 	Tile {
-		shader: String,
+		shader: Link<Shader>,
 		#[serde(default)]
 		push_constants: Vec<PushConstantRange>,
 	},
@@ -47,9 +49,9 @@ pub enum PipelineKind {
 	/// Renderers find these with a query for `Pipeline` resources whose `kind` is `fused`, and compile them like a
 	/// [`Self::Tile`] pipeline.
 	Fused {
-		shader: String,
+		shader: Link<Shader>,
 		/// The step pipelines' IDs, in the order the shader runs them.
-		steps: Vec<String>,
+		steps: Vec<Link<Pipeline>>,
 		#[serde(default)]
 		push_constants: Vec<PushConstantRange>,
 	},
@@ -203,9 +205,11 @@ super::super::impl_direct_resource!(
 /// Lists the shaders the pipeline runs, by ID, then a fused pipeline's step pipelines.
 fn pipeline_references(pipeline: &Pipeline) -> Vec<&str> {
 	match &pipeline.kind {
-		PipelineKind::Compute { shader, .. } | PipelineKind::Tile { shader, .. } => vec![shader.as_str()],
-		PipelineKind::Raster { shaders, .. } => shaders.iter().map(String::as_str).collect(),
-		PipelineKind::Fused { shader, steps, .. } => std::iter::once(shader).chain(steps).map(String::as_str).collect(),
+		PipelineKind::Compute { shader, .. } | PipelineKind::Tile { shader, .. } => vec![shader.id().as_str()],
+		PipelineKind::Raster { shaders, .. } => shaders.iter().map(|shader| shader.id().as_str()).collect(),
+		PipelineKind::Fused { shader, steps, .. } => std::iter::once(shader.id().as_str())
+			.chain(steps.iter().map(|step| step.id().as_str()))
+			.collect(),
 	}
 }
 

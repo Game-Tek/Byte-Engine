@@ -4,7 +4,7 @@ use crate::formats::bemx;
 use crate::shader::program::LinkingShaderCompiler;
 use crate::types::AlphaMode;
 use crate::{
-	ReferenceModel,
+	Link,
 	asset::{
 		ResourceId, handler::AssetHandler, handler::implementations::shaders::bema::BEMAAssetHandler, manager::AssetManager,
 		storage_backend::tests::TestStorageBackend as AssetTestStorageBackend,
@@ -84,7 +84,7 @@ async fn dynamic_variables_bake_their_defaults() {
 	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 
-	let _: ReferenceModel<VariantModel> = asset_manager
+	let _: Link<VariantModel> = asset_manager
 		.bake_if_not_exists("dynamic_variant.bema")
 		.await
 		.expect("Failed to bake a material with dynamic variables");
@@ -176,7 +176,7 @@ async fn materials_store_a_hit_shader_when_the_generator_builds_one() {
 	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 
-	let _: ReferenceModel<MaterialModel> = asset_manager
+	let _: Link<MaterialModel> = asset_manager
 		.bake_if_not_exists("hit_material.bema")
 		.await
 		.expect("Failed to bake a material with a hit shader");
@@ -189,7 +189,7 @@ async fn materials_store_a_hit_shader_when_the_generator_builds_one() {
 	let shaders = material
 		.shaders
 		.iter()
-		.map(|shader| shader.id().as_ref().to_string())
+		.map(|shader| shader.shader.to_string())
 		.collect::<Vec<_>>();
 	assert_eq!(shaders, ["hit_material.bema#shader", "hit_material.bema#hit-shader"]);
 	let hit_shader = asset_manager
@@ -233,7 +233,7 @@ async fn intercepted_material_products(wants: fn(&str) -> bool) -> Vec<(String, 
 	asset_manager.set_interceptor(Box::new(RecordingInterceptor { wants, products }));
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 
-	let _: ReferenceModel<MaterialModel> = asset_manager
+	let _: Link<MaterialModel> = asset_manager
 		.bake_if_not_exists("hit_material.bema")
 		.await
 		.expect("Failed to bake an intercepted material");
@@ -305,7 +305,7 @@ async fn a_dynamic_texture_fails_to_bake() {
 	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 
-	let baked: Result<ReferenceModel<MaterialModel>, _> = asset_manager.bake_if_not_exists("dynamic_texture.bema").await;
+	let baked: Result<Link<MaterialModel>, _> = asset_manager.bake_if_not_exists("dynamic_texture.bema").await;
 
 	assert!(baked.is_err(), "A dynamic texture variable should fail the bake.");
 }
@@ -363,10 +363,14 @@ async fn a_material_bakes_through_the_generator_of_its_domain() {
 		("UI", crate::types::ShaderTypes::Fragment),
 	] {
 		let asset_manager = domain_asset_manager(domain);
-		let material: ReferenceModel<MaterialModel> = asset_manager
+		let material: Link<MaterialModel> = asset_manager
 			.bake_if_not_exists("domain_material.bema")
 			.await
 			.expect("A material of a domain with a generator should bake");
+		let material = asset_manager
+			.memory_storage()
+			.get_resource(material.id())
+			.expect("the baked material should be stored");
 		let material: MaterialModel = crate::from_slice(&material.resource).unwrap();
 		assert_eq!(material.domain, domain);
 
@@ -379,7 +383,7 @@ async fn a_material_bakes_through_the_generator_of_its_domain() {
 	}
 
 	// A material whose domain has no generator can't be drawn by any renderer, so it fails to bake.
-	let baked: Result<ReferenceModel<MaterialModel>, _> = domain_asset_manager("Hologram")
+	let baked: Result<Link<MaterialModel>, _> = domain_asset_manager("Hologram")
 		.bake_if_not_exists("domain_material.bema")
 		.await;
 	assert!(baked.is_err(), "A material of an unknown domain should fail the bake.");
@@ -500,7 +504,7 @@ fn assembling_asset_manager(colors: &[&str], colliding: bool) -> AssetManager {
 /// Bakes the variants `asset_manager` holds, from `variant_0.bema` to `variant_<count - 1>.bema`.
 async fn bake_variants(asset_manager: &AssetManager, count: usize) {
 	for index in 0..count {
-		let _: ReferenceModel<VariantModel> = asset_manager
+		let _: Link<VariantModel> = asset_manager
 			.bake_if_not_exists(&format!("variant_{index}.bema"))
 			.await
 			.expect("Failed to bake a variant of the assembled material");
@@ -640,7 +644,7 @@ async fn solved_variants_keep_their_static_values() {
 	);
 	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
-	let _: ReferenceModel<VariantModel> = asset_manager
+	let _: Link<VariantModel> = asset_manager
 		.bake_if_not_exists("statics_variant.bema")
 		.await
 		.expect("Failed to bake the variant");
@@ -726,7 +730,7 @@ async fn variants_inherit_and_override_alpha_mode_and_sidedness() {
 	);
 	let resource_storage_backend = asset_manager.memory_storage();
 
-	let material: ReferenceModel<MaterialModel> = asset_manager
+	let material: Link<MaterialModel> = asset_manager
 		.bake_if_not_exists("foliage.bema")
 		.await
 		.expect("Failed to bake the material");
@@ -745,7 +749,7 @@ async fn variants_inherit_and_override_alpha_mode_and_sidedness() {
 		("solid", AlphaMode::Opaque, false),
 	] {
 		let id = format!("{name}.bema");
-		let _: ReferenceModel<VariantModel> = asset_manager
+		let _: Link<VariantModel> = asset_manager
 			.bake_if_not_exists(&id)
 			.await
 			.unwrap_or_else(|error| panic!("Failed to bake variant {name}: {error:?}"));
@@ -776,7 +780,7 @@ async fn assembled_shaders_query_only_the_variants_their_generator_asks_for() {
 	);
 	let resource_storage_backend = asset_manager.memory_storage();
 	for id in ["masked.bema", "solid.bema"] {
-		let _: ReferenceModel<VariantModel> = asset_manager
+		let _: Link<VariantModel> = asset_manager
 			.bake_if_not_exists(id)
 			.await
 			.unwrap_or_else(|error| panic!("Failed to bake variant {id}: {error:?}"));
@@ -795,7 +799,7 @@ async fn materials_default_to_opaque_one_sided_and_a_half_cutoff() {
 	let asset_manager = coverage_asset_manager(COVERAGE_GRAPH, "", &[("masked", r#", "alpha_mode": "Mask""#)]);
 	let resource_storage_backend = asset_manager.memory_storage();
 
-	let _: ReferenceModel<VariantModel> = asset_manager
+	let _: Link<VariantModel> = asset_manager
 		.bake_if_not_exists("masked.bema")
 		.await
 		.expect("Failed to bake the variant");
@@ -825,7 +829,7 @@ async fn invalid_alpha_mode_cutoff_or_sidedness_fails_to_bake() {
 		r#""double_sided": "true","#,
 	] {
 		let asset_manager = coverage_asset_manager(COVERAGE_GRAPH, fields, &[]);
-		let baked: Result<ReferenceModel<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
+		let baked: Result<Link<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
 		assert!(baked.is_err(), "fields {fields} should fail the bake");
 	}
 }
@@ -848,11 +852,11 @@ async fn reading_the_backdrop_needs_a_blended_material() {
 		r#""alpha_mode": "Blend","#,
 		&[("clear", ""), ("solid", r#", "alpha_mode": "Opaque""#)],
 	);
-	let _: ReferenceModel<VariantModel> = asset_manager
+	let _: Link<VariantModel> = asset_manager
 		.bake_if_not_exists("clear.bema")
 		.await
 		.expect("A variant that keeps its parent's blending should bake");
-	let solid: Result<ReferenceModel<VariantModel>, _> = asset_manager.bake_if_not_exists("solid.bema").await;
+	let solid: Result<Link<VariantModel>, _> = asset_manager.bake_if_not_exists("solid.bema").await;
 	assert!(
 		solid.is_err(),
 		"A variant that turns a blended parent opaque should fail the bake"
@@ -860,7 +864,7 @@ async fn reading_the_backdrop_needs_a_blended_material() {
 
 	for fields in ["", r#""alpha_mode": "Mask","#] {
 		let asset_manager = coverage_asset_manager(BACKDROP_GRAPH, fields, &[]);
-		let baked: Result<ReferenceModel<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
+		let baked: Result<Link<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
 		assert!(baked.is_err(), "fields {fields:?} should fail the bake");
 	}
 }
@@ -885,7 +889,7 @@ async fn displacement_needs_a_bound() {
 	);
 	let resource_storage_backend = asset_manager.memory_storage();
 	for (id, bound) in [("kept.bema", 0.25), ("wider.bema", 0.5)] {
-		let _: ReferenceModel<VariantModel> = asset_manager
+		let _: Link<VariantModel> = asset_manager
 			.bake_if_not_exists(id)
 			.await
 			.unwrap_or_else(|error| panic!("Failed to bake variant {id}: {error:?}"));
@@ -894,11 +898,11 @@ async fn displacement_needs_a_bound() {
 
 	for fields in ["", r#""displacement_bound": -0.1,"#, r#""displacement_bound": "0.25","#] {
 		let asset_manager = coverage_asset_manager(SWAY_GRAPH, fields, &[]);
-		let baked: Result<ReferenceModel<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
+		let baked: Result<Link<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
 		assert!(baked.is_err(), "fields {fields:?} should fail the bake");
 	}
 	let asset_manager = coverage_asset_manager(COVERAGE_GRAPH, r#""displacement_bound": 0.25,"#, &[]);
-	let baked: Result<ReferenceModel<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
+	let baked: Result<Link<MaterialModel>, _> = asset_manager.bake_if_not_exists("foliage.bema").await;
 	assert!(baked.is_err(), "a bound on a graph that doesn't displace should fail the bake");
 }
 

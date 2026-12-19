@@ -173,7 +173,9 @@ impl ClipNode {
 		let animation = decoding.animation(id).ok_or_else(|| {
 			format!("The most likely cause is that clip '{id}' isn't loaded. Load the sequence with `LoadedSequence::load`, which loads the clips its transform tracks name.")
 		})?;
-		let skeleton = animation.skeleton.resource();
+		let skeleton = decoding.skeleton(animation.skeleton.as_str()).ok_or_else(|| {
+			format!("The most likely cause is that the skeleton of clip '{id}' isn't loaded. Load the sequence with `LoadedSequence::load`, or pass the skeleton to `LoadedSequence::with_animation`.")
+		})?;
 		let followed = unique_node(skeleton, node).map_err(|lookup| match lookup {
 			NodeLookup::Missing => format!(
 				"The most likely cause is that clip '{id}''s skeleton has no node named '{node}'. Use the node's name in the source file."
@@ -203,7 +205,8 @@ impl ClipNode {
 	fn at(&mut self, seconds: f64, evaluation: &Evaluation<'_>) -> Option<Transform> {
 		let animation = evaluation.animation(&self.clip)?;
 		let time = (seconds + self.offset) as f32;
-		crate::animation::skeletal::sample_local_pose(animation, time, &mut self.local);
+		let skeleton = evaluation.skeleton(animation.skeleton.as_str())?;
+		crate::animation::skeletal::sample_local_pose(skeleton, animation, time, &mut self.local);
 		// Composes the chain root first, as the global pose does, so the node's transform matches it.
 		let global = self
 			.chain

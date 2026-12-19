@@ -23,9 +23,29 @@ The binary payload contains the actual bytes consumed by a renderer, audio syste
 The reference contains the typed resource metadata and a reader for the payload.
 
 `request` reads each resource from storage once and passes that record to the model's `StoredModel` implementation, which builds the reference and resolves its dependencies.
-For example, a material reference resolves its shader and parameter resources concurrently.
+For example, a variant reference resolves its material, and a flipbook reference resolves its image.
 A mesh reference exposes stream descriptions for packed vertex and index data, and names its distinct material variants in `Mesh::materials` by ID, as `Link`s.
 Each primitive names its variant by index. Request a variant by its ID when your system needs it, so a mesh load doesn't read every material's shaders and textures once per primitive.
+
+## Links between resources
+
+A model names another resource with a `Link<M>`, where `M` is the model of the class it names. Use the `Link` type for every such field. Never store a resource ID as a bare `String`, and never store a copy of the other resource's model.
+
+```rust
+pub struct ParticleSystem {
+	pub draw_pipeline: Link<Pipeline>,
+	pub flipbook: Option<Link<FlipbookModel>>,
+}
+```
+
+A `Link` stores the ID only, so the record stays small and doesn't change when the resource it names does. The class parameter is checked at compile time and costs nothing in the store. Use a plain `Link` for a list that mixes classes, as a level's instances do.
+
+Keep these rules when you add or change a link:
+
+- Get a link from `BakeContext::bake_dependency` when the bake reads the other resource, and from `BakeContext::link` when it only names it. Both start the other resource's bake, so a stored link never names a resource that no bake produces. `Link::new` exists for models built in memory, such as a terrain's nodes and tests.
+- Read what a link names during a bake with `BakeContext::model`, which returns the stored model, or `BakeContext::solve`, which returns the runtime resource. Both record the resource as an input of the bake. A model never holds what its links name, so a bake that needs it must read it.
+- Decide in the class's `StoredModel::solve_stored` whether a request follows the link. Follow it when one consumer owns the result and needs it at once, as a variant does with its material. Leave it as an ID when many resources share what it names, as clips share a skeleton and materials share shaders, and let the consumer request it once. The [resource classes](/docs/reference/resource-store#resource-classes) table records the choice for every class.
+- List every link in the model's `references`, described under [Resource storage backends](#resource-storage-backends).
 
 ## Stored records while a bake runs
 
@@ -87,7 +107,7 @@ how it evaluates those queries as long as it preserves the query contract.
 In development builds, `ProcessedAsset::new` also collects the IDs of the
 resources a model refers to from `Model::references`, and the ReDB backend
 stores them in the same transaction as the resource, for `beld browse`. When
-you add a model field that holds a `ReferenceModel` or another resource's ID,
+you add a model field that holds a `Link`,
 add it to the model's `references` and to the per-class table in the
 [development records](/docs/reference/resource-store#development-records)
 reference. Release builds neither collect nor store references, so shipped
@@ -140,7 +160,7 @@ A change must keep these rules true:
 - Keep each output of a bake in a row of its own, in the `resource-outputs` table, and change both provenance tables only through `ProvenanceTables`. A list inside the producer's record is written again for every resource the bake stores, so storing thousands of them costs the square of their number.
 - Keep the first half of a UID a hash of the ID up to its fragment. Every table is keyed by UID, so the resources of one source file sit on neighboring pages. With a hash of the whole ID, each resource of a file lands on pages of its own, in an index that outgrows its cache: a bake of 905,000 resources fell from storing 1,088 a second to 240. `the_resources_of_one_file_are_listed_together` guards this.
 - Publish the resources a bake stores in bulk through `ResourceTransaction::commit_all`, which `BakeContext::store_group` calls. ReDB runs one write at a time, and a commit writes every page it changed even when it doesn't wait for the disk, so a commit for each resource makes the index the limit of the bake. The two rules only work together: on a copy of that bake's 11 GB index, groups of 24 with neighboring UIDs stored 13,668 records a second, against 1,090 one at a time with scattered UIDs, and either change alone gained a fifth at most. `a_group_is_published_in_one_write_with_the_records_that_tie_it_to_its_producer` guards that a group publishes whole, with its provenance.
-- Store a `Link`, not a `ReferenceModel`, for a resource the consumers of a model request themselves. A `ReferenceModel` carries the whole record of what it names, and that record carries its own: each mesh of that map held 5 KB of its material variant, the variant's material, and the interfaces of its shaders, and a record over a page takes two.
+- Name another resource with a `Link`, never with a copy of its model; see [Links between resources](#links-between-resources). A copy carries the copies inside it: each mesh of that map held 5 KB of its material variant, the variant's material, and the interfaces of its shaders, and a record over a page takes two. A copy also changes when the resource it copies does, which makes every resource that holds it stale.
 - Start every durable write with `begin_durable_write`, which saves the state ReDB needs to reopen. Without it, a store whose program stopped before closing it reads and checks the whole of `resources.db` the next time it opens: 157 seconds for the 9 GB of a map with 700,000 resources.
 - Flush only when no root bake is in flight. Syncs and durable commits issued in the middle of a bake queue behind each other on the disk, and every image waiting to be stored keeps its levels in memory meanwhile; see [GPU backpressure](/docs/develop/resource-management/assets#gpu-backpressure).
 

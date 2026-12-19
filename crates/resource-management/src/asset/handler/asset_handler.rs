@@ -381,7 +381,7 @@ impl<'a> BakeContext<'a> {
 	}
 
 	/// Schedules `id` in the background and returns a [`Link`] immediately without waiting or recording a dependency (use [`Self::bake_dependency`] to read contents).
-	pub fn link(&self, id: &str) -> Link {
+	pub fn link<M>(&self, id: &str) -> Link<M> {
 		if !self.stores(id) {
 			self.workers.link(id.to_owned(), self.requested.as_ref());
 		}
@@ -394,7 +394,7 @@ impl<'a> BakeContext<'a> {
 	}
 
 	/// Bakes a dependency on asset workers if needed and returns its stored model.
-	pub async fn bake_dependency<M: Model>(&self, id: &str) -> Result<ReferenceModel<M>, LoadErrors> {
+	pub async fn bake_dependency<M: Model>(&self, id: &str) -> Result<Link<M>, LoadErrors> {
 		Ok(self.bake_dependencies(&[id.to_owned()], 1).await?.remove(0))
 	}
 
@@ -403,7 +403,7 @@ impl<'a> BakeContext<'a> {
 		&self,
 		ids: &[String],
 		max_concurrency: usize,
-	) -> Result<Vec<ReferenceModel<M>>, LoadErrors> {
+	) -> Result<Vec<Link<M>>, LoadErrors> {
 		use utils::r#async::StreamExt as _;
 
 		let mode = if self.forced {
@@ -458,7 +458,7 @@ impl<'a> BakeContext<'a> {
 	}
 
 	/// Solves a baked dependency into its runtime resource, recording all transitively read resources as bake inputs.
-	pub async fn solve<M: StoredModel>(&self, dependency: ReferenceModel<M>) -> Result<Reference<M::Resource>, LoadErrors> {
+	pub async fn solve<M: StoredModel>(&self, dependency: Link<M>) -> Result<Reference<M::Resource>, LoadErrors> {
 		let storage = self.recording_storage();
 		let storage: &dyn resource::ReadStorageBackend = &storage;
 		let (stored, reader) = storage.read(dependency.id()).await.ok_or(LoadErrors::FailedToProcess)?;
@@ -468,6 +468,26 @@ impl<'a> BakeContext<'a> {
 		M::solve_stored(stored, reader, storage)
 			.await
 			.map_err(|_| LoadErrors::FailedToProcess)
+	}
+
+	/// Reads the stored model a dependency names and records it as an input of this bake, for a bake that needs more of
+	/// the dependency than its ID. Only that record becomes an input: read what it links in turn to depend on that too.
+	pub async fn model<M>(&self, dependency: &Link<M>) -> Result<M, LoadErrors>
+	where
+		M: Model,
+		M::Archived: for<'b> rkyv::bytecheck::CheckBytes<crate::ResourceHighValidator<'b>>
+			+ rkyv::Deserialize<M, crate::ResourceHighDeserializer>,
+	{
+		let id = dependency.id();
+		let Some((stored, _)) = self.asset_manager.resource_storage_backend.read(id).await else {
+			self.record_dependency(id.as_str(), MISSING_RESOURCE);
+			return Err(LoadErrors::FailedToProcess);
+		};
+		self.record_dependency(id.as_str(), resource_fingerprint(&stored));
+		if stored.class() != M::get_class() {
+			return Err(LoadErrors::FailedToProcess);
+		}
+		crate::from_slice(stored.resource()).map_err(|_| LoadErrors::FailedToProcess)
 	}
 
 	/// Returns the stored class name of `id` (bake via [`Self::bake_dependency`] first; this only reads storage).
@@ -637,7 +657,7 @@ impl<'a> BakeContext<'a> {
 		mut resource: ProcessedAsset,
 	) -> Result<SerializableResource, LoadErrors> {
 		// Incremental transactions are uncompressed, so reserved size equals decoded size; dropping discards on error.
-		self.prepare(&mut resource, transaction.expected_size())?;
+		self.prepare(&mut resource, transaction.expected_size()).await?;
 		self.commit_validated(transaction, resource).await
 	}
 
@@ -657,7 +677,7 @@ impl<'a> BakeContext<'a> {
 
 	/// Post-processes, validates, and stores a resource produced by this bake, returning its stored metadata.
 	pub async fn store(&self, mut resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
-		self.prepare(&mut resource, data.len())?;
+		self.prepare(&mut resource, data.len()).await?;
 
 		let stored = self
 			.asset_manager
@@ -676,7 +696,7 @@ impl<'a> BakeContext<'a> {
 		data: T,
 	) -> Result<SerializableResource, LoadErrors> {
 		// Validate the decoded size before CPU compression changes what the transaction reserves.
-		self.prepare(&mut resource, data.buf_len())?;
+		self.prepare(&mut resource, data.buf_len()).await?;
 
 		let id = ResourceId::new(resource.id());
 		let storage = self.asset_manager.resource_storage_backend.as_ref();
@@ -705,7 +725,7 @@ impl<'a> BakeContext<'a> {
 		let storage = self.asset_manager.resource_storage_backend.as_ref();
 		// Each payload waits on the disk, so several are written at once. They're published together afterwards.
 		let writes = resources.into_iter().map(|(mut resource, data)| async move {
-			self.prepare(&mut resource, data.buf_len())?;
+			self.prepare(&mut resource, data.buf_len()).await?;
 			let transaction = resource::storage_backend::write_complete_owned_resource(
 				data,
 				resource.streams.as_deref(),
@@ -732,9 +752,9 @@ impl<'a> BakeContext<'a> {
 	}
 
 	/// Post-processes, tags secondary outputs with this bake's producer ID, and runs project validators before storing.
-	fn prepare(&self, resource: &mut ProcessedAsset, payload_size: usize) -> Result<(), LoadErrors> {
+	async fn prepare(&self, resource: &mut ProcessedAsset, payload_size: usize) -> Result<(), LoadErrors> {
 		// Post-processes change the resource first, so validators judge what is stored.
-		self.post_process(resource)?;
+		self.post_process(resource).await?;
 		if resource.id() != self.requested.as_ref() {
 			resource.set_producer(self.requested.as_ref());
 		}
@@ -755,11 +775,11 @@ impl<'a> BakeContext<'a> {
 	}
 
 	/// Runs class post-processes in order (via `prepare` so no store path skips them) and records the class setting even when empty.
-	fn post_process(&self, resource: &mut ProcessedAsset) -> Result<(), LoadErrors> {
+	async fn post_process(&self, resource: &mut ProcessedAsset) -> Result<(), LoadErrors> {
 		self.setting(&post_process_setting(resource.class()));
 		for post_process in &self.asset_manager.post_processes {
 			if post_process.class() == resource.class() {
-				post_process.process(self, resource)?;
+				post_process.process(self, resource).await?;
 			}
 		}
 		Ok(())
@@ -1061,7 +1081,7 @@ use crate::asset::{
 	storage_backend::AssetVersion,
 };
 use crate::{
-	Link, Model, ProcessedAsset, Reference, ReferenceModel, SerializableResource, StoredModel, asset,
+	Link, Model, ProcessedAsset, Reference, SerializableResource, StoredModel, asset,
 	r#async::BoxedFuture,
 	processing::processors::image::ImageProcessor,
 	resource,

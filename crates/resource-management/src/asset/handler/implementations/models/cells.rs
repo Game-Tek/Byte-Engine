@@ -349,7 +349,7 @@ pub(super) async fn placed_boxes(context: &BakeContext<'_>, entities: &[EntitySo
 async fn static_mesh_bounds(context: &BakeContext<'_>, meshes: &[String]) -> Vec<Option<AABB<ModelSpace>>> {
 	let bounds = meshes.iter().map(|id| async move {
 		let mesh = context.bake_dependency::<MeshModel>(id).await.ok()?;
-		let mesh: MeshModel = crate::from_slice(&mesh.resource).ok()?;
+		let mesh = context.model(&mesh).await.ok()?;
 		let moves = |primitive: &crate::resources::geometry::mesh::Primitive| {
 			primitive.skin.is_some() || primitive.transform_node.is_some()
 		};
@@ -400,7 +400,7 @@ pub(super) async fn bake_cell_resource(context: BakeContext<'_>, id: ResourceId<
 	// the level of its parent, and one of the last step by the level itself, which tells a cell it stored from one an
 	// earlier cut left behind.
 	let baked = context.bake_dependency::<Level>(level.as_ref()).await?;
-	let baked: Level = crate::from_slice(&baked.resource).map_err(|_| LoadErrors::FailedToProcess)?;
+	let baked = context.model(&baked).await?;
 	let names = |level: &Level, id: &str| level.on_request.iter().any(|link| link.id().as_str() == id);
 	let (mut named, mut column, mut row) = (id.as_ref().to_string(), column, row);
 	for step in step + 1..=MAX_STEPS as i32 {

@@ -48,7 +48,7 @@ fn a_full_sequence_bakes_with_its_names_resolved_and_its_resources_linked() {
 	);
 	assert_eq!(
 		sequence.setups[0].source,
-		SetupSource::Resource("setups/night.setup".to_string())
+		SetupSource::Resource(crate::Link::new("setups/night.setup"))
 	);
 	let SetupSource::Inline(close) = &sequence.setups[1].source else {
 		panic!("an in-place setup should stay in place");

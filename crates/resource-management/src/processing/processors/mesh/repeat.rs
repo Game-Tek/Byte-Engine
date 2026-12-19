@@ -308,7 +308,7 @@ mod tests {
 
 	use super::{BakedPrimitive, ClusterPrimitive, Placement};
 	use crate::{
-		ReferenceModel,
+		Link,
 		processing::processors::mesh::{MeshPrimitiveSource, MeshProcessorSession, MeshSettings},
 		resources::{ModelSpace, geometry::mesh::Mesh, shading::material::VariantModel},
 		types::{AlphaMode, VertexComponent, VertexSemantics},
@@ -358,15 +358,7 @@ mod tests {
 
 	/// Finishes `session` with one opaque material, and returns the mesh with its payload.
 	fn finish(session: MeshProcessorSession) -> (Mesh, Box<[u8]>) {
-		let variant = VariantModel {
-			material: ReferenceModel::new_serialized("quad.material", 0, 0, Vec::new(), None),
-			variables: Vec::new(),
-			alpha_mode: AlphaMode::Opaque,
-			double_sided: false,
-			displacement_bound: 0.0,
-		};
-		let material = ReferenceModel::new_serialized("quad.variant", 0, 0, crate::to_vec(&variant).unwrap(), None);
-		let processed = session.finish(&[material]);
+		let processed = session.finish(&[Link::new("quad.variant")], &[false]);
 		let model = processed.mesh;
 		let mesh = Mesh {
 			skeleton: None,

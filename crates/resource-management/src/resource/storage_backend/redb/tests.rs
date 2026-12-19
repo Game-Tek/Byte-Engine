@@ -833,26 +833,11 @@ async fn packed_stores_answer_class_and_property_queries() {
 }
 
 fn variant_for(domain: &str) -> crate::resources::shading::material::VariantModel {
-	use crate::resources::shading::material::{MaterialModel, VariantModel};
+	use crate::resources::shading::material::VariantModel;
 
-	let material = MaterialModel {
-		double_sided: false,
-		alpha_mode: crate::types::AlphaMode::Opaque,
-		displacement_bound: 0.0,
-		shaders: Vec::new(),
-		domain: domain.to_string(),
-		parameters: Vec::new(),
-		program: crate::resources::shading::material::MaterialProgram {
-			graph: String::new(),
-			parameters: Vec::new(),
-			identity: 0,
-			reads_backdrop: false,
-			translucent: false,
-			displaces: false,
-		},
-	};
 	VariantModel {
-		material: crate::ReferenceModel::new("materials/shared.material", 0, 0, &material, None),
+		material: crate::Link::new("materials/shared.material"),
+		domain: domain.to_string(),
 		variables: Vec::new(),
 		alpha_mode: crate::types::AlphaMode::Opaque,
 		double_sided: false,
@@ -882,7 +867,7 @@ async fn references_are_stored_with_the_resource_and_removed_with_it() {
 	let compute = |shader: &str| Pipeline {
 		name: "compute".to_string(),
 		kind: PipelineKind::Compute {
-			shader: shader.to_string(),
+			shader: crate::Link::new(shader),
 			push_constants: Vec::new(),
 		},
 	};

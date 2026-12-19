@@ -645,7 +645,7 @@ impl AnimationSystem {
 #[cfg(test)]
 mod tests {
 	use resource_management::{
-		Reference,
+		Link,
 		resources::{
 			geometry::animation::{Animation, ClipEvent, NodeTrack, TranslationCurve},
 			geometry::skeleton::{LocalTransform, Skeleton},
@@ -671,15 +671,13 @@ mod tests {
 
 	/// Packs [`moving_clip`] with `events`, each a name and a time in seconds.
 	fn clip_with_events(name: &str, speed: f32, events: &[(&str, f32)]) -> PackedAnimationData {
-		PackedAnimationData::from_resource(Animation {
+		let skeleton = Skeleton {
+			nodes: vec![test_node(Some("root"), None, LocalTransform::identity())],
+			root_bone: None,
+		};
+		let animation = Animation {
 			name: Some(name.into()),
-			skeleton: Reference::in_memory(
-				"test.skeleton",
-				Skeleton {
-					nodes: vec![test_node(Some("root"), None, LocalTransform::identity())],
-					root_bone: None,
-				},
-			),
+			skeleton: Link::new("test.skeleton"),
 			duration: 1.0,
 			frame_rate: Some(10.0),
 			tracks: vec![NodeTrack {
@@ -696,7 +694,8 @@ mod tests {
 				.iter()
 				.map(|&(name, time)| ClipEvent { name: name.into(), time })
 				.collect(),
-		})
+		};
+		PackedAnimationData::from_resource(animation, Some(skeleton))
 	}
 
 	/// Steps a system that plays one animator of `graph` from `pool`, and returns the event names it fires.
@@ -1028,20 +1027,18 @@ mod tests {
 			translation: math::Vector::new(0.0, 1.0, 0.0),
 			..LocalTransform::identity()
 		};
-		PackedAnimationData::from_resource(Animation {
+		let skeleton = Skeleton {
+			nodes: vec![
+				test_node(Some("root"), None, LocalTransform::identity()),
+				test_node(Some("hand"), Some(0), hand),
+				test_node(Some("twin"), Some(0), LocalTransform::identity()),
+				test_node(Some("twin"), Some(0), LocalTransform::identity()),
+			],
+			root_bone: None,
+		};
+		let animation = Animation {
 			name: Some("armed".into()),
-			skeleton: Reference::in_memory(
-				"armed.skeleton",
-				Skeleton {
-					nodes: vec![
-						test_node(Some("root"), None, LocalTransform::identity()),
-						test_node(Some("hand"), Some(0), hand),
-						test_node(Some("twin"), Some(0), LocalTransform::identity()),
-						test_node(Some("twin"), Some(0), LocalTransform::identity()),
-					],
-					root_bone: None,
-				},
-			),
+			skeleton: Link::new("armed.skeleton"),
 			duration: 1.0,
 			frame_rate: Some(10.0),
 			tracks: vec![NodeTrack {
@@ -1055,7 +1052,8 @@ mod tests {
 			}],
 			root_displacement: None,
 			events: Vec::new(),
-		})
+		};
+		PackedAnimationData::from_resource(animation, Some(skeleton))
 	}
 
 	/// A system playing [`armed_clip`] on one animator, and the routes bone anchors post on.

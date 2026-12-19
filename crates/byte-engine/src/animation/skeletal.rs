@@ -6,20 +6,19 @@ use resource_management::resources::{
 
 use super::math::{CurveInterpolation, CurveValue, KeySpan, interpolate};
 
-/// Samples one clip into a complete source-skeleton local pose.
+/// Samples one clip into a complete local pose of `skeleton`, the skeleton the clip names.
 ///
+/// A clip stores its skeleton's ID only, so request the skeleton once and pass it to every sample.
 /// Missing curves retain their node's rest-local component. The caller owns
 /// the output so retained animation state can reuse its capacity each frame.
 /// Next, blend or inertialize the local pose before calling
 /// [`write_global_pose`].
-pub fn sample_local_pose(animation: &Animation, time: f32, output: &mut Vec<LocalTransform>) {
-	sample_tracks(&animation.skeleton.resource().nodes, &animation.tracks, time, output);
+pub fn sample_local_pose(skeleton: &Skeleton, animation: &Animation, time: f32, output: &mut Vec<LocalTransform>) {
+	sample_tracks(&skeleton.nodes, &animation.tracks, time, output);
 }
 
 /// Samples `tracks` at `time` into a complete local pose of the skeleton `nodes` form, as [`sample_local_pose`]
-/// does for a solved clip.
-///
-/// Bake steps use it on a clip model, whose skeleton isn't solved yet.
+/// does for a clip.
 pub(crate) fn sample_tracks(nodes: &[SkeletonNode], tracks: &[NodeTrack], time: f32, output: &mut Vec<LocalTransform>) {
 	output.clear();
 	output.extend(nodes.iter().map(|node| node.rest_local));

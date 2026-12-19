@@ -5,8 +5,9 @@
 use resource_management::{
 	BakeContext, PostProcess, ResourceId,
 	asset::handler::LoadErrors,
+	r#async::BoxedFuture,
 	resources::geometry::{
-		animation::{AnimationModel, ClipEvent},
+		animation::{Animation, ClipEvent},
 		skeleton::{LocalTransform, SkeletonNode},
 	},
 };
@@ -84,7 +85,7 @@ impl FootContacts {
 }
 
 impl PostProcess for FootContacts {
-	type Model = AnimationModel;
+	type Model = Animation;
 
 	fn identity(&self) -> u64 {
 		use std::hash::{Hash as _, Hasher as _};
@@ -99,13 +100,31 @@ impl PostProcess for FootContacts {
 		hasher.finish()
 	}
 
-	fn process(&self, context: &BakeContext<'_>, id: ResourceId<'_>, model: &mut AnimationModel) -> Result<(), LoadErrors> {
-		let skeleton = model.skeleton_model().map_err(|error| {
+	fn process<'a, 'c: 'a>(
+		&'a self,
+		context: &'a BakeContext<'c>,
+		id: ResourceId<'a>,
+		model: &'a mut Animation,
+	) -> BoxedFuture<'a, Result<(), LoadErrors>> {
+		Box::pin(self.bake_events(context, id, model))
+	}
+}
+
+impl FootContacts {
+	/// Reads the clip's skeleton, finds where each configured foot lands, and adds one event per landing to `model`.
+	async fn bake_events(
+		&self,
+		context: &BakeContext<'_>,
+		id: ResourceId<'_>,
+		model: &mut Animation,
+	) -> Result<(), LoadErrors> {
+		// The clip stores its skeleton's ID only. Reading it here records the skeleton as an input of the clip's bake.
+		let skeleton = context.model(&model.skeleton).await.inspect_err(|_| {
 			context.error(format_args!(
-				"Foot contacts could not be found for clip '{}'. {error}",
-				id.as_ref()
+				"Foot contacts could not be found for clip '{}'. The most likely cause is that its skeleton '{}' isn't stored. Bake the clip's source file again.",
+				id.as_ref(),
+				model.skeleton
 			));
-			LoadErrors::FailedToProcess
 		})?;
 		let feet: Vec<(usize, &Foot)> = self
 			.feet
@@ -165,7 +184,7 @@ impl PostProcess for FootContacts {
 
 /// Samples the clip at every frame and returns the object-space position of each of `bones` at each, frame by frame:
 /// the positions of frame `f` are at `f * bones.len()..`.
-fn foot_positions(nodes: &[SkeletonNode], model: &AnimationModel, frame_rate: f32, bones: &[usize]) -> Vec<[f32; 3]> {
+fn foot_positions(nodes: &[SkeletonNode], model: &Animation, frame_rate: f32, bones: &[usize]) -> Vec<[f32; 3]> {
 	// A small tolerance keeps the last frame of a clip whose duration is a whole number of frames.
 	let frames = (model.duration * frame_rate + 1e-3).floor() as usize + 1;
 	let mut positions = Vec::with_capacity(frames * bones.len());

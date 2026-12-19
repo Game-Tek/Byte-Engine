@@ -87,7 +87,7 @@ pub(crate) fn pack_database(database: MotionDatabase) -> (DatabaseInfo, Box<[u32
 		.into_iter()
 		.map(|clip| {
 			let placed = DatabaseClip {
-				id: clip.id.into(),
+				id: clip.id.as_str().into(),
 				first,
 				frames: clip.frames as usize,
 				pickable: clip.pickable as usize,

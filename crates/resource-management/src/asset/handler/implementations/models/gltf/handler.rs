@@ -28,7 +28,7 @@ impl GLTFAssetHandler {
 		url: ResourceId<'_>,
 		buffers: &[Cow<'_, [u8]>],
 		vertex_layout: Vec<VertexComponent>,
-		skeleton: Option<ReferenceModel<SkeletonModel>>,
+		skeleton: Option<Link<SkeletonModel>>,
 		skin_bindings: Vec<SkinBinding>,
 		primitives: &[(gltf::Primitive<'a>, math::Matrix, Option<u32>, Option<u32>)],
 		material_slots: &[usize],
@@ -306,10 +306,14 @@ impl AssetHandler for GLTFAssetHandler {
 				LoadErrors::FailedToProcess
 			})?;
 		declare_clip_events(&context, spec.as_ref(), gltf.animations().len(), &mut animation)?;
-		animation.measure_root_displacement().map_err(|error| {
-			context.error(error);
-			LoadErrors::FailedToProcess
+		// Read as stored, so the clip measures the root bone a post-process may have set on the skeleton.
+		let skeleton = context.model(&animation.skeleton).await.inspect_err(|_| {
+			context.error(format_args!(
+				"Animation skeleton '{}' could not be read. The most likely cause is a skeleton that failed to bake. Bake it again.",
+				animation.skeleton.id().as_str()
+			));
 		})?;
+		animation.measure_root_displacement(&skeleton);
 
 		context.store(ProcessedAsset::new(url, animation), &[]).await.map(drop)
 	}

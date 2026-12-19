@@ -10,7 +10,7 @@ use resource_management::{
 	types::BitDepths,
 };
 use resource_management::{
-	ReferenceModel,
+	Link,
 	ResourceId,
 	asset::{FileStorageBackend, manager::AssetManager},
 	r#async::Executor,
@@ -454,7 +454,7 @@ fn default_asset_manager_bakes_fbx_mesh_and_generated_materials() {
 			ReDBStorageBackend::new(resources_path.clone()).unwrap(),
 		);
 
-		let mesh: ReferenceModel<MeshModel> = asset_manager
+		let mesh: Link<MeshModel> = asset_manager
 			.with_workers(async |workers| workers.bake_if_not_exists("triangle_move.fbx").await)
 			.expect("FBX mesh baking failed. The most likely cause is broken BELD handler or shader-generator registration.");
 

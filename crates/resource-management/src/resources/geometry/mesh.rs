@@ -1,5 +1,5 @@
 use crate::{
-	Link, Reference, ReferenceModel, Solver, resource,
+	Link, Reference, Solver, resource,
 	resource::solver::SolveError,
 	resources::geometry::skeleton::{Skeleton, SkeletonModel, SkinBinding, SkinJoint},
 	resources::geometry::streams::{decode_normal, decode_position, visit_triangles},
@@ -109,7 +109,7 @@ pub struct Mesh {
 	pub position_step: f32,
 	pub streams: Vec<Stream>,
 	/// The distinct material variants the primitives draw with.
-	pub materials: Vec<Link>,
+	pub materials: Vec<Link<VariantModel>>,
 	pub primitives: Vec<Primitive>,
 }
 
@@ -120,7 +120,7 @@ impl Mesh {
 
 	/// Returns the material variant a primitive draws with. Request it as a
 	/// [`Variant`](crate::resources::shading::material::Variant) by its ID.
-	pub fn material(&self, primitive: &Primitive) -> &Link {
+	pub fn material(&self, primitive: &Primitive) -> &Link<VariantModel> {
 		&self.materials[primitive.material as usize]
 	}
 
@@ -209,14 +209,14 @@ impl Mesh {
 /// The `MeshModel` struct preserves processed geometry and skeletal bindings for storage and later runtime solving.
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct MeshModel {
-	pub skeleton: Option<ReferenceModel<SkeletonModel>>,
+	pub skeleton: Option<Link<SkeletonModel>>,
 	pub skins: Vec<SkinBinding>,
 	pub vertex_components: Vec<VertexComponent>,
 	pub position_step: f32,
 	pub streams: Vec<Stream>,
 	/// The distinct material variants, each named once however many primitives use it. Only their IDs are stored,
 	/// so a store with many meshes holds each variant once.
-	pub materials: Vec<Link>,
+	pub materials: Vec<Link<VariantModel>>,
 	pub primitives: Vec<Primitive>,
 }
 

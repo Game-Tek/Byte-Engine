@@ -30,7 +30,7 @@ A clip holds:
 | Field | Value |
 | --- | --- |
 | `name` | Optional. |
-| `skeleton` | The skeleton the clip was authored for. |
+| `skeleton` | The resource ID of the skeleton the clip was authored for. Clips that name one skeleton share it. |
 | `duration` | Seconds. Finite and zero or more. |
 | `frame_rate` | Optional. Frames per second when the source format records one; glTF records none. Finite and positive when present. |
 | `tracks` | One track per animated node, in strictly ascending node order. A track has at least one of a translation curve, a rotation curve, and a scale curve. |
@@ -201,6 +201,11 @@ database.
 | `Loading` | The load is queued or in flight. |
 | `WaitingForCapacity` | The load queue holds 64 requests, or no room could be made. Request again later. |
 | `Failed` | The load failed or the clip is larger than the whole budget. |
+
+A clip names its skeleton by resource ID. The pool holds one copy of each
+skeleton that its resident clips name, loads it with the first clip that names
+it, and drops it with the last. The byte budget counts the arena, not the
+skeletons.
 
 The pool admits loaded clips and evicts clips only before and after animators
 are evaluated, never while they sample. When a clip doesn't fit, the pool

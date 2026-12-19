@@ -527,7 +527,7 @@ async fn request_graphs(resource_manager: &ResourceManager, id: &str) -> Result<
 			})?
 			.into_resource();
 		pending.extend(graph.nodes.iter().filter_map(|node| match node {
-			AudioGraphNode::Graph { resource_id } => Some(resource_id.clone()),
+			AudioGraphNode::Graph { resource_id } => Some(resource_id.to_string()),
 			_ => None,
 		}));
 		graphs.insert(id, graph);

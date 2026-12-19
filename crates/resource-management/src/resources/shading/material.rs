@@ -1,7 +1,7 @@
 use serde::Serialize;
 
 use crate::{
-	Link, Reference, ReferenceModel, Solver, resource,
+	Link, Reference, Solver, resource,
 	resource::solver::SolveError,
 	types::{AlphaMode, ShaderTypes},
 };
@@ -13,7 +13,8 @@ pub struct Material {
 	/// See [`Variant::displacement_bound`].
 	pub(crate) displacement_bound: f32,
 
-	pub shaders: Vec<Reference<Shader>>,
+	/// The material's compiled shaders. A consumer requests the one of the stage it draws with by its ID.
+	pub shaders: Vec<MaterialShader>,
 
 	/// The domain the material belongs to, such as `World` for the scene renderer or `UI` for the user interface. Only
 	/// the renderer of that domain draws it.
@@ -33,7 +34,7 @@ pub struct MaterialModel {
 	/// See [`Variant::displacement_bound`].
 	pub(crate) displacement_bound: f32,
 
-	pub(crate) shaders: Vec<ReferenceModel<Shader>>,
+	pub(crate) shaders: Vec<MaterialShader>,
 
 	/// See [`Material::domain`].
 	pub domain: String,
@@ -79,9 +80,24 @@ pub(crate) struct ProgramParameter {
 	pub(crate) dynamic: bool,
 }
 
+/// The `MaterialShader` struct names one compiled shader of a material with the stage it runs as, so a renderer picks
+/// the shader it needs without loading any of them.
+///
+/// Next, request the shader as a [`Shader`] by [`Link::id`], or hand the ID to the pipeline that compiles it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct MaterialShader {
+	pub stage: ShaderTypes,
+	pub shader: Link<Shader>,
+}
+
 impl Material {
-	pub fn shaders(&self) -> &[Reference<Shader>] {
+	pub fn shaders(&self) -> &[MaterialShader] {
 		&self.shaders
+	}
+
+	/// Returns the ID of the material's shader that runs as `stage`, if it has one.
+	pub fn shader(&self, stage: ShaderTypes) -> Option<crate::ResourceId<'_>> {
+		self.shaders.iter().find(|shader| shader.stage == stage).map(|shader| shader.shader.id())
 	}
 
 	pub fn alpha_mode(&self) -> &AlphaMode {
@@ -101,7 +117,7 @@ fn material_references(material: &MaterialModel) -> Vec<&str> {
 	material
 		.shaders
 		.iter()
-		.map(|shader| shader.id().as_str())
+		.map(|shader| shader.shader.id().as_str())
 		.chain(
 			material
 				.parameters
@@ -125,7 +141,7 @@ impl crate::StoredModel for MaterialModel {
 	fn solve_stored<'de>(
 		gr: crate::SerializableResource,
 		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::ReadStorageBackend,
+		_: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Material>, SolveError>> {
 		crate::r#async::future(async move {
 			let MaterialModel {
@@ -138,15 +154,13 @@ impl crate::StoredModel for MaterialModel {
 				program,
 			} = crate::from_slice(&gr.resource).map_err(|e| SolveError::DeserializationFailed(e.to_string()))?;
 
-			let resolved_shaders = super::super::solve_all(shaders, storage_backend).await?;
-			
 			Ok(Reference::from_stored(
 				gr,
 				Material {
 					double_sided,
 					displacement_bound,
 					alpha_mode,
-					shaders: resolved_shaders,
+					shaders,
 					domain,
 					parameters,
 					program,
@@ -156,21 +170,6 @@ impl crate::StoredModel for MaterialModel {
 		})
 	}
 }
-
-// impl <'a, 'de> Solver<'de, RequestReference<'a, Material<'a>>> for ReferenceModel<MaterialModel> {
-// 	async fn solve(self, storage_backend: &dyn StorageBackend) -> Result<RequestReference<'a, Material<'a>>, SolveError> {
-// 		let (gr, reader) = storage_backend.read(&self.id).await.ok_or_else(|| SolveError::StorageError)?;
-// 		let MaterialModel { double_sided, alpha_mode, shaders, model, parameters } = MaterialModel::deserialize(bson::Deserializer::new(gr.resource.clone().into())).map_err(|e| SolveError::DeserializationFailed(e.to_string()))?;
-
-// 		Ok(RequestReference::new(Reference::new(&self.id, self.hash, gr.size, Material {
-// 			double_sided,
-// 			alpha_mode,
-// 			shaders: try_join_all(shaders.into_iter().map(|s| s.solve(storage_backend))).await?,
-// 			model,
-// 			parameters: try_join_all(parameters.into_iter().map(|p| p.solve(storage_backend))).await?,
-// 		}), reader))
-// 	}
-// }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct VariantVariableModel {
@@ -198,7 +197,10 @@ pub struct Variant {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct VariantModel {
-	pub material: ReferenceModel<MaterialModel>,
+	pub material: Link<MaterialModel>,
+	/// The material's [domain](Material::domain), kept here so a query finds the variants of one domain without
+	/// reading their materials.
+	pub domain: String,
 	pub variables: Vec<VariantVariableModel>,
 	/// See [`Variant::alpha_mode`].
 	pub alpha_mode: AlphaMode,
@@ -265,12 +267,7 @@ impl crate::Model for VariantModel {
 	}
 
 	fn queryable_properties(&self, id: &str) -> Vec<crate::QueryableProperty> {
-		let material = crate::from_slice::<MaterialModel>(&self.material.resource).ok();
-		variant_queryable_properties(
-			id,
-			material.as_ref().map(|material| material.domain.as_str()),
-			self.alpha_mode,
-		)
+		variant_queryable_properties(id, &self.domain, self.alpha_mode)
 	}
 
 	/// Lists the variant's material, then the images its variables name.
@@ -283,16 +280,16 @@ impl crate::Model for VariantModel {
 
 /// Indexes a variant by name, by the domain of its material, so each renderer can query its own materials, and by its
 /// own alpha mode, so an assembled shader that evaluates one mode depends only on the variants of that mode.
-fn variant_queryable_properties(id: &str, domain: Option<&str>, alpha_mode: AlphaMode) -> Vec<crate::QueryableProperty> {
+fn variant_queryable_properties(id: &str, domain: &str, alpha_mode: AlphaMode) -> Vec<crate::QueryableProperty> {
 	let property = |name: &str, value: &str| crate::QueryableProperty {
 		name: name.to_string(),
 		value: crate::QueryableValue::String(value.to_string()),
 	};
-	let mut properties = vec![property("name", id), property("alpha_mode", alpha_mode.query_value())];
-	if let Some(domain) = domain {
-		properties.push(property("domain", domain));
-	}
-	properties
+	vec![
+		property("name", id),
+		property("alpha_mode", alpha_mode.query_value()),
+		property("domain", domain),
+	]
 }
 
 impl crate::StoredModel for VariantModel {
@@ -306,6 +303,7 @@ impl crate::StoredModel for VariantModel {
 		crate::r#async::future(async move {
 			let VariantModel {
 				material,
+				domain: _,
 				variables,
 				alpha_mode,
 				double_sided,
@@ -602,8 +600,8 @@ impl ShaderInterface {
 				output.link_name() == input.link_name() && output.format == input.format && output.per_primitive == input.per_primitive
 			}) {
 				return Err(format!(
-					"Fragment input '{}' of type '{}' cannot link to '{}'. The most likely cause is a missing or incompatible producer output. Declare a matching output in the producer or change the fragment input.",
-					input.name, input.format, producer.id
+					"Fragment input '{}' of type '{}' has no matching output in the vertex or mesh stage. The most likely cause is a missing or incompatible producer output. Declare a matching output in the producer or change the fragment input.",
+					input.name, input.format
 				));
 			}
 		}
@@ -634,18 +632,11 @@ pub enum ShaderArtifact {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Shader {
-	pub id: String,
 	/// The stage the platform artifact runs as. It's the stage the source declares in its `.besl.bead` file, except that
 	/// a `Tile` shader runs as `Compute` on platforms without tile functions; [`ShaderInterface::tile`] is set either way.
 	pub stage: ShaderTypes,
 	pub interface: ShaderInterface,
 	pub artifact: ShaderArtifact,
-}
-
-impl Shader {
-	pub fn id(&self) -> &str {
-		&self.id
-	}
 }
 
 super::super::impl_direct_resource!(Shader, "Shader");
@@ -658,8 +649,8 @@ super::super::impl_direct_resource!(Shader, "Shader");
 /// the key its program generator gives that material.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct AssembledShader {
-	/// The ID of the compiled shader.
-	pub shader: String,
+	/// The compiled shader.
+	pub shader: Link<Shader>,
 	/// The keys of the shader's arms, in ascending order.
 	pub keys: Vec<u32>,
 }
@@ -761,8 +752,8 @@ super::super::impl_direct_resource!(ShaderVariants, "ShaderVariants");
 /// learn whether a shader has variants before requesting them, so a shader no variant specializes costs no request.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SpecializedShaders {
-	/// The IDs of the shaders, in ascending order.
-	pub shaders: Vec<String>,
+	/// The shaders, in ascending order of ID.
+	pub shaders: Vec<Link<Shader>>,
 }
 
 super::super::impl_direct_resource!(SpecializedShaders, "SpecializedShaders");
@@ -794,7 +785,7 @@ pub enum ValueModel {
 	Vector3([f32; 3]),
 	Vector4([f32; 4]),
 	/// The image to sample. It's a [`Link`], so a material doesn't wait for its images to bake.
-	Image(Link),
+	Image(Link<crate::resources::image::Image>),
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]

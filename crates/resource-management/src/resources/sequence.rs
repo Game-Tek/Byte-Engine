@@ -7,7 +7,7 @@
 //!
 //! Every time is in seconds from the sequence's start. See [sequences](/docs/reference/sequences).
 
-use crate::Link;
+use crate::{Link, resources::geometry::prefab::Prefab};
 
 /// The track kind the sequence format defines itself: baking turns its tracks into [`Sequence::setup_sections`], so no
 /// application kind may take its name.
@@ -60,7 +60,7 @@ pub struct NamedSetup {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum SetupSource {
 	/// The ID of a `.setup` resource.
-	Resource(String),
+	Resource(Link<Setup>),
 	/// A setup written in the sequence.
 	Inline(Setup),
 }
@@ -73,7 +73,7 @@ pub enum SetupSource {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Setup {
 	/// The ID of the prefab the setup spawns.
-	pub prefab: Option<String>,
+	pub prefab: Option<Link<Prefab>>,
 	/// Where the prefab spawns.
 	pub transform: SequenceTransform,
 	/// The prefab's parameter values, as a JSON object.

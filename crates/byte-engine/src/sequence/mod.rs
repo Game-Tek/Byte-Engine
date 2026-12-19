@@ -25,6 +25,7 @@ use resource_management::{
 	ResourceManager,
 	resources::{
 		geometry::animation::Animation,
+		geometry::skeleton::Skeleton,
 		sequence::{Sequence, Setup, SetupSource},
 	},
 };
@@ -38,6 +39,9 @@ use crate::{
 
 /// The clips a sequence's `transform` and `animation` tracks name, by resource ID.
 pub type Animations = HashMap<String, Animation>;
+
+/// The skeletons those clips name, by resource ID. Clips that share a skeleton share its entry.
+pub type Skeletons = HashMap<String, Skeleton>;
 
 /// The `SequenceId` struct names a sequence a [`SequenceSystem`] holds, so players refer to it without holding it.
 ///
@@ -60,6 +64,7 @@ pub struct LoadedSequence {
 	/// The prefabs the setups spawn, by resource ID.
 	pub(crate) prefabs: HashMap<String, Loaded>,
 	pub(crate) animations: Animations,
+	pub(crate) skeletons: Skeletons,
 }
 
 impl LoadedSequence {
@@ -85,6 +90,7 @@ impl LoadedSequence {
 			setups,
 			prefabs: HashMap::new(),
 			animations: HashMap::new(),
+			skeletons: HashMap::new(),
 		})
 	}
 
@@ -94,8 +100,9 @@ impl LoadedSequence {
 		self
 	}
 
-	/// Adds the clip `id` a `transform` or `animation` track samples.
-	pub fn with_animation(mut self, id: impl Into<String>, animation: Animation) -> Self {
+	/// Adds the clip `id` a `transform` or `animation` track samples, and `skeleton`, the skeleton it names.
+	pub fn with_animation(mut self, id: impl Into<String>, animation: Animation, skeleton: Skeleton) -> Self {
+		self.skeletons.insert(animation.skeleton.to_string(), skeleton);
 		self.animations.insert(id.into(), animation);
 		self
 	}
@@ -120,20 +127,21 @@ impl LoadedSequence {
 			setups: Vec::with_capacity(sequence.setups.len()),
 			prefabs: HashMap::new(),
 			animations: HashMap::new(),
+			skeletons: HashMap::new(),
 			sequence,
 		};
 		for named in &loaded.sequence.setups {
 			let setup = match &named.source {
 				SetupSource::Inline(setup) => setup.clone(),
 				SetupSource::Resource(setup_id) => resources
-					.request::<Setup>(setup_id)
+					.request::<Setup>(setup_id.as_str())
 					.await
-					.map_err(|error| unavailable("the setup", setup_id, format!("{error:?}")))?
+					.map_err(|error| unavailable("the setup", setup_id.as_str(), format!("{error:?}")))?
 					.into_resource(),
 			};
 			loaded.setups.push(setup);
 		}
-		for prefab in loaded.setups.iter().filter_map(|setup| setup.prefab.clone()) {
+		for prefab in loaded.setups.iter().filter_map(|setup| Some(setup.prefab.as_ref()?.to_string())) {
 			if let std::collections::hash_map::Entry::Vacant(slot) = loaded.prefabs.entry(prefab) {
 				let template = Loaded::load(resources, slot.key()).await?;
 				slot.insert(template);
@@ -145,6 +153,15 @@ impl LoadedSequence {
 				.await
 				.map_err(|error| unavailable("the clip", &clip, format!("{error:?}")))?
 				.into_resource();
+			// A clip names its skeleton by ID, so clips that share one read it once.
+			if !loaded.skeletons.contains_key(animation.skeleton.as_str()) {
+				let skeleton = resources
+					.request::<Skeleton>(animation.skeleton.as_str())
+					.await
+					.map_err(|error| unavailable("the skeleton", animation.skeleton.as_str(), format!("{error:?}")))?
+					.into_resource();
+				loaded.skeletons.insert(animation.skeleton.to_string(), skeleton);
+			}
 			loaded.animations.insert(clip, animation);
 		}
 		Ok(loaded)

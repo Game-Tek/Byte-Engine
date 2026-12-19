@@ -32,14 +32,14 @@ mod tests {
 		asset::{ResourceTraceLevel, handler::AssetHandler, handler::BakeContext, handler::LoadErrors},
 	};
 	use crate::{
-		ReferenceModel,
+		Link,
 		asset::{ResourceId, manager::AssetManager},
 		r#async,
 		formats::bemx::{self, import::ImportedMaterial},
 		processing::processors::mesh::{MeshSettings, ProcessedMesh},
 		resources::{
 			geometry::{
-				animation::{AnimationModel, RotationCurve, TranslationCurve},
+				animation::{Animation, RotationCurve, TranslationCurve},
 				mesh::MeshModel,
 				skeleton::{SkeletonModel, SkinJoint},
 			},
@@ -96,7 +96,8 @@ mod tests {
 
 	fn opaque_variant_model() -> VariantModel {
 		VariantModel {
-			material: ReferenceModel::<MaterialModel>::new_serialized("materials/test.material", 0, 0, Vec::new(), None),
+			material: Link::<MaterialModel>::new("materials/test.material"),
+			domain: String::new(),
 			variables: Vec::new(),
 			alpha_mode: AlphaMode::Opaque,
 			double_sided: false,
@@ -106,7 +107,7 @@ mod tests {
 
 	fn import_test_fbx_meshes<'a>(
 		scene: &ufbx::Scene,
-		skeleton: Option<ReferenceModel<SkeletonModel>>,
+		skeleton: Option<Link<SkeletonModel>>,
 		source_to_skeleton: &[u32],
 		allocator: &'a dyn Allocator,
 	) -> Result<ProcessedMesh, FbxMeshProcessingError> {
@@ -116,7 +117,7 @@ mod tests {
 	fn import_test_fbx_levels<'a>(
 		scene: &ufbx::Scene,
 		levels: &[FbxLevelScene<'_>],
-		skeleton: Option<ReferenceModel<SkeletonModel>>,
+		skeleton: Option<Link<SkeletonModel>>,
 		source_to_skeleton: &[u32],
 		allocator: &'a dyn Allocator,
 	) -> Result<(ProcessedMesh, FbxAuthoredLevelNotes), FbxMeshProcessingError> {
@@ -143,7 +144,7 @@ mod tests {
 			MeshSettings::default(),
 			&mut notes,
 		)?;
-		Ok((session.finish(&materials), notes))
+		Ok((session.finish(&materials, &[]), notes))
 	}
 
 	#[cfg(debug_assertions)]
@@ -302,7 +303,7 @@ mod tests {
 	fn imports_named_and_indexed_animation_fragments_with_zero_based_seconds() {
 		let scene = load(TRIANGLE_MOVE_FBX, "triangle_move.fbx");
 		let imported = import_fbx_skeleton(&scene).unwrap();
-		let skeleton = test_skeleton(&imported.model);
+		let skeleton = test_skeleton();
 
 		let named = import_fbx_animation(&scene, "animations/MoveX", skeleton.clone(), &imported.source_to_skeleton).unwrap();
 		for fragment in ["animations/0", "animation"] {
@@ -358,7 +359,7 @@ mod tests {
 		assert_eq!(&joints[..2], &[1, 0]);
 		assert_close([weights[0], weights[1]], [0.75, 0.25]);
 
-		let skeleton = test_skeleton(&imported.model);
+		let skeleton = test_skeleton();
 		let processed = import_test_fbx_meshes(&scene, Some(skeleton.clone()), &imported.source_to_skeleton, &Global).unwrap();
 		assert_eq!(processed.mesh.skeleton.as_ref().map(|v| v.id()), Some(skeleton.id()));
 		assert_eq!(processed.mesh.skins.len(), 1);
@@ -532,8 +533,8 @@ mod tests {
 			("leaf_LOD2.fbx", LEAF_LOD1_FBX),
 			("leaf_LOD0.fbx.bead", br#"{ "lods": { "authored": "{name}_LOD{level}" } }"#),
 		]);
-		let mesh: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists("leaf_LOD0.fbx").await.unwrap();
-		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).unwrap();
+		let mesh: Link<MeshModel> = asset_manager.bake_if_not_exists("leaf_LOD0.fbx").await.unwrap();
+		let mesh = stored_model::<MeshModel>(&asset_manager, &mesh);
 		let lods = &mesh.primitives[0].lods;
 		assert_eq!(lods.last().map(|lod| lod.vertex_count), Some(4));
 		assert!(lods.len() <= 3);
@@ -721,7 +722,7 @@ mod tests {
 
 		let resource = asset_manager.memory_storage().get_resource(ResourceId::new("animation_only.fbx")).unwrap();
 		assert_eq!(resource.class, "Animation");
-		let animation = crate::from_slice::<AnimationModel>(&resource.resource).unwrap();
+		let animation = crate::from_slice::<Animation>(&resource.resource).unwrap();
 		assert_eq!(animation.skeleton.id().as_ref(), "animation_only.fbx#skeleton");
 	}
 
@@ -736,7 +737,7 @@ mod tests {
 		]);
 		asset_manager.bake("animation_only.fbx").await.unwrap();
 
-		let animation: AnimationModel = stored_model(&asset_manager, "animation_only.fbx");
+		let animation: Animation = stored_model(&asset_manager, "animation_only.fbx");
 		let rate = animation.frame_rate.unwrap();
 		let events: Vec<_> = animation.events.iter().map(|e| (e.name.as_str(), e.time)).collect();
 		assert_eq!(events, [("foot.left", 0.0), ("mid", 0.25), ("foot.right", 15.0 / rate)]);
@@ -748,9 +749,9 @@ mod tests {
 			("triangle_move.fbx", TRIANGLE_MOVE_FBX),
 			("triangle_move.fbx.bead", br#"{ default_resource: 'animation', skeleton: 'triangle_move.fbx#skeleton' }"#),
 		]);
-		let animation: ReferenceModel<AnimationModel> = asset_manager.bake_if_not_exists("triangle_move.fbx").await.unwrap();
+		let animation: Link<Animation> = asset_manager.bake_if_not_exists("triangle_move.fbx").await.unwrap();
 		assert_eq!(animation.class(), "Animation");
-		let animation = crate::from_slice::<AnimationModel>(&animation.resource).unwrap();
+		let animation = stored_model::<Animation>(&asset_manager, &animation);
 		assert_eq!(animation.skeleton.id().as_ref(), "triangle_move.fbx#skeleton");
 	}
 
@@ -762,8 +763,8 @@ mod tests {
 			("triangle_move.fbx", TRIANGLE_MOVE_FBX),
 			("triangle_move.fbx.bead", br#"{ default_resource: 'animation', skeleton: 'rig.fbx#skeleton' }"#),
 		]);
-		let animation: ReferenceModel<AnimationModel> = asset_manager.bake_if_not_exists("triangle_move.fbx").await.unwrap();
-		let animation = crate::from_slice::<AnimationModel>(&animation.resource).unwrap();
+		let animation: Link<Animation> = asset_manager.bake_if_not_exists("triangle_move.fbx").await.unwrap();
+		let animation = stored_model::<Animation>(&asset_manager, &animation);
 		let displacement = animation.root_displacement.unwrap();
 		assert!(displacement.translation.to_array().iter().any(|v| v.abs() > 1.0e-3));
 	}
@@ -771,8 +772,8 @@ mod tests {
 	#[r#async::test]
 	async fn asset_manager_bakes_base_fbx_with_retained_skeleton_and_primitive_node() {
 		let asset_manager = fbx_asset_manager(&[("triangle_move.fbx", TRIANGLE_MOVE_FBX)]);
-		let mesh: ReferenceModel<MeshModel> = asset_manager.bake_if_not_exists("triangle_move.fbx").await.unwrap();
-		let mesh = crate::from_slice::<MeshModel>(&mesh.resource).unwrap();
+		let mesh: Link<MeshModel> = asset_manager.bake_if_not_exists("triangle_move.fbx").await.unwrap();
+		let mesh = stored_model::<MeshModel>(&asset_manager, &mesh);
 
 		assert_eq!(mesh.skeleton.as_ref().unwrap().id().as_ref(), "triangle_move.fbx#skeleton");
 		assert!(mesh.skins.is_empty());
@@ -781,18 +782,12 @@ mod tests {
 		assert_eq!(mesh.primitives[0].skin, None);
 	}
 
-	fn test_skeleton(model: &SkeletonModel) -> ReferenceModel<SkeletonModel> {
-		ReferenceModel::new_serialized("fixtures/model.fbx#skeleton", 0, 0, crate::to_vec(model).unwrap(), None)
+	fn test_skeleton() -> Link<SkeletonModel> {
+		Link::new("fixtures/model.fbx#skeleton")
 	}
 
-	fn test_material(name: &str) -> ReferenceModel<VariantModel> {
-		ReferenceModel::new_serialized(
-			&format!("materials/{name}.variant"),
-			0,
-			0,
-			crate::to_vec(&opaque_variant_model()).unwrap(),
-			None,
-		)
+	fn test_material(name: &str) -> Link<VariantModel> {
+		Link::new(&format!("materials/{name}.variant"))
 	}
 
 	fn first_clockwise_triangle_area(scene: &ufbx::Scene) -> f32 {
@@ -907,7 +902,7 @@ use crate::asset::handler::implementations::shaders::bema::{
 	GeneratedMaterial, MaterialBinding, MaterialSource, TemplateScope, material_binding, resolve_container_materials,
 };
 use crate::{
-	ProcessedAsset, ReferenceModel, asset,
+	ProcessedAsset, Link, asset,
 	formats::bemx::{
 		self,
 		import::{ImportedGraphBuilder, ImportedMaterial},
@@ -920,7 +915,7 @@ use crate::{
 	},
 	resources::{
 		ModelSpace,
-		geometry::animation::{AnimationModel, Curve, NodeTrack},
+		geometry::animation::{Animation, Curve, NodeTrack},
 		shading::material::VariantModel,
 		geometry::skeleton::{LocalTransform, SkeletonModel, SkeletonNode, SkinBinding, SkinJoint, SkinPaletteEntry},
 	},

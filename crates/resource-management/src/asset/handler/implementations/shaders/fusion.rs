@@ -54,9 +54,9 @@ impl AssetHandler for FusionAssetHandler {
 		}
 
 		// Each step pipeline bakes on its own too, so an unfused run of the step finds it.
-		let pipelines = context.bake_dependencies::<Pipeline>(&fusion.steps, 8).await?;
-		let mut shaders = Vec::with_capacity(pipelines.len());
-		for (step, pipeline) in fusion.steps.iter().zip(pipelines) {
+		let step_pipelines = context.bake_dependencies::<Pipeline>(&fusion.steps, 8).await?;
+		let mut shaders = Vec::with_capacity(step_pipelines.len());
+		for (step, pipeline) in fusion.steps.iter().zip(step_pipelines.iter().cloned()) {
 			let pipeline = context.solve(pipeline).await.map_err(|_| {
 				fail(format!(
 					"Fusion '{fusion_id}' lists '{step}', which didn't load as a pipeline. The most likely cause is a step ID that names another kind of asset. List the step's `.pipeline` asset."
@@ -74,7 +74,7 @@ impl AssetHandler for FusionAssetHandler {
 		let mut sources = Vec::with_capacity(shaders.len());
 		let mut stage = None;
 		for shader in &shaders {
-			let shader_id = ResourceId::new(shader);
+			let shader_id = shader.id();
 			let bytes = context.resolve(shader_id).await.map_err(|error| {
 				if !error.blames_source() {
 					return error;
@@ -115,7 +115,7 @@ impl AssetHandler for FusionAssetHandler {
 		let steps = shaders
 			.iter()
 			.zip(&sources)
-			.map(|(shader, source)| (ResourceId::new(shader), source.as_str()))
+			.map(|(shader, source)| (shader.id(), source.as_str()))
 			.collect::<Vec<_>>();
 		let (wrapper, modules) = load_pixel_chain(&context, &steps)
 			.await
@@ -140,15 +140,16 @@ impl AssetHandler for FusionAssetHandler {
 			.compile_prepared(&shader_id, prepared)
 			.await
 			.map_err(|error| fail(format!("Fusion '{fusion_id}' could not be compiled: {error}")))?;
-		context
+		let shader: crate::Link<crate::resources::shading::material::Shader> = context
 			.store_owned(ProcessedAsset::new(ResourceId::new(&shader_id), shader), bytes)
-			.await?;
+			.await?
+			.into();
 
 		let pipeline = Pipeline {
 			name: fusion.name,
 			kind: PipelineKind::Fused {
-				shader: shader_id,
-				steps: fusion.steps,
+				shader,
+				steps: step_pipelines,
 				// The fused shader's one push constant is its step mask.
 				push_constants: vec![PushConstantRange { offset: 0, size: 4 }],
 			},
@@ -262,7 +263,8 @@ pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u, exposure: Exposure) -
 		else {
 			panic!("A fusion stored a pipeline of another kind: {:?}", pipeline.resource().kind);
 		};
-		assert_eq!(steps, &["post/expose.pipeline", "post/encode.pipeline"]);
+		let steps: Vec<&str> = steps.iter().map(|step| step.as_str()).collect();
+		assert_eq!(steps, ["post/expose.pipeline", "post/encode.pipeline"]);
 		// The step mask is the fused shader's one push constant.
 		assert_eq!(
 			push_constants

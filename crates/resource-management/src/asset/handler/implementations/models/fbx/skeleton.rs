@@ -108,9 +108,9 @@ pub(crate) fn local_transform_to_model(transform: ufbx::Transform) -> Result<Loc
 pub(crate) fn import_fbx_animation(
 	scene: &ufbx::Scene,
 	fragment: &str,
-	skeleton: ReferenceModel<SkeletonModel>,
+	skeleton: Link<SkeletonModel>,
 	source_to_skeleton: &[u32],
-) -> Result<AnimationModel, FbxImportError> {
+) -> Result<Animation, FbxImportError> {
 	let stack = select_animation_stack(scene, fragment)?;
 
 	let baked = ufbx::bake_anim(
@@ -156,14 +156,14 @@ pub(crate) fn import_fbx_animation(
 	// ufbx sorts baked tracks by source typed ID, while the CPU graph requires dense hierarchy order.
 	tracks.sort_unstable_by_key(|track| track.node);
 
-	Ok(AnimationModel {
+	Ok(Animation {
 		name: non_empty_name(&stack.element.name),
 		skeleton,
 		duration: finite_f32(baked.playback_duration, "animation duration")?,
 		// Frame numbers in authoring tools count at the scene's frame rate.
 		frame_rate: Some(finite_f32(scene.settings.frames_per_second, "animation frame rate")?).filter(|rate| *rate > 0.0),
 		tracks,
-		// Measured once the skeleton is resolved, through `AnimationModel::measure_root_displacement`.
+		// Measured once the skeleton is resolved, through `Animation::measure_root_displacement`.
 		root_displacement: None,
 		events: Vec::new(),
 	})

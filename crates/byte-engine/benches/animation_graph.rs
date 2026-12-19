@@ -14,7 +14,7 @@ use byte_engine::{
 };
 use divan::{Bencher, counter::ItemsCount};
 use resource_management::{
-	Reference,
+	Link,
 	resources::{
 		ParentSpace,
 		geometry::{
@@ -123,6 +123,11 @@ impl AnimationGraphBenchmarkFixture {
 				None,
 			),
 		};
+		let clips: Vec<(&str, (Animation, Skeleton))> = clips;
+		let clips = clips
+			.into_iter()
+			.map(|(id, (clip, skeleton))| (id, clip, skeleton))
+			.collect();
 		let pool = AnimationPool::from_in_memory_clips(clips, database);
 		let (graph, initial, destination, steering) = benchmark_graph(benchmark);
 		Self {
@@ -334,7 +339,7 @@ fn benchmark_skeleton(node_count: usize) -> Skeleton {
 	Skeleton { nodes, root_bone: None }
 }
 
-fn benchmark_animation(name: &str, node_count: usize, motion_scale: f32) -> Animation {
+fn benchmark_animation(name: &str, node_count: usize, motion_scale: f32) -> (Animation, Skeleton) {
 	let tracks = (0..node_count)
 		.map(|node| {
 			let node_phase = node as f32 / node_count as f32;
@@ -365,7 +370,7 @@ fn benchmark_animation(name: &str, node_count: usize, motion_scale: f32) -> Anim
 	clip(name, node_count, CLIP_DURATION_SECONDS, None, tracks)
 }
 
-fn locomotion_clip(name: &str, node_count: usize, direction: [f32; 2], duration: f32) -> Animation {
+fn locomotion_clip(name: &str, node_count: usize, direction: [f32; 2], duration: f32) -> (Animation, Skeleton) {
 	let keys = (duration * LOCOMOTION_FRAME_RATE).round() as usize + 1;
 	let times: Vec<f32> = (0..keys).map(|key| key as f32 / LOCOMOTION_FRAME_RATE).collect();
 	let sway = |time: f32, node: usize| (std::f32::consts::TAU * time / duration + node as f32 * 0.3).sin();
@@ -413,16 +418,23 @@ fn locomotion_clip(name: &str, node_count: usize, direction: [f32; 2], duration:
 	clip(name, node_count, duration, Some(LOCOMOTION_FRAME_RATE), tracks)
 }
 
-fn clip(name: &str, node_count: usize, duration: f32, frame_rate: Option<f32>, tracks: Vec<NodeTrack>) -> Animation {
-	Animation {
+fn clip(
+	name: &str,
+	node_count: usize,
+	duration: f32,
+	frame_rate: Option<f32>,
+	tracks: Vec<NodeTrack>,
+) -> (Animation, Skeleton) {
+	let animation = Animation {
 		name: Some(name.into()),
-		skeleton: Reference::in_memory(format!("{name}.skeleton"), benchmark_skeleton(node_count)),
+		skeleton: Link::new(format!("{name}.skeleton")),
 		duration,
 		frame_rate,
 		tracks,
 		root_displacement: None,
 		events: Vec::new(),
-	}
+	};
+	(animation, benchmark_skeleton(node_count))
 }
 
 fn benchmark_frame_delta() -> MediaTime {

@@ -3,7 +3,7 @@
 use resource_management::{
 	AssetHandler, BakeContext, ProcessedAsset, ResourceId,
 	asset::handler::LoadErrors,
-	resources::geometry::animation::{Animation, AnimationModel},
+	resources::geometry::{animation::Animation, skeleton::Skeleton},
 };
 
 use super::{bead::MotionBead, features::build_database};
@@ -38,7 +38,7 @@ impl AssetHandler for MotionDatabaseAssetHandler {
 		let bead = MotionBead::parse(&source).map_err(|cause| invalid(&cause))?;
 		let clip_ids = clip_ids(&context, &bead.clips).await.map_err(|cause| invalid(&cause))?;
 
-		let models = context.bake_dependencies::<AnimationModel>(&clip_ids, 8).await?;
+		let models = context.bake_dependencies::<Animation>(&clip_ids, 8).await?;
 		let mut animations = Vec::with_capacity(models.len());
 		for (clip, model) in clip_ids.iter().zip(models) {
 			let animation = context
@@ -47,10 +47,31 @@ impl AssetHandler for MotionDatabaseAssetHandler {
 				.map_err(|_| invalid(&format!("that '{clip}' names a resource that isn't an animation clip")))?;
 			animations.push(animation);
 		}
-		let clips: Vec<(String, &Animation)> = clip_ids
+		// Clips of one database usually share one skeleton, so each skeleton is read once. Reading it records it as an
+		// input of the database's bake, since the features are measured through it.
+		let mut skeletons: Vec<resource_management::Reference<Skeleton>> = Vec::new();
+		for (clip, animation) in clip_ids.iter().zip(&animations) {
+			let skeleton = &animation.resource().skeleton;
+			if skeletons.iter().any(|known| known.id() == skeleton.as_str()) {
+				continue;
+			}
+			let solved = context
+				.solve(skeleton.clone())
+				.await
+				.map_err(|_| invalid(&format!("that the skeleton '{skeleton}' of clip '{clip}' isn't stored")))?;
+			skeletons.push(solved);
+		}
+		let clips: Vec<(String, &Animation, &Skeleton)> = clip_ids
 			.iter()
-			.cloned()
-			.zip(animations.iter().map(|animation| animation.resource()))
+			.zip(&animations)
+			.map(|(id, animation)| {
+				let animation = animation.resource();
+				let skeleton = skeletons
+					.iter()
+					.find(|known| known.id() == animation.skeleton.as_str())
+					.expect("every clip's skeleton was read above");
+				(id.clone(), animation, skeleton.resource())
+			})
 			.collect();
 
 		let database = build_database(&bead, &clips).map_err(|error| {

@@ -152,7 +152,7 @@ pub(crate) async fn load_fusions(resources: &resource_management::ResourceManage
 			Ok(pipeline) => {
 				if let PipelineKind::Fused { steps, .. } = &pipeline.resource().kind {
 					fusions.push(Fusion {
-						steps: steps.clone(),
+						steps: steps.iter().map(|step| step.to_string()).collect(),
 						id,
 					});
 				}

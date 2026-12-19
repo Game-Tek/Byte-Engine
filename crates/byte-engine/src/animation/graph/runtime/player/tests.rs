@@ -1,5 +1,5 @@
 use resource_management::{
-	Reference,
+	Link,
 	resources::{
 		geometry::animation::{Animation, ClipEvent, NodeTrack, RotationCurve, TranslationCurve},
 		geometry::skeleton::{LocalTransform, Skeleton},
@@ -84,16 +84,17 @@ fn clip_resource(
 	tracks: Vec<NodeTrack>,
 	events: &[(&str, f32)],
 	frame_rate: Option<f32>,
-) -> Animation {
-	Animation {
+) -> PackedAnimationData {
+	let animation = Animation {
 		name: Some(name.into()),
-		skeleton: Reference::in_memory(skeleton_name, skeleton),
+		skeleton: Link::new(skeleton_name),
 		duration: 1.0,
 		frame_rate,
 		tracks,
 		root_displacement: None,
 		events: events.iter().map(|&(name, time)| ClipEvent { name: name.into(), time }).collect(),
-	}
+	};
+	PackedAnimationData::from_resource(animation, Some(skeleton))
 }
 
 fn clip_with_events(name: &str, end: f32, events: &[(&str, f32)]) -> PackedAnimationData {
@@ -107,7 +108,7 @@ fn clip_with_events(name: &str, end: f32, events: &[(&str, f32)]) -> PackedAnima
 		rotation: None,
 		scale: None,
 	};
-	PackedAnimationData::from_resource(clip_resource(name, "test.skeleton", skeleton, vec![track], events, Some(TEST_FRAME_RATE)))
+	clip_resource(name, "test.skeleton", skeleton, vec![track], events, Some(TEST_FRAME_RATE))
 }
 
 fn yaw(angle: f32) -> math::Orientation {
@@ -217,8 +218,9 @@ fn layered_harness(graph: AnimationGraph) -> PlayerHarness {
 		root_bone: None,
 	};
 	let idle = clip_resource("idle", "layered.skeleton", skeleton, Vec::new(), &[], None);
-	let mut pool = AnimationPool::detached(idle.estimated_resident_bytes());
-	pool.admit("idle.animation".into(), PackedAnimationData::from_resource(idle));
+	// Room for the idle clip and the clips a test admits later.
+	let mut pool = AnimationPool::detached(64 * 1024);
+	pool.admit("idle.animation".into(), idle);
 	PlayerHarness::new(graph, pool, None)
 }
 
@@ -248,8 +250,10 @@ fn turning_player(interruptible: bool) -> (PlayerHarness, [AnimationStateId; 3])
 		rotation: Some(RotationCurve::Linear { times: vec![0.0, 1.0], values: vec![math::Orientation::identity(), yaw(TURN)] }),
 		scale: None,
 	};
-	let turn_clip = clip_resource("turn", "layered.skeleton", skeleton, vec![track], &[], None);
-	h.pool.admit("turn.animation".into(), PackedAnimationData::from_resource(turn_clip));
+	// The turn's skeleton rests differently from the idle's, so it has its own ID: clips that name one ID share one
+	// skeleton in the pool.
+	let turn_clip = clip_resource("turn", "turning.skeleton", skeleton, vec![track], &[], None);
+	h.pool.admit("turn.animation".into(), turn_clip);
 	(h, [idle.id(), turned.id(), turn.id()])
 }
 
@@ -1109,7 +1113,7 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 	let (idle, walk) = (b.loop_state("idle"), b.loop_state("walk"));
 	idle.to(walk).when(MediaTime::ZERO);
 	let mut h = PlayerHarness::with_clips(
-		vec![("idle.animation", PackedAnimationData::from_resource(idle_clip)), ("walk.animation", PackedAnimationData::from_resource(walk_clip))],
+		vec![("idle.animation", idle_clip), ("walk.animation", walk_clip)],
 		b.build(idle).unwrap(),
 		Some(RootMotionSettings { node_name: "Hips", translation: RootMotionTranslation::Z, rotation: RootMotionRotation::None }),
 	);

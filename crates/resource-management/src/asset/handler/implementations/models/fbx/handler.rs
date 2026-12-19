@@ -46,7 +46,7 @@ async fn resolve_animation_skeleton(
 	spec: Option<&asset::BEADType>,
 	imported: ImportedFbxSkeleton,
 	base: &str,
-) -> Result<(ReferenceModel<SkeletonModel>, Vec<u32>), LoadErrors> {
+) -> Result<(Link<SkeletonModel>, Vec<u32>), LoadErrors> {
 	// The sidecar's `skeleton` setting names the canonical skeleton resource its animations target.
 	let target_id = spec
 		.and_then(|spec| spec.get("skeleton"))
@@ -66,11 +66,10 @@ async fn resolve_animation_skeleton(
 	};
 
 	let target = context.bake_dependency::<SkeletonModel>(target_id).await?;
-	let target_model = crate::from_slice::<SkeletonModel>(&target.resource).map_err(|error| {
+	let target_model = context.model(&target).await.inspect_err(|_| {
 		context.error(format_args!(
-			"Animation skeleton could not be read. The most likely cause is that '{target_id}' contains invalid skeleton metadata: {error}."
+			"Animation skeleton could not be read. The most likely cause is that '{target_id}' contains invalid skeleton metadata. Bake '{target_id}' again."
 		));
-		LoadErrors::FailedToProcess
 	})?;
 	let source_to_target = canonical_animation_node_map(&imported.model, &target_model).map_err(|error| {
 		context.error(error);
@@ -307,10 +306,14 @@ impl AssetHandler for FBXAssetHandler {
 			})?;
 			declare_clip_events(&context, spec.as_ref(), scene.anim_stacks.len(), &mut animation)?;
 			// A clip that targets another file's skeleton measures that skeleton's root bone.
-			animation.measure_root_displacement().map_err(|error| {
-				context.error(error);
-				LoadErrors::FailedToProcess
+			// Read as stored, so the clip measures the root bone a post-process may have set on the skeleton.
+			let skeleton = context.model(&animation.skeleton).await.inspect_err(|_| {
+				context.error(format_args!(
+					"Animation skeleton '{}' could not be read. The most likely cause is a skeleton that failed to bake. Bake it again.",
+					animation.skeleton.id().as_str()
+				));
 			})?;
+			animation.measure_root_displacement(&skeleton);
 
 			return context.store(ProcessedAsset::new(url, animation), &[]).await.map(drop);
 		}

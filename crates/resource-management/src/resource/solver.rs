@@ -1,5 +1,5 @@
 use crate::{
-	Model, Reference, ReferenceModel, Resource, SerializableResource,
+	Link, Model, Reference, Resource, SerializableResource,
 	r#async::BoxedFuture,
 	resource::{resource_handler::MultiResourceReader, storage_backend::ReadStorageBackend},
 };
@@ -16,7 +16,7 @@ pub trait Solver<'de, T> {
 
 /// The `StoredModel` trait builds a runtime reference from a resource record that storage already returned.
 ///
-/// Implement it for each stored model instead of [`Solver`]: [`ReferenceModel`] solves through it after reading its
+/// Implement it for each stored model instead of [`Solver`]: a [`Link`] solves through it after reading its
 /// record, and [`ResourceManager::request`](crate::ResourceManager::request) passes in the record it already read, so
 /// a requested resource is read from storage once.
 pub trait StoredModel: Model + Sized {
@@ -31,7 +31,7 @@ pub trait StoredModel: Model + Sized {
 	) -> BoxedFuture<'de, Result<Reference<Self::Resource>, SolveError>>;
 }
 
-impl<'de, M: StoredModel> Solver<'de, Reference<M::Resource>> for ReferenceModel<M> {
+impl<'de, M: StoredModel> Solver<'de, Reference<M::Resource>> for Link<M> {
 	fn solve(
 		self,
 		storage_backend: &'de dyn ReadStorageBackend,

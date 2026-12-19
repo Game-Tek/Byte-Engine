@@ -6,6 +6,8 @@
 //!
 //! The rules the bake follows are specified in the [terrain reference](/docs/reference/assets/terrain).
 
+use crate::{Link, resources::geometry::mesh::MeshModel};
+
 /// The `Terrain` struct lets a renderer or streamer find the node meshes that cover a terrain at the detail each part
 /// of it needs, without loading any of them first.
 ///
@@ -53,7 +55,7 @@ pub struct TerrainLevel {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct TerrainNode {
 	/// The ID of the node's `Mesh` resource, `<terrain>#nodes/<level>/<column>/<row>`.
-	pub mesh: String,
+	pub mesh: Link<MeshModel>,
 	/// The lowest corner of the box that holds the node and every node below it, in terrain space.
 	pub min: [f32; 3],
 	/// The highest corner of that box.
@@ -152,7 +154,7 @@ mod tests {
 			.collect::<Vec<_>>();
 		let nodes = (0..first_node)
 			.map(|index| TerrainNode {
-				mesh: index.to_string(),
+				mesh: crate::Link::new(index.to_string()),
 				min: [0.0; 3],
 				max: [0.0; 3],
 				error: 0.0,
@@ -176,9 +178,9 @@ mod tests {
 	fn nodes_are_found_by_level_row_and_column() {
 		let terrain = terrain(&[(3, 2), (2, 1), (1, 1)]);
 
-		assert_eq!(terrain.node(key(0, 2, 1)).unwrap().mesh, "5");
-		assert_eq!(terrain.node(key(1, 1, 0)).unwrap().mesh, "7");
-		assert_eq!(terrain.node(terrain.root()).unwrap().mesh, "8");
+		assert_eq!(terrain.node(key(0, 2, 1)).unwrap().mesh.as_str(), "5");
+		assert_eq!(terrain.node(key(1, 1, 0)).unwrap().mesh.as_str(), "7");
+		assert_eq!(terrain.node(terrain.root()).unwrap().mesh.as_str(), "8");
 		assert!(terrain.node(key(0, 3, 0)).is_none());
 		assert!(terrain.node(key(3, 0, 0)).is_none());
 	}

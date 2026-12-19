@@ -184,8 +184,8 @@ async fn baking_a_system_stores_its_pipelines_and_shaders() {
 			burst: 0,
 			lit: false,
 			collides: false,
-			simulate_pipeline: "effects/sparks.particles#simulate".to_string(),
-			draw_pipeline: "effects/sparks.particles#draw".to_string(),
+			simulate_pipeline: crate::Link::new("effects/sparks.particles#simulate"),
+			draw_pipeline: crate::Link::new("effects/sparks.particles#draw"),
 			motion_draw_pipeline: None,
 			flipbook: None,
 		}

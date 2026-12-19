@@ -485,7 +485,7 @@ mod tests {
 				let size = (1u32 << key.level) as f32;
 				let (x, z) = (key.column as f32 * size, key.row as f32 * size);
 				TerrainNode {
-					mesh: format!("{}/{}/{}", key.level, key.column, key.row),
+					mesh: resource_management::Link::new(format!("{}/{}/{}", key.level, key.column, key.row)),
 					min: [x, 0.0, z],
 					max: [x + size, 0.0, z + size],
 					error: size - 1.0,
@@ -509,7 +509,7 @@ mod tests {
 
 	/// Returns the meshes of a list of node indices, which name their keys.
 	fn named(terrain: &Terrain, nodes: impl Iterator<Item = usize>) -> HashSet<String> {
-		nodes.map(|node| terrain.nodes[node].mesh.clone()).collect()
+		nodes.map(|node| terrain.nodes[node].mesh.to_string()).collect()
 	}
 
 	/// Returns a node's level, column, and row from its mesh name.
@@ -606,7 +606,7 @@ mod tests {
 		let mut cuts = TerrainCuts::default();
 		cuts.want(&terrain, |_| 0.0);
 
-		cuts.draw(&terrain, |node| terrain.nodes[node].mesh == "0/0/0");
+		cuts.draw(&terrain, |node| terrain.nodes[node].mesh.as_str() == "0/0/0");
 		assert_eq!(cuts.drawn().count(), 0);
 
 		// Level 0 covers every node above it, the root included.
@@ -621,7 +621,7 @@ mod tests {
 		let mut cuts = TerrainCuts::default();
 		cuts.want(&terrain, |_| 0.0);
 
-		cuts.draw(&terrain, |node| terrain.nodes[node].mesh != "0/1/1");
+		cuts.draw(&terrain, |node| terrain.nodes[node].mesh.as_str() != "0/1/1");
 
 		let drawn = named(&terrain, cuts.drawn());
 		assert!(drawn.contains("1/0/0") && !drawn.contains("0/0/0"));

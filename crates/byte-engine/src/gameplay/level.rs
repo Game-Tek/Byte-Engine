@@ -768,7 +768,7 @@ impl<'p> Planner<'_, '_, 'p> {
 		self.arguments.push(arguments);
 
 		for instance in &source.level.instances {
-			let child = *loaded.indices.get(&instance.resource).ok_or_else(|| {
+			let child = *loaded.indices.get(instance.resource.as_str()).ok_or_else(|| {
 				format!(
 					"prefab '{}', placed by '{}', isn't loaded. Load with `Loaded::load` or `Loaded::complete`, which load every prefab instances place.",
 					instance.resource, source.id

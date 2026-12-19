@@ -18,7 +18,7 @@
 //! A resource reference is a token too, naming its ID among the strings, and the model lists every resource the
 //! tokens reference as a [`Link`], so baking the level starts their bakes, except those it references on request.
 
-use crate::Link;
+use crate::{Link, resources::geometry::prefab::Prefab};
 
 /// The `Level` struct lets an application spawn a level's entities from pre-parsed sections instead of text.
 ///
@@ -53,8 +53,8 @@ pub struct Level {
 pub struct LevelInstance {
 	/// The spawn index of the entity that places the prefab.
 	pub entity: u32,
-	/// The ID of the prefab it places.
-	pub resource: String,
+	/// The prefab it places.
+	pub resource: Link<Prefab>,
 	/// The parameters the instance sets, in file order.
 	pub parameters: Vec<NamedValue>,
 }

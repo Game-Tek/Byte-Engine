@@ -67,6 +67,7 @@ pub struct Evaluation<'a> {
 	pub(crate) world: &'a MessageScope,
 	/// The clips the player's sequence loaded, which tracks sample by resource ID.
 	pub(crate) animations: &'a super::Animations,
+	pub(crate) skeletons: &'a super::Skeletons,
 	pub(crate) latest: &'a Latest,
 	pub(crate) transforms: &'a DefaultChannel<TransformationUpdate>,
 	pub(crate) placements: &'a DefaultChannel<PlaceTransformation>,
@@ -76,6 +77,11 @@ impl Evaluation<'_> {
 	/// The clip `id` the sequence loaded, which [`Decoding::animation`] found when the track was decoded.
 	pub fn animation(&self, id: &str) -> Option<&resource_management::resources::geometry::animation::Animation> {
 		self.animations.get(id)
+	}
+
+	/// The skeleton `id` a loaded clip names, which sampling the clip needs.
+	pub fn skeleton(&self, id: &str) -> Option<&resource_management::resources::geometry::skeleton::Skeleton> {
+		self.skeletons.get(id)
 	}
 
 	/// The player's time.
@@ -222,6 +228,7 @@ pub type Decode = dyn Fn(&serde_json::Value, &Decoding<'_>) -> Result<Box<dyn Tr
 pub struct Decoding<'a> {
 	pub(crate) form: Form,
 	pub(crate) animations: &'a super::Animations,
+	pub(crate) skeletons: &'a super::Skeletons,
 	pub(crate) world: &'a MessageScope,
 }
 
@@ -240,6 +247,11 @@ impl Decoding<'_> {
 	/// The clip `id`, when a `transform` track of the sequence names it; loading the sequence loaded it.
 	pub fn animation(&self, id: &str) -> Option<&resource_management::resources::geometry::animation::Animation> {
 		self.animations.get(id)
+	}
+
+	/// The skeleton `id` a loaded clip names; loading the sequence loaded it with the clip.
+	pub fn skeleton(&self, id: &str) -> Option<&resource_management::resources::geometry::skeleton::Skeleton> {
+		self.skeletons.get(id)
 	}
 }
 

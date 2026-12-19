@@ -10,7 +10,7 @@
 //! Request the baked [`Flipbook`] by the source's ID, load its layered [`Flipbook::image`] as one texture array, and
 //! pick a layer with the frame rate, for example through `byte_engine::animation::flipbook::Flipbook::frame_index`.
 
-use crate::{Reference, ReferenceModel, Solver, resource, resources::image::Image, resource::solver::SolveError};
+use crate::{Reference, Link, Solver, resource, resources::image::Image, resource::solver::SolveError};
 
 /// The `Flipbook` struct lets a renderer request a whole frame sequence and its playback rate by one resource ID.
 ///
@@ -28,7 +28,7 @@ pub struct Flipbook {
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct FlipbookModel {
 	pub frames_per_second: u32,
-	pub image: ReferenceModel<Image>,
+	pub image: Link<Image>,
 }
 super::super::impl_resource_model!(Flipbook, FlipbookModel, "Flipbook", references = flipbook_references);
 

@@ -217,7 +217,7 @@ impl AssetHandler for ScriptedAssetHandler {
 					let _ = context.bake_dependency::<TestResource>(arg).await;
 				}
 				"link" => {
-					let _ = context.link(arg);
+					let _ = context.link::<TestResource>(arg);
 				}
 				"setting" => payload.extend_from_slice(context.setting(arg).to_string().as_bytes()),
 				"query" => {
@@ -695,6 +695,24 @@ async fn a_dependency_baked_again_to_the_same_result_leaves_its_parent_current()
 	s.add("child.script", "payload other");
 	s.bake_if_stale("parent.script").await.unwrap();
 	assert_eq!(s.bakes("parent.script"), 2);
+}
+
+/// A resource names its dependencies by ID, so what a dependency names is not part of what its parent read.
+#[r#async::test]
+async fn a_change_two_links_away_rebakes_the_dependency_and_leaves_its_parent_current() {
+	let s = Scripted::with_files(&[
+		("mesh.script", "dep material.script"),
+		("material.script", "dep shader.script\npayload same"),
+		("shader.script", "payload first"),
+	]);
+	s.bake_if_stale("mesh.script").await.unwrap();
+
+	s.add("shader.script", "payload second");
+	s.bake_if_stale("mesh.script").await.unwrap();
+	assert_eq!(
+		(s.bakes("shader.script"), s.bakes("material.script"), s.bakes("mesh.script")),
+		(2, 2, 1)
+	);
 }
 
 #[r#async::test]
@@ -1175,12 +1193,19 @@ impl PostProcess for Mark {
 	fn identity(&self) -> u64 {
 		self.identity
 	}
-	fn process(&self, _: &BakeContext<'_>, _: ResourceId<'_>, model: &mut Marked) -> Result<(), LoadErrors> {
-		if self.mark == "fail" {
-			return Err(LoadErrors::FailedToProcess);
-		}
-		model.marks.push(self.mark.to_string());
-		Ok(())
+	fn process<'a, 'c: 'a>(
+		&'a self,
+		_: &'a BakeContext<'c>,
+		_: ResourceId<'a>,
+		model: &'a mut Marked,
+	) -> crate::r#async::BoxedFuture<'a, Result<(), LoadErrors>> {
+		Box::pin(async move {
+			if self.mark == "fail" {
+				return Err(LoadErrors::FailedToProcess);
+			}
+			model.marks.push(self.mark.to_string());
+			Ok(())
+		})
 	}
 }
 

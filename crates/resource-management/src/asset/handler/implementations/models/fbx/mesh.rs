@@ -630,7 +630,7 @@ pub(crate) fn fbx_stages<'s, 'k, A: Allocator>(
 /// before it.
 pub(crate) fn import_fbx_mesh_session<'a>(
 	stages: &[FbxStage<'_, '_>],
-	skeleton: Option<ReferenceModel<SkeletonModel>>,
+	skeleton: Option<Link<SkeletonModel>>,
 	source_to_skeleton: &[u32],
 	allocator: &'a dyn Allocator,
 	culled_polygons: &mut FbxCulledPolygonCounts,

@@ -1,5 +1,7 @@
 //! Baked audio graphs: the nodes of an `.audiograph` file, ready for the audio worker to expand and play.
 
+use crate::{Link, resources::audio::Audio};
+
 /// The `AudioGraph` struct lets the audio worker play an `.audiograph` file without parsing text.
 ///
 /// Bake the file, then spawn it by ID through the engine's audio system, which requests this model, expands the
@@ -21,9 +23,9 @@ super::super::impl_direct_resource!(AudioGraph, "AudioGraph", references = audio
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum AudioGraphNode {
 	/// Plays the `Audio` resource once.
-	Sample { resource_id: String },
+	Sample { resource_id: Link<Audio> },
 	/// Stands for the output of another baked audio graph, expanded when the graph loads.
-	Graph { resource_id: String },
+	Graph { resource_id: Link<AudioGraph> },
 	/// Plays the next input each time the graph is spawned.
 	RoundRobin { inputs: Vec<u32> },
 	/// Plays a random input each time the graph is spawned, never the same one twice in a row.
@@ -44,7 +46,8 @@ fn audio_graph_references(graph: &AudioGraph) -> Vec<&str> {
 		.nodes
 		.iter()
 		.filter_map(|node| match node {
-			AudioGraphNode::Sample { resource_id } | AudioGraphNode::Graph { resource_id } => Some(resource_id.as_str()),
+			AudioGraphNode::Sample { resource_id } => Some(resource_id.as_str()),
+			AudioGraphNode::Graph { resource_id } => Some(resource_id.as_str()),
 			_ => None,
 		})
 		.collect()

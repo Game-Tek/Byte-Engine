@@ -25,7 +25,7 @@ impl<E> From<MeshProcessingError> for MeshPrimitiveProcessingError<E> {
 /// It keeps reusable scratch and final stream writers alive across borrowed primitives. Start one with [`Self::new`].
 pub struct MeshProcessorSession {
 	vertex_layout: Vec<VertexComponent>,
-	skeleton: Option<ReferenceModel<SkeletonModel>>,
+	skeleton: Option<Link<SkeletonModel>>,
 	skins: Vec<SkinBinding>,
 	/// One block per vertex stream, holding the current primitive's attributes in source order until its vertices are
 	/// ordered by detail level and moved to [`Self::blocks`].
@@ -74,7 +74,7 @@ impl MeshProcessorSession {
 	/// of `skeleton`, and primitives whose skin and transform node match them.
 	pub fn new(
 		mut vertex_layout: Vec<VertexComponent>,
-		skeleton: Option<ReferenceModel<SkeletonModel>>,
+		skeleton: Option<Link<SkeletonModel>>,
 		skins: Vec<SkinBinding>,
 		settings: MeshSettings,
 	) -> Self {
@@ -687,28 +687,27 @@ impl MeshProcessorSession {
 	}
 
 	/// Returns whether each primitive preserves area: as the settings say, or, when they leave it to the material,
-	/// when its material in `slot_materials` is alpha-masked. Call it while primitives still hold material slots.
-	fn primitives_preserving_area(&self, slot_materials: &[ReferenceModel<VariantModel>]) -> Vec<bool> {
+	/// when `masked` says its material slot is alpha-masked. Call it while primitives still hold material slots.
+	fn primitives_preserving_area(&self, masked: &[bool]) -> Vec<bool> {
 		self.primitives
 			.iter()
 			.map(|primitive| {
-				self.settings.lods.preserve_area.unwrap_or_else(|| {
-					slot_materials
-						.get(primitive.material as usize)
-						.and_then(|material| crate::from_slice::<VariantModel>(&material.resource).ok())
-						.is_some_and(|variant| matches!(variant.alpha_mode, AlphaMode::Mask(_)))
-				})
+				self.settings
+					.lods
+					.preserve_area
+					.unwrap_or_else(|| masked.get(primitive.material as usize).copied().unwrap_or(false))
 			})
 			.collect()
 	}
 
 	/// Finishes the mesh: its metadata, its stream descriptions, and the payload that holds every stream.
 	///
-	/// `materials` holds the material of each slot primitives referenced, as its bake returned it: the mesh stores
-	/// their IDs, and reads their alpha modes to decide which primitives preserve area. Store the payload whole, with
+	/// `materials` holds the material of each slot primitives referenced, whose IDs the mesh stores. `masked` says
+	/// whether each slot's material is alpha-masked, which decides the primitives that preserve area when the settings
+	/// leave it to the material; a slot it doesn't cover isn't masked. Store the payload whole, with
 	/// [`BakeContext::store_owned`](crate::asset::handler::BakeContext::store_owned), so storage can compress it.
-	pub fn finish(self, materials: &[ReferenceModel<VariantModel>]) -> ProcessedMesh {
-		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials);
+	pub fn finish(self, materials: &[Link<VariantModel>], masked: &[bool]) -> ProcessedMesh {
+		let (mesh, stream_descriptions, blocks) = self.finish_parts(materials, masked);
 		let mut buffer = Vec::with_capacity(blocks.iter().map(|block| block.bytes.len()).sum());
 		// Each block is freed once copied, so a large mesh isn't held twice.
 		for block in blocks {
@@ -725,11 +724,12 @@ impl MeshProcessorSession {
 	/// Builds the final metadata and returns the completed blocks in payload order.
 	fn finish_parts(
 		mut self,
-		slot_materials: &[ReferenceModel<VariantModel>],
+		slot_materials: &[Link<VariantModel>],
+		masked: &[bool],
 	) -> (MeshModel, Vec<StreamDescription>, Vec<PackedStreamBlock>) {
 		// Primitives that preserve area store each coarser level's positions, and that level's error grows by the
 		// farthest a vertex moved. Primitives still hold material slots here, which the default reads.
-		let preserves_area = self.primitives_preserving_area(slot_materials);
+		let preserves_area = self.primitives_preserving_area(masked);
 		for area_level in &self.area_levels {
 			if !preserves_area[area_level.primitive] {
 				continue;
@@ -765,7 +765,7 @@ impl MeshProcessorSession {
 
 // The stored mesh names each distinct variant once, in first-use order, and primitives index that list.
 		// Meshes use few distinct materials, so a linear search beats hashing each variant ID.
-		let mut materials: Vec<crate::Link> = Vec::with_capacity(slot_materials.len());
+		let mut materials: Vec<Link<VariantModel>> = Vec::with_capacity(slot_materials.len());
 		for primitive in &mut self.primitives {
 			let slot = primitive.material as usize;
 			let material = slot_materials.get(slot).unwrap_or_else(|| {
@@ -780,7 +780,7 @@ impl MeshProcessorSession {
 			{
 				Some(index) => index as u32,
 				None => {
-					materials.push(crate::Link::new(material.id().as_ref()));
+					materials.push(material.clone());
 					(materials.len() - 1) as u32
 				}
 			};
@@ -1441,7 +1441,7 @@ use super::{
 	validation::{MeshProcessingError, is_canonical_layout, is_normalized_vertex_skin},
 };
 use crate::{
-	ReferenceModel, StreamDescription,
+	Link, StreamDescription,
 	resources::{
 		ModelSpace,
 		shading::material::VariantModel,

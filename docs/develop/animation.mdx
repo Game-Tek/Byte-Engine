@@ -81,7 +81,7 @@ character's playback is shared:
 | --- | --- | --- |
 | Graph | Graph | States, spaces, routes, and clip resource IDs. Players refer to it, never copy it. |
 | Graph binding | Graph and canonical skeleton | For every state, its clips' track targets, durations, and frame rates, and for a matched state its database's nodes. The graph owns it. Before players evaluate, the graph takes the canonical skeleton from the initial clip once that clip is resident, and binds each state once all of its clips are resident. |
-| Clip pool | Pool | Packed clips and motion databases in one arena. |
+| Clip pool | Pool | Packed clips and motion databases in one arena, and one copy of each skeleton the resident clips name. A clip refers to its skeleton by slot. The load worker sends a skeleton with the first clip that names it; when the pool has dropped that skeleton since, it asks for the clip again with its skeleton. |
 | Scratch poses | Thread | A blend's per-clip poses and a hand-over's spans: poses a frame fills and reads, which no player keeps between frames. Lanes are persistent threads, so each lane's scratch lasts across steps. |
 
 A player keeps only what lasts from one frame to the next: its playback, whose

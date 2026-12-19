@@ -226,23 +226,25 @@ incompatible and leaves the directory unchanged in every build.
 
 ## Resource classes
 
+A model names another resource by its ID alone, as a [link](/docs/reference/resource-management#links). The dependencies column lists the linked resources a request for the resource loads with it.
+
 | Class | Model | Payload | Streams | Dependencies |
 | --- | --- | --- | --- | --- |
 | `Audio` | Bit depth of 8, 16, 24, or 32; channel count; sample rate; frame count. | Interleaved little-endian PCM. | None | None |
 | `Image` | Format, gamma, extent, layer count, mip count, whether the texels stay readable by the application, optional image-based lighting maps, optional photometry. | Texels. | `mip[N]` per level, holding every layer of that level in layer order; `ibl.diffuse_irradiance.mip[0]` and `ibl.prefiltered_specular.mip[0..8)` for environment maps. | None |
 | `Font` | None. | The TrueType or OpenType font file. | None | None |
 | `Lut` | One- or three-dimensional, size, domain minimum and maximum. | Little-endian float RGB triplets, `size` or `size³` of them. | None | None |
-| `Pipeline` | Name and kind: `compute`, `raster`, `tile`, or `fused`, which also lists its step pipelines. | None | None | Its shaders, by ID. |
-| `ParticleSystem` | Capacity, longest life, rate, burst, simulate and draw pipeline IDs, optional flipbook. | None | None | Its pipelines and shaders, and its flipbook. |
-| `Shader` | ID, stage, interface, and artifact kind. | The compiled artifact. | None | None |
+| `Pipeline` | Name and kind: `compute`, `raster`, `tile`, or `fused`, which also lists its step pipelines. | None | None | None; its shaders and step pipelines are listed but not loaded with it. |
+| `ParticleSystem` | Capacity, longest life, rate, burst, simulate and draw pipeline IDs, optional flipbook ID. | None | None | None; its pipelines and its flipbook are listed but not loaded with it. |
+| `Shader` | Stage, interface, and artifact kind. | The compiled artifact. | None | None |
 | `ShaderVariants` | For each variant, its specialization constants sorted by ID, and the byte offset and size of its DXIL. | The DXIL of every variant, one after another. | None | None |
 | `SpecializedShaders` | The IDs of the shaders a `ShaderVariants` is stored for, in ascending order. | None | None | None |
 | `Flipbook` | Frames per second and the frame image, whose layers are the frames and whose layer count is the frame count. | None | None | Its frame image. |
-| `Material` | Double-sidedness, alpha mode, coverage, shaders, render model, parameters; an image parameter holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its shaders; parameter images are linked, not loaded with it. |
-| `Variant` | Parent material, variable values, alpha mode; an image value holds the image's ID as a [link](/docs/reference/resource-management#links). | None | None | Its material; images are linked, not loaded with it. |
+| `Material` | Double-sidedness, alpha mode, coverage, the stage and ID of each of its shaders, render model, parameters; an image parameter holds the image's ID. | None | None | None; its shaders and parameter images are listed but not loaded with it. |
+| `Variant` | Parent material, the material's domain, variable values, alpha mode; an image value holds the image's ID. | None | None | Its material; images are listed but not loaded with it. |
 | `Mesh` | Optional skeleton, skin bindings, vertex components, position step, streams, the IDs of its material variants, primitives. | Packed vertex, index, and meshlet data, grouped by detail level. | `level[N].` streams per detail level, listed after this table. | Its skeleton; materials are listed but not loaded with the mesh. |
 | `Skeleton` | Nodes with optional names, parents, and rest transforms. | None | None | None |
-| `Animation` | Optional name, skeleton, duration, optional frame rate, per-node curves. | None; curves live in the metadata. | None | Its skeleton. |
+| `Animation` | Optional name, the ID of its skeleton, duration, optional frame rate, per-node curves. | None; curves live in the metadata. | None | None; its skeleton is listed but not loaded with it, so clips that share a skeleton load it once. |
 | `Lightmap` | The spawn index of the level entity that holds the `lightmap` kind, the image by reference, and, for each primitive with a rectangle, its entity's spawn index, its primitive index, and its rectangle as a scale and an offset that map lightmap UVs into the image. | None | None | Its image. |
 | `MotionDatabase` | Clips with their frame and pickable frame counts, sample rate, ground root and feature node names, trajectory times, normalization, every frame's features and ground root, and search and spring settings. | None; frames live in the metadata. | None | None; its clips are listed but not loaded with it. |
 

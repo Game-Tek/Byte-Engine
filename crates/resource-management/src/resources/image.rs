@@ -105,7 +105,7 @@ super::impl_direct_resource!(Image, "Image");
 mod tests {
 	use super::{Image, ImageIBL, ImageSubresource};
 	use crate::{
-		ProcessedAsset, ReferenceModel, Resource, ResourceId, Solver,
+		ProcessedAsset, Link, Resource, ResourceId, Solver,
 		resource::{WriteStorageBackend, storage_backend::MemoryStorageBackend},
 		resource::solver::SolveError,
 		types::{Formats, Gamma},
@@ -138,7 +138,7 @@ mod tests {
 			}),
 			photometry: None,
 		};
-		let model = ReferenceModel::new("texture.image", 99, 3, &image, None);
+		let model = Link::<Image>::new("texture.image");
 		let storage = MemoryStorageBackend::new();
 		let stored = storage
 			.store(ProcessedAsset::new(ResourceId::new("texture.image"), image), &[1, 2, 3])
@@ -165,17 +165,7 @@ mod tests {
 
 	#[crate::r#async::test]
 	async fn image_reference_solve_distinguishes_missing_and_malformed_storage() {
-		let image = Image {
-			format: Formats::RGBA8,
-			gamma: Gamma::Linear,
-			extent: [1, 1, 0],
-			array_layers: 1,
-			mip_count: 1,
-			cpu_readable: false,
-			ibl: None,
-			photometry: None,
-		};
-		let missing = ReferenceModel::new("missing.image", 0, 0, &image, None);
+		let missing = Link::<Image>::new("missing.image");
 
 		assert!(matches!(
 			missing.solve(&MemoryStorageBackend::new()).await,
@@ -190,7 +180,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let broken = ReferenceModel::new("broken.image", 0, 0, &image, None);
+		let broken = Link::<Image>::new("broken.image");
 
 		assert!(matches!(
 			broken.solve(&storage).await,

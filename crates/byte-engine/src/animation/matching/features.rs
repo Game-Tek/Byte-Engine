@@ -5,6 +5,7 @@ use std::fmt;
 
 use resource_management::resources::{
 	geometry::animation::Animation,
+	geometry::skeleton::Skeleton,
 	geometry::motion_database::{MotionClip, MotionDatabase, MotionNode, MotionSearch},
 };
 
@@ -72,11 +73,15 @@ struct ClipSamples {
 	looping: Option<Loop>,
 }
 
-/// Builds a motion database from its settings and its clips, in database order, each with its resource ID.
+/// Builds a motion database from its settings and its clips, in database order, each with its resource ID and the
+/// skeleton it names.
 ///
 /// It samples every clip at the database's rate, smooths each clip's ground root, measures every frame's features in
 /// the frame's root frame, and normalizes them over the pickable frames. Pass the result to the resource store.
-pub(crate) fn build_database(settings: &MotionBead, clips: &[(String, &Animation)]) -> Result<MotionDatabase, DatabaseError> {
+pub(crate) fn build_database(
+	settings: &MotionBead,
+	clips: &[(String, &Animation, &Skeleton)],
+) -> Result<MotionDatabase, DatabaseError> {
 	let nodes: Vec<MotionNode> = settings
 		.nodes
 		.iter()
@@ -97,7 +102,7 @@ pub(crate) fn build_database(settings: &MotionBead, clips: &[(String, &Animation
 	if let Some(entry) = settings
 		.loops
 		.iter()
-		.find(|entry| !clips.iter().any(|(id, _)| names(entry, id)))
+		.find(|entry| !clips.iter().any(|(id, ..)| names(entry, id)))
 	{
 		return Err(DatabaseError::LoopNamesNoClip(entry.clone()));
 	}
@@ -108,9 +113,9 @@ pub(crate) fn build_database(settings: &MotionBead, clips: &[(String, &Animation
 	let mut ground = Vec::new();
 	let mut features = Vec::new();
 	let mut pickable = Vec::new();
-	for (id, animation) in clips {
+	for (id, animation, skeleton) in clips {
 		let looping = settings.loops.iter().any(|entry| names(entry, id));
-		let samples = sample_clip(id, animation, settings, &nodes, looping)?;
+		let samples = sample_clip(id, animation, skeleton, settings, &nodes, looping)?;
 		let frames = samples.ground.len();
 		let clip_pickable = if looping {
 			frames
@@ -126,7 +131,7 @@ pub(crate) fn build_database(settings: &MotionBead, clips: &[(String, &Animation
 		}
 		pickable.extend((0..frames).map(|frame| frame < clip_pickable));
 		motion_clips.push(MotionClip {
-			id: id.clone(),
+			id: resource_management::Link::new(id.as_str()),
 			frames: frames as u32,
 			pickable: clip_pickable as u32,
 			duration: animation.duration,
@@ -200,11 +205,11 @@ fn pickable_count(duration: f32, rate: f32, horizon: f32) -> usize {
 fn sample_clip(
 	id: &str,
 	animation: &Animation,
+	skeleton: &Skeleton,
 	settings: &MotionBead,
 	nodes: &[MotionNode],
 	looping: bool,
 ) -> Result<ClipSamples, DatabaseError> {
-	let skeleton = animation.skeleton.resource();
 	let find = |name: &str| {
 		unique_node(skeleton, name).map_err(|lookup| {
 			let (clip, node) = (id.to_owned(), name.to_owned());
@@ -225,7 +230,7 @@ fn sample_clip(
 	let mut raw = Vec::with_capacity(frames);
 	let mut positions = Vec::with_capacity(frames * feature_nodes.len());
 	let raw_ground = |time: f32, local: &mut Vec<_>| {
-		sample_local_pose(animation, time, local);
+		sample_local_pose(skeleton, animation, time, local);
 		let position = object_transform(skeleton, local, root).translation;
 		GroundRoot {
 			x: position.x(),

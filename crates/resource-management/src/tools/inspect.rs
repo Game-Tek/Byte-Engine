@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::{
 	QueryableValue, SerializableResource, StreamDescription,
 	resources::{
-		geometry::animation::AnimationModel,
+		geometry::animation::Animation,
 		audio::Audio,
 		audio::audio_graph::AudioGraph,
 		font::Font,
@@ -113,7 +113,7 @@ pub fn inspect_model(resource: &SerializableResource) -> Result<Value, ResourceI
 
 fn inspect_resource_section(resource: &SerializableResource) -> Result<(Value, bool), ResourceInspectError> {
 	let value = match resource.class() {
-		"Animation" => deserialize_resource::<AnimationModel>(resource)?,
+		"Animation" => deserialize_resource::<Animation>(resource)?,
 		"Audio" => deserialize_resource::<Audio>(resource)?,
 		"AudioGraph" => deserialize_resource::<AudioGraph>(resource)?,
 		"Font" => deserialize_resource::<Font>(resource)?,

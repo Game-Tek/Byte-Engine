@@ -1419,7 +1419,7 @@ mod tests {
 	use std::convert::Infallible;
 
 	use math::{Point, Vector};
-	use resource_management::ReferenceModel;
+	use resource_management::Link;
 	use resource_management::processing::processors::mesh::{
 		MeshLodSettings, MeshPrecision, MeshPrimitiveSource, MeshProcessorSession, MeshSettings, NormalPrecision,
 	};
@@ -1519,8 +1519,8 @@ mod tests {
 		let mut session = MeshProcessorSession::new(layout, None, Vec::new(), settings);
 		session.push_primitive(source).unwrap();
 		// Only the variant's ID is read here, so its model stays empty.
-		let material = ReferenceModel::<VariantModel>::new_serialized("grass.variant", 0, 0, Vec::new(), None);
-		let baked = session.finish(&[material]);
+		let material = Link::<VariantModel>::new("grass.variant");
+		let baked = session.finish(&[material], &[]);
 		let mesh = Mesh {
 			skeleton: None,
 			skins: baked.mesh.skins,

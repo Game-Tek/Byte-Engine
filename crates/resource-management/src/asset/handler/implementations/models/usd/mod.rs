@@ -20,7 +20,7 @@ use super::super::{ResourceId, commit_model_mesh, mesh_settings};
 use super::cells;
 use super::level::{EntitySource, LaidOut, Object, Value, lay_out, start_linked_bakes};
 use crate::{
-	ProcessedAsset, ReferenceModel,
+	ProcessedAsset, Link,
 	asset::handler::shaders::bema::{GeneratedMaterial, MaterialSource, resolve_container_materials},
 	asset::handler::{AssetHandler, BakeContext, LoadErrors, STORE_GROUP_RESOURCES},
 	asset::{BEADType, finish_mesh},
@@ -225,7 +225,7 @@ async fn bake_layer_meshes(context: BakeContext<'_>, id: ResourceId<'_>) -> Resu
 	let mut group = Vec::new();
 	let mut group_bytes = 0;
 	// The variant of each display color met so far. A layer has few, so a search beats hashing.
-	let mut materials = Vec::<([u8; 3], ReferenceModel<VariantModel>)>::new();
+	let mut materials = Vec::<([u8; 3], Link<VariantModel>)>::new();
 	for (mesh_id, mesh) in meshes {
 		let session = match pack_mesh(&mesh, settings) {
 			Ok(session) => session,
@@ -241,7 +241,8 @@ async fn bake_layer_meshes(context: BakeContext<'_>, id: ResourceId<'_>) -> Resu
 				materials.len() - 1
 			}
 		};
-		let (mesh, payload) = finish_mesh(ResourceId::new(&mesh_id), session, std::slice::from_ref(&materials[material].1));
+		// A display color is opaque, so no slot is masked.
+		let (mesh, payload) = finish_mesh(ResourceId::new(&mesh_id), session, std::slice::from_ref(&materials[material].1), &[]);
 		group_bytes += payload.len();
 		group.push((mesh, payload));
 		if group.len() == STORE_GROUP_RESOURCES || group_bytes >= GROUP_PAYLOAD_BYTES {
@@ -316,7 +317,7 @@ async fn store_mesh(
 }
 
 /// Bakes the display color material of `color`, in sRGB, and returns its variant.
-async fn display_color_variant(context: &BakeContext<'_>, color: [u8; 3]) -> Result<ReferenceModel<VariantModel>, LoadErrors> {
+async fn display_color_variant(context: &BakeContext<'_>, color: [u8; 3]) -> Result<Link<VariantModel>, LoadErrors> {
 	let material = format!("{}#material.variant", display_color_name(color));
 	context.bake_dependency::<VariantModel>(&material).await
 }

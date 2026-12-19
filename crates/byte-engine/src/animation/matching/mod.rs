@@ -15,7 +15,9 @@ pub(crate) mod search;
 pub(crate) mod tests;
 
 pub use bake::MotionDatabaseAssetHandler;
-use resource_management::resources::{geometry::animation::Animation, geometry::motion_database::MotionDatabase};
+use resource_management::resources::{
+	geometry::animation::Animation, geometry::motion_database::MotionDatabase, geometry::skeleton::Skeleton,
+};
 
 use super::math::wrap_angle;
 
@@ -24,7 +26,10 @@ use super::math::wrap_angle;
 ///
 /// Tests and benchmarks use it to admit a database to a pool without baking. Returns why the settings or the clips
 /// can't form a database.
-pub(crate) fn database_from_clips(source: &str, clips: &[(String, &Animation)]) -> Result<MotionDatabase, String> {
+pub(crate) fn database_from_clips(
+	source: &str,
+	clips: &[(String, &Animation, &Skeleton)],
+) -> Result<MotionDatabase, String> {
 	let settings = bead::MotionBead::parse(source.as_bytes())?;
 	features::build_database(&settings, clips).map_err(|error| error.to_string())
 }

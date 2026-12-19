@@ -246,10 +246,7 @@ pub(super) mod tests {
 	use resource_management::resources::geometry::animation::Animation;
 
 	use super::*;
-	use crate::animation::matching::{
-		database_from_clips,
-		tests::{circle_walk, idle, rooted, walk},
-	};
+	use crate::animation::matching::tests::{circle_walk, database_of, idle, rooted, skeleton_of, walk};
 
 	pub(in super::super) const DATABASE: &str = "locomotion.motion.bead";
 
@@ -265,26 +262,32 @@ pub(super) mod tests {
 	/// A [`locomotion_pool`] without its walking clip, which the resident database still names.
 	pub(in super::super) fn locomotion_pool_without_walk() -> AnimationPool {
 		let (idle, walk) = (idle(3.0), walk(3.0, 1.4));
-		let named = [("idle.animation".to_string(), &idle), ("walk.animation".to_string(), &walk)];
-		let database = database_from_clips(r#"{ clips: ["placeholder"], root: { node: "hips" } }"#, &named)
+		let named = [("idle.animation", &idle), ("walk.animation", &walk)];
+		let database = database_of(r#"{ clips: ["placeholder"], root: { node: "hips" } }"#, &named)
 			.expect("the clips should form a database");
 		let mut pool = AnimationPool::detached(1024 * 1024);
 		pool.admit(DATABASE.into(), PackedAnimationData::from_database(database));
-		pool.admit("idle.animation".into(), PackedAnimationData::from_resource(idle));
+		pool.admit("idle.animation".into(), packed_clip(idle));
 		pool
+	}
+
+	/// Packs a test clip with the test skeleton it names.
+	fn packed_clip(clip: Animation) -> PackedAnimationData {
+		let skeleton = skeleton_of(&clip);
+		PackedAnimationData::from_resource(clip, Some(skeleton))
 	}
 
 	/// A pool holding a database of `clips`, with `settings` beside its clip list, and the clips themselves.
 	fn database_pool(settings: &str, clips: Vec<(&str, Animation)>) -> AnimationPool {
-		let named: Vec<(String, &Animation)> = clips.iter().map(|(id, clip)| (id.to_string(), clip)).collect();
-		let database = database_from_clips(&format!(r#"{{ clips: ["placeholder"], {settings} }}"#), &named)
+		let named: Vec<(&str, &Animation)> = clips.iter().map(|(id, clip)| (*id, clip)).collect();
+		let database = database_of(&format!(r#"{{ clips: ["placeholder"], {settings} }}"#), &named)
 			.expect("the clips should form a database");
 		let entries: Vec<(&str, PackedAnimationData)> =
 			std::iter::once((DATABASE, PackedAnimationData::from_database(database)))
 				.chain(
 					clips
 						.into_iter()
-						.map(|(id, clip)| (id, PackedAnimationData::from_resource(clip))),
+						.map(|(id, clip)| (id, packed_clip(clip))),
 				)
 				.collect();
 		// Room to spare for clips a test admits later.

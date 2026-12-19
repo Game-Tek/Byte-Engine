@@ -33,7 +33,7 @@ pub trait Model: crate::ResourceArchive {
 	/// Returns the IDs of the resources this model names, in the order it names them.
 	///
 	/// Debug builds store them with the resource so tools such as `beld browse` can follow them. Override it in every
-	/// model with a [`ReferenceModel`](crate::ReferenceModel) field or a field that holds a resource ID.
+	/// model with a [`Link`](crate::Link) field or a field that holds a resource ID.
 	fn references(&self) -> Vec<&str> {
 		Vec::new()
 	}

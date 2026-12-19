@@ -81,6 +81,7 @@ and a BELD bake apply the same ones. The engine installs none by default.
 | Scope | A post-process sees every resource of its class that a bake stores: the requested resource, the other resources the bake stores, such as a model's `#skeleton`, and every part of a container. Whichever source format the resource comes from, it applies the same way. |
 | Order | The post-processes of a class run in the order they were installed. Each sees what the ones before it changed. |
 | Metadata | A post-process changes the resource's metadata, never its binary payload. |
+| Inputs | A resource that a post-process reads, such as the skeleton of a clip, is an input of the bake. |
 | Failure | A post-process that fails fails the bake, and the resource isn't stored. |
 | Freshness | Every resource records the post-processes of its class as an input. Installing, removing, or reconfiguring a post-process of a class makes every resource of that class stale. |
 

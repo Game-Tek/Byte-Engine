@@ -127,7 +127,7 @@ pub(in super::super) fn start_linked_bakes(context: &BakeContext<'_>, level: &Le
 	ids.sort_unstable();
 	ids.dedup();
 	for id in ids {
-		context.link(id);
+		context.link::<()>(id);
 	}
 }
 
@@ -233,7 +233,7 @@ async fn bake_cluster(
 	id: &str,
 	layout: &[crate::types::VertexComponent],
 	settings: crate::processing::processors::mesh::MeshSettings,
-	materials: &[crate::ReferenceModel<crate::resources::shading::material::VariantModel>],
+	materials: &[crate::Link<crate::resources::shading::material::VariantModel>],
 	primitives: &[BakedPrimitive],
 	placements: &[Placement],
 ) -> Result<(), String> {
@@ -243,7 +243,10 @@ async fn bake_cluster(
 			.push_primitive(&ClusterPrimitive::new(primitive, placements))
 			.map_err(|error| format!("The most likely cause is geometry the mesh processor rejects: {error:?}."))?;
 	}
-	let cluster = session.finish(materials);
+	let masked = crate::asset::masked_slots(context, materials)
+		.await
+		.map_err(|_| "The most likely cause is a material variant of the cluster that failed to bake.".to_string())?;
+	let cluster = session.finish(materials, &masked);
 	context
 		.store_owned(
 			ProcessedAsset::new(ResourceId::new(id), cluster.mesh).with_streams(cluster.stream_descriptions),
@@ -628,7 +631,7 @@ pub(in super::super) fn lay_out(entities: &[EntitySource], parameters: Option<&O
 			.collect::<Result<Vec<_>, String>>()?;
 		instances.push(LevelInstance {
 			entity: spawn as u32,
-			resource: instance.resource.clone(),
+			resource: Link::new(instance.resource.clone()),
 			parameters,
 		});
 	}
@@ -1310,7 +1313,8 @@ mod tests {
 
 			if id.get_extension() == "variant" {
 				let variant = VariantModel {
-					material: crate::ReferenceModel::new_serialized("leaf.material", 0, 0, Vec::new(), None),
+					material: crate::Link::new("leaf.material"),
+					domain: String::new(),
 					variables: Vec::new(),
 					alpha_mode: crate::types::AlphaMode::Mask(0.5),
 					double_sided: true,

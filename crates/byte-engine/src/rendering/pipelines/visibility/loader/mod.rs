@@ -1322,11 +1322,7 @@ impl VisibilityLoader {
 			.is_ok_and(|graph| graph.surface().subsurface_radius.is_some());
 		// A material bakes its evaluation shader, then a closest-hit shader when the project traces rays.
 		let shader_of = |stage| {
-			material
-				.shaders()
-				.iter()
-				.find(|shader| shader.resource().stage == stage)
-				.map(|shader| shader.id().to_string())
+			material.shader(stage).map(|shader| shader.to_string())
 		};
 		// Pipelines mode compiles opaque materials individually; all transparent and uber materials key into uber shaders.
 		let blended = matches!(alpha_mode, AlphaMode::Blend);
@@ -1413,7 +1409,7 @@ impl VisibilityLoader {
 			// The uber shaders push the same five u32s as a material's own pipeline; the evaluation index goes unread.
 			self.pipeline_manager
 				.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
-					assembled.shader.clone(),
+					assembled.shader.to_string(),
 					Vec::new(),
 					vec![ghi::resources::pipelines::PushConstantRange::new(
 						0,
@@ -1443,7 +1439,7 @@ impl VisibilityLoader {
 		let pipeline = self
 			.pipeline_manager
 			.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
-				assembled.shader.clone(),
+				assembled.shader.to_string(),
 				Vec::new(),
 				// The frame's chunk count, which `DisplacementPass::record` pushes.
 				vec![ghi::resources::pipelines::PushConstantRange::new(
@@ -1761,11 +1757,9 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 		})
 		.collect();
 	let hit_group = material
-		.shaders()
-		.iter()
-		.find(|shader| shader.resource().stage == resource_management::types::ShaderTypes::ClosestHit)
+		.shader(resource_management::types::ShaderTypes::ClosestHit)
 		.map(|shader| HitGroupShader {
-			shader_id: shader.id().to_string(),
+			shader_id: shader.to_string(),
 			specialization: hit_specializations(&variant.variable_values().collect::<Vec<_>>())
 				.iter()
 				.map(specialization_entry)

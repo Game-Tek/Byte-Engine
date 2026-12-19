@@ -5,6 +5,8 @@ use super::*;
 #[derive(Debug)]
 struct CachedAnimation {
 	contents: PackedContents,
+	/// The clip's skeleton in [`AnimationPool::skeletons`], which the clip holds one use of. `None` for a database.
+	skeleton: Option<usize>,
 	/// The clip's word range in [`AnimationPool::storage`].
 	region: std::ops::Range<usize>,
 	/// The last [`AnimationPool::update`] whose step sampled the clip, which eviction picks the oldest of.
@@ -25,14 +27,35 @@ pub(crate) struct ResidentAnimation<'a> {
 
 /// Tracks one clip through asynchronous loading, arena admission, residency, or failure.
 enum AnimationPoolEntry {
-	/// Holds the resource ID until [`AnimationPool::update`] sends it to the load worker.
+	/// Holds the load command until [`AnimationPool::update`] sends it to the load worker.
 	Loading {
-		resource_id: Option<String>,
+		command: Option<AnimationLoadCommand>,
 	},
 	Resident(CachedAnimation),
-	/// Holds a packed clip until the arena has room for it.
-	Blocked(PackedAnimationData),
+	/// Holds a packed clip until the arena has room for it, with the use of its skeleton it already holds.
+	Blocked {
+		packed: PackedAnimationData,
+		skeleton: Option<usize>,
+	},
 	Failed,
+}
+
+/// The `AnimationLoadCommand` struct asks the load worker for one clip or motion database.
+struct AnimationLoadCommand {
+	resource_id: String,
+	/// Whether the worker must send the clip's skeleton even if it sent that skeleton before. The pool sets it after
+	/// it dropped the skeleton with the last clip that used it.
+	with_skeleton: bool,
+}
+
+/// The `PooledSkeleton` struct keeps the one copy of a skeleton that every resident clip authored for it samples
+/// through.
+#[derive(Debug)]
+struct PooledSkeleton {
+	id: Box<str>,
+	skeleton: Skeleton,
+	/// How many resident and blocked clips use the skeleton. The pool drops it with the last one.
+	clips: usize,
 }
 
 /// A finished load: the requested resource ID and its packed clip or load error.
@@ -83,9 +106,13 @@ pub enum AnimationPoolEvent {
 /// evaluate, so any number of them can sample it at once, on any lanes; loads are admitted and clips evicted only
 /// by the calls that take it mutably, [`Self::update`] and [`Self::request`], between evaluations.
 pub struct AnimationPool {
-	commands: kanal::Sender<String>,
+	commands: kanal::Sender<AnimationLoadCommand>,
 	completions: kanal::Receiver<AnimationLoadCompletion>,
 	storage: Box<[u32]>,
+	/// The skeletons of the resident and blocked clips, one per skeleton ID. A clip refers to its skeleton by slot, so
+	/// a freed slot stays empty until another skeleton takes it. A project has few skeletons, so finding one by ID
+	/// when a clip is admitted is a short scan.
+	skeletons: Vec<Option<PooledSkeleton>>,
 	free_words: utils::RangeAllocator,
 	/// Players look up their clips several times per frame, so the map uses the engine's fast in-memory hasher.
 	entries: utils::hash::HashMap<Box<str>, AnimationPoolEntry>,
@@ -136,17 +163,20 @@ impl AnimationPool {
 
 	/// Creates a detached pool pre-populated with in-memory animations and an optional motion database, for benchmarks.
 	#[doc(hidden)]
-	pub fn from_in_memory_clips(clips: Vec<(&str, Animation)>, database: Option<(&str, &str)>) -> Self {
+	pub fn from_in_memory_clips(clips: Vec<(&str, Animation, Skeleton)>, database: Option<(&str, &str)>) -> Self {
 		let mut packed: Vec<(&str, PackedAnimationData)> =
 			Vec::with_capacity(clips.len() + usize::from(database.is_some()));
 		if let Some((database_id, settings)) = database {
-			let named: Vec<(String, &Animation)> = clips.iter().map(|(id, clip)| ((*id).to_owned(), clip)).collect();
+			let named: Vec<(String, &Animation, &Skeleton)> = clips
+				.iter()
+				.map(|(id, clip, skeleton)| ((*id).to_owned(), clip, skeleton))
+				.collect();
 			let db = crate::animation::matching::database_from_clips(settings, &named)
 				.expect("the benchmark clips must form a motion database");
 			packed.push((database_id, PackedAnimationData::from_database(db)));
 		}
-		for (id, clip) in clips {
-			packed.push((id, PackedAnimationData::from_resource(clip)));
+		for (id, clip, skeleton) in clips {
+			packed.push((id, PackedAnimationData::from_resource(clip, Some(skeleton))));
 		}
 		let mut pool = Self::detached(packed.iter().map(|(_, data)| data.resident_bytes()).sum());
 		for (id, data) in packed {
@@ -160,7 +190,7 @@ impl AnimationPool {
 		byte_budget: usize,
 	) -> (
 		Self,
-		kanal::AsyncReceiver<String>,
+		kanal::AsyncReceiver<AnimationLoadCommand>,
 		kanal::AsyncSender<AnimationLoadCompletion>,
 	) {
 		let (commands, command_receiver) = kanal::bounded_async(ANIMATION_LOAD_QUEUE_CAPACITY);
@@ -170,6 +200,7 @@ impl AnimationPool {
 			commands: commands.to_sync(),
 			completions: completions.to_sync(),
 			storage: vec![0; word_capacity].into_boxed_slice(),
+			skeletons: Vec::new(),
 			free_words: utils::RangeAllocator::new(word_capacity, 1),
 			entries: utils::hash::HashMap::with_capacity_and_hasher(ANIMATION_LOAD_QUEUE_CAPACITY, Default::default()),
 			events: VecDeque::with_capacity(ANIMATION_POOL_EVENT_CAPACITY),
@@ -216,14 +247,16 @@ impl AnimationPool {
 			AnimationPoolEntry::Resident(_) => AnimationPoolRequest::Ready,
 			AnimationPoolEntry::Loading { .. } => AnimationPoolRequest::Loading,
 			AnimationPoolEntry::Failed => AnimationPoolRequest::Failed,
-			AnimationPoolEntry::Blocked(packed) => {
+			AnimationPoolEntry::Blocked { packed, .. } => {
 				if !self.make_room(packed.resident_bytes()) {
 					return AnimationPoolRequest::WaitingForCapacity;
 				}
-				let Some((resource_id, AnimationPoolEntry::Blocked(packed))) = self.entries.remove_entry(resource_id) else {
+				let Some((resource_id, AnimationPoolEntry::Blocked { packed, skeleton })) =
+					self.entries.remove_entry(resource_id)
+				else {
 					unreachable!("Blocked animation entry changed during synchronous admission.");
 				};
-				self.write_animation(resource_id, packed);
+				self.write_animation(resource_id, packed, skeleton);
 				AnimationPoolRequest::Ready
 			}
 		}
@@ -234,9 +267,13 @@ impl AnimationPool {
 	/// It only reads the pool, so players on several lanes call it at once.
 	pub(crate) fn resident(&self, resource_id: &str) -> Option<ResidentAnimation<'_>> {
 		let entry = self.used(resource_id)?;
-		let PackedContents::Clip { skeleton, events } = &entry.contents else {
+		let PackedContents::Clip { events, .. } = &entry.contents else {
 			return None;
 		};
+		let skeleton = &self.skeletons[entry.skeleton?]
+			.as_ref()
+			.expect("a resident clip holds a use of its skeleton, which keeps the skeleton in the pool")
+			.skeleton;
 		Some(ResidentAnimation {
 			skeleton,
 			events,
@@ -312,11 +349,15 @@ impl AnimationPool {
 		self.entries.insert(
 			resource_id.into(),
 			AnimationPoolEntry::Loading {
-				resource_id: Some(resource_id.to_owned()),
+				command: Some(AnimationLoadCommand {
+					resource_id: resource_id.to_owned(),
+					with_skeleton: false,
+				}),
 			},
 		);
 		true
 	}
+
 	fn push_event(&mut self, event: AnimationPoolEvent) {
 		if self.events.len() == ANIMATION_POOL_EVENT_CAPACITY {
 			self.events.pop_front();
@@ -330,9 +371,9 @@ impl AnimationPool {
 		}
 		for entry in self.entries.values_mut() {
 			// kanal panics on an empty option, so skip loads whose request already went out.
-			if let AnimationPoolEntry::Loading { resource_id } = entry
-				&& resource_id.is_some()
-				&& self.commands.try_send_option_realtime(resource_id).is_err()
+			if let AnimationPoolEntry::Loading { command } = entry
+				&& command.is_some()
+				&& self.commands.try_send_option_realtime(command).is_err()
 			{
 				self.commands_closed = true;
 				break;
@@ -356,9 +397,20 @@ impl AnimationPool {
 		}
 	}
 
-	pub(crate) fn admit(&mut self, resource_id: Box<str>, packed: PackedAnimationData) {
+	pub(crate) fn admit(&mut self, resource_id: Box<str>, mut packed: PackedAnimationData) {
+		let Ok(skeleton) = self.retain_skeleton(&mut packed) else {
+			// The worker sent the clip without its skeleton, and the pool dropped that skeleton meanwhile. Load the
+			// clip again with it.
+			let command = Some(AnimationLoadCommand {
+				resource_id: resource_id.as_ref().to_owned(),
+				with_skeleton: true,
+			});
+			self.entries.insert(resource_id, AnimationPoolEntry::Loading { command });
+			return;
+		};
 		let resident_bytes = packed.resident_bytes();
 		if resident_bytes > self.byte_budget || resident_bytes / std::mem::size_of::<u32>() > self.storage.len() {
+			self.release_skeleton(skeleton);
 			self.entries.insert(resource_id.clone(), AnimationPoolEntry::Failed);
 			self.push_event(AnimationPoolEvent::Oversized {
 				resource_id: resource_id.into(),
@@ -371,21 +423,73 @@ impl AnimationPool {
 			let blocked_count = self
 				.entries
 				.values()
-				.filter(|entry| matches!(entry, AnimationPoolEntry::Blocked(_)))
+				.filter(|entry| matches!(entry, AnimationPoolEntry::Blocked { .. }))
 				.count();
 			if blocked_count < ANIMATION_LOAD_QUEUE_CAPACITY {
-				self.entries.insert(resource_id, AnimationPoolEntry::Blocked(packed));
+				self.entries
+					.insert(resource_id, AnimationPoolEntry::Blocked { packed, skeleton });
 			} else {
 				// Drop this completed payload so a later request can retry after capacity frees.
+				self.release_skeleton(skeleton);
 				self.entries.remove(&resource_id);
 			}
 			return;
 		}
-		self.write_animation(resource_id, packed);
+		self.write_animation(resource_id, packed, skeleton);
+	}
+
+	/// Takes one use of the skeleton a staged clip names and returns its slot, adding the skeleton the clip carries
+	/// when the pool doesn't hold it. A motion database names no skeleton, so it gets `None`.
+	///
+	/// Fails when the pool doesn't hold the skeleton and the clip doesn't carry it.
+	fn retain_skeleton(&mut self, packed: &mut PackedAnimationData) -> Result<Option<usize>, ()> {
+		let PackedContents::Clip { skeleton: id, .. } = &packed.contents else {
+			return Ok(None);
+		};
+		let held = self
+			.skeletons
+			.iter()
+			.position(|slot| slot.as_ref().is_some_and(|pooled| pooled.id == *id));
+		let slot = match (held, packed.skeleton.take()) {
+			// A copy the clip carries beside one the pool holds is dropped here.
+			(Some(slot), _) => slot,
+			(None, Some(skeleton)) => {
+				let pooled = Some(PooledSkeleton {
+					id: id.clone(),
+					skeleton,
+					clips: 0,
+				});
+				match self.skeletons.iter().position(Option::is_none) {
+					Some(free) => {
+						self.skeletons[free] = pooled;
+						free
+					}
+					None => {
+						self.skeletons.push(pooled);
+						self.skeletons.len() - 1
+					}
+				}
+			}
+			(None, None) => return Err(()),
+		};
+		self.skeletons[slot].as_mut().expect("the slot was just found or filled").clips += 1;
+		Ok(Some(slot))
+	}
+
+	/// Gives back one use of a skeleton, and drops the skeleton with its last use.
+	fn release_skeleton(&mut self, slot: Option<usize>) {
+		let Some(slot) = slot else {
+			return;
+		};
+		let pooled = self.skeletons[slot].as_mut().expect("a held use keeps the skeleton in the pool");
+		pooled.clips -= 1;
+		if pooled.clips == 0 {
+			self.skeletons[slot] = None;
+		}
 	}
 
 	/// Copies a packed clip into the contiguous arena range that admission made room for.
-	fn write_animation(&mut self, resource_id: Box<str>, packed: PackedAnimationData) {
+	fn write_animation(&mut self, resource_id: Box<str>, packed: PackedAnimationData, skeleton: Option<usize>) {
 		let resident_bytes = packed.resident_bytes();
 		let region = self
 			.free_words
@@ -398,6 +502,7 @@ impl AnimationPool {
 			resource_id,
 			AnimationPoolEntry::Resident(CachedAnimation {
 				contents: packed.contents,
+				skeleton,
 				region,
 				last_used: AtomicU64::new(self.step),
 			}),
@@ -405,7 +510,7 @@ impl AnimationPool {
 		debug_assert!(
 			matches!(
 				replaced,
-				None | Some(AnimationPoolEntry::Loading { .. }) | Some(AnimationPoolEntry::Blocked(_))
+				None | Some(AnimationPoolEntry::Loading { .. }) | Some(AnimationPoolEntry::Blocked { .. })
 			),
 			"Animation admission must not replace an unrelated entry."
 		);
@@ -439,6 +544,7 @@ impl AnimationPool {
 				.resident_bytes
 				.saturating_sub(evicted.region.len() * std::mem::size_of::<u32>());
 			self.free_words.give_back(evicted.region);
+			self.release_skeleton(evicted.skeleton);
 			self.push_event(AnimationPoolEvent::Evicted {
 				resource_id: resource_id.into(),
 			});
@@ -450,7 +556,7 @@ impl AnimationPool {
 /// The `AnimationLoadWorker` struct loads and packs clips and motion databases away from synchronous pose evaluation.
 pub struct AnimationLoadWorker {
 	resource_manager: EntityHandle<ResourceManager>,
-	commands: kanal::AsyncReceiver<String>,
+	commands: kanal::AsyncReceiver<AnimationLoadCommand>,
 	completions: kanal::AsyncSender<AnimationLoadCompletion>,
 }
 
@@ -458,8 +564,17 @@ impl AnimationLoadWorker {
 	/// Loads queued clips and motion databases until the animation pool drops its command channel.
 	///
 	/// A resource ID whose asset type is `motion.bead` names a motion database; every other ID names a clip.
+	///
+	/// A clip names its skeleton by ID. The worker requests a skeleton for the first clip that names it and for a clip
+	/// the pool asks to have it with, so clips that share a skeleton read it from the store once.
 	pub async fn run(self) {
-		while let Ok(resource_id) = self.commands.recv().await {
+		// The skeleton IDs already sent to the pool. The pool asks again for one it dropped.
+		let mut sent: utils::hash::HashSet<String> = Default::default();
+		while let Ok(AnimationLoadCommand {
+			resource_id,
+			with_skeleton,
+		}) = self.commands.recv().await
+		{
 			// Animation resources keep decoded curves in metadata, so the
 			// reference reader is intentionally released before pooling. Packing
 			// here keeps the per-key work off the thread that calls `AnimationPool::update`.
@@ -469,16 +584,32 @@ impl AnimationLoadWorker {
 					.await
 					.map(|reference| PackedAnimationData::from_database(reference.into_resource()))
 			} else {
-				self.resource_manager
-					.request::<Animation>(&resource_id)
-					.await
-					.map(|reference| PackedAnimationData::from_resource(reference.into_resource()))
+				self.load_clip(&resource_id, with_skeleton, &mut sent).await
 			};
 			if self.completions.send((resource_id, completion)).await.is_err() {
 				break;
 			}
 			async_runtime::yield_now().await;
 		}
+	}
+
+	/// Requests and packs one clip, with its skeleton when `with_skeleton` is set or `sent` doesn't list it yet.
+	async fn load_clip(
+		&self,
+		resource_id: &str,
+		with_skeleton: bool,
+		sent: &mut utils::hash::HashSet<String>,
+	) -> Result<PackedAnimationData, resource_management::RequestError> {
+		let animation = self.resource_manager.request::<Animation>(resource_id).await?.into_resource();
+		let skeleton_id = animation.skeleton.as_str();
+		let skeleton = if with_skeleton || !sent.contains(skeleton_id) {
+			let skeleton = self.resource_manager.request::<Skeleton>(skeleton_id).await?.into_resource();
+			sent.insert(skeleton_id.to_owned());
+			Some(skeleton)
+		} else {
+			None
+		};
+		Ok(PackedAnimationData::from_resource(animation, skeleton))
 	}
 }
 
@@ -505,7 +636,7 @@ pub use player::{
 mod tests {
 
 	use resource_management::{
-		Reference,
+		Link,
 		resources::{
 			geometry::animation::{Animation, NodeTrack, TranslationCurve},
 			geometry::skeleton::{LocalTransform, Skeleton},
@@ -539,9 +670,9 @@ mod tests {
 	/// Packs a one-node clip that moves its root from `start` to `end` over `duration` seconds, authored at
 	/// [`TEST_FRAME_RATE`] frames per second.
 	pub(super) fn test_motion_from(name: &str, start: [f32; 3], end: [f32; 3], duration: f32) -> PackedAnimationData {
-		PackedAnimationData::from_resource(Animation {
+		let animation = Animation {
 			name: Some(name.into()),
-			skeleton: Reference::in_memory("test.skeleton", test_skeleton()),
+			skeleton: Link::new("test.skeleton"),
 			duration,
 			frame_rate: Some(TEST_FRAME_RATE),
 			tracks: vec![NodeTrack {
@@ -558,7 +689,8 @@ mod tests {
 			}],
 			root_displacement: None,
 			events: Vec::new(),
-		})
+		};
+		PackedAnimationData::from_resource(animation, Some(test_skeleton()))
 	}
 
 	/// Measures the representation retained by the pool rather than the transient resource representation.

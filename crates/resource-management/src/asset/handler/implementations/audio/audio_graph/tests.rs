@@ -12,7 +12,7 @@ fn bake(source: &str) -> Result<AudioGraph, String> {
 
 fn sample(id: &str) -> AudioGraphNode {
 	AudioGraphNode::Sample {
-		resource_id: id.to_string(),
+		resource_id: crate::Link::new(id),
 	}
 }
 
@@ -40,7 +40,7 @@ fn nodes_are_stored_inputs_first_with_the_output_last() {
 			sample("audio/b.wav"),
 			AudioGraphNode::Varispeed { input: 1, rate: 1.5 },
 			AudioGraphNode::Graph {
-				resource_id: "sfx/wind.audiograph".to_string()
+				resource_id: crate::Link::new("sfx/wind.audiograph")
 			},
 			AudioGraphNode::PitchShift { input: 3, ratio: 0.75 },
 			AudioGraphNode::Loop { input: 4 },

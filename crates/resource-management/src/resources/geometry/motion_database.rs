@@ -5,6 +5,8 @@
 //! [asset formats reference](/docs/reference/assets#motion-databases) specifies. Baking it stores one
 //! [`MotionDatabase`], which `byte_engine::animation` loads into its clip pool beside the clips the database names.
 
+use crate::{Link, resources::geometry::animation::Animation};
+
 /// The `MotionDatabase` struct lets a matched animation state find the frame of its clips that best continues the
 /// character's pose and requested motion, without sampling any clip to search.
 ///
@@ -88,8 +90,8 @@ fn motion_database_references(database: &MotionDatabase) -> Vec<&str> {
 /// The `MotionClip` struct places one clip's frames in its [`MotionDatabase`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct MotionClip {
-	/// The clip's resource ID, which the clip pool loads it by.
-	pub id: String,
+	/// The clip, which the clip pool loads by its ID.
+	pub id: Link<Animation>,
 	/// How many frames the clip has: one per frame interval from zero up to its duration, or, for a looping clip, up to
 	/// but not including its duration.
 	pub frames: u32,

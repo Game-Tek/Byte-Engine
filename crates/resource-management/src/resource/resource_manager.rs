@@ -804,7 +804,7 @@ mod tests {
 
 	use super::{RequestError, ResourceManager};
 	use crate::{
-		ProcessedAsset, ReferenceModel, ResourceId, r#async,
+		ProcessedAsset, Link, ResourceId, r#async,
 		resource::{
 			ReDBStorageBackend, ReadTargetsMut, ResourceStorageMode, WriteStorageBackend,
 			storage_backend::{MemoryStorageBackend, Query, QueryError},
@@ -857,19 +857,9 @@ mod tests {
 	#[r#async::test]
 	async fn request_reports_an_unreadable_dependency_by_id() {
 		let storage = MemoryStorageBackend::new();
-		let image = Image {
-			format: Formats::RGBA8,
-			gamma: Gamma::Linear,
-			extent: [1, 1, 0],
-			array_layers: 1,
-			mip_count: 1,
-			cpu_readable: false,
-			ibl: None,
-			photometry: None,
-		};
 		let flipbook = FlipbookModel {
 			frames_per_second: 12,
-			image: ReferenceModel::new("frames.image", 0, 0, &image, None),
+			image: Link::new("frames.image"),
 		};
 
 		storage
@@ -956,7 +946,6 @@ mod debug_tests {
 					ProcessedAsset::new(
 						id,
 						Shader {
-							id: id.to_string(),
 							stage: ShaderTypes::Compute,
 							interface: ShaderInterface {
 								varyings: Vec::new(),
@@ -998,7 +987,6 @@ mod debug_tests {
 				context.setting("transform").to_le_bytes().to_vec()
 			};
 			let shader = Shader {
-				id: id.to_string(),
 				stage: ShaderTypes::Compute,
 				interface: ShaderInterface {
 					varyings: Vec::new(),
@@ -1038,7 +1026,6 @@ mod debug_tests {
 					ProcessedAsset::new(
 						id,
 						Shader {
-							id: id.to_string(),
 							stage: ShaderTypes::Compute,
 							interface: ShaderInterface {
 								varyings: Vec::new(),

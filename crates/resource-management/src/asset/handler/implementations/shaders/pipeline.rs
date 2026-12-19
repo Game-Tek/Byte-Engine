@@ -30,11 +30,12 @@ impl AssetHandler for PipelineAssetHandler {
 
 		match &mut pipeline.kind {
 			PipelineKind::Compute { shader, .. } | PipelineKind::Tile { shader, .. } => {
-				context.bake_dependency::<Shader>(shader).await?;
+				*shader = context.bake_dependency::<Shader>(shader.as_str()).await?;
 			}
 			PipelineKind::Raster { shaders, .. } => {
 				let mut stages = Vec::with_capacity(shaders.len());
-				for stage in context.bake_dependencies::<Shader>(shaders, 8).await? {
+				let ids = shaders.iter().map(|shader| shader.to_string()).collect::<Vec<_>>();
+				for stage in context.bake_dependencies::<Shader>(&ids, 8).await? {
 					stages.push(context.solve(stage).await.map_err(|_| LoadErrors::FailedToProcess)?);
 				}
 				let producer = stages.iter().map(|stage| stage.resource()).find(|shader| {
@@ -50,8 +51,8 @@ impl AssetHandler for PipelineAssetHandler {
 					if cfg!(target_os = "windows") && !fragment.interface.varyings.is_empty() {
 						// One fragment can serve producers with different register layouts. Store the linked binary
 						// under the pipeline so baking another pipeline cannot replace it.
-						let fragment_id = &fragment.id;
-						let source_id = ResourceId::new(fragment_id);
+						// A standalone shader's ID is its source file's.
+						let source_id = ResourceId::new(stages[index].id());
 						let source = context.resolve(source_id).await?;
 						let source = std::str::from_utf8(&source).map_err(|_| LoadErrors::FailedToProcess)?;
 						let spec = context.load_sidecar(source_id).await?;
@@ -67,8 +68,10 @@ impl AssetHandler for PipelineAssetHandler {
 						let mut prepared = context.prepare_shader(program, &settings).map_err(fail)?;
 						prepared.link_fragment(producer).map_err(fail)?;
 						let (shader, bytes) = context.compile_prepared(&linked_id, prepared).await.map_err(fail)?;
-						context.store_owned(ProcessedAsset::new(ResourceId::new(&linked_id), shader), bytes).await?;
-						shaders[index] = linked_id;
+						shaders[index] = context
+							.store_owned(ProcessedAsset::new(ResourceId::new(&linked_id), shader), bytes)
+							.await?
+							.into();
 					}
 				}
 			}

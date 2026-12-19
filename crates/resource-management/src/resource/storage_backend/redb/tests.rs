@@ -276,7 +276,7 @@ async fn a_group_is_published_in_one_write_with_the_records_that_tie_it_to_its_p
 			transaction.write_all(id.as_bytes()).await.unwrap();
 			let mut resource = ProcessedAsset::new(resource_id, MockShaderModel { stage: id.into() });
 			resource.set_producer("scene.usd#meshes");
-			group.push((transaction, resource));
+			group.push(transaction.finish(resource).await.unwrap());
 		}
 		for id in ids {
 			assert!(
@@ -285,9 +285,7 @@ async fn a_group_is_published_in_one_write_with_the_records_that_tie_it_to_its_p
 			);
 		}
 
-		let stored = crate::resource::ResourceTransaction::commit_all(group, &std::alloc::Global)
-			.await
-			.unwrap();
+		let stored = crate::resource::ResourceTransaction::commit_all(group, &std::alloc::Global).unwrap();
 
 		assert_eq!(stored.iter().map(|resource| resource.id()).collect::<Vec<_>>(), ids);
 		for id in ids {
@@ -317,12 +315,14 @@ async fn a_group_with_an_incomplete_payload_publishes_none_of_its_resources() {
 		// One byte fewer than it reserved.
 		let mut second = WriteStorageBackend::begin_resource(&*backend, short, 5).await.unwrap();
 		second.write_all(b"shor").await.unwrap();
-		let group = [(first, whole), (second, short)]
-			.map(|(transaction, id)| (transaction, ProcessedAsset::new(id, MockShaderModel { stage: "mesh".into() })));
+		let resource = |id| ProcessedAsset::new(id, MockShaderModel { stage: "mesh".into() });
 
-		let stored = crate::resource::ResourceTransaction::commit_all(group, &std::alloc::Global).await;
+		// The group never reaches the store, since its second payload can't be finished.
+		let first = first.finish(resource(whole)).await;
+		assert!(first.is_ok());
+		assert!(second.finish(resource(short)).await.is_err());
+		drop(first);
 
-		assert!(stored.is_err());
 		assert!(backend.read(whole).await.is_none());
 		assert!(backend.read(short).await.is_none());
 

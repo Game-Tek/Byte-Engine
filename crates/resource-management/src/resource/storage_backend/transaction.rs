@@ -100,42 +100,55 @@ impl<'a> ResourceTransaction<'a> {
 		resource: ProcessedAsset,
 		allocator: &dyn std::alloc::Allocator,
 	) -> Result<SerializableResource, ()> {
-		let (mut guard, id, writer, decoded_size) = self.reserved_for(&resource)?;
+		let (guard, id, writer, decoded_size) = self.reserved_for(&resource)?;
 		let output = writer.finish(decoded_size).await.map_err(|_| ())?;
-		let written = WrittenResource {
+		let finished = FinishedResource {
+			guard,
 			id,
-			reservation: guard.reservation,
 			resource,
 			output,
 		};
-		let stored = guard.backend.commit_resources(vec![written], allocator)?.pop().ok_or(())?;
-		guard.reservation = None;
-		Ok(stored)
+		Self::commit_all([finished], allocator)?.pop().ok_or(())
 	}
 
-	/// Publishes the metadata of several resources in one write of the store, each after its exact reserved payload
-	/// has been written, and returns them in the order given.
+	/// Closes the payload of `resource` once all of it is written, and returns what [`Self::commit_all`] publishes.
+	///
+	/// A bake that stores a group calls it as soon as each payload is written, so the group holds a file open only
+	/// while it's written to. It fails as [`Self::commit`] does, and the reserved storage is returned when the result
+	/// is dropped without being published.
+	pub async fn finish(self, resource: ProcessedAsset) -> Result<FinishedResource<'a>, ()> {
+		let (guard, id, writer, decoded_size) = self.reserved_for(&resource)?;
+		let output = writer.finish(decoded_size).await.map_err(|_| ())?;
+		Ok(FinishedResource {
+			guard,
+			id,
+			resource,
+			output,
+		})
+	}
+
+	/// Publishes the metadata of several finished resources in one write of the store, and returns them in the order
+	/// given.
 	///
 	/// A bake that stores many small resources calls it, because a store's index takes one write at a time and each
-	/// write has a fixed cost. Either every resource is published or none is. Every transaction must come from the
-	/// same store. It fails as [`Self::commit`] does.
-	pub async fn commit_all(
-		group: impl IntoIterator<Item = (Self, ProcessedAsset)>,
+	/// write has a fixed cost. Either every resource is published or none is. Every resource must come from the same
+	/// store.
+	pub fn commit_all(
+		group: impl IntoIterator<Item = FinishedResource<'a>>,
 		allocator: &dyn std::alloc::Allocator,
 	) -> Result<Vec<SerializableResource>, ()> {
-		let mut guards = Vec::new();
-		let mut written = Vec::new();
-		for (transaction, resource) in group {
-			let (guard, id, writer, decoded_size) = transaction.reserved_for(&resource)?;
-			let output = writer.finish(decoded_size).await.map_err(|_| ())?;
-			written.push(WrittenResource {
-				id,
-				reservation: guard.reservation,
-				resource,
-				output,
-			});
-			guards.push(guard);
-		}
+		let (mut guards, written): (Vec<_>, Vec<_>) = group
+			.into_iter()
+			.map(|finished| {
+				let written = WrittenResource {
+					id: finished.id,
+					reservation: finished.guard.reservation,
+					resource: finished.resource,
+					output: finished.output,
+				};
+				(finished.guard, written)
+			})
+			.unzip();
 		let Some(backend) = guards.first().map(|guard| guard.backend) else {
 			return Ok(Vec::new());
 		};
@@ -166,6 +179,15 @@ impl<'a> ResourceTransaction<'a> {
 			.then_some((guard, resource_id, writer, decoded_size))
 			.ok_or(())
 	}
+}
+
+/// The `FinishedResource` struct is a resource whose payload is written and closed, waiting for
+/// [`ResourceTransaction::commit_all`] to publish it. Dropping it returns the storage it reserved.
+pub struct FinishedResource<'a> {
+	guard: ResourceReservationGuard<'a>,
+	id: ResourceId,
+	resource: ProcessedAsset,
+	output: ResourceWriteOutput,
 }
 
 /// The `WrittenResource` struct is one resource whose payload is written and whose metadata waits to be published.

@@ -6,6 +6,7 @@ use super::*;
 /// and that the downsample intrinsics reduce the same way whatever sampler the application binds.
 #[test]
 fn combined_texture_reads_use_the_bound_sampler() {
+	let builtins = Builtins::new();
 	// Each case reads the 2x2 `texels`, in row order, through `sampler` into the first `vec4f` of `buff`.
 	let ramp = [
 		[1.0, 0.0, 0.0, 1.0],
@@ -52,7 +53,7 @@ fn combined_texture_reads_use_the_bound_sampler() {
 		),
 	];
 	for (expression, texels, sampler, expected) in cases {
-		let mut program = buffer_root("buff", 1, &[("value", "vec4f")]);
+		let mut program = buffer_root(&builtins, "buff", 1, &[("value", "vec4f")]);
 		let name = program.intern("texture_sampler");
 		let r#type = BindingTypes::CombinedImageSampler {
 			format: String::new(),
@@ -78,6 +79,7 @@ fn combined_texture_reads_use_the_bound_sampler() {
 
 #[test]
 fn declared_samplers_replace_the_sampler_the_application_binds() {
+	let builtins = Builtins::new();
 	let script = r#"
 	farthest: sampler<{ mip_filter: nearest, reduction: min }>;
 	nearest_texel: sampler<{ filter: nearest }>;
@@ -88,7 +90,7 @@ fn declared_samplers_replace_the_sampler_the_application_binds() {
 		buff.texel = texture_lod(point, vec2f(0.75, 0.25), 0.0).x;
 	}
 	"#;
-	let program = buffer_root("buff", 2, &[("minimum", "f32"), ("texel", "f32")]);
+	let program = buffer_root(&builtins, "buff", 2, &[("minimum", "f32"), ("texel", "f32")]);
 	let executable = compile_test_program(script, program);
 	let buffer_slot = ResourceSlot::new(2);
 	let texels = [
@@ -116,6 +118,7 @@ fn declared_samplers_replace_the_sampler_the_application_binds() {
 
 #[test]
 fn declared_sampler_addresses_resolve_coordinates_outside_the_image() {
+	let builtins = Builtins::new();
 	let script = r#"
 	clamped: sampler<{ filter: nearest, address: clamp }>;
 	repeated: sampler<{ filter: nearest, address: repeat }>;
@@ -130,7 +133,7 @@ fn declared_sampler_addresses_resolve_coordinates_outside_the_image() {
 		buff.mirror_below = texture_lod(mirror_texture, vec2f(-0.375, 0.5), 0.0).x;
 	}
 	"#;
-	let program = buffer_root(
+	let program = buffer_root(&builtins,
 		"buff",
 		3,
 		&[
@@ -165,6 +168,7 @@ fn declared_sampler_addresses_resolve_coordinates_outside_the_image() {
 
 #[test]
 fn gather_returns_the_texel_quad_in_platform_order() {
+	let builtins = Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		let quad: vec4f = gather(texture_sampler, vec2f(0.5, 0.5));
@@ -176,7 +180,7 @@ fn gather_returns_the_texel_quad_in_platform_order() {
 		buff.layer_x = layer_quad.x;
 	}
 	"#;
-	let mut program = buffer_root(
+	let mut program = buffer_root(&builtins,
 		"buff",
 		2,
 		&[("x", "f32"), ("y", "f32"), ("z", "f32"), ("w", "f32"), ("layer_x", "f32")],
@@ -266,13 +270,14 @@ fn image_atomics_keep_the_maximum_and_return_the_previous_texel() {
 
 #[test]
 fn thread_layer_reads_the_invocation_third_grid_coordinate() {
+	let builtins = Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		write(images[thread_layer()], vec2u(0, 0), vec4f(0.25, 0.5, 0.75, 1.0));
 	}
 	"#;
 
-	let mut program = Program::new(builtins());
+	let mut program = Program::new(&builtins);
 	let images_name = program.intern("images");
 	program.add_to_root(Node::binding_array(
 		images_name,
@@ -311,6 +316,7 @@ fn thread_layer_reads_the_invocation_third_grid_coordinate() {
 
 #[test]
 fn texture_descriptor_handles_flow_through_function_parameters() {
+	let builtins = Builtins::new();
 	let script = r#"
 	read_source: fn (source: Texture2D) -> vec4f {
 		return fetch(source, vec2u(0, 0));
@@ -319,7 +325,7 @@ fn texture_descriptor_handles_flow_through_function_parameters() {
 		result.color = read_source(source_texture);
 	}
 	"#;
-	let mut program = buffer_root("result", 1, &[("color", "vec4f")]);
+	let mut program = buffer_root(&builtins, "result", 1, &[("color", "vec4f")]);
 	let source_texture_name = program.intern("source_texture");
 	program.add_to_root(Node::binding(
 		source_texture_name,

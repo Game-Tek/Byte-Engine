@@ -34,7 +34,7 @@ pub(crate) use ray_tracing::*;
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use super::super::{assert_fragments, link_fixture, link_ray_tracing_fixture, link_with_sample_grad, test_builtins};
+	use super::super::{assert_fragments, link_fixture, link_ray_tracing_fixture, link_with_sample_grad};
 	use crate::shader::generator::{self, ShaderGenerationSettings};
 
 	fn generate(settings: &ShaderGenerationSettings, program: &mut besl::Program) -> String {
@@ -43,7 +43,8 @@ mod tests {
 	}
 
 	fn lower_fixture(source: &str, settings: &ShaderGenerationSettings) -> String {
-		generate(settings, &mut link_fixture(source))
+		let builtins = besl::Builtins::new();
+		generate(settings, &mut link_fixture(&builtins, source))
 	}
 
 	async fn compile_natively(shader: &str, name: &str) {
@@ -762,12 +763,12 @@ mod tests {
 
 	#[compio::test]
 	async fn generator_program_fixtures_lower_to_msl() {
-		let b = test_builtins();
+		let b = &besl::Builtins::new();
 		let compute1 = ShaderGenerationSettings::compute(utils::Extent::line(1));
 		let compute8 = ShaderGenerationSettings::compute(utils::Extent::square(8));
 		let vertex = ShaderGenerationSettings::vertex();
 
-		let cases: [(&str, besl::Program<'static>, &ShaderGenerationSettings, &[&str], &[&str], bool); 9] = [
+		let cases: [(&str, besl::Program<'_>, &ShaderGenerationSettings, &[&str], &[&str], bool); 9] = [
 			(
 				"bindings",
 				generator::tests::bindings(b),
@@ -1051,6 +1052,7 @@ mod tests {
 
 	#[compio::test]
 	async fn ray_tracing_fixtures_lower_to_msl() {
+		let builtins = besl::Builtins::new();
 		use super::super::*;
 		for (name, source, settings, present, absent) in [
 			(
@@ -1082,7 +1084,7 @@ mod tests {
 				&["kernel "],
 			),
 		] {
-			let mut program = link_ray_tracing_fixture(source);
+			let mut program = link_ray_tracing_fixture(&builtins, source);
 			let shader = Generator::new(&mut program).minified(true).generate_program(&settings).expect("Expected ray tracing MSL generation");
 			assert_fragments("MSL", name, &shader, present, absent);
 			compile_natively(&shader, name).await;
@@ -1091,7 +1093,8 @@ mod tests {
 
 	#[compio::test]
 	async fn specialization_branch_compiles_natively() {
-		let mut root = besl::Program::new(test_builtins());
+		let builtins = besl::Builtins::new();
+		let mut root = besl::Program::new(&builtins);
 		for (name, ty, id) in [("transparent", "bool", 0), ("fallback", "u32", 1)] {
 			let ty = root.get_child(root.root(), ty).unwrap();
 			let name = root.intern(name);
@@ -1109,7 +1112,8 @@ mod tests {
 
 	#[compio::test]
 	async fn each_used_layout_becomes_one_argument_buffer() {
-		let mut program = link_fixture(super::super::LAYOUT_SETS);
+		let builtins = besl::Builtins::new();
+		let mut program = link_fixture(&builtins, super::super::LAYOUT_SETS);
 		let shader = Generator::new(&mut program)
 			.minified(true)
 			.generate_program(&ShaderGenerationSettings::compute(utils::Extent::line(1)))
@@ -1132,7 +1136,8 @@ mod tests {
 
 	#[test]
 	fn a_descriptor_set_keeps_the_bindings_its_shader_does_not_reach() {
-		let mut program = link_fixture(
+		let builtins = besl::Builtins::new();
+		let mut program = link_fixture(&builtins,
 			"Payload: struct { value: f32, } Unused: struct { payload: Payload, } unused: descriptor<{ type: Unused, binding: 0, access: read, memory: constant }>; Used: struct { value: u32, } used: descriptor<{ type: Used, binding: 1, access: write, memory: device }>; main: fn () -> void { used.value = 7; }",
 		);
 		let shader = Generator::new(&mut program)
@@ -1150,8 +1155,9 @@ mod tests {
 
 	#[test]
 	fn generating_the_same_program_twice_produces_identical_output() {
+		let builtins = besl::Builtins::new();
 		let build = || {
-			let mut program = link_fixture(crate::resources::image::mips::bc7::BC7_ENCODER);
+			let mut program = link_fixture(&builtins, crate::resources::image::mips::bc7::BC7_ENCODER);
 			Generator::new(&mut program).generate_program(&ShaderGenerationSettings::compute(utils::Extent::square(8))).unwrap()
 		};
 		let first = build();
@@ -1162,7 +1168,8 @@ mod tests {
 
 	#[test]
 	fn metal_argument_ids_cannot_overflow() {
-		let mut root = besl::Program::new(test_builtins());
+		let builtins = besl::Builtins::new();
+		let mut root = besl::Program::new(&builtins);
 		let name = root.intern("textures");
 		root.add_to_root(besl::Node::binding_array(
 			name,
@@ -1178,7 +1185,8 @@ mod tests {
 
 	#[compio::test]
 	async fn vec4f_meshlet_record_keeps_its_52_byte_stride() {
-		let mut shader = generate(&ShaderGenerationSettings::compute(utils::Extent::line(1)), &mut generator::tests::vec4f_meshlet_binding(test_builtins()));
+		let builtins = besl::Builtins::new();
+		let mut shader = generate(&ShaderGenerationSettings::compute(utils::Extent::line(1)), &mut generator::tests::vec4f_meshlet_binding(&builtins));
 		assert_string_contains!(shader, "packed_float4 center_radius;packed_float4 cone_apex_cutoff;");
 		shader.push_str("\nstatic_assert(sizeof(Meshlet) == 52, \"Packed Meshlet stride must match the host\");\n");
 		compile_natively(&shader, "besl-vec4f-meshlet").await;
@@ -1186,9 +1194,10 @@ mod tests {
 
 	#[compio::test]
 	async fn anisotropic_fixed_sampler_arrays_sample_through_one_constexpr_sampler() {
+		let builtins = besl::Builtins::new();
 		let shader = generate(
 			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
-			&mut link_with_sample_grad(super::super::ANISOTROPIC_FIXED_SAMPLER_ARRAY),
+			&mut link_with_sample_grad(&builtins, super::super::ANISOTROPIC_FIXED_SAMPLER_ARRAY),
 		);
 		assert_fragments(
 			"MSL",
@@ -1205,7 +1214,8 @@ mod tests {
 
 	#[test]
 	fn subgroup_intrinsics_are_limited_to_compute_stages() {
-		let mut program = link_fixture("main: fn () -> void { let mask: vec4u = subgroup_ballot(true); mask; }");
+		let builtins = besl::Builtins::new();
+		let mut program = link_fixture(&builtins, "main: fn () -> void { let mask: vec4u = subgroup_ballot(true); mask; }");
 		let main = program.get_main().unwrap();
 		assert!(Generator::new(&mut program).generate(&ShaderGenerationSettings::vertex(), &main).is_err());
 	}

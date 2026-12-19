@@ -74,25 +74,19 @@ pub(crate) fn lex_with_root<'b>(mut program: Program<'b>, mut node: crate::parse
 
 #[cfg(test)]
 mod tests {
-	use std::sync::OnceLock;
-
 	use super::*;
 
-	fn builtins() -> &'static Builtins {
-		static BUILTINS: OnceLock<Builtins> = OnceLock::new();
-		BUILTINS.get_or_init(Builtins::new)
+	fn link<'a>(builtins: &'a Builtins, source: &str) -> Result<Program<'a>, crate::CompilationError> {
+		crate::compile_to_besl(source, Program::new(builtins))
 	}
 
-	fn link(source: &str) -> Result<Program<'static>, crate::CompilationError> {
-		crate::compile_to_besl(source, Program::new(builtins()))
-	}
-
-	fn lex(source: &str) -> Program<'static> {
-		link(source).unwrap_or_else(|error| panic!("`{source}` should link: {error:?}"))
+	fn lex<'a>(builtins: &'a Builtins, source: &str) -> Program<'a> {
+		link(builtins, source).unwrap_or_else(|error| panic!("`{source}` should link: {error:?}"))
 	}
 
 	fn link_error(source: &str) -> String {
-		match link(source).expect_err("invalid source should fail while linking") {
+		let builtins = Builtins::new();
+		match link(&builtins, source).expect_err("invalid source should fail while linking") {
 			crate::CompilationError::Lex(LexError::Invalid { message }) => message,
 			error => panic!("Expected a detailed linker error, found {error:?}"),
 		}
@@ -127,7 +121,8 @@ mod tests {
 	}
 
 	fn assert_fails(source: &str, expected: &[&str]) {
-		let error = format!("{:?}", link(source).expect_err(&format!("`{source}` should not link")));
+		let builtins = Builtins::new();
+		let error = format!("{:?}", link(&builtins, source).expect_err(&format!("`{source}` should not link")));
 		for part in expected {
 			assert!(error.contains(part), "`{source}` failed without `{part}`: {error}");
 		}
@@ -145,7 +140,8 @@ mod tests {
 	#[test]
 	#[should_panic(expected = "resource array exceeds u32::MAX elements")]
 	fn binding_array_rejects_count_larger_than_flat_metadata() {
-		let mut program = Program::new(builtins());
+		let builtins = Builtins::new();
+		let mut program = Program::new(&builtins);
 		let name = program.intern("textures");
 		Node::binding_array(
 			name,
@@ -156,7 +152,8 @@ mod tests {
 
 	#[test]
 	fn sample_takes_a_layer_of_a_texture_array_descriptor_element() {
-		let program = lex(r#"
+		let builtins = Builtins::new();
+		let program = lex(&builtins, r#"
 			SpriteTextures: layer { sprite_textures: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 1024 }>; }
 			main: fn (pipeline_input: interface { texture_index: u32, layer: u32, uv: vec2f }, sprite_textures: SpriteTextures) -> void {
 				let color: vec4f = sample(sprite_textures.sprite_textures[pipeline_input.texture_index], pipeline_input.uv, pipeline_input.layer);
@@ -178,7 +175,8 @@ mod tests {
 
 	#[test]
 	fn source_descriptors_lower_to_existing_flat_binding_types() {
-		let program = lex(r#"
+		let builtins = Builtins::new();
+		let program = lex(&builtins, r#"
 			Data: struct { value: u32, weight: f32, }
 			data: descriptor<{ type: Data, binding: 0, access: read_write, memory: device }>;
 			texture: descriptor<{ type: Texture2D, binding: 1, access: read }>;
@@ -220,13 +218,14 @@ mod tests {
 
 	#[test]
 	fn structural_sprite_entry_points_lower_to_the_flat_semantic_abi() {
-		let vertex = lex(r#"
+		let builtins = Builtins::new();
+		let vertex = lex(&builtins, r#"
 			main: fn (input: StageInput) -> interface { uv: vec2f, instance_index: u32 } {
 				let uv: vec2f = vec2f(1.0 - f32(input.vertex_index & 1), f32(input.vertex_index >> 1));
 				return { uv, instance_index: input.instance_index };
 			}
 		"#);
-		let fragment = lex(r#"
+		let fragment = lex(&builtins, r#"
 			Instance: struct { position: vec3f, sprite_id: u32, }
 			sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
 			instances: descriptor<{ type: Instance[], binding: 1, access: read }>;
@@ -250,7 +249,8 @@ mod tests {
 
 	#[test]
 	fn primitive_interface_fields_lower_to_per_primitive_inputs() {
-		let fragment = lex(r#"
+		let builtins = Builtins::new();
+		let fragment = lex(&builtins, r#"
 			main: fn (pipeline_input: interface { uv: vec2f, instance_index: primitive<u32> }) -> output { color: vec4f } {
 				return { color: vec4f(pipeline_input.uv.x, f32(pipeline_input.instance_index), 0.0, 1.0) };
 			}
@@ -261,13 +261,14 @@ mod tests {
 
 	#[test]
 	fn render_target_array_index_lowers_to_a_layer_output_that_takes_no_varying_location() {
-		let vertex = lex(r#"
+		let builtins = Builtins::new();
+		let vertex = lex(&builtins, r#"
 			main: fn (input: StageInput) -> interface { position: vec4f, render_target_array_index: u32, uv: vec2f } {
 				let layer: u32 = input.instance_index;
 				return { position: vec4f(0.0, 0.0, 0.0, 1.0), render_target_array_index: layer, uv: vec2f(0.0, 1.0) };
 			}
 		"#);
-		let fragment = lex(r#"
+		let fragment = lex(&builtins, r#"
 			main: fn (pipeline_input: interface { uv: vec2f }) -> output { color: vec4f } {
 				return { color: vec4f(pipeline_input.uv.x, pipeline_input.uv.y, 0.0, 1.0) };
 			}
@@ -280,7 +281,8 @@ mod tests {
 
 	#[test]
 	fn storage_image_arrays_are_one_layered_image() {
-		let program = lex("faces: descriptor<{ type: StorageImageArray<rgba16f>, binding: 0, access: write }>; main: fn (input: StageInput) -> void { write(faces[input.thread_layer], input.thread_id, vec4f(1.0, 1.0, 1.0, 1.0)); }");
+		let builtins = Builtins::new();
+		let program = lex(&builtins, "faces: descriptor<{ type: StorageImageArray<rgba16f>, binding: 0, access: write }>; main: fn (input: StageInput) -> void { write(faces[input.thread_layer], input.thread_id, vec4f(1.0, 1.0, 1.0, 1.0)); }");
 		assert!(matches!(
 			root_child(&program, "faces"),
 			Nodes::Binding { r#type: BindingTypes::Image { format, layered: true }, count: None, .. }
@@ -290,7 +292,8 @@ mod tests {
 
 	#[test]
 	fn texture_descriptors_take_the_state_of_the_sampler_they_name() {
-		let program = lex(r#"
+		let builtins = Builtins::new();
+		let program = lex(&builtins, r#"
 			farthest_depth: sampler<{ filter: linear, mip_filter: nearest, reduction: min }>;
 			pyramid: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: farthest_depth }>;
 			layers: descriptor<{ type: Texture2DArray, binding: 1, access: read, sampler: farthest_depth }>;
@@ -319,7 +322,8 @@ mod tests {
 
 	#[test]
 	fn integer_texture_descriptors_carry_their_texel_format() {
-		let program = lex(r#"
+		let builtins = Builtins::new();
+		let program = lex(&builtins, r#"
 			masks_texels: sampler<{ filter: nearest, mip_filter: nearest }>;
 			packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read }>;
 			masks: descriptor<{ type: Texture3D<r16ui>, binding: 1, access: read, sampler: masks_texels }>;
@@ -362,7 +366,8 @@ mod tests {
 
 	#[test]
 	fn input_attachment_descriptors_carry_their_attachment_and_texels() {
-		let program = lex(r#"
+		let builtins = Builtins::new();
+		let program = lex(&builtins, r#"
 			albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
 			packed_normal: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 3 }>;
 			main: fn () -> void { let color: vec4f = load(albedo); let normal: vec4u = load(packed_normal); color; normal; }
@@ -396,7 +401,8 @@ mod tests {
 
 	#[test]
 	fn source_task_storage_and_stage_interfaces_link_without_injected_rust_nodes() {
-		let program = lex(r#"
+		let builtins = Builtins::new();
+		let program = lex(&builtins, r#"
 			instance_index: input<u32, 0>;
 			primitive_index: output<u32, 1>;
 			visible_meshlets: task_payload<u32, 32>;
@@ -423,7 +429,8 @@ mod tests {
 
 	#[test]
 	fn recursive_function_calls_link_to_their_function() {
-		let program = lex("count: fn (n: u32) -> u32 { return count(n); }");
+		let builtins = Builtins::new();
+		let program = lex(&builtins, "count: fn (n: u32) -> u32 { return count(n); }");
 		let count = program.get_child(program.root(), "count").expect("count");
 		let Nodes::Function { statements, .. } = program[count].node() else { panic!("expected fn") };
 		let Nodes::Expression(Expressions::Return { value: Some(value) }) = program[statements[0]].node() else { panic!("expected return") };
@@ -433,7 +440,8 @@ mod tests {
 
 	#[test]
 	fn declarations_use_only_the_declarations_before_them() {
-		let link_all = |declarations: &[&str]| link(&declarations.join("\n"));
+		let builtins = Builtins::new();
+		let link_all = |declarations: &[&str]| link(&builtins, &declarations.join("\n"));
 		let data = "Data: struct { count: u32, }\ndata: descriptor<{ type: Data, binding: 0, access: read }>;";
 		let cases = [
 			("caller: fn () -> f32 { return helper(); }", "helper: fn () -> f32 { return 1.0; }", "`caller` uses `helper`, which is declared after it."),
@@ -469,7 +477,8 @@ mod tests {
 
 	#[test]
 	fn lex_same_named_buffer_members_resolve_to_lowered_arrays() {
-		let mut program = Program::new(builtins());
+		let builtins = Builtins::new();
+		let mut program = Program::new(&builtins);
 		let u32_type = program.get_child(program.root(), "u32").expect("u32");
 		let material_index = program.intern("material_index");
 		let material_index = program.add(Node::member(material_index, u32_type));
@@ -508,7 +517,8 @@ mod tests {
 
 	#[test]
 	fn lex_local_named_like_its_field_resolves_access_to_the_field() {
-		let program = lex(r#"
+		let builtins = Builtins::new();
+		let program = lex(&builtins, r#"
 			Transform: struct { model: mat4f, }
 			transforms: descriptor<{ type: Transform[], binding: 0, access: read }>;
 			main: fn () -> void { let model: Transform = transforms[0]; model.model[0]; }
@@ -521,7 +531,8 @@ mod tests {
 
 	#[test]
 	fn when_resolves_unreachable_patterns() {
-		let program = lex(
+		let builtins = Builtins::new();
+		let program = lex(&builtins,
 			"main: fn () -> void { let n: u32 = 0; when n { 0 | 1 => n = 1, 1 | 2 => n = 2, 0 => n = 3, 3 | _ => n = 4, 4 => n = 5 } }",
 		);
 		let Nodes::When { r#type, arms, default, .. } = program[main_statements(&program)[1]].node() else {
@@ -535,10 +546,11 @@ mod tests {
 
 	#[test]
 	fn get_main_returns_the_entry_point_function() {
-		let program = lex("Config: struct { main: u32, }\nmain: fn () -> void { }");
+		let builtins = Builtins::new();
+		let program = lex(&builtins, "Config: struct { main: u32, }\nmain: fn () -> void { }");
 		let main = program.get_main().expect("main function should be found");
 		assert!(matches!(program[main].node(), Nodes::Function { name, .. } if program.text(*name) == "main"));
-		assert!(lex("Config: struct { main: u32, }").get_main().is_none());
+		assert!(lex(&builtins, "Config: struct { main: u32, }").get_main().is_none());
 	}
 
 	const ATOMICS: [&str; 11] = [
@@ -721,6 +733,7 @@ mod tests {
 
 	#[test]
 	fn sources_within_the_linking_rules_link() {
+		let builtins = Builtins::new();
 		for source in [
 			"main: fn (input: StageInput) -> output { id: u32 } { return { id: input.primitive_index }; }",
 			"shade: fn (pixel: vec2u) -> u32 { return pixel.x + pixel.y; } main: fn (input: StageInput) -> output { id: u32 } { let pixel: vec2u = input.pixel; return { id: shade(pixel) }; }",
@@ -733,29 +746,30 @@ mod tests {
 			"main: fn () -> void { let model: mat4x3f = mat4x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, 0.0)); let transformed: vec3f = normalize(model * vec4f(1.0, 2.0, 3.0, 1.0)); let scaled: vec3f = normalize(2.0 * transformed); }",
 			"NormalDelta: struct { value: vec3f, valid: bool } Flags: struct { ready: bool, done: bool } flags: descriptor<{ type: Flags[], binding: 0, access: read_write }>; make: fn (valid: bool) -> NormalDelta { return NormalDelta(vec3f(0.0, 0.0, 0.0), valid); } main: fn () -> void { let index: u32 = 1; let delta: NormalDelta = make(true); flags[index].ready = delta.valid; flags[index + 1].done = !flags[index].ready; }",
 		] {
-			lex(source);
+			lex(&builtins, source);
 		}
 		for body in ["when i { _ => {} 1 => break }", "let x: u32 = when i == 0 { true => { continue; } false => i };"] {
-			lex(&format!("main: fn () -> void {{ for (let i: u32 = 0; i < 1; i = i + 1) {{ {body} }} }}"));
+			lex(&builtins, &format!("main: fn () -> void {{ for (let i: u32 = 0; i < 1; i = i + 1) {{ {body} }} }}"));
 		}
 		for (scrutinee, arms) in [("true", "true => {} false => {}"), ("u16(0)", "65535 => {} _ => {}"), ("0 < 1", "false => {} _ => {}")] {
-			lex(&format!("main: fn () -> void {{ when {scrutinee} {{ {arms} }} }}"));
+			lex(&builtins, &format!("main: fn () -> void {{ when {scrutinee} {{ {arms} }} }}"));
 		}
 		for element in RUNTIME_ARRAY_ELEMENTS {
-			lex(&runtime_array_source(element));
+			lex(&builtins, &runtime_array_source(element));
 		}
 		for operation in ATOMICS {
 			let statement = atomic_statement(operation, "counters.value");
-			lex(&atomic_counter_source("read_write", &statement));
+			lex(&builtins, &atomic_counter_source("read_write", &statement));
 			if operation == "atomic_store" {
-				lex(&atomic_counter_source("write", &statement));
+				lex(&builtins, &atomic_counter_source("write", &statement));
 			}
 		}
 	}
 
 	#[test]
 	fn intrinsic_calls_select_the_overload_of_their_argument_types() {
-		let program = lex(r#"
+		let builtins = Builtins::new();
+		let program = lex(&builtins, r#"
 			shared_depth: workgroup<f32, 4>;
 			WEIGHTS: const f32[2] = f32[2](0.25, 0.75);
 			main: fn () -> void {
@@ -776,7 +790,8 @@ mod tests {
 	}
 
 	fn link_value(r#type: &str, value: &str) -> Result<(), crate::CompilationError> {
-		link(&format!("main: fn () -> void {{ let x: {type} = {value}; }}", type = r#type)).map(drop)
+		let builtins = Builtins::new();
+		link(&builtins, &format!("main: fn () -> void {{ let x: {type} = {value}; }}", type = r#type)).map(drop)
 	}
 
 	#[test]
@@ -792,8 +807,9 @@ mod tests {
 
 	#[test]
 	fn bool_member_writes_through_nested_intrinsic_calls_link() {
+		let builtins = Builtins::new();
 		let index = format!("{}1.0{}", "max(".repeat(30), ", 1.0)".repeat(30));
-		assert!(link(&format!(
+		assert!(link(&builtins, &format!(
 			"Flags: struct {{ ready: bool }} flags: descriptor<{{ type: Flags[], binding: 0, access: read_write }}>; main: fn () -> void {{ flags[u32({index})].ready = true; }}"
 		)).is_ok());
 	}

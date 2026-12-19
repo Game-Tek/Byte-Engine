@@ -1304,10 +1304,15 @@ mod tests {
 	use std::sync::Arc;
 
 	use ratatui::{Terminal, backend::TestBackend};
+	use resource_management::asset::bake_state::{BakingAsset, FinishedBake};
 
 	use super::*;
 	use crate::configuration::Accepts;
-	use crate::{configuration::Configuration, core::messaging::message_bus::MessageBus, core::metrics::Metrics};
+	use crate::{
+		configuration::Configuration,
+		core::messaging::message_bus::{MessageBus, MessageScope},
+		core::metrics::Metrics,
+	};
 
 	fn inspector(configuration: Configuration) -> DefaultInspector {
 		let message_bus = MessageBus::default();
@@ -1338,25 +1343,43 @@ mod tests {
 		}
 	}
 
-	/// Draws `console` over `entries` and `bakes` and returns its buffer.
-	fn draw_with(
+	/// Draws `console` into a test terminal buffer.
+	fn draw_buffer(
 		console: &mut Console,
 		entries: &VecDeque<Entry>,
 		bakes: Option<&(Instant, BakeState)>,
+		entities: &[InspectedEntity],
 		width: u16,
 		height: u16,
 	) -> ratatui::buffer::Buffer {
 		let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
 		let now = bakes.map_or_else(Instant::now, |(received, _)| *received);
 		terminal
-			.draw(|frame| console.draw(frame, entries, bakes, &[], now))
+			.draw(|frame| console.draw(frame, entries, bakes, entities, now))
 			.expect("draw");
 		terminal.backend().buffer().clone()
 	}
 
 	/// Draws `console` over `entries` and returns the text of each row.
 	fn draw(console: &mut Console, entries: &VecDeque<Entry>, width: u16, height: u16) -> Vec<String> {
-		rows(&draw_with(console, entries, None, width, height))
+		rows(&draw_buffer(console, entries, None, &[], width, height))
+	}
+
+	fn baking(id: &str, requested_by: &[&str], elapsed_ms: f64) -> BakingAsset {
+		BakingAsset {
+			id: id.into(),
+			requested_by: requested_by.iter().map(|&id| id.into()).collect(),
+			elapsed_ms,
+		}
+	}
+
+	fn finished(id: &str, requested_by: &[&str], ok: bool, duration_ms: f64) -> FinishedBake {
+		FinishedBake {
+			id: id.into(),
+			requested_by: requested_by.iter().map(|&id| id.into()).collect(),
+			ok,
+			duration_ms,
+		}
 	}
 
 	#[test]
@@ -1407,8 +1430,7 @@ mod tests {
 
 	#[test]
 	fn up_and_down_recall_earlier_commands() {
-		let configuration = Configuration::new();
-		let inspector = inspector(configuration);
+		let inspector = inspector(Configuration::new());
 		let mut console = Console::default();
 		for line in ["help", "set a.b 1"] {
 			console.run_line(line, &inspector, &LoopWaker::default(), Instant::now());
@@ -1497,7 +1519,7 @@ mod tests {
 
 		let cmd = |digit| KeyEvent::new(KeyCode::Char(digit), VIEW_MODIFIER);
 		console.handle(cmd('3'));
-		let buffer = draw_with(&mut console, &VecDeque::new(), None, 60, 6);
+		let buffer = draw_buffer(&mut console, &VecDeque::new(), None, &[], 60, 6);
 		let shown = rows(&buffer);
 		assert!(
 			shown[0].contains(&format!("{VIEW_KEY}1 Log")) && shown[0].contains(&format!("{VIEW_KEY}3 Entities")),
@@ -1628,34 +1650,18 @@ mod tests {
 
 	#[test]
 	fn the_bakes_view_shows_the_totals_running_bakes_and_finished_bakes() {
-		use resource_management::asset::bake_state::{BakingAsset, FinishedBake};
-
 		let state = BakeState {
-			baking: vec![BakingAsset {
-				id: "models/tree.glb".to_string(),
-				requested_by: Vec::new(),
-				elapsed_ms: 2400.0,
-			}],
+			baking: vec![baking("models/tree.glb", &[], 2400.0)],
 			baked: 41,
 			failed: 1,
 			finished: vec![
-				FinishedBake {
-					id: "materials/bark.bema".to_string(),
-					requested_by: Vec::new(),
-					ok: true,
-					duration_ms: 120.0,
-				},
-				FinishedBake {
-					id: "shaders/broken.besl".to_string(),
-					requested_by: Vec::new(),
-					ok: false,
-					duration_ms: 15.0,
-				},
+				finished("materials/bark.bema", &[], true, 120.0),
+				finished("shaders/broken.besl", &[], false, 15.0),
 			],
 		};
 		let mut console = Console::default();
 		console.handle(key(KeyCode::F(2)));
-		let buffer = draw_with(&mut console, &VecDeque::new(), Some(&(Instant::now(), state)), 48, 10);
+		let buffer = draw_buffer(&mut console, &VecDeque::new(), Some(&(Instant::now(), state)), &[], 48, 10);
 		let shown = rows(&buffer);
 
 		assert!(shown[1].contains("1 baking · 41 baked · 1 failed"), "{shown:?}");
@@ -1670,43 +1676,23 @@ mod tests {
 
 	#[test]
 	fn the_bakes_view_nests_each_bake_under_its_requesters_relative_to_them() {
-		use resource_management::asset::bake_state::{BakingAsset, FinishedBake};
-
-		let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
 		let state = BakeState {
 			baking: vec![
-				BakingAsset {
-					id: "models/tree.glb".to_string(),
-					requested_by: ids(&["levels/forest.bel"]),
-					elapsed_ms: 2400.0,
-				},
-				BakingAsset {
-					id: "models/tree.glb#bark".to_string(),
-					requested_by: ids(&["levels/forest.bel", "models/tree.glb"]),
-					elapsed_ms: 300.0,
-				},
-				BakingAsset {
-					id: "models/textures/bark.png".to_string(),
-					requested_by: ids(&["levels/forest.bel", "models/tree.glb", "models/tree.glb#bark"]),
-					elapsed_ms: 100.0,
-				},
-				BakingAsset {
-					id: "models/tree.glb#leaves".to_string(),
-					requested_by: ids(&["levels/forest.bel", "models/tree.glb"]),
-					elapsed_ms: 80.0,
-				},
+				baking("models/tree.glb", &["levels/forest.bel"], 2400.0),
+				baking("models/tree.glb#bark", &["levels/forest.bel", "models/tree.glb"], 300.0),
+				baking(
+					"models/textures/bark.png",
+					&["levels/forest.bel", "models/tree.glb", "models/tree.glb#bark"],
+					100.0,
+				),
+				baking("models/tree.glb#leaves", &["levels/forest.bel", "models/tree.glb"], 80.0),
 			],
-			finished: vec![FinishedBake {
-				id: "models/leaf.png".to_string(),
-				requested_by: ids(&["models/tree.glb"]),
-				ok: true,
-				duration_ms: 50.0,
-			}],
+			finished: vec![finished("models/leaf.png", &["models/tree.glb"], true, 50.0)],
 			..BakeState::default()
 		};
 		let mut console = Console::default();
 		console.handle(key(KeyCode::F(2)));
-		let buffer = draw_with(&mut console, &VecDeque::new(), Some(&(Instant::now(), state)), 60, 16);
+		let buffer = draw_buffer(&mut console, &VecDeque::new(), Some(&(Instant::now(), state)), &[], 60, 16);
 		let shown = rows(&buffer);
 
 		// The level only waits on the model, so it's a dim row without a time.
@@ -1734,7 +1720,7 @@ mod tests {
 	/// `TransformationUpdate` messages `post` can send.
 	struct World {
 		inspector: DefaultInspector,
-		scope: crate::core::messaging::message_bus::MessageScope,
+		scope: MessageScope,
 	}
 
 	impl World {
@@ -1784,11 +1770,7 @@ mod tests {
 		/// Draws `console` with this world's entities and returns the text of each row.
 		fn draw(&self, console: &mut Console, width: u16, height: u16) -> Vec<String> {
 			let entities = self.inspector.entities(None, None);
-			let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
-			terminal
-				.draw(|frame| console.draw(frame, &VecDeque::new(), None, &entities, Instant::now()))
-				.expect("draw");
-			rows(terminal.backend().buffer())
+			rows(&draw_buffer(console, &VecDeque::new(), None, &entities, width, height))
 		}
 	}
 
@@ -1796,8 +1778,8 @@ mod tests {
 	fn the_entities_view_filters_by_name_as_the_search_is_typed() {
 		let world = World::new();
 		let crate_handle = world.spawn("shipping crate", [1.0, 2.0, 3.0]);
-		world.spawn("main camera", [0.0, 0.0, 0.0]);
-		world.spawn("barrel", [0.0, 0.0, 0.0]);
+		world.spawn("main camera", [0.0; 3]);
+		world.spawn("barrel", [0.0; 3]);
 		let mut console = Console::default();
 
 		type_text(&mut console, "entities shpcrt");

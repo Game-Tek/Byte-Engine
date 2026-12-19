@@ -75,13 +75,13 @@ pub trait StorageBackend: Send + Sync {
 	///
 	/// Pass the result to [`crate::asset::manager::AssetManager::should_discover`] so registered handlers select bakeable
 	/// sources.
-	fn discover(&self) -> impl Future<Output = Result<Vec<AssetSource>, String>> {
-		async {
+	fn discover(&self) -> BoxedFuture<'_, Result<Vec<AssetSource>, String>> {
+		Box::pin(async {
 			Err(
 				"Asset discovery is unavailable. The most likely cause is that the storage backend does not expose an enumerable source namespace."
 					.to_string(),
 			)
-		}
+		})
 	}
 
 	/// Returns the local directories to watch for development asset changes: with everything below them when
@@ -108,16 +108,15 @@ pub trait StorageBackend: Send + Sync {
 
 	/// Loads only the requested source, allocating its bytes with `allocator` unless the backend can lend them without
 	/// copying. Call [`Self::load_sidecar`] explicitly for BEAD settings.
-	fn resolve<'a>(&'a self, url: ResourceId<'a>, allocator: &'a dyn Allocator)
-	-> impl Future<Output = ResolveResult<'a>> + 'a;
+	fn resolve<'a>(&'a self, url: ResourceId<'a>, allocator: &'a dyn Allocator) -> BoxedFuture<'a, ResolveResult<'a>>;
 
 	/// Loads the source's BEAD settings: every `.bead` directory default from the asset root down, then the source's
 	/// own sidecar, each merged over the ones before it.
 	///
 	/// During baking, use [`crate::asset::handler::BakeContext::load_sidecar`] to record every file it consults,
 	/// including absent ones. Read the source separately with [`Self::resolve`].
-	fn load_sidecar<'a>(&'a self, url: ResourceId<'a>) -> impl Future<Output = Result<Option<BEADType>, SourceError>> + 'a {
-		async move {
+	fn load_sidecar<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>> {
+		Box::pin(async move {
 			let mut settings = None;
 			for path in sidecar_paths(url.get_base().as_ref()) {
 				if let Some(layer) = self.load_bead(ResourceId::new(&path)).await? {
@@ -128,107 +127,47 @@ pub trait StorageBackend: Send + Sync {
 				}
 			}
 			Ok(settings)
-		}
+		})
 	}
 
 	/// Loads the JSON5 file at exactly `id`, or `None` when it does not exist.
-	fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> impl Future<Output = Result<Option<BEADType>, SourceError>> + 'a {
-		async move {
+	fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>> {
+		Box::pin(async move {
 			if self.version(id).await?.source.is_none() {
 				return Ok(None);
 			}
 			let bytes = self.resolve(id, &Global).await?;
 			let text = std::str::from_utf8(&bytes).map_err(|_| SourceError::Unreadable)?;
 			parse_json(text).map(Some).map_err(|_| SourceError::Unreadable)
-		}
+		})
 	}
 
 	/// Returns the exact file's version, including an absent file, without reading adjacent files.
 	///
 	/// Return [`AssetVersion::missing`] only for missing files; propagate other access errors.
-	fn version<'a>(&'a self, url: ResourceId<'a>) -> impl Future<Output = Result<AssetVersion, SourceError>> + 'a;
+	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, SourceError>>;
 
 	/// Returns the hash of the exact file's content, which decides whether a file whose modification time changed
 	/// really changed.
 	///
 	/// The asset manager calls it only when a file's metadata differs from what a bake recorded.
-	fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> impl Future<Output = Result<u64, SourceError>> + 'a {
-		async move {
+	fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<u64, SourceError>> {
+		Box::pin(async move {
 			let bytes = self.resolve(url, &Global).await?;
 			Ok(content_fingerprint(&bytes))
-		}
+		})
 	}
 
 	/// Replaces the source asset `id` with `contents`, creating it and its directories when missing.
 	///
 	/// Development tools that edit sources, such as an editor's material graphs, write through it; the asset manager's
 	/// watcher then bakes again what read the file. A backend without writable sources keeps the default, which fails.
-	fn write<'a>(&'a self, id: &'a str, _contents: &'a [u8]) -> impl Future<Output = Result<(), String>> + 'a {
-		async move {
+	fn write<'a>(&'a self, id: &'a str, _contents: &'a [u8]) -> BoxedFuture<'a, Result<(), String>> {
+		Box::pin(async move {
 			Err(format!(
 				"Source asset '{id}' could not be written. The most likely cause is that the storage backend has no writable sources. Write sources through a local asset directory."
 			))
-		}
-	}
-}
-
-/// The `DynStorageBackend` trait provides object-safe asset source resolution and version checks.
-pub trait DynStorageBackend: Send + Sync {
-	fn discover(&self) -> BoxedFuture<'_, Result<Vec<AssetSource>, String>>;
-	#[cfg(debug_assertions)]
-	fn watch_paths(&self, recursive: bool) -> Vec<WatchPath>;
-	fn directory_accessible(&self, path: &Path) -> Option<bool>;
-	fn resolve<'a>(&'a self, url: ResourceId<'a>, allocator: &'a dyn Allocator) -> BoxedFuture<'a, ResolveResult<'a>>;
-	fn load_sidecar<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>>;
-	fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>>;
-	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, SourceError>>;
-	fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<u64, SourceError>>;
-	fn write<'a>(&'a self, id: &'a str, contents: &'a [u8]) -> BoxedFuture<'a, Result<(), String>>;
-	#[cfg(test)]
-	fn as_test(&self) -> Option<&tests::TestStorageBackend>;
-}
-
-impl<T: StorageBackend> DynStorageBackend for T {
-	#[cfg(test)]
-	fn as_test(&self) -> Option<&tests::TestStorageBackend> {
-		StorageBackend::as_test(self)
-	}
-
-	fn discover(&self) -> BoxedFuture<'_, Result<Vec<AssetSource>, String>> {
-		Box::pin(self.discover())
-	}
-
-	#[cfg(debug_assertions)]
-	fn watch_paths(&self, recursive: bool) -> Vec<WatchPath> {
-		self.watch_paths(recursive)
-	}
-
-	fn directory_accessible(&self, path: &Path) -> Option<bool> {
-		self.directory_accessible(path)
-	}
-
-	fn resolve<'a>(&'a self, url: ResourceId<'a>, allocator: &'a dyn Allocator) -> BoxedFuture<'a, ResolveResult<'a>> {
-		Box::pin(self.resolve(url, allocator))
-	}
-
-	fn load_sidecar<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>> {
-		Box::pin(self.load_sidecar(url))
-	}
-
-	fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>> {
-		Box::pin(self.load_bead(id))
-	}
-
-	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, SourceError>> {
-		Box::pin(self.version(url))
-	}
-
-	fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<u64, SourceError>> {
-		Box::pin(self.content_hash(url))
-	}
-
-	fn write<'a>(&'a self, id: &'a str, contents: &'a [u8]) -> BoxedFuture<'a, Result<(), String>> {
-		Box::pin(self.write(id, contents))
+		})
 	}
 }
 
@@ -463,10 +402,10 @@ impl FileStorageBackend {
 }
 
 impl StorageBackend for FileStorageBackend {
-	fn discover(&self) -> impl Future<Output = Result<Vec<AssetSource>, String>> {
+	fn discover(&self) -> BoxedFuture<'_, Result<Vec<AssetSource>, String>> {
 		let root = self.base_path.clone();
 
-		async move {
+		Box::pin(async move {
 			// Compio does not provide directory iteration or canonicalization, so keep the complete blocking walk on one worker.
 			match crate::r#async::offload(move || discover_file_sources(&root)).await {
 				Ok(result) => result,
@@ -475,7 +414,7 @@ impl StorageBackend for FileStorageBackend {
 					Err("Asset discovery stopped. The most likely cause is that its blocking worker was cancelled.".to_string())
 				}
 			}
-		}
+		})
 	}
 
 	#[cfg(debug_assertions)]
@@ -495,18 +434,14 @@ impl StorageBackend for FileStorageBackend {
 		Some(path.is_dir() && std::fs::read_dir(path).is_ok())
 	}
 
-	fn resolve<'a>(
-		&'a self,
-		url: ResourceId<'a>,
-		allocator: &'a dyn Allocator,
-	) -> impl Future<Output = ResolveResult<'a>> + 'a {
+	fn resolve<'a>(&'a self, url: ResourceId<'a>, allocator: &'a dyn Allocator) -> BoxedFuture<'a, ResolveResult<'a>> {
 		future(read_asset_from_source(url, Some(&self.base_path), allocator))
 	}
 
-	fn write<'a>(&'a self, id: &'a str, contents: &'a [u8]) -> impl Future<Output = Result<(), String>> + 'a {
+	fn write<'a>(&'a self, id: &'a str, contents: &'a [u8]) -> BoxedFuture<'a, Result<(), String>> {
 		let path = source_path(&self.base_path, id);
 		let contents = contents.to_vec();
-		async move {
+		Box::pin(async move {
 			let path = path?;
 			let written = path.clone();
 			match crate::r#async::offload(move || write_atomically(&written, &contents)).await {
@@ -521,10 +456,10 @@ impl StorageBackend for FileStorageBackend {
 					Err("Source asset write stopped. The most likely cause is that its blocking worker was cancelled.".to_string())
 				}
 			}
-		}
+		})
 	}
 
-	fn version<'a>(&'a self, url: ResourceId<'a>) -> impl Future<Output = Result<AssetVersion, SourceError>> + 'a {
+	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, SourceError>> {
 		future(async move {
 			let base = url.get_base();
 			let path = self.base_path.join(base.as_ref());
@@ -775,7 +710,7 @@ pub mod tests {
 			Some(self)
 		}
 
-		fn discover(&self) -> impl std::future::Future<Output = Result<Vec<super::AssetSource>, String>> {
+		fn discover(&self) -> super::BoxedFuture<'_, Result<Vec<super::AssetSource>, String>> {
 			let files = self.0.lock().unwrap();
 			let sources = files
 				.keys()
@@ -795,26 +730,34 @@ pub mod tests {
 				})
 				.collect();
 
-			async move { Ok(sources) }
+			Box::pin(async move { Ok(sources) })
 		}
 
-		async fn resolve<'a>(&'a self, url: ResourceId<'a>, allocator: &'a dyn std::alloc::Allocator) -> ResolveResult<'a> {
-			let mocked = self.0.lock().unwrap().get(url.get_base().as_ref()).cloned();
-			if let Some(bytes) = mocked {
-				return Ok(AssetStorageBytes::Owned(bytes));
-			}
-			super::read_asset_from_source(url, Some(std::path::Path::new(ASSETS_PATH)), allocator).await
+		fn resolve<'a>(
+			&'a self,
+			url: ResourceId<'a>,
+			allocator: &'a dyn std::alloc::Allocator,
+		) -> super::BoxedFuture<'a, ResolveResult<'a>> {
+			Box::pin(async move {
+				let mocked = self.0.lock().unwrap().get(url.get_base().as_ref()).cloned();
+				if let Some(bytes) = mocked {
+					return Ok(AssetStorageBytes::Owned(bytes));
+				}
+				super::read_asset_from_source(url, Some(std::path::Path::new(ASSETS_PATH)), allocator).await
+			})
 		}
 
-		async fn version<'a>(&'a self, url: ResourceId<'a>) -> Result<super::AssetVersion, super::SourceError> {
-			if let Some(bytes) = self.0.lock().unwrap().get(url.get_base().as_ref()) {
-				return Ok(super::AssetVersion::from_content(bytes));
-			}
-			FileStorageBackend {
-				base_path: ASSETS_PATH.into(),
-			}
-			.version(url)
-			.await
+		fn version<'a>(&'a self, url: ResourceId<'a>) -> super::BoxedFuture<'a, Result<super::AssetVersion, super::SourceError>> {
+			Box::pin(async move {
+				if let Some(bytes) = self.0.lock().unwrap().get(url.get_base().as_ref()) {
+					return Ok(super::AssetVersion::from_content(bytes));
+				}
+				FileStorageBackend {
+					base_path: ASSETS_PATH.into(),
+				}
+				.version(url)
+				.await
+			})
 		}
 	}
 
@@ -1048,7 +991,6 @@ pub mod tests {
 
 use std::{
 	alloc::{Allocator, Global},
-	future::Future,
 	hash::Hasher,
 	ops::Deref,
 	path::{Path, PathBuf},

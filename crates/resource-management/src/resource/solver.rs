@@ -1,7 +1,7 @@
 use crate::{
 	Model, Reference, ReferenceModel, Resource, SerializableResource,
 	r#async::BoxedFuture,
-	resource::{resource_handler::MultiResourceReader, storage_backend::DynReadStorageBackend},
+	resource::{resource_handler::MultiResourceReader, storage_backend::ReadStorageBackend},
 };
 
 /// The `Solver` trait provides the dependency-aware conversion from stored models to typed runtime resources.
@@ -9,7 +9,7 @@ use crate::{
 /// [`ResourceManager`](crate::ResourceManager) starts resolution for the requested
 /// resource. Nested models await [`Solver::solve`] to resolve their dependencies.
 pub trait Solver<'de, T> {
-	fn solve(self, storage_backend: &'de dyn DynReadStorageBackend) -> BoxedFuture<'de, Result<T, SolveError>>
+	fn solve(self, storage_backend: &'de dyn ReadStorageBackend) -> BoxedFuture<'de, Result<T, SolveError>>
 	where
 		Self: 'de;
 }
@@ -27,14 +27,14 @@ pub trait StoredModel: Model + Sized {
 	fn solve_stored<'de>(
 		stored: SerializableResource,
 		reader: MultiResourceReader,
-		storage_backend: &'de dyn DynReadStorageBackend,
+		storage_backend: &'de dyn ReadStorageBackend,
 	) -> BoxedFuture<'de, Result<Reference<Self::Resource>, SolveError>>;
 }
 
 impl<'de, M: StoredModel> Solver<'de, Reference<M::Resource>> for ReferenceModel<M> {
 	fn solve(
 		self,
-		storage_backend: &'de dyn DynReadStorageBackend,
+		storage_backend: &'de dyn ReadStorageBackend,
 	) -> BoxedFuture<'de, Result<Reference<M::Resource>, SolveError>>
 	where
 		Self: 'de,

@@ -20,7 +20,7 @@ use super::{
 };
 use crate::ui::{
 	components::{
-		container::{Container, Sector, Trapezoid},
+		container::{Container, ContainerShape},
 		curve::CurveSegment,
 	},
 	font::TextSystem,
@@ -76,7 +76,7 @@ impl LayoutElement {
 /// The `ElementGeometry` struct reports where an element was laid out in the last evaluated frame, as two boxes that
 /// share a top-left corner.
 ///
-/// Read it with [`crate::ui::Context::geometry`]. Use [`Self::logical`] for interaction, such as turning a
+/// Read it with [`crate::ui::EvaluationContext::geometry`]. Use [`Self::logical`] for interaction, such as turning a
 /// pointer position into a local one or anchoring a popover, since hits test against it and it never animates while
 /// a container's display size does. Use [`Self::display`] to follow what is seen. Both include visual transforms.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,7 +91,7 @@ pub struct ElementGeometry {
 /// took, and whether a container's children overflow it, such as to fade a list's edges or size a scrollbar.
 ///
 /// Both sizes are logical, before visual transforms, so scrolling content with a transform never changes them. Get
-/// one from [`crate::ui::Context::extent_change`], and pass the last one you acted on to the next wait. The default,
+/// one from [`crate::ui::EvaluationContext::extent_change`], and pass the last one you acted on to the next wait. The default,
 /// all zeros, suits the first wait.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LayoutExtent {
@@ -161,8 +161,7 @@ pub(crate) struct RenderElement {
 	/// fits them to the box.
 	pub(crate) corner_radii: [f32; 4],
 	pub(crate) corner_exponent: f32,
-	pub(crate) sector: Option<Sector>,
-	pub(crate) trapezoid: Option<Trapezoid>,
+	pub(crate) shape: Option<ContainerShape>,
 }
 
 #[derive(Clone)]

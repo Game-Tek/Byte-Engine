@@ -305,7 +305,7 @@ super::super::impl_resource_model!(Skeleton, SkeletonModel, "Skeleton");
 impl<'de> Solver<'de, Skeleton> for SkeletonModel {
 	fn solve(
 		self,
-		_storage_backend: &'de dyn resource::DynReadStorageBackend,
+		_storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Skeleton, SolveError>> {
 		crate::r#async::future(async move {
 			Ok(Skeleton {
@@ -323,7 +323,7 @@ impl crate::StoredModel for SkeletonModel {
 	fn solve_stored<'de>(
 		stored: crate::SerializableResource,
 		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
+		storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Skeleton>, SolveError>> {
 		crate::r#async::future(async move {
 			let model: SkeletonModel = crate::from_slice(stored.resource()).map_err(|error| {

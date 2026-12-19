@@ -55,7 +55,7 @@ impl From<ghi::ImageHandle> for ImageSource {
 
 /// The `Image` struct is the retained state of a picture drawn in a box: an RGBA bitmap or a GPU image.
 ///
-/// The engine owns every image. Declare one with [`crate::ui::ElementContext::image`] and edit it with
+/// The engine owns every image. Declare one with [`crate::ui::ElementSlot::image`] and edit it with
 /// [`crate::ui::EvaluationContext::update_image`].
 pub struct Image {
 	id: u64,

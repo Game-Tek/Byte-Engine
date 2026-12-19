@@ -1,47 +1,5 @@
-//! Gameplay tasks: async gameplay logic, such as a character's life or a round's phases, that the application's tick
-//! polls.
-//!
-//! The application owns a [`Runtime`] beside its other state, and the runtime owns the context its tasks reach, such
-//! as the world scope and the systems they drive. Start tasks with [`Runtime::spawn`], [`Runtime::spawn_on`], or
-//! [`Runtime::attach`]. From each simulation step, call [`Runtime::advance`] with the step's time, then
-//! [`Runtime::poll`] before and after the systems whose messages tasks await. A task can wait for animation root
-//! motion or a ray query's answer and continue in the same tick.
-//!
-//! Tasks wait on time through a [`Loop`], and on everything else through the message bus:
-//! - [`Loop::tick`] resolves at the loop's next tick with its simulation time since the wait began.
-//! - [`Loop::sleep`] resolves once that much of the loop's simulation time has passed.
-//! - [`Loop::every`] makes an [`Interval`], whose [`Interval::next`] resolves at a fixed rate of the loop's simulation
-//!   time, for work that doesn't need every tick, such as an agent re-planning its route.
-//! - [`DefaultListener::recv`] resolves with a channel's next message. A task keeps its own listeners, so it reads
-//!   the same channels a system would.
-//! - [`Tasks::with`] resolves on its first poll with the context the runtime owns.
-//!
-//! Tasks never read wall-clock time. A loop's clock moves only by the deltas [`Runtime::advance`] receives while it is
-//! the active loop, so pausing, slowing, or fixing the step happens in one place, and every task polled in a tick
-//! reads the same time.
-//!
-//! # Loops
-//!
-//! Every runtime starts with the game loop, [`Runtime::game_loop`], and the application adds others with
-//! [`Runtime::add_loop`]. Tasks don't belong to a loop: hand a task the loops it uses and pick one in each wait. Only
-//! the active loop moves, so [`Tasks::activate`] on a cutscene's loop suspends every task that waits on the game loop
-//! until the game loop is active again, while the cutscene's own tasks keep ticking.
-//!
-//! # Waits and cancellation
-//!
-//! A wait stays registered only while its task keeps polling the future that made it: every poll numbers the task,
-//! and a wait the latest poll did not register again no longer wakes the task. Dropping a wait future, as the losing
-//! branch of a `select!` is, cancels it that way, and the runtime removes the waits a poll dropped once that poll
-//! ends. A task that ends leaves no waits behind. Combinators that
-//! poll every live branch on each poll, such as `select!` and `join!`, keep their branches registered. Do not hold a
-//! pending wait in a combinator that polls only woken branches.
-//!
-//! A [`Loop::tick`] first polled in a poll takes over the tick wait the same task dropped in that poll, so a task
-//! that selects over channel messages and ticks in a loop still counts every tick while messages keep winning, and a task
-//! that switches from one Rust loop to another mid-tick resolves the new one's tick in the same poll. It takes over
-//! only a tick wait on the same [`Loop`].
-//!
-//! Next, spawn the first entity behaviors with [`Runtime::spawn_on`].
+//! Tick-polled async gameplay tasks using deterministic per-[`Loop`] simulation clocks and message-bus waits.
+//! Call [`Runtime::advance`] then [`Runtime::poll`] each step; waits stay registered only while polled (avoid selective-poll combinators), and [`Loop::tick`] inherits dropped same-loop tick waits.
 
 use std::{
 	cmp::{Ordering, Reverse},
@@ -70,22 +28,13 @@ use crate::{
 };
 pub use crate::{and, perform};
 
-/// Awaits related activities in written order, discarding their results.
-///
-/// Use this inside a [`perform!`] branch for activities that belong to the same update. Each expression is
-/// created only after the previous one finishes, so successive calls can borrow the same mutable state.
-/// If an activity suspends, the group suspends there; later activities start when it finishes.
-///
-/// Write `when future => { activities }` to run activities only if the event is ready at that point. The event is
-/// polled once in the current task's context, then dropped. A pending event skips its activities without suspending
-/// the group. Event futures must tolerate cancellation; keep their underlying listener or state between updates.
-/// The body uses the same awaited activity syntax, and can suspend once selected, just like an ordinary activity.
+/// Sequentially awaits activities inside a [`perform!`] branch (allowing shared mutable borrows between steps).
+/// `when future => { ... }` polls `future` once in the current task context and runs the block only if immediately ready.
 #[macro_export]
 macro_rules! and {
 	() => {};
 	(when $event:expr => { $($activities:tt)* } $($rest:tt)*) => {{
-		// Keep the probe's borrow inside the condition and preserve the runtime's task context. A noop context would
-		// prevent guards such as `Tasks::with` from accessing the state lent by `Runtime::poll`.
+		// Probe inside `poll_fn` to preserve the lent task context (a noop context breaks `Tasks::with`) and drop borrows before the body.
 		if {
 			let mut event = ::std::pin::pin!($event);
 			::std::future::poll_fn(|context| {
@@ -104,20 +53,8 @@ macro_rules! and {
 	($activity:expr) => {{ $activity.await; }};
 }
 
-/// Repeats async branches, checking their waits in written order.
-///
-/// Write `when future => { actions }` to handle an event, or `each value = future => { actions }` to handle
-/// repeated updates and use their results. Wait expressions are rebuilt for each selection and fused automatically.
-/// The first ready wait chooses the branch, whose actions run to completion before another branch is chosen. An
-/// await inside those actions can suspend the entire performance. Use `break` to end it or `return` to end the
-/// enclosing task.
-///
-/// Add `always { actions }` for a shared step before each selection, including the first. It runs again after a
-/// selected branch finishes, and may await while borrowing the same state as the branches. It does not run in
-/// parallel with a branch or while a nested performance is active. `break` and `return` leave immediately.
-///
-/// Nest a performance inside a branch to replace the outer activities until that inner performance ends.
-/// The original [`select_biased!`] branch syntax is also accepted; fuse those futures yourself.
+/// Loops over prioritized [`select_biased!`] branches (`when`/`each` auto-fuse; optional `always { ... }` runs before each selection).
+/// Chosen branches run to completion (including awaits) before re-selecting; `break` exits the loop, `return` exits the task.
 #[macro_export]
 macro_rules! perform {
 	// Hooks run in the caller's scope, so they can borrow the same state as branches without a second future or task.
@@ -166,13 +103,8 @@ macro_rules! perform {
 	};
 }
 
-/// The `Runtime` struct keeps gameplay tasks and the context they reach alive between simulation steps.
-///
-/// The application owns one beside its other state, built on the world scope with [`Self::new`] and the context its
-/// tasks reach through [`Tasks::with`]. Spawn tasks through [`Self::spawn`], and from each simulation step call
-/// [`Self::advance`] once and [`Self::poll`] after every stage whose output tasks wait for. Step the systems that live
-/// in the context through [`Self::context_mut`] between polls. Tasks run on the thread that polls, one at a time, in
-/// the order they were woken, so the same inputs replay the same way.
+/// Single-threaded deterministic executor owning gameplay tasks and their shared context `C`.
+/// Call [`Self::advance`] once per step and [`Self::poll`] between system stages; step context systems via [`Self::context_mut`].
 pub struct Runtime<C> {
 	/// What every task poll reaches through its context: the tasks, their waits, and the application's context.
 	lent: TaskPoll<C>,
@@ -183,10 +115,7 @@ pub struct Runtime<C> {
 	attached: Vec<Box<dyn Attached>>,
 }
 
-/// The `TaskPoll` struct is what the runtime lends to each task poll through [`ContextBuilder::ext`].
-///
-/// It owns everything a task's futures reach, since the poll context lends a `'static` value: the waits and clock in
-/// [`Self::state`], and the application's context in [`Self::context`].
+/// `'static` payload lent into task poll contexts, pairing scheduler/clock `state` with application `context`.
 struct TaskPoll<C> {
 	state: State,
 	context: C,
@@ -208,8 +137,7 @@ trait Attached {
 	fn forget(&mut self, handle: Handle);
 }
 
-/// The `Attachment` struct is one behavior [`Runtime::attach`] registered: its kind's creations and the task each
-/// one starts.
+/// Registered [`Runtime::attach`] behavior listening for component `T` creations.
 struct Attachment<T: Clone + Send + Sync + 'static, C, B> {
 	creations: DefaultListener<CreateMessage<T>>,
 	behave: B,
@@ -242,9 +170,7 @@ where
 }
 
 impl<C: 'static> Runtime<C> {
-	/// Creates a runtime that owns `context`, whose tasks end with the entities of `world` they were spawned on.
-	///
-	/// Next, spawn tasks through [`Self::spawn`].
+	/// Creates a runtime owning `context` and cancelling entity-owned tasks on `world` deletions.
 	pub fn new(world: &MessageScope, context: C) -> Self {
 		Self {
 			lent: TaskPoll {
@@ -272,30 +198,18 @@ impl<C: 'static> Runtime<C> {
 		self.lent.state.loops[on.index].clock.elapsed
 	}
 
-	/// Returns the game loop: the loop every runtime starts with, active until a task activates another.
-	///
-	/// Hand it to the tasks that make up the game, such as a character's or an NPC's, and have them wait on it. Next,
-	/// add a loop for work that must run while the game stands still with [`Self::add_loop`].
+	/// Returns the default active game loop; add suspendable loops (e.g. cutscenes) via [`Self::add_loop`].
 	pub fn game_loop(&self) -> Loop<C> {
 		Loop::at(GAME_LOOP)
 	}
 
-	/// Adds a loop, inactive and at zero simulation time, and returns it.
-	///
-	/// Use one for work that suspends the game while it runs, such as a cutscene: its tasks wait on the new loop, and a
-	/// task makes it active with [`Tasks::activate`] while the game's tasks, which wait on the game loop, stand still.
+	/// Adds an inactive loop at time zero; activate it via [`Tasks::activate`] to pause tasks on other loops.
 	pub fn add_loop(&mut self) -> Loop<C> {
 		self.lent.state.loops.push(LoopState::default());
 		Loop::at(self.lent.state.loops.len() - 1)
 	}
 
-	/// Starts `behave` as a task for every entity that gets a `T` from now on; deleting the entity cancels it.
-	///
-	/// Use it to give a kind behavior, so a level or prefab that places the kind also places its logic. `behave`
-	/// receives the entity's handle and its `T`, and runs once per entity: a `T` that replaces an earlier one starts
-	/// nothing. Attach before spawning, since only entities created after the call start a task. The tasks start on
-	/// the next [`Self::advance`] or [`Self::poll`]. Next, register `T` as a kind with
-	/// [`Spawner::register`](crate::gameplay::Spawner::register).
+	/// Spawns `behave` once per future entity created with component `T` (cancelled on entity deletion; ignores component replacements).
 	pub fn attach<T, F>(&mut self, behave: impl Fn(Tasks<C>, Handle, T) -> F + 'static)
 	where
 		T: Clone + Send + Sync + 'static,
@@ -316,27 +230,19 @@ impl<C: 'static> Runtime<C> {
 		}
 	}
 
-	/// Starts a task with the token it waits and spawns children through.
-	///
-	/// `create` builds the future now; [`Self::poll`] first polls it.
+	/// Spawns an unowned task (polled starting on the next [`Self::poll`]).
 	pub fn spawn<F: Future<Output = ()> + 'static>(&mut self, create: impl FnOnce(Tasks<C>) -> F) {
 		let future = create(Tasks::new());
 		self.lent.state.spawn(None, Box::pin(future));
 	}
 
-	/// Starts an entity's task; deleting `owner` cancels the task and drops its future.
-	///
-	/// `create` builds the future now. Next, call [`Self::poll`] to run it.
+	/// Spawns a task tied to `owner` (cancelled and dropped when `owner` is deleted).
 	pub fn spawn_on<F: Future<Output = ()> + 'static>(&mut self, owner: Handle, create: impl FnOnce(Tasks<C>) -> F) {
 		let future = create(Tasks::new());
 		self.lent.state.spawn(Some(owner), Box::pin(future));
 	}
 
-	/// Starts a tick: ends the tasks of deleted entities, moves the clock by `time`'s delta, and wakes the tasks
-	/// waiting for a tick and those whose sleep is due.
-	///
-	/// Call it once per simulation step, before the step's first [`Self::poll`]. Only the delta counts, so a paused
-	/// step that passes a zero delta still resolves tick waits, with zero, while sleeps hold.
+	/// Advances the active loop by `time.delta()`, ends deleted-entity tasks, and wakes due tick/sleep waits (call before [`Self::poll`]).
 	pub fn advance(&mut self, time: Time) {
 		// Attached tasks start before deletions end tasks, so an entity created and deleted in one tick ends both.
 		self.start_attached();
@@ -393,18 +299,14 @@ impl<C: 'static> Runtime<C> {
 		}
 	}
 
-	/// Polls every woken task, including the tasks those polls spawn or wake, lending each poll the runtime's context.
-	///
-	/// Call it after [`Self::advance`] and again after each stage whose messages tasks wait for, such as an animation
-	/// step whose root motion a character awaits.
+	/// Polls all ready tasks (and any they spawn/wake) with access to `C`; call after [`Self::advance`] and message-producing stages.
 	pub fn poll(&mut self) {
 		if !self.attached.is_empty() {
 			self.start_attached();
 		}
 		scheduler::poll_ready(
 			&mut self.lent,
-			// Sweep stale tick waits directly on the restored slot; only fall through to `settle` when stale sleeps
-			// need loop-level `sleeping` updates and deadline compaction.
+			// Sweep stale tick waits inline; only call `sweep_sleeps` when loop-level `sleeping`/heap compaction is needed.
 			|task, poll| task.sweep_ticks_and_check_sleeps(poll),
 			|lent, id, poll, result| match result {
 				Poll::Ready(()) => lent.state.end(id),
@@ -428,11 +330,7 @@ impl<C: 'static> Runtime<C> {
 	}
 }
 
-/// The `Tasks` struct is the token gameplay tasks spawn, switch loops, and reach their context through.
-///
-/// Every task gets one from [`Runtime::spawn`] or [`Runtime::attach`]; copy it into helpers and child tasks. It holds
-/// nothing: its futures reach the runtime that polls them, so they must be awaited inside one of its tasks. `C` is the
-/// context that runtime owns, which [`Self::with`] reaches. Tasks wait on time through a [`Loop`] instead.
+/// Zero-sized copyable capability token for spawning tasks, switching [`Loop`]s, and accessing `C` via [`Self::with`] inside polled tasks.
 pub struct Tasks<C> {
 	context: PhantomData<fn(&mut C)>,
 }
@@ -450,34 +348,24 @@ impl<C: 'static> Tasks<C> {
 		Self { context: PhantomData }
 	}
 
-	/// Starts `future` as a task that runs until it returns, once awaited. It is first polled in the same
-	/// [`Runtime::poll`], after the tasks already woken.
+	/// Spawns `future` to be polled later in the same [`Runtime::poll`].
 	pub fn spawn(self, future: impl Future<Output = ()> + 'static) -> impl Future<Output = ()> {
 		let future: BoxedTask = Box::pin(future);
 		lent(move |lent: &mut TaskPoll<C>| lent.state.spawn(None, future))
 	}
 
-	/// Starts `future` as a task that also ends, dropping its future, when the world deletes `owner`.
-	///
-	/// Spawn an entity's behavior on the entity, so deleting it cancels whatever the behavior was waiting for.
+	/// Spawns `future` tied to `owner`, cancelling it when `owner` is deleted.
 	pub fn spawn_on(self, owner: Handle, future: impl Future<Output = ()> + 'static) -> impl Future<Output = ()> {
 		let future: BoxedTask = Box::pin(future);
 		lent(move |lent: &mut TaskPoll<C>| lent.state.spawn(Some(owner), future))
 	}
 
-	/// Makes `next` the active loop from the next [`Runtime::advance`] on, and resolves at once with the loop that was
-	/// active before.
-	///
-	/// Every task that waits on the loop it replaces stands still until that loop is active again, such as the game's
-	/// tasks while a cutscene plays on its own loop. Keep the returned loop and activate it again when the work ends.
+	/// Switches the active loop to `next` starting on the next [`Runtime::advance`] and returns the previously active loop.
 	pub fn activate(self, next: Loop<C>) -> impl Future<Output = Loop<C>> {
 		lent(move |lent: &mut TaskPoll<C>| Loop::at(std::mem::replace(&mut lent.state.active, next.index)))
 	}
 
-	/// Returns a future that runs `read` on its first poll with the context the runtime owns.
-	///
-	/// The future is ready at once; awaiting it only reaches the context. Keep the borrow inside `read`: the context is
-	/// lent to one poll at a time.
+	/// Immediately accesses the lent runtime context `C` inside `read` (resolves on first poll).
 	pub fn with<R>(self, read: impl FnOnce(&mut C) -> R) -> impl Future<Output = R> {
 		lent(move |lent: &mut TaskPoll<C>| read(&mut lent.context))
 	}
@@ -486,13 +374,7 @@ impl<C: 'static> Tasks<C> {
 /// The index of the loop every runtime starts with; see [`Runtime::game_loop`].
 const GAME_LOOP: usize = 0;
 
-/// The `Loop` struct names a clock gameplay tasks wait on, so the application can stop every task that waits on one
-/// loop by making another active, such as the game's tasks while a cutscene plays.
-///
-/// Get the game loop from [`Runtime::game_loop`] and add others with [`Runtime::add_loop`]. A loop is a copyable
-/// name: pass it into the tasks that use it, and pick it in each wait with [`Self::tick`], [`Self::sleep`],
-/// [`Self::every`], or [`Self::now`]. Its futures reach the runtime that polls them, so await them inside one of its
-/// tasks. Next, switch loops with [`Tasks::activate`].
+/// Copyable clock handle ([`Runtime::game_loop`] / [`Runtime::add_loop`]) for pausing groups of waits when another loop is activated.
 pub struct Loop<C> {
 	index: usize,
 	context: PhantomData<fn(&mut C)>,
@@ -528,16 +410,12 @@ impl<C: 'static> Loop<C> {
 		}
 	}
 
-	/// Resolves at once with the loop's simulation time: the sum of every delta [`Runtime::advance`] gave it while it
-	/// was active.
+	/// Resolves immediately with this loop's accumulated active simulation time.
 	pub fn now(self) -> impl Future<Output = MediaTime> {
 		lent(move |lent: &mut TaskPoll<C>| lent.state.loops[self.index].clock.elapsed)
 	}
 
-	/// Returns a future that resolves at the loop's next tick with its simulation time since the wait began.
-	///
-	/// A task that waited on something else for a few ticks gets all of them, so time-based motion moves by the time
-	/// that passed rather than the last tick's delta. Ticks the loop missed while inactive never count.
+	/// Resolves on this loop's next tick with elapsed active simulation time since the wait began (ignoring inactive time).
 	pub fn tick(self) -> Tick<C> {
 		Tick {
 			on: self.index,
@@ -558,15 +436,7 @@ impl<C: 'static> Loop<C> {
 		}
 	}
 
-	/// Resolves at once with an interval that fires every `period` of the loop's simulation time, starting one period
-	/// from now.
-	///
-	/// Keep the interval across a task's loop and await [`Interval::next`] in it. Spread many intervals of the same
-	/// period across ticks with [`Interval::phase`].
-	///
-	/// # Panics
-	///
-	/// Panics when `period` isn't greater than zero.
+	/// Creates an [`Interval`] firing every `period` of active simulation time; panics if `period <= 0`.
 	pub fn every(self, period: MediaTime) -> impl Future<Output = Interval<C>> {
 		assert_period(period);
 		lent(move |lent: &mut TaskPoll<C>| {
@@ -605,9 +475,7 @@ impl<C: 'static> Future for Tick<C> {
 		let (id, poll) = state.tasks.current();
 		let clock = state.loops[on].clock;
 
-		// Fast path: an existing tick wait that has already been reached resolves without touching `StableVec`.
-		// Recording its `(poll, token)` lets the next `Tick` in this poll overwrite it in place without taking over
-		// its `since`, while `sweep_ticks_and_check_sleeps` drops it if no new `Tick` is polled.
+		// Fast path: resolve reached tick without touching `StableVec`; track `(poll, token)` so a subsequent `Tick` overwrites in place.
 		if let Some((token, since, since_elapsed)) = this.wait
 			&& clock.tick > since
 		{
@@ -646,8 +514,7 @@ impl<C: 'static> Future for Tick<C> {
 			Some((token, since, since_elapsed)) => (false, token, since, since_elapsed),
 			None => {
 				state.tokens += 1;
-				// Take over the tick wait on the same loop of a future this task dropped in this poll, so its ticks still
-				// count. Ignore a wait that resolved earlier in this poll.
+				// Inherit a dropped same-loop tick wait from this poll (excluding already-resolved waits) so ticks aren't lost.
 				let (since, since_elapsed) = if task.ticks.is_empty() {
 					(clock.tick, clock.elapsed)
 				} else {
@@ -745,18 +612,12 @@ impl<C: 'static> FusedFuture for Sleep<C> {
 	}
 }
 
-/// The `Interval` struct keeps a task's fixed-rate schedule between its waits, so work such as re-planning a route
-/// runs a few times a second instead of every tick.
-///
-/// Make it with [`Loop::every`] before a task's loop and await [`Self::next`] inside it, or use `next` as a
-/// [`perform!`] `each` wait. The schedule lives here rather than in the wait futures, so a wait that loses a
-/// `select!` keeps its deadline for the next one.
+/// Fixed-rate simulation-time schedule created via [`Loop::every`]; lives outside wait futures so losing a `select!` preserves the deadline.
 pub struct Interval<C> {
 	/// The loop whose time the deadlines count.
 	on: usize,
 	period: MediaTime,
-	/// The deadline the next one counts from: the latest deadline the interval passed, or the start plus the phase
-	/// before the first fire.
+	/// Reference deadline for the next fire (latest passed deadline, or start + phase).
 	anchor: MediaTime,
 	/// The simulation time of the latest fire, or of the interval's start before the first fire.
 	last: MediaTime,
@@ -764,14 +625,7 @@ pub struct Interval<C> {
 }
 
 impl<C: 'static> Interval<C> {
-	/// Delays every deadline of the interval by `offset`.
-	///
-	/// Give the intervals of many entities different offsets within one period, so their fires land on different ticks
-	/// instead of the same one. Derive the offset from the entity, not from a random source, to keep runs repeatable.
-	///
-	/// # Panics
-	///
-	/// Panics when `offset` is negative.
+	/// Offsets all deadlines by `offset` (use deterministic per-entity offsets to stagger ticks); panics if negative.
 	pub fn phase(mut self, offset: MediaTime) -> Self {
 		assert!(
 			offset >= MediaTime::ZERO,
@@ -781,24 +635,13 @@ impl<C: 'static> Interval<C> {
 		self
 	}
 
-	/// Changes the time between deadlines, counting the next deadline from the latest one the interval passed.
-	///
-	/// Use it to make an agent think less often as it moves away from the player. A next deadline that has already
-	/// passed resolves the next wait at once, or at the next advance that moves simulation time when the interval
-	/// already fired in this one.
-	///
-	/// # Panics
-	///
-	/// Panics when `period` isn't greater than zero.
+	/// Updates the interval period relative to the last anchor (at most once per advance if now overdue); panics if `<= 0`.
 	pub fn set_period(&mut self, period: MediaTime) {
 		assert_period(period);
 		self.period = period;
 	}
 
-	/// Returns a future that resolves at the interval's next deadline with the simulation time since its previous fire.
-	///
-	/// A fire passes every deadline simulation time reached, so a task that waited on something else for several
-	/// periods fires once, with all the time that passed.
+	/// Awaits the next deadline, returning elapsed time since the previous fire (skips missed deadlines instead of bursting).
 	#[expect(
 		clippy::should_implement_trait,
 		reason = "returns a future to await, like an async stream's `next`; an `Iterator` can't wait"
@@ -829,8 +672,7 @@ impl<C: 'static> Future for IntervalTick<'_, C> {
 			return Poll::Pending;
 		}
 		let interval = &mut *this.interval;
-		// A period shortened right after a fire can put the next deadline at or before that fire. Waiting until time
-		// moves past the fire keeps the interval to one fire per advance.
+		// Enforce at least 1 tick after `last` so shortening `period` cannot fire twice in one advance.
 		let deadline = (interval.anchor + interval.period).max(interval.last + MediaTime::from_ticks(1));
 		let state = &mut lent_state::<TaskPoll<C>>(cx).state;
 		let Poll::Ready(now) = poll_deadline(state, interval.on, &mut this.wait, |_| deadline) else {
@@ -860,11 +702,7 @@ fn assert_period(period: MediaTime) {
 	);
 }
 
-/// Polls the polled task's wait for a deadline on loop `on` and resolves with that loop's simulation time once it is
-/// reached.
-///
-/// `due` computes the deadline from the loop's simulation time at the wait's first poll. `wait` keeps the wait's token
-/// and deadline between polls, so the caller's future can register it again and remove it once it resolves.
+/// Polls a deadline wait on loop `on` (computing `due` on first poll) and resolves with the loop's elapsed time when reached.
 fn poll_deadline(
 	state: &mut State,
 	on: usize,
@@ -912,10 +750,7 @@ fn poll_deadline(
 	Poll::Pending
 }
 
-/// The `State` struct is the part of the runtime its tasks' futures reach: the loops and the tasks with their waits.
-///
-/// The runtime owns it and lends it to each task poll inside [`TaskPoll`], so a task can spawn and wait from anywhere
-/// in its code.
+/// Scheduler, loop clocks, and waits lent into task polls via [`TaskPoll`].
 struct State {
 	/// Every loop's clock and waits, by [`Loop`] index. The first is the game loop.
 	loops: SmallVec<[LoopState; 2]>,
@@ -924,17 +759,14 @@ struct State {
 	tasks: Scheduler<TaskState>,
 	/// Hands every tick and sleep wait a distinct token.
 	tokens: u64,
-	/// The poll number and token of a [`Tick`] wait that resolved in the current poll without being eagerly removed
-	/// from `TaskState::ticks`, so the next `Tick` in the same poll can overwrite it in place without taking over its
-	/// `since`.
+	/// `(poll, token)` of a lazily-resolved [`Tick`] so the next `Tick` in the same poll overwrites it in place without inheriting `since`.
 	resolved_tick_poll: u64,
 	resolved_tick_token: u64,
 	/// The tasks each entity owns; see [`Tasks::spawn_on`].
 	owned: HashMap<Handle, SmallVec<[TaskId; 2]>>,
 }
 
-/// The `LoopState` struct keeps one [`Loop`]'s clock and the waits on it, so an inactive loop's waits keep what they
-/// counted until it is active again.
+/// Per-[`Loop`] clock and pending waits preserved while inactive.
 #[derive(Default)]
 struct LoopState {
 	clock: Clock,
@@ -1013,8 +845,7 @@ impl State {
 		}
 	}
 
-	/// Rebuilds loop `on`'s deadline heap once most of its entries belong to sleeps that ended, so long sleeps of ended
-	/// or cancelled waits don't pile up until they fall due.
+	/// Compacts loop `on`'s deadline heap when stale entries exceed `2 * sleeping + 64`.
 	fn compact_deadlines(&mut self, on: usize) {
 		let LoopState { deadlines, sleeping, .. } = &mut self.loops[on];
 		if deadlines.len() <= 2 * *sleeping + 64 {
@@ -1029,8 +860,7 @@ impl State {
 	}
 }
 
-/// The `TaskState` struct is what the runtime keeps per task beside its future: its owner and the waits its polls
-/// registered.
+/// Per-task metadata stored alongside its future (owner and active waits).
 #[derive(Default)]
 struct TaskState {
 	/// Bitmask of loop indices (`< 64`) whose [`LoopState::ticking`] lists this task.
@@ -1129,8 +959,7 @@ struct SleepWait {
 	poll: u64,
 }
 
-/// The `Deadline` struct orders pending sleeps by when they are due; the token breaks ties so equal times stay
-/// deterministic.
+/// Deadline heap entry ordered by `(at, token)` for deterministic tie-breaking.
 struct Deadline {
 	at: MediaTime,
 	token: u64,

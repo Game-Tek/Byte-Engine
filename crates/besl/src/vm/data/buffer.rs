@@ -107,6 +107,21 @@ impl Buffer {
 		&self.data
 	}
 
+	/// Overwrites the buffer's raw storage with `bytes`, checking that the length matches the buffer's byte size.
+	pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), VmError> {
+		if bytes.len() != self.data.len() {
+			return Err(VmError::UnsupportedBufferLayout {
+				message: format!(
+					"Expected {} bytes for VM buffer, received {}",
+					self.data.len(),
+					bytes.len()
+				),
+			});
+		}
+		self.data.copy_from_slice(bytes);
+		Ok(())
+	}
+
 	/// Reads the value at `place`.
 	///
 	/// To get the value as a Rust type, such as `u32` or `[f32; 4]`, call [`Self::read_as`].

@@ -76,7 +76,7 @@ impl crate::context::Context for Context {
 		crate::resources::buffer::assert_unsynchronized_mappable(buffer.host_access, buffer.copies);
 		let pointer = self.typed_buffer_pointer::<T>(buffer_handle, 0);
 		// SAFETY: The caller accepts the lifetime and exclusivity requirements documented by this method.
-		unsafe { crate::resources::buffer::Mapping::from_raw_parts(pointer.cast::<u8>(), T::byte_count(pointer)) }
+		unsafe { crate::resources::buffer::Mapping::from_typed(pointer) }
 	}
 
 	/// Applies retained descriptor writes to every frame-local logical set they target.
@@ -343,63 +343,6 @@ impl crate::context::Context for Context {
 }
 
 impl crate::context::ContextCreate for Context {
-	fn add_mesh_from_vertices_and_indices(
-		&mut self,
-		vertex_count: u32,
-		index_count: u32,
-		vertices: &[u8],
-		indices: &[u8],
-		vertex_layout: &[crate::resources::pipelines::VertexElement],
-	) -> graphics_hardware_interface::MeshHandle {
-		// Split interleaved vertices into one packed stream per Metal vertex binding.
-		let index_buffer = self.create_buffer_with_bytes(indices);
-		// Meshes carry no name, so labels identify them by handle.
-		let mesh_index = self.meshes.len();
-		if self.settings.debug_labels {
-			index_buffer.setLabel(Some(&NSString::from_str(&format!("Mesh {mesh_index} Indices"))));
-		}
-		let vertex_size: usize = vertex_layout.iter().map(|element| element.format.size()).sum();
-		// Each element's byte range in an interleaved vertex, with the binding it goes to.
-		let ranges = vertex_layout
-			.iter()
-			.scan(0, |offset, element| {
-				let start = *offset;
-				*offset += element.format.size();
-				Some((element.binding as usize, start..*offset))
-			})
-			.collect::<SmallVec<[_; 8]>>();
-		let binding_count = ranges.iter().map(|(binding, _)| binding + 1).max().unwrap_or(0);
-		let vertex_buffers = (0..binding_count)
-			.map(|binding| {
-				let ranges = ranges.iter().filter(|(element_binding, _)| *element_binding == binding);
-				let stride: usize = ranges.clone().map(|(_, range)| range.len()).sum();
-				(stride > 0).then(|| {
-					let mut packed = Vec::with_capacity(stride * vertex_count as usize);
-					for vertex in vertices.chunks_exact(vertex_size).take(vertex_count as usize) {
-						for (_, range) in ranges.clone() {
-							packed.extend_from_slice(&vertex[range.clone()]);
-						}
-					}
-					let buffer = self.create_buffer_with_bytes(&packed);
-					if self.settings.debug_labels {
-						buffer.setLabel(Some(&NSString::from_str(&format!(
-							"Mesh {mesh_index} Vertices (binding {binding})"
-						))));
-					}
-					buffer
-				})
-			})
-			.collect::<Vec<_>>();
-
-		self.meshes.push(Mesh {
-			vertex_buffers,
-			index_buffer,
-			index_count,
-		});
-
-		graphics_hardware_interface::MeshHandle::from_index((self.meshes.len() - 1) as u64)
-	}
-
 	fn create_shader(
 		&mut self,
 		name: Option<&str>,

@@ -36,42 +36,32 @@ pub struct PhysicsBody {
 	pub(crate) center_of_mass: Point<LocalSpace>,
 	pub(crate) elasticity: f32,
 	pub(crate) friction: f32,
-	/// Whether contacts turn the body and its shape follows its orientation. See
-	/// [`crate::simulation::physics::Body::with_rotation`].
+	/// Whether contacts turn the body and its shape follows orientation; see [`crate::simulation::physics::Body::with_rotation`].
 	pub(crate) rotates: bool,
 	/// Whether gravity pulls the body. See [`crate::simulation::physics::Body::with_gravity`].
 	pub(crate) gravity: bool,
 	pub(crate) handle: Handle,
 	/// Whether the world simulates the body or lets it sleep.
 	pub(crate) rest: Rest,
-	/// The reciprocal mass and gravity the body had before an outside driver took it, to give back on release, or
-	/// `None` while the body isn't driven. See [`crate::simulation::physics::dynabit::World::set_driven`].
+	/// Saved `(inv_mass, gravity)` while externally driven (restored on release); see [`crate::simulation::physics::dynabit::World::set_driven`].
 	pub(crate) driven: Option<(f32, bool)>,
 }
 
-/// The `Rest` enum tells whether a physics world simulates a body or lets it sleep, so that a step costs nothing
-/// for the bodies that lie still.
-///
-/// [`crate::simulation::physics::dynabit::sleep::Sleep`] puts bodies to sleep and wakes them. A step reads this to leave a
-/// sleeping body out, and tells it here when a body moves.
+/// Sleep state managed by [`crate::simulation::physics::dynabit::sleep::Sleep`] so stationary bodies skip simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rest {
 	/// The body is simulated.
 	Awake {
-		/// Whether the body has left where it was when the world last began to watch its bodies for rest, or the
-		/// watch did not see where it was. A body only goes to sleep after a whole watch that it stayed there for.
+		/// Whether the body moved out of its rest tolerance since the current watch began.
 		strayed: bool,
 		/// Whether the body woke, or was created, during the current watch, which it then stays awake through.
 		woke: bool,
-		/// The first round of the current step's search for contacts that the body is awake for: zero when it
-		/// began the step awake, and the round after the one that found what woke it otherwise.
+		/// First contact-search round this step where this body is active (0 if awake at start, else round after wake).
 		since: u32,
-		/// Whether the body began the current step moving, so that it wakes the sleeping bodies it comes near. A
-		/// body that woke during the step does not.
+		/// True if the body started the step moving and can wake nearby sleepers (newly woken bodies cannot).
 		stirs: bool,
 	},
-	/// The body lies still and no step moves it, until something wakes it. To the bodies that are awake, it is as
-	/// fixed as one without mass. Bodies that a constraint holds together sleep and wake as one island.
+	/// Stationary until woken (treated as infinite mass by awake bodies); constrained islands sleep/wake together via `next`.
 	Asleep {
 		/// The slot of the next body of the island, which leads around the island and back to this body.
 		next: u32,
@@ -99,12 +89,7 @@ impl PhysicsBody {
 		matches!(self.rest, Rest::Asleep { .. })
 	}
 
-	/// Returns the first round of the current step's search for contacts in which the body can move: zero for one
-	/// that began the step awake. Returns [`Self::NEVER_ACTIVE`] for a body that the step does not move, because
-	/// it sleeps or has no mass.
-	///
-	/// A contact changes nothing unless one of its bodies is active, so a pair of bodies is only tested in the
-	/// round that the first of them is active in.
+	/// First contact-search round this step where this body can move, or [`Self::NEVER_ACTIVE`] if asleep/static (pairs test only in `min` round).
 	#[inline]
 	pub(crate) fn active_since(&self) -> u32 {
 		match self.rest {
@@ -125,12 +110,8 @@ impl PhysicsBody {
 		1.0 / self.inv_mass
 	}
 
-	/// Returns how easily contacts turn the body about each of its local axes: its inverse mass over each moment of
-	/// inertia, or zero for a body that does not rotate.
-	// The solver asks this for both bodies of every contact, in a loop that keeps many values in registers. When this
-	// was a call there, or had one in it for the shapes that are not spheres, steps of sphere piles took 4% longer
-	// on an Apple M4, though spheres never reach that call. So this and everything it needs is made part of that
-	// loop.
+	/// Local-axis inverse inertia (`inv_mass / principal_inertia`), or zeros if non-rotating.
+	// Kept `inline(always)` for the solver hot loop; outlining regressed sphere-pile steps ~4% on Apple M4.
 	#[inline(always)]
 	pub(crate) fn inverse_moments(&self) -> [f32; 3] {
 		match self.collision_shape {
@@ -147,11 +128,7 @@ impl PhysicsBody {
 		}
 	}
 
-	/// Returns whether the body's shape has to be treated as turned the way the body is.
-	///
-	/// A sphere is the same whichever way it is turned, and the shape of a body that does not rotate collides as it
-	/// was made. So does that of a body that could rotate but is not turned and never will be by a contact, as a
-	/// level floor is, which lets what rests on it use the quicker tests that shapes along the axes have.
+	/// Whether collision must orient this shape; false for spheres, non-rotating bodies, and axis-aligned static bodies to allow fast AABB tests.
 	pub(crate) fn turns_shape(&self) -> bool {
 		self.rotates && !matches!(self.collision_shape, Shapes::Sphere { .. }) && self.is_or_can_be_turned()
 	}
@@ -171,27 +148,21 @@ impl PhysicsBody {
 		self.to_world(self.center_of_mass)
 	}
 
-	/// Returns where a point of the body is in world coordinates. `local` is relative to the body's origin, and
-	/// turned as the body is.
+	/// Transforms a body-local point into world space.
 	pub fn to_world(&self, local: Point<LocalSpace>) -> Point {
 		let local_offset = local - Point::origin();
 		// Rotating a local offset into the world frame crosses a spatial math boundary.
 		self.position + Vector::from_maths(self.orientation.into_maths() * local_offset.into_maths())
 	}
 
-	/// Returns where the body is, how it is turned, and how it spins once it has moved for `seconds` at its current
-	/// linear and angular velocities, in that sequence. [`Self::update`] moves the body there.
+	/// Predicts `(position, orientation, angular_velocity)` after `seconds` of free motion; used by [`Self::update`] and swept placement.
 	pub(crate) fn moved(&self, seconds: f32) -> (Point, Orientation, Vector) {
 		let travel = self.linear_velocity * seconds;
 		let position = self.position + travel;
 		let center_of_mass = self.world_space_center_of_mass() + travel;
 		let center_offset = position - center_of_mass;
 
-		// The spin changes when the body's moments of inertia differ. That change is worked out in the body's own
-		// frame, where the inertia tensor is the diagonal of those moments, and then rotated into the world. With no
-		// torque acting, angular momentum stays as it is, so the spin changes by the inverse inertia times the cross
-		// product of the momentum with the spin. A body that is not spinning, as boxes and capsules never are, has none to
-		// change.
+		// Apply gyroscopic torque-free precession in body frame (diagonal inertia) when spinning.
 		let angular_velocity = if self.angular_velocity.to_array() == [0.0; 3] {
 			self.angular_velocity
 		} else {
@@ -216,10 +187,7 @@ impl PhysicsBody {
 		(self.position, self.orientation, self.angular_velocity) = self.moved(dt.as_seconds_f32());
 	}
 
-	/// Returns the current world-space axis-aligned bounds.
-	// Every lane works this out for each of its bodies in every step. The world also asks it of bodies that sleep
-	// or have no mass when something disturbs them, and with those calls the compiler left it out of line, which
-	// made steps of a small pile slower.
+	/// World-space AABB; forced inline so broadphase hot loops don't pay call overhead.
 	#[inline(always)]
 	pub fn bounds(&self) -> AABB {
 		if self.turns_shape() {
@@ -235,9 +203,7 @@ impl PhysicsBody {
 
 	/// Returns the world-space bounds of a shape that is turned the way the body is.
 	fn turned_bounds(&self) -> AABB {
-		// Every shape is a box around its middle, made thicker all around by a radius: a sphere is only the radius, a
-		// capsule is a box without width around its segment, and a hull is the box around it, which is a little
-		// more than the hull needs once it is turned.
+		// Express each shape as an oriented box `(middle, half_sizes)` expanded by `radius`.
 		let (middle, half_sizes, radius) = match &self.collision_shape {
 			Shapes::Sphere { radius } => (Point::origin(), Vector::zero(), *radius),
 			Shapes::Cube { size } => (Point::origin(), *size, 0.0),
@@ -252,8 +218,7 @@ impl PhysicsBody {
 			),
 		};
 
-		// A turned box reaches along each world axis as far as its three half sizes do together, each along its own
-		// turned axis.
+		// Project oriented half-extents onto world axes via absolute dot products.
 		let axes: [UnitVector; 3] = self.orientation.axes();
 		let (half_sizes, middle) = (half_sizes.to_array(), middle.to_array());
 		let (mut reach, mut center) = (Vector::new(radius, radius, radius), self.position);
@@ -265,11 +230,7 @@ impl PhysicsBody {
 		AABB::from_center_and_half_extents(center, reach)
 	}
 
-	/// Returns the square of how far from the body's center of mass a point that the body's spin moves can be.
-	///
-	/// A shape that is turned the way its body is turns about the center of mass, so this is how far the furthest
-	/// corner of the box around the shape is from there. Any other shape keeps facing the way it was made, and only
-	/// goes around the center of mass with the body's position, so this is how far the position is from there.
+	/// Squared max distance from center of mass to any spinning point (shape corner if rotating, else origin offset).
 	fn swing_squared(&self) -> f32 {
 		let center_of_mass = self.center_of_mass.to_array();
 		if !self.turns_shape() {
@@ -278,8 +239,7 @@ impl PhysicsBody {
 		self.reach_squared(center_of_mass)
 	}
 
-	/// Returns the square of how far the furthest corner of the box around the body's shape is from `pivot`, a
-	/// point in the body's own space. However the body is turned about `pivot`, no point of its shape is further.
+	/// Squared max distance from local `pivot` to the furthest bounding-box corner (rotation-invariant bound).
 	pub(crate) fn reach_squared(&self, pivot: [f32; 3]) -> f32 {
 		let bounds = self.collision_shape.bounds();
 		let (center, half_sizes) = (bounds.center().to_array(), bounds.half_extents().to_array());
@@ -291,37 +251,19 @@ impl PhysicsBody {
 			.sum()
 	}
 
-	/// Returns the most that the body's spin adds to how fast a point of its shape moves along `direction`, however
-	/// the body is turned. Without a direction, returns the most that it adds along any.
+	/// Upper bound on linear speed contributed by angular velocity along `direction` (or any direction if `None`).
 	fn spin_speed(&self, direction: Option<UnitVector>) -> f32 {
-		// A point moves along a direction as fast as its offset from the center of mass reaches along the direction
-		// crossed with the spin, which is no longer than the spin, and no offset is longer than the swing.
+		// Bound `|r x w · d| = |r · (w x d)| <= swing * |d x w|`.
 		let across = direction.map_or(self.angular_velocity, |direction| direction.cross(self.angular_velocity));
 		(self.swing_squared() * across.length_squared()).sqrt()
 	}
 
-	/// Returns whether the body moves far enough in the next `dt` seconds that [`intersect`] also tests it along its
-	/// path, where every body is tested where it is now.
-	///
-	/// A body is tested along its path once a step carries a point of it further than half of what its shape
-	/// reaches where it is thinnest, by its linear velocity and its spin together. A slower body cannot pass through
-	/// another one between two steps: whatever it reaches, it still overlaps when the step ends. Testing it in place
-	/// lets its contacts be found with exact bounds.
+	/// True when the body moves more than half its thinnest reach in `dt`, requiring swept CCD in [`intersect`] to prevent tunneling.
 	pub fn outruns_its_shape(&self, dt: f32) -> bool {
 		self.speed() * dt > self.collision_shape.thinnest_reach() * 0.5
 	}
 
-	/// Returns how far along `ray` the ray first meets the body's shape where the body is now, and the shape's
-	/// outward normal there, when that is no further than `max_distance` along it.
-	///
-	/// A ray or segment query tests the bodies whose [`Self::bounds`] the ray passes through within its length, as
-	/// [`math::collision::ray_aabb_intersection`] tells, with this. The shape is placed and turned as contacts place
-	/// it, so a ray meets a capsule of a body that does not rotate upright, and a hull with its rounded corners.
-	///
-	/// The shape is grown by `radius`, which makes the cast a sweep of a ball of that radius; zero casts a point.
-	///
-	/// A ray that starts inside the shape or on its surface meets it at a distance of zero. See
-	/// [`crate::simulation::physics::rounded_shape_ray_cast`] for the other cases.
+	/// Casts `ray` (or a sphere of `radius`) against this shape up to `max_distance`; returns `(distance, outward_normal)` (0 if starting inside).
 	pub fn ray_cast(&self, ray: &Ray, max_distance: f32, radius: f32) -> Option<(f32, UnitVector)> {
 		let placed = Placement::of(self);
 		rounded_shape_ray_cast(
@@ -332,12 +274,7 @@ impl PhysicsBody {
 		)
 	}
 
-	/// Returns how far along `travel` the body's shape, moved straight from `from`, first touches `other`'s shape,
-	/// as a share of `travel` from zero to one, and `other`'s outward normal there.
-	///
-	/// Returns `None` when the shapes don't touch along the way, or touch where the move doesn't take this shape
-	/// further into `other`'s. A kinematic body's move calls this for every obstacle near its path, and stops at the
-	/// nearest. The share can fall a little short of where the shapes touch, never beyond it.
+	/// Sweeps this shape along `from -> from + travel` against `other`; returns `(toi_fraction, other_normal)` if approaching, never overshooting.
 	pub(crate) fn sweep(
 		&self,
 		from: Point,
@@ -352,10 +289,7 @@ impl PhysicsBody {
 		(closing_speed(nearest.normal()) > 0.0).then(|| (share, -nearest.normal()))
 	}
 
-	/// Returns where the body's shape, placed at `at`, touches `other`'s shape, with this shape first in the
-	/// intersection. Shapes that are apart by no more than `within` get an intersection with a negative depth.
-	///
-	/// A kinematic body's move calls this to push the body out of the obstacles it starts in.
+	/// Computes contact between this shape at `at` and `other` (including separations up to `within` as negative depth) for kinematic depenetration.
 	pub(crate) fn contact_at(
 		&self,
 		at: Point,
@@ -366,20 +300,12 @@ impl PhysicsBody {
 		Placement::at(self, at).contact_with(&Placement::of(other), within, scratch)
 	}
 
-	/// Returns the most that any point of the body's shape moves in a second, by its linear velocity and its spin
-	/// together.
+	/// Upper bound on world-space speed of any point on the shape (linear + spin).
 	pub(crate) fn speed(&self) -> f32 {
 		self.linear_velocity.length() + self.spin_speed(None)
 	}
 
-	/// Returns world-space bounds around everywhere [`intersect`] can find this body in contact during the next
-	/// `dt` seconds.
-	///
-	/// A body that [`Self::outruns_its_shape`] is tested along its path, so its bounds cover the path at its
-	/// current linear velocity and spin, slightly enlarged so bodies that are about to touch still count as
-	/// overlapping. Any other body is only tested where it is now, so its bounds are exact and no pair is tested
-	/// that cannot be in contact. Pass the bounds to [`crate::simulation::physics::SweepBounds::rebuild`] to find the bodies
-	/// this one may collide with.
+	/// Broadphase AABB for the next `dt` seconds: exact [`Self::bounds`] for slow bodies, or velocity+spin swept AABB if [`Self::outruns_its_shape`].
 	pub fn swept_bounds(&self, dt: f32) -> AABB {
 		debug_assert!(
 			dt.is_finite() && dt >= 0.0,
@@ -400,26 +326,14 @@ impl PhysicsBody {
 	}
 }
 
-/// How near each other two bodies that are tested along their paths have to come to count as touching, in meters.
-/// GJK tells how far apart two shapes are to about a tenth of this.
+/// Gap tolerance (meters) at which conservative advancement treats two shapes as touching.
 const TOUCH_GAP: f32 = 0.001;
 
-/// How many times at most two bodies are moved toward each other to find when they meet. Each time takes one GJK
-/// search. Bodies that only move straight meet after one or two, and bodies that spin after a few more.
+/// Max conservative-advancement GJK iterations before stopping conservatively short of contact.
 const ADVANCES: usize = 10;
 
-/// Adds the contacts between two world-space bodies to `contacts`: none when they are apart, one where they touch
-/// at a point, and up to four where they touch along a stretch or over a flat side and contacts turn one of them.
-///
-/// Bodies that are apart now but meet within the next `dt` seconds also get contacts when one of them
-/// [`PhysicsBody::outruns_its_shape`], so that it does not pass through the other between two steps. Such a contact
-/// tells how far into the step the bodies meet.
-///
-/// `scratch` is working storage for the pairs that go through GJK. Pass the same one for every pair that one thread
-/// tests, so that testing them does not allocate.
-// The search for contacts calls this for every pair of bodies whose bounds overlap and that it does not leave out.
-// Made part of that search, it kept the rest of the search out of line, as a call for every pair of overlapping
-// bounds, and steps of a small pile took longer.
+/// Appends static contacts (1 point, or up to 4 patch corners for rotating bodies) or swept CCD contacts if either body outruns its shape.
+// Outlined so the broadphase loop stays compact and inlined.
 #[inline(never)]
 pub fn intersect(
 	(a, i): (&PhysicsBody, usize),
@@ -438,16 +352,8 @@ pub fn intersect(
 	}
 }
 
-/// Adds to `contacts` the contacts between two bodies that are apart now and meet within the next `dt` seconds, as
-/// they move at their current velocities. A contact is between the points of the bodies that meet, placed where
-/// they are on the bodies now, and has the time they meet at.
-///
-/// Two spheres meet at a time that follows from their velocities. Every other pair is moved together by conservative
-/// advancement: GJK tells how far apart the shapes are and along which direction, the bodies' velocities bound how
-/// fast they can close that gap, and so the bodies can be moved on for the time that takes at least without passing
-/// through each other. That repeats from where it leaves them until they touch or the step ends.
-// Few pairs get here, and every pair goes through `intersect`. When this was made part of `intersect`, steps of a
-// small pile in which no body is fast took 2% to 3% longer on an Apple M4.
+/// Appends swept CCD contacts (analytic for spheres, conservative advancement otherwise), mapping contact points back to `t = 0`.
+// Outlined so slow-body `intersect` calls stay fast (~2-3% faster on Apple M4).
 #[inline(never)]
 fn meeting_contacts(
 	(a, i): (&PhysicsBody, usize),
@@ -462,8 +368,7 @@ fn meeting_contacts(
 		let impact = sphere_vs_sphere_dynamic(&a_sphere, &b_sphere, a.linear_velocity, b.linear_velocity, dt);
 		contacts.extend(impact.map(|impact| {
 			let mut contact = Contact::from_dynamic(i, j, impact);
-			// The points are where the spheres will touch. Contacts are solved from where the bodies are now, so the
-			// points move back to where they are on the spheres now.
+			// Map impact points back to `t = 0` because the solver operates at current positions.
 			contact.a.point = contact.a.point - a.linear_velocity * contact.toi;
 			contact.b.point = contact.b.point - b.linear_velocity * contact.toi;
 			contact
@@ -472,8 +377,7 @@ fn meeting_contacts(
 	}
 
 	let held_at_corners = a.is_turned_by_contacts() || b.is_turned_by_contacts();
-	// However the bodies are turned, and along whatever direction, no point of one approaches a point of the other
-	// faster than this.
+	// Direction-independent upper bound on relative approach speed (linear + both spins).
 	let top_speed = (a.linear_velocity - b.linear_velocity).length() + a.spin_speed(None) + b.spin_speed(None);
 	let place = |time: f32| {
 		if time == 0.0 {
@@ -482,9 +386,7 @@ fn meeting_contacts(
 			(Placement::after(a, time), Placement::after(b, time))
 		}
 	};
-	// The gap closes no faster than the bodies approach along it, added to the most their spins can move a point of
-	// each that way. The direction stays as it is while the bodies turn, so this holds for as long as it takes to
-	// close the gap.
+	// Conservative upper bound on closing speed along fixed `toward_b` (linear + both spin projections).
 	let closing_speed = |toward_b: UnitVector| {
 		toward_b.dot(a.linear_velocity - b.linear_velocity) + a.spin_speed(Some(toward_b)) + b.spin_speed(Some(toward_b))
 	};
@@ -502,18 +404,8 @@ fn meeting_contacts(
 	}
 }
 
-/// Moves two shapes toward each other by conservative advancement until they touch, and returns when they touch,
-/// where, and where each shape is then.
-///
-/// `place` places both shapes at a time from zero to `end`. No point of one approaches the other faster than
-/// `top_speed`, and `closing_speed` bounds how fast they approach along a direction from the first shape toward the
-/// second. GJK tells how far apart the shapes are and along which direction, the speeds bound how fast that gap can
-/// close, and so the shapes can be moved on for the time that takes at least without passing through each other.
-/// That repeats from where it leaves them until they touch or `end` comes.
-///
-/// Returns `None` when the shapes don't meet by `end`. Shapes that touch at the start meet at time zero. Shapes that
-/// are still apart after the last advance are returned where they are known to get, which may hold them a little
-/// short of each other, and never lets them pass.
+/// Conservative advancement via GJK: steps `t` forward by `gap / closing_speed` until touching (`gap <= TOUCH_GAP`) or `end`.
+/// Returns `None` if separated past `end`; if iterations exhaust, returns the last conservative time without tunneling.
 #[inline]
 fn advance_until_touching<'a>(
 	place: impl Fn(f32) -> (Placement<'a>, Placement<'a>),
@@ -526,16 +418,13 @@ fn advance_until_touching<'a>(
 	let mut advance = 0;
 	loop {
 		let (placed_a, placed_b) = place(time);
-		// Shapes that are further apart than they can come in what is left of the time do not meet in it, which GJK
-		// tells sooner than how far apart they are. Shapes whose cores share a place without any volume between them
-		// have no direction to meet along.
+		// Early-out if separation exceeds maximum possible closure in the remaining time.
 		let nearest = placed_a.contact_with(&placed_b, top_speed * (end - time), scratch)?;
 		let gap = -nearest.depth();
 		if gap <= TOUCH_GAP || advance == ADVANCES {
 			return Some((time, nearest, placed_a, placed_b));
 		}
-		// Shapes that do not approach along the gap get no nearer, and neither do shapes with a speed that is not a
-		// number.
+		// Bail if diverging or NaN.
 		let closing = closing_speed(nearest.normal());
 		if closing.is_nan() || closing <= 0.0 {
 			return None;
@@ -548,17 +437,14 @@ fn advance_until_touching<'a>(
 	}
 }
 
-/// Returns the square of the sine of half the angle between two orientations, which is about the square of half
-/// that angle when it is small.
+/// `sin^2(angle / 2)` between two orientations.
 pub(crate) fn half_turn_squared(from: Orientation, to: Orientation) -> f32 {
 	// Two orientations an angle apart have the cosine of half of it as their product, with either sign.
 	let alike = from.dot(to);
 	(1.0 - alike * alike).max(0.0)
 }
 
-/// Returns whether [`intersect`] finds the contacts of two bodies where they are with a search over their shapes,
-/// as it does for a pair with a hull or with a shape that is turned the way its body is. The shapes of any other
-/// pair have a test of their own for each other, which costs less.
+/// True if narrowphase uses GJK/OBB (hulls, cones, or oriented shapes) rather than fast axis-aligned tests.
 pub(crate) fn takes_search(a: &PhysicsBody, b: &PhysicsBody) -> bool {
 	let search_shape = |body: &PhysicsBody| matches!(body.collision_shape, Shapes::ConvexHull(_) | Shapes::Cone { .. });
 	search_shape(a) || search_shape(b) || a.turns_shape() || b.turns_shape()
@@ -576,11 +462,8 @@ pub(crate) fn bodies_overlap(a: &PhysicsBody, b: &PhysicsBody) -> bool {
 	)
 }
 
-/// Returns the contact between two bodies whose shapes have a test of their own for each other, which may find
-/// them apart. Returns `None` for a pair that has no such test: one with a hull, or with a shape that is turned the
-/// way its body is.
-// This hands its contact back, where it could add it to the list of contacts that its caller fills. Adding it in
-// here made steps of every kind of pile 2% to 3% slower on an Apple M4.
+/// Fast analytic test for upright/sphere pairs; returns `None` if the pair needs GJK/OBB.
+// Returning `Option` instead of pushing directly kept pile steps 2-3% faster on Apple M4.
 fn own_contact((a, i): (&PhysicsBody, usize), (b, j): (&PhysicsBody, usize)) -> Option<Option<Contact>> {
 	let touching = match (&a.collision_shape, &b.collision_shape) {
 		(Shapes::Sphere { radius: a_radius }, Shapes::Sphere { radius: b_radius }) => {
@@ -609,8 +492,7 @@ fn own_contact((a, i): (&PhysicsBody, usize), (b, j): (&PhysicsBody, usize)) -> 
 	Some(touching.map(|touching| Contact::from_static(i, j, touching)))
 }
 
-/// Returns where the upright `capsule` touches the body `other`, with the capsule as the first shape of the
-/// intersection. Neither shape is turned the way its body is, and `other` is not a hull.
+/// Analytic test for an upright `capsule` against a non-hull, non-rotating `other`.
 fn capsule_contact(capsule: &Capsule, other: &PhysicsBody) -> Option<Intersection> {
 	match &other.collision_shape {
 		Shapes::Sphere { radius } => capsule_vs_sphere(capsule, &Sphere::new(other.position, *radius)),
@@ -624,24 +506,17 @@ fn capsule_contact(capsule: &Capsule, other: &PhysicsBody) -> Option<Intersectio
 	}
 }
 
-/// Adds to `contacts` where the shapes of two bodies touch, for any two shapes, each placed and turned as its body
-/// has it. It serves the pairs that the tests along the axes cannot: those with a hull, and those with a shape that
-/// is turned the way its body is.
-///
-/// Two boxes have a test of their own for this. Every other pair goes through GJK, which only asks each shape for
-/// its furthest point along a direction.
+/// Narrowphase for oriented shapes, hulls, and cones using OBB SAT (box-box) or GJK/EPA + patch clipping.
 fn convex_contacts(
 	(a, i): (&PhysicsBody, usize),
 	(b, j): (&PhysicsBody, usize),
 	contacts: &mut Vec<Contact>,
 	scratch: &mut ContactScratch,
 ) {
-	// A body that cannot be turned is held as well at one point as at several. One that can be would rock on a single
-	// point of the stretch or the patch that it touches the other over, so it is held at the patch's corners.
+	// Only rotating bodies need multi-point patch contacts to prevent rocking.
 	let held_at_corners = a.is_turned_by_contacts() || b.is_turned_by_contacts();
 	if let (Shapes::Cube { size: a_size }, Shapes::Cube { size: b_size }) = (&a.collision_shape, &b.collision_shape) {
-		// Boxes that are further apart than their corners reach from their middles cannot touch, however they are
-		// turned, which is told without working out how they are turned.
+		// Cheap bounding-sphere reject before building OBB axes.
 		let reach = a_size.length() + b_size.length();
 		if (b.position - a.position).length_squared() > reach * reach {
 			return;
@@ -670,9 +545,7 @@ fn convex_contacts(
 	}
 }
 
-/// Adds to `contacts` the contacts between the bodies in slots `i` and `j`, whose shapes as they are `placed` touch
-/// at `nearest`, which [`Placement::contact_with`] found: one for each corner of the patch they touch over when
-/// they are `held_at_corners` and touch over one, and otherwise the one that `nearest` is.
+/// Emits up to 4 patch-corner contacts when `held_at_corners` and features form a manifold, else emits `nearest`.
 #[inline]
 fn hold_at_features(
 	contacts: &mut Vec<Contact>,
@@ -681,8 +554,7 @@ fn hold_at_features(
 	nearest: Intersection,
 	held_at_corners: bool,
 ) {
-	// GJK's two points are one pair that is as deep in each other as the shapes are. Where one of the shapes touches
-	// with a single corner, that corner is the pair.
+	// Fall back to GJK's single point unless both shapes expose multi-vertex contact features.
 	let mut corners = SmallVec::new();
 	if held_at_corners {
 		let reach = nearest.depth() + FEATURE_SLACK;
@@ -700,8 +572,7 @@ fn hold_at_features(
 	hold(contacts, (i, j), normal, corners);
 }
 
-/// Adds to `contacts` one contact between the bodies in slots `i` and `j` for each corner of the patch they touch
-/// over, along `normal`.
+/// Appends one contact per manifold corner along `normal`.
 fn hold(
 	contacts: &mut Vec<Contact>,
 	(i, j): (usize, usize),
@@ -714,18 +585,12 @@ fn hold(
 	}));
 }
 
-/// The `Placement` struct answers questions about the core of a body's shape in world space: the shape itself for a
-/// box and a hull, the center of a sphere, and the segment between the centers of a capsule's caps. [`core_radius`]
-/// is how far the shape reaches beyond its core.
-///
-/// Place a body's shape where the body is with [`Self::of`], or where it will be with [`Self::after`].
+/// World-space shape core placement (expanded by [`core_radius`]); caches basis axes to avoid per-support quaternion math.
 struct Placement<'a> {
 	shape: &'a Shapes,
 	/// Where the body is, which the shape is placed at.
 	position: Point,
-	/// For a shape that is turned the way its body is: where the shape's own x, y, and z axes point in world space.
-	/// Going between the two frames with these takes a few products, where turning by the body's orientation would
-	/// work through its quaternion for every point asked about.
+	/// Cached local basis axes in world space when oriented (cheaper than quaternion rotation per support query).
 	axes: Option<[UnitVector; 3]>,
 }
 
@@ -758,9 +623,7 @@ impl<'a> Placement<'a> {
 		}
 	}
 
-	/// Returns where this shape touches the shape `other` places, with this one as the first shape of the
-	/// intersection. Shapes that are apart by no more than `within` get an intersection with a negative depth, as
-	/// [`rounded_shapes_contact`] describes. Pass the result to [`hold_at_features`].
+	/// GJK/EPA contact against `other` (returning negative depth if separated by <= `within`).
 	#[inline]
 	fn contact_with(&self, other: &Self, within: f32, scratch: &mut ContactScratch) -> Option<Intersection> {
 		rounded_shapes_contact(
@@ -783,9 +646,7 @@ impl<'a> Placement<'a> {
 		OrientedBox::from_axes(self.position, half_sizes.to_array(), axes)
 	}
 
-	/// Returns a bound on how far apart a point of this body's shape and a point of `other`'s can be along any one
-	/// coordinate axis: no further than the bodies are apart, added to how far each shape reaches from its body
-	/// however it is turned.
+	/// Rotation-invariant upper bound on coordinate distance between any two points of `self` and `other`.
 	fn extent_with(&self, other: &Self) -> f32 {
 		let reach = |shape: &Shapes| {
 			let bounds = shape.bounds();
@@ -851,8 +712,7 @@ impl<'a> Placement<'a> {
 		})
 	}
 
-	/// Returns the corners of the core that are within `reach` of as far along `direction` as the core gets: the
-	/// part of the shape that touches another shape in that direction.
+	/// Core vertices within `reach` of the support plane along `direction` for contact patch clipping.
 	fn core_feature(&self, direction: Vector, reach: f32) -> Feature<math::WorldSpace> {
 		let direction = self.to_shape(direction);
 		let along = |corner: Point<LocalSpace>| direction.dot(corner - Point::origin());
@@ -922,8 +782,7 @@ impl<'a> Placement<'a> {
 	}
 }
 
-/// Returns how far `shape` reaches beyond its core in every direction, which is the radius of a sphere and of a
-/// capsule, the margin of a hull, and nothing for a box.
+/// Rounding radius outside the shape's core (radius for sphere/capsule, margin for hull, 0 for box/cone).
 fn core_radius(shape: &Shapes) -> f32 {
 	match shape {
 		Shapes::Sphere { radius } | Shapes::Capsule { radius, .. } => *radius,
@@ -932,19 +791,13 @@ fn core_radius(shape: &Shapes) -> f32 {
 	}
 }
 
-/// Returns the world-space box of a body at `position` that does not rotate and whose collider is a
-/// [`Shapes::Cube`] with these half sizes.
-///
-/// The box of such a body lies along the axes whatever the body's orientation, so placing it only moves it.
+/// World-space AABB for a non-rotating [`Shapes::Cube`] (ignores orientation).
 fn upright_box(position: Point, half_sizes: Vector<LocalSpace>) -> AABB {
 	// Crossing from authored local geometry to world simulation requires an explicit raw boundary conversion.
 	AABB::from_center_and_half_extents(position, Vector::from_maths(half_sizes.into_maths()))
 }
 
-/// Returns the world-space capsule of a body at `position` that does not rotate and whose collider is a
-/// [`Shapes::Capsule`] with these properties.
-///
-/// The capsule of such a body is upright whatever the body's orientation, so placing it only moves it.
+/// World-space upright [`Capsule`] for a non-rotating body (ignores orientation).
 fn world_capsule(position: Point, radius: f32, height: f32, center: Point<LocalSpace>) -> Capsule {
 	// Crossing from authored local geometry to world simulation requires an explicit raw boundary conversion.
 	let middle = position + Vector::from_maths(center.into_maths());

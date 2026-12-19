@@ -101,6 +101,141 @@ pub(crate) fn warn_once(reported: &mut bool, exceeded: bool, message: impl FnOnc
 	*reported = exceeded;
 }
 
+/// The `Configured` struct holds one system's runtime settings with the configuration port that changes them, so
+/// render features and pipeline managers declare and drain every port the same way.
+pub(crate) struct Configured<S: 'static> {
+	port: crate::configuration::ConfigurationPort,
+	table: &'static [crate::configuration::Setting<S>],
+	settings: S,
+}
+
+impl<S: Copy> Configured<S> {
+	/// Declares `settings`, as `table` names them, on `port`. Next, call [`Self::drain`] each frame.
+	pub(crate) fn new(
+		port: crate::configuration::ConfigurationPort,
+		table: &'static [crate::configuration::Setting<S>],
+		settings: S,
+	) -> Self {
+		port.declare(table.iter().map(|setting| setting.parameter(settings)));
+		Self { port, table, settings }
+	}
+
+	/// Applies the updates the port received since the last drain.
+	pub(crate) fn drain(&mut self) {
+		self.port.drain(&mut self.settings, self.table);
+	}
+
+	/// Applies the updates the port received since the last drain, then `constrain`, which keeps what the pipeline
+	/// cannot run turned off whatever the runtime asked for.
+	pub(crate) fn drain_constrained(&mut self, constrain: impl FnOnce(S) -> S) {
+		self.drain();
+		self.settings = constrain(self.settings);
+	}
+
+	/// The settings in effect since the last drain.
+	pub(crate) fn settings(&self) -> S {
+		self.settings
+	}
+}
+
+impl<S> crate::configuration::Setting<S> {
+	/// Defines a setting with an explicit [`Accepts`](crate::configuration::Accepts) rule.
+	pub(crate) const fn new(
+		name: &'static str,
+		accepts: crate::configuration::Accepts,
+		value: fn(S) -> crate::configuration::Read,
+		apply: fn(S, crate::configuration::Read) -> Result<S, String>,
+	) -> Self {
+		Self {
+			name,
+			accepts,
+			apply,
+			value,
+		}
+	}
+
+	/// Defines a boolean setting.
+	pub(crate) const fn bool(
+		name: &'static str,
+		value: fn(S) -> crate::configuration::Read,
+		apply: fn(S, crate::configuration::Read) -> Result<S, String>,
+	) -> Self {
+		Self::new(name, crate::configuration::Accepts::Bool, value, apply)
+	}
+
+	/// Defines a numeric setting with minimum bound `min`.
+	pub(crate) const fn number(
+		name: &'static str,
+		min: f64,
+		value: fn(S) -> crate::configuration::Read,
+		apply: fn(S, crate::configuration::Read) -> Result<S, String>,
+	) -> Self {
+		Self::new(name, crate::configuration::Accepts::Number { min }, value, apply)
+	}
+
+	/// Defines a whole-number setting in `min..=max` with increment `step`.
+	pub(crate) const fn whole(
+		name: &'static str,
+		min: u32,
+		max: u32,
+		step: u32,
+		value: fn(S) -> crate::configuration::Read,
+		apply: fn(S, crate::configuration::Read) -> Result<S, String>,
+	) -> Self {
+		Self::new(name, crate::configuration::Accepts::Whole { min, max, step }, value, apply)
+	}
+
+	/// Defines an enumerated choice setting from `words`.
+	pub(crate) const fn choice(
+		name: &'static str,
+		words: &'static [&'static str],
+		value: fn(S) -> crate::configuration::Read,
+		apply: fn(S, crate::configuration::Read) -> Result<S, String>,
+	) -> Self {
+		Self::new(name, crate::configuration::Accepts::Choice(words), value, apply)
+	}
+}
+
+/// Builds a [`Setting`](crate::configuration::Setting) that reads and writes one plain field on the enclosing settings struct.
+macro_rules! field_setting {
+	($name:literal, bool, $field:ident) => {
+		$crate::configuration::Setting::bool(
+			$name,
+			|s| $crate::configuration::Read::Bool(s.$field),
+			|mut s, r| {
+				s.$field = r.bool();
+				Ok(s)
+			},
+		)
+	};
+	($name:literal, f32 >= $min:expr, $field:ident) => {
+		$crate::configuration::Setting::number(
+			$name,
+			$min,
+			|s| $crate::configuration::Read::Number(f64::from(s.$field)),
+			|mut s, r| {
+				s.$field = r.number() as f32;
+				Ok(s)
+			},
+		)
+	};
+	($name:literal, u32 $min:expr, $max:expr, $step:expr, $field:ident) => {
+		$crate::configuration::Setting::whole(
+			$name,
+			$min,
+			$max,
+			$step,
+			|s| $crate::configuration::Read::Whole(s.$field),
+			|mut s, r| {
+				s.$field = r.whole();
+				Ok(s)
+			},
+		)
+	};
+}
+
+pub(crate) use field_setting;
+
 /// The `PendingUpdates` type holds validated configuration updates, each with its event, that wait for the pass they
 /// name to register; see [`apply_pending_updates`].
 pub(crate) type PendingUpdates<T> = std::collections::VecDeque<(crate::configuration::ConfigurationEventId, T)>;

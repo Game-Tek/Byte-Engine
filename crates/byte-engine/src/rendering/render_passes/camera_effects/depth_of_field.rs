@@ -4,26 +4,19 @@
 //! The pass follows the lens each [`Sink`] carries from its camera. Every pixel's circle of confusion, the signed
 //! diameter of the disc the lens spreads the pixel's surface over, decides how far its color spreads, and one
 //! continuous gather adds up the discs that cover each pixel. See [`DepthOfFieldPass`].
-//!
-//! [`DepthOfFieldReferencePass`] renders the same lens exactly but slowly, by averaging frames seen from points
-//! spread over the aperture, to compare the blur against.
 
 use ghi::{
 	context::ContextCreate as _, submission::command_buffer::CommonCommandBufferMode as _, submission::frame::Frame as _,
 };
-use utils::Extent;
 
 use crate::{
 	core::Entity,
 	rendering::{
-		DebugViews, ShownDebugViews, Sink, View,
+		DebugViews, ShownDebugViews, Sink,
 		debug::debug_views::DEBUG_VIEW_TARGETS_BINDING,
-		render_pass::{PassHints, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, simple_compute, simple_tile},
+		render_pass::{PassHints, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, simple_compute},
 	},
 };
-
-/// How many frames the reference averages evenly before each new frame takes a fixed `1 / REFERENCE_WINDOW` share.
-const REFERENCE_WINDOW: u32 = 1024;
 
 /// The debug views the pass declares, in the order `prepare.besl` numbers them from `0`.
 const DEPTH_OF_FIELD_DEBUG_VIEWS: [&str; 1] = ["circle-of-confusion"];
@@ -315,154 +308,6 @@ fn blur_limits(settings: DepthOfFieldPassSettings) -> [f32; 2] {
 	[smallest, largest]
 }
 
-/// The `DepthOfFieldReferenceShaderData` struct mirrors the `DepthOfFieldReferenceParameters` layout of
-/// `reference.besl`.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct DepthOfFieldReferenceShaderData {
-	/// This frame's share of the mean. `1` starts the mean over.
-	weight: f32,
-}
-
-/// The `DepthOfFieldReferencePass` struct shows the exact blur of each sink's camera lens, to judge
-/// [`DepthOfFieldPass`] against.
-///
-/// While it is enabled, the renderer moves the sink's view to a new point of the aperture every frame, and the pass
-/// replaces `main` with the mean of the frames since the camera, its lens, or the sink's extent last changed. Past
-/// 1,024 frames the mean becomes an exponential average over about as many, so changes to the scene, such as meshes
-/// streaming in, fade in. The mean is only right for a still scene: moving objects smear. Install it with
-/// `crate::application::graphics::GraphicsApplication::setup_depth_of_field_reference_render_pass`, which leaves it bypassed, and enable
-/// it with `render.pass.depth-of-field-reference=enabled`. Bypass motion blur while it runs, since it blurs the moves.
-pub struct DepthOfFieldReferencePass {
-	parameters: ghi::BufferHandle<DepthOfFieldReferenceShaderData>,
-	accumulate_pass: simple_tile::Pass,
-	/// The camera view, lens, and extent the mean belongs to, and how many frames it holds. `None` while the pass
-	/// draws nothing, which also tells on-demand rendering it can stop.
-	mean: Option<((View, [f32; 3], Extent), u32)>,
-}
-
-impl Entity for DepthOfFieldReferencePass {}
-
-/// The `DepthOfFieldReference` struct registers the reference renderer of depth of field, which every sink runs as its
-/// own [`DepthOfFieldReferencePass`].
-///
-/// Register it with `crate::rendering::Renderer::add_render_pass`, or with
-/// `crate::application::graphics::GraphicsApplication::setup_depth_of_field_reference_render_pass`.
-pub struct DepthOfFieldReference;
-
-impl RenderFeature for DepthOfFieldReference {
-	type Pass = DepthOfFieldReferencePass;
-
-	fn name(&self) -> &'static str {
-		"depth-of-field-reference"
-	}
-
-	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> DepthOfFieldReferencePass {
-		DepthOfFieldReferencePass::new(builder)
-	}
-}
-
-impl DepthOfFieldReferencePass {
-	/// Creates a reference pass that averages `main` into persistent targets and remaps `main` for downstream
-	/// passes.
-	pub fn new(render_pass_builder: &mut RenderPassBuilder) -> Self {
-		let source = render_pass_builder.read_from("main");
-		let main_format = render_pass_builder.format_of("main");
-		// One 32-bit image per channel, since a half-float mean stops moving once a frame's share falls below its
-		// precision, and the image formats have no 32-bit RGBA.
-		let [red, green, blue] = [
-			"Depth of Field Reference Red",
-			"Depth of Field Reference Green",
-			"Depth of Field Reference Blue",
-		]
-		.map(|name| {
-			render_pass_builder.create_persistent_render_target(
-				ghi::resources::image::Builder::new(ghi::Formats::R32F, ghi::Uses::Storage).name(name),
-			)
-		});
-		let output = render_pass_builder.create_main_render_target(
-			ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("Depth of Field Reference"),
-		);
-		let pipeline = render_pass_builder.tile_pipeline(
-			"Depth of Field Reference",
-			"byte_engine/rendering/depth_of_field/reference.pipeline",
-			&[output.format()],
-		);
-		let parameters = render_pass_builder.create_parameters("Depth of Field Reference Parameters");
-		let context = render_pass_builder.context();
-		// The shader fetches texels by coordinate, so the sampler only completes the texture binding.
-		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
-		let accumulate_pass = pipeline.bind(
-			"Depth of Field Reference Descriptor Set",
-			&[
-				simple_tile::Resource::combined_image_sampler("scene_texture", source, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::image("mean_red", red),
-				simple_tile::Resource::image("mean_green", green),
-				simple_tile::Resource::image("mean_blue", blue),
-				simple_tile::Resource::buffer("parameters", parameters),
-			],
-			&[simple_tile::Output::new("result", output)],
-		);
-
-		Self {
-			parameters,
-			accumulate_pass,
-			mean: None,
-		}
-	}
-}
-
-impl RenderPass<DepthOfFieldReference> for DepthOfFieldReferencePass {
-	fn prepare<'a>(
-		&mut self,
-		_feature: &mut DepthOfFieldReference,
-		frame: &mut ghi::implementation::Frame,
-		sink: &Sink,
-		frame_allocator: &'a bumpalo::Bump,
-	) -> Option<RenderPassReturn<'a>> {
-		let Some(command) = self.accumulate_pass.prepare(frame, sink, frame_allocator) else {
-			self.mean = None;
-			return None;
-		};
-		// The mean starts over whenever what it averages changes. The n-th frame since then takes 1 / n of it, which
-		// averages the frames evenly, until the window, from which on each takes a fixed share.
-		let key = (sink.camera_view(), sink.lens(), sink.extent());
-		let count = self
-			.mean
-			.filter(|(mean_key, _)| *mean_key == key)
-			.map_or(0, |(_, count)| count);
-		let frames = (count + 1).min(REFERENCE_WINDOW);
-		*frame.map(self.parameters) = DepthOfFieldReferenceShaderData {
-			weight: 1.0 / frames as f32,
-		};
-		self.mean = Some((key, frames));
-		Some(command)
-	}
-
-	fn bypass<'a>(
-		&mut self,
-		_feature: &mut DepthOfFieldReference,
-		_frame: &mut ghi::implementation::Frame,
-		_sink: &Sink,
-		_frame_allocator: &'a bumpalo::Bump,
-	) -> Option<RenderPassReturn<'a>> {
-		// Re-enabling starts a new mean.
-		self.mean = None;
-		None
-	}
-
-	fn needs_frame(&mut self, _feature: &mut DepthOfFieldReference) -> bool {
-		self.mean.is_some()
-	}
-
-	fn hints(&self, _feature: &DepthOfFieldReference) -> PassHints {
-		PassHints {
-			samples_lens: true,
-			..PassHints::default()
-		}
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use math::{Degrees, Point, UnitVector};
@@ -472,7 +317,6 @@ mod tests {
 	use super::*;
 	use crate::rendering::View;
 	use crate::rendering::shaders::shader_vm_test::asset_source;
-	const REFERENCE_BESL: &str = include_str!("../../../../assets/rendering/depth_of_field/reference.besl");
 
 	/// A 1080-pixel-tall sink whose camera has a 50 mm lens on a full frame sensor.
 	fn sink(f_number: f32, focus_distance: f32) -> Sink {
@@ -920,71 +764,5 @@ mod tests {
 		}
 		let [red, ..] = filter_center(grain);
 		assert!((red - 0.625).abs() < 1e-6, "{red}");
-	}
-
-	/// Where `sink`'s view shows a point `z` meters ahead on the view axis, in pixels from the image's left edge.
-	fn pixel_x(sink: &Sink, z: f32) -> f32 {
-		let clip = sink.view().view_projection() * Vec4f::new(0.0, 0.0, z, 1.0);
-		(clip.x / clip.w + 1.0) * 0.5 * sink.extent().width() as f32
-	}
-
-	/// Opposite edges of the aperture see a point that many pixels apart: the reference averages each depth into the
-	/// circle of confusion the pass computes for it. Behind the focus distance the right edge sees it further right;
-	/// in front, further left, as the sign of the circle of confusion says.
-	#[test]
-	fn lens_samples_spread_each_depth_over_its_circle_of_confusion() {
-		let sink = sink(1.8, 2.0);
-		for z in [0.5, 1.0, 2.0, 4.0, 30.0] {
-			let left = pixel_x(&sink.with_lens_sample([-1.0, 0.0]), z);
-			let right = pixel_x(&sink.with_lens_sample([1.0, 0.0]), z);
-			let expected = pass_circle_of_confusion(&sink, z);
-			assert!(
-				((right - left) - expected).abs() <= 1e-3 * expected.abs().max(1.0),
-				"z {z}: {}, expected {expected}",
-				right - left
-			);
-		}
-		assert_eq!(sink.with_lens_sample([1.0, 0.0]).camera_view(), sink.view());
-	}
-
-	/// Runs the reference shader on one pixel whose scene is `scene` and whose mean holds `mean`, giving the frame
-	/// `weight` of the mean, and returns the new mean and the pixel it writes to `main`.
-	fn accumulate(scene: [f32; 4], mean: [f32; 3], weight: f32) -> ([f32; 3], [f32; 4]) {
-		use besl::vm::{Texture, Value};
-
-		use crate::rendering::shaders::shader_vm_test::{PIXEL_TILE, compile_source, empty_image, rgba, run_pixel};
-
-		let program = compile_source(REFERENCE_BESL);
-		let mut parameters = program.buffer("parameters");
-		parameters
-			.write("weight", Value::F32(weight))
-			.expect("Failed to initialize reference parameters. The most likely cause is a changed production buffer layout.");
-		let mut scene_texture = Texture::from_texels(1, 1, &[scene]);
-		let mut channels = mean.map(|value| Texture::from_texels(1, 1, &[[value, 0.0, 0.0, 1.0]]));
-		let mut result = empty_image(1, 1);
-		let mut descriptors = program.bindings();
-		descriptors.bind_texture("scene_texture", &mut scene_texture);
-		for (name, channel) in ["mean_red", "mean_green", "mean_blue"].into_iter().zip(channels.iter_mut()) {
-			descriptors.bind_image(name, channel);
-		}
-		descriptors.bind_buffer("parameters", &mut parameters);
-		descriptors.bind_output_image(0, &mut result);
-		run_pixel(&program, &mut descriptors, [0, 0], PIXEL_TILE, [1, 1]);
-		(channels.map(|channel| rgba(&channel, [0, 0])[0]), rgba(&result, [0, 0]))
-	}
-
-	#[test]
-	fn reference_besl_vm_moves_the_mean_by_the_frames_share() {
-		let scene = [1.0, 0.5, 0.25, 0.75];
-		// A first frame starts the mean at the scene, whatever the targets held, even NaN, and keeps the scene's alpha.
-		assert_eq!(accumulate(scene, [f32::NAN, 9.0, 9.0], 1.0), ([1.0, 0.5, 0.25], scene));
-		// A fourth frame moves a mean of three frames a quarter of the way to the scene.
-		let (mean, shown) = accumulate(scene, [0.0, 0.5, 1.0], 0.25);
-		assert_eq!(mean, [0.25, 0.5, 0.8125]);
-		assert_eq!(shown, [0.25, 0.5, 0.8125, 0.75]);
-		// A window's share is small, but 32-bit floats keep it.
-		let share = 1.0 / REFERENCE_WINDOW as f32;
-		let (mean, _) = accumulate(scene, [0.0, 0.5, 1.0], share);
-		assert_eq!(mean, [share, 0.5, 1.0 - 0.75 * share]);
 	}
 }

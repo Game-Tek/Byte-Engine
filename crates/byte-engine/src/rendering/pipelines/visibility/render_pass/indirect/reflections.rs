@@ -19,7 +19,8 @@ use utils::Extent;
 
 use super::super::min_depth_pyramid::{mip_count, mip_inverse_extents};
 use super::super::{Pipelines, RenderPassFunction, SinkHistory};
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::{Read, Setting};
+use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::layout::shader_data::ReflectionShaderParameters;
 use crate::rendering::{PipelineManagerClient, SetBinder};
@@ -72,38 +73,21 @@ impl Default for ReflectionSettings {
 impl ReflectionSettings {
 	/// The runtime settings, named inside the `render.reflections.` port.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "max-steps",
-			accepts: Accepts::Whole {
-				min: 1,
-				max: 64,
-				step: 1,
-			},
-			value: |settings| Read::Whole(settings.max_steps),
-			apply: |settings, read| {
-				Ok(Self {
-					max_steps: read.whole(),
-					..settings
-				})
-			},
-		},
-		Setting {
-			name: "max-roughness",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.max_roughness)),
-			apply: |settings, read| {
-				let max_roughness = read.number() as f32;
+		field_setting!("max-steps", u32 1, 64, 1, max_steps),
+		Setting::number(
+			"max-roughness",
+			0.0,
+			|s| Read::Number(f64::from(s.max_roughness)),
+			|s, r| {
+				let max_roughness = r.number() as f32;
 				if max_roughness > 1.0 {
 					return Err(format!(
 						"The reflection roughness limit {max_roughness} is above 1. The most likely cause is a smoothness or a percentage given for a roughness. Set `render.reflections.max-roughness` from 0 through 1; 1 lets every surface trace."
 					));
 				}
-				Ok(Self {
-					max_roughness,
-					..settings
-				})
+				Ok(Self { max_roughness, ..s })
 			},
-		},
+		),
 	];
 }
 

@@ -8,7 +8,6 @@ use std::{
 	sync::Arc,
 };
 
-use fontdue::{Font, FontSettings};
 use utils::hash::HashMap;
 
 use super::flow::Size;
@@ -18,10 +17,8 @@ const FALLBACK_ASCENT_FACTOR: f32 = 0.8;
 const FALLBACK_LINE_HEIGHT_FACTOR: f32 = 1.2;
 const FONT_SEARCH_DEPTH: usize = 3;
 
-/// The `LoadedFont` struct retains font data for on-demand outlines and optional bitmap rendering.
+/// The `LoadedFont` struct retains font data for on-demand outlines.
 struct LoadedFont {
-	/// Only the bitmap path needs the rasterizer's eagerly compiled glyph geometry.
-	rasterizer: Rasterizer,
 	glyph_indices: HashMap<char, u16>,
 	/// The font file, kept because outlines are read from it on a character's first use.
 	// Shared, not owned: every `TextSystem` of the application, one in each UI engine and one in each render pass,
@@ -30,67 +27,10 @@ struct LoadedFont {
 	data: Arc<[u8]>,
 }
 
-/// The `Rasterizer` enum records whether the bitmap rasterizer was built from the font data yet.
-enum Rasterizer {
-	Unbuilt,
-	Ready(Font),
-	/// The font data parsed for outlines but not for the rasterizer.
-	Unavailable,
-}
-
 enum FontState {
 	Uninitialized,
 	Ready(LoadedFont),
 	Unavailable,
-}
-
-/// The `GlyphKey` struct identifies one rasterized glyph by font, character, and pixel size.
-///
-/// The size is keyed by its bit pattern so a cache lookup never depends on float rounding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct GlyphKey {
-	/// The font's number in its [`TextSystem`]; see [`TextSystem::face`].
-	pub(crate) face: u16,
-	pub(crate) character: char,
-	pub(crate) font_size_bits: u32,
-}
-
-impl GlyphKey {
-	/// Keys a glyph of the default font; pick another with [`Self::in_face`].
-	pub(crate) fn new(character: char, font_size: f32) -> Self {
-		Self {
-			face: 0,
-			character,
-			font_size_bits: font_size.max(1.0).to_bits(),
-		}
-	}
-
-	/// Moves this key to font `face`.
-	pub(crate) fn in_face(mut self, face: usize) -> Self {
-		self.face = face as u16;
-		self
-	}
-}
-
-/// The `Glyph` struct stores one rasterized glyph and the metrics needed to place it.
-///
-/// The bitmap is a row-major 8-bit coverage mask of `width * height` bytes.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Glyph {
-	pub(crate) width: u32,
-	pub(crate) height: u32,
-	/// Horizontal offset from the pen position to the bitmap's left edge.
-	pub(crate) xmin: i32,
-	/// Vertical offset from the baseline to the bitmap's bottom edge.
-	pub(crate) ymin: i32,
-	pub(crate) advance_width: f32,
-	pub(crate) bitmap: Vec<u8>,
-}
-
-impl Glyph {
-	pub(crate) fn is_visible(&self) -> bool {
-		self.width > 0 && self.height > 0 && !self.bitmap.is_empty()
-	}
 }
 
 /// The `GlyphOutline` struct stores one character's outline as quadratic Bézier curves in em units.
@@ -134,18 +74,6 @@ pub(crate) struct LineMetrics {
 	pub(crate) descent: f32,
 }
 
-/// The `GlyphPlacement` struct locates one visible glyph bitmap in target pixels.
-///
-/// Look the bitmap up with [`TextSystem::glyph_by_key`] and its `key`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GlyphPlacement {
-	pub(crate) key: GlyphKey,
-	/// Left edge of the bitmap in target pixels.
-	pub(crate) x: f32,
-	/// Top edge of the bitmap in target pixels.
-	pub(crate) y: f32,
-}
-
 // Bound cached whole strings independently of glyphs, which remain reusable across text changes.
 const MEASURE_CACHE_ENTRIES: usize = 4096;
 const MEASURE_CACHE_BYTES: usize = 512 * 1024;
@@ -185,20 +113,18 @@ impl Face {
 	}
 }
 
-/// The `TextSystem` struct shapes UI text and supplies its glyphs as outlines or bitmaps.
+/// The `TextSystem` struct shapes UI text and supplies its glyphs as outlines.
 ///
 /// It draws with one or more fonts, numbered in the order the application gave them; font `0` is the default. A
 /// text picks a font by name, which [`Self::face`] turns into that number.
 ///
 /// Measurement and outline placement use the same size-independent advances, so layout and
-/// drawing never disagree and neither rasterizes anything. Glyph bitmaps exist only for the
-/// atlas renderer, which rasterizes them once per font, character, and pixel size.
+/// drawing never disagree.
 pub(crate) struct TextSystem {
 	/// Never empty: without application fonts, it holds one face that finds a system font.
 	faces: Vec<Face>,
 	/// Font names text asked for that no face has, so each is reported once.
 	reported_names: Vec<&'static str>,
-	/// Measurements by font number and font size, packed into one key.
 	/// Measurements by face and font size, then wrap width, then text.
 	measure_cache: HashMap<(u64, u32), HashMap<String, Size>>,
 	previous_measure_cache: HashMap<(u64, u32), HashMap<String, Size>>,
@@ -208,7 +134,6 @@ pub(crate) struct TextSystem {
 	spare_measure_keys: Vec<String>,
 	/// Emptied size groups of the generation that rotated out, which new font sizes reuse instead of allocating.
 	spare_measure_groups: Vec<HashMap<String, Size>>,
-	glyph_cache: HashMap<GlyphKey, Glyph>,
 	reported_unavailable: bool,
 }
 
@@ -236,7 +161,6 @@ impl TextSystem {
 			measure_cache_bytes: 0,
 			spare_measure_keys: Vec::new(),
 			spare_measure_groups: Vec::new(),
-			glyph_cache: HashMap::default(),
 			reported_unavailable: false,
 		}
 	}
@@ -419,86 +343,6 @@ impl TextSystem {
 				pen[0] += outline.advance * font_size;
 			}
 			pen = [0.0, pen[1] + line.line_height];
-		}
-
-		true
-	}
-
-	/// Returns the cached glyph for one key, rasterizing it on first use.
-	pub fn glyph_by_key(&mut self, key: GlyphKey) -> Option<&Glyph> {
-		let face = key.face as usize;
-		self.font(face)?;
-		let FontState::Ready(font) = &mut self.faces[face].state else {
-			return None;
-		};
-		// Bitmap consumers build the rasterizer once; layout and GPU outlines never need it.
-		if matches!(font.rasterizer, Rasterizer::Unbuilt) {
-			font.rasterizer = match Font::from_bytes(&*font.data, FontSettings::default()) {
-				Ok(rasterizer) => Rasterizer::Ready(rasterizer),
-				Err(_) => Rasterizer::Unavailable,
-			};
-		}
-		let Rasterizer::Ready(rasterizer) = &font.rasterizer else {
-			return None;
-		};
-		// Borrow the loaded font separately so a cache hit needs only one lookup.
-		Some(self.glyph_cache.entry(key).or_insert_with(|| {
-			let (metrics, bitmap) = rasterizer.rasterize(key.character, f32::from_bits(key.font_size_bits));
-			Glyph {
-				width: metrics.width as u32,
-				height: metrics.height as u32,
-				xmin: metrics.xmin,
-				ymin: metrics.ymin,
-				advance_width: metrics.advance_width,
-				bitmap,
-			}
-		}))
-	}
-
-	/// Places every visible glyph of `text`, in the font named `font`, in target pixels, starting at `origin`.
-	///
-	/// Lines advance by the font's line height. Fractional advances are preserved
-	/// so rendering can scale and translate the run without pixel snapping. Returns
-	/// `false` when no font is available.
-	pub fn place_glyphs(
-		&mut self,
-		text: &str,
-		font: Option<&'static str>,
-		font_size: f32,
-		wrap: Option<f32>,
-		origin: (i32, i32),
-		mut visit: impl FnMut(GlyphPlacement),
-	) -> bool {
-		if text.is_empty() {
-			return false;
-		}
-		let face = self.face(font);
-		let font_size = font_size.max(1.0);
-		let Some(line) = self.line_metrics(face, font_size) else {
-			return false;
-		};
-
-		let mut baseline_y = origin.1 as f32 + line.ascent.max(font_size * FALLBACK_ASCENT_FACTOR);
-		let mut pen_x = origin.0 as f32;
-
-		let mut lines = Lines::new(text);
-		while let Some(text_line) = lines.next(wrap, &mut |character| self.em_advance(face, character)) {
-			for character in text_line.chars() {
-				let key = GlyphKey::new(character, font_size).in_face(face);
-				let Some(glyph) = self.glyph_by_key(key) else {
-					return false;
-				};
-				if glyph.is_visible() {
-					visit(GlyphPlacement {
-						key,
-						x: pen_x + glyph.xmin as f32,
-						y: baseline_y - glyph.height as f32 - glyph.ymin as f32,
-					});
-				}
-				pen_x += glyph.advance_width;
-			}
-			pen_x = origin.0 as f32;
-			baseline_y += line.line_height;
 		}
 
 		true
@@ -823,7 +667,6 @@ fn open_font(preferred: Option<Arc<[u8]>>) -> Result<LoadedFont, String> {
 	if let Some(data) = preferred {
 		if ttf_parser::Face::parse(&data, 0).is_ok() {
 			return Ok(LoadedFont {
-				rasterizer: Rasterizer::Unbuilt,
 				glyph_indices: HashMap::default(),
 				data,
 			});
@@ -851,7 +694,6 @@ fn open_font(preferred: Option<Arc<[u8]>>) -> Result<LoadedFont, String> {
 
 		log::debug!("Loaded the UI system font from '{}'.", path.display());
 		return Ok(LoadedFont {
-			rasterizer: Rasterizer::Unbuilt,
 			glyph_indices: HashMap::default(),
 			data: bytes.into(),
 		});
@@ -1006,39 +848,7 @@ fn explicit_font_candidates() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-	use super::{GlyphKey, TextSystem};
-
-	#[test]
-	fn outline_and_bitmap_text_keep_the_same_metrics() {
-		let mut text = TextSystem::new();
-		if !text.has_font() {
-			return;
-		}
-		for character in "AV café ΩЖ中🙂\u{10ffff}".chars() {
-			let advance = text.outline(0, character).unwrap().1.advance;
-			for size in [12.0, 19.5, 32.0] {
-				let bitmap = text.glyph_by_key(GlyphKey::new(character, size)).unwrap();
-				assert!((advance * size - bitmap.advance_width).abs() < 0.0001);
-			}
-		}
-		let mut outlines = Vec::new();
-		text.place_outlines("A B\nC", None, 19.5, None, |glyph| outlines.push(glyph.pen));
-		let mut placements = Vec::new();
-		text.place_glyphs("A B\nC", None, 19.5, None, (0, 0), |glyph| placements.push(glyph));
-		let bitmaps = placements.into_iter().map(|placement| {
-			let bitmap = text.glyph_by_key(placement.key).unwrap();
-			[
-				placement.x - bitmap.xmin as f32,
-				placement.y + bitmap.height as f32 + bitmap.ymin as f32,
-			]
-		});
-		let bitmaps = bitmaps.collect::<Vec<_>>();
-		assert_eq!(outlines.len(), bitmaps.len());
-		for (outline, bitmap) in outlines.into_iter().zip(bitmaps) {
-			assert!((outline[0] - bitmap[0]).abs() < 0.0001);
-			assert!((outline[1] - bitmap[1]).abs() < 0.0001);
-		}
-	}
+	use super::TextSystem;
 
 	#[test]
 	fn text_measures_with_the_font_it_names_and_falls_back_to_the_first() {
@@ -1083,38 +893,6 @@ mod tests {
 		for ((text, size), expected) in labels.into_iter().zip(expected) {
 			assert_eq!(text_system.measure(text, None, size, None), expected);
 		}
-	}
-
-	#[test]
-	fn placement_advances_pen_and_wraps_lines_from_cached_metrics() {
-		let mut text_system = TextSystem::new();
-		if !text_system.has_font() {
-			return;
-		}
-
-		let mut placements = Vec::new();
-		let placed = text_system.place_glyphs("AB\nC", None, 20.0, None, (10, 5), |placement| placements.push(placement));
-		assert!(placed);
-		let placements = placements
-			.into_iter()
-			.map(|placement| {
-				let glyph = text_system.glyph_by_key(placement.key).unwrap();
-				(placement.x, placement.y, glyph.xmin, glyph.advance_width)
-			})
-			.collect::<Vec<_>>();
-		assert_eq!(placements.len(), 3);
-
-		let [a, b, c] = placements[..] else { unreachable!() };
-		assert_eq!(a.0, 10.0 + a.2 as f32);
-		assert_eq!(b.0, 10.0 + a.3 + b.2 as f32);
-		assert_eq!(c.0, 10.0 + c.2 as f32);
-		assert!(c.1 > a.1, "second line must sit below the first");
-		let line = text_system.line_metrics(0, 20.0).unwrap();
-		assert!((c.1 - a.1 - line.line_height).abs() <= 2.0);
-
-		// Measurement uses the same advances as placement.
-		let measured = text_system.measure("AB", None, 20.0, None);
-		assert!((measured.x() - (a.3 + b.3)).abs() < 0.001);
 	}
 
 	#[test]

@@ -19,7 +19,7 @@ use crate::ui::{
 ///
 /// It holds no engine state, only the identifiers that place its declarations. Every declaration, edit, and change is
 /// a future that completes on its first poll, writing straight into the engine the task is polled by; reads such as
-/// [`Context::geometry`] and [`Context::with`] complete the same way. Get one from [`Engine::mount`] or from an
+/// [`Self::geometry`] and [`Self::with`] complete the same way. Get one from [`Engine::mount`] or from an
 /// [`ElementSlot`] of another context.
 pub struct EvaluationContext<C = ()> {
 	/// The element this context edits, or for a component scope the element it was declared under.
@@ -93,31 +93,12 @@ impl<C: 'static> EvaluationContext<C> {
 		update::<C, Container>(self.id, setup)
 	}
 
-	/// Runs `animation` on this container: chain the callbacks that write its values, such as
-	/// [`Animate::on_every_frame`], then await the run. It resolves once the animation settles; drop it to interrupt
-	/// the run, and the animation keeps where it stands and how it moves for the next one.
-	///
-	/// Next, set where the animation is headed with [`Animation::set_target`] and run it again.
-	pub fn animate<'a, V: Animatable + 'static, M: Motion>(&self, animation: &'a mut Animation<V, M>) -> Animate<'a, C, V, M> {
-		Animate {
-			target: self.id,
-			animation,
-			start: None,
-			frame: None,
-			render: None,
-			started: false,
-			complete: false,
-			end: EndGuard::new(self.id, None),
-		}
-	}
-
 	/// Hands `animation` to the engine, which moves it on every frame until it settles and calls `frame` with each
 	/// frame's values, to edit the elements it drives through [`AnimationFrame::update_container`]. Await it for the
 	/// handle that heads it somewhere; dropping the handle stops it.
 	///
-	/// Prefer it over [`Self::animate`] for motion a loop retargets as things change, such as a drawer that follows
-	/// whether it's open: the handle needs no branch in the loop's `select!`. Next, call
-	/// [`AnimationHandle::set_target`], and await [`AnimationHandle::settled`] where what follows needs it at rest.
+	/// Next, call [`AnimationHandle::set_target`], and await [`AnimationHandle::settled`] where what follows needs it at
+	/// rest.
 	pub fn animation<V: Animatable + 'static, M: Motion + 'static>(
 		&self,
 		animation: Animation<V, M>,
@@ -209,14 +190,18 @@ impl<C: 'static> EvaluationContext<C> {
 			ctx: PhantomData,
 		}
 	}
-}
 
-impl<C: 'static> Context<C> for EvaluationContext<C> {
-	fn id(&self) -> Id {
+	pub fn id(&self) -> Id {
 		self.id
 	}
 
-	fn with<F, T>(&self, read: F) -> With<C, F>
+	/// Reads or changes the engine's application context, which the engine lends mutably while it polls this
+	/// component.
+	///
+	/// Await the result: `let value = ctx.with(|app: &mut App| app.value).await;`. The closure runs to completion
+	/// before the future resolves, so the borrow never spans an `.await`. The host reaches the same value
+	/// through [`crate::ui::Engine::ctx`] and [`crate::ui::Engine::ctx_mut`].
+	pub fn with<F, T>(&self, read: F) -> With<C, F>
 	where
 		F: FnOnce(&mut C) -> T,
 	{
@@ -226,14 +211,46 @@ impl<C: 'static> Context<C> for EvaluationContext<C> {
 		}
 	}
 
-	fn element<'a>(&'a mut self, key: impl Into<ElementKey>) -> ElementSlot<'a, C> {
+	/// Declares a keyed slot under this context for an element, component, or mount.
+	///
+	/// The slot's id is computed from this context's path and `key`, so declaring the same key in a later frame
+	/// finds the same element. See [`ElementKey`] for the keys you can pass and the rule for siblings.
+	pub fn element<'a>(&'a mut self, key: impl Into<ElementKey>) -> ElementSlot<'a, C> {
 		ElementSlot {
 			parent: self,
 			key: key.into(),
 		}
 	}
 
-	fn render(&mut self) -> RenderFuture<C> {
+	pub fn text(&mut self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
+		self.element("text").text(content, setup)
+	}
+
+	pub fn text_field(&mut self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
+		self.element("text_field").text_field(content, setup)
+	}
+
+	pub fn curve(&mut self, setup: impl Setup<Curve>) -> impl Future<Output = EvaluationContext<C>> {
+		self.element("curve").curve(setup)
+	}
+
+	pub fn image(
+		&mut self,
+		width: u32,
+		height: u32,
+		source: impl Into<ImageSource>,
+		setup: impl Setup<Image>,
+	) -> impl Future<Output = EvaluationContext<C>> {
+		self.element("image").image(width, height, source, setup)
+	}
+
+	pub fn path(&mut self, setup: impl Setup<Path>) -> impl Future<Output = EvaluationContext<C>> {
+		self.element("path").path(setup)
+	}
+
+	/// Waits for the next frame and resolves with its time, which a component steps its own animations by, such as
+	/// with [`Animation::step`](crate::ui::Animation::step).
+	pub fn render(&mut self) -> RenderFuture<C> {
 		RenderFuture {
 			wait: None,
 			complete: false,
@@ -241,67 +258,166 @@ impl<C: 'static> Context<C> for EvaluationContext<C> {
 		}
 	}
 
-	fn geometry(&self) -> Read<C, Option<ElementGeometry>> {
+	/// Reads this element's logical and display boxes from the last layout, or `None` before it was laid out.
+	///
+	/// Use [`ElementGeometry::logical`] for interaction and [`ElementGeometry::display`] to follow what is seen.
+	pub fn geometry(&self) -> Read<C, Option<ElementGeometry>> {
 		self.read(|runtime, id| runtime.geometry.get(&id).map(|published| published.geometry))
 	}
 
-	fn extent_change(&self, known: LayoutExtent) -> ExtentChangeFuture<C> {
+	/// Waits until this element's [`LayoutExtent`] differs from `known`, then resolves with the new one.
+	///
+	/// Use it to follow what the engine decides about a container's size:
+	/// - The size a [`Sizing::Fit`](crate::ui::Sizing::Fit) container takes, to animate its display size toward
+	///   [`LayoutExtent::size`] with an [`Animation`](crate::ui::Animation).
+	/// - How far its children overflow it, [`LayoutExtent::overflow`], to fade a list's edges, size a scrollbar, or clamp
+	///   how far the component scrolls its content.
+	///
+	/// Pass the extent you last acted on, so a change between two waits is never missed. The extent is the one layout
+	/// resolved, before visual transforms, so neither a transform, such as the one that scrolls the content, nor a
+	/// display size edit completes the wait.
+	///
+	/// Next, retarget the animation with [`AnimationHandle::set_target`], writing its current value to
+	/// [`crate::ui::Properties::display_width`]; or restyle the container's
+	/// [`EdgeFeather`](crate::ui::style::EdgeFeather) for the new overflow.
+	pub fn extent_change(&self, known: LayoutExtent) -> ExtentChangeFuture<C> {
 		ChangeFuture::new(self.id, known)
 	}
 
-	fn pointer(&self) -> Read<C, PointerState> {
+	/// Reads the pointer state the engine last synchronized.
+	pub fn pointer(&self) -> Read<C, PointerState> {
 		self.read(|runtime, _| runtime.pointer)
 	}
 
-	fn drag(&self) -> Read<C, Option<DragCapture>> {
+	/// Reads the engine's captured drag gesture, if a source is held.
+	pub fn drag(&self) -> Read<C, Option<DragCapture>> {
 		self.read(|runtime, _| runtime.drag.capture())
 	}
 
-	fn request_focus(&mut self) -> impl Future<Output = ()> {
+	/// Makes this element its layer's focused element, so key and text input reach it while no higher layer has one.
+	/// Await it. Each absolute-depth layer keeps its own focused element, so a modal that requests focus leaves the
+	/// screen under it focused as it was.
+	///
+	/// Next, await the element's [`Self::on_text_edit`] or [`Self::on_key`], beside [`Self::focus_change`] to learn
+	/// when a press elsewhere takes the focus away.
+	pub fn request_focus(&mut self) -> impl Future<Output = ()> {
 		Self::change(UiCommand::Focus {
 			target: self.id,
 			focused: true,
 		})
 	}
 
-	fn release_focus(&mut self) -> impl Future<Output = ()> {
+	/// Leaves this element's layer without a focused element, if this element was it. Await it.
+	pub fn release_focus(&mut self) -> impl Future<Output = ()> {
 		Self::change(UiCommand::Focus {
 			target: self.id,
 			focused: false,
 		})
 	}
 
-	fn focus_change(&self, known: bool) -> FocusChangeFuture<C> {
+	/// Resolves with whether this element is its layer's focused element, once that differs from `known`, what the
+	/// component last knew. A text field being typed into awaits `focus_change(true)` to end the typing when a press
+	/// elsewhere in its layer, a release, or its removal takes the focus away.
+	pub fn focus_change(&self, known: bool) -> FocusChangeFuture<C> {
 		ChangeFuture::new(self.id, known)
 	}
 
-	fn press_change(&self, known: bool) -> PressChangeFuture<C> {
+	/// Resolves with whether this element is pressed, once that differs from `known`, what the component last knew: a
+	/// release by the pointer or the Enter key would actuate it now. A button awaits it to sink on the press and rise
+	/// however the press ends, and awaits [`Events::Actuated`](crate::ui::Events::Actuated) for what the press does.
+	/// See [Pressed state](/docs/reference/gui/interaction#pressed-state).
+	pub fn press_change(&self, known: bool) -> PressChangeFuture<C> {
 		ChangeFuture::new(self.id, known)
 	}
 
-	fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C> {
+	/// Resolves with this container's scroll once it differs from `known`, what the component last knew: the position
+	/// as the target, which hits follow, and where the content is drawn as the current value. A container without a
+	/// scroll stands at 0. A scroll bar awaits it in a loop to follow its list. See
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
+	pub fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C> {
 		ChangeFuture::new(self.id, known)
 	}
 
-	fn focus_box_change(&self, known: Option<ElementGeometry>) -> FocusBoxChangeFuture<C> {
+	/// Resolves with the boxes of the element keys reach, as [`Self::geometry`] reports them, or `None` when no layer
+	/// has a placed focused element, once that differs from `known`, what the component last knew. A focus ring awaits
+	/// it in a loop and springs to the new box, whether focus moved or the focused element scrolled or glided. See
+	/// [Focus](/docs/reference/gui/focus).
+	pub fn focus_box_change(&self, known: Option<ElementGeometry>) -> FocusBoxChangeFuture<C> {
 		ChangeFuture::new(self.id, known)
 	}
 
-	fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()> {
+	/// Heads this container's scroll to `offset`, kept within its range, such as a "back to top" button. The content
+	/// springs there from where it's drawn, bending a fling in progress. Await it. See
+	/// [Scrolling](/docs/reference/gui/layout#scrolling).
+	pub fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()> {
 		Self::change(UiCommand::ScrollTo { target: self.id, offset })
 	}
 
-	fn remove(&mut self) -> impl Future<Output = ()> {
-		EvaluationContext::remove(self)
+	/// Follows a value that tells when it changes, such as a [`Watch`](crate::ui::Watch) subscriber.
+	///
+	/// Await [`Reactive::next`] in a loop or a `select!`: it resolves at once with the current value, then on each
+	/// change. For a value you read from the application context, use [`Self::proactive`].
+	pub fn reactive<S: Source<C>>(&self, source: S) -> Reactive<S, C> {
+		Reactive::new(source)
+	}
+
+	/// Follows a value read from the application context by `read`, such as whether an item is selected.
+	///
+	/// Await [`Reactive::next`] like a [`Self::reactive`] value. `read` runs in evaluations after the context was
+	/// written, and a read equal to the last one is not a change. It never asks for a frame, so a component that
+	/// waits only on these leaves the interface idle. Keep the value small; see [`Polled`].
+	pub fn proactive<T, F>(&self, read: F) -> Reactive<Polled<F>, C>
+	where
+		T: PartialEq + 'static,
+		F: FnMut(&C) -> T,
+	{
+		Reactive::new(Polled(read))
+	}
+
+	/// Returns a future that completes after `duration`. See [`WaitFuture`].
+	pub fn wait(&mut self, duration: Duration) -> WaitFuture<C> {
+		WaitFuture::new(duration)
+	}
+
+	pub fn seconds(&mut self, seconds: u64) -> WaitFuture<C> {
+		WaitFuture::new(Duration::from_secs(seconds))
+	}
+
+	pub fn on(&mut self, event: Events) -> EventFuture<C> {
+		InputFuture::new(self.id, event)
+	}
+
+	pub fn on_key(&mut self, key: Key) -> KeyFuture<C> {
+		InputFuture::new(self.id, key)
+	}
+
+	pub fn on_text_edit(&mut self) -> TextEditFuture<C> {
+		InputFuture::new(self.id, ())
 	}
 }
 
-impl<C: 'static> ElementContext<C> for ElementSlot<'_, C> {
-	fn container(self, setup: impl Setup<Container>) -> impl Future<Output = EvaluationContext<C>> {
+/// The `ElementSlot` struct declares what fills a keyed slot: an element, a component, or a mount.
+///
+/// Each element declaration takes a [`Setup`] function that sets the new element's properties through
+/// [`Properties`](crate::ui::layout::engine::Properties), such as `|frame| frame.width(240.into()).clip(false)`, and
+/// returns a future. Await it: the engine creates the element in its tree and runs setup on it in place. Setup runs
+/// only when the declaration creates the element; an element that already exists keeps its properties. The future
+/// resolves to the element's own context, where you declare children and edit the element with an `update_*` method
+/// such as [`EvaluationContext::update_container`].
+pub struct ElementSlot<'a, C: 'static = ()> {
+	pub(crate) parent: &'a mut EvaluationContext<C>,
+	pub(crate) key: ElementKey,
+}
+
+impl<C: 'static> ElementSlot<'_, C> {
+	pub fn container(self, setup: impl Setup<Container>) -> impl Future<Output = EvaluationContext<C>> {
 		declare(self, |_, _| Primitives::Container(Container::default()), setup)
 	}
 
-	fn text(self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
+	/// Declares a text element showing `content`, formatted straight into the new element's storage.
+	///
+	/// Pass a `&str`, a number, or `format_args!("{name} {score}")`: none of them allocates a string of its own.
+	pub fn text(self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
 		declare(
 			self,
 			move |_, spares| Primitives::Text(Text::new(spares.format(content), false)),
@@ -309,7 +425,11 @@ impl<C: 'static> ElementContext<C> for ElementSlot<'_, C> {
 		)
 	}
 
-	fn text_field(self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
+	/// Declares a text field showing `content`, the current value of an application-owned string.
+	///
+	/// It is a [`Text`] the pointer can hit and that receives backward deletes while focused. Edit it with
+	/// [`EvaluationContext::update_text`] once the application changed its string.
+	pub fn text_field(self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
 		declare(
 			self,
 			move |_, spares| Primitives::Text(Text::new(spares.format(content), true)),
@@ -317,7 +437,9 @@ impl<C: 'static> ElementContext<C> for ElementSlot<'_, C> {
 		)
 	}
 
-	fn curve(self, setup: impl Setup<Curve>) -> impl Future<Output = EvaluationContext<C>> {
+	/// Declares a stroked curve. It starts full size with no segments; add them with [`Properties::line`](crate::ui::layout::engine::Properties::line) and the
+	/// other segment setters.
+	pub fn curve(self, setup: impl Setup<Curve>) -> impl Future<Output = EvaluationContext<C>> {
 		let create = |_, spares: &mut Spares| {
 			let mut curve = Curve::new();
 			curve.path.segments = spares.segments();
@@ -326,7 +448,16 @@ impl<C: 'static> ElementContext<C> for ElementSlot<'_, C> {
 		declare(self, create, setup)
 	}
 
-	fn image(
+	/// Declares an image of `width` by `height` pixels, shown at its pixel size until setup sizes it.
+	///
+	/// `source` is RGBA pixels, which are copied into the engine's storage, or a GPU image, such as the one a
+	/// [`crate::rendering::RenderImageReady`] names. The UI samples a GPU image where it is, every frame it draws, so the
+	/// element follows what the GPU writes into it; the image needs the [`ghi::Uses::Image`] use.
+	///
+	/// # Panics
+	///
+	/// Awaiting it panics when pixels don't hold exactly `width * height * 4` bytes.
+	pub fn image(
 		self,
 		width: u32,
 		height: u32,
@@ -341,7 +472,9 @@ impl<C: 'static> ElementContext<C> for ElementSlot<'_, C> {
 		declare(self, create, setup)
 	}
 
-	fn path(self, setup: impl Setup<Path>) -> impl Future<Output = EvaluationContext<C>> {
+	/// Declares a filled path. It starts full size with no contours; give it one with [`Properties::outline`](crate::ui::layout::engine::Properties::outline) or the
+	/// segment setters.
+	pub fn path(self, setup: impl Setup<Path>) -> impl Future<Output = EvaluationContext<C>> {
 		let create = |content_id, spares: &mut Spares| {
 			let mut path = Path::new(content_id);
 			path.path.segments = spares.segments();
@@ -350,7 +483,11 @@ impl<C: 'static> ElementContext<C> for ElementSlot<'_, C> {
 		declare(self, create, setup)
 	}
 
-	fn component(self, component: impl AsyncFnOnce(&mut EvaluationContext<C>) + 'static) -> impl Future<Output = ()> {
+	/// Starts `component` as a task of its own, such as a widget that reacts to its own events. Await the start.
+	///
+	/// Pass an async function or closure, such as `async move |ctx| { ... }`. The component gets a context of its
+	/// own that declares under this slot, and it runs until its future ends or the enclosing scope is removed.
+	pub fn component(self, component: impl AsyncFnOnce(&mut EvaluationContext<C>) + 'static) -> impl Future<Output = ()> {
 		let EvaluationContext {
 			id,
 			parent,
@@ -370,7 +507,10 @@ impl<C: 'static> ElementContext<C> for ElementSlot<'_, C> {
 		})
 	}
 
-	fn mount<F, T>(self, component: F) -> MountedComponentFuture<F, T, C>
+	/// Runs `component` inside the awaiting task and returns its output, such as a dialog that resolves to the
+	/// button the player pressed. Its elements and tasks are removed when it returns or the future is dropped. See
+	/// [`MountedComponentFuture`].
+	pub fn mount<F, T>(self, component: F) -> MountedComponentFuture<F, T, C>
 	where
 		F: AsyncFnOnce(&mut EvaluationContext<C>) -> T + 'static,
 	{
@@ -385,20 +525,6 @@ impl<C: 'static> ElementContext<C> for ElementSlot<'_, C> {
 			complete: false,
 			output: PhantomData,
 		}
-	}
-}
-
-impl<C: 'static> ContainerContext<C> for EvaluationContext<C> {
-	fn on(&mut self, event: Events) -> EventFuture<C> {
-		InputFuture::new(self.id, event)
-	}
-
-	fn on_key(&mut self, key: Key) -> KeyFuture<C> {
-		InputFuture::new(self.id, key)
-	}
-
-	fn on_text_edit(&mut self) -> TextEditFuture<C> {
-		InputFuture::new(self.id, ())
 	}
 }
 
@@ -494,234 +620,6 @@ async fn follow_collection<C: 'static, T: Clone + 'static>(
 	}
 }
 
-/// Element-construction API available to async UI components.
-///
-/// Writes such as declaring elements, updates, and removals are futures: await them and they write straight into the
-/// engine on their first poll, in the order they were awaited. Reads such as [`Self::geometry`] and [`Self::with`]
-/// complete on their first poll the same way.
-pub trait Context<C: 'static = ()>: Sized {
-	fn id(&self) -> Id;
-
-	/// Reads or changes the engine's application context, which the engine lends mutably while it polls this
-	/// component.
-	///
-	/// Await the result: `let value = ctx.with(|app: &mut App| app.value).await;`. The closure runs to completion
-	/// before the future resolves, so the borrow never spans an `.await`. The host reaches the same value
-	/// through [`crate::ui::Engine::ctx`] and [`crate::ui::Engine::ctx_mut`].
-	fn with<F, T>(&self, read: F) -> With<C, F>
-	where
-		F: FnOnce(&mut C) -> T;
-
-	/// Declares a keyed slot under this context for an element, component, or mount.
-	///
-	/// The slot's id is computed from this context's path and `key`, so declaring the same key in a later frame
-	/// finds the same element. See [`ElementKey`] for the keys you can pass and the rule for siblings.
-	fn element<'a>(&'a mut self, key: impl Into<ElementKey>) -> ElementSlot<'a, C>;
-
-	fn text(&mut self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
-		self.element("text").text(content, setup)
-	}
-
-	fn text_field(&mut self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
-		self.element("text_field").text_field(content, setup)
-	}
-
-	fn curve(&mut self, setup: impl Setup<Curve>) -> impl Future<Output = EvaluationContext<C>> {
-		self.element("curve").curve(setup)
-	}
-
-	fn image(
-		&mut self,
-		width: u32,
-		height: u32,
-		source: impl Into<ImageSource>,
-		setup: impl Setup<Image>,
-	) -> impl Future<Output = EvaluationContext<C>> {
-		self.element("image").image(width, height, source, setup)
-	}
-
-	fn path(&mut self, setup: impl Setup<Path>) -> impl Future<Output = EvaluationContext<C>> {
-		self.element("path").path(setup)
-	}
-
-	/// Waits for the next frame and resolves with its time, which a component steps its own animations by, such as
-	/// with [`Animation::step`](crate::ui::Animation::step).
-	fn render(&mut self) -> RenderFuture<C>;
-
-	/// Reads this element's logical and display boxes from the last layout, or `None` before it was laid out.
-	///
-	/// Use [`ElementGeometry::logical`] for interaction and [`ElementGeometry::display`] to follow what is seen.
-	fn geometry(&self) -> Read<C, Option<ElementGeometry>>;
-
-	/// Waits until this element's [`LayoutExtent`] differs from `known`, then resolves with the new one.
-	///
-	/// Use it to follow what the engine decides about a container's size:
-	/// - The size a [`Sizing::Fit`](crate::ui::Sizing::Fit) container takes, to animate its display size toward
-	///   [`LayoutExtent::size`] with an [`Animation`](crate::ui::Animation).
-	/// - How far its children overflow it, [`LayoutExtent::overflow`], to fade a list's edges, size a scrollbar, or clamp
-	///   how far the component scrolls its content.
-	///
-	/// Pass the extent you last acted on, so a change between two waits is never missed. The extent is the one layout
-	/// resolved, before visual transforms, so neither a transform, such as the one that scrolls the content, nor a
-	/// display size edit completes the wait.
-	///
-	/// Next, retarget the animation with [`Animation::set_target`](crate::ui::Animation::set_target) and run it with
-	/// [`EvaluationContext::animate`](crate::ui::EvaluationContext::animate), writing its current value to
-	/// [`crate::ui::Properties::display_width`]; or restyle the container's
-	/// [`EdgeFeather`](crate::ui::style::EdgeFeather) for the new overflow.
-	fn extent_change(&self, known: LayoutExtent) -> ExtentChangeFuture<C>;
-
-	/// Reads the pointer state the engine last synchronized.
-	fn pointer(&self) -> Read<C, PointerState>;
-
-	/// Reads the engine's captured drag gesture, if a source is held.
-	fn drag(&self) -> Read<C, Option<DragCapture>>;
-
-	/// Makes this element its layer's focused element, so key and text input reach it while no higher layer has one.
-	/// Await it. Each absolute-depth layer keeps its own focused element, so a modal that requests focus leaves the
-	/// screen under it focused as it was.
-	///
-	/// Next, await the element's [`ContainerContext::on_text_edit`] or [`ContainerContext::on_key`], beside
-	/// [`Context::focus_change`] to learn when a press elsewhere takes the focus away.
-	fn request_focus(&mut self) -> impl Future<Output = ()>;
-
-	/// Leaves this element's layer without a focused element, if this element was it. Await it.
-	fn release_focus(&mut self) -> impl Future<Output = ()>;
-
-	/// Resolves with whether this element is its layer's focused element, once that differs from `known`, what the
-	/// component last knew. A text field being typed into awaits `focus_change(true)` to end the typing when a press
-	/// elsewhere in its layer, a release, or its removal takes the focus away.
-	fn focus_change(&self, known: bool) -> FocusChangeFuture<C>;
-
-	/// Resolves with whether this element is pressed, once that differs from `known`, what the component last knew: a
-	/// release by the pointer or the Enter key would actuate it now. A button awaits it to sink on the press and rise
-	/// however the press ends, and awaits [`Events::Actuated`](crate::ui::Events::Actuated) for what the press does.
-	/// See [Pressed state](/docs/reference/gui/interaction#pressed-state).
-	fn press_change(&self, known: bool) -> PressChangeFuture<C>;
-
-	/// Resolves with this container's scroll once it differs from `known`, what the component last knew: the position
-	/// as the target, which hits follow, and where the content is drawn as the current value. A container without a
-	/// scroll stands at 0. A scroll bar awaits it in a loop to follow its list. See
-	/// [Scrolling](/docs/reference/gui/layout#scrolling).
-	fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C>;
-
-	/// Resolves with the boxes of the element keys reach, as [`Self::geometry`] reports them, or `None` when no layer
-	/// has a placed focused element, once that differs from `known`, what the component last knew. A focus ring awaits
-	/// it in a loop and springs to the new box, whether focus moved or the focused element scrolled or glided. See
-	/// [Focus](/docs/reference/gui/focus).
-	fn focus_box_change(&self, known: Option<ElementGeometry>) -> FocusBoxChangeFuture<C>;
-
-	/// Heads this container's scroll to `offset`, kept within its range, such as a "back to top" button. The content
-	/// springs there from where it's drawn, bending a fling in progress. Await it. See
-	/// [Scrolling](/docs/reference/gui/layout#scrolling).
-	fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()>;
-
-	/// Removes everything declared under this context, including the component
-	/// itself when awaited from one. See [`EvaluationContext::remove`].
-	fn remove(&mut self) -> impl Future<Output = ()>;
-
-	/// Follows a value that tells when it changes, such as a [`Watch`](crate::ui::Watch) subscriber.
-	///
-	/// Await [`Reactive::next`] in a loop or a `select!`: it resolves at once with the current value, then on each
-	/// change. For a value you read from the application context, use [`Self::proactive`].
-	fn reactive<S: Source<C>>(&self, source: S) -> Reactive<S, C> {
-		Reactive::new(source)
-	}
-
-	/// Follows a value read from the application context by `read`, such as whether an item is selected.
-	///
-	/// Await [`Reactive::next`] like a [`Self::reactive`] value. `read` runs in evaluations after the context was
-	/// written, and a read equal to the last one is not a change. It never asks for a frame, so a component that
-	/// waits only on these leaves the interface idle. Keep the value small; see [`Polled`].
-	fn proactive<T, F>(&self, read: F) -> Reactive<Polled<F>, C>
-	where
-		T: PartialEq + 'static,
-		F: FnMut(&C) -> T,
-	{
-		Reactive::new(Polled(read))
-	}
-
-	/// Returns a future that completes after `duration`. See [`WaitFuture`].
-	fn wait(&mut self, duration: Duration) -> WaitFuture<C> {
-		WaitFuture::new(duration)
-	}
-
-	fn seconds(&mut self, seconds: u64) -> WaitFuture<C> {
-		WaitFuture::new(Duration::from_secs(seconds))
-	}
-}
-
-pub struct ElementSlot<'a, C: 'static = ()> {
-	pub(crate) parent: &'a mut EvaluationContext<C>,
-	pub(crate) key: ElementKey,
-}
-
-/// The `ElementContext` trait declares what fills an [`ElementSlot`]: an element, a component, or a mount.
-///
-/// Each element declaration takes a [`Setup`] function that sets the new element's properties through [`Properties`](crate::ui::layout::engine::Properties),
-/// such as `|frame| frame.width(240.into()).clip(false)`, and returns a future. Await it: the engine creates the
-/// element in its tree and runs setup on it in place. Setup runs only when the declaration creates the element; an
-/// element that already exists keeps its properties. The future resolves to the element's own context, where you
-/// declare children and edit the element with an `update_*` method such as [`EvaluationContext::update_container`].
-pub trait ElementContext<C: 'static = ()> {
-	fn container(self, setup: impl Setup<Container>) -> impl Future<Output = EvaluationContext<C>>;
-
-	/// Declares a text element showing `content`, formatted straight into the new element's storage.
-	///
-	/// Pass a `&str`, a number, or `format_args!("{name} {score}")`: none of them allocates a string of its own.
-	fn text(self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>>;
-
-	/// Declares a text field showing `content`, the current value of an application-owned string.
-	///
-	/// It is a [`Text`] the pointer can hit and that receives backward deletes while focused. Edit it with
-	/// [`EvaluationContext::update_text`] once the application changed its string.
-	fn text_field(self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>>;
-
-	/// Declares a stroked curve. It starts full size with no segments; add them with [`Properties::line`](crate::ui::layout::engine::Properties::line) and the
-	/// other segment setters.
-	fn curve(self, setup: impl Setup<Curve>) -> impl Future<Output = EvaluationContext<C>>;
-
-	/// Declares an image of `width` by `height` pixels, shown at its pixel size until setup sizes it.
-	///
-	/// `source` is RGBA pixels, which are copied into the engine's storage, or a GPU image, such as the one a
-	/// [`crate::rendering::RenderImageReady`] names. The UI samples a GPU image where it is, every frame it draws, so the
-	/// element follows what the GPU writes into it; the image needs the [`ghi::Uses::Image`] use.
-	///
-	/// # Panics
-	///
-	/// Awaiting it panics when pixels don't hold exactly `width * height * 4` bytes.
-	fn image(
-		self,
-		width: u32,
-		height: u32,
-		source: impl Into<ImageSource>,
-		setup: impl Setup<Image>,
-	) -> impl Future<Output = EvaluationContext<C>>;
-
-	/// Declares a filled path. It starts full size with no contours; give it one with [`Properties::outline`](crate::ui::layout::engine::Properties::outline) or the
-	/// segment setters.
-	fn path(self, setup: impl Setup<Path>) -> impl Future<Output = EvaluationContext<C>>;
-
-	/// Starts `component` as a task of its own, such as a widget that reacts to its own events. Await the start.
-	///
-	/// Pass an async function or closure, such as `async move |ctx| { ... }`. The component gets a context of its
-	/// own that declares under this slot, and it runs until its future ends or the enclosing scope is removed.
-	fn component(self, component: impl AsyncFnOnce(&mut EvaluationContext<C>) + 'static) -> impl Future<Output = ()>;
-
-	/// Runs `component` inside the awaiting task and returns its output, such as a dialog that resolves to the
-	/// button the player pressed. Its elements and tasks are removed when it returns or the future is dropped. See
-	/// [`MountedComponentFuture`].
-	fn mount<F, T>(self, component: F) -> MountedComponentFuture<F, T, C>
-	where
-		F: AsyncFnOnce(&mut EvaluationContext<C>) -> T + 'static;
-}
-
-pub trait ContainerContext<C: 'static = ()>: Context<C> {
-	fn on(&mut self, event: Events) -> EventFuture<C>;
-	fn on_key(&mut self, key: Key) -> KeyFuture<C>;
-	fn on_text_edit(&mut self) -> TextEditFuture<C>;
-}
-
 /// Returns a future that declares the element `slot` names. Its first poll creates the element with `create` when the
 /// tree does not hold it yet, then runs `setup` on it in place, and resolves to the element's context.
 pub(super) fn declare<C: 'static, K: ElementKind>(
@@ -761,7 +659,7 @@ type BoxedMountedUiFuture<T> = Pin<Box<dyn Future<Output = T> + 'static>>;
 
 /// The `MountedComponentFuture` struct runs a component inside the awaiting task and removes its scope when it ends.
 ///
-/// Get one from [`ElementContext::mount`] and await it. The scope starts on the first poll, and its elements and the
+/// Get one from [`ElementSlot::mount`] and await it. The scope starts on the first poll, and its elements and the
 /// components spawned inside it are removed when the component returns or this future is dropped.
 pub struct MountedComponentFuture<F, T, C = ()> {
 	pub(super) component: Option<F>,

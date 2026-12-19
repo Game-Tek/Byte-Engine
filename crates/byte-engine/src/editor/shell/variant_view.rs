@@ -12,7 +12,6 @@ use crate::editor::kit::theme::{MUTED, solid};
 use crate::editor::views::variant::{self, Kind};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// How much of a parameter's row its field takes; the name takes the rest.

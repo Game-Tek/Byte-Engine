@@ -4,7 +4,6 @@ use std::{
 	fmt,
 	ptr::NonNull,
 	sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
-	thread::JoinHandle,
 	time::Duration,
 };
 
@@ -20,7 +19,7 @@ use ghi::{
 		queue::{FrameRequest, Queue as _, QueueExecution as _},
 	},
 };
-use utils::{Extent, r#async::oneshot, sync::Mutex};
+use utils::{Extent, r#async::oneshot};
 
 use super::{
 	Coverage,
@@ -33,8 +32,8 @@ use super::{
 };
 use crate::{
 	processing::gpu_worker::{
-		ComputeKernel, GpuWorkerError, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT, create_besl_compute_kernel,
-		create_context, create_compute_kernel,
+		ComputeKernel, GpuWorkerError, LazyWorker, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT, WorkerThread,
+		create_besl_compute_kernel, create_compute_kernel, create_context,
 	},
 	types::{Formats, Gamma},
 };
@@ -95,31 +94,14 @@ impl From<GpuWorkerError> for GPUMipError {
 /// upload memory, then submit the lease without extra copies. GPU slots are released as soon as readback completes,
 /// never held across disk I/O or LZ4 compression.
 pub struct MaterialMipGenerator {
-	state: Mutex<WorkerState>,
-}
-
-/// The `WorkerState` enum lets [`MaterialMipGenerator`] initialize its GPU device lazily on first request or eagerly.
-enum WorkerState {
-	Uninitialized,
-	Ready(ActiveWorker),
-	Unavailable,
+	worker: LazyWorker<ActiveWorker>,
 }
 
 /// The `ActiveWorker` struct holds the running GPU worker thread, its command channel, and its lock-free upload pool.
 struct ActiveWorker {
-	sender: Option<Sender<Command>>,
-	worker: Option<JoinHandle<()>>,
+	thread: WorkerThread<Sender<Command>>,
 	upload_take: flume::Receiver<UploadSlotMeta>,
 	upload_return: flume::Sender<UploadSlotMeta>,
-}
-
-impl Drop for ActiveWorker {
-	fn drop(&mut self) {
-		drop(self.sender.take());
-		if let Some(worker) = self.worker.take() {
-			let _ = worker.join();
-		}
-	}
 }
 
 /// The `UploadSlotMeta` struct tracks one reusable host-writable upload buffer in the staging pool.
@@ -227,41 +209,37 @@ fn upload_slot_count() -> usize {
 impl MaterialMipGenerator {
 	/// Creates a GPU mip generator that initializes its offline GPU device and worker thread eagerly.
 	pub fn try_with_default_gpu() -> Result<Self, GPUMipError> {
-		let worker = spawn_worker()?;
 		Ok(Self {
-			state: Mutex::new(WorkerState::Ready(worker)),
+			worker: LazyWorker::ready(spawn_worker()?),
 		})
 	}
 
 	/// Creates a GPU mip generator that defers creating its GPU device and worker thread until the first mip request.
 	pub fn lazy_default_gpu() -> Self {
 		Self {
-			state: Mutex::new(WorkerState::Uninitialized),
+			worker: LazyWorker::lazy(),
 		}
 	}
 
 	/// Returns the active command sender and lock-free upload channels, lazily starting the worker when needed.
 	fn active(&self) -> Result<(Sender<Command>, flume::Receiver<UploadSlotMeta>, flume::Sender<UploadSlotMeta>), GPUMipError> {
-		let mut state = self.state.lock();
-		if matches!(*state, WorkerState::Uninitialized) {
-			match spawn_worker() {
-				Ok(worker) => *state = WorkerState::Ready(worker),
-				Err(error) => {
-					log::warn!(
-						"GPU texture mip setup failed; using CPU generation. The most likely cause is that no compatible compute device is available. Error: {error}"
-					);
-					*state = WorkerState::Unavailable;
-					return Err(error);
-				}
-			}
-		}
-		match &*state {
-			WorkerState::Ready(worker) => {
-				let sender = worker.sender.clone().ok_or(GpuWorkerError::Unavailable)?;
-				Ok((sender, worker.upload_take.clone(), worker.upload_return.clone()))
-			}
-			WorkerState::Unavailable | WorkerState::Uninitialized => Err(GpuWorkerError::Unavailable.into()),
-		}
+		self.worker.with_or_init(
+			spawn_worker,
+			|error| {
+				log::warn!(
+					"GPU texture mip setup failed; using CPU generation. The most likely cause is that no compatible compute device is available. Error: {error}"
+				);
+				((), error)
+			},
+			|()| GpuWorkerError::Unavailable.into(),
+			|worker| {
+				(
+					worker.thread.sender().clone(),
+					worker.upload_take.clone(),
+					worker.upload_return.clone(),
+				)
+			},
+		)
 	}
 
 	/// Returns whether `output_format` is block-compressed directly on the GPU (BC5 or BC7).
@@ -423,35 +401,17 @@ fn spawn_worker() -> Result<ActiveWorker, GPUMipError> {
 		});
 	}
 	let (sender, receiver) = mpsc::channel();
-	let (startup, startup_receiver) = mpsc::sync_channel(1);
-	let worker = std::thread::Builder::new()
-		.name("GPU Material Mip Worker".to_string())
-		.spawn(move || match GPUMipProcessor::try_new(slot_count) {
-			Ok(processor) => {
-				let _ = startup.send(Ok(()));
-				serve_mips(processor, receiver);
-			}
-			Err(error) => {
-				let _ = startup.send(Err(error));
-			}
-		})
-		.map_err(|error| GpuWorkerError::ThreadCreation(error.to_string()))?;
-
-	match startup_receiver
-		.recv()
-		.unwrap_or_else(|_| Err(GpuWorkerError::Unavailable.into()))
-	{
-		Ok(()) => Ok(ActiveWorker {
-			sender: Some(sender),
-			worker: Some(worker),
-			upload_take,
-			upload_return,
-		}),
-		Err(error) => {
-			let _ = worker.join();
-			Err(error)
-		}
-	}
+	let thread = WorkerThread::spawn(
+		"GPU Material Mip Worker",
+		sender,
+		move || GPUMipProcessor::try_new(slot_count),
+		move |processor| serve_mips(processor, receiver),
+	)?;
+	Ok(ActiveWorker {
+		thread,
+		upload_take,
+		upload_return,
+	})
 }
 
 /// How long the GPU thread waits for another request to arrive before draining partially-filled in-flight slots,

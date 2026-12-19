@@ -1,9 +1,4 @@
-//! Contact response for Dynabit: which contacts can be solved together, and the velocity changes that solve them.
-//!
-//! [`ContactSolver`] takes a step's contacts through it. The alley's [`PairBatches`] sort simultaneous contacts into
-//! batches that touch every movable body at most once. The contacts of one batch do not depend on each other, so
-//! they are solved several at a time and lanes can share a batch. [`prepare`] works out what each group of contacts
-//! needs, and [`solve`] passes over a group, changing the [`BodyMotion`] of its bodies.
+//! SIMD contact solver for Dynabit using [`PairBatches`] graph coloring so disjoint contacts solve in parallel across lanes.
 
 use std::{
 	ops::{Add, Mul, Sub},
@@ -113,12 +108,7 @@ fn transform(rows: &[WideVector; 3], vector: WideVector) -> WideVector {
 	}
 }
 
-/// The `BodyState` struct holds what a step's contacts need to know about one body, so that they read it from one
-/// cache line and work none of it out again. A body in a pile is in four or five contacts, and each reads it.
-///
-/// The first three lanes of each vector are a vector's coordinates. [`ContactSolver`] keeps one for every body, by
-/// body slot. The body's angular velocity before contacts change it would make this longer than a cache line, so it is kept in the
-/// body's [`BodyMotion`], which has room for it.
+/// Cache-line-packed immutable body properties read by contacts (initial angular velocity lives in [`BodyMotion`] to fit 64 bytes).
 #[derive(Clone, Copy, Default)]
 #[repr(align(64))]
 pub(super) struct BodyState {
@@ -126,24 +116,19 @@ pub(super) struct BodyState {
 	center: f32x4,
 	/// The diagonal of the inverse inertia tensor in world space, followed by the body's elasticity.
 	moments: f32x4,
-	/// The entries of that tensor off its diagonal, which is symmetric: the one for x and y, for x and z, and for y
-	/// and z. They are followed by the body's friction.
+	/// Off-diagonal symmetric world inverse inertia `(xy, xz, yz)`, followed by friction.
 	products: f32x4,
 	/// The linear velocity the body has before any contact changes it.
 	linear_velocity: f32x4,
 }
 
 impl BodyState {
-	/// Works out the state of `body` where it is now.
-	// Every lane works this out for each of its bodies in every step. Since a body that wakes during a step is taken
-	// again, the compiler leaves it out of line unless told, which made steps of a small pile slower.
+	/// Computes world-space `BodyState`; forced inline so per-body setup loops stay fast.
 	#[inline(always)]
 	fn of(body: &PhysicsBody) -> Self {
 		let inverse_moments = body.inverse_moments();
 		let offset = body.center_of_mass.to_array();
-		// A body that turns as easily about every axis, or not at all, does so however it is turned, and a center of
-		// mass at the body's own position stays there. That is every ball, and every body that does not rotate, so
-		// most bodies of most scenes need none of the work below.
+		// Fast path for isotropic inertia (spheres, non-rotating bodies) with zero CoM offset.
 		let even = inverse_moments[0] == inverse_moments[1] && inverse_moments[1] == inverse_moments[2];
 		let (offset, moments, products) = if even && offset == [0.0; 3] {
 			(offset, inverse_moments, [0.0; 3])
@@ -167,9 +152,7 @@ impl BodyState {
 					1.0 - 2.0 * x * x - 2.0 * y * y,
 				],
 			];
-			// Every supported shape has a diagonal local inertia tensor, so its inverse is the reciprocal of each
-			// moment. Rotating that diagonal into world space is `rotation * diagonal * transpose(rotation)`, of
-			// which this is one entry.
+			// Rotate diagonal local inverse inertia into world space: `R * diag(inv_I) * R^T`.
 			let entry = |row: usize, column: usize| {
 				(0..3)
 					.map(|axis| rotation[row][axis] * inverse_moments[axis] * rotation[column][axis])
@@ -206,8 +189,7 @@ impl BodyState {
 		self.center[3]
 	}
 
-	/// Returns how an impulse changes the body's spin. `moment` is the impulse's moment about the center of mass:
-	/// the cross product of where it acts, from that center, with the impulse.
+	/// Angular velocity delta from an impulse `moment` (`r x J`) about the center of mass.
 	pub(super) fn turn(&self, moment: Vector) -> Vector {
 		let [xx, yy, zz, _] = self.moments.to_array();
 		let [xy, xz, yz, _] = self.products.to_array();
@@ -232,8 +214,7 @@ struct WideSide {
 }
 
 impl WideSide {
-	/// Reads the states of the bodies `sides` name. `motions` are the motions of those bodies, which tell how they
-	/// spin before contacts change it.
+	/// Gathers [`BodyState`] and initial angular velocity from `motions` for [`WIDTH`] contact sides.
 	#[inline]
 	fn gather(states: &[BodyState], motions: [&BodyMotion; WIDTH], sides: [&Side; WIDTH]) -> Self {
 		let bodies = sides.map(|side| states[side.object]);
@@ -257,19 +238,8 @@ impl WideSide {
 	}
 }
 
-/// The `BodyMotion` struct holds one body's linear velocity, angular velocity, and shift while a step's contacts are
-/// solved, in that order, each in the first three lanes of a vector. The shift is how far contacts move the body out
-/// of overlap. They are followed by the angular velocity the body had before the step's contacts changed it, which
-/// [`prepare`] reads with the rest and nothing changes. It fills one cache line, so reading a body never waits for
-/// two.
-///
-/// Solving passes over the contacts several times, and every pass reads and changes the motions of the bodies in
-/// contact. Keeping them apart from the bodies lets lanes solve different contacts of a batch at the same time: a
-/// batch never has two contacts that change the same body, and each group of contacts reaches the motions of its
-/// bodies through its [`Claim`].
-///
-/// Each body's values are three whole vectors, which a group of contacts loads and stores as such. Reading them one
-/// number at a time took a quarter of a step of a large pile.
+/// Cache-line-packed solver motion `[linear, angular, overlap_shift, initial_angular]` accessed disjointly per batch via [`Claim`].
+/// Stored as 4 SIMD vectors so gather/scatter uses whole-vector loads instead of scalar reads.
 #[derive(Clone, Copy, Default)]
 #[repr(align(64))]
 pub(super) struct BodyMotion([f32x4; 4]);
@@ -306,8 +276,7 @@ impl BodyMotion {
 		let [linear, angular, shift] = self.parts();
 		body.position += shift;
 		body.linear_velocity = linear;
-		// A contact far from the center of mass can spin a body faster than the simulation can follow, so the spin
-		// is capped.
+		// Clamp angular speed to prevent lever-arm contacts from destabilizing integration.
 		let speed_squared = angular.length_squared();
 		body.angular_velocity = if speed_squared > MAX_ANGULAR_SPEED * MAX_ANGULAR_SPEED {
 			angular * (MAX_ANGULAR_SPEED / speed_squared.sqrt())
@@ -329,8 +298,7 @@ struct WideMotion {
 /// Returns four bodies' vectors as one vector for each of their four lanes, with a lane for each body.
 #[inline]
 fn columns(bodies: [f32x4; WIDTH]) -> [f32x4; 4] {
-	// The first of each pair holds the first lane of two bodies and then their second, and the other one their
-	// third and then their fourth.
+	// 4x4 SIMD transpose via two interleave stages.
 	let (low_first, low_second) = bodies[0].interleave(bodies[1]);
 	let (high_first, high_second) = bodies[2].interleave(bodies[3]);
 	[
@@ -341,16 +309,14 @@ fn columns(bodies: [f32x4; WIDTH]) -> [f32x4; 4] {
 	]
 }
 
-/// Returns the first three lanes of four bodies' vectors as one vector for each coordinate, with a lane for each
-/// body.
+/// Transposes first 3 lanes of 4 body vectors into SoA `WideVector`.
 #[inline]
 fn coordinates(bodies: [f32x4; WIDTH]) -> WideVector {
 	let [x, y, z, _] = columns(bodies);
 	WideVector { x, y, z }
 }
 
-/// Returns one vector for each body from one vector for each coordinate, the reverse of [`coordinates`]. The fourth
-/// lane of each is zero.
+/// Transposes SoA `WideVector` back to 4 per-body `f32x4` vectors (lane 3 = 0).
 #[inline]
 fn per_body(coordinates: WideVector) -> [f32x4; WIDTH] {
 	// `xz` holds the x and z of one body and then of the next, and `y` their y, each followed by zero.
@@ -371,9 +337,7 @@ fn gather(motions: [[&BodyMotion; WIDTH]; 2]) -> [WideMotion; 2] {
 	})
 }
 
-/// Writes `motions` to the bodies of the group of `claim` that contacts can move.
-// Every pass over a group of contacts ends with this, and as a call it made steps of a small pile slower. The
-// compiler does not always make it part of the passes by itself.
+/// Writes solved `motions` back to movable bodies in `claim`; forced inline for solver pass hot loops.
 #[inline(always)]
 fn scatter(bodies: &mut BatchOwned<'_, BodyMotion, WIDTH>, claim: &Claim<WIDTH>, motions: [WideMotion; 2]) {
 	let motions = motions.map(|motion| [per_body(motion.linear), per_body(motion.angular), per_body(motion.shift)]);
@@ -387,38 +351,24 @@ fn scatter(bodies: &mut BatchOwned<'_, BodyMotion, WIDTH>, claim: &Claim<WIDTH>,
 /// The fastest a contact may leave a body spinning, in radians per second.
 const MAX_ANGULAR_SPEED: f32 = 30.0;
 
-/// The number of times [`solve`] passes over a step's contacts.
-///
-/// One pass lets each contact react to its own bodies. A body in several contacts, such as one under a stack, only
-/// carries its load once the contacts have reacted to each other, which takes more passes the taller the stack.
+/// Solver passes per step so multi-contact loads propagate through stacks.
 pub(crate) const ITERATIONS: usize = 4;
 
-/// The speed, in meters per second, bodies must close at before they bounce.
-///
-/// Slower contacts are bodies that rest on each other, which would jitter if gravity's pull bounced every step.
+/// Minimum closing speed (m/s) for restitution; prevents resting contacts from jittering under gravity.
 const BOUNCE_SPEED: f32 = 1.0;
 
-/// The share of an overlap that contacts close in one step.
-///
-/// Closing all of it at once makes stacked bodies jitter, because each contact undoes part of its neighbor's shift.
+/// Fraction of overlap resolved per step; full resolution causes stacked bodies to jitter.
 const OVERLAP_SHARE: f32 = 0.2;
 
 /// The overlap, in meters, that contacts leave alone, so that resting bodies stay in contact from step to step.
 const OVERLAP_SLACK: f32 = 0.005;
 
-/// The farthest, in meters, that one contact shifts its bodies apart in one step.
-///
-/// Bodies that start deep inside each other then drift apart instead of jumping.
+/// Max positional shift (meters) per contact per step so deep overlaps separate smoothly.
 const MAX_SHIFT: f32 = 0.05;
 
-/// The `WideContact` struct holds what [`solve`] needs to know about up to [`WIDTH`] contacts, worked out once so
-/// that every pass only reads and writes velocities.
-///
-/// [`prepare`] builds it. Each contact acts along three directions: its normal, where the bodies can only push
-/// each other apart, and two directions across it, where friction holds them.
+/// Precomputed SIMD constraint data for up to [`WIDTH`] contacts (1 normal + 2 friction axes) built by [`prepare`].
 pub(crate) struct WideContact {
-	/// The slots of the two bodies of each contact, and the right to change the motion of the movable ones while
-	/// the contacts' batch is solved.
+	/// Body slot pairs and exclusive batch-write claim for movable bodies.
 	bodies: Claim<WIDTH>,
 	/// Which of the contacts between its two bodies each contact is.
 	corners: [u8; WIDTH],
@@ -431,26 +381,21 @@ pub(crate) struct WideContact {
 	/// For each body and direction, how a unit impulse along the direction changes the body's spin.
 	turns: [[WideVector; 3]; 2],
 	inverse_mass: [f32x4; 2],
-	/// For each direction, the impulse that changes the bodies' closing speed along it by one. Zero for a contact
-	/// that cannot be solved, which leaves its bodies alone.
+	/// Effective mass per direction (0 if unsolvable, making the contact a no-op).
 	masses: [f32x4; 3],
 	friction: f32x4,
-	/// The speed the bodies should part at: their bounce when they touch, and for bodies that only meet later in the
-	/// step, the negative of the speed they may still close at.
+	/// Target parting speed: bounce when touching, or negative allowed closing speed for future TOI contacts.
 	parting: f32x4,
 	/// How far the bodies should be shifted apart this step, in meters.
 	overlap: f32x4,
 	/// The share of a shift each body takes, by how easily it moves. Zero for a contact that cannot be solved.
 	shares: [f32x4; 2],
-	/// The impulse applied so far along each direction, and then the shift applied so far, kept so that a later
-	/// pass can take some back.
+	/// Accumulated `[normal, tangent0, tangent1, shift]` impulses so later passes can clamp/undo excess.
 	applied: [[AtomicU32; WIDTH]; 4],
 }
 
 impl WideContact {
-	/// Returns the two bodies of each contact, and which of their contacts it is, with the impulses that hold them:
-	/// the one that holds them apart and then the two of friction, for [`prepare`] to start from in the next step.
-	/// `batches` are the ones the contact's claim was taken of.
+	/// Yields `(body_slots, corner, [normal, t0, t1])` impulses for next-step warm starting.
 	fn pushes<'a>(&'a self, batches: &'a PairBatches) -> impl Iterator<Item = ([usize; 2], u8, [f32; 3])> + 'a {
 		(0..WIDTH).filter(|lane| (self.in_use >> lane) & 1 == 1).map(|lane| {
 			let push = [0, 1, 2].map(|direction| f32::from_bits(self.applied[direction][lane].load(Ordering::Relaxed)));
@@ -463,18 +408,8 @@ impl WideContact {
 	}
 }
 
-/// Works out what [`solve`] needs for the contacts `group` names in `contacts`, from the `states` of their bodies.
-///
-/// `group` holds at most [`WIDTH`] contacts, and `bodies` is the batches' claim on the motions of their bodies, in
-/// `motions`. `dt` is the length of the step in seconds. `last_push` returns the impulses that held two bodies in
-/// the last step, or zeros: the one that held them apart, and the two of friction. Resting bodies need about the
-/// same again, so they are applied to `motions` right away and [`solve`] only has to adjust them. Pass the result
-/// to [`solve`] once per pass.
-///
-/// Friction starts from the last step as the push does because a pile leans on it: a body that lies on a slope
-/// of other bodies is only held by friction. Started from nothing, the passes of one step do not work friction
-/// out through a deep pile, and a thousand boxes that had been dropped ten layers deep kept creeping by
-/// centimeters a second for more than half a minute.
+/// Precomputes effective masses/targets for up to [`WIDTH`] contacts and applies warm-start normal + friction impulses.
+/// Warm-starting friction prevents deep piles from creeping when few solver iterations run.
 fn prepare(
 	states: &[BodyState],
 	motions: &mut BatchOwned<'_, BodyMotion, WIDTH>,
@@ -505,8 +440,7 @@ fn prepare(
 	let normal = WideVector::from_lanes(contacts.map(|contact| contact.normal.into_vector().to_array()));
 	let flipped = (b.center - a.center).dot(normal).simd_lt(zero);
 	let normal = normal * flipped.select(f32x4::splat(-1.0), one);
-	// Any two directions across the normal serve for friction. Crossing the normal with the axis it leans on least
-	// gives one that is never close to zero length.
+	// Build an orthonormal tangent basis by crossing normal with the axis it is least aligned with.
 	let leans_on_x = normal.x.abs().simd_gt(f32x4::splat(0.57));
 	let axis = WideVector {
 		x: leans_on_x.select(zero, one),
@@ -515,8 +449,7 @@ fn prepare(
 	};
 	let across = normal.cross(axis);
 	let across = across * (one / across.dot(across).sqrt());
-	// Every contact names the body in the lower slot first, so a pair's directions point the same way from step to
-	// step, and so do the impulses along them that the next step starts from.
+	// Canonical body-slot order keeps tangent directions consistent across steps for friction warm-starting.
 	let directions = [normal, across, normal.cross(across)];
 
 	let inverse_mass_sum = a.inverse_mass + b.inverse_mass;
@@ -541,16 +474,12 @@ fn prepare(
 
 	let closing_speed = (a.linear_velocity - b.linear_velocity).dot(normal) + a.angular_velocity.dot(arms[0][0])
 		- b.angular_velocity.dot(arms[1][0]);
-	// Bodies that touch where they are bounce, and are shifted apart if they overlap. Bodies that only meet later in
-	// the step are held to the closing speed that brings them together as the step ends, so that a fast body does not
-	// pass through another one between two steps.
+	// Touching contacts bounce/depenetrate; future TOI contacts cap closing speed so fast bodies meet at step end.
 	let time = f32x4::from_array(contacts.map(|contact| contact.toi));
 	let touching = time.simd_le(zero);
 	let bounces = touching & closing_speed.simd_gt(f32x4::splat(BOUNCE_SPEED));
 	let depth = f32x4::from_array(contacts.map(|contact| contact.depth));
-	// A contact with a negative depth is between bodies that are that far short of touching there, as they can be at
-	// a corner of the patch they touch over, or when they were moved up to each other along their paths. They may
-	// close that gap in this step, after what they close until the time of the contact, and no more.
+	// Negative depth is a remaining separation gap allowed to close within `dt`.
 	let gap = (zero - depth).simd_max(zero);
 	let allowance = (closing_speed.simd_max(zero) * time + gap) / f32x4::splat(dt);
 	let overlapping = touching & movable;
@@ -606,15 +535,7 @@ fn prepare(
 	contact
 }
 
-/// Passes once over the contacts of `contact`, changing the motion of their bodies in `bodies`.
-///
-/// Along the normal, the bodies are pushed until they close no faster than their contact allows: not at all when
-/// they touch, apart from a bounce, and for bodies that only meet later in the step, just fast enough to meet as it
-/// ends. The push only
-/// ever holds bodies apart: when they are already parting, a later pass takes back what an earlier one applied
-/// instead of pulling them together. Across the normal, friction slows their sliding by at most the push times
-/// their friction. Bodies that overlap are also shifted apart, which moves them without changing their
-/// velocities, so closing an overlap does not throw them.
+/// Runs one projected Gauss-Seidel pass on `contact`: clamps normal impulse >= 0, friction to Coulomb cone, and shifts overlaps without adding velocity.
 fn solve(contact: &WideContact, bodies: &mut BatchOwned<'_, BodyMotion, WIDTH>) {
 	let zero = f32x4::splat(0.0);
 	let mut motions = gather(bodies.get(&contact.bodies));
@@ -674,16 +595,8 @@ fn push(contact: &WideContact, motions: &mut [WideMotion; 2], direction: usize, 
 	motions[1].angular = motions[1].angular + contact.turns[1][direction] * impulse;
 }
 
-/// The `LastPushes` struct keeps the impulses that held each pair of bodies at each of their contacts in the last
-/// step, by [`pair_key`]: the one that held them apart, and the two of friction. Resting bodies need about the
-/// same impulses again, so the next step's solve starts from them.
-///
-/// Every step replaces all of them, which took a tenth of a step of a large pile when one lane did it. This is a
-/// table that any number of lanes can add to at the same time: a lane claims a slot by stamping it with the step.
-/// The stamp also tells which impulses are the last step's, so the table is never emptied.
-///
-/// Every step, call [`Self::turn`] with the number of contacts, read the last step's impulses with [`Self::get`],
-/// and, once nothing reads them any more, [`Self::insert`] the step's own.
+/// Lock-free open-addressed warm-start impulse table keyed by [`pair_key`]; step stamps allow concurrent inserts without clearing.
+/// Call [`Self::turn`] per step, read via [`Self::get`], then [`Self::insert`] new impulses once reads finish.
 #[derive(Default)]
 struct LastPushes {
 	/// The slots. Their number is a power of two, or zero.
@@ -692,8 +605,7 @@ struct LastPushes {
 	read: u32,
 }
 
-/// The `PushSlot` struct holds the impulses of one contact in [`LastPushes`] next to their key, so that finding
-/// them reads one cache line.
+/// Cache-line-friendly warm-start entry pairing key, impulses, and step stamp.
 #[derive(Default)]
 struct PushSlot {
 	key: AtomicU64,
@@ -704,10 +616,7 @@ struct PushSlot {
 }
 
 impl LastPushes {
-	/// Returns the slots, from the one where the search for `key` starts and around the table to the one before it.
-	///
-	/// An impulse is in the first slot from there that has no other impulse of its step, so few slots are searched
-	/// while at least half of them are empty.
+	/// Linear probe sequence starting from `key`'s hash slot (table stays <= 50% full).
 	fn slots(&self, key: u64) -> impl Iterator<Item = &PushSlot> {
 		let slots = self.slots.len();
 		// The product spreads keys that differ in few bits over the table, and its top bits pick the slot.
@@ -729,8 +638,7 @@ impl LastPushes {
 		[0.0; 3]
 	}
 
-	/// Keeps `push` as this step's impulses for `key`, which no other call may be given in this step. Lanes can each
-	/// insert impulses at the same time, as long as nothing calls [`Self::get`] meanwhile.
+	/// Atomically inserts this step's `push` for unique `key`; safe concurrently across lanes once [`Self::get`] finishes.
 	fn insert(&self, key: u64, push: [f32; 3]) {
 		let stamp = self.read + 1;
 		for slot in self.slots(key) {
@@ -754,8 +662,7 @@ impl LastPushes {
 		);
 	}
 
-	/// Starts a step with `count` contacts: the impulses inserted during the last step become the ones
-	/// [`Self::get`] reads, the ones before them are forgotten, and there is room to insert `count` more.
+	/// Advances the step stamp so last step's inserts become readable and resizes if needed for `count` new contacts.
 	fn turn(&mut self, count: usize) {
 		self.read += 1;
 		// Stamps would repeat after this many steps, so the table starts over, without impulses for one step.
@@ -783,8 +690,7 @@ impl LastPushes {
 		self.read += 1;
 	}
 
-	/// Sets to zero the impulses to read whose key `keep` returns `false` for, which is what a pair without one
-	/// starts from.
+	/// Zeroes readable warm-start impulses where `keep` returns `false`.
 	fn retain(&mut self, keep: impl Fn(u64) -> bool) {
 		for slot in &mut self.slots {
 			if *slot.stamp.get_mut() == self.read && !keep(*slot.key.get_mut()) {
@@ -794,25 +700,14 @@ impl LastPushes {
 	}
 }
 
-/// The `ContactSolver` struct takes a physics step's contacts from detection to the bodies' new velocities.
-///
-/// Every step, call [`Self::reserve`], and have every lane give it the bodies as they are before contacts change
-/// them, with [`Self::take_bodies`]. Call [`Self::begin`] with the step's contacts. Then get every batch ready, in
-/// order: the first ones with [`Self::prepare_batch`], whose groups lanes share in a stage for each batch, and the
-/// others with [`Self::prepare_rest`]. Pass over the groups [`ITERATIONS`] times, batch after batch in the same
-/// order, with [`Self::solve`] and [`Self::solve_rest`], and call [`Self::end_passes`]. Then give every body its
-/// velocities with [`Self::solved`], and call [`Self::keep_pushes`] for every lane's groups and
-/// [`Self::keep_rest_pushes`].
+/// Per-step batched SIMD contact solver; drives `reserve` -> `take_bodies` -> `begin` -> `prepare_*` -> [`ITERATIONS`] `solve*` -> `end_passes` -> `solved` + `keep_*_pushes`.
 #[derive(Default)]
 pub(crate) struct ContactSolver {
-	/// What [`Self::prepare_rest`] worked out, in groups: the groups of each of its batches in turn, then one group
-	/// for each contact that fit in no batch. They share bodies, so one lane passes over them in order.
+	/// Serial groups from small batches and unbatched contacts that share bodies.
 	rest: Vec<WideContact>,
-	/// What the step's contacts need to know about each body, as it is before they change it, by body slot. Lanes
-	/// fill it side by side, each for its own range of the slots.
+	/// Immutable per-body solver state filled in parallel by slot range.
 	states: LaneRanges<LaneCells<BodyState>>,
-	/// The velocities of the bodies while the step's contacts are solved, by body slot. Lanes start them off like
-	/// `states`.
+	/// Mutable per-body solver motions initialized in parallel alongside `states`.
 	motions: LaneRanges<LaneCells<BodyMotion>>,
 	/// The impulses that held each pair of bodies at each of their contacts in the last step.
 	pushes: LastPushes,
@@ -822,8 +717,7 @@ pub(crate) struct ContactSolver {
 	active: bool,
 }
 
-/// The `TakenBodies` struct lets one lane give a [`ContactSolver`] the bodies in its range of the body slots.
-/// [`ContactSolver::take_bodies`] returns it.
+/// Per-lane writer for populating a slice of [`ContactSolver`] body slots.
 pub(crate) struct TakenBodies<'a> {
 	states: RangeOwned<'a, LaneCells<BodyState>>,
 	motions: RangeOwned<'a, LaneCells<BodyMotion>>,
@@ -832,21 +726,14 @@ pub(crate) struct TakenBodies<'a> {
 }
 
 impl TakenBodies<'_> {
-	/// Takes what the step's contacts need of `body`, the one in `slot`: where it is, how easily it moves and
-	/// turns, and its velocities. Call it once the body is as the step's contacts should find it.
-	///
-	/// # Panics
-	///
-	/// Panics if `slot` is outside the lane's range of the body slots.
+	/// Snapshots `body` at `slot` for this step; panics if `slot` is outside this lane's range.
 	pub(crate) fn take(&mut self, slot: usize, body: &PhysicsBody) {
 		let place = slot - self.first;
 		(self.states[place], self.motions[place]) = taken(body);
 	}
 }
 
-/// Returns what a step's contacts need of `body` as it is now, and the motion it starts them with.
-// Every lane calls this for each of its bodies in every step. With a second caller for the bodies that wake, the
-// compiler left it out of line, which made steps of a small pile slower.
+/// Builds initial `(BodyState, BodyMotion)` for `body`; forced inline for per-body setup loops.
 #[inline(always)]
 fn taken(body: &PhysicsBody) -> (BodyState, BodyMotion) {
 	let state = BodyState::of(body);
@@ -858,8 +745,7 @@ fn taken(body: &PhysicsBody) -> (BodyState, BodyMotion) {
 	)
 }
 
-/// The `SolvedBodies` struct holds the velocities that the passes over a step's contacts left every body with.
-/// [`ContactSolver::solved`] returns it.
+/// Read-only view of solved body motions returned by [`ContactSolver::solved`].
 pub(crate) struct SolvedBodies<'a> {
 	/// The motion of every body, by body slot. None for a step without contacts, where no pass changed a body.
 	motions: Option<&'a [BodyMotion]>,
@@ -876,14 +762,12 @@ impl SolvedBodies<'_> {
 }
 
 impl ContactSolver {
-	/// Forgets the impulses of the pairs that include the body in `slot`. Call it when another body takes the slot,
-	/// so that the new body does not start from impulses the old one needed.
+	/// Marks `slot` as replaced so warm-start impulses from the previous body are discarded.
 	pub(crate) fn forget(&mut self, slot: usize) {
 		self.replaced.push(slot);
 	}
 
-	/// Makes room for what the solver keeps of every body slot below `slots`, and gives each of `lanes` lanes of
-	/// `alley` a range of those slots to fill with [`Self::take_bodies`].
+	/// Resizes state/motion storage for `slots` and splits them across `lanes` of `alley`.
 	pub(crate) fn reserve(&mut self, slots: usize, alley: AlleyId, lanes: usize) {
 		self.states.get_mut().resize(slots, BodyState::default());
 		self.motions.get_mut().resize(slots, BodyMotion::default());
@@ -893,10 +777,7 @@ impl ContactSolver {
 		self.motions.split(lanes);
 	}
 
-	/// Returns what `lane` takes the bodies in its range of the body slots with. Have every lane take every body in
-	/// its range before [`Self::begin`].
-	///
-	/// Each body is worked out on its own, so lanes can each take their bodies at the same time.
+	/// Returns this lane's disjoint body-slot writer; all lanes must finish before [`Self::begin`].
 	pub(crate) fn take_bodies(&self, lane: &ConcreteLane<'_>) -> TakenBodies<'_> {
 		let states = self.states.own(lane);
 		TakenBodies {
@@ -906,20 +787,15 @@ impl ContactSolver {
 		}
 	}
 
-	/// Takes `body`, the one in `slot`, again, as [`TakenBodies::take`] took it. Call it before [`Self::begin`], in
-	/// a stage that one lane runs, for a body that changed after the lanes took theirs, as one that was asleep does
-	/// when it wakes.
+	/// Re-snapshots `body` on a single lane before [`Self::begin`] (e.g. after waking mid-step).
 	pub(crate) fn retake(&mut self, slot: usize, body: &PhysicsBody) {
 		(self.states.get_mut()[slot], self.motions.get_mut()[slot]) = taken(body);
 	}
 
-	/// Takes `body`, the one in `slot`, as one that contacts do not move, which a sleeping body is to the bodies
-	/// that are awake. Call it between steps, when the body falls asleep. Steps keep what it takes until the body
-	/// wakes and is taken again.
+	/// Snapshots a sleeping `body` as infinite-mass (keeping elasticity/friction) until it wakes.
 	pub(crate) fn fix(&mut self, slot: usize, body: &PhysicsBody) {
 		let state = BodyState::of(body);
-		// Elasticity and friction stay, after the moments and their products, since they shape the contacts of the
-		// bodies that touch this one.
+		// Zero inertia/mass/velocity while preserving elasticity and friction for awake bodies contacting it.
 		let keep_last = |vector: f32x4| vector * f32x4::from_array([0.0, 0.0, 0.0, 1.0]);
 		let fixed = BodyState {
 			center: state.center * f32x4::from_array([1.0, 1.0, 1.0, 0.0]),
@@ -931,12 +807,7 @@ impl ContactSolver {
 		(self.states.get_mut()[slot], self.motions.get_mut()[slot]) = (fixed, BodyMotion::starting(still, still));
 	}
 
-	/// Sorts a step's `contacts` into batches, ready for `lanes` lanes to prepare them. Call it once every lane has
-	/// taken its bodies, with [`Self::take_bodies`]. `constrained` is whether the step also changes the motions of
-	/// bodies through [`Self::pair_mut`], as constraints do.
-	///
-	/// The contacts of a step are solved together, so no order among them is more correct than another. Batching
-	/// picks one that lets a batch's contacts be solved at the same time.
+	/// Rotates warm-start impulses, builds parallel contact batches, and switches `states` to read-only / `motions` to batch-owned.
 	pub(crate) fn begin(&mut self, contacts: &Contacts, lanes: usize, constrained: bool) {
 		self.rest.clear();
 		// The impulses kept in the last step are the ones this step starts from.
@@ -949,18 +820,15 @@ impl ContactSolver {
 			self.replaced.clear();
 		}
 		self.active = contacts.len() != 0 || constrained;
-		// The contacts come with the bodies each one changes, so this reads neither the contacts nor the bodies.
-		// The motions keep the batches of the contacts that change them, so lanes reach motions only through them.
+		// Rebuild graph-colored batches from contact body pairs, then expose states read-only and motions per-batch.
 		let slots = self.states.get_mut().len();
 		self.motions.batches_mut().rebuild(slots, contacts.bodies());
-		// From here until the passes end, every lane reads what was taken of every body, and only reaches the motions
-		// of the bodies in its groups of a batch.
+		// Lock states to shared reads and split motions by batch claims until passes end.
 		self.states.join();
 		self.motions.split_by(lanes);
 	}
 
-	/// Returns the number of batches the step's contacts were sorted into. Batches fill from the first one, so the
-	/// large ones lead.
+	/// Number of contact batches (largest batches first).
 	pub(crate) fn batches(&self) -> usize {
 		self.motions.batches().len()
 	}
@@ -975,12 +843,7 @@ impl ContactSolver {
 		batches < self.motions.batches().len() || !self.motions.batches().leftover().is_empty()
 	}
 
-	/// Works out what solving this lane's share of the groups of the stage's batch needs, and adds it to `prepared`
-	/// in order. `dt` is the length of the step in seconds.
-	///
-	/// The groups of one batch share no movable body, so every lane prepares its share in the same stage, whose key
-	/// is the batch. Batches have to follow each other in order, because preparing a group starts its bodies off
-	/// with the last step's impulses.
+	/// Prepares this lane's share of `stage`'s batch (batches must run in order because warm-start mutates motions).
 	pub(crate) fn prepare_batch(&self, contacts: &Contacts, dt: f32, stage: &Stage<'_, '_>, prepared: &mut Vec<WideContact>) {
 		let (states, mut motions) = (self.states.all(), self.motions.batch(stage));
 		let last_push = |pair, corner| self.pushes.get(pair_key(pair, corner));
@@ -991,8 +854,7 @@ impl ContactSolver {
 		}
 	}
 
-	/// Prepares the batches from `first_batch` on, and then the contacts that fit in no batch, for one lane to
-	/// solve with [`Self::solve_rest`].
+	/// Prepares remaining small batches (`first_batch..`) and unbatched contacts for serial [`Self::solve_rest`].
 	pub(crate) fn prepare_rest(&mut self, contacts: &Contacts, dt: f32, first_batch: usize) {
 		let (states, mut motions) = (self.states.all(), self.motions.batch_mut());
 		let batches = motions.batches();
@@ -1010,9 +872,7 @@ impl ContactSolver {
 		}
 	}
 
-	/// Passes once over `groups`, which this lane prepared of the stage's batch with [`Self::prepare_batch`]. Every
-	/// lane passes over its groups of the batch in the same stage; batches, and [`Self::solve_rest`], have to follow
-	/// each other.
+	/// Runs one solver pass over this lane's `groups` for `stage`'s batch.
 	pub(crate) fn solve(&self, stage: &Stage<'_, '_>, groups: &[WideContact]) {
 		let mut motions = self.motions.batch(stage);
 		for group in groups {
@@ -1028,52 +888,38 @@ impl ContactSolver {
 		}
 	}
 
-	/// Returns what was taken of the body in `slot` before the step's contacts changed it. Call it after
-	/// [`Self::begin`].
+	/// Returns immutable [`BodyState`] for `slot` (valid after [`Self::begin`]).
 	pub(super) fn state(&self, slot: usize) -> BodyState {
 		self.states.all()[slot]
 	}
 
-	/// Returns the motions of the two bodies in `slots`, to change them between the passes over the contacts, in a
-	/// stage that one lane runs. Tell [`Self::begin`] about it, so that the bodies are given what is changed.
-	///
-	/// # Panics
-	///
-	/// Panics if both slots are the same one, or one is not a body slot.
+	/// Borrows two distinct body motions on a single lane for constraint solving; panics if slots are equal or out of range.
 	pub(super) fn pair_mut(&mut self, slots: [usize; 2]) -> [&mut BodyMotion; 2] {
 		self.motions.get_mut().get_disjoint_mut(slots).expect(
 			"Body slots do not name two bodies. The most likely cause is a constraint between a body and itself, or one made ready before a body was removed.",
 		)
 	}
 
-	/// Lets every lane read the motions the passes left, which [`Self::solved`] does. Call it once the passes are
-	/// done.
+	/// Joins batch-owned motions back into a shared slice for [`Self::solved`].
 	pub(crate) fn end_passes(&mut self) {
 		self.motions.join();
 	}
 
-	/// Returns the velocities the passes left every body with. Call it once the passes are done, and
-	/// [`SolvedBodies::give`] for every body.
-	///
-	/// Each body is given its own, so lanes can each finish their bodies at the same time.
+	/// Returns read-only solved motions for parallel [`SolvedBodies::give`] across lanes.
 	pub(crate) fn solved(&self) -> SolvedBodies<'_> {
 		SolvedBodies {
 			motions: self.active.then(|| &self.motions.all()[..]),
 		}
 	}
 
-	/// Keeps the impulses of the contacts in `groups`, which [`Self::prepare_batch`] prepared, for the next step to
-	/// start from. Call it once the passes are done.
-	///
-	/// Lanes can each keep the impulses of their own groups at the same time.
+	/// Records solved impulses from `groups` into the warm-start table (safe concurrently across lanes after passes end).
 	pub(crate) fn keep_pushes(&self, groups: &[WideContact]) {
 		for (pair, corner, push) in groups.iter().flat_map(|group| group.pushes(self.motions.batches())) {
 			self.pushes.insert(pair_key(pair, corner), push);
 		}
 	}
 
-	/// Keeps the impulses of the contacts that [`Self::prepare_rest`] prepared, as [`Self::keep_pushes`] does for
-	/// the others.
+	/// Records solved impulses from serial `rest` groups into the warm-start table.
 	pub(crate) fn keep_rest_pushes(&self) {
 		self.keep_pushes(&self.rest);
 	}
@@ -1082,8 +928,7 @@ impl ContactSolver {
 /// The bits of a [`pair_key`] that hold one body slot, which leaves two bits for the contact's number.
 const SLOT_BITS: u32 = 31;
 
-/// Returns one value for one of the contacts between a pair of body slots, the same whichever body the contact
-/// lists first. `corner` is which of the pair's contacts it is.
+/// Order-independent key packing two 31-bit body slots and a 2-bit contact `corner`.
 pub(crate) fn pair_key([first, second]: [usize; 2], corner: u8) -> u64 {
 	debug_assert!(
 		first.max(second) >> SLOT_BITS == 0 && corner < 4,

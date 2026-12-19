@@ -6,15 +6,16 @@
 //! with [`output_uses`] among its uses, and the pass records whichever form the shader was baked to.
 
 use ghi::submission::command_buffer::{
-	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundTilePipelineMode as _, CommandBufferRecording as _,
-	CommonCommandBufferMode as _,
+	BoundPipelineLayoutMode as _, BoundTilePipelineMode as _, CommandBufferRecording as _,
 };
 use utils::Extent;
 
-use super::{RenderPassReturn, allocate_render_command};
+use super::{
+	RenderPassReturn,
+	simple_compute::{SimplePass, SimplePipeline, prepare_pass, record_compute},
+};
 use crate::rendering::Sink;
 use crate::rendering::pipelines::pipeline_compilation::{NativeTile, TilePipelineRequest};
-use crate::rendering::scene::adoption::Adoption;
 pub use crate::rendering::shaders::set_layout::Resource;
 use crate::rendering::shaders::set_layout::{PipelineSets, create_sets};
 
@@ -51,13 +52,13 @@ impl Output {
 	}
 }
 
-/// The `Pipeline` struct provides reusable tile state to sink-specific retained resource sets.
+/// Marker for [`Pipeline`] tile pipelines.
+#[doc(hidden)]
 #[derive(Clone)]
-pub struct Pipeline {
-	reference: crate::rendering::PipelineRef,
-	pipeline_manager: crate::rendering::PipelineManagerClient,
-	label: &'static str,
-}
+pub enum Tile {}
+
+/// Reusable tile pipeline state shared across sink-specific retained resource sets.
+pub type Pipeline = SimplePipeline<Tile>;
 
 impl Pipeline {
 	/// Requests the baked tile pipeline `pipeline_id`, whose commands record under `label`, for passes that bind outputs
@@ -71,12 +72,7 @@ impl Pipeline {
 	) -> Self {
 		let pipeline_manager = pipeline_manager.clone();
 		let reference = pipeline_manager.request_tile_pipeline(TilePipelineRequest::new(pipeline_id, outputs.to_vec()));
-
-		Self {
-			reference,
-			pipeline_manager,
-			label,
-		}
+		Self::new(pipeline_manager, reference, label)
 	}
 
 	/// Freezes the named resources and outputs for one sink.
@@ -84,29 +80,12 @@ impl Pipeline {
 	/// The pass validates them against the pipeline's descriptor set layouts and outputs once the pipeline is
 	/// published, in [`Pass::ready`], and logs an error there when they do not match.
 	pub fn bind(&self, descriptor_set_name: &'static str, resources: &[Resource], outputs: &[Output]) -> Pass {
-		Pass {
-			pipeline: self.reference,
-			pipeline_manager: self.pipeline_manager.clone(),
-			descriptor_set_name,
-			resources: resources.to_vec(),
-			outputs: outputs.to_vec(),
-			adoption: Adoption::default(),
-			label: self.label,
-		}
+		self.bind_with(descriptor_set_name, resources, outputs.to_vec())
 	}
 }
 
-/// The `Pass` struct provides one sink with a validated tile pipeline, its descriptor sets, and its outputs.
-#[derive(Clone)]
-pub struct Pass {
-	pipeline: crate::rendering::PipelineRef,
-	pipeline_manager: crate::rendering::PipelineManagerClient,
-	descriptor_set_name: &'static str,
-	resources: Vec<Resource>,
-	outputs: Vec<Output>,
-	adoption: Adoption<ReadyPass>,
-	label: &'static str,
-}
+/// One sink's validated tile pipeline, descriptor sets, and outputs.
+pub type Pass = SimplePass<ReadyPass, Vec<Output>>;
 
 impl Pass {
 	/// Adopts a published pipeline and creates this sink's descriptor sets once, one per layout the shader uses.
@@ -117,7 +96,7 @@ impl Pass {
 			let compiled = pipelines.tile(self.pipeline).expect(
 				"Published tile pipeline metadata is missing. The most likely cause is that a compute or raster pipeline was supplied to a tile pass.",
 			);
-			adopt(frame, compiled, self.descriptor_set_name, &self.resources, &self.outputs, self.label)
+			adopt(frame, compiled, self.descriptor_set_name, &self.resources, &self.extra)
 		})
 	}
 
@@ -128,15 +107,8 @@ impl Pass {
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
-		let pass = self.ready(frame)?;
-		let extent = sink.extent();
-
-		Some(allocate_render_command(frame_allocator, move |command_buffer| {
-			command_buffer.region(
-				|region_label| region_label.write_str(pass.label),
-				|command_buffer| pass.record(command_buffer, extent),
-			);
-		}))
+		let pass = self.ready(frame);
+		prepare_pass(pass, self.label, sink, frame_allocator, ReadyPass::record)
 	}
 }
 
@@ -148,7 +120,6 @@ fn adopt(
 	descriptor_set_name: &'static str,
 	resources: &[Resource],
 	bound_outputs: &[Output],
-	label: &'static str,
 ) -> Result<ReadyPass, String> {
 	let mut outputs = [None; MAX_OUTPUTS];
 	for (index, output) in compiled.interface.outputs.iter().enumerate() {
@@ -182,7 +153,6 @@ fn adopt(
 	Ok(ReadyPass {
 		pipeline: compiled.handle,
 		descriptor_sets,
-		label,
 		tile: compiled.interface.size,
 		native: compiled.native,
 		outputs,
@@ -194,7 +164,6 @@ fn adopt(
 pub struct ReadyPass {
 	pipeline: ghi::PipelineHandle,
 	descriptor_sets: PipelineSets,
-	label: &'static str,
 	/// Pixels along each edge of the shader's tile.
 	tile: u32,
 	native: NativeTile,
@@ -246,12 +215,14 @@ impl ReadyPass {
 					extent.width().div_ceil(self.tile) * workgroup.width(),
 					extent.height().div_ceil(self.tile) * workgroup.height(),
 				);
-				let command_buffer = command_buffer.bind_compute_pipeline(self.pipeline);
-				command_buffer.bind_descriptor_sets(&self.descriptor_sets.handles());
-				if let Some(constant) = constant {
-					command_buffer.write_push_constant(0, constant);
-				}
-				command_buffer.dispatch(ghi::DispatchExtent::new(threads, workgroup));
+				record_compute(
+					command_buffer,
+					self.pipeline,
+					&self.descriptor_sets,
+					threads,
+					workgroup,
+					constant,
+				);
 			}
 		}
 	}

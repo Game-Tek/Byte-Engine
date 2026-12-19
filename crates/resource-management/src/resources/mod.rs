@@ -45,7 +45,7 @@ macro_rules! impl_direct_resource {
 			fn solve_stored<'de>(
 				stored: $crate::SerializableResource,
 				reader: $crate::resource::resource_handler::MultiResourceReader,
-				_: &'de dyn $crate::resource::DynReadStorageBackend,
+				_: &'de dyn $crate::resource::ReadStorageBackend,
 			) -> $crate::r#async::BoxedFuture<'de, Result<$crate::Reference<$resource>, $crate::resource::solver::SolveError>> {
 				$crate::r#async::future(async move {
 					let resource: $resource = $crate::from_slice(stored.resource())
@@ -69,7 +69,7 @@ const DEPENDENCY_SOLVE_CONCURRENCY: usize = 8;
 /// one another, so their storage reads overlap instead of running one after another.
 pub(crate) async fn solve_all<'de, M, T>(
 	models: Vec<M>,
-	storage_backend: &'de dyn crate::resource::DynReadStorageBackend,
+	storage_backend: &'de dyn crate::resource::ReadStorageBackend,
 ) -> Result<Vec<T>, crate::resource::solver::SolveError>
 where
 	M: crate::Solver<'de, T> + 'de,

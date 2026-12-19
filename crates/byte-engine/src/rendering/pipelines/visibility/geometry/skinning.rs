@@ -238,7 +238,7 @@ mod tests {
 	use besl::vm::{Buffer, Place, Value};
 
 	use super::*;
-	use crate::rendering::shaders::shader_vm_test::{compile, link_program, run_at};
+	use crate::rendering::shaders::shader_vm_test::{compile, link_program, run_at, write_pod};
 
 	/// The exact checked-in shader consumed by the runtime resource path.
 	const SKINNING_BESL: &str = include_str!("../../../../../assets/rendering/visibility/skinning.besl");
@@ -264,28 +264,6 @@ mod tests {
 		}
 		descriptors.bind_push_constant(push_constant);
 		run_at(program, &mut descriptors, [0, 0]);
-	}
-
-	fn write_dispatch(push_constant: &mut Buffer, dispatch: SkinningDispatch) {
-		for (field, value) in [
-			("source_vertex_base", Value::U32(dispatch.source_vertex_base)),
-			("destination_vertex_base", Value::U32(dispatch.destination_vertex_base)),
-			("palette_base", Value::U32(dispatch.palette_base)),
-			("palette_count", Value::U32(dispatch.palette_count)),
-			("vertex_count", Value::U32(dispatch.vertex_count)),
-			("palette_kind", Value::U32(dispatch.palette_kind)),
-			("previous_valid", Value::U32(dispatch.previous_valid)),
-			("bounds_min_x", Value::F32(dispatch.bounds_min_x)),
-			("bounds_min_y", Value::F32(dispatch.bounds_min_y)),
-			("bounds_min_z", Value::F32(dispatch.bounds_min_z)),
-			("bounds_extent_x", Value::F32(dispatch.bounds_extent_x)),
-			("bounds_extent_y", Value::F32(dispatch.bounds_extent_y)),
-			("bounds_extent_z", Value::F32(dispatch.bounds_extent_z)),
-		] {
-			push_constant
-				.write(field, value)
-				.expect("Failed to write skinning push constant.");
-		}
 	}
 
 	/// Positions in [`DESCRIPTORS`] of the resident streams skinning writes.
@@ -445,9 +423,9 @@ mod tests {
 		buffers[POSITIONS]
 			.write(2, Value::Vec3F([99.0, -42.0, 17.0]))
 			.expect("stale destination position");
-		write_dispatch(
+		write_pod(
 			&mut push_constant,
-			SkinningDispatch {
+			&SkinningDispatch {
 				source_vertex_base: 1,
 				destination_vertex_base: 2,
 				palette_base: 1,
@@ -565,9 +543,9 @@ mod tests {
 			negative.real.map(|component| -component),
 			negative.dual.map(|component| -component),
 		);
-		write_dispatch(
+		write_pod(
 			&mut push_constant,
-			SkinningDispatch {
+			&SkinningDispatch {
 				source_vertex_base: 0,
 				destination_vertex_base: 0,
 				palette_base: 0,

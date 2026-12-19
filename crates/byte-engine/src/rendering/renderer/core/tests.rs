@@ -1,4 +1,4 @@
-use super::{MainPlace, gpu_metric_name, jitter_offset, lens_sample, main_places};
+use super::{MainPlace, gpu_metric_name, jitter_offset, main_places};
 
 /// The last pass that replaces `main` writes the final target and the overlays after it draw over it, as the
 /// [terminal pass](/docs/reference/rendering#pipelines-and-passes) rule gives it.
@@ -37,24 +37,6 @@ fn jitter_offsets_take_more_phases_at_a_lower_render_scale() {
 		|scale: f32| (1..=64).find(|&n| (0..64).all(|frame| jitter_offset(frame, scale) == jitter_offset(frame + n, scale)));
 	assert_eq!(period(1.0), Some(8));
 	assert_eq!(period(0.5), Some(32));
-}
-
-/// The samples stay on the unit disc and cover it evenly from any starting frame: centered, with a quarter of
-/// them within half the radius, as a quarter of the area is.
-#[test]
-fn lens_samples_cover_the_disc_evenly_from_any_frame() {
-	for start in [0, 7, 1_000_003] {
-		let samples = (start..start + 1024).map(lens_sample).collect::<Vec<_>>();
-		assert!(samples.iter().all(|[x, y]| x * x + y * y <= 1.0));
-		let count = samples.len() as f32;
-		let [mean_x, mean_y] = samples.iter().fold([0.0, 0.0], |[sx, sy], [x, y]| [sx + x, sy + y]);
-		assert!(
-			(mean_x / count).abs() < 0.01 && (mean_y / count).abs() < 0.01,
-			"start {start}"
-		);
-		let inner = samples.iter().filter(|[x, y]| x * x + y * y < 0.25).count() as f32;
-		assert!((inner / count - 0.25).abs() < 0.01, "start {start}: {}", inner / count);
-	}
 }
 
 /// Saves `data` to a fresh path under the system's temporary directory and returns what the file holds

@@ -50,7 +50,6 @@ pub struct Context {
 	pub(crate) images: ResourceCollection<Image, graphics_hardware_interface::BaseImageHandle, ImageHandle>,
 	pub(crate) samplers: Vec<Retained<ProtocolObject<dyn mtl::MTLSamplerState>>>,
 	pub(crate) descriptor_sets: DescriptorSets,
-	pub(crate) meshes: Vec<Mesh>,
 	pub(crate) acceleration_structures: acceleration_structures::AccelerationStructures,
 	/// Bottom-level builds that executed, each waiting for its submission to complete so it can compact.
 	pub(crate) pending_compactions: Vec<acceleration_structures::PendingCompaction>,

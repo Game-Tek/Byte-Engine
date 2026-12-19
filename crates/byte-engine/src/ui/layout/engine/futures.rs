@@ -1,15 +1,12 @@
 //! Futures used by mounted UI components.
 
-use std::sync::mpsc::Sender;
-
 use super::*;
 use crate::core::execution::tasks::lent_state;
-use crate::ui::animation::{Animatable, Animation, Ending, Motion, Values};
 
 /// The `Read` struct reads one value from the engine's runtime while its task is polled.
 ///
-/// Get one from [`Context::geometry`], [`Context::pointer`], or [`Context::drag`] and await it. It completes on its
-/// first poll, so awaiting it never yields to other tasks.
+/// Get one from [`EvaluationContext::geometry`], [`EvaluationContext::pointer`], or [`EvaluationContext::drag`] and
+/// await it. It completes on its first poll, so awaiting it never yields to other tasks.
 pub struct Read<C, T> {
 	pub(super) target: Id,
 	pub(super) read: fn(&Runtime, Id) -> T,
@@ -28,7 +25,7 @@ impl<C: 'static, T> Future for Read<C, T> {
 
 /// The `With` struct reads or changes the engine's application context while its task is polled.
 ///
-/// Get one from [`Context::with`] and await it. It completes on its first poll with what `read` returned.
+/// Get one from [`EvaluationContext::with`] and await it. It completes on its first poll with what `read` returned.
 pub struct With<C, F> {
 	pub(super) read: Option<F>,
 	pub(super) ctx: PhantomData<fn() -> C>,
@@ -87,266 +84,6 @@ impl<C: 'static> Future for RenderFuture<C> {
 }
 
 impl<C: 'static> FusedFuture for RenderFuture<C> {
-	fn is_terminated(&self) -> bool {
-		self.complete
-	}
-}
-
-/// The `OnStart` trait is a run's start callback: it writes a container's properties once, as the run begins, from
-/// the values the animation serves. See [`Animate::on_start`].
-pub trait OnStart<V>: for<'s> FnOnce(Properties<'s, Container>, Values<V>) -> Properties<'s, Container> {}
-
-impl<V, F: for<'s> FnOnce(Properties<'s, Container>, Values<V>) -> Properties<'s, Container>> OnStart<V> for F {}
-
-/// The `OnFrame` trait is a run's every-frame callback: it writes a container's properties from each frame's values.
-/// See [`Animate::on_every_frame`].
-pub trait OnFrame<V>: for<'s> FnMut(Properties<'s, Container>, Values<V>) -> Properties<'s, Container> {}
-
-impl<V, F: for<'s> FnMut(Properties<'s, Container>, Values<V>) -> Properties<'s, Container>> OnFrame<V> for F {}
-
-/// The `OnEnd` trait is a run's end callback: it writes a container's properties once the run settles or is
-/// interrupted. It must own what it uses, since an interrupted run hands it to the engine to apply later. See
-/// [`Animate::on_end`].
-pub trait OnEnd<V>:
-	for<'s> FnOnce(Properties<'s, Container>, Values<V>, Ending) -> Properties<'s, Container> + 'static
-{
-}
-
-impl<V, F: for<'s> FnOnce(Properties<'s, Container>, Values<V>, Ending) -> Properties<'s, Container> + 'static> OnEnd<V> for F {}
-
-/// The type a run's start or every-frame callback has while none was given; it's never called.
-pub type NoStart<V> = for<'s> fn(Properties<'s, Container>, Values<V>) -> Properties<'s, Container>;
-/// See [`NoStart`].
-pub type NoEnd<V> = for<'s> fn(Properties<'s, Container>, Values<V>, Ending) -> Properties<'s, Container>;
-
-/// The `Animate` struct is one run of an [`Animation`] on a container: it serves the animation's values to the
-/// callbacks you chain on, one frame at a time, until the animation settles.
-///
-/// Get one from [`EvaluationContext::animate`], chain [`Self::on_start`], [`Self::on_every_frame`], and
-/// [`Self::on_end`], then await it. It holds only the container's id, so it can wait in a `select!` beside other waits
-/// on the same element; dropping it interrupts the run, and the animation keeps its state for the next one.
-pub struct Animate<'a, C, V, M, S = NoStart<V>, F = NoStart<V>, E = NoEnd<V>>
-where
-	V: Animatable + 'static,
-	M: Motion,
-	E: OnEnd<V>,
-{
-	pub(super) target: Id,
-	pub(super) animation: &'a mut Animation<V, M>,
-	pub(super) start: Option<S>,
-	pub(super) frame: Option<F>,
-	/// The frame wait between two frames of the run.
-	pub(super) render: Option<RenderFuture<C>>,
-	pub(super) started: bool,
-	pub(super) complete: bool,
-	pub(super) end: EndGuard<V, E>,
-}
-
-/// The `EndGuard` struct keeps a run's end callback and, once the run has written its first frame, hands it to the
-/// engine if the run is dropped before it settles, since a destructor can't edit the tree itself.
-pub(super) struct EndGuard<V: 'static, E: OnEnd<V>> {
-	target: Id,
-	end: Option<E>,
-	/// The engine's command channel, taken on the first poll of a run with an end.
-	sender: Option<Sender<UiCommand>>,
-	/// The values the run wrote last, which an interrupted end receives.
-	written: Option<Values<V>>,
-}
-
-impl<V: 'static, E: OnEnd<V>> EndGuard<V, E> {
-	pub(super) fn new(target: Id, end: Option<E>) -> Self {
-		Self {
-			target,
-			end,
-			sender: None,
-			written: None,
-		}
-	}
-
-	/// Takes the end callback for a run that settled, which then calls it itself instead of the guard.
-	fn take_for_settled(&mut self) -> Option<E> {
-		self.end.take()
-	}
-
-	/// Arms the guard with the engine's command channel, so an interrupted run's end still reaches the tree. A run
-	/// without an end needs no channel.
-	fn arm(&mut self, sender: &Sender<UiCommand>) {
-		if self.end.is_some() {
-			self.sender = Some(sender.clone());
-		}
-	}
-
-	/// Records the values the run wrote last, which an interrupted end receives.
-	fn record(&mut self, values: Values<V>) {
-		self.written = Some(values);
-	}
-}
-
-impl<V: 'static, E: OnEnd<V>> Drop for EndGuard<V, E> {
-	fn drop(&mut self) {
-		let (Some(end), Some(sender), Some(values)) = (self.end.take(), self.sender.take(), self.written.take()) else {
-			return;
-		};
-		// The engine applies it before the next change any component makes. Once the engine is gone, nothing is left
-		// to edit, so a failed send is ignored.
-		let _ = sender.send(UiCommand::Edit {
-			target: self.target,
-			edit: Box::new(move |c| end(c, values, Ending::Interrupted)),
-		});
-	}
-}
-
-// The run never pins its fields, so it can move freely and wait in a `select!` without being pinned first.
-impl<C, V: Animatable + 'static, M: Motion, S, F, E: OnEnd<V>> Unpin for Animate<'_, C, V, M, S, F, E> {}
-
-impl<'a, C, V: Animatable + 'static, M: Motion, S, F, E: OnEnd<V>> Animate<'a, C, V, M, S, F, E> {
-	/// Calls `start` once, as the run begins, in the same edit as its first frame: the place for what the target
-	/// decides at once, such as a logical size or a position.
-	pub fn on_start<S2: OnStart<V>>(self, start: S2) -> Animate<'a, C, V, M, S2, F, E> {
-		Animate {
-			target: self.target,
-			animation: self.animation,
-			start: Some(start),
-			frame: self.frame,
-			render: self.render,
-			started: self.started,
-			complete: self.complete,
-			end: self.end,
-		}
-	}
-
-	/// Calls `frame` on the run's first frame and on each one after, until the animation settles: the place for what
-	/// the current value drives, such as a display size, a transform, or an opacity.
-	pub fn on_every_frame<F2: OnFrame<V>>(self, frame: F2) -> Animate<'a, C, V, M, S, F2, E> {
-		Animate {
-			target: self.target,
-			animation: self.animation,
-			start: self.start,
-			frame: Some(frame),
-			render: self.render,
-			started: self.started,
-			complete: self.complete,
-			end: self.end,
-		}
-	}
-
-	/// Calls `end` once the run ends: in the edit of its last frame when the animation settles, or, when the run is
-	/// dropped first, before the next change any component makes, with the values it wrote last. `Ending` says which.
-	pub fn on_end<E2: OnEnd<V>>(self, end: E2) -> Animate<'a, C, V, M, S, F, E2> {
-		// The guard being replaced holds no end to send, since the run hasn't started.
-		Animate {
-			target: self.target,
-			animation: self.animation,
-			start: self.start,
-			frame: self.frame,
-			render: self.render,
-			started: self.started,
-			complete: self.complete,
-			end: EndGuard::new(self.target, Some(end)),
-		}
-	}
-}
-
-impl<C: 'static, V, M, S, F, E> Animate<'_, C, V, M, S, F, E>
-where
-	V: Animatable + 'static,
-	M: Motion,
-	S: OnStart<V>,
-	F: OnFrame<V>,
-	E: OnEnd<V>,
-{
-	/// Writes one frame of the run in one edit: the start on the first, then the every-frame callback, then the end once
-	/// the animation settled. Returns whether it settled.
-	fn write(&mut self, poll: &mut UiPoll<C>) -> bool {
-		let values = self.animation.values();
-		let settled = self.animation.is_settled();
-		let start = self.start.take();
-		let frame = self.frame.as_mut();
-		let end = if settled { self.end.take_for_settled() } else { None };
-		let edited = poll.tree.update_element(self.target, move |element, spares| {
-			let Some(mut c) = super::properties::properties::<Container>(element, spares) else {
-				return false;
-			};
-			if let Some(start) = start {
-				c = start(c, values);
-			}
-			if let Some(frame) = frame {
-				c = frame(c, values);
-			}
-			if let Some(end) = end {
-				c = end(c, values, Ending::Settled);
-			}
-			let _ = c;
-			true
-		});
-		match edited {
-			Some(true) => {}
-			Some(false) => log::error!(
-				"An animation run skipped a frame because its element isn't a container. The most likely cause is calling `animate` on the context of a text or an image. Run it on a container's context instead."
-			),
-			// A run on a removed element still plays out, so code that awaits it carries on.
-			None => log::debug!("An animation run skipped a frame because its element was removed."),
-		}
-		self.end.record(values);
-		settled
-	}
-}
-
-impl<C: 'static, V, M, S, F, E> Future for Animate<'_, C, V, M, S, F, E>
-where
-	V: Animatable + 'static,
-	M: Motion,
-	S: OnStart<V>,
-	F: OnFrame<V>,
-	E: OnEnd<V>,
-{
-	type Output = ();
-
-	fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-		let this = self.get_mut();
-		if this.complete {
-			return Poll::Pending;
-		}
-		if !this.started {
-			this.started = true;
-			let poll = lent_state::<UiPoll<C>>(cx);
-			// The end of a run interrupted earlier lands before this run's start.
-			poll.apply_commands();
-			this.end.arm(&poll.sender);
-			if this.write(poll) {
-				this.complete = true;
-				return Poll::Ready(());
-			}
-		}
-		loop {
-			let render = this.render.get_or_insert(RenderFuture {
-				wait: None,
-				complete: false,
-				ctx: PhantomData,
-			});
-			let Poll::Ready(frame_time) = Pin::new(render).poll(cx) else {
-				return Poll::Pending;
-			};
-			this.render = None;
-			let poll = lent_state::<UiPoll<C>>(cx);
-			poll.apply_commands();
-			advance(this.animation, frame_time, poll.runtime.motion);
-			if this.write(poll) {
-				this.complete = true;
-				return Poll::Ready(());
-			}
-		}
-	}
-}
-
-impl<C: 'static, V, M, S, F, E> FusedFuture for Animate<'_, C, V, M, S, F, E>
-where
-	V: Animatable + 'static,
-	M: Motion,
-	S: OnStart<V>,
-	F: OnFrame<V>,
-	E: OnEnd<V>,
-{
 	fn is_terminated(&self) -> bool {
 		self.complete
 	}
@@ -445,34 +182,34 @@ pub struct ChangeFuture<C, T, K = T> {
 /// size a fit container takes or how far a list's rows overflow it, by resolving with the element's [`LayoutExtent`]
 /// once it differs from the one the component last knew.
 ///
-/// Get one from [`Context::extent_change`] and await it, usually in a `select!` with [`Context::render`] while a
-/// driver animates the display size, or with the scroll events that move the content. A wait on an element that
-/// isn't laid out stays pending.
+/// Get one from [`EvaluationContext::extent_change`] and await it, usually in a `select!` with
+/// [`EvaluationContext::render`] while a driver animates the display size, or with the scroll events that move the
+/// content. A wait on an element that isn't laid out stays pending.
 pub type ExtentChangeFuture<C = ()> = ChangeFuture<C, LayoutExtent>;
 
 /// The `FocusChangeFuture` type lets a component follow whether its element keeps the focus, such as a text field
 /// that ends typing once a press elsewhere takes it, without checking the pointer every frame.
 ///
-/// Get one from [`Context::focus_change`] and await it beside the field's inputs.
+/// Get one from [`EvaluationContext::focus_change`] and await it beside the field's inputs.
 pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool, Focused>;
 
 /// The `PressChangeFuture` type lets a component follow whether its element is pressed, such as a button that sinks
 /// while the pointer or the Enter key holds it and rises however the press ends.
 ///
-/// Get one from [`Context::press_change`] and await it beside [`ContainerContext::on`] for
+/// Get one from [`EvaluationContext::press_change`] and await it beside [`EvaluationContext::on`] for
 /// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui/interaction#pressed-state).
 pub type PressChangeFuture<C = ()> = ChangeFuture<C, bool, Pressed>;
 
 /// The `FocusBoxChangeFuture` type lets a component follow where the element keys reach is, such as a focus ring that
 /// glides from one tile to the next.
 ///
-/// Get one from [`Context::focus_box_change`] and await it in a loop. See [Focus](/docs/reference/gui/focus).
+/// Get one from [`EvaluationContext::focus_box_change`] and await it in a loop. See [Focus](/docs/reference/gui/focus).
 pub type FocusBoxChangeFuture<C = ()> = ChangeFuture<C, Option<ElementGeometry>, FocusBox>;
 
 /// The `ScrollChangeFuture` type lets a component follow a container's scroll, such as a scroll bar that tracks a
 /// list or a header that fades as the content moves under it.
 ///
-/// Get one from [`Context::scroll_change`] and await it in a loop. Its target is the position, which hits follow, and
+/// Get one from [`EvaluationContext::scroll_change`] and await it in a loop. Its target is the position, which hits follow, and
 /// its current value is where the content is drawn. See [Scrolling](/docs/reference/gui/layout#scrolling).
 pub type ScrollChangeFuture<C = ()> = ChangeFuture<C, crate::ui::Values<crate::ui::Offset>, Scrolled>;
 
@@ -523,13 +260,9 @@ where
 
 /// The `InputFuture` struct resolves with the next input of one kind that reaches its element, such as a click.
 ///
-/// Get one from [`ContainerContext::on`], [`ContainerContext::on_key`], or [`ContainerContext::on_text_edit`] and
+/// Get one from [`EvaluationContext::on`], [`EvaluationContext::on_key`], or [`EvaluationContext::on_text_edit`] and
 /// await it, usually inside a loop or a `select!`. A wait counts only while its task keeps polling it, so an input
 /// that arrives after the task stops awaiting the future is not kept for it.
-///
-/// [`ContainerContext::on`]: crate::ui::ContainerContext::on
-/// [`ContainerContext::on_key`]: crate::ui::ContainerContext::on_key
-/// [`ContainerContext::on_text_edit`]: crate::ui::ContainerContext::on_text_edit
 pub struct InputFuture<C, E: UiInput> {
 	pub(super) target: Id,
 	pub(super) filter: E::Filter,

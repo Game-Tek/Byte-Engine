@@ -24,6 +24,70 @@ pub(crate) fn parse_const<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeaturePa
 	Ok((Node::constant(name, r#type, value), iterator))
 }
 
+/// Parses a `<{ key: value, ... }>;` property block for a named `kind` declaration (such as `"descriptor"` or
+/// `"sampler"`), invoking `parse_value` for each `key:` entry.
+fn parse_property_block<'i, 'a: 'i>(
+	mut iterator: Tokens<'i, 'a>,
+	kind: &str,
+	name: &str,
+	mut parse_value: impl FnMut(&'a str, &mut Tokens<'i, 'a>) -> Result<(), ParsingFailReasons>,
+) -> Result<Tokens<'i, 'a>, ParsingFailReasons> {
+	let syntax_error = |message: String| ParsingFailReasons::BadSyntax { message };
+	iterator.next_str("<").map_err(|_| {
+		syntax_error(format!(
+			"Expected < after {kind} {name}. The most likely cause is that the {kind} properties are missing."
+		))
+	})?;
+	iterator.next_str("{").map_err(|_| {
+		syntax_error(format!(
+			"Expected {{ after < in {kind} {name}. The most likely cause is that the properties are not wrapped in braces."
+		))
+	})?;
+
+	loop {
+		if iterator.clone().next().copied() == Some("}") {
+			iterator.next();
+			break;
+		}
+
+		let key = iterator.next_identifier().map_err(|_| {
+			syntax_error(format!(
+				"Expected a property name in {kind} {name}. The most likely cause is that two properties are not separated by a comma."
+			))
+		})?;
+		iterator.next_str(":").map_err(|_| {
+			syntax_error(format!(
+				"Expected : after property `{key}` in {kind} {name}. The most likely cause is that the property value is malformed."
+			))
+		})?;
+
+		parse_value(key, &mut iterator)?;
+
+		match iterator.next().copied() {
+			Some(",") => {}
+			Some("}") => break,
+			_ => {
+				return Err(syntax_error(format!(
+					"Expected , or }} after property `{key}` in {kind} {name}. The most likely cause is that the next property is not separated by a comma."
+				)));
+			}
+		}
+	}
+
+	iterator.next_str(">").map_err(|_| {
+		syntax_error(format!(
+			"Expected > after {kind} {name} properties. The most likely cause is that the {kind} declaration is incomplete."
+		))
+	})?;
+	iterator.next_str(";").map_err(|_| {
+		syntax_error(format!(
+			"Expected ; after {kind} {name}. The most likely cause is that the declaration terminator is missing."
+		))
+	})?;
+
+	Ok(iterator)
+}
+
 /// Parses a named resource descriptor and preserves its source type name for semantic resolution.
 // Descriptor grammar validation is one ordered parse transaction because every key must be unique.
 #[allow(clippy::too_many_lines)]
@@ -46,16 +110,6 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 			))
 		})
 	};
-	iterator.next_str("<").map_err(|_| {
-		syntax_error(format!(
-			"Expected < after descriptor in resource {name}. The most likely cause is that the descriptor properties are missing."
-		))
-	})?;
-	iterator.next_str("{").map_err(|_| {
-		syntax_error(format!(
-			"Expected {{ after < in descriptor {name}. The most likely cause is that positional descriptor syntax was used."
-		))
-	})?;
 
 	let mut descriptor_type = None;
 	let mut slot = None;
@@ -65,23 +119,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 	let mut sampler = None;
 	let mut attachment = None;
 
-	loop {
-		if iterator.clone().next().copied() == Some("}") {
-			iterator.next();
-			break;
-		}
-
-		let key = iterator.next_identifier().map_err(|_| {
-			syntax_error(format!(
-				"Expected a property name in descriptor {name}. The most likely cause is that two properties are not separated by a comma."
-			))
-		})?;
-		iterator.next_str(":").map_err(|_| {
-			syntax_error(format!(
-				"Expected : after property `{key}` in descriptor {name}. The most likely cause is that the property value is malformed."
-			))
-		})?;
-
+	let iterator = parse_property_block(iterator, "descriptor", name, |key, iterator| {
 		let repeated = match key {
 			"type" => descriptor_type.is_some(),
 			"binding" => slot.is_some(),
@@ -143,7 +181,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 				};
 				descriptor_type = Some((resource_type, runtime_array, format));
 			}
-			"binding" => slot = Some(next_u32(&mut iterator, "binding", "binding")?),
+			"binding" => slot = Some(next_u32(iterator, "binding", "binding")?),
 			"access" => {
 				let value = iterator.next().ok_or_else(|| {
 					syntax_error(format!(
@@ -178,7 +216,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 				});
 			}
 			"count" => {
-				let value = next_u32(&mut iterator, "resource count", "count")?;
+				let value = next_u32(iterator, "resource count", "count")?;
 				count = Some(NonZeroU32::new(value).ok_or_else(|| {
 					syntax_error(format!(
 						"Invalid resource count in descriptor {name}. The most likely cause is that the resource array was declared with zero elements."
@@ -194,24 +232,15 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 			}
 			// Which descriptors take an attachment, and which indices are valid, is the lexer's to check; see
 			// `resolve_descriptor_type`.
-			"attachment" => attachment = Some(next_u32(&mut iterator, "attachment index", "attachment")?),
+			"attachment" => attachment = Some(next_u32(iterator, "attachment index", "attachment")?),
 			_ => {
 				return Err(syntax_error(format!(
 					"Unknown property `{key}` in descriptor {name}. The most likely cause is that the property name is misspelled."
 				)));
 			}
 		}
-
-		match iterator.next().copied() {
-			Some(",") => {}
-			Some("}") => break,
-			_ => {
-				return Err(syntax_error(format!(
-					"Expected , or }} after property `{key}` in descriptor {name}. The most likely cause is that the next property is not separated by a comma."
-				)));
-			}
-		}
-	}
+		Ok(())
+	})?;
 
 	let missing = |key: &str| {
 		syntax_error(format!(
@@ -226,17 +255,6 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 			"Runtime buffer descriptor {name} cannot declare a resource count. The most likely cause is that a runtime element array was combined with descriptor-array syntax."
 		)));
 	}
-
-	iterator.next_str(">").map_err(|_| {
-		syntax_error(format!(
-			"Expected > after descriptor {name} properties. The most likely cause is that the descriptor declaration is incomplete."
-		))
-	})?;
-	iterator.next_str(";").map_err(|_| {
-		syntax_error(format!(
-			"Expected ; after descriptor {name}. The most likely cause is that the declaration terminator is missing."
-		))
-	})?;
 
 	Ok((
 		Node {
@@ -265,37 +283,11 @@ pub(crate) fn parse_sampler<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feature
 	iterator.next_str("sampler")?;
 
 	let syntax_error = |message: String| ParsingFailReasons::BadSyntax { message };
-	iterator.next_str("<").map_err(|_| {
-		syntax_error(format!(
-			"Expected < after sampler in declaration {name}. The most likely cause is that the sampler properties are missing. Write `{name}: sampler<{{ filter: linear }}>;`."
-		))
-	})?;
-	iterator.next_str("{").map_err(|_| {
-		syntax_error(format!(
-			"Expected {{ after < in sampler {name}. The most likely cause is that the properties are not wrapped in braces. Write `{name}: sampler<{{ filter: linear }}>;`."
-		))
-	})?;
-
 	let mut state = SamplerState::default();
 	// The keys already set, so a repeated key is rejected instead of silently overriding the first.
 	let mut declared: [Option<&str>; 5] = [None; 5];
 
-	loop {
-		if iterator.clone().next().copied() == Some("}") {
-			iterator.next();
-			break;
-		}
-
-		let key = iterator.next_identifier().map_err(|_| {
-			syntax_error(format!(
-				"Expected a property name in sampler {name}. The most likely cause is that two properties are not separated by a comma."
-			))
-		})?;
-		iterator.next_str(":").map_err(|_| {
-			syntax_error(format!(
-				"Expected : after property `{key}` in sampler {name}. The most likely cause is that the property value is malformed."
-			))
-		})?;
+	let iterator = parse_property_block(iterator, "sampler", name, |key, iterator| {
 		let value = iterator.next().copied().ok_or_else(|| {
 			syntax_error(format!(
 				"Expected a value for property `{key}` in sampler {name}. The most likely cause is that the property is empty."
@@ -353,27 +345,7 @@ pub(crate) fn parse_sampler<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feature
 				"Duplicate `{key}` property in sampler {name}. The most likely cause is that the property was declared twice. Delete one of them."
 			)));
 		}
-
-		match iterator.next().copied() {
-			Some(",") => {}
-			Some("}") => break,
-			_ => {
-				return Err(syntax_error(format!(
-					"Expected , or }} after property `{key}` in sampler {name}. The most likely cause is that the next property is not separated by a comma."
-				)));
-			}
-		}
-	}
-
-	iterator.next_str(">").map_err(|_| {
-		syntax_error(format!(
-			"Expected > after sampler {name} properties. The most likely cause is that the sampler declaration is incomplete."
-		))
-	})?;
-	iterator.next_str(";").map_err(|_| {
-		syntax_error(format!(
-			"Expected ; after sampler {name}. The most likely cause is that the declaration terminator is missing."
-		))
+		Ok(())
 	})?;
 
 	Ok((

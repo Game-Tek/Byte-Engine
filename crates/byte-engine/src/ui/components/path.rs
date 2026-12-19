@@ -24,7 +24,7 @@ pub enum FillRule {
 /// Points are in the path's own units. With a view box, set by [`crate::ui::Properties::view_box`], the element's
 /// box maps those units onto its size; without one, they are layout units like a [`super::curve::Curve`].
 ///
-/// The engine owns every path. Declare one with [`crate::ui::ElementContext::path`] and edit it with
+/// The engine owns every path. Declare one with [`crate::ui::ElementSlot::path`] and edit it with
 /// [`crate::ui::EvaluationContext::update_path`].
 pub struct Path {
 	id: u64,

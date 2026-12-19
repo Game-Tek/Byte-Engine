@@ -186,35 +186,11 @@ mod tests {
 			storage_backend::{MemoryStorageBackend, Query},
 		},
 		resources::{
-			shading::material::{Shader, ShaderArtifact},
+			shading::material::Shader,
 			shading::pipeline::{Pipeline, PipelineKind},
 		},
-		shader::program::{PreparedBeslShader, ShaderCompiler},
+		shader::program::LinkingShaderCompiler,
 	};
-
-	/// The `LinkingCompiler` struct stands in for the platform toolchain and keeps the interface reflection found, so
-	/// the tests depend only on chain generation, linking, and lowering.
-	struct LinkingCompiler;
-
-	impl ShaderCompiler for LinkingCompiler {
-		fn compile<'a>(
-			&'a self,
-			shader: PreparedBeslShader,
-			id: &'a str,
-		) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>> {
-			Box::pin(async move {
-				Ok((
-					Shader {
-						id: id.to_string(),
-						stage: shader.stage(),
-						interface: shader.interface().clone(),
-						artifact: ShaderArtifact::Spirv,
-					},
-					b"compiled-shader".to_vec().into_boxed_slice(),
-				))
-			})
-		}
-	}
 
 	const TILE_BEAD: &str = r#"{ "stage": "Tile", "tile": 16 }"#;
 
@@ -242,7 +218,7 @@ pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u, exposure: Exposure) -
 
 	fn asset_manager(assets: AssetTestStorageBackend, resources: MemoryStorageBackend) -> AssetManager {
 		let mut asset_manager = AssetManager::new(assets, resources);
-		asset_manager.set_shader_compiler(LinkingCompiler);
+		asset_manager.set_shader_compiler(LinkingShaderCompiler);
 		asset_manager.add_asset_handler(BESLShaderAssetHandler);
 		asset_manager.add_asset_handler(PipelineAssetHandler);
 		asset_manager.add_asset_handler(FusionAssetHandler);

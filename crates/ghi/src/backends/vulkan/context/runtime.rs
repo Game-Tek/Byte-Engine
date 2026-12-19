@@ -33,7 +33,6 @@ impl Context {
 			planning_storage: Default::default(),
 			factory,
 			pipelines: Vec::with_capacity(1024),
-			meshes: Vec::new(),
 			command_buffers: Vec::with_capacity(32),
 			synchronizers: Vec::with_capacity(32),
 			swapchains: Default::default(),

@@ -12,7 +12,6 @@ use crate::editor::kit::theme::{CORNER, SQUIRCLE, TEXT, panel, solid};
 use crate::editor::gym;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::flow;
-use crate::ui::{Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// The Place button's width, enough for a picked asset's name.

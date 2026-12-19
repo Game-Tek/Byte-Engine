@@ -7,7 +7,7 @@ use math::{Degrees, Point, UnitVector};
 use utils::Extent;
 
 use super::super::render_pass::{MotionParameters, motion_parameters};
-use super::{FIXTURE_TABLE_LENGTH, IDENTITY_AFFINE_MATRIX};
+use super::{FIXTURE_TABLE_LENGTH, IDENTITY_AFFINE_MATRIX, write_pod};
 use crate::rendering::shaders::shader_vm_test::{compile, empty_image, link_program, rgba, run_at};
 use crate::rendering::{Sink, View};
 
@@ -96,17 +96,7 @@ fn matrix(value: ghi::pod::Mat4f) -> Value {
 /// Returns the buffer bound as `motion_parameters` in `program`, holding `parameters`.
 pub(super) fn motion_parameter_buffer(program: &ExecutableProgram, parameters: MotionParameters) -> besl::vm::Buffer {
 	let mut buffer = program.buffer("motion_parameters");
-	for (member, value) in [
-		("current_view_projection", matrix(parameters.current_view_projection)),
-		("previous_view_projection", matrix(parameters.previous_view_projection)),
-		("background_to_previous_clip", matrix(parameters.background_to_previous_clip)),
-		("jitter", Value::Vec2F(parameters.jitter)),
-		("instance_slots", Value::U32(parameters.instance_slots)),
-		("previous_transforms_valid", Value::U32(parameters.previous_transforms_valid)),
-		("writes_motion", Value::U32(parameters.writes_motion)),
-	] {
-		buffer.write(member, value).expect("motion parameters");
-	}
+	write_pod(&mut buffer, &parameters);
 	buffer
 }
 

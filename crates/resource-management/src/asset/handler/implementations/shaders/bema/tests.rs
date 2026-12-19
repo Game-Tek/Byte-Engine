@@ -1,7 +1,7 @@
 
 use super::{MaterialParameter, ProgramGenerator};
 use crate::formats::bemx;
-use crate::shader::program::{PreparedBeslShader, ShaderCompiler};
+use crate::shader::program::LinkingShaderCompiler;
 use crate::types::AlphaMode;
 use crate::{
 	ReferenceModel,
@@ -11,45 +11,9 @@ use crate::{
 	},
 	r#async,
 	resource::storage_backend::MemoryStorageBackend,
-	resources::shading::material::{
-		Binding, BindingKind, MaterialModel, SetInterface, Shader, ShaderArtifact, ShaderInterface, ValueModel,
-		VariantModel,
-	},
-	shader::{besl::backends::msl::MSL_ENTRY_POINT, generator::ShaderGenerationSettings},
+	resources::shading::material::{MaterialModel, Shader, ValueModel, VariantModel},
+	shader::generator::ShaderGenerationSettings,
 };
-
-struct TestShaderCompiler;
-
-impl ShaderCompiler for TestShaderCompiler {
-	fn compile<'a>(
-		&'a self,
-		shader: PreparedBeslShader,
-		id: &'a str,
-	) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>> {
-		Box::pin(async move {
-			Ok((
-				Shader {
-					id: id.to_string(),
-					stage: shader.stage(),
-					interface: ShaderInterface {
-						varyings: Vec::new(),
-						workgroup_size: Some((128, 0, 0)),
-						sets: vec![SetInterface::with_bindings(
-							"material",
-							vec![Binding::new(0, BindingKind::StorageBuffer, 1, Some(4), true, false)],
-						)],
-						ray_payload: None,
-						tile: None,
-					},
-					artifact: ShaderArtifact::Msl {
-						entry_point: MSL_ENTRY_POINT.to_string(),
-					},
-				},
-				b"compiled-test-shader".to_vec().into_boxed_slice(),
-			))
-		})
-	}
-}
 
 /// The `MinimalTestShaderGenerator` struct isolates importer tests from renderer-specific material shader contracts.
 pub struct MinimalTestShaderGenerator;
@@ -117,7 +81,7 @@ async fn dynamic_variables_bake_their_defaults() {
 	let resource_storage_backend = MemoryStorageBackend::new();
 	let mut asset_manager = AssetManager::new(asset_storage_backend, resource_storage_backend);
 	asset_manager.set_program_generator("World", MinimalTestShaderGenerator);
-	asset_manager.set_shader_compiler(TestShaderCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 
 	let _: ReferenceModel<VariantModel> = asset_manager
@@ -209,7 +173,7 @@ async fn materials_store_a_hit_shader_when_the_generator_builds_one() {
 	let resource_storage_backend = MemoryStorageBackend::new();
 	let mut asset_manager = AssetManager::new(asset_storage_backend, resource_storage_backend);
 	asset_manager.set_program_generator("World", HitTestShaderGenerator);
-	asset_manager.set_shader_compiler(TestShaderCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 
 	let _: ReferenceModel<MaterialModel> = asset_manager
@@ -265,7 +229,7 @@ async fn intercepted_material_products(wants: fn(&str) -> bool) -> Vec<(String, 
 	let (products, received) = flume::unbounded();
 	let mut asset_manager = AssetManager::new(asset_storage_backend, MemoryStorageBackend::new());
 	asset_manager.set_program_generator("World", HitTestShaderGenerator);
-	asset_manager.set_shader_compiler(TestShaderCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.set_interceptor(Box::new(RecordingInterceptor { wants, products }));
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 
@@ -338,7 +302,7 @@ async fn a_dynamic_texture_fails_to_bake() {
 	);
 	let mut asset_manager = AssetManager::new(asset_storage_backend, MemoryStorageBackend::new());
 	asset_manager.set_program_generator("World", MinimalTestShaderGenerator);
-	asset_manager.set_shader_compiler(TestShaderCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 
 	let baked: Result<ReferenceModel<MaterialModel>, _> = asset_manager.bake_if_not_exists("dynamic_texture.bema").await;
@@ -385,7 +349,7 @@ fn domain_asset_manager(domain: &str) -> AssetManager {
 	let mut asset_manager = AssetManager::new(asset_storage_backend, MemoryStorageBackend::new());
 	asset_manager.set_program_generator("World", MinimalTestShaderGenerator);
 	asset_manager.set_program_generator("UI", FragmentTestGenerator);
-	asset_manager.set_shader_compiler(TestShaderCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 	asset_manager
 }
@@ -528,7 +492,7 @@ fn assembling_asset_manager(colors: &[&str], colliding: bool) -> AssetManager {
 			masked_only: false,
 		},
 	);
-	asset_manager.set_shader_compiler(TestShaderCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 	asset_manager
 }
@@ -674,7 +638,7 @@ async fn solved_variants_keep_their_static_values() {
 			masked_only: false,
 		},
 	);
-	asset_manager.set_shader_compiler(TestShaderCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 	let _: ReferenceModel<VariantModel> = asset_manager
 		.bake_if_not_exists("statics_variant.bema")
@@ -734,7 +698,7 @@ fn coverage_asset_manager(graph: &'static str, material_fields: &str, variants: 
 	let resource_storage_backend = MemoryStorageBackend::new();
 	let mut asset_manager = AssetManager::new(asset_storage_backend, resource_storage_backend);
 	asset_manager.set_program_generator("World", MinimalTestShaderGenerator);
-	asset_manager.set_shader_compiler(TestShaderCompiler);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
 	asset_manager.add_asset_handler(BEMAAssetHandler);
 	asset_manager
 }

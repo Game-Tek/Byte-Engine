@@ -1,34 +1,5 @@
-//! A level editor that runs inside the game it edits.
-//!
-//! The editor is not a separate program: the game installs it with [`install`] during setup and steps it with
-//! [`Editor::frame`] every tick. It draws its own UI layer over the game's frame, so the game keeps running and
-//! rendering under it. It reads and changes the scene through the inspector protocol, the same one the console and
-//! the HTTP inspector speak.
-//!
-//! F5 opens and closes it. Its modes stack as layers: the scene at the bottom, then a material graph, the palette,
-//! a setting being typed, or a carried load on top. The top layer takes input, and Escape pops it, so Escape steps
-//! back one mode at a time and closes the editor from the scene. While it's open, it frees the cursor and takes all
-//! of the game's input. It shows the game's camera until W, A, S, D, Space, Shift, or a right-button drag flies the
-//! view, which switches the game window to the editor's own camera, standing where the game's was; closing the editor
-//! gives the window the game's camera back. Clicking the game view selects what it shows, and the gizmo, drawn in its
-//! own render pass, moves, turns, or scales the selection, by the tool the toolbar picks.
-//! The command palette opens, as VS Code's does, on a scope picked by its shortcut: Cmd+A on what can be placed, a
-//! mesh, prefab, or light to drag into the scene or pin to the pointer with Enter until a click places it, and Cmd+K
-//! on that and the material graphs to edit on a node canvas. Cmd+E opens it on the resources to explore: material
-//! graphs, material variants, whose parameters it changes, meshes, and textures, decoded from their source images. Each
-//! opens in a window of its own, with its own layers and UI engine, which takes the input of that window; there, any of
-//! the shortcuts finds a node kind to add to the graph. A variant's window shows it on a sphere, and a mesh's window
-//! shows the mesh, both drawn on the editor's preview stage, a scene of its own; see `preview`.
-//! A prefab spawns where it's placed, with its parameters' defaults, through the spawner the game gave the inspector,
-//! so it knows the game's own kinds. Cmd+. opens it on the game's runtime settings, which Cmd+K finds too: Enter on one
-//! shows its value in the search field, and Enter again sets it to what the field says, as the console's `set` does.
-//!
-//! Cmd+K also finds the New level command, which lists the folders under the asset directory and writes an empty
-//! level into the one picked.
-//!
-//! While it's open, the warnings and errors the game logs show as toasts in the bottom-right corner.
-//!
-//! See [Edit a level in the running game](/docs/use/editor) for how to install it and what it edits.
+//! In-game level editor installed via [`install`] and stepped per tick with [`Editor::frame`] over the game's frame.
+//! Edits scenes through the inspector protocol with layered modes (scene, gizmo, palette, resource windows, fly camera); see [Edit a level in the running game](/docs/use/editor).
 
 #![expect(
 	clippy::disallowed_types,
@@ -83,8 +54,7 @@ use crate::ui::{Fonts, Key, Render, RenderRevision, Size, UiPoint, UiVector};
 /// The size a resource window opens at, in points.
 const RESOURCE_WINDOW: [u32; 2] = [1100, 720];
 
-/// The `ResourceWindow` struct is a window of its own where the editor shows one material graph or texture, so it can
-/// be edited beside the game instead of over it.
+/// Separate window for editing one resource (material graph, variant, mesh, or texture) beside the game.
 struct ResourceWindow {
 	/// The handle the window was created with.
 	window: Handle,
@@ -107,16 +77,13 @@ struct ResourceWindow {
 /// How often the editor asks the inspector for the scene, the same rate the console refreshes at.
 const SCENE_POLL: Duration = Duration::from_millis(250);
 
-/// The `Editor` struct is the editor layer a game installs over itself, which the game steps from its tick.
-///
-/// Create it with [`install`] before the game opens its first window, then call [`Editor::frame`] once per tick.
+/// In-game editor overlay; create with [`install`] before the first window and step each tick via [`Editor::frame`].
 pub struct Editor {
 	/// Lays out the editor's panels from the [`Shell`] state.
 	engine: Engine<Shell>,
 	/// Where the editor's renders go to its own UI render pass.
 	renders: Factory<Render>,
-	/// The window size of the last evaluation and the revision of the last render sent, so an idle editor isn't laid
-	/// out and an unchanged one isn't sent again; see [`present`].
+	/// Last evaluated size and sent render revision so idle or unchanged UIs skip work; see [`present`].
 	published: Option<(Size, RenderRevision)>,
 	/// The editor's actions, which its input layer resolves before the game's.
 	actions: interaction::input::Actions,
@@ -147,8 +114,7 @@ pub struct Editor {
 	picking: Option<Handle>,
 	/// The renderer's answers to screen scene queries.
 	hits: DefaultListener<CreateMessage<ScreenSceneHit>>,
-	/// What the gizmo's render pass draws, and the view it drew through, which the editor shows through `gizmo_feature`
-	/// once a frame.
+	/// Gizmo draw state and last-drawn view, published once per frame via `gizmo_feature`.
 	gizmo: interaction::gizmo::State,
 	gizmo_feature: crate::rendering::RenderFeatureId<interaction::gizmo::Gizmo>,
 	/// The entity being dragged with the gizmo, and the drag.
@@ -199,16 +165,13 @@ pub struct Editor {
 	window_cameras: DefaultChannel<SetWindowCamera>,
 	/// Where resource windows preview meshes and materials, apart from the game's world.
 	stage: views::preview::Stage,
-	/// The fonts the game gave [`install`], with the values font under [`kit::theme::VALUE_FONT`], which every resource
-	/// window draws with too; cloning shares the files.
-	// Shared, not owned: every resource window's text systems read these files; see `ui::Fonts`.
+	/// Shared font files (with [`kit::theme::VALUE_FONT`] alias) reused by every resource window; see `ui::Fonts`.
 	fonts: Vec<(&'static str, Arc<[u8]>)>,
 	/// The icons the editor draws, the game's over the editor's own, which every resource window draws too.
 	icons: Box<[(&'static str, crate::ui::Vector)]>,
 }
 
-/// The fonts the editor draws with: the game's `fonts`, and the second of them, or else the first, again under
-/// [`kit::theme::VALUE_FONT`], which the panels ask for to draw values.
+/// Appends the second font (or first) as [`kit::theme::VALUE_FONT`] so panels have a dedicated value typeface.
 fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
 	let mut typefaces = fonts.to_vec();
 	if let Some((_, values)) = fonts.get(1).or(fonts.first()) {
@@ -217,20 +180,8 @@ fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
 	typefaces
 }
 
-/// Installs the editor over `app` and returns it, so the game can step it with [`Editor::frame`].
-///
-/// Call it during setup, after the game's own render passes, before the first window, and before
-/// `crate::application::graphics::GraphicsApplication::launch_deferred_tasks_thread`: render passes register before the first
-/// window, the editor's pass must come last to draw over everything else, the game's own UI included, and the pipeline
-/// previews draw with loads on the loading thread. The game must use the default input, from `GraphicsApplication::setup_default_input`.
-/// `viewport` is the window size the editor lays out at until the first resize. The editor starts closed.
-///
-/// The editor and the windows it opens draw text with `fonts`: the first for names and labels, and the second, when
-/// given, for values, such as numbers and asset IDs; load each with [`crate::ui::load_font`]. Values draw with the
-/// first font without a second, and an empty list draws everything with a system font. See [`Fonts`].
-///
-/// They draw `icons` in place of the editor's own: name each [`crate::ui::Vector`] by the place it goes, such as
-/// [`views::icons::DELETE_ENTITY`]. A place left out keeps the editor's icon, and an empty list draws them all. See [`Icons`].
+/// Installs the editor over `app` (starts closed); call after game render passes and before the first window or deferred tasks thread so its pass draws last.
+/// Uses `fonts` (label/value via [`crate::ui::load_font`]; see [`Fonts`]) and `icons` (overrides e.g. [`views::icons::DELETE_ENTITY`]; see [`Icons`], [`crate::ui::Vector`]).
 pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, icons: Icons<'_>) -> Editor {
 	let fonts = typefaces(fonts);
 	let icons = views::icons::merged(icons);
@@ -298,12 +249,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 	}
 }
 
-/// Lays `engine` out for its window's size and sends its render to `renders` when it changed since `published`, the
-/// size it was last laid out for and the revision last sent. A changed pointer shape goes to `window` through
-/// `pointers`.
-///
-/// It skips the evaluation while the engine asks for none, through [`Engine::next_tick`], and the window keeps its
-/// size, so an idle interface costs nothing.
+/// Evaluates `engine` when due ([`Engine::next_tick`]) or resized, sending pointer, accessibility, and changed render updates so idle UIs cost nothing.
 fn present(
 	engine: &mut Engine<Shell>,
 	window: Option<Handle>,
@@ -336,8 +282,7 @@ fn present(
 	*published = Some((viewport, render.revision()));
 }
 
-/// Answers what assistive technology asks of the window `window`, whose interface `engine` lays out: a full tree when
-/// it starts reading, after which [`present`] sends each change, and the actions it asks for.
+/// Handles assistive-tech activation (sending the full tree; [`present`] sends diffs after) and action requests.
 fn answer_accessibility(
 	engine: &mut Engine<Shell>,
 	window: Handle,
@@ -361,15 +306,8 @@ fn window_transform(engine: &Engine<Shell>) -> crate::ui::accesskit::Affine {
 }
 
 impl Editor {
-	/// Shows `panel` at the bottom of the entity panel while an entity with a `T` component is selected, under a header
-	/// that reads `title`, in a column as tall as what the panel adds.
-	///
-	/// The editor runs `panel` with a [`Panel`] when such an entity is selected, and drops it when the selection
-	/// changes, so it can loop for as long as it shows: add its controls, then wait for clicks and frames. Register the
-	/// messages it posts and the properties it reads on the inspector, with
-	/// [`DefaultInspector::register_message`](crate::inspector::DefaultInspector::register_message) and
-	/// [`DefaultInspector::watch_property`](crate::inspector::DefaultInspector::watch_property). Panels show in the
-	/// order they're registered.
+	/// Registers a custom [`Panel`] shown in registration order at the bottom of the entity panel while an entity with `T` is selected.
+	/// Register its inspector channels via [`DefaultInspector::register_message`](crate::inspector::DefaultInspector::register_message) and [`DefaultInspector::watch_property`](crate::inspector::DefaultInspector::watch_property).
 	pub fn panel<T: 'static>(&mut self, title: &'static str, panel: impl AsyncFn(&mut Panel<'_>) + 'static) {
 		let panel = Rc::new(panel);
 		let mount: shell::Mount = Rc::new(move |ctx, entity| {
@@ -383,8 +321,7 @@ impl Editor {
 		});
 	}
 
-	/// Opens or closes the editor on F5 and Escape, feeds this tick's pointer input and resizes into the editor's UI,
-	/// lays it out, and sends the render when it changed.
+	/// Steps editor input, scene polling, gizmo/camera updates, and UI rendering for this tick.
 	pub fn frame(&mut self, app: &mut GraphicsApplication) {
 		while let Some(message) = self.windows.read() {
 			// The editor frees the cursor of the game's first window.
@@ -427,8 +364,7 @@ impl Editor {
 		}
 
 		self.follow_windows(app);
-		// What the shell edited in the last evaluation is posted before this frame's input, so a release ends the gesture
-		// only after the gesture's last edit joined its step.
+		// Post last frame's shell edits before this frame's input so a pointer release ends the gesture after its final edit.
 		self.post_edit(app);
 		// The list is taken out while it's read, since a toggle needs the whole editor, and put back to keep its storage.
 		let mut resolved = std::mem::take(&mut self.resolved);
@@ -493,9 +429,7 @@ impl Editor {
 		self.show_thumbnails(app);
 	}
 
-	/// Gives every open palette, in the editor's window and in resource windows, the thumbnails of the resources its
-	/// rows show: asks the loader for those it lacks and hands each shell those that arrived. A shell without a
-	/// palette lets its thumbnails go.
+	/// Requests missing thumbnails for every open palette and forwards arrived pixels to each shell (clearing when closed).
 	fn show_thumbnails(&mut self, app: &GraphicsApplication) {
 		let mut arrived = Vec::new();
 		self.thumbnails.receive(|id| arrived.push(id.to_owned()));
@@ -530,8 +464,7 @@ impl Editor {
 		}
 	}
 
-	/// Writes what each resource window changed, lays it out, and sends its render when it changed. Closes a window
-	/// whose last layer Escape popped, and every one once the editor closed.
+	/// Persists edits, updates previews, and presents each resource window; closes any whose layers emptied or when the editor closes.
 	fn step_resources(&mut self, app: &mut GraphicsApplication) {
 		self.stage.adopt();
 		let open = self.engine.ctx().layers.open();
@@ -560,9 +493,7 @@ impl Editor {
 			{
 				log::warn!("{error}");
 			}
-			// The preview follows the drag and scroll the panel took, fills the room the panel leaves it, and shows once
-			// the renderer named its image.
-			// The shell is written only when the panel took a drag or a scroll, or what the stage reports changed.
+			// Only mutate the shell when preview input or stage state changed, keeping idle reactive components asleep.
 			if let Some(slot) = resource.preview {
 				let shell = resource.engine.ctx();
 				let (turn, zoom) = if shell.turn.is_some() || shell.zoom != 0.0 {
@@ -605,9 +536,7 @@ impl Editor {
 		}
 	}
 
-	/// Opens `layer`, such as a material graph or a texture, in a window of its own titled `id`, the asset it shows,
-	/// with `subject` on the stage for its main panel to show. The window draws only its own interface, which its
-	/// engine lays out with `layer` at the bottom of its stack. An asset already open in a window doesn't open again.
+	/// Opens `layer` (and optional preview `subject`) in a dedicated window titled `id`, deduplicating already-open assets.
 	fn open_resource(
 		&mut self,
 		app: &mut GraphicsApplication,
@@ -643,8 +572,7 @@ impl Editor {
 		});
 	}
 
-	/// Answers one resolved action on `self.engine`: the main window's, or a resource window's while it takes its place.
-	/// Only the main window, the `scene`, shows the game, so only its presses grab the gizmo or pick what they land on.
+	/// Dispatches one resolved action to `self.engine`; gizmo grabbing and scene picking only apply when `scene` is the main window.
 	fn act(&mut self, app: &mut GraphicsApplication, action: ResolvedAction, scene: bool) {
 		let handle = action.action;
 		let repeat = action.phase == ActionPhase::Repeated;
@@ -691,8 +619,7 @@ impl Editor {
 				}
 				match action.phase {
 					ActionPhase::Started => {
-						// A press the editor's panels don't take lands on the game view, where it grabs the gizmo
-						// or picks a mesh.
+						// Unclaimed presses on the game view grab the gizmo or pick a mesh.
 						if !self.engine.pointer_pressed(pointer) && scene && !self.grab(pointer) {
 							self.pick(app, pointer);
 						}
@@ -719,8 +646,7 @@ impl Editor {
 					self.hover(pointer);
 				}
 			}
-			// A scroll over the scene, where no panel takes it, sets how fast the camera flies, or with Alt how wide it
-			// sees.
+			// Unclaimed scroll over the scene adjusts fly speed, or FOV when Alt is held.
 			Value::Float(v) if handle == self.actions.scroll => {
 				if scene && v != 0.0 && self.flies() && self.engine.hit(self.pointer).is_none() {
 					let gym = matches!(self.engine.ctx().layers.top(), Some(Layer::Gym(_)));
@@ -734,9 +660,7 @@ impl Editor {
 				}
 			}
 			Value::Unicode(character) if handle == self.actions.character => {
-				// A character that presses a key runs its binding when one applies, and types otherwise, as it does
-				// into a field taking text, where no such binding applies. It already carries the modifiers that typed
-				// it, such as Shift for a slash on many layouts, so it matches with none held.
+				// Typed characters already encode Shift/layout modifiers, so match bindings with empty `Held` before falling back to text input.
 				let run = interaction::bindings::Key::typed(character).and_then(|key| {
 					interaction::bindings::pressed(&self.situation(scene), interaction::bindings::Held::default(), key, repeat)
 				});
@@ -787,8 +711,7 @@ impl Editor {
 		}
 	}
 
-	/// Opens the level `id` as a gym: spawns it on the stage, in a slot as large as the gym's picture, and shows it in
-	/// the gym's panel, seen from behind and above where it stands.
+	/// Spawns level `id` on the preview stage as a gym and pushes its overlay layer.
 	fn open_gym(&mut self, app: &mut GraphicsApplication, id: &str) {
 		let (viewport, scale) = (self.engine.ctx().viewport, self.engine.ctx().scale);
 		let [.., width, height] = gym::picture([viewport.x(), viewport.y()]).map(|side| side * scale);
@@ -830,8 +753,7 @@ impl Editor {
 			.collect()
 	}
 
-	/// Moves the camera to the view of the waypoint at `index` of [`Self::waypoints`]: the gym's camera while a gym is
-	/// open, otherwise the editor's, which takes over from the game's.
+	/// Teleports the gym or editor camera to waypoint `index` from [`Self::waypoints`].
 	fn go_to(&mut self, app: &GraphicsApplication, index: usize) {
 		let Some((_, view)) = self.waypoints().into_iter().nth(index) else {
 			return;
@@ -851,9 +773,7 @@ impl Editor {
 			.send(TransformationUpdate::new(camera, fly.transform()));
 	}
 
-	/// Selects `entity` and glides the editor's camera along its view until the entity sits in the middle of it: the
-	/// middle of its stored mesh, framed whole, when it draws one, or else its origin; see [`interaction::fly::subject`]. The glide
-	/// takes as long as the scene list's highlight takes to slide to the entity's row; see [`views::drawer::following`].
+	/// Selects `entity` and glides the editor camera to frame it ([`interaction::fly::subject`]) in sync with the scene highlight ([`views::drawer::following`]).
 	fn look_at(&mut self, app: &GraphicsApplication, entity: Handle) {
 		let Some(found) = self.engine.ctx().scene.iter().find(|found| found.handle == entity) else {
 			return;
@@ -877,8 +797,7 @@ impl Editor {
 		};
 		let (target, distance) = interaction::fly::subject(&transform, bounds);
 		let framed = fly.framing(target, distance);
-		// The camera glides there as the scene list's highlight slides to the entity's row, and arrives with it; under
-		// reduced motion both jump.
+		// Glide in sync with the scene highlight, or jump immediately under reduced motion.
 		match app.motion() {
 			MotionPreference::Full => fly.glide(&framed),
 			MotionPreference::Reduced => *fly = framed,
@@ -888,8 +807,7 @@ impl Editor {
 			.send(TransformationUpdate::new(camera, fly.transform()));
 	}
 
-	/// Places a waypoint in the scene where the editor's camera stands, looking where it looks, named after how many
-	/// the scene has.
+	/// Spawns a numbered waypoint at the editor camera's current transform.
 	fn save_waypoint(&mut self, app: &mut GraphicsApplication) {
 		self.take_over(app);
 		let Some((fly, _)) = &self.flight else {
@@ -913,9 +831,7 @@ impl Editor {
 		}
 	}
 
-	/// Lays each window's UI out at its layout size and scale, as the application reports them, once they changed:
-	/// after a resize, a move to another display, or a new `ui.scale`. Each UI also follows the player's motion
-	/// preference and text scale.
+	/// Syncs each window's layout size, UI scale, motion preference, and text scale from `app`.
 	fn follow_windows(&mut self, app: &GraphicsApplication) {
 		let main = self.window.map(|(window, _)| (window, &mut self.engine));
 		let resources = self
@@ -970,11 +886,7 @@ impl Editor {
 		}
 	}
 
-	/// Opens or closes the editor to match its layers: it's open while any layer is.
-	///
-	/// An open editor shows its pass, frees the game window's cursor, and takes all of the game's input, so the game's
-	/// held actions end. A closed one gives the window its own cursor capture back, and bypasses its pass once the
-	/// scene drawer has slid out.
+	/// Syncs open/closed state with layers: enables the pass, frees the cursor, and cancels game input when open; restores them and bypasses the pass once the drawer exits.
 	fn sync_open(&mut self, app: &mut GraphicsApplication) {
 		let open = self.engine.ctx().layers.open();
 		// A closed editor's pass draws until the scene drawer has left, and then forwards the frame unchanged.
@@ -1007,17 +919,14 @@ impl Editor {
 		}
 	}
 
-	/// Whether the fly keys and the right-button drag fly a camera: while the scene or a gym is the top layer, so a
-	/// field taking text or the palette keeps the keys, no system key is held, so Cmd+A and Cmd+S stay shortcuts, and no
-	/// gizmo drag is held, so Shift refines its snap instead of lowering the camera.
+	/// True when fly keys/look drag should steer the camera (top layer is scene/gym, no Cmd shortcut, and no gizmo drag).
 	fn flies(&mut self) -> bool {
 		!self.held.contains(interaction::bindings::Key::Cmd)
 			&& self.drag.is_none()
 			&& matches!(self.engine.ctx().layers.top(), Some(Layer::Scene | Layer::Gym(_)))
 	}
 
-	/// Moves the editor's camera on by this frame's keys and drag, switching the game window to it on its first move,
-	/// and lets it glide to a stop once they're released.
+	/// Steps the gym or editor camera from this frame's thrust/look input, taking over from the game camera on first move.
 	fn fly_camera(&mut self, app: &GraphicsApplication) {
 		let now = Instant::now();
 		// A long frame, such as the first after a pause, moves the camera no further than a short one.
@@ -1052,9 +961,7 @@ impl Editor {
 			.send(TransformationUpdate::new(camera, transform));
 	}
 
-	/// Switches the game window to the editor's camera, with the game camera's settings and standing where it stands, so
-	/// the view doesn't jump. Does nothing while the window shows the editor's camera already, or before the scene lists
-	/// a camera.
+	/// Switches the game window to the editor's camera at the game camera's pose so the view doesn't jump.
 	fn take_over(&mut self, app: &GraphicsApplication) {
 		let Some((window, _)) = self.window else {
 			return;
@@ -1090,8 +997,7 @@ impl Editor {
 		self.flight = Some((fly, game.handle));
 	}
 
-	/// Narrows or widens the editor camera's view by one Alt+scroll of `delta`, switching the game window to the
-	/// editor's camera first, so the game's camera keeps its own field of view.
+	/// Adjusts the editor camera's FOV by Alt+scroll `delta` without altering the game camera's FOV.
 	fn widen(&mut self, app: &GraphicsApplication, delta: f32) {
 		self.take_over(app);
 		let (Some(camera), Some((_, game))) = (self.camera, &self.flight) else {
@@ -1123,16 +1029,13 @@ impl Editor {
 		self.look = None;
 	}
 
-	/// Asks the renderer which mesh the game's camera shows at `pointer`, in normalized window coordinates.
-	///
-	/// The answer arrives a few frames later; [`Self::adopt_hits`] selects it.
+	/// Issues a screen pick query at normalized `pointer`; [`Self::adopt_hits`] selects the hit when it arrives.
 	fn pick(&mut self, app: &GraphicsApplication, pointer: UiPoint) {
 		let shell = self.engine.ctx();
 		let Some(camera) = shell.camera() else {
 			return;
 		};
-		// The pointer runs from -1 at the left and bottom edges to 1 at the right and top; the query counts pixels
-		// from the top-left one.
+		// Map pointer [-1, 1] (y-up) to top-left pixel coordinates for the query.
 		let pixel = |normalized: f32, extent: f32| ((normalized + 1.0) * 0.5 * extent).clamp(0.0, extent - 1.0) as u32;
 		let [width, height] = [shell.viewport.x() * shell.scale, shell.viewport.y() * shell.scale];
 		let point = [pixel(pointer.x, width), pixel(-pointer.y, height)];
@@ -1192,8 +1095,7 @@ impl Editor {
 		gym.ask_pick(&self.stage, pixel);
 	}
 
-	/// Keeps the gym's slot as large as its picture, and gives the panel the image it's drawn into once the renderer
-	/// named it.
+	/// Keeps the gym's preview slot sized to its picture and publishes its rendered image handle to the shell.
 	fn show_gym(&mut self) {
 		let shell = self.engine.ctx();
 		let Some(gym) = shell.layers.gym() else {
@@ -1217,8 +1119,7 @@ impl Editor {
 		self.engine.ctx_mut().search_scene = true;
 	}
 
-	/// Selects the entity `step` rows from the selected one in the scene list, turning around past the first and the
-	/// last, or the first or the last row while nothing the list shows is selected.
+	/// Moves selection by `step` rows in the scene list with wraparound, or picks an end row if nothing is selected.
 	fn step_selection(&mut self, step: isize) {
 		let shell = self.engine.ctx_mut();
 		let rows = shell.shown.len();
@@ -1258,8 +1159,7 @@ impl Editor {
 		}
 	}
 
-	/// What the editor is doing in the window whose engine is `self.engine`, the main one when `scene`, for the
-	/// bindings to decide which apply.
+	/// Snapshot of active window/layer/drag state used to match key bindings.
 	fn situation(&mut self, scene: bool) -> interaction::bindings::Situation<'_> {
 		let dragging = self.drag.is_some();
 		let shell = self.engine.ctx_mut();
@@ -1271,13 +1171,10 @@ impl Editor {
 		}
 	}
 
-	/// The one path every key the bindings listen for takes: it keeps [`Self::held`], lets a focused field hear Enter
-	/// and Escape, measures a drag again when a held key changes how it snaps or carries, and runs what a press binds.
-	/// A key `repeat` runs only a binding that repeats.
+	/// Unified key handler: updates [`Self::held`], forwards Enter/Escape to fields, re-evaluates drag snaps, and runs matching bindings.
 	fn press(&mut self, app: &mut GraphicsApplication, key: interaction::bindings::Key, down: bool, repeat: bool, scene: bool) {
 		self.held.set(key, down);
-		// A resource window's engine stands in the main one's place while its input is handled, so the window the key
-		// reached reads it too, as a mesh window's material names do Alt.
+		// Mirror held keys into the active engine (main or swapped resource window) so resource panels can read modifiers like Alt.
 		let shell = self.engine.ctx_mut();
 		shell.held = self.held;
 		// Letting go of the modifiers ends the shortcut they started, run or not.
@@ -1308,9 +1205,7 @@ impl Editor {
 		}
 	}
 
-	/// Opens the palette on `asked`, closes it when it's already open on that scope, or switches it to that scope, as
-	/// VS Code's shortcuts do. What the palette opens over picks the scope it opens on: over a material graph, it finds
-	/// the graph's node kinds. A carried load or a field taking text keeps the palette closed.
+	/// Opens, switches, or closes the command palette for `asked` (resolved against the active layer); ignored while carrying or typing.
 	fn toggle_palette(&mut self, app: &GraphicsApplication, asked: views::palette::Scope) {
 		let layers = &mut self.engine.ctx_mut().layers;
 		if matches!(layers.top(), None | Some(Layer::Carry(_) | Layer::Typing)) {
@@ -1335,12 +1230,7 @@ impl Editor {
 		}
 	}
 
-	/// Routes the pointer's press, motion, and release to the top layer when it's a carried load or the palette, and
-	/// returns whether it took them.
-	///
-	/// A pinned load is placed by the next press, a dragged one by its release. A press on a palette result picks it: it
-	/// spawns once the pointer leaves the palette, and follows the pointer until the release, or, released on the same
-	/// result, it's pinned. A press elsewhere closes the palette and goes on to the scene.
+	/// Routes pointer events to a top carry, gym, or palette/setting layer (drag-out carries, click picks, outside click closes), returning whether consumed.
 	fn layer_takes(&mut self, app: &mut GraphicsApplication, phase: ActionPhase, pointer: UiPoint) -> bool {
 		let shell = self.engine.ctx_mut();
 		match shell.layers.top() {
@@ -1390,8 +1280,7 @@ impl Editor {
 					&& let Some(entry) = entry_at(&shell.layers, row)
 				{
 					self.palette_press = None;
-					// Only what's placed can be dragged into the scene; a material graph opens, and a node kind is
-					// added, when its row is clicked.
+					// Only placeable entries drag into the scene; graphs and node kinds open/add on click.
 					if entry.kind.places() {
 						shell.layers.pop();
 						self.remember(&entry);
@@ -1424,8 +1313,7 @@ impl Editor {
 		Some(view.ray([self.pointer.x, self.pointer.y]))
 	}
 
-	/// Carries what `entry` places from the ground under the pointer: `held` when dragged out of the palette, pinned
-	/// otherwise. A mesh or light spawns now, to follow the pointer; a prefab spawns where it's placed.
+	/// Starts carrying `entry` at the ground under the pointer (`held` if dragged); meshes/lights spawn immediately, prefabs spawn on placement.
 	fn spawn_carry(&mut self, app: &mut GraphicsApplication, entry: &views::palette::Entry, held: bool) {
 		let (light, kind, settings) = match entry.kind {
 			views::palette::Kind::Prefab => {
@@ -1448,8 +1336,7 @@ impl Editor {
 		self.carry_spawned(app, entry.name(), light, kind, settings, held);
 	}
 
-	/// Spawns an entity named `name` holding the component `kind` with the payload `settings`, a mesh or a `light`,
-	/// under the pointer, and carries it until it's placed.
+	/// Spawns a carried mesh or light entity under the pointer until placed.
 	fn carry_spawned(
 		&mut self,
 		app: &mut GraphicsApplication,
@@ -1475,10 +1362,7 @@ impl Editor {
 		}
 	}
 
-	/// Moves the carried mesh to the surface under the pointer: the first body the pointer's ray meets, as the physics
-	/// world answers, or the ground when it meets none.
-	///
-	/// One query waits at a time, so the mesh follows the pointer a physics step behind.
+	/// Raycasts the carried entity onto the physics surface or ground plane under the pointer (one in-flight query at a time).
 	fn move_carry(&mut self, app: &GraphicsApplication) {
 		let ray = self.pointer_ray();
 		if !matches!(self.engine.ctx().layers.top(), Some(Layer::Carry(_))) {
@@ -1530,11 +1414,9 @@ impl Editor {
 		}
 	}
 
-	/// Posts the deletion and the change the properties panel made to the game: a deletion as a `Delete`, a transform
-	/// as a `TransformationUpdate`, camera settings as a `CameraUpdate`, and light settings as the light's own update.
+	/// Posts queued deletions, custom panel messages, and property edits from the shell to the game via the inspector.
 	fn post_edit(&mut self, app: &GraphicsApplication) {
-		// The shell is read first and written only when it holds something to post, so a quiet frame leaves the
-		// components that follow it asleep.
+		// Check read-only first so quiet frames don't wake reactive shell components.
 		let shell = self.engine.ctx();
 		if shell.delete.is_none() && shell.posts.is_empty() && shell.edit.is_none() {
 			return;
@@ -1576,8 +1458,7 @@ impl Editor {
 				entity.camera = Some(camera);
 				(CAMERA_UPDATE_MESSAGE_TYPE, payload)
 			}
-			// A name isn't an inspector message: publishing another one replaces it, and the scene's next poll lists it,
-			// so the scene list sees the rename.
+			// Renames bypass inspector messages by deriving a new `Name` component picked up on the next scene poll.
 			views::fields::Change::Name(name) => {
 				app.world()
 					.factory::<crate::gameplay::Name>()
@@ -1599,10 +1480,7 @@ impl Editor {
 		}
 	}
 
-	/// Writes the open material graph to its source file through the inspector when the canvas asked to save it.
-	///
-	/// A graph that breaks the format's rules isn't written; the canvas shows why. A written graph is baked again, as
-	/// after any source change, so the game's materials show the edit.
+	/// Writes the open material graph to its source asset when requested so it rebakes; invalid graphs report errors on the canvas.
 	fn save_graph(&mut self, app: &GraphicsApplication) {
 		if !self.engine.ctx().save_graph {
 			return;
@@ -1626,8 +1504,7 @@ impl Editor {
 		}
 	}
 
-	/// Leaves the carried mesh where it is, or spawns the carried prefab there, and selects it, so the gizmo can move it
-	/// on. A prefab's first entity is selected.
+	/// Finalizes a carried mesh/light or spawns a carried prefab at its position and selects it.
 	fn place_carry(&mut self, app: &mut GraphicsApplication) {
 		let layers = &mut self.engine.ctx_mut().layers;
 		if layers.carry_mut().is_none() {
@@ -1652,8 +1529,7 @@ impl Editor {
 		self.engine.ctx_mut().selected = Some(entity);
 	}
 
-	/// Shows the warnings and errors logged since the last frame as toasts, while the editor is open. Those logged
-	/// while it's closed are passed over.
+	/// Surfaces new warnings/errors as toasts while open, skipping entries logged while closed.
 	fn toast_log(&mut self) {
 		use crate::core::log_capture::{self, LineKind};
 		let open = self.layer.borrow().open;
@@ -1714,8 +1590,7 @@ impl Editor {
 		true
 	}
 
-	/// Moves, turns, or scales the dragged entity to follow `pointer` along the grabbed part, and posts its new
-	/// transform to the game through the inspector.
+	/// Applies the active gizmo drag at `pointer` (with snap/carry modifiers) and posts the updated transform.
 	fn drag_to(&mut self, app: &GraphicsApplication, pointer: UiPoint) {
 		let held = self.held;
 		let situation = self.situation(true);
@@ -1755,10 +1630,7 @@ impl Editor {
 		}
 	}
 
-	/// Publishes where the pointer dragging the gizmo is, for the hint bar to tell when the user stopped.
-	///
-	/// It writes the shell only when the drag moved, started, or ended, so components that follow it stay asleep
-	/// while nothing changes.
+	/// Publishes the gizmo drag pointer to the shell only when changed so the hint bar stays asleep while idle.
 	fn publish_drag(&mut self) {
 		let dragged = self.drag.is_some().then_some([self.pointer.x, self.pointer.y]);
 		if self.engine.ctx().dragged != dragged {
@@ -1766,8 +1638,7 @@ impl Editor {
 		}
 	}
 
-	/// Moves the editor's camera by `offset`, the step a gizmo drag just moved its entity, so the entity stays where
-	/// it is on screen. Takes the game window over first, so the game's own camera never moves.
+	/// Shifts the editor camera by `offset` during a carry-drag so the moved entity stays fixed on screen.
 	fn carry_camera(&mut self, app: &GraphicsApplication, offset: Vector) {
 		if offset == Vector::new(0.0, 0.0, 0.0) {
 			return;
@@ -1788,8 +1659,7 @@ impl Editor {
 		self.apply(app, operation);
 	}
 
-	/// Undoes the last step, or redoes the last undone one when `redo`, applying its operations as an edit does. With
-	/// nothing left to undo or redo, it says so in a toast.
+	/// Undoes or redoes the last history step (cancelling any active drag) and toasts if the stack is empty.
 	fn step_history(&mut self, app: &GraphicsApplication, redo: bool) {
 		// An undo mid-drag would fight the drag, which moves from where it started.
 		self.release_gizmo();
@@ -1814,9 +1684,7 @@ impl Editor {
 		self.applying = operations;
 	}
 
-	/// Applies `operation` to the editor's copy of its entity and posts it to the game: the one path edits, undo, and
-	/// redo all change the game through. The copy changes at once, so the gizmo and the properties panel follow without
-	/// waiting for the next scene poll.
+	/// Applies `operation` to the cached entity immediately (so UI/gizmo don't lag a poll) and posts it to the game.
 	fn apply(&mut self, app: &GraphicsApplication, operation: interaction::history::Operation) {
 		let interaction::history::Operation { entity: handle, delta } = operation;
 		let shell = self.engine.ctx_mut();
@@ -1846,11 +1714,7 @@ impl Editor {
 		state.stretch = None;
 	}
 
-	/// Reads the scene through the inspector, as the console and HTTP inspector do, at most every [`SCENE_POLL`], and
-	/// returns whether it read.
-	///
-	/// It doesn't read while the editor is closed, since nothing shows the scene then and the first frame after opening
-	/// reads it again, or during a gizmo drag, when the inspector may still report where the entity was.
+	/// Polls the scene via the inspector at most every [`SCENE_POLL`]; skipped while closed or dragging so stale polls don't fight a drag.
 	fn poll_scene(&mut self, app: &GraphicsApplication) -> bool {
 		if !self.layer.borrow().open || self.drag.is_some() {
 			return false;
@@ -1874,8 +1738,7 @@ impl Editor {
 		true
 	}
 
-	/// Finds the rows the overview lists, when the scene was just read or the search changed, and has the list rebuilt
-	/// when they changed.
+	/// Recomputes filtered scene rows when polled or search text changed, bumping `scene_revision` if the list changed.
 	fn find_shown(&mut self, polled: bool) {
 		let shell = self.engine.ctx();
 		if !polled && shell.search == self.searched {
@@ -1900,12 +1763,7 @@ fn remove_carried(app: &GraphicsApplication, carry: interaction::carry::Carry) {
 	}
 }
 
-/// Gathers what the palette's `scope` finds: the node kinds for a graph, led by a new variant of each root material
-/// the open `graph` computes; the runtime settings for settings; the resources to explore for exploring; the root
-/// materials for a new variant; the source folders for what's being created; the textures for a texture parameter;
-/// the levels for a gym; nothing for waypoints, which the editor lists; otherwise the stored meshes, the prefabs, every
-/// kind of light, and the Browse gym command, and for everything, also the Save view as waypoint, New level, New
-/// material, and New variant commands, the resources to explore, and the runtime settings.
+/// Collects command palette entries for `scope` (nodes, settings, explorable resources, commands, or placeable assets).
 fn palette_entries(
 	app: &GraphicsApplication,
 	scope: &views::palette::Scope,
@@ -1971,9 +1829,7 @@ fn palette_entries(
 		Ok(meshes) => entries.extend(meshes.into_iter().map(|id| Entry::new(id, Kind::Mesh))),
 		Err(error) => log::warn!("The palette couldn't list the game's meshes. {error}"),
 	}
-	// A development build bakes a prefab from its source when it spawns, so its sources are what can spawn: the
-	// store may still hold prefabs whose sources were deleted, and lacks those not baked yet. A build without
-	// sources spawns what the store holds.
+	// Prefer source prefabs in dev builds (baked on spawn) so deleted sources aren't listed and unbaked ones are; fall back to store.
 	match app
 		.inspector()
 		.source_assets("prefab")
@@ -1999,8 +1855,7 @@ fn palette_entries(
 	entries
 }
 
-/// Adds the resources the explorer opens to `entries`: the `.bemx` material graphs and the PNG and JPEG texture
-/// sources a development build can read.
+/// Appends explorable resources (`.bemx` graphs, material variants, and source textures) to `entries`.
 fn explorable(app: &GraphicsApplication, entries: &mut Vec<views::palette::Entry>) {
 	use views::palette::{Entry, Kind};
 	match app.inspector().source_assets("bemx") {
@@ -2026,49 +1881,3 @@ fn textures(app: &GraphicsApplication, entries: &mut Vec<views::palette::Entry>)
 	}
 }
 
-/// The editor carries out what its key bindings ask; see [`interaction::bindings::BINDINGS`].
-impl interaction::bindings::EditorCommands for Editor {
-	fn pop(&mut self, app: &GraphicsApplication) {
-		Editor::pop(self, app);
-	}
-
-	fn toggle_palette(&mut self, app: &GraphicsApplication, scope: views::palette::Scope) {
-		Editor::toggle_palette(self, app, scope);
-	}
-
-	fn step_history(&mut self, app: &GraphicsApplication, redo: bool) {
-		Editor::step_history(self, app, redo);
-	}
-
-	fn request_graph_save(&mut self) {
-		Editor::request_graph_save(self);
-	}
-
-	fn step_selection(&mut self, step: isize) {
-		Editor::step_selection(self, step);
-	}
-
-	fn request_scene_search(&mut self) {
-		Editor::request_scene_search(self);
-	}
-
-	fn move_highlight(&mut self, delta: isize) {
-		Editor::move_highlight(self, delta);
-	}
-
-	fn pick_highlighted(&mut self, app: &mut GraphicsApplication) {
-		Editor::pick_highlighted(self, app);
-	}
-
-	fn set_setting(&mut self, app: &GraphicsApplication) {
-		Editor::set_setting(self, app);
-	}
-
-	fn place_from_gym(&mut self, app: &mut GraphicsApplication) {
-		Editor::place_from_gym(self, app);
-	}
-
-	fn leave_gym(&mut self, app: &GraphicsApplication) {
-		Editor::leave_gym(self, app);
-	}
-}

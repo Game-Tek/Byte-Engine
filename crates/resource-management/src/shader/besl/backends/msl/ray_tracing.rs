@@ -117,29 +117,29 @@ impl<'p> Generator<'p> {
 	/// The kernel takes every descriptor set and the push constant its program declares, read or not, because it
 	/// passes their addresses to the closest hits it runs, and a closest hit can read what the kernel doesn't.
 	pub(crate) fn generate_ray_generation_shader(&mut self, string: &mut String, order: &[besl::NodeId], main: &besl::NodeId) {
-		let program = self.program;
-		let nodes = self.classify_nodes(order);
-		self.emit_storage_declarations(string, &nodes.declarations, None);
-		if let Some(push_constant) = nodes.push_constant {
-			self.emit_push_constant_struct(string, push_constant);
-		}
-		self.emit_buffer_binding_structs(string, &nodes.bindings);
-		self.emit_argument_buffer_structs(string);
-
-		let payload = invoke_payload(program, order);
-		if let Some(payload) = &payload {
-			self.emit_invoke_helper(string, payload);
-		}
-
-		let context = RayTracingStageContext {
-			closest_hit: false,
-			has_push_constant: nodes.push_constant.is_some(),
-			invokes: payload.is_some(),
-		};
-		let previous_ray_tracing_stage_context = self.ray_tracing_stage_context.replace(context);
-		self.emit_functions(string, &nodes.functions);
-		self.emit_ray_generation_entry_point(string, main, context);
-		self.ray_tracing_stage_context = previous_ray_tracing_stage_context;
+		self.emit_shader_module(
+			string,
+			order,
+			None,
+			|this, string, nodes| {
+				let payload = invoke_payload(this.program, order);
+				if let Some(payload) = &payload {
+					this.emit_invoke_helper(string, payload);
+				}
+				StageContext::RayTracing(RayTracingStageContext {
+					closest_hit: false,
+					has_push_constant: nodes.push_constant.is_some(),
+					invokes: payload.is_some(),
+				})
+			},
+			|this, string, _| {
+				let Some(StageContext::RayTracing(context)) = &this.stage_context else {
+					return;
+				};
+				let context = *context;
+				this.emit_ray_generation_entry_point(string, main, context);
+			},
+		);
 	}
 
 	/// Declares the closest-hit function type for `payload`, and `_besl_invoke`, which runs the closest hit of a hit's
@@ -237,24 +237,25 @@ impl<'p> Generator<'p> {
 		order: &[besl::NodeId],
 		main: &besl::NodeId,
 	) -> Result<(), ()> {
-		let nodes = self.classify_nodes(order);
-		self.emit_storage_declarations(string, &nodes.declarations, None);
-		if let Some(push_constant) = nodes.push_constant {
-			self.emit_push_constant_struct(string, push_constant);
-		}
-		self.emit_buffer_binding_structs(string, &nodes.bindings);
-		self.emit_argument_buffer_structs(string);
-
-		let context = RayTracingStageContext {
-			closest_hit: true,
-			has_push_constant: nodes.push_constant.is_some(),
-			invokes: false,
-		};
-		let previous_ray_tracing_stage_context = self.ray_tracing_stage_context.replace(context);
-		self.emit_functions(string, &nodes.functions);
-		let result = self.emit_closest_hit_entry_point(string, main, context);
-		self.ray_tracing_stage_context = previous_ray_tracing_stage_context;
-		result
+		self.emit_shader_module(
+			string,
+			order,
+			None,
+			|_, _, nodes| {
+				StageContext::RayTracing(RayTracingStageContext {
+					closest_hit: true,
+					has_push_constant: nodes.push_constant.is_some(),
+					invokes: false,
+				})
+			},
+			|this, string, _| {
+				let Some(StageContext::RayTracing(context)) = &this.stage_context else {
+					return Err(());
+				};
+				let context = *context;
+				this.emit_closest_hit_entry_point(string, main, context)
+			},
+		)
 	}
 
 	/// Writes a closest hit's `main` as a function that returns the payload, then the visible entry point that unpacks

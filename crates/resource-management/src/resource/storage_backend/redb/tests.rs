@@ -1,9 +1,9 @@
 use super::{
 	PACKED_RESOURCES_FILE, RESOURCE_MANAGEMENT_CODE_HASH, RESOURCE_MANAGEMENT_SIGNATURE_FILE, ReDBStorageBackend,
-	ResourceStorageMode, STAGED_RESOURCE_FILE_PREFIX, resource_payload_path, validate_resource_management_signature,
+	ResourceStorageMode, resource_payload_path, validate_resource_management_signature,
 };
 use crate::{
-	Model, ProcessedAsset, SerializableResource,
+	Model, ProcessedAsset, ResourceId, SerializableResource,
 	resource::storage_backend::{Query, QueryCursor, QueryError, ReadStorageBackend, WriteStorageBackend},
 };
 #[cfg(debug_assertions)]
@@ -83,32 +83,82 @@ fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
 	}
 }
 
-fn backend_with_mode(storage_mode: ResourceStorageMode) -> ReDBStorageBackend {
-	ReDBStorageBackend::new_writable(unique_temp_dir("byte-engine-redb-tests"), Some(storage_mode), None).unwrap()
+struct TempBackend {
+	backend: Option<ReDBStorageBackend>,
+	path: std::path::PathBuf,
 }
 
-fn backend() -> ReDBStorageBackend {
+impl std::ops::Deref for TempBackend {
+	type Target = ReDBStorageBackend;
+	fn deref(&self) -> &Self::Target {
+		self.backend.as_ref().unwrap()
+	}
+}
+
+impl Drop for TempBackend {
+	fn drop(&mut self) {
+		self.backend.take();
+		let _ = std::fs::remove_dir_all(&self.path);
+	}
+}
+
+fn backend_with_mode(storage_mode: ResourceStorageMode) -> TempBackend {
+	let path = unique_temp_dir("byte-engine-redb-tests");
+	let backend = ReDBStorageBackend::new_writable(path.clone(), Some(storage_mode), None).unwrap();
+	TempBackend {
+		backend: Some(backend),
+		path,
+	}
+}
+
+fn backend() -> TempBackend {
 	backend_with_mode(ResourceStorageMode::Files)
+}
+
+fn material(group: &str, tag: &str) -> MockMaterialModel {
+	MockMaterialModel {
+		group: group.into(),
+		tag: tag.into(),
+	}
+}
+
+fn shader(stage: &str) -> MockShaderModel {
+	MockShaderModel { stage: stage.into() }
+}
+
+fn pack_len(backend: &ReDBStorageBackend) -> u64 {
+	std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
+		.unwrap()
+		.len()
+}
+
+async fn store_payload<T: Model>(
+	backend: &ReDBStorageBackend,
+	id: &str,
+	resource: T,
+	payload: &[u8],
+) -> SerializableResource {
+	backend
+		.store(ProcessedAsset::new(ResourceId::new(id), resource), payload)
+		.await
+		.unwrap()
+}
+
+async fn store_mock<T: Model>(backend: &ReDBStorageBackend, id: &str, resource: T) {
+	store_payload(backend, id, resource, id.as_bytes()).await;
+}
+
+async fn read_bytes(backend: &ReDBStorageBackend, id: ResourceId<'_>) -> Vec<u8> {
+	let (_, reader) = backend.read(id).await.unwrap();
+	reader.into_backing_storage().await.unwrap().as_slice().to_vec()
 }
 
 #[crate::r#async::test]
 async fn clear_removes_all_resources_and_keeps_each_storage_mode_reusable() {
 	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
 		let backend = backend_with_mode(storage_mode);
-		let first_id = crate::ResourceId::new("materials/first");
-		let first = backend
-			.store(
-				ProcessedAsset::new(
-					first_id,
-					MockMaterialModel {
-						group: "opaque".into(),
-						tag: "first".into(),
-					},
-				),
-				b"first-payload",
-			)
-			.await
-			.unwrap();
+		let first_id = ResourceId::new("materials/first");
+		let first = store_payload(&backend, "materials/first", material("opaque", "first"), b"first-payload").await;
 		let first_payload_path = resource_payload_path(
 			&backend.base_path,
 			super::ResourceId::from(first_id.as_ref()).0,
@@ -125,19 +175,11 @@ async fn clear_removes_all_resources_and_keeps_each_storage_mode_reusable() {
 			std::fs::write(&stale_payload_path, b"stale").unwrap();
 			std::fs::write(backend.base_path.join("keep-me"), b"unrelated").unwrap();
 		}
-		store_mock(
-			&backend,
-			"materials/second",
-			MockMaterialModel {
-				group: "transparent".into(),
-				tag: "second".into(),
-			},
-		)
-		.await;
+		store_mock(&backend, "materials/second", material("transparent", "second")).await;
 		#[cfg(debug_assertions)]
 		backend
 			.replace_trace(
-				crate::ResourceId::new("failed.test"),
+				ResourceId::new("failed.test"),
 				&[ResourceTraceItem::new(
 					ResourceTraceLevel::Error,
 					"Expected failure.".to_string(),
@@ -157,30 +199,14 @@ async fn clear_removes_all_resources_and_keeps_each_storage_mode_reusable() {
 			assert_eq!(std::fs::read(backend.base_path.join("keep-me")).unwrap(), b"unrelated");
 		}
 		#[cfg(debug_assertions)]
-		assert!(
-			backend
-				.read_trace(crate::ResourceId::new("failed.test"))
-				.await
-				.unwrap()
-				.is_empty()
-		);
+		assert!(backend.read_trace(ResourceId::new("failed.test")).await.unwrap().is_empty());
 
-		store_mock(
-			&backend,
-			"materials/rebuilt",
-			MockMaterialModel {
-				group: "opaque".into(),
-				tag: "rebuilt".into(),
-			},
-		)
-		.await;
+		store_mock(&backend, "materials/rebuilt", material("opaque", "rebuilt")).await;
 		let resources = backend.list().await.unwrap();
 		assert_eq!(
 			resources.iter().map(SerializableResource::id).collect::<Vec<_>>(),
 			["materials/rebuilt"]
 		);
-
-		std::fs::remove_dir_all(&backend.base_path).unwrap();
 	}
 }
 
@@ -196,16 +222,10 @@ async fn a_delete_decides_on_the_record_as_the_last_store_left_it() {
 
 	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
 		let backend = backend_with_mode(storage_mode);
-		let id = crate::ResourceId::new("model.fbx#materials/0.variant");
+		let id = ResourceId::new("model.fbx#materials/0.variant");
 		// Two bakes store the resource, as when `other.fbx` stores it after `model.fbx` decided it no longer does.
 		for producer in ["model.fbx", "other.fbx"] {
-			let mut resource = ProcessedAsset::new(
-				id,
-				MockMaterialModel {
-					group: "opaque".into(),
-					tag: "variant".into(),
-				},
-			);
+			let mut resource = ProcessedAsset::new(id, material("opaque", "variant"));
 			resource.set_producer(producer);
 			backend.store(resource, b"variant").await.unwrap();
 		}
@@ -216,8 +236,6 @@ async fn a_delete_decides_on_the_record_as_the_last_store_left_it() {
 		assert!(backend.delete(id, &mut release("other.fbx")).await.unwrap());
 		assert!(backend.read(id).await.is_none());
 		assert!(backend.read_provenance(id).unwrap().is_none());
-
-		std::fs::remove_dir_all(&backend.base_path).unwrap();
 	}
 }
 
@@ -225,30 +243,22 @@ async fn a_delete_decides_on_the_record_as_the_last_store_left_it() {
 async fn a_resource_stored_with_a_producer_is_tied_to_it_in_both_records() {
 	for storage_mode in [ResourceStorageMode::Files, ResourceStorageMode::Packed] {
 		let backend = backend_with_mode(storage_mode);
-		let id = crate::ResourceId::new("model.fbx#materials/0.variant");
+		let id = ResourceId::new("model.fbx#materials/0.variant");
 		// Another bake already stores the resource, and its record says so.
 		backend
 			.update_provenance(id, &mut |record| record.add_producer("other.fbx"))
 			.unwrap();
 
 		for _ in 0..2 {
-			let mut resource = ProcessedAsset::new(
-				id,
-				MockMaterialModel {
-					group: "opaque".into(),
-					tag: "variant".into(),
-				},
-			);
+			let mut resource = ProcessedAsset::new(id, material("opaque", "variant"));
 			resource.set_producer("model.fbx");
 			backend.store(resource, b"variant").await.unwrap();
 		}
 
 		let record = backend.read_provenance(id).unwrap().unwrap();
 		assert_eq!(record.producers(), ["model.fbx", "other.fbx"]);
-		let producer = backend.read_provenance(crate::ResourceId::new("model.fbx")).unwrap().unwrap();
+		let producer = backend.read_provenance(ResourceId::new("model.fbx")).unwrap().unwrap();
 		assert_eq!(producer.outputs(), [id.as_ref()]);
-
-		std::fs::remove_dir_all(&backend.base_path).unwrap();
 	}
 }
 
@@ -283,33 +293,21 @@ fn direct_texture_selection_excludes_environment_images() {
 		}),
 		..ordinary.clone()
 	};
-
 	let three_channel = Image {
 		format: Formats::RGB8,
 		..ordinary.clone()
 	};
+	let is_gpu = |policy, image: &Image| super::is_gpu_texture(policy, "Image", &crate::to_vec(image).unwrap());
 	let metal = super::ResourceGpuCompressionPolicy::MetalIoLz4;
 	let direct_storage = super::ResourceGpuCompressionPolicy::DirectStorageGDeflate;
 
-	assert!(super::is_gpu_texture(metal, "Image", &crate::to_vec(&ordinary).unwrap()));
-	assert!(!super::is_gpu_texture(metal, "Image", &crate::to_vec(&environment).unwrap()));
-	assert!(!super::is_gpu_texture(
-		super::ResourceGpuCompressionPolicy::Disabled,
-		"Image",
-		&crate::to_vec(&ordinary).unwrap()
-	));
+	assert!(is_gpu(metal, &ordinary));
+	assert!(!is_gpu(metal, &environment));
+	assert!(!is_gpu(super::ResourceGpuCompressionPolicy::Disabled, &ordinary));
 	// DirectStorage has no three-channel texture format, so those images keep a CPU encoding.
-	assert!(super::is_gpu_texture(
-		direct_storage,
-		"Image",
-		&crate::to_vec(&ordinary).unwrap()
-	));
-	assert!(!super::is_gpu_texture(
-		direct_storage,
-		"Image",
-		&crate::to_vec(&three_channel).unwrap()
-	));
-	assert!(super::is_gpu_texture(metal, "Image", &crate::to_vec(&three_channel).unwrap()));
+	assert!(is_gpu(direct_storage, &ordinary));
+	assert!(!is_gpu(direct_storage, &three_channel));
+	assert!(is_gpu(metal, &three_channel));
 }
 
 /// Stores a mipped texture in a DirectStorage store and reads its block table back through the GPU backing.
@@ -381,121 +379,79 @@ async fn direct_storage_store_publishes_a_gpu_backing_with_blocks() {
 #[crate::r#async::test]
 async fn packed_transactions_reserve_early_and_commit_out_of_order() {
 	let backend = backend_with_mode(ResourceStorageMode::Packed);
-	let first_id = crate::ResourceId::new("first-reserved.test");
-	let second_id = crate::ResourceId::new("second-reserved.test");
-	let mut first = WriteStorageBackend::begin_resource(&backend, first_id, 5).await.unwrap();
+	let first_id = ResourceId::new("first-reserved.test");
+	let second_id = ResourceId::new("second-reserved.test");
+	let mut first = WriteStorageBackend::begin_resource(&*backend, first_id, 5).await.unwrap();
+	assert_eq!(pack_len(&backend), 5);
 
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		5
-	);
-
-	let mut second = WriteStorageBackend::begin_resource(&backend, second_id, 6).await.unwrap();
-
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		11
-	);
+	let mut second = WriteStorageBackend::begin_resource(&*backend, second_id, 6).await.unwrap();
+	assert_eq!(pack_len(&backend), 11);
 	assert!(backend.read(first_id).await.is_none());
 	assert!(backend.read(second_id).await.is_none());
 
 	second.write_all(b"second").await.unwrap();
 	second
-		.commit(
-			ProcessedAsset::new(second_id, MockShaderModel { stage: "second".into() }),
-			&std::alloc::Global,
-		)
+		.commit(ProcessedAsset::new(second_id, shader("second")), &std::alloc::Global)
 		.await
 		.unwrap();
 	first.write_all(b"first").await.unwrap();
 	first
-		.commit(
-			ProcessedAsset::new(first_id, MockShaderModel { stage: "first".into() }),
-			&std::alloc::Global,
-		)
+		.commit(ProcessedAsset::new(first_id, shader("first")), &std::alloc::Global)
 		.await
 		.unwrap();
 
 	for (id, expected) in [(first_id, b"first".as_slice()), (second_id, b"second".as_slice())] {
-		let (_, reader) = backend.read(id).await.unwrap();
-		let data = reader.into_backing_storage().await.unwrap();
-		assert_eq!(data.as_slice(), expected);
+		assert_eq!(read_bytes(&backend, id).await, expected);
 	}
-
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
 }
 
 #[crate::r#async::test]
 async fn resource_transaction_enforces_exact_size_before_publication() {
 	let backend = backend();
-	let id = crate::ResourceId::new("exact-size.test");
-	let mut short = WriteStorageBackend::begin_resource(&backend, id, 4).await.unwrap();
+	let id = ResourceId::new("exact-size.test");
+	let mut short = WriteStorageBackend::begin_resource(&*backend, id, 4).await.unwrap();
 	short.write_all(b"abc").await.unwrap();
 
 	assert!(
 		short
-			.commit(
-				ProcessedAsset::new(id, MockShaderModel { stage: "short".into() }),
-				&std::alloc::Global,
-			)
+			.commit(ProcessedAsset::new(id, shader("short")), &std::alloc::Global)
 			.await
 			.is_err()
 	);
 	assert!(backend.read(id).await.is_none());
 
-	let mut long = WriteStorageBackend::begin_resource(&backend, id, 4).await.unwrap();
-
+	let mut long = WriteStorageBackend::begin_resource(&*backend, id, 4).await.unwrap();
 	assert!(long.write_all(b"abcde").await.is_err());
 	assert_eq!(long.written_size(), 0);
 	drop(long);
 	assert!(backend.read(id).await.is_none());
-
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
 }
 
 #[crate::r#async::test]
 async fn file_resource_hash_is_independent_of_writer_chunk_boundaries() {
 	let backend = backend();
-	let contiguous_id = crate::ResourceId::new("contiguous.test");
-	let chunked_id = crate::ResourceId::new("chunked.test");
-	let contiguous = backend
-		.store(
-			ProcessedAsset::new(contiguous_id, MockShaderModel { stage: "one".into() }),
-			b"one logical payload",
-		)
-		.await
-		.unwrap();
-	let mut chunked = WriteStorageBackend::begin_resource(&backend, chunked_id, 19).await.unwrap();
-	chunked.write_all(b"one ").await.unwrap();
-	chunked.write_all(b"logical ").await.unwrap();
-	chunked.write_all(b"payload").await.unwrap();
+	let chunked_id = ResourceId::new("chunked.test");
+	let contiguous = store_payload(&backend, "contiguous.test", shader("one"), b"one logical payload").await;
+	let mut chunked = WriteStorageBackend::begin_resource(&*backend, chunked_id, 19).await.unwrap();
+	for chunk in [b"one ".as_slice(), b"logical ", b"payload"] {
+		chunked.write_all(chunk).await.unwrap();
+	}
 	let chunked = chunked
-		.commit(
-			ProcessedAsset::new(chunked_id, MockShaderModel { stage: "many".into() }),
-			&std::alloc::Global,
-		)
+		.commit(ProcessedAsset::new(chunked_id, shader("many")), &std::alloc::Global)
 		.await
 		.unwrap();
 
 	assert_eq!(contiguous.hash(), chunked.hash());
-	let (_, reader) = backend.read(chunked_id).await.unwrap();
-	let data = reader.into_backing_storage().await.unwrap();
-	assert_eq!(data.as_slice(), b"one logical payload");
-	drop(data);
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
+	assert_eq!(read_bytes(&backend, chunked_id).await, b"one logical payload");
 }
 
 #[crate::r#async::test]
 async fn mixed_borrowed_and_large_owned_writes_store_the_payload_in_order() {
 	let backend = backend_with_mode(ResourceStorageMode::Packed);
-	let id = crate::ResourceId::new("direct-owned.test");
+	let id = ResourceId::new("direct-owned.test");
 	let large = (0..(64 * 1024 + 1)).map(|index| index as u8).collect::<Vec<_>>();
 	let expected = [b"prefix".as_slice(), &large, b"tail"].concat();
-	let mut transaction = WriteStorageBackend::begin_resource(&backend, id, expected.len())
+	let mut transaction = WriteStorageBackend::begin_resource(&*backend, id, expected.len())
 		.await
 		.unwrap();
 
@@ -504,149 +460,59 @@ async fn mixed_borrowed_and_large_owned_writes_store_the_payload_in_order() {
 	result.unwrap();
 	transaction.write_all(b"tail").await.unwrap();
 	transaction
-		.commit(
-			ProcessedAsset::new(id, MockShaderModel { stage: "direct".into() }),
-			&std::alloc::Global,
-		)
+		.commit(ProcessedAsset::new(id, shader("direct")), &std::alloc::Global)
 		.await
 		.unwrap();
 
-	let (_, reader) = backend.read(id).await.unwrap();
-	let stored = reader.into_backing_storage().await.unwrap();
-	assert_eq!(stored.as_slice(), expected);
-	drop(stored);
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
+	assert_eq!(read_bytes(&backend, id).await, expected);
 }
 
 #[crate::r#async::test]
 async fn packed_replacements_reuse_copy_on_write_slots() {
 	let backend = backend_with_mode(ResourceStorageMode::Packed);
-	let id = crate::ResourceId::new("replacement.test");
-	backend
-		.store(ProcessedAsset::new(id, MockShaderModel { stage: "first".into() }), b"old!")
-		.await
-		.unwrap();
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		4
-	);
+	let id = ResourceId::new("replacement.test");
+	store_payload(&backend, "replacement.test", shader("first"), b"old!").await;
+	assert_eq!(pack_len(&backend), 4);
 
 	// The first replacement needs a separate slot because publication is
 	// copy-on-write. Later equal-sized replacements alternate between slots.
-	backend
-		.store(ProcessedAsset::new(id, MockShaderModel { stage: "second".into() }), b"new!")
-		.await
-		.unwrap();
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		8
-	);
-
-	for (stage, payload) in [("third", b"next".as_slice()), ("fourth", b"last".as_slice())] {
-		backend
-			.store(ProcessedAsset::new(id, MockShaderModel { stage: stage.into() }), payload)
-			.await
-			.unwrap();
-		assert_eq!(
-			std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-				.unwrap()
-				.len(),
-			8
-		);
+	for (stage, payload) in [
+		("second", b"new!".as_slice()),
+		("third", b"next".as_slice()),
+		("fourth", b"last".as_slice()),
+	] {
+		store_payload(&backend, "replacement.test", shader(stage), payload).await;
+		assert_eq!(pack_len(&backend), 8);
 	}
-
-	let (_, reader) = backend.read(id).await.unwrap();
-	let backing = reader.into_backing_storage().await.unwrap();
-	assert_eq!(backing.as_slice(), b"last");
-	drop(backing);
+	assert_eq!(read_bytes(&backend, id).await, b"last");
 
 	backend.delete(id, &mut |_| true).await.unwrap();
-	backend
-		.store(
-			ProcessedAsset::new(
-				crate::ResourceId::new("after-delete.test"),
-				MockShaderModel { stage: "reused".into() },
-			),
-			b"free",
-		)
-		.await
-		.unwrap();
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		8
-	);
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
+	store_payload(&backend, "after-delete.test", shader("reused"), b"free").await;
+	assert_eq!(pack_len(&backend), 8);
 }
 
 #[crate::r#async::test]
 async fn packed_slots_wait_for_mapped_readers_before_reuse() {
 	let backend = backend_with_mode(ResourceStorageMode::Packed);
-	let id = crate::ResourceId::new("mapped.test");
-	backend
-		.store(ProcessedAsset::new(id, MockShaderModel { stage: "old".into() }), b"old!")
-		.await
-		.unwrap();
+	let id = ResourceId::new("mapped.test");
+	store_payload(&backend, "mapped.test", shader("old"), b"old!").await;
 	let (_, reader) = backend.read(id).await.unwrap();
 	let old_backing = reader.into_backing_storage().await.unwrap();
 
-	backend
-		.store(ProcessedAsset::new(id, MockShaderModel { stage: "new".into() }), b"new!")
-		.await
-		.unwrap();
-	backend
-		.store(
-			ProcessedAsset::new(
-				crate::ResourceId::new("while-mapped.test"),
-				MockShaderModel { stage: "held".into() },
-			),
-			b"held",
-		)
-		.await
-		.unwrap();
-
+	store_payload(&backend, "mapped.test", shader("new"), b"new!").await;
+	store_payload(&backend, "while-mapped.test", shader("held"), b"held").await;
 	assert_eq!(old_backing.as_slice(), b"old!");
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		12
-	);
+	assert_eq!(pack_len(&backend), 12);
 
 	drop(old_backing);
-	backend
-		.store(
-			ProcessedAsset::new(
-				crate::ResourceId::new("after-map.test"),
-				MockShaderModel { stage: "free".into() },
-			),
-			b"free",
-		)
-		.await
-		.unwrap();
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		12
-	);
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
+	store_payload(&backend, "after-map.test", shader("free"), b"free").await;
+	assert_eq!(pack_len(&backend), 12);
 }
 
 #[crate::r#async::test]
 async fn packed_query_readers_also_lease_their_slots() {
 	let backend = backend_with_mode(ResourceStorageMode::Packed);
-	let id = crate::ResourceId::new("query-mapped.test");
-	let material = || MockMaterialModel {
-		group: "opaque".into(),
-		tag: "held".into(),
-	};
-	backend.store(ProcessedAsset::new(id, material()), b"old!").await.unwrap();
+	store_payload(&backend, "query-mapped.test", material("opaque", "held"), b"old!").await;
 	let page = backend
 		.query(Query::new("MockMaterial").eq("name", "query-mapped.test"))
 		.await
@@ -654,66 +520,31 @@ async fn packed_query_readers_also_lease_their_slots() {
 	let (_, reader) = page.items.into_iter().next().unwrap();
 	let old_backing = reader.into_backing_storage().await.unwrap();
 
-	backend.store(ProcessedAsset::new(id, material()), b"new!").await.unwrap();
-	backend
-		.store(
-			ProcessedAsset::new(
-				crate::ResourceId::new("query-held.test"),
-				MockShaderModel { stage: "held".into() },
-			),
-			b"held",
-		)
-		.await
-		.unwrap();
-
+	store_payload(&backend, "query-mapped.test", material("opaque", "held"), b"new!").await;
+	store_payload(&backend, "query-held.test", shader("held"), b"held").await;
 	assert_eq!(old_backing.as_slice(), b"old!");
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		12
-	);
-	drop(old_backing);
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
+	assert_eq!(pack_len(&backend), 12);
 }
 
 #[crate::r#async::test]
 async fn abandoned_and_failed_packed_transactions_return_their_reservations() {
 	let backend = backend_with_mode(ResourceStorageMode::Packed);
-	let transaction = WriteStorageBackend::begin_resource(&backend, crate::ResourceId::new("abandoned.test"), 4)
+	let transaction = WriteStorageBackend::begin_resource(&*backend, ResourceId::new("abandoned.test"), 4)
 		.await
 		.unwrap();
 	drop(transaction);
-	let failed_id = crate::ResourceId::new("failed.test");
-	let mut transaction = WriteStorageBackend::begin_resource(&backend, failed_id, 4).await.unwrap();
+	let failed_id = ResourceId::new("failed.test");
+	let mut transaction = WriteStorageBackend::begin_resource(&*backend, failed_id, 4).await.unwrap();
 	transaction.write_all(b"bad").await.unwrap();
 	assert!(
 		transaction
-			.commit(
-				ProcessedAsset::new(failed_id, MockShaderModel { stage: "failed".into() }),
-				&std::alloc::Global,
-			)
+			.commit(ProcessedAsset::new(failed_id, shader("failed")), &std::alloc::Global)
 			.await
 			.is_err()
 	);
 
-	backend
-		.store(
-			ProcessedAsset::new(
-				crate::ResourceId::new("after-failure.test"),
-				MockShaderModel { stage: "reused".into() },
-			),
-			b"good",
-		)
-		.await
-		.unwrap();
-	assert_eq!(
-		std::fs::metadata(backend.base_path.join(PACKED_RESOURCES_FILE))
-			.unwrap()
-			.len(),
-		4
-	);
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
+	store_payload(&backend, "after-failure.test", shader("reused"), b"good").await;
+	assert_eq!(pack_len(&backend), 4);
 }
 
 #[test]
@@ -723,22 +554,15 @@ fn read_only_signature_validation_rejects_missing_and_stale_resource_stores() {
 
 	assert!(validate_resource_management_signature(&resources_path).is_err());
 	std::fs::write(resources_path.join(RESOURCE_MANAGEMENT_SIGNATURE_FILE), "stale").unwrap();
-
 	assert!(validate_resource_management_signature(&resources_path).is_err());
 	std::fs::write(
 		resources_path.join(RESOURCE_MANAGEMENT_SIGNATURE_FILE),
 		RESOURCE_MANAGEMENT_CODE_HASH,
 	)
 	.unwrap();
-
 	assert_eq!(validate_resource_management_signature(&resources_path), Ok(()));
 
 	std::fs::remove_dir_all(resources_path).unwrap();
-}
-
-async fn store_mock<T: Model>(backend: &ReDBStorageBackend, id: &str, resource: T) {
-	let asset = ProcessedAsset::new(crate::ResourceId::new(id), resource);
-	backend.store(asset, id.as_bytes()).await.unwrap();
 }
 
 async fn query_ids(backend: &ReDBStorageBackend, query: Query) -> (Vec<String>, Option<super::QueryCursor>) {
@@ -802,13 +626,6 @@ async fn queries_match_whole_values_of_the_latest_stored_properties() {
 	assert!(ids(Query::new("MockMaterial").eq("tag", "her")).await.is_empty());
 	assert!(ids(Query::new("MockMaterial").eq("tag", "prop")).await.is_empty());
 	assert!(ids(Query::new("MockMaterial").eq("name", "materials/d")).await.is_empty());
-}
-
-fn material(group: &str, tag: &str) -> MockMaterialModel {
-	MockMaterialModel {
-		group: group.into(),
-		tag: tag.into(),
-	}
 }
 
 /// Drains every page of `query` with `limit` results per page, asserting no page exceeds it.
@@ -964,10 +781,10 @@ async fn references_are_stored_with_the_resource_and_removed_with_it() {
 
 #[crate::r#async::test]
 async fn variant_query_ids_match_the_material_domain() {
-	let backend = backend();
+	let mut backend = backend();
 	store_mock(&backend, "materials/world.variant", variant_for("World")).await;
 	store_mock(&backend, "materials/ui.variant", variant_for("UI")).await;
-	let resource_manager = crate::ResourceManager::new(backend);
+	let resource_manager = crate::ResourceManager::new(backend.backend.take().unwrap());
 
 	let page = resource_manager
 		.query_ids(Query::new("Variant").eq("domain", "World"))

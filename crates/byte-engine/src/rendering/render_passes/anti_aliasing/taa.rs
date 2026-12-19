@@ -17,9 +17,9 @@ use ghi::{
 use utils::Extent;
 
 use crate::{
-	configuration::{Accepts, ConfigurationPort, Read, Setting},
+	configuration::{ConfigurationPort, Read, Setting},
 	rendering::{
-		DebugViews, ShownDebugViews, Sink, View,
+		Configured, DebugViews, ShownDebugViews, Sink, View,
 		debug::debug_views::DEBUG_VIEW_TARGETS_BINDING,
 		render_pass::{
 			PassHints, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, allocate_render_command, simple_tile,
@@ -83,86 +83,77 @@ impl Default for TaaPassSettings {
 impl TaaPassSettings {
 	/// The runtime settings, named inside the feature's configuration port.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "feedback-min",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.feedback_min)),
-			apply: |settings, read| {
-				let feedback_min = read.number() as f32;
-				if feedback_min > settings.feedback_max {
+		Setting::number(
+			"feedback-min",
+			0.0,
+			|s| Read::Number(f64::from(s.feedback_min)),
+			|s, r| {
+				let feedback_min = r.number() as f32;
+				if feedback_min > s.feedback_max {
 					return Err(format!(
 						"The feedback minimum {feedback_min} is above the maximum {}. The most likely cause is a minimum set before lowering the maximum. Set `render.taa.feedback-max` first, or pick a minimum of at most {}.",
-						settings.feedback_max, settings.feedback_max
+						s.feedback_max, s.feedback_max
 					));
 				}
-				Ok(Self {
-					feedback_min,
-					..settings
-				})
+				Ok(Self { feedback_min, ..s })
 			},
-		},
-		Setting {
-			name: "feedback-max",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.feedback_max)),
-			apply: |settings, read| {
-				let feedback_max = read.number() as f32;
-				if feedback_max > 1.0 || feedback_max < settings.feedback_min {
+		),
+		Setting::number(
+			"feedback-max",
+			0.0,
+			|s| Read::Number(f64::from(s.feedback_max)),
+			|s, r| {
+				let feedback_max = r.number() as f32;
+				if feedback_max > 1.0 || feedback_max < s.feedback_min {
 					return Err(format!(
 						"The feedback maximum {feedback_max} is outside {} through 1. The most likely cause is a maximum below the current minimum or above 1. Pick a maximum from {} through 1.",
-						settings.feedback_min, settings.feedback_min
+						s.feedback_min, s.feedback_min
 					));
 				}
-				Ok(Self {
-					feedback_max,
-					..settings
-				})
+				Ok(Self { feedback_max, ..s })
 			},
-		},
-		Setting {
-			name: "variance-gamma",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.variance_gamma)),
-			apply: |settings, read| {
-				let variance_gamma = read.number() as f32;
+		),
+		Setting::number(
+			"variance-gamma",
+			0.0,
+			|s| Read::Number(f64::from(s.variance_gamma)),
+			|s, r| {
+				let variance_gamma = r.number() as f32;
 				if variance_gamma <= 0.0 {
 					return Err(
 						"The variance gamma 0 clips every history to the neighborhood's mean. The most likely cause is a typo. Pick a gamma above 0, such as 1."
 							.to_string(),
 					);
 				}
-				Ok(Self {
-					variance_gamma,
-					..settings
-				})
+				Ok(Self { variance_gamma, ..s })
 			},
-		},
-		Setting {
-			name: "technique",
-			accepts: Accepts::Choice(TemporalTechnique::NAMES),
-			value: |settings| Read::Choice(settings.technique as usize),
-			apply: |settings, read| {
-				let technique = match read.choice() {
+		),
+		Setting::choice(
+			"technique",
+			TemporalTechnique::NAMES,
+			|s| Read::Choice(s.technique as usize),
+			|s, r| {
+				let technique = match r.choice() {
 					0 => TemporalTechnique::Engine,
 					_ => TemporalTechnique::MetalFx,
 				};
-				Ok(Self { technique, ..settings })
+				Ok(Self { technique, ..s })
 			},
-		},
-		Setting {
-			name: "scale",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.scale)),
-			apply: |settings, read| {
-				let scale = read.number() as f32;
+		),
+		Setting::number(
+			"scale",
+			0.0,
+			|s| Read::Number(f64::from(s.scale)),
+			|s, r| {
+				let scale = r.number() as f32;
 				if scale <= 0.0 || scale > 1.0 {
 					return Err(format!(
 						"The render scale {scale} is outside the range above 0 through 1. The most likely cause is a scale written as an upscale factor, such as 1.5 for 1.5x. Pass its inverse, such as 0.67."
 					));
 				}
-				Ok(Self { scale, ..settings })
+				Ok(Self { scale, ..s })
 			},
-		},
+		),
 	];
 }
 
@@ -172,20 +163,20 @@ impl TaaPassSettings {
 /// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for `render.taa.`, and register it with
 /// `crate::rendering::Renderer::add_render_pass`, or with `crate::application::graphics::GraphicsApplication::setup_taa_render_pass`.
 pub struct Taa {
-	settings: TaaPassSettings,
-	configuration: ConfigurationPort,
+	configured: Configured<TaaPassSettings>,
 }
 
 impl Taa {
 	/// Creates the feature that starts at `settings` and applies the runtime updates queued on `configuration`.
 	pub fn new(settings: TaaPassSettings, configuration: ConfigurationPort) -> Self {
-		configuration.declare(TaaPassSettings::SETTINGS.iter().map(|setting| setting.parameter(settings)));
-		Self { settings, configuration }
+		Self {
+			configured: Configured::new(configuration, TaaPassSettings::SETTINGS, settings),
+		}
 	}
 
 	/// Returns the settings every pass resolves with this frame.
 	pub fn settings(&self) -> TaaPassSettings {
-		self.settings
+		self.configured.settings()
 	}
 }
 
@@ -197,11 +188,11 @@ impl RenderFeature for Taa {
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> TaaPass {
-		TaaPass::new(builder, self.settings.technique)
+		TaaPass::new(builder, self.configured.settings().technique)
 	}
 
 	fn update(&mut self) {
-		self.configuration.drain(&mut self.settings, TaaPassSettings::SETTINGS);
+		self.configured.drain();
 	}
 }
 

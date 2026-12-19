@@ -268,54 +268,22 @@ impl LodSettings {
 
 	/// The runtime settings, named inside the `render.lod.` port.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "bias",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.bias)),
-			apply: |settings, read| {
-				let bias = read.number();
-				Ok(Self {
-					bias: bias as f32,
-					..settings
-				})
-			},
-		},
-		Setting {
-			name: "force",
-			accepts: Accepts::WholeOr("off"),
+		field_setting!("bias", f32 >= 0.0, bias),
+		Setting::new(
+			"force",
+			Accepts::WholeOr("off"),
 			// `off` reads as the word, and draws by distance again.
-			value: |settings| settings.force.map_or(Read::Word, Read::Whole),
-			apply: |settings, read| match read {
-				Read::Word => Ok(Self { force: None, ..settings }),
+			|s| s.force.map_or(Read::Word, Read::Whole),
+			|s, r| match r {
+				Read::Word => Ok(Self { force: None, ..s }),
 				level => Ok(Self {
 					force: Some(level.whole()),
-					..settings
+					..s
 				}),
 			},
-		},
-		Setting {
-			name: "small-radius",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.small_radius)),
-			apply: |settings, read| {
-				let small_radius = read.number();
-				Ok(Self {
-					small_radius: small_radius as f32,
-					..settings
-				})
-			},
-		},
-		Setting {
-			name: "count-meshlets",
-			accepts: Accepts::Bool,
-			value: |settings| Read::Bool(settings.count_meshlets),
-			apply: |settings, read| {
-				Ok(Self {
-					count_meshlets: read.bool(),
-					..settings
-				})
-			},
-		},
+		),
+		field_setting!("small-radius", f32 >= 0.0, small_radius),
+		field_setting!("count-meshlets", bool, count_meshlets),
 	];
 }
 
@@ -1032,4 +1000,5 @@ use maths_rs::{Vec3f, cross, dist, dot};
 use resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
 
 use crate::configuration::{Accepts, Read, Setting};
+use crate::rendering::field_setting;
 use crate::rendering::Sink;

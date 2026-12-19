@@ -968,9 +968,7 @@ pub use mounts::Mounts;
 pub use provenance::{BakeInput, Provenance};
 #[cfg(debug_assertions)]
 pub use storage_backend::WatchPath;
-pub use storage_backend::{
-	AssetSource, AssetStorageBytes, AssetVersion, DynStorageBackend, FileStorageBackend, SourceError, StorageBackend,
-};
+pub use storage_backend::{AssetSource, AssetStorageBytes, AssetVersion, FileStorageBackend, SourceError, StorageBackend};
 
 use crate::ResourceId;
 use crate::r#async::read;

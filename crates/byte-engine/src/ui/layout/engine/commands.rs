@@ -22,14 +22,9 @@ pub(super) enum UiCommand {
 	Focus { target: Id, focused: bool },
 	/// Heads the scroll of the container `target` to `offset`; see [Scrolling](/docs/reference/gui/layout#scrolling).
 	ScrollTo { target: Id, offset: crate::ui::Offset },
-	/// Edits the container `target` with `edit`, such as an interrupted animation run's end; see [`Animate`].
-	Edit { target: Id, edit: ContainerEdit },
 	/// Stops and forgets an animation whose [`super::AnimationHandle`] dropped.
 	RemoveAnimation(AnimationId),
 }
-
-/// An edit a dropped future hands the engine, since its destructor can't reach the tree itself.
-pub(super) type ContainerEdit = Box<dyn for<'s> FnOnce(Properties<'s, Container>) -> Properties<'s, Container>>;
 
 /// Applies one command. Invalid requests, such as moving a removed element, are logged and skipped.
 ///
@@ -51,14 +46,6 @@ pub(super) fn apply(command: UiCommand, runtime: &mut Runtime, tree: &mut Retain
 		UiCommand::Focus { target, focused: true } => runtime.request_focus(target, tree.layer_of(target)),
 		UiCommand::Focus { target, focused: false } => runtime.release_focus(target),
 		UiCommand::ScrollTo { target, offset } => runtime.scroll.scroll_to(target, offset),
-		UiCommand::Edit { target, edit } => {
-			// A container removed since the edit was sent has nothing left to edit.
-			tree.update_element(target, |element, spares| {
-				super::properties::properties::<Container>(element, spares)
-					.map(edit)
-					.is_some()
-			});
-		}
 		UiCommand::RemoveAnimation(id) => runtime.remove_animation(id),
 	}
 }

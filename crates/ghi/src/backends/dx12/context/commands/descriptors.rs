@@ -136,21 +136,9 @@ impl Device {
 			.sets
 			.iter()
 			.map(|pipeline_set| {
-				let identity = pipeline_set.layout.identity();
-				let mut matches = sets
-					.iter()
-					.filter(|set| self.descriptor_sets[set.index() as usize].layout.identity() == identity);
-				let set = *matches.next().unwrap_or_else(|| {
-					panic!(
-						"Missing descriptor set for layout `{}`. The most likely cause is that no set created from this layout was bound for the pipeline, or that a shader was built from another version of the layout. Bind a set created from the layout the shader declares.",
-						pipeline_set.layout.name(),
-					)
+				let set = crate::resources::shader::resolve_bound_set(&pipeline_set.layout, sets, |set| {
+					self.descriptor_sets[set.index() as usize].layout.identity()
 				});
-				assert!(
-					matches.next().is_none(),
-					"Ambiguous descriptor sets for layout `{}`. The most likely cause is that two sets created from the same layout were bound for one pipeline. Bind one set per layout.",
-					pipeline_set.layout.name(),
-				);
 				self.descriptor_set_for_sequence(set, sequence_index).index() as usize
 			})
 			.collect()

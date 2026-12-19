@@ -1,11 +1,5 @@
-//! Per-sink GPU work: shadows, light clusters, visibility rasterization, material prepasses, the cascade fit, the
-//! max and min depth pyramids, sun visibility, ambient occlusion, SSGI or the surfel or probe resolve, material
-//! evaluation, which also traces screen-space reflections, and the light of the height fog. Ambient occlusion runs only while its settings enable it, and SSGI, surfel
-//! GI, and probe GI only in frames they light; see [`IndirectDiffuseSource`].
-//!
-//! One [`VisibilityRenderPass`] exists per sink. It owns the sink's images, buffers, and descriptor sets, and
-//! [`VisibilityRenderPass::prepare`] turns the frame's [`RenderInfo`] into one ordered recording, timing each stage
-//! with the sink's [`StageCounters`] so the inspector reports where the pass's GPU time goes.
+//! Per-sink GPU visibility work: shadows, clusters, rasterization, depth pyramids, AO, GI ([`IndirectDiffuseSource`]), material evaluation, and fog.
+//! Each sink owns one [`VisibilityRenderPass`], whose [`VisibilityRenderPass::prepare`] turns [`RenderInfo`] into one ordered recording timed via [`StageCounters`].
 
 mod backdrop;
 mod deferred;
@@ -26,10 +20,7 @@ use utils::Extent;
 // The passes build their buffers and samplers with the shared builders.
 use super::layout::builders::{border_sampler, device_buffer, frame_buffer, point_sampler, readback_buffer};
 
-/// The `ComputeStage` struct is one dispatch of a visibility compute subpass, so every subpass records the same way
-/// through [`record_compute_stages`].
-///
-/// `N` is how many descriptor sets the stage binds, in binding order.
+/// One compute dispatch binding `N` descriptor sets for [`record_compute_stages`].
 #[derive(Clone, Copy)]
 pub(super) struct ComputeStage<const N: usize = 1> {
 	pub(super) label: &'static str,
@@ -39,9 +30,7 @@ pub(super) struct ComputeStage<const N: usize = 1> {
 	pub(super) workgroup: Extent,
 }
 
-/// Records each stage in its own debug region, nested inside `region` when one is given.
-///
-/// Nothing is recorded for an empty stage list, not even `region`.
+/// Records each compute stage in its own debug region (nested in `region` when given; no-op when empty).
 pub(super) fn record_compute_stages<const N: usize>(
 	c: &mut ghi::implementation::CommandBufferRecording,
 	region: Option<&'static str>,
@@ -69,13 +58,11 @@ pub(super) fn record_compute_stages<const N: usize>(
 	}
 }
 
-/// The `Pipelines` struct holds the fixed pipelines one visibility pass draws or dispatches with, so every pass
-/// requests them at creation and resolves them each frame the same way.
+/// Fixed pipelines requested at pass creation and resolved per frame.
 pub(super) struct Pipelines<const N: usize>([crate::rendering::PipelineRef; N]);
 
 impl<const N: usize> Pipelines<N> {
-	/// Requests the pipeline asset `byte_engine/rendering/visibility/{name}.pipeline` for each name. Next, call
-	/// [`Self::resolve`] each frame.
+	/// Requests `byte_engine/rendering/visibility/{name}.pipeline` for each name; resolve per frame via [`Self::resolve`].
 	pub(super) fn request(pipeline_manager: &PipelineManagerClient, names: [&str; N]) -> Self {
 		Self(names.map(|name| pipeline_manager.request_pipeline(&format!("byte_engine/rendering/visibility/{name}.pipeline"))))
 	}
@@ -88,8 +75,7 @@ impl<const N: usize> Pipelines<N> {
 }
 
 impl Pipelines<2> {
-	/// Requests the solid raster pipelines of `stem`: the one-sided one, then the double-sided one,
-	/// `double-sided-{stem}`. Pair them with the masked ones of the coverage shaders through [`opaque_layer_pipelines`].
+	/// Requests one-sided and `double-sided-{stem}` solid pipelines; pair with coverage shaders via [`opaque_layer_pipelines`].
 	pub(super) fn sides(pipeline_manager: &PipelineManagerClient, stem: &str) -> Self {
 		Self(["", "double-sided-"].map(|variant| {
 			pipeline_manager.request_pipeline(&format!("byte_engine/rendering/visibility/{variant}{stem}.pipeline"))
@@ -97,8 +83,7 @@ impl Pipelines<2> {
 	}
 }
 
-/// Resolves the pipelines of a pass that may not run this frame: `Some(None)` when `pass` is `None`, and `None` while
-/// one of its pipelines is still compiling, which holds the frame back.
+/// Resolves an optional pass's pipelines: `Some(None)` if absent, `None` while any pipeline is still compiling.
 pub(super) fn optional_pipelines<P, const N: usize>(
 	pass: Option<P>,
 	resolve: impl FnOnce(P) -> Option<[ghi::PipelineHandle; N]>,
@@ -109,10 +94,7 @@ pub(super) fn optional_pipelines<P, const N: usize>(
 	}
 }
 
-/// Returns the pipeline of each opaque-layer work range, in the order of [`PhaseDispatches::opaque_layer`]: solid,
-/// masked, double-sided, and double-sided masked. `solid` and `masked` each hold a pass's one-sided pipeline, then its
-/// double-sided one. The masked ones are `None` until the coverage shaders compile, and no masked instance is admitted
-/// before.
+/// Orders solid and optional masked pipelines (`[solid, masked, double_sided, double_sided_masked]`) matching [`PhaseDispatches::opaque_layer`].
 pub(super) fn opaque_layer_pipelines(
 	[solid, double_sided]: [ghi::PipelineHandle; 2],
 	masked: Option<[ghi::PipelineHandle; 2]>,
@@ -125,23 +107,11 @@ pub(super) fn opaque_layer_pipelines(
 	]
 }
 
-/// Clears a visibility ID attachment to `VISIBILITY_EMPTY` (see `layouts/scene_records.besl`), which no drawn
-/// triangle's ID equals, so a pixel no draw covers reads as empty.
+/// Clears visibility IDs to `VISIBILITY_EMPTY` (`u32::MAX`) so uncovered pixels read as empty.
 pub(super) const VISIBILITY_CLEAR: ghi::LoadOp = ghi::LoadOp::Clear(ghi::ClearValue::Integer(u32::MAX, 0, 0, 0));
 
-/// Records one mesh dispatch per non-empty work range and batch of up to [`MAX_TASK_VIEWS`] views. The batches draw
-/// `view_count` packed views from `view_base` into consecutive layers from zero.
-///
-/// `descriptor_sets` start with the base set and a sink's [`OcclusionCulling::descriptor_set`]; a pass whose fragment
-/// stage reads more sets appends them. The shared task shader declares the occlusion resources, so every pass binds
-/// them, but only `occlusion` other than [`OcclusionPhase::Disabled`] uses them. `minimum_caster_extent` is the
-/// narrowest instance, in normalized device units across x, that orthographic views draw; pass zero for perspective
-/// views and to draw every size. `view_texels` is how many texels span each view's square target, for shadow views,
-/// which draw each instance at the coarsest detail level their texels show; pass zero for the camera's views, which
-/// draw the level each instance record names. `viewport` is the render target's pixel extent, which mesh shaders use
-/// for per-triangle subpixel culling. Call it inside a render pass whose attachments hold `view_count` layers, one unlayered
-/// target for one view, or no attachments when the fragment stage writes through atomics, as the virtual shadow page
-/// draw does.
+/// Dispatches meshlets for each non-empty range in batches of [`MAX_TASK_VIEWS`] views from `view_base`.
+/// `descriptor_sets` must start with base + [`OcclusionCulling::descriptor_set`] (bound even under [`OcclusionPhase::Disabled`]); `minimum_caster_extent` and `view_texels` apply to shadow views (`0` for camera), and `viewport` drives subpixel culling.
 pub(super) fn record_meshlet_dispatches(
 	c: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode,
 	descriptor_sets: &[ghi::DescriptorSetHandle],
@@ -165,13 +135,11 @@ pub(super) fn record_meshlet_dispatches(
 		};
 		let c = c.bind_raster_pipeline(pipeline);
 		c.bind_descriptor_sets(descriptor_sets);
-		// A forward fragment shader reads material evaluation's push constant after the draw's; see
-		// `MESHLET_DRAW_PUSH_CONSTANT_SIZE`.
+		// Forward fragments read evaluation push constants after the draw's (`MESHLET_DRAW_PUSH_CONSTANT_SIZE`).
 		if let Some(evaluation) = evaluation {
 			c.write_push_constant(MESHLET_DRAW_PUSH_CONSTANT_SIZE, evaluation);
 		}
-		// The large instances' workgroups, then the ones small instances' meshlets share. The GPU counted both, so a
-		// range without work dispatches no workgroups.
+		// Dispatch large-instance groups then shared-lane small-instance groups (GPU-counted; empty ranges dispatch 0).
 		for shared_lanes in [0, 1] {
 			let range = dispatch.phase * 2 + shared_lanes;
 			for first_layer in (0..view_count).step_by(MAX_TASK_VIEWS) {
@@ -286,19 +254,17 @@ use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
 use super::materials::shader_generator::MESHLET_DRAW_PUSH_CONSTANT_SIZE;
 use super::scene::RenderInfo;
 use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::{Read, Setting};
+use crate::rendering::field_setting;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassFunction};
 use crate::rendering::{PipelineManagerClient, SetBinder, ShownDebugViews, Sink, View};
 
-/// The `FrameWork` struct is the work one sink records for the whole frame, before any sink samples its results.
-///
-/// The visibility pipeline manager hands it to the first sink it records; see [`VisibilityRenderPass::prepare`].
+/// Frame-wide work recorded once by the first sink in [`VisibilityRenderPass::prepare`] before any sink samples it.
 #[derive(Clone, Copy)]
 pub(crate) struct FrameWork<'a> {
 	/// Deforms the frame's skinned meshes.
 	pub(crate) skinning: &'a SkinningPass,
-	/// Moves the frame's displaced meshes' vertices, with the compiled displacement pipeline, once the loader
-	/// published one.
+	/// Displaces vertices using the published displacement pipeline.
 	pub(crate) displacement: Option<(&'a DisplacementPass, ghi::PipelineHandle)>,
 	/// Builds the mesh work every pass that draws meshlets dispatches.
 	pub(crate) mesh_work: &'a MeshWork,
@@ -310,15 +276,10 @@ pub(crate) struct FrameWork<'a> {
 	pub(crate) acceleration_structures: Option<AccelerationStructureWork<'a>>,
 }
 
-/// Declares [`StageCounters`] with one counter field per stage, and its constructor, which names each counter as the
-/// inspector reports it.
+/// Defines [`StageCounters`] and its constructor with inspector metric names.
 macro_rules! stage_counters {
 	($($(#[$documentation:meta])* $field:ident: $name:literal,)+) => {
-		/// The `StageCounters` struct holds the GPU timing counters one sink's visibility pass records around each of
-		/// its stages, so the inspector reports `stage.<name>` next to the pass's `scene.VisibilityPipelineManager` time.
-		///
-		/// Create it with [`StageCounters::new`] while building the sink and hand it to [`VisibilityRenderPass::new`]. A
-		/// stage records its counter only on frames it records commands, so a stage that runs nothing reports no time.
+		/// Per-stage GPU timing counters (`stage.<name>`), created via [`StageCounters::new`] for [`VisibilityRenderPass::new`] and only recorded when active.
 		#[derive(Clone, Copy)]
 		pub(crate) struct StageCounters {
 			$($(#[$documentation])* $field: ghi::CounterHandle,)+
@@ -375,10 +336,7 @@ stage_counters! {
 	probe_trace: "probe-trace",
 	/// The blend of the listed probes' rays into their maps, and their relocation and classification.
 	probe_update: "probe-update",
-	/// The sun visibility, ambient occlusion, and SSGI, surfel, or probe resolve dispatches, recorded interleaved so the GPU can
-	/// overlap them. This total is the screen passes' real cost; the per-dispatch counters after it overlap one another:
-	/// an end timestamp waits for every dispatch recorded before it, so a dispatch's time can include time other
-	/// dispatches ran alongside it.
+	/// Total interleaved screen-space cost; per-dispatch counters below overlap because end timestamps wait on earlier work.
 	screen_space: "screen-space",
 	sun_visibility_trace: "sun-visibility-trace",
 	gtao_evaluate: "gtao-evaluate",
@@ -424,27 +382,23 @@ stage_counters! {
 pub(crate) struct SinkTargets {
 	/// The scene's light, one copy per frame in flight. Reflection rays read the previous frame's copy.
 	pub(crate) lit: ghi::ImageHandle,
-	/// The scene's reverse-Z depth, one copy per frame in flight. Reflection rays read the previous frame's copy to find
-	/// the pixel that saw their hit.
+	/// Per-frame reverse-Z depth; reflections sample the previous copy to find hit pixels.
 	pub(crate) depth: ghi::ImageHandle,
 	/// The visibility IDs, one per pixel, which name each pixel's triangle through the frame's mesh dispatch work items.
 	pub(crate) visibility: ghi::BaseImageHandle,
 	/// The transient depth the transparent draw resolves its nearest blended surface in, so `depth` stays opaque.
 	pub(crate) transparent_depth: ghi::BaseImageHandle,
-	/// The transient visibility IDs of the transparent draw, which a frame without screen queries draws instead of
-	/// `visibility`, so it stores none.
+	/// Transient transparent visibility IDs used when no screen queries need to read them back.
 	pub(crate) transparent_visibility: ghi::BaseImageHandle,
 	/// The half-resolution images of the transparent reflections.
 	pub(crate) transparent_reflections: TransparentReflectionTargets,
 	/// The half-resolution indirect diffuse light and its normals, which SSGI, surfel GI, or probe GI writes.
 	pub(crate) indirect_diffuse: IndirectDiffuseTargets,
-	/// The diffuse light that opaque material evaluation writes for next frame's SSGI rays, present when the project
-	/// builds SSGI in.
+	/// Previous-frame opaque diffuse radiance for SSGI rays (present when SSGI is built in).
 	pub(crate) diffuse_radiance: Option<ghi::ImageHandle>,
 	/// Surfel GI's own images, present when the frame has a [`SurfelPool`] that surfel GI can light this sink from.
 	pub(crate) surfels: Option<SurfelTargets>,
-	/// The sun visibility images. Opaque material evaluation multiplies each shadowed sun by its channel of
-	/// [`SunVisibilityTargets::visibility`].
+	/// Sun visibility masks; material evaluation multiplies each sun by its [`SunVisibilityTargets::visibility`] channel.
 	pub(crate) sun_visibility: SunVisibilityTargets,
 	/// The ambient occlusion the selected technique writes and opaque material evaluation reads.
 	pub(crate) ambient_occlusion: AmbientOcclusionTargets,
@@ -452,45 +406,31 @@ pub(crate) struct SinkTargets {
 	pub(crate) fog_light: ghi::BaseImageHandle,
 	/// The copy of the opaque scene's light that blended materials read behind their surfaces.
 	pub(crate) backdrop: ghi::BaseImageHandle,
-	/// What opaque material evaluation leaves at subsurface pixels, present when the project builds subsurface
-	/// scattering in.
+	/// Subsurface scattering outputs (present when subsurface is built in).
 	pub(crate) subsurface: Option<SubsurfaceTargets>,
-	/// Each pixel's motion since the previous frame and the reactive mask, which the velocity stage writes while the
-	/// sink is jittered.
+	/// Pixel motion and reactive mask written while the sink is jittered.
 	pub(crate) velocity: VelocityTargets,
-	/// The transient G-buffer and local-diffuse target the opaque phase's deferred render pass draws into, present in a
-	/// deferred bake.
+	/// Transient G-buffer and local-diffuse target for deferred evaluation.
 	pub(crate) gbuffer: Option<DeferredTargets>,
 	/// The rate images of variable rate shading, present when the project builds it in.
 	pub(crate) shading_rate: Option<ShadingRateTargets>,
 }
 
-/// The `IndirectDiffuseSource` enum names the pass that lights a frame's indirect diffuse light, so the frame runs only
-/// that pass and the next frame knows which history it left.
-///
-/// Each writes the images opaque material evaluation reads indirect diffuse light from. The visibility pipeline manager
-/// picks one each frame, or none, and the environment alone lights indirect diffuse light.
+/// Active indirect-diffuse GI source for a frame (or `None` for environment-only), also tagging history ownership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IndirectDiffuseSource {
-	/// SSGI traces the depth pyramid at half resolution. Material evaluation also writes the diffuse light its next
-	/// frame's rays read.
+	/// Half-resolution depth-pyramid SSGI; opaque evaluation also writes diffuse radiance for next frame.
 	ScreenSpace,
 	/// Surfel GI gathers ray-traced bounce light into surfels on the surfaces the camera sees.
 	Surfels,
 	/// Probe GI gathers ray-traced bounce light into cascades of irradiance probes around the camera.
 	Probes,
-	/// Lightmaps BELD baked from a level light the instances they cover; material evaluation reads them itself, so no
-	/// pass runs for them.
+	/// BELD-baked lightmaps read directly in material evaluation (no extra pass).
 	Baked,
 }
 
 impl IndirectDiffuseSource {
-	/// Returns the value opaque material evaluation's `indirect_diffuse` push constant takes when this source lit the
-	/// frame, which is never zero.
-	///
-	/// Material evaluation adds the environment's diffuse light itself under SSGI, whose light holds only what its rays
-	/// hit, and not under surfel GI or probe GI, whose light holds the environment's light their rays reached. Under
-	/// lightmaps, a pixel reads its instance's lightmap instead of the SSGI images.
+	/// Non-zero `indirect_diffuse` push constant: 1=SSGI (adds env), 2=surfels/probes (includes env), 3=baked lightmaps.
 	pub(crate) fn push_constant(self) -> u32 {
 		match self {
 			Self::ScreenSpace => 1,
@@ -528,11 +468,7 @@ impl IndirectDiffuseSource {
 	}
 }
 
-/// The `GiSettings` struct holds the runtime global illumination controls the visibility pipeline manager applies to
-/// every frame: whether indirect diffuse light comes from a technique at all, and which one.
-///
-/// `ssgi.enabled`, `surfel-gi.enabled`, `probe-gi.enabled`, and `baked-gi.enabled` only decide, at startup, which techniques the shaders
-/// carry; these settings pick among those. Next, pass them to the manager's indirect diffuse source choice each frame.
+/// Runtime GI toggle and technique selector constrained to the startup-baked [`VisibilityFeatures`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GiSettings {
 	/// Whether a technique lights indirect diffuse light. Off, the environment lights it alone.
@@ -544,8 +480,7 @@ pub(crate) struct GiSettings {
 }
 
 impl GiSettings {
-	/// Creates the controls of a project built with `features`: on, with SSGI when it is built in, then probe GI, then
-	/// surfel GI, then lightmaps.
+	/// Defaults to enabled, preferring SSGI -> probes -> surfels -> baked among built-in `features`.
 	pub(crate) fn new(features: VisibilityFeatures) -> Self {
 		let technique = if features.ssgi {
 			IndirectDiffuseSource::ScreenSpace
@@ -565,44 +500,34 @@ impl GiSettings {
 		}
 	}
 
-	/// The runtime settings, named inside the `render.gi.` port. A technique the project left out of its shaders is
-	/// not selected, and the log says so.
+	/// `render.gi.` runtime settings; rejects techniques stripped from the baked shaders.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "enabled",
-			accepts: Accepts::Bool,
-			value: |settings| Read::Bool(settings.enabled),
-			apply: |settings, read| {
-				let enabled = read.bool();
-				Ok(Self { enabled, ..settings })
-			},
-		},
-		Setting {
-			name: "technique",
+		field_setting!("enabled", bool, enabled),
+		Setting::choice(
+			"technique",
 			// Listed in `IndirectDiffuseSource::ALL` order, which `apply` indexes.
-			accepts: Accepts::Choice(&["ssgi", "surfels", "probes", "baked"]),
-			value: |settings| {
+			&["ssgi", "surfels", "probes", "baked"],
+			|s| {
 				Read::Choice(
 					IndirectDiffuseSource::ALL
 						.iter()
-						.position(|technique| *technique == settings.technique)
+						.position(|technique| *technique == s.technique)
 						.unwrap_or(0),
 				)
 			},
-			apply: |settings, read| {
-				let technique = IndirectDiffuseSource::ALL[read.choice()];
+			|s, r| {
+				let technique = IndirectDiffuseSource::ALL[r.choice()];
 				let (name, feature) = technique.names();
-				if !technique.built_in(settings.features) {
+				if !technique.built_in(s.features) {
 					return Err(left_out_technique("GI", name, feature));
 				}
-				Ok(Self { technique, ..settings })
+				Ok(Self { technique, ..s })
 			},
-		},
+		),
 	];
 }
 
-/// Logs and returns why the `kind` technique that the setting word `name` selects wasn't selected: the project left it
-/// out of its shaders with the startup parameter `feature`.
+/// Logs and returns an error when a runtime setting selects a technique stripped by `render.<feature>`.
 fn left_out_technique(kind: &str, name: &str, feature: &str) -> String {
 	let reason = format!(
 		"{kind} technique `{name}` was not selected. The most likely cause is that `render.{feature}` was `false` at startup, so the technique was left out of the project's shaders. Set it to `true` in `config.json`, then rebake with `beld bake --force`. See {}.",
@@ -612,13 +537,7 @@ fn left_out_technique(kind: &str, name: &str, feature: &str) -> String {
 	reason
 }
 
-/// Accepts `read` for a technique's startup-only `enabled` setting when it leaves the setting at `built_in`, and
-/// otherwise says what to change instead.
-///
-/// Whether a technique is built into the shaders is decided once, at startup, but every settings port receives its
-/// startup values, so the port takes that one as it is. `label` and `name` are the technique as a sentence starts and
-/// continues with it, `technique_setting` is the runtime setting that selects it, and `parameter` its startup
-/// parameter.
+/// Accepts a startup-only `enabled` port value only if it matches `built_in`, explaining what to change otherwise.
 fn keep_built_in(
 	read: Read,
 	built_in: bool,
@@ -634,10 +553,7 @@ fn keep_built_in(
 	))
 }
 
-/// The `SinkHistory` struct describes what the previous frame's history images hold for one sink.
-///
-/// Temporal passes use it to reproject into those images. The visibility pipeline manager builds it from the sink
-/// it recorded last frame.
+/// Previous-frame sink metadata used by temporal passes to reproject history images.
 #[derive(Clone, Copy)]
 pub(crate) struct SinkHistory {
 	/// The view the sink was recorded with.
@@ -651,9 +567,7 @@ pub(crate) struct SinkHistory {
 }
 
 impl SinkHistory {
-	/// Returns what a temporal pass reprojects into this history with: the transform from `current`'s view space to the
-	/// history camera's clip space, the one that rotates `current`'s view-space normals into the history camera's axes,
-	/// and the ratio that brings the history's pre-exposed light to `exposure`.
+	/// Returns `(current_view_to_prev_clip, current_view_to_prev_view, exposure_ratio)` for temporal reprojection.
 	pub(crate) fn reprojection(&self, current: View, exposure: f32) -> (math::Matrix, math::Matrix, f32) {
 		let previous_view = self.view.view() * math::inverse(current.view());
 		(
@@ -705,17 +619,8 @@ pub(crate) struct VisibilityRenderPass {
 }
 
 impl VisibilityRenderPass {
-	/// Creates every per-sink GPU resource and requests the fixed visibility pipelines.
-	///
-	/// `shadow_maps` are the maps every sink shares; this sink's material evaluation samples them. `stage_counters`
-	/// are this sink's, from [`StageCounters::new`]. The material-evaluation descriptor set still needs the
-	/// environment written by the pipeline manager; see [`Self::material_evaluation`]. `features` are
-	/// the ones the project's material shaders were baked with; a left-out feature creates no pass and requests no
-	/// pipelines. Surfel GI lights the sink when `targets` holds surfel images, and `probe_gi` tells whether the frame
-	/// has a [`ProbeVolume`] that probe GI can light this sink from. `blue_noise` is the texture the screen-space
-	/// passes draw their per-pixel random numbers from, and `cortao_tables` the lookup tables CORTAO reads, present
-	/// when the project built CORTAO in. Material evaluation reads deformed vertices'
-	/// `previous_vertex_deltas` for motion, and keeps `instance_capacity` previous model-to-clip transforms.
+	/// Creates per-sink GPU resources and requests fixed pipelines for `features` (using [`StageCounters::new`] and
+	/// optional [`ProbeVolume`]/CORTAO); manager must still bind the environment via [`Self::material_evaluation`].
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: PipelineManagerClient,
@@ -858,8 +763,7 @@ impl VisibilityRenderPass {
 				targets.ambient_occlusion.bent_normal,
 				linear_sampler,
 			),
-			// Material evaluation upsamples the half-resolution SSGI result itself. It fetches texels at edges, and filters the
-			// history in one read where all four texels lie on the pixel's plane.
+			// Material evaluation upsamples half-res SSGI inline (bilinear on coplanar quads, point fetch at edges).
 			evaluation.sampled("indirect_diffuse_history", targets.indirect_diffuse.history, linear_sampler),
 			evaluation.sampled("indirect_diffuse_normals", targets.indirect_diffuse.normals, depth_sampler),
 			evaluation.buffer("half_resolution_view", min_depth_pyramid.view_data),
@@ -873,9 +777,7 @@ impl VisibilityRenderPass {
 			// Blended materials read the opaque depth behind them in place; the layer fixes its point sampler.
 			evaluation.texture("backdrop_depth", depth),
 		]);
-		// In deferred mode, lighting, subsurface, and transparents all write `Lit` as a render-target attachment, so
-		// `Lit` is created without `Uses::Storage` (keeping Apple Silicon hardware lossless compression) and `lit_map`
-		// is left unbound.
+		// Deferred mode writes `Lit` only as a render target (preserving Apple Silicon lossless compression), leaving `lit_map` unbound.
 		if targets.gbuffer.is_none() {
 			writes.push(evaluation.image("lit_map", targets.lit));
 		}
@@ -998,8 +900,7 @@ impl VisibilityRenderPass {
 		}
 	}
 
-	/// Writes this frame's screen scene query `points` and returns the reads to give [`Self::prepare`], or `None` without
-	/// points or while a read pipeline is still compiling. See [`ScreenQueryPass::prepare`].
+	/// Prepares screen query reads for [`Self::prepare`] via [`ScreenQueryPass::prepare`], or `None` if empty/compiling.
 	pub(crate) fn prepare_screen_queries(
 		&self,
 		frame: &mut ghi::implementation::Frame,
@@ -1008,8 +909,7 @@ impl VisibilityRenderPass {
 		self.screen_query.prepare(frame, &self.pipeline_manager, points)
 	}
 
-	/// Returns the instances the frame that completed when `frame` started read for this sink's screen scene queries.
-	/// See [`ScreenQueryPass::read`].
+	/// Reads completed screen query instance IDs via [`ScreenQueryPass::read`].
 	pub(crate) fn read_screen_queries<'a>(
 		&self,
 		frame: &'a ghi::implementation::Frame,
@@ -1017,9 +917,7 @@ impl VisibilityRenderPass {
 		self.screen_query.read(frame)
 	}
 
-	/// Returns how many meshlets each view of the scene's `views` kept on this sink in the frame that completed when
-	/// `frame` started: the camera's in entry zero, and the shadow views' when this sink recorded the frame-wide work.
-	/// The counts mean something only when [`Self::prepare`] counted them in that frame.
+	/// Completed kept-meshlet counts per view (camera at 0, shadows on the frame-wide sink) if [`Self::prepare`] counted them.
 	pub(crate) fn kept_meshlets<'a>(&self, frame: &'a ghi::implementation::Frame) -> Option<&'a [u32; VIEW_COUNT]> {
 		self.occlusion.kept_meshlets(frame)
 	}
@@ -1031,20 +929,8 @@ impl VisibilityRenderPass {
 			.binder(self.material_evaluation.descriptor_set)
 	}
 
-	/// Prepares one opaque visibility layer, the scene `background`, and one nearest-surface transparent layer.
-	///
-	/// Returns `None` while any fixed pipeline is still compiling. `frame_work` is the work one sink records for the
-	/// whole frame. The visibility pipeline manager passes it only to the first sink, whose camera the shadow views were
-	/// made for, so that sink also fits the cascades to its surfaces. `history` describes how this pass recorded the sink in the previous frame at the same
-	/// extent, or is `None` when the previous frame's images do not hold this sink's data. `exposure` is the shared
-	/// lighting exposure uploaded for every sink in this frame. `indirect_diffuse` is the source the visibility pipeline
-	/// manager picked to light this frame's indirect diffuse light, and `surfels` or `probes` the frame's surfel or probe
-	/// work when it picked surfel GI or probe GI; the sink that records the frame-wide work also records the surfel grid
-	/// or the probe updates. `ambient_occlusion` is the technique that evaluates this frame's ambient occlusion, with its
-	/// tuning, or `None` when none runs, and `contact_shadow_settings` the runtime controls the manager holds. `fog` is the newest height fog, which the
-	/// sink's fog light march lights. `screen_queries` are the reads [`Self::prepare_screen_queries`] returned for this
-	/// frame, which record around the transparent layer. `camera_view` is the sink's own camera in the scene's views,
-	/// which its raster, culling, and shading read; see [`super::layout::CAMERA_VIEW_OFFSET`].
+	/// Prepares opaque visibility, `background`, and transparent passes for `camera_view` ([`super::layout::CAMERA_VIEW_OFFSET`]),
+	/// returning `None` while any required fixed pipeline compiles; only the first sink receives `frame_work` (cascades, GI updates).
 	pub(crate) fn prepare<'a>(
 		&'a self,
 		frame: &mut ghi::implementation::Frame,
@@ -1072,8 +958,7 @@ impl VisibilityRenderPass {
 	) -> Option<impl RenderPassFunction + use<'a>> {
 		let pipeline_manager = &self.pipeline_manager;
 		let kept_meshlet_count = count_meshlets.then(|| self.occlusion.kept_meshlet_count());
-		// The cascades were made for the camera of the sink that records the frame-wide work, so only its surfaces
-		// can fit them.
+		// Cascades are fitted to the first sink's camera, so only it runs receiver fitting.
 		let receiver_fit = match frame_work {
 			Some(_) => shadow_work.receiver_fit.as_slice(),
 			None => &[],
@@ -1132,8 +1017,7 @@ impl VisibilityRenderPass {
 			double_sided_masked,
 			render_info.coverage_pipelines.map(|coverage| coverage.impostor[0]),
 		];
-		// A deferred bake's opaque phase can't light its G-buffer without the lighting pipelines, nor write the
-		// background's motion without its pipeline in a frame that reads it.
+		// Deferred mode requires lighting pipelines (and background motion pipeline when velocity is read).
 		let lighting_pipeline = match &self.material_evaluation.deferred {
 			Some(deferred) => {
 				let primary = render_info.lighting_pipeline?;
@@ -1152,8 +1036,7 @@ impl VisibilityRenderPass {
 		};
 		let material_prepasses = match &self.material_prepasses {
 			Some(prepasses) => Some((prepasses, prepasses.pipelines(pipeline_manager)?)),
-			// Without prepasses, the opaque uber shader writes the background's zeros, so the frame waits for it as it
-			// waits for pixel mapping.
+			// In uber mode, wait for the opaque uber shader since it clears background pixels.
 			None if render_info.opaque_evaluations.is_empty() => return None,
 			None => None,
 		};
@@ -1184,8 +1067,7 @@ impl VisibilityRenderPass {
 		let ambient_occlusion_pipelines = self.ambient_occlusion.pipelines(pipeline_manager, ambient_occlusion)?;
 		let subsurface_pipelines =
 			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(pipeline_manager))?;
-		// The transform store runs while an enabled pass reads motion, or every frame under variable rate shading, and only
-		// then holds the frame back.
+		// Store transforms (and block on its pipeline) only when velocity is read or VRS is active.
 		let velocity_pipelines =
 			optional_pipelines(Some(&self.velocity).filter(|velocity| velocity.stores(sink)), |velocity| {
 				velocity.pipelines(pipeline_manager)
@@ -1266,8 +1148,7 @@ impl VisibilityRenderPass {
 		};
 		// Like the grid, the probe updates serve every sink, so the sink that records the frame-wide work runs them.
 		let probe_updates = probes.filter(|_| frame_work.is_some() && probe_resolve.is_some());
-		// The acceleration structures build with the grid or the probe updates, so the frame that builds them traces
-		// them too.
+		// Build acceleration structures only when surfel or probe GI actually traces this frame.
 		let acceleration_structures = frame_work
 			.and_then(|work| work.acceleration_structures)
 			.filter(|_| surfel_grid.is_some() || probe_updates.is_some());
@@ -1278,8 +1159,7 @@ impl VisibilityRenderPass {
 			reflection_settings,
 			reflection_light_pyramid_pipelines,
 		);
-		// The height fog pass lights the fog unshadowed while the march's pipelines compile, so they don't hold the
-		// frame back.
+		// Fog march falls back to unshadowed fog while compiling so it never stalls the frame.
 		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, pipeline_manager, sink, fog));
 		let screen_space_lighting = ScreenSpaceLighting {
 			ambient_occlusion: ambient_occlusion.is_some(),
@@ -1308,17 +1188,11 @@ impl VisibilityRenderPass {
 			material_debug_views,
 			lighting_pipeline,
 		);
-		// Prepare the background last: it may record one-time work, such as building lookup tables, that would be
-		// lost if this pass gave up on the frame after it. A background still compiling leaves the sky black for this
-		// frame instead of holding the scene back.
+		// Prepare background/environment last so bail-outs above never drop one-time LUT builds; environment records first for GI/shading.
 		let background_command = background.prepare_background(frame, sink, frame_allocator);
-		// The generated environment is prepared last for the same reason, by the sink that records the frame-wide work,
-		// and recorded first: surfel and probe rays and material evaluation all read it.
 		let environment = frame_work.and_then(|_| background.prepare_environment(frame, sink, frame_allocator));
 		let extent = sink.extent();
-		// The transparent phase draws with the transparent uber shaders its instances use. Blended materials read the
-		// scene behind them only from the backdrop copy, so it runs only in frames that draw one that does, and the
-		// transparent phase waits for it while its pipeline compiles.
+		// Transparent draws forward with active uber shaders; copy opaque backdrop only if a shader reads it.
 		let mut transparent_shaders = smallvec::SmallVec::<[ghi::PipelineHandle; 2]>::new();
 		let mut reads_backdrop = false;
 		if !dispatches.transparent.is_empty() {
@@ -1359,8 +1233,7 @@ impl VisibilityRenderPass {
 			if let Some(environment) = environment {
 				environment(c);
 			}
-			// New ranges get their UVs beside the positions and normals skinning and displacement write, before any stage
-			// reads them.
+			// Copy rest UVs for newly allocated deformed ranges before any stage reads them.
 			if frame_work.is_some() && !render_info.posed_uv_copies.is_empty() {
 				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &render_info.posed_uv_copies);
 			}
@@ -1383,8 +1256,7 @@ impl VisibilityRenderPass {
 			if let Some((counts, _)) = kept_meshlet_count {
 				ghi::submission::command_buffer::CommandBufferRecording::clear_buffers(c, &[counts]);
 			}
-			// Cascades fitted to the camera's surfaces are drawn once the opaque layer's depth exists. The shadow
-			// recording times its maps and pyramid with this sink's counters itself.
+			// Receiver-fitted cascades wait until opaque depth exists; frustum cascades draw now.
 			if !fits_receivers && let Some(shadows) = &shadows {
 				shadows(c);
 			}
@@ -1394,8 +1266,7 @@ impl VisibilityRenderPass {
 			if let Some(decal_clusters) = &decal_clusters {
 				c.counter(counters.decal_clusters, decal_clusters);
 			}
-			// The frame-wide surfel work reads nothing the raster below writes, so recording it first lets the GPU
-			// overlap the two.
+			// Record frame-wide ray-traced GI before raster so the GPU can overlap them.
 			if let Some(work) = &acceleration_structures {
 				c.counter(counters.acceleration_structures, |c| {
 					use ghi::submission::command_buffer::CommandBufferRecording as _;
@@ -1405,10 +1276,7 @@ impl VisibilityRenderPass {
 					c.build_top_level_acceleration_structure(work.top_level, work.instances);
 				});
 			}
-			// The surfel grid serves every sink's resolve and the rays' hits, which read the cells around them. The support
-			// rays read the radius the grid wrote; they record after the trace, so their counter doesn't take in the wait
-			// for the acceleration structures. The estimate update folds the rays into the records the resolves read, and
-			// the hits' spawns join the pool after it, so the next frame's grid lists them.
+			// Surfel grid -> trace -> validate (after trace so its counter excludes BLAS/TLAS wait) -> integrate/spawn.
 			if let Some(surfels) = &surfel_grid {
 				c.counter(counters.surfel_grid, |c| {
 					record_compute_stages(c, Some("Surfel Grid"), &surfels.grid)
@@ -1423,8 +1291,7 @@ impl VisibilityRenderPass {
 				let copy = ghi::BufferCopyDescriptor::new(counts, 0, readback, 0, size_of::<SurfelPoolCounts>());
 				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
 			}
-			// The probe updates bring every probe the sinks' resolves read up to date. The trace reads the volume before
-			// the update rewrites it, so the hits bounce the light the probes held last frame.
+			// Trace reads last frame's probes before update rewrites them for multi-bounce lighting.
 			if let Some(probes) = &probe_updates {
 				c.counter(counters.probe_schedule, |c| {
 					record_compute_stages(c, Some("Probe Schedule"), &probes.schedule)
@@ -1437,8 +1304,7 @@ impl VisibilityRenderPass {
 				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
 			}
 
-			// The opaque layer establishes the depth and color retained by every later transparent primitive. Its early
-			// pass draws what was unoccluded last frame, and the late pass draws what that depth does not hide.
+			// Early pass draws last frame's unoccluded meshlets; late pass draws newly visible ones after max-depth pyramid.
 			let draw = |c: &mut ghi::implementation::CommandBufferRecording, occlusion| {
 				self.visibility
 					.record(c, camera_view, extent, occlusion, dispatches, visibility_pipelines);
@@ -1454,8 +1320,7 @@ impl VisibilityRenderPass {
 					record_compute_stages(c, None, stages.hardware.as_slice());
 				});
 			}
-			// The transparent phase writes the blended layer's identifiers in frames with queries, so the queries read
-			// the opaque layer's now.
+			// Read opaque visibility for screen queries before transparents can overwrite it.
 			if let Some(queries) = &screen_queries {
 				record_compute_stages(c, None, &[queries.opaque]);
 			}
@@ -1464,8 +1329,7 @@ impl VisibilityRenderPass {
 			}
 			// The min depth pyramid also finds the directional shadow receiver bounds the cascade fit shrinks to.
 			c.counter(counters.min_depth_pyramid, &min_depth_pyramid);
-			// The virtual shadow map's pages follow this sink's receivers, so they are marked and drawn once its depth
-			// exists, before the sun visibility resolve samples them. The recording times itself.
+			// Mark and draw VSM pages from opaque depth before sun visibility samples them.
 			if let Some(virtual_shadows) = &virtual_shadows {
 				virtual_shadows(c);
 			}
@@ -1475,12 +1339,7 @@ impl VisibilityRenderPass {
 					shadows(c);
 				}
 			}
-			// The screen-space passes read the depth pyramid and write their own images, so their first stages are
-			// independent of each other and so are their second stages, which read only the first. Recording the
-			// stages by rank lets the GPU overlap them: the resource tracker barriers the first second stage against
-			// every first stage, and the others need nothing more. The sun visibility resolve also reads the shadow
-			// maps and their pyramid, which both orders above record before it.
-			// Each dispatch also times itself, without a barrier, so the overlap stays.
+			// Group independent screen-space stages by rank so the GPU overlaps them with a single barrier between ranks.
 			c.counter(counters.screen_space, |c| {
 				if let Some(sun_visibility) = &sun_visibility {
 					c.counter(counters.sun_visibility_resolve, |c| {
@@ -1545,8 +1404,7 @@ impl VisibilityRenderPass {
 				c.counter(counters.fog_light, |c| record_compute_stages(c, None, stages));
 			}
 			c.counter(counters.material_evaluation, &opaque_materials);
-			// The skipped pixels take their anchors' results before anything reads them: subsurface spreading, the
-			// backdrop copy, and the transparent phase.
+			// Fill VRS-skipped pixels from anchors before subsurface, backdrop, or transparents read them.
 			if let Some(fill) = shading_rate.as_ref().and_then(|stages| stages.fill.as_ref()) {
 				c.counter(counters.shading_rate_fill, |c| {
 					record_compute_stages(c, None, std::slice::from_ref(fill))
@@ -1558,8 +1416,7 @@ impl VisibilityRenderPass {
 					record_compute_stages(c, None, std::slice::from_ref(stage))
 				});
 			}
-			// Subsurface pixels add their spread diffuse light before the background and the backdrop copy, so blended
-			// surfaces see it behind them.
+			// Spread subsurface diffuse before background/backdrop so transparents see it behind them.
 			if let Some(stage) = &subsurface {
 				c.counter(counters.subsurface, |c| stage.record(c));
 			}
@@ -1574,8 +1431,7 @@ impl VisibilityRenderPass {
 					record_compute_stages(c, None, std::slice::from_ref(stage))
 				});
 			}
-			// The blended surfaces draw forward in one render pass, which resolves the nearest one at each pixel in a
-			// transient copy of the opaque depth and shades only its fragments; see `render_pass/transparent.rs`.
+			// Forward-render nearest blended surface per pixel using transient depth copy (`render_pass/transparent.rs`).
 			if let Some(transparent) = &transparent {
 				c.counter(counters.transparent, |c| transparent.record(c));
 				// A blended surface the transparent phase drew at a queried pixel is in front of the opaque one.

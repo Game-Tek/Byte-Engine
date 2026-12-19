@@ -134,6 +134,27 @@ impl AnimationPool {
 		Self::with_load_queues(byte_budget).0
 	}
 
+	/// Creates a detached pool pre-populated with in-memory animations and an optional motion database, for benchmarks.
+	#[doc(hidden)]
+	pub fn from_in_memory_clips(clips: Vec<(&str, Animation)>, database: Option<(&str, &str)>) -> Self {
+		let mut packed: Vec<(&str, PackedAnimationData)> =
+			Vec::with_capacity(clips.len() + usize::from(database.is_some()));
+		if let Some((database_id, settings)) = database {
+			let named: Vec<(String, &Animation)> = clips.iter().map(|(id, clip)| ((*id).to_owned(), clip)).collect();
+			let db = crate::animation::matching::database_from_clips(settings, &named)
+				.expect("the benchmark clips must form a motion database");
+			packed.push((database_id, PackedAnimationData::from_database(db)));
+		}
+		for (id, clip) in clips {
+			packed.push((id, PackedAnimationData::from_resource(clip)));
+		}
+		let mut pool = Self::detached(packed.iter().map(|(_, data)| data.resident_bytes()).sum());
+		for (id, data) in packed {
+			pool.admit(id.into(), data);
+		}
+		pool
+	}
+
 	/// Preallocates the word arena and returns the pool with the worker ends of its load queues.
 	fn with_load_queues(
 		byte_budget: usize,
@@ -474,8 +495,6 @@ pub(super) use player::GraphBinding;
 use player::PoseScratch;
 
 use crate::core::execution::alley::LaneOwned;
-
-pub mod benchmarks;
 
 pub use player::{
 	AnimationGraphPlayer, AnimationGraphPlayerError, AnimationGraphPose, RootMotionRotation, RootMotionSettings,

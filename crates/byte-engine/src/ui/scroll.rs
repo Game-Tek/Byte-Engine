@@ -12,8 +12,8 @@ use crate::ui::Spring;
 ///
 /// Get one from [`Self::x`], [`Self::y`], or [`Self::both`] and set it with
 /// [`Properties::scroll`](crate::ui::Properties::scroll). Next, follow where it stands with
-/// [`Context::scroll_change`](crate::ui::Context::scroll_change), or head it somewhere with
-/// [`Context::scroll_to`](crate::ui::Context::scroll_to). See [Scrolling](/docs/reference/gui/layout#scrolling).
+/// [`Context::scroll_change`](crate::ui::EvaluationContext::scroll_change), or head it somewhere with
+/// [`Context::scroll_to`](crate::ui::EvaluationContext::scroll_to). See [Scrolling](/docs/reference/gui/layout#scrolling).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scroll {
 	pub(crate) axes: [bool; 2],

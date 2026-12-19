@@ -17,13 +17,7 @@ use matched::{HeldMotion, MatchedPlay, Prediction, QueryPoses};
 
 use crate::animation::event::{FiredEvent, StepEvents, crossed_marks};
 
-/// The `RuntimeMotion` struct plays one graph state, keeping a blend's clips in step through one shared phase.
-///
-/// A clip state is a motion with one sample. A blend state weighs its samples by the requested blend position, and
-/// plays for their durations weighed the same way, so a mix of a short and a long cycle lasts in between.
-///
-/// Its clips are the graph's: [`Self::samples`] reads them from the graph's binding, which every player of the graph
-/// shares, so a motion holds no reference and starting one touches no shared count.
+/// Active playback state for one graph node; keeps blend clips synchronized on a shared phase without holding graph refs.
 #[derive(Clone, Copy)]
 struct RuntimeMotion {
 	state: AnimationStateId,
@@ -34,11 +28,9 @@ struct RuntimeMotion {
 	phase: f32,
 	/// The phase before the latest advance, which a blend's root motion measures from.
 	previous_phase: f32,
-	/// Seconds played since the motion started, or since its matched state's latest search, which the next search
-	/// waits for. A blend into a matched state counts.
+	/// Seconds since start or last matched-state search (includes blends into matched states).
 	since_search: f32,
-	/// Whether the motion has advanced since it started, which decides whether an advance fires the events at the
-	/// phase it starts from.
+	/// Whether the motion has advanced yet (controls inclusive event firing at the starting phase).
 	started: bool,
 }
 
@@ -67,8 +59,7 @@ impl RuntimeMotion {
 		&self.binding(graph).clips
 	}
 
-	/// Returns how long one cycle lasts: the clips' durations weighed by how much each plays. `samples` are
-	/// [`Self::samples`], which callers look up once per frame and lend to every call.
+	/// Weighted cycle duration across active blend samples.
 	fn duration(&self, samples: &[ClipBinding]) -> f32 {
 		if let [sample] = samples {
 			return sample.duration;
@@ -79,9 +70,7 @@ impl RuntimeMotion {
 			.sum()
 	}
 
-	/// Returns the phase at which a state's clip reaches `point`, or `None` when a frame point names a clip without a
-	/// frame rate, an event point a clip without the event, or the point is [`ClipTime::Synced`], which only
-	/// [`Self::synced_phase`] places. An event point reaches its first occurrence; see [`Self::phases_of`] for all.
+	/// Phase of `point` (first occurrence for events), or `None` if frame-rate/event is missing or `Synced`.
 	fn phase_of(&self, samples: &[ClipBinding], point: ClipPoint) -> Option<f32> {
 		let sample = &samples[point.clip];
 		let seconds = match point.time {
@@ -100,8 +89,7 @@ impl RuntimeMotion {
 		})
 	}
 
-	/// Returns every phase at which a state's clip reaches `point`: each occurrence of an event point's event, or the
-	/// one phase [`Self::phase_of`] gives.
+	/// Yields all phases matching `point` (every occurrence for events, or the single phase from [`Self::phase_of`]).
 	fn phases_of<'s>(&self, samples: &'s [ClipBinding], point: ClipPoint) -> impl Iterator<Item = f32> + 's {
 		let (single, event) = match point.time {
 			ClipTime::Event(event) => (None, Some(event)),
@@ -116,8 +104,7 @@ impl RuntimeMotion {
 		)
 	}
 
-	/// Returns whether playback of `point`'s clip can reach `point`: a clip reaches an event point only when it has the
-	/// event, and no clip reaches a synced point, which only places an entry.
+	/// Returns whether `point`'s clip can reach `point` (events must exist; `Synced` is entry-only).
 	fn reaches(samples: &[ClipBinding], point: &ClipPoint) -> bool {
 		match point.time {
 			ClipTime::Event(event) => samples[point.clip].events.iter().any(|mark| mark.event == event),
@@ -126,9 +113,7 @@ impl RuntimeMotion {
 		}
 	}
 
-	/// Returns the points that the named clip weighing the most among those that can reach their points reaches, the
-	/// first named among equals, so a route that names points on several clips of a blend follows the clip that plays
-	/// the most.
+	/// Points belonging to the heaviest reachable clip in `points` (first named on ties) so routes follow the dominant clip.
 	fn points_of_heaviest<'points>(
 		&self,
 		samples: &'points [ClipBinding],
@@ -140,8 +125,7 @@ impl RuntimeMotion {
 			.filter(move |point| Some(point.clip) == heaviest && Self::reaches(samples, point))
 	}
 
-	/// Returns the named clip of `points` that weighs the most among those that can reach their points, the first named
-	/// among equals.
+	/// Heaviest reachable clip named in `points` (first named on ties).
 	fn heaviest(&self, samples: &[ClipBinding], points: &[ClipPoint]) -> Option<usize> {
 		points
 			.iter()
@@ -164,16 +148,14 @@ impl RuntimeMotion {
 			.map_or(0.0, |(_, weight)| weight)
 	}
 
-	/// Returns the clip that weighs the most, the first among equals, with its weight: the clip that fires the motion's
-	/// events and places its sync position.
+	/// Dominant clip and weight (first on ties), which drives events and sync position.
 	fn leading_clip(&self) -> Option<(usize, f32)> {
 		self.weights
 			.iter()
 			.reduce(|best, sample| if sample.1 > best.1 { sample } else { best })
 	}
 
-	/// Returns how long playback takes from now to reach the earliest of `points`, with that point, or `None` when it
-	/// reaches none, like a one-shot already past them.
+	/// Time until the earliest reachable point in `points`, or `None` if none remain (e.g. past one-shot points).
 	fn time_until(&self, samples: &[ClipBinding], points: &[ClipPoint]) -> Option<(MediaTime, ClipPoint)> {
 		let (ahead, point) = self
 			.points_of_heaviest(samples, points)
@@ -190,8 +172,7 @@ impl RuntimeMotion {
 		Some((MediaTime::from_seconds_f32(ahead * self.duration(samples)), point))
 	}
 
-	/// Returns where playback stands between the events of its [leading clip](Self::leading_clip), which a route
-	/// entering [in sync](/docs/reference/animation/graphs#sync) places its target at, or `None` when that clip has no events.
+	/// Event-relative position on the [leading clip](Self::leading_clip) for synced transitions, or `None` if it has no events.
 	fn sync_position(&self, samples: &[ClipBinding]) -> Option<SyncPosition> {
 		let (clip, _) = self.leading_clip()?;
 		let marks = &samples[clip].events;
@@ -233,8 +214,7 @@ impl RuntimeMotion {
 		})
 	}
 
-	/// Returns the phase at which clip `clip` of this motion stands where `position` says, or `None` when the clip has
-	/// none of the position's events. See the [animation reference](/docs/reference/animation/graphs#sync) for the rules.
+	/// Target phase on `clip` matching `position` between its events, or `None` if none of the events exist.
 	fn synced_phase(&self, samples: &[ClipBinding], clip: usize, position: SyncPosition) -> Option<f32> {
 		let marks = &samples[clip].events;
 		let looping = self.playback == AnimationPlayback::Loop;
@@ -294,8 +274,7 @@ impl RuntimeMotion {
 		self.playback == AnimationPlayback::Once && self.phase >= 1.0
 	}
 
-	/// Returns the part of `delta` a one-shot motion leaves unused once it reaches its end, or `None` while it keeps
-	/// playing.
+	/// Unused portion of `delta` after a one-shot finishes, or `None` if still playing.
 	fn leftover_after(&self, samples: &[ClipBinding], delta: MediaTime) -> Option<MediaTime> {
 		let duration = self.duration(samples);
 		if self.playback != AnimationPlayback::Once || duration <= 0.0 {
@@ -306,8 +285,7 @@ impl RuntimeMotion {
 		(delta >= remaining).then(|| MediaTime::from_seconds_f64((delta - remaining).max(0.0)))
 	}
 
-	/// Records in `events`, weighed by `scale`, the events of the clip that weighs the most that the latest advance
-	/// passed. `wraps` is what that advance returned and `first` whether it was the motion's first.
+	/// Records events crossed on the leading clip during the latest advance, weighted by `scale`.
 	fn fire(&self, samples: &[ClipBinding], wraps: usize, first: bool, scale: f32, events: &mut StepEvents) {
 		// The first clip among equals wins, as for route points.
 		let Some((clip, weight)) = self.leading_clip() else {
@@ -350,12 +328,10 @@ impl RuntimeMotion {
 	}
 }
 
-/// The `SyncPosition` enum says where a motion stands between its events, so a route can start its target at the same
-/// place between the same events; see the [animation reference](/docs/reference/animation/graphs#sync).
+/// Event-relative playback position used to enter a target clip in sync.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SyncPosition {
-	/// A `fraction` of the way from `previous` to `next`, `since` seconds after the one and `until` seconds before the
-	/// other.
+	/// `fraction` between `previous` and `next` (`since` after `previous`, `until` before `next`).
 	Between {
 		previous: AnimationEventId,
 		next: AnimationEventId,
@@ -380,8 +356,7 @@ fn warn_no_frame_rate(sample: &ClipBinding) -> Option<f32> {
 	None
 }
 
-/// Returns the transform that moves to `current` as `earlier` moves to `later`, so a velocity measured from it to
-/// `current` is the one measured between the other two.
+/// Returns a transform offset from `current` by the inverse of `earlier -> later` so velocity matches.
 fn shifted_sample(earlier: LocalTransform, later: LocalTransform, current: &LocalTransform) -> LocalTransform {
 	LocalTransform {
 		translation: current.translation - (later.translation - earlier.translation),
@@ -401,10 +376,7 @@ fn warn_past_clip_end(sample: &ClipBinding, seconds: f32) {
 	);
 }
 
-/// Resolves a state's resident clips against the canonical skeleton `target`, for [`AnimationGraph::bind`].
-///
-/// A matched state binds its database's clips, in the database's order, each with where its ground roots are, and its
-/// database's nodes.
+/// Resolves a state's resident clips (and motion-database nodes/ground roots for matched states) against `target` for [`AnimationGraph::bind`].
 pub(super) fn bind_clips(motion: &StateMotion, pool: &AnimationPool, target: &Skeleton) -> StateBinding {
 	let bind = |resource_id: &Arc<str>, looping: bool, ground: Option<GroundBinding>| {
 		let resident = pool.resident(resource_id).expect("a started motion's clips must be resident");
@@ -458,8 +430,7 @@ fn playing_clip(motion: &RuntimeMotion) -> usize {
 	motion.weights.iter().next().map_or(0, |(clip, _)| clip)
 }
 
-/// Starts a matched motion at a found frame: it plays the frame's clip from the frame's time, looping when the
-/// database loops the clip.
+/// Starts a matched motion at `found`'s clip and time, looping iff the database marks the clip looping.
 fn start_at_found(motion: &mut RuntimeMotion, samples: &[ClipBinding], found: Found, looping: bool) {
 	motion.weights = BlendWeights::single(found.clip);
 	motion.playback = if looping {
@@ -487,11 +458,7 @@ enum Entering {
 	},
 }
 
-/// The `MissingClip` enum names a clip an evaluation needed but the pool lacked by where its ID lives, so listing it
-/// copies two indices instead of the ID.
-///
-/// The graph owns its states' clip IDs and the pool owns a resident database's. Neither changes while players
-/// evaluate, and [`AnimationPool::settle`] resolves the list right after, so the indices still name the same clips.
+/// Index-based reference to a missing clip so parallel evaluation avoids copying IDs; resolved immediately by [`AnimationPool::settle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MissingClip {
 	/// Clip `clip` of the state's motion. A matched state's only clip is its database.
@@ -501,8 +468,7 @@ pub(super) enum MissingClip {
 }
 
 impl MissingClip {
-	/// Returns the clip's resource ID, or `None` for a database clip whose database is no longer resident: settling
-	/// an earlier clip can evict it, and the next evaluation lists the clip again once it is back.
+	/// Resolves the clip's resource ID, or `None` if an earlier settle evicted its database (next eval re-lists it).
 	fn resource_id<'a>(self, graph: &'a AnimationGraph, pool: &'a AnimationPool) -> Option<&'a str> {
 		match self {
 			Self::State { state, clip } => Some(graph.state(state).motion.clips()[clip].resource_id()),
@@ -517,11 +483,7 @@ impl MissingClip {
 	}
 }
 
-/// The `Evaluation` struct lends a player what one evaluation needs besides its own state, so players on several
-/// lanes can share one pool: the pool to read resident clips from, the list of clips the player needs but the pool
-/// doesn't hold yet, and the evaluating thread's scratch poses.
-///
-/// The pool requests the listed clips once evaluation ends, with [`AnimationPool::request`].
+/// Read-only pool view plus per-lane scratch and missing-clip list so players evaluate in parallel before [`AnimationPool::request`].
 struct Evaluation<'pool, 'local> {
 	/// The graph the player plays, whose binding holds the clips its motions sample.
 	graph: &'pool AnimationGraph,
@@ -530,13 +492,7 @@ struct Evaluation<'pool, 'local> {
 	scratch: &'local mut PoseScratch,
 }
 
-/// The `PoseScratch` struct holds the poses one evaluation fills and reads within a frame and no player keeps
-/// between frames: a blend's per-clip samples and a hand-over's spans.
-///
-/// The [`AnimationPool`] owns one for each lane of the alley that advances its players, and lends each lane its own,
-/// which that lane lends to each player it evaluates in turn, so the buffers last across steps. They only grow, and
-/// each use takes as many transforms as its skeleton has nodes, so a lane that plays skeletons of several sizes refills
-/// nothing.
+/// Per-lane reusable pose scratch buffers owned by [`AnimationPool`]; grows monotonically to avoid per-frame allocations.
 #[derive(Default)]
 pub(super) struct PoseScratch {
 	/// One pose per clip a blend samples this frame, mixed into the active or destination pose.
@@ -566,8 +522,7 @@ impl Evaluation<'_, '_> {
 		resident
 	}
 
-	/// Returns whether every clip `state` plays is resident, listing the ones that aren't. A matched state also needs
-	/// every clip its database names, which are known once the database is resident.
+	/// Returns whether all clips for `state` (plus database clips for matched states) are resident, listing any missing ones.
 	fn motion_ready(&mut self, state: AnimationStateId) -> bool {
 		let (graph, pool) = (self.graph, self.pool);
 		let motion = &graph.state(state).motion;
@@ -595,8 +550,7 @@ impl Evaluation<'_, '_> {
 			.count() == 0
 	}
 
-	/// Returns whether a playing motion can play on, listing what it lacks: every clip of most states, but only the
-	/// database and the playing clip of a matched state, whose searches skip the clips the pool lacks.
+	/// Returns whether an active motion can keep playing (for matched states, only its database and current clip are required).
 	fn playing_ready(&mut self, graph: &AnimationGraph, motion: &RuntimeMotion) -> bool {
 		let state = motion.state;
 		let StateMotion::Matched { database } = &graph.state(state).motion else {
@@ -609,8 +563,7 @@ impl Evaluation<'_, '_> {
 		self.resident(clip_id, MissingClip::Database { state, clip }) && database
 	}
 
-	/// Lists the clips of the states directly reachable from `state`, through its own routes and its space's, that
-	/// aren't resident, without traversing the graph further.
+	/// Lists missing clips of states directly reachable from `state` (one hop only) for prefetching.
 	fn prefetch_neighbors(&mut self, graph: &AnimationGraph, id: AnimationStateId) {
 		let state = graph.state(id);
 		let neighbors = state
@@ -635,15 +588,12 @@ struct ActiveTransition {
 	origin: RouteOrigin,
 }
 
-/// Returns whether a blend between motions of these clips inertializes poses as shown, from the pose posted last into
-/// the destination with its root motion removed: a blend into or out of a matched state, whose poses follow a ground
-/// root instead.
+/// True when either side is a matched state, requiring display-pose inertialization since matched poses track ground roots.
 fn is_visual(source: &[ClipBinding], destination: &[ClipBinding]) -> bool {
 	is_matched(source) || is_matched(destination)
 }
 
-/// The `PendingPlayerTransition` struct holds a route the playing motion selected while its target loads or the motion
-/// plays on to a wait point.
+/// Pending route held while its target loads or the active motion plays to a wait point.
 struct PendingPlayerTransition {
 	/// The state the client requested, which [`AnimationGraphPlayer::waiting_for`] reports.
 	requested: AnimationStateId,
@@ -728,11 +678,7 @@ struct RootMotionTarget {
 	rotation: RootMotionRotation,
 }
 
-/// The `AnimationGraphPose` struct borrows the latest player pose and frame root motion.
-///
-/// Apply [`Self::root_motion`] to the owning object, then submit [`Self::global_pose`] to rendering during the
-/// current tick. Both poses hold one transform per node of the graph's canonical skeleton, the skeleton of its initial
-/// state's first clip, in that skeleton's node order.
+/// Borrowed pose and frame root motion in canonical-skeleton node order; apply [`Self::root_motion`] then submit [`Self::global_pose`].
 pub struct AnimationGraphPose<'a> {
 	/// Blendable local transforms with extracted root motion removed when configured.
 	pub local_pose: &'a [LocalTransform],
@@ -740,20 +686,13 @@ pub struct AnimationGraphPose<'a> {
 	pub global_pose: &'a [AffineMatrix],
 	/// This frame's root translation and rotation delta.
 	pub root_motion: RootMotionDelta,
-	/// The state playing after this advance, as [`AnimationGraphPlayer::state`] reports it. Use it to react to a route
-	/// taken this frame, like taking over a turn clip's rotation, while still holding the pose.
+	/// Active state after this advance (mirrors [`AnimationGraphPlayer::state`]) for reacting to transitions while borrowing the pose.
 	pub state: Option<AnimationStateId>,
 }
 
-/// The `AnimationGraphPlayer` struct retains local playback while the pool resolves all graph data asynchronously.
-///
-/// Create players with [`AnimationPool::create_player`]. Call [`AnimationPool::update`] once per tick, then either
-/// call [`Self::advance`] with the client-selected state, or set each player's state with [`Self::request`] and
-/// advance them all together with [`AnimationPool::advance_players`]. The initial clip supplies the canonical
-/// skeleton used by every graph clip.
+/// Per-skeleton playback state created via [`AnimationPool::create_player`]; advance via [`Self::advance`] or [`AnimationPool::advance_players`] after [`AnimationPool::update`].
 pub struct AnimationGraphPlayer {
-	/// The ID of the graph the player plays. The player keeps no graph: whoever owns it, usually the animation
-	/// system, lends it to every call that evaluates.
+	/// Owning graph's ID; graph is lent on evaluation to avoid refcount traffic across lanes.
 	graph: std::num::NonZeroU64,
 	/// Retained until the initial clip supplies the canonical skeleton that resolves the node name.
 	root_motion: Option<RootMotionSettings<'static>>,
@@ -786,18 +725,13 @@ enum PlayerRuntime {
 /// Most players a lane takes on: fewer players than this per lane don't pay for waking the lanes.
 const PLAYERS_PER_LANE: usize = 16;
 
-/// Returns how many lanes advancing `players` players runs on, never more than `fast_lanes`, the hardware threads of
-/// the machine's fastest cores, because the step waits for its slowest lane.
+/// Lane count for `players`, capped at `fast_lanes` so slow cores don't bottleneck the step.
 fn player_lanes(players: usize, fast_lanes: usize) -> usize {
 	(players / PLAYERS_PER_LANE).clamp(1, fast_lanes)
 }
 
 impl AnimationPool {
-	/// Creates a local player and queues the initial clip that supplies its canonical skeleton.
-	///
-	/// Continue calling [`Self::update`] once per tick, then pass this pool to
-	/// [`AnimationGraphPlayer::advance`] so requested clips can load through the
-	/// same asynchronous worker.
+	/// Creates a player and queues the initial clip supplying its canonical skeleton; call [`Self::update`] each tick before advancing.
 	pub fn create_player(
 		&mut self,
 		graph: &AnimationGraph,
@@ -818,14 +752,8 @@ impl AnimationPool {
 		}
 	}
 
-	/// Advances every player by `delta` toward its latest [request](AnimationGraphPlayer::request), then requests
-	/// the clips they found missing. Each player plays the one of `graphs` it was created with, which first binds the
-	/// clips the pool made resident since the last advance.
-	///
-	/// Players only read the pool while they evaluate, so large crowds spread over `alley`'s lanes, each lane taking
-	/// a balanced share of the players; small ones stay on the calling thread. Read each player's result with
-	/// [`AnimationGraphPlayer::pose`] next. Returns the error of the first player rejected in this advance, such as a
-	/// root motion node its canonical skeleton lacks, after advancing the others.
+	/// Binds newly resident clips, advances `players` in parallel across `alley`, then requests any missing clips.
+	/// Returns the first newly rejected player's error after advancing all others; read results via [`AnimationGraphPlayer::pose`].
 	pub fn advance_players(
 		&mut self,
 		players: &mut [AnimationGraphPlayer],
@@ -861,8 +789,7 @@ impl AnimationPool {
 				unsettled.store(true, Ordering::Relaxed);
 			}
 		});
-		// Loads, admissions, and reports change the pool, so they wait until no player reads it. Most steps have none,
-		// so the players aren't visited again.
+		// Mutate the pool only after parallel reads finish; skip the second pass when nothing was unsettled.
 		if !unsettled.into_inner() {
 			return Ok(());
 		}
@@ -879,16 +806,14 @@ impl AnimationPool {
 		first_error.map_or(Ok(()), Err)
 	}
 
-	/// Requests the clips `player`'s latest evaluation listed as missing in `graph`, the graph it plays, and returns its
-	/// rejection the first time.
+	/// Requests missing clips recorded during `player`'s evaluation and surfaces its rejection error once.
 	fn settle(&mut self, player: &mut AnimationGraphPlayer, graph: &AnimationGraph) -> Option<AnimationGraphPlayerError> {
 		for clip in player.missing.drain(..) {
 			match clip {
 				MissingClip::State { state, clip } => {
 					self.request(graph.state(state).motion.clips()[clip].resource_id());
 				}
-				// A database clip's ID lives in the pool, which the request changes, so it is copied into the pool's
-				// scratch ID first, which keeps its capacity across requests.
+				// Copy database clip ID into reusable scratch so `self.request` can mutably borrow `self`.
 				MissingClip::Database { .. } => {
 					let mut scratch = std::mem::take(&mut self.request_scratch);
 					if let Some(resource_id) = clip.resource_id(graph, self) {
@@ -911,10 +836,7 @@ impl AnimationPool {
 }
 
 impl AnimationGraphPlayer {
-	/// Updates one pose layer on this player.
-	///
-	/// The update holds until another replaces it for the same layer, or [`AnimationLayerId::clear`] disables it.
-	/// Returns an error if the layer belongs to another graph or its weight is non-finite or outside `0.0..=1.0`.
+	/// Updates a pose layer until replaced or cleared via [`AnimationLayerId::clear`]; validates graph match and finite `0..=1` weight.
 	pub fn set_layer(&mut self, request: AnimationLayerRequest) -> Result<(), AnimationGraphPlayerError> {
 		if request.layer.graph != self.graph {
 			return Err(AnimationGraphPlayerError::LayerFromDifferentGraph);
@@ -931,33 +853,17 @@ impl AnimationGraphPlayer {
 		self.ready().and_then(ReadyAnimationGraphPlayer::state)
 	}
 
-	/// Returns the requested state whose route waits for the playing state to reach one of its wait points, like
-	/// [`AnimationGraphTransitionBuilder::at_frame`].
-	///
-	/// Use it to hold game logic tied to the route, like a jump's lift-off, until the animation takes the route.
-	/// Requesting another state cancels the wait.
+	/// Requested state waiting for the active state to reach a wait point (e.g. [`AnimationGraphTransitionBuilder::at_frame`]); canceled by a new request.
 	pub fn waiting_for(&self) -> Option<AnimationStateId> {
 		self.ready().and_then(ReadyAnimationGraphPlayer::waiting_for)
 	}
 
-	/// Returns how long the playing state plays on before its route to `target` starts: zero for a route that does not
-	/// wait, and the time to the nearest of its wait points for one that does, like
-	/// [`AnimationGraphTransitionBuilder::at_frames`].
-	///
-	/// Use it to choose, among states that serve one purpose, the one whose route starts soonest, like a stop off
-	/// either foot. Returns `None` when the playing state has no route to `target`, a one-shot has played past every
-	/// wait point, the player is blending, or the initial clip has not loaded.
+	/// Time until the active state can start routing to `target` (zero if immediate), or `None` if unreachable, blending, or loading.
 	pub fn time_until_route(&self, graph: &AnimationGraph, target: AnimationStateId) -> Option<MediaTime> {
 		self.ready()?.time_until_route(self.lent(graph), target)
 	}
 
-	/// Replaces the state this player plays toward, which holds until the next request.
-	///
-	/// `requested` is a state ID, a blend state with its position from [`LinearStateId::at`] or
-	/// [`PlanarStateId::at`], or a matched state with its motion from [`MatchedStateId::toward`]. An
-	/// [inertialized](AnimationRequest::inertialized) request blends a playing blend state to a position that changes
-	/// its weights; a request held after that blend changes nothing more. A matched state's velocity and facing hold
-	/// until a request carries new ones, turning with the entity's root motion meanwhile.
+	/// Sets the persistent target state/blend/matched motion; inertialized requests blend weight changes smoothly, and matched motion holds until replaced.
 	pub fn request(&mut self, requested: impl Into<AnimationRequest>) -> Result<(), AnimationGraphPlayerError> {
 		let requested = requested.into();
 		// State IDs carry their graph's ID, so a request needs no graph to check it.
@@ -974,20 +880,12 @@ impl AnimationGraphPlayer {
 		self.ready().map_or(&[], |ready| ready.pose.events())
 	}
 
-	/// Returns the latest advance's pose, or [`None`] while the initial clip loads asynchronously.
-	///
-	/// Keep the renderable's existing pose until a pose arrives.
+	/// Latest evaluated pose, or [`None`] while the initial clip loads (keep the existing renderable pose).
 	pub fn pose(&self) -> Option<AnimationGraphPose<'_>> {
 		self.ready().map(ReadyAnimationGraphPlayer::pose)
 	}
 
-	/// Requests `requested`, advances by `delta`, and returns the resulting pose, like [`Self::request`],
-	/// [`AnimationPool::advance_players`] for this player alone, and [`Self::pose`]. `graph` first binds the clips the
-	/// pool made resident since the last advance.
-	///
-	/// Returns [`None`] while the initial clip loads asynchronously. Keep the renderable's existing pose until a pose
-	/// arrives. Returns the player's rejection, such as a root motion node its canonical skeleton lacks, in the advance
-	/// that finds it.
+	/// Single-player convenience combining [`Self::request`], graph binding, evaluation, settling, and [`Self::pose`]; returns [`None`] while loading.
 	pub fn advance(
 		&mut self,
 		graph: &mut AnimationGraph,
@@ -1003,8 +901,7 @@ impl AnimationGraphPlayer {
 		// The graph binds the clips the pool made resident since the last advance, so the player only reads it.
 		graph.bind(pool);
 		let graph = &*graph;
-		// The player reads the pool while it fills the scratch the pool owns, so the scratch leaves the pool meanwhile.
-		// Taking it moves the slots' storage, which allocates nothing, and the first slot is the calling thread's.
+		// Temporarily take scratch storage out of `pool` (zero alloc) so `evaluate` can read `pool` while mutating scratch.
 		let mut scratches = std::mem::take(&mut pool.scratch);
 		scratches.grow(1);
 		let scratch = scratches
@@ -1037,11 +934,7 @@ impl AnimationGraphPlayer {
 		}
 	}
 
-	/// Starts playing once the initial clip is resident, then plays toward the latest request.
-	///
-	/// It only reads `pool`, listing the clips it needs but the pool lacks in [`Self::missing`], then writes a record
-	/// to its stream when it has one. Returns whether the pool has work to settle for the player: clips to request, or
-	/// a rejection to report.
+	/// Evaluates playback using read-only `pool` (recording missing clips), updates debug stream, and returns whether settling is needed.
 	fn evaluate(&mut self, graph: &AnimationGraph, delta: MediaTime, pool: &AnimationPool, scratch: &mut PoseScratch) -> bool {
 		let unsettled = self.advance_runtime(graph, delta, pool, scratch);
 		if self.stream.is_some() {
@@ -1084,11 +977,9 @@ impl AnimationGraphPlayer {
 		!self.missing.is_empty()
 	}
 
-	/// Leaves [`PlayerRuntime::Loading`] once the initial clip is resident: its skeleton becomes the canonical
-	/// skeleton, which sizes the player's poses and resolves its root motion node.
+	/// Transitions from `Loading` to `Ready` (or `Rejected`) once the initial clip supplies the canonical skeleton.
 	fn start(&mut self, graph: &AnimationGraph, pool: &AnimationPool) {
-		// The initial state's first clip supplies the canonical skeleton, which the graph took once it was resident:
-		// a matched state's is its database's first clip, known once the database is resident.
+		// Initial state's first clip (or database's first clip for matched states) provides the canonical skeleton.
 		if let Err(missing) = initial_clip(graph, pool) {
 			self.missing.push(missing);
 			return;
@@ -1118,10 +1009,7 @@ impl AnimationGraphPlayer {
 	}
 }
 
-/// The `ReadyAnimationGraphPlayer` struct retains playback after the initial clip supplies its skeleton.
-///
-/// It keeps no graph: the [`AnimationGraphPlayer`] that holds it lends its graph to every call, so players advancing
-/// on several lanes never touch the graph's shared count.
+/// Active playback state after the canonical skeleton loads; borrows its graph per call to avoid refcount contention.
 struct ReadyAnimationGraphPlayer {
 	playback: Playback,
 	/// Each space's position, which its looping blends follow and its blends start at.
@@ -1134,8 +1022,7 @@ struct ReadyAnimationGraphPlayer {
 	root_motion: RootMotionDelta,
 	/// The motion the player's matched states head toward in this advance, which the player lends.
 	held: HeldMotion,
-	/// What the player keeps while it plays matched states. Boxed on the first search, so players that match nothing
-	/// stay small.
+	/// Lazy-allocated matched-state tracking so non-matching players stay small.
 	matched: Option<Box<MatchedPlay>>,
 	/// How many poses the player has produced, up to two, which a query needs to measure node features.
 	posed: u8,
@@ -1144,22 +1031,17 @@ struct ReadyAnimationGraphPlayer {
 	pose: PlayerPose,
 }
 
-/// The `Playback` enum is the phase of a player's playback. It owns either one clip or both sides of a transition,
-/// never both, and only a clip playing on its own holds a route it selected.
+/// Exclusive playback phase: awaiting initial clips, playing one motion (with optional pending route), or blending two motions.
 enum Playback {
 	/// The initial state's clips load; the state cuts in once they are resident.
 	AwaitingInitial,
-	/// One motion plays on its own, with the route it selected toward the requested state while that route's target
-	/// loads or the motion plays on to the route's wait point.
+	/// Playing one motion with an optional pending route waiting to load or reach a wait point.
 	Playing(RuntimeMotion, Option<PendingPlayerTransition>),
 	/// A blend from a source to a destination motion, which selects routes again once it completes.
 	Transitioning(ActiveTransition),
 }
 
-/// The `PlayerPose` struct retains sampling buffers independently of playback transitions.
-///
-/// It keeps no skeleton: its buffers follow the canonical skeleton of the graph that lends it to every call, through
-/// [`AnimationGraph::bound`].
+/// Retained pose sampling and inertialization buffers sized to the lent graph's canonical skeleton.
 struct PlayerPose {
 	root_motion: Option<RootMotionTarget>,
 	active_previous: Vec<LocalTransform>,
@@ -1173,11 +1055,9 @@ struct PlayerPose {
 	local_previous: Vec<LocalTransform>,
 	global_pose: Vec<AffineMatrix>,
 	inertializer: PoseInertializer,
-	/// The local pose with active pose layers applied, which the global pose is built from; `local_pose` stays the
-	/// graph's own pose, which later blends measure from.
+	/// Post-layer pose fed into global pose calculation, leaving `local_pose` clean for future blend velocities.
 	layered_pose: Vec<LocalTransform>,
-	/// Whether the inertializer carries a matched state's switch to a found frame, which the playing motion settles
-	/// into while it plays on its own.
+	/// True while inertializing a matched-state frame switch during solo playback.
 	settling: bool,
 	/// The clip events the frame's advances passed.
 	events: StepEvents,
@@ -1214,13 +1094,7 @@ impl ReadyAnimationGraphPlayer {
 		}
 	}
 
-	/// Reconciles playback toward `requested`, advances ready clips, and borrows the resulting pose.
-	///
-	/// Call [`AnimationPool::update`] once before advancing any players for the
-	/// current tick. While a selected target loads, the player retains the source
-	/// clip and the next request can cancel or retarget that pending route. Next,
-	/// apply [`AnimationGraphPose::root_motion`] to the owning object and submit
-	/// [`AnimationGraphPose::global_pose`] to the rendering system.
+	/// Advances playback toward `requested`, handling transitions, hand-overs, layers, and root motion; call after [`AnimationPool::update`].
 	fn advance(
 		&mut self,
 		graph: &AnimationGraph,
@@ -1305,8 +1179,7 @@ impl ReadyAnimationGraphPlayer {
 			}
 		};
 
-		// A motion that reaches a wait point or a one-shot's end hands the rest of the frame to the next state, so
-		// the route starts exactly there and a one-shot's last pose is never shown twice.
+		// Hand leftover frame time to the next state so routes trigger on time and one-shots don't repeat their last pose.
 		let root_motion = match leftover {
 			Some(leftover) => root_motion.then(self.hand_over(graph, delta, leftover, root_motion, requested, evaluation)),
 			None => root_motion,
@@ -1327,10 +1200,7 @@ impl ReadyAnimationGraphPlayer {
 		self.root_motion = root_motion;
 	}
 
-	/// Turns the held motion by the step's root motion, so it keeps its direction in the world, and keeps the predicted
-	/// velocity of the matched state the step played, on its own or as a blend's destination: the step that entered
-	/// it sets it from the step's root motion, and later steps move it toward the held velocity. Any other step drops
-	/// it.
+	/// Rotates `held` by step root-motion yaw and updates or resets matched-state velocity prediction.
 	fn keep_motion(
 		&mut self,
 		graph: &AnimationGraph,
@@ -1375,11 +1245,7 @@ impl ReadyAnimationGraphPlayer {
 		};
 	}
 
-	/// Plays a matched state on its own: advances its clip, then searches, and switches to a found frame from the end
-	/// of the step.
-	///
-	/// The step's pose and root motion are the playing clip's; a found frame plays from the next step, inertialized
-	/// from the pose this step posts.
+	/// Advances a solo matched state, then searches for a better frame to inertialize into starting next step.
 	fn advance_matched(
 		&mut self,
 		graph: &AnimationGraph,
@@ -1414,12 +1280,7 @@ impl ReadyAnimationGraphPlayer {
 		root_motion
 	}
 
-	/// Searches the database of the matched state `motion` plays, measuring the latest poses as `entering` says, and
-	/// starts `motion` at the frame it finds. Returns how long the switch to that frame blends.
-	///
-	/// While the state plays on its own (`playing`), it searches only once the search interval elapsed or the clip
-	/// passed its last pickable frame, the playing frame sets the bar, and clips the pool lacks are no candidates. A
-	/// database whose nodes don't resolve against the canonical skeleton rejects the player.
+	/// Searches `motion`'s database (respecting search interval and pickable bounds when `playing`), switching `motion` to the match and returning its blend duration.
 	fn search_matched(
 		&mut self,
 		graph: &AnimationGraph,
@@ -1464,14 +1325,12 @@ impl ReadyAnimationGraphPlayer {
 			Entering::MidStep { root_motion, interval } => (root_motion, interval, self.posed >= 1),
 		};
 		let held = match (playing, entering) {
-			// A hand-over enters mid-step, once the entity has moved by the part of the step played, which the held
-			// motion turns with.
+			// Mid-step hand-over: rotate `held` by the yaw already played this step.
 			(None, Entering::MidStep { root_motion, .. }) => self.held.turned(matched::yaw_of(root_motion.rotation)),
 			// A state playing on its own kept its motion for this step before it searched.
 			_ => self.held,
 		};
-		// A playing state's search starts from the prediction as this step leaves it; entering starts from the poses'
-		// velocity, and the step's end sets the prediction anew.
+		// Solo search uses stepped prediction; entering clears prediction so end-of-step seeds it from root motion.
 		let play = self.matched.get_or_insert_default();
 		let predicted = match playing {
 			Some(_) => play
@@ -1513,10 +1372,7 @@ impl ReadyAnimationGraphPlayer {
 		}
 	}
 
-	/// Redirects a blend in progress toward the requested state along an `.anytime` route.
-	///
-	/// The new blend starts from the pose on screen, with its velocity, so nothing pops. The interrupted blend's
-	/// destination keeps playing as the new source, which carries root motion while the new destination fades in.
+	/// Redirects an active blend along an `.anytime` route from the displayed pose/velocity; the old destination becomes the new source.
 	// Rare: kept out of line so it does not weigh on the every-frame path.
 	#[cold]
 	#[inline(never)]
@@ -1542,18 +1398,13 @@ impl ReadyAnimationGraphPlayer {
 		let Playback::Transitioning(transition) = std::mem::replace(&mut self.playback, Playback::AwaitingInitial) else {
 			unreachable!("only a blend in progress can be redirected");
 		};
-		// The interrupted blend's destination becomes the source, so its latest sample becomes the source's, which
-		// its root motion measures from; otherwise the next frame would measure from the old source's pose.
+		// Carry over destination's latest sample as the new source's so next frame's root motion measures from it.
 		self.pose.active_current.copy_from_slice(&self.pose.destination_current);
 		self.blend_from_display(transition.destination, destination, duration, origin, evaluation);
 		evaluation.prefetch_neighbors(graph, target);
 	}
 
-	/// Moves every blend of the requested state's space, wherever it plays, to the requested blend position.
-	///
-	/// A request that asks to be [inertialized](AnimationRequest::inertialized) blends a playing blend state to its
-	/// new position from the pose on screen instead. A blend played once follows the position like a loop until it
-	/// finishes; the application holds a stop's direction by requesting it without a position.
+	/// Updates active blend weights in `requested`'s space, or starts an inertialized position blend if requested.
 	fn apply_blend_position(
 		&mut self,
 		graph: &AnimationGraph,
@@ -1583,8 +1434,7 @@ impl ReadyAnimationGraphPlayer {
 			Playback::AwaitingInitial => {}
 			Playback::Playing(active, _) => follow(active),
 			Playback::Transitioning(transition) => {
-				// A blend to a new position keeps its source at the weights it left, so the plain requests that follow
-				// the inertialized one move only where it is heading and the root motion still ramps across the blend.
+				// Keep a position-blend's source frozen at its starting weights so root motion still ramps across the blend.
 				if transition.origin != RouteOrigin::Position {
 					follow(&mut transition.source);
 				}
@@ -1593,8 +1443,7 @@ impl ReadyAnimationGraphPlayer {
 		}
 	}
 
-	/// Turns the playing blend state into a blend from itself at its current weights to itself at the requested
-	/// position, starting from the pose on screen so the pose does not pop. Returns whether it started one.
+	/// Starts a self-blend from current weights to `requested`'s weights from the displayed pose; returns true if started.
 	// Rare: kept out of line so it does not weigh on the every-frame path.
 	#[cold]
 	#[inline(never)]
@@ -1608,8 +1457,7 @@ impl ReadyAnimationGraphPlayer {
 		let Playback::Playing(active, _) = &self.playback else {
 			return false;
 		};
-		// The playing state itself, or a one-shot blend of the requested state's space, such as a start on the way to
-		// the walk. The on-screen velocity needs a non-zero frame time, and a finished one-shot holds its last pose.
+		// Applies to the active state or an unfinished one-shot in the same space, requiring non-zero `last_delta` for velocity.
 		let space = graph.state(requested.state).space;
 		let one_shot_of_space =
 			active.playback == AnimationPlayback::Once && space.is_some() && graph.state(active.state).space == space;
@@ -1617,8 +1465,7 @@ impl ReadyAnimationGraphPlayer {
 		{
 			return false;
 		}
-		// A one-shot's end is only noticed once it plays on its own, so a blend that outlasts the clip would hold its
-		// last pose until the blend ends. With less than the blend's duration left, the weights move at once instead.
+		// Snap weights instead of blending if the blend would outlast a one-shot and freeze its end pose.
 		if active.playback == AnimationPlayback::Once
 			&& MediaTime::from_seconds_f32((1.0 - active.phase) * active.duration(active.samples(graph))) < duration
 		{
@@ -1640,9 +1487,7 @@ impl ReadyAnimationGraphPlayer {
 		true
 	}
 
-	/// Blends from `source` to `destination` over `duration`, starting from the pose on screen and its velocity.
-	///
-	/// The active pose must hold `source`'s latest sample.
+	/// Starts an inertialized blend from the displayed pose (`active_current` must hold `source`'s latest sample).
 	// Rare: kept out of line so it does not weigh on the every-frame path.
 	#[cold]
 	#[inline(never)]
@@ -1679,10 +1524,7 @@ impl ReadyAnimationGraphPlayer {
 		});
 	}
 
-	/// Starts the motion of `target`, a blend at its space's position or a round robin at its next clip, at the `entry`
-	/// point of its heaviest named clip or at its beginning. Synced entry points place it where `source`, the motion the
-	/// route leaves, stands between its events, before any other point. A matched state starts at the frame its search
-	/// finds, measuring the latest poses as `entering` says.
+	/// Initializes `target`'s motion at its synced/authored entry point (or matched-search frame for matched states).
 	fn start_motion(
 		&mut self,
 		graph: &AnimationGraph,
@@ -1726,11 +1568,7 @@ impl ReadyAnimationGraphPlayer {
 		runtime
 	}
 
-	/// Takes the route the playing motion reached this frame, a waiting route at its wait point or a finished
-	/// one-shot's completion, and plays `leftover` of the next state within the same frame.
-	///
-	/// A zero-length route cuts to the new clip; otherwise the frame begins inertializing from the motion's last
-	/// pose. A clip still loading, or a zero-time frame that gives no velocities, starts on the next advance instead.
+	/// Executes a wait-point or completion transition mid-frame, playing `leftover` of the target (defers if loading or zero-delta blend).
 	fn hand_over(
 		&mut self,
 		graph: &AnimationGraph,
@@ -1784,8 +1622,7 @@ impl ReadyAnimationGraphPlayer {
 			self.pose
 				.begin_handover_blend(&source, &mut destination, delta, leftover, blend, evaluation)
 		};
-		// A one-shot that turned the body in its pose hands the turn to the entity at the hand-over moment, so what
-		// the next state plays after it is in the turned frame.
+		// Apply completion turn at hand-over so the next state starts in the turned entity frame.
 		let root_motion = match origin {
 			RouteOrigin::Completion(state) if graph.states[state].completion_turn != 0.0 => {
 				let turn = graph.states[state].completion_turn;
@@ -1813,8 +1650,7 @@ impl ReadyAnimationGraphPlayer {
 		root_motion
 	}
 
-	/// Starts the initial state, or the playing motion's selected route, once all of the target's clips are resident,
-	/// preserving playback while they load.
+	/// Starts the initial state or pending immediate route once all target clips are resident.
 	fn start_pending(&mut self, graph: &AnimationGraph, evaluation: &mut Evaluation<'_, '_>) {
 		// The initial state cuts in with nothing to blend from.
 		let (target, wait, entry, duration, origin) = match &self.playback {
@@ -1883,8 +1719,7 @@ impl ReadyAnimationGraphPlayer {
 		}
 	}
 
-	/// Resolves fitted alternatives using the playing blend's retained weights and phase, keeping clip choices inside
-	/// the graph. Ordinary routes keep their authored ordering and state routes still precede space routes.
+	/// Selects the active route toward `requested`, picking the soonest fitted alternative for matching blend routes.
 	fn playback_route<'graph>(
 		graph: &'graph AnimationGraph,
 		active: &RuntimeMotion,
@@ -1894,8 +1729,7 @@ impl ReadyAnimationGraphPlayer {
 		let RouteOrigin::State(source) = route.origin else {
 			return Some(route);
 		};
-		// A route of another state, like an interruptible one-shot's completion route, keeps the waits
-		// `select_transition` cleared: its frames name moments of a state that is not playing.
+		// Inherited routes (e.g. interruptible completion) already had their waits cleared since they reference another state.
 		if source != active.state.index {
 			return Some(route);
 		}

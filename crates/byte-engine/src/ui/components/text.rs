@@ -1,7 +1,7 @@
 /// The `Text` struct is the retained state of styled UI copy that participates in layout and rendering.
 ///
-/// The engine owns every text element. Declare a label with [`crate::ui::ElementContext::text`], or a single-line
-/// field whose content the application owns with [`crate::ui::ElementContext::text_field`]. Edit either one with
+/// The engine owns every text element. Declare a label with [`crate::ui::ElementSlot::text`], or a single-line
+/// field whose content the application owns with [`crate::ui::ElementSlot::text_field`]. Edit either one with
 /// [`crate::ui::EvaluationContext::update_text`].
 pub struct Text {
 	pub(crate) content: String,

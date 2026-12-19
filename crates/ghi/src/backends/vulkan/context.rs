@@ -6,7 +6,7 @@ use utils::{Extent, hash::HashMap};
 
 use super::{
 	Allocation, Buffer, BufferHandle, CommandBuffer, CommandBufferInternal, DedicatedResource, DescriptorHeapArena,
-	DescriptorHeaps, DescriptorSet, Image, MAX_FRAMES_IN_FLIGHT, MemoryBackedResourceCreationResult, Mesh, Pipeline,
+	DescriptorHeaps, DescriptorSet, Image, MAX_FRAMES_IN_FLIGHT, MemoryBackedResourceCreationResult, Pipeline,
 	PipelineLayout, Sampler, Shader, Swapchain, Synchronizer, TransitionState,
 	utils::{into_vk_image_usage_flags, texture_format_and_resource_use_to_image_layout, to_format, uses_to_vk_usage_flags},
 };
@@ -58,7 +58,6 @@ pub struct Context {
 	descriptor_merge_index: HashMap<(super::Handles, crate::Layouts), usize>,
 	/// The vectors recordings plan barriers in. A recording takes them and hands them back when it drops.
 	pub(super) planning_storage: crate::backends::vulkan::command_buffer::PlanningStorage,
-	pub(super) meshes: Vec<Mesh>,
 	/// Compiles this context's shaders and pipelines, as a [`super::Factory`] does on other threads.
 	pub(super) factory: super::Factory,
 	pub(super) pipelines: Vec<Pipeline>,

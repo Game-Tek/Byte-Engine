@@ -191,17 +191,6 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		self.record_texture_transfer(source_handle, None, None)
 	}
 
-	#[allow(unreachable_code)]
-	fn start_tile_pass(
-		&mut self,
-		_: graphics_hardware_interface::PipelineHandle,
-		_: Extent,
-		_: &[graphics_hardware_interface::AttachmentInformation],
-	) -> &mut impl crate::submission::command_buffer::BoundTilePipelineMode {
-		crate::resources::pipelines::tile::unsupported("Vulkan");
-		self
-	}
-
 	fn start_render_pass(
 		&mut self,
 		extent: Extent,
@@ -382,33 +371,21 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		.apply(self);
 
 		for copy in copies {
-			let source_buffer = self.get_buffer(self.get_internal_buffer_handle(copy.source_buffer)).buffer;
+			let source = self.get_buffer(self.get_internal_buffer_handle(copy.source_buffer));
+			let (source_buffer, source_size) = (source.buffer, source.size);
 			let destination_image = self.get_image(self.get_internal_base_image_handle(copy.destination_image));
-			assert!(
-				copy.destination_mip_level < destination_image.mip_levels(),
-				"Vulkan texture copy mip level is out of range. The most likely cause is that the upload metadata does not match the allocated image."
+			let layers = destination_image.layers.map_or(1, std::num::NonZeroU32::get);
+			let resolved = copy.resolve(
+				"Vulkan",
+				destination_image.extent,
+				destination_image.format_,
+				destination_image.mip_levels(),
+				layers,
+				source_size,
 			);
-			// A region copy writes one rectangle of the base level; any other copy writes the whole mip.
-			if let Some(region) = copy.destination_region {
-				region.validate(
-					destination_image.extent,
-					destination_image.format_,
-					destination_image.layers.map_or(1, std::num::NonZeroU32::get),
-				);
-			}
-			let (destination_extent, origin) = copy.destination_region.map_or(
-				(
-					crate::resources::image::mip_extent(destination_image.extent, copy.destination_mip_level),
-					[0, 0],
-				),
-				|region| (Extent::rectangle(region.size[0], region.size[1]), region.offset),
-			);
+			let (destination_extent, origin) = (resolved.extent, resolved.origin);
 			let source_row_count = copy.source_bytes_per_image / copy.source_bytes_per_row;
-			let subresource = subresource_layers(
-				image_aspect_mask(destination_image.format),
-				copy.destination_mip_level,
-				destination_image.layers.map_or(1, std::num::NonZeroU32::get),
-			);
+			let subresource = subresource_layers(image_aspect_mask(destination_image.format), copy.destination_mip_level, layers);
 			let region = vk::BufferImageCopy2::default()
 				.buffer_offset(copy.source_offset as _)
 				.buffer_row_length(buffer_row_length(destination_image.format_, copy.source_bytes_per_row))

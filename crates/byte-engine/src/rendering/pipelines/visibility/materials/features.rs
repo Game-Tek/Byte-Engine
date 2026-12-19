@@ -1,10 +1,5 @@
-//! The optional visibility features a project builds into its baked shaders.
-//!
-//! The project's `config.json` selects them once, and both BELD and the running application read the same values: BELD
-//! generates shaders without the code of a left-out feature and skips its pipelines, and the application never creates
-//! its pass. Build the set with [`VisibilityFeatures::from_parameters`], then pass it to
-//! [`super::super::VisibilityShaderGenerator::new`], `crate::application::graphics::configure_default_baking`, and
-//! [`super::super::VisibilityPipelineSettings::from_parameters`], which reads the same parameters.
+//! Startup-selected visibility shader features shared by BELD baking and runtime pass creation.
+//! Parse via [`VisibilityFeatures::from_parameters`] and pass to [`super::super::VisibilityShaderGenerator::new`] and [`super::super::VisibilityPipelineSettings::from_parameters`].
 
 use std::borrow::Cow;
 
@@ -29,14 +24,10 @@ pub(crate) const CORTAO_PIPELINES: [&str; 2] = ["cortao-prepass", "cortao"];
 /// The evaluate pipeline, named as `Pipelines::request` takes it.
 pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 
-/// The count, offset, and pixel-mapping pipelines, named as `Pipelines::request` takes them. Only the list modes of
-/// material evaluation run them.
+/// Count, offset, and pixel-mapping prepasses used only by list-based evaluation modes.
 pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
-/// The raster pipelines of `deferred` material evaluation's render pass, named as their assets' stems, with the
-/// decal-cluster pass whose masks only the deferred surface shaders read. Only [`MaterialEvaluationMode::Deferred`]
-/// draws them. Their full-screen vertex shader, `deferred-vertex`, stays in every bake, because the depth copy,
-/// subsurface scattering, and the transparent reflection composite draw with it too.
+/// [`MaterialEvaluationMode::Deferred`] pipelines and decal clusters (`deferred-vertex` stays baked for shared passes).
 pub(crate) const DEFERRED_PIPELINES: [&str; 5] = [
 	"decal-clusters",
 	"deferred-surface",
@@ -45,9 +36,7 @@ pub(crate) const DEFERRED_PIPELINES: [&str; 5] = [
 	"deferred-background",
 ];
 
-/// The probe GI compute pipelines, named as `Pipelines::request` takes them: the schedule, the trace, and the update,
-/// in recording order, then each sink's resolve. The hit sort comes from `RayHits`, and the shade pass's ray tracing
-/// pipeline from [`super::super::ray_tracing::HitShading`].
+/// Probe GI compute pipelines in recording order (ray shade comes from [`super::super::ray_tracing::HitShading`]).
 pub(crate) const PROBE_GI_PIPELINES: [&str; 6] = [
 	"probe-schedule",
 	"probe-select",
@@ -85,10 +74,7 @@ pub(crate) const VIRTUAL_SHADOW_PIPELINES: [&str; 12] = [
 	"virtual-shadow-fragment",
 ];
 
-/// The surfel GI compute pipelines, named as `Pipelines::request` takes them: the frame-wide grid stages, the trace,
-/// the support check, the estimate update, and the allocation of the hits' spawns, in recording order, then each sink's
-/// resolve, which also accumulates the pixels' history, allocation, and spatial pass. The hit sort comes from `RayHits`, and the shade pass's ray
-/// tracing pipeline from [`super::super::ray_tracing::HitShading`].
+/// Surfel GI compute pipelines in recording order (ray shade comes from [`super::super::ray_tracing::HitShading`]).
 pub(crate) const SURFEL_GI_PIPELINES: [&str; 12] = [
 	"surfel-count",
 	"surfel-scan-groups",
@@ -104,98 +90,62 @@ pub(crate) const SURFEL_GI_PIPELINES: [&str; 12] = [
 	"surfel-spatial",
 ];
 
-/// The stems, under `byte_engine/rendering/lightmaps/`, of the shaders only the lightmap bake uses, which a bake without
-/// lightmaps leaves out.
+/// Lightmap bake shader stems under `byte_engine/rendering/lightmaps/`, excluded when lightmaps are off.
 const LIGHTMAP_BAKE_SHADERS: [&str; 2] = ["lightmap-trace", "lightmap-dilate"];
 
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds GTAO into the project, so
-/// `ambient-occlusion.technique` can select it.
+/// [`RENDER_PARAMETERS`] toggle building GTAO into shaders.
 pub const GTAO_ENABLED_PARAMETER: &str = "gtao.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds CORTAO into the project, so
-/// `ambient-occlusion.technique` can select it.
+/// [`RENDER_PARAMETERS`] toggle building CORTAO into shaders.
 pub const CORTAO_ENABLED_PARAMETER: &str = "cortao.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds SSGI into the project, so `gi.technique` can
-/// select it.
+/// [`RENDER_PARAMETERS`] toggle building SSGI into shaders.
 pub const SSGI_ENABLED_PARAMETER: &str = "ssgi.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds surfel GI into the project, so `gi.technique` can
-/// select it.
+/// [`RENDER_PARAMETERS`] toggle building surfel GI into shaders.
 pub const SURFEL_GI_ENABLED_PARAMETER: &str = "surfel-gi.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds probe GI into the project, so `gi.technique` can
-/// select it.
+/// [`RENDER_PARAMETERS`] toggle building probe GI into shaders.
 pub const PROBE_GI_ENABLED_PARAMETER: &str = "probe-gi.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds lightmaps into the project: lightmap UVs in mesh
-/// bakes, closest-hit shaders for the lightmap bake, and lightmap reads in material evaluation, so `gi.technique` can
-/// select `baked`.
+/// [`RENDER_PARAMETERS`] toggle building lightmap UVs, bake hit shaders, and evaluation reads.
 pub const BAKED_GI_ENABLED_PARAMETER: &str = "baked-gi.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds contact shadows into the project. Its runtime
-/// value also turns them on and off.
+/// [`RENDER_PARAMETERS`] toggle building contact shadows into shaders (also controls runtime state).
 pub const CONTACT_SHADOWS_ENABLED_PARAMETER: &str = "contact-shadows.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds subsurface scattering into the project: the
-/// diffuse split in material evaluation, its targets, and the pass that spreads the light.
+/// [`RENDER_PARAMETERS`] toggle building subsurface scattering targets, shader split, and spread pass.
 pub const SUBSURFACE_ENABLED_PARAMETER: &str = "subsurface.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that builds variable rate shading into the project: the rate
-/// and fill pipelines, and the rate test in the material prepasses and evaluation shaders.
+/// [`RENDER_PARAMETERS`] toggle building variable rate shading pipelines and shader tests.
 pub const SHADING_RATE_ENABLED_PARAMETER: &str = "shading-rate.enabled";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that sets how many directional lights cast shadows, from 1
-/// through 4. Above 1, the project builds the code for the suns after the first into the sun visibility shaders.
+/// [`RENDER_PARAMETERS`] shadowed sun count (1..=4); >1 keeps multi-sun resolve code in shaders.
 pub const DIRECTIONAL_LIGHTS_MAX_PARAMETER: &str = "lights.directional.max";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that chooses how material evaluation runs: `pipelines`,
-/// `pipeline-tiles`, `uber`, or `deferred`. See [`MaterialEvaluationMode`].
+/// [`RENDER_PARAMETERS`] material evaluation mode (`pipelines`, `pipeline-tiles`, `uber`, `deferred`); see [`MaterialEvaluationMode`].
 pub const MATERIAL_EVALUATION_PARAMETER: &str = "material-evaluation";
-/// The startup parameter, inside [`RENDER_PARAMETERS`], that sets how many of a tile's 64 pixels a pipeline must cover
-/// for its list to hold the tile under [`MaterialEvaluationMode::PipelineTiles`], from 1 through 64. The other modes
-/// ignore it.
+/// [`RENDER_PARAMETERS`] min pixels per 8x8 tile (1..=64) to emit a tile entry under [`MaterialEvaluationMode::PipelineTiles`].
 pub const MATERIAL_TILES_THRESHOLD_PARAMETER: &str = "material-tiles.threshold";
-/// The tile threshold of [`MaterialEvaluationMode::PipelineTiles`] when [`MATERIAL_TILES_THRESHOLD_PARAMETER`] is
-/// absent: a listed tile leaves at most half its threads to the pipeline's other pixels.
+/// Default [`MATERIAL_TILES_THRESHOLD_PARAMETER`] for [`MaterialEvaluationMode::PipelineTiles`] (half a tile).
 pub const DEFAULT_TILE_THRESHOLD: u8 = 32;
-/// The tile threshold of pixel lists: one more than a tile's 64 pixels, so no tile is listed and every pixel is listed
-/// on its own. See [`VisibilityFeatures::tile_threshold`].
+/// Sentinel threshold (`65 > 64`) disabling tile entries so every pixel lists individually; see [`VisibilityFeatures::tile_threshold`].
 pub(crate) const PIXEL_LISTS_THRESHOLD: u32 = 65;
 
-/// The `MaterialEvaluationMode` enum chooses how the visibility pipeline shades the materials the visibility buffer
-/// recorded. The bake and the runtime must agree on it, so it is part of [`VisibilityFeatures`].
-///
-/// Set it with [`MATERIAL_EVALUATION_PARAMETER`] in `config.json`, then rebake every material.
+/// How visibility-buffer materials are shaded; part of [`VisibilityFeatures`] ([`MATERIAL_EVALUATION_PARAMETER`]) so bake and runtime match.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MaterialEvaluationMode {
-	/// Each material program bakes its own evaluation shader. Three prepasses list each pipeline's pixels, and each
-	/// pipeline shades its own list.
+	/// Per-material compute pipelines shading pixel lists built by three prepasses.
 	#[default]
 	Pipelines,
-	/// The shaders and prepasses of [`Self::Pipelines`], but each pipeline's list holds the 8 x 8 tiles where the
-	/// pipeline covers at least `threshold` of the 64 pixels, and its pixels of the other tiles one by one. Each
-	/// pipeline shades its pixels of its tiles, and the threads of a tile with no pixel of the pipeline shade its other
-	/// pixels instead of returning. The bake compiles the prepasses for this mode with `TILE_THRESHOLD_CONSTANT`, and
-	/// the loader specializes the evaluation pipelines with it; see `VisibilityFeatures::tile_threshold`.
+	/// Like [`Self::Pipelines`], but lists 8x8 tiles meeting `threshold` (1..=64) alongside remaining pixels; idle tile lanes steal pixels.
 	PipelineTiles {
-		/// How many of a tile's pixels the pipeline must cover for its list to hold the tile, from 1 through 64. At 1
-		/// every tile that holds a pixel of the pipeline is listed, and no pixel is listed on its own.
+		/// Min pixels per tile (1..=64) to list as a tile (`1` lists every touched tile).
 		threshold: u8,
 	},
-	/// The bake joins every material variant into one shader per phase, which one pass of screen tiles runs without
-	/// prepasses. See `VisibilityShaderGenerator::uber_program`.
+	/// All materials assembled into per-phase uber shaders without prepasses (`VisibilityShaderGenerator::uber_program`).
 	Uber,
-	/// Like [`Self::Uber`], but the opaque phase's two shaders write a G-buffer in one render pass, and a lighting shader
-	/// lights every pixel from it in the same pass, so neither shader holds the other's code. See
-	/// `VisibilityShaderGenerator::lighting_program`.
+	/// Like [`Self::Uber`], but opaque surface shaders write a G-buffer lit in the same render pass (`VisibilityShaderGenerator::lighting_program`).
 	Deferred,
 }
 
 impl MaterialEvaluationMode {
-	/// Reports whether the bake assembles the uber material evaluation shaders, so material resources keep their graph
-	/// instead of an evaluation shader of their own.
+	/// Whether this mode assembles uber shaders instead of baking per-material evaluation shaders.
 	pub(crate) const fn assembles_materials(self) -> bool {
 		matches!(self, Self::Uber | Self::Deferred)
 	}
 
-	/// Returns how many of a tile's 64 pixels an evaluation slot must cover for its material list to hold the tile: the
-	/// threshold of [`Self::PipelineTiles`], or [`PIXEL_LISTS_THRESHOLD`], which no tile reaches, for the modes that
-	/// list pixels or none. One rule then builds every kind of list.
-	///
-	/// The prepasses read it through [`VisibilityFeatures::tile_threshold_constant`], and the evaluation pipelines
-	/// through the `tile_threshold` specialization constant that
-	/// [`evaluation_specializations`](super::shader_generator::evaluation_specializations) sets.
+	/// Tile-listing threshold (`threshold` for [`Self::PipelineTiles`], else [`PIXEL_LISTS_THRESHOLD`]), fed to [`VisibilityFeatures::tile_threshold_constant`] and [`evaluation_specializations`](super::shader_generator::evaluation_specializations).
 	pub(crate) fn tile_threshold(self) -> u32 {
 		match self {
 			Self::PipelineTiles { threshold } => u32::from(threshold),
@@ -204,10 +154,7 @@ impl MaterialEvaluationMode {
 	}
 }
 
-/// The BESL constant that holds the material prepasses' tile threshold, [`VisibilityFeatures::tile_threshold`].
-///
-/// The bake declares it in the prepasses from [`VisibilityFeatures::tile_threshold_constant`], so each mode compiles
-/// only its own path, with no branch left to run.
+/// BESL constant for [`VisibilityFeatures::tile_threshold`] injected by [`VisibilityFeatures::tile_threshold_constant`] so prepasses fold branches at compile time.
 pub(crate) const TILE_THRESHOLD_CONSTANT: &str = "TILE_THRESHOLD";
 
 impl std::str::FromStr for MaterialEvaluationMode {
@@ -228,10 +175,7 @@ impl std::str::FromStr for MaterialEvaluationMode {
 	}
 }
 
-/// The IDs of the uber material evaluation shaders, in the order of [`UberVariant::ALL`]. Every mode draws the
-/// transparent ones forward; [`MaterialEvaluationMode::Uber`] and [`MaterialEvaluationMode::Deferred`] also use the
-/// opaque ones, which in the latter are the surface shaders that write the G-buffer. They are resources with no asset
-/// behind them: the bake assembles each from every material variant of its kind the store holds.
+/// Assembled uber shader IDs in [`UberVariant::ALL`] order (transparents in every mode; opaques in [`MaterialEvaluationMode::Uber`]/[`MaterialEvaluationMode::Deferred`]).
 pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
 	ASSEMBLED_SHADERS[5],
 	ASSEMBLED_SHADERS[6],
@@ -239,24 +183,17 @@ pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
 	ASSEMBLED_SHADERS[8],
 ];
 
-/// The `UberVariant` struct names one uber material evaluation shader: the phase it shades, and whether it holds the
-/// translucent materials of that phase or the others.
-///
-/// Translucent materials light their surface from its far side too, which costs every pixel a shader shades, so they
-/// get shaders of their own and no other material runs that code. Use it to index the per-shader state of the bake,
-/// the loader, and the renderer with [`Self::index`].
+/// Identifies one uber shader (phase + translucency split so non-translucent pixels skip back-side lighting); index via [`Self::index`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct UberVariant {
 	/// The transparent phase's shader when set, the opaque phase's otherwise.
 	pub transparent: bool,
-	/// The shader of the phase's translucent materials when set, see
-	/// [`resource_management::formats::bemx::Graph::is_translucent`].
+	/// Translucent variant ([`resource_management::formats::bemx::Graph::is_translucent`]).
 	pub translucent: bool,
 }
 
 impl UberVariant {
-	/// Every variant, in the order of [`UBER_MATERIAL_SHADERS`] and of [`Self::index`]: the transparent phase's, which
-	/// every mode bakes, then the opaque phase's, each phase's translucent shader after its other one.
+	/// All variants in [`UBER_MATERIAL_SHADERS`] / [`Self::index`] order (transparent pair, then opaque pair).
 	pub(crate) const ALL: [Self; 4] = [
 		Self::new(true, false),
 		Self::new(true, true),
@@ -271,24 +208,18 @@ impl UberVariant {
 		}
 	}
 
-	/// Returns the variant that shades a material in `mode`, given whether it is blended (`transparent`) and
-	/// `translucent`. In [`MaterialEvaluationMode::Deferred`], opaque surface shaders only write the G-buffer (no
-	/// lighting), so all opaque materials share one surface draw (`Self::BACKGROUND`) regardless of translucency.
+	/// Selects the variant for a material in `mode` ([`MaterialEvaluationMode::Deferred`] merges opaque translucency into [`Self::BACKGROUND`]).
 	pub(crate) const fn for_material(mode: MaterialEvaluationMode, transparent: bool, translucent: bool) -> Self {
 		let split_translucent = transparent || !matches!(mode, MaterialEvaluationMode::Deferred);
 		Self::new(transparent, translucent && split_translucent)
 	}
 
-	/// Returns the variant whose shader holds the arm `key` of a material of the transparent phase when `transparent`
-	/// is set, of the opaque one otherwise. The key's lowest bit marks a translucent material; see
-	/// [`super::shader_generator::uber_arm_key`].
+	/// Variant owning arm `key` (LSB marks translucency; see [`super::shader_generator::uber_arm_key`]).
 	pub(crate) const fn of_arm(key: u32, transparent: bool) -> Self {
 		Self::new(transparent, key & 1 != 0)
 	}
 
-	/// Returns whether a project in `mode` loads the variant's shader: every mode draws the transparent phase with its
-	/// shaders, and only the modes that [assemble materials](MaterialEvaluationMode::assembles_materials) shade the
-	/// opaque phase with them.
+	/// Whether `mode` loads this shader (all modes load transparents; only [assembling modes](MaterialEvaluationMode::assembles_materials) load opaques).
 	pub(crate) const fn loads_in(self, mode: MaterialEvaluationMode) -> bool {
 		self.transparent || mode.assembles_materials()
 	}
@@ -298,12 +229,10 @@ impl UberVariant {
 		2 * !self.transparent as usize + self.translucent as usize
 	}
 
-	/// The shader that writes the background: the opaque phase's shader of the materials that are not translucent.
-	/// Material evaluation dispatches it every frame.
+	/// Non-translucent opaque shader that also clears background pixels every frame.
 	pub(crate) const BACKGROUND: Self = Self::new(false, false);
 
-	/// Returns the variant's evaluation slot in its phase's material list. A phase lists at most its two shaders, and
-	/// an instance activates the slot of its material's, so a frame without translucent instances skips their shader.
+	/// Phase evaluation slot (0 or 1) so frames without translucent instances skip that shader.
 	pub(crate) const fn evaluation_index(self) -> u32 {
 		self.translucent as u32
 	}
@@ -314,44 +243,31 @@ impl UberVariant {
 	}
 }
 
-/// The IDs of the coverage shaders, the masked visibility pass's fragment then the masked shadow passes', which every
-/// mode uses. The bake assembles each from every masked material variant the store holds, with one arm per distinct
-/// `opacity` program.
+/// Assembled masked coverage shaders (visibility, then depth) used by every mode.
 pub(crate) const COVERAGE_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[0], ASSEMBLED_SHADERS[1]];
 
-/// The IDs of the impostor raster shaders, the impostor layer's visibility fragment then its shadow passes', which
-/// every mode uses. The bake assembles each from every `Impostor` domain material variant the store holds, with one arm
-/// per distinct program and set of static values; see the impostors reference.
+/// Assembled `Impostor` raster shaders (visibility, then depth) used by every mode.
 pub(crate) const IMPOSTOR_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[2], ASSEMBLED_SHADERS[3]];
 
-/// The ID of the impostor bake shader, which only impostor bakes ask for. A model's bake assembles it from the model's
-/// own opaque and masked material variants, with one arm per distinct program and set of static values; no bake
-/// assembles it from the whole store.
+/// Per-model impostor bake shader assembled on demand (not part of the store-wide bake).
 pub(crate) const IMPOSTOR_BAKE_SHADER: &str = "byte_engine/rendering/visibility/impostor-bake.uber";
 
-/// The ID of the displacement shader, which every mode uses. The bake assembles it from every material variant the store
-/// holds whose graph displaces, with one arm per distinct `displacement` program.
+/// Assembled vertex-displacement shader used by every mode.
 pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[4];
 
-/// The ID of the deferred lighting shader, which only [`MaterialEvaluationMode::Deferred`] uses. The bake assembles it
-/// with the uber shaders, though it holds no material's arm.
+/// Assembled deferred lighting shader ([`MaterialEvaluationMode::Deferred`] only; holds no material arms).
 pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[9];
 
-/// The ID of the deferred local-lights shader, drawn additively after [`LIGHTING_SHADER`] only when a frame has local
-/// lights, keeping the local-light shadow filters out of the primary lighting shader's register footprint.
+/// Additive deferred local-lights shader (kept separate from [`LIGHTING_SHADER`] to reduce register pressure).
 pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[10];
 
-/// How many assembled shaders every mode bakes: the [`COVERAGE_SHADERS`], the [`IMPOSTOR_SHADERS`], the
-/// [`DISPLACEMENT_SHADER`], and the transparent [`UBER_MATERIAL_SHADERS`].
+/// Count of assembled shaders baked in every mode ([`COVERAGE_SHADERS`], [`IMPOSTOR_SHADERS`], [`DISPLACEMENT_SHADER`], transparent [`UBER_MATERIAL_SHADERS`]).
 const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 3;
 
-/// How many assembled shaders [`MaterialEvaluationMode::Uber`] bakes: those of every mode, then the opaque
-/// [`UBER_MATERIAL_SHADERS`].
+/// Count of assembled shaders for [`MaterialEvaluationMode::Uber`] (adds opaque [`UBER_MATERIAL_SHADERS`]).
 const UBER_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 1 + UBER_MATERIAL_SHADERS.len();
 
-/// Every assembled shader: the [`COVERAGE_SHADERS`], the [`IMPOSTOR_SHADERS`], the [`DISPLACEMENT_SHADER`], and the transparent
-/// [`UBER_MATERIAL_SHADERS`], which every mode bakes, then the opaque ones, then [`LIGHTING_SHADER`] and
-/// [`LIGHTING_LOCAL_SHADER`].
+/// All assembled shaders ordered so prefixes match [`EVERY_MODE_SHADERS`], [`UBER_MODE_SHADERS`], and deferred ([`LIGHTING_SHADER`], [`LIGHTING_LOCAL_SHADER`]).
 const ASSEMBLED_SHADERS: [&str; 11] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
@@ -366,17 +282,7 @@ const ASSEMBLED_SHADERS: [&str; 11] = [
 	"byte_engine/rendering/visibility/material-lighting-local.uber",
 ];
 
-/// The `VisibilityFeatures` struct records which optional visibility features a project builds into its shaders.
-///
-/// Use it to keep one decision in step across baking and rendering. A left-out feature adds no code to shaders and no
-/// pipelines to the resource store, and the runtime cannot turn it on.
-///
-/// Shaders mark a feature's code with a statement that reads a member named after it, such as
-/// `when push_constant.ssgi != 0 { ... }`, or for debug views any member starting with `debug_view_`, such as
-/// `when parameters.debug_view_normals { ... }`. The shader generators drop those statements for a left-out feature,
-/// so the bindings only they use are left out too.
-/// Code that serves every source of indirect diffuse light, SSGI, surfel GI, probe GI, or lightmaps, reads
-/// `indirect_diffuse` and stays while any of them is built in.
+/// Optional visibility features baked into shaders so bake and runtime agree; stripped features drop AST statements reading their member/prefix (e.g. `ssgi`, `debug_view_`, `indirect_diffuse`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VisibilityFeatures {
 	/// Whether GTAO can evaluate the ambient occlusion that reaches material evaluation.
@@ -385,29 +291,21 @@ pub struct VisibilityFeatures {
 	pub cortao: bool,
 	/// Whether screen-space global illumination reaches material evaluation.
 	pub ssgi: bool,
-	/// Whether ray-traced surfel global illumination reaches material evaluation, in place of SSGI on a device that
-	/// traces rays.
+	/// Ray-traced surfel GI (replaces SSGI on ray-tracing devices).
 	pub surfel_gi: bool,
-	/// Whether ray-traced probe global illumination reaches material evaluation, in place of SSGI on a device that
-	/// traces rays.
+	/// Ray-traced probe GI (replaces SSGI on ray-tracing devices).
 	pub probe_gi: bool,
 	/// Whether lightmaps BELD bakes from levels reach material evaluation, and meshes bake the lightmap UVs they need.
 	pub baked_gi: bool,
 	/// Whether the contact-shadow trace runs after the sun visibility resolve and multiplies its rays into the result.
 	pub contact_shadows: bool,
-	/// Whether virtual shadow maps are built into the project's shaders and pipelines. When false (the default cascade
-	/// technique), virtual shadow sampling, page marking/drawing, and `OCCLUSION_PAGES` task culling are stripped.
+	/// Virtual shadow maps; when false, VSM sampling, page passes, and `OCCLUSION_PAGES` culling are stripped.
 	pub virtual_shadows: bool,
-	/// Whether subsurface materials spread their diffuse light beneath their surface, through material evaluation's
-	/// subsurface outputs and the subsurface pass after it.
+	/// Subsurface scattering outputs and diffuse spread pass.
 	pub subsurface: bool,
-	/// Whether the opaque phase shades coarse blocks of pixels once where the difference wouldn't show, through the rate
-	/// image the shading rate stage writes and the fill stage that copies each block's shaded pixel; see the variable
-	/// rate shading reference.
+	/// Variable rate shading rate/fill stages and shader tests.
 	pub shading_rate: bool,
-	/// How many directional lights cast shadows, from 1 through 4. With one, the sun visibility resolve and the
-	/// contact-shadow trace hold no code for the suns after the first, which keeps the first sun's inputs out of
-	/// registers once its own resolve is done with them. Shadow selection gives no more suns a shadow map.
+	/// Max shadowed suns (1..=4); 1 strips multi-sun resolve code to save registers.
 	pub shadowed_suns: usize,
 	/// Whether passes can show their debug views; see [`crate::rendering::DebugViews`].
 	pub debug_views: bool,
@@ -416,12 +314,7 @@ pub struct VisibilityFeatures {
 }
 
 impl VisibilityFeatures {
-	/// Returns the fingerprint of the shader generators built with these features: the features themselves, the
-	/// generators' code, and whether this is a debug build, which decides how shaders are generated and compiled.
-	///
-	/// [`VisibilityShaderGenerator`](super::super::VisibilityShaderGenerator) and
-	/// [`CommonShaderGenerator`] report it as their
-	/// identity, so the asset manager bakes a shader again when any of the three changes.
+	/// Bake fingerprint combining features, rendering code hash, and debug flag for [`VisibilityShaderGenerator`](super::super::VisibilityShaderGenerator) and [`CommonShaderGenerator`].
 	pub(crate) fn generator_identity(&self) -> u64 {
 		use std::hash::{Hash as _, Hasher as _};
 
@@ -460,13 +353,7 @@ impl Default for VisibilityFeatures {
 }
 
 impl VisibilityFeatures {
-	/// Reads the feature set from the `render` subtree of the startup parameters, such as
-	/// `app.parameters().scope("render")`, keeping every feature whose parameter is absent.
-	///
-	/// # Panics
-	///
-	/// Panics when a feature parameter is neither `true` nor `false`, the shadowed sun count is not 1 through 4, or
-	/// the material evaluation mode is not `pipelines`, `uber`, or `deferred`.
+	/// Parses `render` startup parameters, panicking on invalid booleans, sun counts (1..=4), or evaluation modes.
 	pub fn from_parameters(parameters: impl Parameters) -> Self {
 		let defaults = Self::default();
 		let built_in = |name: &str, default: bool| {
@@ -540,29 +427,23 @@ impl VisibilityFeatures {
 		}
 	}
 
-	/// Returns whether a built-in technique traces rays, so materials need closest-hit shaders and the device needs ray
-	/// tracing.
+	/// Whether any runtime GI technique traces rays.
 	pub fn traces_rays(&self) -> bool {
 		self.surfel_gi || self.probe_gi
 	}
 
-	/// Returns whether materials need closest-hit shaders: a built-in technique traces rays at runtime, or the lightmap
-	/// bake traces them in BELD.
+	/// Whether materials must bake closest-hit shaders (runtime ray-traced GI or lightmap bake).
 	pub fn generates_hit_shaders(&self) -> bool {
 		self.traces_rays() || self.baked_gi
 	}
 
-	/// Returns each feature's shader member name, or a prefix of member names when it ends in `_`, the directory under
-	/// `byte_engine/rendering/` and the stems of the engine assets only it uses, and whether the project builds it in.
-	/// Each stem names a pipeline and its shader, or a shader the engine assembles a pipeline from, which takes a row of
-	/// its own.
+	/// Maps `(member_or_prefix, asset_dir, asset_stems, built_in)` for shader stripping and asset exclusion.
 	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 23] {
 		use super::super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
 			("cortao", "visibility/", &CORTAO_PIPELINES, self.cortao),
-			// Material evaluation reads ambient occlusion from the same images whichever technique wrote them, and the
-			// techniques share their denoise.
+			// Shared by GTAO and CORTAO.
 			(
 				"ambient_occlusion",
 				"visibility/",
@@ -576,8 +457,7 @@ impl VisibilityFeatures {
 			("surfel_gi", "visibility/", &SURFEL_SHADING_SHADERS, self.surfel_gi),
 			("probe_gi", "visibility/", &PROBE_GI_PIPELINES, self.probe_gi),
 			("probe_gi", "visibility/", &PROBE_SHADING_SHADERS, self.probe_gi),
-			// Every ray tracing pipeline, the lightmap bake's included, runs the default closest hit for the materials whose
-			// own hit group it lacks, and both runtime techniques sort their hits with the same pipelines.
+			// Default hit shader serves all RT pipelines (including lightmap bake); hit sort serves runtime RT GI.
 			(
 				"traces_rays",
 				"visibility/",
@@ -592,8 +472,7 @@ impl VisibilityFeatures {
 				&[],
 				self.ssgi || self.surfel_gi || self.probe_gi || self.baked_gi,
 			),
-			// Material evaluation samples `lightmaps` only in its lightmap branch, and BELD bakes them with the lightmap
-			// shaders.
+			// Lightmap sampling in evaluation + BELD bake shaders.
 			("lightmaps", "lightmaps/", &LIGHTMAP_BAKE_SHADERS, self.baked_gi),
 			(
 				"contact_shadows",
@@ -612,11 +491,9 @@ impl VisibilityFeatures {
 			("OCCLUSION_PAGES", "visibility/", &[], self.virtual_shadows),
 			// Material evaluation's subsurface outputs and images all start with this prefix.
 			("subsurface_", "visibility/", &SUBSURFACE_PIPELINES, self.subsurface),
-			// The prepasses and evaluation shaders read the rate image through this member, and only its passes use the
-			// pipelines.
+			// Rate image member + VRS pipelines.
 			("shading_rate", "visibility/", &SHADING_RATE_PIPELINES, self.shading_rate),
-			// The sun visibility resolve and the contact-shadow trace resolve the suns after the first in blocks that read
-			// this member.
+			// Guards multi-sun loops in sun visibility and contact shadows.
 			("later_suns", "visibility/", &[], self.shadowed_suns > 1),
 			("debug_view_", "debug-view/", &DEBUG_VIEW_PIPELINES, self.debug_views),
 			// Only per-material evaluation shaders read the lists the prepasses write.
@@ -626,8 +503,7 @@ impl VisibilityFeatures {
 				&MATERIAL_PREPASS_PIPELINES,
 				!self.material_evaluation.assembles_materials(),
 			),
-			// No shader reads a member of this name; the row only keeps the deferred render pass's assets out of other
-			// modes' bakes.
+			// Asset-exclusion-only row for deferred pipelines.
 			(
 				"deferred_render_pass",
 				"visibility/",
@@ -652,8 +528,7 @@ impl VisibilityFeatures {
 			})
 	}
 
-	/// Returns the IDs of the resources a bake assembles from every material variant the store holds, which it must
-	/// bake after every material, and every time, because a freshness check cannot see the set of materials change.
+	/// Assembled shader IDs baked after all materials every run (freshness cannot track material-set changes).
 	pub fn assembled_resources(&self) -> &'static [&'static str] {
 		match self.material_evaluation {
 			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } => {
@@ -681,8 +556,7 @@ impl VisibilityFeatures {
 		self.material_evaluation.tile_threshold()
 	}
 
-	/// Returns the declaration of [`TILE_THRESHOLD_CONSTANT`] for this project's mode. A bake adds it to the material
-	/// prepasses, so the shader compiler folds the branches on it, and a prepass runs only its mode's code.
+	/// Declares [`TILE_THRESHOLD_CONSTANT`] so prepasses constant-fold their list mode.
 	pub(crate) fn tile_threshold_constant(&self) -> Node<'static> {
 		Node::constant(
 			TILE_THRESHOLD_CONSTANT,
@@ -695,11 +569,7 @@ impl VisibilityFeatures {
 /// The engine assets only debug views use: the pass that tiles the shown views into the output.
 const DEBUG_VIEW_PIPELINES: [&str; 1] = ["present"];
 
-/// The `CommonShaderGenerator` struct prepares standalone shaders, such as the engine's render passes, for baking.
-///
-/// Install it on the standalone BESL handler. It gives every shader the common helper module and removes the code of
-/// the visibility features the project leaves out; see [`VisibilityFeatures`]. It parses the common module once when it
-/// is created, so repeated shader builds only clone the owned syntax tree.
+/// Injects the common BESL module and strips left-out [`VisibilityFeatures`] from standalone engine shaders.
 #[derive(Clone)]
 pub struct CommonShaderGenerator {
 	module: [besl::parser::Node<'static>; 2],
@@ -707,10 +577,7 @@ pub struct CommonShaderGenerator {
 }
 
 impl CommonShaderGenerator {
-	/// Creates the generator for a project whose `render` parameters, such as `app.parameters().scope("render")`,
-	/// select the features it builds in; see [`VisibilityFeatures::from_parameters`].
-	///
-	/// Next, install it with [`AssetManager::set_program_transform`](resource_management::asset::manager::AssetManager::set_program_transform).
+	/// Creates a transform from `render` parameters via [`VisibilityFeatures::from_parameters`] for [`AssetManager::set_program_transform`](resource_management::asset::manager::AssetManager::set_program_transform).
 	pub fn new(parameters: impl Parameters) -> Self {
 		Self::with_features(VisibilityFeatures::from_parameters(parameters))
 	}
@@ -746,29 +613,19 @@ impl ProgramTransform for CommonShaderGenerator {
 			}
 		}
 		root.add(self.module.to_vec());
-		// The material prepasses compile for the project's tile threshold; a shader that never reads the constant drops
-		// it, as it drops any declaration `main` doesn't reach.
+		// Prepasses read this constant; shaders that don't drop it as unreachable.
 		root.add(vec![self.features.tile_threshold_constant()]);
 
 		root
 	}
 }
 
-/// Removes every statement, at any depth, that reads the member `name`, or any member starting with `name` when it ends
-/// in `_`: a conditional whose condition reads it, with its whole block, and any other statement that reads it, such as
-/// a `let` or a `write`.
-///
-/// A removed `let` takes the statements after it that read its local with it, so a feature's code may keep a value
-/// in a local, as in `let slot: u32 = parameters.debug_view_first_slot; when parameters.debug_view_normals { ... }`.
-///
-/// A conditional or loop that does not read it keeps its block, minus the statements inside that do. Backends emit
-/// only what `main` reaches, so this also drops the bindings and helpers only the removed statements used.
+/// Recursively strips statements reading `name` (or prefix if ending in `_`) and any downstream uses of their `let`s, letting dead bindings/helpers drop out.
 pub(crate) fn remove_statements_reading<'a>(statements: &mut Vec<Node<'a>>, name: &'a str) {
 	remove_statements_reading_any(statements, &mut vec![Cow::Borrowed(name)]);
 }
 
-/// Removes the statements that read any of `names`, adding the local of each removed `let` to `names` for the
-/// statements after it. A nested block's removed locals go out of scope when the block ends.
+/// Strips statements reading `names`, propagating removed `let` bindings within their lexical scope.
 fn remove_statements_reading_any<'a>(statements: &mut Vec<Node<'a>>, names: &mut Vec<Cow<'a, str>>) {
 	let reads_any = |node: &mut Node<'a>, names: &[Cow<'a, str>]| {
 		let mut reads = false;
@@ -881,8 +738,7 @@ mod tests {
 			(CONTACT_SHADOWS_ENABLED_PARAMETER, "contact-shadows"),
 		];
 		for (parameter, pipeline) in cases {
-			// The first value of a name wins, so the case's own parameter turns its feature off, and surfel GI, which
-			// is off by default, is on for the others.
+			// First parameter wins, disabling this feature while enabling non-default surfel GI for the rest.
 			let features = VisibilityFeatures::from_parameters(
 				&[
 					Parameter::new(parameter, "false"),
@@ -904,8 +760,7 @@ mod tests {
 		}
 	}
 
-	/// Verifies CORTAO is left out unless a project asks for it, and that the denoise both ambient occlusion techniques
-	/// share stays while either is built in.
+	/// Verifies CORTAO is opt-in while shared AO denoise stays active if either AO technique is built in.
 	#[test]
 	fn ambient_occlusion_techniques_share_the_denoise_only_one_of_them_needs() {
 		let asset = |stem: &str| format!("byte_engine/rendering/visibility/{stem}.pipeline");
@@ -1005,9 +860,7 @@ mod tests {
 		assert!(!left_out.excludes("byte_engine/rendering/visibility/gtao.pipeline"));
 	}
 
-	/// Verifies missing parameters keep the default features, which leave out surfel GI and subsurface scattering and
-	/// shadow one sun, and that each parameter builds its feature in. Surfel GI takes the place of SSGI only at runtime,
-	/// so building it in leaves SSGI and its assets in.
+	/// Verifies default feature flags and that enabling surfel GI leaves SSGI assets intact for fallback.
 	#[test]
 	fn parameters_build_in_what_the_defaults_leave_out() {
 		let defaults = VisibilityFeatures::from_parameters(&[][..] as &[Parameter]);
@@ -1122,8 +975,7 @@ mod tests {
 		);
 	}
 
-	/// Verifies every mode bakes its own shaders, so switching modes rebakes the materials: the list modes compile
-	/// their lists' kind in, through the tile threshold.
+	/// Verifies each evaluation mode yields a distinct generator identity.
 	#[test]
 	fn each_mode_bakes_its_own_shaders() {
 		let mode = |value| VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, value)][..]);
@@ -1137,8 +989,7 @@ mod tests {
 		}
 	}
 
-	/// Verifies the tile threshold reaches the pipeline tiles mode, bakes shaders of its own, and leaves the other modes
-	/// alone, which list no tile.
+	/// Verifies `material-tiles.threshold` affects only `pipeline-tiles` mode and its generator identity.
 	#[test]
 	fn tile_threshold_is_part_of_the_pipeline_tiles_mode() {
 		let features = |mode, threshold| {

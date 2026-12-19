@@ -162,12 +162,11 @@ impl CommandBufferRecording<'_> {
 		let mut bases = [0u32; crate::backends::vulkan::PUSH_CONSTANT_OFFSET as usize / 4];
 		for position in 0..set_count {
 			let pipeline_set = &self.device.pipelines[pipeline.index() as usize].layout.sets[position];
-			let identity = pipeline_set.layout.identity();
-			let bound = self
-				.bound_descriptor_set_handles
-				.iter()
-				.copied()
-				.find(|set| self.device.descriptor_sets[set.index() as usize].layout.identity() == identity);
+			let bound = crate::resources::shader::find_unique_bound_set(
+				&pipeline_set.layout,
+				&self.bound_descriptor_set_handles,
+				|set| self.device.descriptor_sets[set.index() as usize].layout.identity(),
+			);
 			match bound {
 				Some(set) => {
 					let [resource, sampler] = self.device.bind_descriptor_set(pipeline, position, set, key);

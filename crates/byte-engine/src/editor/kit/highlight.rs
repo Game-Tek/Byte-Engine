@@ -5,7 +5,7 @@ use super::theme::{self, CONTROL_CORNER, SQUIRCLE};
 use crate::editor::views::drawer;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{
-	Animation, AnimationHandle, Context as _, ElementContext as _, Position, Smoothing, Transform,
+	Animation, AnimationHandle, Position, Smoothing, Transform,
 };
 
 /// The `Highlight` struct marks the picked row of a list, such as the scene's selected entity or the palette's

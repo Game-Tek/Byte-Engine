@@ -121,14 +121,7 @@ impl Device {
 			.collect::<SmallVec<[PipelineSet; 4]>>();
 		for hit_group in hit_groups {
 			let hit_sets = &self.shaders[hit_group.handle.index() as usize].descriptor_sets;
-			assert!(
-				hit_sets.len() <= sets.len()
-					&& hit_sets
-						.iter()
-						.zip(&sets)
-						.all(|(hit_set, set)| hit_set.layout().identity() == set.layout.identity()),
-				"DX12 ray tracing pipeline creation failed because a closest-hit shader's descriptor sets aren't the first of the ray generation shader's. The most likely cause is a closest hit that declares a set the ray generation shader doesn't, or declares the sets in another order. Declare the ray generation shader's sets first, in the same order, in every closest hit."
-			);
+			crate::resources::shader::check_ray_tracing_set_prefix("DX12", declared, hit_sets);
 			for (set, hit_set) in sets.iter_mut().zip(hit_sets) {
 				set.used |= hit_set.used();
 			}
@@ -152,12 +145,7 @@ impl Device {
 
 	/// Returns how many root constants hold push constants of `push_constant_ranges`.
 	fn push_constant_dwords(push_constant_ranges: &[PushConstantRange]) -> u32 {
-		push_constant_ranges
-			.iter()
-			.map(|range| range.offset.saturating_add(range.size))
-			.max()
-			.unwrap_or(0)
-			.div_ceil(4)
+		crate::resources::shader::push_constant_size(push_constant_ranges).div_ceil(4)
 	}
 
 	/// Returns a layout of `sets`, read by `stages`, with the root signature of shape `key`, which layouts of the same

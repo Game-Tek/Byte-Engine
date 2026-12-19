@@ -34,7 +34,7 @@ impl DebugSceneManager {
 	}
 
 	/// Returns the reusable GPU mesh selected by one expanded shape instance.
-	pub(crate) fn mesh(&self, kind: MeshKind) -> ghi::MeshHandle {
+	pub(crate) fn mesh(&self, kind: MeshKind) -> DebugMeshBuffers {
 		match kind {
 			MeshKind::Sphere => self.meshes.sphere,
 			MeshKind::Box => self.meshes.r#box,
@@ -112,12 +112,20 @@ impl DebugMeshStore {
 	}
 }
 
+/// The `DebugMeshBuffers` struct holds the vertex and index buffers for one canonical unit debug mesh.
+#[derive(Clone, Copy)]
+pub(crate) struct DebugMeshBuffers {
+	pub(crate) vertices: ghi::BufferHandle<[[f32; 3]]>,
+	pub(crate) indices: ghi::BufferHandle<[u16]>,
+	pub(crate) index_count: u32,
+}
+
 /// The `DebugMeshes` struct owns the canonical GPU meshes reused by every debug shape.
 struct DebugMeshes {
-	sphere: ghi::MeshHandle,
-	r#box: ghi::MeshHandle,
-	cylinder: ghi::MeshHandle,
-	ring: ghi::MeshHandle,
+	sphere: DebugMeshBuffers,
+	r#box: DebugMeshBuffers,
+	cylinder: DebugMeshBuffers,
+	ring: DebugMeshBuffers,
 }
 
 impl DebugMeshes {
@@ -145,7 +153,7 @@ pub(crate) enum MeshKind {
 fn upload_generated_mesh(
 	context: &mut ghi::implementation::Context,
 	generator: &dyn crate::rendering::mesh::generator::MeshGenerator,
-) -> ghi::MeshHandle {
+) -> DebugMeshBuffers {
 	let positions = generator.positions().iter().map(|&(x, y, z)| [x, y, z]).collect::<Vec<_>>();
 	let indices = generator
 		.indices()
@@ -161,7 +169,7 @@ fn upload_generated_mesh(
 }
 
 /// Builds a closed unit cylinder extending from -1 to +1 on the local Z axis.
-fn upload_cylinder(context: &mut ghi::implementation::Context) -> ghi::MeshHandle {
+fn upload_cylinder(context: &mut ghi::implementation::Context) -> DebugMeshBuffers {
 	const SEGMENTS: usize = 12;
 	let mut positions = Vec::with_capacity(SEGMENTS * 2 + 2);
 	for segment in 0..SEGMENTS {
@@ -203,7 +211,7 @@ fn upload_cylinder(context: &mut ghi::implementation::Context) -> ghi::MeshHandl
 
 /// Builds a unit circle in the XY plane as a thin band of triangles, so it draws as one ring whether the pipeline
 /// rasterizes edges or faces.
-fn upload_ring(context: &mut ghi::implementation::Context) -> ghi::MeshHandle {
+fn upload_ring(context: &mut ghi::implementation::Context) -> DebugMeshBuffers {
 	const SEGMENTS: usize = 24;
 	const INNER_RADIUS: f32 = 0.98;
 	let mut positions = Vec::with_capacity(SEGMENTS * 2);
@@ -226,19 +234,27 @@ fn upload_ring(context: &mut ghi::implementation::Context) -> ghi::MeshHandle {
 	upload_mesh(context, &positions, &indices)
 }
 
-/// Uploads tightly packed position and u16 index data as one retained GHI mesh.
-fn upload_mesh(context: &mut ghi::implementation::Context, positions: &[[f32; 3]], indices: &[u16]) -> ghi::MeshHandle {
-	context.add_mesh_from_vertices_and_indices(
-		positions.len() as u32,
-		indices.len() as u32,
-		bytemuck::cast_slice(positions),
-		bytemuck::cast_slice(indices),
-		&[ghi::resources::pipelines::VertexElement::new(
-			"POSITION",
-			ghi::DataTypes::Float3,
-			0,
-		)],
-	)
+/// Uploads tightly packed position and u16 index data as vertex and index buffers.
+fn upload_mesh(context: &mut ghi::implementation::Context, positions: &[[f32; 3]], indices: &[u16]) -> DebugMeshBuffers {
+	let vertices = context.build_buffer_with::<[[f32; 3]]>(
+		ghi::resources::buffer::Builder::new(ghi::Uses::Vertex)
+			.host_access(ghi::HostAccess::Write)
+			.length(positions.len()),
+		|buffer| buffer.copy_from_slice(positions),
+	);
+	let index_buffer = context.build_buffer_with::<[u16]>(
+		ghi::resources::buffer::Builder::new(ghi::Uses::Index)
+			.host_access(ghi::HostAccess::Write)
+			.length(indices.len()),
+		|buffer| buffer.copy_from_slice(indices),
+	);
+	DebugMeshBuffers {
+		vertices,
+		indices: index_buffer,
+		index_count: u32::try_from(indices.len()).expect(
+			"Debug mesh index count exceeds u32::MAX. The most likely cause is a unit debug mesh that is far too large.",
+		),
+	}
 }
 
 /// Rejects malformed messages before they can put non-finite transforms into push constants.

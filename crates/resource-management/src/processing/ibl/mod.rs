@@ -8,20 +8,19 @@ pub mod gpu;
 ///
 /// Pass this generator to [`crate::processing::processors::image::ImageProcessor::new`] after choosing the desired GPU setup. GPU
 /// generation automatically falls back to the CPU implementation when an individual bake fails.
-#[derive(Default)]
 pub struct IBLGenerator {
 	/// The worker thread that owns the GPU processor, initialized eagerly or lazily on first environment-map bake.
 	#[cfg(feature = "gpu-ibl")]
-	gpu_worker: utils::sync::Mutex<IBLWorkerState>,
+	gpu_worker: LazyWorker<GpuWorker<gpu::GPUIBLProcessor>>,
 }
 
-#[cfg(feature = "gpu-ibl")]
-#[derive(Default)]
-enum IBLWorkerState {
-	#[default]
-	CpuOnly,
-	LazyDefaultGpu,
-	Ready(GpuWorker<gpu::GPUIBLProcessor>),
+impl Default for IBLGenerator {
+	fn default() -> Self {
+		Self {
+			#[cfg(feature = "gpu-ibl")]
+			gpu_worker: LazyWorker::unavailable(()),
+		}
+	}
 }
 
 impl IBLGenerator {
@@ -39,10 +38,7 @@ impl IBLGenerator {
 		initialize: impl FnOnce() -> Result<gpu::GPUIBLProcessor, gpu::GPUIBLBakeError> + Send + 'static,
 	) -> Result<Self, gpu::GPUIBLBakeError> {
 		Ok(Self {
-			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::Ready(GpuWorker::spawn(
-				"GPU Environment Map Worker",
-				initialize,
-			)?)),
+			gpu_worker: LazyWorker::ready(GpuWorker::spawn("GPU Environment Map Worker", initialize)?),
 		})
 	}
 
@@ -77,7 +73,7 @@ impl IBLGenerator {
 	#[cfg(feature = "gpu-ibl")]
 	pub fn with_lazy_default_gpu() -> Self {
 		Self {
-			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::LazyDefaultGpu),
+			gpu_worker: LazyWorker::lazy(),
 		}
 	}
 
@@ -91,24 +87,20 @@ impl IBLGenerator {
 	) -> Result<(), LoadErrors> {
 		#[cfg(feature = "gpu-ibl")]
 		{
-			let sender = {
-				let mut state = self.gpu_worker.lock();
-				if matches!(*state, IBLWorkerState::LazyDefaultGpu) {
-					match GpuWorker::spawn("GPU Environment Map Worker", gpu::GPUIBLProcessor::try_new) {
-						Ok(worker) => *state = IBLWorkerState::Ready(worker),
-						Err(error) => {
-							log::warn!(
-								"GPU environment-map setup failed; using CPU generation. The most likely cause is that no compatible compute device is available. Error: {error}"
-							);
-							*state = IBLWorkerState::CpuOnly;
-						}
-					}
-				}
-				match &*state {
-					IBLWorkerState::Ready(worker) => Some(worker.sender()),
-					IBLWorkerState::CpuOnly | IBLWorkerState::LazyDefaultGpu => None,
-				}
-			};
+			let sender = self
+				.gpu_worker
+				.with_or_init(
+					|| GpuWorker::spawn("GPU Environment Map Worker", gpu::GPUIBLProcessor::try_new),
+					|error| {
+						log::warn!(
+							"GPU environment-map setup failed; using CPU generation. The most likely cause is that no compatible compute device is available. Error: {error}"
+						);
+						((), error)
+					},
+					|()| crate::GpuWorkerError::Unavailable.into(),
+					GpuWorker::sender,
+				)
+				.ok();
 			if let Some(sender) = sender {
 				let baked = sender
 					.submit(extent, rgba16f.to_vec())
@@ -139,7 +131,7 @@ impl IBLGenerator {
 	#[cfg(all(test, feature = "gpu-ibl"))]
 	pub(crate) fn unavailable_for_test() -> Self {
 		Self {
-			gpu_worker: utils::sync::Mutex::new(IBLWorkerState::Ready(GpuWorker::unavailable())),
+			gpu_worker: LazyWorker::ready(GpuWorker::unavailable()),
 		}
 	}
 }
@@ -171,7 +163,7 @@ use std::alloc::Allocator;
 use utils::Extent;
 
 #[cfg(feature = "gpu-ibl")]
-use crate::processing::gpu_worker::GpuWorker;
+use crate::processing::gpu_worker::{GpuWorker, LazyWorker};
 use crate::{
 	BakeContext, ProcessedAsset, ResourceId,
 	asset::handler::LoadErrors,

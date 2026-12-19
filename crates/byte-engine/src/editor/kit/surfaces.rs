@@ -4,7 +4,7 @@ use std::fmt::Display;
 
 use super::theme::{self, CONTROL_CORNER, CORNER, FIELD_HEIGHT, HEADER_HEIGHT, SQUIRCLE, TextRole, solid, vertical};
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{ConcreteLayer, Container, Context as _, ElementContext as _, ElementKey, Setup};
+use crate::ui::{ConcreteLayer, Container, ElementKey, Setup};
 use crate::ui::{Sizing, Vector, VectorView, draw_vector, flow};
 use crate::utils::RGBA;
 

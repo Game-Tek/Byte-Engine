@@ -373,7 +373,6 @@ impl Device {
 			indirect_draw_signature: None,
 			indirect_mesh_dispatch_signature: None,
 			shaders: Vec::new(),
-			meshes: Vec::new(),
 			swapchains: Default::default(),
 			synchronizers: Vec::new(),
 			synchronizer_masters: Vec::new(),
@@ -621,11 +620,10 @@ impl Device {
 	) -> Option<std::path::PathBuf> {
 		// Version 7 binds cached DXIL to the version and commit reported by the compiler that will produce it, and drops
 		// the specialization maps version 6 hashed.
-		let mut hash = Self::fnv64(b"byte-engine-dx12-dxil-cache-v7");
-		Self::fnv64_update_text(&mut hash, dxc_identity);
-		Self::fnv64_update_text(&mut hash, source);
-		Self::fnv64_update_text(&mut hash, entry_point);
-		Self::fnv64_update_text(&mut hash, target);
+		use std::hash::{Hash as _, Hasher as _};
+		let mut hasher = ::utils::hash::FxHasher::default();
+		("byte-engine-dx12-dxil-cache-v7", dxc_identity, source, entry_point, target).hash(&mut hasher);
+		let hash = hasher.finish();
 
 		let mut path = std::env::current_exe().ok()?;
 		path.pop();
@@ -700,24 +698,6 @@ impl Device {
 		}
 		// Best-effort cache writes keep shader compilation correctness independent of filesystem availability.
 		let _ = std::fs::write(path, bytecode);
-	}
-
-	pub(crate) fn fnv64(bytes: &[u8]) -> u64 {
-		let mut hash = 0xcbf29ce484222325;
-		Self::fnv64_update(&mut hash, bytes);
-		hash
-	}
-
-	pub(crate) fn fnv64_update_text(hash: &mut u64, text: &str) {
-		Self::fnv64_update(hash, &(text.len() as u64).to_le_bytes());
-		Self::fnv64_update(hash, text.as_bytes());
-	}
-
-	pub(crate) fn fnv64_update(hash: &mut u64, bytes: &[u8]) {
-		for byte in bytes {
-			*hash ^= u64::from(*byte);
-			*hash = hash.wrapping_mul(0x100000001b3);
-		}
 	}
 
 	pub(crate) fn write_shader_debug_files(

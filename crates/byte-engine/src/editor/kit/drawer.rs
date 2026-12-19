@@ -4,7 +4,7 @@ use super::surfaces::panel;
 use super::theme::INSET;
 use crate::editor::views::drawer;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, AnimationHandle, Context as _, ElementContext as _, ElementKey, Easing, Position, Sizing, Transform, flow};
+use crate::ui::{Anchor, AnimationHandle, ElementKey, Easing, Position, Sizing, Transform, flow};
 
 /// How far a drawer reaches past the window's edge, which hides its corners there, so only the corners facing the
 /// window's content are round.

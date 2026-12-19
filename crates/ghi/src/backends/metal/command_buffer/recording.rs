@@ -85,7 +85,6 @@ impl<'a> CommandBufferRecording<'a> {
 			metal_device: context.device.as_ref(),
 			buffers: &context.buffers,
 			images: &context.images,
-			meshes: &context.meshes,
 			pipelines: &context.pipelines,
 			shader_binding_tables: &context.shader_binding_tables,
 			swapchains: &context.swapchains,
@@ -693,17 +692,6 @@ impl<'a> CommandBufferRecording<'a> {
 	/// this, because it scans every resource the pipeline uses.
 	pub(super) fn validate_bound_descriptor_sets(&self, layout: &PipelineLayout, resolved: &[DescriptorSetHandle]) {
 		for (set, set_handle) in layout.sets.iter().zip(resolved) {
-			let matches = self
-				.bound_descriptor_sets
-				.iter()
-				.filter(|(handle, _)| self.commit.descriptor_sets.resource(*handle).layout.identity() == set.layout.identity())
-				.count();
-			assert!(
-				matches == 1,
-				"Ambiguous descriptor sets for layout `{}`. The most likely cause is that two sets created from the same layout were bound for one pipeline.",
-				set.layout.name(),
-			);
-
 			let descriptor_set = self.commit.descriptor_sets.resource(*set_handle);
 			for resource in &set.resources {
 				// An array may be populated in part; a single resource the pipeline uses must be written.

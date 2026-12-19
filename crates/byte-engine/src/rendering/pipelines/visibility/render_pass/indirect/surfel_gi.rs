@@ -28,7 +28,7 @@ use super::super::device_buffer;
 use super::super::min_depth_pyramid::MinDepthPyramidPass;
 use super::super::{ComputeStage, IndirectDiffuseTargets, Pipelines, SinkHistory};
 use super::ray_hits::{RayHits, RayStages, RayTracing, ShadeStage};
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::{Read, Setting};
 use crate::rendering::debug::debug_views::DEBUG_VIEW_TARGETS_BINDING;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::SURFEL_GI_PIPELINES;
@@ -748,35 +748,36 @@ impl SurfelGiSettings {
 	/// Whether surfel GI is built in, the surfel capacity, and the ray budget are decided once, at startup. Their
 	/// startup values, which every port receives, are accepted as they are; any other value is not set.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "enabled",
-			accepts: Accepts::Bool,
-			value: |settings| Read::Bool(settings.built_in),
-			apply: |settings, read| {
+		Setting::bool(
+			"enabled",
+			|s| Read::Bool(s.built_in),
+			|s, r| {
 				super::super::keep_built_in(
-					read,
-					settings.built_in,
+					r,
+					s.built_in,
 					["Surfel GI", "surfel GI"],
 					"render.gi.technique",
 					"render.surfel-gi.enabled",
 				)
-				.map(|()| settings)
+				.map(|()| s)
 			},
-		},
-		Setting {
-			name: "surfel-capacity",
-			accepts: STARTUP_SIZE,
-			value: |settings| Read::Whole(settings.surfel_capacity),
-			apply: |settings, read| {
-				settings.with_startup_size(read, settings.surfel_capacity, "Surfel capacity", "surfel-capacity")
-			},
-		},
-		Setting {
-			name: "ray-budget",
-			accepts: STARTUP_SIZE,
-			value: |settings| Read::Whole(settings.ray_budget),
-			apply: |settings, read| settings.with_startup_size(read, settings.ray_budget, "Surfel ray budget", "ray-budget"),
-		},
+		),
+		Setting::whole(
+			"surfel-capacity",
+			0,
+			u32::MAX,
+			1,
+			|s| Read::Whole(s.surfel_capacity),
+			|s, r| s.with_startup_size(r, s.surfel_capacity, "Surfel capacity", "surfel-capacity"),
+		),
+		Setting::whole(
+			"ray-budget",
+			0,
+			u32::MAX,
+			1,
+			|s| Read::Whole(s.ray_budget),
+			|s, r| s.with_startup_size(r, s.ray_budget, "Surfel ray budget", "ray-budget"),
+		),
 	];
 
 	/// Accepts `read` for the startup size `size` only when it doesn't change it.
@@ -789,13 +790,6 @@ impl SurfelGiSettings {
 		))
 	}
 }
-
-/// The values a startup-only size reads: any whole number, so a change is reported as such rather than as a bad value.
-const STARTUP_SIZE: Accepts = Accepts::Whole {
-	min: 0,
-	max: u32::MAX,
-	step: 1,
-};
 
 #[cfg(test)]
 mod tests {

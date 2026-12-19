@@ -165,11 +165,6 @@ crate::graphics_hardware_interface::handle::index_handle! {
 
 crate::graphics_hardware_interface::handle::index_handle! {
 	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-	pub struct MeshHandle;
-}
-
-crate::graphics_hardware_interface::handle::index_handle! {
-	#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 	pub struct SynchronizerHandle;
 }
 
@@ -266,7 +261,6 @@ pub enum Handles {
 	Shader(ShaderHandle),
 	Pipeline(PipelineHandle),
 	Image(ImageHandle),
-	Mesh(MeshHandle),
 	Synchronizer(SynchronizerHandle),
 
 	DescriptorSet(DescriptorSetHandle),

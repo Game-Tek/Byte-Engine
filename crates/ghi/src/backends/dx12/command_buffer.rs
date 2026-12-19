@@ -3,7 +3,7 @@ use utils::Extent;
 
 use crate::{
 	AttachmentInformation, BaseBufferHandle, BaseImageHandle, BufferCopyDescriptor, BufferDescriptor, BufferHandle,
-	BufferImageCopyDescriptor, ClearValue, DescriptorSetHandle, DispatchExtent, ImageOrSwapchain, Layouts, MeshHandle,
+	BufferImageCopyDescriptor, ClearValue, DescriptorSetHandle, DispatchExtent, ImageOrSwapchain, Layouts,
 	PipelineHandle, PipelineLayoutHandle, SynchronizerHandle, TextureCopyHandle,
 	submission::command_buffer::{
 		BoundComputePipelineMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode, BoundRayTracingPipelineMode,
@@ -260,17 +260,6 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 			.record_bottom_level_builds(self.command_buffer, frame_sequence, self.sequence_index(), structures);
 	}
 
-	#[allow(unreachable_code)]
-	fn start_tile_pass(
-		&mut self,
-		_: PipelineHandle,
-		_: Extent,
-		_: &[AttachmentInformation],
-	) -> &mut impl crate::submission::command_buffer::BoundTilePipelineMode {
-		crate::resources::pipelines::tile::unsupported("DX12");
-		self
-	}
-
 	fn start_render_pass(
 		&mut self,
 		extent: Extent,
@@ -393,19 +382,6 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 		self.bind_pipeline(pipeline_handle)
 	}
 
-	#[allow(unreachable_code)]
-	fn bind_tile_pipeline(
-		&mut self,
-		_: PipelineHandle,
-	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode) {
-		crate::resources::pipelines::tile::unsupported("DX12");
-		self
-	}
-
-	fn dispatch_tile_threads(&mut self) {
-		crate::resources::pipelines::tile::unsupported("DX12");
-	}
-
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[BufferDescriptor]) {
 		self.refresh_descriptor_tables_if_dirty();
 		self.device
@@ -479,11 +455,6 @@ impl BoundPipelineLayoutMode for CommandBufferRecording<'_> {
 }
 
 impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
-	fn draw_mesh(&mut self, _mesh_handle: &MeshHandle) {
-		self.prepare_shader_work();
-		self.device.draw_mesh_native(self.command_buffer, *_mesh_handle);
-	}
-
 	fn draw(&mut self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
 		self.prepare_shader_work();
 		self.device.draw_native(
@@ -566,8 +537,4 @@ impl BoundRayTracingPipelineMode for CommandBufferRecording<'_> {
 	}
 }
 
-impl crate::submission::command_buffer::BoundTilePipelineMode for CommandBufferRecording<'_> {
-	fn dispatch_tiles(&mut self) {
-		crate::resources::pipelines::tile::unsupported("DX12")
-	}
-}
+impl crate::submission::command_buffer::BoundTilePipelineMode for CommandBufferRecording<'_> {}

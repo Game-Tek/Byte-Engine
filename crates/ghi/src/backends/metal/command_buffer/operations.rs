@@ -710,7 +710,10 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		pipeline_handle: graphics_hardware_interface::PipelineHandle,
 		extent: Extent,
 		outputs: &[graphics_hardware_interface::AttachmentInformation],
-	) -> &mut impl BoundTilePipelineMode {
+	) -> &mut Self
+	where
+		Self: BoundTilePipelineMode,
+	{
 		self.end_encoder_outside_render_pass("start_tile_pass");
 		// The pipelines outlive the recording, so the tile state does not borrow it.
 		let pipelines = self.device.pipelines;
@@ -880,23 +883,15 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 			let destination = self.device.images.resource(destination_handle);
 			let description = destination.description;
 
-			assert!(
-				copy.destination_mip_level < description.mip_levels(),
-				"Metal texture copy mip level is out of range. The most likely cause is that the upload metadata does not match the allocated image. mip_level={}, mip_levels={}",
-				copy.destination_mip_level,
-				description.mip_levels()
+			let resolved = copy.resolve(
+				"Metal",
+				description.extent,
+				description.format,
+				description.mip_levels(),
+				description.array_layers,
+				source.size,
 			);
-			let mip_extent = crate::resources::image::mip_extent(description.extent, copy.destination_mip_level);
-			// A region copy writes one rectangle of the base level; any other copy writes the whole mip.
-			if let Some(region) = copy.destination_region {
-				region.validate(description.extent, description.format, description.array_layers);
-			}
-			let (copy_extent, origin) = copy.destination_region.map_or((mip_extent, [0, 0]), |region| {
-				(Extent::rectangle(region.size[0], region.size[1]), region.offset)
-			});
-			let layout = crate::ImageCopyLayout::new(description.format, copy_extent, 1).expect(
-				"Metal texture copy layout overflowed. The most likely cause is an image extent too large for the host address space.",
-			);
+			let (copy_extent, origin) = (resolved.extent, resolved.origin);
 			assert_eq!(
 				copy.source_offset % crate::TEXTURE_COPY_PITCH_ALIGNMENT,
 				0,
@@ -905,28 +900,14 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 			);
 			assert_eq!(
 				(copy.source_bytes_per_row, copy.source_bytes_per_image),
-				(layout.padded_bytes_per_row, layout.padded_bytes_per_image),
+				(resolved.layout.padded_bytes_per_row, resolved.layout.padded_bytes_per_image),
 				"Metal texture copy pitch mismatch. The most likely cause is that upload preparation and Metal copy recording disagree about BC block row padding or padded rows per image. format={:?}, extent={copy_extent:?}",
 				description.format,
 			);
-			// A volume's mip holds one 2D image per depth slice, so each layer reads that many images. The layout only
-			// covers one layer, and the offset comes from the caller, so the layered size and the end offset are checked:
-			// an unchecked sum could wrap below the buffer size in release builds and reach the native copy.
-			let bytes_per_layer = copy
-				.source_bytes_per_image
-				.checked_mul(copy_extent.depth().max(1) as usize)
-				.expect(
-					"Metal texture copy tracked range overflowed. The most likely cause is an invalid source pitch or image depth. Check the upload's bytes per image.",
-				);
-			let source_size = bytes_per_layer.checked_mul(description.array_layers as usize).expect(
-				"Metal texture copy tracked range overflowed. The most likely cause is an invalid source pitch or array layer count. Check the image's array layers.",
-			);
-			let required_source_bytes = copy.source_offset.checked_add(source_size).expect(
-				"Metal texture copy source bounds overflowed. The most likely cause is an out-of-range source offset. Pass an offset inside the staging buffer.",
-			);
+			let (bytes_per_layer, source_size) = (resolved.bytes_per_layer, resolved.total_bytes);
 			assert!(
-				required_source_bytes <= source.size,
-				"Metal texture copy source buffer is too small. The most likely cause is that the staging buffer allocation is smaller than the recorded texture copy. source_size={}, required_source_bytes={required_source_bytes}, source_offset={}, format={:?}, extent={copy_extent:?}",
+				copy.source_offset.saturating_add(source_size) <= source.size,
+				"Metal texture copy source buffer is too small. The most likely cause is that the staging buffer allocation is smaller than the recorded texture copy. source_size={}, source_offset={}, format={:?}, extent={copy_extent:?}",
 				source.size,
 				copy.source_offset,
 				description.format,
@@ -1224,45 +1205,6 @@ impl BoundPipelineLayoutMode for CommandBufferRecording<'_> {
 }
 
 impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
-	fn draw_mesh(&mut self, mesh_handle: &graphics_hardware_interface::MeshHandle) {
-		self.note_command();
-		self.prepare_draw("draw_mesh", []);
-		let mesh = &self.device.meshes[mesh_handle.index() as usize];
-
-		assert!(
-			mesh.vertex_buffers.len() <= PUSH_CONSTANT_BINDING_INDEX as usize,
-			"Too many Metal mesh vertex buffers were bound. The most likely cause is that mesh bindings overlap the reserved push-constant or argument-buffer slots."
-		);
-
-		// Metal 4 snapshots mesh vertex addresses through the shared stage argument table ABI. Hazard tracking never
-		// sees mesh buffers, so the command retains them here.
-		// The binding count is checked against the push-constant slot above, so the addresses never spill.
-		let mut addresses = SmallVec::<[mtl::MTLGPUAddress; PUSH_CONSTANT_BINDING_INDEX as usize]>::new();
-		for vertex_buffer in &mesh.vertex_buffers {
-			addresses.push(vertex_buffer.as_ref().map_or(0, |vertex_buffer| {
-				self.command_buffer.retain_allocation(&**vertex_buffer);
-				vertex_buffer.gpuAddress()
-			}));
-		}
-		self.command_buffer.retain_allocation(&*mesh.index_buffer);
-		self.encode_vertex_addresses(&addresses);
-
-		// SAFETY: Mesh metadata provides a live retained index buffer and a bounds-checked index range.
-		unsafe {
-			self.render_encoder("draw_mesh")
-				.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength(
-					mtl::MTLPrimitiveType::Triangle,
-					mesh.index_count as _,
-					mtl::MTLIndexType::UInt16,
-					mesh.index_buffer.gpuAddress(),
-					mesh.index_buffer.length(),
-				);
-		}
-		// Mesh-owned bindings replace the ordinary logical bindings even when that logical list is empty.
-		self.render_pass_mut("draw_mesh").vertex_buffers_dirty = true;
-		self.record_render_attachment_writes();
-	}
-
 	fn draw(&mut self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
 		self.note_command();
 		self.use_bound_vertex_buffers();

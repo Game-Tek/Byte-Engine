@@ -1,18 +1,11 @@
-/// The `AssetManager` struct selects asset handlers and bakes source assets into resource storage.
-///
-/// Register each source format with [`Self::add_asset_handler`], then bake inside [`Self::with_workers`], whose body
-/// asks the [`AssetWorkers`] it receives for bakes, or install the manager on a [`crate::ResourceManager`] for debug
-/// loading. The manager owns both stores, so dropping it after its last [`Self::with_workers`] call closes them.
-/// See the [assets guide](/docs/develop/resource-management/assets)
-/// for supported source families and processing behavior.
+/// Orchestrates asset handlers and bakes source assets into resource storage; register handlers via [`Self::add_asset_handler`] and bake inside [`Self::with_workers`].
 pub struct AssetManager {
 	asset_handlers: Vec<Box<dyn DynAssetHandler>>,
 	/// The project rules every resource must pass before it is stored.
 	pub(in crate::asset) resource_validators: Vec<Box<dyn ResourceValidator>>,
 	/// The image pipeline every handler that produces images shares.
 	pub(in crate::asset) image_processor: ImageProcessor,
-	/// The generator of each material domain, such as `World` or `UI`, that every handler that bakes materials turns
-	/// the BEMX graphs of that domain into programs with.
+	/// Per-domain (e.g., `World`, `UI`) BEMX-to-program generators shared by material handlers.
 	pub(in crate::asset) program_generators: HashMap<String, Box<dyn ProgramGenerator>>,
 	/// The renderer's adaptation every standalone BESL program goes through before it links.
 	pub(in crate::asset) program_transform: Option<Box<dyn ProgramTransform>>,
@@ -25,15 +18,14 @@ pub struct AssetManager {
 	pub(in crate::asset) interceptor: Option<Box<dyn BakeInterceptor>>,
 	/// The post-processes every stored resource of their class goes through, in installation order.
 	pub(in crate::asset) post_processes: Vec<Box<dyn DynPostProcess>>,
-	storage_backend: Box<dyn DynStorageBackend>,
-	pub(in crate::asset) resource_storage_backend: Box<dyn DynResourceStorageBackend>,
+	storage_backend: Box<dyn StorageBackend>,
+	pub(in crate::asset) resource_storage_backend: Box<dyn ResourceStorageBackend>,
 	/// The bake of each ID that runs now, which later requests for the ID wait on instead of baking it again.
 	in_flight_bakes: Mutex<HashMap<String, announcement::Announcement<Result<BakeOutcome, LoadMessages>>>>,
 	bake_memory_budget: Option<BakeMemoryBudget>,
 	/// The bakes running and ended, reported to the reporter set with [`AssetManager::set_bake_reporter`].
 	bakes: BakeTracker,
-	/// The root bakes callers are waiting on, whether admitted yet or not. The last one to finish makes what they
-	/// stored durable with one flush; see [`RootInFlight`].
+	/// Active root bakes (admitted or queued); the last one out triggers a single durable flush via [`RootInFlight`].
 	roots_in_flight: AtomicUsize,
 	/// Whether a root stored anything since the last flush, so a bake that reused every resource doesn't flush.
 	unflushed: AtomicBool,
@@ -43,11 +35,9 @@ pub struct AssetManager {
 	epoch: AtomicU64,
 	/// Whether sources hold still for this manager's whole life, so no request discards earlier checks.
 	verify_once: bool,
-	/// Counts the resources stored and removed. A freshness check of a bake that ran a query holds until the count
-	/// moves, because what the query matches may have changed.
+	/// Monotonic count of store mutations; invalidates cached freshness checks for query-dependent bakes.
 	store_generation: AtomicU64,
-	/// The epoch each ID was last made current in and how that went, so a resource many others use is checked once.
-	/// A check that depends on what the store holds also keeps the store generation it was made at.
+	/// Per-ID freshness cache `(epoch, optional_store_gen, result)` so shared dependencies are checked once.
 	checked: Mutex<HashMap<String, (u64, Option<u64>, Result<(), LoadMessages>)>>,
 	/// The IDs of the resources this manager stored, so a forced rebuild builds each only once.
 	stored: Mutex<std::collections::HashSet<String>>,
@@ -57,8 +47,7 @@ pub struct AssetManager {
 	excluded: Vec<Glob>,
 	/// Whether discovery lists an asset, from [`AssetManager::set_discovery_filter`]. Without one it lists every asset.
 	discovery_filter: Option<Box<dyn Fn(&str) -> bool + Send + Sync>>,
-	/// The resources assembled from what the store holds, which a full bake bakes last. See
-	/// [`AssetManager::set_assembled_resources`].
+	/// Assembled resources baked last in a full bake; see [`AssetManager::set_assembled_resources`].
 	assembled_resources: Vec<String>,
 	/// How many threads [`Self::with_workers`] bakes on.
 	pub(in crate::asset) worker_count: NonZeroUsize,
@@ -73,13 +62,9 @@ pub struct AssetManager {
 pub(crate) enum BakeOrigin<'b> {
 	/// A bake requested through [`AssetWorkers`]; it waits for memory admission and makes its outputs durable.
 	Root,
-	/// A root that nobody waits on, started by something that already discarded the earlier freshness checks: a root
-	/// the manager checks again after source files changed, or a resource a bake [links](crate::Link). It is a
-	/// [`Self::Root`], except that it keeps the checks, so a level that links a thousand meshes doesn't check each
-	/// dependency a thousand times.
+	/// Unawaited root (hot-reload or [`crate::Link`]); like [`Self::Root`] but keeps freshness caches to avoid rechecking shared deps.
 	Background,
-	/// A dependency of a running bake or freshness check; it shares the parent's memory lease and leaves durability
-	/// to the root. `ancestors` are the IDs waiting on it, outermost first, which it never waits on in turn.
+	/// Dependency of a running bake; inherits parent memory lease and `ancestors` (for cycle detection), leaving durability to the root.
 	Dependency {
 		memory: Option<MemoryLease<'b>>,
 		ancestors: Vec<String>,
@@ -116,11 +101,7 @@ pub(crate) enum BakeMode {
 	Forced,
 }
 
-/// The `RootInFlight` struct counts one root bake as in flight for as long as its caller waits on it.
-///
-/// A durable flush waits for the disk, and on some systems for the whole drive cache, so the manager flushes once
-/// when the last root a caller requested finishes, rather than once per root, so concurrent bakes don't stall behind
-/// flushes of payloads other roots are still writing.
+/// RAII guard for an active root bake so the manager flushes disk storage once when the last concurrent root finishes.
 struct RootInFlight<'w, 's> {
 	workers: &'w AssetWorkers<'s>,
 	/// Whether the root left through [`Self::leave`], whose caller waits for the flush.
@@ -165,18 +146,14 @@ impl Drop for RootInFlight<'_, '_> {
 pub(crate) enum BakeOutcome {
 	/// The stored resource was current and reused.
 	Current,
-	/// The stored resource was reused, and is current if the bake waiting on this check finds itself current: the
-	/// resource, or one it is baked from, is stored by that bake, whose own freshness is still being decided.
+	/// Reused as current assuming an ancestor bake currently deciding its own freshness also turns out current.
 	Provisional,
 	/// The resource was baked and stored.
 	Baked,
 }
 
 impl AssetManager {
-	/// Creates an asset manager that bakes the sources in `storage_backend` into `resource_storage_backend`, and owns
-	/// both.
-	///
-	/// Next, register all required formats with [`Self::add_asset_handler`], then bake inside [`Self::with_workers`].
+	/// Creates an asset manager owning `storage_backend` and `resource_storage_backend`; register handlers next with [`Self::add_asset_handler`].
 	pub fn new<AS, RS>(storage_backend: AS, resource_storage_backend: RS) -> AssetManager
 	where
 		AS: StorageBackend + 'static,
@@ -187,8 +164,8 @@ impl AssetManager {
 
 	/// Creates an asset manager over stores another owner handed over, such as the ones [`Self::into_storage`] returns.
 	pub fn from_boxed(
-		storage_backend: Box<dyn DynStorageBackend>,
-		resource_storage_backend: Box<dyn DynResourceStorageBackend>,
+		storage_backend: Box<dyn StorageBackend>,
+		resource_storage_backend: Box<dyn ResourceStorageBackend>,
 	) -> AssetManager {
 		#[cfg(test)]
 		let worker_count = NonZeroUsize::new(2).unwrap();
@@ -235,12 +212,12 @@ impl AssetManager {
 	}
 
 	/// Gives back the source and resource stores, so another manager or reader takes them over.
-	pub fn into_storage(self) -> (Box<dyn DynStorageBackend>, Box<dyn DynResourceStorageBackend>) {
+	pub fn into_storage(self) -> (Box<dyn StorageBackend>, Box<dyn ResourceStorageBackend>) {
 		(self.storage_backend, self.resource_storage_backend)
 	}
 
 	/// Returns the store this manager bakes into, to read back what it baked, such as after a dry run.
-	pub fn resource_storage(&self) -> &dyn DynResourceStorageBackend {
+	pub fn resource_storage(&self) -> &dyn ResourceStorageBackend {
 		self.resource_storage_backend.as_ref()
 	}
 
@@ -260,8 +237,7 @@ impl AssetManager {
 		)
 	}
 
-	/// Bakes `id` in a worker scope of its own; see [`AssetWorkers::bake`]. Tests that bake several IDs at once open one
-	/// scope with [`Self::with_workers`] instead.
+	/// Test helper: bakes `id` in its own worker scope; see [`AssetWorkers::bake`].
 	#[cfg(test)]
 	pub(crate) async fn bake(&self, id: &str) -> Result<(), LoadMessages> {
 		self.with_workers(async |workers| workers.bake(id).await)
@@ -285,8 +261,7 @@ impl AssetManager {
 		self.with_workers(async |workers| workers.bake_if_not_exists(id).await)
 	}
 
-	/// Returns the stored `id` record after baking it when stale, in a worker scope of its own. Only the watcher tests,
-	/// which need development builds, read it.
+	/// Test helper: returns serialized `id` after baking if stale.
 	#[cfg(all(test, debug_assertions))]
 	pub(crate) async fn bake_if_not_exists_serialized(&self, id: &str) -> Result<crate::SerializableResource, LoadMessages> {
 		self.with_workers(async |workers| workers.bake_if_not_exists_serialized(id).await)
@@ -301,65 +276,37 @@ impl AssetManager {
 			.expect("No handler of this type is registered. The most likely cause is a test that names the wrong handler.")
 	}
 
-	/// Sets the soft memory budget shared by concurrent asset bakes.
-	///
-	/// The manager reserves capacity for each independent bake tree and charges retained arena growth
-	/// to this budget. Active work can exceed the budget so it can finish and release memory without deadlocking.
-	/// Configure the budget before calling [`Self::with_workers`].
+	/// Sets the soft memory budget across concurrent bake trees (active work may temporarily exceed it to avoid deadlocks); set before [`Self::with_workers`].
 	pub fn set_bake_memory_budget(&mut self, byte_budget: NonZeroUsize) {
 		self.bake_memory_budget = Some(BakeMemoryBudget::new(byte_budget.get()));
 	}
 
-	/// Reports this manager's bakes to `reporter`: its [`BakeState`](super::bake_state::BakeState) each time a bake starts or ends.
-	///
-	/// Set it before calling [`Self::with_workers`]. The engine sets one in debug builds, which turns
-	/// bakes into the `bakes` [debug data stream](/docs/reference/resource-management#bake-stream).
+	/// Installs a [`BakeReporter`] receiving [`BakeState`](super::bake_state::BakeState) transitions; set before [`Self::with_workers`].
 	pub fn set_bake_reporter(&mut self, reporter: Box<dyn BakeReporter>) {
 		self.bakes = BakeTracker::new(reporter);
 	}
 
-	/// Declares the fingerprint of a setting that shapes bakes and isn't a file or a stored resource, such as the
-	/// identity of a bake service or a store option.
-	///
-	/// A bake that reads the setting through [`BakeContext::setting`] records the fingerprint, so its resources go stale
-	/// when a later manager declares another one. Declare every setting before calling [`Self::with_workers`]. The installers of bake services, such as [`Self::set_program_generator`], declare the service's identity
-	/// themselves.
+	/// Declares a non-file setting fingerprint tracked by [`BakeContext::setting`] for staleness; call before [`Self::with_workers`].
 	pub fn declare_setting(&mut self, name: &str, fingerprint: u64) {
 		self.settings.insert(name.to_owned(), fingerprint);
 	}
 
-	/// Promises that no source file changes while this manager lives, so each resource is checked for freshness once
-	/// however many roots use it.
-	///
-	/// A tool that bakes a project in one run, such as BELD, calls it. A manager that serves requests while sources
-	/// are edited must not.
+	/// Promises sources never change during this manager's lifetime (for one-shot bakers like BELD) so each resource is checked once.
 	pub fn verify_once(&mut self) {
 		self.verify_once = true;
 	}
 
-	/// Sets the patterns of asset IDs that are never baked, usually the project's `assets.exclude`.
-	///
-	/// Every bake request for a matching ID fails with [`LoadMessages::Excluded`], including a dependency of another
-	/// asset. [`Self::discover`] still lists matching assets, so a caller can check them against its own selection
-	/// with [`Self::is_excluded`] before baking. Configure it before calling [`Self::with_workers`].
+	/// Sets glob patterns that fail baking with [`LoadMessages::Excluded`] (still listed by [`Self::discover`]; check with [`Self::is_excluded`]).
 	pub fn set_excluded_assets(&mut self, patterns: Vec<Glob>) {
 		self.excluded = patterns;
 	}
 
-	/// Sets which assets [`Self::discover`] lists: those for which `filter` returns `true`.
-	///
-	/// A renderer installs one when its configuration leaves out a feature, so a full bake skips the engine assets
-	/// only that feature uses. Unlike [`Self::set_excluded_assets`], an asset the filter rejects still bakes when it is
-	/// asked for by ID or another asset needs it. Configure it before calling [`Self::with_workers`].
+	/// Filters which assets [`Self::discover`] includes without blocking explicit or dependency bakes; set before [`Self::with_workers`].
 	pub fn set_discovery_filter(&mut self, filter: impl Fn(&str) -> bool + Send + Sync + 'static) {
 		self.discovery_filter = Some(Box::new(filter));
 	}
 
-	/// Sets the resources assembled from what the store holds, such as shaders gathered from every baked material.
-	///
-	/// A tool that bakes a whole project, such as BELD, bakes them with [`AssetWorkers::bake_if_stale`] after every other bake,
-	/// so what they gather is stored. Each one's handler must record the set it gathers as an input, so a resource whose
-	/// set didn't change stays current. Configure them before calling [`Self::with_workers`].
+	/// Sets store-assembled resource IDs (e.g., uber-shaders) baked last via [`AssetWorkers::bake_if_stale`]; set before [`Self::with_workers`].
 	pub fn set_assembled_resources(&mut self, ids: Vec<String>) {
 		self.assembled_resources = ids;
 	}
@@ -378,10 +325,7 @@ impl AssetManager {
 			.any(|pattern| pattern.matches(id) || pattern.matches(base))
 	}
 
-	/// Registers a handler for one family of source assets.
-	///
-	/// After all handlers are registered, install this manager on a
-	/// [`crate::ResourceManager`] in a debug build or call [`AssetWorkers::bake`].
+	/// Registers a handler for one source-asset family and declares its configuration identity as a setting.
 	pub fn add_asset_handler<T: AssetHandler + Send + Sync + 'static>(&mut self, asset_handler: T) {
 		let asset_handler: Box<dyn DynAssetHandler> = Box::new(asset_handler);
 		// The handler's options are an input of every bake it runs.
@@ -389,45 +333,29 @@ impl AssetManager {
 		self.asset_handlers.push(asset_handler);
 	}
 
-	/// Registers a project rule that every baked resource must pass before it is stored.
-	///
-	/// Validators run in registration order for each resource a bake stores, including generated dependencies. The
-	/// first rejection fails that bake with [`LoadErrors::ValidationFailed`] and nothing is stored for the resource.
-	/// Resources reused as current aren't checked again; force a rebuild to check a store against a new rule.
-	///
-	/// Next, bake inside [`Self::with_workers`].
+	/// Registers a validator run in order before storing any newly baked resource (rejection fails with [`LoadErrors::ValidationFailed`]).
 	pub fn add_resource_validator<T: ResourceValidator + 'static>(&mut self, validator: T) {
 		self.resource_validators.push(Box::new(validator));
 	}
 
-	/// Replaces the image processor every handler that produces images bakes with.
-	///
-	/// A new manager processes images on the CPU. Install a processor with GPU backends here once, instead of on each
-	/// image-producing handler, so every source format bakes images the same way.
+	/// Replaces the shared image processor (default is CPU) so all image-producing handlers use the same pipeline.
 	pub fn set_image_processor(&mut self, image_processor: ImageProcessor) {
 		self.image_processor = image_processor;
 	}
 
-	/// Installs the generator every material handler turns the BEMX graphs of the material domain `domain` into shader
-	/// programs with, replacing the one installed for that domain before.
-	///
-	/// A `.bema` material names its domain, such as `World` for the scene renderer or `UI` for the user interface, and
-	/// glTF and FBX materials are `World` materials. Install each renderer's generator once, so all materials of its
-	/// domain target it with one instance. A material whose domain has no generator fails to bake.
+	/// Installs the BEMX-to-program generator for `domain` (e.g., `World`, `UI`); materials of unconfigured domains fail to bake.
 	pub fn set_program_generator<G: ProgramGenerator + 'static>(&mut self, domain: &str, generator: G) {
 		self.declare_setting(&program_generator_setting(domain), generator.identity());
 		self.program_generators.insert(domain.to_string(), Box::new(generator));
 	}
 
-	/// Installs the transform every standalone BESL program goes through after its modules attach and before it
-	/// links.
+	/// Installs the pre-link transform applied to every standalone BESL program after module attachment.
 	pub fn set_program_transform<T: ProgramTransform + 'static>(&mut self, transform: T) {
 		self.declare_setting(PROGRAM_TRANSFORM_SETTING, transform.identity());
 		self.program_transform = Some(Box::new(transform));
 	}
 
-	/// Installs the baker that draws the [impostor](/docs/reference/rendering/impostors) of every model whose BEAD file asks for
-	/// one. Without one, such a model fails to bake.
+	/// Installs the impostor baker for models requesting one in BEAD; without it, such models fail to bake.
 	pub fn set_impostor_baker<B: crate::asset::impostor::ImpostorBaker + 'static>(&mut self, baker: B) {
 		self.declare_setting(crate::asset::impostor::IMPOSTOR_BAKER_SETTING, baker.identity());
 		self.impostor_baker = Some(Box::new(baker));
@@ -439,11 +367,7 @@ impl AssetManager {
 		self.shader_compiler = Box::new(compiler);
 	}
 
-	/// Installs a post-process that every resource of its model's class goes through after a handler bakes it and
-	/// before it is stored, after the post-processes of the class installed before it.
-	///
-	/// Install it in the application's baking configuration, before calling [`Self::with_workers`]. Its identity is
-	/// an input of every resource of the class, so installing or reconfiguring it makes them stale.
+	/// Appends a class post-process (run before validation) and folds its identity into the class setting for staleness; call before [`Self::with_workers`].
 	pub fn add_post_process<P: PostProcess>(&mut self, post_process: P) {
 		let post_process: Box<dyn DynPostProcess> = Box::new(post_process);
 		let setting = post_process_setting(post_process.class());
@@ -456,11 +380,7 @@ impl AssetManager {
 		self.post_processes.push(post_process);
 	}
 
-	/// Installs the interceptor that receives the intermediate products bakes emit, such as the BESL source of every
-	/// shader.
-	///
-	/// See [`BakeInterceptor`] for how products are named. A bake without an interceptor emits nothing and pays only a
-	/// branch per product.
+	/// Installs a [`BakeInterceptor`] for intermediate bake products (near-zero cost when unset).
 	pub fn set_interceptor(&mut self, interceptor: Box<dyn BakeInterceptor>) {
 		self.interceptor = Some(interceptor);
 	}
@@ -471,9 +391,7 @@ impl AssetManager {
 		self.storage_backend.directory_accessible(path)
 	}
 
-	/// Returns the development trace populated by this manager's latest resource bakes.
-	///
-	/// Next, call [`ResourceTrace::items`] with a requested resource ID.
+	/// Returns the development trace populated by recent bakes; query via [`ResourceTrace::items`].
 	#[cfg(debug_assertions)]
 	pub fn resource_trace(&self) -> &ResourceTrace {
 		&self.resource_trace
@@ -502,9 +420,7 @@ impl AssetManager {
 			.any(|handler| handler.can_handle(asset_type) && handler.should_discover(id, has_sidecar))
 	}
 
-	/// Returns the discoverable source IDs supported by the registered asset handlers.
-	///
-	/// Next, pass each ID to [`AssetWorkers::bake`] to produce its resource output.
+	/// Returns sorted discoverable source IDs supported by registered handlers.
 	pub async fn discover(&self) -> Result<Vec<String>, String> {
 		let mut ids = self
 			.storage_backend
@@ -520,10 +436,7 @@ impl AssetManager {
 		Ok(ids)
 	}
 
-	/// Lists the ID of every source asset the storage backend holds, whether or not a handler bakes it, in ID order.
-	///
-	/// Development tools that open sources, such as an editor's material graphs, list them with it. Next, read one with
-	/// [`Self::read_source`].
+	/// Lists every source asset ID in storage (sorted), including unhandled sources, for editor tools.
 	pub async fn sources(&self) -> Result<Vec<String>, String> {
 		let mut ids = self
 			.storage_backend
@@ -536,8 +449,7 @@ impl AssetManager {
 		Ok(ids)
 	}
 
-	/// Reads the source asset `id` as the storage backend holds it. Next, write a changed version back with
-	/// [`Self::write_source`].
+	/// Reads raw source bytes for `id` (pair with [`Self::write_source`]).
 	pub async fn read_source(&self, id: &str) -> Result<Vec<u8>, String> {
 		let bytes = self.storage_backend.resolve(ResourceId::new(id), &std::alloc::Global).await.map_err(|error| {
 			error.describe(id, || {
@@ -549,17 +461,12 @@ impl AssetManager {
 		Ok(bytes.to_vec())
 	}
 
-	/// Replaces the source asset `id` with `contents`, creating it when missing.
-	///
-	/// In a development build, the watcher then bakes again what read the file, as after any source change.
+	/// Writes or creates source `id` (triggers watcher rebakes in debug builds).
 	pub async fn write_source(&self, id: &str, contents: &[u8]) -> Result<(), String> {
 		self.storage_backend.write(id, contents).await
 	}
 
-	/// Returns what the standalone image source `id`, such as `textures/rock_albedo.png`, bakes with: its semantic, its
-	/// settings from its sidecar and directory defaults over its semantic's defaults, and whether it has a sidecar.
-	///
-	/// Tools show these before changing one with [`Self::set_image_setting`].
+	/// Resolves effective image settings (semantic defaults + directory/sidecar BEAD) for standalone image `id`.
 	pub async fn image_settings(&self, id: &str) -> Result<asset::ResolvedImageSettings, String> {
 		let unreadable = || {
 			format!(
@@ -588,10 +495,7 @@ impl AssetManager {
 		})
 	}
 
-	/// Sets `setting` in the sidecar of the standalone image source `id`, creating the sidecar when it's missing and
-	/// keeping its other keys, so the next bake of the image uses it.
-	///
-	/// The sidecar is written as JSON, so comments it held are lost.
+	/// Updates `setting` in `id`'s `.bead` sidecar (creating if absent, reformatting as JSON so comments are lost).
 	pub async fn set_image_setting(&self, id: &str, setting: asset::ImageSetting) -> Result<(), String> {
 		let sidecar_id = format!("{id}.bead");
 		let backend = &self.storage_backend;
@@ -609,10 +513,7 @@ impl AssetManager {
 		backend.write(&sidecar_id, text.as_bytes()).await
 	}
 
-	/// Adds a requested root resource to the ones checked again when source files change.
-	///
-	/// `baked_at` is when the record the requester read was stored. A later check publishes the root once its stored
-	/// record is newer, so a root that is already tracked keeps the time it was last published at.
+	/// Registers root `id` for hot-reload tracking, keeping its initial `baked_at` so newer bakes trigger updates.
 	#[cfg(debug_assertions)]
 	pub(crate) fn track_resource(&self, id: &str, baked_at: u64) {
 		let mut hot_reload = self.hot_reload.lock();
@@ -622,12 +523,7 @@ impl AssetManager {
 		}
 	}
 
-	/// Starts debounced watching of the directories the source store names, and calls `changed` from the watcher's thread
-	/// each time a batch of files changed.
-	///
-	/// The owner of this manager keeps the returned watcher for as long as it serves requests, and answers each call of
-	/// `changed` with [`AssetWorkers::reload_changed`]. Returns `None` when the source store exposes no local directory
-	/// or the platform watcher is unavailable.
+	/// Starts debounced source watching, invoking `changed` (call [`AssetWorkers::reload_changed`] in response); returns `None` if unsupported.
 	#[cfg(debug_assertions)]
 	pub fn watch(&self, changed: impl Fn() + Send + 'static) -> Option<SourceWatcher> {
 		let roots = self.storage_backend.watch_paths(true);
@@ -682,8 +578,7 @@ impl AssetManager {
 	}
 }
 
-/// The `SourceWatcher` struct keeps the watch [`AssetManager::watch`] started on the source directories; dropping it
-/// stops the watch.
+/// Keeps the [`AssetManager::watch`] debouncer alive; dropping it stops watching.
 #[cfg(debug_assertions)]
 pub struct SourceWatcher {
 	/// Held only so that dropping the watcher stops the watch.
@@ -717,8 +612,7 @@ impl Drop for InFlightBakeCleanup<'_> {
 #[cfg(debug_assertions)]
 #[derive(Default)]
 struct HotReloadState {
-	/// The roots requested so far, each checked again when source files change, with when the record last published
-	/// for each was stored.
+	/// Tracked hot-reload roots mapped to their last published `baked_at` timestamp.
 	tracked: HashMap<String, u64>,
 	/// Each root being checked; a root missing from the map is idle.
 	reloads: HashMap<String, RootReload>,
@@ -726,8 +620,7 @@ struct HotReloadState {
 	listeners: Vec<flume::Sender<crate::resource::ResourceUpdate>>,
 }
 
-/// Marks `root` as checked and returns whether a check has to start, or, when one already runs, marks it to run again
-/// once it finishes instead of running two at once.
+/// Transitions `root` to `Running` (returning `true`) or marks an active reload `Rerun` (returning `false`) to avoid overlapping checks.
 #[cfg(debug_assertions)]
 fn begin_reload(reloads: &mut HashMap<String, RootReload>, root: &str) -> bool {
 	if let Some(reload) = reloads.get_mut(root) {
@@ -769,36 +662,21 @@ pub enum LoadMessages {
 }
 
 impl<'s> AssetWorkers<'s> {
-	/// Bakes the asset at `id` without checking for an existing stored resource.
-	///
-	/// Its dependencies are still reused when current. To rebuild them too, call [`Self::rebuild`].
-	///
-	/// Next, read the stored output through [`AssetManager::resource_storage`] or a [`crate::ResourceManager`].
+	/// Bakes `id` unconditionally (reusing current dependencies; use [`Self::rebuild`] to rebuild dependencies too).
 	pub async fn bake(&self, id: &str) -> Result<(), LoadMessages> {
 		self.dispatch_bake_in_scope(id, BakeMode::Always, BakeOrigin::Root)
 			.await
 			.map(|_| ())
 	}
 
-	/// Bakes the asset at `id` only when its resource is missing or an input of its latest bake changed.
-	///
-	/// The inputs are everything the bake observed: source files, the resources it was baked from, queries, source
-	/// listings, and declared settings. The [freshness reference](/docs/reference/resource-management#freshness) lists
-	/// them.
-	///
-	/// Next, read the stored output through [`AssetManager::resource_storage`] or a [`crate::ResourceManager`].
+	/// Bakes `id` only if missing or any recorded input (sources, deps, queries, listings, settings) changed.
 	pub async fn bake_if_stale(&self, id: &str) -> Result<(), LoadMessages> {
 		self.dispatch_bake_in_scope(id, BakeMode::IfStale, BakeOrigin::Root)
 			.await
 			.map(|_| ())
 	}
 
-	/// Bakes the asset at `id` and every resource it is baked from, whatever the store holds.
-	///
-	/// Each resource is rebuilt once per manager, so roots that share dependencies don't rebuild them twice. Nothing
-	/// outside the root's dependencies is rebuilt.
-	///
-	/// Next, read the stored output through [`AssetManager::resource_storage`] or a [`crate::ResourceManager`].
+	/// Rebuilds `id` and all its dependencies once per manager regardless of stored freshness.
 	pub async fn rebuild(&self, id: &str) -> Result<(), LoadMessages> {
 		self.dispatch_bake_in_scope(id, BakeMode::Forced, BakeOrigin::Root)
 			.await
@@ -822,12 +700,7 @@ impl<'s> AssetWorkers<'s> {
 			.ok_or(LoadMessages::NoAsset)
 	}
 
-	/// Marks every tracked root for one freshness check after source files changed.
-	///
-	/// A watcher batch only says that something changed. Which resources that makes stale is decided by the same
-	/// check every request runs, so no path has to be matched to an asset.
-	///
-	/// Call it each time the callback given to [`AssetManager::watch`] runs. The checks run on the workers.
+	/// Invalidates freshness caches and schedules checks for all tracked roots on [`AssetManager::watch`] notifications.
 	#[cfg(debug_assertions)]
 	pub fn reload_changed(&self) {
 		// The checks made before the change no longer hold.
@@ -850,15 +723,10 @@ impl<'s> AssetWorkers<'s> {
 		}
 	}
 
-	/// Makes the tracked root `id` current in the background, and publishes it once its stored record is newer than the
-	/// one last published.
-	///
-	/// A request that answered with the stored record calls it, so the requester learns of the fresh bake through its
-	/// [`crate::resource::ResourceUpdateListener`].
+	/// Refreshes tracked root `id` in the background and publishes updates via [`crate::resource::ResourceUpdateListener`] when newer.
 	#[cfg(debug_assertions)]
 	pub(crate) fn refresh(&self, id: &str) {
-		// The check stands in for the root request that would have waited for it, so it starts from fresh checks as that
-		// request would.
+		// Stand in for a root request by advancing epoch so cached checks don't mask source edits.
 		if !self.manager.verify_once {
 			self.manager.epoch.fetch_add(1, Ordering::AcqRel);
 		}
@@ -875,11 +743,7 @@ impl<'s> AssetWorkers<'s> {
 		drop(self.spawn(move |workers| workers.reload_resource(root)));
 	}
 
-	/// Makes one tracked root current and publishes it when its stored record is newer than the one last published.
-	///
-	/// The record decides, not whether this check ran the bake: roots that share a resource, such as a material
-	/// variant and the material's shader, rebuild it once in whichever check reaches it first, and every one of them
-	/// still has to be published.
+	/// Re-checks `id` and publishes an update whenever `baked_at` advanced (even if another root's check triggered the rebuild).
 	#[cfg(debug_assertions)]
 	async fn reload_resource(self, id: String) {
 		// Enter the shared bake registry so a resource several changed roots use is rebuilt once.
@@ -902,8 +766,7 @@ impl<'s> AssetWorkers<'s> {
 			}
 		}
 
-		// The root stays running across the rerun's dispatch, so a change in between marks it again instead of starting a
-		// second check.
+		// Keep `id` marked `Running` across rerun dispatch so intervening edits queue another rerun instead of racing.
 		let rerun = {
 			let mut hot_reload = self.manager.hot_reload.lock();
 
@@ -987,8 +850,7 @@ impl<'s> AssetWorkers<'s> {
 
 		let is_root = matches!(origin, BakeOrigin::Root | BakeOrigin::Background);
 
-		// Without a caller's promise that sources hold still, each root request starts from fresh checks. A running
-		// watcher is no such promise: it only brings a check forward, so the next request finds a change it missed.
+		// Without `verify_once`, advance epoch per root request so edits missed by the watcher are still caught.
 		if matches!(origin, BakeOrigin::Root) && !self.manager.verify_once {
 			self.manager.epoch.fetch_add(1, Ordering::AcqRel);
 		}
@@ -1061,8 +923,7 @@ impl<'s> AssetWorkers<'s> {
 		task.await.map_err(|_| LoadMessages::ExecutionUnavailable)?
 	}
 
-	/// Waits for the leader of `id`'s bake and returns its result, or `None` when the leader checked against the store
-	/// from before `requested_at`, so the caller must wait again or lead.
+	/// Awaits the leader's result, or returns `None` if the leader checked against a store older than `requested_at`.
 	async fn follow(
 		&self,
 		id: &str,
@@ -1076,9 +937,7 @@ impl<'s> AssetWorkers<'s> {
 		(!self.checked_before(id, requested_at)).then_some(result)
 	}
 
-	/// Returns whether the last check of `id` ran a query against the store from before `generation`, so it may miss
-	/// resources a request made at `generation` relies on, such as a variant stored just before its shader was asked
-	/// for.
+	/// True if `id`'s cached check queried a store older than `generation` and may have missed newer resources.
 	fn checked_before(&self, id: &str, generation: u64) -> bool {
 		self.manager
 			.checked
@@ -1087,12 +946,7 @@ impl<'s> AssetWorkers<'s> {
 			.is_some_and(|(_, checked_at, _)| checked_at.is_some_and(|checked_at| checked_at < generation))
 	}
 
-	/// Makes every resource stored so far durable with one flush, instead of one flush per stored resource.
-	///
-	/// The flush runs on an asset worker, so a root whose caller stopped waiting still flushes before the workers stop.
-	/// Await the returned receiver to wait for it. A failure leaves this bake's resources usable in this process; they may only be lost if the process then crashes.
-	/// A crash before the flush loses only resources that the next bake rebuilds, because storage rolls back to its
-	/// last durable state.
+	/// Persists stored resources on a worker so abandoned callers still flush before workers stop (crash before flush rolls back cleanly).
 	fn flush(&self) -> utils::r#async::oneshot::Receiver<()> {
 		self.spawn(|workers| async move {
 			if let Err(error) = workers.manager.resource_storage_backend.persist().await {
@@ -1101,11 +955,7 @@ impl<'s> AssetWorkers<'s> {
 		})
 	}
 
-	/// Returns the IDs of the stored resources `query` matches, sorted, and the fingerprint of the match set, after
-	/// making each match current.
-	///
-	/// A match that fails to bake stays in the list with the fingerprint of a missing resource. A match its bake no
-	/// longer stores, and a resource of an excluded asset, are left out.
+	/// Returns sorted non-excluded resource IDs matching `query` plus their set fingerprint after freshening each match.
 	pub(in crate::asset) async fn query_matches(
 		&self,
 		query: &crate::resource::storage_backend::Query,
@@ -1155,9 +1005,7 @@ impl<'s> AssetWorkers<'s> {
 		Ok((matches.into_iter().map(|(id, _)| id).collect(), fingerprint))
 	}
 
-	/// Runs one asset handler invocation without consulting the in-flight registry.
-	///
-	/// Call this method directly when no coalescing is desired.
+	/// Runs one asset handler invocation directly without in-flight coalescing.
 	async fn bake_uncoalesced(
 		&self,
 		id: &str,
@@ -1232,8 +1080,7 @@ impl<'s> AssetWorkers<'s> {
 
 		context.setting(&asset_handler.setting_name());
 
-		// The handler stores every resource it produces alike, so the request is answered only when one of them has the
-		// requested ID. That ID leaves the outputs, which list only the other resources the request's record owns.
+		// Verify the handler stored `id` itself and strip it from `outputs` (which lists only secondary outputs).
 		let result = asset_handler.bake(context, id).await.and_then(|()| {
 			let mut outputs = outputs.lock();
 			let index = outputs
@@ -1303,8 +1150,7 @@ impl<'s> AssetWorkers<'s> {
 			self.manager.release_output(id.as_ref(), output).await;
 		}
 
-		// The record is written last, so only a bake that stored everything counts as current. The store already tied
-		// each output to `id` when it stored it.
+		// Write provenance last so only fully completed bakes count as current.
 		self.manager.update_provenance(id.as_ref(), &mut |record| {
 			record.inputs = Some(std::mem::take(&mut inputs));
 			record.outputs = std::mem::take(&mut outputs);
@@ -1317,10 +1163,7 @@ impl<'s> AssetWorkers<'s> {
 		Ok(())
 	}
 
-	/// Makes `id` current, baking what the mode and the freshness check call for, without consulting the in-flight
-	/// registry.
-	///
-	/// `ancestors` are the IDs waiting on this one, outermost first and ending with `id`.
+	/// Ensures `id` is current according to `mode` without consulting the in-flight registry.
 	async fn ensure_baked_uncoalesced(
 		&self,
 		id: &str,
@@ -1352,8 +1195,7 @@ impl<'s> AssetWorkers<'s> {
 			return result;
 		}
 
-		// A bake that ran a query observed the store, so its check only holds while the store holds the same resources.
-		// The generation is read after the bake, which counts what the bake itself stored.
+		// Query-dependent bakes stay cached only while `store_generation` is unchanged.
 		let observes_store = self
 			.manager
 			.read_provenance(id)
@@ -1386,8 +1228,7 @@ impl<'s> AssetWorkers<'s> {
 			ancestors: ancestors.to_vec(),
 		};
 
-		// A resource that only another ID's bake stores is made current by that bake: its own ID may not be enough to
-		// rebuild it, such as a material a model takes from one of its detail-level files.
+		// Secondary outputs without own inputs delegate freshness to their producer bake.
 		if let Some(provenance) = &provenance
 			&& provenance.inputs.is_none()
 			&& !provenance.producers.is_empty()
@@ -1409,8 +1250,7 @@ impl<'s> AssetWorkers<'s> {
 						return Ok(outcome);
 					}
 				}
-				// Every producer waits on this check, so what it stored stands until its own freshness is decided. If it
-				// then bakes, it stores the resource again and asks for whatever is baked from it again.
+				// All producers are ancestors deciding freshness; reuse provisionally until they resolve.
 				None if stored().await => return Ok(BakeOutcome::Provisional),
 				None => {}
 			}
@@ -1439,8 +1279,7 @@ impl<'s> AssetWorkers<'s> {
 			.map(|()| BakeOutcome::Baked)
 	}
 
-	/// Returns how the inputs of a bake stand: current, provisionally current, or the key of the first input found to
-	/// have changed. `origin` builds the origin of the checks that make the resources an input names current.
+	/// Checks all `inputs` concurrently, returning current/provisional status or the first changed input key.
 	async fn first_changed_input(
 		&self,
 		inputs: &[BakeInput],
@@ -1469,9 +1308,7 @@ impl<'s> AssetWorkers<'s> {
 		Ok(outcome)
 	}
 
-	/// Returns whether one recorded input still has the fingerprint the bake recorded.
-	///
-	/// Checking an input that names stored resources first makes those resources current, which may bake them.
+	/// Checks if one recorded input still matches, freshening referenced resources first.
 	async fn input_changed(&self, input: &BakeInput, origin: BakeOrigin<'s>) -> InputCheck {
 		let changed = match input {
 			BakeInput::Source { id, version } => source_changed(id, version, self.manager.storage_backend.as_ref()).await,
@@ -1517,8 +1354,7 @@ impl<'s> AssetWorkers<'s> {
 }
 
 impl AssetManager {
-	/// Returns the fingerprint of the setting `name`: the store's own for [`STORE_SETTING`], else the declared one, or
-	/// `0` when nobody declared it.
+	/// Returns the fingerprint for `name` (store-computed for [`STORE_SETTING`], declared value, or `0`).
 	pub(in crate::asset) fn setting(&self, name: &str) -> u64 {
 		if name == STORE_SETTING {
 			return self.resource_storage_backend.settings_fingerprint();
@@ -1527,15 +1363,7 @@ impl AssetManager {
 		self.settings.get(name).copied().unwrap_or(0)
 	}
 
-	/// Returns whether the stored `id` was baked under the settings this manager runs with, so a request that doesn't
-	/// wait for bakes may answer with it.
-	///
-	/// A refreshing request calls it before it answers with a stored record. Settings describe how the running
-	/// application is configured, such as the render features a shader is adapted to, so a record baked under other
-	/// values may not work with the code that requests it, even for the moment its fresh bake takes. The walk follows
-	/// the resources the record was baked from and the producers that store it, because a pipeline doesn't read the
-	/// transform its shaders went through. It reads records only and never bakes. The shader toolchain is left out:
-	/// what an older toolchain compiled still fits the application.
+	/// Walks provenance records (without baking) to check if `id` and its dependencies match current app settings (excluding shader toolchain) so stale-while-revalidate can safely serve it.
 	#[cfg(debug_assertions)]
 	pub(crate) fn baked_under_current_settings(&self, id: &str) -> bool {
 		let mut pending = vec![id.to_owned()];
@@ -1575,10 +1403,7 @@ impl AssetManager {
 		true
 	}
 
-	/// Returns the fingerprint of the toolchain shaders compile with, or `0` when it can't be identified.
-	///
-	/// It isn't declared like other settings because identifying the toolchain may run it, which a bake that compiles
-	/// no shader shouldn't wait for.
+	/// Lazily hashes the shader compiler identity (`0` if unidentified) so non-shader bakes don't invoke the toolchain.
 	pub(in crate::asset) async fn shader_compiler_fingerprint(&self) -> u64 {
 		use std::hash::Hasher as _;
 
@@ -1615,8 +1440,7 @@ impl AssetManager {
 				.collect::<Vec<_>>()
 		};
 
-		// Walking the asset directory is costly, so every listing between two source changes shares one walk. The
-		// matches are taken under the lock, so the cached walk is never copied.
+		// Share one directory walk per epoch and filter under the lock to avoid cloning the full list.
 		let cached = match &*self.sources.lock() {
 			Some((listed_at, sources)) if *listed_at == epoch => Some(matching(sources)),
 			_ => None,
@@ -1683,8 +1507,7 @@ impl AssetManager {
 		}
 	}
 
-	/// Reads what the store remembers about how `id` came to be stored. A record that can't be read counts as none,
-	/// so the resource bakes again.
+	/// Reads stored provenance for `id`, treating unreadable records as missing so `id` rebakes.
 	fn read_provenance(&self, id: &str) -> Option<Provenance> {
 		match self.resource_storage_backend.read_provenance(ResourceId::new(id)) {
 			Ok(provenance) => provenance,
@@ -1696,16 +1519,14 @@ impl AssetManager {
 		}
 	}
 
-	/// Changes what the store remembers about how `id` came to be stored, in one step no other change interleaves with.
-	/// `update` returns whether it changed the record.
+	/// Atomically updates `id`'s provenance; `update` returns whether it mutated the record.
 	fn update_provenance(&self, id: &str, update: &mut dyn FnMut(&mut Provenance) -> bool) {
 		if let Err(error) = self.resource_storage_backend.update_provenance(ResourceId::new(id), update) {
 			log::warn!("{error}");
 		}
 	}
 
-	/// Ties `output`, which the bake of `producer` reuses instead of storing, to that bake: the producer among the
-	/// output's producers and the output among the producer's outputs, as the store does for a resource it stores.
+	/// Links a reused content-addressed `output` to `producer` in provenance without re-storing it.
 	pub(in crate::asset) fn add_reused_output(&self, producer: &str, output: &str) {
 		// A rebake reuses what its previous bake already tied, so it reads first and writes nothing.
 		if self
@@ -1718,16 +1539,14 @@ impl AssetManager {
 		self.update_provenance(output, &mut |record| record.add_producer(producer));
 	}
 
-	/// Marks the bake of `id` as unfinished before its handler runs, so a bake that fails or is interrupted after
-	/// storing some of its resources leaves `id` stale instead of a mix that counts as current.
+	/// Clears `id`'s recorded inputs before baking so an interrupted bake stays stale instead of looking current.
 	fn begin_provenance(&self, id: &str) {
 		if self.read_provenance(id).is_some_and(|provenance| provenance.inputs.is_some()) {
 			self.update_provenance(id, &mut |record| record.inputs.take().is_some());
 		}
 	}
 
-	/// Drops the finished bake of `producer` from the producers of `output`, which that bake no longer stores, and
-	/// deletes `output` in the same write when nothing else keeps it, so a bake that stores it meanwhile keeps it.
+	/// Detaches `producer` from an unreferenced `output` and atomically deletes it if no other producer or direct bake owns it.
 	async fn release_output(&self, producer: &str, output: &str) {
 		let deleted = self
 			.resource_storage_backend
@@ -1748,10 +1567,7 @@ impl AssetManager {
 	}
 }
 
-/// The `BakeDispatch` trait lets a [`BakeContext`] queue the bakes its handler asks for on the workers it runs on.
-///
-/// The workers outlive every context they lend themselves to, and the trait keeps that longer lifetime out of
-/// [`BakeContext`]'s type, so handlers name one lifetime.
+/// Erases the worker-scope lifetime from [`BakeContext`] so handlers only carry one lifetime.
 pub(crate) trait BakeDispatch {
 	/// Makes `id` current on the workers, as a dependency of the bake `origin` names.
 	fn bake<'b>(
@@ -1816,14 +1632,8 @@ enum InputCheck {
 	Changed,
 }
 
-/// Returns the IDs of the source files a bake recorded that changed or no longer exist.
-///
-/// A resource is stale when any input of its bake changed; this checks the source files among them, which a tool can
-/// do without the bake's settings. Pass the provenance of the resource, from
-/// [`ReadStorageBackend::read_provenance`](crate::resource::ReadStorageBackend::read_provenance), and the asset storage
-/// backend of the source directory it was baked from, such as a
-/// [`FileStorageBackend`](crate::asset::FileStorageBackend). The IDs keep the order of [`Provenance::inputs`].
-pub async fn stale_sources<'a>(provenance: &'a Provenance, storage_backend: &dyn DynStorageBackend) -> Vec<&'a str> {
+/// Returns source IDs from `provenance` (in [`Provenance::inputs`] order) that changed or disappeared, without needing bake settings.
+pub async fn stale_sources<'a>(provenance: &'a Provenance, storage_backend: &dyn StorageBackend) -> Vec<&'a str> {
 	use utils::r#async::StreamExt as _;
 
 	let checks = provenance
@@ -1840,10 +1650,8 @@ pub async fn stale_sources<'a>(provenance: &'a Provenance, storage_backend: &dyn
 		.await
 }
 
-/// Returns whether the source file `id` differs from the `recorded` version of it.
-///
-/// The file's content is only read when its metadata changed and its size didn't.
-async fn source_changed(id: &str, recorded: &AssetVersion, storage_backend: &dyn DynStorageBackend) -> bool {
+/// True if `id` differs from `recorded` (reads content only when metadata changed with same size).
+async fn source_changed(id: &str, recorded: &AssetVersion, storage_backend: &dyn StorageBackend) -> bool {
 	let id = ResourceId::new(id);
 
 	let Ok(current) = storage_backend.version(id).await else {
@@ -1898,7 +1706,7 @@ use super::{
 use crate::{
 	Model, PostProcess, ProcessedAsset, ReferenceModel,
 	asset::{
-		self, DynStorageBackend, ResourceId,
+		self, ResourceId,
 		handler::{
 			DynAssetHandler, LoadErrors, PROGRAM_TRANSFORM_SETTING, SHADER_CODE_SETTING, SHADER_COMPILER_SETTING,
 			STORE_SETTING, program_generator_setting,
@@ -1911,6 +1719,6 @@ use crate::{
 	r#async::BoxedFuture,
 	online_docs_url,
 	processing::processors::image::ImageProcessor,
-	resource::{self, DynStorageBackend as DynResourceStorageBackend, StorageBackend as ResourceStorageBackend},
+	resource::{self, StorageBackend as ResourceStorageBackend},
 	shader::program::{PlatformShaderCompilerAdapter, ProgramGenerator, ProgramTransform, ShaderCompiler},
 };

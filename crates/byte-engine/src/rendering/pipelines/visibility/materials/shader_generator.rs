@@ -1,10 +1,5 @@
-//! Turns BEMX material graphs into visibility material-evaluation compute shaders, and into the closest-hit shaders
-//! that report a material's surface to surfel GI's rays.
-//!
-//! [`visibility_shader_module`] declares the buffers, images, structs, and BESL helper functions every visibility
-//! shader can reference. [`VisibilityShaderGenerator`] writes the statements that compute a graph's surface, see
-//! [`material`], and wraps them with the pixel reconstruction prefix and the lighting suffix from [`sources`], or with
-//! the hit reconstruction prefix and the payload suffix.
+//! Compiles BEMX material graphs into visibility evaluation and ray-tracing closest-hit shaders.
+//! [`visibility_shader_module`] provides shared BESL helpers; [`VisibilityShaderGenerator`] wraps [`material`] bodies with [`sources`] prefixes/suffixes.
 
 mod ast;
 mod material;
@@ -57,8 +52,7 @@ const _: () = assert!(
 		&& MAX_PIXEL_MAPPING_ENTRIES == 8294400,
 	"Update the array sizes in `scene.besl`, `visibility-buffer.besl`, `material-dispatch.besl`, and `material-evaluation.besl` when visibility limits change."
 );
-// `material-evaluation.besl` spells out the size-class count and the material evaluation suffix in `sources` the
-// smallest class's resolution.
+// Keep `material-evaluation.besl` size-class count and `sources` min resolution in sync.
 const _: () = assert!(
 	LOCAL_SHADOW_SIZE_CLASS_COUNT == 5 && MIN_LOCAL_SHADOW_MAP_RESOLUTION == 128,
 	"Update the `cone_shadow_maps` and `point_shadow_maps` counts in `material-evaluation.besl` and the point shadow resolution in the material evaluation suffix when local shadow size classes change."
@@ -69,11 +63,7 @@ const _: () = assert!(
 	"Update the light cluster grid in the material evaluation suffix and light-clusters.besl when it changes."
 );
 
-/// The layers every material-evaluation shader's `main` takes, in set order, as parameter name and layer type: the
-/// scene, visibility buffer, and material evaluation sets, and the sun's cascades, which blended surfaces filter.
-///
-/// The render pass creates those sets from the same layers, see [`super::super::layout::set_layouts`], so a generated shader and the
-/// sets it is bound with cannot disagree.
+/// Descriptor-set layers for material evaluation, matching [`super::super::layout::set_layouts`].
 const MATERIAL_EVALUATION_LAYERS: [(&str, &str); 4] = [
 	("scene", "Scene"),
 	("visibility_buffer", "VisibilityBuffer"),
@@ -81,9 +71,7 @@ const MATERIAL_EVALUATION_LAYERS: [(&str, &str); 4] = [
 	("directional_shadows", "DirectionalShadows"),
 ];
 
-/// The modules a material-evaluation shader brings in: the scene records, the decal records the deferred surface
-/// shaders read, the motion functions every writer of `Velocity` shares, the anchor rule of variable rate shading,
-/// and the modules that declare [`MATERIAL_EVALUATION_LAYERS`].
+/// BESL modules imported by material-evaluation shaders (records, decals, velocity, VRS, and [`MATERIAL_EVALUATION_LAYERS`]).
 const MATERIAL_EVALUATION_MODULES: [&str; 8] = [
 	"::byte_engine::rendering::visibility::layouts::scene_records",
 	"::byte_engine::rendering::visibility::layouts::scene",
@@ -95,17 +83,14 @@ const MATERIAL_EVALUATION_MODULES: [&str; 8] = [
 	"::byte_engine::rendering::visibility::layouts::shading_rate",
 ];
 
-/// The layers the impostor bake shader's `main` takes: the scene and the visibility buffer it reads its surfaces from.
-/// It lights nothing, so it takes none of material evaluation's other sets.
+/// Impostor bake layers (scene + visibility buffer only; unlit).
 const IMPOSTOR_BAKE_LAYERS: [(&str, &str); 2] = [MATERIAL_EVALUATION_LAYERS[0], MATERIAL_EVALUATION_LAYERS[1]];
 
-/// The layers every material closest-hit shader's `main` takes: the scene and ray-traced scene sets, which the surfel
-/// shade pass takes first so its hit shaders' sets are a prefix of its own.
+/// Closest-hit shader layers, kept as a prefix of the surfel/probe shade pass sets.
 pub(in super::super) const MATERIAL_HIT_LAYERS: [(&str, &str); 2] =
 	[("scene", "Scene"), ("ray_traced_scene", "RayTracedScene")];
 
-/// The modules a material closest-hit shader brings in: the scene records, and the modules that declare
-/// [`MATERIAL_HIT_LAYERS`].
+/// BESL modules imported by closest-hit shaders ([`MATERIAL_HIT_LAYERS`] + scene records).
 pub(in super::super) const MATERIAL_HIT_MODULES: [&str; 3] = [
 	"::byte_engine::rendering::visibility::layouts::scene_records",
 	"::byte_engine::rendering::visibility::layouts::scene",
@@ -121,26 +106,20 @@ const COVERAGE_MODULES: [&str; 2] = [
 	"::byte_engine::rendering::visibility::layouts::scene",
 ];
 
-/// The layers the displacement shader's `main` takes: the scene set, which holds the instance, its material, and its
-/// textures, then the vertex streams it writes.
+/// Displacement shader layers: scene set + output vertex streams.
 const DISPLACEMENT_LAYERS: [(&str, &str); 2] = [("scene", "Scene"), ("vertices", "DisplacementVertices")];
 
-/// The modules the displacement shader brings in: the scene records, and the modules that declare
-/// [`DISPLACEMENT_LAYERS`].
+/// BESL modules imported by the displacement shader ([`DISPLACEMENT_LAYERS`] + scene records).
 const DISPLACEMENT_MODULES: [&str; 3] = [
 	"::byte_engine::rendering::visibility::layouts::scene_records",
 	"::byte_engine::rendering::visibility::layouts::scene",
 	"::byte_engine::rendering::visibility::layouts::displacement",
 ];
 
-/// The threads of a displacement shader workgroup, one vertex each. Matches `DISPLACEMENT_CHUNK_VERTICES` in
-/// `layouts/displacement.besl`.
+/// Threads per displacement workgroup; matches `DISPLACEMENT_CHUNK_VERTICES` in `layouts/displacement.besl`.
 pub(crate) const DISPLACEMENT_WORKGROUP: u32 = 64;
 
-/// The module sets the generator's programs bring in, which a bake reads from the project's assets; see
-/// [`ProgramGenerator::module_sets`].
-/// The layers the deferred lighting shader's `main` takes: material evaluation's, then the G-buffer it reads, so its
-/// first sets are those the surface shaders take and the pass binds them once.
+/// Deferred lighting layers: material evaluation sets followed by `GBuffer` so surface/lighting share bindings.
 const LIGHTING_LAYERS: [(&str, &str); 5] = [
 	MATERIAL_EVALUATION_LAYERS[0],
 	MATERIAL_EVALUATION_LAYERS[1],
@@ -149,8 +128,7 @@ const LIGHTING_LAYERS: [(&str, &str); 5] = [
 	("gbuffer", "GBuffer"),
 ];
 
-/// The modules the deferred lighting shader brings in: material evaluation's, and the module that declares the
-/// G-buffer layer.
+/// BESL modules for deferred lighting (material evaluation + G-buffer).
 const LIGHTING_MODULES: [&str; 8] = [
 	MATERIAL_EVALUATION_MODULES[0],
 	MATERIAL_EVALUATION_MODULES[1],
@@ -162,10 +140,7 @@ const LIGHTING_MODULES: [&str; 8] = [
 	"::byte_engine::rendering::visibility::layouts::gbuffer",
 ];
 
-/// The layers a transparent shader takes, which the transparent phase draws forward after `meshlet-task.besl` and
-/// `forward-mesh.besl`: the scene and occlusion sets the task stage binds first, material evaluation's sets, and the
-/// half-resolution transparent reflection images the shader exports each block's reflection ray to. It reads no
-/// visibility buffer: the rasterizer gives it its surface.
+/// Forward transparent shader layers: task/mesh scene + occlusion, evaluation/shadow sets, and transparent reflections.
 const FORWARD_LAYERS: [(&str, &str); 5] = [
 	MATERIAL_EVALUATION_LAYERS[0],
 	("occlusion", "Occlusion"),
@@ -186,9 +161,7 @@ const FORWARD_MODULES: [&str; 8] = [
 	"::byte_engine::rendering::visibility::layouts::transparent_reflections",
 ];
 
-/// The members the meshlet task and mesh stages read from the push constant, in order, which a transparent shader's
-/// push constant starts with because a raster pipeline's stages share one; see `forward-mesh.besl`. Material
-/// evaluation's members follow, at [`MESHLET_DRAW_PUSH_CONSTANT_SIZE`].
+/// Push-constant prefix shared with meshlet task/mesh stages (`forward-mesh.besl`); evaluation fields follow at [`MESHLET_DRAW_PUSH_CONSTANT_SIZE`].
 pub(crate) const MESHLET_DRAW_PUSH_CONSTANT_MEMBERS: [(&str, &str); 10] = [
 	("work_range", "u32"),
 	("view_base", "u32"),
@@ -214,8 +187,7 @@ const MODULE_SETS: [&[&str]; 6] = [
 	&DISPLACEMENT_MODULES,
 ];
 
-/// Loads the generator's module sets from the modules embedded for the runtime, for tests that generate programs
-/// without a bake to read the files.
+/// Loads [`MODULE_SETS`] from embedded engine modules for unit tests without a bake.
 #[cfg(test)]
 pub(in super::super) fn embedded_modules() -> ProgramModules {
 	use crate::rendering::shaders::set_layout::{ENGINE_MODULES, module_source};
@@ -224,8 +196,7 @@ pub(in super::super) fn embedded_modules() -> ProgramModules {
 		.expect("The visibility layer modules failed to load. The most likely cause is a layer module that is missing from `ENGINE_MODULES` or doesn't parse.")
 }
 
-/// Returns a program whose `main` takes `layers` after its own parameters, and which brings in `modules`, whose loaded
-/// files are `files`.
+/// Wraps `main` with `layers` parameters and attaches `modules` from `files`.
 pub(in super::super) fn layered_program<'a>(
 	mut main: Node<'a>,
 	layers: &[(&'a str, &'a str)],
@@ -246,40 +217,30 @@ pub(in super::super) fn layered_program<'a>(
 	Ok(root)
 }
 
-/// The `VisibilityShaderGenerator` struct turns BEMX material graphs into visibility material-evaluation shaders.
-///
-/// Install it on the material, FBX, and glTF asset handlers so every baked material targets this pipeline. Build it
-/// with the project's [`VisibilityFeatures`] so material shaders carry no code for a left-out feature.
+/// Compiles BEMX material graphs into visibility shaders pruned to [`VisibilityFeatures`].
 #[derive(Clone)]
 pub struct VisibilityShaderGenerator {
 	// Parsed once at construction so each material build only clones it.
 	common: [Node<'static>; 2],
-	/// The scope of the evaluation shaders the project's material evaluation mode builds. An uber shader's also
-	/// declares the tile's workgroup window and reads indirect diffuse light from it.
+	/// Evaluation shader scope (includes workgroup tile window in uber mode).
 	scope: [Node<'static>; 2],
 	/// The scope of the transparent shaders, whose push constant starts with the meshlet draw's members.
 	forward_scope: [Node<'static>; 2],
-	/// The scope of fragment programs that read the visibility buffer without a tile window, in every mode: the impostor
-	/// bake shader's.
+	/// Fragment scope reading the visibility buffer without a tile window (impostor bake).
 	surface_scope: [Node<'static>; 2],
 	hit_scope: [Node<'static>; 2],
 	features: VisibilityFeatures,
-	/// Whether the generator bakes `Impostor` domain materials rather than `World` ones. Both draw in the visibility
-	/// renderer; see [`Self::impostors`].
+	/// Targets `Impostor` domain instead of `World` when true; see [`Self::impostors`].
 	impostors: bool,
 }
 
 impl VisibilityShaderGenerator {
-	/// Creates a generator for a project whose `render` parameters, such as `app.parameters().scope("render")`,
-	/// select the features it builds in; see [`VisibilityFeatures::from_parameters`].
-	///
-	/// Next, pass it to `crate::application::graphics::configure_default_baking`.
+	/// Creates a generator from `render` parameters via [`VisibilityFeatures::from_parameters`] for `configure_default_baking`.
 	pub fn new(parameters: impl Parameters) -> Self {
 		Self::with_features(VisibilityFeatures::from_parameters(parameters))
 	}
 
-	/// Creates a generator for a project that builds in `features`. It declares read and write access to every
-	/// material dispatch buffer.
+	/// Creates a generator for `features` with parsed common and visibility BESL scopes.
 	pub fn with_features(features: VisibilityFeatures) -> Self {
 		Self {
 			common: common_shader_module(),
@@ -292,9 +253,7 @@ impl VisibilityShaderGenerator {
 		}
 	}
 
-	/// Returns the generator of the same project's `Impostor` domain materials, which the impostors reference
-	/// specifies. Install it beside this one, as `crate::application::graphics::configure_default_baking` does, so
-	/// impostor materials bake and join the assembled shaders that hold them.
+	/// Clones this generator targeting the `Impostor` domain.
 	pub fn impostors(&self) -> Self {
 		Self {
 			impostors: true,
@@ -302,25 +261,8 @@ impl VisibilityShaderGenerator {
 		}
 	}
 
-	/// Builds the uber material evaluation shader of `variant`: for the opaque phase, one compute program that shades
-	/// every pixel of the variant's phase whose material has one of `arms`, in 8 x 8-pixel tiles; for the transparent
-	/// phase, one fragment program that shades the blended surfaces the transparent phase draws forward.
-	///
-	/// A phase's translucent materials have a shader apart from its other materials, so only their pixels run the code
-	/// that lights a surface from its far side. Pass each shader the arms [`uber_arm_key`] keys for its variant.
-	///
-	/// Each thread reconstructs its pixel's surface once, runs the arm of its material's key, and lights the result
-	/// with the same suffix as a per-material shader. A material's static values are literals in its arm, so the arm
-	/// computes what that material's specialized pipeline computes. The opaque phase's tiles share the indirect
-	/// diffuse history texels they read through workgroup memory.
-	///
-	/// A transparent shader takes its surface from the rasterizer instead, see [`MATERIAL_FORWARD_PREFIX_SOURCE`], and
-	/// every mode bakes it. Its fragments blend into `Lit` and export each 2 x 2 block's reflection ray for the
-	/// transparent reflection trace.
-	///
-	/// Build the opaque shaders on a generator for [`MaterialEvaluationMode::Uber`], whose scope declares the tile
-	/// window, or [`MaterialEvaluationMode::Deferred`]. The bake compiles each shader for its stage through
-	/// [`ProgramGenerator::generate_assembled`].
+	/// Builds an uber shader for `variant` keyed by [`uber_arm_key`] for [`ProgramGenerator::generate_assembled`]:
+	/// opaque compute/deferred G-buffer ([`MaterialEvaluationMode::Uber`]/[`MaterialEvaluationMode::Deferred`]) or forward transparent fragment.
 	pub(crate) fn uber_program<'a>(
 		&self,
 		variant: UberVariant,
@@ -333,12 +275,9 @@ impl VisibilityShaderGenerator {
 		let surface_shader = !transparent && deferred;
 		let bodies = arms
 			.iter()
-			.map(|arm| {
-				let (body, features) = evaluation_arm_body(arm.material)?;
-				Ok((arm, body, features))
-			})
+			.map(|arm| Ok((arm, evaluation_arm_body(arm.material)?)))
 			.collect::<Result<Vec<_>, String>>()?;
-		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, _, features)| *features));
+		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, features))| *features));
 		let arm_patterns = || {
 			arms.iter()
 				.map(|arm| WhenPattern::Literal {
@@ -349,23 +288,20 @@ impl VisibilityShaderGenerator {
 		};
 
 		let literal = |value: bool| Node::literal_expression(if value { "true" } else { "false" });
-		// The phase is a literal, so each phase's shader compiles only its own path of the shared sources. Of the opaque
-		// phase's two shaders, the one every frame runs writes the background, so no pixel is written twice.
+		// Literal phase folds unused paths; only the non-translucent opaque shader clears background pixels.
 		let mut statements = vec![
 			Node::let_assignment("transparent", "bool", literal(transparent)),
 			Node::let_assignment("clears_background", "bool", literal(!transparent && !variant.translucent)),
 		];
 		if !transparent && !surface_shader {
-			// In uber mode, both opaque shaders run over the same pixels, and the lowest bit of a pixel's arm key says
-			// which one shades it, so the other returns before it rebuilds the surface.
+			// Opaque uber shaders split pixels by the arm key's LSB before reconstructing surface data.
 			statements.push(Node::let_assignment(
 				"translucent_arm_bit",
 				"u32",
 				Node::literal_expression(if variant.translucent { "1" } else { "0" }),
 			));
 		}
-		// A transparent shader's `main` takes the forward fragment function's parameters, the interface its mesh stage
-		// writes, and starts with its statements.
+		// Transparent `main` adopts the forward fragment interface and prologue statements.
 		let mut params = vec![Node::parameter("input", "StageInput")];
 		if transparent {
 			let mut forward = parse_besl_function(MATERIAL_FORWARD_FRAGMENT_SOURCE);
@@ -385,8 +321,7 @@ impl VisibilityShaderGenerator {
 			statements.extend(material_evaluation_tile_statements());
 		}
 		if transparent {
-			// Both transparent shaders draw every blended instance, so a fragment whose material has its arm in the
-			// other one leaves before it reconstructs its surface.
+			// Bail early if this fragment's arm belongs to the other transparent shader.
 			let mut membership = Vec::new();
 			if !arms.is_empty() {
 				membership.push(WhenArm {
@@ -402,36 +337,26 @@ impl VisibilityShaderGenerator {
 		}
 		// Texture coordinates and the tangent frame are reconstructed once, before the arms, for every arm that reads them.
 		statements.extend(material_surface_statements(features, transparent));
-		// Before the arms, so the shadow filter competes with no material's outputs. The opaque phase's literal
-		// `transparent` drops the resolve and keeps only the declaration the suffix names.
+		// Resolve blended sun shadow before arms to minimize live registers; folded out for opaque shaders.
 		statements.extend(material_blended_sun_statements());
 
-		let mut material_arms = Vec::with_capacity(bodies.len() + 1);
-		for (arm, body, features) in bodies {
-			let mut arm_statements = static_value_declarations(arm)?;
-			arm_statements.extend(body);
-			arm_statements.extend(material_normal_statements(features));
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements: arm_statements,
-			});
-		}
-		// The runtime draws a material only once the published shader holds its arm, so no pixel reaches this one.
-		// Deferred opaque surface shaders never bail out, so hardware Early-Z stays active without helper-lane kill.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: if transparent {
-				parse_besl_statements(BAIL_SOURCE)
-			} else if surface_shader {
-				Vec::new()
-			} else {
-				vec![Node::return_void()]
+		// Deferred surface shaders avoid bailing to preserve hardware Early-Z without helper-lane kills.
+		let fallback = if transparent {
+			parse_besl_statements(BAIL_SOURCE)
+		} else if surface_shader {
+			Vec::new()
+		} else {
+			vec![Node::return_void()]
+		};
+		statements.push(arm_dispatch(
+			Node::member_expression("material_arm"),
+			bodies,
+			|_, (mut body, features)| {
+				body.extend(material_normal_statements(features));
+				Ok(body)
 			},
-		});
-		statements.push(Node::when(Node::member_expression("material_arm"), material_arms));
+			fallback,
+		)?);
 		// Decals change the material's outputs before the surface resolve reads the albedo and the G-buffer packs them.
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DECALS_SOURCE));
@@ -442,9 +367,7 @@ impl VisibilityShaderGenerator {
 		} else {
 			statements.extend(material_lighting_statements(self.features, transparent, transparent, true));
 		}
-		// The arms and the outputs' defaults name the outputs of features too, such as `subsurface_radius`, so the code
-		// of a left-out feature goes from the whole program. No lightmap lights a blended surface, and the lightmap
-		// reads need the triangle the forward shader doesn't rebuild, so it leaves baked GI out.
+		// Strip left-out feature code; transparent forward shaders never use lightmaps (no triangle rebuild).
 		let visibility_features = if transparent {
 			VisibilityFeatures {
 				baked_gi: false,
@@ -480,13 +403,7 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
-	/// Builds the impostor bake shader: one fragment program that writes, at every pixel of an impostor frame's
-	/// visibility buffer, the surface its material's arm computes, unlit, as the impostors reference's bake specifies.
-	///
-	/// It reconstructs the pixel's surface as material evaluation does, runs the arm of the material's
-	/// [`impostor_bake_arm_key`], and writes base color, the shading normal, and roughness, metalness, and occlusion to
-	/// its three color attachments. Compile it as a fragment shader; the bake does so through
-	/// [`ProgramGenerator::generate_assembled`].
+	/// Builds the unlit impostor-bake fragment shader keyed by [`impostor_bake_arm_key`] for [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn impostor_bake_program<'a>(
 		&self,
 		arms: &'a [AssembledArm<'a>],
@@ -495,12 +412,13 @@ impl VisibilityShaderGenerator {
 		let bodies = arms
 			.iter()
 			.map(|arm| {
-				let (body, features) =
-					material::material_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?;
-				Ok((arm, body, features))
+				Ok((
+					arm,
+					material::material_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
+				))
 			})
 			.collect::<Result<Vec<_>, String>>()?;
-		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, _, features)| *features));
+		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, features))| *features));
 
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
@@ -514,25 +432,16 @@ impl VisibilityShaderGenerator {
 		}
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DEFAULTS_SOURCE));
 
-		let mut material_arms = Vec::with_capacity(bodies.len() + 1);
-		for (arm, body, features) in bodies {
-			let mut arm_statements = static_value_declarations(arm)?;
-			arm_statements.extend(body);
-			arm_statements.extend(material_normal_statements(features));
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements: arm_statements,
-			});
-		}
 		// The bake checks that the shader holds every material it draws, so no pixel reaches this arm.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: parse_besl_statements(BAIL_SOURCE),
-		});
-		statements.push(Node::when(Node::member_expression("material_arm"), material_arms));
+		statements.push(arm_dispatch(
+			Node::member_expression("material_arm"),
+			bodies,
+			|_, (mut body, features)| {
+				body.extend(material_normal_statements(features));
+				Ok(body)
+			},
+			parse_besl_statements(BAIL_SOURCE),
+		)?);
 		statements.extend(parse_besl_statements(IMPOSTOR_BAKE_OUTPUT_SOURCE));
 		self.features.remove_left_out_code(&mut statements);
 
@@ -542,8 +451,7 @@ impl VisibilityShaderGenerator {
 			TypeName::Bailing(Box::new(TypeName::Named("void"))),
 			statements,
 		);
-		// Material evaluation's modules, since the shared helpers name their types, though the shader binds only its two
-		// layers.
+		// Import evaluation modules for shared helper types even though only two layers are bound.
 		let mut root = layered_program(
 			main,
 			&IMPOSTOR_BAKE_LAYERS,
@@ -561,13 +469,7 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
-	/// Builds the deferred lighting shader: one fragment program that lights every pixel of the sink from the G-buffer
-	/// the opaque phase's surface shaders wrote earlier in its render pass, see [`MaterialEvaluationMode::Deferred`].
-	///
-	/// It reads the G-buffer into the values a monolithic shader's material body and surface resolve leave, under the
-	/// same names, then runs the same lighting statements, so both modes light a surface alike. It holds no material's
-	/// code, which keeps its register peak its own. Compile it as a fragment shader; the bake does so through
-	/// [`ProgramGenerator::generate_assembled`].
+	/// Builds the deferred lighting fragment shader ([`MaterialEvaluationMode::Deferred`]) reading the G-buffer into shared lighting statements via [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn lighting_program<'a>(&self, modules: &'a ProgramModules) -> Result<Node<'a>, String> {
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_PREFIX_SOURCE));
@@ -583,9 +485,7 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
-	/// Builds the deferred local-lights shader: evaluates clustered point and cone lights (and their shadow filters)
-	/// from the same on-tile G-buffer before [`Self::lighting_program`], discarding empty clusters and writing local
-	/// specular to `Lit` and local diffuse to the transient `local_diffuse` attachment.
+	/// Builds the additive deferred local-lights shader running before [`Self::lighting_program`] to keep local shadow filters out of primary lighting registers.
 	pub(crate) fn lighting_local_program<'a>(&self, modules: &'a ProgramModules) -> Result<Node<'a>, String> {
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE));
@@ -612,12 +512,7 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
-	/// Builds the coverage shader of `pass`: one fragment program that leaves out each fragment of a masked material whose
-	/// `opacity` falls below the material's cutoff, with one arm per material of `arms`.
-	///
-	/// The arms compute only `opacity`, from the material's static values, its dynamic values, its textures, and the vertex
-	/// UV, and a fragment whose material has no arm keeps an `opacity` of 1. Compile it as a fragment shader; the bake does
-	/// so through [`ProgramGenerator::generate_assembled`].
+	/// Builds the masked alpha-test fragment shader for `pass` via [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn coverage_program<'a>(
 		&self,
 		pass: CoveragePass,
@@ -629,34 +524,14 @@ impl VisibilityShaderGenerator {
 			CoveragePass::Depth => parse_besl_function(COVERAGE_DEPTH_SOURCE),
 		};
 
-		let mut material_arms = Vec::with_capacity(arms.len() + 1);
-		for arm in arms {
-			let mut statements = static_value_declarations(arm)?;
-			statements.extend(
-				material::coverage_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
-			);
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements,
-			});
-		}
-		// The runtime draws a masked material only once both coverage shaders hold its arm, so no fragment reaches this one.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: Vec::new(),
-		});
-
-		let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
-			unreachable!("The coverage sources define functions.");
-		};
-		*name = "main";
-		statements.insert(
-			COVERAGE_ARMS_POSITION,
-			Node::when(Node::member_expression("coverage_arm"), material_arms),
-		);
+		// The runtime draws a masked material only once both coverage shaders hold its arm, so no fragment reaches the wildcard.
+		let dispatch = arm_dispatch(
+			Node::member_expression("coverage_arm"),
+			arms.iter().map(|arm| (arm, ())),
+			|arm, ()| material::coverage_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string()),
+			Vec::new(),
+		)?;
+		splice_main_dispatch(&mut main, COVERAGE_ARMS_POSITION, dispatch);
 
 		let mut root = layered_program(main, &COVERAGE_LAYERS, &COVERAGE_MODULES, modules.get(&COVERAGE_MODULES))?;
 		root.add(self.common.to_vec());
@@ -664,13 +539,7 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
-	/// Builds the impostor raster shader of `pass`: one fragment program of the impostor layer that blends each
-	/// `Impostor` material's frames, leaves out the fragments whose `opacity` falls below the material's cutoff, and
-	/// writes the depth of the blended surface, with one arm per material of `arms`.
-	///
-	/// Each arm runs the raster frame blend prologue, then computes `opacity` from what it blended, the material's
-	/// values, and the time. Compile it as a fragment shader; the bake does so through
-	/// [`ProgramGenerator::generate_assembled`].
+	/// Builds the `Impostor` raster fragment shader (frame blend + alpha test + depth) for `pass` via [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn impostor_raster_program<'a>(
 		&self,
 		pass: CoveragePass,
@@ -682,37 +551,21 @@ impl VisibilityShaderGenerator {
 			CoveragePass::Depth => parse_besl_function(IMPOSTOR_DEPTH_SOURCE),
 		};
 
-		let mut material_arms = Vec::with_capacity(arms.len() + 1);
-		for arm in arms {
-			let mut statements = static_value_declarations(arm)?;
-			statements.extend(material::impostor_prologue(arm.material.parameters, true)?);
-			statements.extend(
-				material::impostor_coverage_body(arm.material.graph, arm.material.parameters)
-					.map_err(|error| error.to_string())?,
-			);
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements,
-			});
-		}
-		// The runtime draws an impostor only once both impostor raster shaders hold its material's arm, so no fragment
-		// reaches this one.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: Vec::new(),
-		});
-
-		let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
-			unreachable!("The impostor raster sources define functions.");
-		};
-		*name = "main";
-		statements.insert(
-			IMPOSTOR_ARMS_POSITION,
-			Node::when(Node::member_expression("impostor_arm"), material_arms),
-		);
+		// Runtime waits until both impostor shaders publish an arm, so the wildcard is unreachable.
+		let dispatch = arm_dispatch(
+			Node::member_expression("impostor_arm"),
+			arms.iter().map(|arm| (arm, ())),
+			|arm, ()| {
+				let mut statements = material::impostor_prologue(arm.material.parameters, true)?;
+				statements.extend(
+					material::impostor_coverage_body(arm.material.graph, arm.material.parameters)
+						.map_err(|error| error.to_string())?,
+				);
+				Ok(statements)
+			},
+			Vec::new(),
+		)?;
+		splice_main_dispatch(&mut main, IMPOSTOR_ARMS_POSITION, dispatch);
 
 		let mut root = layered_program(main, &COVERAGE_LAYERS, &COVERAGE_MODULES, modules.get(&COVERAGE_MODULES))?;
 		root.add(self.common.to_vec());
@@ -720,13 +573,7 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
-	/// Builds the displacement shader: one compute program that moves each vertex of a displaced instance by its
-	/// material's `displacement`, with one arm per material of `arms`.
-	///
-	/// The arms compute only `displacement`, from the material's static values, its dynamic values, its textures, and
-	/// the vertex's rest position, normal, and UV. The render pass dispatches it once per frame for every displaced
-	/// instance, each a [`super::super::geometry::displacement::DisplacementDispatch`] it reads through the chunk table.
-	/// Compile it with [`DISPLACEMENT_WORKGROUP`]; the bake does so through [`ProgramGenerator::generate_assembled`].
+	/// Builds the vertex-displacement compute shader ([`DISPLACEMENT_WORKGROUP`]) consuming [`super::super::geometry::displacement::DisplacementDispatch`] chunks via [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn displacement_program<'a>(
 		&self,
 		arms: &'a [AssembledArm<'a>],
@@ -734,41 +581,19 @@ impl VisibilityShaderGenerator {
 	) -> Result<Node<'a>, String> {
 		let mut main = parse_besl_function(DISPLACEMENT_SOURCE);
 
-		let mut material_arms = Vec::with_capacity(arms.len() + 1);
-		for arm in arms {
-			let mut statements = static_value_declarations(arm)?;
-			statements.extend(
-				material::displacement_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())?,
-			);
-			material_arms.push(WhenArm {
-				patterns: vec![WhenPattern::Literal {
-					value: arm.key,
-					negative: false,
-				}],
-				statements,
-			});
-		}
-		// The runtime moves an instance only once the published shader holds its material's arm, so no vertex reaches
-		// this one; it would keep the rest position.
-		material_arms.push(WhenArm {
-			patterns: vec![WhenPattern::Wildcard],
-			statements: Vec::new(),
-		});
-
-		let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
-			unreachable!("The displacement source defines a function.");
-		};
-		*name = "main";
-		statements.insert(
-			DISPLACEMENT_ARMS_POSITION,
-			Node::when(
-				Node::accessor(
-					Node::member_expression("dispatch"),
-					Node::member_expression("displacement_arm"),
-				),
-				material_arms,
+		// Runtime waits until the shader publishes an arm; wildcard would keep rest positions.
+		let dispatch = arm_dispatch(
+			Node::accessor(
+				Node::member_expression("dispatch"),
+				Node::member_expression("displacement_arm"),
 			),
-		);
+			arms.iter().map(|arm| (arm, ())),
+			|arm, ()| {
+				material::displacement_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string())
+			},
+			Vec::new(),
+		)?;
+		splice_main_dispatch(&mut main, DISPLACEMENT_ARMS_POSITION, dispatch);
 		let mut root = layered_program(
 			main,
 			&DISPLACEMENT_LAYERS,
@@ -852,12 +677,7 @@ impl AssembledShader {
 	}
 }
 
-/// Returns the specialization constants of a material variant's evaluation shader: the project's
-/// [`VisibilityFeatures::tile_threshold`], at
-/// [`TILE_THRESHOLD_SPECIALIZATION_ID`], and the [`hit_specializations`].
-///
-/// The loader specializes evaluation pipelines with these constants, and a DX12 bake compiles a variant for each set
-/// through [`ProgramGenerator::specializations`], so both read them here.
+/// Specialization constants for material evaluation ([`VisibilityFeatures::tile_threshold`] at [`TILE_THRESHOLD_SPECIALIZATION_ID`] + [`hit_specializations`]), shared by loader and [`ProgramGenerator::specializations`].
 pub(crate) fn evaluation_specializations(
 	tile_threshold: u32,
 	variable_values: &[Option<&[f32]>],
@@ -870,12 +690,7 @@ pub(crate) fn evaluation_specializations(
 	.collect()
 }
 
-/// Returns the specialization constants of a material variant's closest-hit shader: each static value, at the ID of
-/// its variable. Evaluation shaders take them too; see [`evaluation_specializations`].
-///
-/// `variable_values` holds each variable's components when the value is static, or `None` for a dynamic value or an
-/// image, as [`resource_management::resources::shading::material::Variant::variable_values`] gives them. Images bind
-/// through texture slots and dynamic values through the parameter buffer, so neither splits pipelines.
+/// Specialization constants for static values from [`resource_management::resources::shading::material::Variant::variable_values`] (used by closest-hit and [`evaluation_specializations`]; textures and dynamics stay unspecialized).
 pub(crate) fn hit_specializations(variable_values: &[Option<&[f32]>]) -> Vec<SpecializationConstant> {
 	(0u32..)
 		.zip(variable_values)
@@ -888,13 +703,7 @@ pub(crate) fn hit_specializations(variable_values: &[Option<&[f32]>]) -> Vec<Spe
 		.collect()
 }
 
-/// Returns the uber shader arm key of a material: the hash of its program's `identity`, the components of its static
-/// values, and its phase, with the lowest bit set for a translucent material and clear for any other.
-///
-/// Materials with equal keys run the same code, so they share an arm. The bake writes the key into the uber shader
-/// of `variant`, and the runtime into the material's entry of the evaluation table, so both must call this function.
-/// The opaque phase's two shaders tell their pixels apart by the lowest bit alone, before they rebuild a surface.
-/// The key is never `u32::MAX`, which marks a material no evaluation shades.
+/// Hashes `(identity, static_values, phase)` into an arm key (`< u32::MAX`) whose LSB marks `variant.translucent` so opaque uber shaders filter pixels before surface rebuild.
 pub(crate) fn uber_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>, variant: UberVariant) -> u32 {
 	let key = arm_key(identity, static_values, u8::from(variant.transparent));
 	if variant.translucent {
@@ -905,50 +714,66 @@ pub(crate) fn uber_arm_key(identity: u64, static_values: impl IntoIterator<Item 
 	}
 }
 
-/// Returns the coverage shader arm key of a masked material: the hash of its program's `identity` and the components
-/// of its static values. Both coverage shaders key a material alike.
-///
-/// The bake writes the key into the coverage shaders, and the runtime into the material's table entry, so both must
-/// call this function. The key is never `u32::MAX`.
-pub fn coverage_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
-	// The salt keeps coverage keys apart from both phases' evaluation keys, which use 0 and 1.
-	arm_key(identity, static_values, 2)
+/// Generates salted arm-key wrappers around [`arm_key`]; salts 0 and 1 belong to [`uber_arm_key`].
+macro_rules! salted_arm_key {
+	($($(#[$meta:meta])* $vis:vis fn $name:ident => $salt:expr;)+) => {
+		$(
+			$(#[$meta])*
+			$vis fn $name(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
+				arm_key(identity, static_values, $salt)
+			}
+		)+
+	};
 }
 
-/// Returns the displacement shader arm key of a displacing material: the hash of its program's `identity` and the
-/// components of its static values.
-///
-/// The bake writes the key into the displacement shader, and the runtime into each of the material's displacement
-/// dispatches, so both must call this function. The key is never `u32::MAX`.
-pub fn displacement_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
-	// The salt keeps displacement keys apart from the evaluation keys, which use 0 and 1, and the coverage keys, 2.
-	arm_key(identity, static_values, 3)
+salted_arm_key! {
+	/// Returns the coverage shader arm key of a masked material. Never `u32::MAX`.
+	pub fn coverage_arm_key => 2;
+	/// Returns the displacement shader arm key of a displacing material. Never `u32::MAX`.
+	pub fn displacement_arm_key => 3;
+	/// Returns the impostor bake shader arm key of an opaque or masked material. Never `u32::MAX`.
+	pub(crate) fn impostor_bake_arm_key => 4;
+	/// Returns the impostor raster shader arm key of an `Impostor` domain material. Never `u32::MAX`.
+	pub fn impostor_arm_key => 5;
 }
 
-/// Returns the impostor bake shader arm key of an opaque or masked material: the hash of its program's `identity` and
-/// the components of its static values.
-///
-/// The bake writes the key into [`IMPOSTOR_BAKE_SHADER`], and the impostor bake into the material's entry of its
-/// evaluation table, so both must call this function. The key is never `u32::MAX`.
-pub(crate) fn impostor_bake_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
-	// The salt keeps these keys apart from the evaluation keys, 0 and 1, the coverage keys, 2, and the displacement
-	// keys, 3.
-	arm_key(identity, static_values, 4)
+/// Builds a `when` dispatch over `items` with static value declarations per arm and a trailing wildcard `fallback`.
+fn arm_dispatch<'a, T>(
+	subject: Node<'a>,
+	items: impl IntoIterator<Item = (&'a AssembledArm<'a>, T)>,
+	mut body: impl FnMut(&'a AssembledArm<'a>, T) -> Result<Vec<Node<'a>>, String>,
+	fallback: Vec<Node<'a>>,
+) -> Result<Node<'a>, String> {
+	let iter = items.into_iter();
+	let mut material_arms = Vec::with_capacity(iter.size_hint().0 + 1);
+	for (arm, item) in iter {
+		let mut statements = static_value_declarations(arm)?;
+		statements.extend(body(arm, item)?);
+		material_arms.push(WhenArm {
+			patterns: vec![WhenPattern::Literal {
+				value: arm.key,
+				negative: false,
+			}],
+			statements,
+		});
+	}
+	material_arms.push(WhenArm {
+		patterns: vec![WhenPattern::Wildcard],
+		statements: fallback,
+	});
+	Ok(Node::when(subject, material_arms))
 }
 
-/// Returns the impostor raster shader arm key of an `Impostor` domain material: the hash of its program's `identity`
-/// and the components of its static values. Both impostor raster shaders key a material alike.
-///
-/// The bake writes the key into the [`IMPOSTOR_SHADERS`], and the runtime into the material's table entry, in the
-/// field masked materials keep their coverage key in, so both must call this function. The key is never `u32::MAX`.
-pub fn impostor_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
-	// The salt keeps these keys apart from the evaluation keys, 0 and 1, the coverage keys, 2, the displacement keys,
-	// 3, and the impostor bake keys, 4.
-	arm_key(identity, static_values, 5)
+/// Renames a parsed template function to `main` and inserts `dispatch` at `position`.
+fn splice_main_dispatch<'a>(main: &mut Node<'a>, position: usize, dispatch: Node<'a>) {
+	let besl::parser::Nodes::Function { name, statements, .. } = main.node_mut() else {
+		unreachable!("Assembled shader templates define functions.");
+	};
+	*name = "main";
+	statements.insert(position, dispatch);
 }
 
-/// Hashes a program's `identity`, its static values, and `salt`, which tells the assembled shaders apart, into an arm
-/// key below `u32::MAX`.
+/// Stable FNV-1a arm key `< u32::MAX` salted per assembled shader.
 fn arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>, salt: u8) -> u32 {
 	use resource_management::shader::besl::evaluation::{FNV1A_OFFSET_BASIS, fnv1a};
 
@@ -1001,8 +826,7 @@ fn static_value_declarations<'a>(arm: &AssembledArm<'a>) -> Result<Vec<Node<'a>>
 	Ok(declarations)
 }
 
-/// Returns the statements of `material`'s arm in an evaluation shader, after its static values, and what they read:
-/// the material's body, which an `Impostor` material's frame blend prologue starts.
+/// Emits a material's evaluation body (with frame-blend prologue for `Impostor` domain) and its required surface features.
 fn evaluation_arm_body<'a>(
 	material: &AssembledMaterial<'a>,
 ) -> Result<(Vec<Node<'a>>, MaterialReconstructionFeatures), String> {
@@ -1013,8 +837,7 @@ fn evaluation_arm_body<'a>(
 	}
 }
 
-/// Returns an `Impostor` material's evaluation statements: the frame blend prologue, then the body that turns the
-/// blended values into the surface. It reads none of the attributes the prefix can reconstruct for a mesh.
+/// Emits an `Impostor` material's frame-blend prologue and body (needs no mesh vertex reconstruction).
 fn impostor_evaluation_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
@@ -1050,15 +873,13 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			material::material_body(graph, parameters).map_err(|error| error.to_string())?
 		};
 
-		// A material's own pipeline shades the opaque phase only; the transparent phase draws its uber shaders forward.
-		// The literal phase compiles the blended paths of the shared sources away.
+		// Per-material pipelines only shade opaque surfaces; literal `transparent = false` strips blended paths.
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(material_evaluation_prefix_statements(features));
 		statements.extend(material_blended_sun_statements());
 		statements.extend(body);
 		statements.extend(material_evaluation_suffix_statements(features, self.features));
-		// The body and the outputs' defaults name the outputs of features too, such as `subsurface_radius`, so the code
-		// of a left-out feature goes from the whole program.
+		// Strip left-out feature code across body and defaults.
 		self.features.remove_left_out_code(&mut statements);
 
 		let mut main = Node::main_function(statements);
@@ -1075,9 +896,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			modules.get(&MATERIAL_EVALUATION_MODULES),
 		)?;
 
-		// Static value parameters are specialization constants, dynamic ones are read from `material_parameters`, and texture parameters reach
-		// the program as slots of `material.textures`. The list source branches on the project's tile threshold, which
-		// folds to one kind of list's path.
+		// Specialize `tile_threshold` and static parameters; dynamics/textures bind via buffers/slots.
 		let mut declarations = vec![Node::specialization(
 			"tile_threshold",
 			"u32",
@@ -1087,14 +906,11 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		root.add(declarations);
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
 
-		// Each material evaluates in a compute dispatch over its slot's list, one 128-thread workgroup per two tiles or
-		// 128 pixels; see `MATERIAL_EVALUATION_LIST_SOURCE`.
+		// 128-thread compute dispatch over the slot's tile/pixel list (`MATERIAL_EVALUATION_LIST_SOURCE`).
 		Ok(Some((root, ShaderGenerationSettings::compute(utils::Extent::line(128)))))
 	}
 
-	/// Claims the assembled shaders [`VisibilityFeatures::assembled_resources`] names that hold materials of the
-	/// generator's domain: for `World`, all but the `IMPOSTOR_SHADERS`, and the impostor bake shader; for `Impostor`,
-	/// the opaque uber evaluation shaders and the `IMPOSTOR_SHADERS`.
+	/// Claims [`VisibilityFeatures::assembled_resources`] matching this generator's domain (`World` vs `Impostor`).
 	fn assembles(&self, id: &str) -> bool {
 		let named = self.features.assembled_resources().contains(&id);
 		if self.impostors {
@@ -1108,8 +924,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		}
 	}
 
-	/// Returns the `evaluation_specializations` for material evaluation, and the `hit_specializations` for the
-	/// closest-hit shader.
+	/// Returns compute `evaluation_specializations` and closest-hit `hit_specializations`.
 	fn specializations(&self, variable_values: &[Option<&[f32]>]) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
 		vec![
 			(
@@ -1120,8 +935,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		]
 	}
 
-	/// Asks the transparent uber shaders for blended variants and the coverage shaders for masked ones. The opaque uber
-	/// shaders evaluate opaque and masked variants alike, so they take every variant of the domain.
+	/// Filters assembled-shader queries by alpha mode (blended for transparent uber, masked for coverage/impostor).
 	fn assembled_query(&self, id: &str, query: Query) -> Result<Query, String> {
 		let alpha_mode = match AssembledShader::of(id)? {
 			AssembledShader::Evaluation(variant) if variant.transparent => AlphaMode::Blend,
@@ -1138,8 +952,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		Ok(query.eq("alpha_mode", alpha_mode.query_value()))
 	}
 
-	/// Keeps a material in the uber shader of its phase and kind, under the key `uber_arm_key` gives it, and a masked material in
-	/// both coverage shaders, under the key `coverage_arm_key` gives it.
+	/// Assigns a material's arm key for assembled shader `id`, or `None` if it does not belong.
 	fn assembled_key(&self, id: &str, material: &AssembledMaterial<'_>) -> Result<Option<u32>, String> {
 		let shader = AssembledShader::of(id)?;
 		let static_values = material.static_values.iter().flatten().copied();
@@ -1171,8 +984,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		})
 	}
 
-	/// Builds the uber material evaluation shader of the asset's phase, see `VisibilityShaderGenerator::uber_program`,
-	/// or the coverage shader of the asset's pass, see `VisibilityShaderGenerator::coverage_program`.
+	/// Generates the assembled BESL program and stage settings for `id`.
 	fn generate_assembled<'a>(
 		&self,
 		id: &str,
@@ -1186,9 +998,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 					if variant.transparent { "transparent" } else { "opaque" },
 					if variant.translucent { "_translucent" } else { "" }
 				);
-				// The transparent phase draws its shaders forward, and a deferred bake draws its opaque surface shaders,
-				// as fragments. A forward shader writes its reactive value and reflection inputs to storage images, so it
-				// runs early fragment tests: otherwise those writes also land where the opaque scene hides the surface.
+				// Transparent fragments write storage images, so early tests prevent occluded fragments from writing.
 				let settings = if variant.transparent {
 					ShaderGenerationSettings::fragment_with_early_tests()
 				} else if self.features.material_evaluation == MaterialEvaluationMode::Deferred {
@@ -1237,12 +1047,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		})
 	}
 
-	/// Builds the closest-hit shader that reports `graph`'s surface to the rays that hit it, when surfel GI or probe GI is
-	/// built in.
-	///
-	/// Its `main` takes the hit as its stage input and the `HitSurface` payload, and returns the payload with the
-	/// surface's diffuse albedo, emission, and normal. Static parameters are the same specialization constants as in
-	/// material evaluation, so a material's hit group specializes the shader with its variant's values.
+	/// Builds a ray-tracing closest-hit shader populating `HitSurface` (sharing static parameter specialization IDs with evaluation).
 	fn generate_hit<'a>(
 		&self,
 		graph: &'a bemx::Graph,
@@ -1280,8 +1085,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 	}
 }
 
-/// Returns the specialization constant of each static value parameter, at the ID of its variable, which material
-/// evaluation and closest-hit shaders both declare so a variant specializes them with the same values.
+/// Declares static value specialization constants shared by evaluation and closest-hit shaders.
 fn static_parameter_specializations(parameters: &[MaterialParameter]) -> impl Iterator<Item = Node<'_>> {
 	(0u32..)
 		.zip(parameters)
@@ -1295,8 +1099,7 @@ fn static_parameter_specializations(parameters: &[MaterialParameter]) -> impl It
 		})
 }
 
-/// Returns the intrinsic that samples a material texture with explicit derivatives, which both material evaluation and
-/// closest-hit shaders read textures through.
+/// Explicit-gradient array texture sampling intrinsic shared by evaluation and closest-hit shaders.
 fn sample_texture_intrinsic<'a>() -> Node<'a> {
 	Node::intrinsic_with_parameters(
 		"sample_texture_2d_array_grad",
@@ -1312,8 +1115,7 @@ fn sample_texture_intrinsic<'a>() -> Node<'a> {
 	)
 }
 
-/// Returns the `ImpostorSurface` struct and the frame blend's helpers, in dependency order, which both the impostor
-/// raster shaders and material evaluation declare.
+/// `ImpostorSurface` struct and frame-blend helpers shared by impostor raster and evaluation shaders.
 fn impostor_helpers<'a>() -> Vec<Node<'a>> {
 	let surface = Node::r#struct(
 		"ImpostorSurface",
@@ -1327,21 +1129,14 @@ fn impostor_helpers<'a>() -> Vec<Node<'a>> {
 		.collect()
 }
 
-/// Builds the `VisibilityHit` module of the helpers a material's closest-hit shader calls, which read only the scene
-/// sets, followed by the `use` that lets the shader call them by name.
+/// `VisibilityHit` helper scope and `use` for closest-hit shaders.
 fn material_hit_module<'a>() -> [Node<'a>; 2] {
 	let mut children = vec![sample_texture_intrinsic()];
 	children.extend([U16_TO_U32_SOURCE, DECODE_F16_VEC2_SOURCE, DECODE_OCTAHEDRAL_NORMAL_SOURCE].map(parse_besl_function));
 	[Node::scope("VisibilityHit", children), Node::r#use("VisibilityHit", true)]
 }
 
-/// Builds the `Visibility` module that gives material programs the helpers of the visibility lighting contract,
-/// followed by the `use` that lets them call the helpers by name.
-///
-/// The helpers take the layers of [`MATERIAL_EVALUATION_LAYERS`] they read as parameters, and the records they read
-/// come from those layers' modules, which [`VisibilityShaderGenerator`] attaches to every material's program. An uber shader's scope, `tile`, also declares the
-/// tile's workgroup window of indirect diffuse texels and the helpers that read it. A transparent shader's scope,
-/// `forward`, starts its push constant with [`MESHLET_DRAW_PUSH_CONSTANT_MEMBERS`].
+/// `Visibility` helper scope for [`VisibilityShaderGenerator`] ([`MATERIAL_EVALUATION_LAYERS`]); `tile` adds the uber workgroup window and `forward` prefixes [`MESHLET_DRAW_PUSH_CONSTANT_MEMBERS`].
 pub(in super::super) fn visibility_shader_module<'a>(tile: bool, forward: bool) -> [Node<'a>; 2] {
 	let structs = vec![
 		Node::r#struct(
@@ -1353,14 +1148,7 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool, forward: bool) 
 				Node::member("raw_ddy", "vec3f"),
 			],
 		),
-		// `evaluation_index` selects the list this dispatch shades; every pixel reads its own material.
-		// `ambient_occlusion` is nonzero when an ambient occlusion technique wrote its images this frame. `indirect_diffuse` names the source that wrote the indirect
-		// diffuse images, as `IndirectDiffuseSource::push_constant` numbers it, or is zero when none did. `ssgi` is
-		// nonzero when SSGI lit the frame, so its next frame's rays need this frame's diffuse light.
-		// `camera_view` is the sink's camera in the scene's views, which every pixel is rebuilt and shaded from; see
-		// `layout::CAMERA_VIEW_OFFSET`. `debug_view_first_slot` is the pool slot of the first shown debug view, and one `bool` per
-		// `MATERIAL_DEBUG_VIEWS` entry says whether to write it. `MaterialEvaluationPushConstant` mirrors it. A forward
-		// shader's push constant starts with the meshlet draw's, which its mesh stage reads.
+		// Mirrors `MaterialEvaluationPushConstant` (prefixed by meshlet draw constants for forward transparents).
 		Node::push_constant(
 			MESHLET_DRAW_PUSH_CONSTANT_MEMBERS
 				.iter()
@@ -1447,14 +1235,7 @@ pub(in super::super) fn visibility_shader_module<'a>(tile: bool, forward: bool) 
 	[Node::scope("Visibility", children), Node::r#use("Visibility", true)]
 }
 
-/// Declares the screen-space indirect diffuse helpers from [`sources`].
-///
-/// Opaque material evaluation reconstructs each pixel's indirect diffuse light from the half-resolution indirect
-/// diffuse history with them, so SSGI writes no full-resolution image. They read `indirect_diffuse_normals`,
-/// `half_resolution_view`, `indirect_diffuse_history`, and `depth_pyramid` of the material evaluation set.
-///
-/// An uber shader's scope, `tile`, declares the tile's workgroup window of history texels instead, and a
-/// `sample_screen_space_indirect_diffuse` that reads its taps from the window, so the lighting suffix is the same.
+/// Declares half-res indirect-diffuse upsampling helpers from [`sources`] (`tile` adds the 6x6 workgroup cache).
 fn screen_space_indirect_diffuse_scope(tile: bool) -> Vec<Node<'static>> {
 	// The tile's 6 x 6 window of history texels, at the precision the taps read them.
 	let window = std::num::NonZeroUsize::new(36);
@@ -1484,11 +1265,7 @@ fn screen_space_indirect_diffuse_scope(tile: bool) -> Vec<Node<'static>> {
 		.collect()
 }
 
-/// Declares the screen-space reflection helpers from [`sources`].
-///
-/// Material evaluation traces its reflection rays with them through the mips of `depth_pyramid`, and reads the light
-/// at their hits from the previous frame's lit image. They read `reflection_parameters`, `previous_lit`, and
-/// `previous_depth` of the material evaluation set.
+/// Declares screen-space reflection ray-march helpers from [`sources`] reading `depth_pyramid` and previous-frame history.
 fn screen_space_reflection_scope() -> Vec<Node<'static>> {
 	// Helpers follow the bindings they read, in dependency order.
 	[

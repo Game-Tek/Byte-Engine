@@ -1,3 +1,5 @@
+use ghi::submission::command_buffer::BoundRasterizationPipelineMode;
+
 use super::*;
 
 pub(super) const BLACK: RGBAu8 = RGBAu8 {
@@ -82,15 +84,36 @@ pub(super) fn shader(
 		.unwrap_or_else(|_| panic!("Failed to create shader {name:?}. The most likely cause is invalid native shader source."))
 }
 
+/// The `MeshBuffers` struct holds a three-vertex triangle's vertex and index buffers in [`VERTEX_LAYOUT`].
+#[derive(Clone, Copy)]
+pub(super) struct MeshBuffers {
+	pub(super) vertices: BufferHandle<[f32; 21]>,
+	pub(super) indices: BufferHandle<[u16; 3]>,
+}
+
+impl MeshBuffers {
+	/// Binds this mesh's vertex and index buffers and draws its three indices on `bound`.
+	pub(super) fn draw(&self, bound: &mut impl BoundRasterizationPipelineMode) {
+		bound.bind_vertex_buffers(&[BufferDescriptor::new(self.vertices)]);
+		bound.bind_index_buffer(&BufferDescriptor::new(self.indices).index_type(DataTypes::U16));
+		bound.draw_indexed(3, 1, 0, 0, 0);
+	}
+}
+
 /// Uploads a three-vertex mesh in [`VERTEX_LAYOUT`].
-pub(super) fn mesh(device: &mut impl ghi::context::Context, vertices: &[f32; 21]) -> MeshHandle {
-	device.add_mesh_from_vertices_and_indices(
-		3,
-		3,
-		bytemuck::cast_slice(vertices),
-		bytemuck::cast_slice(&[0u16, 1, 2]),
-		&VERTEX_LAYOUT,
-	)
+pub(super) fn mesh(device: &mut impl ghi::context::Context, vertices: &[f32; 21]) -> MeshBuffers {
+	let vertex_buffer = device.build_buffer_with::<[f32; 21]>(
+		ghi::resources::buffer::Builder::new(Uses::Vertex).host_access(HostAccess::Write),
+		|buffer| *buffer = *vertices,
+	);
+	let index_buffer = device.build_buffer_with::<[u16; 3]>(
+		ghi::resources::buffer::Builder::new(Uses::Index).host_access(HostAccess::Write),
+		|buffer| *buffer = [0, 1, 2],
+	);
+	MeshBuffers {
+		vertices: vertex_buffer,
+		indices: index_buffer,
+	}
 }
 
 /// Creates the vertex and fragment shaders that pass each vertex's color through. With `model_matrix`, the vertex
@@ -210,7 +233,7 @@ pub(super) fn draw(
 	target: ImageHandle,
 	extent: Extent,
 	pipeline: PipelineHandle,
-	mesh: &MeshHandle,
+	mesh: &MeshBuffers,
 	model_matrix: Option<[f32; 16]>,
 ) -> ghi::TextureCopyHandle {
 	let attachments = [AttachmentInformation::color(
@@ -224,7 +247,7 @@ pub(super) fn draw(
 	if let Some(matrix) = model_matrix {
 		bound.write_push_constant(0, matrix);
 	}
-	bound.draw_mesh(mesh);
+	mesh.draw(bound);
 	render_pass.end_render_pass();
 	transfer(recording, target)
 }

@@ -4,14 +4,13 @@ use super::*;
 
 #[test]
 fn executable_program_requires_bound_push_constant() {
-	let builtins = crate::Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		buff.value = push_constant.material_id;
 	}
 	"#;
 
-	let mut program = buffer_root(&builtins, "buff", 0, &[("value", "f32")]);
+	let mut program = buffer_root("buff", 0, &[("value", "f32")]);
 	let float_type = program.get_child(program.root(), "f32").expect("Expected f32");
 	let material_id_name = program.intern("material_id");
 	let material_id = program.add(Node::member(material_id_name, float_type));
@@ -35,7 +34,6 @@ fn executable_program_requires_bound_push_constant() {
 
 #[test]
 fn executable_program_reads_implicit_vertex_invocation_indices() {
-	let builtins = crate::Builtins::new();
 	let script = r#"
 	out_vertex_index: output<u32, 0>;
 	out_instance_index: output<u32, 1>;
@@ -45,7 +43,7 @@ fn executable_program_reads_implicit_vertex_invocation_indices() {
 	}
 	"#;
 
-	let executable = compile_test_program(script, crate::Program::new(&builtins));
+	let executable = compile_source(script);
 	let mut descriptors = executable.bindings();
 	descriptors.set_vertex_index(17);
 	descriptors.set_instance_index(23);
@@ -57,34 +55,20 @@ fn executable_program_reads_implicit_vertex_invocation_indices() {
 
 #[test]
 fn stage_interfaces_enforce_direction_and_transfer_between_stages() {
-	let builtins = crate::Builtins::new();
-	let write_input = compile_to_besl(
-		"in_color: input<vec4f, 0>; main: fn () -> void { in_color = vec4f(1.0, 0.0, 0.0, 1.0); }",
-		Program::new(&builtins),
-	)
-	.expect("Expected lexed program");
 	assert!(matches!(
-		ExecutableProgram::compile(&write_input),
+		compile_result("in_color: input<vec4f, 0>; main: fn () -> void { in_color = vec4f(1.0, 0.0, 0.0, 1.0); }"),
 		Err(VmError::UnsupportedAssignmentTarget { .. } | VmError::UnsupportedExpression { .. })
 	));
-
-	let read_output = compile_to_besl(
-		"out_color: output<vec4f, 0>; main: fn () -> void { let color: vec4f = out_color; }",
-		Program::new(&builtins),
-	)
-	.expect("Expected lexed program");
 	assert!(matches!(
-		ExecutableProgram::compile(&read_output),
+		compile_result("out_color: output<vec4f, 0>; main: fn () -> void { let color: vec4f = out_color; }"),
 		Err(VmError::UnsupportedExpression { .. })
 	));
 
-	let vertex_executable = compile_test_program(
+	let vertex_executable = compile_source(
 		"in_color: input<vec4f, 0>; out_color: output<vec4f, 0>; main: fn () -> void { out_color = in_color * 0.5; }",
-		Program::new(&builtins),
 	);
-	let fragment_executable = compile_test_program(
+	let fragment_executable = compile_source(
 		"in_color: input<vec4f, 0>; out_color: output<vec4f, 0>; main: fn () -> void { out_color = in_color + vec4f(0.25, 0.0, 0.0, 0.0); }",
-		Program::new(&builtins),
 	);
 
 	let mut vertex = vertex_executable.bindings();
@@ -100,7 +84,6 @@ fn stage_interfaces_enforce_direction_and_transfer_between_stages() {
 
 #[test]
 fn mesh_intrinsics_capture_geometry_and_indexed_outputs() {
-	let builtins = crate::Builtins::new();
 	let script = r#"
 	main: fn () -> void {
 		set_mesh_output_counts(1, 1);
@@ -110,7 +93,7 @@ fn mesh_intrinsics_capture_geometry_and_indexed_outputs() {
 		out_index[0] = 17;
 	}
 	"#;
-	let mut program = Program::new(&builtins);
+	let mut program = Program::new(builtins());
 	let u32_type = program.get_child(program.root(), "u32").expect("Expected u32");
 	let out_index_name = program.intern("out_index");
 	program.add_to_root(Node::output_array(
@@ -139,8 +122,7 @@ fn mesh_intrinsics_capture_geometry_and_indexed_outputs() {
 
 #[test]
 fn authored_mesh_shader_reads_bound_task_payload_elements() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		Result: struct {
 			meshlet_index: u32,
@@ -152,7 +134,6 @@ fn authored_mesh_shader_reads_bound_task_payload_elements() {
 			result.meshlet_index = visible_meshlets[threadgroup_position()];
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut result = executable.buffer(ResourceSlot::new(0));
 	let mut descriptors = executable.bindings();
@@ -170,8 +151,7 @@ fn authored_mesh_shader_reads_bound_task_payload_elements() {
 
 #[test]
 fn task_stage_intrinsics_capture_payload_and_mesh_output_count() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		visible_meshlets: task_payload<u32, 4>;
 		visible_count: workgroup<atomicu32>;
@@ -200,7 +180,6 @@ fn task_stage_intrinsics_capture_payload_and_mesh_output_count() {
 			}
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
 	let lanes = [7, 8, 9].into_iter().enumerate().map(|(idx, pos)| Lane {
@@ -238,14 +217,12 @@ fn task_stage_intrinsics_capture_payload_and_mesh_output_count() {
 
 #[test]
 fn task_mesh_output_counts_respect_execution_limits() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		main: fn () -> void {
 			set_task_mesh_output_count(2);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
 	let config = ExecutionConfig {
@@ -265,7 +242,6 @@ fn task_mesh_output_counts_respect_execution_limits() {
 
 #[test]
 fn task_workgroup_rejects_barrier_divergence() {
-	let builtins = crate::Builtins::new();
 	let lanes = [
 		Lane::default(),
 		Lane {
@@ -285,7 +261,7 @@ fn task_workgroup_rejects_barrier_divergence() {
 			true,
 		),
 	] {
-		let executable = compile_test_program(script, crate::Program::new(&builtins));
+		let executable = compile_source(script);
 		let mut descriptors = executable.bindings();
 		let error = executable
 			.run_workgroup(&mut descriptors, &ExecutionConfig::default(), &lanes)
@@ -303,8 +279,7 @@ fn task_workgroup_rejects_barrier_divergence() {
 
 #[test]
 fn task_workgroup_reuse_clears_shared_storage() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		shared_count: workgroup<atomicu32>;
 
@@ -318,7 +293,6 @@ fn task_workgroup_reuse_clears_shared_storage() {
 			set_task_mesh_output_count(atomic_load(shared_count));
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
 	let mut descriptors = executable.bindings();
@@ -363,8 +337,7 @@ fn task_workgroup_reuse_clears_shared_storage() {
 
 #[test]
 fn task_payload_writes_respect_the_declared_count() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		visible_meshlets: task_payload<u32, 4>;
 
@@ -372,7 +345,6 @@ fn task_payload_writes_respect_the_declared_count() {
 			visible_meshlets[4] = 9;
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
 	let error = {
@@ -395,8 +367,7 @@ fn task_payload_writes_respect_the_declared_count() {
 
 #[test]
 fn a_task_shader_reads_back_the_payload_elements_it_wrote() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		visible_meshlets: task_payload<u32, 4>;
 
@@ -405,7 +376,6 @@ fn a_task_shader_reads_back_the_payload_elements_it_wrote() {
 			visible_meshlets[1] = visible_meshlets[0] | 16;
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut outputs = TaskOutputs::new();
 	let mut descriptors = executable.bindings();
@@ -419,14 +389,12 @@ fn a_task_shader_reads_back_the_payload_elements_it_wrote() {
 
 #[test]
 fn mesh_output_counts_respect_execution_limits_before_resizing() {
-	let builtins = crate::Builtins::new();
-	let executable = compile_test_program(
+	let executable = compile_source(
 		r#"
 		main: fn () -> void {
 			set_mesh_output_counts(2, 3);
 		}
 		"#,
-		crate::Program::new(&builtins),
 	);
 	let mut outputs = MeshOutputs::new();
 	outputs.set_counts(1, 1, 1, 1, false).expect("Expected initial capture");
@@ -484,7 +452,6 @@ fn mesh_output_counts_respect_execution_limits_before_resizing() {
 
 #[test]
 fn screen_derivatives_compute_fine_2x2_quad_differences() {
-	let builtins = crate::Builtins::new();
 	let script = r#"
 	Result: struct {
 		dx: vec3f,
@@ -515,7 +482,7 @@ fn screen_derivatives_compute_fine_2x2_quad_differences() {
 	}
 	"#;
 
-	let executable = compile_test_program(script, Program::new(&builtins));
+	let executable = compile_source(script);
 	let slot = ResourceSlot::new(0);
 	let mut buffer = executable.array_buffer(slot, 4);
 	let lanes = [
@@ -583,7 +550,6 @@ fn screen_derivatives_compute_fine_2x2_quad_differences() {
 
 #[test]
 fn divergent_screen_derivative_fails_in_workgroup() {
-	let builtins = crate::Builtins::new();
 	let script = r#"
 	out_values: descriptor<{ type: f32[], binding: 0, access: read_write }>;
 	main: fn (input: StageInput) -> void {
@@ -597,7 +563,7 @@ fn divergent_screen_derivative_fails_in_workgroup() {
 	}
 	"#;
 
-	let executable = compile_test_program(script, Program::new(&builtins));
+	let executable = compile_source(script);
 	let slot = ResourceSlot::new(0);
 	let mut buffer = executable.array_buffer(slot, 4);
 	let lanes = [

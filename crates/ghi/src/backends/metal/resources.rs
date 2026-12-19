@@ -15,12 +15,6 @@ pub(crate) struct StoredCommandBuffer {
 	pub(crate) name: Option<String>,
 }
 
-pub(crate) struct Mesh {
-	pub(crate) vertex_buffers: Vec<Option<Retained<ProtocolObject<dyn mtl::MTLBuffer>>>>,
-	pub(crate) index_buffer: Retained<ProtocolObject<dyn mtl::MTLBuffer>>,
-	pub(crate) index_count: u32,
-}
-
 /// The `Task` struct defers work on a resource until frame sequence `frame` has completed its previous submission,
 /// which is the last one that may use the resource.
 ///

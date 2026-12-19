@@ -11,7 +11,8 @@ use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
 use super::{ComputeStage, Pipelines, SinkHistory};
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::Setting;
+use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::SHADING_RATE_PIPELINES;
 use crate::rendering::{MAX_COVERAGE_REGIONS, PipelineManagerClient, Sink, TargetId};
@@ -96,28 +97,8 @@ impl Default for ShadingRateSettings {
 impl ShadingRateSettings {
 	/// The runtime settings, named inside the `render.shading-rate.` port.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "sensitivity",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.sensitivity)),
-			apply: |settings, read| {
-				Ok(Self {
-					sensitivity: read.number() as f32,
-					..settings
-				})
-			},
-		},
-		Setting {
-			name: "environment-luminance",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.environment_luminance)),
-			apply: |settings, read| {
-				Ok(Self {
-					environment_luminance: read.number() as f32,
-					..settings
-				})
-			},
-		},
+		field_setting!("sensitivity", f32 >= 0.0, sensitivity),
+		field_setting!("environment-luminance", f32 >= 0.0, environment_luminance),
 	];
 }
 

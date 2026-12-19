@@ -15,8 +15,6 @@
 
 pub mod animation;
 pub mod components;
-// Prints a watched entity's transform on screen, drawn with the retained UI.
-pub(crate) mod debug_overlay;
 mod drag;
 pub mod element;
 pub mod flow;
@@ -32,7 +30,7 @@ pub mod watch;
 
 pub use accesskit::{self, Role};
 pub use animation::{
-	Animatable, Animation, Easing, EasingState, Ending, Motion, Smoothing, Spring, SpringState, Values, back_out, ease_in,
+	Animatable, Animation, Easing, EasingState, Motion, Smoothing, Spring, SpringState, Values, back_out, ease_in,
 	ease_in_out, ease_out, ease_out_cubic, ease_out_quart, emphasized_out,
 };
 pub use components::{
@@ -53,10 +51,9 @@ pub use geometry::{Anchor, Depth, Geometry, Position, Sizing};
 pub use layout::{
 	ElementGeometry, ElementKey, LayoutExtent,
 	engine::{
-		AnimationFrame, AnimationHandle, ContainerContext, Context, ElementContext, ElementKind, ElementSlot, Engine,
-		EvaluationContext, ExtentChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, PressChangeFuture,
-		FocusBoxChangeFuture, ScrollChangeFuture,
-		Properties, Render, RenderRevision, Runtime, Setup, UiEvent, UiKeyEvent, UiTextEditEvent,
+		AnimationFrame, AnimationHandle, ElementKind, ElementSlot, Engine, EvaluationContext, ExtentChangeFuture,
+		FocusBoxChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, PressChangeFuture, Properties, Render,
+		RenderRevision, Runtime, ScrollChangeFuture, Setup, UiEvent, UiKeyEvent, UiTextEditEvent,
 		reactive::{Next, Polled, Reactive, Source},
 		timer::WaitFuture,
 	},

@@ -1,7 +1,6 @@
 /// The `Device` struct exists to own DX12 GPU resources for the shared GHI device API.
 pub struct Device {
-	/// The XR display, started on first use from `xr_connection`. Declared first so it ends before the device and
-	/// queues it was created on.
+	/// Lazily started XR session; declared first so it drops before the device and queues.
 	#[cfg(feature = "xr")]
 	pub(crate) xr_session: crate::backends::openxr::LazySession<openxr::D3D12>,
 	/// The runtime the device was created for, when `Features::xr` found one; see [`Self::xr_session`].
@@ -17,8 +16,7 @@ pub struct Device {
 	direct_storage_runtime: Result<crate::backends::dx12::io::DirectStorageRuntime, String>,
 	// Descriptor strides are immutable for the lifetime of an ID3D12Device, so query them once.
 	descriptor_handle_increment_sizes: [u32; 4],
-	// Native format support is immutable for a device, so creation queries every DXGI format GHI maps to once and
-	// image validation reads the table. Sorted by format, for a binary search.
+	// Immutable per-device DXGI format support table, sorted by format for binary search.
 	format_support: Box<[windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_FORMAT_SUPPORT]>,
 	settings: Features,
 	info_queue: Option<ID3D12InfoQueue>,
@@ -48,29 +46,24 @@ pub struct Device {
 	indirect_draw_signature: Option<ID3D12CommandSignature>,
 	indirect_mesh_dispatch_signature: Option<ID3D12CommandSignature>,
 	shaders: Vec<Shader>,
-	meshes: Vec<Mesh>,
 	pub(crate) swapchains: crate::resources::swapchain::Swapchains<Swapchain>,
 	synchronizers: Vec<Synchronizer>,
 	synchronizer_masters: Vec<SynchronizerHandle>,
 	last_frame_synchronizers: [Option<SynchronizerHandle>; crate::MAX_FRAMES_IN_FLIGHT],
 	texture_readbacks: crate::context::TextureReadbackRegistry<TextureReadback>,
 	counters: crate::submission::counters::Counters,
-	/// The timestamp query heap and the mapped readback buffer it resolves into, created by the first counter write.
-	/// Stays `None` when counters are disabled, because no counter writes.
+	/// Lazily created timestamp query heap and readback buffer (`None` when counters are disabled).
 	counter_storage: Option<QueryStorage>,
 	/// The pipeline statistics query heap and its mapped readback buffer, created by the first statistics counter.
 	statistics_storage: Option<QueryStorage>,
-	/// The statistics counters a recording opened and hasn't ended, with the command buffer each began in, since a
-	/// statistics query must begin and end in one command list.
+	/// Open pipeline-statistics counters with their originating command buffer (must begin and end in one list).
 	open_statistics: SmallVec<[(crate::CounterHandle, CommandBufferHandle); 4]>,
 	/// The timestamp frequency of the queue each frame sequence last recorded counters on.
 	counter_frequencies: [u64; crate::MAX_FRAMES_IN_FLIGHT],
 	untracked_present_work: bool,
-	/// The RTVs or DSVs of each attachment image, by native resource and format; see
-	/// [`Device::materialize_attachment_views`].
+	/// Cached RTVs/DSVs per (resource, format, read_only); see [`Device::materialize_attachment_views`].
 	attachment_views: HashMap<AttachmentViewKey, DescriptorHeap>,
-	/// A null RTV for each DXGI format, which fills the slot of an attachment a render pass reads, so the bound
-	/// render-target formats still match the pass's pipelines; see [`Device::read_attachments_native`].
+	/// Null RTVs per DXGI format to fill read-only attachment slots so pipeline RT formats still match; see [`Device::read_attachments_native`].
 	null_render_target_views: HashMap<i32, DescriptorHeap>,
 	retained_clear_uav_descriptors: HashMap<usize, RetainedCpuDescriptor>,
 	clear_uav_descriptor_pages: Vec<DescriptorHeapArena>,
@@ -78,25 +71,17 @@ pub struct Device {
 	buffer_states: HashMap<usize, BufferBarrierState>,
 	image_states: HashMap<usize, TextureBarrierState>,
 	pub(crate) image_groups: crate::resources::image_group::ImageGroups,
-	/// The image-group members whose memory an image reused when it got new contents, by the image's native resource
-	/// key. The image's next transition deactivates each of them, flushing their writes, before it activates the image.
+	/// Aliased image-group predecessors whose writes must be flushed before activating this resource.
 	image_deactivations: HashMap<usize, SmallVec<[ID3D12Resource; 4]>>,
-	/// The native resource keys transitioned so far in the open unordered group of
-	/// [`crate::submission::command_buffer::CommandBufferRecording::unordered`], while one is open. A resource's later
-	/// unordered-access uses in the group get no UAV barrier, because the group's caller promised its commands touch
-	/// disjoint memory.
+	/// Resource keys already transitioned in the open [`crate::submission::command_buffer::CommandBufferRecording::unordered`] group; later UAV uses skip barriers.
 	pub(super) unordered_group: Option<SmallVec<[usize; 16]>>,
-	/// Whether the unordered accesses of each resource since its last barrier in the open recording include a write,
-	/// by native resource key. Two reads in a row need no UAV barrier between them, so a use only waits on a write.
-	/// A resource the recording has not touched is missing, and counts as written, since an earlier recording may
-	/// have left a write unordered. Cleared when a recording starts.
+	/// Tracks whether a resource had a UAV write since its last barrier in this recording (absent = assumed written; cleared on recording start).
 	pub(super) unordered_writes: HashMap<usize, bool>,
 	/// The heaps backing each image group's members, indexed by group.
 	image_group_heaps: Vec<SmallVec<[ID3D12Heap; 2]>>,
 	/// Whether the device was created with the ray tracing feature on a GPU with DXR tier 1.1.
 	ray_tracing_supported: bool,
-	/// How render passes read a shading-rate attachment, or `None` unless the device was created with the variable
-	/// rate shading feature on a GPU with variable rate shading tier 2.
+	/// VRS tier-2 shading-rate support when enabled, else `None`.
 	shading_rate: Option<crate::ShadingRateSupport>,
 	acceleration_structures: crate::backends::dx12::acceleration_structures::AccelerationStructures,
 	shader_binding_tables: Vec<crate::backends::dx12::ray_tracing::ShaderBindingTable>,
@@ -125,8 +110,7 @@ impl Drop for Device {
 impl Device {
 	/// Retains every object that queued GPU work may still reference when shutdown cannot prove completion.
 	fn retain_gpu_state_after_failed_shutdown(&mut self) {
-		// Child objects do not make the application's resource lifetime implicit. Keep one device reference and
-		// every potentially referenced allocation alive until process teardown instead of risking a GPU use-after-free.
+		// Leak device and live allocations on failed idle-wait to avoid GPU use-after-free before process exit.
 		std::mem::forget(self.device.clone());
 
 		macro_rules! retain_field {
@@ -149,7 +133,6 @@ impl Device {
 		retain_field!(indirect_draw_signature);
 		retain_field!(indirect_mesh_dispatch_signature);
 		retain_field!(shaders);
-		retain_field!(meshes);
 		retain_field!(swapchains);
 		retain_field!(synchronizers);
 		retain_field!(attachment_views);
@@ -168,10 +151,20 @@ impl Device {
 }
 
 mod acceleration_structures;
-mod commands;
+mod commands {
+	mod compute;
+	mod descriptors;
+	mod raster;
+	mod submission;
+}
 mod counters;
 use counters::QueryStorage;
-mod descriptors;
+mod descriptors {
+	mod descriptor_heaps;
+	mod descriptor_sets;
+	mod pipeline_layout;
+	mod view_descriptors;
+}
 mod dred;
 pub(crate) use dred::device_removed_report;
 mod initialization;
@@ -180,7 +173,12 @@ mod initialization;
 mod device_pipelines;
 mod presentation;
 mod ray_tracing;
-mod resources;
+mod resources {
+	mod buffers;
+	mod commands;
+	mod images;
+	mod io;
+}
 mod transfers;
 mod xr;
 
@@ -193,9 +191,7 @@ pub(crate) struct StoredQueue {
 	timestamp_frequency: u64,
 }
 
-/// Validates that a queue workload can use the backend's unified DIRECT command-list path, which serves raster,
-/// ray-tracing, compute, and transfer work. Enhanced layouts persist across submissions, and DIRECT lists can legally
-/// consume layouts left by any of them.
+/// Validates that `requested` fits the unified DIRECT command-list path (raster, RT, compute, transfer).
 pub(crate) fn validate_d3d12_workloads(requested: WorkloadTypes) -> Result<(), &'static str> {
 	if requested.is_empty() {
 		Err("Invalid DX12 workload selection. The most likely cause is that the queue was created without a workload.")
@@ -227,8 +223,7 @@ struct CommandBufferFrame {
 	recorded_readbacks: SmallVec<[TextureCopyHandle; 4]>,
 	/// What the recording did to acceleration structures, which the context settles when the recording executes.
 	recorded_builds: crate::backends::dx12::acceleration_structures::RecordedBuilds,
-	/// The vertex buffer views the recording bound, kept so binding a raster pipeline afterwards can give them its
-	/// strides.
+	/// Bound vertex buffer views, kept so a later raster pipeline bind can patch their strides.
 	vertex_buffer_views: SmallVec<[D3D12_VERTEX_BUFFER_VIEW; 4]>,
 	/// The vertex strides of the raster pipeline the recording bound last, by input slot.
 	vertex_strides: SmallVec<[u32; 4]>,
@@ -238,11 +233,9 @@ struct CommandBufferFrame {
 	clear_descriptors: Option<DescriptorLease>,
 	/// Clear descriptor ranges outgrown during the recording, given back once its submission completes.
 	retired_clear_descriptors: SmallVec<[std::ops::Range<usize>; 2]>,
-	/// Descriptor set ranges this recording read before their set moved away from them, as (sampler heap, range).
-	/// They go back once the recording's submission completes.
+	/// Superseded descriptor-set ranges `(is_sampler_heap, range)` freed once this submission completes.
 	retired_set_descriptors: SmallVec<[(bool, std::ops::Range<usize>); 2]>,
-	/// Counts the recordings this frame started, so a set copy can tell whether the recording that bound it finished:
-	/// a frame starts a new recording only after its previous submission completed.
+	/// Recording counter per frame slot so descriptor copies know whether their last reader has finished.
 	generation: u64,
 	is_open: bool,
 	recorded_work: bool,
@@ -458,8 +451,7 @@ struct EnhancedBarrierBatch {
 	global: SmallVec<[D3D12_GLOBAL_BARRIER; 4]>,
 	buffer: SmallVec<[D3D12_BUFFER_BARRIER; 32]>,
 	texture: SmallVec<[D3D12_TEXTURE_BARRIER; 32]>,
-	/// Transitions of images another API moves with legacy barriers, such as an XR runtime's view images, which an
-	/// enhanced barrier can't move out of a layout other than common.
+	/// Legacy barriers for externally managed images (e.g., XR views) that enhanced barriers can't transition from non-COMMON layouts.
 	legacy: SmallVec<[windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER; 2]>,
 }
 
@@ -519,8 +511,7 @@ impl Drop for EnhancedBarrierBatch {
 			unsafe { std::mem::ManuallyDrop::drop(&mut barrier.pResource) };
 		}
 		for barrier in &mut self.legacy {
-			// SAFETY: Each barrier is a transition built once by `legacy_texture_barrier`, whose resource is dropped
-			// exactly here.
+			// SAFETY: Built once by `legacy_texture_barrier`; dropped exclusively here.
 			unsafe { std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource) };
 		}
 	}
@@ -534,11 +525,7 @@ struct DescriptorHeap {
 	gpu_start: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
 }
 
-/// The `ShaderVisibleHeaps` struct owns the two descriptor heaps that shaders index directly, and keeps track of
-/// the ranges of them that descriptor sets and UAV clears lease.
-///
-/// The sampler heap starts with the [`FIXED_SAMPLER_COUNT`] fixed samplers, which shaders index by their state; set
-/// ranges come after them.
+/// Shader-visible resource and sampler heaps (sampler heap reserves the first [`FIXED_SAMPLER_COUNT`] slots for fixed samplers) plus their range allocators.
 struct ShaderVisibleHeaps {
 	resources: DescriptorHeap,
 	samplers: DescriptorHeap,
@@ -548,19 +535,16 @@ struct ShaderVisibleHeaps {
 	resource_capacity: u32,
 }
 
-/// How many CBV, SRV, and UAV descriptors the shader-visible resource heap holds, across every descriptor set and
-/// frame copy of a rendering context.
+/// Shader-visible CBV/SRV/UAV heap capacity for a rendering context.
 pub(crate) const RESOURCE_HEAP_CAPACITY: u32 = 1 << 18;
 
-/// How many descriptors a factory's resource heap holds. A factory only compiles, so it never leases one, and this is
-/// the least D3D12 creates.
+/// Minimum D3D12 resource heap capacity for compile-only factories that never lease descriptors.
 pub(crate) const FACTORY_RESOURCE_HEAP_CAPACITY: u32 = 1;
 
 /// How many samplers the shader-visible sampler heap holds, the most a D3D12 shader-visible sampler heap may hold.
 const SAMPLER_HEAP_CAPACITY: u32 = 2048;
 
-/// The `DescriptorLease` struct is one range of the shader-visible resource heap that a command-buffer frame fills
-/// from its start, one descriptor at a time.
+/// Bump-allocated range of the shader-visible resource heap for a command-buffer frame's UAV clears.
 struct DescriptorLease {
 	range: std::ops::Range<usize>,
 	used: u32,
@@ -606,11 +590,7 @@ struct RenderTargetAttachment {
 	depth: bool,
 }
 
-/// The `Buffer` struct keeps one logical DX12 buffer: the storage of each of its copies, which GPU work and the CPU
-/// both use directly.
-///
-/// A buffer with [`crate::Copies::PerFrame`] has one copy for each frame sequence, all created with the buffer, so a
-/// frame never shares storage with another frame in flight.
+/// Logical DX12 buffer holding copy 0 plus per-frame copies when [`crate::Copies::PerFrame`].
 pub(crate) struct Buffer {
 	/// The storage of copy 0, which every sequence uses when the buffer has one copy.
 	memory: BufferMemory,
@@ -635,11 +615,7 @@ impl Buffer {
 		}
 	}
 
-	/// Returns the typed CPU view of the copy `sequence_index` uses.
-	///
-	/// # Panics
-	///
-	/// Panics when the copy has no CPU mapping, which only buffers with host access have.
+	/// Returns the typed CPU view for `sequence_index`; panics if the buffer has no CPU mapping.
 	fn typed_pointer<T: ?Sized + crate::resources::buffer::BufferContents>(&self, sequence_index: u8) -> *mut T {
 		let memory = self.memory(sequence_index);
 		let data = if self.size == 0 {
@@ -658,8 +634,7 @@ impl Buffer {
 	}
 }
 
-/// The `BufferMemory` struct is the native resource of one copy of a buffer, and its persistent CPU mapping when the
-/// buffer has host access.
+/// Native resource for one buffer copy plus its persistent CPU mapping (when host-accessible).
 pub(crate) struct BufferMemory {
 	resource: Option<ID3D12Resource>,
 	/// The CPU address of the whole resource, mapped for its lifetime, or null for GPU-local memory.
@@ -709,17 +684,13 @@ struct TextureReadback {
 pub(crate) enum BufferHeapKind {
 	/// GPU-local memory the CPU can't map, for buffers with [`crate::HostAccess::None`].
 	Default,
-	/// Write-combined system memory the CPU writes, for buffers with [`crate::HostAccess::Write`]. It's the memory an
-	/// upload heap uses on a discrete GPU, in a custom heap, so shaders and copies may also write it, which an upload
-	/// heap allows neither of.
+	/// Write-combined custom heap for [`crate::HostAccess::Write`] (unlike upload heaps, allows GPU/copy writes too).
 	Upload,
-	/// CPU-cached system memory the CPU reads, for buffers with [`crate::HostAccess::Read`]. A custom heap rather than
-	/// a readback heap, so shaders may write it and copies may read it; GPU access to it crosses the bus.
+	/// CPU-cached custom heap for [`crate::HostAccess::Read`] (allows shader writes and copy reads; GPU access crosses bus).
 	Readback,
 }
 
-// SAFETY: `mapped` points into the mapping of the value's own resource, which it unmaps on drop and shares with no
-// other value, so moving the memory to another thread is sound.
+// SAFETY: `mapped` belongs exclusively to this value's resource and is unmapped on drop.
 unsafe impl Send for BufferMemory {}
 
 impl Drop for BufferMemory {
@@ -767,17 +738,12 @@ struct Sampler {
 	max_lod: f32,
 }
 
-/// The `DescriptorSet` struct is one frame's copy of a descriptor set: the retained writes of its layout's
-/// descriptors, and the ranges of the shader-visible heaps that hold their native descriptors.
-///
-/// A shader finds the set through two root constants, its resource and sampler bases, so binding the set writes only
-/// those. A write changes the retained descriptor and queues its element in `stale`; the native descriptor follows at
-/// the copy's next bind, which records for the copy's own frame sequence, so the heap never changes under queued work.
+/// One frame's copy of a descriptor set: retained writes plus shader-visible heap ranges addressed via two root constants.
+/// Writes mark `stale` elements; native descriptors materialize on bind without mutating ranges read by in-flight work.
 pub(crate) struct DescriptorSet {
 	pub(crate) next: Option<crate::resources::descriptors::DescriptorSetHandle>,
 	sequence_index: u8,
-	/// The recording that bound this copy last. While its work may still run, a changed copy moves to new heap ranges
-	/// at its next bind instead of overwriting the ones that work reads.
+	/// Last recording that bound this copy; if still live, a dirty bind moves to fresh heap ranges instead of overwriting.
 	reader: Option<SetReader>,
 	layout: crate::resources::shader::DescriptorSetLayout,
 	/// The heap index of the set's first descriptor; the set holds `layout.element_count()` of them.
@@ -790,8 +756,7 @@ pub(crate) struct DescriptorSet {
 	stale: Vec<u32>,
 }
 
-/// The `SetReader` struct names one recording of a command buffer frame, so a descriptor set copy can tell whether
-/// work that reads its heap ranges may still run.
+/// Identifies a frame recording so a descriptor set copy knows if its heap ranges may still be in flight.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SetReader {
 	command_buffer: CommandBufferHandle,
@@ -806,8 +771,7 @@ struct RetainedDescriptor {
 	frame_offset: i32,
 }
 
-/// The `PipelineSet` struct is one descriptor set layout a pipeline's stages read, which the bound set created from
-/// the same layout fills.
+/// One descriptor set layout read by a pipeline's stages.
 struct PipelineSet {
 	layout: crate::resources::shader::DescriptorSetLayout,
 	/// The layout's resources any stage uses, as a mask over [`crate::resources::shader::DescriptorSetLayout::resources`].
@@ -817,8 +781,7 @@ struct PipelineSet {
 /// The `StageSets` struct is the root-constant parameter that gives one shader stage the bases of its sets.
 struct StageSets {
 	root_parameter: u32,
-	/// For each set position of the stage's shader, up to the last one it reads, the set's index in
-	/// [`NativePipelineLayout::sets`], or `None` when the stage reads nothing from it.
+	/// Maps each shader set position to its [`NativePipelineLayout::sets`] index, or `None` if unused.
 	sets: SmallVec<[Option<u8>; 8]>,
 }
 
@@ -830,8 +793,7 @@ struct RootSignatureKey {
 	stages: SmallVec<[(i32, u32); 3]>,
 }
 
-/// The `NativePipelineLayout` struct is how one pipeline finds its descriptor sets: its root signature, the set
-/// layouts its stages read, and where each stage's set bases go.
+/// Pipeline root signature, set layouts, and per-stage root-constant base bindings.
 pub(crate) struct NativePipelineLayout {
 	root_signature: ID3D12RootSignature,
 	sets: SmallVec<[PipelineSet; 4]>,
@@ -845,15 +807,11 @@ pub(crate) struct Pipeline {
 	pub(crate) kind: PipelineKind,
 	native: NativePipeline,
 	has_mesh_shader: bool,
-	/// The bytes one vertex takes in each input slot, by slot. D3D12 reads the stride from the vertex buffer view, not
-	/// from the pipeline, so binding the pipeline puts these in the bound views.
+	/// Per-slot vertex strides patched onto bound vertex buffer views (D3D12 stores strides on views, not PSOs).
 	vertex_strides: SmallVec<[u32; 4]>,
 }
 
-/// The `NativePipeline` enum is the native object that binding a pipeline sets on a command list.
-///
-/// A pipeline can't exist without one, so a bound raster or compute pipeline always records its draws and dispatches.
-/// Creation panics instead of producing a pipeline with no native object; see [`Device::create_compute_pipeline`].
+/// Native pipeline object bound on a command list (creation panics rather than leaving an empty state; see [`Device::create_compute_pipeline`]).
 pub(crate) enum NativePipeline {
 	/// The pipeline state of a raster, mesh, or compute pipeline.
 	State(ID3D12PipelineState),
@@ -861,8 +819,7 @@ pub(crate) enum NativePipeline {
 	RayTracing(Box<crate::backends::dx12::ray_tracing::RayTracingState>),
 }
 
-/// The `CompiledPipeline` struct is a pipeline no context owns yet: its layout and its native state, which a factory
-/// thread or the owning context compiled. Compiled objects belong to the device, so any context of it can intern one.
+/// Context-independent compiled pipeline ready to be interned by any context of the same device.
 pub(crate) struct CompiledPipeline {
 	layout: NativePipelineLayout,
 	kind: PipelineKind,
@@ -914,9 +871,7 @@ struct Shader {
 	descriptor_sets: Box<[crate::resources::shader::ShaderDescriptorSet]>,
 }
 
-/// The `DxcCompiler` struct keeps the validated compiler and cache identity available to runtime HLSL compilation.
-///
-/// Each value owns its own native compiler, so a clone given to another context never shares one with it.
+/// Validated DXC compiler and cache identity; each clone owns a separate COM instance to stay thread-safe.
 pub(crate) struct DxcCompiler {
 	native: IDxcCompiler3,
 	identity: Box<str>,
@@ -948,44 +903,26 @@ impl Clone for DxcCompiler {
 	}
 }
 
-// SAFETY: DXC compilers are free-threaded COM objects, and each value owns its own instance (see `Clone`), so moving
-// one to another thread never lets two threads use the same compiler at once.
+// SAFETY: DXC compilers are free-threaded COM objects and each value owns its own instance (see `Clone`).
 unsafe impl Send for DxcCompiler {}
 
-struct Mesh {
-	index_count: u32,
-	/// Byte sizes of the vertex and index buffers, which the draw's buffer views cover.
-	vertex_bytes: u32,
-	index_bytes: u32,
-	vertex_size: usize,
-	vertex_resource: Option<ID3D12Resource>,
-	index_resource: Option<ID3D12Resource>,
-}
-
-/// Returns how many DXGI buffers a swapchain holds: the desired count, but never fewer than one more than the frames in
-/// flight, nor more than the eight tracked backbuffers.
-///
-/// Each frame sequence may queue a present while another buffer stays on screen, so the extra buffer lets the
-/// swapchain's frame latency match the frames in flight without `Present` blocking. See [`super::pacing::frame_latency`].
+/// Clamps DXGI swapchain buffer count to `[max(frames + 1, 2), 8]` so `Present` doesn't block; see [`super::pacing::frame_latency`].
 pub(crate) fn swapchain_image_count(frames: u8, desired_image_count: Option<u8>) -> u8 {
 	let minimum = (frames + 1).max(2);
 	desired_image_count.unwrap_or(minimum).clamp(minimum, 8)
 }
 
-/// The `Native` enum names what a swapchain shows its images on, so the DXGI calls only windows make stay with the
-/// windows and XR views reach the runtime instead.
+/// Distinguishes DXGI window swapchains from XR runtime view swapchains.
 pub(crate) enum Native {
 	/// A window's DXGI swapchain.
 	Window {
 		/// The window, which the swapchain only queries for its client extent.
 		handles: window::Handles,
 		swapchain: IDXGISwapChain3,
-		/// Signals when the swapchain's present queue has room for another frame. Acquisition waits on it, so each
-		/// tick starts when the display takes a frame instead of blocking inside `Present` after the tick simulated.
+		/// Waitable latency handle so acquisition paces ticks instead of blocking inside `Present`.
 		latency_waitable: windows::core::Owned<HANDLE>,
 	},
-	/// View `view` of the XR display. Its images, in `backbuffers`, belong to the runtime, which hands one out at
-	/// acquisition and takes it back at presentation. See [XR](/docs/reference/xr).
+	/// XR display view index whose backbuffers are owned by the runtime.
 	XrView(usize),
 }
 
@@ -1008,8 +945,7 @@ pub(crate) struct Swapchain {
 	queue_handle: QueueHandle,
 	/// The minimum time between presented frames; `None` presents on the next refresh.
 	pub(crate) present_interval: Option<std::time::Duration>,
-	/// The earliest time the next acquisition may start when `present_interval` is set and no sync interval can hold
-	/// it.
+	/// Earliest next acquisition time when `present_interval` cannot be expressed as a sync interval.
 	pub(crate) next_present_slot: Option<std::time::Instant>,
 	/// The flags the swapchain was created with, which every `ResizeBuffers` call must repeat.
 	flags: DXGI_SWAP_CHAIN_FLAG,
@@ -1019,23 +955,16 @@ pub(crate) struct Swapchain {
 	frame_latency: u32,
 	/// The sync interval the next present uses, chosen at acquisition from the mode and `present_interval`.
 	sync_interval: u32,
-	/// The refresh interval of the window's monitor, with the monitor and when it was read; see
-	/// [`Self::refresh_interval`].
+	/// Cached monitor refresh interval; see [`Self::refresh_interval`].
 	refresh: Option<(HMONITOR, std::time::Instant, Option<std::time::Duration>)>,
-	/// The `SyncQPCTime` last converted to an `Instant`, with the result. Converting reads two clocks, so converting an
-	/// unchanged time again would land on a slightly different instant.
+	/// Last `(SyncQPCTime, Instant)` conversion, cached to avoid two-clock jitter on repeated reads.
 	shown_instant: Option<(i64, std::time::Instant)>,
 	/// The time the previous acquisition predicted its frame would be shown.
 	last_target: Option<std::time::Instant>,
 }
 
 impl Swapchain {
-	/// Releases the backbuffers, which DXGI requires before `ResizeBuffers`, and resizes the swapchain to
-	/// `image_count` buffers of `extent`.
-	///
-	/// # Panics
-	///
-	/// Panics when DXGI rejects the resize.
+	/// Releases backbuffers (required by DXGI) and resizes the swapchain; panics if DXGI rejects it.
 	fn resize_buffers(&mut self, image_count: u8, extent: Extent) {
 		let Native::Window { swapchain, .. } = &self.native else {
 			unreachable!("XR views keep the extent the runtime recommended");
@@ -1061,10 +990,7 @@ impl Swapchain {
 	/// How often the refresh interval of an unchanged monitor is read again, so a display mode change is picked up.
 	const REFRESH_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-	/// Returns the refresh interval of the monitor that shows most of the window.
-	///
-	/// Reading a display mode is slow, so the result is kept until the window moves to another monitor or
-	/// [`Self::REFRESH_RECHECK`] passes.
+	/// Returns the window's monitor refresh interval, cached until monitor change or [`Self::REFRESH_RECHECK`].
 	fn refresh_interval(&mut self) -> Option<std::time::Duration> {
 		let Native::Window { handles, .. } = &self.native else {
 			return None;
@@ -1083,8 +1009,7 @@ impl Swapchain {
 	}
 }
 
-// SAFETY: The window handles are identifiers, and the only call made with them, `GetClientRect`, is valid from any
-// thread. Every other field is a free-threaded D3D12/DXGI interface or plain data.
+// SAFETY: Window handles are only passed to thread-safe `GetClientRect`; all other fields are free-threaded or plain data.
 unsafe impl Send for Swapchain {}
 
 pub(crate) struct Synchronizer {
@@ -1185,42 +1110,6 @@ impl crate::device::Device for Device {
 }
 
 impl crate::context::ContextCreate for Device {
-	fn add_mesh_from_vertices_and_indices(
-		&mut self,
-		_vertex_count: u32,
-		index_count: u32,
-		vertices: &[u8],
-		indices: &[u8],
-		vertex_layout: &[VertexElement],
-	) -> MeshHandle {
-		let vertex_size = vertex_layout.iter().map(|element| element.format.size()).sum::<usize>();
-		let (vertex_resource, vertex_pointer, _) = self.create_buffer_resource(vertices.len(), crate::HostAccess::Write);
-		let (index_resource, index_pointer, _) = self.create_buffer_resource(indices.len(), crate::HostAccess::Write);
-		if !vertex_pointer.is_null() {
-			unsafe {
-				std::ptr::copy_nonoverlapping(vertices.as_ptr(), vertex_pointer, vertices.len());
-			}
-		}
-		if !index_pointer.is_null() {
-			unsafe {
-				std::ptr::copy_nonoverlapping(indices.as_ptr(), index_pointer, indices.len());
-			}
-		}
-
-		self.meshes.push(Mesh {
-			index_count,
-			vertex_bytes: u32::try_from(vertices.len()).expect(
-				"Failed to add a DX12 mesh: its vertex data is 4 GiB or larger. The most likely cause is a mesh that was not split. Split the mesh into parts under 4 GiB.",
-			),
-			index_bytes: u32::try_from(indices.len()).expect(
-				"Failed to add a DX12 mesh: its index data is 4 GiB or larger. The most likely cause is a mesh that was not split. Split the mesh into parts under 4 GiB.",
-			),
-			vertex_size,
-			vertex_resource,
-			index_resource,
-		});
-		MeshHandle::from_index((self.meshes.len() - 1) as u64)
-	}
 	fn create_shader(
 		&mut self,
 		name: Option<&str>,
@@ -1230,11 +1119,7 @@ impl crate::context::ContextCreate for Device {
 	) -> Result<ShaderHandle, ()> {
 		Device::create_shader(self, name, shader_source_type, stage, descriptor_sets)
 	}
-	/// Creates a descriptor set from `layout`, with one copy for each frame in flight.
-	///
-	/// Each copy leases its ranges of the shader-visible heaps now and holds them for its lifetime, so binding it
-	/// only writes two root constants. Next, fill it with [`Self::write`] and bind it with a pipeline whose shaders
-	/// declare `layout`.
+	/// Creates per-frame descriptor set copies with permanent heap leases so binding only writes two root constants.
 	fn create_descriptor_set(
 		&mut self,
 		_name: Option<&str>,
@@ -1277,10 +1162,7 @@ impl crate::context::ContextCreate for Device {
 		});
 		crate::ShaderBindingTableHandle::from_index(self.shader_binding_tables.len() as u64 - 1)
 	}
-	/// Fills a new buffer with one record per entry of `hit_groups` for `pipeline`, and makes it the table's.
-	///
-	/// Recordings that traced with the table's old buffer keep it alive until they complete, so their traces keep their
-	/// records.
+	/// Replaces `table`'s records in a fresh upload buffer so in-flight recordings keep reading their old records.
 	fn write_shader_binding_table(
 		&mut self,
 		table: crate::ShaderBindingTableHandle,
@@ -1343,8 +1225,7 @@ impl crate::context::ContextCreate for Device {
 		);
 		BufferHandle(BaseBufferHandle::from_index(handle), std::marker::PhantomData)
 	}
-	/// Builds a buffer the CPU writes and writes every copy with `initialize`; see
-	/// [`crate::context::ContextCreate::build_buffer_with`].
+	/// Builds and initializes a host-writable buffer; see [`crate::context::ContextCreate::build_buffer_with`].
 	fn build_buffer_with<T: ?Sized + crate::resources::buffer::BufferContents>(
 		&mut self,
 		builder: buffer::Builder,
@@ -1470,8 +1351,7 @@ impl crate::context::ContextCreate for Device {
 		});
 		BottomLevelAccelerationStructureHandle::from_bits(handle)
 	}
-	/// Creates a top-level structure with one copy for each frame in flight, each sized for `max_instance_count`
-	/// instances and with instance records of its own.
+	/// Creates a per-frame top-level structure with dedicated upload instance buffers per copy.
 	fn create_top_level_acceleration_structure(
 		&mut self,
 		name: Option<&str>,
@@ -1520,8 +1400,7 @@ impl crate::context::ContextCreate for Device {
 		});
 		self.retire_after_recorded_frames(bottom_level.resource);
 	}
-	/// Destroys the top-level structure `handle` names, and every copy, once the frames recorded before this call
-	/// complete.
+	/// Retires the top-level structure and its copies after previously recorded frames complete.
 	fn destroy_top_level_acceleration_structure(&mut self, handle: TopLevelAccelerationStructureHandle) {
 		let top_level = self.acceleration_structures.top_levels.remove(handle.bits()).unwrap_or_else(|| {
 			panic!(
@@ -1533,8 +1412,7 @@ impl crate::context::ContextCreate for Device {
 			self.retire_after_recorded_frames(copy.instances);
 		}
 	}
-	/// DX12 counters share one timestamp heap and one statistics heap, so a counter is only a slot owner and needs no
-	/// native object.
+	/// Allocates a counter slot (DX12 shares one timestamp heap and one statistics heap across all counters).
 	fn create_counter(&mut self, _name: Option<&str>, kind: crate::CounterKind) -> crate::CounterHandle {
 		self.counters.create(kind)
 	}
@@ -1680,8 +1558,7 @@ impl crate::context::Context for Device {
 			}
 		}
 
-		// A buffer with a copy per frame gets copies for new sequences and drops those of removed ones, which no queued
-		// work uses now that the queues are idle.
+		// Per-frame buffers grow/shrink to `frames` now that queues are idle.
 		let mut retired_buffer_keys = SmallVec::<[usize; 8]>::new();
 		for index in 0..self.buffers.len() {
 			let buffer = &self.buffers[index];
@@ -1716,12 +1593,7 @@ impl crate::context::Context for Device {
 			.unwrap_or(0)
 	}
 
-	/// Gives the whole mapping of a one-copy buffer to the caller; see
-	/// [`crate::context::Context::map_unsynchronized`].
-	///
-	/// # Safety
-	///
-	/// The caller must keep the buffer alive and prevent concurrent access for the lifetime of the returned mapping.
+	/// Maps a single-copy buffer unsynchronized; see [`crate::context::Context::map_unsynchronized`] for safety contract.
 	unsafe fn map_unsynchronized<T: ?Sized + crate::resources::buffer::BufferContents>(
 		&mut self,
 		buffer_handle: BufferHandle<T>,
@@ -1730,19 +1602,11 @@ impl crate::context::Context for Device {
 		crate::resources::buffer::assert_unsynchronized_mappable(buffer.host_access, buffer.copies);
 		let pointer = buffer.typed_pointer::<T>(0);
 		// SAFETY: The caller accepts the lifetime and exclusivity requirements documented by this method.
-		unsafe { crate::resources::buffer::Mapping::from_raw_parts(pointer.cast::<u8>(), T::byte_count(pointer)) }
+		unsafe { crate::resources::buffer::Mapping::from_typed(pointer) }
 	}
 
-	/// Applies retained descriptor writes to every frame copy of their sets.
-	///
-	/// Each copy keeps the write and queues its element; the native descriptor follows at the copy's next bind. Work
-	/// recorded before that bind keeps reading the old descriptors: when a recording that may still run read the copy,
-	/// the bind moves the copy to new heap ranges instead of overwriting them.
-	///
-	/// # Panics
-	///
-	/// Panics when a write doesn't fit its set's layout (see [`crate::resources::descriptors::DescriptorWrite::target`]), or when
-	/// a frame offset's magnitude reaches the resource's copy count.
+	/// Records descriptor writes across every frame copy (deferred to bind; dirty in-flight copies relocate heap ranges).
+	/// Panics if a write mismatches layout ([`crate::resources::descriptors::DescriptorWrite::target`]) or its frame offset exceeds copy count.
 	fn write(&mut self, descriptor_set_writes: &[DescriptorWrite]) {
 		for write in descriptor_set_writes {
 			if let Some(frame_offset) = write.frame_offset {
@@ -1796,8 +1660,7 @@ impl crate::context::Context for Device {
 			panic!("Failed to create a DXGI factory. The most likely cause is that the DXGI runtime is unavailable.");
 		});
 
-		// Tearing lets a variable-refresh display show each frame as soon as it is ready. Only immediate presentation
-		// asks for it, and only where the display and driver support it.
+		// Request tearing only for immediate presentation when supported (enables VRR).
 		let allows_tearing = matches!(presentation_mode, PresentationModes::Inmediate) && supports_tearing(&factory);
 		// The waitable object moves the wait for queue room from `Present` to acquisition. See `latency_waitable`.
 		let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
@@ -1833,8 +1696,7 @@ impl crate::context::Context for Device {
 
 		let _ = unsafe { factory.MakeWindowAssociation(window_os_handles.hwnd, DXGI_MWA_NO_ALT_ENTER) };
 
-		// SAFETY: The swapchain was created with the waitable flag, which this call requires. The returned handle is
-		// owned by the caller and closed when `Owned` drops.
+		// SAFETY: Swapchain was created with the waitable flag; `Owned` closes the handle on drop.
 		let latency_waitable = unsafe { windows::core::Owned::new(swapchain.GetFrameLatencyWaitableObject()) };
 
 		self.swapchains.push(Swapchain {
@@ -1873,11 +1735,7 @@ impl crate::context::Context for Device {
 		SwapchainHandle::from_index((self.swapchains.len() - 1) as u64)
 	}
 
-	/// Acquires the backbuffer that `frame` will present before the frame is started.
-	///
-	/// The sequence's fences are waited first so `ResizeBuffers` and backbuffer reuse see released resources,
-	/// matching the guarantee `start_frame` gives for in-frame acquisition. Fences are monotonic, so the later
-	/// `start_frame` wait returns immediately.
+	/// Acquires `frame`'s backbuffer, waiting on sequence fences first so `ResizeBuffers` sees released resources (monotonic fences make `start_frame`'s later wait a no-op).
 	fn acquire_swapchain_image(
 		&mut self,
 		frame: crate::submission::queue::FrameRequest<'_>,
@@ -1972,10 +1830,7 @@ impl crate::context::Context for Device {
 		Ok(readback.data)
 	}
 
-	/// Replaces every copy of an array buffer with zero-initialized copies of `length` elements; see
-	/// [`crate::context::Context::resize_buffer`].
-	///
-	/// The retired copies stay alive until every frame recorded before the resize completes.
+	/// Replaces slice buffer copies with zeroed storage of `length` elements, deferring old copy retirement for in-flight frames.
 	fn resize_buffer<T: ?Sized + crate::resources::buffer::BufferContents>(&mut self, buffer_handle: BufferHandle<T>, length: usize) {
 		let size = T::layout(Some(length)).size();
 		let buffer_handle: BaseBufferHandle = buffer_handle.into();
@@ -2036,109 +1891,12 @@ use ::utils::{
 };
 use smallvec::SmallVec;
 use windows::Win32::Foundation::{HANDLE, RECT};
-use windows::Win32::Graphics::Direct3D::Dxc::{
-	CLSID_DxcCompiler, DXC_CP_UTF8, DXC_OUT_ERRORS, DXC_OUT_OBJECT, DXC_OUT_PDB, DxcBuffer, DxcCreateInstance, IDxcBlob,
-	IDxcCompiler3, IDxcIncludeHandler, IDxcResult, IDxcVersionInfo2,
-};
+use windows::Win32::Graphics::Direct3D::Dxc::*;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_2, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12 as d3d12;
-use windows::Win32::Graphics::Direct3D12::{
-	CLSID_D3D12Debug, CLSID_D3D12SDKConfiguration, D3D_ROOT_SIGNATURE_VERSION_1_2, D3D12_BARRIER_ACCESS,
-	D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, D3D12_BARRIER_ACCESS_COPY_DEST,
-	D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
-	D3D12_BARRIER_ACCESS_INDEX_BUFFER, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_NO_ACCESS,
-	D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-	D3D12_BARRIER_ACCESS_VERTEX_BUFFER, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_LAYOUT,
-	D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
-	D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ, D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-	D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-	D3D12_BARRIER_SUBRESOURCE_RANGE, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING,
-	D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
-	D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_INDEX_INPUT,
-	D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_TYPE_BUFFER,
-	D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE,
-	D3D12_BLEND_OP_ADD, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ZERO, D3D12_BUFFER_BARRIER, D3D12_BUFFER_SRV,
-	D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_NONE, D3D12_BUFFER_UAV_FLAG_RAW,
-	D3D12_CACHED_PIPELINE_STATE, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_VALUE, D3D12_CLEAR_VALUE_0,
-	D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_COMMAND_LIST_FLAG_NONE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-	D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_EQUAL, D3D12_COMPARISON_FUNC_GREATER,
-	D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_COMPARISON_FUNC_NEVER, D3D12_COMPARISON_FUNC_NOT_EQUAL,
-	D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CONSTANT_BUFFER_VIEW_DESC,
-	D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CULL_MODE_BACK, D3D12_CULL_MODE_FRONT,
-	D3D12_CULL_MODE_NONE, D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
-	D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCIL_VALUE,
-	D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DEPTH_STENCIL_VIEW_DESC_0, D3D12_DEPTH_STENCILOP_DESC, D3D12_DEPTH_WRITE_MASK_ALL,
-	D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-	D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-	D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
-	D3D12_DSV_FLAG_NONE, D3D12_DSV_FLAG_READ_ONLY_DEPTH, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS4,
-	D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS4,
-	D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAGS,
-	D3D12_FILL_MODE, D3D12_FILL_MODE_SOLID, D3D12_FILL_MODE_WIREFRAME, D3D12_FILTER, D3D12_FILTER_ANISOTROPIC,
-	D3D12_FILTER_MAXIMUM_ANISOTROPIC, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_FILTER_MINIMUM_ANISOTROPIC,
-	D3D12_FILTER_REDUCTION_TYPE_SHIFT, D3D12_FLOAT32_MAX, D3D12_GLOBAL_BARRIER, D3D12_GPU_BASED_VALIDATION_FLAGS_NONE,
-	D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_DESC,
-	D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-	D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-	D3D12_HEAP_TYPE_UPLOAD, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED, D3D12_INDEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_DESC,
-	D3D12_INDIRECT_ARGUMENT_DESC_0, D3D12_INDIRECT_ARGUMENT_TYPE, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
-	D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-	D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC, D3D12_LOGIC_OP_NOOP, D3D12_MAG_FILTER_SHIFT, D3D12_MEMORY_POOL_UNKNOWN,
-	D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR, D3D12_MIN_FILTER_SHIFT,
-	D3D12_MIP_FILTER_SHIFT, D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_PIPELINE_STATE_FLAGS, D3D12_PIPELINE_STATE_STREAM_DESC,
-	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
-	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
-	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
-	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
-	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
-	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
-	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-	D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RANGE, D3D12_RASTERIZER_DESC, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV,
-	D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RENDER_TARGET_VIEW_DESC_0, D3D12_RESOURCE_DESC1,
-	D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-	D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-	D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_HEAP_TIER,
-	D3D12_RESOURCE_HEAP_TIER_1, D3D12_ROOT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER1,
-	D3D12_ROOT_PARAMETER1_0, D3D12_ROOT_SIGNATURE_DESC2, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-	D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
-	D3D12_RT_FORMAT_ARRAY, D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2DARRAY, D3D12_SAMPLER_DESC,
-	D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SHADER_VISIBILITY,
-	D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_AMPLIFICATION, D3D12_SHADER_VISIBILITY_MESH,
-	D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SRV_DIMENSION_BUFFER,
-	D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-	D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
-	D3D12_STENCIL_OP_KEEP, D3D12_TEX2D_ARRAY_DSV, D3D12_TEX2D_ARRAY_RTV, D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_ARRAY_UAV,
-	D3D12_TEX2D_DSV, D3D12_TEX2D_RTV, D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEX3D_SRV, D3D12_TEX3D_UAV,
-	D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXCUBE_SRV, D3D12_TEXTURE_ADDRESS_MODE, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
-	D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-	D3D12_TEXTURE_BARRIER, D3D12_TEXTURE_BARRIER_FLAG_DISCARD, D3D12_TEXTURE_BARRIER_FLAG_NONE, D3D12_TEXTURE_COPY_LOCATION,
-	D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-	D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE2D,
-	D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-	D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0,
-	D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, D3D12GetInterface, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
-	ID3D12CommandSignature, ID3D12Debug, ID3D12Debug3, ID3D12DescriptorHeap, ID3D12Device10, ID3D12DeviceConfiguration,
-	ID3D12DeviceFactory, ID3D12Fence, ID3D12GraphicsCommandList7, ID3D12Heap, ID3D12InfoQueue, ID3D12PipelineState,
-	ID3D12ProtectedResourceSession, ID3D12Resource, ID3D12RootSignature, ID3D12SDKConfiguration1,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-	DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
-	DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8_SNORM,
-	DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_SNORM,
-	DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_SNORM,
-	DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_SNORM,
-	DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_UNORM,
-	DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT,
-	DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32_SINT,
-	DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_SINT, DXGI_FORMAT_R32G32B32A32_UINT,
-	DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-	CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_FRAME_STATISTICS,
-	DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-	DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-	DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGIFactory5, IDXGISwapChain3,
-};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{BOOL, IUnknown, Interface, PCSTR, PCWSTR};
@@ -2156,7 +1914,7 @@ use crate::resources::rt;
 use crate::{
 	AttachmentInformation, BaseBufferHandle, BottomLevelAccelerationStructureHandle, BufferDescriptor, BufferHandle,
 	ClearValue, CommandBufferHandle, DataTypes, DescriptorSetHandle, DispatchExtent, FilteringModes, Formats, HandleLike as _,
-	ImageHandle, ImageOrSwapchain, MeshHandle, PipelineHandle, PipelineLayoutHandle, PresentKey, PresentationModes,
+	ImageHandle, ImageOrSwapchain, PipelineHandle, PipelineLayoutHandle, PresentKey, PresentationModes,
 	QueueHandle, QueueSelection, RGBAu8, SamplerAddressingModes, SamplerHandle, SamplingReductionModes, ShaderHandle,
 	ShaderTypes, SwapchainHandle, SynchronizerHandle, TextureCopyHandle, TextureReadback as MappedTextureReadback,
 	TextureViewTypes, TopLevelAccelerationStructureHandle, Uses, WorkloadTypes, resources::buffer,

@@ -44,7 +44,7 @@ impl crate::StoredModel for FlipbookModel {
 	fn solve_stored<'de>(
 		stored: crate::SerializableResource,
 		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
+		storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Flipbook>, SolveError>> {
 		crate::r#async::future(async move {
 			let FlipbookModel { frames_per_second, image } = crate::from_slice(&stored.resource).map_err(|error| SolveError::DeserializationFailed(error.to_string()))?;

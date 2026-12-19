@@ -125,7 +125,7 @@ impl crate::StoredModel for MaterialModel {
 	fn solve_stored<'de>(
 		gr: crate::SerializableResource,
 		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
+		storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Material>, SolveError>> {
 		crate::r#async::future(async move {
 			let MaterialModel {
@@ -301,7 +301,7 @@ impl crate::StoredModel for VariantModel {
 	fn solve_stored<'de>(
 		gr: crate::SerializableResource,
 		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
+		storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Variant>, SolveError>> {
 		crate::r#async::future(async move {
 			let VariantModel {

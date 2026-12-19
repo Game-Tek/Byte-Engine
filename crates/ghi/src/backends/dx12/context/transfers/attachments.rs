@@ -168,7 +168,7 @@ impl Device {
 					command_list.ClearUnorderedAccessViewUint(gpu, cpu, &destination, &[r, g, b, a], &[]);
 				}
 				crate::ClearValue::Depth(_) => {}
-				_ => command_list.ClearUnorderedAccessViewFloat(gpu, cpu, &destination, &Self::clear_color_f32(clear), &[]),
+				_ => command_list.ClearUnorderedAccessViewFloat(gpu, cpu, &destination, &clear.to_rgba_f32(), &[]),
 			}
 		}
 		self.mark_command_buffer_work(command_buffer_handle);
@@ -198,7 +198,7 @@ impl Device {
 		let (Some(upload), mapped, _) = self.create_buffer_resource(footprint.total_size, crate::HostAccess::Write) else {
 			return;
 		};
-		let color = Self::clear_color_bytes(clear);
+		let color = clear.to_rgba_u8();
 		let row_pitch = footprint.placed.Footprint.RowPitch as usize;
 		let row_count = footprint.row_count * extent.depth().max(1) as usize;
 		// SAFETY: The mapping covers the footprint's total size, which holds `row_count` rows of `row_pitch` bytes, each

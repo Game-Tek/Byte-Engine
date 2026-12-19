@@ -117,13 +117,10 @@ pub(crate) fn shutter_fraction(shutter: MediaTime, frame_interval: MediaTime) ->
 /// together while scene managers and render passes prepare an output surface.
 #[derive(Debug, Clone, Copy)]
 pub struct Sink {
-	/// The view the frame renders from, without jitter: the camera's, moved to a point of the aperture while the lens
-	/// is sampled.
+	/// The view the frame renders from, without jitter.
 	view: View,
 	/// The sub-pixel offset the frame rasterizes through, in pixels; see [`Self::with_jitter`].
 	jitter: [f32; 2],
-	/// The camera's own view; see [`Self::camera_view`].
-	camera_view: View,
 	/// The extent scene pipelines and the passes before an upscaling pass render at; see [`Self::with_render_scale`].
 	render_extent: Extent,
 	/// The sink's own pixel extent: its window's or render image's.
@@ -173,7 +170,6 @@ impl Sink {
 	pub fn new(view: View, extent: Extent, index: usize) -> Self {
 		Self {
 			view,
-			camera_view: view,
 			jitter: [0.0; 2],
 			render_extent: extent,
 			output_extent: extent,
@@ -215,27 +211,12 @@ impl Sink {
 	/// which a lens can't focus.
 	pub(crate) fn thin_lens(&self) -> [f32; 3] {
 		let [f_number, focus_distance, sensor_height] = self.lens;
-		let focal_length = sensor_height / (2.0 * (self.camera_view.y_fov().to_radians() * 0.5).tan());
+		let focal_length = sensor_height / (2.0 * (self.view.y_fov().to_radians() * 0.5).tan());
 		[
 			focal_length,
 			focal_length / f_number,
 			focus_distance.max(focal_length + MIN_FOCUS_BEYOND_FOCAL_LENGTH),
 		]
-	}
-
-	/// Moves the view to the point `sample` of the lens's aperture, a point within the unit disc, keeping the focus
-	/// distance in focus. Call it after [`Self::with_lens`]. A pass that sees a frame from many such points, such as
-	/// the depth-of-field reference, averages them into the lens's blur.
-	///
-	/// The aperture is scaled by `S / (S − F)`, for focus distance `S` and focal length `F`, so that each depth blurs
-	/// by the thin-lens circle of confusion a lens of that focal length on the camera's sensor gives it.
-	pub fn with_lens_sample(mut self, sample: [f32; 2]) -> Self {
-		let [focal_length, aperture, focus_distance] = self.thin_lens();
-		let radius = aperture * 0.5 * focus_distance / (focus_distance - focal_length);
-		self.view = self
-			.camera_view
-			.with_lens_offset([sample[0] * radius, sample[1] * radius], focus_distance);
-		self
 	}
 
 	/// Moves every point the frame rasterizes by `offset` pixels, with `x` growing right and `y` growing down. A pass
@@ -360,10 +341,9 @@ impl Sink {
 		}
 	}
 
-	/// Returns the camera's view before [`Self::with_lens_sample`] moved it, which stays the same while the camera
-	/// stands still.
+	/// Returns the camera's view.
 	pub fn camera_view(&self) -> View {
-		self.camera_view
+		self.view
 	}
 
 	/// Sets how the sink's camera adapts its exposure, as returned by [`crate::rendering::Camera::auto_exposure`].

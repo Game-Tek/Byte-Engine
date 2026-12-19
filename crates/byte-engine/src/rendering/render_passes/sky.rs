@@ -6,10 +6,10 @@ use maths_rs::Vec3f;
 use utils::Extent;
 
 use crate::{
-	configuration::{Accepts, ConfigurationPort, Read, Setting},
+	configuration::{ConfigurationPort, Setting},
 	core::Entity,
 	rendering::{
-		DirectionalLight, Sink, Sun,
+		Configured, DirectionalLight, Sink, Sun, field_setting,
 		render_pass::{
 			EnvironmentMaps, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, SceneBackground,
 			SceneBackgroundTargets, allocate_render_command, simple_compute,
@@ -97,18 +97,7 @@ impl Default for AtmosphereSkyRenderPassSettings {
 
 impl AtmosphereSkyRenderPassSettings {
 	/// The runtime settings, named inside the feature's configuration port.
-	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[Setting {
-		name: "haze",
-		accepts: Accepts::Number { min: 0.0 },
-		value: |settings| Read::Number(f64::from(settings.haze)),
-		apply: |settings, read| {
-			let haze = read.number();
-			Ok(Self {
-				haze: haze as f32,
-				..settings
-			})
-		},
-	}];
+	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[field_setting!("haze", f32 >= 0.0, haze)];
 }
 
 /// The `AtmosphereSky` struct is the atmosphere sky as a scene background: it holds the settings every sink's
@@ -119,24 +108,20 @@ impl AtmosphereSkyRenderPassSettings {
 /// and set it with `crate::rendering::Renderer::set_scene_background`, or with
 /// `crate::application::graphics::GraphicsApplication::setup_atmosphere_sky_render_pass`.
 pub struct AtmosphereSky {
-	settings: AtmosphereSkyRenderPassSettings,
-	configuration: ConfigurationPort,
+	configured: Configured<AtmosphereSkyRenderPassSettings>,
 }
 
 impl AtmosphereSky {
 	/// Creates the sky that starts at `settings` and applies the runtime updates queued on `configuration`.
 	pub fn new(settings: AtmosphereSkyRenderPassSettings, configuration: ConfigurationPort) -> Self {
-		configuration.declare(
-			AtmosphereSkyRenderPassSettings::SETTINGS
-				.iter()
-				.map(|setting| setting.parameter(settings)),
-		);
-		Self { settings, configuration }
+		Self {
+			configured: Configured::new(configuration, AtmosphereSkyRenderPassSettings::SETTINGS, settings),
+		}
 	}
 
 	/// Returns the settings every pass draws with this frame.
 	pub fn settings(&self) -> AtmosphereSkyRenderPassSettings {
-		self.settings
+		self.configured.settings()
 	}
 }
 
@@ -148,8 +133,7 @@ impl RenderFeature for AtmosphereSky {
 	}
 
 	fn update(&mut self) {
-		self.configuration
-			.drain(&mut self.settings, AtmosphereSkyRenderPassSettings::SETTINGS);
+		self.configured.drain();
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> AtmosphereSkyRenderPass {
@@ -748,7 +732,9 @@ mod tests {
 	use maths_rs::Vec3f;
 
 	use crate::configuration::{ConfigurationValue, apply_setting};
-	use crate::rendering::shaders::shader_vm_test::{assert_rgba_close, compile_source, empty_image, rgba, run_at};
+	use crate::rendering::shaders::shader_vm_test::{
+		assert_rgba_close, compile_source, empty_image, rgba, run_at, write_pod,
+	};
 
 	const SKY_SHADER_BESL: &str = include_str!("../../../assets/rendering/sky.besl");
 	const SKY_VIEW_SHADER_BESL: &str = include_str!("../../../assets/rendering/sky-view.besl");
@@ -799,24 +785,7 @@ mod tests {
 		let sink = crate::rendering::Sink::new(view, utils::Extent::square(1), 0).with_exposure_scale(exposure_scale);
 		let data = super::sky_shader_data(settings, &sun, &sink);
 		let mut parameters = program.buffer(descriptor);
-		for (name, value) in [
-			(
-				"inverse_view_projection",
-				Value::Mat4F(bytemuck::cast(data.inverse_view_projection)),
-			),
-			("camera_position", Value::Vec4F(data.camera_position)),
-			("sun_direction", Value::Vec4F(data.sun_direction)),
-			("planet_center", Value::Vec4F(data.planet_center)),
-			("atmosphere", Value::Vec4F(data.atmosphere)),
-			("misc", Value::Vec4F(data.misc)),
-			("haze", Value::Vec4F(data.haze)),
-			("sun_illuminance", Value::Vec4F(data.sun_illuminance)),
-			("sun_disk_radiance", Value::Vec4F(data.sun_disk_radiance)),
-		] {
-			parameters
-				.write(name, value)
-				.expect("Failed to initialize sky parameters. The most likely cause is a changed production buffer layout.");
-		}
+		write_pod(&mut parameters, &data);
 		parameters
 	}
 

@@ -1230,157 +1230,88 @@ impl AudioGraphPlayer {
 	}
 }
 
-/// Callback-only fixtures used by the external audio graph benchmark target.
-pub mod benchmarks {
-	use ahi::audio_hardware_interface::ChannelLayout;
+/// Placement for [`AudioGraphBenchRunner`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum BenchPlacement {
+	NonDiegetic,
+	Point([f32; 3]),
+	Around { gain: f32, left: [f32; 2] },
+}
 
-	use super::{AudioGraphPlayer, Gains};
-	use crate::audio::{
-		graph::{AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, PlaybackRate, SamplePlaybackMode},
-		sample_loader::AudioSampleLease,
-		spatial::{self, Placement},
-		voice::Voice,
-	};
-
-	/// A point source at `position` in its microphone's space, heard by a microphone without a front.
-	fn point(position: [f32; 3]) -> Placement {
-		Placement::at(position, spatial::Front::POINT)
+impl BenchPlacement {
+	fn into_placement(self) -> Placement {
+		match self {
+			Self::NonDiegetic => Placement::NonDiegetic,
+			Self::Point(position) => Placement::at(position, spatial::Front::POINT),
+			Self::Around { gain, left } => Placement::Around { gain, left },
+		}
 	}
+}
 
-	pub const PERIOD_SIZE: usize = 256;
+/// Minimal period-rendering runner for `benches/audio_graph.rs`.
+#[doc(hidden)]
+pub struct AudioGraphBenchRunner {
+	player: AudioGraphPlayer,
+	layout: ChannelLayout,
+	context: AudioProcessContext,
+	_samples: Box<[f32]>,
+	output: Box<[f32]>,
+	/// Heap scratch, as the mixer's is, so the bench state's layout doesn't move its alignment.
+	graph_buffer: Box<[f32]>,
+}
 
-	/// The `AudioGraphBenchmark` enum selects one representative runtime graph and the output it mixes into.
-	#[derive(Clone, Copy)]
-	pub enum AudioGraphBenchmark {
-		/// A mono sample at the device rate on a mono output.
-		DirectUnity,
-		Resample44100To48000,
-		CustomProcessor,
-		PitchShiftUp,
-		PitchShiftDown,
-		/// A non-diegetic stereo sample, such as music, on a stereo output.
-		StereoMusic,
-		/// A positioned stereo sample, averaged to a point, on a stereo output.
-		PositionedStereo,
-		/// A positioned mono sample on a 5.1 output.
-		PositionedFivePointOne,
-		/// A positioned mono sample on a 5.1 output whose position moved into another speaker pair this period.
-		PairCrossingRamp,
-		/// A stereo sound volume heard from inside on a 5.1 output, each channel on its own speaker pair.
-		AmbientVolume,
-	}
-
-	/// The `AudioGraphBenchmarkState` struct owns one prepared graph and its
-	/// reusable callback buffers.
-	pub struct AudioGraphBenchmarkState {
-		player: AudioGraphPlayer,
+impl AudioGraphBenchRunner {
+	/// Prepares one graph player and warms its initial period outside the measured loop.
+	pub fn new(
 		layout: ChannelLayout,
-		/// Where a crossing benchmark moves the source each period, in turn.
-		crossing: Option<[Placement; 2]>,
-		period: usize,
-		context: AudioProcessContext,
-		_samples: Box<[f32]>,
-		output: Box<[f32]>,
-		/// Heap scratch, as the mixer's is, so the bench state's layout doesn't move its alignment.
-		graph_buffer: Box<[f32]>,
-	}
-
-	impl AudioGraphBenchmarkState {
-		/// Prepares all graph state outside Divan's measured callback loop.
-		pub fn new(benchmark: AudioGraphBenchmark) -> Self {
-			use AudioGraphBenchmark::*;
-			let (layout, channels, placement) = match benchmark {
-				DirectUnity | Resample44100To48000 | CustomProcessor | PitchShiftUp | PitchShiftDown => {
-					(ChannelLayout::Mono, 1, Placement::NonDiegetic)
-				}
-				StereoMusic => (ChannelLayout::Stereo, 2, Placement::NonDiegetic),
-				PositionedStereo => (ChannelLayout::Stereo, 2, point([3.0, 0.0, 4.0])),
-				PositionedFivePointOne | PairCrossingRamp => (ChannelLayout::FivePointOne, 1, point([3.0, 0.0, 4.0])),
-				AmbientVolume => (
-					ChannelLayout::FivePointOne,
-					2,
-					Placement::Around {
-						gain: 1.0,
-						left: [-0.6, 0.8],
-					},
-				),
-			};
-			let samples = (0..65_536 * channels)
-				.map(|index| (index as f32 * 0.017).sin() * 0.25)
-				.collect::<Vec<_>>()
-				.into_boxed_slice();
-			let (source_rate, render_plan) = match benchmark {
-				Resample44100To48000 => (44_100, render_plan([], channels)),
-				CustomProcessor => {
-					let graph = crate::audio::graph::fns::custom(
-						crate::audio::graph::fns::r#loop(crate::audio::graph::fns::sample("benchmark")),
-						|_, samples, _| {
-							for sample in samples {
-								*sample = sample.mul_add(0.75, 0.01);
-							}
-						},
-					);
-					let (_, plan) = graph.compile().expect("valid benchmark graph").into_parts();
-					(48_000, plan.prepare(channels))
-				}
-				PitchShiftUp => (48_000, render_plan([AudioProcessor::PitchShift(1.5)], channels)),
-				PitchShiftDown => (48_000, render_plan([AudioProcessor::PitchShift(0.5)], channels)),
-				_ => (48_000, render_plan([], channels)),
-			};
-			let sample = AudioSampleLease::for_benchmark(source_rate, channels, &samples);
-			let mix_inputs = spatial::mix_inputs(layout, placement, channels);
-			let pan = spatial::pan(layout, placement, channels);
-			let crossing = matches!(benchmark, PairCrossingRamp).then_some([point([3.0, 0.0, 4.0]), point([4.0, 0.0, -3.0])]);
-			let mut state = Self {
-				player: AudioGraphPlayer::new(Voice::new(0, 0), sample, render_plan, pan, mix_inputs, Gains::new(pan)),
-				layout,
-				crossing,
-				period: 0,
-				context: AudioProcessContext::new(),
-				_samples: samples,
-				output: vec![0.0; PERIOD_SIZE * layout.channel_count()].into_boxed_slice(),
-				graph_buffer: vec![0.0; PERIOD_SIZE * 2].into_boxed_slice(),
-			};
-			// Populate cold processor and sample state before Divan measures it.
-			state.render_period();
-			state
-		}
-
-		/// Evaluates and mixes one 256-frame hardware-style period.
-		pub fn render_period(&mut self) {
-			if let Some(crossing) = self.crossing {
-				self.period += 1;
-				let placement = crossing[self.period % 2];
-				self.player.gains.retarget(spatial::pan(self.layout, placement, 1));
-			}
-			let (context, graph_buffer) = (&mut self.context, &mut self.graph_buffer[..]);
-			match self.layout {
-				ChannelLayout::Mono => self
-					.player
-					.render(context, 48_000, self.output.as_chunks_mut::<1>().0, graph_buffer),
-				ChannelLayout::Stereo => self
-					.player
-					.render(context, 48_000, self.output.as_chunks_mut::<2>().0, graph_buffer),
-				ChannelLayout::FivePointOne => {
-					self.player
-						.render(context, 48_000, self.output.as_chunks_mut::<6>().0, graph_buffer)
-				}
-			}
-		}
-	}
-
-	fn render_plan(
-		processors: impl IntoIterator<Item = AudioProcessor>,
 		channels: usize,
-	) -> crate::audio::graph::PreparedAudioGraphRenderPlan {
-		AudioGraphRenderPlan {
-			playback_mode: SamplePlaybackMode::Loop,
-			playback_rate: PlaybackRate::UNITY,
-			processors: processors.into_iter().collect(),
-			muted: false,
-			muted_drain_latency: 0,
+		source_rate: u32,
+		period_size: usize,
+		samples: Box<[f32]>,
+		graph: crate::audio::graph::AudioGraph,
+		placement: BenchPlacement,
+	) -> Self {
+		let (_, plan) = graph.compile().expect("valid benchmark graph").into_parts();
+		let render_plan = plan.prepare(channels);
+		let sample = AudioSampleLease::for_benchmark(source_rate, channels, &samples);
+		let placement = placement.into_placement();
+		let pan = spatial::pan(layout, placement, channels);
+		let mix_inputs = spatial::mix_inputs(layout, placement, channels);
+		let mut runner = Self {
+			player: AudioGraphPlayer::new(Voice::new(0, 0), sample, render_plan, pan, mix_inputs, Gains::new(pan)),
+			layout,
+			context: AudioProcessContext::new(),
+			_samples: samples,
+			output: vec![0.0; period_size * layout.channel_count()].into_boxed_slice(),
+			graph_buffer: vec![0.0; period_size * 2].into_boxed_slice(),
+		};
+		runner.render_period();
+		runner
+	}
+
+	/// Retargets speaker gains for a moving source.
+	pub fn retarget(&mut self, placement: BenchPlacement, channels: usize) {
+		self.player
+			.gains
+			.retarget(spatial::pan(self.layout, placement.into_placement(), channels));
+	}
+
+	/// Evaluates and mixes one hardware-style period.
+	pub fn render_period(&mut self) {
+		let (context, graph_buffer) = (&mut self.context, &mut self.graph_buffer[..]);
+		match self.layout {
+			ChannelLayout::Mono => self
+				.player
+				.render(context, 48_000, self.output.as_chunks_mut::<1>().0, graph_buffer),
+			ChannelLayout::Stereo => self
+				.player
+				.render(context, 48_000, self.output.as_chunks_mut::<2>().0, graph_buffer),
+			ChannelLayout::FivePointOne => {
+				self.player
+					.render(context, 48_000, self.output.as_chunks_mut::<6>().0, graph_buffer)
+			}
 		}
-		.prepare(channels)
 	}
 }
 

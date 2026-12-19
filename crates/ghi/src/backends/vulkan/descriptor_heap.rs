@@ -49,20 +49,8 @@ pub(crate) struct PipelineLayout {
 	pub(crate) push_constant_size: u32,
 }
 
-/// The `PipelineSet` struct is one descriptor set a pipeline binds, with the stages that read each of its resources.
-#[derive(Clone)]
-pub(crate) struct PipelineSet {
-	pub(crate) layout: DescriptorSetLayout,
-	/// The stages that use each resource of the layout, by resource index. A resource no stage uses has none.
-	pub(crate) stages: SmallVec<[crate::Stages; 8]>,
-}
-
-impl PipelineSet {
-	/// Returns whether any stage uses a resource of the set, which then has to be bound before shader work.
-	pub(crate) fn used(&self) -> bool {
-		self.stages.iter().any(|stages| !stages.is_empty())
-	}
-}
+/// The `PipelineSet` type is one descriptor set a pipeline binds, with the stages that read each of its resources.
+pub(crate) type PipelineSet = crate::resources::shader::MergedPipelineSet;
 
 /// Builds the layout of a pipeline whose stages declare `stage_sets`: each stage with the sets its shader declares,
 /// in the shader's set order.
@@ -73,40 +61,14 @@ pub(crate) fn build_pipeline_layout<'a>(
 	push_constant_ranges: &[crate::resources::pipelines::PushConstantRange],
 	properties: &vk::PhysicalDeviceDescriptorHeapPropertiesEXT<'_>,
 ) -> PipelineLayout {
-	let mut sets = SmallVec::<[PipelineSet; 4]>::new();
-	for (stage, shader_sets) in stage_sets {
-		for shader_set in shader_sets {
-			let identity = shader_set.layout().identity();
-			let position = match sets.iter().position(|set| set.layout.identity() == identity) {
-				Some(position) => position,
-				None => {
-					sets.push(PipelineSet {
-						layout: shader_set.layout().clone(),
-						stages: SmallVec::from_elem(crate::Stages::empty(), shader_set.layout().resources().len()),
-					});
-					sets.len() - 1
-				}
-			};
-			for (index, _) in shader_set.used_resources() {
-				sets[position].stages[index] |= stage;
-			}
-		}
-	}
+	let sets = crate::resources::shader::merge_pipeline_sets(stage_sets);
 	assert!(
 		sets.len() <= MAX_DESCRIPTOR_SETS,
 		"Vulkan pipeline creation failed because its shaders declare {} distinct descriptor sets. The most likely cause is that the stages declare different layers, which add up past the limit. Declare at most {MAX_DESCRIPTOR_SETS} sets across a pipeline's stages.",
 		sets.len(),
 	);
 
-	let push_constant_size = push_constant_ranges
-		.iter()
-		.map(|range| {
-			range.offset.checked_add(range.size).expect(
-				"Vulkan push constant range overflowed. The most likely cause is an invalid push constant range. Pass ranges whose offset and size fit in 32 bits.",
-			)
-		})
-		.max()
-		.unwrap_or(0);
+	let push_constant_size = crate::resources::shader::push_constant_size(push_constant_ranges);
 	assert!(
 		u64::from(PUSH_CONSTANT_OFFSET + push_constant_size) <= properties.max_push_data_size,
 		"Vulkan push data is exhausted. The most likely cause is that the pipeline declares {push_constant_size} bytes of push constants, which together with the {PUSH_CONSTANT_OFFSET} bytes of set base indices exceed the device's {} bytes of push data. Move push constants into a buffer.",

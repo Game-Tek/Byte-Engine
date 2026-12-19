@@ -34,11 +34,13 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 		let scale = element.placement.scale;
 		let uniform = uniform_scale(scale);
 		let corner_radii = element.corner_radii.map(|radius| radius * uniform);
-		let sector = element.sector.map(|sector| Sector {
-			inset: sector.inset * uniform,
-			..sector
+		let shape = element.shape.map(|shape| match shape {
+			ContainerShape::Sector(sector) => ContainerShape::Sector(Sector {
+				inset: sector.inset * uniform,
+				..sector
+			}),
+			ContainerShape::Trapezoid(trapezoid) => ContainerShape::Trapezoid(trapezoid.scaled(scale)),
 		});
-		let trapezoid = element.trapezoid.map(|trapezoid| trapezoid.scaled(scale));
 		// The first fill with a blur radius blurs the backdrop instead of painting; it is listed after the layers.
 		let mut backdrop = None;
 
@@ -67,7 +69,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 			}
 			// A sector or trapezoid has no closed-form blur, so its outer shadow is blurred offscreen; inset ones are not drawn.
 			if let LayerKind::Shadow(shadow) = kind
-				&& (sector.is_some() || trapezoid.is_some())
+				&& shape.is_some()
 			{
 				if !shadow.inset && paint.alpha() > 0.0 {
 					draw_list.blurs.push(UiBlurDrawElement {
@@ -75,8 +77,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 						color: paint.color,
 						corner_radii,
 						corner_exponent: element.corner_exponent,
-						sector,
-						trapezoid,
+						shape,
 						fade: EdgeFeather::none(),
 						radius: 0.0,
 						path: None,
@@ -94,8 +95,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 				paint,
 				corner_radii,
 				corner_exponent: element.corner_exponent,
-				sector,
-				trapezoid,
+				shape,
 				layer_kind: kind,
 				stroke_widths: stroke_widths.unwrap_or_default(),
 				// A shadow's own softness is its sigma, and fading it at the box's edge would cut an outer shadow off.
@@ -121,8 +121,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 				color: color.into(),
 				corner_radii,
 				corner_exponent: element.corner_exponent,
-				sector,
-				trapezoid,
+				shape,
 				fade: layer.feather.scaled(scale),
 				radius,
 				path: None,
@@ -223,8 +222,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 						color: paint.color,
 						corner_radii: [0.0; 4],
 						corner_exponent: 2.0,
-						sector: None,
-						trapezoid: None,
+						shape: None,
 						fade: EdgeFeather::none(),
 						radius: 0.0,
 						path: Some(shape.clone()),
@@ -248,8 +246,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 						color: paint.color,
 						corner_radii: [0.0; 4],
 						corner_exponent: 2.0,
-						sector: None,
-						trapezoid: None,
+						shape: None,
 						fade: EdgeFeather::none(),
 						radius,
 						path: Some(shape.clone()),

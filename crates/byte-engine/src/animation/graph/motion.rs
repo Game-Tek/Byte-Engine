@@ -215,66 +215,71 @@ fn fan_triangles(positions: &[[f32; 2]]) -> Vec<[usize; 3]> {
 	}
 }
 
-/// The `LinearGraphState` struct is a blend state whose clips sit on a line, as returned by
-/// [`AnimationGraphStateBuilder::linear`].
-///
-/// Connect it with routes like any [`AnimationGraphState`], then keep [`Self::id`] to request it.
-#[derive(Clone, Copy)]
-pub struct LinearGraphState<'builder>(pub(super) AnimationGraphState<'builder>);
+/// Declares a typed graph-state wrapper and its corresponding state ID with conversions to the untyped forms.
+macro_rules! typed_graph_state {
+	(
+		$(#[$state_meta:meta])*
+		state $state:ident,
+		$(#[$id_fn_meta:meta])*
+		id_fn,
+		$(#[$id_meta:meta])*
+		id $id:ident
+	) => {
+		$(#[$state_meta])*
+		#[derive(Clone, Copy)]
+		pub struct $state<'builder>(pub(super) AnimationGraphState<'builder>);
 
-impl<'builder> LinearGraphState<'builder> {
+		impl<'builder> $state<'builder> {
+			$(#[$id_fn_meta])*
+			pub const fn id(self) -> $id {
+				$id(self.0.id)
+			}
+		}
+
+		impl<'builder> Deref for $state<'builder> {
+			type Target = AnimationGraphState<'builder>;
+
+			fn deref(&self) -> &Self::Target {
+				&self.0
+			}
+		}
+
+		impl<'builder> From<$state<'builder>> for AnimationGraphState<'builder> {
+			fn from(state: $state<'builder>) -> Self {
+				state.0
+			}
+		}
+
+		$(#[$id_meta])*
+		#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+		#[repr(transparent)]
+		pub struct $id(AnimationStateId);
+
+		impl From<$id> for AnimationStateId {
+			fn from(id: $id) -> Self {
+				id.0
+			}
+		}
+
+		impl From<$id> for AnimationRequest {
+			fn from(id: $id) -> Self {
+				id.0.into()
+			}
+		}
+	};
+}
+
+typed_graph_state!(
+	/// The `LinearGraphState` struct is a blend state whose clips sit on a line, as returned by
+	/// [`AnimationGraphStateBuilder::linear`].
+	///
+	/// Connect it with routes like any [`AnimationGraphState`], then keep [`Self::id`] to request it.
+	state LinearGraphState,
 	/// Returns the ID client code requests with a position on the line, through [`LinearStateId::at`].
-	pub const fn id(self) -> LinearStateId {
-		LinearStateId(self.0.id)
-	}
-}
-
-impl<'builder> Deref for LinearGraphState<'builder> {
-	type Target = AnimationGraphState<'builder>;
-
-	fn deref(&self) -> &Self::Target {
-		&self.0
-	}
-}
-
-impl<'builder> From<LinearGraphState<'builder>> for AnimationGraphState<'builder> {
-	fn from(state: LinearGraphState<'builder>) -> Self {
-		state.0
-	}
-}
-
-/// The `PlanarGraphState` struct is a blend state whose clips sit on a plane, as returned by
-/// [`AnimationGraphStateBuilder::planar`].
-///
-/// Connect it with routes like any [`AnimationGraphState`], then keep [`Self::id`] to request it.
-#[derive(Clone, Copy)]
-pub struct PlanarGraphState<'builder>(pub(super) AnimationGraphState<'builder>);
-
-impl<'builder> PlanarGraphState<'builder> {
-	/// Returns the ID client code requests with a position on the plane, through [`PlanarStateId::at`].
-	pub const fn id(self) -> PlanarStateId {
-		PlanarStateId(self.0.id)
-	}
-}
-
-impl<'builder> Deref for PlanarGraphState<'builder> {
-	type Target = AnimationGraphState<'builder>;
-
-	fn deref(&self) -> &Self::Target {
-		&self.0
-	}
-}
-
-impl<'builder> From<PlanarGraphState<'builder>> for AnimationGraphState<'builder> {
-	fn from(state: PlanarGraphState<'builder>) -> Self {
-		state.0
-	}
-}
-
-/// The `LinearStateId` struct identifies a blend state on a line, so only a scalar position can be requested for it.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(transparent)]
-pub struct LinearStateId(AnimationStateId);
+	id_fn,
+	/// The `LinearStateId` struct identifies a blend state on a line, so only a scalar position can be requested for it.
+	id LinearStateId
+);
 
 impl LinearStateId {
 	/// Requests this state played at `value` on its line. Pass the request to [`AnimationGraphPlayer::advance`].
@@ -287,22 +292,17 @@ impl LinearStateId {
 	}
 }
 
-impl From<LinearStateId> for AnimationStateId {
-	fn from(id: LinearStateId) -> Self {
-		id.0
-	}
-}
-
-impl From<LinearStateId> for AnimationRequest {
-	fn from(id: LinearStateId) -> Self {
-		id.0.into()
-	}
-}
-
-/// The `PlanarStateId` struct identifies a blend state on a plane, so only a 2D position can be requested for it.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(transparent)]
-pub struct PlanarStateId(AnimationStateId);
+typed_graph_state!(
+	/// The `PlanarGraphState` struct is a blend state whose clips sit on a plane, as returned by
+	/// [`AnimationGraphStateBuilder::planar`].
+	///
+	/// Connect it with routes like any [`AnimationGraphState`], then keep [`Self::id`] to request it.
+	state PlanarGraphState,
+	/// Returns the ID client code requests with a position on the plane, through [`PlanarStateId::at`].
+	id_fn,
+	/// The `PlanarStateId` struct identifies a blend state on a plane, so only a 2D position can be requested for it.
+	id PlanarStateId
+);
 
 impl PlanarStateId {
 	/// Requests this state played at `value` on its plane. Pass the request to [`AnimationGraphPlayer::advance`].
@@ -315,49 +315,16 @@ impl PlanarStateId {
 	}
 }
 
-impl From<PlanarStateId> for AnimationStateId {
-	fn from(id: PlanarStateId) -> Self {
-		id.0
-	}
-}
-
-impl From<PlanarStateId> for AnimationRequest {
-	fn from(id: PlanarStateId) -> Self {
-		id.0.into()
-	}
-}
-
-/// The `MatchedGraphState` struct is a matched state, as returned by [`AnimationGraphStateBuilder::matched`].
-///
-/// Connect it with routes like any [`AnimationGraphState`], then keep [`Self::id`] to request it.
-#[derive(Clone, Copy)]
-pub struct MatchedGraphState<'builder>(pub(super) AnimationGraphState<'builder>);
-
-impl<'builder> MatchedGraphState<'builder> {
+typed_graph_state!(
+	/// The `MatchedGraphState` struct is a matched state, as returned by [`AnimationGraphStateBuilder::matched`].
+	///
+	/// Connect it with routes like any [`AnimationGraphState`], then keep [`Self::id`] to request it.
+	state MatchedGraphState,
 	/// Returns the ID client code requests with a velocity and a facing, through [`MatchedStateId::toward`].
-	pub const fn id(self) -> MatchedStateId {
-		MatchedStateId(self.0.id)
-	}
-}
-
-impl<'builder> Deref for MatchedGraphState<'builder> {
-	type Target = AnimationGraphState<'builder>;
-
-	fn deref(&self) -> &Self::Target {
-		&self.0
-	}
-}
-
-impl<'builder> From<MatchedGraphState<'builder>> for AnimationGraphState<'builder> {
-	fn from(state: MatchedGraphState<'builder>) -> Self {
-		state.0
-	}
-}
-
-/// The `MatchedStateId` struct identifies a matched state, so a request for it can carry the motion it heads toward.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(transparent)]
-pub struct MatchedStateId(AnimationStateId);
+	id_fn,
+	/// The `MatchedStateId` struct identifies a matched state, so a request for it can carry the motion it heads toward.
+	id MatchedStateId
+);
 
 impl MatchedStateId {
 	/// Requests this state heading at `velocity`, X and Z in the entity's object-space units per second, and turning to
@@ -373,18 +340,6 @@ impl MatchedStateId {
 			value: BlendValue::Motion { velocity, facing },
 			inertialization: MediaTime::ZERO,
 		}
-	}
-}
-
-impl From<MatchedStateId> for AnimationStateId {
-	fn from(id: MatchedStateId) -> Self {
-		id.0
-	}
-}
-
-impl From<MatchedStateId> for AnimationRequest {
-	fn from(id: MatchedStateId) -> Self {
-		id.0.into()
 	}
 }
 

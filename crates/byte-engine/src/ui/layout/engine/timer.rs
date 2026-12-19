@@ -13,7 +13,7 @@ use crate::core::execution::tasks::lent_state;
 
 /// The `WaitFuture` struct lets a mounted UI component pause until a deadline.
 ///
-/// Get one from [`crate::ui::Context::wait`] or [`crate::ui::Context::seconds`] and await it inside a component. The
+/// Get one from [`crate::ui::EvaluationContext::wait`] or [`crate::ui::EvaluationContext::seconds`] and await it inside a component. The
 /// wait registers with the component's engine, which wakes it from [`crate::ui::Engine::evaluate`] once the deadline
 /// passes and schedules that evaluation through [`crate::ui::Engine::next_tick`]. Like other UI waits, it stays
 /// registered only while its task keeps polling it.

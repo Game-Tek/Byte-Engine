@@ -44,8 +44,10 @@ pub use authoring::AudioGraph;
 pub(crate) use nodes::{
 	AudioNode, AudioNodeId, CustomAudioFunction, NodeProperties, RandomNode, RoundRobinNode, SelectorCommit,
 };
+#[cfg(test)]
+pub(crate) use plan::AudioGraphRenderPlan;
 pub(crate) use plan::{
-	AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, CompiledAudioGraph, PlaybackRate, PreparedAudioGraphRenderPlan,
+	AudioProcessContext, AudioProcessor, CompiledAudioGraph, PlaybackRate, PreparedAudioGraphRenderPlan,
 	RuntimeAudioProcessor, SamplePlaybackMode,
 };
 pub use publish::AudioGraphFactory;

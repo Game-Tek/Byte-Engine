@@ -12,10 +12,10 @@ use utils::Extent;
 
 use crate::{
 	accessibility::MotionPreference,
-	configuration::{Accepts, ConfigurationPort, Read, Setting},
+	configuration::{ConfigurationPort, Setting},
 	core::Entity,
 	rendering::{
-		DebugViews, ShownDebugViews, Sink,
+		Configured, DebugViews, ShownDebugViews, Sink, field_setting,
 		debug::debug_views::DEBUG_VIEW_TARGETS_BINDING,
 		render_pass::{PassHints, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, simple_compute, simple_tile},
 		targets::sink::{MotionBlurReach, shutter_fraction},
@@ -63,19 +63,7 @@ impl Default for MotionBlurPassSettings {
 
 impl MotionBlurPassSettings {
 	/// The runtime settings, named inside the feature's configuration port.
-	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[Setting {
-		name: "taps",
-		accepts: Accepts::Whole {
-			min: 1,
-			max: MAX_TAPS,
-			step: 1,
-		},
-		value: |settings| Read::Whole(settings.taps),
-		apply: |settings, read| {
-			let taps = read.whole();
-			Ok(Self { taps, ..settings })
-		},
-	}];
+	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[field_setting!("taps", u32 1, MAX_TAPS, 1, taps)];
 }
 
 /// The `MotionBlur` struct holds the settings every sink's [`MotionBlurPass`] draws with, so a runtime parameter
@@ -86,35 +74,32 @@ impl MotionBlurPassSettings {
 /// `crate::application::graphics::GraphicsApplication::setup_motion_blur_render_pass`. The UI keeps one unregistered for the blur of its
 /// moving elements.
 pub struct MotionBlur {
-	settings: MotionBlurPassSettings,
-	configuration: ConfigurationPort,
+	configured: Configured<MotionBlurPassSettings>,
 }
 
 impl MotionBlur {
 	/// Creates the feature that starts at `settings` and applies the runtime updates queued on `configuration`.
 	pub fn new(settings: MotionBlurPassSettings, configuration: ConfigurationPort) -> Self {
-		configuration.declare(
-			MotionBlurPassSettings::SETTINGS
-				.iter()
-				.map(|setting| setting.parameter(settings)),
-		);
-		Self { settings, configuration }
+		Self {
+			configured: Configured::new(configuration, MotionBlurPassSettings::SETTINGS, settings),
+		}
 	}
 
 	/// Applies the runtime updates queued on the configuration port.
 	pub fn drain(&mut self) {
-		self.configuration.drain(&mut self.settings, MotionBlurPassSettings::SETTINGS);
+		self.configured.drain();
 	}
 
 	/// Returns the settings every pass draws with this frame under the player's `motion` preference. Under reduced
 	/// motion the shutter is closed, which every pass draws as no blur, while the stored settings stay for when motion
 	/// is full again.
 	pub fn settings(&self, motion: MotionPreference) -> MotionBlurPassSettings {
+		let settings = self.configured.settings();
 		match motion {
-			MotionPreference::Full => self.settings,
+			MotionPreference::Full => settings,
 			MotionPreference::Reduced => MotionBlurPassSettings {
 				shutter: MediaTime::ZERO,
-				..self.settings
+				..settings
 			},
 		}
 	}

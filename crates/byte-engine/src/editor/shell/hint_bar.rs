@@ -9,7 +9,6 @@ use crate::editor::kit::theme::{CORNER, GLASS_MUTED, MARGIN, SQUIRCLE, panel, so
 use crate::editor::interaction::bindings::{self, Binding, Held, Situation};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Anchor, Position, Sizing, flow};
-use crate::ui::{Context, ElementContext};
 use crate::utils::r#async::select;
 
 /// How long an action left partway, a gizmo held still or a modifier held without a second key, waits before the bar

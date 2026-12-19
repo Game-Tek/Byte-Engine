@@ -187,7 +187,7 @@ mod tests {
 	use std::num::NonZeroU64;
 
 	use super::*;
-	use crate::ui::{Context, ElementContext, Engine, UiPoint};
+	use crate::ui::{Engine, UiPoint};
 
 	#[test]
 	fn scaling_origin_keeps_child_rendering_and_retained_hits_on_the_same_bounds() {

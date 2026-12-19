@@ -1,6 +1,6 @@
 //! Identity of the UI elements layout components declare.
 //!
-//! Components declare elements through a [`crate::ui::Context`], and the engine creates and owns
+//! Components declare elements through a [`crate::ui::EvaluationContext`], and the engine creates and owns
 //! each one. Use an element's [`Id`] to refer to it across frames, such as when routing events or reparenting it.
 
 use std::num::NonZeroU64;

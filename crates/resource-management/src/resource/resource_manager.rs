@@ -221,7 +221,7 @@ pub struct ResourceManager {
 /// The `Store` enum says where a [`ResourceManager`]'s store lives.
 enum Store {
 	/// The manager owns the store and reads it on the caller's executor.
-	Owned(Box<dyn DynStorageBackend>),
+	Owned(Box<dyn StorageBackend>),
 	/// A server on another thread or task owns the store and answers each request over a channel.
 	Remote(Remote),
 }
@@ -289,7 +289,7 @@ type AssetsTask = Box<dyn for<'w, 's> FnOnce(&'w AssetWorkers<'s>) -> BoxedFutur
 
 /// The builder [`ResourceManager::install_assets`] hands the host, which builds the asset manager over its store.
 #[cfg(debug_assertions)]
-type InstallAssets = Box<dyn FnOnce(Box<dyn DynStorageBackend>) -> AssetManager + Send>;
+type InstallAssets = Box<dyn FnOnce(Box<dyn StorageBackend>) -> AssetManager + Send>;
 
 /// Guides the closure in [`ResourceManager::on_assets`] to the higher-ranked signature an [`AssetsTask`] has.
 #[cfg(debug_assertions)]
@@ -310,7 +310,7 @@ impl ResourceManager {
 
 	/// Creates a resource manager over a store another owner handed over, such as the one
 	/// [`AssetManager::into_storage`] returns after a bake.
-	pub fn from_boxed(storage_backend: Box<dyn DynStorageBackend>) -> Self {
+	pub fn from_boxed(storage_backend: Box<dyn StorageBackend>) -> Self {
 		ResourceManager {
 			store: Store::Owned(storage_backend),
 		}
@@ -324,7 +324,7 @@ impl ResourceManager {
 	#[cfg(debug_assertions)]
 	pub fn hosted<SB: StorageBackend + 'static>(storage_backend: SB) -> Self {
 		let (requests, received) = flume::unbounded();
-		let store: Box<dyn DynStorageBackend> = Box::new(storage_backend);
+		let store: Box<dyn StorageBackend> = Box::new(storage_backend);
 		let host = std::thread::Builder::new()
 			.name("Resource Host".into())
 			.spawn(move || host(store, received))
@@ -434,7 +434,7 @@ impl ResourceManager {
 	}
 
 	/// Returns the reader of the store, which solving a resource reads its dependencies through.
-	fn reads(&self) -> &dyn DynReadStorageBackend {
+	fn reads(&self) -> &dyn ReadStorageBackend {
 		match &self.store {
 			Store::Owned(store) => store.as_ref(),
 			Store::Remote(remote) => &remote.reads,
@@ -590,25 +590,34 @@ impl RemoteReads {
 }
 
 impl super::ReadStorageBackend for RemoteReads {
-	async fn list(&self) -> Result<Vec<SerializableResource>, String> {
-		self.ask(|reply| StoreRequest::List { reply })
-			.await
-			.unwrap_or_else(|| Err(SERVER_GONE.to_string()))
-	}
-
-	async fn read<'a>(&'a self, id: ResourceId<'a>) -> Option<(SerializableResource, MultiResourceReader)> {
-		self.ask(|reply| StoreRequest::Read {
-			id: id.as_ref().to_owned(),
-			reply,
+	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>> {
+		Box::pin(async {
+			self.ask(|reply| StoreRequest::List { reply })
+				.await
+				.unwrap_or_else(|| Err(SERVER_GONE.to_string()))
 		})
-		.await
-		.flatten()
 	}
 
-	async fn query(&self, query: Query) -> Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError> {
-		self.ask(|reply| StoreRequest::Query { query, reply })
+	fn read<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>> {
+		Box::pin(async move {
+			self.ask(|reply| StoreRequest::Read {
+				id: id.as_ref().to_owned(),
+				reply,
+			})
 			.await
-			.unwrap_or_else(|| Err(QueryError::StorageFailure))
+			.flatten()
+		})
+	}
+
+	fn query(
+		&self,
+		query: Query,
+	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>> {
+		Box::pin(async move {
+			self.ask(|reply| StoreRequest::Query { query, reply })
+				.await
+				.unwrap_or_else(|| Err(QueryError::StorageFailure))
+		})
 	}
 
 	fn read_provenance(&self, _: ResourceId<'_>) -> Result<Option<crate::asset::Provenance>, String> {
@@ -633,7 +642,7 @@ pub(crate) enum Served {
 /// With `workers`, a request makes its resource current first, and `sources_changed` checks the tracked roots again.
 /// Without them, the first install request ends the loop, after the requests already started finish.
 pub(crate) async fn serve(
-	reads: &dyn DynReadStorageBackend,
+	reads: &dyn ReadStorageBackend,
 	workers: Option<&AssetWorkers<'_>>,
 	requests: &flume::Receiver<StoreRequest>,
 	sources_changed: Option<&flume::Receiver<()>>,
@@ -720,7 +729,7 @@ pub(crate) async fn serve(
 /// the application no longer runs with waits for its bake instead.
 #[cfg_attr(not(debug_assertions), expect(unused_variables))]
 async fn request_resource(
-	reads: &dyn DynReadStorageBackend,
+	reads: &dyn ReadStorageBackend,
 	workers: Option<&AssetWorkers<'_>>,
 	id: &str,
 	refresh: bool,
@@ -759,7 +768,7 @@ async fn request_resource(
 /// Serves a hosted [`ResourceManager`]: reads its store as it is until assets are installed, then bakes into it with
 /// the installed asset manager's workers until the manager is dropped.
 #[cfg(debug_assertions)]
-fn host(store: Box<dyn DynStorageBackend>, requests: flume::Receiver<StoreRequest>) {
+fn host(store: Box<dyn StorageBackend>, requests: flume::Receiver<StoreRequest>) {
 	let runtime = compio::runtime::Runtime::new().expect(
 		"Failed to start the resource host runtime. The most likely cause is that the platform I/O driver could not be initialized.",
 	);
@@ -1345,7 +1354,7 @@ mod debug_tests {
 use utils::r#async::oneshot;
 
 use super::{
-	DynReadStorageBackend, DynStorageBackend, StorageBackend,
+	ReadStorageBackend, StorageBackend,
 	resource_handler::MultiResourceReader,
 	storage_backend::{Query, QueryError, QueryPage},
 };

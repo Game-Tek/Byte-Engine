@@ -24,7 +24,6 @@ pub(crate) use surfaces::{badge, block, header, icon, keycap, label, labelled_ro
 
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
-use crate::ui::ContainerContext as _;
 use crate::utils::r#async::select;
 
 /// What the pointer did to a pressable surface.

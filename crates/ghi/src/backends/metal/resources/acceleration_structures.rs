@@ -12,17 +12,13 @@ use objc2_metal::{MTLAccelerationStructure as _, MTLBuffer as _, MTLDevice as _}
 use smallvec::SmallVec;
 
 use crate::resources::rt::{BuildState, index_bytes};
-use crate::graphics_hardware_interface::slots::Slots;
 use crate::{BottomLevelAccelerationStructureHandle, MAX_FRAMES_IN_FLIGHT, TopLevelAccelerationStructureHandle};
 
 /// The byte size of one instance record Metal reads while building an instance acceleration structure.
 pub(crate) const INSTANCE_DESCRIPTOR_SIZE: usize = size_of::<mtl::MTLIndirectAccelerationStructureInstanceDescriptor>();
 
 /// The alignment of the scratch ranges builds receive.
-const SCRATCH_ALIGNMENT: usize = 256;
-
-/// The smallest scratch buffer an arena creates, so a frame of small builds does not grow it build by build.
-const SMALLEST_SCRATCH_BUFFER: usize = 1 << 20;
+const SCRATCH_ALIGNMENT: u64 = 256;
 
 /// The `BottomLevel` struct owns the storage of one bottom-level acceleration structure and the geometry its build
 /// reads.
@@ -51,13 +47,11 @@ pub(crate) struct TopLevelCopy {
 	pub(crate) built_epoch: Option<u64>,
 }
 
-/// The `CompactionSource` struct is a bottom-level structure that compaction replaced, kept while top-level copies
-/// built before the replacement may still name it.
-struct CompactionSource {
-	structure: Retained<ProtocolObject<dyn mtl::MTLAccelerationStructure>>,
-	/// The epoch the replacement started. Copies built in it or later name the replacement instead.
-	epoch: u64,
-}
+type Store = crate::resources::rt::AccelerationStructureStore<
+	BottomLevel,
+	TopLevel,
+	Retained<ProtocolObject<dyn mtl::MTLAccelerationStructure>>,
+>;
 
 /// The `AccelerationStructures` struct holds a context's acceleration structures by handle, together with the
 /// structures compaction replaced that top-level copies may still name.
@@ -66,43 +60,31 @@ struct CompactionSource {
 /// that began before it was released complete.
 #[derive(Default)]
 pub(crate) struct AccelerationStructures {
-	pub(crate) bottom_levels: Slots<BottomLevel>,
-	pub(crate) top_levels: Slots<TopLevel>,
-	compaction_sources: Vec<CompactionSource>,
-	/// Counts the compactions that replaced a structure, which orders them against top-level builds.
-	pub(crate) epoch: u64,
+	pub(crate) store: Store,
+}
+
+impl std::ops::Deref for AccelerationStructures {
+	type Target = Store;
+
+	fn deref(&self) -> &Self::Target {
+		&self.store
+	}
+}
+
+impl std::ops::DerefMut for AccelerationStructures {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.store
+	}
 }
 
 impl AccelerationStructures {
-	/// Returns the bottom-level structure `handle` names, or panics when it was destroyed.
-	pub(crate) fn bottom_level(&self, handle: BottomLevelAccelerationStructureHandle) -> &BottomLevel {
-		self.bottom_levels
-			.get(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("bottom-level"))
-	}
-
-	/// Returns the bottom-level structure `handle` names for a recording to change its build state, or panics when it
-	/// was destroyed.
-	pub(crate) fn bottom_level_mut(&mut self, handle: BottomLevelAccelerationStructureHandle) -> &mut BottomLevel {
-		self.bottom_levels
-			.get_mut(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("bottom-level"))
-	}
-
-	/// Returns the top-level structure `handle` names, or panics when it was destroyed.
-	pub(crate) fn top_level(&self, handle: TopLevelAccelerationStructureHandle) -> &TopLevel {
-		self.top_levels
-			.get(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("top-level"))
-	}
-
 	/// Returns copy `copy` of the top-level structure `handle` names, or panics when it was destroyed.
 	pub(crate) fn top_level_copy(
 		&self,
 		handle: TopLevelAccelerationStructureHandle,
 		copy: u8,
 	) -> &Retained<ProtocolObject<dyn mtl::MTLAccelerationStructure>> {
-		&self.top_level(handle).copies[copy as usize].structure
+		&self.store.top_level(handle).copies[copy as usize].structure
 	}
 
 	/// Puts `compacted` in place of the storage of the bottom-level structure `handle` names, and keeps the replaced
@@ -114,17 +96,10 @@ impl AccelerationStructures {
 		handle: BottomLevelAccelerationStructureHandle,
 		compacted: Retained<ProtocolObject<dyn mtl::MTLAccelerationStructure>>,
 	) -> Retained<ProtocolObject<dyn mtl::MTLAccelerationStructure>> {
-		let bottom_level = self
-			.bottom_levels
-			.get_mut(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("bottom-level"));
+		let bottom_level = self.store.bottom_level_mut(handle);
 		bottom_level.resource_id = compacted.gpuResourceID();
 		let source = std::mem::replace(&mut bottom_level.structure, compacted);
-		self.epoch += 1;
-		self.compaction_sources.push(CompactionSource {
-			structure: source.clone(),
-			epoch: self.epoch,
-		});
+		self.store.record_compaction_source(source.clone());
 		source
 	}
 
@@ -137,23 +112,12 @@ impl AccelerationStructures {
 		&mut self,
 		mut unpin: impl FnMut(&ProtocolObject<dyn mtl::MTLAccelerationStructure>),
 	) {
-		if self.compaction_sources.is_empty() {
-			return;
+		for structure in self
+			.store
+			.take_released_compaction_sources(|top_level| top_level.copies.iter().filter_map(|copy| copy.built_epoch).min())
+		{
+			unpin(&structure);
 		}
-		let oldest_build = self
-			.top_levels
-			.values()
-			.flat_map(|top_level| &top_level.copies)
-			.filter_map(|copy| copy.built_epoch)
-			.min()
-			.unwrap_or(u64::MAX);
-		self.compaction_sources.retain(|source| {
-			if source.epoch > oldest_build {
-				return true;
-			}
-			unpin(&source.structure);
-			false
-		});
 	}
 }
 
@@ -163,6 +127,19 @@ pub(crate) struct RecordedBuild {
 	pub(crate) handle: BottomLevelAccelerationStructureHandle,
 	pub(crate) size_buffer: Retained<ProtocolObject<dyn mtl::MTLBuffer>>,
 	pub(crate) size_offset: usize,
+}
+
+impl RecordedBuild {
+	/// Returns the size Metal wrote for the structure to compact into.
+	///
+	/// Call it only after the build's submission completed.
+	pub(crate) fn compacted_size(&self) -> usize {
+		let pointer = self.size_buffer.contents().as_ptr().cast::<u8>();
+		// SAFETY: The offset was allocated for eight bytes in this shared buffer, and the command that wrote them
+		// completed, so the CPU reads a final value.
+		let size = unsafe { pointer.add(self.size_offset).cast::<u64>().read_unaligned() };
+		size as usize
+	}
 }
 
 /// The `RecordedBuilds` struct is the acceleration-structure builds one recording holds until it executes or is
@@ -193,7 +170,10 @@ impl RecordedBuilds {
 				debug_assert_eq!(bottom_level.build_state, BuildState::Recorded);
 				bottom_level.build_state = BuildState::Built;
 			}
-			pending.push(PendingCompaction { build, synchronizer });
+			pending.push(PendingCompaction {
+				query: build,
+				completion: synchronizer,
+			});
 		}
 		for (handle, copy, epoch) in self.top_levels {
 			if let Some(top_level) = structures.top_levels.get_mut(handle.bits()) {
@@ -214,25 +194,10 @@ impl RecordedBuilds {
 	}
 }
 
-/// The `PendingCompaction` struct is an executed bottom-level build whose compacted size becomes readable once the
+/// The `PendingCompaction` type is an executed bottom-level build whose compacted size becomes readable once the
 /// synchronizer of its submission signals.
-pub(crate) struct PendingCompaction {
-	pub(crate) build: RecordedBuild,
-	pub(crate) synchronizer: crate::resources::synchronizer::SynchronizerHandle,
-}
-
-impl PendingCompaction {
-	/// Returns the size Metal wrote for the structure to compact into.
-	///
-	/// Call it only after the build's submission completed.
-	pub(crate) fn compacted_size(&self) -> usize {
-		let pointer = self.build.size_buffer.contents().as_ptr().cast::<u8>();
-		// SAFETY: The offset was allocated for eight bytes in this shared buffer, and the command that wrote them
-		// completed, so the CPU reads a final value.
-		let size = unsafe { pointer.add(self.build.size_offset).cast::<u64>().read_unaligned() };
-		size as usize
-	}
-}
+pub(crate) type PendingCompaction =
+	crate::resources::rt::PendingCompaction<RecordedBuild, crate::resources::synchronizer::SynchronizerHandle>;
 
 /// The `CompactionCopy` struct is one compaction to encode in the next internal submission.
 pub(crate) struct CompactionCopy {
@@ -248,23 +213,21 @@ pub(crate) struct CompactionCopy {
 /// A frame owns one arena per sequence index and resets it once that sequence's previous frame completed. Recordings
 /// outside frames share a transient arena that starts empty for each of them.
 pub(crate) struct ScratchArena {
-	buffer: Option<Retained<ProtocolObject<dyn mtl::MTLBuffer>>>,
-	cursor: usize,
+	arena: crate::resources::rt::ScratchArena<Retained<ProtocolObject<dyn mtl::MTLBuffer>>>,
 	debug_labels: bool,
 }
 
 impl ScratchArena {
 	pub(crate) fn new(debug_labels: bool) -> Self {
 		Self {
-			buffer: None,
-			cursor: 0,
+			arena: Default::default(),
 			debug_labels,
 		}
 	}
 
 	/// Rewinds the arena; the caller guarantees no command still uses its memory.
 	pub(crate) fn reset(&mut self) {
-		self.cursor = 0;
+		self.arena.reset();
 	}
 
 	/// Returns a buffer and the range of `size` bytes in it that one build may use, apart from every other range
@@ -276,35 +239,35 @@ impl ScratchArena {
 		device: &ProtocolObject<dyn mtl::MTLDevice>,
 		size: usize,
 	) -> (&Retained<ProtocolObject<dyn mtl::MTLBuffer>>, mtl::MTL4BufferRange) {
-		let size = size.max(1);
-		let offset = self.cursor.next_multiple_of(SCRATCH_ALIGNMENT);
-		let capacity = self.buffer.as_ref().map_or(0, |buffer| buffer.length());
-		let offset = if offset + size <= capacity {
-			offset
-		} else {
-			let capacity = (capacity * 2)
-				.max(size.next_multiple_of(SCRATCH_ALIGNMENT))
-				.max(SMALLEST_SCRATCH_BUFFER);
-			let buffer = device
-				.newBufferWithLength_options(capacity, mtl::MTLResourceOptions::StorageModePrivate)
-				.expect(
-					"Metal acceleration structure scratch allocation failed. The most likely cause is that the device is out of memory. Build fewer acceleration structures per frame.",
-				);
-			if self.debug_labels {
-				use objc2_metal::MTLResource as _;
-				buffer.setLabel(Some(&objc2_foundation::NSString::from_str("Acceleration Structure Scratch")));
+		let size = size.max(1) as u64;
+		let address = match self.arena.allocate(size, SCRATCH_ALIGNMENT) {
+			Some(address) => address,
+			None => {
+				let capacity = self.arena.grown_size(size, SCRATCH_ALIGNMENT) as usize;
+				let buffer = device
+					.newBufferWithLength_options(capacity, mtl::MTLResourceOptions::StorageModePrivate)
+					.expect(
+						"Metal acceleration structure scratch allocation failed. The most likely cause is that the device is out of memory. Build fewer acceleration structures per frame.",
+					);
+				if self.debug_labels {
+					use objc2_metal::MTLResource as _;
+					buffer.setLabel(Some(&objc2_foundation::NSString::from_str("Acceleration Structure Scratch")));
+				}
+				let base = buffer.gpuAddress();
+				self.arena.replace(Some(buffer), base, capacity as u64);
+				self.arena
+					.allocate(size, SCRATCH_ALIGNMENT)
+					.expect("The scratch arena has a buffer after it made room for the build.")
 			}
-			self.buffer = Some(buffer);
-			0
 		};
-		self.cursor = offset + size;
 		let buffer = self
+			.arena
 			.buffer
 			.as_ref()
 			.expect("The scratch arena has a buffer after it made room for the build.");
 		let range = mtl::MTL4BufferRange {
-			bufferAddress: buffer.gpuAddress() + offset as u64,
-			length: size as u64,
+			bufferAddress: address,
+			length: size,
 		};
 		(buffer, range)
 	}

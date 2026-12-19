@@ -396,7 +396,7 @@ impl<'de> Solver<'de, Animation> for AnimationModel {
 	/// ascending order with valid curves.
 	fn solve(
 		self,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
+		storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Animation, SolveError>> {
 		crate::r#async::future(async move {
 			let skeleton = self.skeleton.solve(storage_backend).await?;
@@ -420,7 +420,7 @@ impl crate::StoredModel for AnimationModel {
 	fn solve_stored<'de>(
 		stored: crate::SerializableResource,
 		reader: crate::resource::resource_handler::MultiResourceReader,
-		storage_backend: &'de dyn resource::DynReadStorageBackend,
+		storage_backend: &'de dyn resource::ReadStorageBackend,
 	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Animation>, SolveError>> {
 		crate::r#async::future(async move {
 			let model: AnimationModel = crate::from_slice(stored.resource()).map_err(|error| {

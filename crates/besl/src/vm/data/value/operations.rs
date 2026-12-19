@@ -192,18 +192,20 @@ pub(crate) fn apply_arithmetic(operator: ArithmeticOperator, left: &Value, right
 	)
 }
 
-pub(crate) fn apply_comparison(operator: ComparisonOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
-	/// Orders two scalars of one type, with IEEE semantics for floats.
-	fn compare<T: PartialOrd>(operator: ComparisonOperator, left: T, right: T) -> bool {
-		match operator {
-			ComparisonOperator::Equal => left == right,
-			ComparisonOperator::NotEqual => left != right,
-			ComparisonOperator::LessThan => left < right,
-			ComparisonOperator::GreaterThan => left > right,
-			ComparisonOperator::LessThanOrEqual => left <= right,
-			ComparisonOperator::GreaterThanOrEqual => left >= right,
-		}
+/// Orders two scalars of one type, with IEEE semantics for floats.
+#[inline]
+pub(crate) fn compare_ord<T: PartialOrd>(operator: ComparisonOperator, left: T, right: T) -> bool {
+	match operator {
+		ComparisonOperator::Equal => left == right,
+		ComparisonOperator::NotEqual => left != right,
+		ComparisonOperator::LessThan => left < right,
+		ComparisonOperator::GreaterThan => left > right,
+		ComparisonOperator::LessThanOrEqual => left <= right,
+		ComparisonOperator::GreaterThanOrEqual => left >= right,
 	}
+}
+
+pub(crate) fn apply_comparison(operator: ComparisonOperator, left: &Value, right: &Value) -> Result<Value, VmError> {
 	match (left, right) {
 		(Value::Bool(left), Value::Bool(right)) => Ok(Value::Bool(match operator {
 			ComparisonOperator::Equal => left == right,
@@ -212,10 +214,10 @@ pub(crate) fn apply_comparison(operator: ComparisonOperator, left: &Value, right
 				return Err(VmError::mismatch("equality comparison for bool", format!("{:?}", operator)));
 			}
 		})),
-		(Value::U32(left), Value::U32(right)) => Ok(Value::Bool(compare(operator, left, right))),
-		(Value::I32(left), Value::I32(right)) => Ok(Value::Bool(compare(operator, left, right))),
-		(Value::F16(left), Value::F16(right)) => Ok(Value::Bool(compare(operator, left, right))),
-		(Value::F32(left), Value::F32(right)) => Ok(Value::Bool(compare(operator, left, right))),
+		(Value::U32(left), Value::U32(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
+		(Value::I32(left), Value::I32(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
+		(Value::F16(left), Value::F16(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
+		(Value::F32(left), Value::F32(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
 		(left, right) => Err(type_mismatch(&left.value_type(), &right.value_type())),
 	}
 }
@@ -347,6 +349,16 @@ fn apply_f16_arithmetic(left: f16, right: f16, operator: ArithmeticOperator) -> 
 		.map_err(|_| VmError::mismatch("integer operands", ValueType::F16.name()))
 }
 
+#[inline]
+pub(crate) fn apply_float_vec<const N: usize>(
+	operator: ArithmeticOperator,
+	left: [f32; N],
+	right: [f32; N],
+) -> Result<[f32; N], VmError> {
+	apply_lanes(left, right, operator, apply_float_arithmetic)
+}
+
+#[inline]
 pub(in super::super) fn apply_float_arithmetic(left: f32, right: f32, operator: ArithmeticOperator) -> Result<f32, VmError> {
 	match operator {
 		ArithmeticOperator::Add => Ok(left + right),
@@ -573,67 +585,6 @@ pub(crate) fn apply_scalar_ternary(
 	second: &Value,
 	third: &Value,
 ) -> Result<Value, VmError> {
-	/// Rounds an unsigned significand after discarding `shift` low bits.
-	fn round_shift_right_to_even(value: u64, shift: u32) -> u64 {
-		if shift == 0 {
-			return value;
-		}
-		if shift >= u64::BITS {
-			return 0;
-		}
-		let truncated = value >> shift;
-		let remainder_mask = (1_u64 << shift) - 1;
-		let remainder = value & remainder_mask;
-		let halfway = 1_u64 << (shift - 1);
-		truncated + u64::from(remainder > halfway || (remainder == halfway && truncated & 1 != 0))
-	}
-
-	/// Converts binary64 directly to binary16 with round-to-nearest, ties-to-even.
-	fn f16_from_f64_round_to_even(value: f64) -> f16 {
-		let bits = value.to_bits();
-		let sign = ((bits >> 48) & 0x8000) as u16;
-		let exponent = ((bits >> 52) & 0x7ff) as i32;
-		let fraction = bits & 0x000f_ffff_ffff_ffff;
-
-		if exponent == 0x7ff {
-			if fraction == 0 {
-				return f16::from_bits(sign | 0x7c00);
-			}
-			let payload = ((fraction >> 42) as u16 | 0x0200) & 0x03ff;
-			return f16::from_bits(sign | 0x7c00 | payload);
-		}
-		if exponent == 0 {
-			return f16::from_bits(sign);
-		}
-
-		let unbiased_exponent = exponent - 1023;
-		let significand = (1_u64 << 52) | fraction;
-		if unbiased_exponent >= -14 {
-			if unbiased_exponent > 15 {
-				return f16::from_bits(sign | 0x7c00);
-			}
-			let mut half_exponent = unbiased_exponent + 15;
-			let mut rounded_significand = round_shift_right_to_even(significand, 42);
-			if rounded_significand == 0x0800 {
-				rounded_significand = 0x0400;
-				half_exponent += 1;
-			}
-			if half_exponent >= 31 {
-				return f16::from_bits(sign | 0x7c00);
-			}
-			return f16::from_bits(sign | ((half_exponent as u16) << 10) | (rounded_significand as u16 & 0x03ff));
-		}
-
-		// One binary16 subnormal step is 2^-24. Shift the exact binary64
-		// significand into that scale before applying the same rounding rule.
-		let shift = (28 - unbiased_exponent) as u32;
-		let rounded_fraction = round_shift_right_to_even(significand, shift);
-		if rounded_fraction >= 0x0400 {
-			return f16::from_bits(sign | 0x0400);
-		}
-		f16::from_bits(sign | rounded_fraction as u16)
-	}
-
 	fn apply(operator: ScalarTernaryOperator, first: f32, second: f32, third: f32) -> f32 {
 		match operator {
 			ScalarTernaryOperator::Mix => first + (second - first) * third,
@@ -649,7 +600,7 @@ pub(crate) fn apply_scalar_ternary(
 	// rounding. Using the f32 path can land on a binary32 midpoint first.
 	fn apply_f16(operator: ScalarTernaryOperator, first: f16, second: f16, third: f16) -> f16 {
 		if operator == ScalarTernaryOperator::Fma {
-			f16_from_f64_round_to_even(first.to_f64().mul_add(second.to_f64(), third.to_f64()))
+			f16::from_f64(first.to_f64().mul_add(second.to_f64(), third.to_f64()))
 		} else {
 			f16::from_f32(apply(operator, first.to_f32(), second.to_f32(), third.to_f32()))
 		}

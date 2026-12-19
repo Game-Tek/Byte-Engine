@@ -5,7 +5,7 @@
 //! state lives in the animation, which the component owns directly or through a handle, so an animation lives exactly
 //! as long as the component that owns it, and a motion you interrupt continues from where it stood.
 //!
-//! Run one on a container with [`crate::ui::EvaluationContext::animate`], which serves each frame's [`Values`] to
+//! Run one on a container with [`crate::ui::EvaluationContext::animation`], which serves each frame's [`Values`] to
 //! callbacks that write whichever properties they drive. For motion a loop heads somewhere new as things change, or
 //! that drives several elements, hand it to the engine with [`crate::ui::EvaluationContext::animation`] and keep the
 //! [`crate::ui::AnimationHandle`] it returns.
@@ -414,21 +414,10 @@ pub struct Values<V> {
 	pub current: V,
 }
 
-/// The `Ending` enum says how a run ended, for its `on_end` callback; see
-/// [`crate::ui::EvaluationContext::animate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ending {
-	/// The animation reached its target.
-	Settled,
-	/// The run was dropped before then, such as by losing a `select!`.
-	Interrupted,
-}
-
 /// The `Animation` struct is motion your component owns: a value's target, and where each of its lanes stands and how
-/// it moves. It keeps that state across runs, so a run you interrupt continues from there in the next one.
+/// it moves.
 ///
-/// Create one with [`Self::new`], set where it's headed with [`Self::set_target`], and run it on a container with
-/// [`crate::ui::EvaluationContext::animate`], or hand it to the engine with
+/// Create one with [`Self::new`], set where it's headed with [`Self::set_target`], and hand it to the engine with
 /// [`crate::ui::EvaluationContext::animation`].
 pub struct Animation<V: Animatable, M: Motion = Spring> {
 	motion: M,

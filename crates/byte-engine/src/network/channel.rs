@@ -70,11 +70,6 @@ impl ChannelServer {
 		})
 	}
 
-	/// Returns whether any client finished the handshake.
-	pub fn is_connected(&self) -> bool {
-		self.connected_clients() > 0
-	}
-
 	/// Returns how many clients finished the handshake and have not disconnected.
 	pub fn connected_clients(&self) -> usize {
 		self.peers.iter().filter(|peer| peer.pipeline.is_connected()).count()

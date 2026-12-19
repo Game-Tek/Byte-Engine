@@ -55,9 +55,6 @@ mod image_groups;
 mod raster;
 #[path = "rendering/ray_tracing.rs"]
 mod ray_tracing;
-#[cfg(target_os = "linux")]
-#[path = "rendering/ray_tracing_spikes.rs"]
-mod ray_tracing_spikes;
 #[path = "rendering/resources.rs"]
 mod resources;
 #[path = "rendering/upscaler.rs"]
@@ -235,19 +232,6 @@ scenarios! {
 		run_traced(validated(), ray_tracing::trace_rays_launches_exactly_the_requested_grid);
 	rebuilt_pipeline_with_more_hit_groups_invokes_the_new_group =>
 		run_traced(validated(), ray_tracing::rebuilt_pipeline_with_more_hit_groups_invokes_the_new_group);
-	// The measurement spikes run without validation, which would add its own time to every pipeline creation.
-	#[cfg(target_os = "linux")]
-	#[ignore = "Measurement spike; run it explicitly."]
-	ray_tracing_spikes_building_a_pipeline_again_compiles_only_the_new_hit_group => run_traced(
-		ghi::device::Features::new(),
-		ray_tracing_spikes::building_a_pipeline_again_compiles_only_the_new_hit_group
-	);
-	#[cfg(target_os = "linux")]
-	#[ignore = "Measurement spike; run it explicitly."]
-	ray_tracing_spikes_sorted_closest_hit_calls_against_random_ones => run_traced(
-		ghi::device::Features::new(),
-		ray_tracing_spikes::sorted_closest_hit_calls_against_random_ones
-	);
 
 	a_still_frame_upscales_to_its_own_color => run(upscaler::a_still_frame_upscales_to_its_own_color);
 }

@@ -47,7 +47,7 @@ fn element_coverage(element: &RenderElement) -> (Option<Geometry>, Option<Geomet
 	let scale = placement.scale;
 	let display = Geometry::new(placement.position, placement.size);
 	// Only an unturned rectangle keeps an axis-aligned interior; a sector or trapezoid has none of the box's corners.
-	let solid_shape = placement.rotation.is_none() && element.sector.is_none() && element.trapezoid.is_none();
+	let solid_shape = placement.rotation.is_none() && element.shape.is_none();
 	let mut corners: Option<[[f32; 2]; 4]> = None;
 	let mut solid: Option<Geometry> = None;
 	let mut blur = None;

@@ -1,6 +1,4 @@
-//! The editor's window chrome: a floating toolbar, the scene overview on the left, and the properties of the
-//! selection on the right, with the game showing through the space between them. The panels are put together from
-//! the editor's [kit](crate::editor::kit), in its look.
+//! Editor window chrome (floating toolbar, scene sidebar, properties panel) built from [kit](crate::editor::kit).
 
 #![expect(
 	clippy::disallowed_types,
@@ -41,15 +39,10 @@ use crate::editor::views::palette;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{Anchor, LayoutExtent, Position, Size, Sizing, Transform, UiPoint, Vector, flow};
-use crate::ui::{ContainerContext, Context, ElementContext};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
-/// The `Shell` struct is the state the editor's panels lay out from, which [`Editor::frame`](crate::editor::Editor::frame)
-/// updates before each evaluation.
-///
-/// An application's own panels lay out in an [`EvaluationContext`] over it, through a
-/// [`Panel`](crate::editor::Panel); its state is the editor's own.
+/// Reactive UI state updated by [`Editor::frame`](crate::editor::Editor::frame); custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
 pub struct Shell {
 	/// The window's layout size, its pixels over [`Self::scale`]; see [Scale](/docs/reference/gui#scale).
 	pub(crate) viewport: Size,
@@ -65,8 +58,7 @@ pub struct Shell {
 	pub(crate) search: String,
 	/// Whether a key asked the search field to take text, as a click on it does, until the field takes the focus.
 	pub(crate) search_scene: bool,
-	/// The entities the overview lists for the search, in order, which [`Editor::frame`](crate::editor::Editor::frame)
-	/// finds; a change advances `scene_revision`.
+	/// Filtered entity handles in display order from [`Editor::frame`](crate::editor::Editor::frame); changes bump `scene_revision`.
 	pub(crate) shown: Vec<Handle>,
 	/// The editor's modes, from the scene up: what shows, and what takes input.
 	pub(crate) layers: Layers,
@@ -80,8 +72,7 @@ pub struct Shell {
 	pub(crate) texture_edit: Option<resource_management::asset::ImageSetting>,
 	/// The editor's own camera, while the game window shows it instead of the game's.
 	pub(crate) view_camera: Option<Handle>,
-	/// The parameter the variant's panel changed, by name, with its new value, until the editor writes it to the
-	/// variant's file.
+	/// Pending variant parameter edit `(name, value)` queued for the editor to write to disk.
 	pub(crate) variant_edit: Option<(String, serde_json::Value)>,
 	/// The palette a panel asked for, such as the textures a variant's parameter can show, until the editor opens it.
 	pub(crate) ask_palette: Option<crate::editor::views::palette::Scope>,
@@ -91,50 +82,41 @@ pub struct Shell {
 	pub(crate) place_gym: bool,
 	/// The image the window's preview is drawn into, once the renderer opened it.
 	pub(crate) preview: Option<crate::ghi::ImageHandle>,
-	/// Where a drag over the preview started and where it reached, in arcball coordinates, until the editor turns the
-	/// preview's subject by it; see [`crate::editor::views::preview::Framing::turn`].
+	/// Pending arcball drag `(start, end)` to rotate the preview subject; see [`crate::editor::views::preview::Framing::turn`].
 	pub(crate) turn: Option<([f32; 2], [f32; 2])>,
 	/// How many steps the preview was scrolled closer, until the editor moves its camera by them.
 	pub(crate) zoom: f32,
 	/// Whether the preview window's drawers should show: while what the window shows fits between them.
 	pub(crate) drawer_open: bool,
-	/// How much of the preview window's drawers show, from 0 hidden to 1 in place, which centers what the window shows
-	/// in the room they leave.
+	/// Preview drawer visibility `[0, 1]` used to center the preview subject in the remaining room.
 	pub(crate) drawer_shown: f32,
-	/// The widths of the preview window's left and right drawers, 0 for one it doesn't have, which the room between
-	/// them is measured by.
+	/// Left and right preview drawer widths (`0` if absent) used to measure available room.
 	pub(crate) drawers: [f32; 2],
-	/// The detail level the preview draws its mesh at, which the level slider sets, or `None` to select levels by
-	/// distance.
+	/// Forced mesh preview LOD from the level slider, or `None` for automatic distance selection.
 	pub(crate) detail_level: Option<u32>,
 	/// The entity the properties panel's trash button deleted, until the editor posts the deletion to the game.
 	pub(crate) delete: Option<Handle>,
 	/// The game's warnings and errors, shown as toasts.
 	pub(crate) toasts: crate::editor::views::toasts::Toasts,
-	/// The keys held down, as the editor keeps them; Alt turns a click on a material's name into copying its resource
-	/// id.
+	/// Currently held keys (e.g. Alt+click on a material name copies its resource ID).
 	pub(crate) held: crate::editor::interaction::bindings::Held,
 	/// Text a click asked to put on the clipboard, until the editor puts it there.
 	pub(crate) copy: Option<String>,
 	/// The panels the application registered for its component types, which the entity panel shows at its bottom.
 	pub(crate) panels: Vec<panels::Registration>,
-	/// The messages the application's panels posted, by entity and type, with their JSON payloads, until the editor
-	/// posts them through the inspector.
+	/// Queued custom panel inspector messages `(entity, type, json)` waiting to be posted.
 	pub(crate) posts: Vec<(Handle, &'static str, String)>,
-	/// Where the pointer dragging the gizmo is, in normalized window coordinates, or `None` while nothing is dragged.
-	/// The editor writes it only when it changes, so the hint bar wakes only then.
+	/// Normalized pointer position while dragging the gizmo (written only on change so the hint bar stays asleep).
 	pub(crate) dragged: Option<[f32; 2]>,
 	/// Whether a press ran a binding since the last modifiers went down, which finished what they started.
 	pub(crate) finished: bool,
-	/// The open palette's height, as it last fitted its results, which the editor tests the pointer against; see
-	/// [`palette::contains`].
+	/// Last fitted palette height used for hit-testing; see [`palette::contains`].
 	pub(crate) palette_height: f32,
 	/// Whether the scene drawer has left the window, which a closed editor draws until.
 	pub(crate) drawer_gone: bool,
 	/// The icons the editor draws, by purpose; see [`crate::editor::views::icons`].
 	pub(crate) icons: Box<[(&'static str, Vector)]>,
-	/// The thumbnails of the resources the open palette's rows show, by ID, which the editor hands over as they're
-	/// read; emptied when the palette closes.
+	/// Loaded thumbnails for the open palette keyed by resource ID; cleared when the palette closes.
 	pub(crate) thumbnails: std::collections::HashMap<String, crate::ui::ImageSource>,
 	/// Advanced whenever `thumbnails` gains one, so the palette draws its rows again.
 	pub(crate) thumbnail_revision: u64,
@@ -184,8 +166,7 @@ impl Shell {
 		}
 	}
 
-	/// Deletes the selected entity: drops it from the panel's copy of the scene and the selection at once, and from
-	/// the game once the editor posts [`Self::delete`].
+	/// Removes the selected entity from local state immediately and queues [`Self::delete`] for the game.
 	fn delete_selection(&mut self) {
 		let Some(selected) = self.selected.take() else {
 			return;
@@ -196,16 +177,14 @@ impl Shell {
 		self.delete = Some(selected);
 	}
 
-	/// Changes the selected entity through [`Self::edit`], which the editor applies to the panel's copy and posts to
-	/// the game.
+	/// Queues `change` in [`Self::edit`] for the selected entity to be applied and posted by the editor.
 	fn edit_selection(&mut self, change: Change) {
 		if let Some(selected) = self.selected {
 			self.edit = Some((selected, change));
 		}
 	}
 
-	/// The camera the game window shows, the one the editor picks and draws the gizmo through: the editor's own while
-	/// it flies, or the game's.
+	/// Active viewport camera for picking and gizmo rendering: the editor's fly camera if active, else the game's.
 	pub(crate) fn camera(&self) -> Option<Handle> {
 		self.view_camera.or_else(|| {
 			self.scene
@@ -215,8 +194,7 @@ impl Shell {
 		})
 	}
 
-	/// Which registered panels `entity` shows, one bit per [`Self::panels`] entry: those of the component types it has,
-	/// among the first 64 registered.
+	/// Bitmask of the first 64 [`Self::panels`] whose component type `entity` possesses.
 	fn panels_of(&self, entity: &SceneEntity) -> u64 {
 		let types = &entity.types;
 		self.panels
@@ -266,8 +244,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	// The editor starts closed, with the drawer hidden; the engine moves it whenever the editor opens or closes.
 	let drawer_shown = &sidebar.shown;
 	let mut gone = true;
-	// The loop wakes only when what it shows changes: whether the editor is open, the scene, or the selection, with the
-	// panel's settings block and the game's panels it has.
+	// Wake only when open state, scene list, selection, or custom panel bitmask changes.
 	let mut state = root.proactive(|shell: &Shell| {
 		let selection = shell
 			.selection()
@@ -316,8 +293,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 				empty.update_text(|t| t.content(message)).await;
 				let offset = row.map(|row| row as f32 * (ROW_HEIGHT + ROW_GAP as f32));
 				outline.follow(offset).await;
-				// The panel follows the selection, its name as the list does, and its settings block; the fields
-				// follow their values on their own.
+				// Rebuild property blocks only when selection/parts/revision change; fields track values themselves.
 				let selection = selection.map(|selection| (selection, revision));
 				if selection != shown_selection {
 					shown_selection = selection;
@@ -328,8 +304,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	}
 }
 
-/// Builds a resource window's interface: the material graph's canvas, the texture's preview, the variant's
-/// parameters, or the mesh's preview, whichever is at the bottom of its layers, under the palette that opens over it.
+/// Mounts a resource window's views (graph, texture, variant, mesh) under the shared command palette.
 pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 	root.element("graph")
 		.component(async |ctx| graph_view::graph_view(ctx).await)
@@ -348,8 +323,7 @@ pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 	std::future::pending::<()>().await;
 }
 
-/// The scene drawer, against the window's left edge and as tall as the window, hidden, and its header; [`scene_list`]
-/// fills in the rows under them.
+/// Declares the left scene drawer (starts hidden), header, and search field; [`scene_list`] populates rows.
 async fn sidebar(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, EvaluationContext<Shell>) {
 	let (sidebar, mut content) = kit::Drawer::declare(root, "sidebar", kit::Side::Left, SIDEBAR_WIDTH, Sizing::full(), 0.0).await;
 	let width = SIDEBAR_WIDTH - INSET * 2.0;
@@ -361,9 +335,7 @@ async fn sidebar(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, Ev
 	(sidebar, content)
 }
 
-/// Declares the scene list under the sidebar's `content`: one row per entity the search shows, kept in step with the
-/// scene by [`EvaluationContext::each`]. Returns the highlight that marks the selected row, and the message that shows
-/// while the list is empty.
+/// Declares the reactive scene list via [`EvaluationContext::each`], returning its selection highlight and empty-state label.
 async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<Shell>, EvaluationContext<Shell>) {
 	let width = SIDEBAR_WIDTH - INSET * 2.0;
 	let mut list = content
@@ -399,10 +371,7 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<S
 	(outline, empty)
 }
 
-/// The search field over the scene list, whose text is [`Shell::search`].
-///
-/// It takes the keyboard's focus only once it's clicked, so until then the keys fly the editor's camera. Enter, Escape,
-/// or a press outside the well gives them back and keeps the search.
+/// Scene search field for [`Shell::search`]; only grabs keyboard focus when clicked or `/` is pressed so keys fly the camera otherwise.
 async fn search_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	const HINT: &str = "Search by name, or type:Camera";
 	let mut field = kit::SearchField::declare(ctx, "well", [width, FIELD_HEIGHT], 8.0, 12.0, HINT).await;
@@ -444,8 +413,7 @@ async fn search_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	}
 }
 
-/// Stands the editor's shortcuts down while a field takes typed text, so Escape stops the typing instead of popping a
-/// layer; a [`kit::Typing`] hook.
+/// [`kit::Typing`] hook pushing/popping [`Layer::Typing`] so shortcuts like Escape stop typing instead of popping layers.
 pub(crate) fn typing(shell: &mut Shell, on: bool) {
 	if on {
 		shell.layers.push(Layer::Typing);
@@ -454,10 +422,7 @@ pub(crate) fn typing(shell: &mut Shell, on: bool) {
 	}
 }
 
-/// The command palette: while it's open, a search field over the meshes it finds, the highlighted one lit.
-///
-/// The panel is declared each time the palette opens and removed when it closes, so it starts from an empty search.
-/// It takes the keyboard's focus while it shows, and its removal takes the focus with it.
+/// Command palette overlay; mounted fresh on open and removed on close so search and focus reset cleanly.
 async fn palette_view(ctx: &mut EvaluationContext<Shell>) {
 	loop {
 		// Waiting on the layer reads it only when the shell changed, so a closed view asks for no frames.
@@ -468,10 +433,7 @@ async fn palette_view(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
-/// Declares the open palette's panel and keeps it current until the palette closes, then returns it for removal.
-///
-/// The panel arrives as it opens and leaves once it closes, placed by [`look`] from how much of it shows; it's returned
-/// once it has left.
+/// Runs the open palette panel (animated via [`look`]) until closed and settled, then returns it for removal.
 async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 	let width = palette::WIDTH - palette::INSET * 2.0;
 	// The panel grows with its results, and the shell keeps the height it grows to in `Shell::palette_height`.
@@ -490,8 +452,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	.await;
 	// The scope's prompt fills in the hint with the first results.
 	let mut field = kit::SearchField::declare(&mut frame, "well", [width, palette::FIELD_HEIGHT], 10.0, 14.0, "").await;
-	// One highlight behind the rows slides to the highlighted one. It's declared before the rows, so they draw over
-	// it, and it moves by its transform, so following the highlight never lays the panel out again.
+	// Declared before rows so it draws behind them, animated by transform to avoid relayout.
 	let rows_top = palette::INSET + palette::FIELD_HEIGHT + palette::GAP;
 	let mut marker = kit::Highlight::declare(
 		&mut frame,
@@ -529,9 +490,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	while let Some(Some(revision)) = state.latest().copied() {
 		if shown != Some(revision) {
 			shown = Some(revision);
-			// A shortcut can switch the open palette to another scope, which says what it finds, and a setting opened
-			// over it shows its own row and value.
-			// Each row's thumbnail is read with the rows, so the rows and their pictures come from one revision.
+			// Read rows and their thumbnails together so both come from the same revision.
 			let shown_now = ctx
 				.with(|shell: &mut Shell| {
 					let shown = palette_shown(&shell.layers)?;
@@ -610,8 +569,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	frame
 }
 
-/// The transform that places the palette's panel while `shown` of it shows: it drops in from a little above and grows
-/// from a little smaller about its top edge as it arrives, and lifts and shrinks the same way as it leaves.
+/// Drop-in/scale transform for the palette panel animated by `shown` in `[0, 1]`.
 fn look(shown: f32) -> Transform {
 	Transform::identity()
 		.translate_y(-10.0 * (1.0 - shown))
@@ -619,8 +577,7 @@ fn look(shown: f32) -> Transform {
 		.origin(UiPoint::new(0.5, 0.0))
 }
 
-/// What the open palette shows: its rows, the highlighted one, the field's text, and what the field says while it's
-/// empty. A setting being typed over it shows its own row and value instead.
+/// Active palette rows/prompt, or the active setting editor's rows when editing a setting over the palette.
 fn palette_shown(layers: &Layers) -> Option<palette::Shown> {
 	match layers.setting() {
 		Some(setting) => Some(setting.shown()),
@@ -631,8 +588,7 @@ fn palette_shown(layers: &Layers) -> Option<palette::Shown> {
 /// The side of the square a palette row shows its thumbnail or icon in, in pixels.
 const ROW_PICTURE: f32 = 24.0;
 
-/// One palette entry: its resource's thumbnail, or an icon tinted by what it is until one arrives, its name, and its
-/// full ID when the name shortens it. The panel's highlight lights it from behind.
+/// Renders one palette row with its thumbnail (or tinted icon), name, and optional detail/ID.
 async fn palette_row(
 	parent: &mut EvaluationContext<Shell>,
 	index: usize,
@@ -698,9 +654,7 @@ async fn row_icon(parent: &mut EvaluationContext<Shell>, kind: palette::Kind) {
 	kit::badge(parent, icon.as_ref(), 12.0, kind_tint(kind)).await;
 }
 
-/// The gradient a palette entry's icon takes, so each kind reads at a glance: meshes and the scene's entities in the
-/// accent, as the scene's rows are, indigo prefabs, amber lights, pink materials and their commands, blue textures, gray nodes, teal
-/// settings, and violet levels and waypoints.
+/// Color-coded icon gradient per [`palette::Kind`] so entry categories read at a glance.
 fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 	match kind {
 		palette::Kind::Mesh | palette::Kind::MeshPreview | palette::Kind::Entity(_) => [ACCENT_LIGHT, ACCENT],
@@ -723,8 +677,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 	}
 }
 
-/// One entity's row: it selects the entity when clicked, lifts under the pointer, and follows the entity's name. The
-/// list's highlight marks the selected row.
+/// Scene list row button that selects `handle` on click and updates its name/type on `scene_revision`.
 async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
 	let mut row = kit::Button::declare(ctx, "row", kit::Look::Quiet(TEXT), kit::Face::Empty, |c| {
 		c.width(width.into())
@@ -763,8 +716,7 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
 	}
 }
 
-/// The `Part` struct names the settings block the panel shows under the selection's transform: a camera's or a
-/// light's, with those of the block's settings the entity has, since a light shows its settings as authored.
+/// Identifies an entity's camera or light settings block and bitmask of authored settings.
 #[derive(Clone, Copy)]
 struct Part {
 	handle: Handle,
@@ -818,8 +770,7 @@ impl PartialEq for Part {
 	}
 }
 
-/// The properties panel's parts that follow the selection: the panel, which grows to hold the blocks the selection
-/// has, the name, the transform block, and the camera's or light's settings block.
+/// Manages the dynamic blocks inside the properties panel (transform, camera/light settings, and app panels).
 struct Fields {
 	/// The panel, which fits the blocks it stacks.
 	panel: EvaluationContext<Shell>,
@@ -827,8 +778,7 @@ struct Fields {
 	transform: Option<EvaluationContext<Shell>>,
 	/// The settings block and the part it shows, while the selection is a camera or a light.
 	part: Option<(Part, EvaluationContext<Shell>)>,
-	/// The application's panel blocks the selection shows, and the entity and registered panels they're for; see
-	/// [`Shell::panels_of`].
+	/// Mounted app panel blocks keyed by `(entity, panels_of_mask)`; see [`Shell::panels_of`].
 	panels: ((Option<Handle>, u64), Vec<EvaluationContext<Shell>>),
 }
 
@@ -866,8 +816,7 @@ impl Fields {
 		if !part_changed && !transform_changed && !panels_changed {
 			return;
 		}
-		// Blocks stack in the order they're declared, so the blocks under one that changes come off too, to be
-		// declared again under it: the panels under the settings block, and both under the transform block.
+		// Blocks stack in declaration order, so tear down and rebuild any blocks below a changed one.
 		for mut block in self.panels.1.drain(..) {
 			block.remove().await;
 		}
@@ -898,16 +847,14 @@ impl Fields {
 	}
 }
 
-/// The properties panel: a block for each part of the selected entity, the entity itself with its name, its
-/// transform, and its camera's or light's settings.
+/// Declares the right-hand properties panel with its permanent entity block and returns [`Fields`] for dynamic blocks.
 async fn properties(root: &mut EvaluationContext<Shell>) -> Fields {
 	let mut panel_element = kit::panel(root, "properties", 1.0, |c| {
 		c.role(crate::ui::Role::Group)
 			.label("Properties")
 			.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
 			.width(PROPERTIES_WIDTH.into())
-			// As tall as the blocks the selection has, inset like the other panels' content but with the wider gap
-			// that sets the blocks apart.
+			// Fit stacked blocks with a wider inter-block gap than inner controls.
 			.height(Sizing::fit())
 			.padding(INSET, INSET)
 			.flow(flow::column_with_gap(BLOCK_GAP as u32))
@@ -915,8 +862,7 @@ async fn properties(root: &mut EvaluationContext<Shell>) -> Fields {
 	.await;
 	let width = PROPERTIES_WIDTH - INSET * 2.0;
 
-	// The entity block is the one every selection has, so its header holds the trash button; the other blocks come
-	// and go with the parts the entity has.
+	// Entity block is always present and hosts the delete button; other blocks mount dynamically.
 	let (mut entity_block, mut entity_header) = kit::block(&mut panel_element, "entity", "Entity", CONTENT_WIDTH).await;
 	entity_block
 		.element("name")
@@ -1016,8 +962,7 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 	block
 }
 
-/// An application's panel block: its title over a column as tall as what the panel adds, where the panel's function
-/// runs for `entity` until the block is removed.
+/// Mounts a titled app-registered panel block running `mount` for `entity` until removed.
 async fn panel_block(
 	blocks: &mut EvaluationContext<Shell>,
 	entity: Handle,
@@ -1042,8 +987,7 @@ async fn panel_block(
 	block
 }
 
-/// The trash button, which deletes the selected entity from the game; faint while nothing is selected, and red under
-/// the pointer.
+/// Trash button deleting the selected entity; dimmed when nothing is selected.
 async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	const SIZE: f32 = 24.0;
 	let icon = find_icon(ctx, icons::DELETE_ENTITY)
@@ -1070,16 +1014,13 @@ async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	}
 }
 
-/// The editor's icon for `purpose`, or `None` when it has none, so the place draws its own; see
-/// [`crate::editor::views::icons`].
+/// Looks up the editor icon for `purpose`; see [`crate::editor::views::icons`].
 pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static str) -> Option<Vector> {
 	// Copy out only the one icon, since the shell can't stay borrowed across a declaration.
 	ctx.with(move |shell: &mut Shell| icons::find(&shell.icons, purpose).cloned()).await
 }
 
-/// The selected entity's name, in a well that takes a new name when clicked, starting from what it shows: the name, or
-/// the type of an entity without one. A dash shows without a selection; an empty name changes nothing, since a name
-/// can't be empty.
+/// Editable entity name field (shows `–` with no selection; ignores empty submissions).
 async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	let mut field = kit::Field::declare(ctx, "well", width, true, |c| c.label("Name")).await;
 	let mut text = kit::label(&mut field.well, "name", "–", TextRole::Body).await;
@@ -1114,11 +1055,7 @@ async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	}
 }
 
-/// One setting's field for the selected entity: it scrubs the setting while the pointer drags across it, and takes a
-/// typed value when clicked without dragging. A transform axis's label takes the axis's color.
-///
-/// A `framed` field is a well of its own; an unframed one is a part of a well its parent draws, such as one axis of a
-/// vector.
+/// Scrubbable/typable setting field (`framed` draws its own well; unframed shares a parent vector well).
 async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32, framed: bool) {
 	let mut field = kit::Field::declare(ctx, "well", width, framed, |c| c.label(setting.label)).await;
 	let label_color = setting.axis().map_or(MUTED, |axis| AXIS_COLORS[axis]);
@@ -1177,8 +1114,7 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 	}
 }
 
-/// Takes a typed value for `setting` in the setting's `field`. Text that isn't a number, or a value the selection
-/// refuses, changes nothing.
+/// Reads a typed value into `setting`, ignoring unparseable or rejected inputs.
 async fn type_setting(ctx: &mut EvaluationContext<Shell>, field: &mut kit::Field<Shell>, setting: &'static Setting) {
 	let Some(value) = field.type_text("", typing).await.and_then(|typed| setting.parse(&typed)) else {
 		return;
@@ -1191,9 +1127,7 @@ async fn type_setting(ctx: &mut EvaluationContext<Shell>, field: &mut kit::Field
 	.await;
 }
 
-/// The floating toolbar over the game view: the gizmo's tools, the chosen one pressed. It shows only while an entity is
-/// selected, since the tools act on the selection: it slides down into place as one is selected, and back up and out
-/// once none is, as a drawer does; see [`drawer::head`].
+/// Floating gizmo toolbar that slides in while an entity is selected and out otherwise; see [`drawer::head`].
 async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 	let mut toolbar = kit::panel(ctx, "toolbar", 0.72, |c| {
 		c.role(crate::ui::Role::Toolbar)
@@ -1292,8 +1226,7 @@ mod tests {
 		assert!(fields.iter().all(Option::is_some), "every value field has a name: {fields:?}");
 	}
 
-	/// The open editor names its controls to a screen reader: the scene list and its search field by what they are, and
-	/// every button, switch, field, and slider by a label or by the text inside it.
+	/// Verifies the open editor exposes accessible names on the scene list, search field, and all controls.
 	#[test]
 	fn the_open_editor_names_its_controls_to_a_screen_reader() {
 		use crate::editor::views::layers::Layer;

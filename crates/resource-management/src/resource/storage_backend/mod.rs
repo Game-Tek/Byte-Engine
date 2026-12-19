@@ -9,24 +9,23 @@ pub use transaction::ResourceTransaction;
 pub(crate) use transaction::write_complete_owned_resource;
 use transaction::{ResourceTransactionCommit, ResourceWriteOutput, ResourceWriter, StagedResourceFile};
 
-/// The `StorageBackend` trait composes typed resource reads and writes for one storage implementation.
+/// The `StorageBackend` trait composes resource reads and writes for one storage implementation.
 pub trait StorageBackend: ReadStorageBackend + WriteStorageBackend {}
-/// The `DynStorageBackend` trait provides object-safe resource reads and writes for runtime-selected storage.
-pub trait DynStorageBackend: DynReadStorageBackend + DynWriteStorageBackend {}
+
+impl<T: ReadStorageBackend + WriteStorageBackend> StorageBackend for T {}
 
 /// The `ReadStorageBackend` trait provides metadata and decoded payload readers for stored resources.
 pub trait ReadStorageBackend: Sync + Send {
 	/// Returns the metadata of every stored resource without opening any payload.
 	///
 	/// Call [`Self::read`] with a resource's ID when you need its payload.
-	fn list(&self) -> impl Future<Output = Result<Vec<SerializableResource>, String>>;
-	fn read<'a>(&'a self, id: ResourceId<'a>)
-	-> impl Future<Output = Option<(SerializableResource, MultiResourceReader)>> + 'a;
+	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>>;
+	fn read<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>>;
 
 	fn query(
 		&self,
 		query: Query,
-	) -> impl Future<Output = Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>>;
+	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>>;
 
 	/// Returns what the store remembers about how `id` came to be stored, or `None` when it remembers nothing.
 	///
@@ -36,8 +35,8 @@ pub trait ReadStorageBackend: Sync + Send {
 
 	/// Returns development-time bake messages even when the requested resource was not stored.
 	#[cfg(debug_assertions)]
-	fn read_trace<'a>(&'a self, _: ResourceId<'a>) -> impl Future<Output = Result<Vec<crate::ResourceTraceItem>, String>> + 'a {
-		async { Ok(Vec::new()) }
+	fn read_trace<'a>(&'a self, _: ResourceId<'a>) -> BoxedFuture<'a, Result<Vec<crate::ResourceTraceItem>, String>> {
+		Box::pin(async { Ok(Vec::new()) })
 	}
 
 	/// Returns the backend as the in-memory store, for a test that reads what a manager that owns it baked.
@@ -45,24 +44,6 @@ pub trait ReadStorageBackend: Sync + Send {
 	fn as_memory(&self) -> Option<&MemoryStorageBackend> {
 		None
 	}
-}
-
-/// The `DynReadStorageBackend` trait provides object-safe resource lookup for runtime-selected storage.
-pub trait DynReadStorageBackend: Send + Sync {
-	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>>;
-	fn read<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>>;
-	fn query(
-		&self,
-		query: Query,
-	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>>;
-	fn read_provenance(&self, id: ResourceId<'_>) -> Result<Option<Provenance>, String>;
-	#[cfg(debug_assertions)]
-	fn read_trace<'a>(&'a self, _id: ResourceId<'a>) -> BoxedFuture<'a, Result<Vec<crate::ResourceTraceItem>, String>> {
-		Box::pin(async { Ok(Vec::new()) })
-	}
-
-	#[cfg(test)]
-	fn as_memory(&self) -> Option<&MemoryStorageBackend>;
 }
 
 /// The `WriteStorageBackend` trait provides complete and incremental resource-authoring paths.
@@ -73,7 +54,7 @@ pub trait WriteStorageBackend: Sync + Send {
 	/// Removes every stored resource while preserving the backend configuration.
 	///
 	/// Call [`ReadStorageBackend::list`] next to verify that the store is empty.
-	fn clear(&self) -> impl Future<Output = Result<(), String>>;
+	fn clear(&self) -> BoxedFuture<'_, Result<(), String>>;
 
 	/// Deletes the resource `id`, its payload, and its records when `decide` returns `true` for its provenance record,
 	/// and returns whether it deleted. The decision and the delete are one write, so a resource stored under `id`
@@ -85,7 +66,7 @@ pub trait WriteStorageBackend: Sync + Send {
 		&'a self,
 		id: ResourceId<'a>,
 		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
-	) -> impl Future<Output = Result<bool, String>> + 'a;
+	) -> BoxedFuture<'a, Result<bool, String>>;
 
 	/// Reserves exact payload storage before a processor starts writing.
 	///
@@ -94,11 +75,7 @@ pub trait WriteStorageBackend: Sync + Send {
 	///
 	/// Await [`ResourceTransaction::write_all`] until exactly `size` bytes have
 	/// been accepted, then await [`ResourceTransaction::commit`].
-	fn begin_resource<'a>(
-		&'a self,
-		id: ResourceId<'_>,
-		size: usize,
-	) -> impl Future<Output = Result<ResourceTransaction<'a>, ()>> + 'a;
+	fn begin_resource<'a>(&'a self, id: ResourceId<'_>, size: usize) -> BoxedFuture<'a, Result<ResourceTransaction<'a>, ()>>;
 
 	/// Returns the CPU compression policy this backend applies to one complete resource.
 	///
@@ -107,11 +84,7 @@ pub trait WriteStorageBackend: Sync + Send {
 		resource.compression_policy()
 	}
 
-	fn store<'a>(
-		&'a self,
-		resource: ProcessedAsset,
-		data: &'a [u8],
-	) -> impl Future<Output = Result<SerializableResource, ()>> + 'a {
+	fn store<'a>(&'a self, resource: ProcessedAsset, data: &'a [u8]) -> BoxedFuture<'a, Result<SerializableResource, ()>> {
 		self.store_in(resource, data, &std::alloc::Global)
 	}
 
@@ -120,8 +93,8 @@ pub trait WriteStorageBackend: Sync + Send {
 		resource: ProcessedAsset,
 		data: &'a [u8],
 		allocator: &'a dyn std::alloc::Allocator,
-	) -> impl Future<Output = Result<SerializableResource, ()>> + 'a {
-		async move {
+	) -> BoxedFuture<'a, Result<SerializableResource, ()>> {
+		Box::pin(async move {
 			let prepared = crate::resource::compression::prepare(
 				data,
 				resource.streams.as_deref(),
@@ -142,7 +115,7 @@ pub trait WriteStorageBackend: Sync + Send {
 				transaction
 			};
 			transaction.commit(resource, allocator).await
-		}
+		})
 	}
 
 	/// Returns a fingerprint of the options of this store that change a stored payload, such as texture compression.
@@ -172,34 +145,6 @@ pub trait WriteStorageBackend: Sync + Send {
 	/// Backends may publish individual resources and their payloads without waiting for the disk, so a bake with many
 	/// outputs does not flush once per resource. Call this once a batch of writes is complete, such as when no bake is
 	/// left in flight.
-	fn persist(&self) -> impl Future<Output = Result<(), String>> {
-		async { Ok(()) }
-	}
-}
-
-/// The `DynWriteStorageBackend` trait provides object-safe resource authoring for runtime-selected storage.
-pub trait DynWriteStorageBackend: Send + Sync {
-	fn clear(&self) -> BoxedFuture<'_, Result<(), String>>;
-	fn delete<'a>(
-		&'a self,
-		id: ResourceId<'a>,
-		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
-	) -> BoxedFuture<'a, Result<bool, String>>;
-	fn begin_resource<'a>(&'a self, id: ResourceId<'_>, size: usize) -> BoxedFuture<'a, Result<ResourceTransaction<'a>, ()>>;
-	fn cpu_compression_policy(&self, resource: &ProcessedAsset) -> crate::resource::ResourceCompressionPolicy;
-	fn store<'a>(&'a self, resource: ProcessedAsset, data: &'a [u8]) -> BoxedFuture<'a, Result<SerializableResource, ()>>;
-	fn store_in<'a>(
-		&'a self,
-		resource: ProcessedAsset,
-		data: &'a [u8],
-		allocator: &'a dyn std::alloc::Allocator,
-	) -> BoxedFuture<'a, Result<SerializableResource, ()>>;
-	fn update_provenance(&self, id: ResourceId<'_>, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<(), String>;
-	fn settings_fingerprint(&self) -> u64;
-	#[cfg(debug_assertions)]
-	fn replace_trace(&self, _: ResourceId<'_>, _: &[crate::ResourceTraceItem]) -> Result<(), String> {
-		Ok(())
-	}
 	fn persist(&self) -> BoxedFuture<'_, Result<(), String>> {
 		Box::pin(async { Ok(()) })
 	}
@@ -315,93 +260,6 @@ impl std::fmt::Display for QueryError {
 }
 
 impl std::error::Error for QueryError {}
-
-impl<T: ReadStorageBackend> DynReadStorageBackend for T {
-	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>> {
-		Box::pin(self.list())
-	}
-
-	fn read<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>> {
-		Box::pin(self.read(id))
-	}
-
-	fn query(
-		&self,
-		query: Query,
-	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>> {
-		Box::pin(self.query(query))
-	}
-
-	fn read_provenance(&self, id: ResourceId<'_>) -> Result<Option<Provenance>, String> {
-		ReadStorageBackend::read_provenance(self, id)
-	}
-
-	#[cfg(debug_assertions)]
-	fn read_trace<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<Vec<crate::ResourceTraceItem>, String>> {
-		Box::pin(self.read_trace(id))
-	}
-
-	#[cfg(test)]
-	fn as_memory(&self) -> Option<&MemoryStorageBackend> {
-		ReadStorageBackend::as_memory(self)
-	}
-}
-
-impl<T: WriteStorageBackend> DynWriteStorageBackend for T {
-	fn clear(&self) -> BoxedFuture<'_, Result<(), String>> {
-		Box::pin(self.clear())
-	}
-
-	fn delete<'a>(
-		&'a self,
-		id: ResourceId<'a>,
-		decide: &'a mut dyn FnMut(&mut Provenance) -> bool,
-	) -> BoxedFuture<'a, Result<bool, String>> {
-		Box::pin(WriteStorageBackend::delete(self, id, decide))
-	}
-
-	fn begin_resource<'a>(&'a self, id: ResourceId<'_>, size: usize) -> BoxedFuture<'a, Result<ResourceTransaction<'a>, ()>> {
-		Box::pin(WriteStorageBackend::begin_resource(self, id, size))
-	}
-
-	fn cpu_compression_policy(&self, resource: &ProcessedAsset) -> crate::resource::ResourceCompressionPolicy {
-		WriteStorageBackend::cpu_compression_policy(self, resource)
-	}
-
-	fn store<'a>(&'a self, resource: ProcessedAsset, data: &'a [u8]) -> BoxedFuture<'a, Result<SerializableResource, ()>> {
-		Box::pin(WriteStorageBackend::store(self, resource, data))
-	}
-
-	fn store_in<'a>(
-		&'a self,
-		resource: ProcessedAsset,
-		data: &'a [u8],
-		allocator: &'a dyn std::alloc::Allocator,
-	) -> BoxedFuture<'a, Result<SerializableResource, ()>> {
-		Box::pin(WriteStorageBackend::store_in(self, resource, data, allocator))
-	}
-
-	fn update_provenance(&self, id: ResourceId<'_>, update: &mut dyn FnMut(&mut Provenance) -> bool) -> Result<(), String> {
-		WriteStorageBackend::update_provenance(self, id, update)
-	}
-
-	fn settings_fingerprint(&self) -> u64 {
-		WriteStorageBackend::settings_fingerprint(self)
-	}
-
-	#[cfg(debug_assertions)]
-	fn replace_trace(&self, id: ResourceId<'_>, items: &[crate::ResourceTraceItem]) -> Result<(), String> {
-		self.replace_trace(id, items)
-	}
-
-	fn persist(&self) -> BoxedFuture<'_, Result<(), String>> {
-		Box::pin(WriteStorageBackend::persist(self))
-	}
-}
-
-impl<T: ReadStorageBackend + WriteStorageBackend> DynStorageBackend for T {}
-
-use std::future::Future;
 
 use super::resource_handler::MultiResourceReader;
 use crate::{ArchivedSerializableResource, ProcessedAsset, ResourceId, SerializableResource, resource::model::ArchivedQueryableValue};

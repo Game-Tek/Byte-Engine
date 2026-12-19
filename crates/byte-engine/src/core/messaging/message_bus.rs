@@ -1,25 +1,5 @@
-//! Chunked storage shared by the engine's typed message routes.
-//!
-//! Create one [`MessageBus`] during application startup, call
-//! [`MessageBus::begin_tick`] once per tick, then create a [`MessageScope`]
-//! for each independently owned group of channels. Message types are
-//! registered lazily the first time a channel requests them. Every route
-//! borrows fixed-size chunks from the bus's one pool as it publishes and
-//! returns them once every listener has read them, so no route needs its own
-//! capacity and a burst on one type only takes chunks that are free.
-//!
-//! Publication and reading are lock-free. A publisher reserves a slot with one
-//! compare-and-swap on the route's current chunk and commits it with one
-//! release store. A listener reads with one acquire load per message. The bus
-//! takes its control lock only to attach a chunk to a route, to register a
-//! route or a listener, and inside [`MessageBus::begin_tick`].
-//!
-//! When the pool has no free chunk, a publisher waits instead of overwriting
-//! or dropping a message. The bus's first wait logs a warning that suggests a
-//! larger `messages.capacity`. After one second of waiting, a publisher logs
-//! which routes hold the pool and where their slowest listener was created. A
-//! system that stops reading its messages must drop its listener so the chunks
-//! behind it return to the pool.
+//! Shared chunked storage for typed message routes with lock-free CAS publish and acquire-load read.
+//! Routes borrow 64 KiB chunks on demand and recycle them once read; pool exhaustion blocks publishers (never drops) and warns.
 
 #![allow(
 	unsafe_code,
@@ -53,8 +33,7 @@ use crate::core::messaging::message_observer::{
 	ListenerSnapshot, MessageObservationError, MessageObserver, ObservedType, PoolSnapshot, TopicSnapshot,
 };
 
-/// Bytes in one pool chunk. A chunk holds whole slots of one message type, so
-/// one message must fit in a chunk together with its slot header.
+/// Pool chunk size in bytes; each message plus its slot header must fit in one chunk.
 pub const CHUNK_BYTES: usize = 64 * 1024;
 /// Alignment of every chunk, which bounds the alignment a message type may require.
 const CHUNK_ALIGNMENT: usize = 4096;
@@ -88,18 +67,9 @@ const EXHAUSTED_POOL_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 pub struct MessageBusConfig {
 	/// Bytes of chunk storage shared by every route. Rounded down to whole chunks of [`CHUNK_BYTES`].
 	pub capacity: usize,
-	/// Whether the owner calls [`MessageBus::begin_tick`] once per tick.
-	///
-	/// On a ticking bus a listener replays the current tick's earlier messages
-	/// and chunks stay until their tick ends. A bus without ticks keeps
-	/// listeners future-only and recycles chunks as soon as every listener has
-	/// read them, which suits standalone channels and tests.
+	/// When true, [`MessageBus::begin_tick`] pins chunks for current-tick replay; when false, listeners are future-only and chunks recycle immediately.
 	pub ticks: bool,
-	/// Whether the bus keeps a [`MessageObserver`], which diagnostics such as the inspector read through
-	/// [`MessageBus::observe`].
-	///
-	/// An observed bus catalogs every factory creation and lets diagnostics drain publication ranges. A bus that no
-	/// diagnostics read, such as a standalone channel's, leaves it off so factory creations skip the catalog.
+	/// Attaches a [`MessageObserver`] for diagnostics ([`MessageBus::observe`]); disable on unobserved buses to skip factory cataloging.
 	pub observed: bool,
 }
 
@@ -114,9 +84,7 @@ impl Default for MessageBusConfig {
 }
 
 impl MessageBusConfig {
-	/// Creates a ticking configuration with the supplied pool size in bytes.
-	///
-	/// Next, pass the result to [`MessageBus::new`].
+	/// Creates a ticking config with `capacity` bytes for [`MessageBus::new`].
 	pub fn new(capacity: usize) -> Self {
 		Self {
 			capacity,
@@ -217,11 +185,7 @@ impl Default for MessageBus {
 }
 
 impl MessageBus {
-	/// Allocates the chunk pool and an empty route registry.
-	///
-	/// Next, call [`Self::new_scope`] for each owner that needs isolated typed
-	/// routes. On a ticking configuration, call [`Self::begin_tick`] once per
-	/// tick so listeners created during a tick replay its earlier messages.
+	/// Allocates the chunk pool and empty route registry; call [`Self::new_scope`] per subsystem and [`Self::begin_tick`] per tick.
 	pub fn new(config: MessageBusConfig) -> Result<Self, MessageBusConfigError> {
 		let chunks = config.validate()?;
 		Ok(Self {
@@ -238,10 +202,7 @@ impl MessageBus {
 		})
 	}
 
-	/// Returns the bus's passive observer, which [`MessageBusConfig::observed`] attached when the bus was created.
-	///
-	/// The observer sees successful publications from every route, including application-defined generic types.
-	/// Publication observation reads existing route counters, so it never delays publishers.
+	/// Returns the passive [`MessageObserver`] if enabled; reads route counters without delaying publishers.
 	pub fn observe(&self) -> Result<MessageObserver, MessageObservationError> {
 		self.observer().ok_or(MessageObservationError::NotObserved)
 	}
@@ -251,11 +212,7 @@ impl MessageBus {
 		self.inner.core.observer.clone()
 	}
 
-	/// Starts a tick: listeners created from now on replay this tick's messages.
-	///
-	/// Call this once per application tick before any system publishes. It also
-	/// destroys the previous tick's payloads that every listener has read and
-	/// returns the chunks nobody still reads to the pool.
+	/// Starts a new tick (call before publishing): sweeps consumed previous-tick payloads, recycles unread chunks, and sets the replay boundary.
 	pub fn begin_tick(&self) {
 		debug_assert!(
 			self.inner.core.ticks,
@@ -267,13 +224,9 @@ impl MessageBus {
 		}
 	}
 
-	/// Creates an isolated namespace over the same chunk pool.
-	///
-	/// Routes remain lazy: creating a scope does not register a route until code
-	/// requests a concrete message type from it.
+	/// Creates an isolated namespace over the shared chunk pool; routes register lazily on first use.
 	pub fn new_scope(&self, name: impl Into<Arc<str>>) -> MessageScope {
-		// Keep `u64::MAX` as an exhausted sentinel so catching the panic cannot
-		// wrap the counter and alias an existing namespace.
+		// Reserve `u64::MAX` as sentinel so a caught panic cannot wrap and alias an existing scope.
 		let id = self
 			.inner
 			.next_scope
@@ -331,10 +284,7 @@ impl MessageScope {
 		&self.name
 	}
 
-	/// Creates a scope on a private bus without ticks, so its listeners are future-only.
-	///
-	/// Use it where no application owns a bus, such as servers and tests. Applications use
-	/// [`MessageBus::new_scope`] so the scope's routes appear in their unified diagnostics.
+	/// Creates a tickless, future-only scope on a private bus for tests or standalone servers.
 	pub fn standalone(name: impl Into<Arc<str>>) -> Self {
 		let bus = MessageBus::new(MessageBusConfig {
 			ticks: false,
@@ -407,9 +357,7 @@ impl MessageScope {
 	}
 }
 
-/// A scope creates entities through its canonical factories, so `scope.create(a).with(b)` publishes every
-/// representation of one entity under one handle. A system that must observe the creation takes its listener
-/// through [`MessageScope::factory`] first.
+/// Formats diagnostic identity for a [`MessageScope`].
 impl fmt::Debug for MessageScope {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
@@ -423,9 +371,7 @@ impl fmt::Debug for MessageScope {
 /// The `Watcher` type is the boxed diagnostics hook one route calls for every publication.
 type Watcher<M> = Box<dyn Fn(&M) + Send + Sync>;
 
-/// Passes one publication to a route watcher loaded with relaxed ordering.
-///
-/// Kept out of line so the unwatched send path stays as small as it was without watchers.
+/// Invokes a relaxed-loaded route watcher; kept out of line so unwatched sends stay compact.
 #[cold]
 #[inline(never)]
 fn notify_watcher<M>(watcher: *mut Watcher<M>, message: &M) {
@@ -447,15 +393,11 @@ impl<M> Drop for Topic<M> {
 
 /// Destroys the retained payload of one slot through its erased route type.
 unsafe fn drop_payload<M>(payload: *mut u8) {
-	// SAFETY: Callers pass the payload address of a committed slot whose route
-	// was registered for `M`, and they hold exclusive ownership of that payload.
+	// SAFETY: Caller passes a committed slot payload of route type `M` with exclusive ownership.
 	unsafe { payload.cast::<M>().drop_in_place() }
 }
 
-/// Packs a tag into the high half of a word and a value into the low half.
-///
-/// The free list, chunk reservations, route cursors, and listener membership
-/// all use this shape so one compare-and-swap covers both halves.
+/// Packs `(tag << 32) | value` so one CAS updates both ABA tag/epoch and index/count atomically.
 fn tagged(tag: u32, value: u32) -> u64 {
 	(u64::from(tag) << 32) | u64::from(value)
 }
@@ -468,10 +410,7 @@ fn value(word: u64) -> u32 {
 	word as u32
 }
 
-/// The `BusInner` struct keeps the route registry beside the core that routes share.
-///
-/// Cached routes hold the core, never this struct, so dropping the last bus
-/// handle releases the registry and with it every route.
+/// Holds the route registry alongside `core` so dropping the last [`MessageBus`] releases cached routes without cycles.
 struct BusInner {
 	core: Arc<BusCore>,
 	/// Cached typed routes for each scoped message type.
@@ -516,8 +455,7 @@ struct Pool {
 impl Pool {
 	/// Reserves zeroed chunk memory and threads every chunk onto the free list.
 	fn new(chunk_count: usize) -> Self {
-		// Requesting the allocator's small alignment keeps the zeroed pages lazy;
-		// a stricter request would make the allocator write every page at startup.
+		// Use 16-byte alloc alignment so OS zeroed pages stay lazy instead of being faulted in at startup.
 		let layout = Layout::from_size_align(chunk_count * CHUNK_BYTES + CHUNK_ALIGNMENT, 16)
 			.expect("A validated chunk count must produce an addressable pool");
 		// SAFETY: The layout is nonzero and has a power-of-two alignment.
@@ -593,16 +531,14 @@ impl Pool {
 
 	/// Returns the commit stamp in front of one slot's payload.
 	fn stamp(&self, chunk: u32, slot: u32, layout: SlotLayout) -> &AtomicU64 {
-		// SAFETY: Slots are 8-byte aligned inside zeroed pool memory, and an atomic
-		// tolerates concurrent access from every thread.
+		// SAFETY: Slots are 8-byte aligned in zeroed pool memory and `AtomicU64` permits concurrent access.
 		unsafe { &*self.slot(chunk, slot, layout).cast::<AtomicU64>() }
 	}
 
 	/// Returns the reader accounting of one slot. Only routes with destructors have it.
 	fn accounting(&self, chunk: u32, slot: u32, layout: SlotLayout) -> &SlotAccounting {
 		debug_assert!(layout.accounting, "Only payloads with destructors track owed reads");
-		// SAFETY: The layout reserved these bytes after the stamp, and the struct
-		// holds only atomics.
+		// SAFETY: Layout reserves `SlotAccounting` right after the stamp, and it contains only atomics.
 		unsafe { &*self.slot(chunk, slot, layout).add(STAMP_BYTES).cast::<SlotAccounting>() }
 	}
 
@@ -613,33 +549,27 @@ impl Pool {
 
 	/// Returns the payload address of one slot without its type.
 	fn payload_bytes(&self, chunk: u32, slot: u32, layout: SlotLayout) -> *mut u8 {
-		// SAFETY: The payload offset was rounded up to the message alignment and the
-		// stride keeps the payload inside its slot.
+		// SAFETY: `payload_offset` is aligned for `M` and `stride` keeps the payload in bounds.
 		unsafe { self.slot(chunk, slot, layout).add(layout.payload_offset as usize) }
 	}
 }
 
 impl Drop for Pool {
 	fn drop(&mut self) {
-		// SAFETY: `allocation` came from `alloc_zeroed` with this exact layout, and the
-		// core destroys every retained payload before it drops the pool.
+		// SAFETY: Matches `alloc_zeroed` layout; `BusCore::drop` already destroyed all retained payloads.
 		unsafe { dealloc(self.allocation.as_ptr(), self.layout) };
 	}
 }
 
-// SAFETY: Chunk memory is partitioned into slots whose publication and reuse are
-// synchronized through the atomic headers and chunk metadata described in the
-// module documentation.
+// SAFETY: Slot publication and chunk reuse are synchronized via atomic stamps and metadata.
 unsafe impl Send for Pool {}
-// SAFETY: See the `Send` implementation. Shared payload references exist only for
-// message types that implement `Sync`.
+// SAFETY: Same as `Send`; shared payload refs only exist for `M: Sync`.
 unsafe impl Sync for Pool {}
 
 #[repr(align(64))]
 /// The `ChunkMeta` struct keeps one chunk's chain links and reader accounting on its own cache line.
 struct ChunkMeta {
-	/// Reserved slot count in the low bits and the chunk's generation in the high bits. The generation changes
-	/// on every reuse so a publisher holding a stale route cursor cannot reserve into the chunk's next owner.
+	/// Packed `(generation << 32) | reserved_slots`; generation bumps on reuse to reject stale cursors.
 	reservation: AtomicU64,
 	/// Next chunk of the same route, or `NONE` while this chunk still accepts reservations.
 	next: AtomicU32,
@@ -687,32 +617,26 @@ impl ChunkMeta {
 struct SlotAccounting {
 	/// Listeners that still owe a read of this payload, or `GONE` once the payload is destroyed.
 	remaining: AtomicU32,
-	/// Route listener epoch at publication, used to decide whether a listener joining or leaving
-	/// was counted in `remaining`.
+	/// Listener epoch at publication; tells joining/leaving listeners if they were counted in `remaining`.
 	epoch: AtomicU32,
 }
 
 const _: () = assert!(std::mem::size_of::<SlotAccounting>() == ACCOUNTING_BYTES);
 
-/// Destroys a payload nobody still owes a read to. Returns whether this call destroyed it.
-///
-/// The exchange to `GONE` claims exclusive destruction, so concurrent callers
-/// never destroy a payload twice.
+/// Atomically claims (`0 -> GONE`) and drops a fully-read payload; returns true if this call destroyed it.
 unsafe fn destroy_consumed(accounting: &SlotAccounting, payload: *mut u8, drop: unsafe fn(*mut u8)) -> bool {
 	let claimed = accounting
 		.remaining
 		.compare_exchange(0, GONE, Ordering::AcqRel, Ordering::Relaxed)
 		.is_ok();
 	if claimed {
-		// SAFETY: A zero count proves every counted listener finished reading, the
-		// exchange claimed destruction, and the caller vouches for the slot's route.
+		// SAFETY: Zero count proves all readers finished, CAS claimed drop, and caller vouches for route type.
 		unsafe { drop(payload) };
 	}
 	claimed
 }
 
-/// Gives up one owed read, destroying the payload when this was the last read of a record no
-/// listener can replay anymore.
+/// Decrements owed reads, dropping the payload if this was the last read of a non-replayable record.
 fn release_read(accounting: &SlotAccounting, payload: *mut u8, drop: unsafe fn(*mut u8), movable: bool) {
 	let previous = accounting.remaining.fetch_sub(1, Ordering::AcqRel);
 	assert_ne!(previous, 0, "A listener released a read of a payload it was not counted for");
@@ -772,8 +696,7 @@ struct TopicState {
 	layout: SlotLayout,
 	/// Destroys one retained payload. `None` for message types without destructors.
 	drop_payload: Option<unsafe fn(*mut u8)>,
-	/// Chunk accepting reservations in the low bits and its generation in the high bits, or `NONE`
-	/// before the first chunk is attached.
+	/// Packed `(generation << 32) | chunk` accepting reservations, or `NONE` before first chunk.
 	current: AtomicU64,
 	/// Head of the chunk chain. Advanced only while `release_flag` is held.
 	oldest: AtomicU32,
@@ -781,15 +704,11 @@ struct TopicState {
 	chunk_count: AtomicU32,
 	/// Try-lock held while recycling head chunks so releases stay in chain order.
 	release_flag: AtomicBool,
-	/// Active listener count in the low bits and the membership epoch in the high bits. The epoch
-	/// changes whenever a listener joins or leaves.
+	/// Packed `(epoch << 32) | active_listeners`; epoch increments on every join/leave.
 	membership: AtomicU64,
-	/// First sequence of the current tick, or `TICKLESS` on a bus without ticks. Records below it
-	/// are from finished ticks: they can be moved out by their last reader, and chunks entirely
-	/// below it can return to the pool.
+	/// First sequence of the current tick (or `TICKLESS`); older records can be moved out and their chunks recycled.
 	tick_start: AtomicU64,
-	/// Position from which the next tick sweep resumes destroying consumed payloads. Touched only
-	/// while `release_flag` is held.
+	/// Resumption cursor for tick payload sweeps; accessed only while holding `release_flag`.
 	sweep: Mutex<SlotCursor>,
 	/// Registered listeners, kept for lag diagnostics.
 	listeners: Mutex<Vec<Arc<ListenerShared>>>,
@@ -800,10 +719,7 @@ impl TopicState {
 		value(self.membership.load(Ordering::Relaxed))
 	}
 
-	/// Returns the current chunk and the sequence after its last reservation.
-	///
-	/// Membership changes read the reservation with `SeqCst` so they order
-	/// against publishers that reserve first and read membership second.
+	/// Returns `(current_chunk, next_sequence)`; use `SeqCst` on membership changes to order against publisher reservations.
 	fn frontier(&self, pool: &Pool, ordering: Ordering) -> (u32, u64) {
 		let current = value(self.current.load(Ordering::Acquire));
 		if current == NONE {
@@ -827,10 +743,7 @@ impl TopicState {
 }
 
 #[repr(align(64))]
-/// The `ListenerShared` struct exposes one listener's progress and origin to diagnostics.
-///
-/// It takes a cache line of its own so listeners drained on different threads
-/// do not invalidate each other's progress stores.
+/// Cache-line-isolated per-listener diagnostic state so concurrent drains don't false-share progress stores.
 struct ListenerShared {
 	next_sequence: AtomicU64,
 	created_at: &'static Location<'static>,
@@ -873,8 +786,7 @@ impl BusCore {
 		meta.next.store(NONE, Ordering::Relaxed);
 		meta.prev.store(prev, Ordering::Relaxed);
 		meta.first_sequence.store(first_sequence, Ordering::Relaxed);
-		// Every active listener will pass through this chunk. Listeners that join
-		// later and replay into it add themselves under the control lock.
+		// All active listeners will traverse this chunk; later replaying listeners increment under control lock.
 		meta.pending.store(state.active_listeners(), Ordering::Relaxed);
 		state.chunk_count.fetch_add(1, Ordering::Relaxed);
 		generation
@@ -885,8 +797,7 @@ impl BusCore {
 		loop {
 			let control = self.control.lock();
 			let meta = &self.pool.chunks[full as usize];
-			// Another publisher may have sealed this chunk, or it may have been
-			// recycled under a cursor this publisher loaded before falling behind.
+			// Skip if another publisher already sealed or recycled this chunk.
 			if meta.generation() != generation || meta.next.load(Ordering::Acquire) != NONE {
 				return;
 			}
@@ -995,12 +906,7 @@ impl BusCore {
 		}
 	}
 
-	/// Finishes the current tick for one route. Callers hold the control lock.
-	///
-	/// Consumed payloads of the finished tick are destroyed first, while its
-	/// chunks are still pinned. Publishing the new tick start then lets the last
-	/// reader of each older record move it out and lets chunks below the tick
-	/// return to the pool.
+	/// Ends the tick under control lock: sweeps consumed payloads while chunks are pinned, advances `tick_start`, then recycles chunks.
 	fn end_tick(&self, state: &TopicState) {
 		let next = state.published(&self.pool);
 		let flag = ReleaseFlag::acquire(state);
@@ -1198,19 +1104,11 @@ impl Drop for ReleaseFlag<'_> {
 pub(crate) struct Topic<M> {
 	core: Arc<BusCore>,
 	state: Arc<TopicState>,
-	/// The optional diagnostics hook that sees every publication before listeners can read it.
-	///
-	/// Sends load it relaxed, and only watched sends pay for the acquire fence.
+	/// Optional diagnostics hook loaded relaxed on send (only watched sends pay the acquire fence).
 	watcher: AtomicPtr<Watcher<M>>,
-	/// Whether a listener waits for this route's next message; see [`DefaultListener::recv`].
-	///
-	/// Sends load it after stamping the slot and wake the waiters only when it is set, so a route nobody awaits pays
-	/// one load per send.
-	///
-	/// [`DefaultListener::recv`]: crate::core::messaging::listener::DefaultListener::recv
+	/// Set while async listeners await [`DefaultListener::recv`](crate::core::messaging::listener::DefaultListener::recv); unawaited sends pay one load.
 	waiting: AtomicBool,
-	/// Counts the times the waiters were woken, so a listener that already registered for the coming message does
-	/// not register again.
+	/// Wake generation counter so already-registered listeners skip re-locking on re-poll.
 	wakes: AtomicU64,
 	waiters: Mutex<Waiters>,
 	_marker: PhantomData<fn() -> M>,
@@ -1226,13 +1124,7 @@ where
 		self.publish(chunk, slot, message);
 	}
 
-	/// Publishes every one of `messages`, in order, waiting for free chunks if the pool is exhausted.
-	///
-	/// The slots are reserved a chunk's worth at a time, not one for each message, so publishers that each send
-	/// many messages at once do not contend for every slot. Messages of other publishers can come between two such
-	/// runs, but not within one.
-	///
-	/// `messages` must yield as many messages as it says it holds: listeners wait for every reserved slot.
+	/// Publishes `messages` in chunk-sized reservation batches to reduce CAS contention; iterator length must be exact.
 	pub(crate) fn send_many(&self, mut messages: impl ExactSizeIterator<Item = M>) {
 		let mut left = messages.len();
 		while left != 0 {
@@ -1253,27 +1145,22 @@ where
 		let pool = &self.core.pool;
 		let sequence = pool.chunks[chunk as usize].first_sequence.load(Ordering::Relaxed) + u64::from(slot);
 		if std::mem::needs_drop::<M>() {
-			// Read membership only after the reservation is visible. A listener that
-			// joins or leaves reads the reserved count after changing membership, so
-			// it either sees this slot and corrects its count or this load sees it.
+			// SeqCst load after reservation pairs with join/leave's SeqCst frontier read so neither misses the other.
 			let membership = self.state.membership.load(Ordering::SeqCst);
 			let accounting = pool.accounting(chunk, slot, layout);
 			accounting.remaining.store(value(membership), Ordering::Relaxed);
 			accounting.epoch.store(tag(membership), Ordering::Relaxed);
 		}
 		let payload = pool.payload::<M>(chunk, slot, layout);
-		// SAFETY: The reservation gives this publisher exclusive ownership of the
-		// slot, whose previous payload was destroyed before its chunk was recycled.
+		// SAFETY: Reservation grants exclusive slot ownership; prior payload was dropped before chunk recycle.
 		unsafe { payload.write(message) };
-		// The watcher borrows the payload in place, before the stamp lets listeners take it.
-		// Borrowing it here keeps the message out of memory on the unwatched path.
+		// Borrow in place before stamping so unwatched sends avoid extra copies.
 		let watcher = self.watcher.load(Ordering::Relaxed);
 		if !watcher.is_null() {
 			// SAFETY: The payload was just written and stays owned by this publisher until it is stamped.
 			notify_watcher(watcher, unsafe { &*payload });
 		}
-		// Sequentially consistent, with the load after it, so a listener that registers to wait either sees the
-		// flag's waker woken here or the message in the read that follows its registration; see `register`.
+		// SeqCst stamp + waiting load pairs with `register` so no wake is lost.
 		pool.stamp(chunk, slot, layout)
 			.store(self.state.stamp(sequence), Ordering::SeqCst);
 		if self.waiting.load(Ordering::SeqCst) {
@@ -1281,9 +1168,7 @@ where
 		}
 	}
 
-	/// Wakes every listener waiting for the next message.
-	///
-	/// Kept out of line so the unawaited send path stays small.
+	/// Wakes all waiting listeners; kept out of line so unawaited sends stay compact.
 	#[cold]
 	#[inline(never)]
 	fn wake_waiters(&self) {
@@ -1308,11 +1193,7 @@ where
 		}
 	}
 
-	/// Registers `waker` to be woken by the next message, unless `registered` shows it already is.
-	///
-	/// `registered` is the listener's record of its last registration. A listener polled again before a message
-	/// arrives finds its registration current and takes no lock; one polled with another waker replaces its
-	/// registration in place, so a listener holds at most one.
+	/// Registers `waker` if not already current for this wake generation, replacing in place so each listener holds at most one slot.
 	fn register(&self, waker: &Waker, registered: &mut Option<Registration>) {
 		let current = self.wakes.load(Ordering::Acquire);
 		if let Some(known) = registered
@@ -1348,9 +1229,7 @@ where
 		}
 		drop(waiters);
 		if !was_waiting {
-			// Pairs with the stamp and flag in `publish`: either that send sees the flag, or the caller's next read
-			// sees its message. When `was_waiting` was already true under `waiters`, the earlier store and unlock
-			// already establish that ordering before our lock acquisition.
+			// Pairs with `publish`'s SeqCst stamp+load so no wake is lost (already ordered if `was_waiting` was true).
 			fence(Ordering::SeqCst);
 		}
 	}
@@ -1379,8 +1258,7 @@ where
 		}
 	}
 
-	/// Reserves up to `wanted` slots that follow each other in the route's current chunk, attaching chunks as they
-	/// fill. Returns the chunk, the first slot, and how many slots were reserved, which is at least one.
+	/// Reserves up to `wanted` contiguous slots in the current chunk (attaching new chunks if full); returns `(chunk, first_slot, count)`.
 	fn reserve(&self, wanted: u32) -> (u32, u32, u32) {
 		let layout = self.state.layout;
 		loop {
@@ -1415,9 +1293,7 @@ where
 					Ok(_) => return (chunk, reserved, count),
 					Err(actual) => {
 						reservation = actual;
-						// Losing publishers pause for growing intervals so the winner
-						// keeps publishing into cache lines it already owns instead of
-						// every publisher fighting over the same slots.
+						// Exponential spin backoff reduces cache-line bouncing on contested reservations.
 						for _ in 0..pause {
 							std::hint::spin_loop();
 						}
@@ -1428,9 +1304,7 @@ where
 		}
 	}
 
-	/// Registers a listener that starts at the current tick's first message.
-	///
-	/// On a bus without ticks the listener is future-only.
+	/// Registers a listener starting at the current tick's first message (or future-only on tickless buses).
 	pub(crate) fn subscribe(self: &Arc<Self>, created_at: &'static Location<'static>) -> ListenerToken<M> {
 		let layout = self.state.layout;
 		let pool = &self.core.pool;
@@ -1446,9 +1320,7 @@ where
 		let (current, end_sequence) = state.frontier(pool, Ordering::SeqCst);
 		let start_sequence = state.tick_start.load(Ordering::Acquire).min(end_sequence);
 
-		// Walk back to the chunk holding the tick's first record, counting this
-		// listener into every chunk it will pass through. Chunks that hold this
-		// tick's records cannot be recycled, so every link on the way is live.
+		// Walk back to the tick's first chunk, incrementing `pending` on each (tick-pinned chunks cannot recycle).
 		let mut chunk = current;
 		loop {
 			let meta = &pool.chunks[chunk as usize];
@@ -1464,8 +1336,7 @@ where
 			sequence: start_sequence,
 		};
 
-		// Replayed payloads with destructors must count one more owed read, unless
-		// their publisher already saw this listener in the membership.
+		// Increment owed reads on replayed drop-types published before our join epoch.
 		if std::mem::needs_drop::<M>() {
 			let mut replay = cursor;
 			while replay.sequence < end_sequence {
@@ -1491,8 +1362,7 @@ where
 		}
 	}
 
-	/// Resolves the observer and catalog identity for factory values of type `T` carried by `M`. A factory calls it
-	/// once, when it is made, and keeps the result, so its creations never look a type up.
+	/// Caches the observer and `ObservedType` once per factory so creations avoid type lookups.
 	pub(crate) fn observation<T: 'static>(&self) -> Option<(MessageObserver, ObservedType)> {
 		let observer = self.core.observer.as_ref()?;
 		Some((observer.clone(), observer.observed_type::<T>()))
@@ -1546,13 +1416,11 @@ where
 		// Advance before running user code so a panicking clone still releases the slot.
 		let _advance = CursorAdvance { cursor, shared };
 		if !std::mem::needs_drop::<M>() {
-			// SAFETY: The matching acquire stamp proves initialization, and the chunk
-			// cannot be recycled while this listener is pending on it.
+			// SAFETY: Acquire stamp proves init, and pending count prevents chunk recycling.
 			return unsafe { (*payload).clone() };
 		}
 		let accounting = pool.accounting(chunk, slot, layout);
-		// A record from a finished tick can be moved out by its last reader because
-		// no later listener can replay it.
+		// Finished-tick records cannot be replayed, so the last reader can move them out.
 		let movable = sequence < self.state.tick_start.load(Ordering::Acquire);
 		if movable
 			&& accounting.remaining.load(Ordering::Acquire) == 1
@@ -1561,8 +1429,7 @@ where
 				.compare_exchange(1, GONE, Ordering::AcqRel, Ordering::Relaxed)
 				.is_ok()
 		{
-			// SAFETY: This exchange claimed the only owed read, so no clone can
-			// still borrow the payload and nobody else will destroy it.
+			// SAFETY: CAS claimed the sole remaining read, so we own the payload exclusively.
 			return unsafe { payload.read() };
 		}
 		let _release = ReadRelease {
@@ -1571,8 +1438,7 @@ where
 			drop: drop_payload::<M>,
 			movable,
 		};
-		// SAFETY: This listener's owed read keeps the payload alive until the
-		// release guard gives it up after the clone finishes or unwinds.
+		// SAFETY: Owed read keeps payload alive until `_release` drops after clone completes or unwinds.
 		unsafe { (*payload).clone() }
 	}
 
@@ -1612,8 +1478,7 @@ where
 			}
 		}
 
-		// Leave every chunk from the cursor's to the current one. Read each link
-		// before leaving because the chunk may be recycled right after.
+		// Read `next` before decrementing `pending` since the chunk may recycle immediately after.
 		let mut chunk = cursor.chunk;
 		let mut released = false;
 		loop {
@@ -1653,11 +1518,7 @@ fn leave(membership: &AtomicU64) -> u64 {
 }
 
 #[derive(Clone, Copy)]
-/// The `SlotCursor` struct addresses one slot of a route by chunk, slot, and sequence.
-///
-/// A cursor whose slot equals the route's slots per chunk is parked at the end
-/// of a full chunk: it moves to the successor's first slot on its next use once
-/// that chunk is attached.
+/// Cursor into a route's chunk chain; `slot == slots_per_chunk` parks at chunk end until the successor attaches.
 struct SlotCursor {
 	chunk: u32,
 	slot: u32,
@@ -1701,12 +1562,10 @@ impl SlotCursor {
 	}
 }
 
-/// The `Waiters` struct holds the wakers registered for a route's next message in slots, so a listener can replace
-/// or withdraw its registration without searching the others; see [`Topic::register`] and [`Topic::deregister`].
+/// Slot-indexed waker storage allowing O(1) in-place replacement and withdrawal without scanning.
 #[derive(Default)]
 struct Waiters {
-	/// One slot per registration since the last wake. A withdrawn registration leaves `None` until a later one
-	/// reuses it, so the slots never outnumber the listeners that waited at once.
+	/// Active registrations since last wake; withdrawn slots become `None` and recycle via `free`.
 	slots: Vec<Option<Waker>>,
 	/// Reused across wakes so `slots` keeps its allocated capacity across broadcasts.
 	spare: Vec<Option<Waker>>,
@@ -1726,8 +1585,7 @@ impl Waiters {
 	}
 }
 
-/// The `Registration` struct is a listener's record of the waker it registered for its route's next message, which
-/// [`Topic::register`] checks before taking the lock and [`Topic::deregister`] withdraws when the listener drops.
+/// Listener's cached waker registration checked lock-free in [`Topic::register`] and withdrawn on drop.
 struct Registration {
 	/// The wake count the registration was made under. Its slot belongs to it only while the count is unchanged.
 	wakes: u64,
@@ -1810,9 +1668,7 @@ impl Drop for ReadRelease<'_> {
 	}
 }
 
-/// Returns whether a record stamped with `record_epoch` was published before membership epoch `epoch`.
-///
-/// Epochs wrap, so the comparison is a signed distance.
+/// Returns whether `record_epoch` precedes `epoch` using wrap-safe signed distance.
 fn published_before(record_epoch: u32, epoch: u32) -> bool {
 	(record_epoch.wrapping_sub(epoch) as i32) < 0
 }

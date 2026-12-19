@@ -225,7 +225,7 @@ impl CurvePath {
 
 /// The `Curve` struct is the retained state of a stroked open outline, such as a wire between two nodes.
 ///
-/// The engine owns every curve. Declare one with [`crate::ui::ElementContext::curve`] and edit it with
+/// The engine owns every curve. Declare one with [`crate::ui::ElementSlot::curve`] and edit it with
 /// [`crate::ui::EvaluationContext::update_curve`].
 pub struct Curve {
 	pub(crate) path: CurvePath,

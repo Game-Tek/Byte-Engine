@@ -63,7 +63,6 @@ impl Context {
 			images: ResourceCollection::with_capacity(1024),
 			samplers: Vec::new(),
 			descriptor_sets: ResourceCollection::default(),
-			meshes: Vec::new(),
 			acceleration_structures: Default::default(),
 			pending_compactions: Vec::new(),
 			compaction_copies: Vec::new(),
@@ -162,15 +161,6 @@ impl Context {
 			self.queue_buffer_clear(handle);
 		}
 		master
-	}
-
-	/// Creates a CPU-visible buffer that holds a copy of `bytes`.
-	pub(super) fn create_buffer_with_bytes(&mut self, bytes: &[u8]) -> Retained<ProtocolObject<dyn mtl::MTLBuffer>> {
-		let buffer = self.allocator.buffer(bytes.len(), mtl::MTLResourceOptions::StorageModeShared);
-		// SAFETY: The buffer was created with `bytes.len()` bytes of CPU-visible storage, which no other allocation
-		// overlaps.
-		unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.contents().as_ptr().cast::<u8>(), bytes.len()) };
-		buffer
 	}
 
 	/// Creates an image in the context's heaps.

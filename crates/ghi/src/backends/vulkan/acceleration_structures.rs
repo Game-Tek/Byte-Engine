@@ -13,7 +13,6 @@ use ash::vk;
 use smallvec::SmallVec;
 
 use crate::resources::rt::BuildState;
-use crate::graphics_hardware_interface::slots::Slots;
 use crate::{BottomLevelAccelerationStructureHandle, MAX_FRAMES_IN_FLIGHT, TopLevelAccelerationStructureHandle};
 
 /// The alignment Vulkan requires of an acceleration structure's offset in its buffer.
@@ -21,9 +20,6 @@ pub(crate) const STRUCTURE_ALIGNMENT: u64 = 256;
 
 /// The smallest block [`StorageHeap`] adds, so the structures of a scene share a few allocations.
 pub(crate) const STORAGE_BLOCK_SIZE: u64 = 32 << 20;
-
-/// The smallest scratch buffer an arena creates, so a frame of small builds doesn't grow it build by build.
-const SMALLEST_SCRATCH_BUFFER: u64 = 1 << 20;
 
 /// The byte size of one instance record a top-level build reads.
 pub(crate) const INSTANCE_SIZE: u64 = size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
@@ -143,8 +139,6 @@ pub(crate) struct InstanceBuffer {
 pub(crate) struct CompactionSource {
 	pub(crate) structure: vk::AccelerationStructureKHR,
 	pub(crate) storage: StorageRange,
-	/// The epoch the replacement started. Copies built in it or later name the replacement instead.
-	epoch: u64,
 }
 
 pub(crate) use super::Completion;
@@ -157,12 +151,9 @@ pub(crate) struct SizeQuery {
 	pub(crate) structures: SmallVec<[BottomLevelAccelerationStructureHandle; 8]>,
 }
 
-/// The `PendingCompaction` struct is the executed builds of one [`SizeQuery`], whose sizes become readable once their
+/// The `PendingCompaction` type is the executed builds of one [`SizeQuery`], whose sizes become readable once their
 /// recording completes.
-pub(crate) struct PendingCompaction {
-	pub(crate) query: SizeQuery,
-	pub(crate) completion: Completion,
-}
+pub(crate) type PendingCompaction = crate::resources::rt::PendingCompaction<SizeQuery, Completion>;
 
 /// The `CompactionCopy` struct is one compaction to record: the copy of a built structure into smaller storage.
 ///
@@ -184,70 +175,23 @@ pub(crate) struct ScratchBuffer {
 	pub(crate) size: u64,
 }
 
-/// The `ScratchArena` struct hands acceleration structure builds the scratch memory they need, from one buffer that
-/// grows to the most its frame sequence needed.
-///
-/// A context keeps one arena per frame sequence and rewinds it once that sequence's previous frame completed. Builds
-/// in one frame take separate ranges, so they need no barrier between them.
-#[derive(Default)]
-pub(crate) struct ScratchArena {
-	pub(crate) buffer: Option<ScratchBuffer>,
-	cursor: u64,
-}
+/// The `ScratchArena` type hands acceleration structure builds the scratch memory they need.
+pub(crate) type ScratchArena = crate::resources::rt::ScratchArena<ScratchBuffer>;
 
-impl ScratchArena {
-	/// Rewinds the arena; the caller guarantees no command still uses its memory.
-	pub(crate) fn reset(&mut self) {
-		self.cursor = 0;
-	}
-
-	/// Returns how many bytes the buffer has left after the ranges handed out since the last reset.
-	pub(crate) fn remaining(&self) -> u64 {
-		self.buffer.map_or(0, |buffer| buffer.size - self.cursor)
-	}
-
-	/// Returns the address of `size` bytes at `alignment` that one build may use, apart from every other range handed
-	/// out since the last reset, or `None` when the buffer has no room for them.
-	pub(crate) fn allocate(&mut self, size: u64, alignment: u64) -> Option<vk::DeviceAddress> {
-		let buffer = self.buffer?;
-		// Scratch addresses must be aligned, not offsets, so the alignment applies to the address.
-		let address = (buffer.address + self.cursor).next_multiple_of(alignment);
-		let end = address - buffer.address + size.max(1);
-		if end > buffer.size {
-			return None;
-		}
-		self.cursor = end;
-		Some(address)
-	}
-
-	/// Returns the size a replacement buffer needs so that `size` bytes at `alignment` fit, doubling the current one.
-	pub(crate) fn grown_size(&self, size: u64, alignment: u64) -> u64 {
-		let current = self.buffer.map_or(0, |buffer| buffer.size);
-		(current * 2).max(size + alignment).max(SMALLEST_SCRATCH_BUFFER)
-	}
-
-	/// Puts `buffer` in place of the arena's buffer, rewound, and returns the buffer it replaced.
-	pub(crate) fn replace(&mut self, buffer: ScratchBuffer) -> Option<ScratchBuffer> {
-		self.cursor = 0;
-		self.buffer.replace(buffer)
-	}
-}
+type Store = crate::resources::rt::AccelerationStructureStore<
+	BottomLevel,
+	TopLevel,
+	CompactionSource,
+	PendingCompaction,
+	CompactionCopy,
+>;
 
 /// The `AccelerationStructures` struct holds a context's acceleration structures by handle, together with the storage
 /// compaction replaced that top-level copies may still name.
 #[derive(Default)]
 pub(crate) struct AccelerationStructures {
-	pub(crate) bottom_levels: Slots<BottomLevel>,
-	pub(crate) top_levels: Slots<TopLevel>,
+	pub(crate) store: Store,
 	pub(crate) storage: StorageHeap,
-	/// The storage compaction replaced, which the context destroys once no top-level copy names it.
-	pub(crate) compaction_sources: Vec<CompactionSource>,
-	/// Counts the compactions that replaced a structure, which orders them against top-level builds.
-	pub(crate) epoch: u64,
-	/// Executed builds whose compacted sizes aren't readable yet.
-	pub(crate) pending_compactions: Vec<PendingCompaction>,
-	/// Compactions the next recording records.
-	pub(crate) ready_compactions: Vec<CompactionCopy>,
 	/// The scratch memory of each frame sequence's builds.
 	pub(crate) scratch: [ScratchArena; MAX_FRAMES_IN_FLIGHT],
 	/// Scratch buffers of recordings outside frames, kept until their synchronizer signals.
@@ -255,6 +199,20 @@ pub(crate) struct AccelerationStructures {
 	/// The emptied box of the last settled [`RecordedBuilds`], which the next recording that builds takes, so a frame
 	/// that builds allocates none.
 	pub(crate) spare_builds: Option<Box<RecordedBuilds>>,
+}
+
+impl std::ops::Deref for AccelerationStructures {
+	type Target = Store;
+
+	fn deref(&self) -> &Self::Target {
+		&self.store
+	}
+}
+
+impl std::ops::DerefMut for AccelerationStructures {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.store
+	}
 }
 
 impl AccelerationStructures {
@@ -265,53 +223,18 @@ impl AccelerationStructures {
 		work
 	}
 
-	/// Returns the bottom-level structure `handle` names, or panics when it was destroyed.
-	pub(crate) fn bottom_level(&self, handle: BottomLevelAccelerationStructureHandle) -> &BottomLevel {
-		self.bottom_levels
-			.get(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("bottom-level"))
-	}
-
-	/// Returns the bottom-level structure `handle` names for a recording to change its build state, or panics when it
-	/// was destroyed.
-	pub(crate) fn bottom_level_mut(&mut self, handle: BottomLevelAccelerationStructureHandle) -> &mut BottomLevel {
-		self.bottom_levels
-			.get_mut(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("bottom-level"))
-	}
-
-	/// Returns the top-level structure `handle` names, or panics when it was destroyed.
-	pub(crate) fn top_level(&self, handle: TopLevelAccelerationStructureHandle) -> &TopLevel {
-		self.top_levels
-			.get(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("top-level"))
-	}
-
-	/// Returns the top-level structure `handle` names for a recording to mark the frame that builds a copy, or panics
-	/// when it was destroyed.
-	pub(crate) fn top_level_mut(&mut self, handle: TopLevelAccelerationStructureHandle) -> &mut TopLevel {
-		self.top_levels
-			.get_mut(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("top-level"))
-	}
-
 	/// Puts the compacted storage of `copy` in place of the storage of the structure it compacts, and keeps the
 	/// replaced storage until every top-level copy built before now was built again.
 	///
 	/// Returns `false`, and changes nothing, when the structure was destroyed since the copy was queued.
 	pub(crate) fn replace_bottom_level(&mut self, copy: &CompactionCopy) -> bool {
-		let Some(bottom_level) = self.bottom_levels.get_mut(copy.handle.bits()) else {
+		let Some(bottom_level) = self.store.bottom_levels.get_mut(copy.handle.bits()) else {
 			return false;
 		};
 		let structure = std::mem::replace(&mut bottom_level.structure, copy.structure);
 		let storage = std::mem::replace(&mut bottom_level.storage, copy.storage);
 		bottom_level.address = copy.address;
-		self.epoch += 1;
-		self.compaction_sources.push(CompactionSource {
-			structure,
-			storage,
-			epoch: self.epoch,
-		});
+		self.store.record_compaction_source(CompactionSource { structure, storage });
 		true
 	}
 
@@ -320,15 +243,8 @@ impl AccelerationStructures {
 	///
 	/// A copy names a replaced structure until a build that executed after the replacement writes it again.
 	pub(crate) fn take_released_compaction_sources(&mut self) -> impl Iterator<Item = CompactionSource> + '_ {
-		let oldest_build = self
-			.top_levels
-			.values()
-			.flat_map(|top_level| &top_level.copies)
-			.filter_map(|copy| copy.built_epoch)
-			.min()
-			.unwrap_or(u64::MAX);
-		self.compaction_sources
-			.extract_if(.., move |source| source.epoch <= oldest_build)
+		self.store
+			.take_released_compaction_sources(|top_level| top_level.copies.iter().filter_map(|copy| copy.built_epoch).min())
 	}
 }
 
@@ -420,28 +336,6 @@ pub(crate) fn instance_record(
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	fn scratch(size: u64) -> ScratchBuffer {
-		ScratchBuffer {
-			buffer: vk::Buffer::null(),
-			allocation: crate::backends::vulkan::AllocationHandle::from_index(0),
-			address: 0x1000,
-			size,
-		}
-	}
-
-	#[test]
-	fn scratch_ranges_are_aligned_and_apart_until_the_arena_rewinds() {
-		let mut arena = ScratchArena::default();
-		assert_eq!(arena.allocate(16, 128), None);
-		arena.replace(scratch(512));
-
-		assert_eq!(arena.allocate(100, 128), Some(0x1000));
-		assert_eq!(arena.allocate(100, 128), Some(0x1080));
-		assert_eq!(arena.allocate(300, 128), None);
-		arena.reset();
-		assert_eq!(arena.allocate(300, 128), Some(0x1000));
-	}
 
 	#[test]
 	fn storage_reuses_the_bytes_of_released_structures() {

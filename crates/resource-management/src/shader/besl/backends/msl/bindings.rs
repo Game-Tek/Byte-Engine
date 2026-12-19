@@ -340,7 +340,7 @@ impl<'p> Generator<'p> {
 		let besl::Nodes::Function { statements, .. } = node.node() else {
 			return;
 		};
-		let threads = self.tile_stage_context.as_ref().map_or(1, |tile| tile.threads);
+		let threads = self.tile_stage_context().map_or(1, |tile| tile.threads);
 
 		let _ = write!(string, "kernel void {MSL_ENTRY_POINT}({TILE_BLOCK_TYPE} tile_block");
 		self.emit_separator(string);
@@ -667,187 +667,172 @@ impl<'p> Generator<'p> {
 			_ => return,
 		};
 
-		// Writes one entry. Declarations get the type prefix; forwarded arguments are the parameter name alone.
-		let mut has_previous_parameter = has_previous_parameter;
-		let mut push = |string: &mut String, declaration: std::fmt::Arguments<'_>, name: &dyn std::fmt::Display| {
-			if has_previous_parameter {
-				self.emit_separator(string);
-			}
-			has_previous_parameter = true;
-			if declare {
-				let _ = string.write_fmt(declaration);
-			}
-			let _ = write!(string, "{name}");
+		let Some(stage_context) = &self.stage_context else {
+			return;
 		};
 
-		if let Some(ray_tracing) = self.ray_tracing_stage_context {
-			// A helper that reads no stage value and no resource takes no context.
-			let context = self.hidden_context(function);
-			if !is_main && !context.uses_ray_tracing_inputs && !context.requires_resources {
-				return;
+		struct ContextList<'a, 'p> {
+			generator: &'a Generator<'p>,
+			string: &'a mut String,
+			has_previous_parameter: bool,
+			declare: bool,
+		}
+
+		impl ContextList<'_, '_> {
+			fn push(&mut self, declaration: std::fmt::Arguments<'_>, name: &dyn std::fmt::Display) {
+				if self.has_previous_parameter {
+					self.generator.emit_separator(self.string);
+				}
+				self.has_previous_parameter = true;
+				if self.declare {
+					let _ = self.string.write_fmt(declaration);
+				}
+				let _ = write!(self.string, "{name}");
 			}
-			if ray_tracing.closest_hit {
-				push(string, format_args!("thread const {}& ", besl::HIT_STRUCT), &HIT_ARGUMENT);
-			} else {
-				push(string, format_args!("uint3 "), &LAUNCH_INDEX_ARGUMENT);
-				push(string, format_args!("uint3 "), &LAUNCH_SIZE_ARGUMENT);
-				if ray_tracing.invokes {
-					push(
-						string,
-						format_args!("visible_function_table<{CLOSEST_HIT_TYPE}> "),
-						&HITS_ARGUMENT,
-					);
-					push(string, format_args!("thread const {CONTEXT_STRUCT}& "), &CONTEXT_ARGUMENT);
+
+			fn push_push_constant(&mut self, stage_context: &StageContext) {
+				if stage_context.has_push_constant() {
+					self.push(format_args!("constant PushConstant& "), &"push_constant");
 				}
 			}
-			if ray_tracing.has_push_constant {
-				push(string, format_args!("constant PushConstant& "), &"push_constant");
-			}
-			for set in 0..self.argument_sets.len() {
-				if self.argument_sets[set].is_some() {
-					push(string, format_args!("constant _set{set}& "), &SetArgument(set));
+
+			fn push_sets(&mut self, stage_context: &StageContext) {
+				if !stage_context.has_resources() {
+					return;
 				}
-			}
-		} else if is_main {
-			let Some(mesh) = &self.mesh_stage_context else {
-				return;
-			};
-			let uses_simd_lane_id = self.hidden_context(function).uses_simd_lane_id;
-			if mesh.has_push_constant {
-				push(string, format_args!("constant PushConstant& "), &"push_constant");
-			}
-			if mesh.has_resources {
-				for set in 0..self.argument_sets.len() {
-					if self.argument_sets[set].is_some() {
-						push(string, format_args!("constant _set{set}& "), &SetArgument(set));
+				for set in 0..self.generator.argument_sets.len() {
+					if self.generator.argument_sets[set].is_some() {
+						self.push(format_args!("constant _set{set}& "), &SetArgument(set));
 					}
 				}
 			}
-			push(string, format_args!("uint "), &"threadgroup_position");
-			push(string, format_args!("uint "), &"thread_index");
-			if uses_simd_lane_id {
-				push(string, format_args!("uint "), &"simd_lane_id");
-			}
-			if mesh.has_task_payload {
-				push(string, format_args!("const object_data ObjectPayload& "), &"payload");
-			}
-			for workgroup in &mesh.workgroups {
-				let pointer = if workgroup.count.is_some() { "*" } else { "&" };
-				push(
-					string,
-					format_args!("threadgroup {}{pointer} ", workgroup.msl_type),
-					&Self::identifier(self.program.text(workgroup.name)),
-				);
-			}
-			push(
-				string,
-				format_args!(
-					"metal::mesh<VertexOutput, PrimitiveOutput, {}, {}, topology::triangle> ",
-					mesh.maximum_vertices, mesh.maximum_primitives
-				),
-				&"out_mesh",
-			);
-		} else if let Some(task) = &self.task_stage_context {
-			let uses_simd_lane_id = self.hidden_context(function).uses_simd_lane_id;
-			if task.has_push_constant {
-				push(string, format_args!("constant PushConstant& "), &"push_constant");
-			}
-			if task.has_resources {
-				for set in 0..self.argument_sets.len() {
-					if self.argument_sets[set].is_some() {
-						push(string, format_args!("constant _set{set}& "), &SetArgument(set));
-					}
-				}
-			}
-			if task.has_task_payload {
-				push(string, format_args!("object_data ObjectPayload& "), &"payload");
-			}
-			push(string, format_args!("uint "), &"thread_position");
-			push(string, format_args!("uint "), &"thread_index");
-			if uses_simd_lane_id {
-				push(string, format_args!("uint "), &"simd_lane_id");
-			}
-			for workgroup in &task.workgroups {
-				let pointer = if workgroup.count.is_some() { "*" } else { "&" };
-				push(
-					string,
-					format_args!("threadgroup {}{pointer} ", workgroup.msl_type),
-					&Self::identifier(self.program.text(workgroup.name)),
-				);
-			}
-			push(string, format_args!("thread mesh_grid_properties& "), &"mesh_grid");
-		} else if self.in_compute_body {
-			let Some(compute) = &self.compute_stage_context else {
-				return;
-			};
-			let context = self.hidden_context(function);
-			let uses_simd_lane_id = context.uses_simd_lane_id;
-			// A tile helper that writes an output or reads a tile value needs the kernel's imageblock and tile too.
-			let uses_tile_context = self.tile_stage_context.is_some() && self.uses_tile_context(function);
-			if !uses_simd_lane_id && !context.requires_resources && !uses_tile_context {
-				return;
-			}
-			push(string, format_args!("uint3 "), &"gid");
-			push(string, format_args!("uint "), &"thread_index");
-			push(string, format_args!("uint3 "), &"threadgroup_position");
-			if uses_simd_lane_id {
-				push(string, format_args!("uint "), &"simd_lane_id");
-			}
-			if compute.has_push_constant {
-				push(string, format_args!("constant PushConstant& "), &"push_constant");
-			}
-			if compute.has_resources {
-				for set in 0..self.argument_sets.len() {
-					if self.argument_sets[set].is_some() {
-						push(string, format_args!("constant _set{set}& "), &SetArgument(set));
-					}
-				}
-			}
-			for workgroup in &compute.workgroups {
-				let pointer = if workgroup.count.is_some() { "*" } else { "&" };
-				push(
-					string,
-					format_args!("threadgroup {}{pointer} ", workgroup.msl_type),
-					&Self::identifier(self.program.text(workgroup.name)),
-				);
-			}
-			if self.tile_stage_context.is_some() {
-				push(string, format_args!("{TILE_BLOCK_TYPE} "), &"tile_block");
-				push(string, format_args!("uint2 "), &"output_extent");
-			}
-		} else if let Some(raster) = &self.raster_stage_context {
-			if !raster.has_push_constant && !self.hidden_context(function).requires_resources {
-				return;
-			}
-			if raster.has_push_constant {
-				push(string, format_args!("constant PushConstant& "), &"push_constant");
-			}
-			if raster.has_resources {
-				for set in 0..self.argument_sets.len() {
-					if self.argument_sets[set].is_some() {
-						push(string, format_args!("constant _set{set}& "), &SetArgument(set));
-					}
-				}
-			}
-			// A helper reads an input attachment through the value the entry point received, so every helper that
-			// reads resources takes them all, the same way it takes every set.
-			if raster.fragment {
-				for attachment in &self.input_attachments {
-					let besl::Nodes::Binding {
-						name,
-						r#type: besl::BindingTypes::InputAttachment { texels, .. },
-						..
-					} = self.program[attachment].node()
-					else {
-						continue;
-					};
-					push(
-						string,
-						format_args!("{} ", input_attachment_type(texels.is_some())),
-						&crate::shader::generator::binding_global(self.program.text(*name)),
+
+			fn push_workgroups(&mut self, stage_context: &StageContext) {
+				for workgroup in stage_context.workgroups() {
+					let pointer = if workgroup.count.is_some() { "*" } else { "&" };
+					self.push(
+						format_args!("threadgroup {}{pointer} ", workgroup.msl_type),
+						&Generator::identifier(self.generator.program.text(workgroup.name)),
 					);
 				}
 			}
+		}
+
+		let mut list = ContextList {
+			generator: self,
+			string,
+			has_previous_parameter,
+			declare,
+		};
+
+		match (stage_context, is_main) {
+			(StageContext::RayTracing(ray_tracing), _) => {
+				// A helper that reads no stage value and no resource takes no context.
+				let context = self.hidden_context(function);
+				if !is_main && !context.uses_ray_tracing_inputs && !context.requires_resources {
+					return;
+				}
+				if ray_tracing.closest_hit {
+					list.push(format_args!("thread const {}& ", besl::HIT_STRUCT), &HIT_ARGUMENT);
+				} else {
+					list.push(format_args!("uint3 "), &LAUNCH_INDEX_ARGUMENT);
+					list.push(format_args!("uint3 "), &LAUNCH_SIZE_ARGUMENT);
+					if ray_tracing.invokes {
+						list.push(
+							format_args!("visible_function_table<{CLOSEST_HIT_TYPE}> "),
+							&HITS_ARGUMENT,
+						);
+						list.push(format_args!("thread const {CONTEXT_STRUCT}& "), &CONTEXT_ARGUMENT);
+					}
+				}
+				list.push_push_constant(stage_context);
+				list.push_sets(stage_context);
+			}
+			(StageContext::Mesh(mesh), true) => {
+				let uses_simd_lane_id = self.hidden_context(function).uses_simd_lane_id;
+				list.push_push_constant(stage_context);
+				list.push_sets(stage_context);
+				list.push(format_args!("uint "), &"threadgroup_position");
+				list.push(format_args!("uint "), &"thread_index");
+				if uses_simd_lane_id {
+					list.push(format_args!("uint "), &"simd_lane_id");
+				}
+				if mesh.has_task_payload {
+					list.push(format_args!("const object_data ObjectPayload& "), &"payload");
+				}
+				list.push_workgroups(stage_context);
+				list.push(
+					format_args!(
+						"metal::mesh<VertexOutput, PrimitiveOutput, {}, {}, topology::triangle> ",
+						mesh.maximum_vertices, mesh.maximum_primitives
+					),
+					&"out_mesh",
+				);
+			}
+			(StageContext::Task(task), false) => {
+				let uses_simd_lane_id = self.hidden_context(function).uses_simd_lane_id;
+				list.push_push_constant(stage_context);
+				list.push_sets(stage_context);
+				if task.has_task_payload {
+					list.push(format_args!("object_data ObjectPayload& "), &"payload");
+				}
+				list.push(format_args!("uint "), &"thread_position");
+				list.push(format_args!("uint "), &"thread_index");
+				if uses_simd_lane_id {
+					list.push(format_args!("uint "), &"simd_lane_id");
+				}
+				list.push_workgroups(stage_context);
+				list.push(format_args!("thread mesh_grid_properties& "), &"mesh_grid");
+			}
+			(StageContext::Compute(_) | StageContext::Tile { .. }, false) => {
+				let is_tile = stage_context.tile().is_some();
+				let context = self.hidden_context(function);
+				let uses_simd_lane_id = context.uses_simd_lane_id;
+				// A tile helper that writes an output or reads a tile value needs the kernel's imageblock and tile too.
+				let uses_tile_context = is_tile && self.uses_tile_context(function);
+				if !uses_simd_lane_id && !context.requires_resources && !uses_tile_context {
+					return;
+				}
+				list.push(format_args!("uint3 "), &"gid");
+				list.push(format_args!("uint "), &"thread_index");
+				list.push(format_args!("uint3 "), &"threadgroup_position");
+				if uses_simd_lane_id {
+					list.push(format_args!("uint "), &"simd_lane_id");
+				}
+				list.push_push_constant(stage_context);
+				list.push_sets(stage_context);
+				list.push_workgroups(stage_context);
+				if is_tile {
+					list.push(format_args!("{TILE_BLOCK_TYPE} "), &"tile_block");
+					list.push(format_args!("uint2 "), &"output_extent");
+				}
+			}
+			(StageContext::Raster(raster), false) => {
+				if !raster.has_push_constant && !self.hidden_context(function).requires_resources {
+					return;
+				}
+				list.push_push_constant(stage_context);
+				list.push_sets(stage_context);
+				// A helper reads an input attachment through the value the entry point received, so every helper that
+				// reads resources takes them all, the same way it takes every set.
+				if raster.fragment {
+					for attachment in &self.input_attachments {
+						let besl::Nodes::Binding {
+							name,
+							r#type: besl::BindingTypes::InputAttachment { texels, .. },
+							..
+						} = self.program[attachment].node()
+						else {
+							continue;
+						};
+						list.push(
+							format_args!("{} ", input_attachment_type(texels.is_some())),
+							&crate::shader::generator::binding_global(self.program.text(*name)),
+						);
+					}
+				}
+			}
+			_ => {}
 		}
 	}
 }

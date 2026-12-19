@@ -324,49 +324,88 @@ material_evaluation_gbuffer: fn () -> void {
 }
 "#;
 
+/// Unpacks the shared surface G-buffer fields (albedo, metalness, shading normal, roughness, geometric normal).
+macro_rules! gbuffer_unpack_surface_source {
+	() => {
+		r#"
+	let surface_albedo: vec4f = load(gbuffer.surface_albedo);
+	let albedo_rgb: vec3f16 = vec3f16(vec3f(surface_albedo.x, surface_albedo.y, surface_albedo.z));
+	let metalness: f16 = f16(surface_albedo.w);
+	let packed_normal: u32 = load(gbuffer.surface_normal).x;
+	let normal: vec3f16 = vec3f16(gbuffer_unpack_normal(packed_normal));
+	let roughness: f16 = f16(gbuffer_unpack_share(packed_normal));
+	let packed_geometry: u32 = load(gbuffer.surface_geometry).x;
+	let geometric_normal: vec3f = gbuffer_unpack_normal(packed_geometry);
+"#
+	};
+}
+
+/// Unprojects the pixel's depth into world space and computes its view vector.
+macro_rules! gbuffer_world_view_source {
+	() => {
+		r#"
+	let inverse_view_projection: mat4f = scene.views.views[push_constant.camera_view].inverse_view_projection;
+	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
+	let homogeneous_position: vec4f = inverse_view_projection * vec4f(nc.x, nc.y, depth, 1.0);
+	let world_space_vertex_position: vec3f = vec3f(homogeneous_position.x, homogeneous_position.y, homogeneous_position.z)
+		/ homogeneous_position.w;
+	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
+	let camera_position: vec3f = inverse_view[3];
+	let V: vec3f = normalize(camera_position - world_space_vertex_position);
+	let V_material: vec3f16 = vec3f16(V);
+"#
+	};
+}
+
+/// Unpacks the scattering G-buffer attachment and computes `subsurface_scatters` and `diffuse_albedo_rgb`.
+macro_rules! gbuffer_scattering_source {
+	() => {
+		r#"
+	let surface_scattering: vec4f = load(gbuffer.surface_scattering);
+	let scattering_code: u32 = u32(round(surface_scattering.w * 255.0));
+	let translucency: vec3f16 = vec3f16(vec3f(surface_scattering.x, surface_scattering.y, surface_scattering.z));
+	let subsurface_scatters: bool = scattering_code >= 128;
+	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
+	when subsurface_scatters {
+		true => {
+			diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
+		}
+		false => {}
+	}
+"#
+	};
+}
+
 /// Starts the primary deferred lighting shader's fragment: reads the G-buffer at its pixel into the values the
 /// lighting suffix reads, under the names a monolithic shader gives them.
 ///
 /// Hardware Early-Z (`depth_compare = not_equal` against `0.0`) rejects all sky pixels before the fragment runs, so it
 /// never bails out. Local lights and their shadow derivatives live in [`MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE`].
-pub(crate) const MATERIAL_LIGHTING_PREFIX_SOURCE: &str = r#"
+pub(crate) const MATERIAL_LIGHTING_PREFIX_SOURCE: &str = concat!(
+	r#"
 material_lighting_prefix: fn (input: StageInput) -> void {
 	let pixel_coordinates: vec2u = input.pixel;
 	let image_extent: vec2u = image_size(visibility_buffer.visibility);
 	let depth: f32 = fetch(gbuffer.visibility_depth, pixel_coordinates).x;
 	let exposure: f32 = material_evaluation.lighting_data.exposure;
 	let inverse_exposure: f32 = 1.0 / exposure;
-
-	let surface_albedo: vec4f = load(gbuffer.surface_albedo);
+"#,
+	gbuffer_unpack_surface_source!(),
+	r#"
 	let albedo: vec4f16 = vec4f16(vec4f(surface_albedo.x, surface_albedo.y, surface_albedo.z, 1.0));
-	let metalness: f16 = f16(surface_albedo.w);
-	let packed_normal: u32 = load(gbuffer.surface_normal).x;
-	let normal: vec3f16 = vec3f16(gbuffer_unpack_normal(packed_normal));
-	let roughness: f16 = f16(gbuffer_unpack_share(packed_normal));
 	let surface_emission: vec4f = load(gbuffer.surface_emission);
 	let emission: vec3f = vec3f(surface_emission.x, surface_emission.y, surface_emission.z) * inverse_exposure;
-	let packed_geometry: u32 = load(gbuffer.surface_geometry).x;
-	let geometric_normal: vec3f = gbuffer_unpack_normal(packed_geometry);
 	let occlusion: f16 = f16(gbuffer_unpack_share(packed_geometry));
 	// Only blended surfaces pass light through.
 	let transmission: vec3f = vec3f(0.0, 0.0, 0.0);
-
-	let inverse_view_projection: mat4f = scene.views.views[push_constant.camera_view].inverse_view_projection;
-	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
-	let homogeneous_position: vec4f = inverse_view_projection * vec4f(nc.x, nc.y, depth, 1.0);
-	let world_space_vertex_position: vec3f = vec3f(homogeneous_position.x, homogeneous_position.y, homogeneous_position.z)
-		/ homogeneous_position.w;
+"#,
+	gbuffer_world_view_source!(),
+	r#"
 	// The view projection maps the position to the pixel's coordinates over w, so w is the inverse of the unprojected one.
 	let perspective_w: f32 = 1.0 / homogeneous_position.w;
-	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
-	let camera_position: vec3f = inverse_view[3];
-	let V: vec3f = normalize(camera_position - world_space_vertex_position);
-	let V_material: vec3f16 = vec3f16(V);
-
-	let surface_scattering: vec4f = load(gbuffer.surface_scattering);
-	let scattering_code: u32 = u32(round(surface_scattering.w * 255.0));
-	let translucency: vec3f16 = vec3f16(vec3f(surface_scattering.x, surface_scattering.y, surface_scattering.z));
-
+"#,
+	gbuffer_scattering_source!(),
+	r#"
 	// Only the indirect diffuse sources read the indirect attachment: lightmaps their light and SSGI the interpolated
 	// vertex normal. Surfel and probe GI weigh their history against the geometric normal, so they read none.
 	let base_normal: vec3f16 = vec3f16(geometric_normal);
@@ -391,20 +430,11 @@ material_lighting_prefix: fn (input: StageInput) -> void {
 		}
 		false => {}
 	}
-
-	let albedo_rgb: vec3f16 = vec3f16(albedo.x, albedo.y, albedo.z);
-	let subsurface_scatters: bool = scattering_code >= 128;
-	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
-	when subsurface_scatters {
-		true => {
-			diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
-		}
-		false => {}
-	}
 	// Only blended surfaces filter their own sun shadows.
 	let first_sun_visibility: f16 = 1.0;
 }
-"#;
+"#
+);
 
 /// Adds the on-tile local-lights diffuse contribution into `diffuse` before `MATERIAL_EVALUATION_SUFFIX_FINAL_SOURCE`
 /// writes `subsurface_diffuse`, `diffuse_radiance_map`, and `Lit`, so subsurface scattering and SSGI both see local
@@ -425,7 +455,8 @@ material_lighting_local_combine: fn () -> void {
 /// the G-buffer or setting up BRDF constants, discarding empty clusters so they touch neither tile attachments nor
 /// G-buffer memory. Lit clusters unpack the G-buffer, rebuild world position and screen-space position derivatives for
 /// local shadow filters, and seed the BRDF constants before [`super::material::MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE`].
-pub(crate) const MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE: &str = r#"
+pub(crate) const MATERIAL_LIGHTING_LOCAL_PREFIX_SOURCE: &str = concat!(
+	r#"
 material_lighting_local_prefix: fn (input: StageInput) -> void | () {
 	let pixel_coordinates: vec2u = input.pixel;
 	let image_extent: vec2u = image_size(visibility_buffer.visibility);
@@ -452,26 +483,10 @@ material_lighting_local_prefix: fn (input: StageInput) -> void | () {
 		}
 		false => {}
 	}
-
-	let surface_albedo: vec4f = load(gbuffer.surface_albedo);
-	let albedo_rgb: vec3f16 = vec3f16(vec3f(surface_albedo.x, surface_albedo.y, surface_albedo.z));
-	let metalness: f16 = f16(surface_albedo.w);
-	let packed_normal: u32 = load(gbuffer.surface_normal).x;
-	let normal: vec3f16 = vec3f16(gbuffer_unpack_normal(packed_normal));
-	let roughness: f16 = f16(gbuffer_unpack_share(packed_normal));
-	let packed_geometry: u32 = load(gbuffer.surface_geometry).x;
-	let geometric_normal: vec3f = gbuffer_unpack_normal(packed_geometry);
-
-	let inverse_view_projection: mat4f = scene.views.views[push_constant.camera_view].inverse_view_projection;
-	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
-	let homogeneous_position: vec4f = inverse_view_projection * vec4f(nc.x, nc.y, depth, 1.0);
-	let world_space_vertex_position: vec3f = vec3f(homogeneous_position.x, homogeneous_position.y, homogeneous_position.z)
-		/ homogeneous_position.w;
-	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
-	let camera_position: vec3f = inverse_view[3];
-	let V: vec3f = normalize(camera_position - world_space_vertex_position);
-	let V_material: vec3f16 = vec3f16(V);
-
+"#,
+	gbuffer_unpack_surface_source!(),
+	gbuffer_world_view_source!(),
+	r#"
 	let near_delta: vec4f = inverse_view_projection[2] * (1.0 - depth);
 	let position_derivative_x: vec3f = gbuffer_position_derivative(
 		homogeneous_position,
@@ -487,38 +502,16 @@ material_lighting_local_prefix: fn (input: StageInput) -> void | () {
 		world_space_vertex_position,
 		geometric_normal
 	);
-
-	let surface_scattering: vec4f = load(gbuffer.surface_scattering);
-	let scattering_code: u32 = u32(round(surface_scattering.w * 255.0));
-	let translucency: vec3f16 = vec3f16(vec3f(surface_scattering.x, surface_scattering.y, surface_scattering.z));
-	let subsurface_scatters: bool = scattering_code >= 128;
-	let diffuse_albedo_rgb: vec3f16 = albedo_rgb;
-	when subsurface_scatters {
-		true => {
-			diffuse_albedo_rgb = vec3f16(sqrt(albedo_rgb.x), sqrt(albedo_rgb.y), sqrt(albedo_rgb.z));
-		}
-		false => {}
-	}
-
-	let one_minus_metalness: f16 = f16(1.0) - metalness;
-	let F0: vec3f16 = vec3f16(0.04, 0.04, 0.04) * one_minus_metalness + albedo_rgb * metalness;
-	let NdotV: f16 = max(dot(normal, V_material), f16(0.0));
-	let light_lobe_alpha: f32 = max(f32(roughness) * f32(roughness), 0.002025);
-	let adjusted_roughness: f16 = roughness + 1.0;
-	let geometry_k: f16 = adjusted_roughness * adjusted_roughness / 8.0;
-	let geometry_view: f16 = NdotV / (NdotV * (1.0 - geometry_k) + geometry_k);
-	let view_brdf: vec2f16 = environment_brdf(NdotV, roughness);
-	let view_diffuse_transmission: f16 = clamp(f16(1.0) - (f16(0.04) * view_brdf.x + view_brdf.y), f16(0.0), f16(1.0));
-	let direct_diffuse_normalization: f16 = f16(1.0) / (f16(3.14159265359) * (f16(1.0) - average_specular_albedo(roughness)));
-	let direct_diffuse_albedo: vec3f16 = one_minus_metalness * view_diffuse_transmission * diffuse_albedo_rgb * direct_diffuse_normalization;
-	let direct_translucency: vec3f16 = one_minus_metalness * view_diffuse_transmission * translucency * direct_diffuse_normalization;
-	let passes_light: bool = max(max(translucency.x, translucency.y), translucency.z) > 0.0;
-
+"#,
+	gbuffer_scattering_source!(),
+	brdf_constants_source!(),
+	r#"
 	let diffuse: vec3f = vec3f(0.0, 0.0, 0.0);
 	let specular: vec3f = vec3f(0.0, 0.0, 0.0);
 	let total_irradiance: vec3f = vec3f(0.0, 0.0, 0.0);
 }
-"#;
+"#
+);
 
 /// Finishes the deferred local-lights shader: writes pre-exposed local specular radiance to `lit_output` (attachment 6)
 /// and pre-exposed local diffuse radiance to `local_diffuse_output` (attachment 7) so the primary deferred lighting pass

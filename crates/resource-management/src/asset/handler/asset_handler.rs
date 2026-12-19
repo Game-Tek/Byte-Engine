@@ -1,7 +1,4 @@
-/// The `AssetHandler` trait provides source types for asset baking.
-///
-/// See the [assets guide](/docs/develop/resource-management/assets)
-/// before implementing a new source-format handler.
+/// Format-specific source asset baker; see the [assets guide](/docs/develop/resource-management/assets).
 pub trait AssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool;
 
@@ -10,24 +7,16 @@ pub trait AssetHandler {
 		true
 	}
 
-	/// Returns a fingerprint of the handler's configuration: every option set on it that changes what it bakes, such
-	/// as whether a model handler generates lightmap UVs.
-	///
-	/// The asset manager records it as a setting of every bake the handler runs, so reconfiguring the handler makes its
-	/// resources stale. A handler without options keeps the default.
+	/// Fingerprint of handler options that affect output, recorded as a bake setting so option changes invalidate cached resources.
 	fn identity(&self) -> u64 {
 		0
 	}
 
-	/// Bakes the source `url` names and stores every resource it produces through `context`, which must include one
-	/// under `url`.
+	/// Bakes `url` and stores its outputs via `context` (must store a resource under `url`).
 	fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> impl Future<Output = Result<(), LoadErrors>>;
 }
 
-/// The `DynAssetHandler` trait lets the asset manager keep handlers of different types in one list.
-///
-/// Every [`AssetHandler`] implements it; register handlers with
-/// [`AssetManager::add_asset_handler`](crate::asset::manager::AssetManager::add_asset_handler).
+/// Type-erased [`AssetHandler`] registered via [`AssetManager::add_asset_handler`](crate::asset::manager::AssetManager::add_asset_handler).
 pub trait DynAssetHandler: Send + Sync {
 	fn can_handle(&self, r#type: &str) -> bool;
 
@@ -92,11 +81,7 @@ pub enum LoadErrors {
 }
 
 impl LoadErrors {
-	/// Returns whether the source itself may be at fault: it's missing or unreadable.
-	///
-	/// A handler that explains a failed read with the likely cause in the source, such as a misspelled ID, explains
-	/// only these. Other failures, such as running out of file handles, were reported where they happened and pass
-	/// through unchanged.
+	/// True when the source itself is missing/unreadable so handlers can add source-specific diagnostics (skipping infra errors like EMFILE).
 	pub fn blames_source(&self) -> bool {
 		matches!(self, Self::AssetCouldNotBeRead)
 	}
@@ -160,24 +145,15 @@ impl LoadErrors {
 	}
 }
 
-/// The `TrackingStorageBackend` struct records every source resolved during one asset bake.
-///
-/// It records a source's version only after a successful read whose version matched on both sides of the read.
+/// Wraps a storage backend to record consistent pre/post-read source versions for bake provenance.
 pub(crate) struct TrackingStorageBackend<'a> {
-	pub(in crate::asset) inner: &'a dyn asset::DynStorageBackend,
+	pub(in crate::asset) inner: &'a dyn asset::StorageBackend,
 	/// The inputs the bake observed so far, kept sorted by key so they persist deterministically.
 	pub(in crate::asset) inputs: &'a Mutex<Vec<BakeInput>>,
 }
 
 impl TrackingStorageBackend<'_> {
-	/// Runs `read` between two version checks of `id` and records its version, rejecting the result when `id` changed
-	/// during the read.
-	///
-	/// `content` returns the bytes `read` produced, when it produced the file's bytes, so the recorded version carries
-	/// their hash and a later change of the modification time alone doesn't make the resource stale.
-	///
-	/// A read that fails because `id` doesn't exist records `id` as missing, so creating it later rebakes the resource.
-	/// Handlers that look for optional files, such as the two files a BESL module may live in, rely on this.
+	/// Brackets `read` with version checks (failing if `id` changed mid-read), attaches content hash when `content` yields bytes, and records missing files so later creation triggers rebake.
 	async fn tracked<T, F: Future<Output = Result<T, asset::SourceError>>>(
 		&self,
 		id: ResourceId<'_>,
@@ -232,24 +208,23 @@ impl asset::StorageBackend for TrackingStorageBackend<'_> {
 		self.inner.directory_accessible(path)
 	}
 
-	async fn resolve<'a>(
+	fn resolve<'a>(
 		&'a self,
 		url: ResourceId<'a>,
 		allocator: &'a dyn Allocator,
-	) -> Result<AssetStorageBytes<'a>, asset::SourceError> {
-		self.tracked(url, || self.inner.resolve(url, allocator), |bytes| Some(bytes.as_slice()))
-			.await
+	) -> BoxedFuture<'a, Result<AssetStorageBytes<'a>, asset::SourceError>> {
+		Box::pin(async move {
+			self.tracked(url, || self.inner.resolve(url, allocator), |bytes| Some(bytes.as_slice()))
+				.await
+		})
 	}
 
-	async fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> Result<Option<BEADType>, asset::SourceError> {
+	fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, asset::SourceError>> {
 		// Track absence as well as content, so creating a sidecar or directory default invalidates the baked resource.
-		self.tracked(id, || self.inner.load_bead(id), |_| None).await
+		Box::pin(async move { self.tracked(id, || self.inner.load_bead(id), |_| None).await })
 	}
 
-	fn version<'a>(
-		&'a self,
-		url: ResourceId<'a>,
-	) -> impl std::future::Future<Output = Result<AssetVersion, asset::SourceError>> + 'a {
+	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, asset::SourceError>> {
 		self.inner.version(url)
 	}
 }
@@ -266,19 +241,14 @@ pub struct BakeContext<'a> {
 	pub(in crate::asset) requested: ResourceId<'a>,
 	/// The IDs of the resources this bake stored, sorted.
 	pub(in crate::asset) outputs: &'a Mutex<Vec<String>>,
-	/// The IDs waiting on this bake, outermost first, ending with the requested ID. A dependency of this bake never
-	/// waits on one of them.
+	/// Active ancestor IDs (outermost first, ending with `requested`) used to detect dependency cycles.
 	pub(in crate::asset) ancestors: &'a [String],
 	/// Whether this bake belongs to a forced rebuild, so its dependencies are rebuilt too.
 	pub(in crate::asset) forced: bool,
 }
 
 impl<'a> BakeContext<'a> {
-	/// Adds a detail item to this resource's development trace, and to the terminal log at the debug level, which
-	/// most runs leave hidden.
-	///
-	/// Use it for what a bake did as expected and only someone studying that bake wants to read. The trace keeps it as
-	/// an informational item.
+	/// Logs a debug-level detail to the terminal and as an info item in the resource trace.
 	pub fn debug(&self, message: impl fmt::Display) {
 		self.log(log::Level::Debug, message);
 	}
@@ -293,10 +263,7 @@ impl<'a> BakeContext<'a> {
 		self.log(log::Level::Warn, message);
 	}
 
-	/// Adds an error item to this resource's development trace and terminal log.
-	///
-	/// The item remains available when the handler returns an error and does not
-	/// store the requested resource.
+	/// Logs an error to the terminal and resource trace (preserved even if the bake fails).
 	pub fn error(&self, message: impl fmt::Display) {
 		self.log(log::Level::Error, message);
 	}
@@ -328,18 +295,12 @@ impl<'a> BakeContext<'a> {
 			.map_err(LoadErrors::from)
 	}
 
-	/// Loads optional BEAD settings, the directory `.bead` defaults merged under the source's sidecar, and records the
-	/// presence or absence of each file as a bake dependency.
-	///
-	/// Call this only when the handler consumes sidecar settings, then read the source with [`Self::resolve`].
+	/// Loads merged directory/sidecar BEAD settings and tracks presence/absence of each file as a bake input.
 	pub async fn load_sidecar(&self, id: ResourceId<'_>) -> Result<Option<BEADType>, LoadErrors> {
 		self.asset_storage_backend.load_sidecar(id).await.map_err(LoadErrors::from)
 	}
 
-	/// Returns whether the source asset `id` exists, without reading it, and records its version as a bake dependency.
-	///
-	/// Use it to choose among optional files: an absent file is recorded as missing, so creating it later makes the
-	/// resource stale, and a present one rebakes the resource when it changes.
+	/// Checks if source `id` exists without reading it, recording presence or absence for staleness tracking.
 	pub async fn source_exists(&self, id: ResourceId<'_>) -> Result<bool, LoadErrors> {
 		let version = self.asset_storage_backend.inner.version(id).await.map_err(LoadErrors::from)?;
 		let exists = version != AssetVersion::missing();
@@ -347,13 +308,7 @@ impl<'a> BakeContext<'a> {
 		Ok(exists)
 	}
 
-	/// Returns the IDs of every stored resource `query` matches, sorted, after making each of them current.
-	///
-	/// The matches are recorded as an input of this bake, so the resource goes stale when a match appears, disappears,
-	/// or bakes to a different result. Resources of [excluded](crate::asset::manager::AssetManager::set_excluded_assets)
-	/// assets don't match.
-	///
-	/// Next, read the matches with [`Self::bake_dependencies`].
+	/// Freshens and returns sorted non-excluded IDs matching `query`, recording the match set as a bake input.
 	pub async fn query_resources(&self, query: crate::resource::storage_backend::Query) -> Result<Vec<String>, LoadErrors> {
 		let (ids, fingerprint) = self
 			.workers
@@ -367,13 +322,7 @@ impl<'a> BakeContext<'a> {
 		Ok(ids)
 	}
 
-	/// Returns the fingerprint of the setting `name`, and records the setting as an input of this bake, so the
-	/// resource goes stale when the declared value changes.
-	///
-	/// Call it for everything that shapes the bake and isn't a file or a stored resource, such as the identity of a
-	/// service the handler bakes with. Declare the value with
-	/// [`AssetManager::declare_setting`](crate::asset::manager::AssetManager::declare_setting). A name nobody declared
-	/// has the fingerprint `0`.
+	/// Returns the declared setting fingerprint (`0` if unset) and records it as a bake input; see [`AssetManager::declare_setting`](crate::asset::manager::AssetManager::declare_setting).
 	pub fn setting(&self, name: &str) -> u64 {
 		let fingerprint = self.asset_manager.setting(name);
 		upsert_input(
@@ -386,12 +335,7 @@ impl<'a> BakeContext<'a> {
 		fingerprint
 	}
 
-	/// Starts making the resource `id` current on the asset workers and returns a [`Link`] to it at once, for a model
-	/// that only stores the ID, such as the image a material variant samples or a mesh a level places.
-	///
-	/// This bake doesn't wait for the linked bake, doesn't record the linked resource as an input, and isn't failed by
-	/// it. A resource this bake stores itself isn't baked again. When the bake reads the resource's contents, call
-	/// [`Self::bake_dependency`] instead. See [links](/docs/reference/resource-management#links).
+	/// Schedules `id` in the background and returns a [`Link`] immediately without waiting or recording a dependency (use [`Self::bake_dependency`] to read contents).
 	pub fn link(&self, id: &str) -> Link {
 		if !self.stores(id) {
 			self.workers.link(id.to_owned(), self.requested.as_ref());
@@ -399,25 +343,17 @@ impl<'a> BakeContext<'a> {
 		Link::new(id)
 	}
 
-	/// Returns whether this bake stores `id` itself: the requested ID, or a resource it already stored. Asking the
-	/// workers for one would wait on this very bake.
+	/// True if `id` is owned by this bake (requesting it from workers would deadlock).
 	fn stores(&self, id: &str) -> bool {
 		id == self.requested.as_ref() || self.outputs.lock().binary_search_by(|output| output.as_str().cmp(id)).is_ok()
 	}
 
-	/// Bakes a referenced source asset on the asset workers when necessary and returns its stored model.
-	///
-	/// Concurrent calls from one handler bake on separate workers, each in its own arena.
+	/// Bakes a dependency on asset workers if needed and returns its stored model.
 	pub async fn bake_dependency<M: Model>(&self, id: &str) -> Result<ReferenceModel<M>, LoadErrors> {
 		Ok(self.bake_dependencies(&[id.to_owned()], 1).await?.remove(0))
 	}
 
-	/// Bakes independent dependencies on the asset workers while bounding active requests.
-	///
-	/// Results preserve the input order. Each dependency is recorded as an input of this bake with the fingerprint of
-	/// the resource it read, so this resource goes stale when the dependency bakes to a different result. A dependency
-	/// that fails is recorded as missing before the error returns, so a handler that carries on without it bakes again
-	/// once the dependency works.
+	/// Concurrently bakes `ids` (preserving order) and records each fingerprint (or missing on failure) as a bake input.
 	pub async fn bake_dependencies<M: Model>(
 		&self,
 		ids: &[String],
@@ -468,8 +404,7 @@ impl<'a> BakeContext<'a> {
 		);
 	}
 
-	/// Returns the origin of the bakes this bake asks for: they share its memory scope and never ask it to bake
-	/// itself.
+	/// Builds a [`BakeOrigin::Dependency`](crate::asset::manager::BakeOrigin::Dependency) sharing this bake's memory lease and ancestors.
 	fn dependency_origin(&self) -> crate::asset::manager::BakeOrigin<'a> {
 		crate::asset::manager::BakeOrigin::Dependency {
 			memory: self.allocator.shared_lease(),
@@ -477,15 +412,10 @@ impl<'a> BakeContext<'a> {
 		}
 	}
 
-	/// Solves a dependency [`Self::bake_dependency`] or [`Self::bake_dependencies`] returned into its runtime resource,
-	/// for a handler that reads what it baked, like a motion database that samples its clips.
-	///
-	/// Fails when the stored resource is of another class than `M`'s, or doesn't solve.
-	///
-	/// Every stored resource the solve reads, such as the skeleton of a clip, is recorded as an input of this bake.
+	/// Solves a baked dependency into its runtime resource, recording all transitively read resources as bake inputs.
 	pub async fn solve<M: StoredModel>(&self, dependency: ReferenceModel<M>) -> Result<Reference<M::Resource>, LoadErrors> {
 		let storage = self.recording_storage();
-		let storage: &dyn resource::DynReadStorageBackend = &storage;
+		let storage: &dyn resource::ReadStorageBackend = &storage;
 		let (stored, reader) = storage.read(dependency.id()).await.ok_or(LoadErrors::FailedToProcess)?;
 		if stored.class() != M::get_class() {
 			return Err(LoadErrors::FailedToProcess);
@@ -495,40 +425,26 @@ impl<'a> BakeContext<'a> {
 			.map_err(|_| LoadErrors::FailedToProcess)
 	}
 
-	/// Returns the class of the stored resource `id`, such as `Image` or `Mesh`, for a handler that reads resources of
-	/// any class, like the thumbnail handler. `None` when nothing is stored under `id`.
-	///
-	/// Bake `id` with [`Self::bake_dependency`] first, which records it as an input: this only reads what is stored.
+	/// Returns the stored class name of `id` (bake via [`Self::bake_dependency`] first; this only reads storage).
 	pub async fn stored_class(&self, id: &str) -> Option<String> {
 		let (resource, _) = self.asset_manager.resource_storage_backend.read(ResourceId::new(id)).await?;
 		Some(resource.class().to_string())
 	}
 
-	/// Reads the stored resource `id` as the runtime would, for a handler that reads what an earlier bake stored, like a
-	/// level's lightmap reading the level's meshes.
-	///
-	/// Bake `id` with [`Self::bake_dependency`] first: this only reads what is already stored. The resource and every
-	/// resource its solve reads, such as a mesh's materials, are recorded as inputs of this bake, so the resource goes
-	/// stale when one of them bakes to a different result.
+	/// Reads and solves already-baked `id` as the runtime would, recording all transitively read resources as bake inputs.
 	pub async fn request<T: crate::Resource>(&self, id: &str) -> Result<Reference<T>, LoadErrors>
 	where
 		T::Model: StoredModel<Resource = T>,
 	{
 		let storage = self.recording_storage();
-		let storage: &dyn resource::DynReadStorageBackend = &storage;
+		let storage: &dyn resource::ReadStorageBackend = &storage;
 		let (stored, reader) = storage.read(ResourceId::new(id)).await.ok_or(LoadErrors::FailedToProcess)?;
 		T::Model::solve_stored(stored, reader, storage)
 			.await
 			.map_err(|_| LoadErrors::FailedToProcess)
 	}
 
-	/// Runs `work` on a thread of its own with a resource manager over the resources this bake stores, and returns what
-	/// it returns, for work that blocks, like a lightmap bake that traces rays on the GPU through the runtime's own
-	/// loading code.
-	///
-	/// While the thread runs, this bake answers the manager's requests, recording each resource read as an input, as
-	/// [`Self::request`] does. The manager only reads, so bake what `work` reads with [`Self::bake_dependency`] first.
-	/// The bake waits for the thread to end, so nothing it started outlives it.
+	/// Runs blocking `work` on a dedicated thread with a read-only [`crate::ResourceManager`] that records every resource read as a bake input (bake deps first).
 	pub async fn with_resource_thread<R: Send + 'static>(
 		&self,
 		name: &str,
@@ -574,11 +490,7 @@ impl<'a> BakeContext<'a> {
 		}
 	}
 
-	/// Returns the IDs of the source assets `pattern` matches, in ascending order, for a handler that selects sources
-	/// by pattern, like a motion database's clips.
-	///
-	/// `pattern` is a [`Glob`](utils::Glob). The matches are recorded as an input of this bake, so the resource goes
-	/// stale when a matching source appears or disappears.
+	/// Returns sorted source IDs matching [`Glob`](utils::Glob) `pattern` and records the listing as a bake input.
 	pub async fn source_ids(&self, pattern: &str) -> Result<Vec<String>, LoadErrors> {
 		let (ids, fingerprint) = self
 			.asset_manager
@@ -595,13 +507,7 @@ impl<'a> BakeContext<'a> {
 		Ok(ids)
 	}
 
-	/// Returns a stored resource that the handler may reference instead of producing it again, and records it as an
-	/// output of this bake.
-	///
-	/// Use it only for content-addressed IDs, where the ID changes whenever anything that affects the content
-	/// changes. Generated material shaders use it with
-	/// [`PreparedBeslShader::cache_key`](crate::shader::program::PreparedBeslShader::cache_key).
-	/// A forced rebuild only reuses what it stored itself, so it regenerates everything once.
+	/// Reuses an existing content-addressed resource (recording it as an output) unless a forced rebuild hasn't produced it yet.
 	pub(crate) async fn reusable_resource(&self, id: ResourceId<'_>) -> Option<SerializableResource> {
 		if self.forced && !self.asset_manager.stored_in_process(id.as_ref()) {
 			return None;
@@ -615,13 +521,7 @@ impl<'a> BakeContext<'a> {
 		Some(resource)
 	}
 
-	/// Reserves exact resource storage before a processor starts writing its payload.
-	///
-	/// This incremental authoring path always stores bytes uncompressed. Use
-	/// [`Self::store`] when the complete payload is available.
-	///
-	/// Write exactly `size` bytes through [`resource::ResourceTransaction::write_all`], then pass the
-	/// transaction to [`Self::commit`].
+	/// Reserves uncompressed incremental storage for `size` bytes; write via [`resource::ResourceTransaction::write_all`] then [`Self::commit`] (prefer [`Self::store`] for complete payloads).
 	pub async fn begin_resource(
 		&self,
 		id: ResourceId<'_>,
@@ -634,17 +534,13 @@ impl<'a> BakeContext<'a> {
 			.map_err(|_| LoadErrors::FailedToStore)
 	}
 
-	/// Commits a resource of this bake once its transaction wrote the declared payload, and returns its metadata for
-	/// parent resources to reference.
-	///
-	/// Post-processes and validates `resource` first; a rejected transaction is dropped, which discards its payload.
+	/// Post-processes, validates, and commits an incremental resource transaction (dropping it on failure discards the payload).
 	pub async fn commit(
 		&self,
 		transaction: resource::ResourceTransaction<'_>,
 		mut resource: ProcessedAsset,
 	) -> Result<SerializableResource, LoadErrors> {
-		// Incremental transactions store bytes uncompressed, so the reserved size is the decoded payload size. The
-		// handler has already written the payload; dropping a rejected transaction discards it, so nothing is published.
+		// Incremental transactions are uncompressed, so reserved size equals decoded size; dropping discards on error.
 		self.prepare(&mut resource, transaction.expected_size())?;
 		self.commit_validated(transaction, resource).await
 	}
@@ -663,8 +559,7 @@ impl<'a> BakeContext<'a> {
 		Ok(self.record_stored(stored))
 	}
 
-	/// Stores a resource of this bake, the requested one or any other it produces, such as a mesh's material, and
-	/// returns its metadata for parent resources to reference.
+	/// Post-processes, validates, and stores a resource produced by this bake, returning its stored metadata.
 	pub async fn store(&self, mut resource: ProcessedAsset, data: &[u8]) -> Result<SerializableResource, LoadErrors> {
 		self.prepare(&mut resource, data.len())?;
 
@@ -701,8 +596,7 @@ impl<'a> BakeContext<'a> {
 		self.commit_validated(transaction, resource).await
 	}
 
-	/// Readies a resource of this bake to be stored: runs its post-processes, names this bake as its producer when it
-	/// isn't the requested resource, and runs the project validators on the result.
+	/// Post-processes, tags secondary outputs with this bake's producer ID, and runs project validators before storing.
 	fn prepare(&self, resource: &mut ProcessedAsset, payload_size: usize) -> Result<(), LoadErrors> {
 		// Post-processes change the resource first, so validators judge what is stored.
 		self.post_process(resource)?;
@@ -725,12 +619,7 @@ impl<'a> BakeContext<'a> {
 		Ok(())
 	}
 
-	/// Runs the manager's post-processes of `resource`'s class over it, in installation order, and records their
-	/// identities as an input of this bake.
-	///
-	/// [`Self::store`], [`Self::store_owned`], and [`Self::commit`] call it through `prepare`, before the project
-	/// validators, the places every stored resource passes through, so no handler can skip it. The setting is recorded
-	/// even when the class has no post-process, so installing the first one makes the resource stale.
+	/// Runs class post-processes in order (via `prepare` so no store path skips them) and records the class setting even when empty.
 	fn post_process(&self, resource: &mut ProcessedAsset) -> Result<(), LoadErrors> {
 		self.setting(&post_process_setting(resource.class()));
 		for post_process in &self.asset_manager.post_processes {
@@ -753,21 +642,16 @@ impl<'a> BakeContext<'a> {
 		stored
 	}
 
-	/// Records `id` as a resource this bake stored, keeping the list sorted. The manager checks the requested ID is
-	/// among them once the bake returns.
+	/// Records `id` in sorted outputs so the manager can verify the requested ID was stored.
 	fn record_output(&self, id: &str) {
 		insert_sorted(&mut self.outputs.lock(), id);
 	}
 
-	pub(crate) fn asset_storage_backend(&self) -> &'a dyn asset::DynStorageBackend {
+	pub(crate) fn asset_storage_backend(&self) -> &'a dyn asset::StorageBackend {
 		self.asset_storage_backend
 	}
 
-	/// Returns the image processor shared by every handler that produces images.
-	///
-	/// Decode pixels into an [`ImageSource`](crate::processing::processors::image::ImageSource), then call
-	/// [`ImageProcessor::process_in`] instead of building an image resource by hand, so every source format gets the
-	/// same mips, compression, and packing.
+	/// Returns the shared [`ImageProcessor`] so all formats get consistent mips, compression, and packing via [`ImageProcessor::process_in`].
 	pub fn image_processor(&self) -> &'a ImageProcessor {
 		&self.asset_manager.image_processor
 	}
@@ -777,11 +661,7 @@ impl<'a> BakeContext<'a> {
 		self.allocator
 	}
 
-	/// Returns the program generator of the material domain `domain`, such as `World`, which every handler that bakes
-	/// materials of that domain shares.
-	///
-	/// Reports the error and fails when the manager has none for it. Next, build the material's program with
-	/// [`ProgramGenerator::generate`].
+	/// Returns the [`ProgramGenerator`] for `domain` (recording its setting), or logs an error and fails if unconfigured.
 	pub fn program_generator(&self, domain: &str) -> Result<&'a dyn ProgramGenerator, LoadErrors> {
 		// The generator shapes every program it builds, so its identity is an input of each bake that takes it.
 		self.setting(&program_generator_setting(domain));
@@ -797,10 +677,7 @@ impl<'a> BakeContext<'a> {
 		})
 	}
 
-	/// Returns the domain and the program generator of every domain that assembles the shader `id`, a `.uber` resource
-	/// ID, the ones whose [`ProgramGenerator::assembles`] claims it, in domain name order.
-	///
-	/// Reports the error and fails when no generator does.
+	/// Returns `(domain, generator)` sorted by domain for every generator whose [`ProgramGenerator::assembles`] claims `id`, or fails if none.
 	pub fn assembling_generators(&self, id: &str) -> Result<Vec<(&'a str, &'a dyn ProgramGenerator)>, LoadErrors> {
 		let mut found = self
 			.asset_manager
@@ -837,12 +714,7 @@ impl<'a> BakeContext<'a> {
 		self.asset_manager.impostor_baker.as_deref()
 	}
 
-	/// Emits an intermediate product of this bake to the manager's
-	/// [`BakeInterceptor`](crate::asset::intercept::BakeInterceptor), if one wants `name`.
-	///
-	/// `name` is the ID of the resource the product belongs to, a `.`, and the usual file extension of its format, such
-	/// as `wood.bema#shader.besl`; see [`crate::asset::intercept`]. `produce` runs only when an interceptor wants the
-	/// product, so emitting one is free for a bake nobody intercepts.
+	/// Lazily emits an intermediate product (`<resource_id>.<ext>`) to the [`BakeInterceptor`](crate::asset::intercept::BakeInterceptor) only if wanted.
 	pub fn intercept(&self, name: impl fmt::Display, produce: impl FnOnce() -> Vec<u8>) {
 		let Some(interceptor) = &self.asset_manager.interceptor else {
 			return;
@@ -858,10 +730,7 @@ impl<'a> BakeContext<'a> {
 		besl::lex(&self.asset_manager.besl_builtins, program)
 	}
 
-	/// Links and lowers `program` without compiling it, for shaders whose resource ID hashes their lowered source.
-	///
-	/// While an interceptor is installed, the result keeps the program's BESL source, which [`Self::compile_prepared`]
-	/// emits once the ID is known. Next, name the shader, then call [`Self::compile_prepared`].
+	/// Links and lowers `program` without compiling (for content-addressed shader IDs), retaining BESL source only when intercepted.
 	pub(crate) fn prepare_shader(
 		&self,
 		program: besl::parser::Node<'_>,
@@ -875,19 +744,12 @@ impl<'a> BakeContext<'a> {
 		Ok(prepared)
 	}
 
-	/// Describes the toolchain of the manager's shader compiler, which shader cache keys hash so a binary is only reused
-	/// by the toolchain that produced it. Next, key a prepared shader with [`PreparedBeslShader::cache_key`].
+	/// Returns the shader compiler toolchain identity hashed into [`PreparedBeslShader::cache_key`].
 	pub(crate) async fn shader_compiler_identity(&self) -> Result<String, String> {
 		self.asset_manager.shader_compiler.identity().await
 	}
 
-	/// Compiles `shader` with the manager's shader compiler into the shader `id`. Every shader a bake compiles goes
-	/// through here.
-	///
-	/// Before compiling, it emits the shader's BESL source as the `<id>.besl` product, and the platform source it lowered
-	/// to as `<id>.msl`, `<id>.hlsl`, or `<id>.glsl`, in the platform's shading language. After compiling, it emits the
-	/// binary as `<id>.metallib` or `<id>.spv`, so tools that inspect compiled shaders, such as pipeline statistics, read
-	/// exactly what the bake stored.
+	/// Compiles `shader` for `id`, recording the compiler fingerprint and emitting `<id>.besl`, platform source, and binary to any interceptor.
 	pub(crate) async fn compile_prepared(
 		&self,
 		id: &str,
@@ -927,14 +789,9 @@ impl<'a> BakeContext<'a> {
 	}
 }
 
-/// The `RecordingStorage` struct lets a handler read stored resources through the runtime's own loading code while
-/// the bake records each one it reads as an input.
-///
-/// A handler that loads a mesh the way the renderer does also reads the mesh's materials and their images. Those reads
-/// don't go through [`BakeContext::bake_dependency`], so this reader records them. It stores nothing: every write
-/// fails.
+/// Read-only storage wrapper that records transitive resource reads (e.g., mesh materials/images) as bake inputs.
 struct RecordingStorage<'a> {
-	inner: &'a dyn resource::DynStorageBackend,
+	inner: &'a dyn resource::StorageBackend,
 	inputs: &'a Mutex<Vec<BakeInput>>,
 }
 
@@ -952,31 +809,38 @@ impl RecordingStorage<'_> {
 }
 
 impl resource::ReadStorageBackend for RecordingStorage<'_> {
-	fn list(&self) -> impl Future<Output = Result<Vec<SerializableResource>, String>> {
+	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>> {
 		self.inner.list()
 	}
 
-	async fn read<'a>(
+	fn read<'a>(
 		&'a self,
 		id: ResourceId<'a>,
-	) -> Option<(SerializableResource, resource::resource_handler::MultiResourceReader)> {
-		let read = self.inner.read(id).await?;
-		self.record(&read.0);
-		Some(read)
+	) -> BoxedFuture<'a, Option<(SerializableResource, resource::resource_handler::MultiResourceReader)>> {
+		Box::pin(async move {
+			let read = self.inner.read(id).await?;
+			self.record(&read.0);
+			Some(read)
+		})
 	}
 
-	async fn query(
+	fn query(
 		&self,
 		query: resource::storage_backend::Query,
-	) -> Result<
-		resource::storage_backend::QueryPage<(SerializableResource, resource::resource_handler::MultiResourceReader)>,
-		resource::storage_backend::QueryError,
+	) -> BoxedFuture<
+		'_,
+		Result<
+			resource::storage_backend::QueryPage<(SerializableResource, resource::resource_handler::MultiResourceReader)>,
+			resource::storage_backend::QueryError,
+		>,
 	> {
-		let page = self.inner.query(query).await?;
-		for (stored, _) in &page.items {
-			self.record(stored);
-		}
-		Ok(page)
+		Box::pin(async move {
+			let page = self.inner.query(query).await?;
+			for (stored, _) in &page.items {
+				self.record(stored);
+			}
+			Ok(page)
+		})
 	}
 
 	fn read_provenance(&self, id: ResourceId<'_>) -> Result<Option<crate::asset::Provenance>, String> {
@@ -985,29 +849,21 @@ impl resource::ReadStorageBackend for RecordingStorage<'_> {
 }
 
 impl resource::WriteStorageBackend for RecordingStorage<'_> {
-	async fn clear(&self) -> Result<(), String> {
-		Err(READ_ONLY_DURING_BAKE.to_string())
+	fn clear(&self) -> BoxedFuture<'_, Result<(), String>> {
+		Box::pin(async { Err(READ_ONLY_DURING_BAKE.to_string()) })
 	}
 
-	async fn delete<'a>(
+	fn delete<'a>(
 		&'a self,
 		_: ResourceId<'a>,
 		_: &'a mut dyn FnMut(&mut crate::asset::Provenance) -> bool,
-	) -> Result<bool, String> {
-		Err(READ_ONLY_DURING_BAKE.to_string())
+	) -> BoxedFuture<'a, Result<bool, String>> {
+		Box::pin(async { Err(READ_ONLY_DURING_BAKE.to_string()) })
 	}
 
-	#[expect(
-		clippy::manual_async_fn,
-		reason = "an `async fn` would capture the id's lifetime, which the trait's future must not outlive"
-	)]
-	fn begin_resource<'a>(
-		&'a self,
-		_: ResourceId<'_>,
-		_: usize,
-	) -> impl Future<Output = Result<resource::ResourceTransaction<'a>, ()>> + 'a {
+	fn begin_resource<'a>(&'a self, _: ResourceId<'_>, _: usize) -> BoxedFuture<'a, Result<resource::ResourceTransaction<'a>, ()>> {
 		// Storing goes through the bake context, which records what the bake stored.
-		async { Err(()) }
+		Box::pin(async { Err(()) })
 	}
 
 	fn update_provenance(
@@ -1018,8 +874,6 @@ impl resource::WriteStorageBackend for RecordingStorage<'_> {
 		Err(READ_ONLY_DURING_BAKE.to_string())
 	}
 }
-
-impl resource::StorageBackend for RecordingStorage<'_> {}
 
 /// The error of a write through the reader a handler reads stored resources with.
 const READ_ONLY_DURING_BAKE: &str = "The resource store is read-only through a bake's reads. The most likely cause is a handler that stores or deletes through a resource manager it got from `BakeContext::with_resource_thread`. Store resources with `BakeContext::store`.";

@@ -260,7 +260,7 @@ pub(super) fn clipped_hit_elements<'a>(
 		}
 		// Placement is reused across shape edits, so the shape is read from the tree as it is now.
 		hit.shapes.push(index.and_then(|index| match &tree.elements[index].primitive {
-			Primitives::Container(container) => container.shape().map(|shape| match shape {
+			Primitives::Container(container) => container.shape.map(|shape| match shape {
 				ContainerShape::Sector(sector) => ContainerShape::Sector(sector),
 				ContainerShape::Trapezoid(trapezoid) => ContainerShape::Trapezoid(trapezoid.scaled(states[index].scale)),
 			}),

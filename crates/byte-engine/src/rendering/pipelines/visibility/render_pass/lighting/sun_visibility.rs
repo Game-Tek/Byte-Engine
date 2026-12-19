@@ -24,7 +24,8 @@ use super::super::VirtualShadowMaps;
 use super::super::min_depth_pyramid::screen_view_data;
 use super::super::{ComputeStage, Pipelines};
 use super::shadows::ShadowMaps;
-use crate::configuration::{Accepts, Read, Setting};
+use crate::configuration::Setting;
+use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::CONTACT_SHADOW_PIPELINES;
 use crate::rendering::shaders::lookup_textures::blue_noise_slice;
@@ -51,27 +52,8 @@ impl Default for ContactShadowSettings {
 impl ContactShadowSettings {
 	/// The runtime settings, named inside the `render.contact-shadows.` port.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
-		Setting {
-			name: "enabled",
-			accepts: Accepts::Bool,
-			value: |settings| Read::Bool(settings.enabled),
-			apply: |settings, read| {
-				let enabled = read.bool();
-				Ok(Self { enabled, ..settings })
-			},
-		},
-		Setting {
-			name: "distance",
-			accepts: Accepts::Number { min: 0.0 },
-			value: |settings| Read::Number(f64::from(settings.max_distance)),
-			apply: |settings, read| {
-				let distance = read.number();
-				Ok(Self {
-					max_distance: distance as f32,
-					..settings
-				})
-			},
-		},
+		field_setting!("enabled", bool, enabled),
+		field_setting!("distance", f32 >= 0.0, max_distance),
 	];
 }
 

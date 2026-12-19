@@ -4,10 +4,10 @@ use ghi::{
 use utils::Extent;
 
 use crate::{
-	configuration::{Accepts, ConfigurationPort, Read, Setting},
+	configuration::{ConfigurationPort, Setting},
 	core::Entity,
 	rendering::{
-		Sink,
+		Configured, Sink, field_setting,
 		render_pass::{RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, simple_compute, simple_tile},
 	},
 };
@@ -68,18 +68,7 @@ impl BloomPassSettings {
 	}
 
 	/// The runtime settings, named inside the feature's configuration port.
-	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[Setting {
-		name: "pixel-weights",
-		accepts: Accepts::Bool,
-		value: |settings| Read::Bool(settings.pixel_weights),
-		apply: |settings, read| {
-			let pixel_weights = read.bool();
-			Ok(Self {
-				pixel_weights,
-				..settings
-			})
-		},
-	}];
+	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[field_setting!("pixel-weights", bool, pixel_weights)];
 }
 
 /// The `Bloom` struct holds the settings every sink's [`BloomPass`] draws with, so a runtime parameter changes the glow
@@ -89,21 +78,21 @@ impl BloomPassSettings {
 /// register it with `crate::rendering::Renderer::add_render_pass`, or with
 /// `crate::application::graphics::GraphicsApplication::setup_bloom_render_pass`.
 pub struct Bloom {
-	settings: BloomPassSettings,
-	configuration: ConfigurationPort,
+	configured: Configured<BloomPassSettings>,
 }
 
 impl Bloom {
 	/// Creates the feature that starts at `settings` and applies the runtime updates queued on `configuration`. The
 	/// pyramid depth keeps its starting value, because each pass sizes its levels once.
 	pub fn new(settings: BloomPassSettings, configuration: ConfigurationPort) -> Self {
-		configuration.declare(BloomPassSettings::SETTINGS.iter().map(|setting| setting.parameter(settings)));
-		Self { settings, configuration }
+		Self {
+			configured: Configured::new(configuration, BloomPassSettings::SETTINGS, settings),
+		}
 	}
 
 	/// Returns the settings every pass draws with this frame.
 	pub fn settings(&self) -> BloomPassSettings {
-		self.settings
+		self.configured.settings()
 	}
 }
 
@@ -115,11 +104,11 @@ impl RenderFeature for Bloom {
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> BloomPass {
-		BloomPass::new(builder, self.settings)
+		BloomPass::new(builder, self.configured.settings())
 	}
 
 	fn update(&mut self) {
-		self.configuration.drain(&mut self.settings, BloomPassSettings::SETTINGS);
+		self.configured.drain();
 	}
 }
 

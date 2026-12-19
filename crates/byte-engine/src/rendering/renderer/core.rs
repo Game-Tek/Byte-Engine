@@ -1,16 +1,12 @@
-//! Frame orchestration and ownership of graphics hardware resources.
-//!
-//! Applications register windows, pipeline managers, and post-scene
-//! [`crate::rendering::RenderFeature`] values with [`Renderer`]. The graphics
-//! application owns frame timing and calls the renderer in lifecycle order.
+//! Frame orchestration and GPU resource ownership for [`Renderer`].
+//! Applications own frame timing and register windows, pipeline managers, and [`crate::rendering::RenderFeature`]s.
 
 #![expect(
 	clippy::disallowed_types,
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-/// The `Registration` struct is one feature the application registered, with the pass state every pass it builds
-/// shares. Its index in the renderer's list is its [`RenderFeatureId`].
+/// Registered feature and its shared pass state; index is its [`RenderFeatureId`].
 struct Registration {
 	/// The feature's name, which `render.pass.<name>` sets the state by.
 	name: &'static str,
@@ -35,8 +31,7 @@ enum RegistrationKind {
 }
 
 impl Registration {
-	/// Reports whether the registration records after the scene pipelines of every sink in its scope, so it takes part
-	/// in the plan every sink with a camera follows.
+	/// Whether this registration runs post-scene and joins camera-sink plans.
 	fn is_post_scene(&self) -> bool {
 		match self.kind {
 			RegistrationKind::Pass(_) => matches!(self.scope, SinkScope::All | SinkScope::Windows),
@@ -45,8 +40,7 @@ impl Registration {
 		}
 	}
 
-	/// Returns what the registration installed, which the renderer updates, asks for frames, and drops sinks from the
-	/// same way whatever its kind.
+	/// Uniform access to the installed feature for update, frame-need, and sink removal.
 	fn installed(&mut self) -> &mut dyn InstalledFeature {
 		match &mut self.kind {
 			RegistrationKind::Pass(passes) => &mut **passes,
@@ -86,13 +80,8 @@ impl Registration {
 	}
 }
 
-/// Returns where each post-scene node of a sink stands relative to its terminal node, in order. `overlays` says, for
-/// each node, whether it draws over `main` instead of replacing it, and `scene_main` whether a scene pipeline of the
-/// sink wrote a `main`.
-///
-/// The last node that replaces `main` is terminal, and the overlays after it draw over the final target. With no such
-/// node, overlays draw over the copy of the scene's `main`. A sink with neither has no `main` for an overlay to draw
-/// over, so its last node is terminal and starts the picture itself.
+/// Classifies each post-scene node relative to the terminal `main` replacer so overlays after it draw directly onto the
+/// final target (or fall back to making the last node terminal when no replacer or scene `main` exists).
 fn main_places(overlays: &[bool], scene_main: bool) -> SmallVec<[MainPlace; 16]> {
 	let replacers = overlays.iter().rposition(|overlay| !overlay).map_or(0, |last| last + 1);
 	if replacers == 0 && !scene_main {
@@ -147,8 +136,7 @@ type SinkId = usize;
 type PassNodeId = usize;
 type PipelineManagerId = usize;
 
-/// The `SinkCamera` struct keeps the camera a scene sink shows, and the camera its last frame showed, which tells the
-/// renderer whether the sink's next frame continues its temporal history.
+/// Tracks a scene sink's active and previously shown camera to detect temporal history cuts.
 struct SinkCamera {
 	sink: SinkId,
 	/// The camera the sink's next frame shows; a `SetWindowCamera` message changes it.
@@ -186,8 +174,7 @@ struct SceneLighting {
 	fog: Option<ExponentialHeightFog>,
 }
 
-/// The `SinkTarget` enum names where one sink's graph ends, so windows and render images share every other part of a
-/// sink: its scene, its passes, and its render targets.
+/// Where a sink's graph ends so windows, XR views, and render images share pass and target logic.
 enum SinkTarget {
 	Window {
 		/// The scene the window shows, which is always the world.
@@ -260,19 +247,15 @@ impl NodeWork {
 	}
 }
 
-/// The `PassNode` struct keeps one post-scene node of a sink's graph with what the renderer needs to record and capture
-/// it.
+/// One post-scene graph node with the metadata needed to record and capture it.
 struct PassNode {
 	work: NodeWork,
 	sink: SinkId,
-	/// The step of the sink's frame the node records as: [`RenderNode::Over`] for an overlay that draws over the
-	/// sink's final target, which records after the node or copy that fills that target.
+	/// Frame step this node records as; [`RenderNode::Over`] runs after the final target is filled.
 	node: RenderNode,
 	/// Every name and alias the node wrote when it was built, so screenshots can find its outputs.
 	writable_targets: Vec<(String, ghi::ImageOrSwapchain)>,
-	/// The copy that forwards `main` into the node's replacement in a frame the node records nothing. It is `None`
-	/// when the node replaced no `main`, and when its replacement is placed as the incoming `main`'s image instead; see
-	/// [`RenderTargets::forward_main`].
+	/// Copies incoming `main` forward when the node is idle and [`RenderTargets::forward_main`] cannot alias it.
 	main_copy: Option<ImageBypassPass>,
 	/// The GPU counter around the node's commands and the metric its time is reported under.
 	counter: Option<GpuCounter>,
@@ -280,14 +263,12 @@ struct PassNode {
 	reads: crate::rendering::TargetSet,
 	/// The registry index of the debug views the node declared, which its sink carries while it prepares.
 	debug_views: Option<usize>,
-	/// Whether the node is the sink's upscaling pass or comes after it, so it renders at the sink's output extent; see
-	/// [`Sink::at_output`].
+	/// Whether this node is the upscaler or runs after it at output extent; see [`Sink::at_output`].
 	at_output: bool,
 }
 
 impl PassNode {
-	/// Returns the state that decides whether the node applies its effect: its registration's, or, for a run, enabled
-	/// while any of its steps is.
+	/// Effective pass state: enabled for a run if any of its steps is enabled.
 	fn state(&self, registrations: &[Registration]) -> RenderPassState {
 		match &self.work {
 			NodeWork::Pass(index) => registrations[*index].state,
@@ -303,9 +284,7 @@ impl PassNode {
 		}
 	}
 
-	/// Returns what the node's pass asks of its sink's frame while it is enabled, and nothing while it is bypassed or
-	/// is a run of pixel steps, so a bypassed upscaler's `main` is copied between targets of one extent; see
-	/// [`RenderPass::hints`].
+	/// Active [`RenderPass::hints`]; bypassed nodes and pixel runs return defaults so a bypassed upscaler keeps 1:1 extent.
 	fn hints(&self, registrations: &[Registration]) -> PassHints {
 		match &self.work {
 			NodeWork::Pass(index) if registrations[*index].state == RenderPassState::Enabled => {
@@ -318,8 +297,7 @@ impl PassNode {
 		}
 	}
 
-	/// Prepares the node's command and, when the node records nothing and its replacement for `main` can't be the
-	/// incoming `main`'s image, the copy that forwards `main` into the replacement.
+	/// Prepares the node's command and any fallback `main` forwarding copy when the node records nothing.
 	fn prepare<'a>(
 		&mut self,
 		registrations: &mut [Registration],
@@ -346,8 +324,7 @@ impl PassNode {
 				run.prepare(mask, frame, sink, frame_allocator)
 			}
 		};
-		// A node that records nothing leaves `main` unchanged, whatever the reason: bypassed, nothing to apply, or a
-		// pipeline that isn't ready.
+		// Idle nodes must leave `main` intact regardless of why they skipped recording.
 		let forward = match command {
 			Some(_) => None,
 			None => self
@@ -370,35 +347,15 @@ enum SinkTail {
 /// A GPU timing counter paired with the metric the renderer publishes its durations to.
 type GpuCounter = (ghi::CounterHandle, MetricId);
 
-/// Returns the point of the unit disc a sink's view samples the lens from on frame `index`.
-///
-/// Consecutive frames walk Roberts' R2 sequence, which covers the disc evenly from any starting frame, so an average
-/// that restarts mid-sequence converges as fast as one from frame 0. The square root spreads the points evenly over
-/// the disc's area.
-fn lens_sample(index: u64) -> [f32; 2] {
-	// The R2 sequence's steps are one over the plastic number and its square.
-	let u = (0.5 + index as f64 * 0.754_877_666_246_692_7).fract();
-	let v = (0.5 + index as f64 * 0.569_840_290_998_053_2).fract();
-	let radius = u.sqrt();
-	let (sine, cosine) = (std::f64::consts::TAU * v).sin_cos();
-	[(radius * cosine) as f32, (radius * sine) as f32]
-}
-
-/// Returns the sub-pixel offset, in pixels, a jittered sink's view moves by on frame `index`; see
-/// [`Sink::with_jitter`].
-///
-/// Consecutive frames walk the first ⌈8 / `render_scale`²⌉ points of the Halton (2, 3) sequence, skipping its point
-/// 0, which sits on a corner, and centered on the render pixel. Eight points cover the pixel evenly well within the
-/// frames a temporal blend weighs; a render pixel smaller than an output pixel needs as many points per output pixel,
-/// which is FSR's published rule.
+/// Sub-pixel Halton (2, 3) jitter offset for [`Sink::with_jitter`], skipping point 0 (corner) and scaling phase count
+/// by `ceil(8 / render_scale^2)` (FSR rule) so temporal blends cover each output pixel evenly.
 fn jitter_offset(index: u64, render_scale: f32) -> [f32; 2] {
 	let phases = (8.0 / (render_scale * render_scale)).ceil() as u64;
 	let point = index % phases + 1;
 	[radical_inverse(point, 2) - 0.5, radical_inverse(point, 3) - 0.5]
 }
 
-/// Returns `index` with its digits in `base` mirrored around the radix point, the `index`th point of the van der
-/// Corput sequence in that base.
+/// Van der Corput radical inverse of `index` in `base`.
 fn radical_inverse(mut index: u64, base: u64) -> f32 {
 	let (mut result, mut scale) = (0.0, 1.0 / base as f32);
 	while index > 0 {
@@ -409,13 +366,8 @@ fn radical_inverse(mut index: u64, base: u64) -> f32 {
 	result
 }
 
-/// The [`Renderer`] struct owns graphics queues, render targets, scene pipelines,
-/// and per-sink render passes.
-///
-/// `crate::application::graphics::GraphicsApplication::new` creates the renderer, connects its resource manager,
-/// and starts its pipeline compilation servers. Prefer the setup helpers in `crate::application::graphics` to
-/// compose it. For custom composition, add a [`PipelineManager`] and sink-local [`RenderPass`] values, then register
-/// windows and cameras.
+/// Owns graphics queues, render targets, scene [`PipelineManager`]s, and per-sink [`RenderPass`]es.
+/// Prefer `crate::application::graphics::GraphicsApplication` to compose it with compilation servers and resources.
 pub struct Renderer {
 	/// The monotonically increasing identity of the next graphics submission frame.
 	started_frame_count: u64,
@@ -444,9 +396,7 @@ pub struct Renderer {
 
 	/// Every sink's post-scene nodes, in the order each sink records them. A node's index is its [`PassNodeId`].
 	pass_nodes: SmallVec<[PassNode; 64]>,
-	/// Every registered feature, in registration order, which is the order every sink records the post-scene ones. A
-	/// registration's index is its [`RenderFeatureId`]. Passes registered for one window build on the first frame that
-	/// finds their window open.
+	/// Registered features in post-scene recording order (index = [`RenderFeatureId`]); single-window passes build on first open frame.
 	registrations: SmallVec<[Registration; 16]>,
 	/// The sinks of windows without a camera whose own passes are built, which closes their graphs.
 	window_graphs: SmallVec<[SinkId; 16]>,
@@ -454,8 +404,7 @@ pub struct Renderer {
 	fusions: FusionCatalog,
 	/// Whether runs of pixel steps use fusions; `render.fusion`.
 	fusion_enabled: bool,
-	/// Where the fusion catalog is read from; `None` until [`Self::set_resource_manager`], which leaves every step on its
-	/// own.
+	/// Fusion catalog source; `None` until [`Self::set_resource_manager`] leaves each step unfused.
 	resource_manager: Option<EntityHandle<ResourceManager>>,
 	/// The registration of the scene background, when the application set one; see [`Self::set_scene_background`].
 	scene_background: Option<usize>,
@@ -499,13 +448,10 @@ pub struct Renderer {
 	/// Where the compiled pipeline cache is saved when the renderer drops. `None` leaves caching to the GPU driver.
 	pipeline_cache_path: Option<std::path::PathBuf>,
 
-	/// The GHI context where all rendering resources and operations are performed. Only the render thread uses it.
-	/// This field drops after renderer subsystems so they finish pending GPU work before their resources are destroyed.
+	/// Render-thread GHI context; declared after subsystems so pending GPU work drains before destruction.
 	context: ghi::implementation::Context,
 
-	/// Where each sink's graph ends, a window or a render image, by sink. A removed sink leaves `None`, so the other
-	/// sinks keep their ids. Declared after `context`, because destroying a swapchain's surface may still talk to its
-	/// window.
+	/// Per-sink targets (`None` preserves ids on removal); declared after `context` so swapchain teardown can still query windows.
 	sinks: SmallVec<[Option<SinkTarget>; 16]>,
 	/// The sink of the first window opened, the main window, which stays its sink after it closes.
 	main_window: Option<SinkId>,
@@ -528,12 +474,7 @@ impl Drop for Renderer {
 	}
 }
 
-/// Brings the pipeline cache file up to date with one write of only the bytes it lacks, or with no disk access when
-/// nothing was compiled.
-///
-/// The cache is an append-only log, so new pipelines are appended to the file that was loaded. A file the device
-/// kept nothing of is overwritten. A write that is interrupted only costs the pipelines it was writing: loading
-/// keeps the records before the cut and the next save replaces the file.
+/// Appends newly compiled pipelines to the append-only cache file (or overwrites if nothing loaded), skipping I/O when unchanged.
 fn save_pipeline_cache(path: &std::path::Path, data: ghi::resources::pipelines::CacheData) -> std::io::Result<()> {
 	use std::io::Write as _;
 
@@ -554,43 +495,8 @@ fn save_pipeline_cache(path: &std::path::Path, data: ghi::resources::pipelines::
 }
 
 impl Renderer {
-	/// Creates a renderer that records and presents on `device`'s graphics queue, and returns it with the pipeline
-	/// compilation servers that compile its pipelines. Run each server with [`PipelineManagerServer::run`] on a thread
-	/// that owns it.
-	///
-	/// `render_pass_configuration` is the port render-pass states arrive on, each named by its pass, and
-	/// `debug_view_configuration` the port `render.debug.view.<pass>.<view>` arrives on, with `debug_views` the catalog
-	/// the renderer publishes the declared views to for the inspector.
-	///
-	/// # Parameters
-	/// Read from `parameters`, the `render` subtree of the application's:
-	/// - `startup.defer-sink-setup`: Presents the first window frame before constructing sink render pipelines.
-	///   Defaults to false.
-	/// - `debug.targets`: How many debug targets each sink's pool holds, from 1 to 15, which is how many debug views
-	///   can be shown at once. Defaults to 4.
-	/// - `debug-views.enabled`: Whether this build can show debug views; see
-	///   `crate::rendering::pipelines::visibility::VisibilityFeatures`. Defaults to on in debug builds only.
-	/// - `pipeline-compilation.threads`: Sets how many threads compile pipelines. Defaults to half the
-	///   available cores, between one and four.
-	/// - `swapchain.images`: Sets how many swapchain images each window requests. Backends clamp it to what
-	///   they support (Metal takes 2 or 3). Defaults to the backend's choice for the presentation mode.
-	/// - `pipeline-cache.path`: Keeps compiled pipelines in this file, so later runs create them without
-	///   compiling shaders. The file is read here, before any pipeline is created. When the renderer drops, the
-	///   pipelines compiled since are appended to it, and a run that compiled none does not touch it. Create `device` with the same parameters, because the device decides whether it keeps a cache.
-	///   Defaults to none, which leaves pipeline caching to the GPU driver.
-	///
-	/// GPU times of every frame, scene pipeline, post-scene pass, and the stages those create with
-	/// [`RenderPassBuilder::create_gpu_counter`] are reported to `metrics` once each frame completes, under `frame`,
-	/// `scene.<manager>`, `pass.<name>`, and `stage.<name>`, with `@<sink>` appended for sinks after the first.
-	/// They report only when `device` was created with `ghi.features.counters` on, which is the default on debug
-	/// builds only; see [`GraphicsDevice::new`](crate::rendering::GraphicsDevice::new).
-	///
-	/// With `unattended`, the renderer serves runs no one watches, such as an agent debugging the application: windows
-	/// open in the background ([`ghi::platform::window::Features::BACKGROUND`]) and present without waiting for a display
-	/// refresh, and every window renders each frame whether or not it can be seen. The caller paces frames, as the
-	/// `unattended` application parameter does in `crate::application::graphics::GraphicsApplication`.
-	///
-	/// Next, add a scene pipeline with [`Self::add_pipeline_manager`].
+	/// Creates a renderer on `device`'s graphics queue and returns its [`PipelineManagerServer`] threads.
+	/// Reads `render` `parameters` (cache, compilation threads, swapchain, debug views), reports GPU timings to `metrics` when [`GraphicsDevice::new`](crate::rendering::GraphicsDevice::new) enables counters, and runs windows in [`ghi::platform::window::Features::BACKGROUND`] when `unattended`; next call [`Self::add_pipeline_manager`].
 	pub fn new(
 		device: &crate::rendering::GraphicsDevice,
 		world: &MessageScope,
@@ -711,8 +617,7 @@ impl Renderer {
 		(renderer, pipeline_compilation_servers)
 	}
 
-	/// Creates the counter that times one node of `sink` and registers the metric it reports to, named by
-	/// [`gpu_metric_name`].
+	/// Creates a timing counter for one node of `sink_id` under [`gpu_metric_name`].
 	fn create_gpu_counter(&mut self, kind: &str, name: &str, sink_id: SinkId) -> Option<GpuCounter> {
 		let metric_name = gpu_metric_name(kind, name, sink_id);
 		let metric = self.metrics.register(MetricKind::Gpu, &metric_name)?;
@@ -722,9 +627,7 @@ impl Renderer {
 		))
 	}
 
-	/// Registers a `stage.<name>` metric for every counter a node of `sink` created through its builder, as
-	/// [`RenderPassBuilder::take_gpu_counters`] hands them over, so [`Self::publish_gpu_metrics`] reports their times.
-	/// A counter past the metric capacity keeps measuring unreported.
+	/// Registers `stage.<name>` metrics from [`RenderPassBuilder::take_gpu_counters`] for [`Self::publish_gpu_metrics`].
 	fn adopt_stage_counters(&mut self, counters: Vec<(String, ghi::CounterHandle)>, sink_id: SinkId) {
 		for (name, counter) in counters {
 			if let Some(metric) = self
@@ -736,9 +639,7 @@ impl Renderer {
 		}
 	}
 
-	/// Registers the debug views a node declared, as [`RenderPassBuilder::take_debug_views`] hands them over, under
-	/// `name`, the pass or manager name `render.debug.view.<name>.<view>` selects them by, and returns the index the
-	/// node's shown views are read by.
+	/// Registers debug views from [`RenderPassBuilder::take_debug_views`] under `name` and returns their registry index.
 	fn register_debug_views(&mut self, name: &str, views: Option<&'static [&'static str]>) -> Option<usize> {
 		let index = self.debug_views.register(name, views?);
 		self.debug_view_configuration.declare(self.debug_views.parameters());
@@ -761,16 +662,8 @@ impl Renderer {
 		self.metrics.complete_frame(frame);
 	}
 
-	/// Connects the renderer to the resource manager it finds fusions in and whose development rebakes rebuild its
-	/// pipelines.
-	///
-	/// When the first window opens, the renderer reads the fusions in the resource store from it. In debug builds it
-	/// also listens for replaced resources and recompiles the pipelines built from them. Call it in any order relative
-	/// to adding pipeline managers and render passes. `crate::application::graphics::GraphicsApplication::new` calls
-	/// it for you.
-	///
-	/// Returns the proof that the renderer recompiles pipelines whose resources a rebake replaces. Pass it to each
-	/// [`PipelineManagerServer::run`], so the servers compile from stored resources while fresh ones bake.
+	/// Connects the resource manager for fusion loading and hot-reload recompilation; pass the returned refreshes to each
+	/// [`PipelineManagerServer::run`] so servers compile stored resources without blocking on fresh bakes.
 	pub fn set_resource_manager(
 		&mut self,
 		resource_manager: &EntityHandle<ResourceManager>,
@@ -782,23 +675,15 @@ impl Renderer {
 		refreshes
 	}
 
-	/// Registers a scene pipeline manager with the renderer.
-	///
-	/// The renderer calls [`PipelineManager::prepare`] once per frame before it
-	/// records scene commands. A manager should drain resident loader events there
-	/// before it builds draws.
-	///
-	/// Next, add post-scene passes with
-	/// [`Self::add_render_pass`] or create a window with
-	/// [`Self::create_window`].
+	/// Registers a [`PipelineManager`] for `scene` (whose [`PipelineManager::prepare`] drains loader events each frame);
+	/// next add passes with [`Self::add_render_pass`] or open a window with [`Self::create_window`].
 	pub fn add_pipeline_manager(&mut self, scene: SceneId, mut pipeline_manager: impl PipelineManager + 'static) {
 		assert!(
 			scene.index() < self.scenes.len(),
 			"Scene pipeline names an unknown scene. The most likely cause is a scene id from another renderer. Install scene pipelines for `SceneId::WORLD` or a scene `Renderer::create_scene` returned."
 		);
 		let pipeline_manager_id = self.pipeline_managers.len();
-		// Sinks of the scene that already exist get the manager's state now; deferred sinks get it when they
-		// initialize.
+		// Existing sinks initialize immediately; deferred sinks do so on their first active frame.
 		let sinks: SmallVec<[SinkId; 16]> = self
 			.sink_cameras
 			.iter()
@@ -812,18 +697,14 @@ impl Renderer {
 		self.pipeline_managers.push((scene, Box::new(pipeline_manager)));
 	}
 
-	/// Adds a scene with no scene pipelines, sun, or fog, and returns its id.
-	///
-	/// Next, install its scene pipelines with [`Self::add_pipeline_manager`] and show it with
-	/// [`Self::create_render_image`].
+	/// Adds an empty scene; attach pipelines with [`Self::add_pipeline_manager`] and show it with [`Self::create_render_image`].
 	pub fn create_scene(&mut self, scope: &MessageScope) -> SceneId {
 		self.shown_transforms.follow(scope);
 		self.scenes.push(SceneLighting::default());
 		SceneId::new(self.scenes.len() - 1)
 	}
 
-	/// Starts the builder for one node of a sink's graph; `place` says where the node stands relative to the sink's
-	/// terminal pass.
+	/// Starts a [`RenderPassBuilder`] for one node of `sink_id` at `place` relative to its terminal pass.
 	fn sink_builder(&mut self, sink_id: SinkId, node: RenderNode, place: MainPlace) -> RenderPassBuilder<'_> {
 		let final_target = self.final_target(sink_id);
 		RenderPassBuilder::new(
@@ -839,11 +720,7 @@ impl Renderer {
 		)
 	}
 
-	/// Lets one scene pipeline manager create its persistent state for a sink and records the targets it uses.
-	///
-	/// The scene background builds its pass for the sink with the manager's builder when the manager asks for one, and
-	/// its environment for the sink's scene when the scene has none yet, so their targets and counters belong to the
-	/// manager's node.
+	/// Initializes a scene pipeline's sink state and builds any requested scene background/environment into the same node.
 	fn create_manager_sink(
 		&mut self,
 		pipeline_manager: &mut dyn PipelineManager,
@@ -897,8 +774,7 @@ impl Renderer {
 		self.motion
 	}
 
-	/// Sets the player's motion preference, which every sink carries to its passes from the next frame on, so passes
-	/// that draw motion, such as motion blur, draw none while it is reduced.
+	/// Sets the motion preference carried to sinks so motion effects disable under reduced motion.
 	pub fn set_motion(&mut self, motion: crate::accessibility::MotionPreference) {
 		if self.motion != motion {
 			self.motion = motion;
@@ -906,18 +782,12 @@ impl Renderer {
 		}
 	}
 
-	/// Asks for a new frame when the application changed something the renderer cannot observe itself.
-	///
-	/// This only matters with the `render-on-demand` application parameter: scene pipelines do not report their
-	/// changes, so call this after moving cameras or scene objects. UI renders and window events request frames
-	/// on their own.
+	/// Requests a redraw for `render-on-demand` after scene or camera changes the renderer does not observe directly.
 	pub fn request_redraw(&mut self) {
 		self.redraw_requested = true;
 	}
 
-	/// Reports whether the next frame would show something the last presented frame does not.
-	///
-	/// Render passes adopt their pending inputs while answering, so call this after the tick published them.
+	/// Reports whether a new frame is needed; passes adopt pending inputs while answering, so call after tick publication.
 	pub(crate) fn needs_frame(&mut self) -> bool {
 		let mut needs_frame =
 			self.redraw_requested || !self.pending_sink_initializations.is_empty() || self.unbuilt_window_graph().is_some();
@@ -938,8 +808,7 @@ impl Renderer {
 		&self.shown_transforms
 	}
 
-	/// Adopts transforms published outside a step and starts scene resource requests before window setup or frame
-	/// preparation borrows the context.
+	/// Adopts out-of-step transforms and starts scene resource requests before frame setup borrows `context`.
 	pub(crate) fn update(&mut self) {
 		self.shown_transforms.adopt();
 		for (_, pipeline_manager) in &mut self.pipeline_managers {
@@ -947,17 +816,12 @@ impl Renderer {
 		}
 	}
 
-	/// Returns whether any window holds an acquired swapchain image for the current frame.
-	///
-	/// When this is `false` after [`Self::acquire_swapchain_images`], nothing blocked on the presentation engine
-	/// and the caller must pace the tick itself. Windows that cannot be seen hold no image.
+	/// Whether any window acquired a swapchain image this frame; `false` after [`Self::acquire_swapchain_images`] means the caller must pace.
 	pub(crate) fn presents_this_frame(&self) -> bool {
 		self.frame_acquired(self.started_frame_count)
 	}
 
-	/// Returns whether any window held an acquired swapchain image in `frame`, the current or the last submitted one.
-	///
-	/// A frame that acquired nothing rendered no sink, so its pass and scene counters measured nothing.
+	/// Whether any window acquired an image in `frame`; frames that acquired nothing have no valid GPU counter samples.
 	pub(crate) fn frame_acquired(&self, frame: u64) -> bool {
 		self.acquisitions.0 == frame
 			&& self
@@ -967,16 +831,8 @@ impl Renderer {
 				.any(|sink_frame| matches!(sink_frame, SinkFrame::Acquired(..)))
 	}
 
-	/// Prepares a frame by invoking the configured render passes.
-	///
-	/// The renderer skips every window that has no usable swapchain image, such as a zero-sized one, and every
-	/// window that cannot be seen and no screenshot captures. It returns the frame that
-	/// every screenshot readback comes from, and one readback result per request
-	/// in request order. `frame_interval` is the time since the previous frame; every sink carries it to the
-	/// passes that simulate exposure over time.
-	// Keep the frame transaction contiguous so recording, presentation, and screenshot transfers stay ordered.
-	// Swapchain acquisition happens before this call (see `acquire_swapchain_images`) so the tick can pace on it, or
-	// on the drawable wait at submission where the backend defers it.
+	/// Prepares, records, and submits a frame for all active sinks, returning the submitted frame index and screenshot readbacks.
+	// Contiguous frame transaction keeps recording, presentation, and screenshot transfers ordered; acquisition may be hoisted.
 	#[allow(clippy::excessive_nesting, clippy::too_many_lines)]
 	pub(crate) fn prepare(
 		&'_ mut self,
@@ -1004,8 +860,7 @@ impl Renderer {
 				.collect();
 			return (self.started_frame_count, screenshots);
 		};
-		// Acquire here when nothing was hoisted to the start of the tick, for windows adopted since, and for hidden
-		// windows a screenshot captures.
+		// Catch up acquisition for unhoisted, newly adopted, or screenshot-captured hidden windows.
 		self.acquire_swapchain_images(|sink| screenshot_requests.iter().any(|(captured, _)| *captured == sink));
 		self.redraw_requested = false;
 
@@ -1082,8 +937,7 @@ impl Renderer {
 				);
 				let mut sinks: SmallVec<[Sink; 16]> = SmallVec::new();
 
-				// Every feature brings its shared state up to date before any of its passes answers or prepares, so a
-				// setting such as the render scale reaches this frame's sinks.
+				// Update shared feature state first so settings like render scale take effect this frame.
 				for registration in &mut self.registrations {
 					registration.installed().update();
 				}
@@ -1096,8 +950,7 @@ impl Renderer {
 						last_shown,
 					} in self.sink_cameras.iter_mut()
 					{
-						// A frame continues the sink's history only after a frame of the same camera, and only while that
-						// camera moved rather than jumped: a placement, such as a sequence seek's, is a cut too.
+						// History continues only for the same camera without a discontinuous placement (e.g. seek cut).
 						let history_continues = *last_shown == Some(*camera_handle) && !transforms.placed(*camera_handle);
 						// A sink that skips this frame has no history to continue in its next one.
 						*last_shown = None;
@@ -1132,7 +985,6 @@ impl Renderer {
 							.with_sun(lighting.sun_light.as_ref().map(|(handle, light)| Sun::new(light, &shown(*handle))))
 							.with_fog(lighting.fog);
 						let registrations = &self.registrations;
-						let mut samples_lens = false;
 						let mut jitters_view = false;
 						// The narrowest bounds of every pass that blurs by the lens, so shading never coarsens past any of them.
 						let mut lens_blur: Option<[f32; 2]> = None;
@@ -1144,12 +996,10 @@ impl Renderer {
 						let mut read_targets = crate::rendering::TargetSet::default();
 						// The scene renders at the scale the enabled upscaling pass asks for; any other pass asks for 1.
 						let mut render_scale = 1.0f32;
-						// A pass that meters the scene replaces the exposure of a camera that adapts; the last one in
-						// graph order wins.
+						// Last metering pass in graph order overrides auto-exposure.
 						let mut metered_exposure: Option<f32> = None;
 						for node in self.pass_nodes.iter().filter(|node| node.sink == *sink_id) {
 							let hints = node.hints(registrations);
-							samples_lens |= hints.samples_lens;
 							jitters_view |= hints.jitters_view;
 							if let Some([other_low, other_high]) = hints.lens_blur {
 								lens_blur = Some(match lens_blur {
@@ -1173,8 +1023,7 @@ impl Renderer {
 								read_targets = read_targets.union(node.reads);
 							}
 						}
-						// A camera that keeps its own exposure ignores a meter's last reading, so turning adaptation off
-						// takes effect in the same frame.
+						// Ignore metered exposure immediately when auto-exposure is off.
 						let exposure_scale = metered_exposure
 							.filter(|_| camera.auto_exposure().is_some())
 							.unwrap_or(camera.exposure_scale());
@@ -1185,11 +1034,6 @@ impl Renderer {
 							.with_motion_blur(motion_blur)
 							.with_coverage(coverage)
 							.with_render_scale(render_scale);
-						let sink = if samples_lens {
-							sink.with_lens_sample(lens_sample(self.started_frame_count))
-						} else {
-							sink
-						};
 						let jitter = jitters_view.then(|| jitter_offset(self.started_frame_count, render_scale));
 						sinks.push(sink.with_jitter(jitter.unwrap_or_default()));
 					}
@@ -1205,8 +1049,7 @@ impl Renderer {
 						);
 					}
 				}
-				// Each scene's sinks lie next to each other, in creation order, so every scene pipeline takes the run of
-				// its own scene, whose first sink leads its frame-wide work.
+				// Group sinks by scene in creation order so each scene pipeline gets a contiguous slice led by its first sink.
 				sinks.sort_by_key(|sink| scene_of(&self.sinks, sink.index()).index());
 
 				{
@@ -1228,8 +1071,7 @@ impl Renderer {
 					}
 				}
 
-				// Each manager's sinks, the run of its scene, and its commands, indexed by manager, with the sink every
-				// command records for.
+				// Per-manager sink slice and prepared commands.
 				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, RenderPassReturn<'a>); 16]>);
 				let pipeline_manager_commands: SmallVec<[ManagerCommands<'_>; 16]> = {
 					let _span = debug_span!("Renderer::prepare_pipeline_managers").entered();
@@ -1306,16 +1148,13 @@ impl Renderer {
 							render: sink.render_extent(),
 							output: sink.output_extent(),
 						};
-						// The nodes that prepared no command leave `main` as it is, so their replacements for it are
-						// placed as the `main` before them. This is why placement waits for every pass to prepare.
+						// Placement waits for pass prep so idle nodes alias incoming `main` and stand-ins redirect it.
 						let idle = render_pass_commands
 							.iter()
 							.filter(|(commands, _, of, _)| *of == sink.index() && commands.iter().all(Option::is_none))
 							.map(|(_, node, ..)| self.pass_nodes[*node].node)
 							.collect::<SmallVec<[RenderNode; 16]>>();
-						// Targets whose uses do not overlap share memory, placed again only when an extent, a use, or
-						// the idle nodes change.
-						// A node that wrote through its stand-in for `main` has its replacement placed as the stand-in.
+						// Alias non-overlapping targets; re-plan only when extents, uses, or idle/stand-in sets change.
 						let standing_in = self
 							.pass_nodes
 							.iter()
@@ -1384,8 +1223,7 @@ impl Renderer {
 
 					{
 						let _span = debug_span!("Renderer::record_render_pass_commands").entered();
-						// Render images finish before any window records its passes, so a window's pass that reads one
-						// reads this frame's picture.
+						// Finish render images before windows so window passes sample this frame's picture.
 						let in_phase = |sink: SinkId, images: bool| matches!(swapchains[sink], SinkFrame::Image(..)) == images;
 						// Overlays that draw over a sink's final target record after the node or copy that fills it.
 						for (images, over) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -1399,8 +1237,7 @@ impl Renderer {
 								let at = CapturePoint::AfterPass(*render_pass_id);
 								record_captures(command_buffer_recording, &screenshot_captures, &mut screenshot_transfers, at);
 							}
-							// The presentation copy fills the final target before the overlays; the debug views tile over
-							// everything.
+							// Presentation copies fill the final target before overlays; debug views tile last.
 							let tails = tail_commands
 								.iter()
 								.filter(|(_, sink, node)| in_phase(*sink, images) && (*node == RenderNode::DebugView) == over);
@@ -1523,11 +1360,7 @@ impl Renderer {
 		self.pipeline_compilation_client.clone()
 	}
 
-	/// Closes the window created with `handle`: destroys its swapchain, closes its native window, and stops rendering
-	/// its sink. Other windows keep their sinks. Removing a window that isn't open does nothing.
-	///
-	/// The GPU waits for the frames in flight first. The sink's passes drop, and its render targets stay allocated until
-	/// the renderer drops.
+	/// Closes the window for `handle`, draining in-flight GPU work before destroying its swapchain and native window.
 	pub fn remove_window(&mut self, handle: Handle) {
 		let Some(sink_id) = self.sink_of(handle) else {
 			return;
@@ -1545,9 +1378,7 @@ impl Renderer {
 		}
 	}
 
-	/// Stops rendering the render image created with `handle`. Removing a render image that isn't open does nothing.
-	///
-	/// The sink's passes drop, and the image and the sink's render targets stay allocated until the renderer drops.
+	/// Stops rendering the render image for `handle`; targets stay allocated until the renderer drops.
 	pub fn remove_render_image(&mut self, handle: Handle) {
 		if let Some(sink_id) = self.sink_of(handle)
 			&& self.sinks[sink_id]
@@ -1558,9 +1389,7 @@ impl Renderer {
 		}
 	}
 
-	/// Resizes the render image created with `handle` to `extent` pixels from the next frame on.
-	///
-	/// A handle that names no open render image is logged and left out.
+	/// Resizes the render image for `handle` to `extent` from the next frame on, logging if unknown.
 	pub fn set_render_image_extent(&mut self, handle: Handle, extent: Extent) {
 		let sink_id = self.sink_of(handle);
 		let Some(SinkTarget::Image { extent: current, .. }) = sink_id.and_then(|sink_id| self.sinks[sink_id].as_mut()) else {
@@ -1577,8 +1406,7 @@ impl Renderer {
 		self.redraw_requested = true;
 	}
 
-	/// Forgets every reference to the sink `sink_id`, whose target was taken out, so no frame
-	/// renders it again.
+	/// Removes all references to a closed sink so no subsequent frame renders it.
 	fn forget_sink(&mut self, sink_id: SinkId) {
 		// A sink decided at the start of this tick must not be rendered or presented.
 		if let Some(sink_frame) = self.acquisitions.1.get_mut(sink_id) {
@@ -1634,8 +1462,7 @@ impl Renderer {
 			})
 	}
 
-	/// The final target of the open sink `sink_id`, which its terminal pass writes: its window's or XR view's swapchain,
-	/// or its render image.
+	/// Final target written by `sink_id`'s terminal pass (swapchain or render image).
 	fn final_target(&self, sink_id: SinkId) -> MainRenderTarget {
 		match self.sinks[sink_id].as_ref().expect("Only open sinks build passes.") {
 			SinkTarget::Window { swapchain, .. } | SinkTarget::XrView { swapchain, .. } => {
@@ -1645,11 +1472,7 @@ impl Renderer {
 		}
 	}
 
-	/// Creates the swapchain and sink state for a window created with `handle`.
-	///
-	/// Next, create a camera with [`Self::create_camera`] and associate it with the
-	/// sink through the application or world integration. Change its features later with
-	/// [`Self::set_window_features`].
+	/// Creates a window's swapchain and sink; pair with [`Self::create_camera`] and update via [`Self::set_window_features`].
 	pub fn create_window(&mut self, handle: Handle, window: Window) {
 		let requested_features = window.features();
 		let name = window.name();
@@ -1665,9 +1488,7 @@ impl Renderer {
 			ghi::platform::window::Features::CAPTURE_CURSOR,
 			window.features().contains(window::Features::CAPTURE_CURSOR),
 		);
-		// An unseen window has no display refresh to wait for, so it presents immediately and the loop paces frames.
-		// Beside an XR display, a window mirrors it: the display paces the loop, and a window that waited for its own
-		// refresh would hold back every frame the display shows.
+		// Unattended and XR-mirror windows use Immediate so display refresh never stalls the loop or headset.
 		let presentation_mode = if self.unattended {
 			features |= ghi::platform::window::Features::BACKGROUND;
 			ghi::PresentationModes::Inmediate
@@ -1691,8 +1512,7 @@ impl Renderer {
 
 		match window {
 			Ok((window, handles, window_extent)) => {
-				// Tile passes write the swapchain as a render attachment on platforms with tile functions, so only
-				// debug views (which tile through compute) or compute-backed tile platforms need `Storage`.
+				// Tile functions write swapchains as render attachments, so only compute-backed tiles or debug views need `Storage`.
 				let mut swapchain_uses = ghi::Uses::RenderTarget | ghi::Uses::TransferSource;
 				if !self.context.supports_tile_functions() || self.debug_view_settings.enabled {
 					swapchain_uses |= ghi::Uses::Storage;
@@ -1737,17 +1557,11 @@ impl Renderer {
 		}
 	}
 
-	/// Creates the image and sink state for a render image created with `handle`, and returns the image the sink's
-	/// graph ends in.
-	///
-	/// The image has the swapchain format, so the passes that end a sink's graph write either alike, and is as large as
-	/// the render image's extent. Every frame draws it before any
-	/// window, so a window's pass can read it in the same frame. Next, show the returned image, resize it with
-	/// [`Self::set_render_image_extent`], and stop it with [`Self::remove_render_image`].
+	/// Creates an offscreen render-image sink (swapchain format, rendered before windows so they can sample it);
+	/// resize via [`Self::set_render_image_extent`] and stop via [`Self::remove_render_image`].
 	pub fn create_render_image(&mut self, handle: Handle, render_image: RenderImage) -> ghi::ImageHandle {
 		let extent = render_image.extent();
-		// The same uses as a window's swapchain, so every terminal pass writes either alike, and `Image` so a window's
-		// pass can sample the picture.
+		// Match swapchain uses for terminal passes, plus `Image` so window passes can sample it.
 		let image = self.context.build_image(
 			ghi::resources::image::Builder::new(
 				self.context.swapchain_format(),
@@ -1772,12 +1586,8 @@ impl Renderer {
 		image
 	}
 
-	/// Opens the XR display the device shows, one sink per view, each showing the world from `display`'s camera, and
-	/// returns the controls its devices may report, so their input triggers can be registered.
-	///
-	/// Returns `None` and logs why when the device has no XR display or one is already open. Next, change its camera
-	/// with [`Self::set_xr_camera`], and close it with [`Self::remove_xr_display`]; the graphics application drains its
-	/// events every tick. See [XR displays](/docs/reference/xr#xr-displays).
+	/// Opens one sink per XR view for `display` and returns its controls, or `None` if unavailable/already open;
+	/// change camera via [`Self::set_xr_camera`] and close via [`Self::remove_xr_display`].
 	pub fn create_xr_display(&mut self, handle: Handle, display: XrDisplay) -> Option<&[ghi::platform::xr::Control]> {
 		if self
 			.sinks
@@ -1812,9 +1622,7 @@ impl Renderer {
 		Some(self.context.xr_controls())
 	}
 
-	/// Makes every view of the XR display created with `handle` follow `camera` from the next frame on.
-	///
-	/// A handle that names no open XR display is logged and left out.
+	/// Switches all views of the XR display `handle` to `camera` from the next frame on, logging if unknown.
 	pub fn set_xr_camera(&mut self, handle: Handle, camera: Handle) {
 		let views = self
 			.sinks
@@ -1837,8 +1645,7 @@ impl Renderer {
 		self.redraw_requested = true;
 	}
 
-	/// Stops rendering the XR display created with `handle`, destroying its view swapchains. Does nothing for any other
-	/// handle.
+	/// Closes the XR display for `handle` and destroys its view swapchains.
 	pub fn remove_xr_display(&mut self, handle: Handle) {
 		for sink_id in 0..self.sinks.len() {
 			let taken = self.sinks[sink_id]
@@ -1850,8 +1657,7 @@ impl Renderer {
 		}
 	}
 
-	/// Appends what the XR display did since the last call to `events`, sampled for the frame acquired last; see
-	/// [`ghi::context::Context::poll_xr`]. Call it after [`Self::acquire_swapchain_images`].
+	/// Appends XR events from [`ghi::context::Context::poll_xr`]; call after [`Self::acquire_swapchain_images`].
 	pub(crate) fn poll_xr(&mut self, events: &mut Vec<ghi::platform::xr::Event>) {
 		self.context.poll_xr(events);
 	}
@@ -1872,8 +1678,7 @@ impl Renderer {
 			last_shown: None,
 		});
 		if (self.defer_first_frame_sink_setup && self.started_frame_count == 0) || !self.fusions_planned() {
-			// The native window and swapchain can be presented before scene pipelines are created; this keeps
-			// first-paint latency independent of shader and PSO warmup.
+			// Defer pipeline warmup so first-paint window presentation stays fast.
 			self.pending_sink_initializations.push(sink_id);
 		} else {
 			self.initialize_scene_sink(sink_id);
@@ -1893,26 +1698,19 @@ impl Renderer {
 		self.redraw_requested = true;
 	}
 
-	/// Makes `light` the sun of `scene`, replacing the previous one: the newest directional light is the sun.
-	///
-	/// Every sink of the scene then carries it to its passes through [`Sink::sun`], placed with the transform each
-	/// frame shows, so a window's sky and fog see the sun however late the window's passes were built.
+	/// Sets `scene`'s sun to the newest directional light, carried to every sink via [`Sink::sun`].
 	pub fn create_directional_light(&mut self, scene: SceneId, handle: Handle, light: DirectionalLight) {
 		self.scenes[scene.index()].sun_light = Some((handle, light));
 		self.redraw_requested = true;
 	}
 
-	/// Makes `fog` the fog of `scene`, replacing the previous one: the newest fog is the one shown.
-	///
-	/// Every sink of the scene then carries it to its passes through [`Sink::fog`], so a window's fog pass sees it
-	/// however late the window's passes were built.
+	/// Sets `scene`'s fog to the newest height fog, carried to every sink via [`Sink::fog`].
 	pub fn create_fog(&mut self, scene: SceneId, fog: ExponentialHeightFog) {
 		self.scenes[scene.index()].fog = Some(fog);
 		self.redraw_requested = true;
 	}
 }
-/// Names the GPU metric one counter reports to: `<kind>.<name>`, with `@<sink>` appended on every sink after the
-/// first so one name stays one column while the usual single-sink application reads plain names.
+/// Formats `<kind>.<name>`, appending `@<sink>` on secondary sinks to keep metric names unique.
 fn gpu_metric_name(kind: &str, name: &str, sink_id: SinkId) -> String {
 	if sink_id == 0 {
 		format!("{kind}.{name}")
@@ -1921,11 +1719,8 @@ fn gpu_metric_name(kind: &str, name: &str, sink_id: SinkId) -> String {
 	}
 }
 
-/// Records one node's commands after giving the render targets it uses first new contents.
-///
-/// A node that records commands writes its targets itself, so they are only discarded. A node that records nothing,
-/// for example while its pipeline compiles, leaves them cleared, so later nodes never read another target's memory.
-/// `counter`, when the node has one, measures the GPU time of its commands.
+/// Records a node's commands under `counter`, discarding first-use targets when active or clearing them when idle so
+/// aliased memory never leaks stale data.
 fn record_node(
 	recording: &mut ghi::implementation::CommandBufferRecording,
 	first_uses: &[(SinkId, FirstUse)],
@@ -1974,8 +1769,7 @@ enum CapturePoint {
 	Final,
 }
 
-/// The `ResolvedScreenshotCapture` struct is a screenshot request resolved before recording, so recording only compares
-/// capture points and transfers handles.
+/// Pre-resolved screenshot request so command recording only compares capture points and transfers handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedScreenshotCapture {
 	at: CapturePoint,
@@ -2011,17 +1805,11 @@ pub enum ScreenshotCapture {
 		pass: String,
 		target: String,
 	},
-	/// A named render-graph target of a scene pipeline, such as an intermediate lighting buffer.
-	///
-	/// The renderer reads it after every scene pipeline has recorded its work for the frame, before post-processing.
+	/// Named scene-pipeline target captured after all scene pipelines finish and before post-processing.
 	SceneTarget {
 		target: String,
 	},
-	/// The copy of a history target that the previous frame wrote, which is what this frame's passes read as history.
-	///
-	/// Only targets created with
-	/// [`create_history_target`](crate::rendering::render_pass::RenderPassBuilder::create_history_target), such as
-	/// `Lit` and `Depth`, keep one. The copy holds no usable data on a sink's first frame or right after a resize.
+	/// Previous frame's copy of a [`create_history_target`](crate::rendering::render_pass::RenderPassBuilder::create_history_target) target (invalid on first frame or resize).
 	PreviousSceneTarget {
 		target: String,
 	},

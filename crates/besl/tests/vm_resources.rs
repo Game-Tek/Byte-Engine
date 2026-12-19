@@ -1,16 +1,26 @@
+use std::sync::OnceLock;
+
 use besl::sampler::Reduction;
 use besl::vm::{ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Sampler, Texture, Value, VmError};
-use besl::{BindingTypes, Node, Program, compile_to_besl};
+use besl::{BindingTypes, Builtins, Node, Program, compile_to_besl};
+
+fn builtins() -> &'static Builtins {
+	static BUILTINS: OnceLock<Builtins> = OnceLock::new();
+	BUILTINS.get_or_init(Builtins::new)
+}
 
 fn compile_program(source: &str, program: Program) -> Result<ExecutableProgram, VmError> {
 	let program = compile_to_besl(source, program).expect("Expected lexed program");
 	ExecutableProgram::compile(&program)
 }
 
+fn compile(source: &str) -> ExecutableProgram {
+	compile_program(source, Program::new(builtins())).expect("Expected source to compile")
+}
+
 #[test]
 fn structural_interface_returns_populate_builtin_slots_without_shadowing_locals() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		main: fn () -> interface { position: vec4f, render_target_array_index: u32 } {
 			let position: vec4f = vec4f(1.0, 2.0, 3.0, 1.0);
@@ -18,10 +28,7 @@ fn structural_interface_returns_populate_builtin_slots_without_shadowing_locals(
 			return { position, render_target_array_index: layer };
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected structural vertex source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected structural vertex source to compile");
+	);
 
 	let mut descriptors = executable.bindings();
 	executable
@@ -36,17 +43,13 @@ fn structural_interface_returns_populate_builtin_slots_without_shadowing_locals(
 /// still lands at location 0.
 #[test]
 fn fragment_depth_output_is_the_fragment_depth_not_a_color() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		main: fn () -> output { depth: f32, color: vec4f } {
 			return { depth: 0.25, color: vec4f(1.0, 0.0, 0.0, 1.0) };
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected depth fragment source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected depth fragment source to compile");
+	);
 	let mut descriptors = executable.bindings();
 	executable.run_main(&mut descriptors).expect("Expected depth fragment execution");
 
@@ -57,28 +60,23 @@ fn fragment_depth_output_is_the_fragment_depth_not_a_color() {
 /// Verifies a fragment `depth` of another type than `f32` fails to link, since every backend writes depth as one float.
 #[test]
 fn fragment_depth_output_must_be_f32() {
-	let builtins = besl::Builtins::new();
 	let result = compile_to_besl(
 		"main: fn () -> output { depth: u32 } { return { depth: 1 }; }",
-		besl::Program::new(&builtins),
+		Program::new(builtins()),
 	);
 	assert!(result.is_err(), "A `u32` depth should fail to link.");
 }
 
 #[test]
 fn stage_input_primitive_index_reads_the_builtin_primitive_index_slot() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		main: fn (input: StageInput) -> output { value: u32 } {
 			let value: u32 = input.primitive_index;
 			return { value };
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected primitive index fragment source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected primitive index fragment source to compile");
+	);
 	let mut descriptors = executable.bindings();
 	descriptors.set_primitive_index(41);
 	executable
@@ -92,8 +90,7 @@ fn stage_input_primitive_index_reads_the_builtin_primitive_index_slot() {
 /// helper `main` passes it to.
 #[test]
 fn stage_input_pixel_reads_the_pixel_the_fragment_runs_at() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		flatten: fn (pixel: vec2u) -> u32 {
 			return pixel.y * 100 + pixel.x;
@@ -104,10 +101,7 @@ fn stage_input_pixel_reads_the_pixel_the_fragment_runs_at() {
 			return { pixel, index };
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected pixel fragment source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected pixel fragment source to compile");
+	);
 	let mut descriptors = executable.bindings();
 	let lane = Lane {
 		thread_id: [7, 3],
@@ -123,8 +117,7 @@ fn stage_input_pixel_reads_the_pixel_the_fragment_runs_at() {
 
 #[test]
 fn a_resource_numbered_like_the_push_constant_does_not_alias_it() {
-	let builtins = besl::Builtins::new();
-	let mut program = Program::new(&builtins);
+	let mut program = Program::new(builtins());
 	let f32_type = program.get_child(program.root(), "f32").expect("Expected f32 type");
 	let value_name = program.intern("value");
 	let descriptor_value = program.add(Node::member(value_name, f32_type));
@@ -185,8 +178,7 @@ fn a_resource_numbered_like_the_push_constant_does_not_alias_it() {
 
 #[test]
 fn runtime_buffer_index_selects_an_array_texture_layer_with_the_bound_sampler() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		Instance: struct { position: vec3f, sprite_id: u32 }
 		sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
@@ -196,10 +188,7 @@ fn runtime_buffer_index_selects_an_array_texture_layer_with_the_bound_sampler() 
 			return { color };
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected runtime buffer and layered texture source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected runtime buffer and layered texture compilation");
+	);
 
 	let instances_slot = ResourceSlot::new(1);
 	let mut instances = executable.array_buffer(instances_slot, 2);
@@ -228,8 +217,7 @@ fn runtime_buffer_index_selects_an_array_texture_layer_with_the_bound_sampler() 
 
 #[test]
 fn scalar_and_vector_runtime_buffers_read_and_write_whole_elements() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		indices: descriptor<{ type: u16[], binding: 0, access: read }>;
 		positions: descriptor<{ type: vec3f[], binding: 1, access: read }>;
@@ -239,10 +227,7 @@ fn scalar_and_vector_runtime_buffers_read_and_write_whole_elements() {
 			results[1] = u32(position.y);
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected scalar runtime buffer source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected scalar runtime buffer compilation");
+	);
 	let array = |slot: u32, count: usize| executable.array_buffer(ResourceSlot::new(slot), count);
 	let mut indices = array(0, 2);
 	let mut positions = array(1, 3);
@@ -282,9 +267,8 @@ fn scalar_and_vector_runtime_buffers_read_and_write_whole_elements() {
 
 #[test]
 fn non_indexed_field_access_rejects_array_members() {
-	let builtins = besl::Builtins::new();
 	// A second member keeps this a struct buffer; a lone array member is lowered to an array buffer.
-	let executable = compile_program(
+	let executable = compile(
 		r#"
 		Item: struct { value: u32 }
 		Items: struct { items: Item[2], count: u32 }
@@ -295,9 +279,7 @@ fn non_indexed_field_access_rejects_array_members() {
 			result.value = items.items[1].value;
 		}
 		"#,
-		Program::new(&builtins),
-	)
-	.expect("Expected array-of-struct layout");
+	);
 	let mut items = executable.buffer("items");
 
 	assert!(matches!(
@@ -341,9 +323,7 @@ fn texture_creation_rejects_overflowing_texel_counts() {
 /// The 2D texture holds 1 and 2 in its first row and 3 and 4 in its second, and 9 in its mip; a read off its edges
 /// returns zero. The 3D texture holds 77 at texel (1, 0, 1) and zero elsewhere.
 fn run_with_integer_textures(source: &str) -> Value {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(source, besl::Program::new(&builtins)).expect("Expected integer texture source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected integer texture source to compile");
+	let executable = compile(source);
 
 	let mut packed = Texture::new(2, 2).expect("Expected a 2x2 texture");
 	for (coord, value) in [([0, 0], 1), ([1, 0], 2), ([0, 1], 3), ([1, 1], 4)] {
@@ -470,8 +450,7 @@ fn texture_access_rejects_stale_cross_format_views() {
 
 #[test]
 fn array_fields_of_nested_structs_read_in_place_and_through_copies() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		Item: struct { scale: f32, values: u32[3], }
 		Items: struct { item: Item, }
@@ -484,10 +463,7 @@ fn array_fields_of_nested_structs_read_in_place_and_through_copies() {
 			results[1] = item.values[1];
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected a struct with an array field to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected a struct with an array field to compile");
+	);
 	let mut items = executable.buffer(ResourceSlot::new(0));
 	for (index, value) in [5u32, 7, 9].into_iter().enumerate() {
 		items
@@ -511,7 +487,6 @@ fn array_fields_of_nested_structs_read_in_place_and_through_copies() {
 
 #[test]
 fn buffer_layout_rejects_unsupported_member_shapes() {
-	let builtins = besl::Builtins::new();
 	let add_result = |program: &mut Program| {
 		let u32_type = program.get_child(program.root(), "u32").unwrap();
 		let value_name = program.intern("value");
@@ -529,7 +504,7 @@ fn buffer_layout_rejects_unsupported_member_shapes() {
 	};
 
 	// Overflowing array element count.
-	let mut overflow = Program::new(&builtins);
+	let mut overflow = Program::new(builtins());
 	let u32_type = overflow.get_child(overflow.root(), "u32").unwrap();
 	let values_name = overflow.intern("values");
 	let values = overflow.add(Node::array(values_name, u32_type, usize::MAX));
@@ -541,7 +516,7 @@ fn buffer_layout_rejects_unsupported_member_shapes() {
 	));
 
 	// Resource handle stored inside a buffer.
-	let mut handle = Program::new(&builtins);
+	let mut handle = Program::new(builtins());
 	let texture_type = handle.get_child(handle.root(), "Texture2D").unwrap();
 	let resource_name = handle.intern("resource");
 	let resource = handle.add(Node::member(resource_name, texture_type));
@@ -556,8 +531,7 @@ fn buffer_layout_rejects_unsupported_member_shapes() {
 
 #[test]
 fn bindings_named_like_their_member_stay_rooted_after_a_store() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		View: struct { near: f32, far: f32, }
 		Views: struct { views: View[2], }
@@ -568,10 +542,7 @@ fn bindings_named_like_their_member_stay_rooted_after_a_store() {
 			views.views[i].far = views.views[0].far;
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected a binding named like its member to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected stores through a member-named binding to compile");
+	);
 	let views_slot = ResourceSlot::new(0);
 	let mut views = executable.buffer(views_slot);
 	views
@@ -607,17 +578,13 @@ fn bindings_named_like_their_member_stay_rooted_after_a_store() {
 
 #[test]
 fn stage_inputs_are_typed_and_optional() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		main: fn (pipeline_input: interface { weight: f32 }) -> output { value: f32 } {
 			return { value: pipeline_input.weight * 2.0 };
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected stage input source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected stage input source to compile");
+	);
 
 	let mut descriptors = executable.bindings();
 	descriptors.set_input(0, Value::F32(1.5));
@@ -647,8 +614,7 @@ fn stage_inputs_are_typed_and_optional() {
 
 #[test]
 fn resources_bind_by_the_names_the_shader_gives_them() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		Result: struct { color: vec4f, }
 		textures: descriptor<{ type: Texture2D, binding: 0, access: read, count: 2 }>;
@@ -658,10 +624,7 @@ fn resources_bind_by_the_names_the_shader_gives_them() {
 			result.color = fetch(textures[index], vec2u(0, 0));
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected named descriptor source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected named descriptor source to compile");
+	);
 	let mut texture = Texture::from_texels(1, 1, &[[0.25, 0.5, 0.75, 1.0]]);
 	let mut result = executable.buffer("result");
 
@@ -678,8 +641,7 @@ fn resources_bind_by_the_names_the_shader_gives_them() {
 #[test]
 #[should_panic(expected = "declares no descriptor named `results`")]
 fn binding_at_a_name_the_shader_does_not_declare_panics() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		Result: struct { value: f32, }
 		result: descriptor<{ type: Result, binding: 0, access: write }>;
@@ -687,10 +649,7 @@ fn binding_at_a_name_the_shader_does_not_declare_panics() {
 			result.value = 1.0;
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected named descriptor source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected named descriptor source to compile");
+	);
 	let mut result = executable.buffer("result");
 
 	executable.bindings().bind_buffer("results", &mut result);
@@ -700,8 +659,7 @@ fn binding_at_a_name_the_shader_does_not_declare_panics() {
 /// `r32ui` attachment's texel in `x`.
 #[test]
 fn input_attachments_load_the_texel_under_the_fragment() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
 		packed: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 1 }>;
@@ -714,10 +672,7 @@ fn input_attachments_load_the_texel_under_the_fragment() {
 			return { color, id };
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected input attachment source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected input attachment source to compile");
+	);
 
 	let mut albedo = Texture::new(2, 2).expect("Expected a 2x2 texture");
 	let mut packed = Texture::new(2, 2).expect("Expected a 2x2 texture");
@@ -748,9 +703,7 @@ fn input_attachments_load_the_texel_under_the_fragment() {
 
 /// Runs a program whose `main` returns one `value` output and returns that value.
 fn run_value_output(source: &str) -> Value {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(source, besl::Program::new(&builtins)).expect("Expected value-output source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected value-output source to compile");
+	let executable = compile(source);
 
 	let mut descriptors = executable.bindings();
 	executable
@@ -884,8 +837,7 @@ fn stores_to_indexed_local_elements_change_only_that_element() {
 
 #[test]
 fn indexed_local_stores_reject_out_of_bounds_indices() {
-	let builtins = besl::Builtins::new();
-	let program = compile_to_besl(
+	let executable = compile(
 		r#"
 		main: fn () -> output { value: u32 } {
 			let values: u32[2] = u32[2](1, 2);
@@ -895,10 +847,7 @@ fn indexed_local_stores_reject_out_of_bounds_indices() {
 			return { value };
 		}
 		"#,
-		besl::Program::new(&builtins),
-	)
-	.expect("Expected indexed local store source to link");
-	let executable = ExecutableProgram::compile(&program).expect("Expected indexed local store source to compile");
+	);
 	let mut descriptors = executable.bindings();
 
 	assert_eq!(

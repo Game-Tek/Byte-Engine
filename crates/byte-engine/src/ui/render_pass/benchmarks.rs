@@ -8,7 +8,7 @@
 use divan::{Bencher, black_box};
 
 use super::*;
-use crate::ui::{ConcreteLayer, ConcreteStyle, Context, ElementContext, Engine, Size};
+use crate::ui::{ConcreteLayer, ConcreteStyle, Engine, Size};
 
 // ALLOW: A global allocator must be a `static`: Rust installs it by its fixed address, so no owner can hold it.
 #[global_allocator]
@@ -238,72 +238,6 @@ fn blur_regions_and_kernels(bencher: Bencher, count: usize) {
 }
 
 #[divan::bench(args = [100, 1000])]
-/// Builds text geometry with glyph bitmaps and atlas residency already cached.
-fn text_warm(bencher: Bencher, count: usize) {
-	let data = draw_list(count, Scene::Text);
-	let mut arena = bumpalo::Bump::new();
-	let mut system = TextSystem::new();
-	let mut atlas = UiGlyphAtlas::new(UI_GLYPH_ATLAS_INITIAL_SIZE);
-	let mut masks = UiMaskTable::default();
-	for _ in 0..3 {
-		arena.reset();
-		black_box(atlas.build_text_geometry(&data, viewport(), &mut system, &mut masks, &arena, None));
-	}
-	arena.reset();
-	let geometry = atlas.build_text_geometry(&data, viewport(), &mut system, &mut masks, &arena, None);
-	assert!(!geometry.truncated && geometry.dropped_glyphs == 0 && geometry.primitives.len() >= count);
-	report_primitives("text", count, &arena, geometry.primitives.len(), 0);
-	drop(geometry);
-	bencher.bench_local(|| {
-		arena.reset();
-		black_box(atlas.build_text_geometry(black_box(&data), viewport(), &mut system, &mut masks, &arena, None));
-	});
-}
-
-#[divan::bench(args = [64, 512])]
-/// Packs cached glyph bitmaps into a fresh atlas, including any growth and repacking.
-fn atlas_growth(bencher: Bencher, initial_size: u32) {
-	let mut system = TextSystem::new();
-	let keys: Vec<_> = [8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 32.0, 48.0]
-		.into_iter()
-		.flat_map(|size| ('A'..='Z').map(move |character| crate::ui::font::GlyphKey::new(character, size)))
-		.collect();
-	for &key in &keys {
-		assert!(system.glyph_by_key(key).is_some());
-	}
-	bencher
-		.with_inputs(|| UiGlyphAtlas::new(initial_size))
-		.bench_local_refs(|atlas| {
-			for &key in black_box(&keys) {
-				black_box(atlas.ensure(key, &mut system));
-			}
-			assert_eq!(atlas.len(), keys.len());
-		});
-}
-
-#[divan::bench(args = [100, 1000])]
-/// Includes glyph rasterization and arena growth, with font loading outside timing.
-fn text_cold_glyphs(bencher: Bencher, count: usize) {
-	let data = draw_list(count, Scene::Text);
-	bencher
-		.with_inputs(|| {
-			let mut system = TextSystem::new();
-			assert!(system.has_font());
-			(system, UiGlyphAtlas::new(UI_GLYPH_ATLAS_INITIAL_SIZE), bumpalo::Bump::new())
-		})
-		.bench_local_refs(|(system, atlas, arena)| {
-			black_box(atlas.build_text_geometry(
-				black_box(&data),
-				viewport(),
-				system,
-				&mut UiMaskTable::default(),
-				arena,
-				None,
-			));
-		});
-}
-
-#[divan::bench(args = [100, 1000])]
 /// Builds Slug text geometry with every glyph's curves and bands already packed.
 fn slug_text_warm(bencher: Bencher, count: usize) {
 	let data = draw_list(count, Scene::Text);
@@ -437,7 +371,7 @@ struct CpuFrame {
 	paints: UiPaintTable,
 	data: UiDrawList,
 	system: TextSystem,
-	atlas: UiGlyphAtlas,
+	glyphs: UiGlyphCurves,
 	arena: bumpalo::Bump,
 	/// Retained across rebuilds like the render pass's primitive storage.
 	primitives: Vec<UiPrimitive>,
@@ -452,9 +386,15 @@ impl CpuFrame {
 		self.masks.clear();
 		self.paints.clear();
 		update_from_render(render, &mut self.data);
-		let text = self
-			.atlas
-			.build_text_geometry(&self.data, viewport(), &mut self.system, &mut self.masks, &self.arena, None);
+		let text = build_ui_slug_geometry(
+			&self.data,
+			viewport(),
+			&mut self.system,
+			&mut self.glyphs,
+			&mut self.masks,
+			&self.arena,
+			None,
+		);
 		let output = build_ui_primitives(
 			&self.data,
 			viewport(),
@@ -486,7 +426,7 @@ fn changed_mixed_frame(bencher: Bencher, count: usize) {
 		paints: UiPaintTable::default(),
 		data: UiDrawList::default(),
 		system: TextSystem::new(),
-		atlas: UiGlyphAtlas::new(UI_GLYPH_ATLAS_INITIAL_SIZE),
+		glyphs: UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
 		arena: bumpalo::Bump::new(),
 		primitives: Vec::new(),
 		staging: Vec::new(),

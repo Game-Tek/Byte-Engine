@@ -5,7 +5,7 @@
 
 use resource_management::resources::image::vector::VectorSegment;
 
-use super::super::layout::engine::{Context, ElementContext, EvaluationContext};
+use super::super::layout::engine::EvaluationContext;
 use super::super::{Color, ConcreteLayer, CurvePoint, CurveSegment, FillRule, FlowInput, FlowOutput, LinearGradient};
 use crate::utils::RGBA;
 

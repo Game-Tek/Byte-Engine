@@ -104,6 +104,81 @@ pub enum DatagramDrop {
 	ClientSession(ClientSessionError),
 }
 
+/// Generates the shared inherent datagram pipeline methods for endpoints backed by a BETP `session` field.
+macro_rules! impl_datagram_pipeline {
+	($($ty:ident),+ $(,)?) => {
+		$(
+			impl $ty {
+				/// Returns whether this endpoint has an established session.
+				pub fn is_connected(&self) -> bool {
+					self.session.is_connected()
+				}
+
+				/// Routes one raw datagram through decoding and session validation before exposing any payload.
+				pub fn process_datagram(
+					&mut self,
+					datagram: &[u8],
+					current_time: Instant,
+					outbound: &mut Vec<EncodedDatagram>,
+				) -> DatagramOutcome {
+					outbound.clear();
+					let packet = match decode_datagram(datagram) {
+						Ok(packet) => packet,
+						Err(reason) => return DatagramOutcome::Dropped(reason),
+					};
+					match packet {
+						packet @ (Packets::Data(_) | Packets::Message(_) | Packets::KeepAlive(_) | Packets::Disconnect(_)) => {
+							let Some(id) = self.session_connection_id() else {
+								return DatagramOutcome::Dropped(DatagramDrop::SessionNotEstablished);
+							};
+							if packet.connection_id() != Some(id) {
+								return DatagramOutcome::Dropped(DatagramDrop::ConnectionIdMismatch);
+							}
+							let disconnect = matches!(packet, Packets::Disconnect(_));
+							let packets = match self.update_session(std::slice::from_ref(&packet), current_time) {
+								Ok(packets) => packets,
+								Err(reason) => return DatagramOutcome::Dropped(reason),
+							};
+							encode_packets(packets, outbound);
+							if disconnect {
+								DatagramOutcome::Disconnected { id }
+							} else {
+								DatagramOutcome::Handled
+							}
+						}
+						packet => self.handle_handshake(packet, current_time, outbound),
+					}
+				}
+
+				/// Advances handshake, retry, keepalive, and timeout work when no datagram was received.
+				pub fn advance(&mut self, current_time: Instant, outbound: &mut Vec<EncodedDatagram>) -> DatagramOutcome {
+					outbound.clear();
+					let active_id = self.session_connection_id();
+					let packets = match self.update_session(&[], current_time) {
+						Ok(packets) => packets,
+						Err(reason) => return DatagramOutcome::Dropped(reason),
+					};
+					encode_packets(packets, outbound);
+					match active_id {
+						Some(id) if self.has_disconnected() => DatagramOutcome::Disconnected { id },
+						_ => DatagramOutcome::Handled,
+					}
+				}
+
+				/// Queues one application payload for reliable or unreliable delivery.
+				pub fn send(&mut self, reliable: bool, data: Payload) {
+					self.session.send(reliable, data);
+				}
+
+				/// Removes and returns the payloads delivered so far, reliable ones in the order they were sent.
+				pub fn drain_received(&mut self) -> impl Iterator<Item = Payload> + '_ {
+					self.session.drain_received()
+				}
+			}
+		)+
+	};
+}
+
 /// The `ClientDatagramPipeline` struct isolates untrusted wire input from a
 /// client application's accepted-payload boundary.
 pub struct ClientDatagramPipeline {
@@ -123,38 +198,37 @@ impl ClientDatagramPipeline {
 		}
 	}
 
-	/// Returns whether the client handshake has established a session.
-	pub fn is_connected(&self) -> bool {
-		self.session.is_connected()
-	}
-
 	/// Returns the active connection identifier after the handshake completes.
 	pub fn connection_id(&self) -> Option<u64> {
 		self.connection_id.filter(|_| self.session.is_connected())
 	}
 
-	/// Routes one raw datagram through decoding and session validation before
-	/// returning any application-visible data.
-	pub fn process_datagram(
+	fn session_connection_id(&self) -> Option<u64> {
+		// The first packet the server sends on this connection is what confirms it, so it must reach the
+		// session before `is_connected` turns true.
+		self.connection_id.filter(|_| !self.session.has_ended())
+	}
+
+	fn has_disconnected(&self) -> bool {
+		self.session.has_ended()
+	}
+
+	fn update_session(&mut self, packets: &[Packets], current_time: Instant) -> Result<Vec<Packets>, DatagramDrop> {
+		self.session
+			.update(packets, current_time)
+			.map_err(DatagramDrop::ClientSession)
+	}
+
+	fn handle_handshake(
 		&mut self,
-		datagram: &[u8],
+		packet: Packets,
 		current_time: Instant,
 		outbound: &mut Vec<EncodedDatagram>,
 	) -> DatagramOutcome {
-		outbound.clear();
-		let packet = match decode_datagram(datagram) {
-			Ok(packet) => packet,
-			Err(reason) => return DatagramOutcome::Dropped(reason),
-		};
-
 		match packet {
 			Packets::Challenge(challenge) if self.connection_id.is_none() => {
 				let id = challenge.get_client_salt() ^ challenge.get_server_salt();
-				let packets = self
-					.session
-					.update(std::slice::from_ref(&Packets::Challenge(challenge)), current_time)
-					.map_err(DatagramDrop::ClientSession);
-				let packets = match packets {
+				let packets = match self.update_session(std::slice::from_ref(&Packets::Challenge(challenge)), current_time) {
 					Ok(packets) => packets,
 					Err(reason) => return DatagramOutcome::Dropped(reason),
 				};
@@ -162,47 +236,8 @@ impl ClientDatagramPipeline {
 				encode_packets(packets, outbound);
 				DatagramOutcome::Handled
 			}
-			packet @ (Packets::Data(_) | Packets::Message(_) | Packets::KeepAlive(_) | Packets::Disconnect(_)) => {
-				// The first packet the server sends on this connection is what confirms it, so it must reach the
-				// session before `is_connected` turns true.
-				let connection_id = self.connection_id.filter(|_| !self.session.has_ended());
-				process_session_packet(packet, connection_id, outbound, |packets| {
-					self.session
-						.update(packets, current_time)
-						.map_err(DatagramDrop::ClientSession)
-				})
-			}
 			_ => DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket),
 		}
-	}
-
-	/// Advances handshake, retry, keepalive, and timeout work when no datagram was received.
-	///
-	/// Returns [`DatagramOutcome::Disconnected`] once the server goes quiet for [`betp::TIMEOUT`], or never confirms
-	/// the connection within it. Check [`Self::is_connected`] to learn when the server has confirmed it.
-	pub fn advance(&mut self, current_time: Instant, outbound: &mut Vec<EncodedDatagram>) -> DatagramOutcome {
-		outbound.clear();
-		let had_ended = self.session.has_ended();
-		let packets = match self.session.update(&[], current_time) {
-			Ok(packets) => packets,
-			Err(error) => return DatagramOutcome::Dropped(DatagramDrop::ClientSession(error)),
-		};
-		encode_packets(packets, outbound);
-
-		match self.connection_id {
-			Some(id) if !had_ended && self.session.has_ended() => DatagramOutcome::Disconnected { id },
-			_ => DatagramOutcome::Handled,
-		}
-	}
-
-	/// Queues one application payload for reliable or unreliable delivery.
-	pub fn send(&mut self, reliable: bool, data: Payload) {
-		self.session.send(reliable, data);
-	}
-
-	/// Removes and returns the payloads delivered so far, reliable ones in the order they were sent.
-	pub fn drain_received(&mut self) -> impl Iterator<Item = Payload> + '_ {
-		self.session.drain_received()
 	}
 }
 
@@ -224,30 +259,29 @@ impl ServerDatagramPipeline {
 		}
 	}
 
-	/// Returns whether this peer route has established a session.
-	pub fn is_connected(&self) -> bool {
-		self.session.is_connected()
-	}
-
 	/// Returns the active connection identifier after the handshake completes.
 	pub fn connection_id(&self) -> Option<u64> {
 		self.session.connection_id()
 	}
 
-	/// Routes one raw peer datagram through server handshake or connected-session
-	/// validation before returning any application-visible data.
-	pub fn process_datagram(
+	fn session_connection_id(&self) -> Option<u64> {
+		self.session.connection_id()
+	}
+
+	fn has_disconnected(&self) -> bool {
+		!self.session.is_connected()
+	}
+
+	fn update_session(&mut self, packets: &[Packets], current_time: Instant) -> Result<Vec<Packets>, DatagramDrop> {
+		Ok(self.session.update(packets, current_time))
+	}
+
+	fn handle_handshake(
 		&mut self,
-		datagram: &[u8],
+		packet: Packets,
 		current_time: Instant,
 		outbound: &mut Vec<EncodedDatagram>,
 	) -> DatagramOutcome {
-		outbound.clear();
-		let packet = match decode_datagram(datagram) {
-			Ok(packet) => packet,
-			Err(reason) => return DatagramOutcome::Dropped(reason),
-		};
-
 		match packet {
 			Packets::ConnectionRequest(request) if !self.session.is_connected() => {
 				let id = request.get_client_salt() ^ self.server_salt;
@@ -267,40 +301,12 @@ impl ServerDatagramPipeline {
 				self.pending_connection_id = None;
 				DatagramOutcome::Connected { id }
 			}
-			packet @ (Packets::Data(_) | Packets::Message(_) | Packets::KeepAlive(_) | Packets::Disconnect(_)) => {
-				process_session_packet(packet, self.session.connection_id(), outbound, |packets| {
-					Ok(self.session.update(packets, current_time))
-				})
-			}
 			_ => DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket),
 		}
 	}
-
-	/// Advances timeout and retry work when no datagram was received.
-	pub fn advance(&mut self, current_time: Instant, outbound: &mut Vec<EncodedDatagram>) -> DatagramOutcome {
-		outbound.clear();
-		let connection_id = self.session.connection_id();
-		encode_packets(self.session.update(&[], current_time), outbound);
-
-		if let Some(id) = connection_id
-			&& !self.session.is_connected()
-		{
-			return DatagramOutcome::Disconnected { id };
-		}
-
-		DatagramOutcome::Handled
-	}
-
-	/// Queues one application payload for reliable or unreliable delivery.
-	pub fn send(&mut self, reliable: bool, data: Payload) {
-		self.session.send(reliable, data);
-	}
-
-	/// Removes and returns the payloads delivered so far, reliable ones in the order they were sent.
-	pub fn drain_received(&mut self) -> impl Iterator<Item = Payload> + '_ {
-		self.session.drain_received()
-	}
 }
+
+impl_datagram_pipeline!(ClientDatagramPipeline, ServerDatagramPipeline);
 
 impl Default for ServerDatagramPipeline {
 	fn default() -> Self {
@@ -320,35 +326,6 @@ fn decode_datagram(datagram: &[u8]) -> Result<Packets, DatagramDrop> {
 /// Serializes every session output into reusable, exact-length datagrams.
 fn encode_packets(packets: Vec<Packets>, outbound: &mut Vec<EncodedDatagram>) {
 	outbound.extend(packets.into_iter().map(EncodedDatagram::encode));
-}
-
-/// Accepts a payload, keepalive, or disconnect packet only for the established connection, lets the session handle
-/// it through `update`, and reports whether it ended the session.
-fn process_session_packet(
-	packet: Packets,
-	connection_id: Option<u64>,
-	outbound: &mut Vec<EncodedDatagram>,
-	update: impl FnOnce(&[Packets]) -> Result<Vec<Packets>, DatagramDrop>,
-) -> DatagramOutcome {
-	let Some(id) = connection_id else {
-		return DatagramOutcome::Dropped(DatagramDrop::SessionNotEstablished);
-	};
-	if packet.connection_id() != Some(id) {
-		return DatagramOutcome::Dropped(DatagramDrop::ConnectionIdMismatch);
-	}
-
-	let disconnect = matches!(packet, Packets::Disconnect(_));
-	let packets = match update(std::slice::from_ref(&packet)) {
-		Ok(packets) => packets,
-		Err(reason) => return DatagramOutcome::Dropped(reason),
-	};
-	encode_packets(packets, outbound);
-
-	if disconnect {
-		DatagramOutcome::Disconnected { id }
-	} else {
-		DatagramOutcome::Handled
-	}
 }
 
 #[cfg(test)]

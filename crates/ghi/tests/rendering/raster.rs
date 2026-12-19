@@ -56,7 +56,7 @@ pub(super) enum TriangleDraw {
 pub(super) fn render_triangle(device: &mut impl ghi::context::Context, queue_handle: QueueHandle, command: TriangleDraw) {
 	/// The `Geometry` enum holds the uploads one draw command reads.
 	enum Geometry {
-		Mesh(MeshHandle),
+		Mesh(MeshBuffers),
 		Indirect(BufferHandle<[f32; 21]>, BufferHandle<[[u32; 4]; 2]>),
 	}
 
@@ -114,7 +114,7 @@ fn add_depth_state_test_triangle(
 	depth: f32,
 	color: [f32; 4],
 	scale: f32,
-) -> MeshHandle {
+) -> MeshBuffers {
 	let vertices: [f32; 21] = [
 		0.0, scale, depth, color[0], color[1], color[2], color[3], scale, -scale, depth, color[0], color[1], color[2],
 		color[3], -scale, -scale, depth, color[0], color[1], color[2], color[3],
@@ -175,11 +175,11 @@ pub(super) fn render_without_depth_writes(device: &mut impl ghi::context::Contex
 		let render_pass = recording.start_render_pass(extent, &attachments);
 
 		// With reverse-Z, the middle draw passes at 0.9 but must leave the first draw's 0.8 depth intact.
-		render_pass.bind_raster_pipeline(depth_write_pipeline).draw_mesh(&first);
-		render_pass.bind_raster_pipeline(no_depth_write_pipeline).draw_mesh(&no_write);
-		render_pass.bind_raster_pipeline(depth_write_pipeline).draw_mesh(&last);
+		first.draw(render_pass.bind_raster_pipeline(depth_write_pipeline));
+		no_write.draw(render_pass.bind_raster_pipeline(no_depth_write_pipeline));
+		last.draw(render_pass.bind_raster_pipeline(depth_write_pipeline));
 		// A later no-write draw behind retained opaque depth must still be rejected by the depth test.
-		render_pass.bind_raster_pipeline(no_depth_write_pipeline).draw_mesh(&behind);
+		behind.draw(render_pass.bind_raster_pipeline(no_depth_write_pipeline));
 		render_pass.end_render_pass();
 		transfer(recording, render_target)
 	});
@@ -299,8 +299,8 @@ pub(super) fn render_without_attachments_through_image_atomics(
 		// The nearer triangle draws first, so the far one's smaller depths must not replace it.
 		let bound = render_pass.bind_raster_pipeline(pipeline);
 		bound.bind_descriptor_sets(&[descriptor_set]);
-		bound.draw_mesh(&small);
-		bound.draw_mesh(&large);
+		small.draw(bound);
+		large.draw(bound);
 		render_pass.end_render_pass();
 		transfer(recording, depths)
 	});
@@ -499,11 +499,11 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 			discard(marker),
 		];
 		let render_pass = recording.start_render_pass(extent, &attachments);
-		render_pass.bind_raster_pipeline(writer_pipeline).draw_mesh(&large);
+		large.draw(render_pass.bind_raster_pipeline(writer_pipeline));
 		render_pass.read_attachments(&[1, 2]);
 		let bound = render_pass.bind_raster_pipeline(reader_pipeline);
 		bound.bind_descriptor_sets(&[descriptor_set]);
-		bound.draw_mesh(&small);
+		small.draw(bound);
 		render_pass.end_render_pass();
 		transfer(recording, result)
 	});

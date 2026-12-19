@@ -49,7 +49,6 @@ mod attachments;
 mod buffers;
 mod descriptors;
 mod image_data;
-mod image_operations;
 mod image_uploads;
 mod resource_updates;
 mod resources;

@@ -489,13 +489,6 @@ pub(in super::super) struct BufferTransitionState {
 	pub(in super::super) state: TransitionState,
 }
 
-struct Mesh {
-	buffer: vk::Buffer,
-	vertex_count: u32,
-	index_count: u32,
-	vertex_size: usize,
-}
-
 #[derive(Clone, Copy)]
 /// The `MemoryBackedResourceCreationResult` struct provides a resource and its memory requirements for allocation.
 pub(crate) struct MemoryBackedResourceCreationResult<T> {

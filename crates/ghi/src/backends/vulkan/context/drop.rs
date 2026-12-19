@@ -23,11 +23,9 @@ impl Drop for Context {
 				self.device.destroy_pipeline(pipeline.pipeline, None);
 			}
 
-			let meshes = self.meshes.iter().map(|mesh| mesh.buffer);
 			// Imported buffers belong to the context that shared them.
-			let owned_buffers = self.buffers.iter().filter(|buffer| !buffer.imported);
-			for buffer in meshes.chain(owned_buffers.map(|buffer| buffer.buffer)) {
-				self.device.destroy_buffer(buffer, None);
+			for buffer in self.buffers.iter().filter(|buffer| !buffer.imported) {
+				self.device.destroy_buffer(buffer.buffer, None);
 			}
 			if let Some(heaps) = &self.descriptor_heaps {
 				self.device.destroy_buffer(heaps.resource.buffer, None);

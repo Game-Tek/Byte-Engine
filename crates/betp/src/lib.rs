@@ -145,6 +145,10 @@ fn write_bytes(buffer: &mut [u8], offset: &mut usize, bytes: &[u8]) -> Option<()
 	Some(())
 }
 
+fn write_u64(buffer: &mut [u8], offset: &mut usize, value: u64) -> Option<()> {
+	write_bytes(buffer, offset, &value.to_le_bytes())
+}
+
 pub(crate) fn write_packet_header(buffer: &mut [u8], packet_header: PacketHeader) -> Option<()> {
 	let mut offset = 0;
 	write_bytes(buffer, &mut offset, &packet_header.protocol_id)?;
@@ -168,32 +172,26 @@ pub fn write_packet(buffer: &mut [u8], packet: Packets) -> Option<()> {
 	let mut offset = PACKET_HEADER_SIZE;
 
 	match packet {
-		Packets::ConnectionRequest(packet) => {
-			write_bytes(buffer, &mut offset, &packet.get_client_salt().to_le_bytes())?;
-		}
+		Packets::ConnectionRequest(packet) => write_u64(buffer, &mut offset, packet.get_client_salt())?,
 		Packets::Challenge(packet) => {
-			write_bytes(buffer, &mut offset, &packet.get_client_salt().to_le_bytes())?;
-			write_bytes(buffer, &mut offset, &packet.get_server_salt().to_le_bytes())?;
+			write_u64(buffer, &mut offset, packet.get_client_salt())?;
+			write_u64(buffer, &mut offset, packet.get_server_salt())?;
 		}
-		Packets::ChallengeResponse(packet) => {
-			write_bytes(buffer, &mut offset, &packet.get_connection_id().to_le_bytes())?;
-		}
+		Packets::ChallengeResponse(packet) => write_u64(buffer, &mut offset, packet.get_connection_id())?,
 		Packets::Data(packet) => {
-			write_bytes(buffer, &mut offset, &packet.get_connection_id().to_le_bytes())?;
+			write_u64(buffer, &mut offset, packet.get_connection_id())?;
 			write_acknowledgement(buffer, &mut offset, packet.get_acknowledgement())?;
 			write_bytes(buffer, &mut offset, packet.get_data().as_bytes())?;
 		}
 		Packets::Message(packet) => {
-			write_bytes(buffer, &mut offset, &packet.get_connection_id().to_le_bytes())?;
+			write_u64(buffer, &mut offset, packet.get_connection_id())?;
 			write_bytes(buffer, &mut offset, &packet.get_sequence().to_le_bytes())?;
 			write_acknowledgement(buffer, &mut offset, packet.get_acknowledgement())?;
 			write_bytes(buffer, &mut offset, packet.get_data().as_bytes())?;
 		}
-		Packets::Disconnect(packet) => {
-			write_bytes(buffer, &mut offset, &packet.get_connection_id().to_le_bytes())?;
-		}
+		Packets::Disconnect(packet) => write_u64(buffer, &mut offset, packet.get_connection_id())?,
 		Packets::KeepAlive(packet) => {
-			write_bytes(buffer, &mut offset, &packet.get_connection_id().to_le_bytes())?;
+			write_u64(buffer, &mut offset, packet.get_connection_id())?;
 			write_acknowledgement(buffer, &mut offset, packet.get_acknowledgement())?;
 		}
 	}
@@ -241,6 +239,10 @@ fn read_field<const N: usize>(buffer: &[u8], offset: &mut usize) -> Option<[u8; 
 	Some(field)
 }
 
+fn read_u64(buffer: &[u8], offset: &mut usize) -> Option<u64> {
+	Some(u64::from_le_bytes(read_field(buffer, offset)?))
+}
+
 /// Reads the payload that fills the rest of a payload packet.
 fn read_payload(buffer: &[u8], offset: usize) -> Option<Payload> {
 	Payload::new(buffer.get(offset..)?).ok()
@@ -250,6 +252,39 @@ fn read_acknowledgement(buffer: &[u8], offset: &mut usize) -> Option<Acknowledge
 	let ack = u16::from_le_bytes(read_field(buffer, offset)?);
 	let ack_bitfield = u32::from_le_bytes(read_field(buffer, offset)?);
 	Some(Acknowledgement::new(ack, ack_bitfield))
+}
+
+fn read_packet_body(packet_type: PacketType, buffer: &[u8]) -> Option<Packets> {
+	let mut offset = PACKET_HEADER_SIZE;
+	match packet_type {
+		PacketType::Default => None,
+		PacketType::ConnectionRequest => Some(ConnectionRequestPacket::new(read_u64(buffer, &mut offset)?).into()),
+		PacketType::Challenge => {
+			let client_salt = read_u64(buffer, &mut offset)?;
+			let server_salt = read_u64(buffer, &mut offset)?;
+			Some(ChallengePacket::new(client_salt, server_salt).into())
+		}
+		PacketType::ChallengeResponse => Some(ChallengeResponsePacket::new(read_u64(buffer, &mut offset)?).into()),
+		PacketType::Data => {
+			let connection_id = read_u64(buffer, &mut offset)?;
+			let acknowledgement = read_acknowledgement(buffer, &mut offset)?;
+			let data = read_payload(buffer, offset)?;
+			Some(DataPacket::new(connection_id, acknowledgement, data).into())
+		}
+		PacketType::Message => {
+			let connection_id = read_u64(buffer, &mut offset)?;
+			let sequence = u16::from_le_bytes(read_field(buffer, &mut offset)?);
+			let acknowledgement = read_acknowledgement(buffer, &mut offset)?;
+			let data = read_payload(buffer, offset)?;
+			Some(MessagePacket::new(connection_id, sequence, acknowledgement, data).into())
+		}
+		PacketType::Disconnect => Some(DisconnectPacket::new(read_u64(buffer, &mut offset)?).into()),
+		PacketType::KeepAlive => {
+			let connection_id = read_u64(buffer, &mut offset)?;
+			let acknowledgement = read_acknowledgement(buffer, &mut offset)?;
+			Some(KeepAlivePacket::new(connection_id, acknowledgement).into())
+		}
+	}
 }
 
 /// Decodes one complete BETP datagram into its typed packet representation.
@@ -272,46 +307,8 @@ pub fn read_packet(buffer: &[u8]) -> Result<Packets, PacketReadError> {
 	if !(min..=max).contains(&buffer.len()) {
 		return Err(invalid_length());
 	}
-	let mut offset = PACKET_HEADER_SIZE;
 
-	match header.r#type {
-		PacketType::Default => Err(PacketReadError::ReservedPacketType),
-		PacketType::ConnectionRequest => {
-			let client_salt = u64::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			Ok(ConnectionRequestPacket::new(client_salt).into())
-		}
-		PacketType::Challenge => {
-			let client_salt = u64::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			let server_salt = u64::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			Ok(ChallengePacket::new(client_salt, server_salt).into())
-		}
-		PacketType::ChallengeResponse => {
-			let connection_id = u64::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			Ok(ChallengeResponsePacket::new(connection_id).into())
-		}
-		PacketType::Data => {
-			let connection_id = u64::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			let acknowledgement = read_acknowledgement(buffer, &mut offset).ok_or_else(invalid_length)?;
-			let data = read_payload(buffer, offset).ok_or_else(invalid_length)?;
-			Ok(DataPacket::new(connection_id, acknowledgement, data).into())
-		}
-		PacketType::Message => {
-			let connection_id = u64::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			let sequence = u16::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			let acknowledgement = read_acknowledgement(buffer, &mut offset).ok_or_else(invalid_length)?;
-			let data = read_payload(buffer, offset).ok_or_else(invalid_length)?;
-			Ok(MessagePacket::new(connection_id, sequence, acknowledgement, data).into())
-		}
-		PacketType::Disconnect => {
-			let connection_id = u64::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			Ok(DisconnectPacket::new(connection_id).into())
-		}
-		PacketType::KeepAlive => {
-			let connection_id = u64::from_le_bytes(read_field(buffer, &mut offset).ok_or_else(invalid_length)?);
-			let acknowledgement = read_acknowledgement(buffer, &mut offset).ok_or_else(invalid_length)?;
-			Ok(KeepAlivePacket::new(connection_id, acknowledgement).into())
-		}
-	}
+	read_packet_body(header.r#type, buffer).ok_or_else(invalid_length)
 }
 
 use std::io::Read as _;

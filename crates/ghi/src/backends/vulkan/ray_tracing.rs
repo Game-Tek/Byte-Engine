@@ -112,17 +112,11 @@ fn check_hit_group_sets(shaders: &[Shader], builder: &crate::resources::pipeline
 	let ray_generation = &shaders[builder.ray_generation.handle.index() as usize];
 	for hit_group in builder.hit_groups {
 		let closest_hit = &shaders[hit_group.handle.index() as usize];
-		for (index, set) in closest_hit.descriptor_sets.iter().enumerate() {
-			let matches = ray_generation
-				.descriptor_sets
-				.get(index)
-				.is_some_and(|declared| declared.layout().identity() == set.layout().identity());
-			assert!(
-				matches,
-				"Vulkan ray tracing pipeline creation failed because a closest-hit shader declares descriptor set {index} as layout `{}`, which the ray generation shader doesn't declare at that position. The most likely cause is that the closest-hit shader declares its sets in another order than the ray generation shader, or declares a set the ray generation shader leaves out. Declare the ray generation shader's first sets in the closest-hit shader, in the same order.",
-				set.layout().name(),
-			);
-		}
+		crate::resources::shader::check_ray_tracing_set_prefix(
+			"Vulkan",
+			&ray_generation.descriptor_sets,
+			&closest_hit.descriptor_sets,
+		);
 	}
 }
 

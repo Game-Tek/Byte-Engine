@@ -34,14 +34,148 @@ pub(crate) trait GpuProcessor {
 	fn process(&mut self, request: Self::Request, input: Vec<u8>) -> Self::Result;
 }
 
+/// The `WorkerThread` struct owns a worker thread and its request sender, joining the thread cleanly when dropped.
+pub(crate) struct WorkerThread<S> {
+	/// `None` once the worker was asked to shut down.
+	sender: Option<S>,
+	worker: Option<JoinHandle<()>>,
+}
+
+impl<S> WorkerThread<S> {
+	/// Spawns a thread named `name`, runs `initialize` on it, waits for the startup handshake, and then runs `serve`.
+	pub(crate) fn spawn<P, E: From<GpuWorkerError> + Send + 'static>(
+		name: &str,
+		sender: S,
+		initialize: impl FnOnce() -> Result<P, E> + Send + 'static,
+		serve: impl FnOnce(P) + Send + 'static,
+	) -> Result<Self, E> {
+		let (startup, startup_receiver) = mpsc::sync_channel(1);
+		let worker = std::thread::Builder::new()
+			.name(name.to_string())
+			.spawn(move || match initialize() {
+				Ok(processor) => {
+					let _ = startup.send(Ok(()));
+					serve(processor);
+				}
+				Err(error) => {
+					let _ = startup.send(Err(error));
+				}
+			})
+			.map_err(|error| GpuWorkerError::ThreadCreation(error.to_string()))?;
+
+		// A worker that stops before it reports is as unavailable as one whose factory failed.
+		match startup_receiver
+			.recv()
+			.unwrap_or_else(|_| Err(GpuWorkerError::Unavailable.into()))
+		{
+			Ok(()) => Ok(Self {
+				sender: Some(sender),
+				worker: Some(worker),
+			}),
+			Err(error) => {
+				let _ = worker.join();
+				Err(error)
+			}
+		}
+	}
+
+	/// Returns the sender handle for submitting work to this thread.
+	pub(crate) fn sender(&self) -> &S {
+		self.sender
+			.as_ref()
+			.expect("WorkerThread::sender is only called before Drop")
+	}
+
+	/// Creates a handle with no running thread, for tests simulating an unavailable worker.
+	#[cfg(test)]
+	pub(crate) fn unavailable(sender: S) -> Self {
+		Self {
+			sender: Some(sender),
+			worker: None,
+		}
+	}
+}
+
+impl<S> Drop for WorkerThread<S> {
+	fn drop(&mut self) {
+		// Closing the channel asks the worker to finish the requests already queued and stop.
+		drop(self.sender.take());
+		if let Some(worker) = self.worker.take() {
+			let _ = worker.join();
+		}
+	}
+}
+
+/// The `LazyWorker` struct manages a thread-confined GPU worker that may be initialized eagerly, lazily on first use,
+/// or permanently marked unavailable.
+pub(crate) struct LazyWorker<T, U = ()> {
+	state: utils::sync::Mutex<LazyWorkerState<T, U>>,
+}
+
+enum LazyWorkerState<T, U> {
+	Uninitialized,
+	Ready(T),
+	Unavailable(U),
+}
+
+impl<T, U> LazyWorker<T, U> {
+	/// Creates a worker that defers initialization until the first call to [`Self::with_or_init`].
+	pub(crate) fn lazy() -> Self {
+		Self {
+			state: utils::sync::Mutex::new(LazyWorkerState::Uninitialized),
+		}
+	}
+
+	/// Creates a worker that is already initialized.
+	pub(crate) fn ready(worker: T) -> Self {
+		Self {
+			state: utils::sync::Mutex::new(LazyWorkerState::Ready(worker)),
+		}
+	}
+
+	/// Creates a worker that is permanently unavailable.
+	pub(crate) fn unavailable(reason: U) -> Self {
+		Self {
+			state: utils::sync::Mutex::new(LazyWorkerState::Unavailable(reason)),
+		}
+	}
+
+	/// Returns a value derived from the active worker, initializing it on first call if needed.
+	///
+	/// If `initialize` fails, `on_unavailable` converts the error into the stored unavailable state and returns it.
+	/// Subsequent calls while unavailable invoke `when_unavailable` with the stored state.
+	pub(crate) fn with_or_init<R, E>(
+		&self,
+		initialize: impl FnOnce() -> Result<T, E>,
+		on_unavailable: impl FnOnce(E) -> (U, E),
+		when_unavailable: impl FnOnce(&U) -> E,
+		project: impl FnOnce(&T) -> R,
+	) -> Result<R, E> {
+		let mut state = self.state.lock();
+		if matches!(*state, LazyWorkerState::Uninitialized) {
+			match initialize() {
+				Ok(worker) => *state = LazyWorkerState::Ready(worker),
+				Err(error) => {
+					let (reason, error) = on_unavailable(error);
+					*state = LazyWorkerState::Unavailable(reason);
+					return Err(error);
+				}
+			}
+		}
+		match &*state {
+			LazyWorkerState::Ready(worker) => Ok(project(worker)),
+			LazyWorkerState::Unavailable(reason) => Err(when_unavailable(reason)),
+			LazyWorkerState::Uninitialized => unreachable!("The state was initialized above."),
+		}
+	}
+}
+
 /// The `GpuWorker` struct lets asset handlers on the shared worker pool use a GHI processor that must stay on one thread.
 ///
 /// Spawn it with the processor factory, clone a [`GpuWorkerSender`] with [`Self::sender`], and await
 /// [`GpuWorkerSender::submit`]. A bounded channel applies backpressure without holding a mutex across awaits.
 pub(crate) struct GpuWorker<P: GpuProcessor> {
-	/// `None` once the worker was asked to shut down.
-	sender: Option<flume::Sender<Request<P>>>,
-	worker: Option<JoinHandle<()>>,
+	thread: WorkerThread<flume::Sender<Request<P>>>,
 }
 
 /// The `GpuWorkerSender` struct submits requests to a [`GpuWorker`] without borrowing the worker across awaits.
@@ -134,44 +268,14 @@ impl<P: GpuProcessor + 'static> GpuWorker<P> {
 	) -> Result<Self, E> {
 		// One request running on the GPU plus one queued so the next input is ready without unbounded buffering.
 		let (sender, receiver) = flume::bounded(2);
-		let (startup, startup_receiver) = mpsc::sync_channel(1);
-		let worker = std::thread::Builder::new()
-			.name(name.to_string())
-			.spawn(move || match initialize() {
-				Ok(processor) => {
-					let _ = startup.send(Ok(()));
-					serve(processor, receiver);
-				}
-				Err(error) => {
-					let _ = startup.send(Err(error));
-				}
-			})
-			.map_err(|error| GpuWorkerError::ThreadCreation(error.to_string()))?;
-
-		// A worker that stops before it reports is as unavailable as one whose factory failed.
-		match startup_receiver
-			.recv()
-			.unwrap_or_else(|_| Err(GpuWorkerError::Unavailable.into()))
-		{
-			Ok(()) => Ok(Self {
-				sender: Some(sender),
-				worker: Some(worker),
-			}),
-			Err(error) => {
-				let _ = worker.join();
-				Err(error)
-			}
-		}
+		let thread = WorkerThread::spawn(name, sender, initialize, move |processor| serve(processor, receiver))?;
+		Ok(Self { thread })
 	}
 
 	/// Returns a cloneable sender handle for submitting requests to this worker.
 	pub(crate) fn sender(&self) -> GpuWorkerSender<P> {
 		GpuWorkerSender {
-			sender: self
-				.sender
-				.as_ref()
-				.expect("GpuWorker::sender is only called before Drop")
-				.clone(),
+			sender: self.thread.sender().clone(),
 		}
 	}
 
@@ -180,18 +284,7 @@ impl<P: GpuProcessor + 'static> GpuWorker<P> {
 	pub(crate) fn unavailable() -> Self {
 		let (sender, _) = flume::bounded(1);
 		Self {
-			sender: Some(sender),
-			worker: None,
-		}
-	}
-}
-
-impl<P: GpuProcessor> Drop for GpuWorker<P> {
-	fn drop(&mut self) {
-		// Closing the channel asks the worker to finish the requests already queued and stop.
-		drop(self.sender.take());
-		if let Some(worker) = self.worker.take() {
-			let _ = worker.join();
+			thread: WorkerThread::unavailable(sender),
 		}
 	}
 }

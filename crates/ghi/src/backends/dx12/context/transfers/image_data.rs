@@ -161,44 +161,4 @@ impl Device {
 			readback.data.bytes = compact;
 		}
 	}
-
-	pub(crate) fn clear_color_bytes(clear: crate::ClearValue) -> [u8; 4] {
-		match clear {
-			crate::ClearValue::None => [0, 0, 0, 0],
-			crate::ClearValue::Color(color) => [
-				(color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-				(color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-				(color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-				(color.a.clamp(0.0, 1.0) * 255.0).round() as u8,
-			],
-			crate::ClearValue::Integer(r, g, b, a) => [
-				r.min(u8::MAX as u32) as u8,
-				g.min(u8::MAX as u32) as u8,
-				b.min(u8::MAX as u32) as u8,
-				a.min(u8::MAX as u32) as u8,
-			],
-			crate::ClearValue::Depth(_) => [0, 0, 0, 0],
-		}
-	}
-
-	pub(crate) fn clear_color_f32(clear: ClearValue) -> [f32; 4] {
-		match clear {
-			ClearValue::None => [0.0, 0.0, 0.0, 0.0],
-			ClearValue::Color(color) => [color.r, color.g, color.b, color.a],
-			ClearValue::Integer(r, g, b, a) => [
-				(r.min(u8::MAX as u32) as f32) / 255.0,
-				(g.min(u8::MAX as u32) as f32) / 255.0,
-				(b.min(u8::MAX as u32) as f32) / 255.0,
-				(a.min(u8::MAX as u32) as f32) / 255.0,
-			],
-			ClearValue::Depth(_) => [0.0, 0.0, 0.0, 0.0],
-		}
-	}
-
-	pub(crate) fn clear_depth_value(clear: ClearValue) -> f32 {
-		match clear {
-			ClearValue::Depth(depth) => depth,
-			_ => 1.0,
-		}
-	}
 }

@@ -21,16 +21,7 @@ pub struct Generator<'p> {
 	/// The linked program whose nodes the generator reads.
 	pub(crate) program: &'p besl::Program<'p>,
 	pub(crate) minified: bool,
-	pub(crate) in_compute_body: bool,
-	pub(crate) compute_stage_context: Option<ComputeStageContext>,
-	pub(crate) raster_stage_context: Option<RasterStageContext>,
-	pub(crate) task_stage_context: Option<TaskStageContext>,
-	pub(crate) mesh_stage_context: Option<MeshStageContext>,
-	/// Set while emitting a ray generation or closest-hit shader.
-	pub(crate) ray_tracing_stage_context: Option<RayTracingStageContext>,
-	/// Set while emitting a tile shader, together with `compute_stage_context`: a tile function is a kernel whose
-	/// body follows the compute rules, plus the imageblock it writes its outputs to.
-	pub(crate) tile_stage_context: Option<TileStageContext>,
+	pub(crate) stage_context: Option<StageContext>,
 	/// The bytes of each `[[threadgroup(n)]]` argument of the last tile function generated, by index. Empty for every
 	/// other stage. See [`Self::tile_threadgroup_memory`].
 	pub(crate) tile_threadgroup_memory: Vec<u32>,
@@ -127,7 +118,6 @@ pub(crate) struct MeshStageContext {
 	pub(crate) has_resources: bool,
 	pub(crate) has_push_constant: bool,
 	pub(crate) has_task_payload: bool,
-	pub(crate) uses_render_target_array_index: bool,
 	/// Mesh output fields in declaration order, each with whether it belongs to `VertexOutput` instead of
 	/// `PrimitiveOutput`.
 	pub(crate) mesh_output_fields: Vec<(bool, String)>,
@@ -201,6 +191,65 @@ pub(crate) struct RasterStageContext {
 	pub(crate) early_fragment_tests: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum StageContext {
+	Compute(ComputeStageContext),
+	/// A tile function is a kernel whose body follows the compute rules, plus the imageblock it writes its outputs to.
+	Tile {
+		compute: ComputeStageContext,
+		tile: TileStageContext,
+	},
+	Raster(RasterStageContext),
+	Task(TaskStageContext),
+	Mesh(MeshStageContext),
+	RayTracing(RayTracingStageContext),
+}
+
+impl StageContext {
+	pub(crate) fn has_push_constant(&self) -> bool {
+		match self {
+			Self::Compute(context) | Self::Tile { compute: context, .. } => context.has_push_constant,
+			Self::Raster(context) => context.has_push_constant,
+			Self::Task(context) => context.has_push_constant,
+			Self::Mesh(context) => context.has_push_constant,
+			Self::RayTracing(context) => context.has_push_constant,
+		}
+	}
+
+	pub(crate) fn has_resources(&self) -> bool {
+		match self {
+			Self::Compute(context) | Self::Tile { compute: context, .. } => context.has_resources,
+			Self::Raster(context) => context.has_resources,
+			Self::Task(context) => context.has_resources,
+			Self::Mesh(context) => context.has_resources,
+			Self::RayTracing(_) => true,
+		}
+	}
+
+	pub(crate) fn workgroups(&self) -> &[StageWorkgroup] {
+		match self {
+			Self::Compute(context) | Self::Tile { compute: context, .. } => &context.workgroups,
+			Self::Task(context) => &context.workgroups,
+			Self::Mesh(context) => &context.workgroups,
+			Self::Raster(_) | Self::RayTracing(_) => &[],
+		}
+	}
+
+	pub(crate) fn tile(&self) -> Option<&TileStageContext> {
+		match self {
+			Self::Tile { tile, .. } => Some(tile),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn mesh(&self) -> Option<&MeshStageContext> {
+		match self {
+			Self::Mesh(mesh) => Some(mesh),
+			_ => None,
+		}
+	}
+}
+
 #[derive(Default)]
 pub(crate) struct ClassifiedNodes<'a> {
 	pub(crate) bindings: Vec<&'a besl::NodeId>,
@@ -227,13 +276,7 @@ impl<'p> Generator<'p> {
 		Generator {
 			program,
 			minified: !cfg!(debug_assertions), // Minify by default in release mode
-			in_compute_body: false,
-			compute_stage_context: None,
-			raster_stage_context: None,
-			task_stage_context: None,
-			mesh_stage_context: None,
-			ray_tracing_stage_context: None,
-			tile_stage_context: None,
+			stage_context: None,
 			tile_threadgroup_memory: Vec::new(),
 			in_stage_interface_struct: false,
 			in_fragment_output_body: false,
@@ -249,6 +292,14 @@ impl<'p> Generator<'p> {
 	pub fn minified(mut self, minified: bool) -> Self {
 		self.minified = minified;
 		self
+	}
+
+	pub(crate) fn tile_stage_context(&self) -> Option<&TileStageContext> {
+		self.stage_context.as_ref().and_then(StageContext::tile)
+	}
+
+	pub(crate) fn mesh_stage_context(&self) -> Option<&MeshStageContext> {
+		self.stage_context.as_ref().and_then(StageContext::mesh)
 	}
 
 	/// Returns the hidden kernel values a function forwards, as analyzed for the shader being generated.

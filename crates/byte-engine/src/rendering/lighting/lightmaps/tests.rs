@@ -2,10 +2,15 @@
 //! small image.
 
 use besl::vm::{
-	AccelerationStructure, BottomLevelStructure, Buffer, ExecutableProgram, Instance, Place, RayTracingPipeline, Texture, Value,
+	AccelerationStructure, BottomLevelStructure, Buffer, ExecutableProgram, Instance, RayTracingPipeline, Texture, Value,
 };
 
-use crate::rendering::shaders::shader_vm_test::{asset_source, compile, run_at, with_engine_modules};
+use super::gpu::LightmapBakeParameters;
+use super::guides::LightmapGuideGroup;
+use super::texels::LightmapTexel;
+use crate::rendering::shaders::shader_vm_test::{
+	asset_source, compile, run_at, with_engine_modules, write_pod, write_pod_slice,
+};
 
 /// The paths each fixture texel traces.
 const SAMPLES: u32 = 64;
@@ -87,42 +92,45 @@ fn trace_texel(
 	let (pipeline, trace) = (kernel("lightmap-trace.besl"), kernel("lightmap-trace.besl"));
 	let pipeline = RayTracingPipeline::new(pipeline, vec![hit]).expect("the fixture hit should run in the trace");
 	let mut parameters = trace.buffer("lightmap_parameters");
-	for (member, value) in [
-		("texel_count", Value::U32(1)),
-		("samples", Value::U32(samples)),
-		("bounces", Value::U32(bounces)),
-		("environment_intensity", Value::F32(intensity)),
-		("extent", Value::U32(1)),
-		("pass", Value::U32(0)),
-		("learning_samples", Value::U32(learning)),
-		("group_count", Value::U32(1)),
-	] {
-		parameters.write(member, value).expect("bake parameters");
-	}
+	write_pod(
+		&mut parameters,
+		&LightmapBakeParameters {
+			texel_count: 1,
+			samples,
+			bounces,
+			environment_intensity: intensity,
+			extent: 1,
+			learning_samples: learning,
+			group_count: 1,
+			..Default::default()
+		},
+	);
 	let mut texels = trace.array_buffer("lightmap_texels", 1);
-	for (member, value) in [
-		("position", Value::Vec3F([0.0; 3])),
-		("pixel", Value::U32(0)),
-		("normal", Value::Vec3F([0.0, 1.0, 0.0])),
-		("offset", Value::F32(0.01)),
-	] {
-		texels.write(Place::from(0).member(member), value).expect("texel");
-	}
+	write_pod_slice(
+		&mut texels,
+		&[LightmapTexel {
+			position: [0.0; 3],
+			pixel: 0,
+			normal: [0.0, 1.0, 0.0],
+			offset: 0.01,
+		}],
+	);
 	let mut accumulation = trace.array_buffer("lightmap_accumulation", 1);
 	let mut escapes = trace.array_buffer("lightmap_escapes", 1);
 	let mut lights = trace.buffer("lighting_data");
-	lights.write("light_count", Value::U32(0)).expect("light count");
 	let mut environment: Texture = Texture::from_texels(1, 1, &[[sky, sky, sky, 1.0]]);
 	// The texel is its own guide group.
 	let mut groups = trace.array_buffer("lightmap_groups", 1);
-	groups.write(Place::from(0).member("first"), Value::U32(0)).expect("group");
-	groups.write(Place::from(0).member("count"), Value::U32(1)).expect("group");
-	groups.write(Place::from(0).member("axis"), Value::U32(0)).expect("group");
+	write_pod_slice(
+		&mut groups,
+		&[LightmapGuideGroup {
+			first: 0,
+			count: 1,
+			axis: 0,
+		}],
+	);
 	let mut group_texels = trace.array_buffer("lightmap_group_texels", 1);
 	let mut texel_groups = trace.array_buffer("lightmap_texel_groups", 1);
-	for buffer in [&mut group_texels, &mut texel_groups] {
-		buffer.write(0, Value::U32(0)).expect("group index");
-	}
 	let mut cells = trace.array_buffer("lightmap_guide_cells", 64);
 	let mut guides = trace.array_buffer("lightmap_guides", 72);
 
@@ -227,20 +235,15 @@ fn the_resolve_averages_paths_and_dilation_fills_empty_texels_ring_by_ring() {
 	parameters.write("samples", Value::U32(4)).expect("samples");
 	// Texel (1, 1) holds a lit traced texel, and (3, 0) one whose paths all hit back faces.
 	let mut indices = dilate.array_buffer("lightmap_texel_indices", 16);
-	for pixel in 0..16 {
-		let traced = match pixel {
-			5 => 0,
-			3 => 1,
-			_ => NO_TEXEL,
-		};
-		indices.write(pixel, Value::U32(traced)).expect("index");
-	}
+	let mut index_data = [NO_TEXEL; 16];
+	index_data[5] = 0;
+	index_data[3] = 1;
+	write_pod_slice(&mut indices, &index_data);
 	let mut accumulation = dilate.array_buffer("lightmap_accumulation", 2);
-	accumulation.write(0, Value::Vec4F([4.0, 8.0, 12.0, 0.0])).expect("sum");
-	accumulation.write(1, Value::Vec4F([4.0, 4.0, 4.0, 4.0])).expect("sum");
+	write_pod_slice(&mut accumulation, &[[4.0_f32, 8.0, 12.0, 0.0], [4.0, 4.0, 4.0, 4.0]]);
 	// One of the lit texel's four paths reached the environment.
 	let mut escapes = dilate.array_buffer("lightmap_escapes", 2);
-	escapes.write(0, Value::F32(1.0)).expect("escapes");
+	write_pod_slice(&mut escapes, &[1.0_f32, 0.0]);
 	let mut light = dilate.array_buffer("lightmap_light", 16);
 	let mut dilated = dilate.array_buffer("lightmap_dilated", 16);
 

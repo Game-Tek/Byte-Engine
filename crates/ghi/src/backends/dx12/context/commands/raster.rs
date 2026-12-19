@@ -205,37 +205,6 @@ impl Device {
 		);
 	}
 
-	/// Binds a stored mesh and encodes a native DX12 indexed draw command.
-	pub(crate) fn draw_mesh_native(&mut self, command_buffer_handle: CommandBufferHandle, mesh_handle: MeshHandle) {
-		let command_list = self.command_list(command_buffer_handle);
-		let Some(mesh) = self.meshes.get(mesh_handle.index() as usize) else {
-			return;
-		};
-		let (Some(vertex_resource), Some(index_resource)) = (mesh.vertex_resource.clone(), mesh.index_resource.clone()) else {
-			return;
-		};
-		let vertex_view = D3D12_VERTEX_BUFFER_VIEW {
-			BufferLocation: unsafe { vertex_resource.GetGPUVirtualAddress() },
-			SizeInBytes: mesh.vertex_bytes,
-			StrideInBytes: mesh.vertex_size.min(u32::MAX as usize) as u32,
-		};
-		let index_view = D3D12_INDEX_BUFFER_VIEW {
-			BufferLocation: unsafe { index_resource.GetGPUVirtualAddress() },
-			SizeInBytes: mesh.index_bytes,
-			Format: DXGI_FORMAT_R16_UINT,
-		};
-		unsafe {
-			command_list.IASetVertexBuffers(0, Some(&[vertex_view]));
-			command_list.IASetIndexBuffer(Some(&index_view));
-			command_list.DrawIndexedInstanced(mesh.index_count, 1, 0, 0, 0);
-		}
-		// The mesh's view replaced the bound ones, so a later pipeline bind has none to restride.
-		self.command_buffers[command_buffer_handle.index() as usize]
-			.vertex_buffer_views
-			.clear();
-		self.mark_command_buffer_work(command_buffer_handle);
-	}
-
 	/// Returns a stable RTV, or DSV for a depth format, over some layers of one native resource, and keeps its heap
 	/// alive with the recording.
 	pub(crate) fn retained_attachment_view(
@@ -450,7 +419,7 @@ impl Device {
 			);
 			match (target.clear, integer_clear(target)) {
 				(Some(clear), _) if target.depth => unsafe {
-					command_list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, Self::clear_depth_value(clear), 0, None);
+					command_list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, clear.depth_or(1.0), 0, None);
 				},
 				(Some(clear), Some(image_handle)) => {
 					self.record_image_clear(command_buffer_handle, image_handle, clear, sequence_index, false);
@@ -463,7 +432,7 @@ impl Device {
 					);
 				}
 				(Some(clear), None) => unsafe {
-					command_list.ClearRenderTargetView(handle, &Self::clear_color_f32(clear), None);
+					command_list.ClearRenderTargetView(handle, &clear.to_rgba_f32(), None);
 				},
 				(None, _) => {}
 			}
@@ -647,6 +616,48 @@ impl Device {
 
 		unsafe {
 			command_list.RSSetScissorRects(&[scissor]);
+		}
+	}
+
+	/// Binds a pipeline's root signature, its pipeline state or ray-tracing state object, and its raster topology.
+	pub(crate) fn bind_pipeline_native_state(
+		&mut self,
+		command_buffer_handle: CommandBufferHandle,
+		pipeline_handle: PipelineHandle,
+	) {
+		let command_list = self.command_list(command_buffer_handle);
+		let Some(pipeline) = self.pipelines.get(pipeline_handle.index() as usize) else {
+			return;
+		};
+
+		if let Some(layout) = self.pipeline_layouts.get(pipeline.layout.index() as usize) {
+			unsafe {
+				match pipeline.kind {
+					PipelineKind::Compute | PipelineKind::RayTracing => {
+						command_list.SetComputeRootSignature(&layout.root_signature)
+					}
+					PipelineKind::Raster => command_list.SetGraphicsRootSignature(&layout.root_signature),
+				}
+			}
+		}
+		match &pipeline.native {
+			NativePipeline::State(pipeline_state) => unsafe { command_list.SetPipelineState(pipeline_state) },
+			NativePipeline::RayTracing(ray_tracing) => unsafe { command_list.SetPipelineState1(&ray_tracing.state_object) },
+		}
+		if matches!(pipeline.kind, PipelineKind::Raster) {
+			unsafe { command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+			// D3D12 reads vertex strides from the views, so vertex buffers bound before the pipeline take its strides now.
+			let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
+			command_buffer.vertex_strides.clone_from(&pipeline.vertex_strides);
+			let mut restrided = false;
+			for (slot, view) in command_buffer.vertex_buffer_views.iter_mut().enumerate() {
+				let stride = pipeline.vertex_strides.get(slot).copied().unwrap_or(0);
+				restrided |= view.StrideInBytes != stride;
+				view.StrideInBytes = stride;
+			}
+			if restrided {
+				unsafe { command_list.IASetVertexBuffers(0, Some(&command_buffer.vertex_buffer_views)) };
+			}
 		}
 	}
 }

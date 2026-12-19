@@ -1,12 +1,5 @@
-//! Lowers the values of a BEMX graph into the BESL statements that compute them.
-//!
-//! A renderer's [`ProgramGenerator`](crate::shader::program::ProgramGenerator) owns what a
-//! material program looks like: its entry point, its bindings, and how the surface reaches the BRDF. What every
-//! generator shares is how a node computes its value, which is what this module writes. The generator describes
-//! the values only it can supply, such as the shaded point's normal or how a texture is sampled, by implementing
-//! [`Stage`], then asks a [`Lowering`] for the value of each surface input and writes those values wherever its
-//! program expects them.
-//!
+//! Lowers BEMX graph nodes into `f32` BESL statements via a renderer-supplied [`Stage`] and [`Lowering`].
+//! Each computed node lands in its own local so shared values compute once and only reachable nodes are emitted.
 //! ```
 //! use besl::parser::Node;
 //! use resource_management::formats::bemx::{self, besl::{Coordinates, Input, LowerError, Lowering, Stage}};
@@ -45,9 +38,6 @@
 //! statements.push(Node::member_assignment("roughness", roughness.syntax));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-//!
-//! Values are computed in `f32`. Every node that does work lands in its own local, so a value read twice is
-//! computed once, and only the nodes a requested value reaches are written.
 
 use std::fmt::{Display, Formatter};
 
@@ -81,8 +71,7 @@ pub enum Input {
 	TexCoord,
 	/// The frame clock's elapsed time in seconds, an `f32`.
 	Time,
-	/// Where the shaded point lies on the screen, from zero at the top-left corner to one at the bottom-right one, a
-	/// `vec2f`.
+	/// Normalized `[0, 1]` screen position (`vec2f`, top-left origin).
 	ScreenPosition,
 }
 
@@ -95,54 +84,33 @@ pub enum Backdrop {
 	Position,
 }
 
-/// The `Stage` trait lets a program generator supply the values of a BEMX graph that depend on its renderer.
-///
-/// Implement it on the generator's per-program state, which can also record what the graph used, such as whether it
-/// samples textures, while [`Lowering`] asks for each value.
+/// Renderer-specific value provider for [`Lowering`] (also tracks graph usage such as texture sampling).
 pub trait Stage<'a> {
-	/// Returns an `f32` BESL expression reading `input` at the shaded point or for its frame, or `None` when the stage
-	/// doesn't carry it, which fails the lowering with [`LowerError::UnavailableInput`].
+	/// Returns a BESL expression for `input`, or `None` to fail with [`LowerError::UnavailableInput`].
 	fn input(&mut self, input: Input) -> Option<Node<'a>>;
 
-	/// Returns a BESL expression of the change of `input` from the shaded pixel to its neighbour along `axis`, of the
-	/// type [`Stage::input`] gives it.
-	///
-	/// [`Lowering`] asks for [`Input::Position`], [`Input::TexCoord`], and [`Input::ScreenPosition`] alone, and only
-	/// to measure an image coordinate a graph computes. Return `None`, as the default does, when the stage samples with derivatives the
-	/// hardware takes, such as a raster fragment, or carries no neighbours; images then get [`Coordinates`] without
-	/// differences.
+	/// Per-pixel screen-space delta of `input` along `axis` for explicit LOD on computed UVs; return `None` when hardware derivatives handle it.
 	fn difference(&mut self, input: Input, axis: ScreenAxis) -> Option<Node<'a>> {
 		let _ = (input, axis);
 
 		None
 	}
 
-	/// Returns a BESL expression reading `backdrop` of the opaque scene behind the surface at the `vec2f` screen
-	/// position `at`.
-	///
-	/// Return `None`, as the default does, when the stage draws its surfaces before the scene behind them, such as a
-	/// masked coverage pass; the lowering then fails with [`LowerError::UnavailableBackdrop`].
+	/// Reads opaque scene `backdrop` at `vec2f` screen position `at`, or `None` to fail with [`LowerError::UnavailableBackdrop`].
 	fn backdrop(&mut self, backdrop: Backdrop, at: Node<'a>) -> Option<Node<'a>> {
 		let _ = (backdrop, at);
 
 		None
 	}
 
-	/// Returns a BESL expression reading the geometric property `name` as `type`, for a
-	/// [`GraphNode::GeometricProperty`] node, or `None` when the stage's domain carries no such property, which fails
-	/// the lowering with [`LowerError::UnavailableProperty`].
-	///
-	/// Each domain names its own properties, such as a UI element's `size`. The lowering holds the value fixed across a
-	/// pixel. The default carries none.
+	/// Reads domain-specific [`GraphNode::GeometricProperty`] `name` (held constant across a pixel), or `None` for [`LowerError::UnavailableProperty`].
 	fn property(&mut self, name: &'a str, r#type: Type) -> Option<Node<'a>> {
 		let _ = (name, r#type);
 
 		None
 	}
 
-	/// Returns a `vec4f` BESL expression sampling the texture parameter named `texture` at `coordinates`.
-	///
-	/// Return [`LowerError::UnknownTexture`] when the material declares no such texture.
+	/// Samples `texture` (`vec4f`) at `coordinates`, or returns [`LowerError::UnknownTexture`].
 	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError>;
 
 	/// Returns a `vec2f` BESL expression of the coordinate where `march` meets its height field, which the
@@ -156,12 +124,7 @@ pub trait Stage<'a> {
 		})
 	}
 
-	/// Returns a BESL expression reading the parameter named `name`, as the `f32` type of the same width as `type`.
-	///
-	/// A name or a literal is read wherever the graph uses the parameter. Any other expression, such as a buffer read,
-	/// is bound to a local where the graph first reads it, so it runs once.
-	///
-	/// Return [`LowerError::UnknownParameter`] when the material declares no such parameter with that type.
+	/// Reads parameter `name` (non-trivial expressions are bound once to a local), or returns [`LowerError::UnknownParameter`].
 	fn parameter(&mut self, name: &'a str, r#type: Type) -> Result<Node<'a>, LowerError>;
 }
 
@@ -172,13 +135,11 @@ pub enum ScreenAxis {
 	Y,
 }
 
-/// The `Coordinates` struct hands [`Stage::sample`] the coordinate an image samples at, so the stage can pick the
-/// texture's level of detail from how the coordinate changes across the pixel.
+/// Sampling coordinate plus optional finite differences for explicit texture LOD in [`Stage::sample`].
 pub struct Coordinates<'a> {
 	/// The `vec2f` coordinate at the shaded pixel.
 	pub value: Node<'a>,
-	/// The `vec2f` change of the coordinate to the neighbouring pixel along x and along y, or `None` when the stage
-	/// carries no [`Stage::difference`].
+	/// Screen-space x/y coordinate deltas, or `None` when the stage supplies no [`Stage::difference`].
 	pub differences: Option<[Node<'a>; 2]>,
 }
 
@@ -200,9 +161,7 @@ pub struct March<'a> {
 	pub max_steps: u32,
 }
 
-/// The `Expression` struct carries one lowered value: its BESL syntax and the BEMX type it holds.
-///
-/// The syntax is a name, a literal, or a stage expression, so reading it again costs nothing.
+/// Lowered BESL expression (name, literal, or stage expression, so cheap to re-read) paired with its BEMX type.
 #[derive(Clone, Debug)]
 pub struct Expression<'a> {
 	pub syntax: Node<'a>,
@@ -225,10 +184,7 @@ impl<'a> Expression<'a> {
 	}
 }
 
-/// The `Lowering` struct writes the BESL statements that compute the values a generator asks for.
-///
-/// Ask for values with [`Lowering::value`] and [`Lowering::tangent_normal`], then take the statements with
-/// [`Lowering::finish`] and place them before the code that reads the returned expressions.
+/// Stateful BEMX-to-BESL lowerer: query via [`Lowering::value`]/[`Lowering::tangent_normal`], then extract statements with [`Lowering::finish`].
 pub struct Lowering<'a, S> {
 	graph: &'a Graph,
 	stage: S,
@@ -237,17 +193,13 @@ pub struct Lowering<'a, S> {
 	values: Vec<Option<Expression<'a>>>,
 	/// The tangent-space normal of each normal-map node, once it has been asked for.
 	tangent_normals: Vec<(NodeId, Expression<'a>)>,
-	/// The raw sample of each texture at each coordinate, shared by every image node that samples it there. A `None`
-	/// coordinate is the mesh's own.
+	/// Memoized raw `vec4f` texture samples keyed by `(texture, coordinate)` (`None` = mesh UV).
 	samples: Vec<((&'a str, Option<NodeId>), Expression<'a>)>,
-	/// Whether each node's value moves when `position`, `texcoord`, and `screenposition` move. Empty until an image
-	/// samples at a computed coordinate.
+	/// Lazily populated mask of nodes that vary with `position`/`texcoord`/`screenposition` (for UV differencing).
 	varying: Vec<bool>,
-	/// The value of each node with `position`, `texcoord`, and `screenposition` moved to the neighbouring pixel along
-	/// x and along y. Empty until an image samples at a computed coordinate.
+	/// Memoized neighbor-pixel node values along X and Y (lazily allocated for computed-UV differencing).
 	shifted: [Vec<Option<Expression<'a>>>; 2],
-	/// The axis `position`, `texcoord`, and `screenposition` are moved along while a computed coordinate is lowered
-	/// again, if any.
+	/// Active finite-difference axis while re-lowering a computed UV at a neighbor pixel.
 	shift: Option<ScreenAxis>,
 	/// The read of each parameter, shared by every parameter node that reads it.
 	parameters: Vec<(&'a str, Expression<'a>)>,
@@ -274,9 +226,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		}
 	}
 
-	/// Returns the value of `node`, writing the statements that compute it and everything it reads.
-	///
-	/// The surface node produces no value; asking for it reports [`LowerError::NotAValue`].
+	/// Lowers `node` and its dependencies; fails with [`LowerError::NotAValue`] for the surface node.
 	pub fn value(&mut self, node: NodeId) -> Result<Expression<'a>, LowerError> {
 		if self.graph.r#type(node).is_none() {
 			return Err(LowerError::NotAValue { node });
@@ -287,17 +237,13 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		Ok(self.values[node.index()].clone().expect("The node was lowered above."))
 	}
 
-	/// Returns the tangent-space normal a normal-map node decodes, or `None` for any other node.
-	///
-	/// A renderer that shades in the tangent frame reads this instead of [`Lowering::value`], which turns the same
-	/// normal into world space only to have the renderer turn it back. The result is not normalized.
+	/// Returns the unnormalized tangent-space normal for a default-frame `NormalMap` node (avoiding a world-space round trip), else `None`.
 	pub fn tangent_normal(&mut self, node: NodeId) -> Result<Option<Expression<'a>>, LowerError> {
 		let GraphNode::NormalMap { value, scale, frame } = *self.graph.node(node) else {
 			return Ok(None);
 		};
 
-		// A map turned out of a frame of its own has no normal in the geometry's tangent frame to hand over. An axis
-		// that reads the geometry's own is no frame of its own, as MaterialX writes the defaults.
+		// Custom tangent frames can't be returned in geometry tangent space; default geometry axes still count as default.
 		let graph = self.graph;
 		let own_frame = frame.iter().zip(NORMAL_MAP_FRAME).any(|(axis, input)| {
 			axis.is_some_and(|axis| {
@@ -324,8 +270,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		&mut self.stage
 	}
 
-	/// Returns a value whose components can be read more than once, binding it to a local first when it is anything
-	/// but a name.
+	/// Binds non-trivial multi-component expressions to a local so components can be read repeatedly without re-evaluation.
 	pub fn addressable(&mut self, value: Expression<'a>) -> Expression<'a> {
 		// A one-component value is never read through a component, so repeating it costs nothing either.
 		if reads_free(&value.syntax) || value.width() == 1 {
@@ -335,10 +280,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		self.bind(value.r#type, value.syntax)
 	}
 
-	/// Moves the statements written since the last call to the end of `statements`, in the order they run.
-	///
-	/// A generator that places each value's statements right before the code that reads it, so locals live no longer
-	/// than needed, calls this after each value it asks for.
+	/// Drains emitted statements into `statements` so callers can place each value right before its use to shorten local lifetimes.
 	pub fn drain_statements_into(&mut self, statements: &mut Vec<Node<'a>>) {
 		statements.append(&mut self.statements);
 	}
@@ -348,13 +290,9 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		(self.statements, self.stage)
 	}
 
-	/// Lowers every node that `roots` reach, in graph order, skipping nodes already lowered.
-	///
-	/// Graph order puts each node after the nodes it reads, so a single pass in that order never meets an input that
-	/// is not lowered yet, and no recursion is needed however deep the graph is.
+	/// Iteratively lowers unlowered nodes reachable from `roots` in topological graph order (no recursion).
 	fn lower_reaching(&mut self, roots: impl IntoIterator<Item = NodeId>) -> Result<(), LowerError> {
-		// Taken out of `self` so lowering can borrow `self` while the marks are read. An image's computed coordinate is
-		// lowered again while the request that reached the image holds the marks, and that nested request starts its own.
+		// Take `needed` out so recursive lowering (computed UV differencing) gets its own scratch buffer.
 		let mut needed = std::mem::take(&mut self.needed);
 		needed.resize(self.graph.nodes().len(), false);
 		let mut last = 0;
@@ -421,8 +359,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 			GraphNode::Tangent => Expression::new(self.stage_input(id, Input::Tangent)?, result),
 			GraphNode::Bitangent => Expression::new(self.stage_input(id, Input::Bitangent)?, result),
 			GraphNode::ViewDirection => {
-				// BEMX points the view direction from the viewer at the surface, as MaterialX does; stages carry the
-				// opposite.
+				// BEMX/MaterialX view direction points toward the surface; stages supply surface-to-viewer.
 				let view = self.stage_input(id, Input::View)?;
 
 				self.bind(result, Node::operator("-", splat_literal(0.0, 3), view))
@@ -483,8 +420,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 
 						self.bind(result, Node::operator(token, left.syntax, right.syntax))
 					}
-					// The floored remainder keeps the sign of the divisor. Both operands are read twice, so they're
-					// names first.
+					// Floored remainder preserves divisor sign; bind operands first since both are read twice.
 					BinaryOperator::Modulo => {
 						let left = self.convert(left, result);
 						let left = self.addressable(left);
@@ -735,10 +671,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		Expression::new(Node::member_expression(name), r#type)
 	}
 
-	/// Returns the value of a parameter, reading it on first use.
-	///
-	/// A read that is a name or a literal is repeated wherever the graph uses it; any other read, such as a buffer
-	/// load, runs once into a local.
+	/// Memoizes a parameter read, binding non-trivial stage expressions to a local on first use.
 	fn parameter(&mut self, name: &'a str, r#type: Type) -> Result<Expression<'a>, LowerError> {
 		if let Some((_, read)) = self.parameters.iter().find(|(read, _)| *read == name) {
 			return Ok(read.clone());
@@ -756,8 +689,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		Ok(read)
 	}
 
-	/// Returns the raw `vec4f` sample of a texture at `coordinate`, or at the mesh's own coordinates when it is `None`,
-	/// sampling it on first use.
+	/// Memoizes a raw `vec4f` texture sample at `coordinate` (`None` = mesh UV).
 	fn sample(&mut self, node: NodeId, texture: &'a str, coordinate: Option<NodeId>) -> Result<Expression<'a>, LowerError> {
 		let key = (texture, coordinate);
 
@@ -819,12 +751,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		Ok(Node::operator("+", hit, difference))
 	}
 
-	/// Returns how the lowered `vec2f` value of `coordinate` changes to the neighbouring pixel along x and along y, or
-	/// `None` when the stage carries no differences.
-	///
-	/// The change is a finite difference, the measure a fragment shader's derivative instructions take: the nodes
-	/// between `position`, `texcoord`, or `screenposition` and the coordinate are lowered again with those moved by
-	/// [`Stage::difference`], and the coordinate at the pixel is subtracted.
+	/// Computes x/y finite differences of `coordinate` by re-lowering varying ancestors with [`Stage::difference`], or `None` if unsupported.
 	fn differences(&mut self, coordinate: NodeId) -> Result<Option<[Node<'a>; 2]>, LowerError> {
 		self.mark_varying();
 
@@ -839,8 +766,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 				self.bind(Type::Vector2, Node::operator("-", shifted.syntax, center.clone()))
 					.syntax,
 			)),
-			// Only moving the inputs is new to a coordinate lowered once already, so a missing input here is a stage
-			// that measures no differences.
+			// Coordinate already lowered at center, so `UnavailableInput` here means the stage lacks differences.
 			Err(LowerError::UnavailableInput { .. }) => Ok(None),
 			Err(error) => Err(error),
 		};
@@ -855,10 +781,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		Ok(Some([x, y]))
 	}
 
-	/// Records, once per lowering, which nodes move with `position`, `texcoord`, and `screenposition`.
-	///
-	/// A texel, a decoded normal, and a read of the backdrop are held at their value at the pixel: differencing through
-	/// them would sample again at each neighbour, which costs more than the level of detail it refines.
+	/// Lazily marks nodes varying with position/UV/screen-pos; stops at images/normals/backdrops to avoid redundant neighbor samples.
 	fn mark_varying(&mut self) {
 		if !self.varying.is_empty() {
 			return;
@@ -888,11 +811,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		self.varying = varying;
 	}
 
-	/// Returns the value of `coordinate` at the neighbouring pixel along `axis`.
-	///
-	/// The shifted values stand in for `values` while [`Lowering::lower_reaching`] lowers the coordinate again, with
-	/// `position`, `texcoord`, and `screenposition` moved by [`Lowering::moving_input`]. Every node that holds still keeps its value at
-	/// the pixel, which is lowered already because `coordinate` is, so the walk lowers again only the nodes that move.
+	/// Re-lowers only varying ancestors of `coordinate` at the neighbor pixel along `axis`, reusing non-varying center values.
 	fn shifted(&mut self, coordinate: NodeId, axis: ScreenAxis) -> Result<Expression<'a>, LowerError> {
 		let lane = axis as usize;
 
@@ -918,8 +837,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 			.expect("The coordinate was lowered above."))
 	}
 
-	/// Returns node `node`'s read of `backdrop` at the screen position `texcoord` gives, or at the shaded point's own
-	/// when it is `None`.
+	/// Reads `backdrop` at `texcoord` or the shaded pixel's screen position.
 	fn backdrop(
 		&mut self,
 		node: NodeId,
@@ -939,8 +857,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		Ok(self.bind(result, read))
 	}
 
-	/// Returns the stage's read of `input` for node `node`, moved to the neighbouring pixel while a computed coordinate
-	/// is lowered again.
+	/// Reads `input`, offset by [`Stage::difference`] when currently lowering a shifted neighbor coordinate.
 	fn moving_input(&mut self, node: NodeId, input: Input, result: Type) -> Result<Expression<'a>, LowerError> {
 		let at = self.stage_input(node, input)?;
 
@@ -965,8 +882,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		let encoded = self.addressable(self.input(value));
 		let scale = self.input(scale);
 
-		// The map stores a unit vector shifted into the zero-to-one range a colour texture holds. The third component
-		// is rebuilt from the first two, so two-channel maps decode the same as three-channel ones.
+		// Decode XY from [0, 1] and reconstruct Z so 2-channel and 3-channel normal maps decode identically.
 		let decode =
 			|index: usize| Node::operator("-", Node::operator("*", encoded.component(index), literal(2.0)), literal(1.0));
 		let plane = self.bind(Type::Vector2, construct(vec![decode(0), decode(1)]));
@@ -1000,10 +916,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		Ok(tangent)
 	}
 
-	/// Calls a component-wise intrinsic on whole values of the result type.
-	///
-	/// BESL registers its component-wise intrinsics for every float width, but each call takes operands of one type.
-	/// Operands narrower than the result repeat their only component.
+	/// Calls a BESL component-wise intrinsic after converting all operands to `result` width.
 	fn call(&mut self, intrinsic: &'static str, result: Type, operands: Vec<Expression<'a>>) -> Expression<'a> {
 		let operands = operands
 			.into_iter()
@@ -1099,10 +1012,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 		self.bind(Type::Vector4, construct(components))
 	}
 
-	/// Writes a value converted to another width.
-	///
-	/// A float fills every component, a narrower vector gains ones, which is how MaterialX opens a colour to full
-	/// opacity, and a wider one drops the components the target has no room for.
+	/// Resizes `value` to `result` width: splats scalars, pads narrower vectors with `1.0` (MaterialX alpha), truncates wider ones.
 	fn convert(&mut self, value: Expression<'a>, result: Type) -> Expression<'a> {
 		let (source, target) = (value.width(), result.width());
 
@@ -1183,10 +1093,7 @@ fn reads_free(syntax: &Node<'_>) -> bool {
 	)
 }
 
-/// Reads one float component out of a value of the given width.
-///
-/// A one-component value is its own only component, so it is returned untouched rather than accessed through `.x`,
-/// which BESL does not define for `f32`.
+/// Extracts one lane from `value` (returns `value` directly for scalars since BESL has no `f32.x`).
 pub fn component<'a>(value: &Node<'a>, index: usize, width: usize) -> Node<'a> {
 	if width <= 1 {
 		return value.clone();
@@ -1206,10 +1113,7 @@ pub fn construct<'a>(mut components: Vec<Node<'a>>) -> Node<'a> {
 	Node::call(type_name(r#type), components)
 }
 
-/// Writes the digits of a float as a BESL literal.
-///
-/// BESL literals hold digits and one optional point, so this expands the exponent that Rust's shortest representation
-/// reaches for on very small and very large values. It never writes a sign; [`literal`] subtracts from zero instead.
+/// Formats `|value|` as a decimal BESL literal without exponents (sign is handled by [`literal`]).
 fn digits(value: f32) -> String {
 	// A material has no meaningful infinite or undefined value, so fold both into a finite one.
 	let value = if value.is_finite() { value.abs() } else { 0.0 };
@@ -1244,9 +1148,7 @@ fn splat_literal<'a>(value: f32, width: usize) -> Node<'a> {
 	construct((0..width).map(|_| literal(value)).collect())
 }
 
-/// The `LowerError` enum explains why a graph's value cannot be written for a stage.
-///
-/// A graph is always well typed, so these only describe what a stage cannot supply.
+/// Stage-capability error during BEMX lowering (graphs are already well-typed).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LowerError {
 	/// The surface node was asked for a value, which it does not produce.
@@ -1257,15 +1159,13 @@ pub enum LowerError {
 	UnknownParameter { name: String, r#type: Type },
 	/// An image node names a texture the material does not declare.
 	UnknownTexture { name: String },
-	/// A node reads an input the stage doesn't carry, such as the normal in a pass that only interpolates texture
-	/// coordinates.
+	/// Node reads a stage input unavailable in this pass.
 	UnavailableInput { node: NodeId, input: Input },
 	/// A node reads the scene behind the surface in a stage whose surfaces have none drawn behind them.
 	UnavailableBackdrop { node: NodeId },
 	/// A `geompropvalue` node names a property the stage's domain doesn't carry.
 	UnavailableProperty { node: NodeId, name: String },
-	/// An image node samples a texture in a stage whose domain samples no material images, such as an impostor's,
-	/// whose surface comes from its baked views.
+	/// Image node samples a texture in a domain that forbids material images (e.g., impostors).
 	UnavailableImage { name: String },
 }
 

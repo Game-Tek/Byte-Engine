@@ -4,7 +4,7 @@ use utils::Extent;
 use crate::{
 	AttachmentInformation, BaseBufferHandle, BaseImageHandle, BufferCopyDescriptor, BufferDescriptor, BufferHandle,
 	BufferImageCopyDescriptor, ClearValue, CounterHandle, DescriptorSetHandle, DispatchExtent, FrameKey, ImageOrSwapchain,
-	Layouts, MeshHandle, PipelineHandle, Pod, ShaderBindingTableHandle, TextureCopyHandle, TextureTransferError, resources::rt,
+	Layouts, PipelineHandle, Pod, ShaderBindingTableHandle, TextureCopyHandle, TextureTransferError, resources::rt,
 };
 
 /// Returns the byte range of record `entry_index` in an indirect buffer that holds `N` records of type `R`.
@@ -63,46 +63,24 @@ pub trait CommandBufferRecording: Sized {
 	/// Returns the frame key that scoped this command-buffer recording.
 	fn frame_key(&self) -> FrameKey;
 
-	/// Records the builds of bottom-level acceleration structures, which may run at the same time.
-	///
-	/// Each structure is built once, from the geometry it was created with. A build takes effect when this recording
-	/// executes; when the recording is dropped instead, the structure stays unbuilt and you can build it again. The GHI
-	/// provides the scratch memory. Next, place the structures in a frame's top-level structure with
-	/// [`Self::build_top_level_acceleration_structure`].
+	/// Records one-time bottom-level acceleration structure builds (auto-managed scratch; dropped recordings leave structures unbuilt).
 	fn build_bottom_level_acceleration_structures(&mut self, structures: &[crate::BottomLevelAccelerationStructureHandle]);
 
-	/// Records the build of this frame's copy of a top-level acceleration structure from `instances`.
-	///
-	/// Only a frame's recordings build top-level structures. Record the builds of the bottom-level structures the
-	/// instances place before this one, in this recording or an earlier one. The descriptor sets this frame binds read
-	/// the copy this build writes, and the copy keeps it until a later frame of the same sequence builds it again.
+	/// Builds this frame's top-level acceleration structure copy from `instances` (requires a frame recording and previously built bottom-level structures).
 	fn build_top_level_acceleration_structure(
 		&mut self,
 		structure: crate::TopLevelAccelerationStructureHandle,
 		instances: &[rt::Instance],
 	);
 
-	/// Starts a render pass on the GPU.
-	/// The render pass uses the supplied render targets for subsequent draw commands.
-	///
-	/// The draws of one render pass are not ordered against each other's shader writes, as in an
-	/// [`CommandBufferRecording::unordered`] group. Keep draws that read another draw's storage writes in separate
-	/// render passes. Draws that read another draw's color attachment values at their own pixel stay in one pass,
-	/// ordered by [`RasterizationRenderPassMode::read_attachments`].
+	/// Starts a render pass; draws inside it have unordered shader writes (like [`Self::unordered`]), while same-pixel color reads use [`RasterizationRenderPassMode::read_attachments`].
 	fn start_render_pass(
 		&mut self,
 		extent: Extent,
 		attachments: &[AttachmentInformation],
 	) -> &mut impl RasterizationRenderPassMode;
 
-	/// Starts a raster render pass configured for in-pass tile dispatches on `tile` x `tile` pixel tiles, reserving
-	/// `threadgroup_memory` bytes of per-tile threadgroup storage.
-	///
-	/// Use this instead of [`Self::start_render_pass`] when the pass will also call
-	/// [`RasterizationRenderPassMode::bind_tile_pipeline`] and [`RasterizationRenderPassMode::dispatch_tile_threads`].
-	/// `tile` must be 16 or 32, matching every tile pipeline bound inside the pass, and `threadgroup_memory` must be a
-	/// multiple of 16 at least as large as any bound tile pipeline's workgroup storage. On backends without tile
-	/// functions, this starts an ordinary render pass identical to [`Self::start_render_pass`].
+	/// Starts a render pass configured for in-pass tile dispatches (`tile` 16 or 32, `threadgroup_memory` a multiple of 16); behaves like [`Self::start_render_pass`] without tile support.
 	fn start_tiled_render_pass(
 		&mut self,
 		extent: Extent,
@@ -111,52 +89,37 @@ pub trait CommandBufferRecording: Sized {
 		threadgroup_memory: u32,
 	) -> &mut impl RasterizationRenderPassMode;
 
-	/// Starts a render pass that runs tile pipeline `pipeline` on `extent`, with `outputs` as its color attachments in
-	/// the order the pipeline's outputs take them.
-	///
-	/// The pipeline's tile function runs once for every tile of `extent`, including the partial tiles at its edges,
-	/// and writes the outputs through tile memory, so they need render-target usage and no shader-write usage. Next,
-	/// bind the descriptor sets the pipeline declares and call [`BoundTilePipelineMode::dispatch_tiles`], which ends
-	/// the pass. Check [`crate::context::Context::supports_tile_functions`] first; backends without tile functions
-	/// panic.
+	/// Starts a tile-only render pass writing `outputs` via tile memory (no storage-write usage needed); end with [`BoundTilePipelineMode::dispatch_tiles`], panics without [`crate::context::Context::supports_tile_functions`].
+	#[allow(unreachable_code)]
 	fn start_tile_pass(
 		&mut self,
-		pipeline: PipelineHandle,
-		extent: Extent,
-		outputs: &[AttachmentInformation],
-	) -> &mut impl BoundTilePipelineMode;
+		_pipeline: PipelineHandle,
+		_extent: Extent,
+		_outputs: &[AttachmentInformation],
+	) -> &mut Self
+	where
+		Self: BoundTilePipelineMode,
+	{
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
+		self
+	}
 
 	/// Clears the provided images to their requested values.
 	fn clear_images(&mut self, textures: &[(BaseImageHandle, ClearValue)]);
 
-	/// Marks the images' contents as undefined so the next command can overwrite them.
-	///
-	/// Call this before the first write to an image-group member when that write is not a clear or a render pass
-	/// with [`crate::LoadOp::Clear`] or [`crate::LoadOp::Discard`], for example a compute shader writing a storage
-	/// image. It orders the member's next access after every earlier access to the memory it shares. Images outside
-	/// groups only lose their contents.
+	/// Marks contents undefined to order an image-group member's first non-clear/non-discard write (e.g., storage write) after earlier aliased uses.
 	fn discard_images(&mut self, images: &[BaseImageHandle]);
 	/// Clears the provided buffers before later GPU work consumes them.
 	fn clear_buffers(&mut self, buffer_handles: &[BaseBufferHandle]);
 
 	/// Copies byte ranges between buffers.
 	fn copy_buffers(&mut self, copies: &[BufferCopyDescriptor]);
-	/// Copies buffer byte ranges into whole mips of images, or into regions of them.
-	///
-	/// Use it to update images that GPU work already uses, from a buffer the CPU writes, such as a buffer with
-	/// [`crate::Copies::PerFrame`] mapped with [`crate::submission::frame::Frame::map`].
+	/// Copies buffer byte ranges into image mips or regions, e.g. from host-written [`crate::Copies::PerFrame`] staging.
 	fn copy_buffer_to_images(&mut self, copies: &[BufferImageCopyDescriptor]);
-	/// Records one copy into backend-owned CPU-readable staging.
-	///
-	/// Each successful call returns a distinct handle, including repeated transfers from the same source.
-	/// Submit the command before mapping the handle with [`crate::Context::get_image_data`].
+	/// Records a copy into CPU-readable staging, returning a unique handle to map via [`crate::Context::get_image_data`] after submission.
 	fn transfer_texture(&mut self, source: ImageOrSwapchain) -> Result<TextureCopyHandle, TextureTransferError>;
 
-	/// Records one copy of another frame's copy of a per-frame image into backend-owned CPU-readable staging.
-	///
-	/// Use this to read history images, such as the copy the previous frame wrote with an offset of `-1`. The offset
-	/// selects a frame the same way [`crate::DescriptorWrite::with_frame_offset`] does, and it wraps around the
-	/// frames in flight. Submit the command before mapping the handle with [`crate::Context::get_image_data`].
+	/// Records a staging copy of a per-frame image at wrapping `frame_offset` (e.g. `-1` for history); map via [`crate::Context::get_image_data`] after submission.
 	fn transfer_texture_with_frame(
 		&mut self,
 		image: BaseImageHandle,
@@ -172,15 +135,7 @@ pub trait CommandBufferRecording: Sized {
 		destination_layout: Layouts,
 	);
 
-	/// Records a temporal upscaler built with [`crate::context::ContextCreate::build_temporal_upscaler`], which reads
-	/// `inputs`' color, depth, motion, and reactive images and writes its output image.
-	///
-	/// The recording orders the upscaler after the commands that wrote its inputs and before the commands that read its
-	/// output, like any other command. Call it outside a render pass.
-	///
-	/// # Panics
-	///
-	/// Panics on a backend without a temporal upscaler, which can't have built `upscaler`.
+	/// Records a temporal upscaler outside a render pass with normal input/output ordering; panics on backends without upscaler support.
 	fn upscale(&mut self, upscaler: crate::upscaler::TemporalUpscalerHandle, inputs: &crate::upscaler::Inputs) {
 		let _ = inputs;
 		panic!(
@@ -188,12 +143,7 @@ pub trait CommandBufferRecording: Sized {
 		);
 	}
 
-	/// Records the commands `f` records as one unordered group, so the GPU can overlap its dispatches.
-	///
-	/// Inside the group no dispatch is ordered after another: a write one makes is neither complete nor visible when
-	/// another runs. Use it only when the group's dispatches touch disjoint memory, such as per-material evaluation
-	/// of a visibility buffer, where every pixel belongs to one material. The first command in the group still waits
-	/// for earlier work, and commands after the group wait for every command in it. Do not nest groups.
+	/// Lets dispatches inside `f` overlap without inter-dispatch barriers; caller guarantees disjoint writes, and groups must not nest.
 	fn unordered(&mut self, f: impl FnOnce(&mut Self));
 }
 
@@ -201,10 +151,7 @@ pub trait CommandBufferRecording: Sized {
 pub trait CommonCommandBufferMode {
 	/// Binds a compute pipeline so subsequent commands can dispatch compute work.
 	fn bind_compute_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundComputePipelineMode;
-	/// Binds a ray tracing pipeline so subsequent commands can trace rays with it.
-	///
-	/// Next, bind the descriptor sets its ray generation shader declares, then call
-	/// [`BoundRayTracingPipelineMode::trace_rays`].
+	/// Binds a ray tracing pipeline for subsequent [`BoundRayTracingPipelineMode::trace_rays`] calls.
 	fn bind_ray_tracing_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRayTracingPipelineMode;
 
 	/// Starts a named GPU debug region.
@@ -213,34 +160,20 @@ pub trait CommonCommandBufferMode {
 	/// Ends the current GPU debug region.
 	fn end_region(&mut self);
 
-	/// Starts a debug region on the GPU and executes the closure.
-	///
-	/// Every backend scopes a region the same way, so this pairs [`Self::start_region`] with
-	/// [`Self::end_region`] here instead of asking each backend to repeat it.
+	/// Brackets `f` in a debug region so backends don't repeat [`Self::start_region`]/[`Self::end_region`] pairing.
 	fn region(&mut self, write_label: impl FnOnce(&mut DebugLabelWriter) -> std::fmt::Result, f: impl FnOnce(&mut Self)) {
 		self.start_region(write_label);
 		f(self);
 		self.end_region();
 	}
 
-	/// Writes the GPU timestamp that starts `counter` for this frame.
-	///
-	/// Record each counter once per frame, in a frame recording. Measure whole passes: inside a render pass, Metal
-	/// samples after the fragment stage of the draws recorded so far, and tile-based GPUs may not separate draws.
-	///
-	/// On a device created without [`crate::device::Features::counters`], this writes nothing and adds no GPU work,
-	/// but still checks the same rules: a frame recording, and one start per counter per frame.
+	/// Starts `counter` once per frame (measure whole passes; validates rules even when [`crate::device::Features::counters`] is off).
 	fn start_counter(&mut self, counter: CounterHandle);
 
-	/// Writes the GPU timestamp that ends `counter` for this frame.
-	///
-	/// Like [`Self::start_counter`], this writes nothing without [`crate::device::Features::counters`].
+	/// Ends `counter` for this frame (no-op without [`crate::device::Features::counters`]).
 	fn end_counter(&mut self, counter: CounterHandle);
 
-	/// Measures the GPU time the closure's commands take, from the last completed frame's point of view.
-	///
-	/// Pairs [`Self::start_counter`] with [`Self::end_counter`] the way [`Self::region`] pairs debug labels. Read
-	/// the result with [`crate::context::Context::counter_duration`] once the frame completes.
+	/// Brackets `f` in [`Self::start_counter`]/[`Self::end_counter`]; read via [`crate::context::Context::counter_duration`] after completion.
 	fn counter(&mut self, counter: CounterHandle, f: impl FnOnce(&mut Self)) {
 		self.start_counter(counter);
 		f(self);
@@ -253,22 +186,20 @@ pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 	/// Binds a raster pipeline for subsequent draw commands in the render pass.
 	fn bind_raster_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRasterizationPipelineMode;
 
-	/// Binds a tile pipeline for subsequent [`Self::dispatch_tile_threads`] commands inside this open render pass.
-	///
-	/// Unlike [`CommandBufferRecording::start_tile_pass`], dispatching a tile pipeline here keeps the render pass open
-	/// so earlier raster draws can populate color attachments that the tile shader reads on-chip, and later draws can
-	/// follow in the same pass. Start the pass with [`CommandBufferRecording::start_tiled_render_pass`] and check
-	/// [`crate::context::Context::supports_tile_functions`] first; backends without tile functions panic.
+	/// Binds a tile pipeline inside an open [`CommandBufferRecording::start_tiled_render_pass`] for on-chip attachment access; panics without tile support.
+	#[allow(unreachable_code, unused_variables)]
 	fn bind_tile_pipeline(
 		&mut self,
 		pipeline_handle: PipelineHandle,
-	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode);
+	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode) {
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
+		self.bind_raster_pipeline(pipeline_handle)
+	}
 
-	/// Runs the bound tile pipeline once for every tile of the open render pass without ending the pass.
-	///
-	/// Call [`Self::bind_tile_pipeline`] and bind its descriptor sets first. Later draws or tile dispatches in the
-	/// same render pass see the imageblock values written here. Backends without tile functions panic.
-	fn dispatch_tile_threads(&mut self);
+	/// Dispatches the bound tile pipeline across the open pass without ending it, making imageblock writes visible to later draws; panics without tile support.
+	fn dispatch_tile_threads(&mut self) {
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
+	}
 
 	/// Binds vertex buffers for subsequent draw commands.
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[BufferDescriptor]);
@@ -276,19 +207,10 @@ pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 	/// Binds the index buffer for subsequent indexed draw commands.
 	fn bind_index_buffer(&mut self, buffer_descriptor: &BufferDescriptor);
 
-	/// Restricts subsequent draws to a pixel rectangle of the render area.
-	///
-	/// `start_render_pass` resets the scissor to the full extent. The rectangle is
-	/// clamped to the render area, so a region computed against a stale extent is safe.
+	/// Clamps draws to a pixel rectangle (clamped to the render area for stale extents; reset by `start_render_pass`).
 	fn set_scissor(&mut self, origin: [u32; 2], extent: Extent);
 
-	/// Lets the draws after this call read what the draws before it wrote to the color attachments at `attachments`,
-	/// their indices in the pass, at the pixel each fragment shades.
-	///
-	/// The attachments need [`crate::Uses::InputAttachment`]; shaders read them through input attachment descriptors
-	/// whose attachment index is the attachment's index in the pass. Draws after the read don't write them: every
-	/// pipeline bound after it marks them [`crate::resources::pipelines::raster::AttachmentDescriptor::unwritten`]. Next, bind the pipeline
-	/// that reads them and the descriptor set that holds the input attachments.
+	/// Transitions pass color `attachments` (needing [`crate::Uses::InputAttachment`]) for same-pixel reads by subsequent pipelines marking them [`crate::resources::pipelines::raster::AttachmentDescriptor::unwritten`].
 	fn read_attachments(&mut self, attachments: &[u8]);
 
 	/// Ends a render pass on the GPU.
@@ -297,15 +219,7 @@ pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 
 /// The `BoundPipelineLayoutMode` trait provides resource binding for a selected pipeline layout.
 pub trait BoundPipelineLayoutMode: CommonCommandBufferMode {
-	/// Binds the descriptor sets the bound pipeline reads, replacing every set bound before.
-	///
-	/// Each layout the pipeline's shaders declare takes the set created from that layout, so the order of `sets`
-	/// does not matter. A set the pipeline declares no layout for is ignored, which lets pipelines that differ in the
-	/// layouts they declare share one call.
-	///
-	/// # Panics
-	///
-	/// A later draw or dispatch panics when `sets` holds no set for a layout the pipeline declares.
+	/// Replaces bound descriptor sets matched by layout identity (order-independent, extras ignored); draws panic if a declared layout is missing.
 	fn bind_descriptor_sets(&mut self, sets: &[DescriptorSetHandle]) -> &mut Self;
 
 	/// Writes plain data without padding to the push-constant register.
@@ -314,9 +228,6 @@ pub trait BoundPipelineLayoutMode: CommonCommandBufferMode {
 
 /// The `BoundRasterizationPipelineMode` trait provides draw commands for a bound raster pipeline.
 pub trait BoundRasterizationPipelineMode: BoundPipelineLayoutMode + RasterizationRenderPassMode {
-	/// Draws a render system mesh.
-	fn draw_mesh(&mut self, mesh_handle: &MeshHandle);
-
 	/// Records a non-indexed draw call.
 	fn draw(&mut self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32);
 
@@ -333,18 +244,10 @@ pub trait BoundRasterizationPipelineMode: BoundPipelineLayoutMode + Rasterizatio
 	/// Dispatches mesh shading workgroups.
 	fn dispatch_meshes(&mut self, x: u32, y: u32, z: u32);
 
-	/// Dispatches the mesh shading workgroups whose counts the GPU reads from `buffer` at `entry_index`.
-	///
-	/// Use this when earlier GPU work, such as a compute pass that lists what to draw, decides how many workgroups
-	/// run, so the CPU needn't know the count. Each record is `[x, y, z]` workgroups, which is the native layout on
-	/// every backend. Next, write the record from a compute pass that runs before the render pass starts.
+	/// Dispatches mesh workgroups using GPU-written `[x, y, z]` counts at `entry_index` so the CPU needn't know the count.
 	fn dispatch_meshes_indirect<const N: usize>(&mut self, buffer: BufferHandle<[[u32; 3]; N]>, entry_index: usize);
 
-	/// Records one non-indexed draw whose vertex and instance counts the GPU reads from `buffer` at `entry_index`.
-	///
-	/// Use this when earlier GPU work, such as a compute pass, decides how much to draw, so a pass draws only what
-	/// that work produced instead of a CPU-chosen upper bound. Each record is
-	/// `[vertex_count, instance_count, first_vertex, first_instance]`, which is the native layout on every backend.
+	/// Records a non-indexed draw using GPU-written `[vertex_count, instance_count, first_vertex, first_instance]` at `entry_index`.
 	fn draw_indirect<const N: usize>(&mut self, buffer: BufferHandle<[[u32; 4]; N]>, entry_index: usize);
 }
 
@@ -357,21 +260,16 @@ pub trait BoundComputePipelineMode: BoundPipelineLayoutMode + CommandBufferRecor
 	fn indirect_dispatch<const N: usize>(&mut self, buffer: BufferHandle<[[u32; 3]; N]>, entry_index: usize);
 }
 
-/// The `BoundTilePipelineMode` trait runs the tile pipeline of a tile pass that
-/// [`CommandBufferRecording::start_tile_pass`] started.
+/// Runs the tile pipeline of a pass started by [`CommandBufferRecording::start_tile_pass`].
 pub trait BoundTilePipelineMode: BoundPipelineLayoutMode + CommandBufferRecording {
-	/// Runs the pass's tile function once for every tile of the pass's extent, then ends the pass.
-	///
-	/// Later commands see everything the tile function wrote to the pass's outputs.
-	fn dispatch_tiles(&mut self);
+	/// Runs the tile function across every tile and ends the pass, making output writes visible to later commands.
+	fn dispatch_tiles(&mut self) {
+		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
+	}
 }
 
 /// The `BoundRayTracingPipelineMode` trait launches the ray generation shader of a bound ray tracing pipeline.
 pub trait BoundRayTracingPipelineMode: BoundPipelineLayoutMode + CommandBufferRecording {
-	/// Runs the bound pipeline's ray generation shader once for each point of `extent`, with `table` mapping the
-	/// records of the hits it finds to the pipeline's hit groups.
-	///
-	/// No invocation runs beyond `extent`, and an extent with a zero dimension runs none. `table` must have been
-	/// written for the bound pipeline with [`crate::context::ContextCreate::write_shader_binding_table`].
+	/// Traces rays over `extent` (no-op if any dimension is zero) using `table` written for the bound pipeline via [`crate::context::ContextCreate::write_shader_binding_table`].
 	fn trace_rays(&mut self, table: ShaderBindingTableHandle, extent: Extent);
 }

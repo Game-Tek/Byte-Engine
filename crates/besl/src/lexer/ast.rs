@@ -6,11 +6,7 @@ use std::ops::{Index, IndexMut};
 use super::resolution::{DescendantSearch, find_descendant};
 use crate::parser::{BufferMemoryClass, Operators, UnaryOperators};
 
-/// The `NodeId` struct names one node of a linked [`Program`], so nodes can point at each other, such as a call at the
-/// function it calls, without owning one another.
-///
-/// It is only meaningful for the program that issued it: read the node with `program[id]`. Two ids are equal when
-/// they name the same node, which is what deduplication by identity needs.
+/// Dense arena index of a node in its owning [`Program`] (index via `program[id]`, compare by identity).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct NodeId(u32);
 
@@ -26,11 +22,7 @@ impl NodeId {
 	}
 }
 
-/// The `Name` struct is an identifier interned in one [`Program`], such as a function, type, member, or local name.
-///
-/// Lookups and backends compare names on every reference, so a name is a small integer that compares without reading
-/// text. Read its text with [`Program::text`], and create one with [`Program::intern`]. Two names of one program are
-/// equal exactly when their text is.
+/// Interned identifier in a [`Program`] for O(1) equality without string compares; read via [`Program::text`], create via [`Program::intern`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Name(u32);
 
@@ -39,12 +31,7 @@ impl Name {
 	pub(crate) const PUSH_CONSTANT: Name = Name(0);
 }
 
-/// The `Names` struct interns the identifiers of one program, so each distinct text is stored once and a [`Name`] can
-/// stand in for it.
-///
-/// The texts live in one string arena, so interning a name allocates nothing of its own. A program's table is layered
-/// over the built-ins' table: it holds only the program's own names, issues ids after the built-ins' ids, and asks the
-/// built-ins' table first, so every program shares the built-ins' names without copying them.
+/// String-arena identifier interner layered over the shared built-ins table so programs don't duplicate built-in names.
 #[derive(Clone)]
 struct Names<'b> {
 	/// Every text this table holds, one after another.
@@ -138,12 +125,7 @@ impl<'b> Names<'b> {
 	}
 }
 
-/// The `Builtins` struct holds the built-in types and intrinsics every [`Program`] starts from, with an index of them
-/// by name.
-///
-/// Building the built-ins takes about a thousand nodes, so build one `Builtins` per compiler, shader generator, or
-/// test, keep it in that owner, and lend it to each [`Program::new`]. Every program then has the same built-ins at the
-/// same node ids, under the same names, and one index answers for all of them.
+/// Reusable built-in types/intrinsics and name index; build once per owner and lend to [`Program::new`] to avoid rebuilding ~1k nodes per shader.
 pub struct Builtins {
 	program: Program<'static>,
 	/// The built-ins named by each name, in root order, indexed by the name's id.
@@ -172,12 +154,7 @@ impl Default for Builtins {
 	}
 }
 
-/// Asserts what lets root lookups skip every built-in whose name differs from the one they look for: a lookup that
-/// reaches into a built-in finds nothing that isn't itself a built-in by that name, and no built-in holds a declaration
-/// a call could target.
-///
-/// A lookup can only return a node it reaches by name, and every node a built-in reaches is in `program`, so checking
-/// each name `program` holds, other than the built-ins' own, covers every name a shader can look up.
+/// Debug check that no built-in exposes nested declarations missed by `builtins_by_name`, so root lookups can skip non-matching built-ins.
 #[cfg(debug_assertions)]
 fn assert_builtins_hide_no_declarations(program: &Program, builtins_by_name: &[Vec<NodeId>]) {
 	use super::resolution::{DescendantSearch, find_descendant};
@@ -213,15 +190,10 @@ fn assert_builtins_hide_no_declarations(program: &Program, builtins_by_name: &[V
 	}
 }
 
-/// The `NodeMap` type maps nodes of one program to values. Node ids are small dense integers, so it hashes them with
-/// the Fx hash instead of the standard library's SipHash, which is built to resist untrusted keys.
+/// FxHash map keyed by dense [`NodeId`]s (avoids SipHash overhead for trusted internal IDs).
 pub type NodeMap<V> = std::collections::HashMap<NodeId, V, rustc_hash::FxBuildHasher>;
 
-/// The `NodeSet` struct records which nodes of one program a walk has reached, with one bit per node.
-///
-/// Linking, reflection, and the shader backends walk programs whose nodes are shared, so each walk keeps a set of the
-/// nodes it has visited. Node ids are dense, so a bit per node needs no hashing and one small allocation. Create one
-/// with [`NodeSet::for_program`]; it grows when a walk adds nodes to the program.
+/// Dense bitset of visited [`NodeId`]s for hash-free graph walks; create via [`NodeSet::for_program`] (grows on demand).
 #[derive(Clone, Debug, Default)]
 pub struct NodeSet {
 	words: Vec<u64>,
@@ -270,24 +242,16 @@ impl NodeSet {
 	}
 }
 
-/// The `Program` struct owns every node of one linked BESL program in a single arena, so linking allocates one growing
-/// list instead of one shared cell per node, and dropping a program frees it at once.
-///
-/// Create one with [`Program::new`] over a [`Builtins`] its owner keeps, which places the built-in types and
-/// intrinsics under [`Program::root`]. The program borrows those built-ins for its lifetime `'b`. Add any declarations
-/// the source may reference, and pass it to [`crate::compile_to_besl`]. Next, hand the linked program to a shader
-/// backend or to [`crate::vm::ExecutableProgram::compile`].
+/// Arena-owned linked BESL program borrowing shared [`Builtins`]; create via [`Program::new`] and pass to [`crate::compile_to_besl`].
 #[derive(Clone)]
 pub struct Program<'b> {
 	nodes: Vec<Node>,
 	root: NodeId,
 	/// The identifiers the program's nodes name, each stored once.
 	names: Names<'b>,
-	/// How many of the root's first children are built-ins. The program's own declarations follow them, so built-in
-	/// lookups stop here and never find a user type of the same name.
+	/// Prefix length of root children that are built-ins, preventing built-in lookups from matching user declarations.
 	builtins: usize,
-	/// The built-ins this program started from, which answer lookups of the built-ins by name. `None` only while the
-	/// built-ins themselves are built.
+	/// Shared built-ins index (`None` only while constructing [`Builtins`]).
 	shared: Option<&'b Builtins>,
 }
 
@@ -313,10 +277,7 @@ impl<'b> Program<'b> {
 		}
 	}
 
-	/// Returns the built-ins named `name`, in the order the root scope declares them, so overload resolution sees
-	/// them in the same order as a scan of the root would.
-	///
-	/// Lookups that reach the root take this instead of comparing against each of the about one thousand built-ins.
+	/// Returns built-ins named `name` in root overload order via the shared index instead of scanning ~1k built-ins.
 	pub(crate) fn builtins_named(&self, name: Name) -> &'b [NodeId] {
 		let Some(shared) = self.shared else {
 			return &[];
@@ -346,16 +307,14 @@ impl<'b> Program<'b> {
 		self.names.text(name)
 	}
 
-	/// Moves `node` into the program and returns its id. The node is not reachable until a container holds the id;
-	/// Returns the number of nodes in the program, matching the dense indices of [`NodeId`].
+	/// Returns total node count, matching dense [`NodeId`] indices.
 	pub(crate) fn node_count(&self) -> usize {
 		self.nodes.len()
 	}
 
-	/// see [`Node::add_child`].
+	/// Moves `node` into the arena and returns its id (attach via [`Node::add_child`] to make reachable).
 	pub fn add(&mut self, mut node: Node) -> NodeId {
-		// A buffer whose only member is a fixed array is stored as a flat array binding, so every backend handles one
-		// array shape. A descriptor array of buffers keeps its wrapper struct per resource; only single buffers lower.
+		// Lower single-member fixed-array buffers to flat arrays so backends handle one shape (keep wrapper for descriptor arrays).
 		if let Nodes::Binding { r#type, count: None, .. } = &mut node.node {
 			let lowered = self.lowered_single_array(std::mem::replace(r#type, BindingTypes::AccelerationStructure));
 			*r#type = lowered;
@@ -380,10 +339,7 @@ impl<'b> Program<'b> {
 		self[id].get_name().map(|name| self.text(name))
 	}
 
-	/// Returns the direct child of `parent` named `child_name`, such as a function in a scope or a field in a struct.
-	///
-	/// Declaration containers (scopes, structs and intrinsics) search their declarations. Every other node searches
-	/// the executable parts that [`Nodes::children`] yields.
+	/// Returns the direct child of `parent` named `child_name` (searches declarations on containers, else [`Nodes::children`]).
 	pub fn get_child(&self, parent: NodeId, child_name: &str) -> Option<NodeId> {
 		// A name no node carries names no child, so the search compares interned names only.
 		let child_name = self.find_name(child_name)?;
@@ -406,10 +362,7 @@ impl<'b> Program<'b> {
 		find_descendant(self, &parent, self.find_name(child_name)?, DescendantSearch::Any)
 	}
 
-	/// Returns the program's `main` entry-point function.
-	///
-	/// Only functions count, and the search walks nested scopes, never struct fields or function bodies, so a member
-	/// or local named `main` is never returned.
+	/// Returns the `main` entry-point function by walking scopes only (ignoring struct fields and locals).
 	pub fn get_main(&self) -> Option<NodeId> {
 		self.find_main(self.root, self.find_name("main")?)
 	}
@@ -423,11 +376,7 @@ impl<'b> Program<'b> {
 		}
 	}
 
-	/// Returns `function`, such as `main`, followed by every function it calls directly or transitively, each once, in
-	/// first-call order.
-	///
-	/// Compilers use it to find the functions they must lower. It follows calls through [`Nodes::children`], but not
-	/// through inlined intrinsic bodies or macro bodies, which backends expand on their own.
+	/// Returns `function` and all transitively called functions in first-call order (skipping intrinsic/macro bodies).
 	pub(crate) fn reachable_functions(&self, function: NodeId) -> Vec<NodeId> {
 		/// Adds `function` and walks its body once, so recursion and repeated calls add nothing new.
 		fn visit_function(program: &Program, function: NodeId, seen: &mut NodeSet, functions: &mut Vec<NodeId>) {
@@ -517,8 +466,7 @@ impl IndexMut<&NodeId> for Program<'_> {
 }
 
 impl std::fmt::Debug for Program<'_> {
-	/// Prints the program's own root declarations by name. The built-ins are the same in every program, so they are left
-	/// out.
+	/// Prints root declarations excluding shared built-ins.
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_list()
 			.entries(self.root_declarations().iter().map(|id| (self.name(*id), self[id].node())))
@@ -532,12 +480,10 @@ pub struct Node {
 }
 
 impl<'b> Program<'b> {
-	/// Creates a program whose root scope holds a copy of `builtins`, ready for a host to add declarations and pass to
-	/// [`crate::compile_to_besl`].
+	/// Creates a program seeded with `builtins`, ready for host declarations and [`crate::compile_to_besl`].
 	pub fn new(builtins: &'b Builtins) -> Program<'b> {
 		let prototype = &builtins.program;
-		// Leave room for a typical shader's own nodes in the one allocation, so linking doesn't grow the arena step by
-		// step.
+		// Pre-size for a typical shader's nodes to avoid repeated arena reallocations during linking.
 		let mut nodes = Vec::with_capacity(prototype.nodes.len() * 3);
 		nodes.extend_from_slice(&prototype.nodes);
 		Program {
@@ -611,8 +557,7 @@ impl Program<'static> {
 		] {
 			types.declare(program, name, Vec::new());
 		}
-		// A hit is a plain struct, so shaders can store its members and rebuild it with its constructor, which takes the
-		// members in `HIT_MEMBERS` order.
+		// Plain struct so shaders can read/construct `Hit` in `HIT_MEMBERS` order.
 		let hit_members = crate::HIT_MEMBERS
 			.iter()
 			.map(|(name, r#type)| {
@@ -624,8 +569,7 @@ impl Program<'static> {
 		types.declare(program, crate::HIT_STRUCT, hit_members);
 
 		let mut builtins: Vec<NodeId> = types.0.iter().map(|(_, id)| *id).collect();
-		// Vertex invocation indices and the fragment primitive index are implicit BESL values. Their placeholder
-		// locations are never exposed as stage attributes; backends and the VM map them to dedicated built-ins.
+		// Implicit raster builtins use placeholder locations mapped to native builtins by backends/VM, never stage attributes.
 		for (name, r#type, location) in [
 			(crate::PIXEL_BUILTIN, "vec2u", u8::MAX - 3),
 			(crate::PRIMITIVE_INDEX_BUILTIN, "u32", u8::MAX - 2),
@@ -639,16 +583,13 @@ impl Program<'static> {
 			builtins.push(types.intrinsic(program, signature, &[]));
 		}
 
-		// Families whose overloads differ only in type: `T` stands for each operand type of the family's list and `R`
-		// for the result type paired with it. Each list keeps its name's overload order, because call resolution
-		// selects the first overload whose parameters match.
+		// Generic intrinsic families (`T` = operand, `R` = result); order matters because call resolution picks first match.
 		let same = |types: &[&'static str]| types.iter().map(|r#type| (*r#type, *r#type)).collect::<Vec<_>>();
 		// Vector reductions return the vector's scalar component type.
 		let reduced =
 			|types: [&'static str; 6]| types.map(|r#type| (r#type, if r#type.ends_with("16") { "f16" } else { "f32" }));
 		let float_vectors = ["vec4f", "vec3f", "vec2f", "vec2f16", "vec3f16", "vec4f16"];
-		// The float types every component-wise intrinsic accepts. Scalars come first so that a call whose arguments
-		// are untyped literals, or a typed scalar and a literal, resolves to a scalar overload.
+		// Scalars first so untyped literal calls resolve to scalar overloads.
 		let float_types = same(&["f32", "f16", "vec2f", "vec3f", "vec4f", "vec2f16", "vec3f16", "vec4f16"]);
 		// The ordering intrinsics also accept integers, for index and texel arithmetic.
 		let mut ordered_types = float_types.clone();
@@ -712,8 +653,7 @@ impl Program<'static> {
 		for signature in INVOCATION_INTRINSICS {
 			builtins.push(types.intrinsic(program, signature, &[]));
 		}
-		// The relaxed scalar atomic surface, for the unsigned and the signed 32-bit type: `A` is the atomic type and
-		// `T` its scalar type.
+		// Relaxed 32-bit scalar atomics (`A` = atomic type, `T` = scalar type).
 		for (atomic, scalar) in [("atomicu32", "u32"), ("atomici32", "i32")] {
 			for signature in ATOMIC_INTRINSICS {
 				builtins.push(types.intrinsic(program, signature, &[("A", atomic), ("T", scalar)]));
@@ -732,8 +672,7 @@ impl Program<'static> {
 	}
 }
 
-/// The `BuiltinTypes` struct names the built-in types declared so far, so the intrinsic tables can name the types they
-/// take and return.
+/// Registry of declared built-in types used while populating intrinsic tables.
 struct BuiltinTypes(Vec<(&'static str, NodeId)>);
 
 impl BuiltinTypes {
@@ -751,8 +690,7 @@ impl BuiltinTypes {
 			.unwrap_or_else(|| panic!("Built-in type `{name}` isn't declared. The most likely cause is an intrinsic table entry that names a type declared after it, or a misspelled type. Declare the type first."))
 	}
 
-	/// Declares the intrinsic `signature` describes, written `name(parameter: type, ...) -> type`. A type named like a
-	/// key of `substitutions` stands for that key's type.
+	/// Parses `name(param: type, ...) -> type`, applying `substitutions`, and adds the intrinsic node.
 	fn intrinsic(&self, program: &mut Program, signature: &str, substitutions: &[(&str, &str)]) -> NodeId {
 		let r#type = |name: &str| {
 			let name = substitutions
@@ -785,17 +723,14 @@ const INTRINSICS: [&str; 56] = [
 	"texture_lod(texture: Texture2D, uv: vec2f, lod: f32) -> vec4f",
 	"texture_lod(texture: Texture3D, uv: vec3f) -> vec4f",
 	"texture_lod(texture: TextureCube, direction: vec3f, lod: f32) -> vec4f",
-	// Integer textures. Each comes after the float overload of the same arity, which a resource argument of unknown
-	// type matches first; a descriptor with a texel format has a known type, so it skips the float overload.
+	// Integer texture overloads follow float overloads so untyped resources match float first while typed descriptors pick uint.
 	"texture_lod(texture: Texture2D<uint>, uv: vec2f, lod: f32) -> vec4u",
 	"texture_lod(texture: Texture3D<uint>, uv: vec3f) -> vec4u",
 	"texture_cube_array_lod(texture: TextureCubeArray, direction: vec3f, cube: u32, lod: f32) -> vec4f",
 	"downsample_min(texture: Texture2D, uv: vec2f, lod: f32) -> f32",
 	"downsample_max(texture: Texture2D, uv: vec2f, lod: f32) -> f32",
 	"downsample_max(texture: ArrayTexture2D, uv: vec2f, layer: u32, lod: f32) -> f32",
-	// `gather` returns the first channel of the four texels around a normalized UV in mip zero, in the order every
-	// platform shares: x and y are the quad's second row, left then right, and z and w its first row, right then left,
-	// with rows ordered by v.
+	// `gather` returns channel 0 of the 4 mip-0 texels around UV: (x,y)=second row L->R, (z,w)=first row R->L.
 	"gather(texture: Texture2D, uv: vec2f) -> vec4f",
 	"gather(texture: ArrayTexture2D, uv: vec2f, layer: u32) -> vec4f",
 	"gather(texture: Texture2D<uint>, uv: vec2f) -> vec4u",
@@ -833,12 +768,10 @@ const INTRINSICS: [&str; 56] = [
 	"image_size(image: Texture2D) -> vec2u",
 	"guard_image_bounds(image: Texture2D, coord: vec2u) -> void",
 	"write(image: Texture2D, coord: vec2u, value: vec4f) -> void",
-	// A tile stage writes its `vec4f` `output` declarations at a pixel. This comes after the storage-image form, which a
-	// resource argument of unknown type matches first.
+	// Tile-output `write` follows storage-image `write` so untyped resources match storage images first.
 	"write(output: vec4f, pixel: vec2u, value: vec4f) -> void",
 	"output_extent() -> vec2u",
-	// A fragment reads an input attachment at its own pixel. An input attachment always has a known type, so each
-	// overload takes exactly its kind; the lexer rejects any other resource the float overload would accept.
+	// Fragment pixel-local input attachment loads (typed descriptors select exact overload).
 	"load(attachment: InputAttachment<float>) -> vec4f",
 	"load(attachment: InputAttachment<uint>) -> vec4u",
 	// Writes one unsigned texel of an `r32ui` storage image, the counterpart of `image_load_u32`.
@@ -870,9 +803,7 @@ const UNARY_FLOAT_INTRINSICS: [&str; 19] = [
 	"dfdy(value: T) -> T",
 ];
 
-/// The intrinsics that read the invocation: its coordinates, and for ray tracing stages the launch point or the hit
-/// being shaded. The ray queries share one signature and differ in what they report. `invoke` isn't here: its payload
-/// type comes from the program, so the lexer instantiates it per program.
+/// Invocation and ray-query intrinsics (`invoke` is instantiated per program because its payload type varies).
 const INVOCATION_INTRINSICS: [&str; 16] = [
 	"thread_idx() -> u32",
 	"subgroup_lane_index() -> u32",
@@ -908,8 +839,7 @@ const ATOMIC_INTRINSICS: [&str; 11] = [
 ];
 
 impl Node {
-	/// Creates a `use` declaration that brings `target` in by `name`, or, with no `name`, every declaration of the
-	/// module `target`.
+	/// Creates a `use` importing `target` as `name`, or wildcard-importing module `target` when `None`.
 	pub fn r#use(name: Option<Name>, target: &NodeId) -> Node {
 		Node {
 			node: Nodes::Use { name, target: *target },
@@ -980,9 +910,7 @@ impl Node {
 		}
 	}
 
-	/// Builds a `when` over an integer `scrutinee` of type `type`.
-	/// The labels of `arms` must be distinct, and `default` runs for every value no arm lists.
-	/// Use [`crate::compile_to_besl`] to build it from source, which checks and normalizes Rust `match` semantics.
+	/// Builds a `when` over an integer `scrutinee` with distinct `arms` labels and `default`; prefer [`crate::compile_to_besl`] to validate.
 	pub fn when(scrutinee: NodeId, r#type: NodeId, arms: Vec<WhenArm>, default: Vec<NodeId>) -> Node {
 		Node {
 			node: Nodes::When {
@@ -1025,8 +953,7 @@ impl Node {
 		Self::binding_in_memory(name, r#type, slot, read, write, BufferMemoryClass::Device, None)
 	}
 
-	/// Builds a binding whose memory class is independent from its read and write access. Pass a `count` to bind an
-	/// array of that many resources, as [`Self::binding_array`] does.
+	/// Builds a binding with explicit `memory_class` and optional array `count` (see [`Self::binding_array`]).
 	pub fn binding_in_memory(
 		name: Name,
 		r#type: BindingTypes,
@@ -1052,10 +979,7 @@ impl Node {
 		}
 	}
 
-	/// Moves a binding into the descriptor set layout named `layout`. Other nodes are returned unchanged.
-	///
-	/// A binding built without a layout belongs to its program's own layout. Bindings that share a layout name form
-	/// one descriptor set, which every program that declares that layout binds as a whole.
+	/// Assigns a binding to shared descriptor-set `layout` (no-op for non-bindings; unset belongs to the program's own layout).
 	pub fn in_layout(mut self, layout: &str) -> Node {
 		if let Nodes::Binding { layout: target, .. } = &mut self.node {
 			*target = Some(layout.to_string());
@@ -1116,9 +1040,7 @@ impl Node {
 		Self::output_array(name, format, location, None, false)
 	}
 
-	/// Declares a mesh output array of `count` elements, with one element per vertex, which rasterization
-	/// interpolates, when `per_vertex` is set, or one flat element per primitive otherwise. Without a `count` it
-	/// declares a plain stage output, like [`Self::output`].
+	/// Declares a mesh output array (`per_vertex` = interpolated, else flat per-primitive), or a plain output when `count` is `None`.
 	pub fn output_array(name: Name, format: NodeId, location: u8, count: Option<NonZeroUsize>, per_vertex: bool) -> Node {
 		Node {
 			node: Nodes::Output {
@@ -1147,8 +1069,7 @@ impl Node {
 		Node { node }
 	}
 
-	/// Appends `child` to a container node, such as a scope's declarations or a function's statements, and returns it.
-	/// Other nodes ignore it.
+	/// Appends `child` to container nodes (no-op on others) and returns it.
 	pub fn add_child(&mut self, child: NodeId) -> NodeId {
 		if let Nodes::Scope { children, .. }
 		| Nodes::Struct { fields: children, .. }
@@ -1201,8 +1122,7 @@ impl Node {
 	}
 }
 
-/// The `FixedArray` struct keeps what a fixed-size array buffer was declared with, so shaders can keep indexing it
-/// through its wrapper member.
+/// Retains a lowered fixed-size array buffer's wrapper member name so `binding.alias[i]` still resolves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FixedArray {
 	pub count: NonZeroUsize,
@@ -1211,58 +1131,39 @@ pub struct FixedArray {
 }
 
 impl BindingTypes {
-	/// Reports whether a binding of this type with `read` and `write` access is a sampled image: an image the shader
-	/// reads and never writes.
-	///
-	/// Backends declare a sampled image as a read-only texture without a sampler, and reflection reports it as one, so
-	/// the image it binds needs no storage usage, which would keep Metal from compressing it.
+	/// True for read-only `Image` bindings so backends emit sampled textures without storage usage (preserving Metal compression).
 	pub fn is_sampled_image(&self, read: bool, write: bool) -> bool {
 		matches!(self, Self::Image { .. }) && read && !write
 	}
 }
 
-/// The most descriptor sets one shader can read. Every backend can bind this many: Metal binds them after its 16
-/// reserved buffer indices, and Vulkan and DirectX 12 keep their heap bases in a fixed block of push data.
+/// Maximum descriptor sets per shader (bounded by Metal buffer slots and Vulkan/DX12 push-data limits).
 pub const MAX_DESCRIPTOR_SETS: u32 = 15;
 
-/// The `Placement` struct locates one binding inside the descriptor sets of the program that declares it, so every
-/// backend and the VM address the binding the same way without regrouping the program's sets.
-///
-/// A set's descriptors are stored densely in binding order: an array takes `count` consecutive descriptors and one
-/// binding number, so it moves the storage of the bindings after it but never their numbers. Linking computes it with
-/// [`crate::place_descriptors`].
+/// Dense descriptor-set placement computed by [`crate::place_descriptors`] so all backends and VM address bindings identically.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Placement {
-	/// The position of the binding's set among the program's sets: the layers `main` takes, in parameter order, then the
-	/// sets backends add, then the program's own descriptors.
+	/// Set index: `main`'s layer params in order, then backend-injected sets, then program-local descriptors.
 	pub set: u32,
 	/// How many descriptors the bindings before this one in its set hold: the index of its first descriptor.
 	pub resource: u32,
-	/// How many samplers the bindings before this one in its set hold. Only a texture whose sampler the application
-	/// binds holds samplers, one per descriptor.
+	/// Sampler offset before this binding in its set (only application-bound samplers consume slots).
 	pub sampler: u32,
 }
 
-/// The built-in type of a `Texture2D` descriptor with an unsigned texel format, which the integer overloads of the
-/// texture intrinsics take. Its name is no identifier, so source can't name it: a descriptor gets it from its format.
+/// Synthetic built-in type for unsigned `Texture2D` descriptors (non-identifier so user source can't name it).
 pub(crate) const UNSIGNED_TEXTURE_2D: &str = "Texture2D<uint>";
 /// The built-in type of a `Texture3D` descriptor with an unsigned texel format; see [`UNSIGNED_TEXTURE_2D`].
 pub(crate) const UNSIGNED_TEXTURE_3D: &str = "Texture3D<uint>";
 
-/// The built-in type of an `InputAttachment` descriptor, which the float overload of `load` takes. Like
-/// [`UNSIGNED_TEXTURE_2D`], its name is no identifier, so source can't name it.
+/// Synthetic built-in type for float `InputAttachment` descriptors (non-identifier so user source can't name it).
 pub(crate) const FLOAT_INPUT_ATTACHMENT: &str = "InputAttachment<float>";
 /// The built-in type of an `InputAttachment<r32ui>` descriptor, which the unsigned overload of `load` takes.
 pub(crate) const UNSIGNED_INPUT_ATTACHMENT: &str = "InputAttachment<uint>";
 /// How many attachments of a render pass an `InputAttachment` can name: its `attachment` ranges below it.
 pub const MAX_INPUT_ATTACHMENTS: u8 = 8;
 
-/// The `UnsignedTexels` enum names the texel format an integer texture's descriptor declares, so shader generators
-/// declare the texture with unsigned texels and overload resolution reads it through the unsigned intrinsics.
-///
-/// A `Texture2D` or `Texture3D` descriptor carries one in [`BindingTypes::CombinedImageSampler`] when its type names
-/// a format, such as `Texture3D<r16ui>`. Its reads return unsigned integers and never filter. See the
-/// [integer texture specification](/docs/reference/besl/interface#integer-textures).
+/// Unsigned integer texel format on [`BindingTypes::CombinedImageSampler`] for non-filtering integer texture reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
 	feature = "serialization",
@@ -1294,11 +1195,7 @@ pub enum BindingTypes {
 	Buffer {
 		members: Vec<NodeId>,
 	},
-	/// A storage buffer holding a flat array of `element` values.
-	///
-	/// Runtime arrays (`type: T[]`) have no `fixed` size; the bound resource supplies their length. A buffer declared
-	/// as a struct whose only member is a fixed array, such as `Meshes: struct { meshes: Mesh[1024] }`, is lowered to
-	/// this form, so every backend handles one array shape.
+	/// Flat storage buffer array (runtime `T[]` or lowered single-member fixed-array struct).
 	BufferArray {
 		element: NodeId,
 		fixed: Option<FixedArray>,
@@ -1306,39 +1203,29 @@ pub enum BindingTypes {
 	/// A texture shaders sample. `format` names the texture shape, or is empty for a 2D texture.
 	CombinedImageSampler {
 		format: String,
-		/// The unsigned integer texels of an integer texture, or `None` for a texture of floating-point texels. See
-		/// [`UnsignedTexels`].
+		/// Unsigned texel format ([`UnsignedTexels`]), or `None` for float textures.
 		texels: Option<UnsignedTexels>,
-		/// The sampler state a `sampler` declaration fixes, or `None` when the application binds the sampler. See
-		/// [`crate::sampler`].
+		/// Fixed [`crate::sampler`] state, or `None` if application-bound.
 		sampler: Option<crate::SamplerState>,
 	},
-	/// A storage image shaders load from or store to. `format` names its texel format, such as `rgba16f`, or is `None`
-	/// for a formatless image whose format the bound image gives.
+	/// Storage image with explicit `format` (e.g., `rgba16f`) or `None` for formatless images.
 	Image {
 		format: Option<String>,
-		/// Whether the image is a 2D array, a `StorageImageArray`, whose layer shaders select by indexing it, as
-		/// `result[face]`. Backends bind it as one array view and pass the layer to each load and store.
+		/// True for `StorageImageArray` (2D array indexed by layer as `result[face]`).
 		layered: bool,
 	},
-	/// A top-level acceleration structure that the ray queries `intersect` and `trace_occlusion` test rays against. It
-	/// is read-only and binds one structure.
+	/// Read-only top-level acceleration structure for `intersect` and `trace_occlusion`.
 	AccelerationStructure,
-	/// A color attachment of the render pass that draws a fragment shader, which the shader reads at its own pixel with
-	/// `load`. Shader generators lower it to the platform's framebuffer read: a `[[color(n)]]` input on Metal, a
-	/// subpass input on Vulkan, and a shader resource on Direct3D 12. See the
-	/// [input attachment specification](/docs/reference/besl/interface#input-attachments).
+	/// Pixel-local render-pass color attachment read via `load` (Metal `[[color(n)]]`, Vulkan subpass input, D3D12 SRV).
 	InputAttachment {
-		/// `Some(UnsignedTexels::R32)` for an `InputAttachment<r32ui>`, whose `load` returns a `vec4u`, or `None` for an
-		/// attachment of floating-point or normalized texels, whose `load` returns a `vec4f`.
+		/// `Some(UnsignedTexels::R32)` for `vec4u` `r32ui` attachments, or `None` for `vec4f`.
 		texels: Option<UnsignedTexels>,
 		/// The attachment's index among the render pass's color attachments, below [`MAX_INPUT_ATTACHMENTS`].
 		attachment: u8,
 	},
 }
 
-/// The `ElseBranch` enum keeps `else if` chains distinct from plain `else` blocks,
-/// so backends can write a `when` nested in a `false` arm as `else if`. See [`Nodes::Conditional`].
+/// Keeps `else if` chains distinct from `else` blocks for [`Nodes::Conditional`].
 #[derive(Clone, Debug)]
 pub enum ElseBranch {
 	/// An `else { ... }` block.
@@ -1348,8 +1235,7 @@ pub enum ElseBranch {
 }
 
 impl ElseBranch {
-	/// Returns the branch as a statement list. An `else if` link is one conditional statement.
-	/// Use it in walkers that treat both forms alike.
+	/// Returns branch statements as a slice (an `else if` link yields a 1-element slice) for uniform walking.
 	pub fn statements(&self) -> &[NodeId] {
 		match self {
 			Self::Block(statements) => statements,
@@ -1361,33 +1247,24 @@ impl ElseBranch {
 /// The `WhenArm` struct holds one case of a [`Nodes::When`], so backends can lower it to a `switch` case.
 #[derive(Clone, Debug)]
 pub struct WhenArm {
-	/// The scalar values that select this arm. `bool` values are `0` and `1`.
-	/// Labels are distinct across the arms of one `when`.
+	/// Distinct scalar case values (`bool` as `0`/`1`) selecting this arm.
 	pub values: Vec<i64>,
 	pub statements: Vec<NodeId>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Nodes {
-	/// A module, or the program root. Code inside it sees its declarations by name, and code outside reaches them
-	/// through a path such as `module::name` or a [`Nodes::Use`].
+	/// Module or program root scope; external code accesses declarations via paths or [`Nodes::Use`].
 	Scope {
 		name: Name,
 		children: Vec<NodeId>,
 	},
-	/// A `use` declaration. Name lookups in the scope that holds it see `target` by `name`. With no `name`, from
-	/// `use module::*;`, they see every declaration of the module `target` instead.
-	///
-	/// A module can bring in one of its own ancestors. Backends emit nothing for it.
+	/// Import (`name: Some` for single item, `None` for `use module::*;`); linking-only, emits nothing.
 	Use {
 		name: Option<Name>,
 		target: NodeId,
 	},
-	/// A layer: the descriptors, push constant block, and tile targets a shader consumes through one parameter of the
-	/// layer's type.
-	///
-	/// Its descriptors are bindings in the layout named `path`, the layer's full path, so they form one descriptor set.
-	/// Code reaches a member through a layer value, such as `scene.views`, never by its bare name.
+	/// Layer grouping descriptors (into layout `path`), push constant, and tile targets passed via one `main` parameter.
 	Layer {
 		name: Name,
 		/// The layer's path from the program root, such as `::byte_engine::layouts::scene::Scene`, which names its set.
@@ -1395,12 +1272,10 @@ pub enum Nodes {
 		members: Vec<NodeId>,
 		/// The name code reaches the push constant member by, which a push constant block doesn't carry itself.
 		push_constant: Option<String>,
-		/// Where `main` takes the layer among its layer parameters, or `None` when `main` doesn't take it. Reflection
-		/// orders a shader's sets by it and leaves out the sets of layers `main` doesn't take.
+		/// Parameter index in `main` (determines reflection set order), or `None` if `main` omits this layer.
 		entry: Option<usize>,
 	},
-	/// A signature, a function type. Linking gives its parameters to the functions that implement it, so only its name
-	/// is kept, for `use` declarations that name it.
+	/// Function type signature retained by name only for `use` resolution after linking expands parameters.
 	Signature {
 		name: Name,
 	},
@@ -1420,22 +1295,16 @@ pub enum Nodes {
 		/// The type the function returns, without the `| ()` of a bailing function.
 		return_type: NodeId,
 		statements: Vec<NodeId>,
-		/// Whether the function was declared `-> T | ()`, so it can bail out of the fragment with `return ();` and its
-		/// calls are written with `?`.
+		/// True for `-> T | ()` functions that can fragment-bail via `return ();` (called with `?`).
 		bails: bool,
 	},
-	/// A two-way branch on a `bool`, with an optional `else` or `else if` branch. The lexer builds it from a `when` on
-	/// a `bool`, so backends write it as `if`/`else` instead of a `switch`, and from the guards it adds around hoisted
-	/// statements, such as those of `&&` and `||`.
+	/// `if`/`else` branch lowered from bool `when` or short-circuit (`&&`/`||`) guards so backends don't emit `switch`.
 	Conditional {
 		condition: NodeId,
 		statements: Vec<NodeId>,
 		else_branch: Option<ElseBranch>,
 	},
-	/// A `when` over an integer value, or over a `bool` when no `true` or `false` arm comes before a `_` one.
-	///
-	/// The lexer resolves Rust's first-match-wins rule, so the arms' values are distinct and `default` holds the
-	/// statements for every other value. Lower it to a `switch` whose `default` case runs `default`.
+	/// Disjoint-label `when` over an integer (or `_`-first bool) with first-match-wins resolved; lowers to `switch`.
 	When {
 		scrutinee: NodeId,
 		/// The scrutinee's type. It is `bool`, `u8`, `u16`, `u32`, or `i32`.
@@ -1465,11 +1334,9 @@ pub enum Nodes {
 		memory_class: BufferMemoryClass,
 		r#type: BindingTypes,
 		count: Option<NonZeroU32>,
-		/// The name of the descriptor set layout that declares the binding: the path of the layer it is a member of, or `None`
-		/// for the program's own layout. Bindings that share a layout form one descriptor set.
+		/// Descriptor-set layout name (layer path, or `None` for program-local layout).
 		layout: Option<String>,
-		/// Where the binding sits among the program's descriptor sets, or `None` for a binding of a layer `main` doesn't
-		/// take. Linking sets it; see [`crate::place_descriptors`].
+		/// Resolved set/resource/sampler placement ([`crate::place_descriptors`]), or `None` if unused by `main`.
 		placement: Option<Placement>,
 	},
 	PushConstant {
@@ -1484,8 +1351,7 @@ pub enum Nodes {
 		name: Name,
 		format: NodeId,
 		location: u8,
-		/// Whether a fragment input reads the value its mesh stage writes once per primitive, from an `output` array,
-		/// instead of a value interpolated across the triangle. Vulkan links the two only when both declare it.
+		/// True for per-primitive mesh-to-fragment inputs (Vulkan requires both stages to match).
 		per_primitive: bool,
 	},
 	Output {
@@ -1493,8 +1359,7 @@ pub enum Nodes {
 		format: NodeId,
 		location: u8,
 		count: Option<NonZeroUsize>,
-		/// Whether a mesh output array holds one element per vertex, interpolated across each triangle, instead of
-		/// one flat element per primitive.
+		/// True for interpolated per-vertex mesh outputs, false for flat per-primitive outputs.
 		per_vertex: bool,
 	},
 	TaskPayload {
@@ -1520,13 +1385,7 @@ pub enum Nodes {
 }
 
 impl Nodes {
-	/// Iterates the executable parts this node owns, in source order: a function's statements, the parts of a branch or
-	/// loop, a constant's value, and the operands of an expression.
-	///
-	/// Use it in AST walkers so they list only the nodes they treat specially and recurse into every other node alike.
-	/// It never follows a reference to another declaration, such as the declaration a [`Expressions::Member`] reads, a
-	/// call's target, or a declared type. Raw backend code and declaration containers such as scopes and structs
-	/// yield nothing.
+	/// Iterates owned executable children in source order (statements, branches, operands), never declaration references or containers.
 	pub fn children(&self) -> impl Iterator<Item = &NodeId> {
 		let (singles, first, second): ([Option<&NodeId>; 3], &[NodeId], &[NodeId]) = match self {
 			Nodes::Function { statements, .. } => ([None; 3], statements, &[]),
@@ -1569,10 +1428,7 @@ impl Nodes {
 			.chain(self.branch_children())
 	}
 
-	/// Iterates every part of a branching statement: the condition, then the two branches' statements of a
-	/// [`Nodes::Conditional`], or the scrutinee, then the arm and default statements of a [`Nodes::When`].
-	/// Use it in AST walkers that treat every part of a branch alike, so they don't list its fields by hand.
-	/// Returns an empty iterator for other nodes.
+	/// Iterates condition/scrutinee and branch statements for [`Nodes::Conditional`]/[`Nodes::When`], else empty.
 	pub fn branch_children(&self) -> impl Iterator<Item = &NodeId> {
 		let (head, statements, arms, tail): (_, &[_], &[WhenArm], &[_]) = match self {
 			Nodes::Conditional {
@@ -1669,9 +1525,7 @@ pub enum Expressions {
 	Continue,
 	/// Leaves the innermost enclosing loop.
 	Break,
-	/// `return ();`: ends the fragment without its outputs, from any function it calls. Only a function whose `bails`
-	/// is set contains it. Backends emit the platform's discard, then the function's ordinary exit, which returns a
-	/// zero value of `return_type`, the enclosing function's return type, unless it is `void`.
+	/// Fragment bail-out (`return ();`) inside `bails` functions; emits discard plus a zero return of `return_type`.
 	Bail {
 		return_type: NodeId,
 	},
@@ -1704,10 +1558,7 @@ pub enum Expressions {
 		operator: UnaryOperators,
 		operand: NodeId,
 	},
-	/// The value of a `when` on a `bool` whose arms are plain values: `if_true` when `condition` holds, and `if_false`
-	/// otherwise. Only the selected operand is evaluated, so backends write it as their `?:` operator. The lexer builds
-	/// it from `when condition { true => if_true, false => if_false }`; a `when` whose arms run statements is lowered to
-	/// statements instead.
+	/// Pure-value bool `when` lowered to short-circuit `?:` (statement-bearing arms lower to [`Nodes::Conditional`]).
 	Ternary {
 		condition: NodeId,
 		if_true: NodeId,

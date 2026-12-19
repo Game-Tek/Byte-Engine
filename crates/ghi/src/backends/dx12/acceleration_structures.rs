@@ -9,25 +9,14 @@ use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12 as d3d12;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::graphics_hardware_interface::slots::Slots;
-use crate::{BottomLevelAccelerationStructureHandle, MAX_FRAMES_IN_FLIGHT, TopLevelAccelerationStructureHandle};
+pub(crate) use crate::resources::rt::BuildState;
+use crate::MAX_FRAMES_IN_FLIGHT;
 
 /// The alignment of acceleration structure storage and of build scratch memory.
 pub(crate) const STRUCTURE_ALIGNMENT: u64 = d3d12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 
-/// The smallest scratch buffer a frame sequence keeps, so the first builds of a scene don't grow it build by build.
-const SMALLEST_SCRATCH_BUFFER: u64 = 1 << 20;
-
 /// The size of one instance record that a top-level build reads.
 pub(crate) const INSTANCE_SIZE: u64 = size_of::<d3d12::D3D12_RAYTRACING_INSTANCE_DESC>() as u64;
-
-/// Whether a bottom-level structure holds a build, which an instance needs before a top-level build places it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum BuildState {
-	Unbuilt,
-	/// A recording built it. The recording may not have executed yet, but every later recording runs after it.
-	Recorded,
-}
 
 /// A bottom-level structure: one committed buffer the size its build needs, and the geometry it is built from.
 pub(crate) struct BottomLevel {
@@ -83,11 +72,8 @@ pub(crate) struct SizeQuery {
 // reads through it, so moving the query to another thread with its context is sound.
 unsafe impl Send for SizeQuery {}
 
-/// The `PendingCompaction` struct is a size query whose builds were submitted, waiting for them to complete.
-pub(crate) struct PendingCompaction {
-	pub(crate) query: SizeQuery,
-	pub(crate) completion: Completion,
-}
+/// The `PendingCompaction` type is a size query whose builds were submitted, waiting for them to complete.
+pub(crate) type PendingCompaction = crate::resources::rt::PendingCompaction<SizeQuery, Completion>;
 
 /// The `CompactionCopy` struct is the smaller storage a bottom-level structure is copied into, until the recording that
 /// copies it executes.
@@ -97,13 +83,6 @@ pub(crate) struct CompactionCopy {
 	pub(crate) resource: ID3D12Resource,
 	pub(crate) address: u64,
 	pub(crate) size: u64,
-}
-
-/// The `CompactionSource` struct is storage that compaction replaced, which lives until every top-level copy built
-/// before the replacement was built again.
-pub(crate) struct CompactionSource {
-	pub(crate) resource: ID3D12Resource,
-	pub(crate) epoch: u64,
 }
 
 /// The `RecordedBuilds` struct is what one recording did to acceleration structures, which the context settles when
@@ -118,144 +97,58 @@ pub(crate) struct RecordedBuilds {
 	pub(crate) compactions: SmallVec<[CompactionCopy; 4]>,
 }
 
-/// The `ScratchArena` struct hands out the scratch ranges of one frame sequence's builds from one buffer, so the builds
-/// of a recording can run at the same time.
-#[derive(Default)]
-pub(crate) struct ScratchArena {
-	pub(crate) resource: Option<ID3D12Resource>,
-	/// The address of the buffer's first byte.
-	base: u64,
-	size: u64,
-	cursor: u64,
-}
+/// The `ScratchArena` type hands out the scratch ranges of one frame sequence's builds from one buffer.
+pub(crate) type ScratchArena = crate::resources::rt::ScratchArena<ID3D12Resource>;
 
-impl ScratchArena {
-	/// Makes the whole buffer available again. Call it once the sequence's previous frame completed.
-	pub(crate) fn reset(&mut self) {
-		self.cursor = 0;
-	}
-
-	/// Returns the bytes left after the ranges taken since the last reset.
-	pub(crate) fn remaining(&self) -> u64 {
-		self.size - self.cursor
-	}
-
-	/// Takes `size` bytes at a multiple of `alignment` and returns their address, or `None` when they don't fit.
-	pub(crate) fn allocate(&mut self, size: u64, alignment: u64) -> Option<u64> {
-		if self.size == 0 {
-			return None;
-		}
-		let address = (self.base + self.cursor).next_multiple_of(alignment);
-		let end = address - self.base + size.max(1);
-		if end > self.size {
-			return None;
-		}
-		self.cursor = end;
-		Some(address)
-	}
-
-	/// Returns the size a replacement buffer gets so that `size` bytes fit: at least twice the current size.
-	pub(crate) fn grown_size(&self, size: u64) -> u64 {
-		(self.size * 2).max(size).max(SMALLEST_SCRATCH_BUFFER)
-	}
-
-	/// Replaces the buffer with `resource`, of `size` bytes at `base`, and makes all of it available. Recordings that
-	/// used the old buffer keep it alive.
-	pub(crate) fn replace(&mut self, resource: Option<ID3D12Resource>, base: u64, size: u64) {
-		self.resource = resource;
-		self.base = base;
-		self.size = size;
-		self.cursor = 0;
-	}
-}
+type Store = crate::resources::rt::AccelerationStructureStore<
+	BottomLevel,
+	TopLevel,
+	ID3D12Resource,
+	PendingCompaction,
+	CompactionCopy,
+>;
 
 /// The `AccelerationStructures` struct holds every acceleration structure of a context and the scratch memory of each
 /// frame sequence.
+#[derive(Default)]
 pub(crate) struct AccelerationStructures {
-	pub(crate) bottom_levels: Slots<BottomLevel>,
-	pub(crate) top_levels: Slots<TopLevel>,
+	pub(crate) store: Store,
 	pub(crate) scratch: [ScratchArena; MAX_FRAMES_IN_FLIGHT],
-	/// Counts the compactions that took effect. A top-level copy built at an epoch names the bottom-level storage of
-	/// that epoch.
-	pub(crate) epoch: u64,
-	pub(crate) pending_compactions: Vec<PendingCompaction>,
-	/// Copies into compacted storage that the next recording records.
-	pub(crate) ready_compactions: Vec<CompactionCopy>,
-	compaction_sources: Vec<CompactionSource>,
 }
 
-impl Default for AccelerationStructures {
-	fn default() -> Self {
-		Self {
-			bottom_levels: Slots::new(),
-			top_levels: Slots::new(),
-			scratch: Default::default(),
-			epoch: 0,
-			pending_compactions: Vec::new(),
-			ready_compactions: Vec::new(),
-			compaction_sources: Vec::new(),
-		}
+impl std::ops::Deref for AccelerationStructures {
+	type Target = Store;
+
+	fn deref(&self) -> &Self::Target {
+		&self.store
+	}
+}
+
+impl std::ops::DerefMut for AccelerationStructures {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.store
 	}
 }
 
 impl AccelerationStructures {
-	pub(crate) fn bottom_level(&self, handle: BottomLevelAccelerationStructureHandle) -> &BottomLevel {
-		self.bottom_levels
-			.get(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("bottom-level"))
-	}
-
-	/// Returns the bottom-level structure `handle` names for a recording to change its build state, or panics when it
-	/// was destroyed.
-	pub(crate) fn bottom_level_mut(&mut self, handle: BottomLevelAccelerationStructureHandle) -> &mut BottomLevel {
-		self.bottom_levels
-			.get_mut(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("bottom-level"))
-	}
-
-	pub(crate) fn top_level(&self, handle: TopLevelAccelerationStructureHandle) -> &TopLevel {
-		self.top_levels
-			.get(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("top-level"))
-	}
-
-	/// Returns the top-level structure `handle` names for a recording to mark the frame that builds a copy, or panics
-	/// when it was destroyed.
-	pub(crate) fn top_level_mut(&mut self, handle: TopLevelAccelerationStructureHandle) -> &mut TopLevel {
-		self.top_levels
-			.get_mut(handle.bits())
-			.unwrap_or_else(|| crate::resources::rt::stale_handle("top-level"))
-	}
-
 	/// Moves the structure `copy` compacts into its compacted storage, keeping the storage it replaces until every
 	/// top-level copy built before now was built again. Returns `copy` when its structure was destroyed meanwhile.
 	pub(crate) fn replace_bottom_level(&mut self, copy: CompactionCopy) -> Option<CompactionCopy> {
-		let Some(bottom_level) = self.bottom_levels.get_mut(copy.handle) else {
+		let Some(bottom_level) = self.store.bottom_levels.get_mut(copy.handle) else {
 			return Some(copy);
 		};
 		let resource = std::mem::replace(&mut bottom_level.resource, copy.resource);
 		bottom_level.address = copy.address;
 		bottom_level.size = copy.size;
-		self.epoch += 1;
-		self.compaction_sources.push(CompactionSource {
-			resource,
-			epoch: self.epoch,
-		});
+		self.store.record_compaction_source(resource);
 		None
 	}
 
 	/// Takes the replaced storage that no top-level copy names anymore: every copy that was ever built was built
 	/// again since the replacement.
-	pub(crate) fn take_released_compaction_sources(&mut self) -> impl Iterator<Item = CompactionSource> + '_ {
-		let oldest_build = self
-			.top_levels
-			.values()
-			.flat_map(|top_level| &top_level.copies)
-			.filter_map(|copy| copy.built_epoch)
-			.min()
-			.unwrap_or(u64::MAX);
-		self.compaction_sources
-			.extract_if(.., move |source| source.epoch <= oldest_build)
+	pub(crate) fn take_released_compaction_sources(&mut self) -> impl Iterator<Item = ID3D12Resource> + '_ {
+		self.store
+			.take_released_compaction_sources(|top_level| top_level.copies.iter().filter_map(|copy| copy.built_epoch).min())
 	}
 }
 
@@ -346,7 +239,7 @@ mod tests {
 			custom_index: crate::resources::rt::INSTANCE_INDEX_LIMIT - 1,
 			mask: 0x81,
 			hit_group_offset: 70_000,
-			bottom_level: BottomLevelAccelerationStructureHandle::from_bits(1),
+			bottom_level: crate::BottomLevelAccelerationStructureHandle::from_bits(1),
 		};
 		let record = instance_record(&instance, 0xABC0);
 		assert_eq!(record.Transform[3], 4.0);
@@ -357,20 +250,5 @@ mod tests {
 		assert_eq!(record._bitfield2 >> 24, 0);
 		assert_eq!(record.AccelerationStructure, 0xABC0);
 		assert_eq!(INSTANCE_SIZE, 64);
-	}
-
-	#[test]
-	fn scratch_ranges_are_aligned_and_apart_until_the_arena_rewinds() {
-		let mut arena = ScratchArena::default();
-		assert_eq!(arena.allocate(16, 256), None);
-		assert_eq!(arena.grown_size(16), SMALLEST_SCRATCH_BUFFER);
-		arena.replace(None, 0x1000, 1024);
-		assert_eq!(arena.allocate(100, 256), Some(0x1000));
-		assert_eq!(arena.allocate(100, 256), Some(0x1100));
-		assert_eq!(arena.allocate(600, 256), None);
-		assert_eq!(arena.remaining(), 1024 - 0x164);
-		arena.reset();
-		assert_eq!(arena.allocate(600, 256), Some(0x1000));
-		assert_eq!(arena.grown_size(4 * SMALLEST_SCRATCH_BUFFER), 4 * SMALLEST_SCRATCH_BUFFER);
 	}
 }

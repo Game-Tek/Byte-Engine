@@ -1,6 +1,6 @@
 //! Shared fixtures for executing production rendering shaders through the BESL VM.
 
-use besl::vm::{DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, Texture, TileInvocation};
+use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, ExecutionConfig, Lane, Texture, TileInvocation};
 
 const TEST_INSTRUCTION_LIMIT: usize = 4_000_000;
 const TEST_CALL_DEPTH_LIMIT: usize = 128;
@@ -119,6 +119,21 @@ pub(crate) fn compile_source(source: &str) -> ExecutableProgram {
 /// Links the pixel chain of `steps`, as [`link_pixel_chain`] does, and compiles it for the VM.
 pub(crate) fn compile_pixel_chain(steps: &[&str]) -> ExecutableProgram {
 	compile(&link_pixel_chain(&besl::Builtins::new(), steps))
+}
+
+/// Overwrites `buffer` with the raw bytes of a `#[repr(C)]` `Pod` value whose layout matches the shader buffer's.
+pub(crate) fn write_pod<T: bytemuck::Pod>(buffer: &mut Buffer, value: &T) {
+	buffer.write_bytes(bytemuck::bytes_of(value)).expect(
+		"Failed to write a Pod value into a VM buffer. The most likely cause is a layout size mismatch between the Rust struct and the BESL buffer.",
+	);
+}
+
+/// Overwrites an array `buffer` with the raw bytes of a slice of `#[repr(C)]` `Pod` elements whose layout matches the
+/// shader buffer's.
+pub(crate) fn write_pod_slice<T: bytemuck::Pod>(buffer: &mut Buffer, values: &[T]) {
+	buffer.write_bytes(bytemuck::cast_slice(values)).expect(
+		"Failed to write a Pod slice into a VM buffer. The most likely cause is a layout size or element count mismatch between the Rust slice and the BESL buffer.",
+	);
 }
 
 /// Creates a zero-initialized image used as a shader output target.

@@ -154,7 +154,7 @@ impl crate::context::Context for Context {
 		crate::resources::buffer::assert_unsynchronized_mappable(buffer.host_access, buffer.copies);
 		let pointer = self.typed_buffer_pointer(buffer_handle, 0);
 		// SAFETY: The caller accepts the lifetime and exclusivity requirements documented by this method.
-		unsafe { crate::resources::buffer::Mapping::from_raw_parts(pointer.cast::<u8>(), T::byte_count(pointer)) }
+		unsafe { crate::resources::buffer::Mapping::from_typed(pointer) }
 	}
 
 	/// Retains descriptor writes in their sets. Each copy of a set writes them into the heaps when commands of its
@@ -406,38 +406,6 @@ impl crate::context::Context for Context {
 }
 
 impl crate::context::ContextCreate for Context {
-	fn add_mesh_from_vertices_and_indices(
-		&mut self,
-		vertex_count: u32,
-		index_count: u32,
-		vertices: &[u8],
-		indices: &[u8],
-		vertex_layout: &[crate::resources::pipelines::VertexElement],
-	) -> graphics_hardware_interface::MeshHandle {
-		let index_offset = vertices.len().next_multiple_of(16);
-		let (buffer, _, _, pointer) = self.create_dedicated_buffer(
-			None,
-			index_offset + indices.len(),
-			vk::BufferUsageFlags::VERTEX_BUFFER
-				| vk::BufferUsageFlags::INDEX_BUFFER
-				| vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-			crate::HostAccess::Write,
-		);
-
-		unsafe {
-			std::ptr::copy_nonoverlapping(vertices.as_ptr(), pointer, vertices.len());
-			std::ptr::copy_nonoverlapping(indices.as_ptr(), pointer.add(index_offset), indices.len());
-		}
-
-		self.meshes.push(Mesh {
-			buffer: buffer.resource,
-			vertex_count,
-			index_count,
-			vertex_size: vertex_layout.iter().map(|element| element.format.size()).sum(),
-		});
-		graphics_hardware_interface::MeshHandle::from_index(self.meshes.len() as u64 - 1)
-	}
-
 	fn create_shader(
 		&mut self,
 		name: Option<&str>,

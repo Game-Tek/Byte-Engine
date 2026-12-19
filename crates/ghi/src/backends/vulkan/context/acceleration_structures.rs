@@ -276,7 +276,7 @@ impl Context {
 				functions.destroy_acceleration_structure(copy.structure, None);
 				self.device.device.destroy_buffer(copy.instances.buffer, None);
 			}
-			for source in structures.compaction_sources.drain(..) {
+			for source in structures.drain_compaction_sources() {
 				functions.destroy_acceleration_structure(source.structure, None);
 			}
 			for copy in structures.ready_compactions.drain(..) {

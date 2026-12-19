@@ -124,6 +124,63 @@ pub enum ClearValue {
 	Depth(f32),
 }
 
+impl ClearValue {
+	/// Returns the depth component of this clear value, or `default` when not [`Self::Depth`].
+	#[cfg(not(target_os = "linux"))]
+	pub(crate) fn depth_or(self, default: f32) -> f32 {
+		match self {
+			Self::Depth(depth) => depth,
+			_ => default,
+		}
+	}
+
+	/// Returns RGBA float channels for color clears, mapping integer channels to normalized floats on `0..=1`.
+	#[cfg(target_os = "windows")]
+	pub(crate) fn to_rgba_f32(self) -> [f32; 4] {
+		match self {
+			Self::None | Self::Depth(_) => [0.0, 0.0, 0.0, 0.0],
+			Self::Color(color) => [color.r, color.g, color.b, color.a],
+			Self::Integer(r, g, b, a) => [
+				(r.min(u8::MAX as u32) as f32) / 255.0,
+				(g.min(u8::MAX as u32) as f32) / 255.0,
+				(b.min(u8::MAX as u32) as f32) / 255.0,
+				(a.min(u8::MAX as u32) as f32) / 255.0,
+			],
+		}
+	}
+
+	/// Returns RGBA byte channels for CPU fallback clears.
+	#[cfg(target_os = "windows")]
+	pub(crate) fn to_rgba_u8(self) -> [u8; 4] {
+		match self {
+			Self::None | Self::Depth(_) => [0, 0, 0, 0],
+			Self::Color(color) => [
+				(color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+				(color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+				(color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+				(color.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+			],
+			Self::Integer(r, g, b, a) => [
+				r.min(u8::MAX as u32) as u8,
+				g.min(u8::MAX as u32) as u8,
+				b.min(u8::MAX as u32) as u8,
+				a.min(u8::MAX as u32) as u8,
+			],
+		}
+	}
+
+	/// Returns four `f64` channels for Metal render-pass clear colors.
+	#[cfg(target_os = "macos")]
+	pub(crate) fn to_rgba_f64(self) -> [f64; 4] {
+		match self {
+			Self::None => [0.0, 0.0, 0.0, 0.0],
+			Self::Color(color) => [color.r as f64, color.g as f64, color.b as f64, color.a as f64],
+			Self::Integer(r, g, b, a) => [r as f64, g as f64, b as f64, a as f64],
+			Self::Depth(depth) => [depth as f64, 0.0, 0.0, 0.0],
+		}
+	}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageOrSwapchain {
 	Image(BaseImageHandle),

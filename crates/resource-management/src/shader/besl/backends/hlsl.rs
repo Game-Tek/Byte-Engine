@@ -294,6 +294,18 @@ mod tests {
 				&[],
 			),
 			(
+				"volume-storage-image",
+				VOLUME_STORAGE_IMAGE_COMPUTE,
+				&[
+					"RWTexture3D<float4>",
+					"Texture3D<float4>",
+					"besl_binding_cells[cell] = ",
+					"besl_binding_source[cell]",
+					"_besl_volume_size(besl_binding_cells)",
+				],
+				&[],
+			),
+			(
 				"scalar-runtime-arrays",
 				SCALAR_RUNTIME_ARRAY_COMPUTE,
 				&[

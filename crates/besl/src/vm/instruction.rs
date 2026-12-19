@@ -523,6 +523,23 @@ pub(super) enum ImageInstruction {
 		coord: usize,
 		value: usize,
 	},
+	/// Writes the width, height, and depth of a `StorageImage3D` to `register`.
+	VolumeSize {
+		register: usize,
+		slot: ResourceSlot,
+	},
+	/// Loads the texel of a `StorageImage3D` at the `vec3u` in `coord`.
+	LoadVolume {
+		register: usize,
+		slot: ResourceSlot,
+		coord: usize,
+	},
+	/// Writes the texel of a `StorageImage3D` at the `vec3u` in `coord`.
+	WriteVolume {
+		slot: ResourceSlot,
+		coord: usize,
+		value: usize,
+	},
 	/// Writes an unsigned texel of a storage image.
 	WriteImageU32 {
 		slot: ResourceSlot,

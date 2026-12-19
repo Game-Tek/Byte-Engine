@@ -103,6 +103,14 @@ pub trait Stage<'a> {
 		None
 	}
 
+	/// Reads the application's vector field `name` (`vec4f`) at the `vec3f` world position `at`. The default refuses with
+	/// [`LowerError::UnavailableField`], for stages whose domain has no world to place a field in.
+	fn field(&mut self, name: &'a str, at: Node<'a>) -> Result<Node<'a>, LowerError> {
+		let _ = at;
+
+		Err(LowerError::UnavailableField { name: name.to_string() })
+	}
+
 	/// Reads domain-specific [`GraphNode::GeometricProperty`] `name` (held constant across a pixel), or `None` for [`LowerError::UnavailableProperty`].
 	fn property(&mut self, name: &'a str, r#type: Type) -> Option<Node<'a>> {
 		let _ = (name, r#type);
@@ -386,6 +394,16 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 			}
 			GraphNode::SceneColor { texcoord } => self.backdrop(id, Backdrop::Color, *texcoord, result)?,
 			GraphNode::ScenePosition { texcoord } => self.backdrop(id, Backdrop::Position, *texcoord, result)?,
+			GraphNode::Field { name, position } => {
+				let at = match position {
+					Some(position) => self.input(*position).syntax,
+					None => self.stage_input(id, Input::Position)?,
+				};
+				let read = self.stage.field(name, at)?;
+
+				// Bound once, so a graph that reads several channels of the field samples it once.
+				self.bind(result, read)
+			}
 			GraphNode::Image { texture, texcoord, .. } => {
 				// The mesh's own coordinates sample the way the stage always does, with the differences it carries.
 				let coordinate = texcoord.filter(|texcoord| !matches!(graph.node(*texcoord), GraphNode::TexCoord { index: 0 }));
@@ -793,6 +811,7 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 			let moves = match node {
 				GraphNode::Position | GraphNode::TexCoord { .. } | GraphNode::ScreenPosition => true,
 				GraphNode::Image { .. }
+				| GraphNode::Field { .. }
 				| GraphNode::NormalMap { .. }
 				| GraphNode::SceneColor { .. }
 				| GraphNode::ScenePosition { .. } => false,
@@ -1167,6 +1186,10 @@ pub enum LowerError {
 	UnavailableProperty { node: NodeId, name: String },
 	/// Image node samples a texture in a domain that forbids material images (e.g., impostors).
 	UnavailableImage { name: String },
+	/// A field node reads a vector field in a stage that has no world position to read it at.
+	UnavailableField { name: String },
+	/// A graph reads more distinct vector fields than a material of the stage's renderer can name.
+	TooManyFields { name: String, limit: usize },
 }
 
 impl Display for LowerError {
@@ -1211,6 +1234,14 @@ impl Display for LowerError {
 			LowerError::UnavailableImage { name } => write!(
 				f,
 				"A BEMX image node samples '{name}', but this material's domain samples no images. The most likely cause is an `Impostor` material whose graph reads an image; its surface comes from the impostor's baked views. Read the domain's geometric properties instead. See {docs}."
+			),
+			LowerError::UnavailableField { name } => write!(
+				f,
+				"A BEMX field node reads the vector field '{name}', but this material's domain has no world to place a field in. The most likely cause is a `UI` or `Impostor` material whose graph reads a field. Remove the node, or drive the value through a dynamic parameter. See {docs}."
+			),
+			LowerError::TooManyFields { name, limit } => write!(
+				f,
+				"A BEMX field node reads the vector field '{name}', but the graph already reads {limit} other fields. The most likely cause is a material that combines many fields. Read at most {limit} distinct fields in one graph, or combine them into one field in the application. See {docs}."
 			),
 		}
 	}

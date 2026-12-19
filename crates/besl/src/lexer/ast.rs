@@ -549,6 +549,7 @@ impl Program<'static> {
 			"ArrayTexture2D",
 			UNSIGNED_TEXTURE_2D,
 			UNSIGNED_TEXTURE_3D,
+			STORAGE_IMAGE_3D,
 			FLOAT_INPUT_ATTACHMENT,
 			UNSIGNED_INPUT_ATTACHMENT,
 			"atomicu32",
@@ -716,7 +717,7 @@ impl BuiltinTypes {
 }
 
 /// The built-in intrinsics with one signature each, in overload order, as [`BuiltinTypes::intrinsic`] reads them.
-const INTRINSICS: [&str; 56] = [
+const INTRINSICS: [&str; 59] = [
 	"sample(texture_sampler: Texture2D, uv: vec2f) -> vec4f",
 	"sample(texture_sampler: ArrayTexture2D, uv: vec2f, layer: u32) -> vec4f",
 	"texture_lod(texture: Texture2D, uv: vec2f) -> vec4f",
@@ -778,6 +779,10 @@ const INTRINSICS: [&str; 56] = [
 	"write_u32(image: Texture2D, coord: vec2u, value: u32) -> void",
 	"image_atomic_or(image: Texture2D, coord: vec2u, value: u32) -> u32",
 	"image_atomic_max(image: Texture2D, coord: vec2u, value: u32) -> u32",
+	// 3D storage images follow every 2D overload, so untyped resources keep matching the 2D ones first.
+	"image_load(image: StorageImage3D, coord: vec3u) -> vec4f",
+	"image_size(image: StorageImage3D) -> vec3u",
+	"write(image: StorageImage3D, coord: vec3u, value: vec4f) -> void",
 ];
 
 /// The component-wise float intrinsics that take one value and return its type, declared for every float type.
@@ -1155,6 +1160,8 @@ pub struct Placement {
 pub(crate) const UNSIGNED_TEXTURE_2D: &str = "Texture2D<uint>";
 /// The built-in type of a `Texture3D` descriptor with an unsigned texel format; see [`UNSIGNED_TEXTURE_2D`].
 pub(crate) const UNSIGNED_TEXTURE_3D: &str = "Texture3D<uint>";
+/// The built-in type of a `StorageImage3D` descriptor, which the `vec3u` overloads of the image intrinsics take.
+pub(crate) const STORAGE_IMAGE_3D: &str = "StorageImage3D";
 
 /// Synthetic built-in type for float `InputAttachment` descriptors (non-identifier so user source can't name it).
 pub(crate) const FLOAT_INPUT_ATTACHMENT: &str = "InputAttachment<float>";
@@ -1211,8 +1218,8 @@ pub enum BindingTypes {
 	/// Storage image with explicit `format` (e.g., `rgba16f`) or `None` for formatless images.
 	Image {
 		format: Option<String>,
-		/// True for `StorageImageArray` (2D array indexed by layer as `result[face]`).
-		layered: bool,
+		/// Which coordinates address a texel: see [`ImageShape`].
+		shape: ImageShape,
 	},
 	/// Read-only top-level acceleration structure for `intersect` and `trace_occlusion`.
 	AccelerationStructure,
@@ -1223,6 +1230,23 @@ pub enum BindingTypes {
 		/// The attachment's index among the render pass's color attachments, below [`MAX_INPUT_ATTACHMENTS`].
 		attachment: u8,
 	},
+}
+
+/// The `ImageShape` enum names how a storage image's texels are addressed, which decides the coordinate its
+/// intrinsics take and the view an application binds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+	feature = "serialization",
+	derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub enum ImageShape {
+	/// A `StorageImage`: one 2D image, addressed by a `vec2u`.
+	#[default]
+	Flat,
+	/// A `StorageImageArray`: a 2D array, whose `image[layer]` selects the layer a `vec2u` then addresses.
+	Layered,
+	/// A `StorageImage3D`: one 3D image, addressed by a `vec3u`.
+	Volume,
 }
 
 /// Keeps `else if` chains distinct from `else` blocks for [`Nodes::Conditional`].

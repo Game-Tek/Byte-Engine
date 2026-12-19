@@ -145,10 +145,15 @@ impl<'p> Generator<'p> {
 				Self::identifier(program.text(*name)).push_to(string);
 				emit_suffix(string, primary_id);
 			}
-			besl::BindingTypes::Image { format, layered } => {
+			besl::BindingTypes::Image { format, shape } => {
 				let (element_type, access) = storage_image_type(format.as_deref(), *read, *write);
-				// A layered image is one `texture2d_array`, whose `read` and `write` take the layer.
-				let texture = if *layered { "texture2d_array" } else { "texture2d" };
+				// A layered image is one `texture2d_array`, whose `read` and `write` take the layer; a volume is one
+				// `texture3d`, which they address with a `uint3`.
+				let texture = match shape {
+					besl::ImageShape::Flat => "texture2d",
+					besl::ImageShape::Layered => "texture2d_array",
+					besl::ImageShape::Volume => "texture3d",
+				};
 				let _ = write!(
 					string,
 					"{texture}<{element_type}, {access}> {}",

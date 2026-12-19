@@ -61,6 +61,8 @@ A graph that breaks a rule fails to load and names the node at fault.
 | `sceneposition` | `texcoord`: a `vector2` screen position, default `screenposition` | `vector3`: the position of the nearest opaque surface at that screen position, or, where the sky lies there, the point on the view ray at the view's far depth |
 | `image` | `texture`: the name of a material texture parameter. `type`: how many channels to keep, default `vector4`. `texcoord`: a `vector2`, default coordinate set 0 | `type`: the first channels of the texel |
 
+| `field` | `field`: the name of a [vector field](/docs/reference/rendering/vector-fields). `position`: a `vector3` world position, default `position` | `vector4`: what the field holds at that position: its vector in the first three components and the application's own value in the fourth. Zero outside the field's box, and while no field has that name |
+
 The material stage carries texture coordinate set 0 only. A graph that reads
 another set fails to bake.
 
@@ -72,6 +74,12 @@ the screen. Ray tracing hits have no screen: they read `screenposition` as
 0.5, 0.5, `scenecolor` as 0, 0, 0, and `sceneposition` as the point the view's
 far distance away along the ray. [Make a water surface](/docs/use/resources/water)
 builds a graph from these nodes.
+
+`field` reads the application's vector field of that name, as
+[Reading](/docs/reference/rendering/vector-fields#reading) defines. Nothing
+checks the name when the graph bakes: the application can create the field at
+any time. A graph reads at most two distinct fields; one that names more fails
+to bake. A `field` node holds its value at the shaded pixel, as `image` does.
 
 `time` holds one value for the whole frame, so it doesn't change across a
 pixel. It's a 32-bit float: after 8,192 seconds, about two and a quarter hours,
@@ -233,7 +241,7 @@ Every graph ends in one `surface` node. An input left out takes its default.
 In a `Mask` material, `opacity` may read `constant`, `parameter`, `image`,
 `texcoord`, and `time` nodes, and nodes computed from them. A masked graph whose
 `opacity` reads `position`, `normal`, `tangent`, `bitangent`, `viewdirection`,
-or `screenposition` fails to bake.
+`screenposition`, or `field` fails to bake.
 
 `transmission` is light that passes through the surface toward the viewer, such
 as the `scenecolor` behind water or glass, tinted by what it crossed. It's
@@ -292,6 +300,7 @@ shape; set the `normal` input when the moved shape needs to shade otherwise.
 | `texcoord` | The vertex's coordinate set 0 |
 | `geompropvalue` `Pobject` | `vector3`: the vertex's position before it moves, in the instance's object space, the space its mesh was modeled in. It keeps a plant's base still wherever the plant stands |
 | `image` | The texel at the full-size mip level |
+| `field` | The field at its `position` input, which defaults to the vertex's position before it moves |
 
 A graph whose `displacement` reads any other node fails to bake. A material
 whose graph sets `displacement` needs a
@@ -362,8 +371,8 @@ and coverage inside it.
 | `opacity` | The pixel's coverage, from 0 to 1. It's multiplied by the fill's own coverage and the element's opacity |
 
 - A UI graph that reads `normal`, `tangent`, `bitangent`, `viewdirection`,
-  `time`, `screenposition`, `scenecolor`, `sceneposition`, or `image` fails to
-  bake.
+  `time`, `screenposition`, `scenecolor`, `sceneposition`, `image`, or `field`
+  fails to bake.
 - A UI graph that connects any surface input other than `base_color` and
   `opacity`, including `displacement`, fails to bake.
 - A UI material can't declare a `Texture2D` variable.

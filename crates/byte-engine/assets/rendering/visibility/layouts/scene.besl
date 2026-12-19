@@ -3,6 +3,7 @@
 // it. `rendering/pipelines/visibility/manager/mod.rs` creates it and binds its resources by these names.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::layouts::field_records::*;
 
 // The first sink's camera, then each sun's cascades, then cone layers, then point cube faces, then each sink's camera from
 // view 129 on.
@@ -24,13 +25,15 @@ Frame: struct {
 	shadow_level_error: f32,
 }
 
-// A material's bindless texture slots, its arm in the coverage shaders, and the opacity below which the masked passes
-// leave out its fragments. A material the coverage shaders don't test has the arm 4294967295.
+// A material's bindless texture slots, its arm in the coverage shaders, the opacity below which the masked passes
+// leave out its fragments, and the field-table slots of the vector fields its graph reads, in the order the graph first
+// names them. A material the coverage shaders don't test has the arm 4294967295, and a field name no field has the slot
+// `NO_FIELD`.
 Material: struct {
 	textures: u32[16],
 	coverage_arm: u32,
 	alpha_cutoff: f32,
-	padding: vec2u,
+	fields: u32[2],
 }
 
 Materials: struct {
@@ -46,7 +49,8 @@ MaterialEvaluations: struct {
 // Material textures repeat outside their bounds. 4x anisotropic filtering keeps albedo and normal maps sharp at
 // grazing angles while keeping texture-cache pressure bounded; auxiliary maps sample isotropically via explicit LOD.
 material_texel: sampler<{ address: repeat, anisotropy: 4 }>;
-// IES profiles and lightmap rectangles end at their image's edges, which must not wrap to the opposite side.
+// IES profiles, lightmap rectangles, and vector fields end at their image's edges, which must not wrap to the opposite
+// side.
 clamped_texel: sampler<{ address: clamp }>;
 
 Scene: layer {
@@ -90,6 +94,37 @@ Scene: layer {
 	// The engine's spatiotemporal blue noise: 32 slices of 64 x 64 stacked top to bottom. The masked visibility pass
 	// reads its cutoff noise here.
 	blue_noise: descriptor<{ type: Texture2D, binding: 19, access: read, sampler: clamped_texel }>;
+	// The application's vector fields: the table and images of `rendering/fields`, which the `Fields` layer of
+	// `layouts/fields.besl` also declares for shaders outside this pipeline. `scene_field_vector` reads them.
+	vector_field_table: descriptor<{ type: FieldTable, binding: 20, access: read, memory: constant }>;
+	vector_fields_2d: descriptor<{ type: Texture2D, binding: 21, access: read, count: 16, sampler: clamped_texel }>;
+	vector_fields_3d: descriptor<{ type: Texture3D, binding: 22, access: read, count: 16, sampler: clamped_texel }>;
+}
+
+// Returns the texel of the vector field in `slot` at the world position `position`, as `field_vector` of
+// `layouts/fields.besl` specifies it, for the shaders that take the scene set.
+scene_field_vector: fn (scene: Scene, slot: u32, position: vec3f) -> vec4f {
+	let result: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	when slot < FIELDS_PER_KIND * 2 {
+		true => {
+			let coordinate: vec4f = field_coordinate(scene.vector_field_table.fields[slot], position);
+			when coordinate.w > 0.5 {
+				true => {
+					when slot < FIELDS_PER_KIND {
+						true => {
+							result = texture_lod(scene.vector_fields_2d[slot], vec2f(coordinate.x, coordinate.z), 0.0);
+						}
+						false => {
+							result = texture_lod(scene.vector_fields_3d[slot - FIELDS_PER_KIND], vec3f(coordinate.x, coordinate.y, coordinate.z));
+						}
+					}
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+	return result;
 }
 
 // Returns the work item that names the meshlet a visibility ID's lane culled. `id` must not be `VISIBILITY_EMPTY`;

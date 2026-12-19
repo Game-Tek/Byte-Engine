@@ -233,6 +233,9 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			// `r32ui` one is a `uint`, which `load` widens to the `vec4u` it returns.
 			"load" if program.name(*return_type) == Some("vec4u") => "uint4($0,0u,0u,0u)",
 			"load" => "$0",
+			"image_size" if besl::is_volume_image(program, &arguments[0]) => {
+				"uint3($i0.get_width(),$i0.get_height(),$i0.get_depth())"
+			}
 			"texture_size" | "image_size" => "uint2($i0.get_width(),$i0.get_height())",
 			// A tile output lives in the tile's imageblock, which holds only this tile, so the write skips pixels outside
 			// the tile and past the outputs' extent. With one imageblock field the pixel's struct is the output; with

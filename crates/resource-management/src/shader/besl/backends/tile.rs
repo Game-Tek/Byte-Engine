@@ -158,7 +158,7 @@ pub(crate) fn lower_as_compute(program: &mut besl::Program) -> Result<(), String
 			name,
 			besl::BindingTypes::Image {
 				format: None,
-				layered: false,
+				shape: besl::ImageShape::Flat,
 			},
 			index as u32,
 			false,
@@ -289,7 +289,15 @@ mod tests {
 			};
 			assert_eq!(
 				(binding.name.as_str(), binding.kind, binding.slot, binding.read, binding.write),
-				("result", BindingKind::StorageImage { layered: false }, 0, false, true)
+				(
+					"result",
+					BindingKind::StorageImage {
+						shape: besl::ImageShape::Flat
+					},
+					0,
+					false,
+					true
+				)
 			);
 
 			let settings = ShaderGenerationSettings::compute(Extent::square(16));

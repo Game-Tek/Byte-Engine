@@ -603,10 +603,13 @@ impl<'p> Generator<'p> {
 
 	/// Emits `image`, an image intrinsic's resource argument, followed by its texel coordinate `coord`: `image,
 	/// ivec2(coord)`, or `image, ivec3(ivec2(coord), int(layer))` for a layer of a `StorageImageArray`, whose array
-	/// GLSL declares as one `image2DArray`.
+	/// GLSL declares as one `image2DArray`, or `image, ivec3(coord)` for a `StorageImage3D`.
 	fn emit_image_and_coord(&mut self, string: &mut String, image: &besl::NodeId, coord: &besl::NodeId) {
 		match besl::layered_image_access(self.program, image) {
 			Some((image, layer)) => self.emit_template(string, "$0$,ivec3(ivec2($1),int($2))", &[image, *coord, layer]),
+			None if besl::is_volume_image(self.program, image) => {
+				self.emit_template(string, "$0$,ivec3($1)", &[*image, *coord])
+			}
 			None => self.emit_template(string, "$0$,ivec2($1)", &[*image, *coord]),
 		}
 	}
@@ -941,6 +944,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"load" if program.name(*r#return) == Some("vec4u") => "uvec4(subpassLoad($0).x,0u,0u,0u)",
 			"load" => "subpassLoad($0)",
 			"texture_size" => "uvec2($t0)",
+			"image_size" if besl::is_volume_image(program, &arguments[0]) => "uvec3($z0)",
 			"image_size" => "uvec2($z0)",
 			"image_load" => "imageLoad($c0)",
 			"image_load_u32" => "imageLoad($c0).x",
@@ -1424,17 +1428,22 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				// A sampled image is a texture without a sampler, which takes no format or access qualifier.
 				let sampled_image = r#type.is_sampled_image(*read, *write);
 				let binding_type = match r#type {
-					besl::BindingTypes::Image { format, layered } => {
+					besl::BindingTypes::Image { format, shape } => {
+						use besl::ImageShape::{Flat, Layered, Volume};
 						let unsigned = format.as_deref().and_then(besl::UnsignedTexels::from_token).is_some();
-						match (sampled_image, unsigned, layered) {
-							(true, true, false) => "uniform utexture2D",
-							(true, false, false) => "uniform texture2D",
-							(false, true, false) => "uniform uimage2D",
-							(false, false, false) => "uniform image2D",
-							(true, true, true) => "uniform utexture2DArray",
-							(true, false, true) => "uniform texture2DArray",
-							(false, true, true) => "uniform uimage2DArray",
-							(false, false, true) => "uniform image2DArray",
+						match (sampled_image, unsigned, shape) {
+							(true, true, Flat) => "uniform utexture2D",
+							(true, false, Flat) => "uniform texture2D",
+							(false, true, Flat) => "uniform uimage2D",
+							(false, false, Flat) => "uniform image2D",
+							(true, true, Layered) => "uniform utexture2DArray",
+							(true, false, Layered) => "uniform texture2DArray",
+							(false, true, Layered) => "uniform uimage2DArray",
+							(false, false, Layered) => "uniform image2DArray",
+							(true, true, Volume) => "uniform utexture3D",
+							(true, false, Volume) => "uniform texture3D",
+							(false, true, Volume) => "uniform uimage3D",
+							(false, false, Volume) => "uniform image3D",
 						}
 					}
 					// The texture alone lives in the resource heap; its sampler is combined with it where it is read.

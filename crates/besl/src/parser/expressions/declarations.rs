@@ -169,10 +169,10 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 					// Which formats a texture takes is the lexer's to check; see `resolve_descriptor_type`.
 					if !matches!(
 						resource_type,
-						"StorageImage" | "StorageImageArray" | "Texture2D" | "Texture3D" | "InputAttachment"
+						"StorageImage" | "StorageImageArray" | "StorageImage3D" | "Texture2D" | "Texture3D" | "InputAttachment"
 					) {
 						return Err(syntax_error(format!(
-							"Resource type {resource_type} cannot declare format `{format}` in descriptor {name}. The most likely cause is that a texel format was attached to a resource that isn't a StorageImage, StorageImageArray, Texture2D, Texture3D, or InputAttachment. Remove the format."
+							"Resource type {resource_type} cannot declare format `{format}` in descriptor {name}. The most likely cause is that a texel format was attached to a resource that isn't a StorageImage, StorageImageArray, StorageImage3D, Texture2D, Texture3D, or InputAttachment. Remove the format."
 						)));
 					}
 					Some(format)

@@ -17,6 +17,8 @@ use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
 use tracing::debug_span;
 use utils::hash::{HashMap, HashSet};
+
+use crate::rendering::fields::{FieldKind, Fields};
 use utils::{Extent, StableVec};
 
 use super::geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
@@ -716,6 +718,12 @@ pub struct VisibilityPipelineManager {
 	material_evaluations_buffer: ghi::BufferHandle<[u32; MAX_MATERIALS]>,
 	/// Per-frame-in-flight dirty flags for material/evaluation buffer copies.
 	materials_copies_current: [bool; ghi::MAX_FRAMES_IN_FLIGHT],
+	/// The materials whose graphs read vector fields, each with its table index and the fields' names in the order its
+	/// table entry holds their slots.
+	material_fields: Vec<(u32, Box<[String]>)>,
+	/// The [`crate::rendering::fields::Fields::generation`] the scene set's field bindings and the materials' field
+	/// slots were last brought up to. `None` until the first frame, and whenever a material that reads fields loads.
+	fields_generation: Option<u64>,
 	/// Canonical instance table so frames can patch changed ranges instead of rewriting every record.
 	instance_records: Vec<ShaderMeshInstance>,
 	/// What the instances were rebuilt with, which following the camera reads; see [`super::geometry::instance_rebuild`].
@@ -1062,6 +1070,8 @@ impl VisibilityPipelineManager {
 			material_evaluations_buffer,
 			// The default tables must reach every frame sequence too.
 			materials_copies_current: [false; ghi::MAX_FRAMES_IN_FLIGHT],
+			material_fields: Vec::new(),
+			fields_generation: None,
 			instance_records: vec![bytemuck::Zeroable::zeroed(); settings.instance_capacity.instances as usize],
 			instance_kept: Vec::new(),
 			instances_stale: true,

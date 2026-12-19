@@ -234,6 +234,8 @@ pub(crate) struct ResidentMaterial {
 	pub(crate) reads_backdrop: bool,
 	/// Whether the material's graph sets `subsurface_radius`.
 	pub(crate) scatters: bool,
+	/// The names of the vector fields the material's graph reads, in the order its table entry holds their slots.
+	pub(crate) fields: Box<[String]>,
 }
 
 /// The `DynamicParameter` struct is one value parameter of a material that the application can change at runtime.
@@ -1316,6 +1318,7 @@ impl VisibilityLoader {
 		} = describe_material(&id, variant)?;
 		let material = variant.material.resource();
 		let reads_backdrop = material.program.reads_backdrop;
+		let fields = material.program.fields.iter().cloned().collect();
 		let scatters = material
 			.program
 			.graph()
@@ -1386,6 +1389,7 @@ impl VisibilityLoader {
 			hit_group,
 			reads_backdrop,
 			scatters,
+			fields,
 		}))
 	}
 

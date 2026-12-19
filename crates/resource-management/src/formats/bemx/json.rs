@@ -438,6 +438,10 @@ impl<'d, 'e> Reader<'d, 'e> {
 					_ => Node::ScenePosition { texcoord },
 				}
 			}
+			"field" => Node::Field {
+				name: field.string("field")?.ok_or_else(|| field.missing("field"))?.to_string(),
+				position: self.input(field, "position")?,
+			},
 			"image" => Node::Image {
 				texture: field.string("texture")?.ok_or_else(|| field.missing("texture"))?.to_string(),
 				r#type: field.r#type("type")?.unwrap_or(Type::Vector4),

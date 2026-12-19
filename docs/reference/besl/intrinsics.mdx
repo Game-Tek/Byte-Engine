@@ -132,6 +132,16 @@ They act on that layer: the coordinate addresses a texel in it, and
 `image_size` returns the size every layer shares. The atomic intrinsics take
 only a `StorageImage`.
 
+`image_load`, `image_size`, and `write` also take a
+[`StorageImage3D`](/docs/reference/besl/interface#descriptors), with a `vec3u`
+in place of each `vec2u`:
+
+| Name | Signature | Explanation |
+| --- | --- | --- |
+| `image_load` | `image_load(StorageImage3D, vec3u coord) -> vec4f` | Loads one floating-point texel. |
+| `image_size` | `image_size(StorageImage3D) -> vec3u` | Returns the image width, height, and depth. |
+| `write` | `write(StorageImage3D, vec3u coord, vec4f value) -> void` | Stores one texel. |
+
 ### Buffer and workgroup atomics
 
 Use these calls with an `atomicu32` or `atomici32` buffer member or workgroup

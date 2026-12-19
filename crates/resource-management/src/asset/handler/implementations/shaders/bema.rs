@@ -86,6 +86,7 @@ impl MaterialProgram {
 		let reads_backdrop = graph.reads_backdrop();
 		let translucent = graph.is_translucent();
 		let displaces = graph.displaces();
+		let fields = graph.fields().map(str::to_string).collect();
 		let graph = serde_json::to_string(graph).map_err(|error| {
 			format!("Failed to store the material graph: {error}. The most likely cause is a non-finite constant in it.")
 		})?;
@@ -111,6 +112,7 @@ impl MaterialProgram {
 			reads_backdrop,
 			translucent,
 			displaces,
+			fields,
 		})
 	}
 

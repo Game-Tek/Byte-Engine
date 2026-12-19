@@ -445,3 +445,49 @@ fn every_node_that_reads_has_its_type_while_others_are_broken() {
 	let document = crate::asset::parse_json(EDITED).unwrap();
 	assert_eq!(json::types(&document), [Some(Type::Vector3), Some(Type::Float), None, None]);
 }
+
+/// A field node produces a `vector4`, reads at a `vector3` position only, and needs a name. Its graph lists each field
+/// it reads once, in the order the nodes first name them.
+#[test]
+fn a_graph_lists_the_fields_it_reads_once_each_in_first_use_order() {
+	let graph = json::parse(
+		r#"{ nodes: [
+			{ name: "ground", node: "position" },
+			{ name: "wind", node: "field", field: "wind" },
+			{ name: "flow", node: "field", field: "flow", position: "ground" },
+			{ name: "gust", node: "field", field: "wind", position: [0.0, 4.0, 0.0] },
+			{ name: "surface", node: "surface" },
+		] }"#,
+	)
+	.expect("field nodes should parse");
+	assert_eq!(graph.fields().collect::<Vec<_>>(), ["wind", "flow"]);
+
+	let mut builder = GraphBuilder::new();
+	let wind = builder
+		.add(Node::Field {
+			name: "wind".to_string(),
+			position: None,
+		})
+		.expect("a field at the shaded point");
+	assert_eq!(builder.r#type(wind), Some(Type::Vector4));
+
+	let screen = builder.constant(Value::Vector2([0.5, 0.5]));
+	let error = builder
+		.add(Node::Field {
+			name: "wind".to_string(),
+			position: Some(screen),
+		})
+		.expect_err("a field is read at a world position");
+	assert!(matches!(error, GraphError::TypeMismatch { input: "position", .. }));
+
+	let error = builder
+		.add(Node::Field {
+			name: String::new(),
+			position: None,
+		})
+		.expect_err("a field needs a name");
+	assert!(matches!(error, GraphError::UnnamedParameter { .. }));
+
+	let stone = json::parse(r#"{ nodes: [{ name: "surface", node: "surface", roughness: 0.9 }] }"#).expect("a plain surface");
+	assert_eq!(stone.fields().count(), 0);
+}

@@ -254,9 +254,12 @@ pub(super) fn resolve_descriptor_type(
 		return super::attachments::resolve_input_attachment(format, attachment);
 	}
 
-	if format.is_some() && !matches!(resource_type, "StorageImage" | "StorageImageArray" | "Texture2D" | "Texture3D") {
+	if format.is_some() && !matches!(
+		resource_type,
+		"StorageImage" | "StorageImageArray" | "StorageImage3D" | "Texture2D" | "Texture3D"
+	) {
 		return Err(LexError::invalid(format!(
-			"Resource type {resource_type} cannot declare a texel format. The most likely cause is that a format was attached to a descriptor that isn't a StorageImage, StorageImageArray, Texture2D, Texture3D, or InputAttachment. Remove the format."
+			"Resource type {resource_type} cannot declare a texel format. The most likely cause is that a format was attached to a descriptor that isn't a StorageImage, StorageImageArray, StorageImage3D, Texture2D, Texture3D, or InputAttachment. Remove the format."
 		)));
 	}
 
@@ -286,11 +289,15 @@ pub(super) fn resolve_descriptor_type(
 		"TextureCubeArray" => texture("TextureCubeArray"),
 		"StorageImage" => Ok(BindingTypes::Image {
 			format: format.map(str::to_string),
-			layered: false,
+			shape: crate::ImageShape::Flat,
 		}),
 		"StorageImageArray" => Ok(BindingTypes::Image {
 			format: format.map(str::to_string),
-			layered: true,
+			shape: crate::ImageShape::Layered,
+		}),
+		"StorageImage3D" => Ok(BindingTypes::Image {
+			format: format.map(str::to_string),
+			shape: crate::ImageShape::Volume,
 		}),
 		"AccelerationStructure" => Ok(BindingTypes::AccelerationStructure),
 		struct_name => {
@@ -842,7 +849,7 @@ pub(super) fn is_layered_image_reference(program: &Program, expression: &NodeId)
 		matches!(
 			program[source].node(),
 			Nodes::Binding {
-				r#type: BindingTypes::Image { layered: true, .. },
+				r#type: BindingTypes::Image { shape: crate::ImageShape::Layered, .. },
 				..
 			}
 		)
@@ -983,6 +990,15 @@ pub(super) fn infer_member_type(program: &Program, source: &NodeId) -> Option<No
 				UNSIGNED_TEXTURE_2D
 			},
 		),
+		// A 3D storage image has a known type, so its intrinsics select the overloads that take a `vec3u` coordinate.
+		Nodes::Binding {
+			r#type: BindingTypes::Image {
+				shape: crate::ImageShape::Volume,
+				..
+			},
+			count: None,
+			..
+		} => builtin_type(program, STORAGE_IMAGE_3D),
 		// An input attachment has a known type too, so `load` selects the overload of its texel kind.
 		Nodes::Binding {
 			r#type: BindingTypes::InputAttachment { texels, .. },

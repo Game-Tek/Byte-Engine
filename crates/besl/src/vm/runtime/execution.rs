@@ -1642,6 +1642,20 @@ impl ExecutableProgram {
 				let value = read_slot(registers, value)?.expect_vec4f(large_values, value)?;
 				descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?.write(coord, value)?;
 			}
+			ImageInstruction::VolumeSize { register, slot } => {
+				let image = descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?;
+				registers[register] = SlotValue::Vec3U([image.width, image.height, image.depth]);
+			}
+			ImageInstruction::LoadVolume { register, slot, coord } => {
+				let coord = read_slot(registers, coord)?.expect_vec3u(large_values, coord)?;
+				let image = descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?;
+				registers[register] = SlotValue::Vec4F(image.fetch_3d(coord)?);
+			}
+			ImageInstruction::WriteVolume { slot, coord, value } => {
+				let coord = read_slot(registers, coord)?.expect_vec3u(large_values, coord)?;
+				let value = read_slot(registers, value)?.expect_vec4f(large_values, value)?;
+				descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?.write_3d(coord, value)?;
+			}
 			ImageInstruction::WriteImageU32 { slot, coord, value } => {
 				let coord = coord_reg(registers, coord)?;
 				let value = read_slot(registers, value)?.expect_u32(large_values, value)?;

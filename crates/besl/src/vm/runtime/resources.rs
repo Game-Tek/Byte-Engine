@@ -39,7 +39,8 @@ impl DescriptorBinding<'_> {
 pub enum Descriptor<'a> {
 	/// The descriptor at this slot.
 	Slot(ResourceSlot),
-	/// The descriptor the program declares under this name, or the first element of a descriptor array.
+	/// The descriptor the program declares under this name, or the first element of a descriptor array. When layers
+	/// in several sets declare the name, it means the one in the last of those sets.
 	Name(&'a str),
 	/// Element `1` of the descriptor array the program declares under name `0`.
 	Element(&'a str, u32),

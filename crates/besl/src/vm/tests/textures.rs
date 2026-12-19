@@ -283,7 +283,7 @@ fn thread_layer_reads_the_invocation_third_grid_coordinate() {
 		images_name,
 		BindingTypes::Image {
 			format: Some("rgba8".to_string()),
-			layered: false,
+			shape: crate::ImageShape::Flat,
 		},
 		0,
 		false,

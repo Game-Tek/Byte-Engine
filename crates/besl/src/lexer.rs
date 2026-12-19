@@ -11,10 +11,10 @@ mod resolution;
 mod samplers;
 
 pub use ast::{
-	BindingTypes, Builtins, ElseBranch, Expressions, FixedArray, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, WhenArm, Name,
+	BindingTypes, Builtins, ElseBranch, Expressions, FixedArray, ImageShape, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, WhenArm, Name,
 	Node, NodeId, NodeMap, NodeSet, Nodes, Placement, Program, UnsignedTexels,
 };
-pub(crate) use ast::{FLOAT_INPUT_ATTACHMENT, UNSIGNED_INPUT_ATTACHMENT, UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D};
+pub(crate) use ast::{FLOAT_INPUT_ATTACHMENT, UNSIGNED_INPUT_ATTACHMENT, STORAGE_IMAGE_3D, UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D};
 pub use layers::place_descriptors;
 pub use resolution::infer_expression_type;
 pub use samplers::{binding_sampler, binding_texels};
@@ -207,12 +207,12 @@ mod tests {
 		));
 		assert!(matches!(
 			root_child(&program, "result"),
-			Nodes::Binding { slot: 4, read: false, write: true, r#type: BindingTypes::Image { format, layered: false }, .. }
+			Nodes::Binding { slot: 4, read: false, write: true, r#type: BindingTypes::Image { format, shape: crate::ImageShape::Flat }, .. }
 			if format.as_deref() == Some("rgba16f")
 		));
 		assert!(matches!(
 			root_child(&program, "unformatted_result"),
-			Nodes::Binding { slot: 5, read: false, write: true, r#type: BindingTypes::Image { format: None, layered: false }, .. }
+			Nodes::Binding { slot: 5, read: false, write: true, r#type: BindingTypes::Image { format: None, shape: crate::ImageShape::Flat }, .. }
 		));
 	}
 
@@ -285,7 +285,19 @@ mod tests {
 		let program = lex(&builtins, "faces: descriptor<{ type: StorageImageArray<rgba16f>, binding: 0, access: write }>; main: fn (input: StageInput) -> void { write(faces[input.thread_layer], input.thread_id, vec4f(1.0, 1.0, 1.0, 1.0)); }");
 		assert!(matches!(
 			root_child(&program, "faces"),
-			Nodes::Binding { r#type: BindingTypes::Image { format, layered: true }, count: None, .. }
+			Nodes::Binding { r#type: BindingTypes::Image { format, shape: crate::ImageShape::Layered }, count: None, .. }
+			if format.as_deref() == Some("rgba16f")
+		));
+	}
+
+	/// Verifies a `StorageImage3D` is one volume image whose intrinsics take a `vec3u` texel.
+	#[test]
+	fn storage_image_3d_is_a_volume_addressed_by_three_coordinates() {
+		let builtins = Builtins::new();
+		let program = lex(&builtins, "cells: descriptor<{ type: StorageImage3D<rgba16f>, binding: 0, access: read_write }>; main: fn (input: StageInput) -> void { let size: vec3u = image_size(cells); let cell: vec3u = vec3u(input.thread_id.x, input.thread_id.y, input.thread_layer); let old: vec4f = image_load(cells, cell); write(cells, cell, old); }");
+		assert!(matches!(
+			root_child(&program, "cells"),
+			Nodes::Binding { r#type: BindingTypes::Image { format, shape: crate::ImageShape::Volume }, count: None, .. }
 			if format.as_deref() == Some("rgba16f")
 		));
 	}
@@ -604,6 +616,7 @@ mod tests {
 			("main: fn () -> interface { position: vec4f, instance_index: primitive<u32> } { return { position: vec4f(0.0, 0.0, 0.0, 1.0), instance_index: 0 }; }", &["`primitive<T>` marks a fragment input"]),
 			// Layered images and sampled texture indexing.
 			("faces: descriptor<{ type: StorageImageArray<rgba16f>, binding: 0, access: write, count: 6 }>; main: fn () -> void { faces; }", &["declares a count"]),
+			("cells: descriptor<{ type: StorageImage3D<rgba16f>, binding: 0, access: write, count: 2 }>; main: fn () -> void { cells; }", &["StorageImage3D descriptor `cells` declares a count"]),
 			("faces: descriptor<{ type: StorageImageArray<rgba16f>, binding: 0, access: write }>; main: fn (input: StageInput) -> void { let layer: i32 = 1; write(faces[layer], input.thread_id, vec4f(1.0, 1.0, 1.0, 1.0)); }", &["layer index must be u32"]),
 			("sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>; main: fn () -> void { let layer: u32 = 1; let color: vec4f = sample(sprites[layer], vec2f(0.0, 0.0)); color; }", &["Sampled texture can't be indexed", "sample(texture, uv, layer)"]),
 			("sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read, count: 4 }>; main: fn () -> void { let index: u32 = 1; let layer: u32 = 2; let color: vec4f = sample(sprites[index][layer], vec2f(0.0, 0.0)); color; }", &["Sampled texture can't be indexed", "sample(texture, uv, layer)"]),

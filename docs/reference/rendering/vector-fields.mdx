@@ -1,0 +1,178 @@
+---
+title: Vector fields
+description: Grids of vectors the application drives each frame, placed in a box of the world, that materials and pipeline shaders read by name.
+icon: Wind
+---
+
+# Vector fields
+
+A vector field is a two- or three-dimensional grid of vectors that the
+application owns, such as wind over a meadow or the current in a river. The
+application places it in a box of the world, gives it a name, and drives its
+texels from the CPU or with a compute shader. Material graphs and pipeline
+shaders read the vector at a world position by that name.
+
+To create, drive, and read one, follow
+[Drive shaders with a vector field](/docs/use/vector-fields). How the renderer
+keeps the fields is in the
+[vector fields](/docs/develop/rendering/vector-fields) design note.
+
+## Field
+
+A field is an entity with these properties:
+
+| Property | Value | Meaning |
+| --- | --- | --- |
+| Name | Text, not empty | What shaders find the field by. Names are global: every scene and every shader sees the same field under a name. |
+| Extent | Width, height, and depth in texels | The size of the grid. An extent without a depth, or one texel deep, makes a [2D field](#box). |
+| Transform | Position, orientation, and scale | Where the field's [box](#box) is. A field created without one has the identity transform. |
+| Update pipeline | The asset ID of a compute pipeline, optional | The [update shader](#update-shaders) the engine runs over the field each frame. |
+| Inputs | Four vectors of four components, zero by default | Values the update shader reads. |
+
+Every texel holds four 16-bit floating-point components: the vector in the
+first three, and a fourth the application uses as it likes. A new field holds
+zero in every texel.
+
+| Limit | Value |
+| --- | --- |
+| 2D fields alive at once | 16 |
+| 3D fields alive at once | 16 |
+| Distinct fields one material graph reads | 2 |
+
+A field isn't created, and an error is logged, when:
+
+- its width or height is zero;
+- another field has its name;
+- 16 fields of its shape exist already.
+
+Publishing a field again under its handle replaces it. A field whose name,
+extent, and update pipeline are unchanged keeps its texels and takes the new
+inputs. Any other change creates the field anew, zeroed. Moving the field's
+transform moves its box and keeps its texels. Deleting the entity removes the
+field, and frees its name and its place under the limits.
+
+## Box
+
+The field's box is the cube from -0.5 to 0.5 along each axis, placed in the
+world by the field's transform. The transform's scale is the size of the box,
+and its orientation turns the box.
+
+| Field | Width runs along | Height runs along | Depth runs along |
+| --- | --- | --- | --- |
+| 3D | Box x | Box y | Box z |
+| 2D | Box x | Box z | Nothing: the field is constant along box y |
+
+Texel 0 is at the box's low end of each axis. A texel's value is at its
+center, so the first texel's center is half a texel inside the box.
+
+## Reading
+
+A read takes a world position and returns four components:
+
+1. The position is placed in the box.
+2. Outside the box, the read returns zero in every component.
+3. Inside, the read returns the texels around the position, blended linearly
+   along each axis of the grid. Near a face of the box, where there's no texel
+   beyond the last one, the last texel's value extends to the face.
+
+A read of a name no field has returns zero in every component. The read picks
+up the field when one is created with that name, and returns zero again once
+it's deleted.
+
+Vectors aren't transformed: a read returns the components the application
+stored, whatever the box's orientation and scale. Store world-space vectors to
+use them as world-space directions.
+
+### In a material graph
+
+The [`field` node](/docs/reference/assets/bemx#values-and-geometry) reads a
+field by name at a world position. `World` materials read fields in every
+surface input except a masked `opacity`.
+
+### In a pipeline shader
+
+A shader of a scene pipeline or of the application reads fields through the
+`Fields` layer of the engine module `byte_engine::rendering::layouts::fields`:
+
+| Descriptor | Holds |
+| --- | --- |
+| `field_table` | One record for each slot: the transform from the world into the field's box, and whether a field holds the slot. |
+| `fields_2d` | The images of the 2D fields, 16 elements. |
+| `fields_3d` | The images of the 3D fields, 16 elements. |
+
+| Function | Returns |
+| --- | --- |
+| `field_vector(fields, slot, position)` | The read of [Reading](#reading) for the field in `slot` at the world `position`. |
+
+A slot is a number from 0 to 31 that a field keeps from its creation to its
+deletion. The renderer resolves a name to its slot, and the application passes
+the slot to the shader. The slot `4294967295` stands for a name no field has
+and reads zero.
+
+## Driving from the CPU
+
+The application sends a field's texels in one message: one value of four
+32-bit floats for each texel, in rows of the field's width, one row after
+another up its height, one slice after another through its depth. The field
+stores them as 16-bit floats.
+
+- The texels replace the whole field.
+- Shaders read them from the next frame the renderer draws.
+- When several messages reach one field before a frame, the last one wins.
+- A message whose texel count isn't the field's, or whose handle names no
+  field, is left out, and a warning is logged.
+
+A field without an update pipeline keeps its texels until the next message.
+
+## Update shaders
+
+A field with an update pipeline is driven on the GPU: once in every frame the
+renderer draws, before anything reads a field, the engine runs the pipeline's
+compute shader over the field. The pipeline is a compute pipeline whose shader
+declares these three descriptors, by these names, with any binding numbers:
+
+| Name | Type for a 3D field | Type for a 2D field | Access | Holds |
+| --- | --- | --- | --- | --- |
+| `update` | `FieldUpdate` | `FieldUpdate` | `read` | What the engine tells the shader this frame. |
+| `previous` | `Texture3D` | `Texture2D` | `read` | The field as the last frame left it, read with a linear filter and clamped at the edges. It names no sampler of its own. |
+| `field` | `StorageImage3D<rgba16f>` | `StorageImage<rgba16f>` | `write` | This frame's field. |
+
+The shader declares all three, whether or not it reads them. `FieldUpdate` is
+declared by the engine module `byte_engine::rendering::layouts::field_update`:
+
+| Member | Type | Holds |
+| --- | --- | --- |
+| `box_to_world` | `mat4x3f` | The transform from the field's [box](#box) into the world. |
+| `extent` | `vec3u` | The field's width, height, and depth in texels. A 2D field's depth is 1. |
+| `time` | `f32` | The seconds the frame clock has counted since the application started. |
+| `delta_time` | `f32` | The seconds since the last frame, at most 0.1, or 0 in the first frame. |
+| `inputs` | `vec4f[4]` | The field's inputs. |
+
+The same module declares these functions:
+
+| Function | Returns |
+| --- | --- |
+| `field_cell_coordinate(extent, cell)` | Where the center of the texel `cell`, a `vec3u`, lies in a 3D field's box, from 0 to 1 along each axis. It's also the coordinate that reads that texel from `previous`. |
+| `field_cell_position(box_to_world, extent, cell)` | The world position of the center of the texel `cell` of a 3D field. |
+| `field_texel_coordinate(extent, texel)` | Where the center of `texel`, a `vec2u`, lies across a 2D field, from 0 to 1. It's also the coordinate that reads that texel from `previous`. |
+| `field_texel_position(box_to_world, extent, texel)` | The world position of the center of `texel` of a 2D field, halfway up its box. |
+
+The engine dispatches the shader's workgroups to cover the field's extent,
+rounded up to whole workgroups along each axis. The shader gets a texel's
+first two coordinates as the invocation's two-dimensional coordinate and, for
+a 3D field, the third as its layer. Invocations past the extent must write
+nothing.
+
+Each frame's field starts undefined: a texel the shader doesn't write holds no
+defined value, so the shader writes every texel.
+
+| Frame | What the field holds |
+| --- | --- |
+| The field's first frame | Zero. The shader doesn't run. |
+| A frame before the pipeline is ready to run | The texels the application last sent, or else zero. The shader doesn't run. |
+| A frame in which texels the application sent arrive | Those texels. The shader doesn't run, and reads them as `previous` in the next frame. |
+| Any other frame | What the shader writes. |
+
+A pipeline whose shader doesn't declare the three descriptors with these
+types never runs, and its field holds zero. An update shader can't read
+another field.

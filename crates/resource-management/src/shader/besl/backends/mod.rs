@@ -273,6 +273,17 @@ mod fixtures {
 		}
 	"#;
 
+	pub(super) const VOLUME_STORAGE_IMAGE_COMPUTE: &str = r#"
+		source: descriptor<{ type: StorageImage3D<rgba16f>, binding: 0, access: read }>;
+		cells: descriptor<{ type: StorageImage3D<rgba16f>, binding: 1, access: write }>;
+		main: fn (input: StageInput) -> void {
+			let cell: vec3u = vec3u(input.thread_id.x, input.thread_id.y, input.thread_layer);
+			let extent: vec3u = image_size(cells);
+			let texel: vec4f = image_load(source, cell);
+			write(cells, cell, texel * f32(extent.z));
+		}
+	"#;
+
 	pub(super) const DESCRIPTOR_ARRAY_FRAGMENT: &str = r#"
 		Item: struct { slot: u32 }
 		items: descriptor<{ type: Item[], binding: 0, access: read }>;

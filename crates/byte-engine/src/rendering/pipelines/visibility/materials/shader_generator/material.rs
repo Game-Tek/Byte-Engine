@@ -9,6 +9,7 @@ use resource_management::formats::bemx::{
 use resource_management::shader::program::{MaterialParameter, ParameterKind};
 
 use super::ast::MaterialReconstructionFeatures;
+use crate::rendering::pipelines::visibility::layout::MAX_MATERIAL_FIELDS;
 
 /// The `MaterialStage` struct supplies what a BEMX graph reads from the pixel material evaluation reconstructs, and
 /// records which optional attributes it reached.
@@ -17,6 +18,7 @@ use super::ast::MaterialReconstructionFeatures;
 /// stage notes every read while the graph is lowered. A ray tracing hit has no screen, so it supplies fixed values for
 /// what material evaluation reads of the screen and the scene behind the surface.
 struct MaterialStage<'a> {
+	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
 	features: MaterialReconstructionFeatures,
 	/// Whether the stage shades a ray tracing hit rather than a pixel.
@@ -167,6 +169,10 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 		})
 	}
 
+	fn field(&mut self, name: &'a str, at: Node<'a>) -> Result<Node<'a>, LowerError> {
+		field_read(self.graph, name, Node::member_expression("material"), at)
+	}
+
 	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
 		let slot = texture_slot(self.parameters, texture)?;
 		let [along_x, along_y] = coordinates
@@ -251,10 +257,7 @@ impl<'a> Stage<'a> for CoverageStage<'a> {
 
 	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
 		let slot = texture_slot(self.parameters, texture)?;
-		let material = Node::accessor(
-			Node::accessor(scene_member("materials"), Node::member_expression("materials")),
-			Node::sentence(vec![Node::member_expression("material_index")]),
-		);
+		let material = indexed_material();
 		// Sample isotropically with explicit mip LOD so masked alpha-test bypasses 16x anisotropy on `scene.textures`.
 		Ok(Node::call(
 			"coverage_sample",
@@ -282,7 +285,17 @@ const OBJECT_POSITION_PROPERTY: &str = "Pobject";
 /// instance's `material_word`, and its `material_index`. A vertex has no screen, neighbours, or tangent frame, so
 /// the stage carries none of them, and images read their full-size mip level.
 struct DisplacementStage<'a> {
+	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
+}
+
+/// Returns a read of the material table entry `material_index` names, for the stages whose prefix declares the index
+/// and not a copy of the entry.
+fn indexed_material<'a>() -> Node<'a> {
+	Node::accessor(
+		Node::accessor(scene_member("materials"), Node::member_expression("materials")),
+		Node::sentence(vec![Node::member_expression("material_index")]),
+	)
 }
 
 impl<'a> Stage<'a> for DisplacementStage<'a> {
@@ -302,12 +315,15 @@ impl<'a> Stage<'a> for DisplacementStage<'a> {
 		(name == OBJECT_POSITION_PROPERTY && r#type == bemx::Type::Vector3).then(|| Node::member_expression("object_position"))
 	}
 
+	/// Reads the field at the vertex's rest position unless the graph gives another, so wind that moves a vertex
+	/// doesn't feed back into where the vertex reads the wind.
+	fn field(&mut self, name: &'a str, at: Node<'a>) -> Result<Node<'a>, LowerError> {
+		field_read(self.graph, name, indexed_material(), at)
+	}
+
 	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
 		let slot = texture_slot(self.parameters, texture)?;
-		let material = Node::accessor(
-			Node::accessor(scene_member("materials"), Node::member_expression("materials")),
-			Node::sentence(vec![Node::member_expression("material_index")]),
-		);
+		let material = indexed_material();
 		// No difference across a vertex selects the full-size level, as the reference specifies.
 		// A vertex has no neighbours to measure a footprint by, so it reads the full-size level, as the reference
 		// specifies.
@@ -338,7 +354,7 @@ pub(super) fn displacement_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
 ) -> Result<Vec<Node<'a>>, LowerError> {
-	let mut lowering = Lowering::new(graph, DisplacementStage { parameters });
+	let mut lowering = Lowering::new(graph, DisplacementStage { graph, parameters });
 	let displacement = match graph.surface().displacement {
 		Some(displacement) => lowering.value(displacement)?.syntax,
 		None => bemx::besl::constant(&bemx::Surface::DEFAULT_DISPLACEMENT),
@@ -360,6 +376,32 @@ fn texture_slot(parameters: &[MaterialParameter], texture: &str) -> Result<usize
 		.ok_or_else(|| LowerError::UnknownTexture {
 			name: texture.to_string(),
 		})
+}
+
+/// Returns a read of the vector field `name` at the `vec3f` world position `at`, through the field slot the material
+/// table entry `material` holds for it.
+///
+/// A material's fields take the entry's `fields` in the order `graph` first names them, which is the order the
+/// visibility manager resolves [`resource_management::resources::shading::material::MaterialProgram::fields`] in.
+fn field_read<'a>(graph: &bemx::Graph, name: &str, material: Node<'a>, at: Node<'a>) -> Result<Node<'a>, LowerError> {
+	let index = graph
+		.fields()
+		.position(|field| field == name)
+		.expect("A field node's name is among its graph's fields.");
+	if index >= MAX_MATERIAL_FIELDS {
+		return Err(LowerError::TooManyFields {
+			name: name.to_string(),
+			limit: MAX_MATERIAL_FIELDS,
+		});
+	}
+	let slot = Node::accessor(
+		Node::accessor(material, Node::member_expression("fields")),
+		Node::sentence(vec![Node::literal_expression(index.to_string())]),
+	);
+	Ok(Node::call(
+		"scene_field_vector",
+		vec![Node::member_expression("scene"), slot, at],
+	))
 }
 
 /// Returns a read of the bindless texture index in slot `slot` of the material table entry `material`.
@@ -483,6 +525,7 @@ pub(super) fn material_body<'a>(
 	let mut lowering = Lowering::new(
 		graph,
 		MaterialStage {
+			graph,
 			parameters,
 			features: MaterialReconstructionFeatures::default(),
 			hit: false,
@@ -577,6 +620,7 @@ pub(super) fn material_hit_body<'a>(
 	let mut lowering = Lowering::new(
 		graph,
 		MaterialStage {
+			graph,
 			parameters,
 			features: MaterialReconstructionFeatures::default(),
 			hit: true,

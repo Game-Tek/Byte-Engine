@@ -564,7 +564,10 @@ pub(super) fn resolve_image_array_access(
 		Nodes::Binding {
 			name,
 			placement,
-			r#type: BindingTypes::Image { layered: true, .. },
+			r#type: BindingTypes::Image {
+				shape: crate::ImageShape::Layered,
+				..
+			},
 			count: None,
 			..
 		} => (placed_slot(program.text(*name), *placement)?, VM_IMAGE_LAYERS),

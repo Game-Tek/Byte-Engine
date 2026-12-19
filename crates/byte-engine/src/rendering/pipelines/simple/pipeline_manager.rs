@@ -235,6 +235,7 @@ impl crate::rendering::pipelines::pipeline_manager::PipelineManager for Pipeline
 		_alley: &mut crate::core::execution::alley::Alley,
 		_time: crate::simulation::time::MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
+		_fields: &crate::rendering::fields::Fields,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
 		// Instances move even on frames that draw nothing, so none is left at a stale matrix.
 		self.move_instances(transforms);

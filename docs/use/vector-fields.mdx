@@ -1,0 +1,202 @@
+---
+title: Drive shaders with a vector field
+description: Put a named grid of vectors in the world, such as wind or a current, fill it from the CPU or with your own compute shader, and read it in materials and pipeline shaders.
+icon: Wind
+---
+
+Use a `VectorField` when many surfaces should react to one thing your application controls, such as wind that bends
+grass, a current that pushes foam, or the wake behind a character. You place a grid of vectors in a box of the
+world, give it a name, and change what it holds each frame. Any material or pipeline shader reads it by that name at
+a world position.
+
+## Create a field
+
+Create a `VectorField` with a name and an extent in texels, together with a `Transform`. The field's box is a cube
+of side 1 around the transform's position, so the transform's scale is the size of the box in meters:
+
+```rust
+use byte_engine::{
+	rendering::VectorField,
+	simulation::space::{Orientation, Point, Scale, Transform},
+};
+use utils::Extent;
+
+// A 3D field, 32 by 8 by 16 texels, over a meadow 12 m wide, 2 m tall, and 4 m deep.
+let meadow = Transform::new(Point::new(0.0, 1.0, 5.0), Scale::new(12.0, 2.0, 4.0), Orientation::identity());
+app.world().create(VectorField::new("wind", Extent::cube(32, 8, 16))).with(meadow.clone());
+
+// A 2D field covers the box from above: its width runs along x and its height along z.
+let heat = app.world().create(VectorField::new("heat", Extent::rectangle(32, 32))).with(meadow).handle();
+```
+
+A new field holds zero everywhere. Keep the handle to fill the field, move it, or delete it. You can have 16 fields
+of each shape at once, and a name belongs to one field at a time.
+
+## Fill the field from the CPU
+
+Send `SetVectorFieldTexels` with the field's handle and one value for each texel: the vector in the first three
+components and a fourth for whatever you like. Order them in rows of the field's width, row after row, then slice
+after slice:
+
+```rust
+use byte_engine::rendering::SetVectorFieldTexels;
+
+const SIZE: u32 = 32;
+
+// A warm spot that circles the field. `now` is the tick's time in seconds.
+let (center_x, center_z) = (0.5 + 0.35 * now.cos(), 0.5 + 0.3 * now.sin());
+let texels: Vec<[f32; 4]> = (0..SIZE * SIZE)
+	.map(|index| {
+		let (u, v) = ((index % SIZE) as f32 / SIZE as f32, (index / SIZE) as f32 / SIZE as f32);
+		let near = (1.0 - ((u - center_x).powi(2) + (v - center_z).powi(2)).sqrt() * 4.0).max(0.0);
+		[near, 0.0, 0.0, 1.0]
+	})
+	.collect();
+app.world().channel::<SetVectorFieldTexels>().send(SetVectorFieldTexels::new(heat, texels));
+```
+
+The texels replace the whole field, and shaders read them from the next frame. Send them only when the field
+changes: it keeps what you sent. Send them on the scope you created the field on.
+
+## Update the field with a compute shader
+
+To compute the field on the GPU, write a compute shader that reads last frame's field and writes this frame's. The
+engine runs it once a frame, before anything reads the field.
+
+1. Write the shader. Bring in the engine's `field_update` module and declare three descriptors with exactly these
+   names: `update`, which holds what the engine tells you this frame; `previous`, last frame's field; and `field`,
+   the one you write.
+
+   ```rust
+   // assets/wind.besl
+   use ::byte_engine::rendering::layouts::field_update::*;
+
+   update: descriptor<{ type: FieldUpdate, binding: 0, access: read }>;
+   previous: descriptor<{ type: Texture3D, binding: 1, access: read }>;
+   field: descriptor<{ type: StorageImage3D<rgba16f>, binding: 2, access: write }>;
+
+   main: fn (input: StageInput) -> void {
+   	let cell: vec3u = vec3u(input.thread_id.x, input.thread_id.y, input.thread_layer);
+   	// Workgroups round the field up, so leave the cells past its edge alone.
+   	let size: vec3u = image_size(field);
+   	when cell.x >= size.x || cell.y >= size.y || cell.z >= size.z {
+   		true => { return; }
+   		false => {}
+   	}
+
+   	// A gust that travels along x, blowing the way the application's first input points.
+   	let position: vec3f = field_cell_position(update.box_to_world, update.extent, cell);
+   	let gust: f32 = sin(position.x * 0.8 + update.time * 2.0) * update.inputs[0].w;
+   	let target: vec3f = vec3f(update.inputs[0].x, update.inputs[0].y, update.inputs[0].z) * gust;
+
+   	// Ease toward it from what the cell held last frame.
+   	let last: vec4f = texture_lod(previous, field_cell_coordinate(update.extent, cell));
+   	let eased: vec3f = vec3f(last.x, last.y, last.z) * 0.9 + target * 0.1;
+   	write(field, cell, vec4f(eased.x, eased.y, eased.z, 1.0));
+   }
+   ```
+
+   Write every texel each frame: a texel you skip holds no defined value. For a 2D field, declare `previous` as
+   `Texture2D` and `field` as `StorageImage<rgba16f>`, take the texel from `input.thread_id`, and use
+   `field_texel_position` and `field_texel_coordinate`.
+
+2. Give the shader a compute stage and a workgroup in its sidecar, `assets/wind.besl.bead`:
+
+   ```json
+   {
+   	"stage": "Compute",
+   	"workgroup": [4, 4, 4]
+   }
+   ```
+
+3. Name the shader in a compute pipeline, `assets/wind.pipeline`:
+
+   ```json
+   {
+   	"name": "Wind",
+   	"kind": { "type": "compute", "shader": "wind.besl" }
+   }
+   ```
+
+4. Name the pipeline when you create the field, and give the shader its inputs:
+
+   ```rust
+   let wind = app
+   	.world()
+   	.create(
+   		VectorField::new("wind", Extent::cube(32, 8, 16))
+   			.updated_by("wind.pipeline")
+   			// Blow along +x and a little +z, at half strength.
+   			.with_inputs([[1.0, 0.0, 0.3, 0.5], [0.0; 4], [0.0; 4], [0.0; 4]]),
+   	)
+   	.with(meadow)
+   	.handle();
+   ```
+
+To change the inputs later, publish the field again under its handle with the factory's `derive`. A field whose
+name, extent, and pipeline are the same keeps what it holds and takes the new inputs. To start the shader from a
+state you computed, send `SetVectorFieldTexels` once: the shader reads those texels as `previous` in the next frame.
+
+The field holds zero until the pipeline has loaded.
+
+## Read the field in a material
+
+Add a `field` node to the material's graph with the field's name. It returns four components at the shaded
+position, or at the `position` you connect. This graph leans a post the way the wind blows, more the higher up, and
+makes it glow where the heat field is warm:
+
+```json5
+{
+	nodes: [
+		{ name: "wind", node: "field", field: "wind" },
+		{ name: "push", node: "swizzle", in: "wind", channels: "xyz" },
+		{ name: "object", node: "geompropvalue", geomprop: "Pobject", type: "vector3" },
+		{ name: "height", node: "extract", in: "object", index: 1 },
+		{ name: "offset", node: "multiply", in1: "push", in2: "height" },
+		{ name: "heat", node: "field", field: "heat" },
+		{ name: "glow", node: "swizzle", in: "heat", channels: "xyz" },
+		{ name: "color", node: "constant", value: [0.6, 0.8, 0.6] },
+		{ name: "surface", node: "surface", base_color: "color", emission: "glow", displacement: "offset" },
+	],
+}
+```
+
+A material that sets `displacement` also needs a `displacement_bound` at least as large as the farthest the field
+can move a vertex. A graph can read two fields. Outside the field's box, and while no field has the name, the node
+returns zero, so the material is safe to draw before you create the field.
+
+## Read the field in a pipeline shader
+
+A scene pipeline you wrote gets the renderer's `Fields` in `PipelineManager::prepare`. Take the engine's `Fields`
+layer in your shader and call `field_vector` with the field's slot and a world position:
+
+```rust
+use ::byte_engine::rendering::layouts::fields::*;
+
+main: fn (input: StageInput, fields: Fields) -> void {
+	let wind: vec4f = field_vector(fields, push_constant.wind, world_position);
+	// ...
+}
+```
+
+On the Rust side, bind `fields.set()` where your pipeline takes the layer, built with `fields.layout()`, as
+[Share a descriptor set between shaders](/docs/use/shared-descriptor-sets) shows. Resolve the name with
+`fields.slot("wind")` and pass the slot to the shader, here in a push constant. Pass `u32::MAX` while the name
+resolves to nothing; that slot reads zero. Resolve the name again whenever `fields.generation()` changes, which is
+when a field was created or deleted.
+
+## Remove a field
+
+Delete the field's handle with a `DeleteMessage`. Materials and shaders that read its name read zero from then on,
+and the name is free for a new field.
+
+Everything a field accepts, and what each frame of an updated field holds, is defined in the
+[vector fields reference](/docs/reference/rendering/vector-fields).
+
+## Rust API
+
+- [`VectorField`](/docs/api/latest/byte_engine/rendering/fields/VectorField)
+- [`SetVectorFieldTexels`](/docs/api/latest/byte_engine/rendering/fields/SetVectorFieldTexels)
+- [`Fields`](/docs/api/latest/byte_engine/rendering/fields/Fields)
+- [`PipelineManager`](/docs/api/latest/byte_engine/rendering/pipelines/pipeline_manager/PipelineManager)
+- [`DeleteMessage`](/docs/api/latest/byte_engine/core/messaging/message/DeleteMessage)

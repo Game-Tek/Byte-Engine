@@ -489,3 +489,15 @@ Deferred on 2026-12-18 while adding the BEMX `parallax` node.
 
 - Silhouette parallax, which clips the outline and writes depth. Agreed direction: a `parallaxdepth` node that shares the `parallax` march and returns the hit's depth, or -1 where the ray leaves the relief; a graph masks with it through `opacity`, so the masked coverage shaders discard the misses. It needs the tangent frame and view (the light's in shadow passes) in `CoverageStage`; curvature quadrics after Oliveira and Policarpo, "An Efficient Representation for Surface Details" (2005), to bend the ray, with the coefficients taken per triangle from its vertex normals (engine design; the paper fits them per vertex); a `depth_offset` surface input in meters, which needs the triangle's texture density; and a conservative depth output in BESL. Depth is reversed, so relief only lowers it and the output is the `less` form. Evaluation marches again; measure that against rebuilding the hit from the written depth. Extruded prisms were turned down for their triangle count and grown bounds.
 - Tatarchuk's approximate soft self-shadows, and her fade to the flat coordinate by mip level, which would skip the march far away.
+
+## Vector fields (deferred)
+
+Deferred on 2026-12-19 while adding application-driven vector fields (`crates/byte-engine/src/rendering/fields`).
+
+- Destroy a deleted field's image. `Fields::remove` frees the slot, but the GHI destroys no image yet, so the image stays allocated.
+- Scope field names by scene. Names are global: every scene and sink reads the same field under a name.
+- Let an update shader read other fields. Its set holds `update`, `previous`, and `field` only; binding the `Fields` layer beside it needs the pass to take a second set.
+- Field formats other than RGBA16F, such as a two-component format for 2D flow.
+- Hand `Fields` to post-scene passes. Only `PipelineManager::prepare` receives it; `RenderPass::prepare` and `RenderPassBuilder` don't.
+- A renderer-level test of `Fields::prepare` (clear, upload, and update dispatch order) against a GHI device.
+- Compile the 3D storage image path on Vulkan and DirectX 12; only Metal has run it.

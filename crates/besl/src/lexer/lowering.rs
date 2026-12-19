@@ -611,7 +611,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 					},
 					parser::BindingResource::Image { format } => BindingTypes::Image {
 						format: Some(format.to_string()),
-						layered: false,
+						shape: crate::ImageShape::Flat,
 					},
 					parser::BindingResource::CombinedImageSampler { format } => BindingTypes::CombinedImageSampler {
 						format: format.to_string(),
@@ -671,9 +671,16 @@ impl<'p, 'b> Lexer<'p, 'b> {
 					ray_tracing::validate_acceleration_structure_descriptor(name, *write, *count)?;
 				}
 				// A layered image's index selects a layer, so an array of them would leave `name[i]` ambiguous.
-				if matches!(r#type, BindingTypes::Image { layered: true, .. }) && count.is_some_and(|count| count.get() > 1) {
+				if matches!(r#type, BindingTypes::Image { shape: crate::ImageShape::Layered, .. }) && count.is_some_and(|count| count.get() > 1) {
 					return Err(LexError::invalid(format!(
 						"StorageImageArray descriptor `{name}` declares a count. The most likely cause is a per-layer array of images written as a layered image. Remove `count`: `{name}[layer]` already selects a layer of the one image."
+					)));
+				}
+				// The image intrinsics pick their `vec3u` overloads from one volume's type, which an element of an array
+				// doesn't carry.
+				if matches!(r#type, BindingTypes::Image { shape: crate::ImageShape::Volume, .. }) && count.is_some_and(|count| count.get() > 1) {
+					return Err(LexError::invalid(format!(
+						"StorageImage3D descriptor `{name}` declares a count. The most likely cause is several volumes written as one descriptor array, which only 2D storage images form. Declare one descriptor for each volume."
 					)));
 				}
 

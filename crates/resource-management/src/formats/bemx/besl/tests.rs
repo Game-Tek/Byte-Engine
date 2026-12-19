@@ -22,6 +22,9 @@ const ALBEDO: [f32; 4] = [0.2, 0.4, 0.6, 0.8];
 /// (coordinate x, coordinate y, change of x along x, change of y along y), so a test reads back the coordinate and the
 /// differences the lowering handed the stage.
 ///
+/// A read of the field `wind` reports where it was asked to read, as (position x, position y, position z, 7), so a
+/// test reads back the position the lowering handed the stage. The stage has no other field.
+///
 /// A march moves its coordinate by the view's tangent and bitangent lanes times the view's normal lane and the scale,
 /// so a test reads back the frame the view was turned into.
 struct FixedPoint;
@@ -60,6 +63,18 @@ impl<'a> Stage<'a> for FixedPoint {
 				Backdrop::Color => vec![lane("x"), lane("y"), Node::literal_expression("0.5")],
 				Backdrop::Position => vec![lane("x"), Node::literal_expression("9.0"), lane("y")],
 			},
+		))
+	}
+
+	fn field(&mut self, name: &'a str, at: Node<'a>) -> Result<Node<'a>, LowerError> {
+		if name != "wind" {
+			return Err(LowerError::UnavailableField { name: name.to_string() });
+		}
+		let lane = |lane: &'static str| Node::accessor(at.clone(), Node::member_expression(lane));
+
+		Ok(Node::call(
+			"vec4f",
+			vec![lane("x"), lane("y"), lane("z"), Node::literal_expression("7.0")],
 		))
 	}
 
@@ -192,6 +207,19 @@ fn lowered_graphs_compute_what_materialx_specifies() {
 			r#"{ name: "base", node: "modulo", in1: [5.5, -0.5, 2.0], in2: 2.0 },
 			{ name: "rough", node: "modulo", in1: -1.5, in2: 1.0 },"#,
 			([1.5, 1.5, 0.0], 0.5),
+		),
+		// A field is read at the shaded point unless the node gives a position.
+		(
+			r#"{ name: "wind", node: "field", field: "wind" },
+			{ name: "base", node: "swizzle", in: "wind", channels: "xyz" },
+			{ name: "rough", node: "extract", in: "wind", index: 3 },"#,
+			([1.0, 2.0, 3.0], 7.0),
+		),
+		(
+			r#"{ name: "wind", node: "field", field: "wind", position: [8.0, 9.0, 10.0] },
+			{ name: "base", node: "swizzle", in: "wind", channels: "xyz" },
+			{ name: "rough", node: "extract", in: "wind", index: 3 },"#,
+			([8.0, 9.0, 10.0], 7.0),
 		),
 		// Images sample their texture once and keep their channels.
 		(
@@ -426,6 +454,15 @@ fn what_the_stage_cannot_supply_is_reported() {
 		),
 		LowerError::UnknownTexture {
 			name: "detail".to_string(),
+		}
+	);
+	assert_eq!(
+		failure(
+			&surface_with(r#"{ name: "gust", node: "field", field: "gust" }, { name: "rough", node: "extract", in: "gust" },"#),
+			roughness
+		),
+		LowerError::UnavailableField {
+			name: "gust".to_string(),
 		}
 	);
 }

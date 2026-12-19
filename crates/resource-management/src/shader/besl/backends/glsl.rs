@@ -247,6 +247,18 @@ mod tests {
 				],
 				&[],
 			),
+			(
+				"volume-storage-image",
+				VOLUME_STORAGE_IMAGE_COMPUTE,
+				vec![
+					"uniform image3D".into(),
+					"uniform texture3D".into(),
+					format!("texelFetch(besl_binding_source[{sets}.x+0u],ivec3(cell),0)"),
+					format!("imageStore(besl_binding_cells[{sets}.x+1u],ivec3(cell),"),
+					format!("uvec3(imageSize(besl_binding_cells[{sets}.x+1u]))"),
+				],
+				&[],
+			),
 			("find-lsb", FIND_LSB, vec!["uint(findLSB(bits))".into()], &[]),
 			(
 				"integer-textures",

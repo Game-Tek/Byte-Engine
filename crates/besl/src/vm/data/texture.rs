@@ -9,7 +9,7 @@ use crate::sampler::{Address, Filter, Reduction, SamplerState};
 pub struct Texture {
 	pub(in super::super) width: u32,
 	pub(in super::super) height: u32,
-	depth: u32,
+	pub(in super::super) depth: u32,
 	texels: Vec<Texel>,
 	mips: Vec<Texture>,
 }
@@ -242,6 +242,11 @@ impl Texture {
 	/// Fetches one float texel of mip zero without interpolation.
 	pub fn fetch(&self, coord: [u32; 2]) -> Result<[f32; 4], VmError> {
 		self.fetch_texel([coord[0], coord[1], 0])
+	}
+
+	/// Fetches one float texel of a three-dimensional image without interpolation.
+	pub fn fetch_3d(&self, coord: [u32; 3]) -> Result<[f32; 4], VmError> {
+		self.fetch_texel(coord)
 	}
 
 	/// Fetches one texel from a two-dimensional array layer without interpolation.

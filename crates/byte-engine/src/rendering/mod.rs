@@ -21,6 +21,7 @@ pub mod lighting;
 pub mod debug;
 pub mod decal;
 pub mod device;
+pub mod fields;
 pub(crate) mod impostors;
 
 pub mod particles;
@@ -44,6 +45,7 @@ pub use debug::debug_views::{DebugViewCatalog, DebugViews, ShownDebugViews};
 pub use debug::{DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape};
 pub use decal::Decal;
 pub use device::GraphicsDevice;
+pub use fields::{Fields, SetVectorFieldTexels, VectorField};
 pub use lighting::environment::Environment;
 pub use lighting::fog::{ExponentialHeightFog, FogLayer};
 pub use lighting::lightmap::Lightmap;

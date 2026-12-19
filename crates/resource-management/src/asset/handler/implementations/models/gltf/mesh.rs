@@ -1,8 +1,18 @@
 use super::*;
 
-/// Returns the vertex layout of a mesh made of every primitive of `gltf`: each component that any of them has.
+/// Returns the set the node is a piece of, as written, when its name makes it a [hull node](crate::asset::hull).
+pub(crate) fn gltf_hull_set<'a>(node: &gltf::Node<'a>) -> Option<&'a str> {
+	crate::asset::hull::hull_node_set(node.name()?)
+}
+
+/// Returns the nodes whose geometry the model draws: every node that isn't a hull node.
+pub(crate) fn render_nodes<'a>(gltf: &'a gltf::Gltf) -> impl Iterator<Item = gltf::Node<'a>> + Clone {
+	gltf.nodes().filter(|node| gltf_hull_set(node).is_none())
+}
+
+/// Returns the vertex layout of a mesh made of every primitive `gltf` draws: each component that any of them has.
 pub(crate) fn gltf_vertex_layout(gltf: &gltf::Gltf) -> Vec<VertexComponent> {
-	let primitives = || gltf.meshes().flat_map(|mesh| mesh.primitives());
+	let primitives = || render_nodes(gltf).filter_map(|node| node.mesh()).flat_map(|mesh| mesh.primitives());
 	[
 		(VertexSemantics::Position, gltf::Semantic::Positions),
 		(VertexSemantics::Normal, gltf::Semantic::Normals),

@@ -120,6 +120,8 @@ impl GLTFAssetHandler {
 
 		let mut skin_bindings = Vec::new();
 		let mut skin_binding_by_node = HashMap::new();
+		// A hull node's geometry bakes into its hull set, never into the mesh.
+		flat_tree.retain(|node| gltf_hull_set(node).is_none());
 		for node in &flat_tree {
 			if node.mesh().is_none() || node.skin().is_none() || skin_binding_by_node.contains_key(&node.index()) {
 				continue;
@@ -180,6 +182,64 @@ impl GLTFAssetHandler {
 	}
 }
 
+/// Bakes the hull set `set` of a glTF: one piece per hull node of that name, or one piece generated from the
+/// geometry the model draws when the sidecar asks for it.
+async fn store_gltf_hull(
+	context: BakeContext<'_>,
+	url: ResourceId<'_>,
+	spec: Option<&serde_json::Value>,
+	gltf: &gltf::Gltf,
+	buffers: &[Cow<'_, [u8]>],
+	set: &str,
+) -> Result<(), LoadErrors> {
+	// Nodes in the order the mesh bake walks them, so pieces keep the file's order.
+	let mut nodes = Vec::with_capacity(gltf.nodes().len());
+	for scene in gltf.scenes() {
+		for node in scene.nodes() {
+			append_gltf_node_subtree(node, &mut nodes);
+		}
+	}
+	let (hull_nodes, render_nodes): (Vec<_>, Vec<_>) = nodes.iter().partition(|node| gltf_hull_set(node).is_some());
+	let described: Vec<HullNode<'_>> = hull_nodes
+		.iter()
+		.map(|node| HullNode {
+			name: node.name().unwrap_or_default(),
+			set: gltf_hull_set(node).unwrap_or_default(),
+			skinned: node.skin().is_some(),
+		})
+		.collect();
+
+	let graph = import_gltf_node_graph(gltf).map_err(|error| {
+		log::error!("Failed to import glTF node hierarchy '{}': {error}", url.as_ref());
+		LoadErrors::FailedToProcess
+	})?;
+	let handedness = handedness_matrix();
+	// Appends every position of the node's geometry, in the model's space.
+	let positions_of = |node: &gltf::Node<'_>, positions: &mut Vec<Point<ModelSpace>>| -> Result<(), GltfImportError> {
+		let Some(mesh) = node.mesh() else { return Ok(()) };
+		let transform = handedness * graph.source_global_transforms[node.index()];
+		for primitive in mesh.primitives() {
+			let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
+			let read = reader.read_positions().ok_or(GltfImportError::MissingPositions)?;
+			positions.extend(
+				read.map(|position| Point::from_maths(transform * Point::<ModelSpace>::from_array(position).into_maths())),
+			);
+		}
+		Ok(())
+	};
+
+	bake_hull_set(
+		context,
+		url,
+		spec,
+		set,
+		&described,
+		|index, positions| positions_of(hull_nodes[index], positions),
+		|positions| render_nodes.iter().try_for_each(|node| positions_of(node, positions)),
+	)
+	.await
+}
+
 impl AssetHandler for GLTFAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
 		r#type == "gltf" || r#type == "glb"
@@ -220,7 +280,7 @@ impl AssetHandler for GLTFAssetHandler {
 				&context,
 				url,
 				spec.as_ref(),
-				gltf.meshes().next().is_some(),
+				render_nodes(&gltf).any(|node| node.mesh().is_some()),
 				gltf.animations().len(),
 				"glTF",
 				"animation clips",
@@ -262,7 +322,7 @@ impl AssetHandler for GLTFAssetHandler {
 				return store_imported_image(context, url, semantic, spec.as_ref(), source).await;
 			}
 			ContainerRequest::Animation(fragment) => Some(fragment),
-			ContainerRequest::Mesh | ContainerRequest::Impostor => None,
+			ContainerRequest::Mesh | ContainerRequest::Impostor | ContainerRequest::Hull(_) => None,
 		};
 
 		let required_buffers = animation_fragment
@@ -283,6 +343,10 @@ impl AssetHandler for GLTFAssetHandler {
 			context.allocator(),
 		)
 		.await?;
+
+		if let ContainerRequest::Hull(set) = request {
+			return store_gltf_hull(context, url, spec.as_ref(), &gltf, &buffers, set).await;
+		}
 
 		let Some(fragment) = animation_fragment else {
 			// An impostor bakes with its mesh, which is stored under the model's own ID.

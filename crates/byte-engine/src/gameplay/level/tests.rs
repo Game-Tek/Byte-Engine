@@ -723,3 +723,73 @@ fn a_sequence_entity_publishes_a_player_of_the_named_sequence_bound_to_level_ent
 			.paused()
 	);
 }
+
+/// Returns a hull set of two boxes a metre apart along x.
+fn two_piece_hull() -> resource_management::resources::geometry::hull::Hull {
+	let mut hull = resource_management::resources::geometry::hull::Hull::default();
+	for x in [0.0, 2.0] {
+		let corners: Vec<_> = (0..8u32)
+			.map(|corner| {
+				Point::new(
+					x + (corner & 1) as f32,
+					(corner >> 1 & 1) as f32,
+					(corner >> 2 & 1) as f32,
+				)
+			})
+			.collect();
+		hull.push_piece(&corners).unwrap();
+	}
+	hull
+}
+
+#[test]
+fn a_body_collides_as_the_hull_set_its_level_loaded() {
+	use crate::simulation::physics::Shapes;
+	let source = r#"{ entities: [
+		{ components: { body: { type: "static", shape: { hull: { "$resource": "wall.glb#hulls/collision" } } } } },
+		{ components: { body: { type: "sensor", shape: { hull: { "$resource": "wall.glb#hulls/collision" } } } } },
+	] }"#;
+	let (level, payload, _) = bake_level(source.as_bytes()).expect("the test level should bake");
+	assert!(
+		level.resources.iter().any(|link| link.as_str() == "wall.glb#hulls/collision"),
+		"baking the level links the hull set, which starts its bake"
+	);
+	let loaded = Loaded::level("test.level", level, payload)
+		.with_hull("wall.glb#hulls/collision", &two_piece_hull())
+		.unwrap();
+
+	let world = MessageScope::standalone("world");
+	let mut bodies = world.factory::<Body>().listener();
+	spawner()
+		.spawn(&world, &loaded, Placement::default(), &mut Alley::with_parallelism(1))
+		.unwrap();
+
+	let bodies = drain(&mut bodies);
+	assert_eq!(bodies.len(), 2);
+	for (_, body) in &bodies {
+		let Shapes::HullSet(set) = &body.shape else {
+			panic!("a set of two pieces collides as a hull set, not {:?}", body.shape);
+		};
+		assert_eq!(set.pieces().len(), 2);
+		assert_eq!(set.bounds().max().to_array(), [3.0, 1.0, 1.0]);
+	}
+	assert_eq!(bodies[1].1.body_type(), BodyTypes::Sensor);
+}
+
+#[test]
+fn a_body_that_names_a_hull_set_that_did_not_load_fails_the_spawn() {
+	let world = MessageScope::standalone("world");
+	let mut bodies = world.factory::<Body>().listener();
+
+	let error = spawn(
+		&spawner(),
+		&world,
+		r#"{ entities: [
+			{ components: { body: { type: "static", shape: { hull: { "$resource": "wall.glb" } } } } },
+		] }"#,
+	)
+	.unwrap_err();
+
+	assert!(error.contains("wall.glb") && error.contains("hull set"), "{error}");
+	assert!(drain(&mut bodies).is_empty());
+}

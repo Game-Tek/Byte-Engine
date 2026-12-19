@@ -8,10 +8,12 @@ use std::f32::consts::PI;
 use math::{Point, Radians, Vector};
 use serde::Deserialize;
 
-use super::{EntityRef, Spawner};
+use resource_management::resources::geometry::hull::Hull;
+
+use super::{EntityRef, Loaded, ResourceRef, Spawner};
 use crate::{
 	gameplay::{Name, Segment, Waypoint, pathfinding::NavigationArea},
-	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Shapes},
+	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Shapes, build_convex_hull, build_hull_set},
 };
 
 impl Spawner {
@@ -25,7 +27,7 @@ impl Spawner {
 	pub fn with_engine_kinds() -> Self {
 		let mut spawner = Self::new();
 		spawner.register_with("name", name).expect(DISTINCT);
-		spawner.register_with("body", body).expect(DISTINCT);
+		spawner.register_with_loaded("body", body).expect(DISTINCT);
 		spawner.register_with("navigation_area", navigation_area).expect(DISTINCT);
 		spawner.register_with("hinge", hinge).expect(DISTINCT);
 		spawner.register::<Waypoint>("waypoint").expect(DISTINCT);
@@ -161,9 +163,11 @@ enum BodyTypePayload {
 	Static,
 	Kinematic,
 	Dynamic,
+	Sensor,
 }
 
-/// The `ShapePayload` enum is the authored form of [`Shapes`], apart from convex hulls, which need mesh data.
+/// The `ShapePayload` enum is the authored form of [`Shapes`]. A hull names a baked hull set, whose shape
+/// [`Loaded`] holds.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum ShapePayload {
@@ -179,10 +183,39 @@ enum ShapePayload {
 		#[serde(default)]
 		center: [f32; 3],
 	},
+	Hull(ResourceRef),
 }
 
-fn body(body: BodyPayload) -> Result<Body, String> {
+/// Builds the collision shape of the baked hull set `id`: one convex hull for one piece, a hull set for more.
+pub(super) fn hull_shape(id: &str, hull: &Hull) -> Result<Shapes, String> {
+	let unusable = |cause: &str| {
+		format!(
+			"The hull set '{id}' can't be a collision shape. The most likely cause is that {cause}. Bake the set again, and check its model has a hull node for it."
+		)
+	};
+	let mut pieces = Vec::with_capacity(hull.pieces.len());
+	let mut corners = Vec::new();
+	for piece in hull.pieces() {
+		corners.clear();
+		corners.extend(piece.vertices.iter().map(|&corner| Point::<LocalSpace>::from_array(corner)));
+		pieces.push(build_convex_hull(&corners).ok_or_else(|| unusable("a piece doesn't enclose a volume"))?);
+	}
+	if pieces.len() == 1 {
+		return Ok(Shapes::convex_hull(pieces.remove(0)));
+	}
+	build_hull_set(pieces)
+		.map(Shapes::hull_set)
+		.ok_or_else(|| unusable("the set has no pieces"))
+}
+
+fn body(body: BodyPayload, loaded: &Loaded) -> Result<Body, String> {
 	let shape = match body.shape {
+		ShapePayload::Hull(set) => loaded.hull_shape(set.id()).cloned().ok_or_else(|| {
+			format!(
+				"the hull set '{}' isn't loaded. The most likely cause is a resource that isn't a hull set, whose ID ends in `#hulls/<set>`. Name a hull set of a model.",
+				set.id()
+			)
+		})?,
 		ShapePayload::Sphere { radius } => Shapes::sphere(positive(radius, "radius")?),
 		ShapePayload::Cube { half_extents: [x, y, z] } => Shapes::cube(Vector::<LocalSpace>::new(
 			positive(x, "half extent")?,
@@ -203,6 +236,7 @@ fn body(body: BodyPayload) -> Result<Body, String> {
 		BodyTypePayload::Static => BodyTypes::Static,
 		BodyTypePayload::Kinematic => BodyTypes::Kinematic,
 		BodyTypePayload::Dynamic => BodyTypes::Dynamic,
+		BodyTypePayload::Sensor => BodyTypes::Sensor,
 	};
 	let [x, y, z] = body.velocity;
 	Ok(Body::new(body_type, shape)

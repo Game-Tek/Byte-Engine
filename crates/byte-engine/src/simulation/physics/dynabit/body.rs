@@ -211,6 +211,7 @@ impl PhysicsBody {
 				(*center, Vector::new(0.0, capsule_reach(*radius, *height), 0.0), *radius)
 			}
 			Shapes::ConvexHull(hull) => (hull.bounds().center(), hull.bounds().half_extents(), 0.0),
+			Shapes::HullSet(set) => (set.bounds().center(), set.bounds().half_extents(), 0.0),
 			Shapes::Cone { radius, height, apex } => (
 				*apex + Vector::new(0.0, 0.0, height * 0.5),
 				Vector::new(*radius, *radius, height * 0.5),
@@ -265,13 +266,18 @@ impl PhysicsBody {
 
 	/// Casts `ray` (or a sphere of `radius`) against this shape up to `max_distance`; returns `(distance, outward_normal)` (0 if starting inside).
 	pub fn ray_cast(&self, ray: &Ray, max_distance: f32, radius: f32) -> Option<(f32, UnitVector)> {
-		let placed = Placement::of(self);
-		rounded_shape_ray_cast(
-			|direction| placed.core_support(direction),
-			core_radius(&self.collision_shape) + radius,
-			ray,
-			max_distance,
-		)
+		// The nearest hit over the shape's parts: one for every shape but a hull set.
+		Placement::of(self)
+			.parts()
+			.filter_map(|part| {
+				rounded_shape_ray_cast(
+					|direction| part.core_support(direction),
+					core_radius(part.shape) + radius,
+					ray,
+					max_distance,
+				)
+			})
+			.min_by(|(near, _), (far, _)| near.total_cmp(far))
 	}
 
 	/// Sweeps this shape along `from -> from + travel` against `other`; returns `(toi_fraction, other_normal)` if approaching, never overshooting.
@@ -297,7 +303,9 @@ impl PhysicsBody {
 		within: f32,
 		scratch: &mut ContactScratch,
 	) -> Option<Intersection> {
-		Placement::at(self, at).contact_with(&Placement::of(other), within, scratch)
+		Placement::at(self, at)
+			.nearest_with(&Placement::of(other), within, scratch)
+			.map(|(nearest, ..)| nearest)
 	}
 
 	/// Upper bound on world-space speed of any point on the shape (linear + spin).
@@ -419,7 +427,8 @@ fn advance_until_touching<'a>(
 	loop {
 		let (placed_a, placed_b) = place(time);
 		// Early-out if separation exceeds maximum possible closure in the remaining time.
-		let nearest = placed_a.contact_with(&placed_b, top_speed * (end - time), scratch)?;
+		// Of a hull set, the pieces that are nearest now stand for the whole from here on.
+		let (nearest, placed_a, placed_b) = placed_a.nearest_with(&placed_b, top_speed * (end - time), scratch)?;
 		let gap = -nearest.depth();
 		if gap <= TOUCH_GAP || advance == ADVANCES {
 			return Some((time, nearest, placed_a, placed_b));
@@ -446,20 +455,30 @@ pub(crate) fn half_turn_squared(from: Orientation, to: Orientation) -> f32 {
 
 /// True if narrowphase uses GJK/OBB (hulls, cones, or oriented shapes) rather than fast axis-aligned tests.
 pub(crate) fn takes_search(a: &PhysicsBody, b: &PhysicsBody) -> bool {
-	let search_shape = |body: &PhysicsBody| matches!(body.collision_shape, Shapes::ConvexHull(_) | Shapes::Cone { .. });
+	let search_shape = |body: &PhysicsBody| {
+		matches!(
+			body.collision_shape,
+			Shapes::ConvexHull(_) | Shapes::HullSet(_) | Shapes::Cone { .. }
+		)
+	};
 	search_shape(a) || search_shape(b) || a.turns_shape() || b.turns_shape()
 }
 
 /// Returns whether the shapes of two bodies overlap at their current transforms.
 pub(crate) fn bodies_overlap(a: &PhysicsBody, b: &PhysicsBody) -> bool {
-	let (pa, pb) = (Placement::of(a), Placement::of(b));
-	rounded_shapes_overlap(
-		|direction| pa.core_support(direction),
-		core_radius(pa.shape),
-		|direction| pb.core_support(direction),
-		core_radius(pb.shape),
-		Some(pb.position - pa.position),
-	)
+	let (placed_a, placed_b) = (Placement::of(a), Placement::of(b));
+	// Bodies overlap when any part of one overlaps any part of the other.
+	placed_a.parts().any(|pa| {
+		placed_b.parts().any(|pb| {
+			rounded_shapes_overlap(
+				|direction| pa.core_support(direction),
+				core_radius(pa.shape),
+				|direction| pb.core_support(direction),
+				core_radius(pb.shape),
+				Some(pb.position - pa.position),
+			)
+		})
+	})
 }
 
 /// Fast analytic test for upright/sphere pairs; returns `None` if the pair needs GJK/OBB.
@@ -469,7 +488,12 @@ fn own_contact((a, i): (&PhysicsBody, usize), (b, j): (&PhysicsBody, usize)) -> 
 		(Shapes::Sphere { radius: a_radius }, Shapes::Sphere { radius: b_radius }) => {
 			sphere_vs_sphere(&Sphere::new(a.position, *a_radius), &Sphere::new(b.position, *b_radius))
 		}
-		(Shapes::ConvexHull(_), _) | (_, Shapes::ConvexHull(_)) | (Shapes::Cone { .. }, _) | (_, Shapes::Cone { .. }) => {
+		(Shapes::ConvexHull(_), _)
+		| (_, Shapes::ConvexHull(_))
+		| (Shapes::HullSet(_), _)
+		| (_, Shapes::HullSet(_))
+		| (Shapes::Cone { .. }, _)
+		| (_, Shapes::Cone { .. }) => {
 			return None;
 		}
 		_ if a.turns_shape() || b.turns_shape() => return None,
@@ -500,7 +524,7 @@ fn capsule_contact(capsule: &Capsule, other: &PhysicsBody) -> Option<Intersectio
 		Shapes::Capsule { radius, height, center } => {
 			capsule_vs_capsule(capsule, &world_capsule(other.position, *radius, *height, *center))
 		}
-		Shapes::ConvexHull(_) | Shapes::Cone { .. } => unreachable!(
+		Shapes::ConvexHull(_) | Shapes::HullSet(_) | Shapes::Cone { .. } => unreachable!(
 			"A capsule was tested against a hull or cone directly. The most likely cause is a change to `intersect` that no longer sends every pair with a hull or cone through GJK first."
 		),
 	}
@@ -540,9 +564,91 @@ fn convex_contacts(
 	}
 
 	let (placed_a, placed_b) = (Placement::of(a), Placement::of(b));
+	if placed_a.is_set() || placed_b.is_set() {
+		return hull_set_contacts((&placed_a, i), (&placed_b, j), held_at_corners, contacts, scratch);
+	}
 	if let Some(deepest) = placed_a.contact_with(&placed_b, 0.0, scratch) {
 		hold_at_features(contacts, (i, j), (&placed_a, &placed_b), deepest, held_at_corners);
 	}
+}
+
+/// The most contacts two bodies hold in a step. The solver numbers a pair's contacts with two bits, see
+/// [`crate::simulation::physics::dynabit::solver::pair_key`].
+const PAIR_CONTACTS: usize = 4;
+
+/// Narrowphase for a pair with a hull set: the contacts of every pair of parts that touch, cut down to
+/// [`PAIR_CONTACTS`].
+// Outlined so pairs of single shapes don't carry the loops.
+#[inline(never)]
+fn hull_set_contacts(
+	(placed_a, i): (&Placement, usize),
+	(placed_b, j): (&Placement, usize),
+	held_at_corners: bool,
+	contacts: &mut Vec<Contact>,
+	scratch: &mut ContactScratch,
+) {
+	let first = contacts.len();
+	placed_a.near_parts(placed_b, 0.0, |part_a, part_b| {
+		if let Some(deepest) = part_a.contact_with(&part_b, 0.0, scratch) {
+			hold_at_features(contacts, (i, j), (&part_a, &part_b), deepest, held_at_corners);
+		}
+	});
+	keep_widest(contacts, first);
+	for (number, contact) in contacts[first..].iter_mut().enumerate() {
+		contact.corner = number as u8;
+	}
+}
+
+/// Cuts `contacts[first..]` down to [`PAIR_CONTACTS`], keeping the deepest one and the others that span the most
+/// area, so a body resting across several pieces stays held near its rim.
+///
+/// This is the contact reduction of Dirk Gregorius, "Robust Contact Creation for Physics Simulations" (GDC 2015):
+/// the deepest point, the point furthest from it, the point that makes the largest triangle with those two, and
+/// the point furthest outside that triangle. With no point outside the triangle, three contacts are kept.
+fn keep_widest(contacts: &mut Vec<Contact>, first: usize) {
+	if contacts.len() <= first + PAIR_CONTACTS {
+		return;
+	}
+	let found = &mut contacts[first..];
+	// Moves the contact that scores highest, of those not kept yet, into the next kept place.
+	let keep = |found: &mut [Contact], place: usize, score: &dyn Fn(Point) -> f32| {
+		let mut best = (place, f32::NEG_INFINITY);
+		for (index, contact) in found.iter().enumerate().skip(place) {
+			let scored = score(contact.a.point);
+			if scored > best.1 {
+				best = (index, scored);
+			}
+		}
+		found.swap(place, best.0);
+	};
+
+	let mut deepest = 0;
+	for (index, contact) in found.iter().enumerate() {
+		if contact.depth > found[deepest].depth {
+			deepest = index;
+		}
+	}
+	found.swap(0, deepest);
+	let a = found[0].a.point;
+	keep(found, 1, &|point| (point - a).length_squared());
+	let b = found[1].a.point;
+	keep(found, 2, &|point| (b - a).cross(point - a).length_squared());
+	let c = found[2].a.point;
+
+	// A point is outside the triangle when it is on the other side of an edge than the corner across from it.
+	let normal = (b - a).cross(c - a);
+	let beyond = |point: Point| {
+		[(a, b, c), (b, c, a), (c, a, b)]
+			.into_iter()
+			.map(|(from, to, across)| {
+				let side = |of: Point| (to - from).cross(of - from).dot(normal);
+				if side(point) * side(across) < 0.0 { side(point).abs() } else { 0.0 }
+			})
+			.fold(0.0, f32::max)
+	};
+	keep(found, 3, &beyond);
+	let kept = if beyond(found[3].a.point) > 0.0 { PAIR_CONTACTS } else { PAIR_CONTACTS - 1 };
+	contacts.truncate(first + kept);
 }
 
 /// Emits up to 4 patch-corner contacts when `held_at_corners` and features form a manifold, else emits `nearest`.
@@ -586,6 +692,7 @@ fn hold(
 }
 
 /// World-space shape core placement (expanded by [`core_radius`]); caches basis axes to avoid per-support quaternion math.
+#[derive(Clone)]
 struct Placement<'a> {
 	shape: &'a Shapes,
 	/// Where the body is, which the shape is placed at.
@@ -621,6 +728,68 @@ impl<'a> Placement<'a> {
 			position,
 			axes: body.turns_shape().then(|| orientation.axes()),
 		}
+	}
+
+	/// Returns whether the shape is a hull set, whose parts are placed and tested one by one.
+	#[inline]
+	fn is_set(&self) -> bool {
+		matches!(self.shape, Shapes::HullSet(_))
+	}
+
+	/// Places each convex part of the shape where the shape is: the pieces of a hull set, and the shape itself
+	/// otherwise.
+	#[inline]
+	fn parts(&self) -> impl Iterator<Item = Placement<'a>> + use<'a> {
+		let (position, axes) = (self.position, self.axes);
+		self.shape.parts().iter().map(move |shape| Placement { shape, position, axes })
+	}
+
+	/// Returns the middle and the radius of a ball around the shape, whichever way it is turned.
+	fn ball(&self) -> (Point, f32) {
+		let bounds = self.shape.bounds();
+		(self.to_world(bounds.center()), bounds.half_extents().length())
+	}
+
+	/// Calls `visit` with each part of `self` and each part of `other` that can be within `within` of each other.
+	///
+	/// A pair of single shapes is always visited. Pieces of a hull set are first sorted out by the balls around
+	/// them, so a small body on a large set only searches the pieces near it.
+	#[inline]
+	fn near_parts(&self, other: &Self, within: f32, mut visit: impl FnMut(Placement<'a>, Placement<'a>)) {
+		if !self.is_set() && !other.is_set() {
+			return visit(self.clone(), other.clone());
+		}
+		for part in self.parts() {
+			let (middle, radius) = part.ball();
+			for other_part in other.parts() {
+				let (other_middle, other_radius) = other_part.ball();
+				let reach = radius + other_radius + within.max(0.0);
+				if (other_middle - middle).length_squared() <= reach * reach {
+					visit(part.clone(), other_part);
+				}
+			}
+		}
+	}
+
+	/// Returns the contact between the nearest parts of `self` and `other`, with those parts, as
+	/// [`Self::contact_with`] finds it for a pair of single shapes.
+	#[inline]
+	fn nearest_with(
+		&self,
+		other: &Self,
+		within: f32,
+		scratch: &mut ContactScratch,
+	) -> Option<(Intersection, Placement<'a>, Placement<'a>)> {
+		let mut nearest: Option<(Intersection, Placement<'a>, Placement<'a>)> = None;
+		self.near_parts(other, within, |part, other_part| {
+			let Some(found) = part.contact_with(&other_part, within, scratch) else {
+				return;
+			};
+			if nearest.as_ref().is_none_or(|(best, ..)| found.depth() > best.depth()) {
+				nearest = Some((found, part, other_part));
+			}
+		});
+		nearest
 	}
 
 	/// GJK/EPA contact against `other` (returning negative depth if separated by <= `within`).
@@ -697,6 +866,9 @@ impl<'a> Placement<'a> {
 				*center + Vector::new(0.0, capsule_reach(*radius, *height).copysign(direction.y()), 0.0)
 			}
 			Shapes::ConvexHull(hull) => hull.core_support(direction),
+			Shapes::HullSet(_) => unreachable!(
+				"A hull set was searched as one convex shape. The most likely cause is a narrow-phase path that places a body's shape without going through `Placement::parts`."
+			),
 			Shapes::Cone { radius, height, apex } => {
 				let radial = direction.x().hypot(direction.y());
 				if direction.z() * height + radius * radial > 0.0 {
@@ -757,6 +929,9 @@ impl<'a> Placement<'a> {
 						.map(|&corner| self.to_world(corner)),
 				);
 			}
+			Shapes::HullSet(_) => unreachable!(
+				"A hull set was searched as one convex shape. The most likely cause is a narrow-phase path that places a body's shape without going through `Placement::parts`."
+			),
 			Shapes::Cone { radius, height, apex } => {
 				let radial = direction.x().hypot(direction.y());
 				let base_dot = direction.z() * height + radius * radial;
@@ -787,7 +962,8 @@ fn core_radius(shape: &Shapes) -> f32 {
 	match shape {
 		Shapes::Sphere { radius } | Shapes::Capsule { radius, .. } => *radius,
 		Shapes::ConvexHull(hull) => hull.margin(),
-		Shapes::Cube { .. } | Shapes::Cone { .. } => 0.0,
+		// Each piece is rounded by its own margin, which its part's shape answers for.
+		Shapes::Cube { .. } | Shapes::Cone { .. } | Shapes::HullSet(_) => 0.0,
 	}
 }
 
@@ -1255,6 +1431,106 @@ mod tests {
 		assert_eq!(hull.swept_bounds(1.0).min(), hull.bounds().min());
 	}
 	/// Returns a turn of `angle` radians about the z-axis.
+	/// Returns a static body shaped like a step: a slab whose top is at y = 1 from x = -1 to 1, and a block whose
+	/// top is at y = 2 from x = 1 to 3. One hull around both would slope from the slab's far edge up to the block.
+	fn step_set() -> PhysicsBody {
+		use crate::simulation::physics::{build_hull_set, convex_hull::box_hull};
+		let mut step = body();
+		step.body_type = BodyTypes::Static;
+		step.inv_mass = 0.0;
+		step.collision_shape = Shapes::hull_set(
+			build_hull_set([box_hull([1.0, 0.5, 1.0], [0.0, 0.5, 0.0]), box_hull([1.0, 1.0, 1.0], [2.0, 1.0, 0.0])])
+				.expect("two pieces make a set"),
+		);
+		step
+	}
+
+	/// Returns a sphere of radius 0.5 at `position`.
+	fn ball_at(position: [f32; 3]) -> PhysicsBody {
+		let mut ball = body();
+		ball.collision_shape = Shapes::sphere(0.5);
+		ball.position = Point::from_array(position);
+		ball.angular_velocity = Vector::zero();
+		ball
+	}
+
+	#[test]
+	fn a_hull_set_collides_as_its_pieces_and_not_as_one_hull_around_them() {
+		let step = step_set();
+
+		// Over the slab, short of the block: one hull around both would reach y = 1.5 here.
+		assert!(touch((&ball_at([0.0, 1.9, 0.0]), 0), (&step, 1), 0.0).is_none());
+		assert!(!bodies_overlap(&ball_at([0.0, 1.9, 0.0]), &step));
+
+		let resting = touch((&ball_at([0.0, 1.4, 0.0]), 0), (&step, 1), 0.0).expect("the ball is in the slab's top");
+		assert!((resting.depth - 0.1).abs() < 1e-3, "depth {}", resting.depth);
+		// The normal points from the ball to the step.
+		assert!(resting.normal.y() < -0.999);
+		assert!(bodies_overlap(&ball_at([0.0, 1.4, 0.0]), &step));
+	}
+
+	#[test]
+	fn a_body_in_the_corner_of_a_hull_set_touches_both_pieces() {
+		let step = step_set();
+
+		// The same contacts whichever body comes first, apart from which way the normals point.
+		for flipped in [false, true] {
+			let ball = ball_at([0.55, 1.45, 0.0]);
+			let contacts = if flipped {
+				touches((&step, 1), (&ball, 0), 0.0)
+			} else {
+				touches((&ball, 0), (&step, 1), 0.0)
+			};
+
+			assert_eq!(contacts.len(), 2);
+			assert_eq!([contacts[0].corner, contacts[1].corner], [0, 1]);
+			let toward_step = if flipped { -1.0 } else { 1.0 };
+			assert!(contacts.iter().any(|contact| contact.normal.y() * toward_step < -0.999), "the slab holds it up");
+			assert!(contacts.iter().any(|contact| contact.normal.x() * toward_step > 0.999), "the block holds it back");
+			for contact in &contacts {
+				assert!((contact.depth - 0.05).abs() < 1e-3, "depth {}", contact.depth);
+			}
+		}
+	}
+
+	#[test]
+	fn a_body_across_many_pieces_keeps_four_contacts_spread_over_them() {
+		use crate::simulation::physics::{build_hull_set, convex_hull::box_hull};
+		// Three tiles side by side along x, tops at y = 0.
+		let mut tiles = body();
+		tiles.body_type = BodyTypes::Static;
+		tiles.inv_mass = 0.0;
+		tiles.collision_shape = Shapes::hull_set(
+			build_hull_set([-2.0, 0.0, 2.0].map(|x| box_hull([1.0, 0.5, 1.0], [x, -0.5, 0.0]))).expect("tiles make a set"),
+		);
+		// A plank that rotates lies across all three, so each tile holds it at a patch of its own.
+		let mut plank = body();
+		plank.rotates = true;
+		plank.angular_velocity = Vector::zero();
+		plank.collision_shape = Shapes::cube(Vector::new(2.9, 0.5, 0.9));
+		plank.position = Point::new(0.0, 0.45, 0.0);
+
+		let contacts = touches((&plank, 0), (&tiles, 1), 0.0);
+
+		assert_eq!(contacts.len(), 4);
+		let mut corners: Vec<u8> = contacts.iter().map(|contact| contact.corner).collect();
+		corners.sort_unstable();
+		assert_eq!(corners, [0, 1, 2, 3]);
+		// The kept contacts reach the outer tiles: they don't all sit on one.
+		let reach = |pick: fn(f32, f32) -> f32, start: f32| contacts.iter().map(|contact| contact.a.point.x()).fold(start, pick);
+		assert!(reach(f32::min, f32::INFINITY) < -1.5 && reach(f32::max, f32::NEG_INFINITY) > 1.5);
+	}
+
+	#[test]
+	fn a_ray_meets_the_nearest_piece_of_a_hull_set() {
+		let step = step_set();
+		let down = |x: f32| Ray::new(Point::new(x, 10.0, 0.0), -UnitVector::y_axis());
+
+		assert_hit(step.ray_cast(&down(0.0), f32::INFINITY, 0.0), 9.0, [0.0, 1.0, 0.0]);
+		assert_hit(step.ray_cast(&down(2.0), f32::INFINITY, 0.0), 8.0, [0.0, 1.0, 0.0]);
+		assert!(step.ray_cast(&down(5.0), f32::INFINITY, 0.0).is_none());
+	}
+
 	fn about_z(angle: f32) -> Orientation {
 		Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.0, angle)).unwrap()
 	}

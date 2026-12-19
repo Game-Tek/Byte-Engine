@@ -29,7 +29,7 @@ pub struct LocalSpace;
 pub use body::{Body, BodyTypes};
 pub use collider::Shapes;
 pub use constraint::{Constraint, Resistance};
-pub use convex_hull::{ConvexHull, build_convex_hull};
+pub use convex_hull::{ConvexHull, HullSet, build_convex_hull, build_hull_set};
 pub use dynabit::World as DynabitWorld;
 pub use dynabit::body::PhysicsBody;
 pub use dynabit::contact::{Contact, Side};

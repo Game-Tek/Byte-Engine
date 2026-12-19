@@ -8,9 +8,11 @@ use std::simd::{
 	u32x4,
 };
 
-use math::{AABB, Point, Vector, is_finite};
+use math::{AABB, Point, Vector, convex_hull::convex_hull_surface};
+// The exact grid types that the penetration search grows its own hull with.
+pub(super) use math::convex_hull::{Face, GRID_BITS, GridPoint, HullFace, add_corner, cross, distance_squared, dot, offset};
 
-use crate::simulation::physics::LocalSpace;
+use crate::simulation::physics::{LocalSpace, Shapes};
 
 /// Convex solid built via [`build_convex_hull`] for [`crate::simulation::physics::Shapes::convex_hull`]; collides with corners/edges rounded by [`ConvexHull::margin`].
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +22,7 @@ pub struct ConvexHull {
 	bounds: AABB<LocalSpace>,
 	center_of_mass: Point<LocalSpace>,
 	inertia_tensor: [[f32; 3]; 3],
+	volume: f32,
 	/// The corners of the hull with every side moved in by `margin`.
 	core: Corners,
 	margin: f32,
@@ -77,6 +80,92 @@ impl ConvexHull {
 	pub fn inertia_tensor(&self) -> [[f32; 3]; 3] {
 		self.inertia_tensor
 	}
+
+	/// Returns the volume the hull encloses, which decides its share of the mass of a [`HullSet`].
+	pub fn volume(&self) -> f32 {
+		self.volume
+	}
+}
+
+/// The `HullSet` struct lets one body collide as several convex hulls that move as one solid, such as the pieces of a
+/// concave model.
+///
+/// Build it with [`build_hull_set`] from hulls [`build_convex_hull`] made, for example from the pieces of a baked
+/// hull resource, then give it to [`Shapes::hull_set`].
+#[derive(Debug, Clone)]
+pub struct HullSet {
+	/// Each piece as a [`Shapes::ConvexHull`], so the narrow phase tests a piece the way it tests a lone hull.
+	pieces: Vec<Shapes>,
+	bounds: AABB<LocalSpace>,
+	center_of_mass: Point<LocalSpace>,
+	inertia_tensor: [[f32; 3]; 3],
+}
+
+impl HullSet {
+	/// Returns the pieces, each a [`Shapes::ConvexHull`], in the order they were given.
+	pub fn pieces(&self) -> &[Shapes] {
+		&self.pieces
+	}
+
+	/// Returns the axis-aligned box around every piece.
+	pub fn bounds(&self) -> AABB<LocalSpace> {
+		self.bounds
+	}
+
+	/// Returns the center of mass of the pieces together, each weighed by its volume.
+	pub fn center_of_mass(&self) -> Point<LocalSpace> {
+		self.center_of_mass
+	}
+
+	/// Returns the symmetric unit-mass inertia tensor of the pieces together about [`HullSet::center_of_mass`].
+	#[inline]
+	pub fn inertia_tensor(&self) -> [[f32; 3]; 3] {
+		self.inertia_tensor
+	}
+}
+
+/// Joins `hulls` into one shape, or returns `None` when there are none.
+///
+/// Mass is spread over the pieces by volume. Volume that two pieces share counts once for each, so keep overlaps
+/// small where balance matters.
+pub fn build_hull_set(hulls: impl IntoIterator<Item = ConvexHull>) -> Option<HullSet> {
+	let hulls: Vec<ConvexHull> = hulls.into_iter().collect();
+	let mut bounds = hulls.first()?.bounds();
+	let volume: f64 = hulls.iter().map(|hull| f64::from(hull.volume())).sum();
+
+	let mut center = [0.0f64; 3];
+	for hull in &hulls {
+		bounds = bounds.union(&hull.bounds());
+		let share = f64::from(hull.volume()) / volume;
+		let middle = hull.center_of_mass().to_array();
+		for axis in 0..3 {
+			center[axis] += share * f64::from(middle[axis]);
+		}
+	}
+
+	// Each piece's own tensor, moved from its center of mass to the set's by the parallel-axis theorem.
+	let mut tensor = [[0.0f64; 3]; 3];
+	for hull in &hulls {
+		let share = f64::from(hull.volume()) / volume;
+		let middle = hull.center_of_mass().to_array();
+		let offset = [0, 1, 2].map(|axis| f64::from(middle[axis]) - center[axis]);
+		let distance_squared: f64 = offset.iter().map(|part| part * part).sum();
+		let own = hull.inertia_tensor();
+		for row in 0..3 {
+			for column in 0..3 {
+				let around = if row == column { distance_squared } else { 0.0 };
+				tensor[row][column] += share * (f64::from(own[row][column]) + around - offset[row] * offset[column]);
+			}
+		}
+	}
+
+	let [x, y, z] = center.map(|part| part as f32);
+	Some(HullSet {
+		pieces: hulls.into_iter().map(Shapes::convex_hull).collect(),
+		bounds,
+		center_of_mass: Point::new(x, y, z),
+		inertia_tensor: tensor.map(|row| row.map(|entry| entry as f32)),
+	})
 }
 
 /// Dual vertex storage (AoS points + 4-wide SoA chunks) for branchless SIMD support queries.
@@ -128,8 +217,8 @@ impl Corners {
 	}
 }
 
-/// Computes uniform-density center of mass and unit-mass inertia tensor in one tetrahedralized pass over `triangles`.
-fn mass_distribution(vertices: &[Point<LocalSpace>], triangles: &[[u32; 3]]) -> (Point<LocalSpace>, [[f32; 3]; 3]) {
+/// Computes uniform-density center of mass, unit-mass inertia tensor, and volume in one tetrahedralized pass over `triangles`.
+fn mass_distribution(vertices: &[Point<LocalSpace>], triangles: &[[u32; 3]]) -> (Point<LocalSpace>, [[f32; 3]; 3], f32) {
 	// Anchor tetrahedra at `vertices[0]` for numerical accuracy far from origin and strictly non-negative volumes.
 	let reference = vertices[0].to_array().map(f64::from);
 	let mut volume = 0.0;
@@ -172,12 +261,12 @@ fn mass_distribution(vertices: &[Point<LocalSpace>], triangles: &[[u32; 3]]) -> 
 		})
 	});
 	let [x, y, z] = [0, 1, 2].map(|axis| (reference[axis] + offset[axis]) as f32);
-	(Point::new(x, y, z), tensor)
+	(Point::new(x, y, z), tensor, volume as f32)
 }
 
 /// Builds the smallest convex hull enclosing `points`, or `None` if degenerate/non-finite (O(n * h); filters coplanar rounding noise).
 pub fn build_convex_hull(points: &[Point<LocalSpace>]) -> Option<ConvexHull> {
-	let (vertices, triangles) = surface(points)?;
+	let (vertices, triangles) = convex_hull_surface(points)?;
 
 	let (mut min, mut max) = (vertices[0].to_array(), vertices[0].to_array());
 	for vertex in &vertices[1..] {
@@ -187,7 +276,7 @@ pub fn build_convex_hull(points: &[Point<LocalSpace>]) -> Option<ConvexHull> {
 			max[axis] = max[axis].max(vertex[axis]);
 		}
 	}
-	let (center_of_mass, inertia_tensor) = mass_distribution(&vertices, &triangles);
+	let (center_of_mass, inertia_tensor, volume) = mass_distribution(&vertices, &triangles);
 	// A hull that has no core collides as it is.
 	let (core, margin) = core(&vertices, &triangles, center_of_mass).unwrap_or_else(|| (vertices.clone(), 0.0));
 	Some(ConvexHull {
@@ -196,6 +285,7 @@ pub fn build_convex_hull(points: &[Point<LocalSpace>]) -> Option<ConvexHull> {
 		triangles,
 		center_of_mass,
 		inertia_tensor,
+		volume,
 		core: Corners::new(core),
 		margin,
 	})
@@ -214,78 +304,6 @@ pub(crate) fn box_hull(half_sizes: [f32; 3], middle: [f32; 3]) -> ConvexHull {
 		})
 		.collect();
 	build_convex_hull(&corners).expect("a box encloses a volume")
-}
-
-/// Computes hull vertices and outward triangles for `points`, or `None` if degenerate/non-finite.
-fn surface(points: &[Point<LocalSpace>]) -> Option<(Vec<Point<LocalSpace>>, Vec<[u32; 3]>)> {
-	if points.len() < 4 {
-		return None;
-	}
-	// Faces name points with a `u32`.
-	let count = u32::try_from(points.len()).ok()?;
-	let (grid, tolerance) = snap_to_grid(points)?;
-	let grid = grid.as_slice();
-	let (mut faces, anchor) = build_tetrahedron(grid, tolerance)?;
-
-	// Incremental quickhull on exact integer grid coordinates so visible-face patches always have one clean rim.
-	let mut outside: Vec<Outsider> = (0..count)
-		.filter_map(|point| {
-			furthest_face(&faces, grid[point as usize], tolerance).map(|(face, height)| Outsider { point, face, height })
-		})
-		.collect();
-	let mut rim: Vec<[u32; 2]> = Vec::new();
-	let mut moved: Vec<u32> = Vec::new();
-	let mut heights: Vec<f64> = Vec::new();
-
-	while let Some(start) = outside.iter().max_by(|left, right| left.height.total_cmp(&right.height)) {
-		// Pick the furthest point from a face with outsiders; no point is further that way, so it is a final corner.
-		let face = faces[start.face as usize];
-		let (index, _) = most_extreme(
-			outside.len(),
-			|index| face.height(grid[outside[index].point as usize]),
-			|index| distance_squared(anchor, grid[outside[index].point as usize]),
-			tolerance,
-			&mut heights,
-		)?;
-		let eye = outside.swap_remove(index).point;
-		moved.clear();
-		add_corner(&mut faces, |point| grid[point as usize], eye, &mut rim, |to| moved.push(to));
-
-		// A point that was above a removed face may be above any other face now, or inside the hull.
-		outside.retain_mut(|outsider| {
-			let face = moved[outsider.face as usize];
-			if face != REMOVED {
-				outsider.face = face;
-				return true;
-			}
-			let Some((face, height)) = furthest_face(&faces, grid[outsider.point as usize], tolerance) else {
-				return false;
-			};
-			outsider.face = face;
-			outsider.height = height;
-			true
-		});
-	}
-
-	// Compact only vertices still referenced by final faces (Euler's formula: V = F/2 + 2).
-	let slots = &mut moved;
-	slots.clear();
-	slots.resize(points.len(), REMOVED);
-	let mut vertices = Vec::with_capacity(faces.len() / 2 + 2);
-	let triangles = faces
-		.iter()
-		.map(|face| {
-			face.corners().map(|corner| {
-				let slot = &mut slots[corner as usize];
-				if *slot == REMOVED {
-					*slot = vertices.len() as u32;
-					vertices.push(points[corner as usize]);
-				}
-				*slot
-			})
-		})
-		.collect::<Vec<_>>();
-	Some((vertices, triangles))
 }
 
 /// Normal dot-product tolerance for merging coplanar hull triangles into one flat side.
@@ -342,7 +360,7 @@ fn core(
 			Point::new(x, y, z)
 		})
 		.collect();
-	let (moved, faces) = surface(&moved)?;
+	let (moved, faces) = convex_hull_surface(&moved)?;
 
 	// Rounding may leave a corner this far outside a side, or two corners that are one this far apart.
 	let (outside, same) = (1e-5 * size, 1e-6 * size);
@@ -379,280 +397,6 @@ fn core(
 		})
 		.collect();
 	Some((core, margin as f32))
-}
-
-/// Adapter allowing [`add_corner`] to manage hull faces with extra per-face metadata.
-pub(super) trait HullFace: Copy {
-	/// Returns the triangle and its plane.
-	fn face(&self) -> &Face;
-
-	/// Makes a face of a hull from a triangle and its plane.
-	fn from_face(face: Face) -> Self;
-}
-
-impl HullFace for Face {
-	fn face(&self) -> &Face {
-		self
-	}
-
-	fn from_face(face: Face) -> Self {
-		face
-	}
-}
-
-/// Removes faces visible from `eye`, caps the rim with new faces, and reports old-to-new indices (or [`REMOVED`]) via `moved`.
-pub(super) fn add_corner<F: HullFace>(
-	faces: &mut Vec<F>,
-	position_of: impl Fn(u32) -> GridPoint,
-	eye: u32,
-	rim: &mut Vec<[u32; 2]>,
-	mut moved: impl FnMut(u32),
-) {
-	let position = position_of(eye);
-
-	// Remove the faces below the new corner, and note where each of the others moves to.
-	rim.clear();
-	let mut kept = 0;
-	for index in 0..faces.len() {
-		let face = faces[index];
-		if face.face().side(position) > 0 {
-			let [a, b, c] = face.face().corners;
-			rim.extend([[a, b], [b, c], [c, a]]);
-			moved(REMOVED);
-		} else {
-			faces[kept] = face;
-			moved(kept as u32);
-			kept += 1;
-		}
-	}
-	faces.truncate(kept);
-
-	// Cancel interior edges (listed twice in opposite directions); remaining single edges form the outward rim.
-	rim.sort_unstable_by_key(|&[from, to]| (from.min(to), from.max(to)));
-	let mut index = 0;
-	while index < rim.len() {
-		let [from, to] = rim[index];
-		if rim.get(index + 1) == Some(&[to, from]) {
-			index += 2;
-		} else {
-			let corners = [from, to, eye];
-			faces.push(F::from_face(Face::new(
-				corners,
-				[position_of(from), position_of(to), position],
-			)));
-			index += 1;
-		}
-	}
-}
-
-/// Integer grid precision (`2^26` steps): finer than `f32` rounding while keeping exact `i64`/`i128` predicates overflow-free.
-pub(super) const GRID_BITS: u32 = 26;
-
-/// Marks a face that was removed, or a point that is not a corner, in a table of new indices.
-pub(super) const REMOVED: u32 = u32::MAX;
-
-/// A point's whole coordinates on the grid.
-pub(super) type GridPoint = [i32; 3];
-
-/// Hull triangle with exact integer plane normal for roundoff-free side predicates.
-#[derive(Clone, Copy)]
-pub(super) struct Face {
-	/// The points at the triangle's corners, counterclockwise when seen from outside the hull.
-	pub(super) corners: [u32; 3],
-	/// The first corner's position.
-	origin: GridPoint,
-	/// The exact cross product of two of the triangle's sides, which points out of the hull.
-	normal: [i64; 3],
-	/// The length of `normal`.
-	length: f64,
-}
-
-impl Face {
-	/// Returns the points at the triangle's corners, counterclockwise when seen from outside the hull.
-	pub(super) fn corners(&self) -> [u32; 3] {
-		self.corners
-	}
-
-	/// Makes the face with these `corners`, which are at these `positions` on the grid.
-	pub(super) fn new(corners: [u32; 3], [a, b, c]: [GridPoint; 3]) -> Self {
-		let normal = cross(offset(a, b), offset(a, c));
-		debug_assert!(
-			normal != [0; 3],
-			"A hull face has no area. The most likely cause is a corner in line with the edge it was joined to."
-		);
-		Self {
-			corners,
-			origin: a,
-			normal,
-			length: length(normal),
-		}
-	}
-
-	/// Exact signed orientation (`> 0` outside, `< 0` inside, `0` coplanar).
-	pub(super) fn side(&self, point: GridPoint) -> i128 {
-		dot(self.normal, offset(self.origin, point))
-	}
-
-	/// Approximate signed distance in grid steps (for ranking only, never side tests); computed in `f64` to avoid slow `i128 -> f64` casts.
-	pub(super) fn height(&self, point: GridPoint) -> f64 {
-		let offset = offset(self.origin, point);
-		(0..3).map(|axis| self.normal[axis] as f64 * offset[axis] as f64).sum::<f64>() / self.length
-	}
-
-	/// Returns the direction that the face looks in, out of the hull, with a length of one.
-	pub(super) fn outward(&self) -> [f32; 3] {
-		self.normal.map(|part| (part as f64 / self.length) as f32)
-	}
-}
-
-/// The `Outsider` struct tracks a point that is not known to be inside the hull yet, with one face that proves it.
-struct Outsider {
-	point: u32,
-	/// A face that the point is more than the tolerance above.
-	face: u32,
-	/// How many grid steps the point is above that face.
-	height: f64,
-}
-
-/// Quantizes `points` onto an exact integer grid and returns `(grid, grid_tolerance)`, or `None` if non-finite/degenerate.
-fn snap_to_grid(points: &[Point<LocalSpace>]) -> Option<(Vec<GridPoint>, f64)> {
-	if !points.iter().all(|point| is_finite(*point)) {
-		return None;
-	}
-
-	let mut min = [f64::INFINITY; 3];
-	let mut max = [f64::NEG_INFINITY; 3];
-	for point in points {
-		let coordinates = point.to_array();
-		for axis in 0..3 {
-			min[axis] = min[axis].min(f64::from(coordinates[axis]));
-			max[axis] = max[axis].max(f64::from(coordinates[axis]));
-		}
-	}
-
-	// Coplanar tolerance scaled to `3 * f32::EPSILON * L1_reach` to absorb plane-defining roundoff.
-	let reach: f64 = (0..3).map(|axis| min[axis].abs().max(max[axis].abs())).sum();
-	let tolerance = 3.0 * f64::from(f32::EPSILON) * reach;
-	let extent = (0..3).map(|axis| max[axis] - min[axis]).fold(0.0, f64::max);
-	if extent <= tolerance {
-		return None;
-	}
-
-	// One scale for every axis keeps distances on the grid in proportion to distances between the points.
-	let scale = f64::from(1u32 << GRID_BITS) / extent;
-	let grid = points
-		.iter()
-		.map(|point| {
-			let coordinates = point.to_array();
-			[0, 1, 2].map(|axis| ((f64::from(coordinates[axis]) - min[axis]) * scale).round() as i32)
-		})
-		.collect();
-
-	Some((grid, tolerance * scale))
-}
-
-/// Builds an initial outward-wound tetrahedron from 4 extreme hull corners, or `None` if points are collinear/coplanar.
-fn build_tetrahedron(grid: &[GridPoint], tolerance: f64) -> Option<(Vec<Face>, GridPoint)> {
-	let points = 0..grid.len();
-	let mut heights = Vec::new();
-
-	// The point furthest from any given position is a corner of the hull.
-	let first = *grid.first()?;
-	let a = points.clone().max_by_key(|&point| distance_squared(first, grid[point]))?;
-	let b = points.max_by_key(|&point| distance_squared(grid[a], grid[point]))?;
-
-	let side = offset(grid[a], grid[b]);
-	let side_length = length(side);
-	let (c, width) = most_extreme(
-		grid.len(),
-		|point| length(cross(side, offset(grid[a], grid[point]))) / side_length,
-		|point| distance_squared(grid[a], grid[point]),
-		tolerance,
-		&mut heights,
-	)?;
-	if width <= tolerance {
-		return None;
-	}
-
-	let base = Face::new([a as u32, b as u32, c as u32], [grid[a], grid[b], grid[c]]);
-	let (d, depth) = most_extreme(
-		grid.len(),
-		|point| base.height(grid[point]).abs(),
-		|point| distance_squared(grid[a], grid[point]),
-		tolerance,
-		&mut heights,
-	)?;
-	if depth <= tolerance {
-		return None;
-	}
-
-	// The base has to face away from the fourth corner for the faces below to face outward.
-	let (a, b) = if base.side(grid[d]) > 0 { (b, a) } else { (a, b) };
-	let [a, b, c, d] = [a, b, c, d].map(|point| point as u32);
-	let faces = [[a, b, c], [a, c, d], [c, b, d], [b, a, d]];
-
-	Some((
-		faces
-			.into_iter()
-			.map(|corners| Face::new(corners, corners.map(|corner| grid[corner as usize])))
-			.collect(),
-		grid[a as usize],
-	))
-}
-
-/// Picks the candidate maximizing `height`, breaking ties within `tolerance` by max `spread` so flat-face corners beat interior points.
-fn most_extreme(
-	count: usize,
-	height: impl Fn(usize) -> f64,
-	spread: impl Fn(usize) -> i128,
-	tolerance: f64,
-	heights: &mut Vec<f64>,
-) -> Option<(usize, f64)> {
-	heights.clear();
-	heights.extend((0..count).map(height));
-	let highest = heights.iter().copied().max_by(f64::total_cmp)?;
-	let candidate = (0..count)
-		.filter(|&candidate| heights[candidate] >= highest - tolerance)
-		.max_by_key(|&candidate| spread(candidate))?;
-	Some((candidate, highest))
-}
-
-/// Face that `point` is furthest above if exceeding `tolerance`, else `None`.
-fn furthest_face(faces: &[Face], point: GridPoint, tolerance: f64) -> Option<(u32, f64)> {
-	faces
-		.iter()
-		.enumerate()
-		.map(|(index, face)| (index as u32, face.height(point)))
-		.max_by(|left, right| left.1.total_cmp(&right.1))
-		.filter(|&(_, height)| height > tolerance)
-}
-
-// Bit widths for 26-bit grid: offset <= 27 bits, cross <= 55 bits (fits i64), dot <= 83 bits (fits i128).
-
-pub(super) fn offset(from: GridPoint, to: GridPoint) -> [i64; 3] {
-	[0, 1, 2].map(|axis| i64::from(to[axis]) - i64::from(from[axis]))
-}
-
-pub(super) fn cross(left: [i64; 3], right: [i64; 3]) -> [i64; 3] {
-	[
-		left[1] * right[2] - left[2] * right[1],
-		left[2] * right[0] - left[0] * right[2],
-		left[0] * right[1] - left[1] * right[0],
-	]
-}
-
-pub(super) fn dot(left: [i64; 3], right: [i64; 3]) -> i128 {
-	(0..3).map(|axis| i128::from(left[axis]) * i128::from(right[axis])).sum()
-}
-
-// In floating point from the start, for the reason given at `Face::height`.
-fn length(vector: [i64; 3]) -> f64 {
-	vector.iter().map(|&part| part as f64 * part as f64).sum::<f64>().sqrt()
-}
-
-pub(super) fn distance_squared(from: GridPoint, to: GridPoint) -> i128 {
-	let offset = offset(from, to);
-	dot(offset, offset)
 }
 
 #[cfg(test)]
@@ -1141,5 +885,22 @@ mod tests {
 			.flat_map(|x| steps(9).map(move |y| place([x, y, 0.0], 1.0, [3.0, 2.0, 1.0])))
 			.collect();
 		assert!(build_convex_hull(&plane).is_none());
+	}
+
+	#[test]
+	fn a_hull_set_balances_like_the_solid_its_pieces_make() {
+		// Two cubes side by side fill the same space as one box twice as long.
+		let set = build_hull_set([box_hull([1.0; 3], [-1.0, 0.0, 2.0]), box_hull([1.0; 3], [1.0, 0.0, 2.0])]).unwrap();
+		let whole = box_hull([2.0, 1.0, 1.0], [0.0, 0.0, 2.0]);
+
+		assert_eq!(set.pieces().len(), 2);
+		assert_eq!(set.bounds(), whole.bounds());
+		for axis in 0..3 {
+			assert!((set.center_of_mass().to_array()[axis] - whole.center_of_mass().to_array()[axis]).abs() < 1e-5);
+			for other in 0..3 {
+				assert!((set.inertia_tensor()[axis][other] - whole.inertia_tensor()[axis][other]).abs() < 1e-4);
+			}
+		}
+		assert!(build_hull_set([]).is_none());
 	}
 }

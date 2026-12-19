@@ -264,6 +264,10 @@ impl AssetHandler for FBXAssetHandler {
 			)?,
 		};
 
+		if let ContainerRequest::Hull(set) = request {
+			return store_fbx_hull(context, url, spec.as_ref(), &scene, set).await;
+		}
+
 		// A material fragment bakes that one generated material, its shader, and the images it samples, without the mesh.
 		if request == ContainerRequest::Material {
 			let key = generated_material_key_for_id(&scene, spec.as_ref(), url, allocator)

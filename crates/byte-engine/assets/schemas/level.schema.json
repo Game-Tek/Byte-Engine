@@ -185,12 +185,13 @@
     "body": {
       "type": "object", "required": ["type", "shape"], "additionalProperties": false,
       "properties": {
-        "type": { "enum": ["static", "kinematic", "dynamic"] },
+        "type": { "enum": ["static", "kinematic", "dynamic", "sensor"] },
         "shape": {
           "oneOf": [
             { "type": "object", "required": ["sphere"], "additionalProperties": false, "properties": { "sphere": { "type": "object", "required": ["radius"], "additionalProperties": false, "properties": { "radius": { "$ref": "#/$defs/length" } } } } },
             { "type": "object", "required": ["cube"], "additionalProperties": false, "properties": { "cube": { "type": "object", "required": ["half_extents"], "additionalProperties": false, "properties": { "half_extents": { "$ref": "#/$defs/extents3" } } } } },
-            { "type": "object", "required": ["capsule"], "additionalProperties": false, "properties": { "capsule": { "type": "object", "required": ["radius", "height"], "additionalProperties": false, "properties": { "radius": { "$ref": "#/$defs/length" }, "height": { "$ref": "#/$defs/length" }, "center": { "$ref": "#/$defs/vector3" } } } } }
+            { "type": "object", "required": ["capsule"], "additionalProperties": false, "properties": { "capsule": { "type": "object", "required": ["radius", "height"], "additionalProperties": false, "properties": { "radius": { "$ref": "#/$defs/length" }, "height": { "$ref": "#/$defs/length" }, "center": { "$ref": "#/$defs/vector3" } } } } },
+            { "type": "object", "required": ["hull"], "additionalProperties": false, "properties": { "hull": { "description": "A hull set of a model, as in `wall.glb#hulls/collision`.", "$ref": "#/$defs/resource_reference" } } }
           ]
         },
         "mass": { "description": "Kilograms. 1 by default.", "$ref": "#/$defs/length" },

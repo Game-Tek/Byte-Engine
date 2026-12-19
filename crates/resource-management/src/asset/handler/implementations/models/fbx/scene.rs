@@ -8,9 +8,56 @@ use super::*;
 /// Material keys, the vertex layout, scratch estimates, and geometry import all walk these instances.
 pub(crate) fn fbx_mesh_instances(scene: &ufbx::Scene) -> impl Iterator<Item = (&ufbx::Node, &ufbx::Mesh)> {
 	(&scene.nodes).into_iter().filter_map(|node| {
+		// A hull node's geometry bakes into its hull set, never into the mesh.
+		if hull_node_set(node.element.name.as_ref()).is_some() {
+			return None;
+		}
 		let mesh = node.mesh.as_deref()?;
 		(mesh.num_indices != 0 && mesh.num_faces != 0 && mesh.num_triangles != 0).then_some((node, mesh))
 	})
+}
+
+/// Bakes the hull set `set` of an FBX scene: one piece per hull node of that name, or one piece generated from the
+/// geometry the model draws when the sidecar asks for it.
+pub(crate) async fn store_fbx_hull(
+	context: BakeContext<'_>,
+	url: ResourceId<'_>,
+	spec: Option<&Value>,
+	scene: &ufbx::Scene,
+	set: &str,
+) -> Result<(), LoadErrors> {
+	let hull_nodes: Vec<(&ufbx::Node, &str)> = (&scene.nodes)
+		.into_iter()
+		.filter_map(|node| Some((node, hull_node_set(node.element.name.as_ref())?)))
+		.collect();
+	let described: Vec<HullNode<'_>> = hull_nodes
+		.iter()
+		.map(|(node, set)| HullNode {
+			name: node.element.name.as_ref(),
+			set,
+			skinned: node.mesh.as_deref().is_some_and(|mesh| !mesh.skin_deformers.is_empty()),
+		})
+		.collect();
+	// Appends every position of the node's geometry, in the model's space.
+	let positions_of = |node: &ufbx::Node, positions: &mut Vec<Point<ModelSpace>>| -> Result<(), FbxImportError> {
+		let Some(mesh) = node.mesh.as_deref() else { return Ok(()) };
+		for position in &mesh.vertices {
+			let position = ufbx::transform_position(&node.geometry_to_world, *position);
+			positions.push(Point::from_array(vec3_to_f32(position, "hull position")?));
+		}
+		Ok(())
+	};
+
+	bake_hull_set(
+		context,
+		url,
+		spec,
+		set,
+		&described,
+		|index, positions| positions_of(hull_nodes[index].0, positions),
+		|positions| fbx_mesh_instances(scene).try_for_each(|(node, _)| positions_of(node, positions)),
+	)
+	.await
 }
 
 /// Converts ufbx's double-precision vectors to the engine's finite single-precision representation.

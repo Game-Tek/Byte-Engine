@@ -117,6 +117,7 @@ fn inspect_resource_section(resource: &SerializableResource) -> Result<(Value, b
 		"Audio" => deserialize_resource::<Audio>(resource)?,
 		"AudioGraph" => deserialize_resource::<AudioGraph>(resource)?,
 		"Font" => deserialize_resource::<Font>(resource)?,
+		"Hull" => deserialize_resource::<crate::resources::geometry::hull::Hull>(resource)?,
 		"Image" => deserialize_resource::<Image>(resource)?,
 		"Lut" => deserialize_resource::<Lut>(resource)?,
 		"Material" => deserialize_resource::<MaterialModel>(resource)?,

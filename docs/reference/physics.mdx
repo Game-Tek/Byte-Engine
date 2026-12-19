@@ -23,13 +23,13 @@ it builds on is in [World and messages](/docs/reference/world).
 | Shape | Required | Meters, collider space | See [Shapes](#shapes). |
 | Velocity | Zero | m/s, world space | The initial linear velocity. |
 | Mass | 1 | kg | Used by dynamic bodies only. |
-| Center of mass | The capsule's center, the hull's center of mass, or the origin for a sphere or box | Collider space | Spin is about it. |
+| Center of mass | The capsule's center, the hull's center of mass, the hull set's center of mass, or the origin for a sphere or box | Collider space | Spin is about it. |
 | Elasticity | 0.1 | | A pair's restitution is the product of both elasticities. |
 | Friction | 0.5 | | A pair's friction is the product of both frictions. |
 | Rotates | True | | When off, the body never turns and its shape collides upright, for characters. |
 | Gravity | On for dynamic bodies, off for the others | | Whether gravity pulls the body. A static body ignores it. |
 | Angular velocity | Zero | rad/s | Not settable at creation. |
-| Inertia | From the shape's principal inertia scaled by mass | | A hull uses the diagonal of its inertia tensor. |
+| Inertia | From the shape's principal inertia scaled by mass | | A hull or hull set uses the diagonal of its inertia tensor. |
 | Damping | None | | |
 
 A transform's scale is carried and republished with the body but never applied
@@ -43,9 +43,15 @@ to its collision shape.
 | Box | Half extents on each axis. |
 | Capsule | Radius, height from the bottom of the lower cap to the top of the upper cap, and center. The axis is local Y. A height below twice the radius is a sphere. |
 | Convex hull | A hull built from a point cloud, shareable between bodies. Corners and edges are rounded by a margin of 0.02 m, capped at a quarter of the distance from the center of mass to the nearest side. |
+| Hull set | One or more convex hulls that move as one solid, shareable between bodies, such as the pieces of a baked [hull set](/docs/reference/assets/hulls). Each piece is rounded as a convex hull is. |
 
 Building a hull needs at least four finite points that aren't coplanar,
 collinear, or coincident. Coordinates snap to a grid of 2^26 steps.
+
+A hull set's mass is spread over its pieces by volume, with overlapping volume
+counted once for each piece that covers it. Its center of mass and inertia are
+those of the pieces together. Two bodies hold at most four contacts however
+many pieces touch: the deepest one, then the ones that span the most area.
 
 ## Placing and removing bodies
 

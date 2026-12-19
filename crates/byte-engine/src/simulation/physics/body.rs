@@ -23,7 +23,8 @@ impl Body {
 	/// Creates a body payload with default material and motion properties.
 	///
 	/// The center of mass starts in the middle of `shape`: the `center` of a [`Shapes::Capsule`], the
-	/// [`crate::simulation::physics::ConvexHull::center_of_mass`] of a [`Shapes::ConvexHull`], and the collider origin for the
+	/// [`crate::simulation::physics::ConvexHull::center_of_mass`] of a [`Shapes::ConvexHull`], the
+	/// [`crate::simulation::physics::HullSet::center_of_mass`] of a [`Shapes::HullSet`], and the collider origin for the
 	/// other shapes.
 	pub fn new(body_type: BodyTypes, shape: Shapes) -> Self {
 		Self {
@@ -32,6 +33,7 @@ impl Body {
 			mass: 1.0,
 			center_of_mass: match &shape {
 				Shapes::ConvexHull(hull) => hull.center_of_mass(),
+				Shapes::HullSet(set) => set.center_of_mass(),
 				Shapes::Cone { height, apex, .. } => *apex + Vector::new(0.0, 0.0, height * 0.75),
 				_ => shape.bounds().center(),
 			},

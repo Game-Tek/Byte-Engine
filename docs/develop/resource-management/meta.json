@@ -1,5 +1,5 @@
 {
 	"title": "Resource Management",
 	"icon": "Storage",
-	"pages": ["assets", "resources", "terrain", "lightmap-uvs", "level-merging", "level-cells", "bemx"]
+	"pages": ["assets", "resources", "terrain", "lightmap-uvs", "level-merging", "level-cells", "hulls", "bemx"]
 }

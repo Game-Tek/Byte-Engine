@@ -38,6 +38,7 @@ mod serialization;
 pub mod aabb;
 pub mod capsule;
 pub mod collision;
+pub mod convex_hull;
 pub mod oriented_box;
 pub mod plane;
 pub mod ray;

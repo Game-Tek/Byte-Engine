@@ -7,7 +7,7 @@ use std::sync::Arc;
 use math::{AABB, Point, Vector};
 use maths_rs::Vec3f;
 
-use crate::simulation::physics::{ConvexHull, LocalSpace};
+use crate::simulation::physics::{ConvexHull, HullSet, LocalSpace};
 
 /// The `Shapes` enum selects the local-space geometry used for collision detection.
 #[derive(Debug, Clone)]
@@ -33,6 +33,9 @@ pub enum Shapes {
 	/// A convex solid around the points of a mesh, for a body that should collide as its mesh does without the
 	/// mesh's detail. Its corners and edges are rounded by the hull's [`ConvexHull::margin`].
 	ConvexHull(Arc<ConvexHull>),
+	/// Several convex hulls that move as one solid, for a body whose shape no single hull follows, such as a model
+	/// with a notch or a doorway. Each piece is rounded as a lone hull is.
+	HullSet(Arc<HullSet>),
 	/// A right circular cone with its apex at `apex`, extending along the local +z-axis to a circular base of
 	/// `radius` at `height` away.
 	Cone {
@@ -76,6 +79,25 @@ impl Shapes {
 		Self::ConvexHull(hull.into())
 	}
 
+	/// Creates a collider from the pieces [`crate::simulation::physics::build_hull_set`] joined, then give the shape
+	/// to [`crate::simulation::physics::Body::new`].
+	///
+	/// Bodies that collide as the same model can share one set: build it once, keep it in an [`Arc`], and pass each
+	/// body a clone of that. A set with one piece costs more than the same hull given to [`Self::convex_hull`].
+	pub fn hull_set(set: impl Into<Arc<HullSet>>) -> Self {
+		Self::HullSet(set.into())
+	}
+
+	/// Returns the convex shapes the narrow phase tests one by one: the pieces of a [`Self::HullSet`], and the
+	/// shape itself otherwise.
+	#[inline]
+	pub(crate) fn parts(&self) -> &[Shapes] {
+		match self {
+			Self::HullSet(set) => set.pieces(),
+			whole => std::slice::from_ref(whole),
+		}
+	}
+
 	/// Creates a right circular cone collider with its tip at `apex`, extending `height` along the local +z-axis to a
 	/// circular base of `radius`.
 	pub fn cone(radius: f32, height: f32, apex: Point<LocalSpace>) -> Self {
@@ -103,6 +125,10 @@ impl Shapes {
 				let tensor = hull.inertia_tensor();
 				return Vec3f::new(tensor[0][0], tensor[1][1], tensor[2][2]);
 			}
+			Self::HullSet(set) => {
+				let tensor = set.inertia_tensor();
+				return Vec3f::new(tensor[0][0], tensor[1][1], tensor[2][2]);
+			}
 			Self::Cone { radius, height, .. } => {
 				let around = 0.3 * radius * radius;
 				let across = 0.15 * radius * radius + 0.0375 * height * height;
@@ -124,6 +150,7 @@ impl Shapes {
 			Self::Cube { size } => (Point::origin(), *size),
 			Self::Capsule { radius, height, center } => (*center, Vector::new(*radius, (height * 0.5).max(*radius), *radius)),
 			Self::ConvexHull(hull) => (hull.bounds().center(), hull.bounds().half_extents()),
+			Self::HullSet(set) => (set.bounds().center(), set.bounds().half_extents()),
 			Self::Cone { radius, height, apex } => (
 				*apex + Vector::new(0.0, 0.0, height * 0.5),
 				Vector::new(*radius, *radius, height * 0.5),
@@ -133,7 +160,8 @@ impl Shapes {
 	}
 
 	/// Returns how far the shape reaches from its middle where it is thinnest: the radius of a sphere and of a
-	/// capsule, and the smallest half size of a box and of the box around a hull.
+	/// capsule, the smallest half size of a box and of the box around a hull, and the least of its pieces for a hull
+	/// set.
 	///
 	/// A body that moves further than this in a step can end the step on the far side of a thin body without ever
 	/// overlapping it. [`crate::simulation::physics::PhysicsBody::outruns_its_shape`] compares a step's travel with it.
@@ -142,6 +170,10 @@ impl Shapes {
 			Self::Sphere { radius } | Self::Capsule { radius, .. } => return *radius,
 			Self::Cube { size } => *size,
 			Self::ConvexHull(hull) => hull.bounds().half_extents(),
+			// A fast body can pass through the thinnest piece, whatever the size of the set.
+			Self::HullSet(set) => {
+				return set.pieces().iter().map(Shapes::thinnest_reach).fold(f32::INFINITY, f32::min);
+			}
 			Self::Cone { radius, height, .. } => return radius.min(height * 0.5),
 		};
 		half_sizes.to_array().into_iter().map(f32::abs).fold(f32::INFINITY, f32::min)

@@ -28,6 +28,7 @@ use std::{
 pub use resource_management::resources::geometry::level::Level;
 pub use resource_management::resources::geometry::prefab::Prefab;
 use resource_management::resources::{
+	geometry::hull::{HULL_FRAGMENT_PREFIX, Hull},
 	geometry::level::{LevelKind, NamedValue, RUN},
 	geometry::prefab::ParameterValues,
 };
@@ -42,7 +43,10 @@ use tokens::{Argument, Arguments, TokenDeserializer};
 use crate::{
 	core::{execution::alley::Alley, handle::Handle, messaging::message_bus::MessageScope},
 	gameplay::{Scene, SceneNode},
-	simulation::space::{Transform, transform::SerializableTransform},
+	simulation::{
+		physics::Shapes,
+		space::{Transform, transform::SerializableTransform},
+	},
 };
 
 /// The field that turns a payload object into a reference to another entity of the level.
@@ -128,6 +132,9 @@ pub struct Loaded {
 	templates: Vec<Template>,
 	/// The index in `templates` of each held level or prefab, by ID.
 	indices: HashMap<String, usize>,
+	/// The collision shape of each hull set the held levels and prefabs reference, by the set's ID. Built once at
+	/// load, so every body that names a set shares its shape and no spawn builds one.
+	hull_shapes: HashMap<String, Shapes>,
 }
 
 /// The `Template` struct is one baked level or prefab and its payload.
@@ -277,13 +284,61 @@ impl Loaded {
 			}
 			next += 1;
 		}
+		self.load_hulls(resources).await
+	}
+
+	/// Requests from `resources` every hull set the held levels and prefabs reference, and builds its collision
+	/// shape.
+	///
+	/// A hull set's ID always has a `hulls/` fragment, which is how its links are told from a level's other
+	/// resources without asking the store for each one's class.
+	async fn load_hulls(mut self, resources: &ResourceManager) -> Result<Self, String> {
+		let mut missing = Vec::<&str>::new();
+		for link in self.templates.iter().flat_map(|template| &template.level.resources) {
+			let id = link.as_str();
+			let is_hull = id
+				.split_once('#')
+				.is_some_and(|(_, fragment)| fragment.starts_with(HULL_FRAGMENT_PREFIX));
+			if is_hull && !self.hull_shapes.contains_key(id) && !missing.contains(&id) {
+				missing.push(id);
+			}
+		}
+		let shapes = utils::r#async::try_join_all(missing.into_iter().map(|id| async move {
+			let hull = resources.request::<Hull>(id).await.map_err(|error| {
+				format!(
+					"The hull set '{id}' could not be loaded. The most likely cause is that it isn't baked or its ID is wrong ({error}). Check that the model has that set, and bake the level again."
+				)
+			})?;
+			Ok::<_, String>((id.to_string(), kinds::hull_shape(id, hull.resource())?))
+		}))
+		.await?;
+		self.hull_shapes.extend(shapes);
 		Ok(self)
+	}
+
+	/// Holds the hull set `hull`, baked in memory as `id`, for the bodies that name it. Tools and tests use it where
+	/// [`Self::load`] would request the set.
+	pub fn with_hull(mut self, id: impl Into<String>, hull: &Hull) -> Result<Self, String> {
+		let id = id.into();
+		let shape = kinds::hull_shape(&id, hull)?;
+		self.hull_shapes.insert(id, shape);
+		Ok(self)
+	}
+
+	/// Returns the collision shape of the hull set `id`, when a held level or prefab references it.
+	///
+	/// Use it in a converter registered with [`Spawner::register_with_loaded`] to give a component the shape of a
+	/// baked hull, as the `body` kind does, then hand the shape to
+	/// [`Body::new`](crate::simulation::physics::Body::new).
+	pub fn hull_shape(&self, id: &str) -> Option<&Shapes> {
+		self.hull_shapes.get(id)
 	}
 
 	fn from_template(template: Template) -> Self {
 		let mut loaded = Self {
 			templates: Vec::new(),
 			indices: HashMap::new(),
+			hull_shapes: HashMap::new(),
 		};
 		loaded.insert(template);
 		loaded
@@ -411,6 +466,23 @@ impl Spawner {
 		&mut self,
 		kind: impl Into<Cow<'static, str>>,
 		convert: impl Fn(D) -> Result<T, String> + Send + Sync + 'static,
+	) -> Result<(), String>
+	where
+		D: DeserializeOwned + 'static,
+		T: Clone + Send + Sync + 'static,
+	{
+		self.register_with_loaded(kind, move |payload, _| convert(payload))
+	}
+
+	/// Registers `kind` as [`Self::register_with`] does, with a `convert` that also reads what the spawned
+	/// [`Loaded`] holds.
+	///
+	/// Use it for a kind whose component needs something loaded with the level, such as the shape of a hull set
+	/// from [`Loaded::hull_shape`].
+	pub fn register_with_loaded<D, T>(
+		&mut self,
+		kind: impl Into<Cow<'static, str>>,
+		convert: impl Fn(D, &Loaded) -> Result<T, String> + Send + Sync + 'static,
 	) -> Result<(), String>
 	where
 		D: DeserializeOwned + 'static,
@@ -557,7 +629,7 @@ impl Spawner {
 			let values = TokenDeserializer::new(values, first_entity + planned.first, Some(expansion), &arguments);
 			let count = run_length(column.column, run);
 			match column.kind {
-				Some(kind) => kind.decode(values, count).map(Run::Components),
+				Some(kind) => kind.decode(values, count, loaded).map(Run::Components),
 				None => decode_transforms(values, count).map(Run::Transforms),
 			}
 			.map_err(|Failure { component, cause }| {
@@ -867,7 +939,14 @@ const TOO_MANY: &str = "its instances place more entities than one spawn holds. 
 /// A spawn decodes several runs of one kind at once, on separate lanes of an alley.
 trait Kind: Send + Sync {
 	/// Decodes and converts the `count` components of one run, or reports the first that fails.
-	fn decode(&self, values: TokenDeserializer<'_, '_>, count: u32) -> Result<Box<dyn Decoded + Send>, Failure>;
+	///
+	/// `loaded` is what is being spawned, for kinds that read what loaded with it.
+	fn decode(
+		&self,
+		values: TokenDeserializer<'_, '_>,
+		count: u32,
+		loaded: &Loaded,
+	) -> Result<Box<dyn Decoded + Send>, Failure>;
 }
 
 /// The `Decoded` trait publishes one kind's components once every kind of the level decoded.
@@ -892,9 +971,14 @@ impl<D, T, F> Kind for Converted<D, T, F>
 where
 	D: DeserializeOwned,
 	T: Clone + Send + Sync + 'static,
-	F: Fn(D) -> Result<T, String> + Send + Sync,
+	F: Fn(D, &Loaded) -> Result<T, String> + Send + Sync,
 {
-	fn decode(&self, mut values: TokenDeserializer<'_, '_>, count: u32) -> Result<Box<dyn Decoded + Send>, Failure> {
+	fn decode(
+		&self,
+		mut values: TokenDeserializer<'_, '_>,
+		count: u32,
+		loaded: &Loaded,
+	) -> Result<Box<dyn Decoded + Send>, Failure> {
 		// Each payload decodes through `D`'s own derived code, straight from the tokens.
 		let mut components = Vec::with_capacity(count as usize);
 		for component in 0..count {
@@ -902,7 +986,7 @@ where
 				component,
 				cause: error.to_string(),
 			})?;
-			components.push((self.convert)(payload).map_err(|cause| Failure { component, cause })?);
+			components.push((self.convert)(payload, loaded).map_err(|cause| Failure { component, cause })?);
 		}
 		Ok(Box::new(Components(components)))
 	}
@@ -912,7 +996,7 @@ where
 struct Ignored;
 
 impl Kind for Ignored {
-	fn decode(&self, _: TokenDeserializer<'_, '_>, _: u32) -> Result<Box<dyn Decoded + Send>, Failure> {
+	fn decode(&self, _: TokenDeserializer<'_, '_>, _: u32, _: &Loaded) -> Result<Box<dyn Decoded + Send>, Failure> {
 		Ok(Box::new(Ignored))
 	}
 }

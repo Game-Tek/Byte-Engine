@@ -882,6 +882,82 @@ mod tests {
 			_ => panic!("expected constant"),
 		}
 	}
+
+	/// Returns an ASCII FBX that draws a triangle named `Wall` and holds a tetrahedron hull node named
+	/// `hull.collision`, moved two units along x.
+	fn generated_hull_fbx() -> Vec<u8> {
+		// The fixture's header and settings, up to where its objects start.
+		let objects = DEGENERATE_QUAD_FBX.windows(8).position(|window| window == b"Objects:").unwrap();
+		let header = &DEGENERATE_QUAD_FBX[..objects];
+		let model = |id: u32, name: &str, x: f32| {
+			format!(
+				r#"    Model: {id}, "Model::{name}", "Mesh" {{
+        Version: 232
+        Properties70:  {{
+            P: "Lcl Translation", "Lcl Translation", "", "A",{x},0,0
+        }}
+    }}
+"#
+			)
+		};
+		let mut fbx = header.to_vec();
+		fbx.extend_from_slice(
+			format!(
+				r#"Objects:  {{
+    Geometry: 1001, "Geometry::Wall", "Mesh" {{
+        Vertices: *9 {{
+            a: 0,0,0,1,0,0,0,1,0
+        }}
+        PolygonVertexIndex: *3 {{
+            a: 0,1,-3
+        }}
+    }}
+    Geometry: 1003, "Geometry::Hull", "Mesh" {{
+        Vertices: *12 {{
+            a: 0,0,0,1,0,0,0,1,0,0,0,1
+        }}
+        PolygonVertexIndex: *12 {{
+            a: 0,2,-2,0,1,-4,1,2,-4,2,0,-4
+        }}
+    }}
+{}{}}}
+
+Connections:  {{
+    C: "OO",1001,1002
+    C: "OO",1002,0
+    C: "OO",1003,1004
+    C: "OO",1004,0
+}}
+"#,
+				model(1002, "Wall", 0.0),
+				model(1004, "hull.collision", 2.0),
+			)
+			.as_bytes(),
+		);
+		fbx
+	}
+
+	#[r#async::test]
+	async fn fbx_hull_nodes_bake_into_their_set_and_leave_the_mesh() {
+		use crate::resources::geometry::hull::Hull;
+		let fbx = generated_hull_fbx();
+		let asset_manager = fbx_asset_manager(&[("wall.fbx", &fbx)]);
+
+		asset_manager.bake("wall.fbx#hulls/collision").await.unwrap();
+		let mesh: Link<MeshModel> = asset_manager.bake_if_not_exists("wall.fbx").await.unwrap();
+
+		let hull = stored_model::<Hull>(&asset_manager, "wall.fbx#hulls/collision");
+		let pieces: Vec<_> = hull.pieces().collect();
+		assert_eq!(pieces.len(), 1);
+		assert_eq!((pieces[0].vertices.len(), pieces[0].triangles.len()), (4, 4));
+		// The node's translation places the piece, in the mesh's units: the file's centimetres as metres.
+		let reach = pieces[0].bounding_box.min().x().abs().max(pieces[0].bounding_box.max().x().abs());
+		assert_close([reach], [0.03]);
+		let mesh = stored_model::<MeshModel>(&asset_manager, mesh.id().as_ref());
+		assert_eq!(mesh.primitives.len(), 1);
+		assert_eq!(mesh.primitives[0].vertex_count, 3);
+		assert!(asset_manager.bake("wall.fbx#hulls/sound").await.is_err());
+	}
 }
 
 use std::{alloc::Allocator, collections::HashSet, fmt};
@@ -898,6 +974,7 @@ use super::super::{
 	store_model,
 };
 use super::super::{commit_model_mesh, impostor_settings};
+use crate::asset::hull::{HullNode, bake_hull_set, hull_node_set};
 use crate::asset::handler::implementations::shaders::bema::{
 	GeneratedMaterial, MaterialBinding, MaterialSource, TemplateScope, material_binding, resolve_container_materials,
 };

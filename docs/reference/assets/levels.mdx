@@ -142,13 +142,15 @@ from a level's placements; see [cells](#cells).
 
 | Field | Values |
 | --- | --- |
-| `type` | `static`, `kinematic`, or `dynamic`. |
-| `shape` | `sphere` with `radius`; `cube` with `half_extents` as `[x, y, z]`; or `capsule` with `radius`, `height`, and optionally `center` as `[x, y, z]`. |
+| `type` | `static`, `kinematic`, `dynamic`, or `sensor`. |
+| `shape` | `sphere` with `radius`; `cube` with `half_extents` as `[x, y, z]`; `capsule` with `radius`, `height`, and optionally `center` as `[x, y, z]`; or `hull` with a [resource reference](#resource-references) to a [hull set](/docs/reference/assets/hulls#resources). |
 | `mass` | Kilograms. 1 by default. |
 | `velocity` | `[x, y, z]` in meters per second. Zero by default. |
 | `elasticity` | 0.1 by default. |
 | `friction` | 0.5 by default. |
 | `rotates` | Whether collisions turn the body. `true` by default. |
+
+A `hull` shape collides as the set's pieces, which the [physics reference](/docs/reference/physics#shapes) describes. The set loads with the level, before it spawns. A reference to a resource that isn't a hull set fails the spawn.
 
 ### Waypoints
 

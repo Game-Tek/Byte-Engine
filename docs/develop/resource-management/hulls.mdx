@@ -1,0 +1,103 @@
+---
+title: Hulls
+description: Change how models bake hull sets and how bodies collide with them, and keep the rules that let other systems read the same hulls.
+icon: Hexagon
+---
+
+Read this page before you change how a model's hull sets bake, or before you
+make another system read them. The [hull reference](/docs/reference/assets/hulls)
+specifies the naming rules, the resource, and the limits; this page covers how
+it's built and why.
+
+## Why a hull is its own resource
+
+Physics, audio, and navigation each need a model's shape and none needs its
+looks. Three designs were on the table:
+
+| Design | Why not |
+| --- | --- |
+| Hull data inside `Mesh` | Every reader of a hull would depend on the render mesh, a server without rendering would open meshes, and a shape that never draws would be a mesh with no primitives. |
+| A resource above `Mesh` that links a mesh and its hulls | It bundles components, which a [prefab](/docs/reference/assets/prefabs) already does. |
+| A sibling `Hull` resource | Chosen. |
+
+An entity is already a set of components under one handle, so a level or a
+prefab composes a `mesh` with a `body` that names a hull. Nothing else is
+needed for a shape that doesn't draw: it's an entity without a `mesh`.
+
+Sets have open names for the same reason kinds do. The format gives no set a
+meaning, so a new reader, such as sound occlusion, picks or shares a set
+without a change to the format.
+
+## Rules a change must keep
+
+- A hull bake never bakes the model's mesh, materials, or images, so a build
+  without rendering can bake and load hulls alone.
+- Every piece is convex, with only its corners stored. Readers rely on it:
+  the collision search, and any segment test or projection a later reader runs.
+- A `Hull` holds no links and no payload. All of it is in the metadata, so
+  loading one is a single read.
+- Hull nodes never reach the mesh. Both container formats skip them where they
+  list the nodes that draw.
+- Every hull ID has a `hulls/` fragment. The level loader finds a level's hull
+  links by it, without asking the store for each link's class.
+- Two bodies hold at most four contacts. The solver numbers a pair's contacts
+  with two bits and keeps four impulses for it between steps.
+
+## How it's built
+
+The work is split into layers so that each one can change alone.
+
+1. `convex_hull_surface`, in `crates/math/src/convex_hull.rs`, turns points
+   into corners and triangles on an exact integer grid. The bake and physics
+   both call it; it knows neither.
+2. `Hull::push_piece`, in
+   `crates/resource-management/src/resources/geometry/hull.rs`, appends the
+   hull of a point cloud as a piece and enforces the limits.
+3. `hull_node_set`, `generated_hulls`, and `select_hull_source`, in
+   `crates/resource-management/src/asset/hull.rs`, are pure functions for the
+   naming rule, the sidecar, and the choice between an authored and a generated
+   set. `bake_hull_set` drives them and writes every error, so the formats
+   can't drift apart.
+4. Each container handler only supplies positions: `store_gltf_hull` and
+   `store_fbx_hull` list their hull nodes and hand `bake_hull_set` two readers,
+   one for a node and one for the mesh the model draws.
+5. `Loaded::load`, in `crates/byte-engine/src/gameplay/level.rs`, requests the
+   hull sets a level links and builds each one's collision shape once, on the
+   loading thread. The `body` kind looks the shape up, so many bodies share it
+   and physics never reads a resource.
+6. `Shapes::HullSet`, in
+   `crates/byte-engine/src/simulation/physics/collider.rs`, holds the pieces as
+   convex hull shapes. The narrow phase places each piece as it places a lone
+   hull, so the support, feature, and ray code is unchanged.
+
+## How a hull set collides
+
+`hull_set_contacts`, in `dynabit/body.rs`, runs the convex search for every
+pair of parts whose bounding balls are within reach, then `keep_widest` cuts
+the result to four contacts with the reduction from Dirk Gregorius, "Robust
+Contact Creation for Physics Simulations" (GDC 2015): the deepest point, the
+point furthest from it, the point that makes the largest triangle with those
+two, and the point furthest outside that triangle.
+
+Bullet's `btPersistentManifold` reduction was tried first and rejected. It
+replaces one cached point each time a point arrives, which suits contacts that
+persist across frames; run over one step's contacts it kept four on a single
+piece.
+
+Sweeps, kinematic contacts, and time of impact go through
+`Placement::nearest_with`, which returns the nearest pair of parts, and ray
+casts take the nearest hit over the parts.
+
+The ball test visits every pair of parts. A set with hundreds of pieces
+against another large set would need a tree over its pieces; none exists yet.
+
+## Tests
+
+| Test | Guards |
+| --- | --- |
+| `surface_keeps_only_corners`, in `math` | The hull holds corners only, wound outward. |
+| `hull_nodes_bake_into_their_sets_and_leave_the_mesh`, glTF and FBX | Pieces follow node order and transforms, and hull nodes don't draw. |
+| `a_set_has_exactly_one_source` | A set that's both authored and generated, and a missing set, fail. |
+| `a_hull_set_collides_as_its_pieces_and_not_as_one_hull_around_them` | A notch between pieces stays open. |
+| `a_body_across_many_pieces_keeps_four_contacts_spread_over_them` | The reduction keeps contacts on the outer pieces. |
+| `a_body_collides_as_the_hull_set_its_level_loaded` | A level's `body` gets the loaded shape, shared by every body that names it. |

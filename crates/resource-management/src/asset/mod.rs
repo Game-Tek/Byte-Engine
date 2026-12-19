@@ -17,6 +17,7 @@ mod authored_levels;
 mod bake_memory;
 pub mod bake_state;
 pub mod handler;
+pub(crate) mod hull;
 pub mod impostor;
 pub mod intercept;
 pub mod manager;
@@ -592,6 +593,8 @@ pub(crate) enum ContainerRequest<'f> {
 	Mesh,
 	/// The impostor's variant, `#impostor`, or one of its atlas layers, `#impostor/<layer>`, which bake with the mesh.
 	Impostor,
+	/// One hull set, `#hulls/<set>`, which holds the set's name as written.
+	Hull(&'f str),
 }
 
 impl<'f> ContainerRequest<'f> {
@@ -612,6 +615,9 @@ impl<'f> ContainerRequest<'f> {
 			}
 			fragment if fragment == DEFAULT_ANIMATION_FRAGMENT || fragment.starts_with(ANIMATION_FRAGMENT_PREFIX) => {
 				Self::Animation(fragment)
+			}
+			fragment if fragment.starts_with(hull::HULL_FRAGMENT_PREFIX) => {
+				Self::Hull(&fragment[hull::HULL_FRAGMENT_PREFIX.len()..])
 			}
 			fragment => Self::Image(fragment),
 		})

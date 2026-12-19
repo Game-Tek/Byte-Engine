@@ -37,6 +37,7 @@ mod tests {
 		resources::{
 			geometry::{
 				animation::{Animation, RotationCurve, TranslationCurve},
+				hull::Hull,
 				mesh::MeshModel,
 				skeleton::{SkeletonModel, SkinJoint},
 			},
@@ -920,6 +921,113 @@ mod tests {
 		assert_eq!(mesh.materials.len(), 1);
 		assert_eq!(mesh.primitives.iter().map(|p| p.material).collect::<Vec<_>>(), [0, 0]);
 	}
+
+	/// Returns a GLB that draws a triangle and holds box hull nodes: two for the set `a`, a metre apart along x, and
+	/// one for the set `b`. `mesh_positions` replaces the triangle's positions, for meshes with a volume.
+	fn generated_hull_glb(mesh_positions: Option<&[[f32; 3]]>) -> Vec<u8> {
+		let mut b = GlbBuilder::default();
+		let (triangle, indices) = b.push_triangle();
+		let drawn = match mesh_positions {
+			Some(positions) => {
+				let flat: Vec<f32> = positions.iter().flatten().copied().collect();
+				let accessor = b.push_f32(&flat, Some(34962), positions.len(), "VEC3");
+				// glTF requires the bounds of every position accessor.
+				b.accessors[accessor]["min"] = json!([0, 1, 2].map(|axis| positions.iter().map(|p| p[axis]).fold(f32::MAX, f32::min)));
+				b.accessors[accessor]["max"] = json!([0, 1, 2].map(|axis| positions.iter().map(|p| p[axis]).fold(f32::MIN, f32::max)));
+				json!({ "attributes": { "POSITION": accessor }, "mode": 0 })
+			}
+			None => json!({ "attributes": { "POSITION": triangle }, "indices": indices }),
+		};
+		// The corners of a box from 0 to 0.5, with a point inside it that is no corner.
+		let mut corners: Vec<f32> = (0..8u32)
+			.flat_map(|corner| [0, 1, 2].map(|axis| if corner >> axis & 1 == 0 { 0.0 } else { 0.5 }))
+			.collect();
+		corners.extend([0.25, 0.25, 0.25]);
+		let box_positions = b.push_f32(&corners, Some(34962), 9, "VEC3");
+		b.accessors[box_positions]["min"] = json!([0.0, 0.0, 0.0]);
+		b.accessors[box_positions]["max"] = json!([0.5, 0.5, 0.5]);
+		b.finish_glb(json!({
+			"scene": 0,
+			"scenes": [{ "nodes": [0, 1, 2, 3, 4] }],
+			"nodes": [
+				{ "name": "Wall", "mesh": 0 },
+				{ "name": "hull.a.0", "mesh": 1 },
+				{ "name": "hull.a.1", "mesh": 1, "translation": [1.0, 0.0, 0.0] },
+				{ "name": "hull.b", "mesh": 1 },
+				{ "name": "hull.a.group" },
+			],
+			"meshes": [
+				{ "primitives": [drawn] },
+				{ "primitives": [{ "attributes": { "POSITION": box_positions }, "mode": 0 }] },
+			],
+		}))
+	}
+
+	#[r#async::test]
+	async fn hull_nodes_bake_into_their_sets_and_leave_the_mesh() {
+		let glb = generated_hull_glb(None);
+		let asset_manager = gltf_asset_manager(&[("wall.glb", &glb)]);
+
+		asset_manager.bake("wall.glb#hulls/a").await.unwrap();
+		// A hull bakes without the mesh it stands in for.
+		assert!(asset_manager.memory_storage().get_resources().iter().all(|resource| resource.class == "Hull"));
+		asset_manager.bake("wall.glb#hulls/b").await.unwrap();
+		let mesh: Link<MeshModel> = asset_manager.bake_if_not_exists("wall.glb").await.unwrap();
+
+		let a = stored_model::<Hull>(&asset_manager, "wall.glb#hulls/a");
+		let pieces: Vec<_> = a.pieces().collect();
+		assert_eq!(pieces.len(), 2, "the node without geometry adds no piece");
+		assert!(pieces.iter().all(|piece| piece.vertices.len() == 8 && piece.triangles.len() == 12));
+		// Pieces keep the order of their nodes, each placed by its node.
+		assert_eq!(pieces[0].bounding_box.min().x().abs().max(pieces[0].bounding_box.max().x().abs()), 0.5);
+		assert_eq!(pieces[1].bounding_box.min().x().abs().max(pieces[1].bounding_box.max().x().abs()), 1.5);
+		assert_eq!(stored_model::<Hull>(&asset_manager, "wall.glb#hulls/b").pieces().len(), 1);
+
+		let mesh = stored_model::<MeshModel>(&asset_manager, mesh.id().as_ref());
+		assert_eq!(mesh.primitives.len(), 1);
+		assert_eq!(mesh.primitives[0].vertex_count, 3);
+	}
+
+	#[r#async::test]
+	async fn a_hull_set_the_model_lacks_fails_to_bake() {
+		let glb = generated_hull_glb(None);
+		let asset_manager = gltf_asset_manager(&[("wall.glb", &glb)]);
+
+		assert!(asset_manager.bake("wall.glb#hulls/collision").await.is_err());
+	}
+
+	#[r#async::test]
+	async fn the_sidecar_generates_a_convex_set_from_the_mesh() {
+		// An L-shaped cloud: the corner at the inside of the L is no corner of its convex hull.
+		let positions = [
+			[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 2.0, 0.0], [0.0, 2.0, 0.0],
+			[0.0, 0.0, 1.0], [2.0, 0.0, 1.0], [2.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 2.0, 1.0], [0.0, 2.0, 1.0],
+		];
+		let glb = generated_hull_glb(Some(&positions));
+		let asset_manager = gltf_asset_manager(&[("wall.glb", &glb), ("wall.glb.bead", b"{ hulls: { cover: 'convex' } }")]);
+
+		asset_manager.bake("wall.glb#hulls/cover").await.unwrap();
+
+		let cover = stored_model::<Hull>(&asset_manager, "wall.glb#hulls/cover");
+		let pieces: Vec<_> = cover.pieces().collect();
+		assert_eq!(pieces.len(), 1);
+		assert_eq!(pieces[0].vertices.len(), 10, "the two inside corners of the L are left out");
+		// Every corner is one of the mesh's positions, and the hull nodes add none.
+		for corner in pieces[0].vertices {
+			// The engine's handedness mirrors one axis, so compare distances from the origin along each.
+			assert!(positions.iter().any(|position| position.map(f32::abs) == corner.map(f32::abs)));
+		}
+	}
+
+	#[r#async::test]
+	async fn a_set_both_authored_and_generated_fails_to_bake() {
+		let glb = generated_hull_glb(None);
+		let asset_manager = gltf_asset_manager(&[("wall.glb", &glb), ("wall.glb.bead", b"{ hulls: { a: 'convex' } }")]);
+
+		assert!(asset_manager.bake("wall.glb#hulls/a").await.is_err());
+		// The other authored set still bakes.
+		asset_manager.bake("wall.glb#hulls/b").await.unwrap();
+	}
 }
 
 use std::{borrow::Cow, collections::HashMap};
@@ -939,6 +1047,7 @@ use super::super::{
 	store_model,
 };
 use super::super::{commit_model_mesh, impostor_settings};
+use crate::asset::hull::{HullNode, bake_hull_set, hull_node_set};
 use crate::asset::handler::implementations::shaders::bema::{
 	GeneratedMaterial, MaterialBinding, MaterialSource, TemplateScope, material_binding, resolve_container_materials,
 };

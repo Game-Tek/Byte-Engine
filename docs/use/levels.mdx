@@ -79,6 +79,54 @@ disk space than the placements did. To keep a copy as its own entity, so
 that you can move or delete it, give it an `id`. The
 [merged placements rules](/docs/reference/assets/levels#merged-placements) list what merges.
 
+### Collide with a model's hull
+
+A box or a capsule rarely follows a model's shape. To collide as the model, give it a hull: simple convex geometry
+that bakes beside the mesh and never draws.
+
+1. In your modeling tool, add a mesh for each convex part of the shape and name it `hull.collision`. Blender names
+   the next ones `hull.collision.001` and so on, which is fine: everything after the second dot is ignored. Model a
+   concave shape, such as a doorway, as several of these.
+2. Export the model with those meshes in it. They're left out of the mesh the model draws.
+3. Name the set as the body's shape:
+
+```json5
+{
+	components: {
+		transform: { position: [2, 0, 4] },
+		mesh: { resource: { "$resource": "props/door_frame.glb" } },
+		body: { type: "static", shape: { hull: { "$resource": "props/door_frame.glb#hulls/collision" } } },
+	},
+},
+```
+
+`collision` is a name you pick. A model can hold several sets, such as a tight one for bodies and a coarse one for
+something else, and each is its own `#hulls/<set>` resource.
+
+When one convex hull around the whole mesh is close enough, skip the modeling and ask the bake for it in the
+model's sidecar, `props/door_frame.glb.bead`:
+
+```text
+hulls.collision = convex
+```
+
+A body collides at the size the model was authored at: the transform's scale doesn't scale its shape.
+
+To block or detect something with a shape that never draws, such as an invisible wall or a trigger, leave the `mesh`
+out. The hull can come from a model that holds nothing but hull nodes. A body of type `sensor` collides with
+nothing and reports what enters and leaves it:
+
+```json5
+{
+	components: {
+		transform: { position: [0, 0, 12] },
+		body: { type: "sensor", shape: { hull: { "$resource": "volumes/finish_line.glb#hulls/trigger" } } },
+	},
+},
+```
+
+The [hull reference](/docs/reference/assets/hulls) lists the naming rules and limits.
+
 ## Spawn a level
 
 Create the systems that follow the level's components first, such as `Physics`, `Navigation`, and the renderer's

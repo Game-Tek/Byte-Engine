@@ -1,0 +1,96 @@
+---
+title: Hulls
+description: Look up how a model names its hull sets, what each set bakes into, and the limits a hull keeps.
+icon: Hexagon
+---
+
+A hull is simple geometry that stands in for a model wherever the engine needs
+its shape and not its looks, such as collision. A model can carry several
+hulls, each a named set, beside the mesh it draws. A hull bakes into its own
+resource, so nothing that reads a hull reads the mesh, and a hull can belong to
+something that never draws. To give a model a hull and collide with it, follow
+[Collide with a model's hull](/docs/use/levels#collide-with-a-models-hull).
+
+## Sets
+
+A set is a named group of pieces. Each piece is a convex solid.
+
+| Rule | Behavior |
+| --- | --- |
+| Name | One or more letters, digits, `_`, or `-`. Names are case-sensitive. |
+| Meaning | The engine gives no name a meaning. Whatever names a hull, such as a body's [shape](/docs/reference/assets/levels#bodies), names the set it wants, and several can name the same set. |
+| Source | Each set is either [authored](#authored-sets) in the model or [generated](#generated-sets) from its mesh. A name that's both fails the bake. |
+| Space | The model's own space, with the same axes, units, and handedness as its mesh. |
+
+## Authored sets
+
+A glTF, GLB, or FBX node is a hull node when its name follows this pattern:
+
+```text
+hull.<set>
+hull.<set>.<suffix>
+```
+
+`<suffix>` is any text. It only keeps node names apart, as in `hull.collision.001`.
+
+| Rule | Behavior |
+| --- | --- |
+| Piece | Each hull node with geometry is one piece: the convex hull of every vertex position of the node's geometry, placed by the node's transform. The node's triangles, normals, and materials aren't read. |
+| Concave shapes | A concave node becomes its convex hull. Model a concave shape as several hull nodes of the same set. |
+| Order | Pieces keep the order of their nodes in the file. |
+| Mesh | A hull node's geometry is left out of the model's mesh, its materials, and its impostor. |
+| Children | A child of a hull node is judged by its own name. |
+| Without geometry | A hull node without geometry adds no piece. |
+| Rejected | A hull node whose set name is empty or has another character; a piece whose positions aren't finite or don't enclose a volume, which needs four points that aren't coplanar; and a skinned hull node. |
+
+## Generated sets
+
+The `hulls` key of a model's [sidecar](/docs/reference/assets#sidecars) is an
+object from set name to how the bake generates the set from the model's mesh:
+
+```text
+hulls.cover = convex
+```
+
+| Value | Pieces |
+| --- | --- |
+| `convex` | One: the convex hull of every vertex position of the mesh's finest detail level. |
+
+| Rule | Behavior |
+| --- | --- |
+| Input | The mesh as it bakes, so hull nodes aren't part of it. |
+| Rejected | A value that isn't listed, a set name the rules above reject, a name an authored set already has, and a model without a mesh. |
+
+## Resources
+
+Each set bakes into one resource of class `Hull`. Its ID is `<file>#hulls/<set>`, a
+[container fragment](/docs/reference/assets#container-fragments) of the glTF,
+GLB, or FBX file.
+
+| Rule | Behavior |
+| --- | --- |
+| Bake | A set bakes when something requests its ID. It doesn't bake the model's mesh, materials, or images, except that a generated set reads the model's geometry. |
+| Missing set | An ID that names a set the model doesn't have fails to bake, and the error lists the sets the model has. |
+| Changes | A set bakes again when the model or its sidecar changes. |
+
+A `Hull` resource holds:
+
+| Part | Content |
+| --- | --- |
+| Pieces | For each piece, its range of vertices, its range of triangles, and its bounding box. |
+| Vertices | The corners of each piece, three 32-bit floats each. Every vertex is a corner: none is inside the piece or within one of its flat sides. |
+| Triangles | The closed surface of each piece as triangles of three 16-bit indices, counted from the piece's first vertex and wound so each normal points out. |
+
+Pieces can overlap or touch. A hull has no materials, no payload, and links no other resource.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Pieces in a set | 256. A set with more fails to bake. |
+| Vertices in a piece | 65,536 after the hull is taken. A piece with more fails to bake. |
+| Input positions | Snap to a grid of 2^26 steps across the piece before the hull is taken. |
+
+## Rust API
+
+- [`Hull` struct](https://docs.rs/byte-engine-resource-management/latest/resource_management/resources/geometry/hull/struct.Hull.html)

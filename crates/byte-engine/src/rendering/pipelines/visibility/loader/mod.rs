@@ -490,8 +490,6 @@ pub(crate) struct VisibilityLoaderClient {
 	meshes: HashMap<MeshKey, MeshData>,
 	/// Each resident resource mesh's source, which its detail levels load from.
 	mesh_sources: HashMap<MeshKey, MeshSource>,
-	/// Released mesh keys so re-requests trigger reloads instead of being deduplicated by the client.
-	released: utils::hash::HashSet<MeshKey>,
 	/// The finer detail levels of primitives some instance wanted, by mesh and primitive index, in ranges of their own.
 	refined: HashMap<(MeshKey, u32), PrimitiveBlock>,
 	/// The free space of the geometry streams, which released meshes return to.
@@ -599,12 +597,7 @@ impl VisibilityLoaderClient {
 		if !matches!(source, MeshSource::Generated(_)) {
 			self.mesh_sources.entry(key).or_insert_with(|| source.clone());
 		}
-		// The client still counts a released mesh as requested, so only a reload sends it again.
-		if self.released.remove(&key) {
-			self.client.reload(VisibilityLoadRequest::Mesh(source));
-		} else {
-			self.client.request(VisibilityLoadRequest::Mesh(source));
-		}
+		self.client.request(VisibilityLoadRequest::Mesh(source));
 		key
 	}
 
@@ -626,7 +619,7 @@ impl VisibilityLoaderClient {
 				self.retired_ranges.retire(block.ranges, self.next_frame);
 			}
 		}
-		self.released.insert(key);
+		self.client.forget(VisibilityLoadKey::Mesh(key));
 	}
 
 	/// Requests finer LODs for `primitives` of resident resource mesh `key` (arrives as [`VisibilityLoaderEvent::MeshLevelsLoaded`]); returns `false` if unavailable.
@@ -644,7 +637,7 @@ impl VisibilityLoaderClient {
 				levels.coarsest = coarsest.level;
 			}
 		}
-		// A reload, because the key stays registered after each load and after a release.
+		// A reload, because each load replaces the finer levels the previous one left resident.
 		self.client.reload(VisibilityLoadRequest::MeshLevels {
 			source: source.clone(),
 			primitives,
@@ -1072,7 +1065,6 @@ pub(crate) fn spawn(
 			pipeline_manager,
 			meshes: HashMap::default(),
 			mesh_sources: HashMap::default(),
-			released: Default::default(),
 			refined: HashMap::default(),
 			geometry_ranges: geometry.ranges.clone(),
 			retired_ranges: RetiredRanges::default(),

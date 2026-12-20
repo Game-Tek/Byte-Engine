@@ -108,6 +108,8 @@ pub(super) struct Queues<P: LoadPipeline + ?Sized> {
 	/// Gets one token for each submission of either priority, so a general lane that sleeps on it checks both queues
 	/// again.
 	doorbell: kanal::AsyncSender<()>,
+	/// Carries the keys the client forgot, so the render thread never locks the lanes' registry.
+	pub(super) forgotten: kanal::AsyncSender<P::Key>,
 }
 
 /// The `Inbox` struct is the receiving side of one pipeline's request queues, which `spawn` hands out to lanes.
@@ -115,6 +117,7 @@ pub(super) struct Inbox<P: LoadPipeline + ?Sized> {
 	pub(super) needed: kanal::AsyncReceiver<Submission<P>>,
 	pub(super) background: kanal::AsyncReceiver<Submission<P>>,
 	pub(super) doorbell: kanal::AsyncReceiver<()>,
+	pub(super) forgotten: kanal::AsyncReceiver<P::Key>,
 }
 
 impl<P: LoadPipeline> Queues<P> {
@@ -123,16 +126,19 @@ impl<P: LoadPipeline> Queues<P> {
 		let (needed, needed_receiver) = kanal::unbounded_async();
 		let (background, background_receiver) = kanal::unbounded_async();
 		let (doorbell, doorbell_receiver) = kanal::unbounded_async();
+		let (forgotten, forgotten_receiver) = kanal::unbounded_async();
 		(
 			Self {
 				needed,
 				background,
 				doorbell,
+				forgotten,
 			},
 			Inbox {
 				needed: needed_receiver,
 				background: background_receiver,
 				doorbell: doorbell_receiver,
+				forgotten: forgotten_receiver,
 			},
 		)
 	}
@@ -168,6 +174,7 @@ impl<P: LoadPipeline + ?Sized> Clone for Queues<P> {
 			needed: self.needed.clone(),
 			background: self.background.clone(),
 			doorbell: self.doorbell.clone(),
+			forgotten: self.forgotten.clone(),
 		}
 	}
 }
@@ -184,10 +191,13 @@ pub struct LoaderLane<P: LoadPipeline + ?Sized> {
 	uploads: flume::Sender<UploadRequest>,
 	/// Raised while this lane loads a resource, so the loader knows when waiting cannot collect more uploads.
 	busy_lanes: Arc<AtomicUsize>,
-	/// Keys the pipeline's lanes load or loaded. A failed key leaves it so the resource can be requested again.
+	/// Keys the pipeline's lanes load or loaded. A failed or forgotten key leaves it so the resource can be requested
+	/// again.
 	///
 	/// Only this pipeline's lanes use it, so the render thread never waits on the lock.
 	registry: Arc<Mutex<HashSet<P::Key>>>,
+	/// Keys to remove from the registry before it coalesces the next submission.
+	forgotten: kanal::AsyncReceiver<P::Key>,
 	/// Feeds dependencies into the queues the client sends to, so one registry coalesces both.
 	dependencies: Queues<P>,
 	needed: kanal::AsyncReceiver<Submission<P>>,
@@ -312,9 +322,17 @@ impl<P: LoadPipeline> LoaderLane<P> {
 	///
 	/// Returns `false` once the client is gone, so the lane stops.
 	async fn serve(&mut self, Submission { key, request, reload }: Submission<P>) -> bool {
-		// The client and every lane send to the same queues, so coalesce here. A reload still records its key.
-		if !self.registry.lock().insert(key.clone()) && !reload {
-			return true;
+		{
+			let mut registry = self.registry.lock();
+			// Drain under the same lock as the check, so no lane coalesces against a key another lane received but
+			// hasn't removed yet.
+			while let Ok(Some(forgotten)) = self.forgotten.as_sync().try_recv() {
+				registry.remove(&forgotten);
+			}
+			// The client and every lane send to the same queues, so coalesce here. A reload still records its key.
+			if !registry.insert(key.clone()) && !reload {
+				return true;
+			}
 		}
 		let pipeline = self.pipeline.clone();
 		self.busy_lanes.fetch_add(1, Ordering::AcqRel);
@@ -368,6 +386,7 @@ pub(super) fn spawn_lanes<P: LoadPipeline>(
 			uploads: uploads.clone(),
 			busy_lanes: busy_lanes.clone(),
 			registry: registry.clone(),
+			forgotten: inbox.forgotten.clone(),
 			dependencies: queues.clone(),
 			needed: inbox.needed.clone(),
 			general: (index >= needed_lane_count).then(|| (inbox.background.clone(), inbox.doorbell.clone())),
@@ -714,6 +733,40 @@ mod tests {
 			pool.release(1);
 			settle().await;
 			assert_eq!(pool.running(), [3, 4]);
+		});
+	}
+
+	#[test]
+	fn a_forgotten_resource_loads_again_for_the_client_and_for_lanes() {
+		run(async {
+			let mut pool = Pool::start(2, 1).await;
+			pool.request(1, Priority::Needed);
+			pool.release(1);
+			settle().await;
+			assert_eq!(pool.ready(), [1]);
+
+			// The client requests it again.
+			pool.client.forget(1);
+			pool.request(1, Priority::Needed);
+			pool.release(1);
+			settle().await;
+			assert_eq!(pool.ready(), [1], "A forgotten resource must load again.");
+
+			// Another load requests it again as its dependency.
+			pool.client.forget(1);
+			let dependency = pool.job(1, Priority::Needed);
+			pool.request_with(2, Priority::Needed, dependency);
+			pool.release(1);
+			pool.release(2);
+			settle().await;
+			assert_eq!(pool.ready(), [1, 2], "A lane must load a forgotten dependency again.");
+
+			// Once it loaded again, requests coalesce as before.
+			let dependency = pool.job(1, Priority::Needed);
+			pool.request_with(3, Priority::Needed, dependency);
+			pool.release(3);
+			settle().await;
+			assert_eq!(pool.ready(), [3], "A resident dependency must not load again.");
 		});
 	}
 

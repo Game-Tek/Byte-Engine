@@ -205,6 +205,7 @@ The default test run covers these rules:
 | `background_loads_never_exceed_the_background_lane_count` | A backlog of background requests never runs on more lanes than the general lanes, and all of it loads. On a pool of one lane, background requests load when no needed request waits. |
 | `needed_bursts_use_every_lane` | A burst of needed requests runs on every lane at once. |
 | `dependencies_queue_by_their_own_priority` | A lane's dependency takes its own priority, not the priority of the load that requested it. |
+| `a_forgotten_resource_loads_again_for_the_client_and_for_lanes` | A forgotten resource loads again, whether the client or a lane requests it, and coalesces again after that. |
 | `dropping_the_client_stops_needed_and_general_lanes` | Every lane of both kinds stops once the client is dropped. |
 
 ## How visibility instances wait for meshes
@@ -279,8 +280,8 @@ goes. `MeshUses` decides it, for every mesh and from one count:
   blocks, and `MeshResidencies::release`, which stops following its primitives
   until it loads again. A mesh that's still loading starts its wait over
   instead.
-- A released mesh stays requested in the loader's client, so the loader sends
-  its next request as a reload.
+- `release_mesh` also calls `LoaderClient::forget`, so the next request for the
+  mesh loads it again, whether the render thread or a lane makes it.
 
 A change here must keep these true:
 
@@ -477,6 +478,9 @@ already happened once or that this design exists to avoid.
   render frame to relay them. Lanes coalesce requests where they pick them up, so
   a resource with several parents loads once. To load a changed resource again,
   call `LoaderClient::reload`. The resources it depends on stay resident.
+- **Releasing a resource forgets its key.** Call `LoaderClient::forget` when you
+  release a resource, or lanes ignore later requests for it. The key travels
+  through a queue, so the render thread never locks the lanes' registry.
 - **The loader owns all GPU work of loading.** Lanes do CPU work and file I/O
   only. They never touch a context. The one exception is the bottom-level
   acceleration structure that ray tracing needs for each mesh: the copy queue

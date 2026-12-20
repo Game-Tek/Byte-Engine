@@ -66,6 +66,16 @@ impl<P: LoadPipeline> LoaderClient<P> {
 		});
 	}
 
+	/// Forgets a resource the render thread released, so the next request for it loads it again.
+	///
+	/// That covers [`Self::request`] and a lane's [`LoaderLane::request`]. Call it only for a resource that finished
+	/// loading, because it doesn't stop a load in flight.
+	pub fn forget(&mut self, key: P::Key) {
+		self.sent.remove(&key);
+		// Lanes read this before they coalesce a request, so every request sent from now on sees it.
+		let _ = self.requests.forgotten.as_sync().try_send(key);
+	}
+
 	/// Returns the next completion without allocating an intermediate collection.
 	///
 	/// Call this until it returns `None` once per frame, before the frame reads scene state.

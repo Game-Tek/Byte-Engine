@@ -135,7 +135,7 @@ fn an_impostor_material_evaluation_shader_links() {
 	let graph = graph(IMPOSTOR_GRAPH);
 	let parameters = impostor_parameters();
 	let (program, _) = generator
-		.generate(&graph, &parameters, &modules)
+		.generate(&graph, &parameters, &[], &modules)
 		.expect("the impostor graph should generate an evaluation program")
 		.expect("the pipelines mode bakes a shader per material");
 	besl::lex(&builtins, program).unwrap_or_else(|error| panic!("the impostor evaluation program should link: {error:?}"));
@@ -165,7 +165,7 @@ fn the_impostor_domain_rejects_what_it_leaves_out() {
 	for (source, parameters) in rejected {
 		let graph = graph(source);
 		assert!(
-			generator.generate(&graph, &parameters, &modules).is_err(),
+			generator.generate(&graph, &parameters, &[], &modules).is_err(),
 			"the Impostor domain should reject {source}"
 		);
 	}
@@ -195,7 +195,7 @@ fn the_default_impostor_material_links() {
 		besl::lex(&builtins, program).unwrap_or_else(|error| panic!("its {pass:?} program should link: {error:?}"));
 	}
 	let (program, _) = generator
-		.generate(&graph, &parameters, &modules)
+		.generate(&graph, &parameters, &[], &modules)
 		.expect("the default impostor material should generate an evaluation program")
 		.expect("the pipelines mode bakes a shader per material");
 	besl::lex(&builtins, program).unwrap_or_else(|error| panic!("its evaluation program should link: {error:?}"));

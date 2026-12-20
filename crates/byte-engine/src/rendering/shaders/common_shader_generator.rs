@@ -178,12 +178,13 @@ mod tests {
 			contact_shadows: true,
 			virtual_shadows: true,
 			subsurface: true,
+			decals: true,
 			shading_rate: true,
 			shadowed_suns: 4,
 			debug_views: true,
 			material_evaluation: MaterialEvaluationMode::Pipelines,
 		};
-		let left_out: [fn(&mut VisibilityFeatures); 11] = [
+		let left_out: [fn(&mut VisibilityFeatures); 12] = [
 			|features| features.gtao = false,
 			|features| features.cortao = false,
 			// Without either technique, the code that reads ambient occlusion goes too.
@@ -193,6 +194,7 @@ mod tests {
 			|features| features.probe_gi = false,
 			|features| features.contact_shadows = false,
 			|features| features.subsurface = false,
+			|features| features.decals = false,
 			|features| features.shading_rate = false,
 			|features| features.shadowed_suns = 1,
 			|features| features.debug_views = false,

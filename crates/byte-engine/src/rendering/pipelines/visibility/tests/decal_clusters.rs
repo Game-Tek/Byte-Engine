@@ -50,7 +50,12 @@ fn decal_at(
 	scale: math::Scale,
 ) -> super::super::layout::shader_data::DecalData {
 	let transform = crate::simulation::space::Transform::new(position, scale, orientation);
-	super::super::scene::decal_data(&crate::rendering::Decal::new("hole.png"), &transform, 0, 0)
+	super::super::layout::shader_data::DecalData {
+		decal_to_world: transform.get_matrix().into(),
+		material: 0,
+		arm: 0,
+		_padding: [0; 2],
+	}
 }
 
 /// Verifies each cluster lists exactly the decals whose boxes overlap it, with one bit per decal-table entry, by the

@@ -44,7 +44,7 @@ use super::layout::shader_data::{
 use super::layout::{
 	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION,
 	DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS,
-	MAX_MATERIALS, MAX_SINK_CAMERAS, NO_DECAL_TEXTURE, NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET,
+	MAX_MATERIALS, MAX_SINK_CAMERAS, NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET,
 	SHADOW_CASCADE_COUNT, SHADOW_VIEW_COUNT, VERTEX_UV_BUFFER_STRIDE,
 };
 use super::lightmaps::Lightmaps;
@@ -53,7 +53,7 @@ use super::loader::{
 	VisibilityLoaderClient, VisibilityLoaderEvent,
 };
 use super::materials::features::{
-	CONTACT_SHADOWS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MATERIAL_EVALUATION_PARAMETER, MaterialEvaluationMode,
+	CONTACT_SHADOWS_ENABLED_PARAMETER, DECALS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MaterialEvaluationMode,
 	RENDER_PARAMETERS, UberVariant, VisibilityFeatures,
 };
 use super::materials::material_parameters::MaterialParameters;
@@ -426,6 +426,8 @@ struct LoadedMaterial {
 	coverage_arm: Option<u32>,
 	/// Whether the material is an `Impostor` domain material, whose instances draw in the impostor layer.
 	impostor: bool,
+	/// Whether the material is a `Decal` domain material, which decals draw with and no mesh does.
+	decal: bool,
 	/// How the material moves its instances' vertices, when its graph displaces them.
 	displacement: Option<MaterialDisplacement>,
 	/// Whether the material's graph reads the opaque scene behind its surface.
@@ -763,8 +765,6 @@ pub struct VisibilityPipelineManager {
 	displacement_arms: PublishedArms,
 	/// Calibrated IES profile textures that completed their GPU upload, keyed by resource ID.
 	loaded_ies_profiles: HashMap<String, IesProfileTexture>,
-	/// Bindless `textures` slots of uploaded material textures (for decal lookups).
-	resident_textures: HashMap<String, u32>,
 	readiness: ResourceReadiness,
 	environment: EnvironmentState,
 	/// The startup limits and shadow coverage.
@@ -833,8 +833,8 @@ pub struct VisibilityPipelineManager {
 	reported_limits: [bool; 3],
 	/// Whether the warning that the scene holds more than [`MAX_DECALS`] decals was reported while it does.
 	reported_decal_overflow: bool,
-	/// Whether the warning that decals exist outside `deferred` material evaluation was reported while they do.
-	reported_decal_mode: bool,
+	/// Whether the warning that decals exist in a project that left them out of its shaders was reported while they do.
+	reported_decals_left_out: bool,
 	pub(crate) scene: VisibilityScene,
 	/// Each sink's visibility render pass, by sink id.
 	sink_states: Vec<SinkState>,
@@ -1093,7 +1093,6 @@ impl VisibilityPipelineManager {
 			coverage_arms: PublishedArms::LOADING,
 			displacement_arms: PublishedArms::LOADING,
 			loaded_ies_profiles: HashMap::default(),
-			resident_textures: HashMap::default(),
 			readiness: ResourceReadiness::new(MAX_BINDLESS_TEXTURES, MAX_MATERIALS),
 			environment: EnvironmentState {
 				requested: None,
@@ -1139,7 +1138,7 @@ impl VisibilityPipelineManager {
 			recorded_indirect_diffuse: None,
 			reported_limits: [false; 3],
 			reported_decal_overflow: false,
-			reported_decal_mode: false,
+			reported_decals_left_out: false,
 			scene: VisibilityScene {
 				scene_mesh_instances: StableVec::new(),
 				skinning_poses: HashMap::default(),
@@ -1227,19 +1226,16 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Adds one decal where its handle is shown and requests its images, which it waits for before it draws.
+	/// Adds one decal where its handle is shown and requests its material, which it waits for before it draws.
 	fn create_decal(&mut self, handle: Handle, decal: Decal, transforms: &ShownTransforms) {
-		self.loader.request_texture(decal.albedo.clone());
-		if let Some(normal) = &decal.normal {
-			self.loader.request_texture(normal.clone());
-		}
+		self.loader.request_material(decal.material.clone());
 		self.scene.add_decal(handle, decal);
 		if let Some(transform) = transforms.get(handle) {
 			self.scene.update_transform(handle, transform, |_| {});
 		}
 	}
 
-	/// Uploads resident decals to the frame's decal table and returns the count (warns once on overflow or non-deferred mode).
+	/// Uploads resident decals to the frame's decal table and returns the count (warns once on overflow, or when the project left decals out).
 	fn write_decals(&mut self, frame: &mut ghi::implementation::Frame) -> u32 {
 		let decals = self.scene.decals.len();
 		crate::rendering::warn_once(&mut self.reported_decal_overflow, decals > MAX_DECALS, || {
@@ -1248,24 +1244,44 @@ impl VisibilityPipelineManager {
 				crate::online_docs_url("use/decals#place-a-decal")
 			)
 		});
-		let deferred = self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred;
-		crate::rendering::warn_once(&mut self.reported_decal_mode, decals > 0 && !deferred, || {
+		let built_in = self.settings.features().decals;
+		crate::rendering::warn_once(&mut self.reported_decals_left_out, decals > 0 && !built_in, || {
 			format!(
-				"Decals were not drawn. The most likely cause is that `{RENDER_PARAMETERS}.{MATERIAL_EVALUATION_PARAMETER}` isn't `deferred`, the only material evaluation that draws decals. Set it to `deferred` in `config.json`, then bake again. See {}.",
-				crate::online_docs_url("use/decals#turn-on-deferred-material-evaluation")
+				"Decals were not drawn. The most likely cause is `{RENDER_PARAMETERS}.{DECALS_ENABLED_PARAMETER} = false` at startup, which leaves decals out of the project's shaders. Use `{RENDER_PARAMETERS}.{DECALS_ENABLED_PARAMETER} = true` in `config.json`, then bake again with `beld bake`. See {}.",
+				crate::online_docs_url("use/decals#leave-decals-out-of-the-bake")
 			)
 		});
-		if !deferred {
+		// No shader reads the table without the decal block, so nothing uploads it.
+		if !built_in {
 			return 0;
 		}
-		let resident = &self.resident_textures;
+		let loaded_materials = &self.loaded_materials;
+		let readiness = &self.readiness;
+		let material_parameters = &mut self.material_parameters;
 		self.scene.write_decals(frame, |decal| {
-			let albedo = *resident.get(&decal.albedo)?;
-			let normal = match &decal.normal {
-				Some(normal) => *resident.get(normal)?,
-				None => NO_DECAL_TEXTURE,
+			// A material keeps its table slot once it has one, so each decal looks its material up until it loads.
+			let slot = match decal.material {
+				Some(slot) => slot,
+				None => {
+					let slot = loaded_materials
+						.iter()
+						.flatten()
+						.find(|material| *material.name == *decal.decal.material)?
+						.index;
+					decal.material = Some(slot);
+					slot
+				}
 			};
-			Some((albedo, normal))
+			// Only a `Decal` domain material has an arm in the decal loop; a decal that names another never draws.
+			let material = loaded_materials[slot as usize].as_ref().filter(|material| material.decal)?;
+			let (MaterialEvaluator::Embedded(arm) | MaterialEvaluator::Arm(arm)) = material.evaluation else {
+				return None;
+			};
+			if !readiness.is_material_ready(slot) {
+				return None;
+			}
+			// The decal reads its own parameter block once the application set values on its handle.
+			Some((slot | material_parameters.block(decal.handle, slot) << 16, arm))
 		})
 	}
 
@@ -1546,10 +1562,14 @@ impl VisibilityPipelineManager {
 				let material = loaded_materials
 					.get(entity.shader_mesh_instance.material_index() as usize)
 					.and_then(Option::as_ref)?;
+				// A decal material has no evaluation of its own, so a mesh that names one never draws.
+				if material.decal {
+					return None;
+				}
 				Some(Admission {
 					phase: instance_phase(&material.alpha_mode, material.double_sided, material.impostor),
 					evaluation: match material.evaluation {
-						MaterialEvaluator::Pipeline(_) => {
+						MaterialEvaluator::Pipeline(_) | MaterialEvaluator::Embedded(_) => {
 							material_evaluations[entity.shader_mesh_instance.material_index() as usize]
 						}
 						// The phase has one uber shader for its translucent materials and one for the others.

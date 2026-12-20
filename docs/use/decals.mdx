@@ -1,28 +1,43 @@
 ---
 title: Place decals
-description: Mark surfaces with images such as bullet holes, scorch marks, or graffiti that follow the shape of the scene.
+description: Mark surfaces with decal materials such as bullet holes, scorch marks, or graffiti that follow the shape of the scene.
 icon: Stamp
 ---
 
-Use a `Decal` to put an image on whatever surfaces lie inside a box, such as a bullet hole where a shot landed. A decal
-changes the surface's color, roughness, and normal before it's lit, so it takes the scene's light and shadows like the
-surface under it.
+Use a `Decal` to draw a material onto whatever surfaces lie inside a box, such as a bullet hole where a shot landed. A
+decal changes the surface before it's lit, so it takes the scene's light and shadows like the surface under it.
 
-## Turn on deferred material evaluation
+## Write a decal material
 
-Decals draw only in the `deferred` material evaluation mode. Set this render feature; see
-[Leave render features out of the bake](/docs/use/resources/bake#leave-render-features-out-of-the-bake):
+A decal draws with a material variant whose parent's `domain` is `Decal`. For a decal that paints an image, make a
+variant of the engine's decal material and name your image. Save it as `assets/decals/hole.bema`:
 
+```json
+{
+	"parent": "byte_engine/rendering/decal.bema",
+	"variables": [
+		{ "name": "albedo", "value": "decals/hole.png" },
+		{ "name": "roughness", "value": 0.9 }
+	]
+}
 ```
-render.material-evaluation = deferred
-```
 
-Changing the mode makes every material stale, so bake again before you run the application. In the other modes the
-scene draws without decals, and the renderer logs a warning while a decal exists.
+The image's alpha says how much of the decal covers each point. Give the image a transparent border: decal images
+repeat outside their bounds.
+
+Make every decal a variant like this one when you can. The bake compiles each decal material's graph into every shader
+that evaluates an opaque material, so each new graph makes all of those shaders larger and slower to build, while
+variants that change only images and dynamic values add nothing. The
+[decals reference](/docs/reference/rendering/visibility/materials#decal-arms) lists the cost in each mode.
+
+To change more than colour and roughness, such as the normal or the emission, write your own material with
+`domain = Decal` and a graph; see [Author materials](/docs/use/resources/author) and the inputs of the
+[`Decal` domain](/docs/reference/assets/bemx#decal-domain). A surface input your graph leaves unconnected keeps the
+surface's own value.
 
 ## Place a decal
 
-Create a `Decal` that names an image, together with a `Transform`. The transform's scale is the size of the box, and
+Create a `Decal` that names the variant, together with a `Transform`. The transform's scale is the size of the box, and
 the decal projects along the box's local −Z axis, so point the transform's +Z axis out of the surface:
 
 ```rust
@@ -34,12 +49,12 @@ let transform = Transform::new(
 	Scale::new(0.12, 0.12, 0.1),
 	orientation_from_direction(hit.normal()),
 );
-world.create(Decal::new("decals/hole.png").roughness(0.9)).with(transform);
+world.create(Decal::new("decals/hole.bema")).with(transform);
 ```
 
-The image's alpha says how much of the decal covers each point. Give the image a transparent border: decal images
-repeat outside their bounds. Add a tangent-space normal map with `Decal::normal`. Surfaces that the decal meets at a
-grazing angle, or that face away from it, stay unchanged.
+Surfaces that the decal meets at a grazing angle, or that face away from it, stay unchanged. To change one decal's
+dynamic values, such as its roughness, send a `SetMaterialParameter` for its handle, as you do for a mesh; see
+[Change a parameter at runtime](/docs/use/resources/author#change-a-parameter-at-runtime).
 
 To remove a decal, send a `DeleteMessage` for its handle. A scene shows at most 256 decals, so delete old ones as you
 add new ones, for example by keeping the handles of the last 64 in a ring:
@@ -56,8 +71,23 @@ if holes.len() > 64 {
 How coverage, blending, and order work is defined in the
 [decals reference](/docs/reference/rendering/visibility/materials#decals).
 
+## Leave decals out of the bake
+
+Every material evaluation mode draws decals, so every shader that evaluates an opaque material holds the decal code
+and every decal material's graph, even in a project that never creates a decal. If your application doesn't use decals, leave them out with this render
+feature; see [Leave render features out of the bake](/docs/use/resources/bake#leave-render-features-out-of-the-bake):
+
+```
+render.decals.enabled = false
+```
+
+Changing it makes every material stale, so bake again before you run the application. Without decals the scene draws
+as if it held none, and the renderer logs a warning while a decal exists. The
+[decals reference](/docs/reference/rendering/visibility/materials#decals) lists what decals cost in each mode.
+
 ## Rust API
 
 - [`Decal`](/docs/api/latest/byte_engine/rendering/decal/Decal)
+- [`SetMaterialParameter`](/docs/api/latest/byte_engine/rendering/SetMaterialParameter)
 - [`DeleteMessage`](/docs/api/latest/byte_engine/core/messaging/message/DeleteMessage)
 - [`rendering` module](/docs/api/latest/byte_engine/rendering)

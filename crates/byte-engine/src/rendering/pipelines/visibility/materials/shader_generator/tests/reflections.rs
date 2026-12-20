@@ -472,7 +472,7 @@ fn field_reads_link_in_evaluation_and_displacement_and_too_many_are_refused() {
 	let g = graph(wind);
 	let modules = embedded_modules();
 	let (evaluation, _) = material_generator()
-		.generate(&g, &[], &modules)
+		.generate(&g, &[], &[], &modules)
 		.expect("evaluation program")
 		.expect("a material evaluation shader of its own");
 	besl::lex(&builtins, evaluation).expect("evaluation link");
@@ -488,7 +488,7 @@ fn field_reads_link_in_evaluation_and_displacement_and_too_many_are_refused() {
 			{ name: "surface", node: "surface", base_color: "push" },
 		] }"#,
 	);
-	let Err(error) = material_generator().generate(&crowded, &[], &modules) else {
+	let Err(error) = material_generator().generate(&crowded, &[], &[], &modules) else {
 		panic!("a third field should be refused");
 	};
 	assert!(error.contains("'heat'") && error.contains("already reads 2"), "{error}");
@@ -536,7 +536,7 @@ fn displacement_shader_rejects_inputs_a_vertex_lacks() {
 #[test]
 fn object_positions_are_read_only_by_displacement() {
 	let g = graph(r#"{ nodes: [{ name: "object", node: "geompropvalue", geomprop: "Pobject", type: "vector3" }, { name: "surface", node: "surface", base_color: "object" }] }"#);
-	let Err(error) = material_generator().generate(&g, &[], &embedded_modules()) else {
+	let Err(error) = material_generator().generate(&g, &[], &[], &embedded_modules()) else {
 		panic!("Pobject outside displacement should fail");
 	};
 	assert!(error.contains("Pobject"), "{error}");

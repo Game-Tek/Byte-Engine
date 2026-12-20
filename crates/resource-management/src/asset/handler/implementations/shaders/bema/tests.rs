@@ -27,6 +27,7 @@ impl ProgramGenerator for MinimalTestShaderGenerator {
 		&self,
 		_: &'a bemx::Graph,
 		_: &'a [MaterialParameter],
+		_: &'a [crate::shader::program::AssembledArm<'a>],
 		_modules: &'a super::ProgramModules,
 	) -> Result<Option<(besl::parser::Node<'a>, crate::shader::ShaderGenerationSettings)>, String> {
 		Ok(Some((
@@ -145,9 +146,10 @@ impl ProgramGenerator for HitTestShaderGenerator {
 		&self,
 		graph: &'a bemx::Graph,
 		parameters: &'a [MaterialParameter],
+		_: &'a [crate::shader::program::AssembledArm<'a>],
 		_modules: &'a super::ProgramModules,
 	) -> Result<Option<(besl::parser::Node<'a>, crate::shader::ShaderGenerationSettings)>, String> {
-		MinimalTestShaderGenerator.generate(graph, parameters, _modules)
+		MinimalTestShaderGenerator.generate(graph, parameters, &[], _modules)
 	}
 
 	fn generate_hit<'a>(
@@ -323,6 +325,7 @@ impl ProgramGenerator for FragmentTestGenerator {
 		&self,
 		_: &'a bemx::Graph,
 		_: &'a [MaterialParameter],
+		_: &'a [crate::shader::program::AssembledArm<'a>],
 		_: &'a super::ProgramModules,
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
 		Ok(Some((
@@ -389,6 +392,113 @@ async fn a_material_bakes_through_the_generator_of_its_domain() {
 	assert!(baked.is_err(), "A material of an unknown domain should fail the bake.");
 }
 
+/// The `EmbeddingTestGenerator` struct bakes a shader per `World` material that embeds every `Decal` variant.
+struct EmbeddingTestGenerator;
+
+impl ProgramGenerator for EmbeddingTestGenerator {
+	fn identity(&self) -> u64 {
+		2
+	}
+
+	fn embedded_domains(&self) -> &[&str] {
+		&["Decal"]
+	}
+
+	fn embedded_key(&self, material: &super::AssembledMaterial<'_>) -> Result<Option<u32>, String> {
+		let statics = material.static_values.iter().flatten();
+		Ok(Some(statics.fold(material.identity as u32, |key, value| {
+			key.rotate_left(5) ^ value.to_bits()
+		})))
+	}
+
+	fn generate<'a>(
+		&self,
+		_: &'a bemx::Graph,
+		_: &'a [MaterialParameter],
+		embedded: &'a [crate::shader::program::AssembledArm<'a>],
+		_: &'a super::ProgramModules,
+	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
+		// One workgroup lane per embedded arm past the first, so the stored shader tells how many arms it was built from.
+		Ok(Some((
+			besl::parser::Node::root_with_children(vec![besl::parser::Node::main_function(Vec::new())]),
+			ShaderGenerationSettings::compute(utils::Extent::line(1 + embedded.len() as u32)),
+		)))
+	}
+}
+
+/// A material whose generator embeds another domain bakes every variant of that domain it finds among the assets,
+/// builds its shader from one arm per distinct variant, and is stale once another variant appears.
+#[r#async::test]
+async fn a_material_embeds_every_variant_of_the_domains_its_generator_names() {
+	let sources = AssetTestStorageBackend::new();
+	sources.add_file(
+		"surface.bema",
+		r#"{ "domain": "World", "graph": "surface.bemx", "variables": [] }"#.as_bytes(),
+	);
+	sources.add_file("surface.bemx", r#"{ nodes: [{ name: "surface", node: "surface" }] }"#.as_bytes());
+	sources.add_file(
+		"mark.bema",
+		r#"{
+			"domain": "Decal",
+			"graph": "mark.bemx",
+			"variables": [{ "name": "color", "data_type": "vec4f", "type": "Static", "value": "White" }]
+		}"#
+		.as_bytes(),
+	);
+	sources.add_file(
+		"mark.bemx",
+		r#"{
+			nodes: [
+				{ name: "color", node: "parameter", parameter: "color", type: "vector4" },
+				{ name: "rgb", node: "swizzle", in: "color", channels: "rgb" },
+				{ name: "surface", node: "surface", base_color: "rgb" },
+			],
+		}"#
+		.as_bytes(),
+	);
+	let variant = |color: &str| format!(r#"{{ "parent": "mark.bema", "variables": [{{ "name": "color", "value": {color} }}] }}"#);
+	sources.add_file("hole.bema", variant("\"White\"").leak().as_bytes());
+	// The same values as `hole.bema`, so the two share an arm.
+	sources.add_file("dent.bema", variant("\"White\"").leak().as_bytes());
+	let mut asset_manager = AssetManager::new(sources, MemoryStorageBackend::new());
+	asset_manager.set_program_generator("World", EmbeddingTestGenerator);
+	asset_manager.set_program_generator(
+		"Decal",
+		AssemblingTestGenerator {
+			colliding: false,
+			masked_only: false,
+		},
+	);
+	asset_manager.set_shader_compiler(LinkingShaderCompiler);
+	asset_manager.add_asset_handler(BEMAAssetHandler);
+	let stored = |id: &str| asset_manager.memory_storage().get_resource(ResourceId::new(id));
+	let shader = || stored("surface.bema#shader").expect("Expected the surface's shader").resource;
+
+	asset_manager
+		.bake_if_stale("surface.bema")
+		.await
+		.expect("Failed to bake the surface material");
+	assert!(
+		stored("hole.bema").is_some() && stored("dent.bema").is_some(),
+		"the surface's bake bakes the decal variants no bake reached before"
+	);
+	let one_arm = shader();
+
+	// Nothing changed, so the surface stays as it is.
+	asset_manager.bake_if_stale("surface.bema").await.expect("Failed to check the surface");
+	assert_eq!(shader(), one_arm);
+
+	asset_manager
+		.test_sources()
+		.add_file("scorch.bema", variant("[0.1, 0.1, 0.1, 1.0]").leak().as_bytes());
+	asset_manager
+		.bake_if_stale("surface.bema")
+		.await
+		.expect("Failed to bake the surface material again");
+	assert!(stored("scorch.bema").is_some(), "a new decal variant makes the surface stale");
+	assert_ne!(shader(), one_arm, "the surface's shader holds the new variant's arm");
+}
+
 /// The `AssemblingTestGenerator` struct assembles one shader from every material in the store, keyed by each
 /// material's program and static values, or by one key for all of them when `colliding` is set.
 ///
@@ -408,6 +518,7 @@ impl ProgramGenerator for AssemblingTestGenerator {
 		&self,
 		_: &'a bemx::Graph,
 		_: &'a [MaterialParameter],
+		_: &'a [crate::shader::program::AssembledArm<'a>],
 		_modules: &'a super::ProgramModules,
 	) -> Result<Option<(besl::parser::Node<'a>, crate::shader::ShaderGenerationSettings)>, String> {
 		Ok(None)

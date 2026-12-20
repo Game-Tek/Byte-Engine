@@ -681,6 +681,177 @@ fn frame_time<'a>() -> Node<'a> {
 	Node::accessor(scene_member("frame"), Node::member_expression("time"))
 }
 
+/// The `DecalStage` struct supplies what a `Decal` domain graph reads inside the decal loop of an opaque evaluation
+/// shader: the decal's box coordinates as texture coordinates, the surface under it, and the decal material's own
+/// table entry and parameters.
+///
+/// The loop of [`super::sources::MATERIAL_EVALUATION_DECALS_SOURCE`] declares the `decal_` locals the stage reads.
+/// What a decal reads of the pixel, the view, and the screen is what the surface's own material reads.
+struct DecalStage<'a> {
+	surface: MaterialStage<'a>,
+}
+
+/// Returns a read of the decal material's table entry, which the decal loop names by `decal_material_index`.
+fn decal_material<'a>() -> Node<'a> {
+	Node::accessor(
+		Node::accessor(scene_member("materials"), Node::member_expression("materials")),
+		Node::sentence(vec![Node::member_expression("decal_material_index")]),
+	)
+}
+
+impl<'a> Stage<'a> for DecalStage<'a> {
+	fn input(&mut self, input: Input) -> Option<Node<'a>> {
+		Some(Node::member_expression(match input {
+			Input::TexCoord => "decal_uv",
+			// The shading normal of the surface with the decals before this one already blended in.
+			Input::Normal => "decal_normal",
+			Input::Tangent => "decal_tangent",
+			Input::Bitangent => "decal_bitangent",
+			Input::Position | Input::View | Input::Time | Input::ScreenPosition => return self.surface.input(input),
+		}))
+	}
+
+	fn difference(&mut self, input: Input, axis: ScreenAxis) -> Option<Node<'a>> {
+		match input {
+			Input::TexCoord => Some(Node::member_expression(["decal_uv_dx", "decal_uv_dy"][axis as usize])),
+			_ => self.surface.difference(input, axis),
+		}
+	}
+
+	fn field(&mut self, name: &'a str, at: Node<'a>) -> Result<Node<'a>, LowerError> {
+		field_read(self.surface.graph, name, decal_material(), at)
+	}
+
+	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
+		let slot = texture_slot(self.surface.parameters, texture)?;
+		let [along_x, along_y] = coordinates
+			.differences
+			.expect("The decal stage measures how every varying input changes across the pixel.");
+
+		Ok(Node::call(
+			"sample_texture_2d_array_grad",
+			vec![
+				scene_member("textures"),
+				material_texture(decal_material(), slot),
+				coordinates.value,
+				along_x,
+				along_y,
+			],
+		))
+	}
+
+	fn parameter(&mut self, name: &'a str, r#type: bemx::Type) -> Result<Node<'a>, LowerError> {
+		parameter_read(
+			self.surface.parameters,
+			name,
+			r#type,
+			Node::member_expression("decal_material_word"),
+		)
+	}
+}
+
+/// Returns the statements of one decal material's arm in the decal loop: they compute `graph`'s `opacity` into the
+/// decal's coverage, skip the decal where it covers nothing, and blend every surface input the graph connects into
+/// the surface by that coverage, as the rendering reference's decals specify. An input the graph leaves out keeps
+/// the surface's value.
+///
+/// A graph that sets a surface input a decal can't change, or reads something the decal loop doesn't hold, fails.
+pub(super) fn decal_body<'a>(graph: &'a bemx::Graph, parameters: &'a [MaterialParameter]) -> Result<Vec<Node<'a>>, String> {
+	let surface = *graph.surface();
+	for (name, input) in [
+		("transmission", surface.transmission),
+		("translucency", surface.translucency),
+		("subsurface_radius", surface.subsurface_radius),
+		("thickness", surface.thickness),
+		("displacement", surface.displacement),
+	] {
+		if input.is_some() {
+			return Err(format!(
+				"A decal material sets `{name}`. The most likely cause is a graph written for the `World` domain. Disconnect `{name}`, or give the material the `World` domain."
+			));
+		}
+	}
+	let mut lowering = Lowering::new(
+		graph,
+		DecalStage {
+			surface: MaterialStage {
+				graph,
+				parameters,
+				features: MaterialReconstructionFeatures::default(),
+				hit: false,
+				anisotropic: true,
+			},
+		},
+	);
+	let lower_error = |error: LowerError| error.to_string();
+	let mut statements = Vec::with_capacity(graph.nodes().len() + 8);
+	let coverage = || Node::member_expression("decal_coverage");
+
+	let opacity = value_or_default(&mut lowering, surface.opacity, bemx::Surface::DEFAULT_OPACITY).map_err(lower_error)?;
+	lowering.drain_statements_into(&mut statements);
+	let clamped = Node::call(
+		"clamp",
+		vec![opacity.syntax, Node::literal_expression("0.0"), Node::literal_expression("1.0")],
+	);
+	statements.push(Node::let_assignment(
+		"decal_coverage",
+		"f32",
+		Node::operator("*", clamped, Node::member_expression("decal_fade")),
+	));
+	// Nothing after this runs for a pixel the decal doesn't cover, so the other inputs' images aren't read there.
+	statements.extend(super::ast::parse_besl_statements(super::sources::DECAL_COVERAGE_TEST_SOURCE));
+
+	for (output, input) in [
+		("decal_albedo", surface.base_color),
+		("decal_metalness", surface.metalness),
+		("decal_roughness", surface.roughness),
+		("decal_occlusion", surface.occlusion),
+		("decal_emission", surface.emission),
+	] {
+		let Some(input) = input else {
+			continue;
+		};
+		let value = lowering.value(input).map_err(lower_error)?;
+		lowering.drain_statements_into(&mut statements);
+		let blended = Node::call("mix", vec![Node::member_expression(output), value.syntax, coverage()]);
+		statements.push(Node::member_assignment(output, blended));
+	}
+
+	if let Some(normal) = surface.normal {
+		let world = match lowering.tangent_normal(normal).map_err(lower_error)? {
+			// A normal map holds the normal in the frame the box's axes make on the surface.
+			Some(tangent) => {
+				let tangent = lowering.addressable(tangent);
+				["decal_tangent", "decal_bitangent", "decal_normal"]
+					.into_iter()
+					.enumerate()
+					.map(|(lane, axis)| Node::operator("*", Node::member_expression(axis), tangent.component(lane)))
+					.reduce(|sum, term| Node::operator("+", sum, term))
+					.expect("A tangent frame has three axes.")
+			}
+			None => lowering.value(normal).map_err(lower_error)?.syntax,
+		};
+		lowering.drain_statements_into(&mut statements);
+		let blended = Node::call(
+			"mix",
+			vec![
+				Node::member_expression("decal_normal"),
+				Node::call("normalize", vec![world]),
+				coverage(),
+			],
+		);
+		statements.push(Node::member_assignment(
+			"decal_normal",
+			Node::call("normalize", vec![blended]),
+		));
+	}
+
+	let (remaining, _) = lowering.finish();
+	statements.extend(remaining);
+
+	Ok(statements)
+}
+
 /// The geometric properties of the `Impostor` domain, as the impostors reference lists them, with their types. The
 /// prologues of [`super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE`] declare each under its own name.
 const IMPOSTOR_PROPERTIES: [(&str, bemx::Type); 6] = [

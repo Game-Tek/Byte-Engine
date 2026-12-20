@@ -417,26 +417,72 @@ The layout is in the
 monolithic evaluation shaders call it after the material body, and the
 deferred lighting shader calls it after reading the G-buffer.
 
-## Decals blend before the G-buffer
+## Decals blend before the surface resolve
 
 [Decals](/docs/reference/rendering/visibility/materials#decals) are clustered decals, as Sousa,
 Kasyan, and Schulz describe for id Tech 6 in "The devil is in the details"
 (SIGGRAPH 2016):
 
-1. The manager keeps every `Decal` with its transform, in creation order, and
-   writes the ones whose images are resident into the decal table each frame.
-   The table is in `layouts/decals.besl`, and the host record is `DecalData`.
+1. The manager keeps every `Decal` with its transform, in creation order. It
+   requests each decal's material from the loader like any other material, and
+   each frame writes the decals whose material is ready into the decal table: a
+   record holds the box, the material's table slot with the decal's parameter
+   block, and the material's arm key. The table is in `layouts/decals.besl`,
+   and the host record is `DecalData`.
 2. The decal-cluster pass, `decal-clusters.besl`, runs after the light-cluster
    pass on the same 16 × 8 × 24 grid and with the same parameters. It writes
    one bit per decal for every cluster whose bounds overlap the decal box's
    view-space bounds.
-3. Each deferred surface shader runs the decal block,
-   `MATERIAL_EVALUATION_DECALS_SOURCE`, after the material's arm and before the
-   surface resolve. The block walks its cluster's bits in table order, moves the
-   pixel's position into each decal's box, and blends `albedo`, `roughness`,
-   and `normal`.
+3. Every opaque evaluation shader runs the decal block,
+   `MATERIAL_EVALUATION_DECALS_SOURCE` in `sources/decals.rs`, after the
+   material's body and before the surface resolve. The block walks its
+   cluster's bits in table order, moves the pixel's position into each decal's
+   box, and dispatches on the record's arm key to the decal material's arm.
+4. An arm is the decal material's graph, lowered by `decal_body` in
+   `shader_generator/material.rs` through `DecalStage`: it computes the
+   coverage from `opacity` and blends each surface input the graph connects
+   into the block's `decal_` locals, which the block writes back to the
+   material's outputs after the loops.
 
-The G-buffer packs the normal and the roughness into one 32-bit word, so
+Each dispatch shape takes the block from one place:
+
+| Shape | Where the block is added |
+| --- | --- |
+| Pipelines and pipeline tiles | `material_evaluation_suffix_statements`, after the normal statements |
+| Uber and the deferred surface shaders | `uber_program`, after the arms, for the opaque variants |
+
+The transparent phase's shaders never take it: decals change opaque pixels
+only. `render.decals.enabled = false` strips the block through the `decal_` row
+of `VisibilityFeatures::table`, which also leaves the `decal-clusters` pipeline
+out of the bake, so name every local and binding the block reads with that
+prefix.
+
+### Every opaque shader holds every decal material
+
+Any decal can cover any surface, so each opaque evaluation shader holds one arm
+for every decal material in the project. `decal_arm_key` keys an arm by the
+material's program and static values, with its lowest bit clear so
+`UberVariant::of_arm` names the opaque shader that isn't the translucent one.
+The arms reach a shader in one of two ways:
+
+| Shape | How the decal arms arrive |
+| --- | --- |
+| Pipelines and pipeline tiles | The `World` and `Impostor` generators name the `Decal` domain in `ProgramGenerator::embedded_domains`. The bake of each material then finds every `Decal` variant, bakes it, keys it with `embedded_key`, and passes the arms to `generate`. How the bake finds them is in the [material bake](/docs/develop/resource-management/assets#embedded-domains) note. |
+| Uber and the deferred surface shaders | The `Decal` generator claims the opaque evaluation shaders in `assembles`, so the assembled bake hands `uber_program` the decal variants' arms beside the surface ones, and `uber_program` splits them by domain. |
+
+A `Decal` material bakes no shader of its own: its generator lowers the body
+once, to report a graph the domain refuses, and returns none. At run time the
+loader gives it `MaterialEvaluator::Arm` in the assembled modes, where the
+opaque uber shader's stored keys say whether the arm exists, and
+`MaterialEvaluator::Embedded` in the list modes, where no stored list does.
+
+This costs M × D arms in the list modes for M material programs and D decal
+arms. The [decals reference](/docs/reference/rendering/visibility/materials#decal-arms)
+tells users so; keep it true when the block or the arms grow. A matrix of which
+decal materials may cover which surface materials would cut it, and is in
+`todo.md`.
+
+In `deferred` mode the block can't run later than the surface shader. The G-buffer packs the normal and the roughness into one 32-bit word, so
 fixed-function blending can't mix a decal into it. A decal draw that read the
 G-buffer and wrote it back needs a read and a write of one attachment in a
 draw, which GHI doesn't offer and Direct3D 12 can't do without
@@ -449,9 +495,6 @@ are the box's axes, each as long as the box is along it, so a point's
 coordinate along an axis is its dot product with the axis over the axis's
 squared length. That holds because a transform rotates and scales but never
 shears.
-
-Only `deferred` mode runs the block. The other modes would need the same block
-before the lighting statements of the compute evaluation shaders.
 
 ## Rules a change must keep
 
@@ -536,8 +579,16 @@ before the lighting statements of the compute evaluation shaders.
   replaces or packs into an existing attachment, or is resolved by the surface
   shader before it's stored.
 - **Blend decals before the surface resolve.** The decal block changes the
-  material's unpacked outputs. Don't move it after `MATERIAL_EVALUATION_GBUFFER_SOURCE`
-  packs them, and don't let the surface resolve read the albedo before it.
+  material's unpacked outputs, in every mode. Don't move it after
+  `MATERIAL_EVALUATION_GBUFFER_SOURCE` packs them or after the lighting
+  statements read them, and don't let the surface resolve read the albedo
+  before it.
+- **Keep decals the same in every mode.** Add the block, and every decal
+  material's arm, to every opaque evaluation shader or to none. A mode that
+  skips either draws a different scene.
+- **Key a decal's arm the same at bake and at run time.** The bake's
+  `embedded_key` and `assembled_key` and the loader all call `decal_arm_key`
+  with the variant's program identity and static values.
 - **Keep the decal grid the light grid.** The cluster passes find a cluster's
   bounds through `light_cluster_bounds`, and the surface shaders find a pixel's
   cluster through `light_cluster_of_pixel`. Change the grid in both together,
@@ -574,7 +625,12 @@ before the lighting statements of the compute evaluation shaders.
   deferred lighting shader reaches no meshlet or material resources.
 - The visibility generator tests also check, in the BESL VM, that a decal box
   maps its corners to the unit cube's and that the angle fade is full facing
-  the box and zero edge-on or facing away.
+  the box and zero edge-on or facing away. They check that the opaque shaders
+  of every mode reach the decal table and masks, that the transparent shaders
+  don't, and that no shader does in a bake without decals. They link and lower
+  list-mode and uber shaders with two decal materials' arms, whose parameters
+  share names with the surface's, and check that a `Decal` material bakes no
+  shader and refuses a graph outside its domain.
 - The decal cluster test checks, in the BESL VM, that each cluster's mask holds
   exactly the decals whose boxes overlap it, across mask words.
 - The features tests check that each mode keeps its own engine assets and names

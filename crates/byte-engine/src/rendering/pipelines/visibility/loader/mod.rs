@@ -40,7 +40,8 @@ use super::materials::features::{
 	UberVariant,
 };
 use super::materials::shader_generator::{
-	coverage_arm_key, displacement_arm_key, evaluation_specializations, hit_specializations, impostor_arm_key, uber_arm_key,
+	coverage_arm_key, decal_arm_key, displacement_arm_key, evaluation_specializations, hit_specializations, impostor_arm_key,
+	uber_arm_key,
 };
 use crate::core::EntityHandle;
 use crate::rendering::pipelines::pipeline_compilation::{
@@ -208,7 +209,12 @@ pub(crate) enum MaterialEvaluator<P> {
 	/// The material's own specialized evaluation pipeline.
 	Pipeline(P),
 	/// The material's arm key in the uber shader of its phase; see [`super::materials::shader_generator::uber_arm_key`].
+	/// In the modes that assemble their evaluation shaders, a decal material's is its
+	/// [`decal_arm_key`](super::materials::shader_generator::decal_arm_key) in the opaque ones.
 	Arm(u32),
+	/// A decal material's [`decal_arm_key`](super::materials::shader_generator::decal_arm_key) in the modes that bake a
+	/// shader per material: each opaque one embeds the arm, and no stored list names the arms a shader holds.
+	Embedded(u32),
 }
 
 /// Loaded material table data; published via [`VisibilityLoaderEvent::MaterialReady`] once its pipeline compiles (or immediately for uber arms).
@@ -223,6 +229,8 @@ pub(crate) struct ResidentMaterial {
 	pub(crate) coverage_arm: Option<u32>,
 	/// Whether the material is an `Impostor` domain material, whose instances draw in the impostor layer.
 	pub(crate) impostor: bool,
+	/// Whether the material is a `Decal` domain material, which decals draw with and no mesh does.
+	pub(crate) decal: bool,
 	/// How the material moves its vertices, when its graph displaces them.
 	pub(crate) displacement: Option<MaterialDisplacement>,
 	pub(crate) texture_slots: Vec<Option<u32>>,
@@ -661,9 +669,10 @@ impl VisibilityLoaderClient {
 		Some(lods)
 	}
 
-	/// Requests a standalone texture into [`TextureArray::Material`] (arrives as [`VisibilityLoaderEvent::TextureReady`]).
-	pub(crate) fn request_texture(&mut self, id: String) {
-		self.client.request(VisibilityLoadRequest::Texture(id));
+	/// Requests the material variant `id` without a mesh that uses it, as a decal does. It arrives as
+	/// [`VisibilityLoaderEvent::MaterialReady`].
+	pub(crate) fn request_material(&mut self, id: String) {
+		self.client.request(VisibilityLoadRequest::Material(id));
 	}
 
 	/// Requests a light's IES profile into [`TextureArray::IesProfile`] ([`VisibilityLoaderEvent::TextureReady`]).
@@ -791,6 +800,10 @@ impl VisibilityLoaderClient {
 							MaterialEvaluator::Arm(key) => Some(VisibilityLoaderEvent::MaterialReady(
 								material.clone(),
 								MaterialEvaluator::Arm(key),
+							)),
+							MaterialEvaluator::Embedded(key) => Some(VisibilityLoaderEvent::MaterialReady(
+								material.clone(),
+								MaterialEvaluator::Embedded(key),
 							)),
 							MaterialEvaluator::Pipeline(_) => None,
 						};
@@ -1306,6 +1319,7 @@ impl VisibilityLoader {
 			double_sided,
 			coverage_arm,
 			impostor,
+			decal,
 			displacement,
 		} = describe_material(&id, variant)?;
 		let material = variant.material.resource();
@@ -1322,6 +1336,15 @@ impl VisibilityLoader {
 		// Pipelines mode compiles opaque materials individually; all transparent and uber materials key into uber shaders.
 		let blended = matches!(alpha_mode, AlphaMode::Blend);
 		let evaluation = match self.material_evaluation {
+			// A decal material has no shader of its own: the opaque evaluation shaders hold its arm.
+			mode if decal => {
+				let key = decal_arm_key(material.program.identity, variant.static_values().flatten().copied());
+				if mode.assembles_materials() {
+					MaterialEvaluator::Arm(key)
+				} else {
+					MaterialEvaluator::Embedded(key)
+				}
+			}
 			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } if !blended => {
 				let Some(shader_id) = shader_of(resource_management::types::ShaderTypes::Compute) else {
 					return Err(LoadError(format!(
@@ -1375,6 +1398,7 @@ impl VisibilityLoader {
 			double_sided,
 			coverage_arm,
 			impostor,
+			decal,
 			displacement,
 			texture_slots,
 			parameters,
@@ -1729,6 +1753,8 @@ pub(crate) struct MaterialDescription {
 	pub(crate) coverage_arm: Option<u32>,
 	/// Whether the material is an `Impostor` domain material, whose instances draw in the impostor layer.
 	pub(crate) impostor: bool,
+	/// Whether the material is a `Decal` domain material, which decals draw with and no mesh does.
+	pub(crate) decal: bool,
 	/// How the material moves its vertices, when its graph displaces them.
 	pub(crate) displacement: Option<MaterialDisplacement>,
 }
@@ -1737,7 +1763,8 @@ pub(crate) struct MaterialDescription {
 pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<MaterialDescription, LoadError> {
 	let material = variant.material.resource();
 	let impostor = material.domain == IMPOSTOR_DOMAIN;
-	if material.domain != WORLD_DOMAIN && !impostor {
+	let decal = material.domain == crate::rendering::decal::DECAL_DOMAIN;
+	if material.domain != WORLD_DOMAIN && !impostor && !decal {
 		return Err(LoadError(format!(
 			"Material {id} belongs to the '{}' domain, which the scene renderer doesn't draw. The most likely cause is a material written for another renderer, such as a `UI` material placed on a mesh. Use a material whose `domain` is `World`.",
 			material.domain
@@ -1774,6 +1801,7 @@ pub(crate) fn describe_material(id: &str, variant: &ResourceVariant) -> Result<M
 			_ => None,
 		},
 		impostor,
+		decal,
 		// The bake keys a displacing material as it keys a masked one.
 		displacement: material.program.displaces.then(|| MaterialDisplacement {
 			arm: displacement_arm_key(material.program.identity, variant.static_values().flatten().copied()),

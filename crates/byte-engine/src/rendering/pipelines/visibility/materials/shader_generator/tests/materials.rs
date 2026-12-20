@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn program_reaches(root: &besl::Program, name: &str) -> bool {
+pub(super) fn program_reaches(root: &besl::Program, name: &str) -> bool {
 	let main = root.get_main().expect("main");
 	resource_management::shader::graph::dependency_order(root, &main)
 		.iter()
@@ -16,6 +16,29 @@ fn world_material<'a>(
 	alpha_mode: resource_management::types::AlphaMode,
 ) -> AssembledMaterial<'a> {
 	AssembledMaterial { graph, parameters, identity: 0, static_values, alpha_mode, domain: "World" }
+}
+
+/// Runs `check` with the arms of two decal materials: [`TEXTURED_GRAPH`], which samples images, reads a static
+/// parameter, and sets a normal map, and [`DYNAMIC_GRAPH`], which reads dynamic parameters and sets `opacity` and
+/// `emission`. Their parameters share names with the surface materials the tests embed them in.
+pub(super) fn with_decal_arms<R>(check: impl FnOnce(&[AssembledArm<'_>]) -> R) -> R {
+	let (textured, dynamic) = (graph(TEXTURED_GRAPH), graph(DYNAMIC_GRAPH));
+	let (tp, dp) = (textured_parameters(), dynamic_parameters());
+	let (tint, roughness) = ([vec![0.5, 0.5, 0.5, 1.0]], [vec![0.9]]);
+	let keys = [decal_arm_key(7, tint.concat()).to_string(), decal_arm_key(8, roughness.concat()).to_string()];
+	let decal = |graph, parameters, static_values| AssembledMaterial {
+		graph,
+		parameters,
+		identity: 0,
+		static_values,
+		alpha_mode: resource_management::types::AlphaMode::Opaque,
+		domain: DECAL_DOMAIN,
+	};
+	let materials = [decal(&textured, &tp, &tint), decal(&dynamic, &dp, &roughness)];
+	check(&[
+		AssembledArm { key: &keys[0], material: &materials[0] },
+		AssembledArm { key: &keys[1], material: &materials[1] },
+	])
 }
 
 #[test]
@@ -72,7 +95,7 @@ pub(super) fn ies_profile_uv_uses_the_uploaded_orientation_frame_in_the_besl_vm(
 pub(super) fn dynamic_parameters_read_the_instance_parameter_block() {
 	let (builtins, modules, g, p) = (besl::Builtins::new(), embedded_modules(), graph(DYNAMIC_GRAPH), dynamic_parameters());
 	let shader = material_generator()
-		.generate(&g, &p, &modules)
+		.generate(&g, &p, &[], &modules)
 		.expect("generate")
 		.expect("shader")
 		.0;
@@ -98,7 +121,7 @@ pub(super) fn a_graph_reading_an_undeclared_or_mistyped_parameter_is_reported() 
 		(TEXTURED_GRAPH, vec![parameter("base_color", ParameterKind::Texture)], "'tint'"),
 		(DYNAMIC_GRAPH, mistyped, "'glow'"),
 	] {
-		let error = material_generator().generate(&graph(source), &parameters, &modules).expect_err("should fail");
+		let error = material_generator().generate(&graph(source), &parameters, &[], &modules).expect_err("should fail");
 		assert!(error.contains(name), "{error}");
 	}
 }
@@ -108,12 +131,12 @@ pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images()
 	let (builtins, modules) = (besl::Builtins::new(), embedded_modules());
 	let graph = graph(r#"{ nodes: [{ name: "surface", node: "surface", base_color: [1.0, 1.0, 1.0] }] }"#);
 	let reaches = |features, binding: &str| {
-		let shader = material_generator_with(features).generate(&graph, &[], &modules).expect("gen").expect("shader").0;
+		let shader = material_generator_with(features).generate(&graph, &[], &[], &modules).expect("gen").expect("shader").0;
 		program_reaches(&besl::lex(&builtins, shader).expect("link"), binding)
 	};
 	let every = VisibilityFeatures {
 		gtao: true, cortao: true, ssgi: true, surfel_gi: true, probe_gi: true, baked_gi: true,
-		contact_shadows: true, virtual_shadows: true, subsurface: true, shading_rate: true,
+		contact_shadows: true, virtual_shadows: true, subsurface: true, decals: true, shading_rate: true,
 		shadowed_suns: 4, debug_views: true, material_evaluation: Default::default(),
 	};
 	for (features, binding) in [
@@ -122,6 +145,8 @@ pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images()
 		(VisibilityFeatures { ssgi: false, ..Default::default() }, "diffuse_radiance_map"),
 		(VisibilityFeatures { debug_views: false, ..Default::default() }, "debug_view_targets"),
 		(VisibilityFeatures { subsurface: false, ..Default::default() }, "subsurface_diffuse"),
+		(VisibilityFeatures { decals: false, ..Default::default() }, "decal_table"),
+		(VisibilityFeatures { decals: false, ..Default::default() }, "decal_cluster_masks"),
 	] {
 		assert!(reaches(every, binding), "should reach `{binding}`");
 		assert!(!reaches(features, binding), "reached `{binding}` without its feature");
@@ -136,7 +161,7 @@ pub(super) fn skin_material_writes_subsurface_images_only_when_built_in() {
 	let (builtins, modules, skin, params) = (besl::Builtins::new(), embedded_modules(), graph(SKIN_GRAPH), textured_parameters());
 	let reaches = |subsurface, binding: &str| {
 		let shader = material_generator_with(VisibilityFeatures { subsurface, ..Default::default() })
-			.generate(&skin, &params, &modules)
+			.generate(&skin, &params, &[], &modules)
 			.expect("gen")
 			.expect("shader")
 			.0;
@@ -168,12 +193,18 @@ pub(super) async fn material_evaluation_lowers_to_the_platform_shader_language()
 		(DYNAMIC_GRAPH, dynamic_parameters()),
 	] {
 		let g = graph(source);
-		let shader = generator.generate(&g, &parameters, &modules).expect("gen").expect("shader").0;
-		let mut root = besl::lex(&builtins, shader).expect("link");
-		PlatformShaderCompiler::new()
-			.generate(&PlatformToolchain::new(), &settings, &mut root)
-			.await
-			.expect("platform compile");
+		// Once alone, and once with the decal materials every opaque shader of a project with decals embeds.
+		for decals in [false, true] {
+			let mut root = with_decal_arms(|arms| {
+				let embedded = if decals { arms } else { &[] };
+				let shader = generator.generate(&g, &parameters, embedded, &modules).expect("gen").expect("shader").0;
+				besl::lex(&builtins, shader).expect("link")
+			});
+			PlatformShaderCompiler::new()
+				.generate(&PlatformToolchain::new(), &settings, &mut root)
+				.await
+				.expect("platform compile");
+		}
 	}
 }
 
@@ -206,12 +237,20 @@ pub(super) fn with_assembled_programs(features: VisibilityFeatures, check: impl 
 		world_material(&translucent, &tp, &tints[0], Opaque),
 	];
 	let arms: [AssembledArm; 4] = std::array::from_fn(|i| AssembledArm { key: &keys[i], material: &materials[i] });
-	for variant in UberVariant::ALL {
-		let variant_arms = if variant.translucent { &arms[3..] } else { &arms[..3] };
-		for arms in [variant_arms, &[]] {
-			check(variant, generator.uber_program(variant, arms, &modules).expect("uber program"));
+	with_decal_arms(|decals| {
+		for variant in UberVariant::ALL {
+			let variant_arms = if variant.translucent { &arms[3..] } else { &arms[..3] };
+			// The bake hands every opaque shader the decal materials' arms beside its own, in one list.
+			let with_decals = variant_arms
+				.iter()
+				.chain(decals.iter().filter(|_| !variant.transparent && features.decals))
+				.map(|arm| AssembledArm { key: arm.key, material: arm.material })
+				.collect::<Vec<_>>();
+			for arms in [variant_arms, &with_decals, &[]] {
+				check(variant, generator.uber_program(variant, arms, &modules).expect("uber program"));
+			}
 		}
-	}
+	});
 }
 
 #[test]

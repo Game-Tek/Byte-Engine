@@ -37,9 +37,9 @@ the precision of the deferred G-buffer, except the pixels
 
 | Mode | Shaders | Work per phase |
 | --- | --- | --- |
-| `pipelines` | One evaluation shader per material program, specialized per set of static values | The material prepasses list each pipeline's pixels, then each pipeline shades its list. |
+| `pipelines` | One evaluation shader per material program, specialized per set of static values. Each holds the [decal code](#decals) | The material prepasses list each pipeline's pixels, then each pipeline shades its list. |
 | `pipeline-tiles` | One evaluation shader per material program, as in `pipelines`, baked for tile lists and their threshold | The material prepasses list, for each pipeline, the 8 × 8-pixel tiles that pass the tile threshold below and its pixels of the other tiles, then each pipeline shades its pixels of its tiles and its other pixels. |
-| `uber` | One shader per phase and kind that holds every material variant of that phase and kind in the bake as one arm | One pass over the sink in 8 × 8-pixel tiles for each shader the frame uses, without material prepasses. |
+| `uber` | One shader per phase and kind that holds every material variant of that phase and kind in the bake as one arm. The opaque phase's two also hold the [decal code](#decals) | One pass over the sink in 8 × 8-pixel tiles for each shader the frame uses, without material prepasses. |
 | `deferred` | In the opaque phase, the two `uber` opaque shaders as surface shaders, and one lighting shader. | One render pass over the sink: each surface shader writes the [G-buffer](#deferred-g-buffer) of its materials' pixels, then the lighting shader lights every pixel from it. |
 
 | Uber rule | Value |
@@ -206,45 +206,86 @@ takes. No raster draw reads it: every raster draw shades at 1 × 1, including
 ## Decals
 
 A decal is a box that changes the surface of every opaque pixel inside it before
-the pixel is lit. Only `deferred` [material evaluation](#materials) draws
-decals; the other modes draw the scene without them and log one warning while a
-decal exists.
+the pixel is lit. Every [material evaluation](#materials) mode draws decals,
+with the same result up to the precision of the deferred G-buffer, unless
+`render.decals.enabled = false` leaves them out of the bake. Without them the
+scene draws as if it held no decal, and one warning is logged while a decal
+exists.
 
 The box is the cube from −0.5 to 0.5 on each axis of the decal's local space,
 placed by its [transform](/docs/reference/world#transforms): the scale is the
 box's size. A decal projects along its local −Z axis onto the surfaces in the
-box. A pixel's decal coordinates p are its world position in that local space,
-and it reads the decal's images at u = p.x + 0.5 and v = 0.5 − p.y, so the top
-of an image lies toward +Y. Images repeat outside their bounds, as material
-textures do, so give a decal's images transparent edges.
+box. A pixel's decal coordinates p are its world position in that local space.
+
+A decal draws with a material: a variant of a material whose `domain` is
+`Decal`. The material's graph says what the decal changes, from the inputs the
+[`Decal` domain](/docs/reference/assets/bemx#decal-domain) defines. Its
+`texcoord` is u = p.x + 0.5 and v = 0.5 − p.y, so the top of an image lies
+toward +Y. Images repeat outside their bounds, as material textures do, so give
+a decal's images transparent edges.
 
 | Field | Accepts | Default |
 | --- | --- | --- |
-| Albedo image | An image resource. Red, green, and blue are the base colour; alpha is the coverage | Required |
-| Normal image | An image resource holding a tangent-space normal, as glTF normal maps do: red along +X, green along +Y, blue along +Z | None, which keeps the surface's normal |
-| Roughness | A number from 0 to 1 | 0.5 |
+| Material | A material variant whose root material's `domain` is `Decal` | Required |
 
 For each decal that holds a pixel, the coverage is a = α × f. Here α is the
-albedo image's alpha, and f = clamp((c − 0.2) × 4, 0, 1) for c, the cosine
-between the triangle's geometric normal and the decal's +Z axis. Surfaces that
-face away from the decal or that it meets at a grazing angle take none of it.
-With a = 0 the pixel keeps its surface:
+graph's `opacity`, held to the range from 0 to 1, and
+f = clamp((c − 0.2) × 4, 0, 1) for c, the cosine between the triangle's
+geometric normal and the decal's +Z axis. Surfaces that face away from the decal
+or that it meets at a grazing angle take none of it. With a = 0 the pixel keeps
+its surface. Each surface input the graph connects blends into the pixel's
+surface, and one it leaves unconnected keeps the surface's value:
 
-| Property | After the decal |
+| Graph input | After the decal |
 | --- | --- |
-| `albedo` | mix(albedo, decal albedo, a), in linear colour. Alpha, the opacity, is unchanged |
-| `roughness` | mix(roughness, decal roughness, a) |
-| `normal` | normalize(mix(normal, n, a)), where n is the decal's normal image turned into world space by the decal's +X and +Y axes laid onto the surface. Unchanged without a normal image |
+| `base_color` | mix(albedo, `base_color`, a), in linear colour. The pixel's opacity is unchanged |
+| `metalness` | mix(metalness, `metalness`, a) |
+| `roughness` | mix(roughness, `roughness`, a) |
+| `occlusion` | mix(occlusion, `occlusion`, a) |
+| `emission` | mix(emission, `emission`, a) |
+| `normal` | normalize(mix(normal, n, a)), where n is the graph's normal in world space. A `normalmap` node's frame is the decal's +X and +Y axes laid onto the surface |
+| `opacity` | The coverage's α. Unconnected, it's 1: the decal covers its whole box |
 | Every other property | Unchanged |
 
 | Decal rule | Value |
 | --- | --- |
-| Order | Decals apply in the order they were created; a later decal applies over an earlier one. A decal created again under its handle keeps its place. |
+| Order | Decals apply in the order they were created; a later decal applies over an earlier one, and its graph's `normal` input reads the surface with the earlier ones blended in. A decal created again under its handle keeps its place. |
 | Limit | 256 decals in a scene. The ones created after the first 256 that remain aren't drawn, and one warning is logged. |
-| Images | A decal draws once its albedo image, and its normal image if it has one, are resident. Its images take slots among the 1,024 material textures. |
-| Level of detail | A decal image is sampled at the level its coordinates' change across the pixel selects, like a BEMX `image` node. |
-| Phase | Decals change opaque pixels only. Blended materials and the background take none. |
+| Material | A decal draws once its material and the images the material names are resident, and the shader of the surface under it holds the material's arm. Its material takes a slot among the 1,024 materials, and its images take slots among the 1,024 material textures. A decal whose material isn't of the `Decal` domain never draws. |
+| Parameters | A decal reads its material's dynamic parameters, or its own values once the application sets them on the decal's handle, as a mesh instance does. |
+| Level of detail | A decal's images are sampled at the level their coordinates' change across the pixel selects, like any BEMX `image` node. |
+| Phase | Decals change opaque pixels only. Blended materials and the background take none. Ray-traced lighting sees surfaces without their decals. |
 | Clusters | Each sink's view splits into the light clusters' 16 columns, 8 rows, and 24 depth slices, and each cluster lists the decals whose boxes overlap it. A pixel reads only the decals of its cluster. |
+
+### Decal arms
+
+Any decal can cover any opaque surface, so the bake compiles every decal
+material into every shader that evaluates opaque materials. Each such shader
+holds the decal loop and, inside it, one arm for every distinct decal program:
+the code of one decal material's graph with one set of static values. Decal
+variants that differ only in images or dynamic parameters share an arm.
+
+With M opaque material programs and D decal arms in the project:
+
+| Mode | Shaders that hold the decal arms | Arms compiled |
+| --- | --- | --- |
+| `pipelines`, `pipeline-tiles` | The evaluation shader of every opaque material program | M × D |
+| `uber` | Both opaque shaders | 2 × D |
+| `deferred` | The opaque surface shader | D |
+
+| Cost rule | Value |
+| --- | --- |
+| Shader size | Every arm adds its graph's code to each shader above, whether or not that decal ever covers that material's pixels. The code takes bake time, pipeline compile time, pipeline size, and registers in every opaque pixel's shader. The list modes pay for each arm once for each material program, so a project with many decal materials grows the most there and can slow down badly. |
+| Keeping it small | Use one decal material, such as the engine's `byte_engine/rendering/decal.bema`, and make each decal a variant that changes only its images and dynamic parameters: D stays 1. Each new graph, and each new set of static values, adds an arm to every shader above. |
+| Adding a decal material | A new decal arm makes every opaque material's shader stale in the list modes, and the opaque uber or surface shaders in the other modes, so the next bake builds them again. |
+| A shader baked before a decal material | It has no arm for the material, so the decal doesn't draw on that shader's surfaces until the shader is baked again. Development builds bake it again when the decal loads in the `uber` and `deferred` modes. |
+| Without decals in the scene | An opaque pixel reads the decal count and skips the rest. |
+| With decals | An opaque pixel also reads its cluster's list, tests each listed decal's box, and runs the arm of each decal that holds it. |
+| Left out | With `render.decals.enabled = false`, no shader holds decal code, decal materials bake into nothing, and the decal cluster pass doesn't exist. |
+
+The engine's `byte_engine/rendering/decal.bema` is a `Decal` material with an
+`albedo` image, whose colour is the `base_color` and whose alpha is the
+`opacity`, and a dynamic `roughness` that defaults to 0.5.
 
 ## Transparent phase
 
@@ -350,6 +391,7 @@ Read at startup and by BELD; see [render features](/docs/reference/parameters#re
 | Name | Accepts | Default | Effect |
 | --- | --- | --- | --- |
 | `render.subsurface.enabled` | Strict boolean | `false` | Subsurface scattering in material shaders, its targets, its pipeline, and its pass. See [subsurface scattering](#subsurface-scattering). |
+| `render.decals.enabled` | Strict boolean | `true` | The decal code in the shaders that evaluate opaque materials, the decal cluster pipeline, and its pass. See [decals](#decals). |
 | `render.material-evaluation` | `pipelines`, `pipeline-tiles`, `uber`, or `deferred`; anything else stops startup | `pipelines` | How material evaluation runs: `pipelines`, `pipeline-tiles`, `uber`, or `deferred`. See [materials](#materials). |
 | `render.material-tiles.threshold` | 1 through 64; anything else stops startup | `32` | Under `pipeline-tiles`, how many of an 8 × 8-pixel tile's 64 pixels a pipeline must cover for its list to hold the tile, 1 through 64. The other modes ignore it. See [materials](#materials). |
 | `render.shading-rate.enabled` | Strict boolean | `false` | [Variable rate shading](#variable-rate-shading) of the opaque phase: the rate and fill pipelines, the rate test in the material prepasses and evaluation shaders, and the transform store every frame. |

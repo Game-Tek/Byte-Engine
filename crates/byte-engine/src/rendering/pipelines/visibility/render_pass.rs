@@ -250,7 +250,7 @@ use super::geometry::skinning::SkinningPass;
 use super::layout::set_layouts;
 use super::layout::shader_data::{DecalTable, LightingData, MaterialEvaluationPushConstant};
 use super::layout::{MAX_TASK_VIEWS, VIEW_COUNT};
-use super::materials::features::{MaterialEvaluationMode, VisibilityFeatures};
+use super::materials::features::VisibilityFeatures;
 use super::materials::shader_generator::MESHLET_DRAW_PUSH_CONSTANT_SIZE;
 use super::scene::RenderInfo;
 use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
@@ -305,7 +305,7 @@ stage_counters! {
 	/// The virtual shadow map's page passes and page draw.
 	virtual_shadow_maps: "virtual-shadow-maps",
 	light_clusters: "light-clusters",
-	/// The decals bucketed into the light clusters, in frames with decals under `deferred` material evaluation.
+	/// The decals bucketed into the light clusters, in frames with decals.
 	decal_clusters: "decal-clusters",
 	visibility_early: "visibility-early",
 	/// The farthest-depth pyramid that occlusion culling tests meshlets against.
@@ -583,7 +583,7 @@ pub(crate) struct VisibilityRenderPass {
 	pipeline_manager: PipelineManagerClient,
 	cascade_fit: CascadeFitPass,
 	light_clusters: LightClusterPass,
-	/// Present only under `deferred` material evaluation, whose surface shaders blend decals.
+	/// Present unless the project leaves decals out; every opaque evaluation shader blends them.
 	decal_clusters: Option<DecalClusterPass>,
 	visibility: VisibilityPass,
 	transparent: TransparentPass,
@@ -707,7 +707,7 @@ impl VisibilityRenderPass {
 		let probe_resolve =
 			probe_gi.then(|| ProbeResolvePass::new(context, &min_depth_pyramid, targets.indirect_diffuse, &debug_views));
 		let light_clusters = LightClusterPass::new(context, &pipeline_manager, lighting_data, evaluation);
-		let decal_clusters = (features.material_evaluation == MaterialEvaluationMode::Deferred).then(|| {
+		let decal_clusters = features.decals.then(|| {
 			DecalClusterPass::new(
 				context,
 				&pipeline_manager,
@@ -1262,7 +1262,7 @@ impl VisibilityRenderPass {
 			}
 			// Both material evaluation layers read the clusters, and nothing before them does.
 			c.counter(counters.light_clusters, &light_clusters);
-			// The deferred surface shaders read the decal masks, which bucket into the clusters the line above laid out.
+			// The opaque evaluation shaders read the decal masks, which bucket into the clusters the line above laid out.
 			if let Some(decal_clusters) = &decal_clusters {
 				c.counter(counters.decal_clusters, decal_clusters);
 			}

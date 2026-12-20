@@ -129,8 +129,8 @@ MaterialEvaluation: layer {
 	// The previous frame's light blurred into the reflection light pyramid: mip 0 is half the lit image's size, and
 	// each mip after it half the one before. Reflections wider than a pixel read it. See `reflections.rs`.
 	previous_lit_pyramid: descriptor<{ type: Texture2D, binding: 23, access: read, sampler: reflection_light }>;
-	// The frame's decals and the decal-cluster pass's masks, which the deferred surface shaders blend into the surface
-	// before they write the G-buffer. See `decals.besl`.
+	// The frame's decals and the decal-cluster pass's masks, which the opaque evaluation shaders blend into the surface
+	// before they light it or write the G-buffer. See `decals.besl`.
 	decal_table: descriptor<{ type: DecalTable, binding: 24, access: read, memory: device }>;
 	decal_cluster_masks: descriptor<{ type: DecalClusterMasks, binding: 25, access: read, memory: device }>;
 	// The camera constants every writer of `Velocity` reads; see `layouts/velocity.besl`.

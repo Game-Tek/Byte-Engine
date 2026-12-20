@@ -341,6 +341,7 @@ inputs count, and the shader stage the graph becomes.
 | `World` | Meshes in the scene, and every material a glTF or FBX file describes | Compute |
 | `UI` | Fill layers of user interface containers | Fragment |
 | `Impostor` | [Impostor](/docs/reference/rendering/visibility/impostors#impostor-domain) primitives, from blended atlas frames | Fragment and compute |
+| `Decal` | [Decals](/docs/reference/rendering/visibility/materials#decals), over the opaque surfaces in each decal's box | None of its own: one arm in every shader that evaluates an opaque material |
 
 ### World domain
 
@@ -378,6 +379,35 @@ and coverage inside it.
 - A UI material can't declare a `Texture2D` variable.
 - Every value parameter of a UI material, static or dynamic, can take a value
   from each element that paints with it.
+
+### Decal domain
+
+A `Decal` graph changes the surface of the opaque pixels inside a
+[decal](/docs/reference/rendering/visibility/materials#decals)'s box. It runs
+once for each decal that holds a pixel, after the pixel's own material. For
+the pixel's decal coordinates p:
+
+| Input | Value in the Decal domain |
+| --- | --- |
+| `texcoord` | `vector2`: p.x + 0.5, 0.5 − p.y, so 0, 0 is the box's corner toward −X and +Y |
+| `position` | `vector3`: the pixel's world position |
+| `normal` | `vector3`: the surface's shading normal before this decal, in world space |
+| `tangent`, `bitangent` | `vector3`: the box's +X and +Y axes laid onto the surface, in world space |
+| `viewdirection`, `time`, `screenposition` | As in the World domain |
+| `parameter`, `image`, `field` | The values, images, and fields of the decal's material |
+
+| Surface input | Meaning in the Decal domain |
+| --- | --- |
+| `opacity` | The decal's coverage α at the pixel, held to the range 0 to 1 |
+| `base_color`, `metalness`, `roughness`, `occlusion`, `emission` | The value the decal blends over the surface's by its coverage |
+| `normal` | The normal the decal blends over the surface's: a `normalmap` node's result in the frame of `tangent`, `bitangent`, and `normal`, or any other value in world space |
+
+- A surface input the graph leaves out keeps the surface's value: the
+  defaults of the [surface](#surface) table don't apply, except `opacity`'s.
+- A Decal graph that reads `scenecolor`, `sceneposition`, `parallax`, or a
+  `geompropvalue` fails to bake.
+- A Decal graph that connects `transmission`, `translucency`,
+  `subsurface_radius`, `thickness`, or `displacement` fails to bake.
 
 ## .bemx files
 

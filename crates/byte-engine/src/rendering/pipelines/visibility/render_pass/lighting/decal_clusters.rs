@@ -1,6 +1,6 @@
 //! GPU decal bucketing: records which decals' boxes overlap each of one sink's light clusters.
 //!
-//! The deferred surface shaders blend a pixel's decals from its cluster instead of the whole decal table, so their cost
+//! The opaque evaluation shaders blend a pixel's decals from its cluster instead of the whole decal table, so their cost
 //! follows the decals near a pixel rather than the decals in the scene. See the rendering reference's decals.
 
 use ghi::context::{Context as _, ContextCreate as _};
@@ -13,10 +13,10 @@ use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::{PipelineManagerClient, SetBinder};
 
-/// The `DecalClusterPass` struct buckets the decal table into one sink's light clusters before the deferred surface
+/// The `DecalClusterPass` struct buckets the decal table into one sink's light clusters before the opaque evaluation
 /// shaders read them.
 ///
-/// Only `deferred` material evaluation creates it. It runs once per sink and frame, after the light-cluster pass,
+/// Every material evaluation mode creates it, unless the project leaves decals out. It runs once per sink and frame, after the light-cluster pass,
 /// whose cluster parameters it reads, and only in frames with decals. Create it with [`DecalClusterPass::new`], which
 /// also binds the table and its masks into the material-evaluation descriptor set.
 pub(in super::super) struct DecalClusterPass {

@@ -1,0 +1,12 @@
+// The default decal: the image's color paints the surface, its alpha is the decal's coverage, and `roughness` replaces
+// the surface's roughness where the decal covers it. Every decal variant binds its own image, so the parent's empty
+// image only stands in for it.
+{
+	nodes: [
+		{ name: "texel", node: "image", texture: "albedo", type: "vector4" },
+		{ name: "color", node: "swizzle", in: "texel", channels: "rgb" },
+		{ name: "coverage", node: "extract", in: "texel", index: 3 },
+		{ name: "roughness", node: "parameter", parameter: "roughness", type: "float" },
+		{ name: "surface", node: "surface", base_color: "color", opacity: "coverage", roughness: "roughness" },
+	],
+}

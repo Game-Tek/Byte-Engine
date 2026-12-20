@@ -136,7 +136,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		}
 		let dispatches = self.mesh_work.dispatches();
 
-		// Decals blend into the surfaces the deferred surface shaders write, so every sink reads one table.
+		// Decals blend into the surfaces the opaque evaluation shaders shade, so every sink reads one table.
 		let decal_count = debug_span!("Visibility::write_decals").in_scope(|| self.write_decals(frame));
 		self.scene.render_info.decal_count = decal_count;
 		crate::rendering::warn_once(&mut self.reported_limits[0], self.scene.lights.len() > MAX_LIGHTS, || {

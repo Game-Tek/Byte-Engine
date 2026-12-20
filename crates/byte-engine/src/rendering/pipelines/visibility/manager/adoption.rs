@@ -259,8 +259,6 @@ impl VisibilityPipelineManager {
 			self.adopt_ies_profile(id, index, photometry);
 			return false;
 		}
-		// Decals name their images by ID, and a material may have loaded one before any decal asked for it.
-		self.resident_textures.insert(id, index);
 		// A finer image replacing a coarse one, or a texture whose materials still wait on other resources, changes no
 		// material's readiness, so the material lists stay.
 		self.readiness.set_texture_ready(index, true)
@@ -346,6 +344,7 @@ impl VisibilityPipelineManager {
 			double_sided,
 			coverage_arm,
 			impostor,
+			decal,
 			displacement,
 			texture_slots: textures,
 			parameters,
@@ -388,6 +387,7 @@ impl VisibilityPipelineManager {
 			double_sided,
 			coverage_arm,
 			impostor,
+			decal,
 			displacement,
 			reads_backdrop,
 			scatters,
@@ -399,7 +399,8 @@ impl VisibilityPipelineManager {
 	/// once the uber shader of its phase and kind holds it.
 	pub(super) fn covers(&self, evaluation: MaterialEvaluator<ghi::PipelineHandle>, alpha_mode: AlphaMode) -> bool {
 		match evaluation {
-			MaterialEvaluator::Pipeline(_) => true,
+			// Every per-material shader baked after a decal material holds its arm, and none lists its arms.
+			MaterialEvaluator::Pipeline(_) | MaterialEvaluator::Embedded(_) => true,
 			MaterialEvaluator::Arm(key) => self.uber_shaders
 				[UberVariant::of_arm(key, matches!(alpha_mode, AlphaMode::Blend)).index()]
 			.as_ref()
@@ -459,7 +460,7 @@ impl VisibilityPipelineManager {
 		for material in self.loaded_materials.iter().flatten() {
 			let displacement = material.displacement.map(|displacement| displacement.arm);
 			let evaluation_failed = match material.evaluation {
-				MaterialEvaluator::Pipeline(_) => false,
+				MaterialEvaluator::Pipeline(_) | MaterialEvaluator::Embedded(_) => false,
 				MaterialEvaluator::Arm(key) => {
 					let variant = UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend));
 					!self.uber_shaders_loading[variant.index()] && !self.covers(material.evaluation, material.alpha_mode)
@@ -527,7 +528,7 @@ impl VisibilityPipelineManager {
 		self.uber_shaders_loading[variant.index()] = false;
 		self.refresh_materials(|material| match material.evaluation {
 			MaterialEvaluator::Arm(key) => UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend)) == variant,
-			MaterialEvaluator::Pipeline(_) => false,
+			MaterialEvaluator::Pipeline(_) | MaterialEvaluator::Embedded(_) => false,
 		});
 	}
 
@@ -625,7 +626,7 @@ impl VisibilityPipelineManager {
 			.filter(|material| self.readiness.is_material_ready(material.index))
 			.filter_map(|material| match material.evaluation {
 				MaterialEvaluator::Pipeline(pipeline) => Some((pipeline, material)),
-				MaterialEvaluator::Arm(_) => None,
+				MaterialEvaluator::Arm(_) | MaterialEvaluator::Embedded(_) => None,
 			})
 			.collect::<Vec<_>>();
 		ready.sort_unstable_by_key(|(pipeline, material)| (*pipeline, material.index));

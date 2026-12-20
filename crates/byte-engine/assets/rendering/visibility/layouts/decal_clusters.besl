@@ -2,7 +2,7 @@
 // per-cluster decal masks it writes.
 //
 // The pass buckets the decal table into the clusters of one sink's view frustum, the same 16 columns, 8 rows, and 24
-// depth slices the light clusters use, so a deferred surface shader only visits the decals whose boxes can hold its
+// depth slices the light clusters use, so an opaque evaluation shader only visits the decals whose boxes can hold its
 // pixel. One workgroup fills one cluster, and each of its 8 threads tests 32 decals and writes one mask word, so no
 // two threads write the same word.
 

@@ -227,7 +227,7 @@ visibility pipeline answers it by creating a `DrawReady` in the world.
 
 Each sink records these stages in order, and each reports a `stage.<name>`
 metric when it runs: `skinning`, `displacement`, `shadow-maps`, `shadow-depth-pyramid`,
-`light-clusters`, `acceleration-structures`, `surfel-grid`, `surfel-trace`,
+`light-clusters`, `decal-clusters`, `acceleration-structures`, `surfel-grid`, `surfel-trace`,
 `surfel-validate`, `surfel-integrate`, `probe-schedule`, `probe-trace`, `probe-update`,
 `visibility-early`, `max-depth-pyramid`, `visibility-late`, `shading-rate`,
 `material-prepasses`, `min-depth-pyramid`, `cascade-fit`, `virtual-shadow-maps`, `screen-space`,
@@ -237,7 +237,8 @@ that surfel GI lights, the probe stages in a frame that probe GI lights, and
 `acceleration-structures` in either. `material-prepasses` runs only when `render.material-evaluation = pipelines` or `render.material-evaluation = pipeline-tiles`, and lists only the opaque phase's pixels. `shading-rate` and `shading-rate-fill`
 run only when `render.shading-rate.enabled = true` at startup, and `shading-rate-fill` not under `deferred`; see
 [variable rate shading](/docs/reference/rendering/visibility/materials#variable-rate-shading). `subsurface` runs only when `render.subsurface.enabled = true`
-at startup. `backdrop` runs only in a frame that draws transparent surfaces
+at startup. `decal-clusters` runs only in a frame with
+[decals](/docs/reference/rendering/visibility/materials#decals), and never when `render.decals.enabled = false` at startup. `backdrop` runs only in a frame that draws transparent surfaces
 while a loaded blended material reads `scenecolor` or `sceneposition`.
 `velocity` keeps each instance's transform to clip space for the next frame's `Velocity` and [shading rate](/docs/reference/rendering/visibility/materials#variable-rate-shading), and runs only in a frame where an enabled pass of the sink reads `Velocity`, or while `render.shading-rate.enabled = true`, such as [temporal antialiasing](/docs/reference/rendering#temporal-antialiasing) or [motion blur](/docs/reference/rendering#motion-blur). `material-evaluation` writes `Velocity` and clears `Reactive` in that frame, and `material-prepasses` writes them where no surface shows.
 

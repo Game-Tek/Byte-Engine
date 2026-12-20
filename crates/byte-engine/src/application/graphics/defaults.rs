@@ -356,6 +356,8 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 	let visibility = VisibilityShaderGenerator::with_features(features);
 	// Impostor materials share the visibility renderer's shaders, with the frame blend in front of their graphs.
 	asset_manager.set_program_generator(resource_management::asset::impostor::IMPOSTOR_DOMAIN, visibility.impostors());
+	// Decal materials have no shader of their own: the opaque evaluation shaders embed them.
+	asset_manager.set_program_generator(crate::rendering::decal::DECAL_DOMAIN, visibility.decals());
 	asset_manager.set_program_generator(WORLD_DOMAIN, visibility);
 	asset_manager.set_program_generator(UI_DOMAIN, UiShaderGenerator::new());
 	asset_manager.set_program_transform(CommonShaderGenerator::with_features(features));

@@ -27,9 +27,11 @@ pub(crate) const GTAO_PIPELINES: [&str; 1] = ["gtao"];
 /// Count, offset, and pixel-mapping prepasses used only by list-based evaluation modes.
 pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "material-offset", "pixel-mapping"];
 
-/// [`MaterialEvaluationMode::Deferred`] pipelines and decal clusters (`deferred-vertex` stays baked for shared passes).
-pub(crate) const DEFERRED_PIPELINES: [&str; 5] = [
-	"decal-clusters",
+/// The pass that lists each light cluster's decals, named as `Pipelines::request` takes it.
+pub(crate) const DECAL_PIPELINES: [&str; 1] = ["decal-clusters"];
+
+/// [`MaterialEvaluationMode::Deferred`] pipelines (`deferred-vertex` stays baked for shared passes).
+pub(crate) const DEFERRED_PIPELINES: [&str; 4] = [
 	"deferred-surface",
 	"deferred-lighting",
 	"deferred-lighting-local",
@@ -109,6 +111,8 @@ pub const BAKED_GI_ENABLED_PARAMETER: &str = "baked-gi.enabled";
 pub const CONTACT_SHADOWS_ENABLED_PARAMETER: &str = "contact-shadows.enabled";
 /// [`RENDER_PARAMETERS`] toggle building subsurface scattering targets, shader split, and spread pass.
 pub const SUBSURFACE_ENABLED_PARAMETER: &str = "subsurface.enabled";
+/// [`RENDER_PARAMETERS`] toggle building decals into the opaque evaluation shaders, and the decal-cluster pass.
+pub const DECALS_ENABLED_PARAMETER: &str = "decals.enabled";
 /// [`RENDER_PARAMETERS`] toggle building variable rate shading pipelines and shader tests.
 pub const SHADING_RATE_ENABLED_PARAMETER: &str = "shading-rate.enabled";
 /// [`RENDER_PARAMETERS`] shadowed sun count (1..=4); >1 keeps multi-sun resolve code in shaders.
@@ -303,6 +307,8 @@ pub struct VisibilityFeatures {
 	pub virtual_shadows: bool,
 	/// Subsurface scattering outputs and diffuse spread pass.
 	pub subsurface: bool,
+	/// Decals: the block every opaque evaluation shader blends them with, and the decal-cluster pass.
+	pub decals: bool,
 	/// Variable rate shading rate/fill stages and shader tests.
 	pub shading_rate: bool,
 	/// Max shadowed suns (1..=4); 1 strips multi-sun resolve code to save registers.
@@ -342,6 +348,8 @@ impl Default for VisibilityFeatures {
 			virtual_shadows: false,
 			// Its targets and pass cost every frame, so only projects that draw skin or wax build it in.
 			subsurface: false,
+			// A scene without decals pays one count read a pixel, so they stay in until a project leaves them out.
+			decals: true,
 			// The rate stage and the fill cost every frame, so projects opt in once they measure a gain.
 			shading_rate: false,
 			// Most scenes have one sun, and code for more costs every pixel of the sun visibility resolve.
@@ -384,6 +392,7 @@ impl VisibilityFeatures {
 						== super::super::DirectionalShadowTechnique::Virtual
 				}),
 			subsurface: built_in(SUBSURFACE_ENABLED_PARAMETER, defaults.subsurface),
+			decals: built_in(DECALS_ENABLED_PARAMETER, defaults.decals),
 			shading_rate: built_in(SHADING_RATE_ENABLED_PARAMETER, defaults.shading_rate),
 			shadowed_suns: parameters
 				.get_parameter(DIRECTIONAL_LIGHTS_MAX_PARAMETER)
@@ -438,7 +447,7 @@ impl VisibilityFeatures {
 	}
 
 	/// Maps `(member_or_prefix, asset_dir, asset_stems, built_in)` for shader stripping and asset exclusion.
-	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 23] {
+	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 24] {
 		use super::super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
@@ -491,6 +500,8 @@ impl VisibilityFeatures {
 			("OCCLUSION_PAGES", "visibility/", &[], self.virtual_shadows),
 			// Material evaluation's subsurface outputs and images all start with this prefix.
 			("subsurface_", "visibility/", &SUBSURFACE_PIPELINES, self.subsurface),
+			// The decal block's locals, and the table and masks it reads, all start with this prefix.
+			("decal_", "visibility/", &DECAL_PIPELINES, self.decals),
 			// Rate image member + VRS pipelines.
 			("shading_rate", "visibility/", &SHADING_RATE_PIPELINES, self.shading_rate),
 			// Guards multi-sun loops in sun visibility and contact shadows.
@@ -901,6 +912,7 @@ mod tests {
 			contact_shadows: false,
 			virtual_shadows: false,
 			subsurface: false,
+			decals: false,
 			shading_rate: false,
 			shadowed_suns: 1,
 			debug_views: false,
@@ -949,6 +961,14 @@ mod tests {
 			assert!(pipelines.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
 			assert!(!deferred.excludes(&id), "asset: {asset}");
+		}
+		// Every mode blends decals, so each keeps the decal-cluster pass until a project leaves decals out.
+		for extension in ["pipeline", "besl"] {
+			let id = format!("byte_engine/rendering/visibility/decal-clusters.{extension}");
+			for features in [pipelines, pipeline_tiles, uber, deferred] {
+				assert!(!features.excludes(&id));
+				assert!(VisibilityFeatures { decals: false, ..features }.excludes(&id));
+			}
 		}
 		// Every mode draws the transparent phase forward with the transparent uber shaders.
 		let shaders = |transparent: bool| -> Vec<&str> {

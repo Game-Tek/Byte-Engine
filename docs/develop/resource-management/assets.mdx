@@ -107,6 +107,40 @@ Keep these rules when you change it:
 
 `directory_defaults_merge_under_the_sidecar_from_the_root_down` in `storage_backend.rs` guards the order and the merge, and `lazy_baking_reuses_fresh_assets_and_rebakes_changed_sources_and_sidecars` in `manager.rs` guards freshness when a directory default is created or edited.
 
+### Embedded domains
+
+A material's shader can hold the code of other materials: the visibility
+pipeline's opaque shaders hold every decal material's. A `ProgramGenerator`
+asks for that with `embedded_domains`, and the material handler does the rest
+in `embedded_programs`, before it calls `generate`:
+
+1. It lists the `.bema` sources and reads each one's parent chain to find the
+   variants whose root material has one of those domains. The reads only pick
+   what to bake, so they aren't inputs.
+2. It bakes each variant found as a dependency, so one that no bake reached
+   yet is embedded too.
+3. It adds the stored variants of each domain from a query, keys each with the
+   generator's `embedded_key`, and passes one arm per key to `generate`, in
+   key order.
+
+Keep these rules when you change it:
+
+- The listing, the query, and every embedded variant are inputs of the
+  embedding material, so adding, removing, or editing one makes it stale. That
+  is the cost a generator accepts by naming a domain: every material of its own
+  domain bakes again.
+- The polled variants count whatever the query returns. A store that was empty
+  when it opened answers no query, and a first development run would otherwise
+  embed nothing.
+- An embedded domain must not embed the embedding one back: the two bakes would
+  wait on each other.
+- Assembled shaders don't use this path. A generator of the other domain
+  claims them with `assembles`, and the assembled bake reads every variant
+  from the store.
+
+`a_material_embeds_every_variant_of_the_domains_its_generator_names` in the
+material handler's tests guards the poll, the shared arm, and the staleness.
+
 ## Trace asset baking
 
 Use `BakeContext::info`, `BakeContext::warn`, or `BakeContext::error` when a handler needs to explain a bake decision or problem.

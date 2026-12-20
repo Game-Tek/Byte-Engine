@@ -10,6 +10,184 @@ async fn load_program_modules(context: &BakeContext<'_>, generator: &dyn Program
 	Ok(modules)
 }
 
+/// The `VariantProgram` struct owns what a bake reads of one material variant to build its arm, so the
+/// [`AssembledMaterial`] passed to a [`ProgramGenerator`] can borrow it. Read one with [`VariantProgram::read`].
+struct VariantProgram {
+	graph: bemx::Graph,
+	parameters: Vec<MaterialParameter>,
+	identity: u64,
+	static_values: Vec<Vec<f32>>,
+	alpha_mode: AlphaMode,
+	domain: String,
+}
+
+impl VariantProgram {
+	/// Reads the baked variant `variant`, whose ID is `id`, and its material, or returns `None` when `wanted` refuses
+	/// the material's domain. Both become inputs of the bake, so a change to the program builds the arm again.
+	async fn read(
+		context: &BakeContext<'_>,
+		id: &str,
+		variant: &Link<VariantModel>,
+		wanted: impl Fn(&str) -> bool,
+		fail: &impl Fn(String) -> LoadErrors,
+	) -> Result<Option<Self>, LoadErrors> {
+		let read_error = |_| {
+			fail(format!(
+				"Failed to read variant '{id}' or its material. The most likely cause is a resource baked by another engine version. Bake again with `beld bake --force`."
+			))
+		};
+		let variant = context.model(variant).await.map_err(read_error)?;
+		let material = context.model(&variant.material).await.map_err(read_error)?;
+		if !wanted(&material.domain) {
+			return Ok(None);
+		}
+		Ok(Some(Self {
+			graph: material.program.graph().map_err(fail)?,
+			parameters: material.program.parameters(),
+			identity: material.program.identity,
+			static_values: variant.static_values().map(<[f32]>::to_vec).collect(),
+			alpha_mode: variant.alpha_mode,
+			domain: material.domain,
+		}))
+	}
+
+	fn material(&self) -> AssembledMaterial<'_> {
+		AssembledMaterial {
+			graph: &self.graph,
+			parameters: &self.parameters,
+			identity: self.identity,
+			static_values: &self.static_values,
+			alpha_mode: self.alpha_mode,
+			domain: &self.domain,
+		}
+	}
+}
+
+/// Returns the index of the first of `materials` for each key `key` gives, in key order, so the same materials
+/// always build the same arms. A material `key` gives no key for has no arm.
+///
+/// Two materials share a key when they share a program and static values; any other pair that does is a hash
+/// collision, which fails with the text to report.
+fn arms_by_key(
+	materials: &[AssembledMaterial<'_>],
+	key: impl Fn(&AssembledMaterial<'_>) -> Result<Option<u32>, String>,
+) -> Result<std::collections::BTreeMap<u32, usize>, String> {
+	let mut by_key = std::collections::BTreeMap::<u32, usize>::new();
+	for (index, material) in materials.iter().enumerate() {
+		let Some(key) = key(material)? else {
+			continue;
+		};
+		let arm = &materials[*by_key.entry(key).or_insert(index)];
+		if arm.identity != material.identity || arm.static_values != material.static_values {
+			return Err(format!(
+				"Two different materials hash to arm key {key}. The most likely cause is a rare collision of the 32-bit key. Change one of the two materials' static values or graphs slightly, then bake again."
+			));
+		}
+	}
+	Ok(by_key)
+}
+
+/// The `EmbeddedPrograms` struct owns the variants a generator's per-material programs embed. Build one with
+/// [`embedded_programs`], then pass [`Self::arms`] of [`Self::materials`] to [`ProgramGenerator::generate`].
+#[derive(Default)]
+struct EmbeddedPrograms {
+	/// The variants with an arm, in key order, each with its key's decimal literal.
+	programs: Vec<(String, VariantProgram)>,
+}
+
+impl EmbeddedPrograms {
+	fn materials(&self) -> Vec<AssembledMaterial<'_>> {
+		self.programs.iter().map(|(_, program)| program.material()).collect()
+	}
+
+	/// Returns one arm per program, which borrows `materials`, the result of [`Self::materials`].
+	fn arms<'a>(&'a self, materials: &'a [AssembledMaterial<'a>]) -> Vec<AssembledArm<'a>> {
+		let arms = self.programs.iter().zip(materials);
+		arms.map(|((key, _), material)| AssembledArm { key, material }).collect()
+	}
+}
+
+/// Returns the domain of the root material the `.bema` source `id` is a variant of, or `None` when `id` is a root
+/// material, can't be read, or its chain of parents is longer than a variant of a variant.
+///
+/// The read isn't recorded as an input of the bake: it only decides which variants [`embedded_programs`] bakes, and
+/// each of those becomes an input when it's baked.
+async fn variant_source_domain(context: &BakeContext<'_>, id: &str) -> Option<String> {
+	let read = async |id: &str| {
+		let bytes = context
+			.asset_storage_backend
+			.inner
+			.resolve(ResourceId::new(id), context.allocator)
+			.await
+			.ok()?;
+		asset::parse_json(std::str::from_utf8(&bytes).ok()?).ok()
+	};
+	let mut parent = read(id).await?["parent"].as_str()?.to_string();
+	// A variant's parent is a material, or another variant whose parent is one.
+	for _ in 0..2 {
+		let asset = read(&parent).await?;
+		match asset["parent"].as_str() {
+			Some(next) => parent = next.to_string(),
+			None => return asset["domain"].as_str().map(str::to_string),
+		}
+	}
+	None
+}
+
+/// Finds, bakes, and reads every variant of the domains `generator` embeds in its per-material programs, such as the
+/// decal materials a surface shader blends.
+///
+/// It polls the `.bema` sources for variants of those domains and bakes each as a dependency, so a variant no bake
+/// has reached yet is embedded too. It then adds the store's variants of each domain, such as ones another handler
+/// generated. Both the listing and the query are inputs: a variant added, removed, or moved to another domain makes
+/// the material that embeds them stale. A generator that embeds nothing reads nothing.
+async fn embedded_programs(
+	context: &BakeContext<'_>,
+	generator: &dyn ProgramGenerator,
+	fail: &impl Fn(String) -> LoadErrors,
+) -> Result<EmbeddedPrograms, LoadErrors> {
+	let domains = generator.embedded_domains();
+	if domains.is_empty() {
+		return Ok(EmbeddedPrograms::default());
+	}
+
+	let mut polled = Vec::new();
+	for source in context.source_ids("*.bema").await? {
+		if variant_source_domain(context, &source)
+			.await
+			.is_some_and(|domain| domains.contains(&domain.as_str()))
+		{
+			polled.push(source);
+		}
+	}
+	context.bake_dependencies::<VariantModel>(&polled, 8).await?;
+
+	// The polled variants count whatever the query returns: a store that was empty when it opened answers no query.
+	let mut ids = polled;
+	for domain in domains {
+		ids.extend(context.query_resources(Query::new("Variant").eq("domain", *domain)).await?);
+	}
+	ids.sort_unstable();
+	ids.dedup();
+	let variants = context.bake_dependencies::<VariantModel>(&ids, 8).await?;
+
+	let mut programs = Vec::with_capacity(variants.len());
+	for (id, variant) in ids.iter().zip(&variants) {
+		programs.extend(VariantProgram::read(context, id, variant, |_| true, fail).await?);
+	}
+	let materials = programs.iter().map(VariantProgram::material).collect::<Vec<_>>();
+	let by_key = arms_by_key(&materials, |material| generator.embedded_key(material)).map_err(fail)?;
+	drop(materials);
+	// Keep only the program of each arm, beside its key.
+	let mut programs = programs.into_iter().map(Some).collect::<Vec<_>>();
+	Ok(EmbeddedPrograms {
+		programs: by_key
+			.into_iter()
+			.filter_map(|(key, index)| Some((key.to_string(), programs[index].take()?)))
+			.collect(),
+	})
+}
+
 /// The ID of the [`SpecializedShaders`] that lists the shaders a DX12 bake compiled specialization variants for. The
 /// variants of each one are the [`ShaderVariants`] at [`shader_variants_id`].
 ///
@@ -359,13 +537,18 @@ impl BEMAAssetHandler {
 			// from the stored shader only in the constants it defines.
 			let graph = material.program.graph().map_err(shader_fail)?;
 			let parameters = material.program.parameters();
+			let embedded = embedded_programs(&context, generator, &shader_fail).await?;
+			let embedded_materials = embedded.materials();
+			let embedded = embedded.arms(&embedded_materials);
 			let (program, settings) = match stage {
 				ShaderTypes::ClosestHit => (
 					generator.generate_hit(&graph, &parameters, &modules),
 					closest_hit_material_stage(shader),
 				),
 				_ => {
-					let generated = generator.generate(&graph, &parameters, &modules).map_err(shader_fail)?;
+					let generated = generator
+						.generate(&graph, &parameters, &embedded, &modules)
+						.map_err(shader_fail)?;
 					let (program, settings) = generated.ok_or_else(|| shader_fail("Material shader has no program. Its generator omitted this stage. Bake again with matching renderer settings.".into()))?;
 					(Ok(Some(program)), settings.name(shader.to_string()))
 				}
@@ -442,7 +625,12 @@ impl BEMAAssetHandler {
 		let graph = bemx::json::parse(source)
 			.map_err(|error| compile_error(format!("Failed to read material graph '{}': {error}", path.as_ref())))?;
 		let modules = load_program_modules(&context, generator).await.map_err(compile_error)?;
-		let program = generator.generate(&graph, parameters, &modules).map_err(compile_error)?;
+		let embedded = embedded_programs(&context, generator, &compile_error).await?;
+		let embedded_materials = embedded.materials();
+		let embedded = embedded.arms(&embedded_materials);
+		let program = generator
+			.generate(&graph, parameters, &embedded, &modules)
+			.map_err(compile_error)?;
 		let hit_program = generator.generate_hit(&graph, parameters, &modules).map_err(compile_error)?;
 
 		let hit_shader_id = format!("{}#hit-shader", material.as_ref());
@@ -917,6 +1105,9 @@ async fn store_generated_shaders(
 	let compiler_identity = context.shader_compiler_identity().await.map_err(compile_error)?;
 	let compiler_identity = compiler_identity.as_str();
 	let modules = load_program_modules(&context, generator).await.map_err(compile_error)?;
+	let embedded = embedded_programs(&context, generator, &compile_error).await?;
+	let embedded_materials = embedded.materials();
+	let embedded = embedded.arms(&embedded_materials);
 
 	// Generated materials are hit the same way as authored ones; the generator picks their evaluation stage.
 	let hit_settings = closest_hit_material_stage(&compiler_name);
@@ -941,7 +1132,7 @@ async fn store_generated_shaders(
 				// equal programs are what make two materials share an entry.
 				let material_program = MaterialProgram::new(&material.graph, &parameters).map_err(compile_error)?;
 				let (prepared, key) = match generator
-					.generate(&material.graph, &parameters, &modules)
+					.generate(&material.graph, &parameters, &embedded, &modules)
 					.map_err(compile_error)?
 				{
 					Some((program, settings)) => {
@@ -1012,64 +1203,24 @@ pub(crate) async fn assemble_shader(
 		context.error(shader_compilation_error_message(assembled, &error));
 		LoadErrors::FailedToProcess
 	};
-	// Each variant's program, parameters, and static values, owned here so the materials below can borrow them.
+	// A variant of a domain no claiming generator draws is no arm of the shader.
+	let generator_of = |domain: &str| {
+		let claiming = generators.iter().find(|(claimed, _)| *claimed == domain);
+		claiming.map(|(_, generator)| *generator)
+	};
 	let mut programs = Vec::with_capacity(variants.len());
 	for (id, variant) in ids.iter().zip(variants) {
-		let read_error = |_| {
-			fail(format!(
-				"Failed to read variant '{id}' or its material. The most likely cause is a resource baked by another engine version. Bake again with `beld bake --force`."
-			))
-		};
-		// Reading the variant's material makes it an input too, so a change to its program assembles the shader again.
-		let variant = context.model(variant).await.map_err(read_error)?;
-		let material = context.model(&variant.material).await.map_err(read_error)?;
-		// A variant of a domain no claiming generator draws is no arm of the shader.
-		let Some(generator) = generators.iter().position(|(domain, _)| *domain == material.domain) else {
-			continue;
-		};
-		let program = material.program;
-		let static_values = variant.static_values().map(<[f32]>::to_vec).collect::<Vec<_>>();
-		programs.push((
-			program.graph().map_err(fail)?,
-			program.parameters(),
-			program.identity,
-			static_values,
-			variant.alpha_mode,
-			generator,
-		));
+		let claimed = |domain: &str| generator_of(domain).is_some();
+		programs.extend(VariantProgram::read(&context, id, variant, claimed, &fail).await?);
 	}
-	let materials = programs
-		.iter()
-		.map(|(graph, parameters, identity, static_values, alpha_mode, generator)| {
-			(
-				AssembledMaterial {
-					graph,
-					parameters,
-					identity: *identity,
-					static_values,
-					alpha_mode: *alpha_mode,
-					domain: generators[*generator].0,
-				},
-				generators[*generator].1,
-			)
-		})
-		.collect::<Vec<_>>();
+	let materials = programs.iter().map(VariantProgram::material).collect::<Vec<_>>();
 
-	// One arm per key, in key order, so the same materials always assemble the same program. Two materials share a
-	// key when they share a program and static values; any other pair that does is a hash collision. Each material
-	// is keyed by the generator of its own domain.
-	let mut by_key = std::collections::BTreeMap::<u32, &AssembledMaterial>::new();
-	for (material, generator) in &materials {
-		let Some(key) = generator.assembled_key(assembled, material).map_err(fail)? else {
-			continue;
-		};
-		let arm = by_key.entry(key).or_insert(material);
-		if arm.identity != material.identity || arm.static_values != material.static_values {
-			return Err(fail(format!(
-				"Two different materials hash to arm key {key}. The most likely cause is a rare collision of the 32-bit key. Change one of the two materials' static values or graphs slightly, then bake again."
-			)));
-		}
-	}
+	// Each material is keyed by the generator of its own domain.
+	let by_key = arms_by_key(&materials, |material| {
+		let generator = generator_of(material.domain).expect("Unclaimed domain. Its variant was read without a generator.");
+		generator.assembled_key(assembled, material)
+	})
+	.map_err(fail)?;
 	// The generator of the first domain builds the shader from every domain's arms.
 	let generator = generators[0].1;
 	let keys = by_key.keys().copied().collect::<Vec<_>>();
@@ -1077,7 +1228,7 @@ pub(crate) async fn assemble_shader(
 	let arms = key_literals
 		.iter()
 		.zip(by_key.values())
-		.map(|(key, material)| AssembledArm { key, material })
+		.map(|(key, material)| AssembledArm { key, material: &materials[*material] })
 		.collect::<Vec<_>>();
 
 	let modules = load_program_modules(&context, generator).await.map_err(fail)?;

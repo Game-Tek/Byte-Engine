@@ -27,6 +27,7 @@ pub(in super::super) use sources::{
 pub(crate) use self::ast::MATERIAL_DEBUG_VIEW_NAMES;
 use self::ast::*;
 use self::sources::*;
+use crate::rendering::decal::DECAL_DOMAIN;
 use super::super::VisibilityFeatures;
 use super::super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
@@ -230,8 +231,21 @@ pub struct VisibilityShaderGenerator {
 	surface_scope: [Node<'static>; 2],
 	hit_scope: [Node<'static>; 2],
 	features: VisibilityFeatures,
-	/// Targets `Impostor` domain instead of `World` when true; see [`Self::impostors`].
-	impostors: bool,
+	/// The domain whose materials this generator bakes; see [`Self::impostors`] and [`Self::decals`].
+	domain: MaterialDomain,
+}
+
+/// The `MaterialDomain` enum names the material domain a [`VisibilityShaderGenerator`] bakes, which decides what the
+/// code in front of a material's graph reconstructs and which shaders hold the material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MaterialDomain {
+	/// Surfaces of meshes.
+	World,
+	/// Impostor cards, whose graphs read the blended frames of an atlas.
+	Impostor,
+	/// Decals, whose graphs run inside the decal loop of every opaque evaluation shader and have no shader of their
+	/// own.
+	Decal,
 }
 
 impl VisibilityShaderGenerator {
@@ -249,16 +263,38 @@ impl VisibilityShaderGenerator {
 			surface_scope: visibility_shader_module(false, false),
 			hit_scope: material_hit_module(),
 			features,
-			impostors: false,
+			domain: MaterialDomain::World,
 		}
 	}
 
 	/// Clones this generator targeting the `Impostor` domain.
 	pub fn impostors(&self) -> Self {
 		Self {
-			impostors: true,
+			domain: MaterialDomain::Impostor,
 			..self.clone()
 		}
+	}
+
+	/// Clones this generator targeting the `Decal` domain, whose materials every opaque evaluation shader embeds.
+	///
+	/// Next, install it with `AssetManager::set_program_generator` under [`DECAL_DOMAIN`].
+	pub fn decals(&self) -> Self {
+		Self {
+			domain: MaterialDomain::Decal,
+			..self.clone()
+		}
+	}
+
+	/// Returns the decal block of an opaque evaluation shader: the decal loop with one arm per decal material of
+	/// `arms`, keyed by [`decal_arm_key`]. A decal whose material has no arm is skipped.
+	fn decal_statements<'a>(arms: impl IntoIterator<Item = &'a AssembledArm<'a>>) -> Result<Vec<Node<'a>>, String> {
+		let dispatch = arm_dispatch(
+			Node::member_expression("decal_arm"),
+			arms.into_iter().map(|arm| (arm, ())),
+			|arm, ()| material::decal_body(arm.material.graph, arm.material.parameters),
+			parse_besl_statements(DECAL_SKIP_SOURCE),
+		)?;
+		Ok(material_decal_statements(dispatch))
 	}
 
 	/// Builds an uber shader for `variant` keyed by [`uber_arm_key`] for [`ProgramGenerator::generate_assembled`]:
@@ -273,8 +309,11 @@ impl VisibilityShaderGenerator {
 		let deferred = self.features.material_evaluation == MaterialEvaluationMode::Deferred;
 		// A deferred bake's opaque shaders are fragment surface shaders that write the G-buffer.
 		let surface_shader = !transparent && deferred;
+		// A decal material's arm goes in the decal loop, not in the dispatch over the pixel's own material.
+		let (decal_arms, arms): (Vec<_>, Vec<_>) = arms.iter().partition(|arm| arm.material.domain == DECAL_DOMAIN);
 		let bodies = arms
 			.iter()
+			.copied()
 			.map(|arm| Ok((arm, evaluation_arm_body(arm.material)?)))
 			.collect::<Result<Vec<_>, String>>()?;
 		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, features))| *features));
@@ -357,9 +396,10 @@ impl VisibilityShaderGenerator {
 			},
 			fallback,
 		)?);
-		// Decals change the material's outputs before the surface resolve reads the albedo and the G-buffer packs them.
-		if surface_shader {
-			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DECALS_SOURCE));
+		// Decals change the material's outputs before the surface resolve reads the albedo, in every opaque shader: the
+		// compute ones light the result, and the surface ones pack it into the G-buffer. A bake without decals strips it.
+		if !transparent {
+			statements.extend(Self::decal_statements(decal_arms)?);
 		}
 		statements.extend(material_surface_resolve_statements(self.features));
 		if surface_shader {
@@ -737,6 +777,15 @@ salted_arm_key! {
 	pub fn impostor_arm_key => 5;
 }
 
+/// Returns the key of a `Decal` domain material's arm in the decal loop of every opaque evaluation shader. Never
+/// `u32::MAX`.
+///
+/// Its lowest bit is clear, which is how [`UberVariant::of_arm`] names the opaque uber shader that isn't the
+/// translucent one: the assembled modes look a decal's arm up in that shader's keys.
+pub fn decal_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
+	arm_key(identity, static_values, 6) & !1
+}
+
 /// Builds a `when` dispatch over `items` with static value declarations per arm and a trailing wildcard `fallback`.
 fn arm_dispatch<'a, T>(
 	subject: Node<'a>,
@@ -850,7 +899,7 @@ fn impostor_evaluation_body<'a>(
 impl ProgramGenerator for VisibilityShaderGenerator {
 	fn identity(&self) -> u64 {
 		// The domain decides what `generate` writes, so the two generators of one project differ.
-		self.features.generator_identity() ^ u64::from(self.impostors)
+		self.features.generator_identity() ^ self.domain as u64
 	}
 
 	fn module_sets(&self) -> &[&[&str]] {
@@ -861,13 +910,20 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		&self,
 		graph: &'a bemx::Graph,
 		parameters: &'a [MaterialParameter],
+		embedded: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
 	) -> Result<Option<(Node<'a>, ShaderGenerationSettings)>, String> {
+		// A decal material has no shader of its own: the bake keeps its program for the shaders that embed it, and
+		// lowering its body here reports a graph a decal can't run when the material is baked.
+		if self.domain == MaterialDomain::Decal {
+			material::decal_body(graph, parameters)?;
+			return Ok(None);
+		}
 		// The uber mode bakes no shader per material; the bake keeps the material's program for the uber shaders.
 		if self.features.material_evaluation.assembles_materials() {
 			return Ok(None);
 		}
-		let (body, features) = if self.impostors {
+		let (body, features) = if self.domain == MaterialDomain::Impostor {
 			impostor_evaluation_body(graph, parameters)?
 		} else {
 			material::material_body(graph, parameters).map_err(|error| error.to_string())?
@@ -878,7 +934,11 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		statements.extend(material_evaluation_prefix_statements(features));
 		statements.extend(material_blended_sun_statements());
 		statements.extend(body);
-		statements.extend(material_evaluation_suffix_statements(features, self.features));
+		statements.extend(material_evaluation_suffix_statements(
+			features,
+			self.features,
+			Self::decal_statements(embedded)?,
+		));
 		// Strip left-out feature code across body and defaults.
 		self.features.remove_left_out_code(&mut statements);
 
@@ -910,17 +970,34 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		Ok(Some((root, ShaderGenerationSettings::compute(utils::Extent::line(128)))))
 	}
 
-	/// Claims [`VisibilityFeatures::assembled_resources`] matching this generator's domain (`World` vs `Impostor`).
+	/// Every opaque per-material shader holds the code of every decal material, unless the bake leaves decals out or
+	/// assembles its evaluation shaders, which take the decal materials as arms instead.
+	fn embedded_domains(&self) -> &[&str] {
+		let embeds = self.features.decals
+			&& !self.features.material_evaluation.assembles_materials()
+			&& self.domain != MaterialDomain::Decal;
+		if embeds { &[DECAL_DOMAIN] } else { &[] }
+	}
+
+	fn embedded_key(&self, material: &AssembledMaterial<'_>) -> Result<Option<u32>, String> {
+		Ok(Some(decal_arm_key(
+			material.identity,
+			material.static_values.iter().flatten().copied(),
+		)))
+	}
+
+	/// Claims [`VisibilityFeatures::assembled_resources`] matching this generator's domain.
 	fn assembles(&self, id: &str) -> bool {
 		let named = self.features.assembled_resources().contains(&id);
-		if self.impostors {
-			let opaque_evaluation = UberVariant::ALL
-				.into_iter()
-				.any(|variant| !variant.transparent && variant.shader() == id);
-			named && (opaque_evaluation || IMPOSTOR_SHADERS.contains(&id))
-		} else {
+		let opaque_evaluation = UberVariant::ALL
+			.into_iter()
+			.any(|variant| !variant.transparent && variant.shader() == id);
+		match self.domain {
+			MaterialDomain::Impostor => named && (opaque_evaluation || IMPOSTOR_SHADERS.contains(&id)),
+			// The opaque evaluation shaders blend decals, so they hold the decal materials' arms.
+			MaterialDomain::Decal => named && opaque_evaluation && self.features.decals,
 			// Only impostor bakes ask for the impostor bake shader, so no bake assembles it unasked.
-			(named && !IMPOSTOR_SHADERS.contains(&id)) || id == IMPOSTOR_BAKE_SHADER
+			MaterialDomain::World => (named && !IMPOSTOR_SHADERS.contains(&id)) || id == IMPOSTOR_BAKE_SHADER,
 		}
 	}
 
@@ -957,6 +1034,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		let shader = AssembledShader::of(id)?;
 		let static_values = material.static_values.iter().flatten().copied();
 		Ok(match shader {
+			// Every opaque evaluation shader blends every decal material.
+			AssembledShader::Evaluation(variant) if material.domain == DECAL_DOMAIN => {
+				(!variant.transparent).then(|| decal_arm_key(material.identity, static_values))
+			}
 			// Each shader evaluates the materials assigned to its variant; deferred opaque materials share one draw.
 			AssembledShader::Evaluation(variant) => {
 				let target = UberVariant::for_material(
@@ -1054,7 +1135,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		parameters: &'a [MaterialParameter],
 		modules: &'a ProgramModules,
 	) -> Result<Option<Node<'a>>, String> {
-		if !self.features.generates_hit_shaders() {
+		// Rays shade the surface without its decals.
+		if !self.features.generates_hit_shaders() || self.domain == MaterialDomain::Decal {
 			return Ok(None);
 		}
 		let (body, features) = material::material_hit_body(graph, parameters).map_err(|error| error.to_string())?;

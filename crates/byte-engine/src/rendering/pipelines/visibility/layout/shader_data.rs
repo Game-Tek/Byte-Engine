@@ -376,21 +376,21 @@ pub struct LightingData {
 	pub lights: [LightData; MAX_LIGHTS],
 }
 
-/// The `DecalData` struct is one decal record the decal-cluster pass and the deferred surface shaders read.
+/// The `DecalData` struct is one decal record the decal-cluster pass and the opaque evaluation shaders read.
 ///
 /// `decal_to_world` maps the decal's box, the cube from -0.5 to 0.5, into world space. A transform rotates and scales
 /// but never shears, so its columns are the box's axes, each as long as the box is along it: a shader finds a point's
 /// box coordinate along an axis as its dot product with the axis over the axis's squared length, without an inverse.
-/// The textures are slots in the scene set's `textures`; `normal_texture` is
-/// [`NO_DECAL_TEXTURE`](super::super::layout::NO_DECAL_TEXTURE) for a decal without a normal image.
+/// `material` holds the decal material's table entry in its low half and the first entry of the decal's parameter
+/// block in its high half, as [`ShaderMeshInstance`]'s `material` does. `arm` is the material's
+/// [`decal_arm_key`](super::super::materials::shader_generator::decal_arm_key).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct DecalData {
 	pub(crate) decal_to_world: Mat4x3f,
-	pub(crate) albedo_texture: u32,
-	pub(crate) normal_texture: u32,
-	pub(crate) roughness: f32,
-	pub(crate) _padding: u32,
+	pub(crate) material: u32,
+	pub(crate) arm: u32,
+	pub(crate) _padding: [u32; 2],
 }
 
 /// The `DecalTable` struct is the frame's decal table, in the order decals apply, uploaded once per frame.

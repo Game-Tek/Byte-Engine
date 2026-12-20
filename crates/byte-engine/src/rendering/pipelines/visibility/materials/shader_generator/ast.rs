@@ -162,11 +162,16 @@ pub(super) fn material_hit_suffix_statements() -> Vec<Node<'static>> {
 /// Statements that light the material outputs after the material body runs.
 ///
 /// The code of every feature `visibility_features` leaves out is removed, so the shader declares none of its bindings.
-pub(super) fn material_evaluation_suffix_statements(
+///
+/// `decals` is the decal block, which [`material_decal_statements`] builds from the decal materials' arms.
+pub(super) fn material_evaluation_suffix_statements<'a>(
 	features: MaterialReconstructionFeatures,
 	visibility_features: VisibilityFeatures,
-) -> Vec<Node<'static>> {
-	let mut statements = material_normal_statements(features);
+	decals: Vec<Node<'a>>,
+) -> Vec<Node<'a>> {
+	let mut statements: Vec<Node<'a>> = material_normal_statements(features);
+	// Decals change the material's outputs before the surface resolve reads the albedo. A bake without decals strips it.
+	statements.extend(decals);
 	statements.extend(material_surface_resolve_statements(visibility_features));
 	statements.extend(material_lighting_statements(visibility_features, false, false, true));
 	if !features.writes_transmission {
@@ -177,6 +182,40 @@ pub(super) fn material_evaluation_suffix_statements(
 	if !features.writes_translucency {
 		remove_statements_reading(&mut statements, "translucency");
 	}
+	statements
+}
+
+/// Returns the decal block of an opaque evaluation shader with `dispatch`, the `when` over the decal materials' arms,
+/// in the place of the block's marker statement.
+pub(super) fn material_decal_statements<'a>(dispatch: Node<'a>) -> Vec<Node<'a>> {
+	/// Puts `dispatch` in the place of the statement that assigns the marker, wherever the loops nest it.
+	fn place<'a>(statements: &mut Vec<Node<'a>>, dispatch: &mut Option<Node<'a>>) {
+		for statement in statements.iter_mut() {
+			let marks = match statement.node_mut() {
+				Nodes::ForLoop { statements, .. } => {
+					place(statements, dispatch);
+					false
+				}
+				Nodes::When { arms, .. } => {
+					arms.iter_mut().for_each(|arm| place(&mut arm.statements, dispatch));
+					false
+				}
+				Nodes::Expression(besl::parser::Expressions::Operator { left, .. }) => matches!(
+					left.node(),
+					Nodes::Expression(besl::parser::Expressions::Member { name }) if *name == DECAL_ARMS_MARKER
+				),
+				_ => false,
+			};
+			if marks && let Some(dispatch) = dispatch.take() {
+				*statement = dispatch;
+			}
+		}
+	}
+
+	let mut statements: Vec<Node<'a>> = parse_besl_statements(MATERIAL_EVALUATION_DECALS_SOURCE);
+	let mut dispatch = Some(dispatch);
+	place(&mut statements, &mut dispatch);
+	assert!(dispatch.is_none(), "The decal block names where its arms go.");
 	statements
 }
 

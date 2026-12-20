@@ -26,6 +26,7 @@ macro_rules! brdf_constants_source {
 
 mod backdrop;
 mod coverage;
+mod decals;
 mod deferred;
 mod displacement;
 mod environment;
@@ -39,6 +40,7 @@ mod ssgi;
 
 pub(crate) use backdrop::*;
 pub(crate) use coverage::*;
+pub(crate) use decals::*;
 pub(crate) use deferred::*;
 pub(crate) use displacement::*;
 pub(crate) use environment::*;

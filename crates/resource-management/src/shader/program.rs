@@ -45,17 +45,42 @@ pub trait ProgramGenerator: Send + Sync {
 		&[]
 	}
 
+	/// Returns the domains whose material variants this generator's per-material programs hold code for, such as the
+	/// decals a surface shader blends over its own material.
+	///
+	/// The bake of each material of this generator's domain finds every variant of these domains among the assets,
+	/// bakes it, keys it with [`Self::embedded_key`], and passes one arm per key to [`Self::generate`] as `embedded`.
+	/// The material depends on each one, and on the set of them, so adding, removing, or editing one bakes every
+	/// material of this domain again. A generator of an embedded domain must not embed this one back. A generator
+	/// whose programs hold only their own material keeps the default.
+	fn embedded_domains(&self) -> &[&str] {
+		&[]
+	}
+
+	/// Returns the key this generator's per-material programs match the embedded `material` by, or `None` when they
+	/// hold no code for it. Two variants that share a program and static values share a key, and so one arm.
+	///
+	/// The renderer computes the same key at run time to pick the arm. A generator that names
+	/// [`Self::embedded_domains`] implements this.
+	fn embedded_key(&self, material: &AssembledMaterial<'_>) -> Result<Option<u32>, String> {
+		let _ = material;
+		Ok(None)
+	}
+
 	/// Builds the BESL program that evaluates `graph` for a material whose parameters are `parameters`, in the order
 	/// the renderer binds them, and the settings of the stage it runs in, or `None` when the renderer evaluates its
 	/// materials in shaders it assembles after the bake instead. The bake names the settings after the shader it stores
 	/// and stores the material's [`MaterialProgram`](crate::resources::shading::material::MaterialProgram) either way.
 	///
-	/// `modules` holds the files of [`Self::module_sets`]. Returns the error text to report when the graph needs
-	/// something the renderer cannot supply, such as a parameter `parameters` does not declare.
+	/// `embedded` holds one arm per [`Self::embedded_key`] of the stored variants of [`Self::embedded_domains`], in key
+	/// order, and is empty for a generator that names none. `modules` holds the files of [`Self::module_sets`]. Returns
+	/// the error text to report when the graph needs something the renderer cannot supply, such as a parameter
+	/// `parameters` does not declare.
 	fn generate<'a>(
 		&self,
 		graph: &'a bemx::Graph,
 		parameters: &'a [MaterialParameter],
+		embedded: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String>;
 
@@ -176,10 +201,11 @@ pub(crate) fn uses(modules: &[&str]) -> String {
 	modules.iter().map(|module| format!("use {module}::*;")).collect()
 }
 
-/// The `AssembledMaterial` struct is one material variant an assembled evaluation shader can evaluate: its program
-/// and the values that specialize it.
+/// The `AssembledMaterial` struct is one material variant an assembled evaluation shader can evaluate, or a
+/// per-material program can embed: its program and the values that specialize it.
 ///
-/// The bake reads one for every variant in the store and passes them to [`ProgramGenerator::assembled_key`].
+/// The bake reads one for every variant in the store and passes them to [`ProgramGenerator::assembled_key`], and
+/// passes the ones of a generator's [`ProgramGenerator::embedded_domains`] to [`ProgramGenerator::embedded_key`].
 pub struct AssembledMaterial<'a> {
 	pub graph: &'a bemx::Graph,
 	/// The parameters the program binds, in binding order.
@@ -194,7 +220,8 @@ pub struct AssembledMaterial<'a> {
 }
 
 /// The `AssembledArm` struct is one arm of an assembled evaluation shader: the code that evaluates the materials
-/// whose key is `key`. Pass every arm to [`ProgramGenerator::generate_assembled`].
+/// whose key is `key`. Pass every arm to [`ProgramGenerator::generate_assembled`], or the embedded ones to
+/// [`ProgramGenerator::generate`].
 pub struct AssembledArm<'a> {
 	/// The key, as the decimal literal the shader matches.
 	pub key: &'a str,

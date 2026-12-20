@@ -239,7 +239,7 @@ pub struct VisibilityScene {
 	/// Every decal the world created and hasn't deleted, with its transform, oldest first: later decals apply over
 	/// earlier ones.
 	pub(crate) decals: Vec<SceneDecal>,
-	/// The decal table the decal-cluster pass and the deferred surface shaders read, one copy per frame in flight.
+	/// The decal table the decal-cluster pass and the opaque evaluation shaders read, one copy per frame in flight.
 	pub(crate) decal_table: ghi::BufferHandle<DecalTable>,
 	/// The layout of [`Self::descriptor_set`], reflected from [`super::layout::set_layouts::SCENE`].
 	pub(crate) layout: crate::rendering::SetLayout,
@@ -310,12 +310,14 @@ impl VisibilityScene {
 	pub(crate) fn add_decal(&mut self, handle: Handle, decal: Decal) {
 		if let Some(existing) = self.decals.iter_mut().find(|existing| existing.handle == handle) {
 			existing.decal = decal;
+			existing.material = None;
 			return;
 		}
 		self.decals.push(SceneDecal {
 			handle,
 			decal,
 			transform: Transform::default(),
+			material: None,
 		});
 	}
 
@@ -324,22 +326,23 @@ impl VisibilityScene {
 		self.decals.retain(|decal| decal.handle != handle);
 	}
 
-	/// Uploads the decals whose images `textures` resolves into this frame's decal table, oldest first, and returns how
-	/// many it holds. `textures` returns a decal's albedo and normal slots, or `None` while an image isn't resident.
+	/// Uploads the decals whose materials `material` resolves into this frame's decal table, oldest first, and returns
+	/// how many it holds. `material` returns a decal's material word and arm key, as [`DecalData`] holds them, or
+	/// `None` while the decal's material can't draw.
 	pub(crate) fn write_decals(
-		&self,
+		&mut self,
 		frame: &mut ghi::implementation::Frame,
-		textures: impl Fn(&Decal) -> Option<(u32, u32)>,
+		mut material: impl FnMut(&mut SceneDecal) -> Option<(u32, u32)>,
 	) -> u32 {
 		let table = frame.map(self.decal_table);
-		table.write(self.decals.iter().filter_map(|scene_decal| {
-			let (albedo_texture, normal_texture) = textures(&scene_decal.decal)?;
-			Some(decal_data(
-				&scene_decal.decal,
-				&scene_decal.transform,
-				albedo_texture,
-				normal_texture,
-			))
+		table.write(self.decals.iter_mut().filter_map(|scene_decal| {
+			let (material, arm) = material(scene_decal)?;
+			Some(DecalData {
+				decal_to_world: scene_decal.transform.get_matrix().into(),
+				material,
+				arm,
+				_padding: [0; 2],
+			})
 		}));
 		table.count
 	}
@@ -523,17 +526,8 @@ pub(crate) struct SceneDecal {
 	pub(crate) handle: Handle,
 	pub(crate) decal: Decal,
 	pub(crate) transform: Transform,
-}
-
-/// Builds one GPU decal record from a decal, its transform, and the texture slots of its images.
-pub(crate) fn decal_data(decal: &Decal, transform: &Transform, albedo_texture: u32, normal_texture: u32) -> DecalData {
-	DecalData {
-		decal_to_world: transform.get_matrix().into(),
-		albedo_texture,
-		normal_texture,
-		roughness: decal.roughness,
-		_padding: 0,
-	}
+	/// The material table slot of the decal's material, once the material loaded. Slots never move, so it's found once.
+	pub(crate) material: Option<u32>,
 }
 
 /// Applies one update to every live scene slot registered for one handle.

@@ -1,0 +1,10 @@
+{
+	"$schema": "../schemas/bema.schema.json",
+	"domain": "Decal",
+	"type": "Surface",
+	"graph": "byte_engine/rendering/decal.bemx",
+	"variables": [
+		{ "name": "albedo", "data_type": "Texture2D", "value": "byte_engine/rendering/impostor-empty.png" },
+		{ "name": "roughness", "data_type": "float", "type": "Dynamic", "value": 0.5 }
+	]
+}

@@ -43,7 +43,8 @@ impl Default for LightmapUvSettings {
 ///
 /// Reuse the texture UVs of a model whose texture layout is already unique, such as a photogrammetry scan, whose
 /// noisy normals the generated charts split into tiny pieces.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LightmapUvSource {
 	/// Charts cut, flattened, and packed into one square by mesh processing.
 	#[default]

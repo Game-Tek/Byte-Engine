@@ -65,29 +65,33 @@ impl AssetHandler for BESLShaderAssetHandler {
 	}
 }
 
-/// Reads the modules a pixel chain of `steps` needs, each step an ID and the source read from it, and returns the
-/// chain's wrapper source with the modules.
-///
-/// Files beside a step resolve relative to that step's ID and modules from the asset root from the root. Each file is
-/// read through `context`, so it is a bake dependency even when missing. Next, call [`chain_program`].
-pub(crate) async fn load_pixel_chain(
-	context: &BakeContext<'_>,
-	steps: &[(ResourceId<'_>, &str)],
-) -> Result<(String, Vec<besl::LoadedModule>), String> {
-	let failed = |error: besl::CompilationError| format!("Failed to load the pixel chain's BESL modules ({error:?}).");
+/// Where one candidate file from a [`besl::ModuleLoader`] query comes from.
+enum ModuleSource {
+	Inline(String),
+	File(String),
+	Missing,
+}
 
-	let mut loader = besl::ModuleLoader::new(&pixel_chain::declarations(steps.len())).map_err(failed)?;
+/// Runs a [`besl::ModuleLoader`] loop against `context`, resolving each candidate file through `locate`.
+async fn load_modules_with(
+	context: &BakeContext<'_>,
+	entry_source: &str,
+	owner: &str,
+	mut locate: impl FnMut(&str, bool) -> ModuleSource,
+) -> Result<Vec<besl::LoadedModule>, String> {
+	let failed = |error: besl::CompilationError| format!("Failed to load the {owner}'s BESL modules ({error:?}).");
+
+	let mut loader = besl::ModuleLoader::new(entry_source).map_err(failed)?;
 	while let Some(query) = loader.query() {
 		let mut sources = [None, None];
 		for (file, source) in query.files.iter().zip(&mut sources) {
-			let file_id = match pixel_chain::locate(file, query.from_root) {
-				pixel_chain::ChainFile::Step(index) => {
-					*source = steps.get(index).map(|(_, step)| step.to_string());
+			let file_id = match locate(file, query.from_root) {
+				ModuleSource::Inline(text) => {
+					*source = Some(text);
 					continue;
 				}
-				pixel_chain::ChainFile::BesideStep(index, path) => steps[index].0.resolve_relative(path),
-				pixel_chain::ChainFile::Root(path) => path.to_string(),
-				pixel_chain::ChainFile::Missing => continue,
+				ModuleSource::File(id) => id,
+				ModuleSource::Missing => continue,
 			};
 			let bytes = match context.resolve(ResourceId::new(&file_id)).await {
 				Ok(resolved) => resolved,
@@ -103,7 +107,31 @@ pub(crate) async fn load_pixel_chain(
 		}
 		loader.answer(sources).map_err(failed)?;
 	}
-	let modules = loader.into_modules();
+
+	Ok(loader.into_modules())
+}
+
+/// Reads the modules a pixel chain of `steps` needs, each step an ID and the source read from it, and returns the
+/// chain's wrapper source with the modules.
+///
+/// Files beside a step resolve relative to that step's ID and modules from the asset root from the root. Each file is
+/// read through `context`, so it is a bake dependency even when missing. Next, call [`chain_program`].
+pub(crate) async fn load_pixel_chain(
+	context: &BakeContext<'_>,
+	steps: &[(ResourceId<'_>, &str)],
+) -> Result<(String, Vec<besl::LoadedModule>), String> {
+	let declarations = pixel_chain::declarations(steps.len());
+	let modules = load_modules_with(context, &declarations, "pixel chain", |file, from_root| {
+		match pixel_chain::locate(file, from_root) {
+			pixel_chain::ChainFile::Step(index) => steps
+				.get(index)
+				.map_or(ModuleSource::Missing, |(_, step)| ModuleSource::Inline((*step).to_string())),
+			pixel_chain::ChainFile::BesideStep(index, path) => ModuleSource::File(steps[index].0.resolve_relative(path)),
+			pixel_chain::ChainFile::Root(path) => ModuleSource::File(path.to_string()),
+			pixel_chain::ChainFile::Missing => ModuleSource::Missing,
+		}
+	})
+	.await?;
 
 	let sources = steps.iter().map(|(_, source)| *source).collect::<Vec<_>>();
 	let wrapper = pixel_chain::wrapper(&sources, &modules)?;
@@ -167,33 +195,14 @@ pub(crate) async fn read_module_files(
 	id: ResourceId<'_>,
 	source: &str,
 ) -> Result<Vec<besl::LoadedModule>, String> {
-	let failed = |error: besl::CompilationError| format!("Failed to load the shader's BESL modules ({error:?}).");
-
-	let mut loader = besl::ModuleLoader::new(source).map_err(failed)?;
-	while let Some(query) = loader.query() {
-		let mut sources = [None, None];
-		for (file, source) in query.files.iter().zip(&mut sources) {
-			let file_id = if query.from_root {
-				file.clone()
-			} else {
-				id.resolve_relative(file)
-			};
-			let bytes = match context.resolve(ResourceId::new(&file_id)).await {
-				Ok(resolved) => resolved,
-				Err(LoadErrors::OutOfFileHandles) => return Err(module_out_of_file_handles(&file_id)),
-				// The module may live in the other of its two files.
-				Err(_) => continue,
-			};
-			*source = Some(String::from_utf8(bytes.to_vec()).map_err(|_| {
-				format!(
-					"BESL module file '{file_id}' is not UTF-8 text. The most likely cause is a binary file saved with a `.besl` extension. Save the module as UTF-8 BESL source."
-				)
-			})?);
-		}
-		loader.answer(sources).map_err(failed)?;
-	}
-
-	Ok(loader.into_modules())
+	load_modules_with(context, source, "shader", |file, from_root| {
+		ModuleSource::File(if from_root {
+			file.to_string()
+		} else {
+			id.resolve_relative(file)
+		})
+	})
+	.await
 }
 
 /// Reads the stage contract used to compile one standalone BESL source file.

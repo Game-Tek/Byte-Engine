@@ -1274,6 +1274,7 @@ pub struct PayloadFile {
 
 /// Selects how one resource store persists binary payloads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "beld", derive(clap::ValueEnum))]
 pub enum ResourceStorageMode {
 	/// Stores each resource payload in its own resource-and-content-hash-named file.
 	#[default]
@@ -1306,10 +1307,15 @@ impl ResourceStorageMode {
 
 /// Native GPU I/O texture compression policy; selects the final [`ResourcePayloadEncoding`] in file mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "beld", derive(clap::ValueEnum))]
 pub enum ResourceGpuCompressionPolicy {
 	#[default]
+	#[cfg_attr(feature = "beld", value(name = "none"))]
 	Disabled,
+	/// Metal I/O LZ4, which macOS decodes while streaming textures to the GPU.
 	MetalIoLz4,
+	/// DirectStorage GDeflate, which Windows decompresses on the GPU while streaming textures.
+	#[cfg_attr(feature = "beld", value(name = "dstorage-gdeflate"))]
 	DirectStorageGDeflate,
 }
 

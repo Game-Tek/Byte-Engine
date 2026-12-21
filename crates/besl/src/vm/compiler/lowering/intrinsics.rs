@@ -517,7 +517,9 @@ impl<'a> Compiler<'a> {
 			_ => None,
 		};
 
-		if let Some(target) = resolve_workgroup_access(self.program, &arguments[0])? {
+		if let Some(target) =
+			resolve_shared_access(self.program, &arguments[0])?.filter(|target| target.kind == SharedStorageKind::Workgroup)
+		{
 			if name == "atomic_load" {
 				return self.compile_workgroup_load(target, &return_type);
 			}
@@ -675,7 +677,9 @@ impl<'a> Compiler<'a> {
 				self.emit_cold(ImageInstruction::GuardImageBounds { slot, coord });
 			}
 			"atomic_store" => {
-				if let Some(target) = resolve_workgroup_access(self.program, &arguments[0])? {
+				if let Some(target) =
+			resolve_shared_access(self.program, &arguments[0])?.filter(|target| target.kind == SharedStorageKind::Workgroup)
+		{
 					if !matches!(target.value_type, ValueType::U32 | ValueType::I32) {
 						return Err(VmError::mismatch("u32 or i32", target.value_type.name()));
 					}

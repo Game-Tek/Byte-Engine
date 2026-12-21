@@ -536,7 +536,7 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		if copy as usize >= top_level.copies.len() {
 			crate::resources::rt::missing_frame_copy("Metal");
 		}
-		let build_scratch_size = top_level.build_scratch_size;
+		let build_scratch_size = top_level.build_scratch_size as usize;
 		let epoch = structures.epoch;
 
 		// Metal reads the instance records while the build runs, so they live in the frame's upload pages, which stay

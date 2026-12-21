@@ -7,7 +7,7 @@ impl<'a> Compiler<'a> {
 	/// type check and the [`WorkgroupInstruction::LoadWorkgroup`] emission live here once.
 	pub(super) fn compile_workgroup_load(
 		&mut self,
-		target: ResolvedWorkgroupAccess,
+		target: ResolvedSharedAccess,
 		expected_type: &ValueType,
 	) -> Result<usize, VmError> {
 		require_type(expected_type, &target.value_type)?;
@@ -296,19 +296,22 @@ impl<'a> Compiler<'a> {
 				value_type,
 			}));
 		}
-		if let Some(target) = resolve_workgroup_access(self.program, expression)? {
-			return self.compile_workgroup_load(target, expected_type);
-		}
-		if let Some(target) = resolve_task_payload_access(self.program, expression)? {
-			require_type(expected_type, &target.value_type)?;
-			let index = self.compile_value_expression(&target.index_expression, &ValueType::U32)?;
-			return Ok(self.emit_cold_to(|register| WorkgroupInstruction::LoadTaskPayload {
-				register,
-				name: target.name,
-				index,
-				count: target.count,
-				value_type: target.value_type,
-			}));
+		if let Some(target) = resolve_shared_access(self.program, expression)? {
+			return match target.kind {
+				SharedStorageKind::Workgroup => self.compile_workgroup_load(target, expected_type),
+				SharedStorageKind::TaskPayload => {
+					require_type(expected_type, &target.value_type)?;
+					let index_expression = target.index_expression.expect("task payload accesses are indexed");
+					let index = self.compile_value_expression(&index_expression, &ValueType::U32)?;
+					Ok(self.emit_cold_to(|register| WorkgroupInstruction::LoadTaskPayload {
+						register,
+						name: target.name,
+						index,
+						count: target.count,
+						value_type: target.value_type,
+					}))
+				}
+			};
 		}
 		if accessor_references_buffer(self.program, expression) {
 			let target = self.resolve_memory_access(expression, RequiredAccess::Read)?;
@@ -436,9 +439,7 @@ impl<'a> Compiler<'a> {
 				let right = *right;
 				if let Some((_, _, _, value_type)) = resolve_texture_array_access(self.program, expression)? {
 					Ok(value_type)
-				} else if let Some(target) = resolve_workgroup_access(self.program, expression)? {
-					Ok(target.value_type)
-				} else if let Some(target) = resolve_task_payload_access(self.program, expression)? {
+				} else if let Some(target) = resolve_shared_access(self.program, expression)? {
 					Ok(target.value_type)
 				} else if accessor_references_buffer(self.program, expression) {
 					Ok(self.resolve_memory_access(expression, RequiredAccess::Read)?.value_type)

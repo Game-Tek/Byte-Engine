@@ -534,7 +534,7 @@ impl crate::context::ContextCreate for Context {
 		let handle = self.acceleration_structures.top_levels.insert(TopLevel {
 			copies,
 			max_instance_count,
-			build_scratch_size,
+			build_scratch_size: build_scratch_size as u64,
 		});
 		crate::TopLevelAccelerationStructureHandle::from_bits(handle)
 	}

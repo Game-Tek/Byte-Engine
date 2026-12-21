@@ -290,26 +290,31 @@ impl<'a> Compiler<'a> {
 				if self.local_path_type(&left).is_some() {
 					return self.compile_local_store(&left, &right);
 				}
-				if let Some(target) = resolve_workgroup_access(self.program, &left)? {
-					let index = self.compile_index(target.index_expression.as_ref())?;
-					let value = self.compile_value_expression(&right, &target.value_type)?;
-					self.emit_cold(WorkgroupInstruction::StoreWorkgroup {
-						name: target.name,
-						index,
-						count: target.count,
-						value,
-					});
-					return Ok(());
-				}
-				if let Some(target) = resolve_task_payload_access(self.program, &left)? {
-					let index = self.compile_value_expression(&target.index_expression, &ValueType::U32)?;
-					let value = self.compile_value_expression(&right, &target.value_type)?;
-					self.emit_cold(WorkgroupInstruction::StoreTaskPayload {
-						name: target.name,
-						index,
-						count: target.count,
-						value,
-					});
+				if let Some(target) = resolve_shared_access(self.program, &left)? {
+					let instruction = match target.kind {
+						SharedStorageKind::Workgroup => {
+							let index = self.compile_index(target.index_expression.as_ref())?;
+							let value = self.compile_value_expression(&right, &target.value_type)?;
+							WorkgroupInstruction::StoreWorkgroup {
+								name: target.name,
+								index,
+								count: target.count,
+								value,
+							}
+						}
+						SharedStorageKind::TaskPayload => {
+							let index_expression = target.index_expression.expect("task payload accesses are indexed");
+							let index = self.compile_value_expression(&index_expression, &ValueType::U32)?;
+							let value = self.compile_value_expression(&right, &target.value_type)?;
+							WorkgroupInstruction::StoreTaskPayload {
+								name: target.name,
+								index,
+								count: target.count,
+								value,
+							}
+						}
+					};
+					self.emit_cold(instruction);
 					return Ok(());
 				}
 

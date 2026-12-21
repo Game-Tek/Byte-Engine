@@ -29,11 +29,7 @@ pub(crate) struct BottomLevel {
 }
 
 /// A top-level structure, with one copy for each frame in flight.
-pub(crate) struct TopLevel {
-	pub(crate) copies: SmallVec<[TopLevelCopy; MAX_FRAMES_IN_FLIGHT]>,
-	pub(crate) max_instance_count: u32,
-	pub(crate) build_scratch_size: u64,
-}
+pub(crate) type TopLevel = crate::resources::rt::TopLevel<TopLevelCopy>;
 
 /// One frame sequence's copy of a top-level structure, and the instance records its builds read.
 pub(crate) struct TopLevelCopy {
@@ -148,7 +144,7 @@ impl AccelerationStructures {
 	/// again since the replacement.
 	pub(crate) fn take_released_compaction_sources(&mut self) -> impl Iterator<Item = ID3D12Resource> + '_ {
 		self.store
-			.take_released_compaction_sources(|top_level| top_level.copies.iter().filter_map(|copy| copy.built_epoch).min())
+			.take_released_compaction_sources(|top_level| top_level.min_built_epoch(|copy| copy.built_epoch))
 	}
 }
 

@@ -34,7 +34,7 @@ pub struct Device {
 	deferred_tasks: [Vec<DeferredTask>; crate::MAX_FRAMES_IN_FLIGHT],
 	buffers: Vec<Buffer>,
 	images: Vec<Image>,
-	samplers: Vec<Sampler>,
+	samplers: Vec<sampler::Builder>,
 	descriptor_sets: Vec<DescriptorSet>,
 	/// The resource and sampler heaps shaders index directly. Every command list binds them once, when it opens.
 	shader_visible_heaps: ShaderVisibleHeaps,
@@ -662,16 +662,6 @@ impl Image {
 	}
 }
 
-struct Sampler {
-	filtering_mode: FilteringModes,
-	reduction_mode: SamplingReductionModes,
-	mip_map_mode: FilteringModes,
-	addressing_mode: SamplerAddressingModes,
-	anisotropy: Option<f32>,
-	min_lod: f32,
-	max_lod: f32,
-}
-
 /// One frame's copy of a descriptor set: retained writes plus shader-visible heap ranges addressed via two root constants.
 /// Writes mark `stale` elements; native descriptors materialize on bind without mutating ranges read by in-flight work.
 pub(crate) struct DescriptorSet {
@@ -1245,15 +1235,7 @@ impl crate::context::ContextCreate for Device {
 	}
 	fn build_sampler(&mut self, builder: sampler::Builder) -> SamplerHandle {
 		// Stores sampler parameters without creating a DX12 descriptor.
-		self.samplers.push(Sampler {
-			filtering_mode: builder.filtering_mode,
-			reduction_mode: builder.reduction_mode,
-			mip_map_mode: builder.mip_map_mode,
-			addressing_mode: builder.addressing_mode,
-			anisotropy: builder.anisotropy,
-			min_lod: builder.min_lod,
-			max_lod: builder.max_lod,
-		});
+		self.samplers.push(builder);
 		SamplerHandle::from_index((self.samplers.len() - 1) as u64)
 	}
 	/// Creates a bottom-level structure over `geometries`, sized for their build, after validating each geometry.

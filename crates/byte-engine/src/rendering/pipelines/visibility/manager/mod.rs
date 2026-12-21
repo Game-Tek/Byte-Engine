@@ -194,13 +194,17 @@ impl VisibilityPipelineSettings {
 				.get_parameter(name)
 				.map(|parameter| parameter.parse().unwrap_or_else(|error| panic!("{error}")))
 		}
+		fn set<T: std::str::FromStr>(parameters: &impl Parameters, name: &str, target: &mut T)
+		where
+			T::Err: std::fmt::Display,
+		{
+			if let Some(value) = parse(parameters, name) {
+				*target = value;
+			}
+		}
 		let mut settings = Self::default();
-		if let Some(mebibytes) = parse(&parameters, SHADOW_MAP_BUDGET_PARAMETER) {
-			settings.shadow_map_budget_mib = mebibytes;
-		}
-		if let Some(texels) = parse(&parameters, SHADOW_UPDATE_TEXELS_PARAMETER) {
-			settings.shadow_update_texels = texels;
-		}
+		set(&parameters, SHADOW_MAP_BUDGET_PARAMETER, &mut settings.shadow_map_budget_mib);
+		set(&parameters, SHADOW_UPDATE_TEXELS_PARAMETER, &mut settings.shadow_update_texels);
 		// Geometry capacity: each parameter overrides one scene-wide geometry buffer's element count.
 		let geometry_capacity = &mut settings.geometry_capacity;
 		for (stream, capacity) in [
@@ -211,9 +215,11 @@ impl VisibilityPipelineSettings {
 			("level", &mut geometry_capacity.levels),
 			("skinning-vertex", &mut geometry_capacity.skinning_vertices),
 		] {
-			if let Some(value) = parse(&parameters, &format!("{GEOMETRY_CAPACITY_PARAMETER_PREFIX}{stream}-capacity")) {
-				*capacity = value;
-			}
+			set(
+				&parameters,
+				&format!("{GEOMETRY_CAPACITY_PARAMETER_PREFIX}{stream}-capacity"),
+				capacity,
+			);
 		}
 		if let Some(value) = parse(
 			&parameters,
@@ -224,17 +230,13 @@ impl VisibilityPipelineSettings {
 			// Scale default deformed prefix to 1/4 of raised `vertex-capacity` so skinned/displaced scenes still fit.
 			geometry_capacity.deformed_vertices = geometry_capacity.deformed_vertices.max(geometry_capacity.vertices / 4);
 		}
-		if let Some(kept) = parse(&parameters, MESHLET_VERTICES_PARAMETER) {
-			geometry_capacity.meshlet_vertices = kept;
-		}
+		set(&parameters, MESHLET_VERTICES_PARAMETER, &mut geometry_capacity.meshlet_vertices);
 		let instance_capacity = &mut settings.instance_capacity;
 		for (table, capacity) in [
 			("capacity", &mut instance_capacity.instances),
 			("meshlet-group-capacity", &mut instance_capacity.meshlet_groups),
 		] {
-			if let Some(value) = parse(&parameters, &format!("{INSTANCE_CAPACITY_PARAMETER_PREFIX}{table}")) {
-				*capacity = value;
-			}
+			set(&parameters, &format!("{INSTANCE_CAPACITY_PARAMETER_PREFIX}{table}"), capacity);
 		}
 		settings.instance_rebuild_lanes = parse(&parameters, INSTANCE_REBUILD_LANES_PARAMETER);
 		// Directional shadow coverage: each parameter overrides one part of the default splits.
@@ -244,15 +246,17 @@ impl VisibilityPipelineSettings {
 			parse(&parameters, DIRECTIONAL_SHADOW_SPLIT_BLEND_PARAMETER).unwrap_or(default_splits.logarithmic_share()),
 		)
 		.unwrap_or_else(|reason| panic!("{reason}"));
-		if let Some(fitting) = parse(&parameters, DIRECTIONAL_SHADOW_FITTING_PARAMETER) {
-			settings.cascade_fitting = fitting;
-		}
-		if let Some(resolution) = parse(&parameters, DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER) {
-			settings.directional_shadow_map_resolution = resolution;
-		}
-		if let Some(technique) = parse(&parameters, DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER) {
-			settings.directional_shadow_technique = technique;
-		}
+		set(&parameters, DIRECTIONAL_SHADOW_FITTING_PARAMETER, &mut settings.cascade_fitting);
+		set(
+			&parameters,
+			DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER,
+			&mut settings.directional_shadow_map_resolution,
+		);
+		set(
+			&parameters,
+			DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER,
+			&mut settings.directional_shadow_technique,
+		);
 		// Virtual shadow map sizing: each parameter overrides one part of the defaults.
 		let virtual_defaults = settings.virtual_shadows;
 		settings.virtual_shadows = VirtualShadowSettings::new(
@@ -261,18 +265,10 @@ impl VisibilityPipelineSettings {
 			parse(&parameters, VIRTUAL_SHADOW_POOL_PAGES_PARAMETER).unwrap_or(virtual_defaults.pool_pages()),
 		)
 		.unwrap_or_else(|reason| panic!("{reason}"));
-		if let Some(capacity) = parse(&parameters, SURFEL_CAPACITY_PARAMETER) {
-			settings.surfel_capacity = capacity;
-		}
-		if let Some(rays) = parse(&parameters, SURFEL_RAY_BUDGET_PARAMETER) {
-			settings.surfel_ray_budget = rays;
-		}
-		if let Some(rays) = parse(&parameters, PROBE_RAY_BUDGET_PARAMETER) {
-			settings.probe_ray_budget = rays;
-		}
-		if let Some(spacing) = parse(&parameters, PROBE_SPACING_PARAMETER) {
-			settings.probe_spacing = spacing;
-		}
+		set(&parameters, SURFEL_CAPACITY_PARAMETER, &mut settings.surfel_capacity);
+		set(&parameters, SURFEL_RAY_BUDGET_PARAMETER, &mut settings.surfel_ray_budget);
+		set(&parameters, PROBE_RAY_BUDGET_PARAMETER, &mut settings.probe_ray_budget);
+		set(&parameters, PROBE_SPACING_PARAMETER, &mut settings.probe_spacing);
 		settings.features = VisibilityFeatures::from_parameters(parameters);
 		settings.validate().unwrap_or_else(|reason| panic!("{reason}"));
 		settings
@@ -650,6 +646,7 @@ impl SkinningFrame {
 
 /// The `Deforming` struct is an instance that deforms this frame, kept between choosing it and finishing its record
 /// once the frame's palettes are written.
+#[derive(Clone, Copy)]
 struct Deforming {
 	deferred: Deferred,
 	/// The instance's record before the frame touched it, to tell whether it changed.
@@ -1088,14 +1085,11 @@ impl VisibilityPipelineManager {
 		.flatten()
 		.max()
 		.map(|ray_budget| RayHits::new(context, &pipeline_manager, ray_budget));
-		let surfel_shading = acceleration_structures
-			.as_ref()
-			.filter(|_| surfel_pool.is_some())
-			.map(|_| HitShading::new(context, SURFEL_SHADE_SHADER, "surfel GI"));
-		let probe_shading = acceleration_structures
-			.as_ref()
-			.filter(|_| probe_volume.is_some())
-			.map(|_| HitShading::new(context, PROBE_SHADE_SHADER, "probe GI"));
+		let mut hit_shading = |active, shader, label| {
+			(acceleration_structures.is_some() && active).then(|| HitShading::new(context, shader, label))
+		};
+		let surfel_shading = hit_shading(surfel_pool.is_some(), SURFEL_SHADE_SHADER, "surfel GI");
+		let probe_shading = hit_shading(probe_volume.is_some(), PROBE_SHADE_SHADER, "probe GI");
 		let scene = scene_layout.binder(descriptor_set);
 		context.write(&[
 			scene.buffer("views", views_buffer),
@@ -1273,11 +1267,10 @@ impl VisibilityPipelineManager {
 			}
 		}
 		self.instances_moved |= moved;
-		let mut changes = std::mem::take(&mut self.terrain_changes);
 		while let Some(message) = self.deletions_listener.read() {
 			changed = true;
 			let handle = message.into_handle();
-			self.terrains.remove(handle, &mut changes);
+			self.terrains.remove(handle, &mut self.terrain_changes);
 			self.scene.remove_light(handle);
 			self.scene.remove_decal(handle);
 			// A deleted renderable also drops the material parameters set on it.
@@ -1287,8 +1280,7 @@ impl VisibilityPipelineManager {
 				self.refresh_instance_lightmaps();
 			}
 		}
-		self.apply_terrain_changes(&mut changes, transforms);
-		self.terrain_changes = changes;
+		self.flush_terrain_changes(transforms);
 		if changed {
 			self.instances_changed();
 		}
@@ -1346,15 +1338,13 @@ impl VisibilityPipelineManager {
 			// A material keeps its table slot once it has one, so each decal looks its material up until it loads.
 			let slot = match decal.material {
 				Some(slot) => slot,
-				None => {
-					let slot = loaded_materials
+				None => *decal.material.insert(
+					loaded_materials
 						.iter()
 						.flatten()
 						.find(|material| *material.name == *decal.decal.material)?
-						.index;
-					decal.material = Some(slot);
-					slot
-				}
+						.index,
+				),
 			};
 			// Only a `Decal` domain material has an arm in the decal loop; a decal that names another never draws.
 			let material = loaded_materials[slot as usize].as_ref().filter(|material| material.decal)?;
@@ -1486,13 +1476,11 @@ impl VisibilityPipelineManager {
 
 	/// Starts drawing the renderable terrain `handle`, and requests its node tree when no other terrain drew it yet.
 	fn create_terrain(&mut self, handle: Handle, terrain: RenderableTerrain, transforms: &ShownTransforms) {
-		let mut changes = std::mem::take(&mut self.terrain_changes);
 		let id = terrain.resource_id().clone();
-		if self.terrains.add(handle, id.clone(), &mut changes) {
+		if self.terrains.add(handle, id.clone(), &mut self.terrain_changes) {
 			self.loader.request_terrain(id);
 		}
-		self.apply_terrain_changes(&mut changes, transforms);
-		self.terrain_changes = changes;
+		self.flush_terrain_changes(transforms);
 	}
 
 	/// Selects every terrain's nodes for frame `frame` from `lod_view`'s camera, adds and removes their instances,
@@ -1501,7 +1489,6 @@ impl VisibilityPipelineManager {
 		let Some(lod_view) = lod_view else {
 			return;
 		};
-		let mut changes = std::mem::take(&mut self.terrain_changes);
 		let mut requests = std::mem::take(&mut self.terrain_requests);
 		let loader = &self.loader;
 		self.terrains.select(
@@ -1509,7 +1496,7 @@ impl VisibilityPipelineManager {
 			|terrain| Some(lod_view.in_space(&model_of(terrain, transforms))),
 			|source| requests.push(source),
 			|key| loader.mesh(key).is_some(),
-			&mut changes,
+			&mut self.terrain_changes,
 		);
 		// A wanted node uses its mesh without an instance, since it may be refined or still loading.
 		for source in requests.drain(..) {
@@ -1517,6 +1504,12 @@ impl VisibilityPipelineManager {
 			self.scene.renderables.uses.add(mesh);
 		}
 		self.terrain_requests = requests;
+		self.flush_terrain_changes(transforms);
+	}
+
+	/// Applies queued [`Self::terrain_changes`] while preserving its allocated capacity.
+	fn flush_terrain_changes(&mut self, transforms: &ShownTransforms) {
+		let mut changes = std::mem::take(&mut self.terrain_changes);
 		self.apply_terrain_changes(&mut changes, transforms);
 		self.terrain_changes = changes;
 	}
@@ -1673,51 +1666,45 @@ impl VisibilityPipelineManager {
 
 		let lanes = rebuild_lanes(sources.entities.slots_len(), self.settings.instance_rebuild_lanes());
 		let render_info = &mut self.scene.render_info;
-		/// Returns the phase lists and the evaluation masks of `render_info`, in the order the rebuild fills them.
-		fn outputs(
-			render_info: &mut RenderInfo,
-		) -> (
-			[&mut Vec<super::scene::DrawnMeshInstance>; super::geometry::instance_rebuild::PHASES],
-			[&mut super::layout::ActiveEvaluationMask; 2],
-		) {
-			let RenderInfo {
-				opaque_instances,
-				masked_instances,
-				double_sided_instances,
-				double_sided_masked_instances,
-				transparent_instances,
-				impostor_instances,
-				opaque_evaluation_mask,
-				transparent_evaluation_mask,
-				..
-			} = render_info;
-			(
-				[
-					opaque_instances,
-					masked_instances,
-					double_sided_instances,
-					double_sided_masked_instances,
-					transparent_instances,
-					impostor_instances,
+		fn instance_outputs<'a>(
+			render_info: &'a mut RenderInfo,
+			mesh_instances: &'a mut [ShaderMeshInstance],
+			traced: &'a mut Vec<TracedPrimitive>,
+			lanes: &'a mut Vec<LaneScratch>,
+			kept: &'a mut Vec<Kept>,
+		) -> InstanceOutputs<'a> {
+			InstanceOutputs {
+				mesh_instances,
+				traced,
+				phases: [
+					&mut render_info.opaque_instances,
+					&mut render_info.masked_instances,
+					&mut render_info.double_sided_instances,
+					&mut render_info.double_sided_masked_instances,
+					&mut render_info.transparent_instances,
+					&mut render_info.impostor_instances,
 				],
-				[opaque_evaluation_mask, transparent_evaluation_mask],
-			)
+				masks: [
+					&mut render_info.opaque_evaluation_mask,
+					&mut render_info.transparent_evaluation_mask,
+				],
+				lanes,
+				kept,
+			}
 		}
 		// Following measures each kept pick against the camera, so a frame without one rebuilds.
-		if follow && lod_view.is_some() {
-			let (phases, masks) = outputs(render_info);
+		let followed = if follow && lod_view.is_some() {
 			let followed = follow_instances(
 				alley,
 				&sources,
 				lanes,
-				InstanceOutputs {
-					mesh_instances: &mut self.instance_records,
-					traced: &mut self.traced_primitives,
-					phases,
-					masks,
-					lanes: &mut self.rebuild_scratch,
-					kept: &mut self.instance_kept,
-				},
+				instance_outputs(
+					render_info,
+					&mut self.instance_records,
+					&mut self.traced_primitives,
+					&mut self.rebuild_scratch,
+					&mut self.instance_kept,
+				),
 			);
 			if !followed.outdated {
 				// A picked-again instance replaces its entry, or joins the list where its slot goes.
@@ -1727,43 +1714,45 @@ impl VisibilityPipelineManager {
 						Err(index) => self.deformed.insert(index, *picked),
 					}
 				}
-				self.mesh_residencies
-					.end_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
-				return followed;
+				Some(followed)
+			} else {
+				None
 			}
-		}
-
-		render_info.clear_active_instances();
-		let (phases, masks) = outputs(render_info);
-		let left_out = rebuild_instances(
-			alley,
-			&sources,
-			lanes,
-			InstanceOutputs {
-				mesh_instances: &mut self.instance_records,
-				traced: &mut self.traced_primitives,
-				phases,
-				masks,
-				lanes: &mut self.rebuild_scratch,
-				kept: &mut self.instance_kept,
-			},
-		);
-		self.scene.render_info.instance_slots = self.instance_kept.len() as u32;
-		self.deformed.clear();
-		self.deformed
-			.extend(self.rebuild_scratch.iter().flat_map(|lane| &lane.deferred).copied());
-		crate::rendering::warn_once(&mut self.reported_limits[2], left_out > 0, || {
-			format!(
-				"Visibility left {left_out} instances out of a frame. The most likely cause is that the scene shows more mesh primitives than the {capacity} instances the pipeline holds; raise `render.instances.capacity`."
-			)
+		} else {
+			None
+		};
+		let result = followed.unwrap_or_else(|| {
+			render_info.clear_active_instances();
+			let left_out = rebuild_instances(
+				alley,
+				&sources,
+				lanes,
+				instance_outputs(
+					render_info,
+					&mut self.instance_records,
+					&mut self.traced_primitives,
+					&mut self.rebuild_scratch,
+					&mut self.instance_kept,
+				),
+			);
+			render_info.instance_slots = self.instance_kept.len() as u32;
+			self.deformed.clear();
+			self.deformed
+				.extend(self.rebuild_scratch.iter().flat_map(|lane| &lane.deferred).copied());
+			crate::rendering::warn_once(&mut self.reported_limits[2], left_out > 0, || {
+				format!(
+					"Visibility left {left_out} instances out of a frame. The most likely cause is that the scene shows more mesh primitives than the {capacity} instances the pipeline holds; raise `render.instances.capacity`."
+				)
+			});
+			Followed {
+				records: 0..self.instance_kept.len(),
+				relisted: true,
+				outdated: false,
+			}
 		});
 		self.mesh_residencies
 			.end_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
-		Followed {
-			records: 0..self.instance_kept.len(),
-			relisted: true,
-			outdated: false,
-		}
+		result
 	}
 
 	/// Resolves parameter blocks and queues skinning/displacement for visible [`Self::deformed`] instances, returning
@@ -1915,7 +1904,7 @@ impl VisibilityPipelineManager {
 			}
 		}
 		let palettes = self.skinning_frame.write(&sources, alley, frame_allocator);
-		for Deforming {
+		for &Deforming {
 			deferred,
 			before,
 			palette,
@@ -1923,7 +1912,6 @@ impl VisibilityPipelineManager {
 			vertex_count,
 		} in &deforming
 		{
-			let (vertex_start, vertex_count) = (*vertex_start, *vertex_count);
 			let slot = deferred.slot as usize;
 			let entity = self
 				.scene
@@ -1933,7 +1921,7 @@ impl VisibilityPipelineManager {
 			let shader_mesh_instance = &mut mesh_data[slot];
 			let previous_valid = entity.deformed_last_frame;
 			let mut posed = false;
-			if let Some(index) = *palette
+			if let Some(index) = palette
 				&& let Some((palette_base, kind)) = palettes[index]
 				&& let Some(skin) = &entity.skinning
 			{
@@ -1990,7 +1978,7 @@ impl VisibilityPipelineManager {
 			if posed || displaced.is_some() {
 				moved = range_union(moved, slot..slot + 1);
 			}
-			if bytemuck::bytes_of(&*shader_mesh_instance) != bytemuck::bytes_of(before) {
+			if bytemuck::bytes_of(&*shader_mesh_instance) != bytemuck::bytes_of(&before) {
 				rewritten = range_union(rewritten, slot..slot + 1);
 			}
 		}

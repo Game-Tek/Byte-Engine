@@ -299,7 +299,9 @@ impl Context {
 			}
 			crate::resources::descriptors::WriteData::Swapchain(swapchain_handle) => {
 				assert!(
-					!self.swapchains[swapchain_handle.index() as usize].direct_drawable,
+					self.swapchains[swapchain_handle.index() as usize]
+						.uses
+						.intersects(crate::Uses::Storage | crate::Uses::Image),
 					"Metal swapchain cannot be bound into a descriptor set. The most likely cause is binding a swapchain created without `Uses::Storage` or `Uses::Image`. Include `Uses::Storage` or `Uses::Image` in `Context::bind` when shaders access the swapchain through descriptors.",
 				);
 				Descriptor::Swapchain {
@@ -310,8 +312,8 @@ impl Context {
 	}
 
 	/// Encodes again every set entry that names a resource whose native backing changed, so the next command that
-	/// binds one of those sets reads the new backing.
-	pub(crate) fn rewrite_descriptors_for_handle(&mut self, handle: PrivateHandles) {
+	/// binds one of those sets reads the new backing. `sequence` limits it to one frame sequence's copies of the sets.
+	pub(crate) fn rewrite_descriptors_for_handle(&mut self, handle: PrivateHandles, sequence: Option<u8>) {
 		let Some(bindings) = self.resource_to_descriptor.get(&handle) else {
 			return;
 		};
@@ -325,6 +327,9 @@ impl Context {
 		};
 		for &(set_handle, slot, array_element) in bindings {
 			let descriptor_set = self.descriptor_sets.resource_mut(set_handle);
+			if sequence.is_some_and(|sequence| sequence != descriptor_set.sequence) {
+				continue;
+			}
 			let resource_index = descriptor_set.layout.resource_index(slot).expect(
 				"Retained descriptor slot left its layout. The most likely cause is that the descriptor reverse index was not updated with a write.",
 			);
@@ -375,7 +380,7 @@ impl Context {
 		let name = image.name.clone();
 		let replacement = self.create_image_resource(name.as_deref(), description);
 		*self.images.resource_mut(handle) = replacement;
-		self.rewrite_descriptors_for_handle(PrivateHandles::Image(handle));
+		self.rewrite_descriptors_for_handle(PrivateHandles::Image(handle), None);
 		true
 	}
 
@@ -464,7 +469,7 @@ impl Context {
 					size: slot.size as usize,
 				}),
 			};
-			self.rewrite_descriptors_for_handle(PrivateHandles::Image(handle));
+			self.rewrite_descriptors_for_handle(PrivateHandles::Image(handle), None);
 		}
 
 		// Every member with memory has its texture now, so the members that are another member's image take it. They
@@ -494,7 +499,7 @@ impl Context {
 				description,
 				slot,
 			};
-			self.rewrite_descriptors_for_handle(PrivateHandles::Image(handle));
+			self.rewrite_descriptors_for_handle(PrivateHandles::Image(handle), None);
 		}
 
 		self.image_groups.commit(group, requests, placement);

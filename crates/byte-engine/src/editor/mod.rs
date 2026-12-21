@@ -336,31 +336,28 @@ impl Editor {
 		}
 		let main_window = self.window.and_then(|(window, _)| Some((window, app.window_id(window)?)));
 		while let Some(event) = self.window_events.read() {
-			if let Event::Accessibility { window: id, event } = event {
-				match self.resources.iter_mut().find(|resource| resource.id == Some(id)) {
-					Some(resource) => answer_accessibility(
-						&mut resource.engine,
-						resource.window,
-						event,
-						&mut resource.accessible,
-						&self.window_accessibility,
-					),
-					None => {
-						if let Some((window, _)) = main_window.filter(|(_, main)| *main == id) {
-							answer_accessibility(&mut self.engine, window, event, &mut self.accessible, &self.window_accessibility);
-						}
+			match event {
+				Event::Accessibility { window: id, event } => {
+					if let Some(resource) = self.resources.iter_mut().find(|resource| resource.id == Some(id)) {
+						answer_accessibility(
+							&mut resource.engine,
+							resource.window,
+							event,
+							&mut resource.accessible,
+							&self.window_accessibility,
+						);
+					} else if let Some((window, _)) = main_window.filter(|(_, main)| *main == id) {
+						answer_accessibility(&mut self.engine, window, event, &mut self.accessible, &self.window_accessibility);
 					}
 				}
-				continue;
-			}
-			let Event::Window { window: id, event } = event else {
-				continue;
-			};
-			let resource = self.resources.iter().position(|resource| resource.id == Some(id));
-			// The application closed the window already; the editor lets go of what drew in it.
-			if let (Events::Close, Some(index)) = (event, resource) {
-				let resource = self.resources.remove(index);
-				self.release(&resource);
+				// The application closed the window already; the editor lets go of what drew in it.
+				Event::Window { window: id, event: Events::Close } => {
+					if let Some(index) = self.resources.iter().position(|resource| resource.id == Some(id)) {
+						let resource = self.resources.remove(index);
+						self.release(&resource);
+					}
+				}
+				_ => {}
 			}
 		}
 
@@ -388,11 +385,7 @@ impl Editor {
 				.iter()
 				.position(|resource| Some(resource.window) == action.window)
 			{
-				Some(index) => {
-					std::mem::swap(&mut self.engine, &mut self.resources[index].engine);
-					self.act(app, action, false);
-					std::mem::swap(&mut self.engine, &mut self.resources[index].engine);
-				}
+				Some(index) => self.with_resource_engine(index, |editor| editor.act(app, action, false)),
 				None => self.act(app, action, true),
 			}
 		}
@@ -478,14 +471,14 @@ impl Editor {
 				continue;
 			}
 			// Saving reads the window's own shell, which takes the main engine's place while it's written.
-			std::mem::swap(&mut self.engine, &mut self.resources[index].engine);
-			self.save_graph(app);
-			self.edit_texture(app);
-			self.edit_variant(app);
-			if let Some(scope) = self.engine.ctx_mut().ask_palette.take() {
-				self.open_palette(app, scope);
-			}
-			std::mem::swap(&mut self.engine, &mut self.resources[index].engine);
+			self.with_resource_engine(index, |editor| {
+				editor.save_graph(app);
+				editor.edit_texture(app);
+				editor.edit_variant(app);
+				if let Some(scope) = editor.engine.ctx_mut().ask_palette.take() {
+					editor.open_palette(app, scope);
+				}
+			});
 
 			let resource = &mut self.resources[index];
 			if resource.engine.ctx().copy.is_some()
@@ -528,6 +521,13 @@ impl Editor {
 			);
 			index += 1;
 		}
+	}
+
+	/// Runs `f` with resource window `index`'s engine swapped into `self.engine`, restoring it afterward.
+	fn with_resource_engine(&mut self, index: usize, f: impl FnOnce(&mut Self)) {
+		std::mem::swap(&mut self.engine, &mut self.resources[index].engine);
+		f(self);
+		std::mem::swap(&mut self.engine, &mut self.resources[index].engine);
 	}
 
 	/// Frees the stage slot a closed resource window previewed in, for the next preview.
@@ -714,8 +714,7 @@ impl Editor {
 
 	/// Spawns level `id` on the preview stage as a gym and pushes its overlay layer.
 	fn open_gym(&mut self, app: &mut GraphicsApplication, id: &str) {
-		let (viewport, scale) = (self.engine.ctx().viewport, self.engine.ctx().scale);
-		let [.., width, height] = gym::picture([viewport.x(), viewport.y()]).map(|side| side * scale);
+		let size = gym_extent(self.engine.ctx());
 		let opened = app.inspector().read_source_asset(id).and_then(|bytes| {
 			let text = String::from_utf8(bytes).map_err(|_| {
 				format!(
@@ -727,7 +726,7 @@ impl Editor {
 					"'{id}' isn't JSON5: {error}. The most likely cause is a syntax error in the file. Fix the file's JSON5."
 				)
 			})?;
-			let (slot, spawned, origin) = self.stage.open_level(app, &text, [width as u32, height as u32])?;
+			let (slot, spawned, origin) = self.stage.open_level(app, &text, size)?;
 			Ok(gym::Gym::new(id, slot, origin, spawned, &source))
 		});
 		match opened {
@@ -764,14 +763,10 @@ impl Editor {
 			self.stage.view(gym.slot, camera);
 			return;
 		}
-		self.take_over(app);
-		let (Some((fly, _)), Some(camera)) = (&mut self.flight, self.camera) else {
-			return;
-		};
-		*fly = interaction::fly::Fly::from_transform(&view);
-		app.world()
-			.channel::<TransformationUpdate>()
-			.send(TransformationUpdate::new(camera, fly.transform()));
+		self.move_camera(app, |fly| {
+			*fly = interaction::fly::Fly::from_transform(&view);
+			fly.transform()
+		});
 	}
 
 	/// Selects `entity` and glides the editor camera to frame it ([`interaction::fly::subject`]) in sync with the scene highlight ([`views::drawer::following`]).
@@ -792,20 +787,16 @@ impl Editor {
 				([center.x(), center.y(), center.z()], [half.x(), half.y(), half.z()])
 			});
 		self.engine.ctx_mut().selected = Some(entity);
-		self.take_over(app);
-		let (Some((fly, _)), Some(camera)) = (&mut self.flight, self.camera) else {
-			return;
-		};
-		let (target, distance) = interaction::fly::subject(&transform, bounds);
-		let framed = fly.framing(target, distance);
-		// Glide in sync with the scene highlight, or jump immediately under reduced motion.
-		match app.motion() {
-			MotionPreference::Full => fly.glide(&framed),
-			MotionPreference::Reduced => *fly = framed,
-		}
-		app.world()
-			.channel::<TransformationUpdate>()
-			.send(TransformationUpdate::new(camera, fly.transform()));
+		self.move_camera(app, |fly| {
+			let (target, distance) = interaction::fly::subject(&transform, bounds);
+			let framed = fly.framing(target, distance);
+			// Glide in sync with the scene highlight, or jump immediately under reduced motion.
+			match app.motion() {
+				MotionPreference::Full => fly.glide(&framed),
+				MotionPreference::Reduced => *fly = framed,
+			}
+			fly.transform()
+		});
 	}
 
 	/// Spawns a numbered waypoint at the editor camera's current transform.
@@ -873,16 +864,7 @@ impl Editor {
 		};
 		self.pop(app);
 		match pick.asset {
-			gym::Asset::Prefab(id) => {
-				let position = self
-					.pointer_ray()
-					.and_then(interaction::carry::ground_point)
-					.unwrap_or(Point::origin());
-				self.engine
-					.ctx_mut()
-					.layers
-					.push(Layer::Carry(interaction::carry::Carry::prefab(&id, position, false)));
-			}
+			gym::Asset::Prefab(id) => self.carry_prefab(&id, false),
 			gym::Asset::Mesh(settings) => self.carry_spawned(app, &pick.name, None, "mesh", settings, false),
 		}
 	}
@@ -958,6 +940,18 @@ impl Editor {
 		}
 		fly.turn(turned);
 		let transform = fly.step(thrust, self.speed, dt);
+		app.world()
+			.channel::<TransformationUpdate>()
+			.send(TransformationUpdate::new(camera, transform));
+	}
+
+	/// Takes over the game camera and updates its flight and world transform via `update`.
+	fn move_camera(&mut self, app: &GraphicsApplication, update: impl FnOnce(&mut interaction::fly::Fly) -> Transform) {
+		self.take_over(app);
+		let (Some((fly, _)), Some(camera)) = (&mut self.flight, self.camera) else {
+			return;
+		};
+		let transform = update(fly);
 		app.world()
 			.channel::<TransformationUpdate>()
 			.send(TransformationUpdate::new(camera, transform));
@@ -1103,8 +1097,7 @@ impl Editor {
 		let Some(gym) = shell.layers.gym() else {
 			return;
 		};
-		let [.., width, height] = gym::picture([shell.viewport.x(), shell.viewport.y()]).map(|side| side * shell.scale);
-		self.stage.resize(gym.slot, [width as u32, height as u32]);
+		self.stage.resize(gym.slot, gym_extent(shell));
 		let image = self.stage.image(gym.slot);
 		if image != shell.gym_image {
 			self.engine.ctx_mut().gym_image = image;
@@ -1315,16 +1308,24 @@ impl Editor {
 		Some(view.ray([self.pointer.x, self.pointer.y]))
 	}
 
+	/// World ground point under the pointer, falling back to the origin.
+	fn ground_position(&self) -> Point {
+		self.pointer_ray()
+			.and_then(interaction::carry::ground_point)
+			.unwrap_or(Point::origin())
+	}
+
+	/// Pushes a carried prefab layer positioned at the ground under the pointer.
+	fn carry_prefab(&mut self, id: &str, held: bool) {
+		let carry = interaction::carry::Carry::prefab(id, self.ground_position(), held);
+		self.engine.ctx_mut().layers.push(Layer::Carry(carry));
+	}
+
 	/// Starts carrying `entry` at the ground under the pointer (`held` if dragged); meshes/lights spawn immediately, prefabs spawn on placement.
 	fn spawn_carry(&mut self, app: &mut GraphicsApplication, entry: &views::palette::Entry, held: bool) {
 		let (light, kind, settings) = match entry.kind {
 			views::palette::Kind::Prefab => {
-				let position = self
-					.pointer_ray()
-					.and_then(interaction::carry::ground_point)
-					.unwrap_or(Point::origin());
-				let carry = interaction::carry::Carry::prefab(&entry.label, position, held);
-				self.engine.ctx_mut().layers.push(Layer::Carry(carry));
+				self.carry_prefab(&entry.label, held);
 				return;
 			}
 			views::palette::Kind::Light(light) => {
@@ -1348,10 +1349,7 @@ impl Editor {
 		settings: serde_json::Value,
 		held: bool,
 	) {
-		let position = self
-			.pointer_ray()
-			.and_then(interaction::carry::ground_point)
-			.unwrap_or(Point::origin());
+		let position = self.ground_position();
 		let source = interaction::carry::level_source(name, &interaction::carry::placed(position, light), kind, settings);
 		// The handle is cloned so the application's alley can be borrowed for the spawn.
 		let inspector = app.inspector().clone();
@@ -1405,14 +1403,7 @@ impl Editor {
 			let payload = serde_json::to_string(&transform).expect(
 				"Transform failed to serialize. The most likely cause is a non-finite component. Check the pointer's ray.",
 			);
-			if let Err(error) = app
-				.inspector()
-				.post_message(TRANSFORMATION_UPDATE_MESSAGE_TYPE, entity, &payload)
-			{
-				log::warn!(
-					"The editor couldn't move the carried mesh. {error} Check that the game registers inspector messages."
-				);
-			}
+			post_inspector(app, TRANSFORMATION_UPDATE_MESSAGE_TYPE, entity, &payload, "The editor couldn't move the carried mesh.");
 		}
 	}
 
@@ -1428,9 +1419,7 @@ impl Editor {
 			if self.drag.as_ref().is_some_and(|(dragged, _)| *dragged == handle) {
 				self.release_gizmo();
 			}
-			if let Err(error) = app.inspector().post_message(DELETE_MESSAGE_TYPE, handle, "null") {
-				log::warn!("The editor couldn't delete the entity. {error} Check that the game registers inspector messages.");
-			}
+			post_inspector(app, DELETE_MESSAGE_TYPE, handle, "null", "The editor couldn't delete the entity.");
 		}
 		// The panels' messages are taken out while they're posted, and put back to keep their storage.
 		let mut posts = std::mem::take(&mut self.engine.ctx_mut().posts);
@@ -1477,9 +1466,7 @@ impl Editor {
 		let payload = payload.expect(
 			"The edited value failed to serialize. The most likely cause is a non-finite value. Check the edited field.",
 		);
-		if let Err(error) = app.inspector().post_message(message_type, handle, &payload) {
-			log::warn!("The editor couldn't change the entity. {error} Check that the game registers inspector messages.");
-		}
+		post_inspector(app, message_type, handle, &payload, "The editor couldn't change the entity.");
 	}
 
 	/// Writes the open material graph to its source asset when requested so it rebakes; invalid graphs report errors on the canvas.
@@ -1488,9 +1475,7 @@ impl Editor {
 			return;
 		}
 		let shell = self.engine.ctx_mut();
-		if !std::mem::take(&mut shell.save_graph) {
-			return;
-		}
+		shell.save_graph = false;
 		let Some(graph) = shell.layers.graph_mut() else {
 			return;
 		};
@@ -1645,14 +1630,7 @@ impl Editor {
 		if offset == Vector::new(0.0, 0.0, 0.0) {
 			return;
 		}
-		self.take_over(app);
-		let (Some((fly, _)), Some(camera)) = (&mut self.flight, self.camera) else {
-			return;
-		};
-		let transform = fly.carry(offset);
-		app.world()
-			.channel::<TransformationUpdate>()
-			.send(TransformationUpdate::new(camera, transform));
+		self.move_camera(app, |fly| fly.carry(offset));
 	}
 
 	/// Applies `operation` and records it, so it can be undone.
@@ -1700,12 +1678,7 @@ impl Editor {
 		let payload = serde_json::to_string(&entity.transform).expect(
 			"Transform failed to serialize. The most likely cause is a non-finite component. Check the edited transform.",
 		);
-		if let Err(error) = app
-			.inspector()
-			.post_message(TRANSFORMATION_UPDATE_MESSAGE_TYPE, handle, &payload)
-		{
-			log::warn!("The editor couldn't move the entity. {error} Check that the game registers inspector messages.");
-		}
+		post_inspector(app, TRANSFORMATION_UPDATE_MESSAGE_TYPE, handle, &payload, "The editor couldn't move the entity.");
 	}
 
 	/// Ends a gizmo drag, leaving the entity as the last drag motion left it.
@@ -1756,12 +1729,36 @@ impl Editor {
 	}
 }
 
+/// Pixel extent of the gym preview picture for `shell`'s viewport and scale.
+fn gym_extent(shell: &Shell) -> [u32; 2] {
+	let [.., width, height] = gym::picture([shell.viewport.x(), shell.viewport.y()]).map(|side| side * shell.scale);
+	[width as u32, height as u32]
+}
+
+/// Posts an inspector message for `entity`, warning with `context` if delivery fails.
+fn post_inspector(app: &GraphicsApplication, message_type: &str, entity: Handle, payload: &str, context: &str) {
+	if let Err(error) = app.inspector().post_message(message_type, entity, payload) {
+		log::warn!("{context} {error} Check that the game registers inspector messages.");
+	}
+}
+
 /// Removes a carried mesh or light from the scene. A carried prefab hasn't spawned, so it only stops being carried.
 fn remove_carried(app: &GraphicsApplication, carry: interaction::carry::Carry) {
-	if let interaction::carry::Load::Spawned { root, .. } = carry.load
-		&& let Err(error) = app.inspector().post_message(DELETE_MESSAGE_TYPE, root, "null")
-	{
-		log::warn!("The editor couldn't remove the carried mesh. {error} Check that the game registers inspector messages.");
+	if let interaction::carry::Load::Spawned { root, .. } = carry.load {
+		post_inspector(app, DELETE_MESSAGE_TYPE, root, "null", "The editor couldn't remove the carried mesh.");
+	}
+}
+
+/// Appends palette entries from a fallible listing, logging a warning if the listing fails.
+fn extend_entries(
+	entries: &mut Vec<views::palette::Entry>,
+	result: Result<Vec<String>, impl std::fmt::Display>,
+	kind: views::palette::Kind,
+	what: &str,
+) {
+	match result {
+		Ok(items) => entries.extend(items.into_iter().map(|id| views::palette::Entry::new(id, kind))),
+		Err(error) => log::warn!("The palette couldn't list the game's {what}. {error}"),
 	}
 }
 
@@ -1791,10 +1788,7 @@ fn palette_entries(
 		Scope::Explore => {
 			explorable(app, &mut entries);
 			// Only the explorer opens meshes: everywhere else, a mesh is placed.
-			match app.inspector().resources("Mesh") {
-				Ok(meshes) => entries.extend(meshes.into_iter().map(|id| Entry::new(id, Kind::MeshPreview))),
-				Err(error) => log::warn!("The palette couldn't list the game's meshes. {error}"),
-			}
+			extend_entries(&mut entries, app.inspector().resources("Mesh"), Kind::MeshPreview, "meshes");
 			return entries;
 		}
 		Scope::Materials => {
@@ -1806,40 +1800,24 @@ fn palette_entries(
 			return entries;
 		}
 		Scope::Gyms => {
-			return app.inspector().source_assets("level").map_or_else(
-				|error| {
-					log::warn!("The palette couldn't list the game's levels. {error}");
-					Vec::new()
-				},
-				|levels| levels.into_iter().map(|level| Entry::new(level, Kind::Gym)).collect(),
-			);
+			extend_entries(&mut entries, app.inspector().source_assets("level"), Kind::Gym, "levels");
+			return entries;
 		}
 		Scope::Folders(_) => {
-			return app.inspector().source_folders().map_or_else(
-				|error| {
-					log::warn!("The palette couldn't list the game's folders. {error}");
-					Vec::new()
-				},
-				|folders| folders.into_iter().map(|folder| Entry::new(folder, Kind::Folder)).collect(),
-			);
+			extend_entries(&mut entries, app.inspector().source_folders(), Kind::Folder, "folders");
+			return entries;
 		}
 		// The editor lists the waypoints itself, from the scene or the gym.
 		Scope::Waypoints | Scope::Entities => return entries,
 		Scope::All | Scope::Place => {}
 	}
-	match app.inspector().resources("Mesh") {
-		Ok(meshes) => entries.extend(meshes.into_iter().map(|id| Entry::new(id, Kind::Mesh))),
-		Err(error) => log::warn!("The palette couldn't list the game's meshes. {error}"),
-	}
+	extend_entries(&mut entries, app.inspector().resources("Mesh"), Kind::Mesh, "meshes");
 	// Prefer source prefabs in dev builds (baked on spawn) so deleted sources aren't listed and unbaked ones are; fall back to store.
-	match app
+	let prefabs = app
 		.inspector()
 		.source_assets("prefab")
-		.or_else(|_| app.inspector().resources("Prefab"))
-	{
-		Ok(prefabs) => entries.extend(prefabs.into_iter().map(|id| Entry::new(id, Kind::Prefab))),
-		Err(error) => log::warn!("The palette couldn't list the game's prefabs. {error}"),
-	}
+		.or_else(|_| app.inspector().resources("Prefab"));
+	extend_entries(&mut entries, prefabs, Kind::Prefab, "prefabs");
 	entries.extend(
 		interaction::carry::LIGHTS
 			.iter()
@@ -1860,10 +1838,7 @@ fn palette_entries(
 /// Appends explorable resources (`.bemx` graphs, material variants, and source textures) to `entries`.
 fn explorable(app: &GraphicsApplication, entries: &mut Vec<views::palette::Entry>) {
 	use views::palette::{Entry, Kind};
-	match app.inspector().source_assets("bemx") {
-		Ok(graphs) => entries.extend(graphs.into_iter().map(|id| Entry::new(id, Kind::Graph))),
-		Err(error) => log::warn!("The palette couldn't list the game's material graphs. {error}"),
-	}
+	extend_entries(entries, app.inspector().source_assets("bemx"), Kind::Graph, "material graphs");
 	entries.extend(create::variants(app).into_iter().map(|id| Entry::new(id, Kind::Variant)));
 	textures(app, entries);
 }

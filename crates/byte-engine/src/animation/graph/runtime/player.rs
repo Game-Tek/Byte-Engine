@@ -127,17 +127,22 @@ impl RuntimeMotion {
 
 	/// Heaviest reachable clip named in `points` (first named on ties).
 	fn heaviest(&self, samples: &[ClipBinding], points: &[ClipPoint]) -> Option<usize> {
-		points
+		let clips = points
 			.iter()
 			.filter(|point| Self::reaches(samples, point))
-			.map(|point| point.clip)
-			.reduce(|best, clip| {
-				if self.weight_of(clip) > self.weight_of(best) {
-					clip
-				} else {
-					best
-				}
-			})
+			.map(|point| (point.clip, ()));
+		self.max_by_weight(clips).map(|(clip, ())| clip)
+	}
+
+	/// Picks the item whose clip has the greatest weight (first item on ties).
+	fn max_by_weight<T>(&self, items: impl Iterator<Item = (usize, T)>) -> Option<(usize, T)> {
+		items.reduce(|best, item| if self.weight_of(item.0) > self.weight_of(best.0) { item } else { best })
+	}
+
+	/// Sets both `phase` and `previous_phase` to `phase` when starting or jumping to a point.
+	fn set_phase(&mut self, phase: f32) {
+		self.phase = phase;
+		self.previous_phase = phase;
 	}
 
 	/// Returns how much the clip at `clip` contributes, zero when it doesn't play.
@@ -190,6 +195,8 @@ impl RuntimeMotion {
 			AnimationPlayback::Once => (previous.map(|mark| (mark, mark.phase)), next.map(|mark| (mark, mark.phase))),
 		};
 		let duration = self.duration(samples);
+		let since = |start: f32| (self.phase - start).max(0.0) * duration;
+		let until = |end: f32| (end - self.phase).max(0.0) * duration;
 		Some(match (previous, next) {
 			(Some((previous, start)), Some((next, end))) => SyncPosition::Between {
 				previous: previous.event,
@@ -199,16 +206,16 @@ impl RuntimeMotion {
 				} else {
 					0.0
 				},
-				since: (self.phase - start).max(0.0) * duration,
-				until: (end - self.phase).max(0.0) * duration,
+				since: since(start),
+				until: until(end),
 			},
 			(Some((previous, start)), None) => SyncPosition::After {
 				previous: previous.event,
-				since: (self.phase - start).max(0.0) * duration,
+				since: since(start),
 			},
 			(None, Some((next, end))) => SyncPosition::Before {
 				next: next.event,
-				until: (end - self.phase).max(0.0) * duration,
+				until: until(end),
 			},
 			(None, None) => return None,
 		})
@@ -219,23 +226,12 @@ impl RuntimeMotion {
 		let marks = &samples[clip].events;
 		let looping = self.playback == AnimationPlayback::Loop;
 		let duration = self.duration(samples);
-		let wrap = |phase: f32| {
-			if looping {
-				phase.rem_euclid(1.0)
-			} else {
-				phase.clamp(0.0, 1.0)
-			}
-		};
-		let to_phase = |seconds: f32| if duration > 0.0 { seconds / duration } else { 0.0 };
-		// The phase `seconds` after the first occurrence of `event`.
-		let after = |event: AnimationEventId, seconds: f32| {
+		let wrap = |phase: f32| if looping { phase.rem_euclid(1.0) } else { phase.clamp(0.0, 1.0) };
+		// The phase `seconds` after (positive) or before (negative) the first occurrence of `event`.
+		let offset = |event: AnimationEventId, seconds: f32| {
 			let mark = marks.iter().find(|mark| mark.event == event)?;
-			Some(wrap(mark.phase + to_phase(seconds)))
-		};
-		// The phase `seconds` before the first occurrence of `event`, or a one-shot's start when that is earlier.
-		let before = |event: AnimationEventId, seconds: f32| {
-			let mark = marks.iter().find(|mark| mark.event == event)?;
-			Some(wrap(mark.phase - to_phase(seconds)))
+			let delta = if duration > 0.0 { seconds / duration } else { 0.0 };
+			Some(wrap(mark.phase + delta))
 		};
 		match position {
 			// A one-shot keeps as much of its lead-in as it can: its first `next` comes when the source's would.
@@ -245,7 +241,7 @@ impl RuntimeMotion {
 				since,
 				until,
 				..
-			} if !looping => before(next, until).or_else(|| after(previous, since)),
+			} if !looping => offset(next, -until).or_else(|| offset(previous, since)),
 			SyncPosition::Between {
 				previous,
 				next,
@@ -262,11 +258,11 @@ impl RuntimeMotion {
 				});
 				match pair {
 					Some((start, end)) => Some(wrap(start + fraction * (end - start))),
-					None => after(previous, since).or_else(|| before(next, until)),
+					None => offset(previous, since).or_else(|| offset(next, -until)),
 				}
 			}
-			SyncPosition::After { previous, since } => after(previous, since),
-			SyncPosition::Before { next, until } => before(next, until),
+			SyncPosition::After { previous, since } => offset(previous, since),
+			SyncPosition::Before { next, until } => offset(next, -until),
 		}
 	}
 
@@ -442,8 +438,8 @@ fn start_at_found(motion: &mut RuntimeMotion, samples: &[ClipBinding], found: Fo
 		clip: found.clip,
 		time: ClipTime::Seconds(found.time),
 	};
-	motion.phase = motion.phase_of(samples, point).expect("a time in seconds always has a phase");
-	motion.previous_phase = motion.phase;
+	let phase = motion.phase_of(samples, point).expect("a time in seconds always has a phase");
+	motion.set_phase(phase);
 }
 
 /// The `Entering` enum says which poses the search of an entered matched state measures.
@@ -526,14 +522,15 @@ impl Evaluation<'_, '_> {
 	fn motion_ready(&mut self, state: AnimationStateId) -> bool {
 		let (graph, pool) = (self.graph, self.pool);
 		let motion = &graph.state(state).motion;
-		// Every clip is checked, so one call lists every clip that is missing.
-		let missing = motion
+		// Every clip is checked (bitwise `&` avoids short-circuiting), so one call lists every missing clip.
+		let ready = motion
 			.clips()
 			.iter()
 			.enumerate()
-			.filter(|(clip, entry)| !self.resident(entry.resource_id(), MissingClip::State { state, clip: *clip }))
-			.count();
-		if missing > 0 {
+			.fold(true, |ready, (clip, entry)| {
+				self.resident(entry.resource_id(), MissingClip::State { state, clip }) & ready
+			});
+		if !ready {
 			return false;
 		}
 		let StateMotion::Matched { database } = motion else {
@@ -546,8 +543,9 @@ impl Evaluation<'_, '_> {
 		info.clips
 			.iter()
 			.enumerate()
-			.filter(|(clip, entry)| !self.resident(&entry.id, MissingClip::Database { state, clip: *clip }))
-			.count() == 0
+			.fold(true, |ready, (clip, entry)| {
+				self.resident(&entry.id, MissingClip::Database { state, clip }) & ready
+			})
 	}
 
 	/// Returns whether an active motion can keep playing (for matched states, only its database and current clip are required).
@@ -985,12 +983,10 @@ impl AnimationGraphPlayer {
 			return;
 		}
 		let bound = graph.bound();
-		if let Err(error) = bound.layers() {
-			self.runtime = PlayerRuntime::Rejected { error, reported: false };
-			return;
-		}
-		let skeleton = &bound.skeleton;
-		self.runtime = match PlayerPose::new(skeleton, self.root_motion) {
+		let pose = bound
+			.layers()
+			.and_then(|_| PlayerPose::new(&bound.skeleton, self.root_motion));
+		self.runtime = match pose {
 			// The canonical skeleton sizes every retained evaluation buffer, and the player starts in the initial state.
 			Ok(pose) => PlayerRuntime::Ready(ReadyAnimationGraphPlayer {
 				playback: Playback::AwaitingInitial,
@@ -1109,12 +1105,12 @@ impl ReadyAnimationGraphPlayer {
 			matched.search.searched = false;
 		}
 		self.positions.remember(graph.state(requested.state).space, requested.value);
-		self.refresh_pending_transition(graph, requested.state);
+		if let Playback::Playing(active, route @ Some(_)) = &mut self.playback {
+			*route = Self::selected_transition(graph, active, requested.state);
+		}
 		self.start_pending(graph, evaluation);
 
-		if let Playback::Playing(active, route) = &mut self.playback
-			&& route.is_none()
-		{
+		if let Playback::Playing(active, route @ None) = &mut self.playback {
 			*route = Self::selected_transition(graph, active, requested.state);
 			self.start_pending(graph, evaluation);
 		}
@@ -1163,13 +1159,8 @@ impl ReadyAnimationGraphPlayer {
 				if evaluation.playing_ready(graph, &transition.destination) && source_ready {
 					let root_motion = self.pose.advance_transition(transition, delta, evaluation);
 					if transition.elapsed == transition.duration {
-						// Move the destination into sole ownership only when the transition completes.
-						let Playback::Transitioning(transition) =
-							std::mem::replace(&mut self.playback, Playback::AwaitingInitial)
-						else {
-							unreachable!("Only a transition can complete playback blending");
-						};
-						self.playback = Playback::Playing(transition.destination, None);
+						let destination = transition.destination;
+						self.playback = Playback::Playing(destination, None);
 					}
 					root_motion
 				} else {
@@ -1292,7 +1283,7 @@ impl ReadyAnimationGraphPlayer {
 		let StateMotion::Matched { database } = &graph.state(motion.state).motion else {
 			return None;
 		};
-		let binding = graph.bound().state(motion.state.index);
+		let binding = motion.binding(graph);
 		let database = evaluation
 			.pool
 			.resident_database(database.resource_id())
@@ -1392,15 +1383,11 @@ impl ReadyAnimationGraphPlayer {
 			return;
 		}
 		let (target, duration, origin) = (route.target, route.duration, route.origin);
-		// A copy, since starting the motion borrows the player.
 		let source = transition.destination;
 		let destination = self.start_motion(graph, target, route.entry, Some(&source), Entering::AtStepStart, evaluation);
-		let Playback::Transitioning(transition) = std::mem::replace(&mut self.playback, Playback::AwaitingInitial) else {
-			unreachable!("only a blend in progress can be redirected");
-		};
 		// Carry over destination's latest sample as the new source's so next frame's root motion measures from it.
 		self.pose.active_current.copy_from_slice(&self.pose.destination_current);
-		self.blend_from_display(transition.destination, destination, duration, origin, evaluation);
+		self.blend_from_display(source, destination, duration, origin, evaluation);
 		evaluation.prefetch_neighbors(graph, target);
 	}
 
@@ -1476,12 +1463,9 @@ impl ReadyAnimationGraphPlayer {
 		if weights == active.weights {
 			return false;
 		}
-		let mut destination = *active;
+		let source = *active;
+		let mut destination = source;
 		destination.weights = weights;
-		// The blend drops the route the motion selected; once the blend completes, the motion selects one again.
-		let Playback::Playing(source, _) = std::mem::replace(&mut self.playback, Playback::AwaitingInitial) else {
-			unreachable!("the playing motion was checked above");
-		};
 		// The playing motion's latest sample is already the active pose, which the source's root motion measures from.
 		self.blend_from_display(source, destination, duration, RouteOrigin::Position, evaluation);
 		true
@@ -1509,9 +1493,7 @@ impl ReadyAnimationGraphPlayer {
 				evaluation,
 			);
 		} else {
-			self.pose
-				.sample(&destination, destination.phase, evaluation, Sampled::Destination);
-			self.pose.destination_previous.copy_from_slice(&self.pose.destination_current);
+			self.pose.sample_initial(&destination, evaluation, Sampled::Destination);
 			self.pose.begin_from_display(self.last_delta, duration);
 		}
 		self.playback = Playback::Transitioning(ActiveTransition {
@@ -1543,26 +1525,18 @@ impl ReadyAnimationGraphPlayer {
 		let synced = || {
 			let position = source?.sync_position(source?.samples(graph))?;
 			// The heaviest clip that places the position, the first named among equals.
-			entry
+			let candidates = entry
 				.iter()
 				.filter(|point| point.time == ClipTime::Synced)
-				.filter_map(|point| Some((point.clip, runtime.synced_phase(samples, point.clip, position)?)))
-				.reduce(|best, candidate| {
-					if runtime.weight_of(candidate.0) > runtime.weight_of(best.0) {
-						candidate
-					} else {
-						best
-					}
-				})
-				.map(|(_, phase)| phase)
+				.filter_map(|point| Some((point.clip, runtime.synced_phase(samples, point.clip, position)?)));
+			runtime.max_by_weight(candidates).map(|(_, phase)| phase)
 		};
 		let authored = || {
 			let entry = runtime.points_of_heaviest(samples, entry).next().copied()?;
 			runtime.phase_of(samples, entry)
 		};
 		if let Some(phase) = synced().or_else(authored) {
-			runtime.phase = phase;
-			runtime.previous_phase = phase;
+			runtime.set_phase(phase);
 		}
 		self.search_matched(graph, &mut runtime, entering, false, evaluation);
 		runtime
@@ -1609,13 +1583,12 @@ impl ReadyAnimationGraphPlayer {
 		};
 		let mut destination = self.start_motion(graph, target, entry, Some(&source), entering, evaluation);
 
+		let samples = destination.samples(graph);
 		let root_motion = if blend == MediaTime::ZERO {
-			let samples = destination.samples(graph);
 			// Start from the motion's first frame so root motion covers only the leftover time.
 			self.pose.sample(&destination, destination.phase, evaluation, Sampled::Active);
 			self.pose.advance_active(&mut destination, samples, leftover, evaluation)
-		} else if is_matched(destination.samples(graph)) {
-			let samples = destination.samples(graph);
+		} else if is_matched(samples) {
 			self.pose
 				.begin_visual_handover(&mut destination, samples, delta - leftover, leftover, blend, evaluation)
 		} else {
@@ -1625,8 +1598,7 @@ impl ReadyAnimationGraphPlayer {
 		// Apply completion turn at hand-over so the next state starts in the turned entity frame.
 		let root_motion = match origin {
 			RouteOrigin::Completion(state) if graph.states[state].completion_turn != 0.0 => {
-				let turn = graph.states[state].completion_turn;
-				let rotation = yaw_rotation(turn);
+				let rotation = yaw_rotation(graph.states[state].completion_turn);
 				RootMotionDelta {
 					translation: rotation.rotate_vector(root_motion.translation),
 					rotation: root_motion.rotation.compose(rotation),
@@ -1635,16 +1607,17 @@ impl ReadyAnimationGraphPlayer {
 			_ => root_motion,
 		};
 
-		self.playback = match std::mem::replace(&mut self.playback, Playback::AwaitingInitial) {
-			Playback::Playing(source, _) if blend != MediaTime::ZERO => Playback::Transitioning(ActiveTransition {
+		self.playback = if blend != MediaTime::ZERO {
+			Playback::Transitioning(ActiveTransition {
 				source,
 				destination,
 				duration: blend,
 				elapsed: leftover.min(blend),
 				begun: true,
 				origin,
-			}),
-			_ => Playback::Playing(destination, None),
+			})
+		} else {
+			Playback::Playing(destination, None)
 		};
 		evaluation.prefetch_neighbors(graph, target);
 		root_motion
@@ -1653,25 +1626,29 @@ impl ReadyAnimationGraphPlayer {
 	/// Starts the initial state or pending immediate route once all target clips are resident.
 	fn start_pending(&mut self, graph: &AnimationGraph, evaluation: &mut Evaluation<'_, '_>) {
 		// The initial state cuts in with nothing to blend from.
-		let (target, wait, entry, duration, origin) = match &self.playback {
+		let (source, target, wait, entry, duration, origin) = match &self.playback {
 			Playback::AwaitingInitial => (
+				None,
 				graph.initial_state(),
 				RoutePoints::None,
 				RoutePoints::None,
 				MediaTime::ZERO,
 				RouteOrigin::Initial,
 			),
-			Playback::Playing(_, Some(route)) => (route.target, route.wait, route.entry, route.duration, route.origin),
+			Playback::Playing(active, Some(route)) => (
+				Some(*active),
+				route.target,
+				route.wait,
+				route.entry,
+				route.duration,
+				route.origin,
+			),
 			Playback::Playing(_, None) | Playback::Transitioning(_) => return,
 		};
 		// A waiting route still loads its clips, but starts when the source reaches its wait point.
 		if !evaluation.motion_ready(target) || wait != RoutePoints::None {
 			return;
 		}
-		let source = match &self.playback {
-			Playback::Playing(active, _) => Some(*active),
-			_ => None,
-		};
 		let destination = self.start_motion(
 			graph,
 			target,
@@ -1683,16 +1660,12 @@ impl ReadyAnimationGraphPlayer {
 
 		// A route of zero length cuts to its target, so only the target plays this frame.
 		if duration > MediaTime::ZERO {
-			let Playback::Playing(source, _) = std::mem::replace(&mut self.playback, Playback::AwaitingInitial) else {
-				unreachable!("only a playing motion selects a route");
-			};
+			let source = source.expect("only a playing motion selects a route");
 			// A blend into or out of a matched state starts from the pose posted last, as shown.
 			if is_visual(source.samples(graph), destination.samples(graph)) {
 				self.blend_from_display(source, destination, duration, origin, evaluation);
 			} else {
-				self.pose
-					.sample(&destination, destination.phase, evaluation, Sampled::Destination);
-				self.pose.destination_previous.copy_from_slice(&self.pose.destination_current);
+				self.pose.sample_initial(&destination, evaluation, Sampled::Destination);
 				self.playback = Playback::Transitioning(ActiveTransition {
 					source,
 					destination,
@@ -1703,20 +1676,10 @@ impl ReadyAnimationGraphPlayer {
 				});
 			}
 		} else {
-			self.pose.sample(&destination, destination.phase, evaluation, Sampled::Active);
-			self.pose.active_previous.copy_from_slice(&self.pose.active_current);
+			self.pose.sample_initial(&destination, evaluation, Sampled::Active);
 			self.playback = Playback::Playing(destination, None);
 		}
 		evaluation.prefetch_neighbors(graph, target);
-	}
-
-	/// Cancels or retargets a loading state when its source's selected edge changes.
-	fn refresh_pending_transition(&mut self, graph: &AnimationGraph, requested: AnimationStateId) {
-		if let Playback::Playing(active, route) = &mut self.playback
-			&& route.is_some()
-		{
-			*route = Self::selected_transition(graph, active, requested);
-		}
 	}
 
 	/// Selects the active route toward `requested`, picking the soonest fitted alternative for matching blend routes.
@@ -1734,23 +1697,21 @@ impl ReadyAnimationGraphPlayer {
 			return Some(route);
 		}
 		let routes = &graph.states[source].transitions;
-		let first = routes.iter().find(|edge| edge.destination == requested)?;
-		if !first.matching {
+		if !routes.iter().find(|edge| edge.destination == requested)?.matching {
 			return Some(route);
 		}
+		let samples = active.samples(graph);
+		// A route fits a clip it names a point on that the clip reaches, like an event the clip has.
+		let fits = |edge: &StateTransition, clip: usize| {
+			edge.wait
+				.iter()
+				.any(|point| point.clip == clip && RuntimeMotion::reaches(samples, point))
+		};
 		routes
 			.iter()
 			.enumerate()
 			.filter(|(_, edge)| edge.destination == requested && edge.matching)
 			.filter(|(_, edge)| {
-				let samples = active.samples(graph);
-				// A route fits a clip it names a point on that the clip reaches, like an event the clip has.
-				let fits = |route: &StateTransition, clip: usize| {
-					route
-						.wait
-						.iter()
-						.any(|point| point.clip == clip && RuntimeMotion::reaches(samples, point))
-				};
 				active.weights.iter().all(|(clip, weight)| {
 					weight <= 1.0e-3
 						|| fits(edge, clip)
@@ -1761,12 +1722,11 @@ impl ReadyAnimationGraphPlayer {
 				})
 			})
 			.filter_map(|(index, edge)| {
-				let (time, _) = active.time_until(active.samples(graph), &edge.wait)?;
-				Some((index, time))
+				let (time, _) = active.time_until(samples, &edge.wait)?;
+				Some((index, edge, time))
 			})
-			.min_by_key(|(_, time)| time.as_ticks())
-			.map(|(index, _)| {
-				let edge = &routes[index];
+			.min_by_key(|(_, _, time)| time.as_ticks())
+			.map(|(index, edge, _)| {
 				let route = u32::try_from(index).expect("a state has fewer routes than `u32::MAX`");
 				SelectedRoute {
 					target: edge.target,
@@ -1812,6 +1772,17 @@ impl ReadyAnimationGraphPlayer {
 enum Sampled {
 	Active,
 	Destination,
+}
+
+impl PlayerPose {
+	/// Samples `motion` at its starting phase and seeds the matching `*_previous` buffer from it.
+	fn sample_initial(&mut self, motion: &RuntimeMotion, evaluation: &mut Evaluation<'_, '_>, target: Sampled) {
+		self.sample(motion, motion.phase, evaluation, target);
+		match target {
+			Sampled::Active => self.active_previous.copy_from_slice(&self.active_current),
+			Sampled::Destination => self.destination_previous.copy_from_slice(&self.destination_current),
+		}
+	}
 }
 
 /// The `AnimationGraphPlayerError` enum reports invalid player inputs.

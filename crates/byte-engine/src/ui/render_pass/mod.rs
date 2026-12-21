@@ -286,16 +286,13 @@ impl UiStaging<'_> {
 		);
 		self.masks.clear();
 		self.paints.clear();
-		let blur = match motion_blur {
-			Some(settings) => UiMotionBlur::new(settings, self.adopted.data.motion_interval),
-			None => UiMotionBlur::OFF,
-		};
+		let blur = motion_blur.map_or(UiMotionBlur::OFF, |settings| {
+			UiMotionBlur::new(settings, self.adopted.data.motion_interval)
+		});
 		self.masks.set_motions(&self.adopted.data.motions, blur);
 		// The outline buffers are mirrored into each frame's copy by `upload_frame_copies`.
-		let text = if self.adopted.data.texts.is_empty() {
-			None
-		} else {
-			Some(build_ui_slug_geometry(
+		let text = (!self.adopted.data.texts.is_empty()).then(|| {
+			build_ui_slug_geometry(
 				&self.adopted.data,
 				extent,
 				self.text_system,
@@ -303,12 +300,10 @@ impl UiStaging<'_> {
 				self.masks,
 				frame_allocator,
 				damage,
-			))
-		};
-		let paths = if self.adopted.data.paths.is_empty() {
-			None
-		} else {
-			Some(build_ui_path_geometry(
+			)
+		});
+		let paths = (!self.adopted.data.paths.is_empty()).then(|| {
+			build_ui_path_geometry(
 				&self.adopted.data,
 				extent,
 				self.paths,
@@ -316,8 +311,8 @@ impl UiStaging<'_> {
 				self.paints,
 				frame_allocator,
 				damage,
-			))
-		};
+			)
+		});
 		let primitives = build_ui_primitives(
 			&self.adopted.data,
 			extent,
@@ -480,26 +475,18 @@ impl UiRenderPass {
 	pub(crate) fn request_pipelines(
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
 	) -> [crate::rendering::PipelineRef; 8] {
-		let pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/ui/ui.pipeline");
-		let clear_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/ui/layer-clear.pipeline");
-		let moving_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/ui/ui-moving.pipeline");
-		let blur_downsample_pipeline =
-			pipeline_manager.request_pipeline("byte_engine/rendering/ui/backdrop-blur-downsample.pipeline");
-		let blur_filter_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/ui/backdrop-blur-filter.pipeline");
-		let composite_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/ui/composite.pipeline");
-		// Sinks are created after this request, so whether one has a scene under the UI is not known yet.
-		let layer_composite_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/ui/layer-composite.pipeline");
-		let layer_over_pipeline = pipeline_manager.request_pipeline(LAYER_OVER_PIPELINE);
 		[
-			pipeline,
-			clear_pipeline,
-			moving_pipeline,
-			blur_downsample_pipeline,
-			blur_filter_pipeline,
-			composite_pipeline,
-			layer_composite_pipeline,
-			layer_over_pipeline,
+			"byte_engine/rendering/ui/ui.pipeline",
+			"byte_engine/rendering/ui/layer-clear.pipeline",
+			"byte_engine/rendering/ui/ui-moving.pipeline",
+			"byte_engine/rendering/ui/backdrop-blur-downsample.pipeline",
+			"byte_engine/rendering/ui/backdrop-blur-filter.pipeline",
+			"byte_engine/rendering/ui/composite.pipeline",
+			// Sinks are created after this request, so whether one has a scene under the UI is not known yet.
+			"byte_engine/rendering/ui/layer-composite.pipeline",
+			LAYER_OVER_PIPELINE,
 		]
+		.map(|path| pipeline_manager.request_pipeline(path))
 	}
 
 	/// Creates a UI pass named `name` (targets `<name>` / `<name> layer`) using [`crate::ui::Fonts`] matching [`crate::ui::Engine`] and `materials`.
@@ -522,15 +509,10 @@ impl UiRenderPass {
 		let layer_name: &'static str = format!("{name} layer").leak();
 		// A layer presented on its own clears to opaque black. Every composited layer clears to transparent black.
 		let layer_is_frame = scene.is_none() && !render_pass_builder.is_terminal();
-		let clear_color = if layer_is_frame {
-			RGBA::new(0.0, 0.0, 0.0, 1.0)
-		} else {
-			RGBA::transparent()
-		};
 		let main_attachment = render_pass_builder.create_persistent_render_target(
 			ghi::resources::image::Builder::new(MAIN_ATTACHMENT_FORMAT, ghi::Uses::RenderTarget | ghi::Uses::Image)
 				.name(layer_name)
-				.optimized_clear_value(ghi::ClearValue::Color(clear_color)),
+				.optimized_clear_value(ghi::ClearValue::Color(layer_clear_color(layer_is_frame))),
 		);
 		let pipeline_manager = render_pass_builder.pipeline_manager().clone();
 		let [
@@ -555,6 +537,10 @@ impl UiRenderPass {
 			context.build_buffer(per_frame_storage("UI Material Parameters"));
 		let paint_buffer: ghi::BufferHandle<[UiPaintEntry; MAX_UI_PAINTS]> =
 			context.build_buffer(per_frame_storage("UI Paints"));
+		let glyph_curve_buffer = context.build_buffer(per_frame_storage("UI Glyph Curves"));
+		let glyph_band_buffer = context.build_buffer(per_frame_storage("UI Glyph Bands"));
+		let path_curve_buffer = context.build_buffer(per_frame_storage("UI Path Curves"));
+		let path_band_buffer = context.build_buffer(per_frame_storage("UI Path Bands"));
 		let image_sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 		// Every texture binding of the ubershader needs a texture, so unused ones share this one.
 		let unused_texture: ghi::BaseImageHandle = context
@@ -569,29 +555,27 @@ impl UiRenderPass {
 			.into();
 		let layout = SetLayout::from_layer(UI_LAYER, ENGINE_MODULES);
 		let descriptor_set = layout.create_set(context, "UI");
+		let buffer_write = |name, buffer| ghi::DescriptorWrite::buffer(descriptor_set, layout.slot(name), buffer);
+		let blur_write = |name| {
+			ghi::DescriptorWrite::combined_image_sampler(
+				descriptor_set,
+				layout.slot(name),
+				unused_texture,
+				image_sampler,
+				ghi::Layouts::Read,
+			)
+		};
 		context.write(&[
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("primitives"), primitive_buffer.into()),
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("masks"), mask_buffer.into()),
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("paints"), paint_buffer.into()),
-			ghi::DescriptorWrite::buffer(
-				descriptor_set,
-				layout.slot("material_parameters"),
-				material_parameter_buffer.into(),
-			),
-			ghi::DescriptorWrite::combined_image_sampler(
-				descriptor_set,
-				layout.slot("full_blurred_texture"),
-				unused_texture,
-				image_sampler,
-				ghi::Layouts::Read,
-			),
-			ghi::DescriptorWrite::combined_image_sampler(
-				descriptor_set,
-				layout.slot("half_blurred_texture"),
-				unused_texture,
-				image_sampler,
-				ghi::Layouts::Read,
-			),
+			buffer_write("primitives", primitive_buffer.into()),
+			buffer_write("masks", mask_buffer.into()),
+			buffer_write("paints", paint_buffer.into()),
+			buffer_write("material_parameters", material_parameter_buffer.into()),
+			buffer_write("glyph_curves", glyph_curve_buffer.into()),
+			buffer_write("glyph_bands", glyph_band_buffer.into()),
+			buffer_write("path_curves", path_curve_buffer.into()),
+			buffer_write("path_bands", path_band_buffer.into()),
+			blur_write("full_blurred_texture"),
+			blur_write("half_blurred_texture"),
 		]);
 		for slot in 0..UI_TEXTURE_SLOTS {
 			context.write(&[ghi::DescriptorWrite::combined_image_sampler_array(
@@ -603,25 +587,11 @@ impl UiRenderPass {
 				slot,
 			)]);
 		}
-		let text = {
-			let curve_buffer = context.build_buffer(per_frame_storage("UI Glyph Curves"));
-			let band_buffer = context.build_buffer(per_frame_storage("UI Glyph Bands"));
-			context.write(&[
-				ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_curves"), curve_buffer.into()),
-				ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_bands"), band_buffer.into()),
-			]);
-			UiText {
-				glyphs: UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
-				curve_buffer,
-				band_buffer,
-			}
+		let text = UiText {
+			glyphs: UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
+			curve_buffer: glyph_curve_buffer,
+			band_buffer: glyph_band_buffer,
 		};
-		let path_curve_buffer = context.build_buffer(per_frame_storage("UI Path Curves"));
-		let path_band_buffer = context.build_buffer(per_frame_storage("UI Path Bands"));
-		context.write(&[
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("path_curves"), path_curve_buffer.into()),
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("path_bands"), path_band_buffer.into()),
-		]);
 		let blur_images: [ghi::BaseImageHandle; UI_BLUR_IMAGES.len()] = std::array::from_fn(|index| {
 			// Shadows draw their caster into the backdrop, so it is a render target as well as the resolve's output.
 			let uses = if index == UI_BLUR_BACKDROP {
@@ -651,6 +621,10 @@ impl UiRenderPass {
 		let composite_layout = SetLayout::from_layer(composite_layer, ENGINE_MODULES);
 		let blur_resolve_descriptor_set = composite_layout.create_set(context, "UI Backdrop Resolve");
 		// Every composite set reads the same scene and layer; the sets differ only in the image they write.
+		let write_target = |set, slot, target| match target {
+			ghi::ImageOrSwapchain::Image(image) => ghi::DescriptorWrite::image(set, slot, image, ghi::Layouts::General),
+			ghi::ImageOrSwapchain::Swapchain(swapchain) => ghi::DescriptorWrite::swapchain(set, slot, swapchain),
+		};
 		let write_composite_set =
 			|context: &mut ghi::implementation::Context, set: ghi::DescriptorSetHandle, result: ghi::ImageOrSwapchain| {
 				context.write(&[
@@ -660,27 +634,10 @@ impl UiRenderPass {
 						main_attachment_image,
 						ghi::Layouts::General,
 					),
-					match result {
-						ghi::ImageOrSwapchain::Image(image) => {
-							ghi::DescriptorWrite::image(set, composite_layout.slot("result"), image, ghi::Layouts::General)
-						}
-						ghi::ImageOrSwapchain::Swapchain(swapchain) => {
-							ghi::DescriptorWrite::swapchain(set, composite_layout.slot("result"), swapchain)
-						}
-					},
+					write_target(set, composite_layout.slot("result"), result),
 				]);
-				match scene_image {
-					Some(ghi::ImageOrSwapchain::Image(scene)) => context.write(&[ghi::DescriptorWrite::image(
-						set,
-						composite_layout.slot("scene"),
-						scene,
-						ghi::Layouts::General,
-					)]),
-					// A blur over the final target resolves its backdrop from the window's own image.
-					Some(ghi::ImageOrSwapchain::Swapchain(scene)) => {
-						context.write(&[ghi::DescriptorWrite::swapchain(set, composite_layout.slot("scene"), scene)]);
-					}
-					None => {}
+				if let Some(scene) = scene_image {
+					context.write(&[write_target(set, composite_layout.slot("scene"), scene)]);
 				}
 			};
 		write_composite_set(context, blur_resolve_descriptor_set, blur_images[UI_BLUR_BACKDROP].into());
@@ -823,11 +780,9 @@ impl UiRenderPass {
 		let (slot, bound) = match self.image_textures.get(&image_id) {
 			Some(texture) => (texture.slot, Some(texture.binding)),
 			None => {
-				let free = (UI_FIRST_IMAGE_TEXTURE_SLOT..UI_TEXTURE_SLOTS)
-					.find(|slot| self.image_textures.values().all(|texture| texture.slot != *slot));
-				let slot = match free {
-					Some(slot) => slot,
-					None => {
+				let slot = (UI_FIRST_IMAGE_TEXTURE_SLOT..UI_TEXTURE_SLOTS)
+					.find(|slot| self.image_textures.values().all(|texture| texture.slot != *slot))
+					.or_else(|| {
 						// Evict an unused slot and recycle its owned texture.
 						let shown = &self.adopted.data.images;
 						let stale = self
@@ -839,9 +794,8 @@ impl UiRenderPass {
 						if let UiImageBinding::Owned(owned) = texture.binding {
 							self.spare_image_textures.push(owned);
 						}
-						texture.slot
-					}
-				};
+						Some(texture.slot)
+					})?;
 				(slot, None)
 			}
 		};
@@ -939,18 +893,21 @@ impl UiRenderPass {
 		UiPixelRegion::from_bounds(scaled_bounds(rect, sx, sy), UI_DAMAGE_MARGIN_PIXELS, extent)
 	}
 
+	/// Resolves every core GPU pipeline handle needed to record a frame, or `None` while any is still compiling.
+	fn resolve_pipelines(&self) -> Option<ResolvedPipelines> {
+		Some(ResolvedPipelines {
+			still: self.pipeline_manager.pipeline(self.pipeline)?,
+			moving: self.pipeline_manager.pipeline(self.moving_pipeline)?,
+			clear: self.pipeline_manager.pipeline(self.clear_pipeline)?,
+			blur_downsample: self.pipeline_manager.pipeline(self.blur_downsample_pipeline)?,
+			blur_filter: self.pipeline_manager.pipeline(self.blur_filter_pipeline)?,
+			composite: self.pipeline_manager.pipeline(self.composite_pipeline)?,
+		})
+	}
+
 	/// Whether every pipeline a frame records with is compiled.
 	fn pipelines_ready(&self) -> bool {
-		[
-			self.pipeline,
-			self.moving_pipeline,
-			self.clear_pipeline,
-			self.blur_downsample_pipeline,
-			self.blur_filter_pipeline,
-			self.composite_pipeline,
-		]
-		.into_iter()
-		.all(|pipeline| self.pipeline_manager.pipeline(pipeline).is_some())
+		self.resolve_pipelines().is_some()
 	}
 
 	/// Borrows what the frame-free part of a frame's preparation works on; see [`UiStaging`].
@@ -1030,56 +987,7 @@ impl UiRenderPass {
 		self.primitives = std::mem::take(&mut primitives.primitives);
 		self.primitive_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
 
-		// Track needed blur resolution paths and largest backdrop extent.
-		let (uses_full, uses_half, needed) =
-			primitives
-				.steps
-				.iter()
-				.fold((false, false, [0, 0]), |(full, half, needed), step| match step {
-					UiStep::Blur(blur) => (
-						full || blur_uses_full_resolution(blur.resolution_mix),
-						half || blur_uses_half_resolution(blur.resolution_mix),
-						[
-							needed[0].max(blur.backdrop.extent.width()),
-							needed[1].max(blur.backdrop.extent.height()),
-						],
-					),
-					UiStep::Draw { .. } => (full, half, needed),
-				});
-		if uses_full || uses_half {
-			// Grow blur images only to the largest active backdrop (not full viewport) and only for active paths.
-			self.blur_extent = blur_image_extent(self.blur_extent, needed, extent);
-			frame.resize_image(self.blur_images[UI_BLUR_BACKDROP], self.blur_extent);
-			if uses_full {
-				frame.resize_image(self.blur_images[UI_BLUR_FULL_SCRATCH], self.blur_extent);
-				frame.resize_image(self.blur_images[UI_BLUR_FULL_OUTPUT], self.blur_extent);
-			}
-			if uses_half {
-				let half_extent = blur_half_extent(self.blur_extent);
-				for image in &self.blur_images[UI_BLUR_HALF_SOURCE..=UI_BLUR_HALF_OUTPUT] {
-					frame.resize_image(*image, half_extent);
-				}
-			}
-			if !self.blur_textures_bound {
-				frame.write(&[
-					ghi::DescriptorWrite::combined_image_sampler(
-						self.descriptor_set,
-						self.layout.slot("full_blurred_texture"),
-						self.blur_images[UI_BLUR_FULL_OUTPUT],
-						self.image_sampler,
-						ghi::Layouts::Read,
-					),
-					ghi::DescriptorWrite::combined_image_sampler(
-						self.descriptor_set,
-						self.layout.slot("half_blurred_texture"),
-						self.blur_images[UI_BLUR_HALF_OUTPUT],
-						self.image_sampler,
-						ghi::Layouts::Read,
-					),
-				]);
-				self.blur_textures_bound = true;
-			}
-		}
+		self.prepare_blur_targets(frame, &primitives.steps, extent);
 
 		// The previous frame is replaced below; retain its step, damage, and run allocations across rebuilds.
 		let (mut steps, mut damage, mut runs) = self
@@ -1092,22 +1000,19 @@ impl UiRenderPass {
 		damage.clone_from(&self.damage);
 		// Record moving and material runs (materials always draw still).
 		runs.clear();
+		let push_run = |runs: &mut Vec<(u32, u32, UiRun)>, index: u32, kind: UiRun| match runs.last_mut() {
+			Some((_, end, last)) if *end == index && *last == kind => *end = index + 1,
+			_ => runs.push((index, index + 1, kind)),
+		};
 		for &(index, slot) in &material_pipelines.records {
-			match runs.last_mut() {
-				Some((_, end, UiRun::Material(last))) if *end == index && *last == slot => *end = index + 1,
-				_ => runs.push((index, index + 1, UiRun::Material(slot))),
-			}
+			push_run(&mut runs, index, UiRun::Material(slot));
 		}
 		if self.masks.has_motion() {
 			let mut materials = material_pipelines.records.iter().map(|&(index, _)| index).peekable();
 			for (index, primitive) in self.primitives.iter().enumerate() {
 				let index = index as u32;
-				if materials.next_if_eq(&index).is_some() || !self.masks.moves(primitive.mask()) {
-					continue;
-				}
-				match runs.last_mut() {
-					Some((_, end, UiRun::Moving)) if *end == index => *end = index + 1,
-					_ => runs.push((index, index + 1, UiRun::Moving)),
+				if materials.next_if_eq(&index).is_none() && self.masks.moves(primitive.mask()) {
+					push_run(&mut runs, index, UiRun::Moving);
 				}
 			}
 			// The two lists are each in record order and never overlap, so ordering by start interleaves them.
@@ -1137,6 +1042,56 @@ impl UiRenderPass {
 		self.built = primitives;
 	}
 
+	/// Grows active blur images to fit `steps`'s largest backdrop and binds the blur outputs on first use.
+	fn prepare_blur_targets(&mut self, frame: &mut ghi::implementation::Frame, steps: &[UiStep], extent: Extent) {
+		let (uses_full, uses_half, needed) =
+			steps
+				.iter()
+				.fold((false, false, [0, 0]), |(full, half, needed), step| match step {
+					UiStep::Blur(blur) => (
+						full || blur_uses_full_resolution(blur.resolution_mix),
+						half || blur_uses_half_resolution(blur.resolution_mix),
+						[
+							needed[0].max(blur.backdrop.extent.width()),
+							needed[1].max(blur.backdrop.extent.height()),
+						],
+					),
+					UiStep::Draw { .. } => (full, half, needed),
+				});
+		if !uses_full && !uses_half {
+			return;
+		}
+		// Grow blur images only to the largest active backdrop (not full viewport) and only for active paths.
+		self.blur_extent = blur_image_extent(self.blur_extent, needed, extent);
+		frame.resize_image(self.blur_images[UI_BLUR_BACKDROP], self.blur_extent);
+		if uses_full {
+			frame.resize_image(self.blur_images[UI_BLUR_FULL_SCRATCH], self.blur_extent);
+			frame.resize_image(self.blur_images[UI_BLUR_FULL_OUTPUT], self.blur_extent);
+		}
+		if uses_half {
+			let half_extent = blur_half_extent(self.blur_extent);
+			for image in &self.blur_images[UI_BLUR_HALF_SOURCE..=UI_BLUR_HALF_OUTPUT] {
+				frame.resize_image(*image, half_extent);
+			}
+		}
+		if !self.blur_textures_bound {
+			let bind = |name, image| {
+				ghi::DescriptorWrite::combined_image_sampler(
+					self.descriptor_set,
+					self.layout.slot(name),
+					self.blur_images[image],
+					self.image_sampler,
+					ghi::Layouts::Read,
+				)
+			};
+			frame.write(&[
+				bind("full_blurred_texture", UI_BLUR_FULL_OUTPUT),
+				bind("half_blurred_texture", UI_BLUR_HALF_OUTPUT),
+			]);
+			self.blur_textures_bound = true;
+		}
+	}
+
 	/// Packs material-fill scale/parameters into records and returns their pipelines (unready materials zero their bounds and set `material_waiting`).
 	fn place_materials(
 		&mut self,
@@ -1159,29 +1114,42 @@ impl UiRenderPass {
 				self.materials.request(&fill.material.id);
 				UiMaterialState::Reading
 			});
-			let (layout, pipeline) = match state {
+			let ready = match state {
 				UiMaterialState::Ready { layout, pipeline } if self.pipeline_manager.pipeline(*pipeline).is_some() => {
-					(&*layout, *pipeline)
-				}
-				UiMaterialState::Failed => {
-					primitive.bounds = [0.0; 4];
-					continue;
+					Some((&*layout, *pipeline))
 				}
 				// Read but not compiled, or a compile that failed and logged why; only a pending one is waited on.
 				UiMaterialState::Ready { pipeline, .. } => {
 					self.material_waiting |=
 						matches!(self.pipeline_manager.get(*pipeline), crate::rendering::PipelineState::Pending);
-					primitive.bounds = [0.0; 4];
-					continue;
+					None
 				}
 				UiMaterialState::Reading => {
 					self.material_waiting = true;
-					primitive.bounds = [0.0; 4];
-					continue;
+					None
 				}
+				UiMaterialState::Failed => None,
+			};
+			let Some((layout, pipeline)) = ready else {
+				primitive.bounds = [0.0; 4];
+				continue;
 			};
 			let first = self.material_parameters.len();
-			if first + layout.entries.len() > MAX_UI_MATERIAL_PARAMETERS {
+			// A material fill has no gradient, so its paint entry carries its placement instead.
+			let paint = if first + layout.entries.len() <= MAX_UI_MATERIAL_PARAMETERS {
+				self.paints.push(UiPaintEntry {
+					axis: [
+						pixels_per_unit[0] * fill.scale[0],
+						pixels_per_unit[1] * fill.scale[1],
+						first as f32,
+						0.0,
+					],
+					..UiPaintEntry::default()
+				})
+			} else {
+				0
+			};
+			if paint == 0 {
 				over_capacity = true;
 				primitive.bounds = [0.0; 4];
 				continue;
@@ -1194,30 +1162,15 @@ impl UiRenderPass {
 					.find(|(set, value)| set == name && value.width == default.width)
 					.map_or(default.components, |(_, value)| value.components)
 			}));
-			// A material fill has no gradient, so its paint entry carries its placement instead.
-			let paint = self.paints.push(UiPaintEntry {
-				axis: [
-					pixels_per_unit[0] * fill.scale[0],
-					pixels_per_unit[1] * fill.scale[1],
-					first as f32,
-					0.0,
-				],
-				..UiPaintEntry::default()
-			});
-			if paint == 0 {
-				self.material_parameters.truncate(first);
-				over_capacity = true;
-				primitive.bounds = [0.0; 4];
-				continue;
-			}
 			primitive.set_paint(paint);
-			let slot = match placement.pipelines.iter().position(|placed| *placed == pipeline) {
-				Some(slot) => slot,
-				None => {
+			let slot = placement
+				.pipelines
+				.iter()
+				.position(|placed| *placed == pipeline)
+				.unwrap_or_else(|| {
 					placement.pipelines.push(pipeline);
 					placement.pipelines.len() - 1
-				}
-			};
+				});
 			placement.records.push((record, slot as u32));
 		}
 		warn_once(&mut self.reported_material_capacity, over_capacity, || {
@@ -1280,6 +1233,26 @@ impl UiRenderPass {
 				.copy_from_slice(&self.material_parameters);
 		}
 		self.primitive_copies_current[sequence] = true;
+	}
+}
+
+/// Compiled GPU pipeline handles needed to record a UI frame.
+#[derive(Clone, Copy)]
+struct ResolvedPipelines {
+	still: ghi::PipelineHandle,
+	moving: ghi::PipelineHandle,
+	clear: ghi::PipelineHandle,
+	blur_downsample: ghi::PipelineHandle,
+	blur_filter: ghi::PipelineHandle,
+	composite: ghi::PipelineHandle,
+}
+
+/// Clear color for the UI layer: opaque black when it is the frame itself, transparent when composited over a scene.
+fn layer_clear_color(layer_is_frame: bool) -> RGBA {
+	if layer_is_frame {
+		RGBA::new(0.0, 0.0, 0.0, 1.0)
+	} else {
+		RGBA::transparent()
 	}
 }
 
@@ -1356,6 +1329,96 @@ fn separable_blur(
 	for (set, direction, region) in [(x_set, [1.0, 0.0], regions.horizontal), (y_set, [0.0, 1.0], regions.vertical)] {
 		dispatch_region(command_buffer, filter_pipeline, set, kernel.push(direction, region), region);
 	}
+}
+
+/// Records one backdrop- or shadow-blur step and returns its blur window origin for subsequent draws.
+#[allow(clippy::too_many_arguments)]
+fn record_blur_step(
+	command_buffer: &mut ghi::implementation::CommandBufferRecording,
+	blur: &UiBlurDispatch,
+	extent: Extent,
+	blur_extent: Extent,
+	blur_backdrop: ghi::BaseImageHandle,
+	descriptor_set: ghi::DescriptorSetHandle,
+	blur_resolve_descriptor_set: ghi::DescriptorSetHandle,
+	blur_sets: [ghi::DescriptorSetHandle; UI_BLUR_STAGES.len()],
+	pipelines: ResolvedPipelines,
+) -> [u32; 2] {
+	// Blur images are windowed to this blur's footprint (half-res at half origin).
+	let window = blur_window(blur.backdrop, extent, blur_extent);
+	let half_window = window.map(|origin| origin / UI_BLUR_HALF_DOWNSCALE);
+	command_buffer.region(
+		|label| match blur.source {
+			UiBlurSource::Backdrop => label.write_str("UI Backdrop Blur"),
+			UiBlurSource::Shape { .. } => label.write_str("UI Shadow Blur"),
+		},
+		|command_buffer| {
+			match blur.source {
+				// The blur samples the scene under the UI drawn so far, resolved for its footprint only.
+				UiBlurSource::Backdrop => dispatch_region(
+					command_buffer,
+					pipelines.composite,
+					blur_resolve_descriptor_set,
+					UiCompositePush {
+						origin: blur.backdrop.origin,
+						extent: blur.backdrop.push_extent(),
+						target: window,
+					},
+					blur.backdrop,
+				),
+				// A shadow blurs its caster alone: the footprint is cleared and the caster drawn in white.
+				UiBlurSource::Shape { first, count } => {
+					// The caster lands where the images hold it, so its draws start at the window.
+					let caster_push = |first: u32| UiDrawPush {
+						viewport: viewport_size(blur_extent),
+						first,
+						padding: 0,
+						target_origin: window.map(|origin| origin as f32),
+						blur_origin: [0.0; 2],
+					};
+					let scissor = blur.backdrop.relative_to(window);
+					let attachments = [ghi::AttachmentInformation::color(
+						blur_backdrop,
+						ghi::Layouts::RenderTarget,
+						ghi::LoadOp::Load,
+						ghi::StoreOp::Store,
+					)];
+					let render_pass = command_buffer.start_render_pass(blur_extent, &attachments);
+					draw_records(render_pass, pipelines.clear, descriptor_set, caster_push(0), 1, &[scissor]);
+					draw_records(render_pass, pipelines.still, descriptor_set, caster_push(first), count, &[scissor]);
+					render_pass.end_render_pass();
+				}
+			}
+
+			if blur_uses_full_resolution(blur.resolution_mix) {
+				separable_blur(
+					command_buffer,
+					pipelines.blur_filter,
+					[blur_sets[UI_BLUR_FULL_X], blur_sets[UI_BLUR_FULL_Y]],
+					blur.full_kernel,
+					blur.full_regions.relative_to(window),
+				);
+			}
+			if blur_uses_half_resolution(blur.resolution_mix) {
+				let downsample = blur.half_regions.downsample.relative_to(half_window);
+				dispatch_region(
+					command_buffer,
+					pipelines.blur_downsample,
+					blur_sets[UI_BLUR_HALF_DOWNSAMPLE],
+					UiRegionPush::from(downsample),
+					downsample,
+				);
+				separable_blur(
+					command_buffer,
+					pipelines.blur_filter,
+					[blur_sets[UI_BLUR_HALF_X], blur_sets[UI_BLUR_HALF_Y]],
+					blur.half_kernel,
+					blur.half_regions.filter.relative_to(half_window),
+				);
+			}
+		},
+	);
+	window
 }
 
 /// Presents the UI layer (`Over` blends `painted` in place, `Layer` is a no-op, `Composite` dispatches compute).
@@ -1450,6 +1513,14 @@ impl UiOverlay {
 	pub(crate) fn adopted(&self) -> &AdoptedRender {
 		&self.adopted
 	}
+
+	/// Resolves motion-blur settings for `sink`, if motion blur is enabled on this overlay.
+	fn motion_blur_settings(
+		&self,
+		sink: &Sink,
+	) -> Option<crate::rendering::render_passes::camera_effects::motion_blur::MotionBlurPassSettings> {
+		self.motion_blur.as_ref().map(|motion_blur| motion_blur.settings(sink.motion()))
+	}
 }
 
 impl RenderFeature for UiOverlay {
@@ -1501,10 +1572,7 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
 		self.update(feature.adopted());
-		let motion_blur = feature
-			.motion_blur
-			.as_ref()
-			.map(|motion_blur| motion_blur.settings(sink.motion()));
+		let motion_blur = feature.motion_blur_settings(sink);
 		self.prepare_ui(frame, sink, motion_blur, frame_allocator)
 	}
 
@@ -1515,10 +1583,7 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<crate::rendering::render_pass::RenderPassBuild<'a>> {
 		let adopted = feature.adopted();
-		let motion_blur = feature
-			.motion_blur
-			.as_ref()
-			.map(|motion_blur| motion_blur.settings(sink.motion()));
+		let motion_blur = feature.motion_blur_settings(sink);
 		let extent = sink.extent();
 		let pipelines_ready = self.pipelines_ready();
 		let mut staging = self.staging();
@@ -1573,7 +1638,7 @@ impl UiRenderPass {
 						let attachments = [ghi::AttachmentInformation::color(
 							layer,
 							ghi::Layouts::RenderTarget,
-							ghi::LoadOp::Clear(ghi::ClearValue::Color(RGBA::new(0.0, 0.0, 0.0, 1.0))),
+							ghi::LoadOp::Clear(ghi::ClearValue::Color(layer_clear_color(true))),
 							ghi::StoreOp::Store,
 						)];
 						command_buffer.start_render_pass(extent, &attachments).end_render_pass();
@@ -1615,12 +1680,7 @@ impl UiRenderPass {
 			// Nothing was ever drawn into the layer, so the scene, or black without one, is the complete output.
 			return self.bypass_ui(sink, frame_allocator);
 		}
-		let pipeline = self.pipeline_manager.pipeline(self.pipeline)?;
-		let moving_pipeline = self.pipeline_manager.pipeline(self.moving_pipeline)?;
-		let clear_pipeline = self.pipeline_manager.pipeline(self.clear_pipeline)?;
-		let blur_downsample_pipeline = self.pipeline_manager.pipeline(self.blur_downsample_pipeline)?;
-		let blur_filter_pipeline = self.pipeline_manager.pipeline(self.blur_filter_pipeline)?;
-		let composite_pipeline = self.pipeline_manager.pipeline(self.composite_pipeline)?;
+		let pipelines = self.resolve_pipelines()?;
 		let extent = sink.extent();
 
 		if staged != Some(extent) {
@@ -1636,15 +1696,11 @@ impl UiRenderPass {
 		let presentation = self.presentation;
 		let present_pipeline = match presentation {
 			Presentation::Over { pipeline, .. } => self.pipeline_manager.pipeline(pipeline)?,
-			_ => composite_pipeline,
+			_ => pipelines.composite,
 		};
 		// Where the layer is the frame it starts opaque, so later passes read finished pixels with no composite.
 		let layer_is_frame = matches!(presentation, Presentation::Layer);
-		let clear_color = if layer_is_frame {
-			RGBA::new(0.0, 0.0, 0.0, 1.0)
-		} else {
-			RGBA::transparent()
-		};
+		let clear_color = layer_clear_color(layer_is_frame);
 		let layer_clear = self.layer_clear;
 		let name = self.name;
 		let painted = self.painted_region(extent);
@@ -1712,96 +1768,16 @@ impl UiRenderPass {
 							let (first, count) = match step {
 								UiStep::Draw { first, count } => (*first, *count),
 								UiStep::Blur(blur) => {
-									command_buffer.region(
-										|label| match blur.source {
-											UiBlurSource::Backdrop => label.write_str("UI Backdrop Blur"),
-											UiBlurSource::Shape { .. } => label.write_str("UI Shadow Blur"),
-										},
-										|command_buffer| {
-											// Blur images are windowed to this blur's footprint (half-res at half origin).
-											let window = blur_window(blur.backdrop, extent, blur_extent);
-											let half_window = window.map(|origin| origin / UI_BLUR_HALF_DOWNSCALE);
-											blur_origin = window;
-											match blur.source {
-												// The blur samples the scene under the UI drawn so far, resolved for its footprint only.
-												UiBlurSource::Backdrop => dispatch_region(
-													command_buffer,
-													composite_pipeline,
-													blur_resolve_descriptor_set,
-													UiCompositePush {
-														origin: blur.backdrop.origin,
-														extent: blur.backdrop.push_extent(),
-														target: window,
-													},
-													blur.backdrop,
-												),
-												// A shadow blurs its caster alone: the footprint is cleared and the caster drawn in white.
-												UiBlurSource::Shape { first, count } => {
-													// The caster lands where the images hold it, so its draws start at the window.
-													let caster_push = |first: u32| UiDrawPush {
-														viewport: viewport_size(blur_extent),
-														first,
-														padding: 0,
-														target_origin: window.map(|origin| origin as f32),
-														blur_origin: [0.0; 2],
-													};
-													let scissor = blur.backdrop.relative_to(window);
-													let attachments = [ghi::AttachmentInformation::color(
-														blur_backdrop,
-														ghi::Layouts::RenderTarget,
-														ghi::LoadOp::Load,
-														ghi::StoreOp::Store,
-													)];
-													let render_pass =
-														command_buffer.start_render_pass(blur_extent, &attachments);
-													let set = descriptor_set;
-													draw_records(
-														render_pass,
-														clear_pipeline,
-														set,
-														caster_push(0),
-														1,
-														&[scissor],
-													);
-													draw_records(
-														render_pass,
-														pipeline,
-														set,
-														caster_push(first),
-														count,
-														&[scissor],
-													);
-													render_pass.end_render_pass();
-												}
-											}
-
-											if blur_uses_full_resolution(blur.resolution_mix) {
-												separable_blur(
-													command_buffer,
-													blur_filter_pipeline,
-													[blur_sets[UI_BLUR_FULL_X], blur_sets[UI_BLUR_FULL_Y]],
-													blur.full_kernel,
-													blur.full_regions.relative_to(window),
-												);
-											}
-											if blur_uses_half_resolution(blur.resolution_mix) {
-												let downsample = blur.half_regions.downsample.relative_to(half_window);
-												dispatch_region(
-													command_buffer,
-													blur_downsample_pipeline,
-													blur_sets[UI_BLUR_HALF_DOWNSAMPLE],
-													UiRegionPush::from(downsample),
-													downsample,
-												);
-												separable_blur(
-													command_buffer,
-													blur_filter_pipeline,
-													[blur_sets[UI_BLUR_HALF_X], blur_sets[UI_BLUR_HALF_Y]],
-													blur.half_kernel,
-													blur.half_regions.filter.relative_to(half_window),
-												);
-											}
-										},
+									blur_origin = record_blur_step(
+										command_buffer,
+										blur,
+										extent,
+										blur_extent,
+										blur_backdrop,
+										descriptor_set,
+										blur_resolve_descriptor_set,
+										blur_sets,
+										pipelines,
 									);
 									continue;
 								}
@@ -1821,21 +1797,19 @@ impl UiRenderPass {
 							)];
 							let render_pass = command_buffer.start_render_pass(extent, &attachments);
 							if clears && !redraws_everything {
-								let push = push(layer_clear, blur_origin);
-								draw_records(render_pass, clear_pipeline, descriptor_set, push, 1, damage);
+								draw_records(render_pass, pipelines.clear, descriptor_set, push(layer_clear, blur_origin), 1, damage);
 							}
 							// Painter order holds across the switches: still, moving, and material runs alternate in record order.
 							for (run_first, run_count, run) in draw_runs(first, count, runs) {
 								let run_pipeline = match run {
-									UiRun::Still => pipeline,
-									UiRun::Moving => moving_pipeline,
+									UiRun::Still => pipelines.still,
+									UiRun::Moving => pipelines.moving,
 									UiRun::Material(slot) => match material_pipelines[slot as usize] {
 										Some(material_pipeline) => material_pipeline,
 										None => continue,
 									},
 								};
-								let push = push(run_first, blur_origin);
-								draw_records(render_pass, run_pipeline, descriptor_set, push, run_count, damage);
+								draw_records(render_pass, run_pipeline, descriptor_set, push(run_first, blur_origin), run_count, damage);
 							}
 							render_pass.end_render_pass();
 						}

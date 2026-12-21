@@ -1360,6 +1360,30 @@ impl GraphicsApplication {
 		materials
 	}
 
+	/// Spawns an async UI font loader on the application's loading thread; call before
+	/// [`Self::launch_deferred_tasks_thread`].
+	pub fn spawn_ui_font_loader(
+		&mut self,
+	) -> crate::rendering::resources::loading::LoaderClient<crate::ui::UiFontLoader> {
+		let resources = self.resource_manager_handle();
+		let (loader, _) = self.loader_and_renderer_mut();
+		let (client, lanes) = loader.spawn(crate::ui::UiFontLoader { resources }, 2, 1, 16);
+		self.add_deferred_task(move |runtime| lanes.into_iter().for_each(|lane| runtime.spawn(lane.run()).detach()));
+		client
+	}
+
+	/// Spawns an async UI vector loader on the application's loading thread; call before
+	/// [`Self::launch_deferred_tasks_thread`].
+	pub fn spawn_ui_vector_loader(
+		&mut self,
+	) -> crate::rendering::resources::loading::LoaderClient<crate::ui::UiVectorLoader> {
+		let resources = self.resource_manager_handle();
+		let (loader, _) = self.loader_and_renderer_mut();
+		let (client, lanes) = loader.spawn(crate::ui::UiVectorLoader { resources }, 4, 2, 64);
+		self.add_deferred_task(move |runtime| lanes.into_iter().for_each(|lane| runtime.spawn(lane.run()).detach()));
+		client
+	}
+
 	/// Effective reduced-motion preference (`accessibility.motion` or OS default); pass to [`crate::ui::layout::engine::Engine::set_motion`].
 	pub fn motion(&self) -> crate::accessibility::MotionPreference {
 		self.renderer.motion()

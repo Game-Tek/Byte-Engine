@@ -190,6 +190,8 @@ pub struct UiRenderPass {
 	reported_image_limit: bool,
 	reported_dropped_paths: bool,
 	text_system: TextSystem,
+	/// Matches [`UiOverlay::font_revision`] so newly loaded fonts reset the text system and glyph cache once.
+	font_revision: u64,
 }
 
 impl Entity for UiRenderPass {}
@@ -780,6 +782,7 @@ impl UiRenderPass {
 			reported_image_limit: false,
 			reported_dropped_paths: false,
 			text_system: TextSystem::with_fonts(fonts),
+			font_revision: 0,
 			uploads,
 		}
 	}
@@ -908,6 +911,18 @@ impl UiRenderPass {
 	/// Adopts an [`AdoptedRender`] (revisions are per-[`engine::Engine`]; unchanged revisions skip geometry rebuilds).
 	pub fn update(&mut self, adopted: &AdoptedRender) {
 		adopt_render(&mut self.adopted, &mut self.caches, adopted);
+	}
+
+	/// Replaces this pass's fonts when [`UiOverlay::font_revision`] advanced, resetting cached glyphs so text redraws
+	/// with the newly loaded faces.
+	fn sync_fonts(&mut self, fonts: crate::ui::Fonts<'_>, revision: u64) {
+		if self.font_revision != revision {
+			self.font_revision = revision;
+			self.text_system = TextSystem::with_fonts(fonts);
+			self.text.glyphs.reset();
+			self.layer_revision = None;
+			self.prepared = None;
+		}
 	}
 
 	/// Pixel bounds of all painted UI (plus damage margin), or `None` if empty.
@@ -1389,6 +1404,8 @@ pub struct UiOverlay {
 	name: &'static str,
 	/// The fonts every sink's pass draws text with, the first being the default.
 	fonts: Vec<(&'static str, std::sync::Arc<[u8]>)>,
+	/// Incremented whenever [`Self::set_fonts`] updates `fonts`, so each sink's pass resets its text system once.
+	font_revision: u64,
 	listener: crate::core::messaging::listener::DefaultListener<crate::core::factory::CreateMessage<engine::Render>>,
 	adopted: AdoptedRender,
 	motion_blur: Option<crate::rendering::render_passes::camera_effects::motion_blur::MotionBlur>,
@@ -1408,11 +1425,18 @@ impl UiOverlay {
 		Self {
 			name,
 			fonts: fonts.to_vec(),
+			font_revision: 0,
 			listener,
 			adopted: AdoptedRender::default(),
 			motion_blur,
 			materials,
 		}
+	}
+
+	/// Replaces the fonts every sink's [`UiRenderPass`] draws text with, triggering a glyph rebuild on the next frame.
+	pub fn set_fonts(&mut self, fonts: crate::ui::Fonts<'_>) {
+		self.fonts = fonts.to_vec();
+		self.font_revision = self.font_revision.wrapping_add(1);
 	}
 
 	/// Adopts only the newest queued render (dropping older ones to return buffers to the UI engine) and reports whether it changed.
@@ -1438,7 +1462,9 @@ impl RenderFeature for UiOverlay {
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> UiRenderPass {
-		UiRenderPass::new(builder, self.name, &self.fonts, self.materials.clone())
+		let mut pass = UiRenderPass::new(builder, self.name, &self.fonts, self.materials.clone());
+		pass.font_revision = self.font_revision;
+		pass
 	}
 
 	fn draws_over(&self) -> bool {
@@ -1482,6 +1508,7 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
+		self.sync_fonts(&feature.fonts, feature.font_revision);
 		self.update(feature.adopted());
 		let motion_blur = feature
 			.motion_blur
@@ -1496,6 +1523,7 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<crate::rendering::render_pass::RenderPassBuild<'a>> {
+		self.sync_fonts(&feature.fonts, feature.font_revision);
 		let adopted = feature.adopted();
 		let motion_blur = feature
 			.motion_blur
@@ -1525,11 +1553,13 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
 		// The overlay adopts while bypassed too, so the pass shows the newest UI the frame it is enabled again.
+		self.sync_fonts(&feature.fonts, feature.font_revision);
 		self.update(feature.adopted());
 		self.bypass_ui(sink, frame_allocator)
 	}
 
 	fn needs_frame(&mut self, feature: &mut UiOverlay) -> bool {
+		self.sync_fonts(&feature.fonts, feature.font_revision);
 		self.update(feature.adopted());
 		self.layer_lags()
 	}

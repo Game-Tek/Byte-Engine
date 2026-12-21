@@ -43,10 +43,10 @@ pub use components::{
 pub use drag::{DragCapture, DragDrop};
 pub use element::Id;
 pub use flow::{FlowFunction, FlowInput, FlowOutput, Location, Location3, Offset, Size};
-pub use font::{Fonts, load_font};
+pub use font::{Fonts, UiFontLoader, load_font};
 pub use geometry::point::{UiPoint, UiVector};
 pub use geometry::transform::Transform;
-pub use geometry::vector::{Vector, VectorLayer, VectorView, draw_vector, load_vector};
+pub use geometry::vector::{UiVectorLoader, Vector, VectorLayer, VectorView, draw_vector, load_vector};
 pub use geometry::{Anchor, Depth, Geometry, Position, Sizing};
 pub use layout::{
 	ElementGeometry, ElementKey, LayoutExtent,

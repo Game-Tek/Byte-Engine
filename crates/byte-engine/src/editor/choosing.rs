@@ -147,7 +147,8 @@ impl Editor {
 			views::palette::Kind::BrowseGym => return self.open_palette(app, views::palette::Scope::Gyms),
 			views::palette::Kind::Gym => return self.open_gym(app, id),
 			views::palette::Kind::Waypoint(index) => return self.go_to(app, index),
-			views::palette::Kind::SaveWaypoint => return self.save_waypoint(app),
+			views::palette::Kind::SaveWaypoint => return self.save_view(app, false),
+			views::palette::Kind::SaveCamera => return self.save_view(app, true),
 			views::palette::Kind::Entity(entity) => return self.look_at(app, entity),
 			// Only the folders palette lists folders, which picking an entry answers.
 			views::palette::Kind::Folder => return,

@@ -161,6 +161,19 @@ pub struct Loaded {
 	hull_shapes: HashMap<String, Shapes>,
 }
 
+/// Whether the resource `id` is a hull set. Its ID always has a `hulls/` fragment, which tells it from a level's other
+/// resources without asking the store for each one's class.
+fn is_hull(id: &str) -> bool {
+	id.split_once('#')
+		.is_some_and(|(_, fragment)| fragment.starts_with(HULL_FRAGMENT_PREFIX))
+}
+
+/// Whether a spawn of `level` needs more than its payload from the store, which [`Loaded::complete`] reads: the prefabs
+/// it places and the hull sets its bodies name.
+pub(crate) fn needs_store(level: &Level) -> bool {
+	!level.instances.is_empty() || level.resources.iter().any(|link| is_hull(link.as_str()))
+}
+
 /// The `Template` struct is one baked level or prefab and its payload.
 struct Template {
 	id: String,
@@ -313,17 +326,11 @@ impl Loaded {
 
 	/// Requests from `resources` every hull set the held levels and prefabs reference, and builds its collision
 	/// shape.
-	///
-	/// A hull set's ID always has a `hulls/` fragment, which is how its links are told from a level's other
-	/// resources without asking the store for each one's class.
 	async fn load_hulls(mut self, resources: &ResourceManager) -> Result<Self, String> {
 		let mut missing = Vec::<&str>::new();
 		for link in self.templates.iter().flat_map(|template| &template.level.resources) {
 			let id = link.as_str();
-			let is_hull = id
-				.split_once('#')
-				.is_some_and(|(_, fragment)| fragment.starts_with(HULL_FRAGMENT_PREFIX));
-			if is_hull && !self.hull_shapes.contains_key(id) && !missing.contains(&id) {
+			if is_hull(id) && !self.hull_shapes.contains_key(id) && !missing.contains(&id) {
 				missing.push(id);
 			}
 		}

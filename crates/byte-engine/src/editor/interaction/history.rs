@@ -1,10 +1,12 @@
-//! The editor's undo and redo, in three layers: the [`Delta`] algebra of transforms, the [`Operation`]s that change
-//! one entity by a delta, and the [`History`] of steps on two stacks. The editor applies an operation through one path
+//! The editor's undo and redo, in three layers: the [`Delta`] algebra of transforms, the [`Operation`]s that change,
+//! add, or remove one entity, and the [`History`] of steps on two stacks. The editor applies an operation through one path
 //! whether it's an edit, an undo, or a redo, so undo applies the very operation the edit applied, negated.
 //!
 //! The rules are specified in [History management](/docs/reference/editor/history-management).
 
 use std::ops::{Add, Neg};
+
+use serde_json::Value;
 
 use crate::core::handle::Handle;
 use crate::math::{Orientation, Scale, Vector};
@@ -70,23 +72,60 @@ impl Delta {
 	}
 }
 
-/// The `Operation` struct is one change to one entity's transform, which the editor applies to its copy and posts to
-/// the game as a `TransformationUpdate`. Its negation undoes it, and two on the same entity add into one. Next, record
-/// one in a [`History`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The `Operation` struct is one change to one entity, which the editor applies to its copy and posts to the game. Its
+/// negation undoes it, and two alike on the same entity add into one. Next, record one in a [`History`].
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Operation {
 	pub(crate) entity: Handle,
-	/// What the entity's transform changes by.
-	pub(crate) delta: Delta,
+	pub(crate) action: Action,
+}
+
+/// The `Action` enum is what an [`Operation`] does to its entity.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Action {
+	/// Changes the transform by a delta.
+	Transform(Delta),
+	/// Changes the component a level calls `kind`, such as `name` or `point_light`, by what differs between its
+	/// payloads `from` and `to`; see [`change`].
+	Setting { kind: &'static str, from: Value, to: Value },
+	/// Brings the entity into the scene.
+	Spawn,
+	/// Takes the entity out of the scene.
+	Delete,
+}
+
+/// Changes what differs between `from` and `to` in `value`, field by field, so what else changed in it since stays.
+pub(crate) fn change(value: &mut Value, from: &Value, to: &Value) {
+	if from == to {
+		return;
+	}
+	let (Value::Object(fields), Value::Object(from), Value::Object(to)) = (&mut *value, from, to) else {
+		*value = to.clone();
+		return;
+	};
+	for key in from.keys().chain(to.keys().filter(|key| !from.contains_key(*key))) {
+		let [from, to] = [from, to].map(|fields| fields.get(key).unwrap_or(&Value::Null));
+		if from != to {
+			change(fields.entry(key.as_str()).or_insert(Value::Null), from, to);
+		}
+	}
 }
 
 impl Operation {
-	/// `self`, then `other`, as one operation, or `None` when they change different entities.
-	fn then(self, other: Self) -> Option<Self> {
-		(self.entity == other.entity).then(|| Self {
-			entity: self.entity,
-			delta: self.delta + other.delta,
-		})
+	/// Adds `other`, which was applied after this one, and returns whether it could: both must change the same
+	/// component of the same entity.
+	fn add(&mut self, other: &Self) -> bool {
+		if self.entity != other.entity {
+			return false;
+		}
+		match (&mut self.action, &other.action) {
+			(Action::Transform(delta), Action::Transform(after)) => *delta = *delta + *after,
+			(Action::Setting { kind, to, .. }, Action::Setting { kind: of, to: after, .. }) if kind == of => {
+				*to = after.clone()
+			}
+			_ => return false,
+		}
+		true
 	}
 }
 
@@ -94,24 +133,39 @@ impl Neg for Operation {
 	type Output = Self;
 
 	fn neg(self) -> Self {
-		Self {
-			delta: -self.delta,
-			..self
+		let action = match self.action {
+			Action::Transform(delta) => Action::Transform(-delta),
+			Action::Setting { kind, from, to } => Action::Setting {
+				kind,
+				from: to,
+				to: from,
+			},
+			Action::Spawn => Action::Delete,
+			Action::Delete => Action::Spawn,
+		};
+		Self { action, ..self }
+	}
+}
+
+/// Adds `operation` to `step`, a sum of operations with one for each component changed: to that component's, or as a
+/// new one.
+pub(crate) fn add_to_step(step: &mut Vec<Operation>, operation: Operation) {
+	if !step.iter_mut().any(|done| done.add(&operation)) {
+		step.push(operation);
+	}
+}
+
+/// Makes the `operations` on entities that spawned again follow them: `moves` pairs each old handle with its new one.
+pub(crate) fn readdress(operations: &mut [Operation], moves: &[(Handle, Handle)]) {
+	for operation in operations {
+		if let Some((_, new)) = moves.iter().find(|(old, _)| *old == operation.entity) {
+			operation.entity = *new;
 		}
 	}
 }
 
-/// Adds `operation` to `step`, a sum of operations with one for each entity: to that entity's, or as a new one.
-pub(crate) fn add_to_step(step: &mut Vec<Operation>, operation: Operation) {
-	let combined = step.iter_mut().find_map(|done| done.then(operation).map(|sum| (done, sum)));
-	match combined {
-		Some((done, sum)) => *done = sum,
-		None => step.push(operation),
-	}
-}
-
 /// The `History` struct keeps what the editor did as steps on two stacks, so Cmd+Z and Cmd+Shift+Z can take them back
-/// and apply them again. A step is a sum of operations, one per entity it changed; a pointer gesture records one step.
+/// and apply them again. A step is a sum of operations, one per component it changed; a pointer gesture records one step.
 #[derive(Default)]
 pub(crate) struct History {
 	/// The steps undo takes back, oldest first.
@@ -162,7 +216,7 @@ impl History {
 		});
 		undone
 			.into_iter()
-			.flat_map(|step| step.iter().rev().map(|operation| -*operation))
+			.flat_map(|step| step.iter().rev().map(|operation| -operation.clone()))
 	}
 
 	/// Moves the last undone step back to the undo stack and returns its operations, to apply again. Returns nothing
@@ -174,12 +228,32 @@ impl History {
 			self.undo.push(step);
 			&self.undo[self.undo.len() - 1]
 		});
-		redone.into_iter().flat_map(|step| step.iter().copied())
+		redone.into_iter().flat_map(|step| step.iter().cloned())
+	}
+
+	/// Makes the steps on both stacks follow entities that spawned again; see [`readdress`].
+	pub(crate) fn readdress(&mut self, moves: &[(Handle, Handle)]) {
+		for step in self.undo.iter_mut().chain(&mut self.redo) {
+			readdress(step, moves);
+		}
+	}
+
+	/// Drops what the steps do to `entity`, which turned out not to be one.
+	pub(crate) fn forget(&mut self, entity: Handle) {
+		for stack in [&mut self.undo, &mut self.redo] {
+			stack.retain_mut(|step| {
+				step.retain(|operation| operation.entity != entity);
+				!step.is_empty()
+			});
+		}
+		self.open = false;
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use serde_json::json;
+
 	use super::*;
 	use crate::math::{Point, Radians};
 
@@ -227,8 +301,9 @@ mod tests {
 
 	/// What applying `operations` to one entity leaves `start` as.
 	fn apply(start: &Transform, operations: impl Iterator<Item = Operation>) -> Transform {
-		operations.fold(start.clone(), |transform, Operation { delta, .. }| {
-			delta.applied_to(&transform)
+		operations.fold(start.clone(), |transform, operation| match operation.action {
+			Action::Transform(delta) => delta.applied_to(&transform),
+			other => panic!("{other:?} isn't a move"),
 		})
 	}
 
@@ -246,7 +321,7 @@ mod tests {
 		for to in &moves {
 			history.record(Operation {
 				entity,
-				delta: Delta::between(&at, to),
+				action: Action::Transform(Delta::between(&at, to)),
 			});
 			at = to.clone();
 		}
@@ -267,24 +342,24 @@ mod tests {
 		let mut history = History::default();
 		history.record(Operation {
 			entity,
-			delta: step(1.0),
+			action: Action::Transform(step(1.0)),
 		});
 		history.record(Operation {
 			entity,
-			delta: step(2.0),
+			action: Action::Transform(step(2.0)),
 		});
 		assert_eq!(
 			history.undo().collect::<Vec<_>>(),
 			[Operation {
 				entity,
-				delta: -step(2.0)
+				action: Action::Transform(-step(2.0))
 			}],
 			"a typed edit is a step of its own"
 		);
 
 		history.record(Operation {
 			entity: other,
-			delta: step(3.0),
+			action: Action::Transform(step(3.0)),
 		});
 		assert_eq!(history.redo().count(), 0, "a new edit clears redo");
 
@@ -292,21 +367,74 @@ mod tests {
 		history.begin_gesture();
 		history.record(Operation {
 			entity,
-			delta: step(1.0),
+			action: Action::Transform(step(1.0)),
 		});
 		history.record(Operation {
 			entity: other,
-			delta: step(1.0),
+			action: Action::Transform(step(1.0)),
 		});
 		history.record(Operation {
 			entity,
-			delta: step(1.0),
+			action: Action::Transform(step(1.0)),
 		});
 		history.end_gesture();
 		let undone: Vec<_> = history.undo().collect();
 		assert_eq!(undone.len(), 2);
-		assert!(matches!(undone[0], Operation { entity: e, .. } if e == other));
-		assert!(matches!(undone[1], Operation { entity: e, delta } if e == entity
-			&& same(&delta.applied_to(&transform([0.0; 3], 0.0, [1.0; 3])), &transform([-2.0, 0.0, 0.0], 0.0, [1.0; 3]))));
+		assert!(matches!(&undone[0], Operation { entity: e, .. } if *e == other));
+		assert!(
+			matches!(&undone[1], Operation { entity: e, action: Action::Transform(delta) } if *e == entity
+			&& same(&delta.applied_to(&transform([0.0; 3], 0.0, [1.0; 3])), &transform([-2.0, 0.0, 0.0], 0.0, [1.0; 3])))
+		);
+	}
+
+	#[test]
+	fn a_setting_changes_only_the_fields_its_edit_did() {
+		let entity = Handle::new();
+		let set = |from: Value, to: Value| Operation {
+			entity,
+			action: Action::Setting {
+				kind: "point_light",
+				from,
+				to,
+			},
+		};
+		let [dim, bright, blue] = [(1, 2700), (5, 2700), (5, 9000)]
+			.map(|(lumens, kelvin)| json!({ "flux": { "lumens": lumens }, "color": { "kelvin": kelvin } }));
+		let mut history = History::default();
+		history.begin_gesture();
+		history.record(set(dim.clone(), bright.clone()));
+		history.record(set(bright, blue.clone()));
+		history.end_gesture();
+		let undone: Vec<_> = history.undo().collect();
+		assert_eq!(undone, [set(blue, dim)], "a gesture's edits of one light add into one");
+
+		// The game turned on the blinds since, which undoing the color and flux leaves alone.
+		let mut light = json!({ "flux": { "lumens": 5 }, "color": { "kelvin": 9000 }, "blinds": 1 });
+		let Action::Setting { from, to, .. } = &undone[0].action else {
+			unreachable!()
+		};
+		change(&mut light, from, to);
+		assert_eq!(
+			light,
+			json!({ "flux": { "lumens": 1 }, "color": { "kelvin": 2700 }, "blinds": 1 })
+		);
+	}
+
+	#[test]
+	fn undoing_a_deletion_spawns_and_the_steps_follow_the_new_entity() {
+		let (old, new) = (Handle::new(), Handle::new());
+		let operation = |entity, action| Operation { entity, action };
+		let step = Delta::between(
+			&transform([0.0; 3], 0.0, [1.0; 3]),
+			&transform([1.0, 0.0, 0.0], 0.0, [1.0; 3]),
+		);
+		let mut history = History::default();
+		history.record(operation(old, Action::Transform(step)));
+		history.record(operation(old, Action::Delete));
+		assert_eq!(history.undo().collect::<Vec<_>>(), [operation(old, Action::Spawn)]);
+		history.readdress(&[(old, new)]);
+		assert_eq!(history.undo().collect::<Vec<_>>(), [operation(new, Action::Transform(-step))]);
+		assert_eq!(history.redo().count(), 1);
+		assert_eq!(history.redo().collect::<Vec<_>>(), [operation(new, Action::Delete)]);
 	}
 }

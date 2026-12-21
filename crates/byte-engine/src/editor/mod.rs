@@ -35,10 +35,12 @@ use crate::configuration::{ConfigurationEventId, ConfigurationUpdateState, Confi
 use crate::core::Creator as _;
 use crate::core::messaging::channel::{Channel as _, DefaultChannel};
 use crate::core::messaging::listener::{DefaultListener, Listener as _};
+use crate::core::messaging::message::DeleteMessage;
 use crate::core::{
 	factory::{CreateMessage, Factory},
 	handle::Handle,
 };
+use crate::editor::interaction::history::{Action, Operation};
 use crate::editor::views::layers::Layer;
 use crate::gameplay::level::level_entity_handle_from_root;
 use crate::ghi::platform::window::{Event, Events};
@@ -131,8 +133,8 @@ pub struct Editor {
 	held: interaction::bindings::Held,
 	/// Whether the editor closed and its pass keeps drawing for the scene drawer to leave.
 	closing: bool,
-	/// The operations an undo or redo is applying, kept to reuse their storage.
-	applying: Vec<interaction::history::Operation>,
+	/// The operations an undo or redo still has to apply.
+	applying: Vec<Operation>,
 	/// What the editor changed in the game, to undo and redo.
 	history: interaction::history::History,
 	/// What the editor changed since the last save, and the levels it saves into.
@@ -379,6 +381,7 @@ impl Editor {
 			// The editor frees the cursor of the game's first window.
 			if self.window.is_none() {
 				self.window = Some((message.handle(), message.data().features()));
+				self.engine.ctx_mut().game_camera = message.data().camera().copied();
 			}
 		}
 		// A resource window's native id is known once the renderer opened it, which window events name it by.
@@ -929,8 +932,8 @@ impl Editor {
 			.send(TransformationUpdate::new(camera, fly.transform()));
 	}
 
-	/// Spawns a numbered waypoint at the editor camera's current transform.
-	fn save_waypoint(&mut self, app: &mut GraphicsApplication) {
+	/// Spawns a numbered waypoint, or a camera with the game camera's settings, where the editor's camera stands.
+	fn save_view(&mut self, app: &mut GraphicsApplication, as_camera: bool) {
 		self.take_over(app);
 		let Some((fly, _)) = &self.flight else {
 			self.engine.ctx_mut().toasts.post(
@@ -939,19 +942,37 @@ impl Editor {
 			);
 			return;
 		};
-		let name = format!("Waypoint {}", self.waypoints().len() + 1);
-		let entity = interaction::carry::level_entity(&name, &fly.transform(), "waypoint", serde_json::json!({}));
+		let view = fly.transform();
+		let (name, kind, settings) = if as_camera {
+			let scene = &self.engine.ctx().scene;
+			let cameras = scene.iter().filter(|entity| entity.camera.is_some()).count();
+			let game = self.engine.ctx().game_view();
+			let mut camera = game.and_then(|game| game.camera.clone()).unwrap_or_default();
+			if let Some(fov) = self.fov {
+				camera.set_fov(fov);
+			}
+			let mut settings = serde_json::to_value(&camera)
+				.expect("Camera failed to serialize. The most likely cause is a non-finite setting. Check the game's camera.");
+			if let Some(settings) = settings.as_object_mut() {
+				settings.retain(|_, setting| !setting.is_null());
+			}
+			(format!("Camera {cameras}"), "camera", saving::shortened(settings))
+		} else {
+			let name = format!("Waypoint {}", self.waypoints().len() + 1);
+			(name, "waypoint", serde_json::json!({}))
+		};
+		let entity = interaction::carry::level_entity(&name, &view, kind, settings);
 		// The handle is cloned so the application's alley can be borrowed for the spawn.
 		let inspector = app.inspector().clone();
 		match inspector.spawn_level(&interaction::carry::level_source(&entity), app.alley_mut()) {
 			Ok(root) => {
-				self.saving.place(root, Some(level_entity_handle_from_root(root, 0)), entity);
+				self.adopt_placed(root, level_entity_handle_from_root(root, 0), entity);
 				self.engine.ctx_mut().toasts.post(
 					log::Level::Info,
 					&format!("Marked the view as {name}. Save the level to keep it."),
 				);
 			}
-			Err(error) => log::warn!("The editor couldn't save the view as a waypoint. {error}"),
+			Err(error) => log::warn!("The editor couldn't mark the view. {error}"),
 		}
 	}
 
@@ -1090,7 +1111,10 @@ impl Editor {
 			return;
 		}
 		let shell = self.engine.ctx_mut();
-		let Some((game, mut settings)) = shell.scene.iter().find_map(|entity| Some((entity, entity.camera.clone()?))) else {
+		let game = shell
+			.game_view()
+			.and_then(|entity| Some((entity.handle, entity.transform.clone(), entity.camera.clone()?)));
+		let Some((game, view, mut settings)) = game else {
 			return;
 		};
 		if let Some(fov) = self.fov {
@@ -1108,13 +1132,13 @@ impl Editor {
 				camera
 			}
 		};
-		let fly = interaction::fly::Fly::from_transform(&game.transform);
+		let fly = interaction::fly::Fly::from_transform(&view);
 		app.world()
 			.channel::<TransformationUpdate>()
 			.send(TransformationUpdate::new(camera, fly.transform()));
 		self.window_cameras.send(SetWindowCamera::new(window, camera));
 		shell.view_camera = Some(camera);
-		self.flight = Some((fly, game.handle));
+		self.flight = Some((fly, game));
 	}
 
 	/// Adjusts the editor camera's FOV by Alt+scroll `delta` without altering the game camera's FOV.
@@ -1551,22 +1575,25 @@ impl Editor {
 	}
 
 	/// Posts queued deletions, custom panel messages, and property edits from the shell to the game via the inspector.
-	fn post_edit(&mut self, app: &GraphicsApplication) {
+	fn post_edit(&mut self, app: &mut GraphicsApplication) {
 		// Check read-only first so quiet frames don't wake reactive shell components.
 		let shell = self.engine.ctx();
 		if shell.delete.is_none() && shell.posts.is_empty() && shell.edit.is_none() {
 			return;
 		}
 		if let Some(handle) = self.engine.ctx_mut().delete.take() {
-			// The deleted entity can't be dragged on.
-			if self.drag.as_ref().is_some_and(|(dragged, _)| *dragged == handle) {
-				self.release_gizmo();
-			}
-			if !self.saving.forget(handle) {
+			if self.saving.holds(handle) {
+				self.edit(
+					app,
+					Operation {
+						entity: handle,
+						action: Action::Delete,
+					},
+				);
+			} else {
+				// Nothing says how to spawn it again, so there's nothing to undo or save.
 				self.saving.record_unsavable(handle);
-			}
-			if let Err(error) = app.inspector().post_message(DELETE_MESSAGE_TYPE, handle, "null") {
-				log::warn!("The editor couldn't delete the entity. {error} Check that the game registers inspector messages.");
+				self.delete(app, handle);
 			}
 		}
 		// The panels' messages are taken out while they're posted, and put back to keep their storage.
@@ -1586,41 +1613,30 @@ impl Editor {
 		let Some(entity) = shell.scene.iter_mut().find(|entity| entity.handle == handle) else {
 			return;
 		};
-		// Transforms are the only edits a save writes so far.
-		if !matches!(change, views::fields::Change::Transform(_)) {
-			self.saving.record_unsavable(handle);
-		}
-		let (message_type, payload) = match change {
+		let setting = |kind, from, to| {
+			const PLAIN: &str = "The edited value failed to serialize. The most likely cause is a non-finite value. Check the edited field.";
+			let [from, to] = [from, to].map(|value: Result<_, serde_json::Error>| value.expect(PLAIN));
+			Action::Setting { kind, from, to }
+		};
+		let action = match change {
 			views::fields::Change::Transform(transform) => {
-				let delta = interaction::history::Delta::between(&entity.transform, &transform);
-				self.edit(app, interaction::history::Operation { entity: handle, delta });
-				return;
+				Action::Transform(interaction::history::Delta::between(&entity.transform, &transform))
+			}
+			// An entity without a name goes by its type, which is what undoing its first name leaves it with.
+			views::fields::Change::Name(name) => {
+				setting("name", serde_json::to_value(entity.label()), serde_json::to_value(name))
 			}
 			views::fields::Change::Camera(camera) => {
-				let payload = serde_json::to_string(&camera);
-				entity.camera = Some(camera);
-				(CAMERA_UPDATE_MESSAGE_TYPE, payload)
-			}
-			// Renames bypass inspector messages by deriving a new `Name` component picked up on the next scene poll.
-			views::fields::Change::Name(name) => {
-				app.world()
-					.factory::<crate::gameplay::Name>()
-					.derive(handle, crate::gameplay::Name::new(name));
-				return;
+				setting("camera", serde_json::to_value(&entity.camera), serde_json::to_value(camera))
 			}
 			views::fields::Change::Light(light) => {
-				let payload = serde_json::to_string(&light.payload);
-				let message_type = light.kind.update_message();
-				entity.light = Some(light);
-				(message_type, payload)
+				let Some(from) = entity.light.as_ref() else {
+					return;
+				};
+				setting(light.kind.property(), Ok(from.payload.clone()), Ok(light.payload))
 			}
 		};
-		let payload = payload.expect(
-			"The edited value failed to serialize. The most likely cause is a non-finite value. Check the edited field.",
-		);
-		if let Err(error) = app.inspector().post_message(message_type, handle, &payload) {
-			log::warn!("The editor couldn't change the entity. {error} Check that the game registers inspector messages.");
-		}
+		self.edit(app, Operation { entity: handle, action });
 	}
 
 	/// Writes the open material graph to its source asset when requested so it rebakes; invalid graphs report errors on the canvas.
@@ -1664,7 +1680,7 @@ impl Editor {
 			} => {
 				let transform = interaction::carry::placed(carry.position, carry.light);
 				source["components"]["transform"] = saving::transform_payload(&transform);
-				self.saving.place(root, Some(entity), source);
+				self.adopt_placed(root, entity, source);
 				entity
 			}
 			interaction::carry::Load::Prefab(id) => {
@@ -1737,7 +1753,7 @@ impl Editor {
 	}
 
 	/// Applies the active gizmo drag at `pointer` (with snap/carry modifiers) and posts the updated transform.
-	fn drag_to(&mut self, app: &GraphicsApplication, pointer: UiPoint) {
+	fn drag_to(&mut self, app: &mut GraphicsApplication, pointer: UiPoint) {
 		let held = self.held;
 		let situation = self.situation(true);
 		let holding = |binding| interaction::bindings::holding(binding, &situation, held);
@@ -1765,9 +1781,9 @@ impl Editor {
 			return;
 		};
 		state.stretch = drag.stretch(pixel, snap);
-		let operation = interaction::history::Operation {
+		let operation = Operation {
 			entity: *handle,
-			delta: interaction::history::Delta::between(&entity.transform, &transform),
+			action: Action::Transform(interaction::history::Delta::between(&entity.transform, &transform)),
 		};
 		let moved = transform.get_position() - entity.transform.get_position();
 		self.edit(app, operation);
@@ -1799,24 +1815,33 @@ impl Editor {
 			.send(TransformationUpdate::new(camera, transform));
 	}
 
+	/// Takes in what the editor placed, shown by the spawn at `root`, so it can be undone and saved. `handle` is its
+	/// entity, or `root` for a prefab, and `source` the entity as a level file writes it.
+	fn adopt_placed(&mut self, root: Handle, handle: Handle, source: serde_json::Value) {
+		self.saving.place(root, handle, source);
+		self.history.record(Operation {
+			entity: handle,
+			action: Action::Spawn,
+		});
+	}
+
 	/// Applies `operation` and records it, so it can be undone.
-	fn edit(&mut self, app: &GraphicsApplication, operation: interaction::history::Operation) {
-		self.history.record(operation);
+	fn edit(&mut self, app: &mut GraphicsApplication, operation: Operation) {
+		self.history.record(operation.clone());
 		self.apply(app, operation);
 	}
 
 	/// Undoes or redoes the last history step (cancelling any active drag) and toasts if the stack is empty.
-	fn step_history(&mut self, app: &GraphicsApplication, redo: bool) {
+	fn step_history(&mut self, app: &mut GraphicsApplication, redo: bool) {
 		// An undo mid-drag would fight the drag, which moves from where it started.
 		self.release_gizmo();
-		let mut operations = std::mem::take(&mut self.applying);
 		if redo {
-			operations.extend(self.history.redo());
+			self.applying.extend(self.history.redo());
 		} else {
-			operations.extend(self.history.undo());
+			self.applying.extend(self.history.undo());
 		}
 		// Every step holds at least one operation, so none means the stack was empty.
-		if operations.is_empty() {
+		if self.applying.is_empty() {
 			let message = if redo {
 				"Nothing left to redo."
 			} else {
@@ -1824,15 +1849,30 @@ impl Editor {
 			};
 			self.engine.ctx_mut().toasts.post(log::Level::Info, message);
 		}
-		for operation in operations.drain(..) {
+		// One that brings an entity back gives it a new handle, which the operations still to apply must follow.
+		while !self.applying.is_empty() {
+			let operation = self.applying.remove(0);
 			self.apply(app, operation);
 		}
-		self.applying = operations;
 	}
 
 	/// Applies `operation` to the cached entity immediately (so UI/gizmo don't lag a poll) and posts it to the game.
-	fn apply(&mut self, app: &GraphicsApplication, operation: interaction::history::Operation) {
-		let interaction::history::Operation { entity: handle, delta } = operation;
+	fn apply(&mut self, app: &mut GraphicsApplication, operation: Operation) {
+		let handle = operation.entity;
+		match operation.action {
+			Action::Spawn => return self.restore(app, handle),
+			Action::Delete => {
+				if let Some(root) = self.saving.delete(handle) {
+					// An application without a scene graph deletes only what it's told to, so the root alone wouldn't do.
+					self.delete(app, handle);
+					if root != handle {
+						self.delete(app, root);
+					}
+				}
+				return;
+			}
+			Action::Transform(_) | Action::Setting { .. } => {}
+		}
 		let shell = self.engine.ctx_mut();
 		let Some(entity) = shell.scene.iter_mut().find(|entity| entity.handle == handle) else {
 			log::warn!(
@@ -1840,18 +1880,48 @@ impl Editor {
 			);
 			return;
 		};
-		entity.transform = delta.applied_to(&entity.transform);
-		let payload = serde_json::to_string(&entity.transform).expect(
-			"Transform failed to serialize. The most likely cause is a non-finite component. Check the edited transform.",
-		);
-		if let Err(error) = app
-			.inspector()
-			.post_message(TRANSFORMATION_UPDATE_MESSAGE_TYPE, handle, &payload)
-		{
-			log::warn!("The editor couldn't move the entity. {error} Check that the game registers inspector messages.");
-			return;
+		match post(app, entity, &operation.action) {
+			Ok(()) => self.saving.record(operation),
+			Err(error) => {
+				log::warn!("The editor couldn't change the entity. {error} Check that the game registers inspector messages.")
+			}
 		}
-		self.saving.record(operation);
+	}
+
+	/// Deletes the entity `handle` from the game, with everything below it.
+	fn delete(&mut self, app: &GraphicsApplication, handle: Handle) {
+		// A deleted entity can't be dragged on.
+		self.release_gizmo();
+		if let Err(error) = app.inspector().post_message(DELETE_MESSAGE_TYPE, handle, "null") {
+			log::warn!("The editor couldn't delete the entity. {error} Check that the game registers inspector messages.");
+		}
+	}
+
+	/// Spawns the deleted entity `handle` again, with those deleted with it, selects it, and makes the history follow
+	/// its new handle.
+	fn restore(&mut self, app: &mut GraphicsApplication, handle: Handle) {
+		// The handle is cloned so the application's alley can be borrowed for the spawn.
+		let inspector = app.inspector().clone();
+		let spawned = self.saving.source(handle, |id| saving::read_level(&inspector, id)).and_then(|entities| {
+			let source = serde_json::json!({ "entities": entities }).to_string();
+			inspector.spawn_level(&source, app.alley_mut())
+		});
+		let root = match spawned {
+			Ok(root) => root,
+			Err(error) => return self.toast_failure(&format!("The editor couldn't bring the entity back. {error}")),
+		};
+		let moves = self.saving.restored(handle, root);
+		// An application without a scene graph still shows what was below the entity, which spawned again too.
+		let deletions = app.world().channel::<DeleteMessage>();
+		for (below, _) in moves.iter().skip(1) {
+			deletions.send(DeleteMessage::new(*below));
+		}
+		self.history.readdress(&moves);
+		interaction::history::readdress(&mut self.applying, &moves);
+		self.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+		// The next operation may change the entity, so it's listed before the next poll would.
+		self.polled = None;
+		self.poll_scene(app);
 	}
 
 	/// Ends a gizmo drag, leaving the entity as the last drag motion left it.
@@ -1900,6 +1970,47 @@ impl Editor {
 			shell.scene_revision += 1;
 		}
 	}
+}
+
+/// Applies `action`, a change to a component of `entity`, to the editor's copy, and posts it to the game.
+fn post(app: &GraphicsApplication, entity: &mut scene::SceneEntity, action: &Action) -> Result<(), String> {
+	const PLAIN: &str = "The entity failed to serialize. The most likely cause is a non-finite value. Check the edited field.";
+	let refused = |kind: &str| format!("The most likely cause is that the entity has no `{kind}` that takes the change anymore.");
+	let (message_type, payload) = match action {
+		Action::Transform(delta) => {
+			entity.transform = delta.applied_to(&entity.transform);
+			(
+				TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+				serde_json::to_string(&entity.transform).expect(PLAIN),
+			)
+		}
+		// No message carries a name. The next poll lists the new one.
+		Action::Setting { kind: "name", to, .. } => {
+			let name = to.as_str().filter(|name| !name.is_empty()).ok_or_else(|| refused("name"))?;
+			app.world()
+				.factory::<crate::gameplay::Name>()
+				.derive(entity.handle, crate::gameplay::Name::new(name.to_owned()));
+			return Ok(());
+		}
+		Action::Setting { kind: "camera", from, to } => {
+			let mut payload = serde_json::to_value(&entity.camera).expect(PLAIN);
+			interaction::history::change(&mut payload, from, to);
+			let camera = serde_json::from_value::<Camera>(payload).map_err(|_| refused("camera"))?;
+			let payload = serde_json::to_string(&camera).expect(PLAIN);
+			entity.camera = Some(camera);
+			(CAMERA_UPDATE_MESSAGE_TYPE, payload)
+		}
+		Action::Setting { kind, from, to } => {
+			let light = entity.light.as_mut().filter(|light| light.kind.property() == *kind);
+			let light = light.ok_or_else(|| refused(kind))?;
+			let mut payload = light.payload.clone();
+			interaction::history::change(&mut payload, from, to);
+			*light = light.with_payload(payload).ok_or_else(|| refused(kind))?;
+			(light.kind.update_message(), light.payload.to_string())
+		}
+		Action::Spawn | Action::Delete => return Ok(()),
+	};
+	app.inspector().post_message(message_type, entity.handle, &payload)
 }
 
 /// Removes a carried mesh or light from the scene. A carried prefab hasn't spawned, so it only stops being carried.
@@ -1989,6 +2100,7 @@ fn palette_entries(
 	entries.push(Entry::new("Browse gym", Kind::BrowseGym));
 	if *scope == Scope::All {
 		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
+		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 		entries.push(Entry::new("New level", Kind::NewLevel));
 		entries.push(Entry::new("New material", Kind::NewMaterial));
 		entries.push(Entry::new("New variant", Kind::NewVariant));

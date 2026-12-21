@@ -77,6 +77,14 @@ writes.
   payloads. A small scanner finds them in one pass: the `json5` parser reports
   no positions, and `sonic-rs` and `serde_json` reject the comments and unquoted
   keys that levels hold.
+- **Places.** A save that removes an entity moves those after it up in the file.
+  `EditedLevel` therefore counts places as if nothing was ever removed, and
+  turns a place into a position only to change the text.
+- **Coming back.** The game forgets a deleted entity, so undoing a deletion
+  spawns it from its source under a new handle. `Editor::restore` then points
+  the history, the unsaved changes, and the operations still to apply at that
+  handle. When no save read the file since the deletion, the undo reads it on
+  the frame's thread, about a quarter of a second for a 27 MB level in an unoptimized build.
 - **Off the frame.** A save reads, changes, and writes on a thread of its own.
   In an unoptimized build, changing 1,000 of the 62,660 entities of a 27 MB
   level takes about a quarter of a second, nearly all of it the scan. Replacing
@@ -93,7 +101,8 @@ A change must keep these rules:
 | --- | --- |
 | Save the editor's operations, never the scene's state. | Physics and gameplay move entities too, and a level is what the designer made. |
 | Record an operation only in `Editor::apply`. | Edits, undos, and redos all go through it, so the sum stays right without watching the history. |
-| Add entities after the last one. | Positions of the entities already in the scene stay right. |
+| Add entities after the last one. | Places of the entities already in the scene stay right. |
+| Let the save's thread own the `SavedScene`, and wait for it before touching one. | Each entity's place has one owner, and a deletion can't race the save that moves it. |
 | Tell the user about a change no file can take. | They would lose it without knowing. |
 
 The tests in `editor/saving.rs` and in

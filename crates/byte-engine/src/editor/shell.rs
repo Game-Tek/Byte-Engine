@@ -72,6 +72,8 @@ pub struct Shell {
 	pub(crate) texture_edit: Option<resource_management::asset::ImageSetting>,
 	/// The editor's own camera, while the game window shows it instead of the game's.
 	pub(crate) view_camera: Option<Handle>,
+	/// The camera the game opened its window with, which other cameras in the scene don't replace.
+	pub(crate) game_camera: Option<Handle>,
 	/// Pending variant parameter edit `(name, value)` queued for the editor to write to disk.
 	pub(crate) variant_edit: Option<(String, serde_json::Value)>,
 	/// The palette a panel asked for, such as the textures a variant's parameter can show, until the editor opens it.
@@ -147,6 +149,7 @@ impl Shell {
 			gym_image: None,
 			place_gym: false,
 			view_camera: None,
+			game_camera: None,
 			preview: None,
 			turn: None,
 			zoom: 0.0,
@@ -189,12 +192,14 @@ impl Shell {
 
 	/// Active viewport camera for picking and gizmo rendering: the editor's fly camera if active, else the game's.
 	pub(crate) fn camera(&self) -> Option<Handle> {
-		self.view_camera.or_else(|| {
-			self.scene
-				.iter()
-				.find(|entity| entity.camera.is_some())
-				.map(|entity| entity.handle)
-		})
+		self.view_camera.or_else(|| self.game_view().map(|entity| entity.handle))
+	}
+
+	/// The camera the game shows: its window's, or else the first of the scene.
+	pub(crate) fn game_view(&self) -> Option<&SceneEntity> {
+		let mut cameras = self.scene.iter().filter(|entity| entity.camera.is_some());
+		let first = cameras.clone().next();
+		cameras.find(|entity| Some(entity.handle) == self.game_camera).or(first)
 	}
 
 	/// Bitmask of the first 64 [`Self::panels`] whose component type `entity` possesses.
@@ -684,7 +689,8 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::BrowseGym
 		| palette::Kind::Gym
 		| palette::Kind::Waypoint(_)
-		| palette::Kind::SaveWaypoint => [hex(0xC9A4FF, 1.0), hex(0x8B5CF6, 1.0)],
+		| palette::Kind::SaveWaypoint
+		| palette::Kind::SaveCamera => [hex(0xC9A4FF, 1.0), hex(0x8B5CF6, 1.0)],
 	}
 }
 

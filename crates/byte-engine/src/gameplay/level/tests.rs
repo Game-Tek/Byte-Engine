@@ -1,7 +1,7 @@
 use math::{Orientation, Point, Scale};
 use resource_management::asset::handler::implementations::{models::level::bake_level, models::prefab::bake_prefab};
 
-use super::{EntityRef, LevelOrigin, Loaded, Placement, Spawner};
+use super::{EntityRef, LevelOrigin, Loaded, Placement, Spawner, level_entity_handle_from_root};
 use crate::{
 	core::{
 		execution::alley::Alley,
@@ -697,6 +697,29 @@ fn a_spawn_says_which_level_its_root_came_from() {
 	};
 	// The parent spawns first, though the file holds it last. The soldier's own entities aren't the level's.
 	assert_eq!([0, 1, 2, 3].map(position), [None, Some(1), Some(0), None]);
+}
+
+#[cfg(feature = "headed")]
+#[test]
+fn a_camera_spawns_with_the_settings_its_level_gives() {
+	use crate::rendering::Camera;
+
+	let world = MessageScope::standalone("world");
+	let mut cameras = world.factory::<Camera>().listener();
+	let spawn = |settings: &str| {
+		let source = format!("{{ entities: [{{ components: {{ camera: {settings} }} }}] }}");
+		let (level, payload, _) = bake_level(source.as_bytes()).unwrap();
+		let loaded = Loaded::level("test.level", level, payload);
+		Spawner::with_engine_kinds().spawn(&world, &loaded, Placement::default(), &mut Alley::with_parallelism(1))
+	};
+	// What the inspector shows for a camera is what a level holds, so an editor can write it back.
+	let camera = Camera::new().with_f_number(1.8).with_exposure(-2.0);
+	let root = spawn(&serde_json::to_string(&camera).unwrap()).unwrap();
+	let root = level_entity_handle_from_root(root, 0);
+	assert_eq!(drain(&mut cameras), [(root, camera)]);
+	spawn("{}").unwrap();
+	assert_eq!(drain(&mut cameras)[0].1, Camera::new());
+	assert!(spawn("{ near: 5, far: 1 }").is_err());
 }
 
 #[test]

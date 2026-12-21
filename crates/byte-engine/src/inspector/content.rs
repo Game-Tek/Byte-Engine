@@ -29,7 +29,7 @@ use crate::{
 	core::{EntityHandle, execution::alley::Alley, handle::Handle, messaging::message_bus::MessageScope},
 	gameplay::{
 		Spawner,
-		level::{Loaded, Placement},
+		level::{Loaded, Placement, needs_store},
 	},
 	simulation::space::Transform,
 };
@@ -136,10 +136,9 @@ impl DefaultInspector {
 		const FAILURE: &str = "The level could not be spawned.";
 		let spawner = self.spawner(FAILURE)?;
 		let (level, payload, order) = bake_level(source.as_bytes()).map_err(|cause| format!("{FAILURE} {cause}"))?;
-		let placed = !level.instances.is_empty();
+		let needs_store = needs_store(&level);
 		let mut loaded = Loaded::level("the inspector's level", level, payload);
-		// Only a level that places prefabs needs the store.
-		if placed {
+		if needs_store {
 			loaded = self.on_store(FAILURE, |store| loaded.complete(store))?;
 		}
 		let root = spawner.spawn(scope, &loaded, placement, alley)?;

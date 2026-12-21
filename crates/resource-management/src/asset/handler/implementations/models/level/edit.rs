@@ -9,7 +9,7 @@ use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use serde_json::Value;
 
-use super::parents_first;
+use super::{ENTITY_REFERENCE, parents_first};
 
 /// The `ComponentEdit` struct is one component to write into a level's text: a new payload for one kind of one entity.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +80,26 @@ impl<'a> LevelText<'a> {
 
 	/// Returns the file position of each entity by spawn index, as [`bake_level`](super::bake_level) does.
 	pub fn spawn_order(&self) -> Result<Vec<usize>, String> {
+		parents_first(&self.parents()?).map_err(|_| UNREADABLE.to_string())
+	}
+
+	/// Returns the file positions of the entity at position `entity` and of every entity below it, which deleting it
+	/// deletes too, parents first.
+	pub fn family(&self, entity: usize) -> Result<Vec<usize>, String> {
+		let parents = self.parents()?;
+		let mut family = vec![false; parents.len()];
+		*family.get_mut(entity).ok_or(UNREADABLE)? = true;
+		let mut order = self.spawn_order()?;
+		// A parent comes before its children, so it's already known whether it's below the entity.
+		order.retain(|&position| {
+			family[position] |= parents[position].is_some_and(|parent| family[parent]);
+			family[position]
+		});
+		Ok(order)
+	}
+
+	/// The position of each entity's parent, in file order.
+	fn parents(&self) -> Result<Vec<Option<usize>>, String> {
 		let mut ids = HashMap::new();
 		for (index, entity) in self.entities.iter().enumerate() {
 			if let Some(id) = &entity.id
@@ -91,15 +111,31 @@ impl<'a> LevelText<'a> {
 			}
 		}
 		let position = |parent: &Range<usize>| ids.get(&string_value(&self.source[parent.clone()])?).copied();
-		let parents = self
-			.entities
+		self.entities
 			.iter()
 			.map(|entity| match &entity.parent {
 				Some(parent) => position(parent).ok_or(UNREADABLE).map(Some),
 				None => Ok(None),
 			})
-			.collect::<Result<Vec<_>, _>>()?;
-		parents_first(&parents).map_err(|_| UNREADABLE.to_string())
+			.collect::<Result<_, _>>()
+			.map_err(str::to_string)
+	}
+
+	/// Returns whether an entity has the id `id`.
+	pub fn holds_id(&self, id: &str) -> bool {
+		self.entities
+			.iter()
+			.any(|entity| self.id(entity).is_some_and(|held| held == id))
+	}
+
+	fn id(&self, entity: &EntityText) -> Option<Cow<'a, str>> {
+		string_value(&self.source[entity.id.clone()?])
+	}
+
+	/// Returns the entity at position `entity` as the file writes it.
+	pub fn entity(&self, entity: usize) -> Result<Value, String> {
+		let entity = self.entities.get(entity).ok_or(UNREADABLE)?;
+		json5::from_str(&self.source[entity.text.clone()]).map_err(|_| UNREADABLE.to_string())
 	}
 
 	/// Returns the payload of the component `kind` of the entity at position `entity`, or `None` when it has none.
@@ -113,13 +149,22 @@ impl<'a> LevelText<'a> {
 			.transpose()
 	}
 
-	/// Returns the text with each component of `edits` replaced, or added to its entity, and with the entities `added`
-	/// after the last one, one to a line. Existing entities keep their positions.
+	/// Returns the text with each component of `edits` replaced, or added to its entity, without the entities at the
+	/// positions `removed`, and with the entities `added` after the last one, one to a line.
 	///
-	/// Name each component once. Comments inside a replaced payload are lost; all other text stays as it is.
-	pub fn with(&self, edits: &[ComponentEdit], added: &[Value]) -> Result<String, String> {
+	/// Name each component once, and none of a removed entity. Remove an entity together with its [`Self::family`]; it's
+	/// an error when an entity that stays still refers to a removed one. Comments inside what's replaced or removed are
+	/// lost; all other text stays as it is.
+	pub fn with(&self, edits: &[ComponentEdit], removed: &[usize], added: &[Value]) -> Result<String, String> {
+		if !removed.is_empty() && !added.is_empty() {
+			// The added entities go after the last one that's left, which another pass over the text finds.
+			let left = self.with(edits, removed, &[])?;
+			return LevelText::new(&left)?.with(&[], &[], added);
+		}
+		self.check_unreferenced(removed)?;
 		// Text to put in place of ranges of the source, which are empty where it's only inserted.
 		let mut patches = edits.iter().map(|edit| self.patch(edit)).collect::<Result<Vec<_>, _>>()?;
+		patches.extend(removed.iter().map(|&entity| (self.removal(entity), String::new())));
 		patches.extend(self.additions(added));
 		// The sort is stable, so insertions at one place keep their order.
 		patches.sort_by_key(|(range, _)| range.start);
@@ -165,6 +210,51 @@ impl<'a> LevelText<'a> {
 		})
 	}
 
+	/// Fails when an entity that stays has one of those at the positions `removed` as its parent, or refers to it from a
+	/// component, since the level wouldn't bake without it.
+	fn check_unreferenced(&self, removed: &[usize]) -> Result<(), String> {
+		let ids: Vec<_> = removed.iter().filter_map(|&entity| self.id(&self.entities[entity])).collect();
+		if ids.is_empty() {
+			return Ok(());
+		}
+		for (position, entity) in self.entities.iter().enumerate() {
+			if removed.contains(&position) {
+				continue;
+			}
+			let parent = entity.parent.clone().and_then(|parent| string_value(&self.source[parent]));
+			let mut referred = parent.filter(|parent| ids.contains(parent)).map(Cow::into_owned);
+			// Few entities refer to others, so only those are parsed.
+			if referred.is_none() && self.source[entity.text.clone()].contains(ENTITY_REFERENCE) {
+				referred = reference_to(&self.entity(position)?, &ids);
+			}
+			if let Some(id) = referred {
+				return Err(format!(
+					"The most likely cause is that entity {position} of the file still refers to the deleted entity '{id}'. Delete that one too, or undo the deletion."
+				));
+			}
+		}
+		Ok(())
+	}
+
+	/// The text to cut to remove the entity at position `entity`: its own, the comma after it, and its lines when
+	/// nothing else is on them. A comma left before the closing bracket is valid JSON5.
+	fn removal(&self, entity: usize) -> Range<usize> {
+		let Range { start, end } = self.entities[entity].text;
+		let mut scanner = Scanner {
+			source: self.source,
+			at: end,
+		};
+		let end = if scanner.comma() == Some(true) { scanner.at } else { end };
+		let rest = self.source[end..].trim_start_matches([' ', '\t']);
+		let end = self.source.len() - rest.len();
+		let line = self.source[..start].rfind('\n').map_or(0, |newline| newline + 1);
+		let newline = ["\r\n", "\n"].into_iter().find(|newline| rest.starts_with(newline));
+		match newline {
+			Some(newline) if self.source[line..start].trim().is_empty() => line..end + newline.len(),
+			_ => start..end,
+		}
+	}
+
 	/// The insertions that add the entities `added` before the bracket that closes `entities`.
 	fn additions(&self, added: &[Value]) -> Vec<(Range<usize>, String)> {
 		if added.is_empty() {
@@ -207,6 +297,18 @@ impl<'a> LevelText<'a> {
 		}
 		patches.push((end..end, text));
 		patches
+	}
+}
+
+/// Returns the first of `ids` that `value` refers to with an entity reference, at any depth.
+fn reference_to(value: &Value, ids: &[Cow<str>]) -> Option<String> {
+	match value {
+		Value::Array(values) => values.iter().find_map(|value| reference_to(value, ids)),
+		Value::Object(fields) => match fields.get(ENTITY_REFERENCE) {
+			Some(Value::String(id)) if ids.contains(&Cow::Borrowed(id.as_str())) => Some(id.clone()),
+			_ => fields.values().find_map(|value| reference_to(value, ids)),
+		},
+		_ => None,
 	}
 }
 
@@ -494,7 +596,7 @@ mod tests {
 
 	/// Applies the changes, and checks that the result still bakes.
 	fn changed(source: &str, edits: &[ComponentEdit], added: &[Value]) -> String {
-		let text = LevelText::new(source).unwrap().with(edits, added).unwrap();
+		let text = LevelText::new(source).unwrap().with(edits, &[], added).unwrap();
 		bake_level(text.as_bytes()).unwrap_or_else(|error| panic!("{error}\n{text}"));
 		text
 	}
@@ -635,5 +737,54 @@ mod tests {
 		] {
 			assert!(LevelText::new(source).unwrap().spawn_order().is_err(), "{source}");
 		}
+	}
+
+	#[test]
+	fn a_removed_entity_takes_its_comma_and_its_line() {
+		let source = "{ entities: [\n\t{ id: 'a' }, // first\n\t{ id: 'b' },\n\t{ id: 'c' }\n] }";
+		let text = LevelText::new(source).unwrap();
+		let left = |removed: &[usize], added: &[Value]| {
+			let left = text.with(&[], removed, added).unwrap();
+			bake_level(left.as_bytes()).unwrap_or_else(|error| panic!("{error}\n{left}"));
+			left
+		};
+		assert_eq!(left(&[1], &[]), source.replace("\t{ id: 'b' },\n", ""));
+		assert_eq!(
+			left(&[0], &[]),
+			source.replace("{ id: 'a' }, ", ""),
+			"a comment beside it stays"
+		);
+		assert_eq!(left(&[2], &[]), source.replace("\t{ id: 'c' }\n", ""));
+		let added = left(&[0, 1, 2], &[json!({ "id": "d" })]);
+		assert_eq!(LevelText::new(&added).unwrap().entity(0).unwrap(), json!({ "id": "d" }));
+		let added = left(&[2], &[json!({ "id": "d" })]);
+		assert_eq!(LevelText::new(&added).unwrap().entity(2).unwrap(), json!({ "id": "d" }));
+		let line = LevelText::new("{ entities: [{ id: 'a' }, {}, {}] }").unwrap();
+		assert_eq!(line.with(&[], &[1, 2], &[]).unwrap(), "{ entities: [{ id: 'a' }, ] }");
+	}
+
+	#[test]
+	fn a_family_is_an_entity_and_everything_below_it() {
+		let text =
+			LevelText::new("{ entities: [{ parent: 'b' }, { id: 'a' }, { id: 'b', parent: 'a' }, {}, { parent: 'a' }] }")
+				.unwrap();
+		assert_eq!(text.family(1).unwrap(), [1, 2, 0, 4]);
+		assert_eq!(text.family(2).unwrap(), [2, 0]);
+		assert_eq!(text.family(3).unwrap(), [3]);
+	}
+
+	#[test]
+	fn an_entity_others_refer_to_cannot_leave_them_behind() {
+		let source = "{ entities: [{ id: 'a' }, { components: { link: { to: [{ $entity: 'a' }] } } }, { parent: 'a' }] }";
+		let text = LevelText::new(source).unwrap();
+		assert!(
+			text.with(&[], &[0, 2], &[]).unwrap_err().contains("'a'"),
+			"a component refers to it"
+		);
+		assert!(
+			text.with(&[], &[0, 1], &[]).unwrap_err().contains("'a'"),
+			"a child belongs to it"
+		);
+		assert!(text.with(&[], &[0, 1, 2], &[]).is_ok());
 	}
 }

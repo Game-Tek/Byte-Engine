@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- The editor saves. Press Cmd+S to write what you moved, turned, scaled, and placed into your `.level` files, which keep their other text and comments; see [Saving](docs/reference/editor/history-management.mdx#saving). `Spawner::spawn` publishes a `LevelOrigin` on each root, and a tool of your own can change a level's text with `LevelText`.
+- The editor saves. Press Cmd+S to write what you moved, renamed, set, placed, and deleted into your `.level` files, which keep their other text and comments; see [Saving](docs/reference/editor/history-management.mdx#saving). `Spawner::spawn` publishes a `LevelOrigin` on each root, and a tool of your own can change a level's text with `LevelText`.
+- Undo and redo in the editor cover names, light and camera settings, placements, and deletions, not only transforms.
+- Levels place cameras with the [`camera`](docs/reference/assets/levels.mdx#kinds) kind, and the editor's **Save view as camera** command adds one where you look from.
 - Cell proxies bake a surface for meshes with an [impostor](docs/reference/assets/index.mdx). The bake failed because it expected its rays to meet the impostor. Rays now never meet a primitive that takes over from others at a distance.
 - Breaking: a backdrop blur fades with its element's opacity, and an element at opacity 0 no longer blurs what's behind it. The alpha of the blurred layer's color no longer counts, as [styles](docs/reference/gui/styles.mdx) now says.
 - On Metal, a backdrop blur over a window shows the scene again instead of black. Shaders can read a Metal swapchain bound with `Uses::Image`, and it still presents without a copy.

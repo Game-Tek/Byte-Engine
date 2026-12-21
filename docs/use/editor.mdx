@@ -101,7 +101,9 @@ says Cmd+K.
    To jump to a spot of a large level, press Cmd+G and pick one of its waypoints; the camera goes to the view the
    waypoint marks. A level marks views with the `waypoint` kind; see [waypoints](/docs/reference/assets/levels#waypoints). To
    mark the view you're looking at, press Cmd+K and pick **Save view as waypoint**, which places a waypoint named
-   after how many the scene has. Save the level, as step 6 shows, to keep it.
+   after how many the scene has. **Save view as camera** places a camera there instead, with your game camera's
+   settings, which a [sequence](/docs/use/sequences) or your code can show. Save the level, as step 6 shows, to keep
+   either.
 
    To find an entity, press Cmd+F and type part of its name; an entity without a name goes by its type. Press Enter
    or click one, and the editor selects it and glides the camera along its view until the entity sits in the middle.
@@ -119,8 +121,8 @@ says Cmd+K.
    shows `auto` until you set it; type `auto` to hand it back to the renderer.
 
    To rename the entity, click its name, type the new one, and press Enter; Escape keeps the old name. An entity
-   without a name shows its type, which you can type over to name it. A new name lasts while your game runs; to keep it,
-   write it into your `.level` file.
+   without a name shows its type, which you can type over to name it. Undoing an entity's first name
+   leaves it named after its type.
 
 4. Pick Move, Rotate, or Scale in the toolbar, which shows while an entity is selected, then drag a handle of the
    gizmo. To set a value exactly, drag a property field sideways, or click it and type the value.
@@ -132,9 +134,12 @@ says Cmd+K.
    Hold Alt while you move an entity to bring the camera along: the camera moves as far as the entity does, so the
    entity stays under the pointer while the scene slides past. Use it to carry an entity farther than the view shows.
 
-   Press Cmd+Z to undo a move, turn, or scale, and Cmd+Shift+Z to redo it. One drag, from press to release, undoes
-   at once, and so does one typed value. An undo changes the entity by what the edit changed it by, so a move undone
-   after the game moved the entity too keeps the game's move. Once nothing is left to undo or redo, a toast says so.
+   Press Cmd+Z to undo what you did to the scene, and Cmd+Shift+Z to redo it: a move, a name, a light's or camera's
+   setting, a mesh you placed, or an entity you deleted. One drag, from press to release, undoes at once, and so does
+   one typed value. An undo changes the entity by what the edit changed it by, so a move undone after the game moved
+   the entity too keeps the game's move. An entity brought back starts from what its level holds, not from what the
+   game did to it, and one that your game's code created can't be brought back. Once nothing is left to undo or redo,
+   a toast says so.
    See [History management](/docs/reference/editor/history-management) for how edits group into steps.
 
 5. Press Cmd+A to open the palette on what you can place: your meshes, your prefabs, and a point, cone, or
@@ -174,10 +179,10 @@ says Cmd+K.
    back to the list of levels. Press Cmd+G in a gym to go to one of the gym level's waypoints. A mesh keeps the mesh, material, and size the gym gives it; a prefab takes its
    parameters' defaults. Lights have nothing to click, so a gym can't give one.
 
-6. Press Cmd+S to save what you moved, turned, scaled, and placed into your `.level` files. The rest of each file keeps
-   its text and comments. What you place goes into the first level your game spawned. A toast says which files were
-   saved, and how many entities have changes you need to write yourself, such as a new name or a light's settings. To
-   see what else a save leaves out, see [Saving](/docs/reference/editor/history-management#saving).
+6. Press Cmd+S to save what you moved, renamed, set, placed, and deleted into your `.level` files. The rest of each
+   file keeps its text and comments. What you place goes into the first level your game spawned. A toast says which
+   files were saved, and how many entities have changes you need to write yourself, such as a camera that your game's
+   code creates. To see what else a save leaves out, see [Saving](/docs/reference/editor/history-management#saving).
 
    Install the editor before your game spawns its levels, so the editor knows which files they came from. Saving writes
    source assets, so it works in development builds only.

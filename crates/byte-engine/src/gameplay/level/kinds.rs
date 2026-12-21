@@ -19,10 +19,10 @@ use crate::{
 impl Spawner {
 	/// Creates a spawner that knows the engine's kinds: `name`, `mesh`, `directional_light`,
 	/// `point_light`, `cone_light`, `lightmap`, `terrain`, `body`, `navigation_area`, `hinge`, `waypoint`,
-	/// `sequence`, and `segment`.
+	/// `sequence`, `segment`, and `camera`.
 	///
-	/// A build without rendering ignores `mesh`, the lights, `lightmap`, and `terrain`, so a server spawns the same levels as its
-	/// clients.
+	/// A build without rendering ignores `mesh`, `camera`, the lights, `lightmap`, and `terrain`, so a server spawns the
+	/// same levels as its clients.
 	/// Next, register your application's kinds with [`Self::register`] or [`Self::register_with`].
 	pub fn with_engine_kinds() -> Self {
 		let mut spawner = Self::new();
@@ -36,7 +36,8 @@ impl Spawner {
 		#[cfg(feature = "headed")]
 		{
 			spawner.register_with("mesh", rendering::mesh).expect(DISTINCT);
-			// A light reads its own payload, the one the inspector's light updates take too.
+			// Cameras and lights read their own payload, the one the inspector's updates take too.
+			spawner.register::<crate::rendering::Camera>("camera").expect(DISTINCT);
 			spawner
 				.register::<crate::rendering::DirectionalLight>("directional_light")
 				.expect(DISTINCT);
@@ -50,6 +51,7 @@ impl Spawner {
 		#[cfg(not(feature = "headed"))]
 		for kind in [
 			"mesh",
+			"camera",
 			"directional_light",
 			"point_light",
 			"cone_light",

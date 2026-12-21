@@ -548,6 +548,17 @@ impl<'d, 'e> Reader<'d, 'e> {
 				scale: self.or(field, "scale", 1.0)?,
 				frame: self.frame(field)?,
 			},
+			"transformnormal" => {
+				// The node is MaterialX's, with the one pair of spaces a renderer can supply.
+				for (name, space) in [("fromspace", "object"), ("tospace", "world")] {
+					if field.string(name)?.is_some_and(|written| written != space) {
+						return Err(field.invalid(name, if name == "fromspace" { "\"object\"" } else { "\"world\"" }));
+					}
+				}
+				Node::TransformNormal {
+					value: self.required(field, "in")?,
+				}
+			}
 			"parallax" => Node::Parallax {
 				texture: field.string("texture")?.ok_or_else(|| field.missing("texture"))?.to_string(),
 				texcoord: self.input(field, "texcoord")?,

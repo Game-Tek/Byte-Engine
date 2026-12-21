@@ -84,6 +84,11 @@ impl AssetHandler for LevelAssetHandler {
 		self.merge_threshold.map_or(0, |threshold| threshold as u64 + 1)
 	}
 
+	/// The bake of a cell's proxy stores what its surface draws with.
+	fn producer(&self, id: ResourceId<'_>) -> Option<String> {
+		cells::surface_producer(id)
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		if id
 			.get_fragment()

@@ -132,14 +132,43 @@ pub(super) fn material_blended_sun_statements() -> Vec<Node<'static>> {
 	parse_besl_statements(MATERIAL_EVALUATION_BLENDED_SUN_SOURCE)
 }
 
-/// Statements that rebuild a ray tracing hit's surface before a closest-hit shader's material body runs.
-///
-/// Like [`material_evaluation_prefix_statements`], they interpolate texture coordinates and build the tangent frame
-/// only for a material that reads them.
+/// Statements that rebuild the hit point of a closest-hit shader with the attributes `features` asks for, before a
+/// material body runs.
 pub(super) fn material_hit_prefix_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
+	hit_prefix_statements(features, MATERIAL_HIT_FOOTPRINT_SOURCE, MATERIAL_HIT_DEFAULTS_SOURCE)
+}
+
+/// Statements that rebuild the hit point of a proxy surface bake's closest-hit shader for the union `features` of its
+/// arms, before the arms' dispatch.
+pub(super) fn proxy_transfer_prefix_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
+	hit_prefix_statements(features, PROXY_TRANSFER_FOOTPRINT_SOURCE, PROXY_TRANSFER_DEFAULTS_SOURCE)
+}
+
+/// Statements that write a proxy surface bake's payload after the arms' dispatch, ending with the shader's `return`.
+pub(super) fn proxy_transfer_suffix_statements() -> Vec<Node<'static>> {
+	parse_besl_statements(PROXY_TRANSFER_SUFFIX_SOURCE)
+}
+
+/// Statements that turn the normal an arm of a proxy surface bake's closest-hit shader wrote out of the tangent frame,
+/// or keep the hit's vertex normal for an arm that wrote none.
+pub(super) fn proxy_transfer_normal_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
+	parse_besl_statements(if features.writes_normal {
+		PROXY_TRANSFER_TANGENT_NORMAL_SOURCE
+	} else {
+		PROXY_TRANSFER_GEOMETRY_NORMAL_SOURCE
+	})
+}
+
+/// Builds a closest-hit prefix: the hit point, then the texture coordinates, position differences, and tangent frame
+/// `features` asks for, sized by the footprint `footprint` declares, then the outputs `defaults` declares.
+fn hit_prefix_statements(
+	features: MaterialReconstructionFeatures,
+	footprint: &'static str,
+	defaults: &'static str,
+) -> Vec<Node<'static>> {
 	let mut statements = parse_besl_statements(MATERIAL_HIT_PREFIX_SOURCE);
 	if features.needs_uv() || features.reads_position_difference {
-		statements.extend(parse_besl_statements(MATERIAL_HIT_FOOTPRINT_SOURCE));
+		statements.extend(parse_besl_statements(footprint));
 	}
 	if features.needs_uv() {
 		statements.extend(parse_besl_statements(MATERIAL_HIT_UV_SOURCE));
@@ -150,7 +179,7 @@ pub(super) fn material_hit_prefix_statements(features: MaterialReconstructionFea
 	if features.needs_tangent_frame() {
 		statements.extend(parse_besl_statements(MATERIAL_HIT_TANGENT_SOURCE));
 	}
-	statements.extend(parse_besl_statements(MATERIAL_HIT_DEFAULTS_SOURCE));
+	statements.extend(parse_besl_statements(defaults));
 	statements
 }
 

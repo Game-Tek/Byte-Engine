@@ -252,6 +252,10 @@ pub(crate) const IMPOSTOR_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[2], ASSEMBLED_
 /// Per-model impostor bake shader assembled on demand (not part of the store-wide bake).
 pub(crate) const IMPOSTOR_BAKE_SHADER: &str = "byte_engine/rendering/visibility/impostor-bake.uber";
 
+/// The closest-hit shader of a proxy surface bake, assembled on demand from the materials of one proxy's sources (not
+/// part of the store-wide bake).
+pub(crate) const PROXY_TRANSFER_HIT_SHADER: &str = "byte_engine/rendering/proxies/proxy-transfer-hit.uber";
+
 /// Assembled vertex-displacement shader used by every mode.
 pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[4];
 

@@ -1,0 +1,59 @@
+// The set of a proxy surface bake, which records the surfaces a cell's proxy stands for into the proxy's textures, and
+// the payload its rays carry. `rendering/proxies/bake.rs` fills the set; the transfer shader reads it. The closest-hit
+// shader the bake assembles from the sources' materials takes only the payload.
+
+use ::byte_engine::rendering::lightmaps::layouts::lightmap_bake::*;
+
+// The rays each texel casts.
+PROXY_TRANSFER_RAYS: const u32 = 4;
+// The most surfaces a ray passes before it gives up.
+PROXY_TRANSFER_PASSES: const u32 = 8;
+// How far past a surface it passed a ray starts again, in meters, so it doesn't meet the same surface twice.
+PROXY_TRANSFER_STEP: const f32 = 0.0005;
+
+// What a ray does at a surface, in `ProxyTransferSurface::stop`: it passes the back of a surface, it stops and reads
+// the surface, or it passes a surface of a masked material, whose opacity there may be below the cutoff.
+PROXY_TRANSFER_PASSED: const u32 = 0;
+PROXY_TRANSFER_STOPPED: const u32 = 1;
+PROXY_TRANSFER_CLEAR: const u32 = 2;
+
+// The payload of the transfer's rays: what the ray generation shader tells a closest-hit shader, and what the
+// closest-hit shader reports about the surface.
+ProxyTransferSurface: struct {
+	// Set by the ray generation shader: the width of the texel the ray stands for, in meters, which sizes the
+	// surface's texture reads.
+	footprint: f32,
+	// One of PROXY_TRANSFER_PASSED, PROXY_TRANSFER_STOPPED, and PROXY_TRANSFER_CLEAR.
+	stop: u32,
+	// The linear base color.
+	base_color: vec3f,
+	// The unit shading normal, turned toward the side the ray came from.
+	normal: vec3f,
+	// The occlusion, the roughness, and the metalness.
+	surface: vec3f,
+}
+
+// The settings of one launch, uploaded by the CPU as `ProxyTransferParameters`.
+ProxyTransferParameters: struct {
+	// The texels the bake traces.
+	texel_count: u32,
+	// The first texel of this launch: a bake with more texels than one launch should trace runs as several launches
+	// over consecutive ranges.
+	launch_offset: u32,
+	// How far apart neighboring texels lie on the proxy, in meters.
+	width: f32,
+	// How far above a texel's point its rays start, in meters. They run twice as far.
+	reach: f32,
+}
+
+ProxyTransfer: layer {
+	proxy_transfer_parameters: descriptor<{ type: ProxyTransferParameters, binding: 0, access: read }>;
+	// One texel per texel of the textures a triangle of the proxy touches: its point and the front-face normal there.
+	proxy_transfer_texels: descriptor<{ type: LightmapTexel[], binding: 1, access: read, memory: device }>;
+	// Per traced texel: the sum of its stopped rays' base colors in RGB, and how many rays stopped in alpha.
+	proxy_transfer_color: descriptor<{ type: vec4f[], binding: 2, access: read_write, memory: device }>;
+	// Per traced texel: the sum of its stopped rays' normals in RGB, and how many rays ended clear in alpha.
+	proxy_transfer_normal: descriptor<{ type: vec4f[], binding: 3, access: read_write, memory: device }>;
+	// Per traced texel: the sums of its stopped rays' occlusion, roughness, and metalness.
+	proxy_transfer_surface: descriptor<{ type: vec4f[], binding: 4, access: read_write, memory: device }>;
+}

@@ -173,6 +173,22 @@ as its frame instead of the mesh's: for coordinates from the x and z components
 of `position`, the frame is a `tangent` of 1, 0, 0, a `bitangent` of 0, 0, −1, and a
 `normal` of 0, 1, 0.
 
+## Spaces
+
+| Kind | Inputs and fields | Produces |
+| --- | --- | --- |
+| `transformnormal` | `in`: a `vector3` normal. `fromspace` = `"object"`. `tospace` = `"world"` | `vector3`: the unit world-space normal that `in` is in the instance's object space, the space its mesh was modeled in |
+
+The node is MaterialX's, with one pair of spaces. Any other `fromspace` or
+`tospace` fails to load. The normal turns with the instance and stays
+perpendicular to its surface under a scale that differs along the axes. A normal
+stored in a texture in object space, such as the one a
+[baked proxy surface](/docs/reference/assets/levels#baked-surfaces) holds, reads
+through it. A [thumbnail](/docs/reference/assets#thumbnails)'s sphere isn't
+placed, so there the node only normalizes `in`. A domain without instances, such as the UI and decal domains, and
+the `displacement` input have no object space, so a graph that reads the node
+there fails to bake.
+
 ## Parallax
 
 | Kind | Inputs and settings, with defaults | Produces |

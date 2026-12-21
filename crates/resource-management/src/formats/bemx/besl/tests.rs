@@ -465,4 +465,14 @@ fn what_the_stage_cannot_supply_is_reported() {
 			name: "gust".to_string(),
 		}
 	);
+	// The fixed point shades no instance, so it has no object space to turn a normal out of.
+	assert!(matches!(
+		failure(
+			&surface_with(
+				r#"{ name: "turned", node: "transformnormal", in: [0.0, 1.0, 0.0] }, { name: "rough", node: "extract", in: "turned" },"#
+			),
+			roughness
+		),
+		LowerError::UnavailableObjectSpace { .. }
+	));
 }

@@ -18,7 +18,6 @@ use ghi::submission::queue::{FrameRequest, Queue as _, QueueExecution as _};
 use math::{Point, Vector};
 use resource_management::Reference;
 use resource_management::asset::impostor::{ImpostorBaker, ImpostorRequest};
-use resource_management::parameters::Parameter;
 use resource_management::processing::processors::impostor::{ImpostorAtlas, frame_direction};
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::shading::material::{AssembledShader, Variant as ResourceVariant};
@@ -26,14 +25,14 @@ use resource_management::types::AlphaMode;
 use utils::Extent;
 
 use super::atlas::{AtlasBuilder, FrameSurfaces};
-use crate::core::EntityHandle;
+use crate::rendering::baking::{BakeGpu, BakeJob, BakeSession, bake_on};
 use crate::core::handle::Handle;
 use crate::rendering::lighting::lightmaps::gpu::{
-	BACKGROUND_LANE_COUNT, BakeLoad, LANE_COUNT, LoadedScene, POLL_INTERVAL, RESULT_CAPACITY, load_scene, mesh_capacity, upload,
+	LoadedScene, POLL_INTERVAL, load_scene, upload,
 };
 use crate::rendering::pipelines::pipeline_compilation::PipelineManager;
 use crate::rendering::pipelines::visibility::geometry::{
-	CHUNK_BITS, GeometryBuffers, GeometryHandles, MAX_WORK_ITEMS_PER_INSTANCE, WORK_RANGES,
+	CHUNK_BITS, GeometryHandles, MAX_WORK_ITEMS_PER_INSTANCE, WORK_RANGES,
 };
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::layout::shader_data::{
@@ -45,7 +44,6 @@ use crate::rendering::pipelines::visibility::materials::material_parameters::Mat
 use crate::rendering::pipelines::visibility::materials::{
 	COVERAGE_SHADERS, IMPOSTOR_BAKE_SHADER, MESHLET_DRAW_PUSH_CONSTANT_MEMBERS, impostor_bake_arm_key,
 };
-use crate::rendering::resources::loading::Loader;
 use crate::rendering::scene::renderable::mesh::MeshSource;
 use crate::rendering::shaders::set_layout::{SetLayout, SetLayouts};
 use crate::rendering::{GraphicsDevice, PipelineManagerClient, PipelineRef, PipelineState, View};
@@ -86,7 +84,10 @@ const PIPELINE_TIMEOUT: Duration = Duration::from_secs(300);
 ///
 /// `configure_default_baking` installs it with
 /// [`AssetManager::set_impostor_baker`](resource_management::asset::manager::AssetManager::set_impostor_baker).
-pub(crate) struct VisibilityBaker;
+pub(crate) struct VisibilityBaker {
+	/// Where the bakes run, from [`spawn_bake_worker`](crate::rendering::baking::spawn_bake_worker).
+	pub(crate) worker: flume::Sender<BakeJob>,
+}
 
 impl ImpostorBaker for VisibilityBaker {
 	fn identity(&self) -> u64 {
@@ -103,49 +104,25 @@ impl ImpostorBaker for VisibilityBaker {
 	}
 
 	fn bake(&self, request: ImpostorRequest) -> Box<dyn FnOnce(ResourceManager) -> Result<ImpostorAtlas, String> + Send> {
-		Box::new(move |resources| bake(resources, request))
+		let worker = self.worker.clone();
+		Box::new(move |resources| bake_on(&worker, move |gpu| bake(gpu, resources, request)))
 	}
 }
 
 /// Draws the atlas `request` describes: loads its mesh, waits for the pipelines, draws and reads back every frame, and
 /// builds the layers. On failure, returns the most likely cause, worded to follow "The most likely cause is".
-fn bake(resources: ResourceManager, request: ImpostorRequest) -> Result<ImpostorAtlas, String> {
-	let device = GraphicsDevice::try_new(
-		[
-			Parameter::new("debug", "false"),
-			Parameter::new("ghi.features.ray-tracing", "false"),
-			Parameter::new("ghi.features.mesh-shading", "true"),
-		]
-		.as_slice(),
-		true,
-	)?;
-	let mut render = device.create_context();
-	let runtime =
-		compio::runtime::Runtime::new().map_err(|error| format!("that the bake's task runtime couldn't start: {error}"))?;
+fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest) -> Result<ImpostorAtlas, String> {
 	let source = MeshSource::Resource(request.mesh.as_str().into());
-	let resources = EntityHandle::from(resources);
-	let capacity = runtime.block_on(mesh_capacity(&resources, [&source]))?;
-	let handles = GeometryHandles::new(&mut render, capacity, false);
-	let mut loader = Loader::new(&device, [].as_slice());
-	let geometry = GeometryBuffers::import(&handles, &mut render, &mut loader);
-	let shader_resources = resources.clone();
-	let (mut client, lanes) = loader.spawn(
-		BakeLoad::new(resources.clone(), geometry),
-		LANE_COUNT,
-		BACKGROUND_LANE_COUNT,
-		RESULT_CAPACITY,
-	);
-	let (pipelines, pipeline_manager, servers) = PipelineManager::new(&mut render, 1);
-	loader.run(&runtime);
-	for lane in lanes {
-		runtime.spawn(lane.run()).detach();
-	}
-	for server in servers {
-		// Nothing recompiles a baked impostor's pipelines, so each compilation waits for current shaders.
-		runtime.spawn(server.run(shader_resources.clone(), None)).detach();
-	}
-
-	runtime.block_on(async move {
+	gpu.session(resources, [&source], false, async |session| {
+		let BakeSession {
+			device,
+			mut render,
+			handles,
+			mut client,
+			pipelines,
+			pipeline_manager,
+			resources,
+		} = session;
 		let mut loaded = load_scene(&mut client, [&source], None).await?;
 		let shaders = BakeShaders::new(&request.shaders, &pipelines)?;
 		let arms = material_arms(&resources, &loaded, &shaders).await?;
@@ -162,7 +139,7 @@ fn bake(resources: ResourceManager, request: ImpostorRequest) -> Result<Impostor
 		let mut bake = Bake::new(
 			&mut render,
 			&layouts,
-			&device,
+			device,
 			&handles,
 			pipelines,
 			pipeline_manager,

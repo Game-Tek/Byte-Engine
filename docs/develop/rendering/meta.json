@@ -20,6 +20,7 @@
 		"motion-blur",
 		"particles",
 		"impostors",
+		"proxies",
 		"vector-fields",
 		"shader-variants",
 		"debug-views"

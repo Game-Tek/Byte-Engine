@@ -1,0 +1,96 @@
+---
+title: Proxy surface bake
+description: Understand how the engine traces a cell proxy's textures from the meshes it stands for, what it shares with the lightmap bake, and the rules a change to the bake must keep.
+icon: Layers
+---
+
+Read this page before you change how the engine bakes the textures of a cell's proxy. The
+[levels reference](/docs/reference/assets/levels#baked-surfaces) specifies what the textures hold and how each texel
+is sampled. [Level cells and proxies](/docs/develop/resource-management/level-cells) covers the proxy's geometry and
+why a proxy has a surface of its own. This page covers the GPU half.
+
+## Design
+
+The level bake has no GPU. It hands a `ProxySurfaceRequest` to the application's `ProxySurfaceBaker`, and the engine's
+baker, `TransferBaker` in `crates/byte-engine/src/rendering/proxies/bake.rs`, answers it.
+`configure_default_baking` installs it, so every application that bakes with the default services has it.
+
+The bake has three parts, each of which can change alone:
+
+| Part | Where | What it does |
+| --- | --- | --- |
+| Texels | `TexelRaster`, from the lightmap bake | Draws the proxy's triangles in texture-coordinate space on the CPU, and gives each touched texel a point and a triangle normal. |
+| Transfer | `proxy-transfer.besl` and one closest-hit shader per proxy | Casts each texel's rays into the sources and sums what the hit materials report. |
+| Resolve | `resolve`, in `proxies/surface.rs` | Turns the sums into means and coverage, fills empty texels, and encodes the three textures. A pure function. |
+
+Only the transfer runs on the bake worker. The texels are drawn before it and resolved after it, on the thread
+that asked, so the shared GPU never waits behind a proxy's CPU work.
+
+### A pipeline of its own
+
+The transfer doesn't reuse the ray tracing pipelines that light a frame or a lightmap. Their closest-hit shaders
+report what lighting needs: the diffuse albedo, the emission, and a normal. A proxy's textures need the surface before
+lighting: base color, opacity, metalness, roughness, occlusion, and the shading normal. A metal's diffuse albedo is
+black, so the lighting payload can't stand in.
+
+So the transfer has its own ray generation shader, its own payload, and its own closest-hit shader. Lighting's hit
+shaders and payload stay as they were, and pay nothing for the bake.
+
+The closest-hit shader is assembled for each proxy from the materials its sources draw with, as the impostor bake's
+shaders are: one shader with an arm per material, which the shader dispatches to by the hit's material. One hit group
+then serves every hit record, so the pipeline compiles one shader however many materials a cell holds. The arms
+come from the same material graphs the renderer shades with, lowered by `material_transfer_body`, so a material
+looks the same in a proxy's textures as on its mesh.
+
+The hit shader, not the acceleration structure, decides where a ray stops. Every source is in the structure, masked
+and blended ones included, and a hit reports whether its opacity counts. The ray generation shader steps past a hit
+that doesn't. That's what lets a masked source leave a hole in the proxy's coverage.
+
+### What it shares with the lightmap bake
+
+Both bakes load a set of placed meshes with their materials and textures, build acceleration structures over them, and
+bind the result as the scene a ray tracing pipeline reads. That part is one type, `TracedScene`, in
+`rendering/lighting/lightmaps/gpu.rs`, with `load_scene` and `BakeLoad` beside it. Each bake adds its own pipeline,
+shader binding table, and buffers. Change how a bake loads or binds its scene there, once, for both.
+
+The texel raster and the dilation that fills empty texels are shared too: the raster with the lightmap bake, the
+dilation with the impostor atlas.
+
+### One GPU for every bake
+
+The proxy, lightmap, and impostor bakes run on one worker thread, started by `spawn_bake_worker` in
+`rendering/baking.rs`. The thread owns one device and one native I/O queue for as long as a baker exists. Each bake
+runs inside `BakeGpu::session`, which makes the bake's context on the shared device, lends the queue to the bake's
+loader, and puts it back when the bake ends.
+
+A bake can't make its own. On Metal, each I/O queue starts threads that the process never gets back, and once the
+process's share is spent no read completes. So the queue has one owner that outlives every bake, and bakes run one
+after another.
+
+### The proxy's material
+
+A proxy draws with a variant of `byte_engine/rendering/proxy.bema`, an ordinary World material that reads the three
+textures. Its normal texture holds normals in the proxy's own space, not in tangent space, because a proxy has no
+tangents: its texture coordinates are generated and its geometry is reduced. The graph turns the normal into world
+space with the [`transformnormal`](/docs/reference/assets/bemx#spaces) node, so a level spawned at any placement shades
+right.
+
+## Rules a change must keep
+
+- **Lighting's hit shaders don't change for the bake.** What the transfer needs from a material goes in the transfer's
+  own arm and payload.
+- **The ray generation shader holds the sampling rule.** The number of rays, where they start, how far they reach, and
+  what makes a texel covered are the reference's, and the shader's tests check them without a GPU.
+- **Resolve stays pure.** It takes sums and returns bytes, so its tests need no device.
+- **Raise `TransferBaker`'s identity with any change to what the textures hold.** Stored proxies are stale only when it
+  changes.
+- **A bake makes no device and no I/O queue.** It loads through `BakeGpu::session`, the one place that borrows the
+  queue and returns it.
+
+## Tests
+
+- `rendering/proxies/tests.rs` runs the ray generation shader in the BESL virtual machine against fixture hit shaders:
+  a texel reads the surface on either side of the proxy, ignores one beyond its reach, passes a surface that doesn't
+  stop it, reports a masked surface as clear, and covers an edge by the rays that meet it.
+- `rendering/proxies/surface.rs` tests the resolve: means, coverage, filled texels, and the encodings.
+- `shader_generator/tests/materials.rs` checks that the assembled closest-hit program links.

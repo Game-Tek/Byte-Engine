@@ -526,6 +526,8 @@ pub enum Node {
 		scale: NodeId,
 		frame: [Option<NodeId>; 3],
 	},
+	/// The unit world-space normal that `value`, a `vector3`, is in the object space of the instance being shaded.
+	TransformNormal { value: NodeId },
 	/// The texture coordinate where the view ray meets the relief a height texture carves into the surface, a
 	/// `vector2`.
 	///
@@ -566,6 +568,7 @@ impl Node {
 			Node::Field { position, .. } => position.iter().copied().for_each(visit),
 			Node::Unary { value, .. }
 			| Node::Magnitude { value }
+			| Node::TransformNormal { value }
 			| Node::Extract { value, .. }
 			| Node::Swizzle { value, .. }
 			| Node::Convert { value, .. }
@@ -1105,6 +1108,7 @@ fn infer(id: NodeId, node: &Node, types: &[Option<Type>]) -> Result<Option<Type>
 
 			Type::Vector3
 		}
+		Node::TransformNormal { value } => exactly(*value, "in", Type::Vector3)?,
 		Node::Parallax {
 			texture,
 			texcoord,

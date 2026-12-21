@@ -25,6 +25,7 @@ referenced asset draws one mesh resource. To bake and spawn a stage, follow
 | `<stage>` | `Level` | One entity for each [placed mesh](#placed-meshes) of the stage `<stage>` composes. |
 | `<stage>#cells/<step>/<column>/<row>` | `Level` | The placed meshes of one [cell](#cells). |
 | `<stage>#proxies/<step>/<column>/<row>` | `Mesh` | The proxy of one [cell](#cells). |
+| `<stage>#proxies/<step>/<column>/<row>/albedo`, `/normal`, `/surface`, `/material` | `Image`, `Variant` | The textures and the material of the proxy's [baked surface](/docs/reference/assets/levels#baked-surfaces). |
 | `<layer>#mesh<path>` | `Mesh` | The [geometry](#geometry) of the mesh spec at `<path>` in the layer `<layer>`, as in `props/crate.usd#mesh/world/crate`. `<path>` is the spec's absolute path, variant selections included, such as `/world/crate{lod=full}geo`. |
 | `<layer>#meshes` | `Level` | No entities. Its bake reads the layer `<layer>` once and stores the mesh of every spec in it that has `points` and faces, so it's the [producer](/docs/reference/resource-management#bakes-and-provenance) of those meshes. |
 | `<rrggbb>.display_color#material.variant` | `Variant` | The [display color material](#materials) whose base color is the hexadecimal `<rrggbb>`, in lowercase. No file backs it. |

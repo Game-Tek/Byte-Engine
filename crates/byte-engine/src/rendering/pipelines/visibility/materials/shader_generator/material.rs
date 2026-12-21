@@ -170,6 +170,25 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 		})
 	}
 
+	/// Turns `normal` by the instance's matrix the way both prefixes turn the vertex normal, with the `model` local
+	/// each declares.
+	fn object_normal(&mut self, normal: Node<'a>) -> Option<Node<'a>> {
+		let column = |index: &'static str| {
+			Node::accessor(
+				Node::member_expression("model"),
+				Node::sentence(vec![Node::literal_expression(index)]),
+			)
+		};
+
+		Some(Node::call(
+			"normalize",
+			vec![Node::call(
+				"transform_normal",
+				vec![column("0"), column("1"), column("2"), normal],
+			)],
+		))
+	}
+
 	fn field(&mut self, name: &'a str, at: Node<'a>) -> Result<Node<'a>, LowerError> {
 		field_read(self.graph, name, Node::member_expression("material"), at)
 	}
@@ -574,32 +593,7 @@ pub(super) fn material_body<'a>(
 		assign(&mut statements, &mut lowering, "subsurface_thickness", "f16", value.syntax);
 	}
 
-	if let Some(normal) = surface.normal {
-		lowering.stage().anisotropic = true;
-		let tangent = match lowering.tangent_normal(normal)? {
-			// A normal map already holds the normal in the tangent frame the suffix rotates it out of.
-			Some(tangent) => tangent.syntax,
-			// Any other normal is in world space; the frame is orthonormal, so projecting onto it is exact.
-			None => {
-				let world = lowering.value(normal)?;
-				let world = lowering.addressable(world);
-				let tangent = lowering.stage().tangent_frame_axis("T");
-				let bitangent = lowering.stage().tangent_frame_axis("B");
-				let geometric = Node::member_expression("N");
-
-				Node::call(
-					"vec3f",
-					[tangent, bitangent, geometric]
-						.into_iter()
-						.map(|axis| Node::call("dot", vec![world.syntax.clone(), axis]))
-						.collect(),
-				)
-			}
-		};
-
-		lowering.stage().features.writes_normal = true;
-		assign(&mut statements, &mut lowering, "normal", "vec3f16", tangent);
-	}
+	assign_tangent_normal(&mut statements, &mut lowering, &surface)?;
 
 	let (remaining, stage) = lowering.finish();
 	statements.extend(remaining);
@@ -640,6 +634,78 @@ pub(super) fn material_hit_body<'a>(
 	let emission = value_or_default(&mut lowering, surface.emission, bemx::Surface::DEFAULT_EMISSION)?;
 	lowering.drain_statements_into(&mut statements);
 	statements.push(Node::member_assignment("emission", emission.syntax));
+
+	let (remaining, stage) = lowering.finish();
+	statements.extend(remaining);
+
+	Ok((statements, stage.features))
+}
+
+/// Assigns the graph's `normal`, in the tangent frame, to the output `normal`, for a graph that sets one. The stage's
+/// suffix turns it out of the frame.
+fn assign_tangent_normal<'a>(
+	statements: &mut Vec<Node<'a>>,
+	lowering: &mut Lowering<'a, MaterialStage<'a>>,
+	surface: &bemx::Surface,
+) -> Result<(), LowerError> {
+	if let Some(normal) = surface.normal {
+		lowering.stage().anisotropic = true;
+		let tangent = match lowering.tangent_normal(normal)? {
+			// A normal map already holds the normal in the tangent frame the suffix rotates it out of.
+			Some(tangent) => tangent.syntax,
+			// Any other normal is in world space; the frame is orthonormal, so projecting onto it is exact.
+			None => {
+				let world = lowering.value(normal)?;
+				let world = lowering.addressable(world);
+				let tangent = lowering.stage().tangent_frame_axis("T");
+				let bitangent = lowering.stage().tangent_frame_axis("B");
+				let geometric = Node::member_expression("N");
+
+				Node::call(
+					"vec3f",
+					[tangent, bitangent, geometric]
+						.into_iter()
+						.map(|axis| Node::call("dot", vec![world.syntax.clone(), axis]))
+						.collect(),
+				)
+			}
+		};
+
+		lowering.stage().features.writes_normal = true;
+		assign(statements, lowering, "normal", "vec3f16", tangent);
+	}
+
+	Ok(())
+}
+
+/// Returns the statements that compute everything a proxy's surface bake records of `graph`'s surface at a ray's hit,
+/// with the hit attributes they need reconstructed.
+///
+/// The outputs are the locals [`super::sources::PROXY_TRANSFER_DEFAULTS_SOURCE`] declares: `albedo` with the opacity
+/// in its alpha, `metalness`, `roughness`, `occlusion`, `emission`, and `normal` in the tangent frame for a graph
+/// that sets one. Unlike [`material_hit_body`], which reports only what diffuse light needs, it lowers the whole
+/// surface.
+pub(super) fn material_transfer_body<'a>(
+	graph: &'a bemx::Graph,
+	parameters: &'a [MaterialParameter],
+) -> Result<(Vec<Node<'a>>, MaterialReconstructionFeatures), LowerError> {
+	let surface = *graph.surface();
+	let mut lowering = Lowering::new(
+		graph,
+		MaterialStage {
+			graph,
+			parameters,
+			features: MaterialReconstructionFeatures::default(),
+			hit: true,
+			anisotropic: true,
+		},
+	);
+	let mut statements = Vec::with_capacity(graph.nodes().len() + 6);
+
+	let base_color = value_or_default(&mut lowering, surface.base_color, bemx::Surface::DEFAULT_BASE_COLOR)?;
+	let base_color = lowering.addressable(base_color);
+	assign_surface_channels(&mut statements, &mut lowering, &surface, base_color)?;
+	assign_tangent_normal(&mut statements, &mut lowering, &surface)?;
 
 	let (remaining, stage) = lowering.finish();
 	statements.extend(remaining);

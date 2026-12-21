@@ -272,6 +272,11 @@ impl<'a> Stage<'a> for ThumbnailStage<'_> {
 		None
 	}
 
+	/// A thumbnail's sphere isn't placed, so its object space is the world's and the normal only needs its length.
+	fn object_normal(&mut self, normal: Node<'a>) -> Option<Node<'a>> {
+		Some(Node::call("normalize", vec![normal]))
+	}
+
 	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
 		let index = self.texture(texture)?;
 		// Compute kernels have no derivatives to pick a level with; the uploaded level is already near the sphere's size.
@@ -360,6 +365,24 @@ mod tests {
 		];
 		let program = material_program("World", &graph, &parameters).expect("The material program should be written.");
 		assert_eq!(program.images, ["textures/albedo.png"]);
+
+		let builtins = besl::Builtins::new();
+		besl::compile_to_besl(&program.source, besl::Program::new(&builtins))
+			.unwrap_or_else(|error| panic!("The material program should compile: {error:?}\n{}", program.source));
+	}
+
+	/// A material that stores its normals in object space, as a baked proxy surface does, still gets a thumbnail.
+	#[test]
+	fn a_material_program_reads_an_object_space_normal() {
+		let graph = bemx::json::parse(
+			r#"{ nodes: [
+				{ name: "stored", node: "constant", value: [0.0, 2.0, 0.0] },
+				{ name: "normal", node: "transformnormal", in: "stored", fromspace: "object", tospace: "world" },
+				{ name: "surface", node: "surface", normal: "normal" },
+			] }"#,
+		)
+		.expect("The test graph should parse.");
+		let program = material_program("World", &graph, &[]).expect("The material program should be written.");
 
 		let builtins = besl::Builtins::new();
 		besl::compile_to_besl(&program.source, besl::Program::new(&builtins))

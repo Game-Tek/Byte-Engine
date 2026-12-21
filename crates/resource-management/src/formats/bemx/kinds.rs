@@ -180,6 +180,15 @@ pub const KINDS: &[NodeKind] = &[
 		],
 		&[],
 	),
+	// Spaces.
+	node(
+		"transformnormal",
+		&[REQUIRED_IN],
+		&[
+			optional("fromspace", SettingKind::Text),
+			optional("tospace", SettingKind::Text),
+		],
+	),
 	// Relief.
 	node(
 		"parallax",

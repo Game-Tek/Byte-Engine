@@ -29,6 +29,7 @@ impl ProgramGenerator for MinimalTestShaderGenerator {
 		_: &'a [MaterialParameter],
 		_: &'a [crate::shader::program::AssembledArm<'a>],
 		_modules: &'a super::ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, crate::shader::ShaderGenerationSettings)>, String> {
 		Ok(Some((
 			besl::parser::Node::root_with_children(vec![besl::parser::Node::main_function(Vec::new())]),
@@ -148,8 +149,9 @@ impl ProgramGenerator for HitTestShaderGenerator {
 		parameters: &'a [MaterialParameter],
 		_: &'a [crate::shader::program::AssembledArm<'a>],
 		_modules: &'a super::ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, crate::shader::ShaderGenerationSettings)>, String> {
-		MinimalTestShaderGenerator.generate(graph, parameters, &[], _modules)
+		MinimalTestShaderGenerator.generate(graph, parameters, &[], _modules, read)
 	}
 
 	fn generate_hit<'a>(
@@ -157,6 +159,7 @@ impl ProgramGenerator for HitTestShaderGenerator {
 		_: &'a bemx::Graph,
 		_: &'a [MaterialParameter],
 		_modules: &'a super::ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<besl::parser::Node<'a>>, String> {
 		besl::parse(HIT_PROGRAM).map(Some).map_err(|error| format!("{error:?}"))
 	}
@@ -327,6 +330,7 @@ impl ProgramGenerator for FragmentTestGenerator {
 		_: &'a [MaterialParameter],
 		_: &'a [crate::shader::program::AssembledArm<'a>],
 		_: &'a super::ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
 		Ok(Some((
 			besl::parser::Node::root_with_children(vec![besl::parser::Node::main_function(Vec::new())]),
@@ -417,6 +421,7 @@ impl ProgramGenerator for EmbeddingTestGenerator {
 		_: &'a [MaterialParameter],
 		embedded: &'a [crate::shader::program::AssembledArm<'a>],
 		_: &'a super::ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
 		// One workgroup lane per embedded arm past the first, so the stored shader tells how many arms it was built from.
 		Ok(Some((
@@ -520,6 +525,7 @@ impl ProgramGenerator for AssemblingTestGenerator {
 		_: &'a [MaterialParameter],
 		_: &'a [crate::shader::program::AssembledArm<'a>],
 		_modules: &'a super::ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, crate::shader::ShaderGenerationSettings)>, String> {
 		Ok(None)
 	}
@@ -557,6 +563,7 @@ impl ProgramGenerator for AssemblingTestGenerator {
 		_: &str,
 		arms: &'a [super::AssembledArm<'a>],
 		_: &'a super::ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<(besl::parser::Node<'a>, ShaderGenerationSettings), String> {
 		// The entry point is named for the arm count, so a shader with another set of arms compiles to another ID.
 		Ok((

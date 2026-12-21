@@ -43,7 +43,8 @@ impl AssetHandler for BESLShaderAssetHandler {
 				));
 			}
 			let (wrapper, modules) = load_pixel_chain(&context, &[(id, source)]).await.map_err(compile_error)?;
-			let program = chain_program(&wrapper, &modules, context.program_transform()).map_err(compile_error)?;
+			let program =
+				chain_program(&wrapper, &modules, |program| context.transform_program(program)).map_err(compile_error)?;
 			let (shader, bytes) = context
 				.compile_shader(program, settings.name(id.as_ref().to_string()))
 				.await
@@ -53,7 +54,8 @@ impl AssetHandler for BESLShaderAssetHandler {
 
 		let modules = read_module_files(&context, id, source).await.map_err(compile_error)?;
 
-		let program = parse_standalone_program(source, &modules, context.program_transform()).map_err(compile_error)?;
+		let program =
+			parse_standalone_program(source, &modules, |program| context.transform_program(program)).map_err(compile_error)?;
 
 		// Platform compilation may invoke native shader toolchains, so it must not block the asset executor.
 		let (shader, bytes) = context
@@ -110,35 +112,31 @@ pub(crate) async fn load_pixel_chain(
 	Ok((wrapper, modules))
 }
 
-/// Parses a pixel chain's wrapper with its modules and applies the renderer's transform, as standalone shaders get it.
+/// Parses a pixel chain's wrapper with its modules and applies `transform`, which a bake runs with
+/// [`BakeContext::transform_program`].
 pub(crate) fn chain_program<'a>(
 	wrapper: &'a str,
 	modules: &'a [besl::LoadedModule],
-	transform: Option<&dyn ProgramTransform>,
+	transform: impl FnOnce(besl::parser::Node<'a>) -> besl::parser::Node<'a>,
 ) -> Result<besl::parser::Node<'a>, String> {
 	let program = pixel_chain::program(wrapper, modules)?;
-	Ok(match transform {
-		Some(transform) => transform.transform(program),
-		None => program,
-	})
+	Ok(transform(program))
 }
 
-/// Parses a standalone shader, attaches its module files, and applies the renderer's transform.
+/// Parses a standalone shader, attaches its module files, and applies `transform`, which a bake runs with
+/// [`BakeContext::transform_program`].
 ///
 /// `modules` holds the module files [`read_module_files`] found.
 pub(crate) fn parse_standalone_program<'a>(
 	source: &'a str,
 	modules: &'a [besl::LoadedModule],
-	transform: Option<&dyn ProgramTransform>,
+	transform: impl FnOnce(besl::parser::Node<'a>) -> besl::parser::Node<'a>,
 ) -> Result<besl::parser::Node<'a>, String> {
 	let mut parsed = parse_besl_source(source)?;
 	besl::attach_modules(&mut parsed, modules)
 		.map_err(|error| format!("Failed to attach the shader's BESL modules ({error:?})."))?;
 
-	Ok(match transform {
-		Some(transform) => transform.transform(parsed),
-		None => parsed,
-	})
+	Ok(transform(parsed))
 }
 
 /// Parses BESL source text, reporting a failure the way every shader handler does.
@@ -480,7 +478,7 @@ mod tests {
 			0
 		}
 
-		fn transform<'a>(&self, mut node: besl::parser::Node<'a>) -> besl::parser::Node<'a> {
+		fn transform<'a>(&self, mut node: besl::parser::Node<'a>, _: &mut dyn FnMut(&str)) -> besl::parser::Node<'a> {
 			let mut helper_scope = besl::parse("shared_value: fn () -> f32 { return 0.5; }")
 				.expect("Failed to parse the standalone transform fixture. The most likely cause is invalid BESL test syntax.");
 
@@ -733,7 +731,7 @@ mod tests {
 				write(glow, pixel, vec4f(1.0, 0.0, 0.0, 1.0));
 			}
 		"#;
-		let program = parse_standalone_program(source, &[], None).expect("the tile shader should parse");
+		let program = parse_standalone_program(source, &[], |program| program).expect("the tile shader should parse");
 		let settings = parse_shader_settings(Some(
 			&crate::asset::parse_json(r#"{ "stage": "Tile", "tile": 16, "workgroup": [8, 8, 1] }"#).unwrap(),
 		))

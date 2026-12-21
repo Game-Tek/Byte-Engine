@@ -27,11 +27,11 @@ pub(super) fn deferred_material_evaluation_produces_valid_besl() {
 	});
 	let modules = embedded_modules();
 	let lighting = material_generator_with(deferred_features())
-		.lighting_program(&modules)
+		.lighting_program(&modules, &mut |_| {})
 		.expect("the lighting program should generate");
 	besl::lex(&builtins, lighting).unwrap_or_else(|error| panic!("the lighting program should link: {error:?}"));
 	let lighting_local = material_generator_with(deferred_features())
-		.lighting_local_program(&modules)
+		.lighting_local_program(&modules, &mut |_| {})
 		.expect("the local lighting program should generate");
 	besl::lex(&builtins, lighting_local).unwrap_or_else(|error| panic!("the local lighting program should link: {error:?}"));
 }
@@ -272,11 +272,11 @@ pub(super) fn deferred_programs_never_touch_lit_map_storage_image() {
 	});
 	let modules = embedded_modules();
 	let lighting = material_generator_with(deferred_features())
-		.lighting_program(&modules)
+		.lighting_program(&modules, &mut |_| {})
 		.expect("the lighting program should generate");
 	assert_no_lit_map("deferred lighting", lighting);
 	let lighting_local = material_generator_with(deferred_features())
-		.lighting_local_program(&modules)
+		.lighting_local_program(&modules, &mut |_| {})
 		.expect("the local lighting program should generate");
 	assert_no_lit_map("deferred lighting local", lighting_local);
 }

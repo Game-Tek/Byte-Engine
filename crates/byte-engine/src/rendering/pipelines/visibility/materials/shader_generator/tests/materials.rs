@@ -95,7 +95,7 @@ pub(super) fn ies_profile_uv_uses_the_uploaded_orientation_frame_in_the_besl_vm(
 pub(super) fn dynamic_parameters_read_the_instance_parameter_block() {
 	let (builtins, modules, g, p) = (besl::Builtins::new(), embedded_modules(), graph(DYNAMIC_GRAPH), dynamic_parameters());
 	let shader = material_generator()
-		.generate(&g, &p, &[], &modules)
+		.generate(&g, &p, &[], &modules, &mut |_| {})
 		.expect("generate")
 		.expect("shader")
 		.0;
@@ -121,7 +121,9 @@ pub(super) fn a_graph_reading_an_undeclared_or_mistyped_parameter_is_reported() 
 		(TEXTURED_GRAPH, vec![parameter("base_color", ParameterKind::Texture)], "'tint'"),
 		(DYNAMIC_GRAPH, mistyped, "'glow'"),
 	] {
-		let error = material_generator().generate(&graph(source), &parameters, &[], &modules).expect_err("should fail");
+		let error = material_generator()
+			.generate(&graph(source), &parameters, &[], &modules, &mut |_| {})
+			.expect_err("should fail");
 		assert!(error.contains(name), "{error}");
 	}
 }
@@ -131,7 +133,11 @@ pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images()
 	let (builtins, modules) = (besl::Builtins::new(), embedded_modules());
 	let graph = graph(r#"{ nodes: [{ name: "surface", node: "surface", base_color: [1.0, 1.0, 1.0] }] }"#);
 	let reaches = |features, binding: &str| {
-		let shader = material_generator_with(features).generate(&graph, &[], &[], &modules).expect("gen").expect("shader").0;
+		let shader = material_generator_with(features)
+			.generate(&graph, &[], &[], &modules, &mut |_| {})
+			.expect("gen")
+			.expect("shader")
+			.0;
 		program_reaches(&besl::lex(&builtins, shader).expect("link"), binding)
 	};
 	let every = VisibilityFeatures {
@@ -160,11 +166,14 @@ pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images()
 pub(super) fn skin_material_writes_subsurface_images_only_when_built_in() {
 	let (builtins, modules, skin, params) = (besl::Builtins::new(), embedded_modules(), graph(SKIN_GRAPH), textured_parameters());
 	let reaches = |subsurface, binding: &str| {
-		let shader = material_generator_with(VisibilityFeatures { subsurface, ..Default::default() })
-			.generate(&skin, &params, &[], &modules)
-			.expect("gen")
-			.expect("shader")
-			.0;
+		let shader = material_generator_with(VisibilityFeatures {
+			subsurface,
+			..Default::default()
+		})
+		.generate(&skin, &params, &[], &modules, &mut |_| {})
+		.expect("gen")
+		.expect("shader")
+		.0;
 		program_reaches(&besl::lex(&builtins, shader).expect("link"), binding)
 	};
 	for binding in ["subsurface_diffuse", "subsurface_shape", "subsurface_albedo"] {
@@ -197,7 +206,11 @@ pub(super) async fn material_evaluation_lowers_to_the_platform_shader_language()
 		for decals in [false, true] {
 			let mut root = with_decal_arms(|arms| {
 				let embedded = if decals { arms } else { &[] };
-				let shader = generator.generate(&g, &parameters, embedded, &modules).expect("gen").expect("shader").0;
+				let shader = generator
+					.generate(&g, &parameters, embedded, &modules, &mut |_| {})
+					.expect("gen")
+					.expect("shader")
+					.0;
 				besl::lex(&builtins, shader).expect("link")
 			});
 			PlatformShaderCompiler::new()
@@ -247,7 +260,12 @@ pub(super) fn with_assembled_programs(features: VisibilityFeatures, check: impl 
 				.map(|arm| AssembledArm { key: arm.key, material: arm.material })
 				.collect::<Vec<_>>();
 			for arms in [variant_arms, &with_decals, &[]] {
-				check(variant, generator.uber_program(variant, arms, &modules).expect("uber program"));
+				check(
+					variant,
+					generator
+						.uber_program(variant, arms, &modules, &mut |_| {})
+						.expect("uber program"),
+				);
 			}
 		}
 	});
@@ -461,9 +479,22 @@ pub(super) fn hit_generator() -> VisibilityShaderGenerator {
 #[test]
 pub(super) fn materials_get_hit_shaders_only_with_surfel_gi() {
 	let (modules, g, params) = (embedded_modules(), graph(TEXTURED_GRAPH), textured_parameters());
-	let without = material_generator_with(VisibilityFeatures { surfel_gi: false, ..Default::default() });
-	assert!(without.generate_hit(&g, &params, &modules).expect("gen").is_none());
-	assert!(hit_generator().generate_hit(&g, &params, &modules).expect("gen").is_some());
+	let without = material_generator_with(VisibilityFeatures {
+		surfel_gi: false,
+		..Default::default()
+	});
+	assert!(
+		without
+			.generate_hit(&g, &params, &modules, &mut |_| {})
+			.expect("gen")
+			.is_none()
+	);
+	assert!(
+		hit_generator()
+			.generate_hit(&g, &params, &modules, &mut |_| {})
+			.expect("gen")
+			.is_some()
+	);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -482,7 +513,10 @@ pub(super) async fn material_hit_shaders_lower_to_the_platform_shader_language()
 		(DYNAMIC_GRAPH, dynamic_parameters()),
 	] {
 		let g = graph(source);
-		let shader = generator.generate_hit(&g, &parameters, &modules).expect("gen").expect("hit shader");
+		let shader = generator
+			.generate_hit(&g, &parameters, &modules, &mut |_| {})
+			.expect("gen")
+			.expect("hit shader");
 		let mut root = besl::lex(&builtins, shader).expect("link");
 		PlatformShaderCompiler::new()
 			.generate(&PlatformToolchain::new(), &settings, &mut root)
@@ -801,7 +835,78 @@ pub(super) fn the_impostor_bake_program_links() {
 	let mats = [world_material(&masked, &mp, &sv[0], Mask(0.5)), world_material(&plain, &pp, &sv[1], Opaque)];
 	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm { key: &keys[i], material: &mats[i] });
 	for arms in [&arms[..], &[]] {
-		let program = generator.impostor_bake_program(arms, &modules).expect("impostor bake program");
+		let program = generator
+			.impostor_bake_program(arms, &modules, &mut |_| {})
+			.expect("impostor bake program");
 		besl::lex(&builtins, program).unwrap_or_else(|e| panic!("impostor bake link: {e:?}"));
 	}
+}
+
+/// A bake records only the parameters a program reports, so one that changes a material's or an assembled shader's
+/// program without being reported would leave it outdated in the store.
+#[test]
+fn every_generated_program_reports_each_parameter_that_changes_it() {
+	use resource_management::parameters::Parameter;
+
+	use super::super::super::features::{
+		MATERIAL_EVALUATION_PARAMETER, PARAMETER_VALUES, RENDER_PARAMETERS, UBER_MATERIAL_SHADERS,
+	};
+
+	let modules = embedded_modules();
+	let graph = graph(TEXTURED_GRAPH);
+	let parameters = textured_parameters();
+
+	// Returns the text of the program `name` stands for, or `None` when the generator builds none, and what it reported.
+	let build = |mode: &str, (parameter, value): (&str, &str), name: &str| {
+		// The first parameter with a name wins, so the changed one goes before the mode.
+		let generator = material_generator_with(VisibilityFeatures::from_parameters(
+			&[
+				Parameter::new(parameter, value),
+				Parameter::new(MATERIAL_EVALUATION_PARAMETER, mode),
+			][..],
+		));
+		let mut read = std::collections::BTreeSet::new();
+		let mut report = |name: &str| {
+			read.insert(name.to_string());
+		};
+		let program = match name {
+			"material" => generator
+				.generate(&graph, &parameters, &[], &modules, &mut report)
+				.expect("material")
+				.map(|(program, _)| program),
+			"hit" => generator
+				.generate_hit(&graph, &parameters, &modules, &mut report)
+				.expect("hit shader"),
+			shader => Some(
+				generator
+					.generate_assembled(shader, &[], &modules, &mut report)
+					.expect("assembled shader")
+					.0,
+			),
+		};
+		(program.map(|program| besl::write(&program)), read)
+	};
+
+	let mut changed = 0;
+	for mode in ["pipelines", "uber", "deferred"] {
+		let mut names = vec!["material", "hit"];
+		names.extend(UBER_MATERIAL_SHADERS);
+		if mode == "deferred" {
+			names.extend([LIGHTING_SHADER, LIGHTING_LOCAL_SHADER]);
+		}
+		for name in names {
+			for (parameter, [before, after]) in PARAMETER_VALUES {
+				let ((before, read), (after, _)) =
+					(build(mode, (parameter, before), name), build(mode, (parameter, after), name));
+				if before != after {
+					changed += 1;
+					assert!(
+						read.contains(&format!("{RENDER_PARAMETERS}.{parameter}")),
+						"{name} in {mode} changes with {parameter}, but reports only {read:?}"
+					);
+				}
+			}
+		}
+	}
+	assert!(changed > 0, "a generated program should depend on a feature");
 }

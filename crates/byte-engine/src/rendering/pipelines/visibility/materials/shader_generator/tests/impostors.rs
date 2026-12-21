@@ -57,7 +57,7 @@ fn an_impostor_material_gets_no_hit_shader() {
 	let (modules, graph, parameters) = (embedded_modules(), graph(IMPOSTOR_GRAPH), impostor_parameters());
 	let hit = materials::hit_generator()
 		.impostors()
-		.generate_hit(&graph, &parameters, &modules)
+		.generate_hit(&graph, &parameters, &modules, &mut |_| {})
 		.expect("an impostor graph should bake while the project traces rays");
 	assert!(hit.is_none());
 }
@@ -131,7 +131,7 @@ fn opaque_evaluation_links_with_an_impostor_arm() {
 			..VisibilityFeatures::default()
 		});
 		let program = generator
-			.uber_program(opaque, &arms, &modules)
+			.uber_program(opaque, &arms, &modules, &mut |_| {})
 			.expect("the impostor and mesh arms should generate an uber program");
 		besl::lex(&builtins, program).unwrap_or_else(|error| panic!("the {mode:?} uber program should link: {error:?}"));
 	}
@@ -146,7 +146,7 @@ fn an_impostor_material_evaluation_shader_links() {
 	let graph = graph(IMPOSTOR_GRAPH);
 	let parameters = impostor_parameters();
 	let (program, _) = generator
-		.generate(&graph, &parameters, &[], &modules)
+		.generate(&graph, &parameters, &[], &modules, &mut |_| {})
 		.expect("the impostor graph should generate an evaluation program")
 		.expect("the pipelines mode bakes a shader per material");
 	besl::lex(&builtins, program).unwrap_or_else(|error| panic!("the impostor evaluation program should link: {error:?}"));
@@ -176,7 +176,7 @@ fn the_impostor_domain_rejects_what_it_leaves_out() {
 	for (source, parameters) in rejected {
 		let graph = graph(source);
 		assert!(
-			generator.generate(&graph, &parameters, &[], &modules).is_err(),
+			generator.generate(&graph, &parameters, &[], &modules, &mut |_| {}).is_err(),
 			"the Impostor domain should reject {source}"
 		);
 	}
@@ -206,7 +206,7 @@ fn the_default_impostor_material_links() {
 		besl::lex(&builtins, program).unwrap_or_else(|error| panic!("its {pass:?} program should link: {error:?}"));
 	}
 	let (program, _) = generator
-		.generate(&graph, &parameters, &[], &modules)
+		.generate(&graph, &parameters, &[], &modules, &mut |_| {})
 		.expect("the default impostor material should generate an evaluation program")
 		.expect("the pipelines mode bakes a shader per material");
 	besl::lex(&builtins, program).unwrap_or_else(|error| panic!("its evaluation program should link: {error:?}"));

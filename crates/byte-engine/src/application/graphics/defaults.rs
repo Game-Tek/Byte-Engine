@@ -105,6 +105,7 @@ impl GraphicsApplication {
 			self.resource_manager.install_assets(sources, move |asset_manager| {
 				asset_manager.set_excluded_assets(excluded);
 				configure(asset_manager, &parameters);
+				asset_manager.set_parameters(parameters);
 				asset_manager.set_bake_reporter(reporter);
 			});
 		}

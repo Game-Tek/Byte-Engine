@@ -496,8 +496,8 @@ fn with_stage_tree<R>(
 	let source = file(&stage.file).unwrap_or_else(|| panic!("'{}' should be an engine file", stage.file));
 	let modules =
 		besl::ModuleLoader::load(source, |path: &str| file(path).map(str::to_string)).expect("the stage's modules should load");
-	let tree =
-		super::super::besl::parse_standalone_program(source, &modules, None).expect("the stage should attach its modules");
+	let tree = super::super::besl::parse_standalone_program(source, &modules, |program| program)
+		.expect("the stage should attach its modules");
 	let tree = generator::fill_hooks(tree, &stage.file, stage.hooks).expect("the stage's hooks should fill in");
 	use_tree(tree, stage.settings)
 }

@@ -32,6 +32,8 @@ pub struct AssetManager {
 	unflushed: AtomicBool,
 	/// The fingerprint of every declared setting, by name. See [`AssetManager::declare_setting`].
 	settings: HashMap<String, u64>,
+	/// The application's resolved parameters, which bakes read by name. See [`AssetManager::set_parameters`].
+	pub(in crate::asset) parameters: Vec<Parameter>,
 	/// Counts the times source files may have changed. A freshness check holds until the count moves.
 	epoch: AtomicU64,
 	/// Whether sources hold still for this manager's whole life, so no request discards earlier checks.
@@ -196,6 +198,7 @@ impl AssetManager {
 			roots_in_flight: AtomicUsize::new(0),
 			unflushed: AtomicBool::new(false),
 			settings: HashMap::from_iter([(SHADER_CODE_SETTING.to_owned(), shader_code_fingerprint())]),
+			parameters: Vec::new(),
 			epoch: AtomicU64::new(0),
 			verify_once: false,
 			store_generation: AtomicU64::new(0),
@@ -291,6 +294,14 @@ impl AssetManager {
 	/// Declares a non-file setting fingerprint tracked by [`BakeContext::setting`] for staleness; call before [`Self::with_workers`].
 	pub fn declare_setting(&mut self, name: &str, fingerprint: u64) {
 		self.settings.insert(name.to_owned(), fingerprint);
+	}
+
+	/// Sets the application's resolved parameters, which bakes read through [`BakeContext`] so that each resource
+	/// records the ones it depends on; set before [`Self::with_workers`].
+	///
+	/// Pass what [`layer_parameters`](crate::parameters::layer_parameters) returns, the same values the application runs with.
+	pub fn set_parameters(&mut self, parameters: Vec<Parameter>) {
+		self.parameters = parameters;
 	}
 
 	/// Promises sources never change during this manager's lifetime (for one-shot bakers like BELD) so each resource is checked once.
@@ -1359,7 +1370,9 @@ impl<'s> AssetWorkers<'s> {
 			BakeInput::Setting { name, fingerprint } if name == SHADER_COMPILER_SETTING => {
 				self.manager.shader_compiler_fingerprint().await != *fingerprint
 			}
-			BakeInput::Setting { name, fingerprint } => self.manager.setting(name) != *fingerprint,
+			BakeInput::Setting { .. } | BakeInput::Parameter { .. } | BakeInput::ParameterScope { .. } => {
+				self.manager.configuration_changed(input)
+			}
 		};
 
 		if changed { InputCheck::Changed } else { InputCheck::Unchanged }
@@ -1376,7 +1389,24 @@ impl AssetManager {
 		self.settings.get(name).copied().unwrap_or(0)
 	}
 
-	/// Walks provenance records (without baking) to check if `id` and its dependencies match current app settings (excluding shader toolchain) so stale-while-revalidate can safely serve it.
+	/// Returns whether `input` is a setting or parameters whose value differs from the recorded one. The caller checks
+	/// the shader compiler's setting, which must be awaited, and every other kind of input itself.
+	fn configuration_changed(&self, input: &BakeInput) -> bool {
+		match input {
+			BakeInput::Setting { name, fingerprint } => self.setting(name) != *fingerprint,
+			BakeInput::Parameter { name, fingerprint } => {
+				parameter_fingerprint(self.parameters[..].get_parameter(name)) != *fingerprint
+			}
+			BakeInput::ParameterScope { prefix, fingerprint } => {
+				parameters_fingerprint(parameters_under(&self.parameters, prefix)) != *fingerprint
+			}
+			BakeInput::Source { .. } | BakeInput::Resource { .. } | BakeInput::Query { .. } | BakeInput::Listing { .. } => {
+				false
+			}
+		}
+	}
+
+	/// Walks provenance records (without baking) to check if `id` and its dependencies match current app settings and parameters (excluding shader toolchain) so stale-while-revalidate can safely serve it.
 	#[cfg(debug_assertions)]
 	pub(crate) fn baked_under_current_settings(&self, id: &str) -> bool {
 		let mut pending = vec![id.to_owned()];
@@ -1398,13 +1428,10 @@ impl AssetManager {
 				Some(inputs) => {
 					for input in inputs {
 						match input {
-							BakeInput::Setting { name, fingerprint } => {
-								if name != SHADER_COMPILER_SETTING && self.setting(&name) != fingerprint {
-									return false;
-								}
-							}
 							BakeInput::Resource { id, .. } => pending.push(id),
-							BakeInput::Source { .. } | BakeInput::Query { .. } | BakeInput::Listing { .. } => {}
+							BakeInput::Setting { name, .. } if name == SHADER_COMPILER_SETTING => {}
+							input if self.configuration_changed(&input) => return false,
+							_ => {}
 						}
 					}
 				}
@@ -1737,11 +1764,15 @@ use crate::{
 		},
 		intercept::BakeInterceptor,
 		post_process::{DynPostProcess, post_process_setting},
-		provenance::{BakeInput, MISSING_RESOURCE, Provenance, resource_fingerprint, set_fingerprint},
+		provenance::{
+			BakeInput, MISSING_RESOURCE, Provenance, parameter_fingerprint, parameters_fingerprint, resource_fingerprint,
+			set_fingerprint,
+		},
 		storage_backend::{AssetVersion, VersionChange},
 	},
 	r#async::BoxedFuture,
 	online_docs_url,
+	parameters::{Parameter, Parameters as _, parameters_under},
 	processing::processors::image::ImageProcessor,
 	resource::{self, StorageBackend as ResourceStorageBackend},
 	shader::program::{PlatformShaderCompilerAdapter, ProgramGenerator, ProgramTransform, ShaderCompiler},

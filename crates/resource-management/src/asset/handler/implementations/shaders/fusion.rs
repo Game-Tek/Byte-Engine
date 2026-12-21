@@ -120,7 +120,7 @@ impl AssetHandler for FusionAssetHandler {
 		let (wrapper, modules) = load_pixel_chain(&context, &steps)
 			.await
 			.map_err(|error| fail(format!("Fusion '{fusion_id}' could not be generated: {error}")))?;
-		let program = chain_program(&wrapper, &modules, context.program_transform())
+		let program = chain_program(&wrapper, &modules, |program| context.transform_program(program))
 			.map_err(|error| fail(format!("Fusion '{fusion_id}' could not be generated: {error}")))?;
 		let settings = ShaderGenerationSettings::tile(tile, local_size)
 			.name(shader_id.clone())

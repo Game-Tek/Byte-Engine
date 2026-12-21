@@ -2,6 +2,7 @@
 //! lighting suffix.
 
 use besl::parser::Node;
+use resource_management::asset::impostor::IMPOSTOR_PROPERTIES;
 use resource_management::formats::bemx::{
 	self,
 	besl::{Backdrop, Coordinates, Expression, Input, LowerError, Lowering, March, ScreenAxis, Stage, component, construct},
@@ -918,23 +919,13 @@ pub(super) fn decal_body<'a>(graph: &'a bemx::Graph, parameters: &'a [MaterialPa
 	Ok(statements)
 }
 
-/// The geometric properties of the `Impostor` domain, as the impostors reference lists them, with their types. The
-/// prologues of [`super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE`] declare each under its own name.
-const IMPOSTOR_PROPERTIES: [(&str, bemx::Type); 6] = [
-	("impostor_base_color", bemx::Type::Vector3),
-	("impostor_normal", bemx::Type::Vector3),
-	("impostor_roughness", bemx::Type::Float),
-	("impostor_metalness", bemx::Type::Float),
-	("impostor_occlusion", bemx::Type::Float),
-	("impostor_coverage", bemx::Type::Float),
-];
-
 /// The properties the impostor raster shaders blend, which an Impostor material's `opacity` can read there. The raster
 /// prologue, [`super::sources::IMPOSTOR_RASTER_PROLOGUE_SOURCE`], reads no normal or surface layer.
 const IMPOSTOR_RASTER_PROPERTIES: [&str; 2] = ["impostor_base_color", "impostor_coverage"];
 
 /// The `ImpostorStage` struct supplies what an `Impostor` domain graph reads: the blended values of the impostor's
-/// frames, as geometric properties, its parameters, and the time.
+/// frames, as geometric properties, its parameters, and the time. The prologues, such as
+/// [`super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE`], declare each property under its own name.
 ///
 /// An impostor replaces a mesh's geometry, so the stage carries none of it, and its surface comes from its baked
 /// views, so it samples no image. In the raster shaders it carries only [`IMPOSTOR_RASTER_PROPERTIES`].

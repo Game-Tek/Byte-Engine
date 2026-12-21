@@ -22,6 +22,11 @@ use crate::types::{AlphaMode, ShaderTypes};
 /// every material of that domain, such as every `World` material from `.bema`, glTF, and FBX files, targets its
 /// renderer.
 /// Generators write node values with [`bemx::besl::Lowering`].
+///
+/// The methods that take `read` call it with the full name of each application parameter that decided their result, such
+/// as `render.decals.enabled`. That includes the parameters that decide what [`Self::embedded_domains`], [`Self::assembles`],
+/// and [`Self::assembled_key`] answered for it. The bake records each one, so changing a parameter makes only the
+/// materials that depend on it stale. A parameter that isn't reported leaves outdated shaders in the store.
 pub trait ProgramGenerator: Send + Sync {
 	/// Returns the producer asset to link against when this generator bakes a raster fragment.
 	fn raster_producer(&self) -> Option<&str> {
@@ -29,7 +34,7 @@ pub trait ProgramGenerator: Send + Sync {
 	}
 
 	/// Returns a fingerprint of everything that decides what the generator builds besides a material's graph and
-	/// parameters and the module files it brings in: its code and its configuration, such as the features it builds in.
+	/// parameters, the module files it brings in, and the parameters it reports: its code and options no parameter sets.
 	///
 	/// The asset manager records it with every material it bakes, so a changed generator makes them stale.
 	fn identity(&self) -> u64;
@@ -82,6 +87,7 @@ pub trait ProgramGenerator: Send + Sync {
 		parameters: &'a [MaterialParameter],
 		embedded: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String>;
 
 	/// Builds the closest-hit BESL program that reports `graph`'s surface to the rays that hit it, or `None` when the
@@ -94,8 +100,9 @@ pub trait ProgramGenerator: Send + Sync {
 		graph: &'a bemx::Graph,
 		parameters: &'a [MaterialParameter],
 		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<Option<besl::parser::Node<'a>>, String> {
-		let _ = (graph, parameters, modules);
+		let _ = (graph, parameters, modules, read);
 		Ok(None)
 	}
 
@@ -141,8 +148,12 @@ pub trait ProgramGenerator: Send + Sync {
 	/// constants when it draws the variant. On DX12, which has no specialization constants, the bake compiles one
 	/// variant of each shader for every distinct set the variants in the store give it; see `SHADER_VARIANTS`. A
 	/// generator whose programs declare no specialization constants keeps the default.
-	fn specializations(&self, variable_values: &[Option<&[f32]>]) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
-		let _ = variable_values;
+	fn specializations(
+		&self,
+		variable_values: &[Option<&[f32]>],
+		read: &mut dyn FnMut(&str),
+	) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
+		let _ = (variable_values, read);
 		Vec::new()
 	}
 
@@ -154,8 +165,9 @@ pub trait ProgramGenerator: Send + Sync {
 		id: &str,
 		arms: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<(besl::parser::Node<'a>, ShaderGenerationSettings), String> {
-		let _ = (id, arms, modules);
+		let _ = (id, arms, modules, read);
 		Err(NO_ASSEMBLED_SHADERS.to_string())
 	}
 }
@@ -286,10 +298,13 @@ impl ParameterKind {
 /// graphs that a [`ProgramGenerator`] turns into whole programs.
 pub trait ProgramTransform: Send + Sync {
 	/// Returns `program` adapted to the renderer, before it links.
-	fn transform<'a>(&self, program: besl::parser::Node<'a>) -> besl::parser::Node<'a>;
+	///
+	/// Call `read` with the full name of each application parameter that decides the result for this program, such as
+	/// `render.gtao.enabled`. The bake records it, so changing the parameter makes only the shaders that depend on it stale.
+	fn transform<'a>(&self, program: besl::parser::Node<'a>, read: &mut dyn FnMut(&str)) -> besl::parser::Node<'a>;
 
-	/// Returns a fingerprint of everything that decides what [`Self::transform`] returns for a program: the
-	/// transform's code and its configuration, such as the features it builds in.
+	/// Returns a fingerprint of everything that decides what [`Self::transform`] returns for a program besides the
+	/// parameters it reports: the transform's code and options no parameter sets.
 	///
 	/// The asset manager records it with every standalone shader it bakes, so a changed transform makes them stale.
 	fn identity(&self) -> u64;

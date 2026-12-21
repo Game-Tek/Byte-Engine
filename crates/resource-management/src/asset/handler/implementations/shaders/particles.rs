@@ -89,7 +89,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			let program = file
 				.as_ref()
 				.map_err(Clone::clone)
-				.and_then(|(source, modules)| parse_standalone_program(source, modules, None))
+				.and_then(|(source, modules)| parse_standalone_program(source, modules, |program| program))
 				.and_then(|program| generator::fill_hooks(program, &stage.file, stage.hooks))
 				.map_err(|error| {
 					format!(

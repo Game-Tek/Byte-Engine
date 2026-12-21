@@ -52,7 +52,7 @@ use crate::simulation::physics::{RayQuery, RayQueryResponse};
 use crate::simulation::space::Transform;
 use crate::simulation::space::transform::TransformationUpdate;
 use crate::ui::layout::engine::Engine;
-use crate::ui::{Fonts, Key, Render, RenderRevision, Size, UiPoint, UiVector};
+use crate::ui::{Key, Render, RenderRevision, Size, UiPoint, UiVector};
 
 /// The size a resource window opens at, in points.
 const RESOURCE_WINDOW: [u32; 2] = [1100, 720];
@@ -69,6 +69,8 @@ struct ResourceWindow {
 	engine: Engine<Shell>,
 	/// Where the window's renders go to its own UI render pass.
 	renders: Factory<Render>,
+	/// The window's UI overlay feature, updated when async-loaded fonts arrive.
+	overlay: crate::rendering::RenderFeatureId<crate::ui::render_pass::UiOverlay>,
 	/// The window size of the last evaluation and the revision of the last render sent; see [`present`].
 	published: Option<(Size, RenderRevision)>,
 	/// The stage slot the window's main panel shows, while it previews a mesh or material.
@@ -172,35 +174,67 @@ pub struct Editor {
 	stage: views::preview::Stage,
 	/// Shared font files (with [`kit::theme::VALUE_FONT`] alias) reused by every resource window; see `ui::Fonts`.
 	fonts: Vec<(&'static str, Arc<[u8]>)>,
+	/// The editor's UI overlay feature, updated when async-loaded fonts arrive.
+	overlay: crate::rendering::RenderFeatureId<crate::ui::render_pass::UiOverlay>,
+	/// Requested font asset IDs in slot order (0 = label/default, 1 = value).
+	font_slots: Vec<&'static str>,
+	/// Loaded font bytes by asset ID, assembled in `font_slots` order whenever a font finishes loading.
+	loaded_fonts: Vec<(&'static str, Arc<[u8]>)>,
+	/// Loads the editor's font assets on the application's loading thread.
+	font_loader: crate::rendering::resources::loading::LoaderClient<crate::ui::UiFontLoader>,
+	/// Requested `(purpose, asset_id)` icon overrides loaded asynchronously on the loading thread.
+	icon_assets: Vec<(&'static str, &'static str)>,
+	/// Loads the editor's custom SVG icon assets on the application's loading thread.
+	vector_loader: crate::rendering::resources::loading::LoaderClient<crate::ui::UiVectorLoader>,
 	/// The icons the editor draws, the game's over the editor's own, which every resource window draws too.
 	icons: Box<[(&'static str, crate::ui::Vector)]>,
 }
 
-/// Appends the second font (or first) as [`kit::theme::VALUE_FONT`] so panels have a dedicated value typeface.
-fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
-	let mut typefaces = fonts.to_vec();
-	if let Some((_, values)) = fonts.get(1).or(fonts.first()) {
+/// Assembles loaded font bytes in `slots` order and appends the [`kit::theme::VALUE_FONT`] alias (slot 1 or slot 0).
+fn assemble_fonts(slots: &[&'static str], loaded: &[(&'static str, Arc<[u8]>)]) -> Vec<(&'static str, Arc<[u8]>)> {
+	let mut typefaces: Vec<(&'static str, Arc<[u8]>)> = slots
+		.iter()
+		.filter_map(|slot| {
+			loaded
+				.iter()
+				.find(|(id, _)| id == slot)
+				.map(|(_, data)| (*slot, data.clone()))
+		})
+		.collect();
+	let value_slot = slots.get(1).or(slots.first());
+	if let Some(value_slot) = value_slot
+		&& let Some((_, values)) = loaded.iter().find(|(id, _)| id == value_slot)
+	{
 		typefaces.push((kit::theme::VALUE_FONT, values.clone()));
 	}
 	typefaces
 }
 
 /// Installs the editor over `app` (starts closed); call after game render passes and before the first window or deferred tasks thread so its pass draws last.
-/// Uses `fonts` (label/value via [`crate::ui::load_font`]; see [`Fonts`]) and `icons` (overrides e.g. [`views::icons::DELETE_ENTITY`]; see [`Icons`], [`crate::ui::Vector`]).
-pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, icons: Icons<'_>) -> Editor {
+/// `fonts` names label/value font asset IDs and `icons` names `(purpose, asset_id)` SVG overrides; both load asynchronously on the loading thread.
+pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static str], icons: Icons<'_>) -> Editor {
 	let _span = tracing::debug_span!("Editor::install").entered();
-	let fonts = typefaces(fonts);
-	let icons = views::icons::merged(icons);
+	views::icons::warn_unknown(icons);
+	let default_icons = views::icons::merged(&[]);
 	let renders = crate::core::standalone::factory();
 	// The gizmo draws over the game's frame, and the editor's panels over the gizmo.
 	let gizmo_feature = interaction::gizmo::register(app.renderer_mut());
-	app.setup_ui_render_pass(None, "editor", &renders, &fonts);
+	let overlay = app.setup_ui_render_pass(None, "editor", &renders, &[]);
 	// A closed editor costs nothing: its pass forwards the frame unchanged.
 	app.inspector()
 		.update_configuration("render.pass.editor", ConfigurationValue::from("bypassed"));
 	let (actions, layer) = interaction::input::install(app);
 
-	let mut engine = Engine::with_context(Shell::new(viewport, icons.clone())).with_fonts(&fonts);
+	let mut font_loader = app.spawn_ui_font_loader();
+	for &font_id in fonts {
+		font_loader.request(font_id.to_string());
+	}
+	let mut vector_loader = app.spawn_ui_vector_loader();
+	for &(_, asset_id) in icons {
+		vector_loader.request(asset_id.to_string());
+	}
+
+	let mut engine = Engine::with_context(Shell::new(viewport, default_icons.clone()));
 	engine.set_waker(app.waker().into());
 	engine.mount(async |root| shell::shell(root).await);
 
@@ -251,8 +285,14 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 		flown: None,
 		window_cameras: app.messages().channel(),
 		stage: views::preview::Stage::install(app),
-		fonts,
-		icons,
+		fonts: Vec::new(),
+		overlay,
+		font_slots: fonts.to_vec(),
+		loaded_fonts: Vec::new(),
+		font_loader,
+		icon_assets: icons.to_vec(),
+		vector_loader,
+		icons: default_icons,
 	}
 }
 
@@ -330,6 +370,7 @@ impl Editor {
 
 	/// Steps editor input, scene polling, gizmo/camera updates, and UI rendering for this tick.
 	pub fn frame(&mut self, app: &mut GraphicsApplication) {
+		self.adopt_assets(app);
 		while let Some(message) = self.windows.read() {
 			// The editor frees the cursor of the game's first window.
 			if self.window.is_none() {
@@ -435,6 +476,72 @@ impl Editor {
 		);
 		self.step_resources(app);
 		self.show_thumbnails(app);
+	}
+
+	/// Adopts editor fonts and custom SVG icons finished by the loading thread since the previous tick.
+	fn adopt_assets(&mut self, app: &mut GraphicsApplication) {
+		use crate::rendering::resources::loading::Event as LoadEvent;
+
+		let mut fonts_changed = false;
+		while let Some(event) = self.font_loader.poll() {
+			match event {
+				LoadEvent::Ready { key, resident } => {
+					if let Some(&slot) = self.font_slots.iter().find(|&&slot| slot == key) {
+						match self.loaded_fonts.iter_mut().find(|(id, _)| *id == slot) {
+							Some((_, bytes)) => *bytes = resident,
+							None => self.loaded_fonts.push((slot, resident)),
+						}
+						fonts_changed = true;
+					}
+				}
+				LoadEvent::Failed { error, .. } => log::error!("{error}"),
+			}
+		}
+		if fonts_changed {
+			self.fonts = assemble_fonts(&self.font_slots, &self.loaded_fonts);
+			self.engine.set_fonts(&self.fonts);
+			self.published = None;
+			app.renderer_mut()
+				.render_feature_mut(self.overlay)
+				.set_fonts(&self.fonts);
+			for resource in &mut self.resources {
+				resource.engine.set_fonts(&self.fonts);
+				resource.published = None;
+				app.renderer_mut()
+					.render_feature_mut(resource.overlay)
+					.set_fonts(&self.fonts);
+			}
+		}
+
+		let mut icons_changed = false;
+		let mut merged_icons = None;
+		while let Some(event) = self.vector_loader.poll() {
+			match event {
+				LoadEvent::Ready { key, resident } => {
+					for &(purpose, asset_id) in &self.icon_assets {
+						if asset_id != key {
+							continue;
+						}
+						let list = merged_icons.get_or_insert_with(|| self.icons.to_vec());
+						match list.iter_mut().find(|(name, _)| *name == purpose) {
+							Some((_, existing)) => *existing = resident.clone(),
+							None => list.push((purpose, resident.clone())),
+						}
+						icons_changed = true;
+					}
+				}
+				LoadEvent::Failed { error, .. } => log::error!("{error}"),
+			}
+		}
+		if icons_changed && let Some(list) = merged_icons {
+			self.icons = list.into_boxed_slice();
+			self.engine.ctx_mut().icons = self.icons.clone();
+			self.published = None;
+			for resource in &mut self.resources {
+				resource.engine.ctx_mut().icons = self.icons.clone();
+				resource.published = None;
+			}
+		}
 	}
 
 	/// Requests missing thumbnails for every open palette and forwards arrived pixels to each shell (clearing when closed).
@@ -560,7 +667,7 @@ impl Editor {
 			.window_factory()
 			.create(Window::new(id, extent).with_feature(Features::DECORATIONS));
 		let renders = crate::core::standalone::factory();
-		app.setup_ui_render_pass(Some(window), "editor window", &renders, &self.fonts);
+		let overlay = app.setup_ui_render_pass(Some(window), "editor window", &renders, &self.fonts);
 		// The window reports its size in pixels once it opens, which replaces this first guess.
 		let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.icons.clone());
 		shell.layers.push(layer);
@@ -574,6 +681,7 @@ impl Editor {
 			asset: id.to_owned(),
 			engine,
 			renders,
+			overlay,
 			published: None,
 			preview,
 			accessible: false,

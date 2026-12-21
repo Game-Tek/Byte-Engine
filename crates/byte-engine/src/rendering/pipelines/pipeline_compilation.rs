@@ -146,6 +146,13 @@ pub(crate) enum NativeTile {
 pub(crate) struct ComputePipelines<'a>(utils::sync::RwLockReadGuard<'a, HashMap<PipelineRef, PipelineEntry>>);
 
 impl ComputePipelines<'_> {
+	/// Returns the layout of the layer at the path `layer` that a published pipeline takes; see
+	/// [`PipelineManagerClient::layout`].
+	pub(crate) fn layout(&self, pipeline: PipelineRef, layer: &str) -> Option<SetLayout> {
+		let sets = self.0.get(&pipeline)?.sets.as_ref()?;
+		sets.iter().find(|set| set.interface().layout == layer).cloned()
+	}
+
 	/// Returns a published compute pipeline, or `None` while it is unavailable.
 	pub(crate) fn get(&self, pipeline: PipelineRef) -> Option<&ComputePipeline> {
 		self.0.get(&pipeline).and_then(|entry| entry.compute.as_ref())
@@ -292,6 +299,15 @@ impl PipelineManagerClient {
 	/// create the pipeline's sets with `crate::rendering::shaders::set_layout::create_sets`.
 	pub fn sets(&self, pipeline: PipelineRef) -> Option<Arc<[SetLayout]>> {
 		self.shared.entries.read().get(&pipeline).and_then(|entry| entry.sets.clone())
+	}
+
+	/// Returns the layout of the layer at the path `layer` that a published pipeline's shaders take, or `None` while the
+	/// pipeline is unavailable or when none of them takes it.
+	///
+	/// Use it for a set that only this pipeline and others published with it need. A set that must exist sooner takes its
+	/// layout from [`crate::rendering::RenderPassBuilder::layouts`]. Next, create the set with [`SetLayout::create_set`].
+	pub fn layout(&self, pipeline: PipelineRef, layer: &str) -> Option<SetLayout> {
+		self.compute_pipelines().layout(pipeline, layer)
 	}
 
 	/// Borrows the published compute pipelines and the metadata needed for descriptor adoption.

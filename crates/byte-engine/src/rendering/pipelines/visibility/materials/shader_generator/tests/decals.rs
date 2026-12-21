@@ -40,7 +40,7 @@ pub(super) fn decal_materials_embed_in_material_shaders_and_refuse_graphs_outsid
 	let (surface, parameters) = (graph(DYNAMIC_GRAPH), dynamic_parameters());
 	super::materials::with_decal_arms(|arms| {
 		let program = material_generator()
-			.generate(&surface, &parameters, arms, &modules)
+			.generate(&surface, &parameters, arms, &modules, &mut |_| {})
 			.expect("a material shader with decal arms should generate")
 			.expect("the pipelines mode bakes a shader per material")
 			.0;
@@ -49,7 +49,7 @@ pub(super) fn decal_materials_embed_in_material_shaders_and_refuse_graphs_outsid
 
 	let decals = material_generator().decals();
 	let (textured, textured_parameters) = (graph(TEXTURED_GRAPH), textured_parameters());
-	let own = decals.generate(&textured, &textured_parameters, &[], &modules);
+	let own = decals.generate(&textured, &textured_parameters, &[], &modules, &mut |_| {});
 	assert!(matches!(own, Ok(None)), "a decal material bakes no shader of its own");
 	for (source, reason) in [
 		(TRANSLUCENT_GRAPH, "`translucency`"),
@@ -58,7 +58,7 @@ pub(super) fn decal_materials_embed_in_material_shaders_and_refuse_graphs_outsid
 		(RELIEF_GRAPH, "image"),
 	] {
 		let outside = graph(source);
-		let Err(error) = decals.generate(&outside, &textured_parameters, &[], &modules) else {
+		let Err(error) = decals.generate(&outside, &textured_parameters, &[], &modules, &mut |_| {}) else {
 			panic!("the Decal domain should refuse a graph that uses {reason}");
 		};
 		assert!(!error.is_empty());

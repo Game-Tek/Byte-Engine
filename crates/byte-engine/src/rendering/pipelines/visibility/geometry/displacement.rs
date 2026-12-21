@@ -12,9 +12,11 @@ use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
 use super::super::layout::builders::frame_buffer;
+#[cfg(doc)]
 use super::super::layout::set_layouts;
 use super::super::materials::shader_generator::DISPLACEMENT_WORKGROUP;
 use super::GeometryHandles;
+use crate::rendering::SetLayout;
 
 /// The chunks in one row of the dispatch grid. Vulkan and DirectX 12 guarantee 65,535 workgroups in each dimension, so
 /// the grid wraps its chunks into rows. Matches `DISPLACEMENT_CHUNKS_PER_ROW` in `layouts/displacement.besl`.
@@ -128,40 +130,50 @@ impl DisplacementFrame {
 /// The `DisplacementPass` struct owns the set the displacement shader reads the frame's instances and writes the
 /// resident vertex streams through.
 ///
-/// Create it once with the pipeline's geometry. Each frame, call [`Self::upload`] with the frame's
+/// Create it once, and its set with [`Self::create_set`] when the loader publishes the shader. Each frame, call [`Self::upload`] with the frame's
 /// [`DisplacementFrame`], then [`Self::record`] after skinning with its chunk count and the compiled displacement
 /// pipeline the loader published.
 pub(crate) struct DisplacementPass {
-	descriptor_set: ghi::DescriptorSetHandle,
+	/// Absent until the displacement shader, which alone takes the set's layer, compiled.
+	descriptor_set: Option<ghi::DescriptorSetHandle>,
 	dispatch_buffer: ghi::BufferHandle<[DisplacementDispatch; MAX_DISPLACEMENT_INSTANCES]>,
 	chunk_buffer: ghi::BufferHandle<[u32; MAX_DISPLACEMENT_CHUNKS]>,
 }
 
 impl DisplacementPass {
-	/// Binds the frame's instance and chunk buffers, and the resident streams the pass reads rest vertices from and
-	/// writes moved ones into.
-	pub(crate) fn new(context: &mut ghi::implementation::Context, geometry: &GeometryHandles) -> Self {
+	/// Creates the frame's instance and chunk buffers. Next, call [`Self::create_set`] once the shader compiled.
+	pub(crate) fn new(context: &mut ghi::implementation::Context) -> Self {
 		let dispatch_buffer = context.build_buffer(frame_buffer("Visibility Displacement Instances"));
 		let chunk_buffer = context.build_buffer(frame_buffer("Visibility Displacement Chunks"));
-		let descriptor_set = set_layouts::create_set(
-			context,
-			set_layouts::DISPLACEMENT,
-			"Visibility Displacement Compute Set",
-			|set| {
-				[
-					set.buffer("vertex_positions", geometry.vertex_positions),
-					set.buffer("vertex_normals", geometry.vertex_normals),
-					set.buffer("previous_vertex_deltas", geometry.previous_vertex_deltas),
-					set.buffer("displacement_dispatches", dispatch_buffer),
-					set.buffer("displacement_chunks", chunk_buffer),
-				]
-			},
-		);
 		Self {
-			descriptor_set,
+			descriptor_set: None,
 			dispatch_buffer,
 			chunk_buffer,
 		}
+	}
+
+	/// Creates the pass's set from `layout`, the compiled shader's layout of [`set_layouts::DISPLACEMENT`], and binds the
+	/// pass's buffers and the resident streams of `geometry`, which the pass reads rest vertices from and writes moved
+	/// ones into. A later version of the shader keeps the set.
+	pub(crate) fn create_set(
+		&mut self,
+		frame: &mut ghi::implementation::Frame,
+		layout: &SetLayout,
+		geometry: &GeometryHandles,
+	) {
+		if self.descriptor_set.is_some() {
+			return;
+		}
+		let descriptor_set = layout.create_set(frame, "Visibility Displacement Compute Set");
+		let set = layout.binder(descriptor_set);
+		frame.write(&[
+			set.buffer("vertex_positions", geometry.vertex_positions),
+			set.buffer("vertex_normals", geometry.vertex_normals),
+			set.buffer("previous_vertex_deltas", geometry.previous_vertex_deltas),
+			set.buffer("displacement_dispatches", self.dispatch_buffer),
+			set.buffer("displacement_chunks", self.chunk_buffer),
+		]);
+		self.descriptor_set = Some(descriptor_set);
 	}
 
 	/// Writes `displacement`'s instances and chunk table into this frame's buffers. A frame without displaced vertices
@@ -188,11 +200,12 @@ impl DisplacementPass {
 			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
 		};
 
-		if chunk_count == 0 {
+		// No instance is displaced before the pipeline compiled, which is when the set was created.
+		let Some(descriptor_set) = self.descriptor_set.filter(|_| chunk_count > 0) else {
 			return;
-		}
+		};
 		let c = c.bind_compute_pipeline(pipeline);
-		c.bind_descriptor_sets(&[scene_set, self.descriptor_set]);
+		c.bind_descriptor_sets(&[scene_set, descriptor_set]);
 		c.write_push_constant(0, chunk_count);
 		// Full rows of chunks, then the last row's; the shader skips the chunks past `chunk_count` in it.
 		c.dispatch(ghi::DispatchExtent::new(
@@ -207,6 +220,7 @@ impl DisplacementPass {
 
 #[cfg(test)]
 mod tests {
+	use super::super::super::layout::set_layouts;
 	use super::*;
 
 	#[test]

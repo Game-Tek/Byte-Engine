@@ -57,8 +57,9 @@ impl ProgramGenerator for SurfaceTestGenerator {
 		parameters: &'a [MaterialParameter],
 		embedded: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
-		MinimalTestShaderGenerator.generate(graph, parameters, embedded, modules)
+		MinimalTestShaderGenerator.generate(graph, parameters, embedded, modules, read)
 	}
 
 	fn assembles(&self, id: &str) -> bool {
@@ -74,6 +75,7 @@ impl ProgramGenerator for SurfaceTestGenerator {
 		_: &str,
 		_: &'a [AssembledArm<'a>],
 		_: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<(besl::parser::Node<'a>, ShaderGenerationSettings), String> {
 		Ok((
 			besl::parser::Node::root_with_children(vec![besl::parser::Node::main_function(Vec::new())]),

@@ -202,6 +202,47 @@ super::super::impl_direct_resource!(
 	queryable = pipeline_queryable_properties
 );
 
+/// The resource ID of the baked [`FusionCatalog`] listing every `.fusion` asset's step pipelines.
+pub const FUSION_CATALOG_ID: &str = "byte_engine/rendering/catalog.fusions";
+
+/// The `FusionCatalogEntry` struct records one `.fusion` asset's ID and ordered step pipeline IDs so renderers can
+/// plan fused pixel-step runs without baking or reading every fused pipeline at startup.
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	serde::Serialize,
+	serde::Deserialize,
+	rkyv::Archive,
+	rkyv::Serialize,
+	rkyv::Deserialize,
+)]
+pub struct FusionCatalogEntry {
+	pub id: String,
+	pub steps: Vec<String>,
+}
+
+/// The `FusionCatalog` struct lists every discoverable `.fusion` asset's step pipelines, baked once from `.fusion`
+/// source files so renderers can match pixel-step sub-graphs in one store read.
+#[derive(
+	Debug,
+	Clone,
+	Default,
+	PartialEq,
+	Eq,
+	serde::Serialize,
+	serde::Deserialize,
+	rkyv::Archive,
+	rkyv::Serialize,
+	rkyv::Deserialize,
+)]
+pub struct FusionCatalog {
+	pub fusions: Vec<FusionCatalogEntry>,
+}
+
+super::super::impl_direct_resource!(FusionCatalog, "FusionCatalog");
+
 /// Lists the shaders the pipeline runs, by ID, then a fused pipeline's step pipelines.
 fn pipeline_references(pipeline: &Pipeline) -> Vec<&str> {
 	match &pipeline.kind {

@@ -20,6 +20,7 @@ use super::deferred::DeferredEvaluation;
 use super::{IndirectDiffuseSource, Pipelines};
 use crate::rendering::pipelines::visibility::materials::features::MATERIAL_PREPASS_PIPELINES;
 use crate::rendering::render_pass::RenderPassFunction;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout};
 
 /// Threads of the one workgroup that scans every evaluation slot's count into offsets. `material-offset.besl` and its
@@ -84,6 +85,7 @@ impl MaterialPrepasses {
 	/// [`Self::record`] each frame, and pass [`Self::evaluation_dispatches`] to [`MaterialEvaluationPass::prepare`].
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		base_descriptor_set: ghi::DescriptorSetHandle,
 		visibility: SetBinder<'_>,
@@ -109,7 +111,7 @@ impl MaterialPrepasses {
 			context.build_buffer(material_buffer("Material Evaluation Dispatches", ghi::Uses::Indirect));
 		let pixel_mapping: ghi::BufferHandle<[[u16; 2]; MAX_PIXEL_MAPPING_ENTRIES]> =
 			context.build_buffer(material_buffer("Material XY", ghi::Uses::empty()));
-		let material_dispatch_descriptor_set = set_layouts::create_set(
+		let material_dispatch_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::MATERIAL_DISPATCH,
 			"Material Dispatch Descriptor Set",
@@ -277,7 +279,11 @@ impl MaterialEvaluationPass {
 			Option<ghi::PipelineHandle>,
 		)>,
 	) -> impl RenderPassFunction + use<'a> {
-		let deferred = self.deferred.as_ref().map(DeferredEvaluation::handles).zip(lighting_pipeline);
+		let deferred = self
+			.deferred
+			.as_ref()
+			.and_then(DeferredEvaluation::handles)
+			.zip(lighting_pipeline);
 		let descriptor_sets = [
 			self.base_descriptor_set,
 			self.visibility_descriptor_set,

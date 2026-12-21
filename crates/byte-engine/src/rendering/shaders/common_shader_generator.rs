@@ -220,7 +220,7 @@ mod tests {
 				}
 				let source = crate::rendering::shaders::shader_vm_test::asset_source(&format!("visibility/{shader}"));
 				let root = crate::rendering::shaders::shader_vm_test::with_engine_modules(&source);
-				if let Err(error) = besl::lex(&builtins, generator.transform(root)) {
+				if let Err(error) = besl::lex(&builtins, generator.transform(root, &mut |_| {})) {
 					panic!("'{shader}' doesn't link with {features:?}: {error:?}");
 				}
 			}

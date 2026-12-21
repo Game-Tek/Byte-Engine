@@ -306,4 +306,4 @@ inherited transform scale.
 | Inner corner | The corner of a border's inner edge, as CSS draws it: elliptical, with the outer radius minus the left or right width across and minus the top or bottom width down, each at least 0. |
 | Rotation | Clips and masks are unrotated; the rotation applies at draw time. |
 | Feather | Widths per edge in layout units. Negative or non-finite widths count as 0. A container layer with a feather fades its own paint from fully transparent at the box's edge to fully opaque that far inside it, following the corner radii and corner exponent, on top of any inherited mask. |
-| Backdrop blur | A radius clamped to `[0, 64]`; the standard deviation is 1.69 times the square root of the radius. Only the first fill layer with a positive radius blurs, it doesn't paint, and it draws after the element's other layers. At an inherited opacity of 0 it draws nothing; any other opacity blurs in full. |
+| Backdrop blur | A radius clamped to `[0, 64]`; the standard deviation is 1.69 times the square root of the radius. Only the first fill layer with a positive radius blurs, it doesn't paint, and it draws after the element's other layers. |

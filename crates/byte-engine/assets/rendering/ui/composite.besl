@@ -20,7 +20,7 @@ main: fn(input: StageInput, composite: Composite) -> void {
 	}
 	let coordinate: vec2u = local_coordinate + push_constant.origin;
 	guard_image_bounds(composite.layer, coordinate);
-	let scene_color: vec4f = image_load(composite.scene, coordinate);
+	let scene_color: vec4f = fetch(composite.scene, coordinate);
 	let layer_color: vec4f = image_load(composite.layer, coordinate);
 	let coverage: f32 = 1.0 - layer_color.w;
 	let color: vec4f = vec4f(

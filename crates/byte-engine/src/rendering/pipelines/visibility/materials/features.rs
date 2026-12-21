@@ -30,13 +30,9 @@ pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "mat
 /// The pass that lists each light cluster's decals, named as `Pipelines::request` takes it.
 pub(crate) const DECAL_PIPELINES: [&str; 1] = ["decal-clusters"];
 
-/// [`MaterialEvaluationMode::Deferred`] pipelines (`deferred-vertex` stays baked for shared passes).
-pub(crate) const DEFERRED_PIPELINES: [&str; 4] = [
-	"deferred-surface",
-	"deferred-lighting",
-	"deferred-lighting-local",
-	"deferred-background",
-];
+/// [`MaterialEvaluationMode::Deferred`] pipelines (`deferred-vertex` stays baked for shared passes, and
+/// `deferred-background` because every mode reads the visibility buffer set's layout from it).
+pub(crate) const DEFERRED_PIPELINES: [&str; 3] = ["deferred-surface", "deferred-lighting", "deferred-lighting-local"];
 
 /// Probe GI compute pipelines in recording order (ray shade comes from [`super::super::ray_tracing::HitShading`]).
 pub(crate) const PROBE_GI_PIPELINES: [&str; 6] = [
@@ -121,6 +117,12 @@ pub const DIRECTIONAL_LIGHTS_MAX_PARAMETER: &str = "lights.directional.max";
 pub const MATERIAL_EVALUATION_PARAMETER: &str = "material-evaluation";
 /// [`RENDER_PARAMETERS`] min pixels per 8x8 tile (1..=64) to emit a tile entry under [`MaterialEvaluationMode::PipelineTiles`].
 pub const MATERIAL_TILES_THRESHOLD_PARAMETER: &str = "material-tiles.threshold";
+/// The [`RENDER_PARAMETERS`] that decide [`VisibilityFeatures::generates_hit_shaders`].
+pub(crate) const HIT_SHADER_PARAMETERS: [&str; 3] = [
+	SURFEL_GI_ENABLED_PARAMETER,
+	PROBE_GI_ENABLED_PARAMETER,
+	BAKED_GI_ENABLED_PARAMETER,
+];
 /// Default [`MATERIAL_TILES_THRESHOLD_PARAMETER`] for [`MaterialEvaluationMode::PipelineTiles`] (half a tile).
 pub const DEFAULT_TILE_THRESHOLD: u8 = 32;
 /// Sentinel threshold (`65 > 64`) disabling tile entries so every pixel lists individually; see [`VisibilityFeatures::tile_threshold`].
@@ -323,17 +325,16 @@ pub struct VisibilityFeatures {
 	pub material_evaluation: MaterialEvaluationMode,
 }
 
-impl VisibilityFeatures {
-	/// Bake fingerprint combining features, rendering code hash, and debug flag for [`VisibilityShaderGenerator`](super::super::VisibilityShaderGenerator) and [`CommonShaderGenerator`].
-	pub(crate) fn generator_identity(&self) -> u64 {
-		use std::hash::{Hash as _, Hasher as _};
+/// Returns the bake fingerprint of the rendering code and the debug flag, which shape every shader the visibility
+/// generators and [`CommonShaderGenerator`] build. The features aren't part of it: each bake records the parameters its
+/// shader depends on.
+pub(crate) fn generator_identity() -> u64 {
+	use std::hash::{Hash as _, Hasher as _};
 
-		let mut hasher = utils::hash::FxHasher::with_seed(961961961961961);
-		self.hash(&mut hasher);
-		env!("BYTE_ENGINE_RENDERING_CODE_HASH").hash(&mut hasher);
-		cfg!(debug_assertions).hash(&mut hasher);
-		hasher.finish()
-	}
+	let mut hasher = utils::hash::FxHasher::with_seed(961961961961961);
+	env!("BYTE_ENGINE_RENDERING_CODE_HASH").hash(&mut hasher);
+	cfg!(debug_assertions).hash(&mut hasher);
+	hasher.finish()
 }
 
 impl Default for VisibilityFeatures {
@@ -554,15 +555,23 @@ impl VisibilityFeatures {
 		}
 	}
 
-	/// Removes the code of every left-out feature from `statements`, so a shader carries none of it.
-	pub(crate) fn remove_left_out_code(&self, statements: &mut Vec<Node<'_>>) {
+	/// Removes the code of every left-out feature from `statements`, so a shader carries none of it, and calls `read`
+	/// with the full name of each parameter that decided what the code keeps.
+	///
+	/// A feature whose code `statements` doesn't hold isn't reported, so changing it leaves the shader current. One
+	/// whose code they do hold is reported whether it stays or goes.
+	pub(crate) fn remove_left_out_code(&self, statements: &mut Vec<Node<'_>>, read: &mut dyn FnMut(&str)) {
 		for (member, _, _, built_in) in self.table() {
-			if !built_in {
-				remove_statements_reading(statements, member);
-			}
+			keep_statements_reading(statements, member, built_in, read);
 		}
-		if !self.baked_gi {
-			remove_statements_reading(statements, "lightmap_");
+		keep_statements_reading(statements, "lightmap_", self.baked_gi, read);
+	}
+
+	/// Calls `read` with the parameters that decide [`Self::tile_threshold`]. Only `pipeline-tiles` reads the threshold.
+	pub(crate) fn report_tile_threshold(&self, read: &mut dyn FnMut(&str)) {
+		report(&[MATERIAL_EVALUATION_PARAMETER], read);
+		if matches!(self.material_evaluation, MaterialEvaluationMode::PipelineTiles { .. }) {
+			report(&[MATERIAL_TILES_THRESHOLD_PARAMETER], read);
 		}
 	}
 
@@ -608,24 +617,26 @@ impl CommonShaderGenerator {
 
 impl ProgramTransform for CommonShaderGenerator {
 	fn identity(&self) -> u64 {
-		self.features.generator_identity()
+		generator_identity()
 	}
 
-	fn transform<'a>(&self, mut root: besl::parser::Node<'a>) -> besl::parser::Node<'a> {
+	fn transform<'a>(&self, mut root: besl::parser::Node<'a>, read: &mut dyn FnMut(&str)) -> besl::parser::Node<'a> {
 		// A feature's code sits in `main`; helpers it alone calls drop out because backends emit only what `main` reaches.
 		if let Some(besl::parser::Nodes::Function { statements, .. }) = root.get_mut("main").map(|main| main.node_mut()) {
-			self.features.remove_left_out_code(statements);
+			self.features.remove_left_out_code(statements, read);
 		}
 		// Virtual shadow guards also live inside shared sun-shadow and fog helpers.
-		if !self.features.virtual_shadows
-			&& let Nodes::Scope { children, .. } = root.node_mut()
-		{
+		if let Nodes::Scope { children, .. } = root.node_mut() {
 			for child in children {
 				if let Nodes::Function { statements, .. } = child.node_mut() {
-					remove_statements_reading(statements, "virtual_shadows");
-					remove_statements_reading(statements, "virtual_shadow");
+					for member in ["virtual_shadows", "virtual_shadow"] {
+						keep_statements_reading(statements, member, self.features.virtual_shadows, read);
+					}
 				}
 			}
+		}
+		if reads_member(&mut root, TILE_THRESHOLD_CONSTANT) {
+			self.features.report_tile_threshold(read);
 		}
 		root.add(self.module.to_vec());
 		// Prepasses read this constant; shaders that don't drop it as unreachable.
@@ -633,6 +644,69 @@ impl ProgramTransform for CommonShaderGenerator {
 
 		root
 	}
+}
+
+/// Calls `read` with the full name of each of `parameters`, which are names under [`RENDER_PARAMETERS`].
+pub(crate) fn report(parameters: &[&str], read: &mut dyn FnMut(&str)) {
+	for parameter in parameters {
+		read(&format!("{RENDER_PARAMETERS}.{parameter}"));
+	}
+}
+
+/// Returns the [`RENDER_PARAMETERS`] that decide whether the feature marked by `member` is built in.
+fn feature_parameters(member: &str) -> &'static [&'static str] {
+	match member {
+		"gtao" => &[GTAO_ENABLED_PARAMETER],
+		"cortao" => &[CORTAO_ENABLED_PARAMETER],
+		"ambient_occlusion" => &[GTAO_ENABLED_PARAMETER, CORTAO_ENABLED_PARAMETER],
+		"ssgi" | "diffuse_radiance_map" => &[SSGI_ENABLED_PARAMETER],
+		"surfel_gi" => &[SURFEL_GI_ENABLED_PARAMETER],
+		"probe_gi" => &[PROBE_GI_ENABLED_PARAMETER],
+		"traces_rays" => &HIT_SHADER_PARAMETERS,
+		"indirect_diffuse" => &[
+			SSGI_ENABLED_PARAMETER,
+			SURFEL_GI_ENABLED_PARAMETER,
+			PROBE_GI_ENABLED_PARAMETER,
+			BAKED_GI_ENABLED_PARAMETER,
+		],
+		"lightmaps" | "lightmap_" => &[BAKED_GI_ENABLED_PARAMETER],
+		"contact_shadows" => &[CONTACT_SHADOWS_ENABLED_PARAMETER],
+		"virtual_shadows" | "virtual_shadow" | "OCCLUSION_PAGES" => &[super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER],
+		"subsurface_" => &[SUBSURFACE_ENABLED_PARAMETER],
+		"decal_" => &[DECALS_ENABLED_PARAMETER],
+		"shading_rate" => &[SHADING_RATE_ENABLED_PARAMETER],
+		"later_suns" => &[DIRECTIONAL_LIGHTS_MAX_PARAMETER],
+		"debug_view_" => &[DEBUG_VIEWS_ENABLED_PARAMETER],
+		"pixel_mapping" | "deferred_render_pass" => &[MATERIAL_EVALUATION_PARAMETER],
+		_ => unreachable!("The feature '{member}' names no parameters. Add the ones that decide it to `feature_parameters`."),
+	}
+}
+
+/// Strips the `statements` reading `name` unless `keep` is set, and reports the parameters that decide `keep` when
+/// there are any such statements.
+fn keep_statements_reading<'a>(statements: &mut Vec<Node<'a>>, name: &'a str, keep: bool, read: &mut dyn FnMut(&str)) {
+	if !statements.iter_mut().any(|statement| reads_member(statement, name)) {
+		return;
+	}
+	report(feature_parameters(name), read);
+	if !keep {
+		remove_statements_reading(statements, name);
+	}
+}
+
+/// Whether any expression under `node` reads `name`, as [`remove_statements_reading`] matches it.
+fn reads_member(node: &mut Node<'_>, name: &str) -> bool {
+	let mut reads = false;
+	walk_expressions(node, &mut |expression| {
+		reads |= matches!(expression, Expressions::Member { name: member } if matches_member(name, member));
+	});
+	reads
+}
+
+/// Whether `name` stands for `member`. A name ending in `_` is a prefix, which a feature uses to mark code that reads
+/// any of several members.
+fn matches_member(name: &str, member: &str) -> bool {
+	name == member || (name.ends_with('_') && member.starts_with(name))
 }
 
 /// Recursively strips statements reading `name` (or prefix if ending in `_`) and any downstream uses of their `let`s, letting dead bindings/helpers drop out.
@@ -645,8 +719,7 @@ fn remove_statements_reading_any<'a>(statements: &mut Vec<Node<'a>>, names: &mut
 	let reads_any = |node: &mut Node<'a>, names: &[Cow<'a, str>]| {
 		let mut reads = false;
 		walk_expressions(node, &mut |expression| {
-			// A name ending in `_` is a prefix, which a feature uses to mark code that reads any of several members.
-			reads |= matches!(expression, Expressions::Member { name } if names.iter().any(|read| read == name || (read.ends_with('_') && name.starts_with(read.as_ref()))));
+			reads |= matches!(expression, Expressions::Member { name } if names.iter().any(|read| matches_member(read, name)));
 		});
 		reads
 	};
@@ -687,10 +760,13 @@ fn remove_statements_reading_any<'a>(statements: &mut Vec<Node<'a>>, names: &mut
 	});
 }
 
-/// Visits every expression under a function body, parents before children.
+/// Visits every expression under a program, a module, or a function body, parents before children.
 fn walk_expressions<'a>(node: &mut Node<'a>, visit: &mut impl FnMut(&mut Expressions<'a>)) {
 	match node.node_mut() {
-		Nodes::Function { statements, .. } => statements.iter_mut().for_each(|statement| walk_expressions(statement, visit)),
+		Nodes::Scope { children: nodes, .. }
+		| Nodes::Function { statements: nodes, .. }
+		| Nodes::Implementation { statements: nodes, .. } => nodes.iter_mut().for_each(|node| walk_expressions(node, visit)),
+		Nodes::Const { value, .. } => walk_expressions(value, visit),
 		Nodes::When { scrutinee, arms } => {
 			walk_expressions(scrutinee, visit);
 			arms.iter_mut()
@@ -737,6 +813,27 @@ fn walk_expressions<'a>(node: &mut Node<'a>, visit: &mut impl FnMut(&mut Express
 		_ => {}
 	}
 }
+
+/// Two values of every [`RENDER_PARAMETERS`] name that decides a feature, which tests switch between to check that each
+/// program reports the parameters that change it.
+#[cfg(test)]
+pub(crate) const PARAMETER_VALUES: [(&str, [&str; 2]); 15] = [
+	(DIRECTIONAL_LIGHTS_MAX_PARAMETER, ["1", "4"]),
+	(super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER, ["cascades", "virtual"]),
+	(MATERIAL_EVALUATION_PARAMETER, ["pipelines", "deferred"]),
+	(MATERIAL_EVALUATION_PARAMETER, ["pipeline-tiles", "uber"]),
+	(GTAO_ENABLED_PARAMETER, ["false", "true"]),
+	(CORTAO_ENABLED_PARAMETER, ["false", "true"]),
+	(SSGI_ENABLED_PARAMETER, ["false", "true"]),
+	(SURFEL_GI_ENABLED_PARAMETER, ["false", "true"]),
+	(PROBE_GI_ENABLED_PARAMETER, ["false", "true"]),
+	(BAKED_GI_ENABLED_PARAMETER, ["false", "true"]),
+	(CONTACT_SHADOWS_ENABLED_PARAMETER, ["false", "true"]),
+	(SUBSURFACE_ENABLED_PARAMETER, ["false", "true"]),
+	(DECALS_ENABLED_PARAMETER, ["false", "true"]),
+	(SHADING_RATE_ENABLED_PARAMETER, ["false", "true"]),
+	(DEBUG_VIEWS_ENABLED_PARAMETER, ["false", "true"]),
+];
 
 #[cfg(test)]
 mod tests {
@@ -958,13 +1055,15 @@ mod tests {
 			"deferred-surface.pipeline",
 			"deferred-lighting.pipeline",
 			"deferred-lighting-local.pipeline",
-			"deferred-background.pipeline",
-			"deferred-background.besl",
 		] {
 			let id = format!("byte_engine/rendering/visibility/{asset}");
 			assert!(pipelines.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
 			assert!(!deferred.excludes(&id), "asset: {asset}");
+		}
+		// Every mode reads the visibility buffer set's layout from the background shader.
+		for features in [pipelines, pipeline_tiles, uber, deferred] {
+			assert!(!features.excludes("byte_engine/rendering/visibility/deferred-background.besl"));
 		}
 		// Every mode blends decals, so each keeps the decal-cluster pass until a project leaves decals out.
 		for extension in ["pipeline", "besl"] {
@@ -999,21 +1098,89 @@ mod tests {
 		);
 	}
 
-	/// Verifies each evaluation mode yields a distinct generator identity.
-	#[test]
-	fn each_mode_bakes_its_own_shaders() {
-		let mode = |value| VisibilityFeatures::from_parameters(&[Parameter::new(MATERIAL_EVALUATION_PARAMETER, value)][..]);
-		let identities = ["pipelines", "pipeline-tiles", "uber", "deferred"].map(|value| mode(value).generator_identity());
-
-		for (index, identity) in identities.iter().enumerate() {
-			assert!(
-				!identities[index + 1..].contains(identity),
-				"Mode {index} shares its identity."
-			);
+	/// Returns the parameters `features` reports while it adapts `source`, sorted, and the program it returns.
+	fn adapt(features: VisibilityFeatures, source: &str) -> (std::collections::BTreeSet<String>, String) {
+		let mut read = std::collections::BTreeSet::new();
+		let root = crate::rendering::shaders::shader_vm_test::with_engine_modules(source);
+		let program = CommonShaderGenerator::with_features(features).transform(root, &mut |name| {
+			read.insert(name.to_string());
+		});
+		let mut program = besl::write(&program);
+		// Every shader gets the constant, and one that doesn't read it compiles to the same code whatever its value.
+		if !source.contains(TILE_THRESHOLD_CONSTANT) {
+			program = program
+				.lines()
+				.filter(|line| !line.contains(TILE_THRESHOLD_CONSTANT))
+				.collect::<Vec<_>>()
+				.join("\n");
 		}
+		(read, program)
 	}
 
-	/// Verifies `material-tiles.threshold` affects only `pipeline-tiles` mode and its generator identity.
+	#[test]
+	fn a_shader_reports_the_features_its_code_reads_whether_they_are_built_in_or_not() {
+		let source = "main: fn () -> void { let a: f32 = push_constant.ssgi_map; let light_left_out: f32 = ssgi; }";
+		for ssgi in [true, false] {
+			let features = VisibilityFeatures {
+				ssgi,
+				..VisibilityFeatures::default()
+			};
+			let (read, program) = adapt(features, source);
+			assert_eq!(read.into_iter().collect::<Vec<_>>(), ["render.ssgi.enabled"]);
+			assert_eq!(program.contains("light_left_out"), ssgi);
+		}
+		assert!(adapt(VisibilityFeatures::default(), "main: fn () -> void {}").0.is_empty());
+	}
+
+	/// A bake records only the parameters a shader reports, so one that changes a shader without being reported would
+	/// leave it outdated in the store.
+	#[test]
+	fn every_engine_shader_reports_each_parameter_that_changes_it() {
+		fn shaders(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+			for entry in std::fs::read_dir(directory).expect("the engine assets") {
+				let path = entry.expect("an engine asset").path();
+				if path.is_dir() {
+					shaders(&path, found);
+				} else if path.extension().is_some_and(|extension| extension == "besl") {
+					found.push(path);
+				}
+			}
+		}
+		let mut paths = Vec::new();
+		shaders(
+			std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rendering")),
+			&mut paths,
+		);
+
+		let mut changed = 0;
+		for path in &paths {
+			let source = std::fs::read_to_string(path).expect("a UTF-8 shader");
+			// A module file declares no entry point, and the transform only ever sees it attached to a shader.
+			if !source.contains("main: fn") {
+				continue;
+			}
+			for (parameter, [before, after]) in &PARAMETER_VALUES {
+				let adapt = |value| {
+					adapt(
+						VisibilityFeatures::from_parameters(&[Parameter::new(parameter, value)][..]),
+						&source,
+					)
+				};
+				let ((read, before), (_, after)) = (adapt(before), adapt(after));
+				if before != after {
+					changed += 1;
+					assert!(
+						read.contains(&format!("{RENDER_PARAMETERS}.{parameter}")),
+						"{} changes with {parameter}, but reports only {read:?}",
+						path.display()
+					);
+				}
+			}
+		}
+		assert!(changed > 0, "some engine shader should depend on a feature");
+	}
+
+	/// Verifies `material-tiles.threshold` affects, and is reported by, only `pipeline-tiles` mode.
 	#[test]
 	fn tile_threshold_is_part_of_the_pipeline_tiles_mode() {
 		let features = |mode, threshold| {
@@ -1029,9 +1196,15 @@ mod tests {
 			features("pipeline-tiles", "1").material_evaluation,
 			MaterialEvaluationMode::PipelineTiles { threshold: 1 }
 		);
-		assert_ne!(
-			features("pipeline-tiles", "1").generator_identity(),
-			features("pipeline-tiles", "64").generator_identity()
+		let source = "main: fn () -> void { let a: u32 = TILE_THRESHOLD; }";
+		assert!(
+			adapt(features("pipeline-tiles", "1"), source)
+				.0
+				.contains("render.material-tiles.threshold")
+		);
+		assert_eq!(
+			adapt(features("pipelines", "1"), source).0.into_iter().collect::<Vec<_>>(),
+			["render.material-evaluation"]
 		);
 		assert_eq!(features("pipelines", "1"), features("pipelines", "64"));
 		assert_eq!(features("pipeline-tiles", "64").tile_threshold(), 64);

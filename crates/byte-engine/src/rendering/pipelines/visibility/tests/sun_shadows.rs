@@ -54,7 +54,7 @@ pub(super) fn baked_asset(source: &str, features: super::super::VisibilityFeatur
 
 	let builtins = besl::Builtins::new();
 	let root = crate::rendering::shaders::shader_vm_test::with_engine_modules(source);
-	let program = besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(root)).expect(
+	let program = besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(root, &mut |_| {})).expect(
 		"Failed to link a baked visibility shader. The most likely cause is a statement that reads what a left-out feature's block declared.",
 	);
 	compile(&program)
@@ -263,7 +263,7 @@ pub(super) fn sun_visibility_without_contact_shadows_reaches_no_trace() {
 	let source = crate::rendering::shaders::shader_vm_test::with_engine_modules(&asset_source!("sun-visibility.besl"));
 	let root = besl::lex(
 		&builtins,
-		CommonShaderGenerator::with_features(super::super::VisibilityFeatures::default()).transform(source),
+		CommonShaderGenerator::with_features(super::super::VisibilityFeatures::default()).transform(source, &mut |_| {}),
 	)
 	.expect("sun visibility should link");
 	let main = root.get_main().expect("sun visibility should contain main");
@@ -286,8 +286,11 @@ pub(super) fn virtual_shadows_feature_strips_vsm_code_and_bindings_when_disabled
 
 	let reaches = |shader: &str, features, symbol: &str| {
 		let source = crate::rendering::shaders::shader_vm_test::with_engine_modules(shader);
-		let root =
-			besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(source)).expect("shader should link");
+		let root = besl::lex(
+			&builtins,
+			CommonShaderGenerator::with_features(features).transform(source, &mut |_| {}),
+		)
+		.expect("shader should link");
 		let main = root.get_main().expect("shader should contain main");
 		resource_management::shader::graph::dependency_order(&root, &main)
 			.iter()

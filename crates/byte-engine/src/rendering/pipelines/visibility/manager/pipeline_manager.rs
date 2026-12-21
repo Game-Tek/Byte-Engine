@@ -4,6 +4,50 @@
 use super::*;
 
 impl PipelineManager for VisibilityPipelineManager {
+	fn layers(&self) -> &[Layer] {
+		&self.layers
+	}
+
+	fn build(&mut self, context: &mut ghi::implementation::Context, layouts: &SetLayouts) {
+		if let Some(build) = self.build.take() {
+			self.world = Some(build(context, layouts));
+		}
+	}
+
+	fn update(&mut self, transforms: &ShownTransforms) {
+		self.world().update(transforms);
+	}
+
+	fn prepare<'a>(
+		&'a mut self,
+		frame: &mut ghi::implementation::Frame,
+		sinks: &[Sink],
+		frame_allocator: &'a bumpalo::Bump,
+		transforms: &ShownTransforms,
+		alley: &mut Alley,
+		time: crate::simulation::time::MediaTime,
+		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
+		fields: &Fields,
+	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
+		self.world()
+			.prepare(frame, sinks, frame_allocator, transforms, alley, time, background, fields)
+	}
+
+	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
+		self.world().create_sink(sink_id, render_pass_builder);
+	}
+}
+
+impl VisibilityPipelineManager {
+	/// Returns the built world.
+	fn world(&mut self) -> &mut VisibilityWorld {
+		self.world.as_mut().expect(
+			"The visibility pipeline isn't built. The most likely cause is that its renderer drew or updated it before `PipelineManager::build`. Build it first.",
+		)
+	}
+}
+
+impl VisibilityWorld {
 	/// Drains creation messages in dependency order: resources first so their loads start before any entity
 	/// needs them, then lights, meshes, and environments.
 	fn update(&mut self, transforms: &ShownTransforms) {
@@ -415,6 +459,12 @@ impl PipelineManager for VisibilityPipelineManager {
 			virtual_shadows: virtual_shadows.as_ref().map(|(_, data)| (&self.virtual_shadow_maps, *data)),
 			acceleration_structures,
 		};
+		// The lighting shaders alone take the G-buffer's layer, so each sink's set waits for them.
+		if let Some(layout) = &self.scene.render_info.gbuffer_layout {
+			for state in &mut self.sink_states {
+				state.render_pass.create_gbuffer_set(frame, layout);
+			}
+		}
 		let render_info = &self.scene.render_info;
 		// The technique that evaluates every sink's ambient occlusion this frame, with its own tuning.
 		let ambient_occlusion = self.ambient_occlusion.settings().active().map(|technique| match technique {
@@ -648,9 +698,11 @@ impl PipelineManager for VisibilityPipelineManager {
 			&super::super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES
 		});
 
+		let layouts = render_pass_builder.layouts();
 		let context = render_pass_builder.context();
 		let render_pass = VisibilityRenderPass::new(
 			context,
+			layouts,
 			self.pipeline_manager.clone(),
 			self.scene.descriptor_set,
 			self.scene.views_buffer.into(),

@@ -17,8 +17,9 @@ mod visibility;
 use ghi::context::{Context as _, ContextCreate as _};
 use utils::Extent;
 
-// The passes build their buffers and samplers with the shared builders.
 use super::layout::builders::{border_sampler, device_buffer, frame_buffer, point_sampler, readback_buffer};
+// The passes build their buffers and samplers with the shared builders.
+use crate::rendering::shaders::set_layout::SetLayouts;
 
 /// One compute dispatch binding `N` descriptor sets for [`record_compute_stages`].
 #[derive(Clone, Copy)]
@@ -623,6 +624,7 @@ impl VisibilityRenderPass {
 	/// optional [`ProbeVolume`]/CORTAO); manager must still bind the environment via [`Self::material_evaluation`].
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: PipelineManagerClient,
 		base_descriptor_set: ghi::DescriptorSetHandle,
 		views_buffer: ghi::BaseBufferHandle,
@@ -644,15 +646,16 @@ impl VisibilityRenderPass {
 		// Material evaluation binds the motion state's buffers, so it exists before the evaluation set is written.
 		let velocity = MotionState::new(
 			context,
+			layouts,
 			&pipeline_manager,
 			base_descriptor_set,
 			targets.velocity.id,
 			instance_capacity,
 			features.shading_rate,
 		);
-		let visibility_buffer_layout = set_layouts::layout(set_layouts::VISIBILITY_BUFFER);
+		let visibility_buffer_layout = layouts.get(set_layouts::VISIBILITY_BUFFER);
 		let visibility_buffer_descriptor_set = visibility_buffer_layout.create_set(context, "Visibility Buffer Descriptor Set");
-		let material_evaluation_layout = set_layouts::layout(set_layouts::MATERIAL_EVALUATION);
+		let material_evaluation_layout = layouts.get(set_layouts::MATERIAL_EVALUATION);
 		let material_evaluation_descriptor_set =
 			material_evaluation_layout.create_set(context, "Material Evaluation Descriptor Set");
 		let visibility = visibility_buffer_layout.binder(visibility_buffer_descriptor_set);
@@ -660,6 +663,7 @@ impl VisibilityRenderPass {
 		let material_prepasses = (!features.material_evaluation.assembles_materials()).then(|| {
 			MaterialPrepasses::new(
 				context,
+				layouts,
 				&pipeline_manager,
 				base_descriptor_set,
 				visibility,
@@ -672,16 +676,19 @@ impl VisibilityRenderPass {
 		let depth_sampler = context.build_sampler(border_sampler());
 		// The passes of this frame bind its own copy of the depth; only reflections read the previous one.
 		let depth: ghi::BaseImageHandle = targets.depth.into();
-		let cascade_fit = CascadeFitPass::new(context, &pipeline_manager, views_buffer);
+		let cascade_fit = CascadeFitPass::new(context, layouts, &pipeline_manager, views_buffer);
 		let min_depth_pyramid = MinDepthPyramidPass::new(
 			context,
+			layouts,
 			&pipeline_manager,
 			depth,
 			cascade_fit.receiver_bounds(),
 			cascade_fit.receiver_fit_parameters(),
+			features,
 		);
 		let occlusion = OcclusionCulling::new(
 			context,
+			layouts,
 			&pipeline_manager,
 			depth,
 			meshlet_groups,
@@ -689,11 +696,12 @@ impl VisibilityRenderPass {
 		);
 		let virtual_shadow_mark = virtual_shadow_maps
 			.enabled()
-			.then(|| virtual_shadow_maps.create_mark(context, depth));
+			.then(|| virtual_shadow_maps.create_mark(context, layouts, depth));
 		// The diffuse radiance history exists exactly when the project builds SSGI in.
 		let ssgi = targets.diffuse_radiance.map(|diffuse_radiance| {
 			SsgiPass::new(
 				context,
+				layouts,
 				&pipeline_manager,
 				&min_depth_pyramid,
 				targets.indirect_diffuse,
@@ -702,14 +710,22 @@ impl VisibilityRenderPass {
 			)
 		});
 		let surfel_resolve = targets.surfels.map(|surfels| {
-			SurfelResolvePass::new(context, &min_depth_pyramid, targets.indirect_diffuse, surfels, &debug_views)
+			SurfelResolvePass::new(
+				context,
+				layouts,
+				&min_depth_pyramid,
+				targets.indirect_diffuse,
+				surfels,
+				&debug_views,
+			)
 		});
-		let probe_resolve =
-			probe_gi.then(|| ProbeResolvePass::new(context, &min_depth_pyramid, targets.indirect_diffuse, &debug_views));
-		let light_clusters = LightClusterPass::new(context, &pipeline_manager, lighting_data, evaluation);
+		let probe_resolve = probe_gi
+			.then(|| ProbeResolvePass::new(context, layouts, &min_depth_pyramid, targets.indirect_diffuse, &debug_views));
+		let light_clusters = LightClusterPass::new(context, layouts, &pipeline_manager, lighting_data, evaluation);
 		let decal_clusters = features.decals.then(|| {
 			DecalClusterPass::new(
 				context,
+				layouts,
 				&pipeline_manager,
 				decal_table,
 				light_clusters.parameters(),
@@ -718,17 +734,19 @@ impl VisibilityRenderPass {
 		});
 		let reflections = ScreenSpaceReflections::new(
 			context,
+			layouts,
 			&pipeline_manager,
 			evaluation,
 			min_depth_pyramid.min_depth_pyramid,
 			targets.lit,
 			targets.depth,
 		);
-		let backdrop = BackdropPass::new(context, &pipeline_manager, evaluation, targets.lit, targets.backdrop);
-		let screen_query = ScreenQueryPass::new(context, &pipeline_manager, base_descriptor_set, targets.visibility);
+		let backdrop = BackdropPass::new(context, layouts, &pipeline_manager, evaluation, targets.lit, targets.backdrop);
+		let screen_query = ScreenQueryPass::new(context, layouts, &pipeline_manager, base_descriptor_set, targets.visibility);
 		let shading_rate = targets.shading_rate.map(|rates| {
 			ShadingRatePass::new(
 				context,
+				layouts,
 				&pipeline_manager,
 				base_descriptor_set,
 				rates,
@@ -806,6 +824,7 @@ impl VisibilityRenderPass {
 		// Built before the rest, so material evaluation can take the set of the cascades it shares.
 		let sun_visibility = SunVisibilityPass::new(
 			context,
+			layouts,
 			&pipeline_manager,
 			base_descriptor_set,
 			depth,
@@ -826,6 +845,7 @@ impl VisibilityRenderPass {
 			),
 			transparent: TransparentPass::new(
 				context,
+				layouts,
 				&pipeline_manager,
 				TransparentTargets {
 					lit: targets.lit,
@@ -850,7 +870,7 @@ impl VisibilityRenderPass {
 			),
 			occlusion,
 			material_evaluation: MaterialEvaluationPass {
-				layout: material_evaluation_layout,
+				layout: material_evaluation_layout.clone(),
 				base_descriptor_set,
 				visibility_descriptor_set: visibility_buffer_descriptor_set,
 				descriptor_set: material_evaluation_descriptor_set,
@@ -862,6 +882,7 @@ impl VisibilityRenderPass {
 			material_prepasses,
 			ambient_occlusion: AmbientOcclusionPasses::new(
 				context,
+				layouts,
 				&pipeline_manager,
 				depth,
 				&min_depth_pyramid,
@@ -873,6 +894,7 @@ impl VisibilityRenderPass {
 			sun_visibility,
 			fog_light: FogLightPass::new(
 				context,
+				layouts,
 				&pipeline_manager,
 				base_descriptor_set,
 				lighting_data,
@@ -885,9 +907,17 @@ impl VisibilityRenderPass {
 			ssgi,
 			surfel_resolve,
 			probe_resolve,
-			subsurface: targets
-				.subsurface
-				.map(|subsurface| SubsurfacePass::new(context, &pipeline_manager, depth, targets.lit, subsurface, blue_noise)),
+			subsurface: targets.subsurface.map(|subsurface| {
+				SubsurfacePass::new(
+					context,
+					layouts,
+					&pipeline_manager,
+					depth,
+					targets.lit,
+					subsurface,
+					blue_noise,
+				)
+			}),
 			velocity,
 			shading_rate,
 			reflections,
@@ -897,6 +927,14 @@ impl VisibilityRenderPass {
 			virtual_shadow_mark,
 			pipeline_manager,
 			debug_views,
+		}
+	}
+
+	/// Creates the G-buffer's set of a deferred bake from the lighting shaders' `layout`, unless it exists. Call it before
+	/// [`Self::prepare`] in every frame whose [`RenderInfo`] holds the layout.
+	pub(crate) fn create_gbuffer_set(&mut self, frame: &mut ghi::implementation::Frame, layout: &crate::rendering::SetLayout) {
+		if let Some(deferred) = &mut self.material_evaluation.deferred {
+			deferred.create_set(frame, layout);
 		}
 	}
 

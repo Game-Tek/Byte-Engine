@@ -74,6 +74,17 @@ pub struct MaterialProgram {
 	pub fields: Vec<String>,
 }
 
+impl MaterialProgram {
+	/// Returns the first parameter that `values` gives no value. A model's materials leave theirs to their variants, so
+	/// such a material can't be drawn by itself.
+	pub(crate) fn unset_parameter(&self, values: &[ParameterModel]) -> Option<&str> {
+		self.parameters
+			.iter()
+			.map(|parameter| parameter.name.as_str())
+			.find(|name| !values.iter().any(|value| value.name == *name))
+	}
+}
+
 /// The `ProgramParameter` struct declares one parameter of a [`MaterialProgram`], as a `.bema` variable declares it.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(crate) struct ProgramParameter {

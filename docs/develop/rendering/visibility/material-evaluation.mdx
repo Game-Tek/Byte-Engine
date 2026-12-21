@@ -64,8 +64,12 @@ registers, in every material shader.
   sets for the loader and for a DX12 bake. It picks one of three shapes of the
   list source, which the table under the offset pass lists.
 
-`VisibilityFeatures::generator_identity` hashes the mode, threshold included,
-so switching either rebakes the materials and the prepasses.
+Materials, the evaluation shaders assembled from them, and the prepasses record
+`render.material-evaluation` as an [input](/docs/reference/resource-management#inputs)
+of their bakes, so switching the mode rebakes them. In `pipeline-tiles` mode,
+the prepasses and the DX12 shader variants also record
+`render.material-tiles.threshold`; the materials don't, because they take the
+threshold as a specialization constant.
 
 The count and mapping passes share their tile code in
 `layouts/pixel_materials.besl`:

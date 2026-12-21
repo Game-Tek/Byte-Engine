@@ -36,13 +36,13 @@ use crate::core::EntityHandle;
 use crate::rendering::baking::{BakeGpu, BakeSession};
 use crate::core::handle::Handle;
 use crate::rendering::pipelines::pipeline_compilation::{PipelineManager, PipelineState};
+use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::{
 	geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive},
 	geometry::{
 		GeometryBuffers, GeometryCapacity, GeometryCounts, GeometryHandles, MeshData, PreparedLevels, PreparedMesh,
 		PreparedSurface,
 	},
-	layout::set_layouts,
 	layout::shader_data::{
 		LightingData, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, ShaderMeshInstance, model_mirrored_flag,
 	},
@@ -58,10 +58,10 @@ use crate::rendering::pipelines::visibility::{
 use crate::rendering::resources::loading::{Event, LoadError, LoadPipeline, LoaderLane};
 use crate::rendering::resources::resource_loading::load_texture;
 use crate::rendering::scene::renderable::mesh::{MeshKey, MeshSource};
-use crate::rendering::shaders::set_layout::{ENGINE_MODULES, SetLayout};
+use crate::rendering::shaders::set_layout::{Layer, SetLayout, SetLayouts};
 use crate::rendering::{GraphicsDevice, PipelineManagerClient};
 
-/// The ray generation shader that traces the paths.
+/// The ray generation shader that traces the paths, which takes every set the bake creates.
 pub(crate) const LIGHTMAP_TRACE_SHADER: &str = "byte_engine/rendering/lightmaps/lightmap-trace.besl";
 /// The pipeline that resolves the paths' light into the image and dilates it.
 pub(crate) const LIGHTMAP_DILATE_PIPELINE: &str = "byte_engine/rendering/lightmaps/lightmap-dilate.pipeline";
@@ -130,12 +130,23 @@ pub(crate) struct UnlitMesh {
 	pub(crate) primitives: u32,
 }
 
+/// The layers of the sets the bake creates, all read from the shader that traces them.
+const SCENE_LAYER: Layer = Layer::new(set_layouts::SCENE.path(), LIGHTMAP_TRACE_SHADER);
+const RAY_TRACED_SCENE_LAYER: Layer = Layer::new(set_layouts::RAY_TRACED_SCENE.path(), LIGHTMAP_TRACE_SHADER);
+const LIGHTS_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::visibility::layouts::scene_lights::SceneLights",
+	LIGHTMAP_TRACE_SHADER,
+);
+const BAKE_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::lightmaps::layouts::lightmap_bake::LightmapBake",
+	LIGHTMAP_TRACE_SHADER,
+);
+
 /// Traces the lightmap of `scene` with `settings`. The loading timeline reads the baked meshes, materials, and
 /// environment through `resources`, and so does the pipeline compiler read the baked shaders.
 ///
 /// Runs on the bake worker's thread with its `gpu`, through [`bake_on`](crate::rendering::baking::bake_on), and blocks
-/// it until the GPU work finishes. Returns the most likely
-/// cause of what stopped the bake.
+/// it until the GPU work finishes. Returns the most likely cause of what stopped the bake.
 pub(crate) fn trace(
 	gpu: &mut BakeGpu,
 	resources: ResourceManager,
@@ -151,7 +162,7 @@ pub(crate) fn trace(
 			mut client,
 			pipelines,
 			pipeline_manager,
-			..
+			resources,
 		} = session;
 		let mut loaded = load_scene(
 			&mut client,
@@ -160,8 +171,15 @@ pub(crate) fn trace(
 		)
 		.await?;
 		let layout = lay_out(&scene, &loaded, &settings)?;
+		let layouts = SetLayouts::read(
+			&resources,
+			[SCENE_LAYER, RAY_TRACED_SCENE_LAYER, LIGHTS_LAYER, BAKE_LAYER],
+		)
+		.await
+		.map_err(|error| format!("that the bake's set layouts couldn't be read ({error})"))?;
 		let mut bake = Bake::new(
 			&mut render,
+			&layouts,
 			device,
 			&handles,
 			pipelines,
@@ -582,8 +600,12 @@ impl TracedScene {
 	/// `evaluations` gives each material slot's arm for hit shaders that dispatch on it; an empty slice leaves the
 	/// table zeroed. With `every_material`, rays meet masked and blended materials too, for hit shaders that decide
 	/// by themselves whether a ray stops; without it they meet opaque ones only.
+	///
+	/// `layouts` must hold the scene and ray-traced scene layers, which the bake reads from a shader it traces with.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn new(
 		render: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		handles: &GeometryHandles,
 		loaded: &mut LoadedScene,
 		instances: &[TracedInstance],
@@ -597,7 +619,7 @@ impl TracedScene {
 			.map(|(data, _)| data.primitives.len())
 			.sum::<usize>()
 			.max(1);
-		let mut structures = SceneAccelerationStructures::new(render, handles, primitives as u32)
+		let mut structures = SceneAccelerationStructures::new(render, layouts, handles, primitives as u32)
 			.expect("the bake's geometry keeps flat triangle lists");
 
 		// Materials: their records and parameter blocks.
@@ -666,7 +688,7 @@ impl TracedScene {
 			upload(render, &format!("{name} Material Evaluations"), evaluations)
 		};
 
-		let scene_layout = set_layouts::layout(set_layouts::SCENE);
+		let scene_layout = layouts.get(set_layouts::SCENE).clone();
 		let scene_set = scene_layout.create_set(render, &format!("{name} Scene"));
 		let binder = scene_layout.binder(scene_set);
 		render.write(&[
@@ -1046,6 +1068,7 @@ impl Bake {
 	#[allow(clippy::too_many_arguments)]
 	fn new(
 		render: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		device: &GraphicsDevice,
 		handles: &GeometryHandles,
 		pipelines: PipelineManagerClient,
@@ -1067,7 +1090,7 @@ impl Bake {
 			})
 			.collect::<Vec<_>>();
 		// Paths only meet opaque surfaces, and the hit shaders read no evaluation records.
-		let traced_scene = TracedScene::new(render, handles, loaded, &instances, "Lightmap Bake", &[], false);
+		let traced_scene = TracedScene::new(render, layouts, handles, loaded, &instances, "Lightmap Bake", &[], false);
 		let mut shading = HitShading::new(render, LIGHTMAP_TRACE_SHADER, "lightmap bake");
 		let dilate = pipelines.request_pipeline(LIGHTMAP_DILATE_PIPELINE);
 		for (_, slot, _, description) in &loaded.materials {
@@ -1096,18 +1119,12 @@ impl Bake {
 				.host_access(ghi::HostAccess::Write),
 			|buffer| *buffer = *lighting,
 		);
-		let lights_layout = SetLayout::from_layer(
-			"::byte_engine::rendering::visibility::layouts::scene_lights::SceneLights",
-			ENGINE_MODULES,
-		);
-		let lights_set = lights_layout.create_set(render, "Lightmap Bake Lights");
-		render.write(&[lights_layout.binder(lights_set).buffer("lighting_data", lighting_data)]);
+		let lights_set = layouts.create_set(render, LIGHTS_LAYER, "Lightmap Bake Lights", |set| {
+			[set.buffer("lighting_data", lighting_data)]
+		});
 
 		// The texels, their sums, and the image. Each page fills them in turn; see `load_page`.
-		let bake_layout = SetLayout::from_layer(
-			"::byte_engine::rendering::lightmaps::layouts::lightmap_bake::LightmapBake",
-			ENGINE_MODULES,
-		);
+		let bake_layout = layouts.get(BAKE_LAYER).clone();
 		let bake_set = bake_layout.create_set(render, "Lightmap Bake");
 		let page = PageBuffers::new(render);
 		let parameters = render.build_buffer::<LightmapBakeParameters>(

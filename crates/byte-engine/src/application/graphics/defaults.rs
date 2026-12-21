@@ -105,6 +105,7 @@ impl GraphicsApplication {
 			self.resource_manager.install_assets(sources, move |asset_manager| {
 				asset_manager.set_excluded_assets(excluded);
 				configure(asset_manager, &parameters);
+				asset_manager.set_parameters(parameters);
 				asset_manager.set_bake_reporter(reporter);
 			});
 		}
@@ -354,6 +355,7 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 			.assembled_resources()
 			.iter()
 			.chain(shader_variants_resources())
+			.chain(std::iter::once(&resource_management::resources::shading::pipeline::FUSION_CATALOG_ID))
 			.map(|id| (*id).to_string())
 			.collect(),
 	);

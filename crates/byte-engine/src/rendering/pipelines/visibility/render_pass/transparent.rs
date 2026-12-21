@@ -14,6 +14,7 @@ use super::super::layout::set_layouts;
 use super::super::layout::shader_data::MaterialEvaluationPushConstant;
 use super::{OcclusionPhase, Pipelines, VISIBILITY_CLEAR, record_meshlet_dispatches};
 use crate::rendering::PipelineManagerClient;
+use crate::rendering::shaders::set_layout::SetLayouts;
 
 /// The raster pipeline the transparent uber shaders draw with; the loader gives each one its shader as the fragment.
 pub(crate) const TRANSPARENT_FORWARD_PIPELINE: &str = "byte_engine/rendering/visibility/transparent-forward.pipeline";
@@ -124,17 +125,18 @@ impl TransparentPass {
 	/// its temporal blend, and the composite.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		targets: TransparentTargets,
 		descriptor_sets: [ghi::DescriptorSetHandle; 4],
 		counters: [ghi::CounterHandle; 4],
 	) -> Self {
 		let depth_copy_descriptor_set =
-			set_layouts::create_set(context, set_layouts::DEPTH_COPY, "Depth Copy Descriptor Set", |set| {
+			layouts.create_set(context, set_layouts::DEPTH_COPY, "Depth Copy Descriptor Set", |set| {
 				[set.texture("source_depth", targets.depth)]
 			});
 		let reflections = targets.reflections;
-		let reflections_descriptor_set = set_layouts::create_set(
+		let reflections_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::TRANSPARENT_REFLECTIONS,
 			"Transparent Reflections Descriptor Set",

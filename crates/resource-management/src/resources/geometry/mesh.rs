@@ -78,6 +78,12 @@ impl Primitive {
 			.find(|stream| stream.stream_type == stream_type && stream.level == level)
 	}
 
+	/// Returns whether the primitive takes the place of others of its mesh from a distance on, as a billboard or an
+	/// impostor's proxy box does, so it's no part of the mesh seen up close.
+	pub fn takes_over(&self) -> bool {
+		self.lods.first().is_some_and(|level| level.error > 0.0)
+	}
+
 	/// Returns how many vertices the next level coarser than `level` uses, or zero for the coarsest level: the first
 	/// vertex that `level` itself adds, where [`IndexDistances`](super::streams::IndexDistances) start.
 	pub fn coarser_vertex_count(&self, level: usize) -> u32 {
@@ -187,11 +193,13 @@ impl Mesh {
 		)
 	}
 
-	/// Returns the smallest box that holds every primitive's bounding box, in the coordinates the mesh was authored in,
-	/// such as to frame the mesh in a preview; `None` for a mesh with no primitives. Node transforms aren't applied.
+	/// Returns the smallest box that holds the bounding box of every primitive seen up close, in the coordinates the mesh
+	/// was authored in, such as to frame the mesh in a preview; `None` for a mesh with no primitives. Primitives that
+	/// [take over](Primitive::takes_over) from others don't count, and node transforms aren't applied.
 	pub fn bounding_box(&self) -> Option<math::AABB<crate::resources::ModelSpace>> {
 		self.primitives
 			.iter()
+			.filter(|primitive| !primitive.takes_over())
 			.map(|primitive| primitive.bounding_box)
 			.reduce(|bounds, next| bounds.union(&next))
 	}

@@ -302,7 +302,7 @@ A failed bake has only `id`, `source`, and `status`.
 | Status | Meaning |
 | --- | --- |
 | `current` | Every source file the resource's bake read matches the source directory. A resource another ID's bake stores is judged by that bake. |
-| `stale` | At least one source file the resource's bake read changed or no longer exists, so the next `bake` processes it again. A changed setting or resource also makes a resource stale; only `bake` checks those. |
+| `stale` | At least one source file the resource's bake read changed or no longer exists, so the next `bake` processes it again. A changed parameter, setting, or resource also makes a resource stale; only `bake` checks those. |
 | `unknown` | The source directory couldn't be read. |
 | `failed` | The latest bake of the ID stored no resource and left a trace. Debug. |
 

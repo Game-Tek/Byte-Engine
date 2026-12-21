@@ -10,6 +10,7 @@ use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
+use crate::rendering::shaders::set_layout::SetLayouts;
 use super::{ComputeStage, Pipelines, SinkHistory};
 use crate::configuration::Setting;
 use crate::rendering::field_setting;
@@ -215,6 +216,7 @@ impl ShadingRatePass {
 	/// stays empty and no fill runs.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		scene_descriptor_set: ghi::DescriptorSetHandle,
 		targets: ShadingRateTargets,
@@ -226,7 +228,7 @@ impl ShadingRatePass {
 		fills: bool,
 	) -> Self {
 		let parameters = context.build_buffer(super::frame_buffer("Shading Rate Parameters"));
-		let rate_set = set_layouts::create_set(context, set_layouts::SHADING_RATE, "Shading Rate Descriptor Set", |set| {
+		let rate_set = layouts.create_set(context, set_layouts::SHADING_RATE, "Shading Rate Descriptor Set", |set| {
 			[
 				set.buffer("shading_rate_parameters", parameters),
 				set.image("rates", targets.rates),
@@ -237,7 +239,7 @@ impl ShadingRatePass {
 				set.buffer("previous_clip_transforms", previous_clip_transforms),
 			]
 		});
-		let fill_layout = set_layouts::layout(set_layouts::SHADING_RATE_FILL);
+		let fill_layout = layouts.get(set_layouts::SHADING_RATE_FILL);
 		let fill_set = fill_layout.create_set(context, "Shading Rate Fill Descriptor Set");
 		let fill = fill_layout.binder(fill_set);
 		if fills {
@@ -259,7 +261,7 @@ impl ShadingRatePass {
 			}
 		}
 		let hardware = targets.hardware.map(|hardware| {
-			let set = set_layouts::create_set(
+			let set = layouts.create_set(
 				context,
 				set_layouts::SHADING_RATE_HARDWARE,
 				"Hardware Shading Rate Descriptor Set",

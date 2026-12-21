@@ -114,6 +114,16 @@ pub trait Parameters {
 	}
 }
 
+/// Returns the parameters whose names start with `prefix` and a `.`, such as every value of a nested object in
+/// `config.json`, with their full names and in the order of `parameters`.
+///
+/// Use it when the names below `prefix` aren't known; read a known name with [`Parameters::get_parameter`].
+pub fn parameters_under<'a>(parameters: &'a [Parameter], prefix: &str) -> impl Iterator<Item = &'a Parameter> {
+	parameters
+		.iter()
+		.filter(move |parameter| parameter.name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.')))
+}
+
 /// A reference reads the parameters it points to, so a scope or a borrowed slice can be passed by value.
 impl<P: Parameters + ?Sized> Parameters for &P {
 	fn get_parameter(&self, name: &str) -> Option<&Parameter> {

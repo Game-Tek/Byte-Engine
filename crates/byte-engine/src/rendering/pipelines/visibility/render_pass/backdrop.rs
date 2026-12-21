@@ -12,6 +12,7 @@ use utils::Extent;
 
 use super::{ComputeStage, Pipelines};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder};
 
 /// Creates one sink's half-resolution backdrop image, which holds the opaque scene's light, already multiplied by
@@ -43,12 +44,13 @@ impl BackdropPass {
 	/// set's `backdrop_color`. The layer fixes the sampler that filters the source.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		evaluation: SetBinder<'_>,
 		lit: ghi::ImageHandle,
 		color: ghi::BaseImageHandle,
 	) -> Self {
-		let descriptor_set = set_layouts::create_set(context, set_layouts::BACKDROP, "Backdrop Descriptor Set", |set| {
+		let descriptor_set = layouts.create_set(context, set_layouts::BACKDROP, "Backdrop Descriptor Set", |set| {
 			[set.texture("source_lit", lit), set.image("color", color)]
 		});
 		// The layer fixes the sampler, which filters the light.

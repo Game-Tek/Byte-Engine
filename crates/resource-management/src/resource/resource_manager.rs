@@ -456,40 +456,6 @@ impl ResourceManager {
 		self.requests(None).request(id).await
 	}
 
-	/// Bakes every discoverable source asset of `asset_type`, such as `fusion`, whose resource is missing or stale, so a
-	/// following [`Self::query_ids`] finds them as it would in a baked store.
-	///
-	/// Development builds call this before querying resources no request names. A source that fails to bake is logged
-	/// and skipped. Without asset management, it does nothing.
-	#[cfg(debug_assertions)]
-	pub async fn bake_discovered(&self, asset_type: &str) {
-		let asset_type = asset_type.to_owned();
-		self.on_assets(async move |workers| {
-			let asset_manager = workers.manager();
-			let ids = match asset_manager.discover().await {
-				Ok(ids) => ids,
-				Err(error) => {
-					log::warn!(
-						"Failed to list the source assets to bake ({error}). The most likely cause is an unreadable asset directory. Resources of type `{asset_type}` that were never baked stay missing."
-					);
-					return;
-				}
-			};
-			for id in ids
-				.iter()
-				.filter(|id| crate::ResourceId::new(id).get_asset_type() == asset_type)
-			{
-				if let Err(error) = workers.bake_if_stale(id).await {
-					log::error!(
-						"Failed to bake '{id}': {}. The most likely cause is an error in the asset, which its bake trace names.",
-						RequestError::bake(id, error, asset_manager)
-					);
-				}
-			}
-		})
-		.await;
-	}
-
 	/// Returns the stored class of `id`, such as `Mesh`, `Variant`, or `Image`.
 	///
 	/// Use this to route a resource whose type the caller does not know, then
@@ -902,6 +868,7 @@ mod debug_tests {
 			storage_backend::{FileStorageBackend, tests::TestStorageBackend as AssetTestStorageBackend},
 		},
 		r#async,
+		parameters::{Parameter, Parameters as _},
 		resource::storage_backend::MemoryStorageBackend,
 		resources::shading::material::{Shader, ShaderArtifact, ShaderInterface},
 		types::ShaderTypes,
@@ -965,7 +932,7 @@ mod debug_tests {
 	}
 
 	/// The `TransformedPipelineHandler` struct bakes `pipeline.test` from `shader.test`, whose bytes are the
-	/// `transform` setting, as the renderer's pipelines are baked from shaders its program transform adapted.
+	/// `transform` setting and `transform` parameter, as the renderer's pipelines are baked from shaders its program transform adapted.
 	#[derive(Default)]
 	struct TransformedPipelineHandler {
 		pipelines: AtomicUsize,
@@ -984,7 +951,10 @@ mod debug_tests {
 				Vec::new()
 			} else {
 				self.shaders.fetch_add(1, Ordering::SeqCst);
-				context.setting("transform").to_le_bytes().to_vec()
+				let mut bytes = context.setting("transform").to_le_bytes().to_vec();
+				let parameter = context.get_parameter("transform").expect("the test sets the parameter");
+				bytes.extend_from_slice(parameter.value().as_bytes());
+				bytes
 			};
 			let shader = Shader {
 				stage: ShaderTypes::Compute,
@@ -1282,25 +1252,36 @@ mod debug_tests {
 		);
 	}
 
-	/// A setting describes how the application runs, so a pipeline whose shader was adapted under another value may
+	/// A setting or a parameter describes how the application runs, so a pipeline whose shader was adapted under another value may
 	/// not work with the renderer that requests it. A refreshing request for it waits for the pipeline to be baked
 	/// again from the re-baked shader, instead of answering with the stored pipeline.
 	#[r#async::test]
 	async fn refreshing_requests_wait_for_a_resource_baked_under_a_changed_setting() {
-		let manager = |storage: (_, _), transform: u64| {
+		assert_refreshing_request_waits((1, "same"), (2, "same")).await;
+	}
+
+	#[r#async::test]
+	async fn refreshing_requests_wait_for_a_resource_baked_under_a_changed_parameter() {
+		assert_refreshing_request_waits((1, "before"), (1, "after")).await;
+	}
+
+	/// Bakes a pipeline under `before`, a setting's and a parameter's value, and requests it under `after`.
+	async fn assert_refreshing_request_waits(before: (u64, &str), after: (u64, &str)) {
+		let manager = |storage: (_, _), (transform, parameter): (u64, &str)| {
 			let mut manager = AssetManager::from_boxed(storage.0, storage.1);
 			manager.add_asset_handler(TransformedPipelineHandler::default());
 			manager.declare_setting("transform", transform);
+			manager.set_parameters(vec![Parameter::new("transform", parameter)]);
 			manager
 		};
 		let sources = AssetTestStorageBackend::new();
 		sources.add_file("pipeline.test", b"");
 		sources.add_file("shader.test", b"");
 
-		let first = manager((Box::new(sources), Box::new(MemoryStorageBackend::new())), 1);
+		let first = manager((Box::new(sources), Box::new(MemoryStorageBackend::new())), before);
 		first.bake_if_stale("pipeline.test").await.unwrap();
 
-		let next = manager(first.into_storage(), 2);
+		let next = manager(first.into_storage(), after);
 		let (served, pipelines) = next.with_workers(async |workers| {
 			let (served, _) = super::request_resource(next.resource_storage(), Some(workers), "pipeline.test", true)
 				.await

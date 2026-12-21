@@ -201,8 +201,9 @@ with its modules attached writes as one file that links again without them.
 
 A change must keep these true:
 
-- A layer's set has the same bindings in every shader that takes it, so its
-  identity matches the set Rust builds with `SetLayout::from_layer`.
+- A layer's set has the same bindings in every shader that takes it, used or
+  not. The renderer creates a set from the interface of one shader and binds it
+  to the others, so they must agree.
 - Sets follow `main`'s layer parameters, then layouts that backends add, then
   the shader's own; a layer `main` doesn't take forms no set. A set's position
   doesn't depend on which of its descriptors `main` reaches.

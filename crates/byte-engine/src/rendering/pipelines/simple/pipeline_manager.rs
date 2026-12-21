@@ -288,6 +288,10 @@ impl crate::rendering::pipelines::pipeline_manager::PipelineManager for Pipeline
 			.collect()
 	}
 
+	fn layers(&self) -> &[crate::rendering::Layer] {
+		&[super::render_pass::SCENE_LAYER]
+	}
+
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
 		let main = render_pass_builder.create_render_target(
 			ghi::resources::image::Builder::new(
@@ -307,8 +311,10 @@ impl crate::rendering::pipelines::pipeline_manager::PipelineManager for Pipeline
 			color: main.into(),
 			depth: depth.into(),
 		});
+		let layouts = render_pass_builder.layouts();
 		self.sinks.push(RenderPass::new(
 			render_pass_builder.context(),
+			layouts,
 			self.camera_data_buffer.into(),
 			self.instance_data_buffer.into(),
 			sink_id,

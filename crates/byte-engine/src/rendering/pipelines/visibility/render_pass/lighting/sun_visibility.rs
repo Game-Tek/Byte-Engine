@@ -29,6 +29,7 @@ use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::CONTACT_SHADOW_PIPELINES;
 use crate::rendering::shaders::lookup_textures::blue_noise_slice;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The `ContactShadowSettings` struct defines the runtime controls for the contact-shadow trace.
@@ -150,8 +151,8 @@ pub(crate) fn view_space_direction_to_light(view: math::Matrix, light_direction:
 /// evaluation, which multiplies the sun's light by [`SUN_VISIBILITY_TARGET`]. Create its targets with
 /// [`create_sun_visibility_targets`].
 pub(in super::super) struct SunVisibilityPass {
-	/// The contact-shadow trace set: reads `targets.trace` (shadow-map visibility) and `depth`, writes `targets.visibility`.
-	trace_descriptor_sets: [ghi::DescriptorSetHandle; 1],
+	/// The contact-shadow trace, absent when contact shadows are left out.
+	trace: Option<ContactShadowTrace>,
 	/// Resolve sets when contact shadows are off: writes directly to `targets.visibility`.
 	resolve_to_visibility_sets: [ghi::DescriptorSetHandle; 4],
 	/// Resolve sets when contact shadows are on: writes shadow-map visibility to `targets.trace` so `contact-shadows` can
@@ -160,10 +161,15 @@ pub(in super::super) struct SunVisibilityPass {
 	/// The cascades' set, which material evaluation also takes, to filter the sun's shadow at blended surfaces.
 	pub(in super::super) directional_shadows_descriptor_set: ghi::DescriptorSetHandle,
 	virtual_shadows: bool,
-	/// The contact-shadow trace pipeline, absent when contact shadows are left out.
-	trace_pipelines: Option<Pipelines<1>>,
 	resolve_pipelines: Pipelines<1>,
 	parameters: ghi::BufferHandle<SunVisibilityShaderParameters>,
+}
+
+/// The `ContactShadowTrace` struct is what the contact-shadow trace draws with, which a project can leave out.
+struct ContactShadowTrace {
+	/// Reads `targets.trace` (shadow-map visibility) and `depth`, writes `targets.visibility`.
+	descriptor_set: ghi::DescriptorSetHandle,
+	pipelines: Pipelines<1>,
 }
 
 impl SunVisibilityPass {
@@ -183,8 +189,8 @@ impl SunVisibilityPass {
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
 		enabled: bool,
 	) -> Option<Option<ghi::PipelineHandle>> {
-		super::super::optional_pipelines(self.trace_pipelines.as_ref().filter(|_| enabled), |pipelines| {
-			pipelines.resolve(pipeline_manager)
+		super::super::optional_pipelines(self.trace.as_ref().filter(|_| enabled), |trace| {
+			trace.pipelines.resolve(pipeline_manager)
 		})
 		.map(|pipeline| pipeline.map(|[pipeline]| pipeline))
 	}
@@ -197,6 +203,7 @@ impl SunVisibilityPass {
 	/// pipeline is not requested.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		base_descriptor_set: ghi::DescriptorSetHandle,
 		depth: ghi::BaseImageHandle,
@@ -209,21 +216,25 @@ impl SunVisibilityPass {
 		let point_sampler = context.build_sampler(super::super::point_sampler());
 		// Point sampling keeps a shadow edge from bleeding one texel onto the lit surface beside it.
 		let shadow_sampler = context.build_sampler(super::super::border_sampler());
-		let trace_descriptor_set = set_layouts::create_set(
-			context,
-			set_layouts::CONTACT_SHADOWS,
-			"Contact Shadow Trace Descriptor Set",
-			|set| {
-				[
-					set.buffer("contact_shadow_parameters", parameters),
-					set.image("contact_shadow_output", targets.visibility),
-					set.sampled("contact_shadow_depth", depth, point_sampler),
-					set.sampled("sun_visibility_input", targets.trace, point_sampler),
-				]
-			},
-		);
+		// A project without contact shadows leaves out the only shader that takes the trace's layer.
+		let trace = contact_shadows.then(|| ContactShadowTrace {
+			descriptor_set: layouts.create_set(
+				context,
+				set_layouts::CONTACT_SHADOWS,
+				"Contact Shadow Trace Descriptor Set",
+				|set| {
+					[
+						set.buffer("contact_shadow_parameters", parameters),
+						set.image("contact_shadow_output", targets.visibility),
+						set.sampled("contact_shadow_depth", depth, point_sampler),
+						set.sampled("sun_visibility_input", targets.trace, point_sampler),
+					]
+				},
+			),
+			pipelines: Pipelines::request(pipeline_manager, CONTACT_SHADOW_PIPELINES),
+		});
 		let mut build_resolve_set = |output| {
-			set_layouts::create_set(context, set_layouts::SUN_VISIBILITY, "Sun Visibility Descriptor Set", |set| {
+			layouts.create_set(context, set_layouts::SUN_VISIBILITY, "Sun Visibility Descriptor Set", |set| {
 				[
 					set.sampled("visibility_depth", depth, point_sampler),
 					set.image("sun_visibility_output", output),
@@ -233,7 +244,7 @@ impl SunVisibilityPass {
 		};
 		let resolve_to_visibility_set = build_resolve_set(targets.visibility);
 		let resolve_to_trace_set = build_resolve_set(targets.trace);
-		let directional_shadows_descriptor_set = set_layouts::create_set(
+		let directional_shadows_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::DIRECTIONAL_SHADOWS,
 			"Directional Shadows Descriptor Set",
@@ -263,7 +274,7 @@ impl SunVisibilityPass {
 		);
 
 		Self {
-			trace_descriptor_sets: [trace_descriptor_set],
+			trace,
 			resolve_to_visibility_sets: [
 				base_descriptor_set,
 				resolve_to_visibility_set,
@@ -278,7 +289,6 @@ impl SunVisibilityPass {
 			],
 			directional_shadows_descriptor_set,
 			virtual_shadows: virtual_shadow_maps.enabled(),
-			trace_pipelines: contact_shadows.then(|| Pipelines::request(pipeline_manager, CONTACT_SHADOW_PIPELINES)),
 			resolve_pipelines: Pipelines::request(pipeline_manager, ["sun-visibility"]),
 			parameters,
 		}
@@ -342,10 +352,10 @@ impl SunVisibilityPass {
 				extent: Extent::new(extent.width().div_ceil(2), extent.height().div_ceil(2), 1),
 				workgroup: Extent::new(8, 8, 1),
 			},
-			trace: trace.map(|pipeline| ComputeStage {
+			trace: trace.zip(self.trace.as_ref()).map(|(pipeline, trace)| ComputeStage {
 				label: "Contact Shadow Trace",
 				pipeline,
-				descriptor_sets: self.trace_descriptor_sets,
+				descriptor_sets: [trace.descriptor_set],
 				extent,
 				workgroup: Extent::new(8, 8, 1),
 			}),

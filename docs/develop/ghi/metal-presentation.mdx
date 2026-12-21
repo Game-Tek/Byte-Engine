@@ -8,12 +8,20 @@ Read this page before you change how the Metal backend acquires or presents a
 swapchain, or how the tick loop waits for the display. The display cadence is
 specified under [tick time](/docs/reference/time#tick-time).
 
-## Frames render into swapchain images
+## Frames render into the drawable
 
-A Metal frame never renders into a drawable. Each frame sequence renders into
-its own swapchain image, and presentation copies that image into a drawable
-and presents it. That keeps the drawable out of the frame's recording, so the
-frame doesn't need a drawable until the copy.
+A frame renders straight into the drawable its swapchain took at acquisition,
+and presentation shows it without a copy. Two cases render into the frame
+sequence's own proxy image instead: a swapchain bound with `Uses::Storage`,
+whose proxy presentation copies into a drawable, and an immediate swapchain
+whose layer yielded no drawable, whose frame isn't shown.
+
+A shader can read the window's image through a descriptor set when the
+swapchain is bound with `Uses::Image`. A set outlives the frame, but the layer
+hands out another drawable each time, so acquisition encodes the entries that
+name the swapchain again, for the acquiring sequence's copy of each set only.
+The read is tracked under the same drawable as the passes that draw into it, so
+it waits for them.
 
 ## The display link runs on the main thread
 
@@ -28,8 +36,7 @@ The tick waits for the display in `GraphicsApplication::wait_for_displays`. It
 handles window events until `Renderer::displays_ready` reports that every
 visible window has an update, then acquires. Acquisition takes the update,
 keeps its drawable for the acquiring sequence, and reports the update's target
-presentation time. `Frame::present` copies into that drawable and presents it
-without waiting. The tick simulates to the time the display shows its frame,
+presentation time. `Frame::present` presents that drawable without waiting. The tick simulates to the time the display shows its frame,
 at a lead of `preferredFrameLatency` refreshes, which is the frames in flight.
 The layer keeps three drawables, so the link has one to hand out while one is
 on screen and one is held for presentation.
@@ -60,8 +67,9 @@ display time that's already past.
 ## Immediate swapchains
 
 An immediate swapchain doesn't wait for a refresh, so it has no display link.
-`Frame::present` takes its drawable with `nextDrawable` after it commits the
-frame's commands, so the GPU renders while the CPU waits. Unattended runs bind
+Acquisition takes its drawable with `nextDrawable`. With `Uses::Storage`,
+`Frame::present` takes it instead, after it commits the frame's commands, so
+the GPU renders while the CPU waits. Unattended runs bind
 immediate swapchains for windows that are never shown, which a display link
 would never fire for.
 
@@ -76,6 +84,9 @@ would never fire for.
 - Present a drawable taken at acquisition from the same frame sequence that
   took it. A sequence that acquires again drops the drawable it didn't present.
 - Take a link's drawable only at the swapchain's current extent. A drawable
-  handed out before a resize is released and that frame skipped, since the copy
-  needs both images at one extent.
+  handed out before a resize is released and that frame skipped, since the
+  frame renders at the swapchain's extent.
+- Encode the set entries that read a direct swapchain at every acquisition, and
+  only the acquiring sequence's. The other sequences may still be drawing the
+  drawables theirs name.
 - Report a target time only from a display-linked acquisition.

@@ -2,8 +2,11 @@
 //! G-buffer that never leaves it. See [`super::super::materials::features::MaterialEvaluationMode::Deferred`].
 
 use ghi::context::ContextCreate as _;
+use ghi::submission::frame::Frame as _;
 
+#[cfg(doc)]
 use super::super::layout::set_layouts;
+use crate::rendering::SetLayout;
 use crate::rendering::render_pass::RenderPassBuilder;
 
 /// The G-buffer attachments, in the order the surface shaders' outputs and the `GBuffer` layer's attachment indices
@@ -74,7 +77,9 @@ pub(super) struct DeferredEvaluation {
 	targets: DeferredTargets,
 	lit: ghi::BaseImageHandle,
 	depth: ghi::BaseImageHandle,
-	gbuffer_descriptor_set: ghi::DescriptorSetHandle,
+	point_sampler: ghi::SamplerHandle,
+	/// Absent until the lighting shaders, which alone take the set's layer, compiled.
+	gbuffer_descriptor_set: Option<ghi::DescriptorSetHandle>,
 	/// The pipeline that writes the background's motion; see [`BACKGROUND_PIPELINES`].
 	background: super::Pipelines<1>,
 }
@@ -89,8 +94,8 @@ pub(super) struct DeferredHandles {
 }
 
 impl DeferredEvaluation {
-	/// Binds `targets`, from [`create_gbuffer_targets`], and `depth`, the scene's reverse-Z depth, in a new `GBuffer`
-	/// set, and keeps `lit` as the color attachment for deferred lighting.
+	/// Keeps `targets`, from [`create_gbuffer_targets`], `lit` as the color attachment for deferred lighting, and `depth`,
+	/// the scene's reverse-Z depth. Next, call [`Self::create_set`] once the lighting shaders compiled.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
@@ -99,21 +104,32 @@ impl DeferredEvaluation {
 		depth: ghi::ImageHandle,
 	) -> Self {
 		let point_sampler = context.build_sampler(super::point_sampler());
-		let gbuffer_descriptor_set = set_layouts::create_set(context, set_layouts::GBUFFER, "G-Buffer Descriptor Set", |set| {
-			let mut writes = [set.sampled("visibility_depth", depth, point_sampler); GBUFFER_ATTACHMENTS + 2];
-			for (write, (attachment, (_, name, _))) in writes.iter_mut().zip(targets.gbuffer.into_iter().zip(GBUFFER)) {
-				*write = set.image(name, attachment);
-			}
-			writes[GBUFFER_ATTACHMENTS] = set.image("local_diffuse", targets.local_diffuse);
-			writes
-		});
 		Self {
 			targets,
 			lit: lit.into(),
 			depth: depth.into(),
-			gbuffer_descriptor_set,
+			point_sampler,
+			gbuffer_descriptor_set: None,
 			background: super::Pipelines::request(pipeline_manager, BACKGROUND_PIPELINES),
 		}
+	}
+
+	/// Creates the G-buffer's set from `layout`, the compiled lighting shaders' layout of [`set_layouts::GBUFFER`], unless
+	/// the sink has one.
+	pub(super) fn create_set(&mut self, frame: &mut ghi::implementation::Frame, layout: &SetLayout) {
+		if self.gbuffer_descriptor_set.is_some() {
+			return;
+		}
+		let descriptor_set = layout.create_set(frame, "G-Buffer Descriptor Set");
+		let set = layout.binder(descriptor_set);
+		for (attachment, (_, name, _)) in self.targets.gbuffer.into_iter().zip(GBUFFER) {
+			frame.write(&[set.image(name, attachment)]);
+		}
+		frame.write(&[
+			set.image("local_diffuse", self.targets.local_diffuse),
+			set.sampled("visibility_depth", self.depth, self.point_sampler),
+		]);
+		self.gbuffer_descriptor_set = Some(descriptor_set);
 	}
 
 	/// Returns the compiled pipeline that writes the background's motion, or `None` while it is still compiling.
@@ -124,14 +140,14 @@ impl DeferredEvaluation {
 		self.background.resolve(pipeline_manager).map(|[pipeline]| pipeline)
 	}
 
-	/// Returns a `Copy` snapshot of the handles needed while recording commands.
-	pub(super) fn handles(&self) -> DeferredHandles {
-		DeferredHandles {
+	/// Returns a `Copy` snapshot of the handles needed while recording commands, or `None` before [`Self::create_set`].
+	pub(super) fn handles(&self) -> Option<DeferredHandles> {
+		Some(DeferredHandles {
 			targets: self.targets,
 			lit: self.lit,
 			depth: self.depth,
-			gbuffer_descriptor_set: self.gbuffer_descriptor_set,
-		}
+			gbuffer_descriptor_set: self.gbuffer_descriptor_set?,
+		})
 	}
 }
 

@@ -14,7 +14,7 @@ mod slots;
 mod tests;
 
 pub use field::{SetVectorFieldTexels, VectorField};
-use ghi::context::{Context as _, ContextCreate as _};
+use ghi::context::ContextCreate as _;
 use ghi::submission::command_buffer::{CommandBufferRecording as _, CommonCommandBufferMode as _};
 use ghi::submission::frame::Frame as _;
 use shader_data::{FieldRecord, FieldTable, FieldUpdateData};
@@ -27,7 +27,7 @@ use crate::core::messaging::message::DeleteMessage;
 use crate::core::messaging::message_bus::MessageScope;
 use crate::core::{factory::CreateMessage, handle::Handle};
 use crate::rendering::render_pass::{RenderPassReturn, allocate_render_command, simple_compute};
-use crate::rendering::shaders::set_layout::{ENGINE_MODULES, Resource, SetLayout};
+use crate::rendering::shaders::set_layout::{Resource, SetBinder};
 use crate::rendering::{PipelineManagerClient, ShownTransforms};
 use crate::simulation::space::Transform;
 use crate::simulation::time::MediaTime;
@@ -78,16 +78,14 @@ struct Live {
 ///
 /// The renderer owns it and lends it to [`crate::rendering::pipelines::pipeline_manager::PipelineManager::prepare`].
 /// To read a field in a shader of your own, take the `Fields` layer of
-/// `::byte_engine::rendering::layouts::fields` in the shader, bind [`Self::set`] where the shader's sets list it, pass
-/// the shader the slot [`Self::slot`] returns, and call `field_vector` with it. Resolve the name again whenever
-/// [`Self::generation`] changes.
+/// `::byte_engine::rendering::layouts::fields` in the shader, create a set from the pipeline's layout, fill it with
+/// [`Self::write`], pass the shader the slot [`Self::slot`] returns, and call `field_vector` with it. Resolve the name
+/// and write the set again whenever [`Self::generation`] changes.
 pub struct Fields {
 	slots: Slots,
 	live: [Option<Live>; MAX_FIELDS],
 	records: FieldTable,
 	table: ghi::BufferHandle<FieldTable>,
-	layout: SetLayout,
-	set: ghi::DescriptorSetHandle,
 	pipeline_manager: PipelineManagerClient,
 	/// Reads `previous` in update shaders: linear, clamped to the edge.
 	sampler: ghi::SamplerHandle,
@@ -99,7 +97,7 @@ pub struct Fields {
 }
 
 impl Fields {
-	/// Creates the field table and its descriptor set, and subscribes to the fields `world` creates.
+	/// Creates the field table, and subscribes to the fields `world` creates.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		world: &MessageScope,
@@ -111,17 +109,12 @@ impl Fields {
 				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
 		);
-		let layout = SetLayout::from_layer("::byte_engine::rendering::layouts::fields::Fields", ENGINE_MODULES);
-		let set = layout.create_set(context, "Fields");
-		context.write(&[layout.binder(set).buffer("field_table", table)]);
 
 		Self {
 			slots: Slots::default(),
 			live: [const { None }; MAX_FIELDS],
 			records: bytemuck::Zeroable::zeroed(),
 			table,
-			layout,
-			set,
 			pipeline_manager,
 			sampler: context
 				.build_sampler(ghi::resources::sampler::Builder::new().addressing_mode(ghi::SamplerAddressingModes::Clamp)),
@@ -144,14 +137,19 @@ impl Fields {
 		self.slots.generation()
 	}
 
-	/// Returns the layout of the `Fields` layer, which [`Self::set`] was created from.
-	pub fn layout(&self) -> &SetLayout {
-		&self.layout
-	}
-
-	/// Returns the descriptor set of the `Fields` layer, with the table and every live field's image bound.
-	pub fn set(&self) -> ghi::DescriptorSetHandle {
-		self.set
+	/// Binds the table and every live field's image to a set of the `Fields` layer, through `set`.
+	///
+	/// Call it once the set is created, and again whenever [`Self::generation`] changes. Create the set from the layout
+	/// [`PipelineManagerClient::layout`] returns for the pipeline that reads the fields.
+	pub fn write(&self, frame: &mut ghi::implementation::Frame, set: SetBinder<'_>) {
+		frame.write(&[set.buffer("field_table", self.table)]);
+		for (slot, image) in self.images() {
+			let array = match FieldKind::of_slot(slot) {
+				FieldKind::Plane => "fields_2d",
+				FieldKind::Volume => "fields_3d",
+			};
+			frame.write(&[set.texture_element(array, image, FieldKind::image_index(slot))]);
+		}
 	}
 
 	/// Returns the buffer that holds the field table, for a layer of another set that declares it too.
@@ -363,12 +361,6 @@ impl Fields {
 					inputs: field.inputs(),
 				}
 			});
-			let binder = self.layout.binder(self.set);
-			let array = match kind {
-				FieldKind::Plane => "fields_2d",
-				FieldKind::Volume => "fields_3d",
-			};
-			frame.write(&[binder.texture_element(array, image, FieldKind::image_index(slot))]);
 			let box_to_world = transforms
 				.get(handle)
 				.map_or_else(math::Matrix::identity, Transform::get_matrix);

@@ -249,12 +249,8 @@ impl CommandBufferRecording<'_> {
 						synchronization::MetalResourceUse::image(image, None, None, stages, access)
 					}
 					Descriptor::Swapchain { handle } => {
-						let SurfaceResource::Image(image) = self.swapchain_surface(handle).expect(MISSING_SURFACE).resource else {
-							unreachable!(
-								"Direct-to-drawable Metal swapchain bound into a descriptor set. Descriptor writes reject direct-drawable swapchains."
-							);
-						};
-						synchronization::MetalResourceUse::image(image, None, None, stages, access)
+						let surface = self.swapchain_surface(handle).expect(MISSING_SURFACE);
+						surface.resource_use(None, stages, access)
 					}
 					Descriptor::TopLevelAccelerationStructure { handle, copy } => {
 						synchronization::MetalResourceUse::top_level(handle, copy, stages, access)

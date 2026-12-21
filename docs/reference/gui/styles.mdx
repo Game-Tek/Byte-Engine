@@ -16,6 +16,10 @@ before the fill it sits under. A style with no layers is invisible.
 | Feather | Edge widths | None |
 | Backdrop blur radius | Number | 0 |
 
+A fill with a backdrop blur radius paints the blurred backdrop instead of its
+color, so neither its color nor its color's alpha shows. The blur fades with
+the element's opacity, and an element at opacity 0 blurs nothing.
+
 A container's fill, stroke, and backdrop blur layers fade by their own feather;
 a shadow layer ignores it, and so does every layer of a curve, a path, or text.
 A stroke has a width for each side: top, right, bottom, left. One width sets

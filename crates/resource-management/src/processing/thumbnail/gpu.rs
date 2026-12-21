@@ -651,6 +651,80 @@ mod tests {
 		assert_eq!(pixel(&pixels, 4, 4), [77, 77, 77, 255]);
 	}
 
+	/// Verifies an impostor shows a frame of its atlas the way its mesh looks: a frame's right half is on the viewer's
+	/// left, and texels the mesh doesn't cover let the background through.
+	#[test]
+	fn an_impostor_shows_a_frame_of_its_atlas() {
+		let Some(mut processor) = processor() else { return };
+		let graph = crate::formats::bemx::json::parse(
+			r#"{ nodes: [
+				{ name: "color", node: "geompropvalue", geomprop: "impostor_base_color", type: "vector3" },
+				{ name: "normal", node: "geompropvalue", geomprop: "impostor_normal", type: "vector3" },
+				{ name: "roughness", node: "geompropvalue", geomprop: "impostor_roughness", type: "float" },
+				{ name: "coverage", node: "geompropvalue", geomprop: "impostor_coverage", type: "float" },
+				{ name: "surface", node: "surface", base_color: "color", normal: "normal", roughness: "roughness", opacity: "coverage" },
+			] }"#,
+		)
+		.expect("The test graph should parse.");
+		let image = |name: &str| (name.to_string(), ParameterValue::Image(format!("{name}.png")));
+		let parameters = [
+			image("albedo"),
+			image("normal_depth"),
+			image("surface"),
+			("frames".to_string(), ParameterValue::Components(vec![4.0])),
+			("projection".to_string(), ParameterValue::Components(vec![0.0])),
+		];
+		let program = material_program(crate::asset::impostor::IMPOSTOR_DOMAIN, &graph, &parameters)
+			.expect("The impostor program should be written.");
+		assert_eq!(program.images, ["albedo.png", "normal_depth.png", "surface.png"]);
+
+		// Every frame is 16 texels: red in its left half, green in its right, and covered in its middle rows alone.
+		const SIDE: u32 = 64;
+		let texels = |texel: fn(u32, u32) -> [u8; 4]| {
+			(0..SIDE * SIDE).flat_map(move |index| texel(index % SIDE % 16, index / SIDE % 16))
+		};
+		let mut input = Vec::new();
+		let textures = [
+			texels(|x, y| {
+				[
+					if x < 8 { 255 } else { 0 },
+					if x < 8 { 0 } else { 255 },
+					0,
+					if (4..12).contains(&y) { 255 } else { 0 },
+				]
+			})
+			.collect::<Vec<_>>(),
+			// The normal points up and toward +X and +Z, where the picture looks from and is lit from.
+			texels(|_, _| [201, 201, 201, 128]).collect(),
+			texels(|_, _| [255, 0, 255, 0]).collect(),
+		]
+		.map(|layer| {
+			let start = input.len();
+			input.extend(layer);
+			TextureSource {
+				format: ghi::Formats::RGBA8UNORM,
+				extent: [SIDE, SIDE],
+				bytes: start..input.len(),
+				mode: super::super::TextureMode::AsStored,
+				flags: 0,
+			}
+		});
+		let request = ThumbnailRequest::Material {
+			source: program.source,
+			textures: textures.into(),
+		};
+		let pixels = processor
+			.process(request, input)
+			.expect("The impostor thumbnail should draw.");
+		dump("impostor", &pixels);
+
+		let [r, g, ..] = pixel(&pixels, 40, 64);
+		assert!(g > 60 && r < g / 2, "The viewer's left should be green, not {:?}.", [r, g]);
+		let [r, g, ..] = pixel(&pixels, 88, 64);
+		assert!(r > 60 && g < r / 2, "The viewer's right should be red, not {:?}.", [r, g]);
+		assert_eq!(pixel(&pixels, 56, 12), [51, 51, 51, 255]);
+	}
+
 	#[test]
 	fn a_red_material_shades_a_red_sphere() {
 		let Some(mut processor) = processor() else { return };
@@ -662,7 +736,7 @@ mod tests {
 		)
 		.expect("The test graph should parse.");
 		let parameters = [("color".to_string(), ParameterValue::Components(vec![1.0, 0.0, 0.0]))];
-		let program = material_program(&graph, &parameters).expect("The material program should be written.");
+		let program = material_program("World", &graph, &parameters).expect("The material program should be written.");
 		let request = ThumbnailRequest::Material {
 			source: program.source,
 			textures: Vec::new(),

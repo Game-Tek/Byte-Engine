@@ -12,6 +12,7 @@ use utils::Extent;
 use super::{ComputeStage, Pipelines};
 use crate::rendering::PipelineManagerClient;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::shaders::set_layout::SetLayouts;
 
 /// The most queries one sink reads in a frame, as `layouts/screen_query.besl` spells `SCREEN_QUERY_CAPACITY`.
 pub(crate) const SCREEN_QUERY_CAPACITY: usize = 16;
@@ -53,6 +54,7 @@ impl ScreenQueryPass {
 	/// `base_descriptor_set`, and requests the read pipelines.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		base_descriptor_set: ghi::DescriptorSetHandle,
 		visibility: ghi::BaseImageHandle,
@@ -63,14 +65,13 @@ impl ScreenQueryPass {
 		);
 		// Each frame copies the instances here, so the CPU reads a completed frame's copy while later frames run.
 		let readback = context.build_buffer(super::readback_buffer("Screen Query Readback"));
-		let descriptor_set =
-			set_layouts::create_set(context, set_layouts::SCREEN_QUERY, "Screen Query Descriptor Set", |set| {
-				[
-					set.buffer("points", points),
-					set.buffer("instances", instances),
-					set.image("visibility", visibility),
-				]
-			});
+		let descriptor_set = layouts.create_set(context, set_layouts::SCREEN_QUERY, "Screen Query Descriptor Set", |set| {
+			[
+				set.buffer("points", points),
+				set.buffer("instances", instances),
+				set.image("visibility", visibility),
+			]
+		});
 
 		Self {
 			descriptor_sets: [base_descriptor_set, descriptor_set],

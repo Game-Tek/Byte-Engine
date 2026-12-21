@@ -16,10 +16,11 @@ use crate::tools::beld::{
 };
 use crate::parameters::{Parameter, Parameters as _};
 use crate::{
-	ResourceId,
+	ResourceId, SerializableResource,
 	asset::{
 		FileStorageBackend, Mounts, intercept::BakeInterceptor, manager::AssetManager, manager::LoadMessages, workers::AssetWorkers,
 	},
+	resources::shading::material::MaterialModel,
 	tools::inspect::{Base64View, ResourceDocument, inspect_payload, inspect_resource},
 	resource::{
 		MemoryStorageBackend, ReDBStorageBackend, ReadStorageBackend, ResourceGpuCompressionPolicy, ResourceStorageMode,
@@ -568,8 +569,15 @@ async fn bake_assembled(workers: &AssetWorkers<'_>) -> Vec<(String, LoadMessages
 /// The classes whose resources get a debug thumbnail.
 const THUMBNAIL_CLASSES: [&str; 4] = ["Image", "Material", "Variant", "Mesh"];
 
+/// Returns whether `resource` is a material that leaves a parameter's value to its variants, which has no thumbnail.
+fn is_template(resource: &SerializableResource) -> bool {
+	resource.class() == "Material"
+		&& crate::from_slice::<MaterialModel>(resource.resource())
+			.is_ok_and(|material| material.program.unset_parameter(&material.parameters).is_some())
+}
+
 /// Bakes the [thumbnail](/docs/reference/assets#thumbnails) of every stored image, material, variant, and mesh that is
-/// stale, after every other bake, so tools can show them.
+/// stale and has one, after every other bake, so tools can show them.
 ///
 /// Only bakes whose `configure` registers a thumbnail handler, which debug builds do, run it. A thumbnail that fails,
 /// such as on a machine without a GPU, is a warning the handler logs: it never fails the bake.
@@ -589,7 +597,7 @@ async fn bake_thumbnails(workers: &AssetWorkers<'_>) {
 	};
 	let ids = resources
 		.iter()
-		.filter(|resource| THUMBNAIL_CLASSES.contains(&resource.class()))
+		.filter(|resource| THUMBNAIL_CLASSES.contains(&resource.class()) && !is_template(resource))
 		.map(|resource| crate::resources::thumbnail::thumbnail_id(resource.id()))
 		.collect::<Vec<_>>();
 	log::info!("Baking {} of stale resources", plural(ids.len(), "thumbnail"));
@@ -601,7 +609,7 @@ async fn bake_thumbnails(workers: &AssetWorkers<'_>) {
 		.await;
 	if failed > 0 {
 		log::warn!(
-			"{} couldn't be drawn. The most likely cause is a machine without a usable GPU; the warnings above name each one. Bake on a machine with a GPU to get them.",
+			"{} couldn't be drawn. The most likely cause is a material that reads something a thumbnail can't show, or a machine without a usable GPU. Read the warnings above, which name each one and its cause.",
 			plural(failed, "thumbnail")
 		);
 	}

@@ -3,13 +3,15 @@
 //! [`MinDepthPyramidPass`] runs after the opaque visibility layer. Next, [`super::gtao::GtaoPass`], [`super::cortao::CortaoPass`], and [`super::indirect::ssgi::SsgiPass`] read
 //! [`MinDepthPyramidPass::min_depth_pyramid`] and [`MinDepthPyramidPass::view_data`].
 
-use ghi::context::ContextCreate as _;
+use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
+use super::super::materials::features::VisibilityFeatures;
 use super::Pipelines;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The mips the first pass writes from one read of the depth buffer: half down to one thirty-second of the sink
@@ -194,7 +196,8 @@ pub(super) struct MinDepthPyramidPass {
 	pub(super) view_descriptor_set: ghi::DescriptorSetHandle,
 	/// The set that holds [`Self::view_data`] and the pyramid as the passes that march screen-space rays read them:
 	/// SSGI and the surfel and probe resolves.
-	pub(super) screen_trace_descriptor_set: ghi::DescriptorSetHandle,
+	/// Absent when the project builds in no pass that marches screen-space rays.
+	screen_trace_descriptor_set: Option<ghi::DescriptorSetHandle>,
 	/// The sampler SSGI and the surfel and probe resolves march [`Self::min_depth_pyramid`] through, texel by texel
 	/// down to the first pass's last mip, which their passes also read their other images through.
 	pub(super) trace_sampler: ghi::SamplerHandle,
@@ -222,10 +225,12 @@ impl MinDepthPyramidPass {
 	/// Creates the pyramid and the half-resolution camera constants, and requests the reduction pipeline.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		depth: ghi::BaseImageHandle,
 		receiver_bounds: ghi::BaseBufferHandle,
 		receiver_fit: ghi::BaseBufferHandle,
+		features: VisibilityFeatures,
 	) -> Self {
 		let view_data = context.build_buffer(super::frame_buffer("Half Resolution View Data"));
 		// The initial allocation keeps all declared mips valid before the first sink resize.
@@ -238,7 +243,7 @@ impl MinDepthPyramidPass {
 		);
 		// The pass gathers texel quads, which no sampler filter or reduction touches.
 		let point_sampler = context.build_sampler(super::point_sampler());
-		let descriptor_set = set_layouts::create_set(
+		let descriptor_set = layouts.create_set(
 			context,
 			set_layouts::DEPTH_PYRAMID,
 			"Min Depth Pyramid Descriptor Set",
@@ -261,7 +266,7 @@ impl MinDepthPyramidPass {
 		);
 		let level_descriptor_sets = std::array::from_fn(|index| {
 			let level = index as u32 + 1;
-			set_layouts::create_set(
+			layouts.create_set(
 				context,
 				set_layouts::DEPTH_PYRAMID_LEVEL,
 				"Min Depth Pyramid Level Descriptor Set",
@@ -275,7 +280,7 @@ impl MinDepthPyramidPass {
 		});
 		let tail_descriptor_sets = std::array::from_fn(|offset| {
 			let source_mip = MIN_DEPTH_PYRAMID_MIP_COUNT - 1 + offset as u32;
-			set_layouts::create_set(
+			layouts.create_set(
 				context,
 				set_layouts::DEPTH_PYRAMID_TAIL,
 				"Min Depth Pyramid Tail Descriptor Set",
@@ -298,7 +303,7 @@ impl MinDepthPyramidPass {
 				},
 			)
 		});
-		let view_descriptor_set = set_layouts::create_set(
+		let view_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::HALF_RESOLUTION_VIEW,
 			"Half Resolution View Descriptor Set",
@@ -306,13 +311,15 @@ impl MinDepthPyramidPass {
 		);
 		// SSGI and the surfel and probe resolves march the pyramid texel by texel, down to the first pass's last mip.
 		let trace_sampler = context.build_sampler(super::point_sampler().max_lod((MIN_DEPTH_PYRAMID_MIP_COUNT - 1) as f32));
-		let screen_trace_descriptor_set =
-			set_layouts::create_set(context, set_layouts::SCREEN_TRACE, "Screen Trace Descriptor Set", |set| {
+		let screen_trace = set_layouts::screen_trace(features, context.supports_ray_tracing());
+		let screen_trace_descriptor_set = screen_trace.map(|layer| {
+			layouts.create_set(context, layer, "Screen Trace Descriptor Set", |set| {
 				[
 					set.buffer("screen_view", view_data),
 					set.sampled("depth_pyramid", min_depth_pyramid, trace_sampler),
 				]
-			});
+			})
+		});
 
 		Self {
 			descriptor_set,
@@ -328,6 +335,13 @@ impl MinDepthPyramidPass {
 			view_data,
 			min_depth_pyramid,
 		}
+	}
+
+	/// Returns the set screen-space rays march the pyramid through, for a pass that marches them.
+	pub(super) fn screen_trace_set(&self) -> ghi::DescriptorSetHandle {
+		self.screen_trace_descriptor_set.expect(
+			"The screen trace set is missing. The most likely cause is a pass that marches screen-space rays without a feature `set_layouts::screen_trace` checks. Add the feature there.",
+		)
 	}
 
 	/// Uploads this frame's camera constants, resizes the pyramid, and returns the reduction recording. The pass also

@@ -57,7 +57,8 @@ impl BaseApplication {
 	/// # Configuration
 	/// - `log.level`: Sets the logger's filter, in `RUST_LOG` syntax: a level such as `debug`, or directives such as
 	///   `info,byte_engine::simulation::physics=trace`. `RUST_LOG` sets it too. Without it only errors print.
-	/// - `trace`: Prints every `tracing` span and event at `DEBUG` or less verbose levels to standard output.
+	/// - `trace`: Prints every `tracing` event at `DEBUG` or less verbose levels to standard output, and every span as
+	///   it closes, with how long it took.
 	///
 	/// With the `tracy` Cargo feature, spans and logs also stream to a connected Tracy profiler.
 	pub fn new(name: &str, parameters: &[Parameter]) -> BaseApplication {
@@ -200,8 +201,14 @@ fn install_subscriber(metrics: Arc<Metrics>, trace: bool, log_filter: Option<&st
 	use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
 	let subscriber = tracing_subscriber::registry()
-		.with(MetricsLayer::new(metrics))
-		.with(trace.then(|| tracing_subscriber::fmt::layer().with_filter(tracing_subscriber::filter::LevelFilter::DEBUG)));
+		// Filtered on its own, so the events it has no use for still reach the layers below.
+		.with(MetricsLayer::new(metrics).with_filter(tracing_subscriber::filter::filter_fn(MetricsLayer::tracks)))
+		.with(trace.then(|| {
+			tracing_subscriber::fmt::layer()
+				// Without span events the layer prints only events, and the engine reports its work as spans.
+				.with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+				.with_filter(tracing_subscriber::filter::LevelFilter::DEBUG)
+		}));
 
 	#[cfg(feature = "tracy")]
 	let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());

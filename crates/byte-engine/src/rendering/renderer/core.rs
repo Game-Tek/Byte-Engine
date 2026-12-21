@@ -765,6 +765,7 @@ impl Renderer {
 	}
 
 	fn initialize_scene_sink(&mut self, sink_id: SinkId) {
+		let _span = debug_span!("Renderer::initialize_scene_sink").entered();
 		// Every manager builds through `self`, so the list steps aside while they do.
 		let scene = scene_of(&self.sinks, sink_id);
 		let mut pipeline_managers = std::mem::take(&mut self.pipeline_managers);
@@ -1539,6 +1540,7 @@ impl Renderer {
 
 	/// Creates a window's swapchain and sink; pair with [`Self::create_camera`] and update via [`Self::set_window_features`].
 	pub fn create_window(&mut self, handle: Handle, window: Window) {
+		let _span = tracing::debug_span!("Renderer::create_window").entered();
 		let requested_features = window.features();
 		let name = window.name();
 		let extent = window.extent();
@@ -1605,6 +1607,7 @@ impl Renderer {
 					features: requested_features,
 				}));
 				self.main_window.get_or_insert(sink_id);
+				tracing::info!(name, "Window opened");
 				if let Some(camera) = camera {
 					self.open_scene_sink(sink_id, *camera);
 				} else {

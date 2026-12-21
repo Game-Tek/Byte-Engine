@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- You can see where startup time goes. The setup steps are now CPU spans, which the first tick's metrics row holds, and the first window, the first frame, a UI's first draw, and the editor's opening are [events](docs/reference/inspector.mdx#startup) that `--trace` prints.
+- `--trace` prints spans and events as documented. It used to print neither, because the metrics layer turned events off for every other layer, Tracy included.
 - Breaking: large bakes are much faster and their stores smaller: a map of 850,000 meshes bakes in 19 minutes instead of 52, and its index takes 3.7 GB instead of 11.2 GB. Bake your assets again. Three things changed:
   - A stored mesh names its material variants by ID instead of holding a copy of each, with its material and shaders. `Mesh::materials` and `MeshModel::materials` hold `Link`s, and `Mesh::material` returns one; request the variant by `Link::id`. See [links](docs/reference/resource-management.mdx#links).
   - The resources of one source file have neighboring [UIDs](docs/reference/resource-store.mdx#identity): a UID's first half comes from the ID up to its fragment, and its second half from the fragment. Payload files have new names.

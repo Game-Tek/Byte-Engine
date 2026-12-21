@@ -233,6 +233,8 @@ impl GraphicsApplication {
 		let start_time = std::time::Instant::now();
 
 		let application = BaseApplication::new(name, parameters);
+		// Opened once the base application installed the subscriber. Spans closed before the first tick count in its row.
+		let _span = debug_span!("GraphicsApplication::new").entered();
 		let messages = application.messages().clone();
 		let world_messages = application.message_bus().new_scope("world");
 		let application_events = application.events().clone();
@@ -256,6 +258,7 @@ impl GraphicsApplication {
 			.join(
 				(
 					|| {
+						let _span = debug_span!("GraphicsApplication::open_resource_store").entered();
 						ReDBStorageBackend::new_writable(
 							resources_path.clone(),
 							Some(ResourceStorageMode::Files),
@@ -344,10 +347,14 @@ impl GraphicsApplication {
 					},
 				),
 				|| {
-					let graphics_device = rendering::GraphicsDevice::new(
-						render_parameters,
-						rendering::pipelines::visibility::VisibilityFeatures::from_parameters(render_parameters).traces_rays(),
-					);
+					let graphics_device = debug_span!("GraphicsDevice::new").in_scope(|| {
+						rendering::GraphicsDevice::new(
+							render_parameters,
+							rendering::pipelines::visibility::VisibilityFeatures::from_parameters(render_parameters)
+								.traces_rays(),
+						)
+					});
+					let _span = debug_span!("Renderer::new").entered();
 					let (renderer, servers) = rendering::renderer::Renderer::new(
 						&graphics_device,
 						&world_messages,

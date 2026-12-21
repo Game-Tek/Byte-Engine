@@ -34,7 +34,7 @@ use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 use utils::sync::{Mutex, RwLock};
 
 /// The number of distinct metrics one application can track, across CPU spans and GPU counters.
-pub const METRIC_CAPACITY: usize = 128;
+pub const METRIC_CAPACITY: usize = 256;
 
 /// The number of ticks the ring retains before the oldest one is overwritten.
 pub const TICK_CAPACITY: usize = 1024;
@@ -237,7 +237,8 @@ impl Metrics {
 				sample.values[index] = self.cpu_accumulators[index].swap(0, Ordering::Relaxed);
 			}
 		}
-		if clock.presented && inner.time_to_first_frame.is_none() {
+		let first_presented = clock.presented && inner.time_to_first_frame.is_none();
+		if first_presented {
 			inner.time_to_first_frame = Some(clock.time);
 		}
 		if inner.ring.len() < TICK_CAPACITY {
@@ -247,6 +248,11 @@ impl Metrics {
 			inner.ring[next] = sample;
 		}
 		inner.next = (inner.next + 1) % TICK_CAPACITY;
+		// Collectors run inside the event, so they never wait on this lock.
+		drop(inner);
+		if first_presented {
+			tracing::info!(tick = clock.tick, time = ?clock.time, "First frame presented");
+		}
 	}
 
 	/// Returns the retained ticks after `since`, oldest first, or every retained tick when `since` is `None`.
@@ -530,7 +536,10 @@ impl MetricsLayer {
 		}
 	}
 
-	fn tracks(metadata: &Metadata<'_>) -> bool {
+	/// Returns whether the layer times `metadata`'s call site: a span at debug level or above.
+	///
+	/// Filter the layer with this function when you install it, so it doesn't turn events off for the other layers.
+	pub(crate) fn tracks(metadata: &Metadata<'_>) -> bool {
 		metadata.is_span() && *metadata.level() <= tracing::Level::DEBUG
 	}
 
@@ -552,16 +561,10 @@ where
 	S: tracing::Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
 	fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
-		if Self::tracks(metadata) {
-			self.metric(metadata);
-			Interest::always()
-		} else {
-			Interest::never()
-		}
-	}
-
-	fn enabled(&self, metadata: &Metadata<'_>, _: Context<'_, S>) -> bool {
-		Self::tracks(metadata)
+		// Registered before the span first opens, so its name is listed from then on. The interest stays open for every
+		// call site, because a layer that turns one down turns it down for all the others.
+		self.metric(metadata);
+		Interest::always()
 	}
 
 	fn on_new_span(&self, _: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
@@ -601,7 +604,12 @@ where
 mod tests {
 	use std::{sync::Arc, time::Duration};
 
-	use tracing_subscriber::layer::SubscriberExt as _;
+	use tracing_subscriber::{
+		Layer,
+		filter::filter_fn,
+		layer::{Context, SubscriberExt as _},
+	};
+	use utils::sync::Mutex;
 
 	use super::{METRIC_CAPACITY, MetricKind, Metrics, MetricsLayer, TICK_CAPACITY, TickClock};
 
@@ -688,9 +696,36 @@ mod tests {
 	}
 
 	#[test]
+	fn events_reach_the_layers_beside_the_metrics_layer() {
+		/// The `EventLog` struct stands for a layer that prints events, such as the one `trace` installs.
+		struct EventLog(Mutex<Vec<&'static str>>);
+
+		impl<S: tracing::Subscriber> Layer<S> for &'static EventLog {
+			fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+				self.0.lock().push(event.metadata().target());
+			}
+		}
+
+		let metrics = Arc::new(Metrics::new());
+		let log: &'static EventLog = Box::leak(Box::new(EventLog(Mutex::new(Vec::new()))));
+		let subscriber = tracing_subscriber::registry()
+			.with(MetricsLayer::new(Arc::clone(&metrics)).with_filter(filter_fn(MetricsLayer::tracks)))
+			.with(log);
+		tracing::subscriber::with_default(subscriber, || {
+			tracing::info!(target: "metrics-test-event", "An event");
+			metrics.end_tick(clock(0, true));
+			metrics.end_tick(clock(1, true));
+		});
+
+		// The first presented tick reports itself, once.
+		assert_eq!(*log.0.lock(), ["metrics-test-event", "byte_engine::core::metrics"]);
+	}
+
+	#[test]
 	fn the_layer_attributes_span_time_to_the_tick_it_ran_in() {
 		let metrics = Arc::new(Metrics::new());
-		let subscriber = tracing_subscriber::registry().with(MetricsLayer::new(Arc::clone(&metrics)));
+		let subscriber = tracing_subscriber::registry()
+			.with(MetricsLayer::new(Arc::clone(&metrics)).with_filter(filter_fn(MetricsLayer::tracks)));
 		tracing::subscriber::with_default(subscriber, || {
 			{
 				let span = tracing::debug_span!("metrics-test-outer");

@@ -183,6 +183,7 @@ fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
 /// Installs the editor over `app` (starts closed); call after game render passes and before the first window or deferred tasks thread so its pass draws last.
 /// Uses `fonts` (label/value via [`crate::ui::load_font`]; see [`Fonts`]) and `icons` (overrides e.g. [`views::icons::DELETE_ENTITY`]; see [`Icons`], [`crate::ui::Vector`]).
 pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, icons: Icons<'_>) -> Editor {
+	let _span = tracing::debug_span!("Editor::install").entered();
 	let fonts = typefaces(fonts);
 	let icons = views::icons::merged(icons);
 	let renders = crate::core::standalone::factory();
@@ -899,6 +900,7 @@ impl Editor {
 			return;
 		}
 		if open {
+			tracing::info!("Editor opened");
 			self.closing = false;
 			app.inspector()
 				.update_configuration("render.pass.editor", ConfigurationValue::from("enabled"));

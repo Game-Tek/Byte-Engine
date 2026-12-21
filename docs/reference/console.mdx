@@ -168,5 +168,5 @@ Set as described in [Startup parameters](/docs/reference/parameters).
 | Name | Accepts | Default | Effect |
 | --- | --- | --- | --- |
 | `log.level` | A filter in `RUST_LOG` syntax: a level such as `debug`, or directives such as `info,byte_engine::simulation::physics=trace` | `RUST_LOG` when set, otherwise only errors print | Sets which log records print. |
-| `trace` | Presence only; the value is ignored | Absent | Prints every tracing span and event at debug level or above to standard output. |
+| `trace` | Presence only; the value is ignored | Absent | Prints every tracing event at debug level or above to standard output, and every span when it closes, with how long it took. The [startup milestones](/docs/reference/inspector#startup) are among the events. |
 | `console.enabled` | Lenient boolean | `true` | Shows the log with a command line under it in the terminal that started the application. The [console](/docs/reference/console) starts only when standard input and standard output are both terminals. Set `false` when the application reads standard input or writes standard output itself. |

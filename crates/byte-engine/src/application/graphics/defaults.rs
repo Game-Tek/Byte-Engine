@@ -35,6 +35,7 @@ impl GraphicsApplication {
 	/// [`GraphicsApplication::add_deferred_task`]. Tasks run in registration order,
 	/// after the loader starts. Pipelines set up afterwards cannot add loader lanes.
 	pub fn launch_deferred_tasks_thread(&mut self) {
+		let _span = tracing::debug_span!("GraphicsApplication::launch_deferred_tasks_thread").entered();
 		let (loader, tasks) = self.take_loading_work();
 		self.threads
 			.push(Thread::new(self.application.events().listener(), move |mut events| {
@@ -73,6 +74,7 @@ impl GraphicsApplication {
 		&mut self,
 		configure: impl FnOnce(&mut AssetManager, &[Parameter]) + Send + 'static,
 	) {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_default_resource_and_asset_management").entered();
 		#[cfg(debug_assertions)]
 		{
 			use resource_management::parameters::Parameters as _;
@@ -114,6 +116,7 @@ impl GraphicsApplication {
 	/// The application tick translates window events and emits their resolved action
 	/// values.
 	pub fn setup_default_input(&mut self) {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_default_input").entered();
 		let input = &mut self.input;
 		let pointer = register_pointer_device_class(input);
 		let mouse = register_mouse_device_class(input);
@@ -139,6 +142,7 @@ impl GraphicsApplication {
 	/// worker, or publish an [`crate::audio::graph::AudioGraph`] or an [`crate::audio::graph::AudioGraphAsset`] on a scene, with a
 	/// transform under its handle to hear it through the scene's [`crate::audio::Microphone`].
 	pub fn setup_default_audio(&mut self) {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_default_audio").entered();
 		use resource_management::parameters::Parameters as _;
 
 		let layout = self.parameters().get_parameter("audio.speakers").and_then(speaker_layout);
@@ -226,6 +230,7 @@ impl GraphicsApplication {
 	/// Call before starting the loading thread and creating animators. Next, register graphs with
 	/// [`AnimationSystem::register`](crate::animation::system::AnimationSystem::register) and step the system each frame.
 	pub fn setup_animation_system(&mut self) -> crate::animation::system::AnimationSystem {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_animation_system").entered();
 		use resource_management::parameters::Parameters as _;
 
 		let (system, worker) = crate::animation::system::AnimationSystem::new(
@@ -250,6 +255,7 @@ impl GraphicsApplication {
 	/// [`SequenceSystem::step`](crate::sequence::SequenceSystem::step), after gameplay tasks and before animation and
 	/// physics.
 	pub fn setup_sequence_system(&mut self, kinds: crate::sequence::TrackKinds) -> crate::sequence::SequenceSystem {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_sequence_system").entered();
 		let (system, worker) =
 			crate::sequence::SequenceSystem::new(self.world(), self.messages(), kinds, self.resource_manager_handle());
 

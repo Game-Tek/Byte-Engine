@@ -416,10 +416,7 @@ pub(super) fn find_descendant(program: &Program, node: &NodeId, child_name: Name
 	let prefer_descendants_before_self = mode == DescendantSearch::NonIntrinsic
 		&& matches!(
 			program[node].node(),
-			Nodes::PushConstant { .. }
-				| Nodes::Member { .. }
-				| Nodes::Parameter { .. }
-				| Nodes::Input { .. }
+			Nodes::Input { .. }
 				| Nodes::Output { .. }
 				| Nodes::TaskPayload { .. }
 				| Nodes::Workgroup { .. }
@@ -450,11 +447,11 @@ pub(super) fn find_descendant(program: &Program, node: &NodeId, child_name: Name
 			.or_else(|| find_in_scope(program, program.root_declarations(), child_name)),
 		Nodes::Scope { children, .. } if mode == DescendantSearch::NonIntrinsic => find_in_scope(program, children, child_name),
 		Nodes::Scope { children, .. } | Nodes::Struct { fields: children, .. } | Nodes::PushConstant { members: children } => {
-			find_in_children(program, children, child_name, mode == DescendantSearch::NonIntrinsic, mode)
+			find_in_descendants(program, children, child_name, mode)
 		}
 		Nodes::Intrinsic { elements, .. } => {
 			if mode == DescendantSearch::Any {
-				find_in_children(program, elements, child_name, false, mode)
+				find_in_descendants(program, elements, child_name, mode)
 			} else {
 				None
 			}
@@ -488,20 +485,6 @@ pub(super) fn find_descendant(program: &Program, node: &NodeId, child_name: Name
 	})
 }
 
-pub(super) fn find_in_children(
-	program: &Program,
-	children: &[NodeId],
-	child_name: Name,
-	prefer_direct_children: bool,
-	mode: DescendantSearch,
-) -> Option<NodeId> {
-	if prefer_direct_children {
-		find_named_child(program, children, child_name).or_else(|| find_in_descendants(program, children, child_name, mode))
-	} else {
-		find_in_descendants(program, children, child_name, mode)
-	}
-}
-
 pub(super) fn find_named_child(program: &Program, children: &[NodeId], child_name: Name) -> Option<NodeId> {
 	children
 		.iter()
@@ -527,62 +510,7 @@ pub(super) fn find_in_function(
 	child_name: Name,
 	mode: DescendantSearch,
 ) -> Option<NodeId> {
-	find_named_child(program, params, child_name).or_else(|| {
-		statements
-			.iter()
-			.find_map(|statement| find_in_function_statement(program, statement, child_name, mode))
-	})
-}
-
-pub(super) fn find_in_function_statement(
-	program: &Program,
-	statement: &NodeId,
-	child_name: Name,
-	mode: DescendantSearch,
-) -> Option<NodeId> {
-	match program[statement].node() {
-		Nodes::Expression(expression) => find_in_function_expression(program, statement, expression, child_name, mode),
-		_ => None,
-	}
-}
-
-pub(super) fn find_in_function_expression(
-	program: &Program,
-	statement: &NodeId,
-	expression: &Expressions,
-	child_name: Name,
-	mode: DescendantSearch,
-) -> Option<NodeId> {
-	match mode {
-		DescendantSearch::Any => {
-			match expression {
-				Expressions::Operator { left, right, .. } => find_descendant(program, left, child_name, mode)
-					.or_else(|| find_descendant(program, right, child_name, mode)),
-				Expressions::Unary { operand, .. } => find_descendant(program, operand, child_name, mode),
-				Expressions::Ternary {
-					condition,
-					if_true,
-					if_false,
-				} => find_descendant(program, condition, child_name, mode)
-					.or_else(|| find_descendant(program, if_true, child_name, mode))
-					.or_else(|| find_descendant(program, if_false, child_name, mode)),
-				Expressions::VariableDeclaration { name, .. } if *name == child_name => Some(*statement),
-				Expressions::Accessor { left, right } => find_descendant(program, left, child_name, mode)
-					.or_else(|| find_descendant(program, right, child_name, mode)),
-				Expressions::Return { value } => value
-					.as_ref()
-					.and_then(|value| find_descendant(program, value, child_name, mode)),
-				_ => None,
-			}
-		}
-		DescendantSearch::NonIntrinsic => match expression {
-			Expressions::VariableDeclaration { name, .. } if *name == child_name => Some(*statement),
-			Expressions::Operator { left, .. } if is_declaration(program, left) => {
-				find_descendant(program, left, child_name, mode)
-			}
-			_ => None,
-		},
-	}
+	find_named_child(program, params, child_name).or_else(|| find_in_descendants(program, statements, child_name, mode))
 }
 
 /// Reports whether an assignment's left side declares a local, the only kind of statement that adds a name to scope.

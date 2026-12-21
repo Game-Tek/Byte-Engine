@@ -27,10 +27,13 @@ struct FusionSource {
 
 impl AssetHandler for FusionAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
-		r#type == "fusion"
+		r#type == "fusion" || r#type == "fusions"
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
+		if id.get_asset_type() == "fusions" {
+			return bake_catalog(context, id).await;
+		}
 		let fail = |message: String| {
 			context.error(format_args!("{message} See {}.", crate::online_docs_url(FUSION_DOCS_PATH)));
 			LoadErrors::FailedToProcess
@@ -40,18 +43,7 @@ impl AssetHandler for FusionAssetHandler {
 		let shader_id = format!("{fusion_id}#shader");
 
 		let source = context.resolve(id).await?;
-		let fusion: FusionSource = serde_json::from_slice(&source).map_err(|error| {
-			fail(format!(
-				"Fusion '{fusion_id}' could not be parsed: {error}. The most likely cause is invalid JSON or a field other than `name` and `steps`. Write the fusion as `{{\"name\": ..., \"steps\": [...]}}`."
-			))
-		})?;
-		if !(2..=pixel_chain::MAX_STEPS).contains(&fusion.steps.len()) {
-			return Err(fail(format!(
-				"Fusion '{fusion_id}' lists {} steps. The most likely cause is a fusion of one step, which needs no fusion, or of more steps than a fused shader runs. List 2 to {} step pipelines.",
-				fusion.steps.len(),
-				pixel_chain::MAX_STEPS
-			)));
-		}
+		let fusion = parse_fusion(&fusion_id, &source).map_err(fail)?;
 
 		// Each step pipeline bakes on its own too, so an unfused run of the step finds it.
 		let step_pipelines = context.bake_dependencies::<Pipeline>(&fusion.steps, 8).await?;
@@ -161,6 +153,51 @@ impl AssetHandler for FusionAssetHandler {
 	}
 }
 
+/// Parses and validates a `.fusion` file's JSON header.
+fn parse_fusion(fusion_id: &str, bytes: &[u8]) -> Result<FusionSource, String> {
+	let fusion: FusionSource = serde_json::from_slice(bytes).map_err(|error| {
+		format!(
+			"Fusion '{fusion_id}' could not be parsed: {error}. The most likely cause is invalid JSON or a field other than `name` and `steps`. Write the fusion as `{{\"name\": ..., \"steps\": [...]}}`."
+		)
+	})?;
+	if !(2..=pixel_chain::MAX_STEPS).contains(&fusion.steps.len()) {
+		return Err(format!(
+			"Fusion '{fusion_id}' lists {} steps. The most likely cause is a fusion of one step, which needs no fusion, or of more steps than a fused shader runs. List 2 to {} step pipelines.",
+			fusion.steps.len(),
+			pixel_chain::MAX_STEPS
+		));
+	}
+	Ok(fusion)
+}
+
+/// Bakes the [`FusionCatalog`] at `id` by reading only the JSON headers of every discoverable `.fusion` source,
+/// without baking any step pipeline or fused shader.
+async fn bake_catalog<'a>(context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
+	let sources = context.source_ids("*.fusion").await?;
+	let mut fusions = Vec::with_capacity(sources.len());
+	for source_id in sources {
+		let Ok(bytes) = context.resolve(ResourceId::new(&source_id)).await else {
+			log::error!(
+				"Fusion '{source_id}' could not be read while baking the fusion catalog. The most likely cause is an unreadable `.fusion` file. Fix or remove the file; until then it is left out of the catalog."
+			);
+			continue;
+		};
+		let parsed = parse_fusion(&source_id, &bytes);
+		drop(bytes);
+		match parsed {
+			Ok(fusion) => fusions.push(FusionCatalogEntry {
+				id: source_id,
+				steps: fusion.steps,
+			}),
+			Err(error) => log::error!("{error} Until it is fixed, it is left out of the fusion catalog."),
+		}
+	}
+	context
+		.store(ProcessedAsset::new(id, FusionCatalog { fusions }), &[])
+		.await
+		.map(drop)
+}
+
 use super::super::{
 	ResourceId,
 	shaders::besl::{chain_program, load_pixel_chain, parse_shader_settings},
@@ -168,7 +205,7 @@ use super::super::{
 };
 use crate::{
 	ProcessedAsset,
-	resources::shading::pipeline::{Pipeline, PipelineKind, PushConstantRange},
+	resources::shading::pipeline::{FusionCatalog, FusionCatalogEntry, Pipeline, PipelineKind, PushConstantRange},
 	shader::{ShaderGenerationSettings, generator::Stages, pixel_chain},
 };
 
@@ -366,6 +403,42 @@ pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u, exposure: Exposure) -
 			.bake("post/single.fusion")
 			.await
 			.expect_err("one step needs no fusion");
+	}
+
+	#[r#async::test]
+	async fn fusion_catalog_lists_fusions_without_baking_step_pipelines() {
+		use crate::resources::shading::pipeline::{FUSION_CATALOG_ID, FusionCatalog, FusionCatalogEntry};
+
+		let assets = AssetTestStorageBackend::new();
+		// Only the `.fusion` JSON exists — no `.pipeline` or `.besl` files — proving the catalog never bakes steps.
+		assets.add_file(
+			"post/display.fusion",
+			br#"{"name":"Display","steps":["post/expose.pipeline","post/encode.pipeline"]}"#,
+		);
+		assets.add_file("post/bad.fusion", br#"{"name":"Single","steps":["post/expose.pipeline"]}"#);
+
+		let manager = asset_manager(assets, MemoryStorageBackend::new());
+		manager
+			.bake(FUSION_CATALOG_ID)
+			.await
+			.expect("catalog should bake without step pipelines");
+
+		let resources = ResourceManager::from_boxed(manager.into_storage().1);
+		let catalog = resources
+			.request::<FusionCatalog>(FUSION_CATALOG_ID)
+			.await
+			.expect("catalog should be stored");
+		assert_eq!(
+			catalog.resource().fusions,
+			vec![FusionCatalogEntry {
+				id: "post/display.fusion".to_string(),
+				steps: vec!["post/expose.pipeline".to_string(), "post/encode.pipeline".to_string()],
+			}]
+		);
+		assert!(
+			resources.request::<Pipeline>("post/display.fusion").await.is_err(),
+			"baking the catalog must not bake individual fused pipelines"
+		);
 	}
 }
 

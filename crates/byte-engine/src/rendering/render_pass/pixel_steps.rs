@@ -120,49 +120,31 @@ where
 	}
 }
 
-/// The `Fusion` struct names one fused pipeline of the resource store and the step pipelines it runs, in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Fusion {
-	pub(crate) id: String,
-	pub(crate) steps: Vec<String>,
-}
+/// One fusion entry in the catalog: its `.fusion` resource ID and ordered step pipeline IDs.
+pub(crate) use resource_management::resources::shading::pipeline::FusionCatalogEntry as Fusion;
 
-/// Reads every fused pipeline of the store behind `resources`, after baking the stale fusions in development builds.
+/// Reads the baked fusion catalog from the store behind `resources` in a single request.
 ///
-/// A fused pipeline that can't be read is logged and left out.
+/// Missing or unreadable catalogs are logged and treated as empty, so every pixel step records on its own.
 pub(crate) async fn load_fusions(resources: &resource_management::ResourceManager) -> Vec<Fusion> {
-	use resource_management::resources::shading::pipeline::{Pipeline, PipelineKind};
+	use resource_management::resources::shading::pipeline::{FUSION_CATALOG_ID, FusionCatalog};
 
-	#[cfg(debug_assertions)]
-	resources.bake_discovered("fusion").await;
-
-	let query = resource_management::resource::storage_backend::Query::new("Pipeline").eq("kind", "fused");
-	let ids = match resources.query_ids(query).await {
-		Ok(page) => page.items,
+	match resources.request::<FusionCatalog>(FUSION_CATALOG_ID).await {
+		Ok(catalog) => catalog.resource().fusions.clone(),
 		Err(error) => {
 			log::error!(
-				"Failed to find the fused pipelines in the resource store: {error} The most likely cause is an unreadable resource store. Every pixel step records on its own."
+				"Failed to read the fusion catalog '{FUSION_CATALOG_ID}': {error} The most likely cause is a store baked without the fusion catalog. Bake with BELD or run with asset management enabled; until then every pixel step records on its own."
 			);
-			return Vec::new();
-		}
-	};
-	let mut fusions = Vec::with_capacity(ids.len());
-	for id in ids {
-		match resources.request::<Pipeline>(&id).await {
-			Ok(pipeline) => {
-				if let PipelineKind::Fused { steps, .. } = &pipeline.resource().kind {
-					fusions.push(Fusion {
-						steps: steps.iter().map(|step| step.to_string()).collect(),
-						id,
-					});
-				}
-			}
-			Err(error) => log::error!(
-				"Failed to read fused pipeline '{id}': {error} The most likely cause is a fusion that failed to bake. Fix the fusion; until then its steps record on their own."
-			),
+			Vec::new()
 		}
 	}
-	fusions
+}
+
+/// Reports whether `registrations` contains at least two consecutive pixel steps that a fusion could combine.
+pub(crate) fn has_adjacent_steps(registrations: &[(usize, Option<&str>)]) -> bool {
+	registrations
+		.windows(2)
+		.any(|pair| pair[0].1.is_some() && pair[1].1.is_some())
 }
 
 /// The `Planned` enum is one entry of a sink's post-scene passes, as [`plan`] groups the registrations, by their
@@ -551,5 +533,20 @@ mod tests {
 			let registrations = steps.iter().copied().enumerate().collect::<Vec<_>>();
 			assert_eq!(plan(&registrations, &fusions), expected, "{steps:?}");
 		}
+	}
+
+	#[test]
+	fn has_adjacent_steps_matches_only_when_two_steps_are_consecutive() {
+		use super::has_adjacent_steps;
+		let regs = |steps: &[Option<&'static str>]| steps.iter().copied().enumerate().collect::<Vec<_>>();
+		assert!(!has_adjacent_steps(&regs(&[])));
+		assert!(!has_adjacent_steps(&regs(&[Some("a")])));
+		assert!(!has_adjacent_steps(&regs(&[Some("a"), None, Some("b"), None, Some("c")])));
+		assert!(has_adjacent_steps(&regs(&[None, Some("a"), Some("b"), None])));
+
+		let separated = regs(&[Some("a"), None, Some("b")]);
+		let fusions = vec![fusion("ab", &["a", "b"])];
+		assert!(!has_adjacent_steps(&separated));
+		assert_eq!(plan(&separated, &fusions), plan(&separated, &[]));
 	}
 }

@@ -144,13 +144,11 @@ pub fn types(document: &Json) -> Vec<Option<Type>> {
 /// matches widths accepts. Returns `None` when it can't tell: when `to` or a node it reads still doesn't read, such
 /// as one whose required input is missing, or when the connection makes a loop.
 pub fn fits(document: &Json, from: &str, to: &str, field: &str) -> Option<bool> {
+	let (mut entries, positions) = index(document)?;
+	positions.get(from)?;
+	let target = *positions.get(to)?;
 	// The target's entry, connected to `from`, which the reader reads in place of the file's.
-	let mut connected = document["nodes"]
-		.as_array()?
-		.iter()
-		.filter_map(Json::as_object)
-		.find(|fields| fields.get("name").and_then(Json::as_str) == Some(to))?
-		.clone();
+	let mut connected = entries[target].1.clone();
 	connected.insert(field.to_string(), Json::from(from));
 	let kind = connected.get("node").and_then(Json::as_str).and_then(kinds::kind)?;
 	for input in kind.inputs {
@@ -158,9 +156,6 @@ pub fn fits(document: &Json, from: &str, to: &str, field: &str) -> Option<bool> 
 			connected.insert(input.name.to_string(), Json::from(0.0));
 		}
 	}
-	let (mut entries, positions) = index(document)?;
-	positions.get(from)?;
-	let target = *positions.get(to)?;
 	entries[target].1 = &connected;
 	match Reader::new(&entries, &positions).resolve(target) {
 		Ok(_) => Some(true),
@@ -411,15 +406,13 @@ impl<'d, 'e> Reader<'d, 'e> {
 					.to_string(),
 				r#type: field.r#type("type")?.ok_or_else(|| field.missing("type"))?,
 			},
-			"position" | "normal" | "tangent" | "bitangent" | "viewdirection" | "time" | "screenposition" => match kind {
-				"position" => Node::Position,
-				"normal" => Node::Normal,
-				"tangent" => Node::Tangent,
-				"bitangent" => Node::Bitangent,
-				"time" => Node::Time,
-				"screenposition" => Node::ScreenPosition,
-				_ => Node::ViewDirection,
-			},
+			"position" => Node::Position,
+			"normal" => Node::Normal,
+			"tangent" => Node::Tangent,
+			"bitangent" => Node::Bitangent,
+			"viewdirection" => Node::ViewDirection,
+			"time" => Node::Time,
+			"screenposition" => Node::ScreenPosition,
 			"geompropvalue" => Node::GeometricProperty {
 				name: field
 					.string("geomprop")?
@@ -430,14 +423,12 @@ impl<'d, 'e> Reader<'d, 'e> {
 			"texcoord" => Node::TexCoord {
 				index: field.integer("index")?.unwrap_or(0),
 			},
-			"scenecolor" | "sceneposition" => {
-				let texcoord = self.input(field, "texcoord")?;
-
-				match kind {
-					"scenecolor" => Node::SceneColor { texcoord },
-					_ => Node::ScenePosition { texcoord },
-				}
-			}
+			"scenecolor" => Node::SceneColor {
+				texcoord: self.input(field, "texcoord")?,
+			},
+			"sceneposition" => Node::ScenePosition {
+				texcoord: self.input(field, "texcoord")?,
+			},
 			"field" => Node::Field {
 				name: field.string("field")?.ok_or_else(|| field.missing("field"))?.to_string(),
 				position: self.input(field, "position")?,
@@ -530,15 +521,12 @@ impl<'d, 'e> Reader<'d, 'e> {
 				value: self.required(field, "in")?,
 				amount: self.or(field, "amount", 1.0)?,
 			},
-			"premult" | "unpremult" => {
-				let value = self.required(field, "in")?;
-
-				if kind == "premult" {
-					Node::Premultiply { value }
-				} else {
-					Node::Unpremultiply { value }
-				}
-			}
+			"premult" => Node::Premultiply {
+				value: self.required(field, "in")?,
+			},
+			"unpremult" => Node::Unpremultiply {
+				value: self.required(field, "in")?,
+			},
 			"switch" => Node::Switch {
 				which: self.or(field, "which", 0.0)?,
 				values: self.numbered(field, &NUMBERED_INPUTS)?,
@@ -570,12 +558,7 @@ impl<'d, 'e> Reader<'d, 'e> {
 				thickness: self.input(field, "thickness")?,
 				displacement: self.input(field, "displacement")?,
 			}),
-			_ => {
-				return Err(ParseError::UnknownKind {
-					node: name.to_string(),
-					kind: kind.to_string(),
-				});
-			}
+			_ => unreachable!("every kind in `kinds::KINDS` is handled above: `{kind}`"),
 		})
 	}
 

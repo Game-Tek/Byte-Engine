@@ -283,14 +283,9 @@ fn parse_metrics_query(query: Option<&str>) -> Result<MetricsQuery, ()> {
 		});
 	};
 	let [since, presented, limit] = parse_query(query, [&["since"], &["presented"], &["limit"]])?;
-	let presented = match presented.as_deref() {
-		None | Some("false") => false,
-		Some("true") => true,
-		Some(_) => return Err(()),
-	};
 	Ok(MetricsQuery {
 		since: since.map(|since| since.parse()).transpose().map_err(|_| ())?,
-		presented,
+		presented: parse_bool_param(presented.as_deref())?,
 		limit: limit.map(|limit| limit.parse()).transpose().map_err(|_| ())?,
 	})
 }
@@ -311,16 +306,10 @@ fn metrics_frames_response(inspector: &DefaultInspector, query: Option<&str>) ->
 		return response(StatusCode::BAD_REQUEST, METRICS_QUERY_ERROR);
 	};
 	let rows = inspector.metrics().ticks_since(query.since);
-	let rows = rows.iter().filter(|row| !query.presented || row.tick().presented);
+	let rows: Vec<_> = rows.iter().filter(|row| !query.presented || row.tick().presented).collect();
 	let rows = match query.limit {
-		Some(limit) => rows
-			.rev()
-			.take(limit)
-			.collect::<Vec<_>>()
-			.into_iter()
-			.rev()
-			.collect::<Vec<_>>(),
-		None => rows.collect(),
+		Some(limit) => &rows[rows.len().saturating_sub(limit)..],
+		None => &rows,
 	};
 	let mut body = Vec::new();
 	for row in rows {
@@ -372,8 +361,13 @@ fn events_response(inspector: &DefaultInspector, query: Option<&str>) -> Respons
 }
 
 fn json_response(value: &impl Serialize) -> Response<Body> {
+	json_response_with_status(StatusCode::OK, value)
+}
+
+fn json_response_with_status(status: StatusCode, value: &impl Serialize) -> Response<Body> {
 	match serde_json::to_vec(value) {
 		Ok(body) => Response::builder()
+			.status(status)
 			.header("Content-Type", "application/json")
 			.body(Body::from(body))
 			.expect("Inspector JSON response is valid. The most likely cause is an invalid static header name."),
@@ -443,13 +437,7 @@ fn configuration_response(inspector: &DefaultInspector, body: &mut Body) -> Resp
 		}
 	};
 	let event = inspector.update_configuration(&request.parameter, request.value);
-	match json_response(&event) {
-		mut accepted if accepted.status() == StatusCode::OK => {
-			*accepted.status_mut() = StatusCode::ACCEPTED;
-			accepted
-		}
-		failed => failed,
-	}
+	json_response_with_status(StatusCode::ACCEPTED, &event)
 }
 
 /// The `CaptureRequest` struct pairs one capture with the encoding its client asked for.
@@ -761,19 +749,23 @@ fn parse_screenshot_query(query: Option<&str>) -> Result<CaptureRequest, ()> {
 		query.ok_or(())?,
 		[&["sink"], &["pass"], &["target"], &["previous"], &["format"]],
 	)?;
-	let previous = match previous.as_deref() {
-		None | Some("false") => false,
-		Some("true") => true,
-		Some(_) => return Err(()),
-	};
 	CaptureFields {
 		sink: sink.ok_or(())?.parse().map_err(|_| ())?,
 		pass,
 		target,
-		previous,
+		previous: parse_bool_param(previous.as_deref())?,
 		format,
 	}
 	.resolve()
+}
+
+/// Parses an optional boolean query parameter (`true`/`false`, defaulting to `false`).
+fn parse_bool_param(value: Option<&str>) -> Result<bool, ()> {
+	match value {
+		None | Some("false") => Ok(false),
+		Some("true") => Ok(true),
+		Some(_) => Err(()),
+	}
 }
 
 /// Parses and decodes a fixed set of query fields without duplicates.

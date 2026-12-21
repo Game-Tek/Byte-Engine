@@ -229,10 +229,7 @@ pub(super) fn resolve_descriptor_type(
 		return super::attachments::resolve_input_attachment(format, attachment);
 	}
 
-	if format.is_some() && !matches!(
-		resource_type,
-		"StorageImage" | "StorageImageArray" | "StorageImage3D" | "Texture2D" | "Texture3D"
-	) {
+	if format.is_some() && !parser::descriptor_accepts_format(resource_type) {
 		return Err(LexError::invalid(format!(
 			"Resource type {resource_type} cannot declare a texel format. The most likely cause is that a format was attached to a descriptor that isn't a StorageImage, StorageImageArray, StorageImage3D, Texture2D, Texture3D, or InputAttachment. Remove the format."
 		)));

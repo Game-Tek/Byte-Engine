@@ -10,7 +10,9 @@ mod tree;
 
 #[cfg(test)]
 use expressions::*;
-pub(crate) use expressions::{MODULES_DOCS_PATH, ROOT_MODULES, check_module_declarations, parse};
+pub(crate) use expressions::{
+	MODULES_DOCS_PATH, ROOT_MODULES, check_module_declarations, descriptor_accepts_format, parse,
+};
 pub(crate) use operators::UNARY_PRECEDENCE;
 pub use operators::{Operators, UnaryOperators};
 pub use tree::{

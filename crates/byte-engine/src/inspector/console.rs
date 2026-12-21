@@ -454,8 +454,9 @@ impl Console {
 			return;
 		}
 
-		let before: String = self.line.chars().take(self.cursor).collect();
-		let (start, candidates, hint) = candidates(&before, sources);
+		let cursor_byte = self.byte_index(self.cursor);
+		let before = &self.line[..cursor_byte];
+		let (start, candidates, hint) = candidates(before, sources);
 		match candidates.as_slice() {
 			[only] => {
 				let replacement = only.insertion();
@@ -471,16 +472,11 @@ impl Console {
 			}
 			[first, rest @ ..] => {
 				let shared = rest.iter().fold(first.text.as_str(), |shared, candidate| {
-					let length = shared
-						.char_indices()
-						.zip(candidate.text.chars())
-						.find(|((_, a), b)| a != b)
-						.map_or(shared.len().min(candidate.text.len()), |((at, _), _)| at);
-					&shared[..length]
+					&shared[..common_prefix_len(shared, &candidate.text)]
 				});
 				// Keep typed text when fuzzy matches (e.g. handle-by-name) don't extend it.
-				let word: String = before.chars().skip(start).collect();
-				if starts_with_ignore_case(shared, &word) {
+				let word = &self.line[self.byte_index(start)..cursor_byte];
+				if starts_with_ignore_case(shared, word) {
 					self.replace_word(start, shared);
 				}
 				self.completion = Some(Completion {
@@ -853,13 +849,17 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 	}
 }
 
+/// Returns the byte length of the longest common UTF-8 prefix of `a` and `b`.
+fn common_prefix_len(a: &str, b: &str) -> usize {
+	a.char_indices()
+		.zip(b.chars())
+		.find(|((_, left), right)| left != right)
+		.map_or(a.len().min(b.len()), |((at, _), _)| at)
+}
+
 /// Strips `parent`'s shared directory prefix (or keeps `#fragment`) so nested rows only show what differs.
 fn relative_id<'a>(parent: &str, id: &'a str) -> &'a str {
-	let shared = parent
-		.char_indices()
-		.zip(id.chars())
-		.find(|((_, a), b)| a != b)
-		.map_or(parent.len().min(id.len()), |((at, _), _)| at);
+	let shared = common_prefix_len(parent, id);
 	if shared == parent.len() && id[shared..].starts_with('#') {
 		return &id[shared..];
 	}

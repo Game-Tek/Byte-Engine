@@ -15,7 +15,7 @@ use resource_management::{
 	types::Gamma,
 };
 use resource_management::{Reference, resource::reader::read_target::ReadTargetsMut};
-use utils::Extent;
+use utils::{Extent, hash::HashMap};
 
 use crate::core::{
 	execution::alley::Alley,
@@ -87,16 +87,9 @@ impl AssetHandler for LightmapAssetHandler {
 		// meshes and materials, and the loop runs once per lightmap bake.
 		for mesh in &scene.meshes {
 			match &mesh.source {
-				MeshSource::Resource(mesh) if !meshes.iter().any(|known: &String| known == mesh.as_ref()) => {
-					meshes.push(mesh.to_string());
-				}
-				// A mesh already listed bakes once.
-				MeshSource::Resource(_) => {}
+				MeshSource::Resource(mesh) => push_unique(&mut meshes, mesh.as_ref()),
 				MeshSource::Generated(generator) => {
-					let material = generator.material().unwrap_or(GENERATED_MESH_MATERIAL).to_string();
-					if !materials.contains(&material) {
-						materials.push(material);
-					}
+					push_unique(&mut materials, generator.material().unwrap_or(GENERATED_MESH_MATERIAL));
 				}
 			}
 		}
@@ -108,10 +101,7 @@ impl AssetHandler for LightmapAssetHandler {
 				.await
 				.map_err(|_| invalid(&format!("that the mesh '{mesh}' isn't baked")))?;
 			for variant in &mesh.resource().materials {
-				let variant = variant.id();
-				if !materials.iter().any(|known| known == variant.as_ref()) {
-					materials.push(variant.to_string());
-				}
+				push_unique(&mut materials, variant.id().as_ref());
 			}
 		}
 		context.bake_dependencies::<VariantModel>(&materials, 8).await?;
@@ -123,10 +113,8 @@ impl AssetHandler for LightmapAssetHandler {
 				.await
 				.map_err(|_| invalid(&format!("that the material '{variant}' isn't baked")))?;
 			for variable in &variant.resource().variables {
-				if let ValueModel::Image(image) = &variable.value
-					&& !textures.iter().any(|known: &String| known == image.id().as_ref())
-				{
-					textures.push(image.id().to_string());
+				if let ValueModel::Image(image) = &variable.value {
+					push_unique(&mut textures, image.id().as_ref());
 				}
 			}
 		}
@@ -277,13 +265,10 @@ pub(crate) fn collect_level(lightmap_id: &str, level: Level, payload: Vec<u8>) -
 	// A spawn places entity `n` at the `n`-th handle after the root.
 	let entity = |handle: Handle| handle.id() - root.id() - 1;
 
-	let transforms = drain(&mut transforms);
-	let transform_of = |handle: Handle| {
-		transforms
-			.iter()
-			.find(|(transform_handle, _)| *transform_handle == handle)
-			.map_or_else(Transform::default, |(_, transform)| transform.clone())
-	};
+	let transforms: HashMap<Handle, Transform> = std::iter::from_fn(|| transforms.read())
+		.map(|creation| (creation.handle(), creation.into_data()))
+		.collect();
+	let transform_of = |handle: Handle| transforms.get(&handle).cloned().unwrap_or_default();
 
 	let holders = drain(&mut lightmaps)
 		.into_iter()
@@ -329,6 +314,13 @@ pub(crate) fn collect_level(lightmap_id: &str, level: Level, payload: Vec<u8>) -
 	}
 
 	Ok(LevelScene { holder, meshes, lights })
+}
+
+/// Appends `id` to `ids` when it isn't already present, keeping insertion order.
+fn push_unique(ids: &mut Vec<String>, id: &str) {
+	if !ids.iter().any(|known| known == id) {
+		ids.push(id.to_owned());
+	}
 }
 
 /// Reads every component `listener` saw created, with its entity's handle, in publication order.

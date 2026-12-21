@@ -205,74 +205,83 @@ fn visible_rows(readback: &ghi::TextureReadback) -> Result<impl Iterator<Item = 
 		.map(move |row| &row[..row_size]))
 }
 
+/// Converts a clamped linear `[0, 1]` float (treating `NaN` as `0`) to an 8-bit channel value.
+fn linear_to_u8(value: f32) -> u8 {
+	(if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) } * 255.0).round() as u8
+}
+
 /// Encodes a supported texture readback as an RGBA8 PNG image.
 fn encode_png(readback: &ghi::TextureReadback) -> Result<Vec<u8>, String> {
-	if !matches!(
-		readback.format,
-		ghi::Formats::R8UNORM
-			| ghi::Formats::RG8UNORM
-			| ghi::Formats::RGBA8UNORM
-			| ghi::Formats::BGRAu8
-			| ghi::Formats::BGRAsRGB
-			| ghi::Formats::RGBA16UNORM
-			| ghi::Formats::RGBA16F
-			| ghi::Formats::RGBu11u11u10
-	) {
-		return Err(ghi::TextureTransferError::UnsupportedFormat(readback.format).to_string());
-	}
 	let width = readback.extent.width() as usize;
 	let height = readback.extent.height() as usize;
 
 	// Convert only visible pixels so GPU row padding never enters the image.
-	let mut rgba = Vec::with_capacity(width * 4 * height);
-	for row in visible_rows(readback)? {
-		match readback.format {
-			// Single-channel masks, such as contact shadows, read back as gray.
-			ghi::Formats::R8UNORM => {
+	let mut rgba = Vec::new();
+	let prepare = |rgba: &mut Vec<u8>| -> Result<_, String> {
+		let rows = visible_rows(readback)?;
+		rgba.reserve(width * 4 * height);
+		Ok(rows)
+	};
+	match readback.format {
+		// Single-channel masks, such as contact shadows, read back as gray.
+		ghi::Formats::R8UNORM => {
+			for row in prepare(&mut rgba)? {
 				for &value in row {
 					rgba.extend_from_slice(&[value, value, value, 255]);
 				}
 			}
-			// Two-channel images, such as GTAO's bent normal, keep red and green and leave blue empty.
-			ghi::Formats::RG8UNORM => {
+		}
+		// Two-channel images, such as GTAO's bent normal, keep red and green and leave blue empty.
+		ghi::Formats::RG8UNORM => {
+			for row in prepare(&mut rgba)? {
 				for pixel in row.as_chunks::<2>().0 {
 					rgba.extend_from_slice(&[pixel[0], pixel[1], 0, 255]);
 				}
 			}
-			// Packed masks, such as one sun's visibility per channel, keep their channels.
-			ghi::Formats::RGBA8UNORM => rgba.extend_from_slice(row),
-			ghi::Formats::BGRAu8 | ghi::Formats::BGRAsRGB => {
+		}
+		// Packed masks, such as one sun's visibility per channel, keep their channels.
+		ghi::Formats::RGBA8UNORM => {
+			for row in prepare(&mut rgba)? {
+				rgba.extend_from_slice(row);
+			}
+		}
+		ghi::Formats::BGRAu8 | ghi::Formats::BGRAsRGB => {
+			for row in prepare(&mut rgba)? {
 				for pixel in row.as_chunks::<4>().0 {
 					rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
 				}
 			}
-			ghi::Formats::RGBA16UNORM => {
+		}
+		ghi::Formats::RGBA16UNORM => {
+			for row in prepare(&mut rgba)? {
 				for channel in row.as_chunks::<2>().0 {
 					let value = u32::from(u16::from_ne_bytes([channel[0], channel[1]]));
 					rgba.push(((value * 255 + 32_767) / 65_535) as u8);
 				}
 			}
-			// HDR intermediates are written as linear values clamped to [0, 1], without tone mapping, so each
-			// channel reads back as the stored value.
-			ghi::Formats::RGBA16F => {
+		}
+		// HDR intermediates are written as linear values clamped to [0, 1], without tone mapping, so each
+		// channel reads back as the stored value.
+		ghi::Formats::RGBA16F => {
+			for row in prepare(&mut rgba)? {
 				for channel in row.as_chunks::<2>().0 {
 					let value = half::f16::from_bits(u16::from_ne_bytes([channel[0], channel[1]])).to_f32();
-					let value = if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) };
-					rgba.push((value * 255.0).round() as u8);
+					rgba.push(linear_to_u8(value));
 				}
 			}
-			// Packed HDR intermediates follow the same clamped linear convention, with opaque alpha.
-			ghi::Formats::RGBu11u11u10 => {
+		}
+		// Packed HDR intermediates follow the same clamped linear convention, with opaque alpha.
+		ghi::Formats::RGBu11u11u10 => {
+			for row in prepare(&mut rgba)? {
 				for pixel in row.as_chunks::<4>().0 {
 					for value in unpack_r11g11b10f(u32::from_ne_bytes(*pixel)) {
-						let value = if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) };
-						rgba.push((value * 255.0).round() as u8);
+						rgba.push(linear_to_u8(value));
 					}
 					rgba.push(255);
 				}
 			}
-			_ => unreachable!("screenshot format was validated before encoding"),
 		}
+		_ => return Err(ghi::TextureTransferError::UnsupportedFormat(readback.format).to_string()),
 	}
 
 	let width = u32::try_from(width)

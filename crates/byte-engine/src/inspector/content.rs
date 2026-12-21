@@ -230,12 +230,10 @@ impl DefaultInspector {
 	/// with [`Self::read_source_asset`]. The rules are specified under
 	/// [Source assets](/docs/reference/inspector#source-assets).
 	pub fn source_assets(&self, extension: &str) -> Result<Vec<String>, String> {
-		self.on_store("Source assets could not be listed.", |store| async move {
-			let suffix = format!(".{extension}");
-			let mut ids = with_assets(store, async |assets| assets.sources().await).await?;
-			ids.retain(|id| id.ends_with(&suffix));
-			Ok(ids)
-		})
+		let suffix = format!(".{extension}");
+		let mut ids = self.on_assets("Source assets could not be listed.", async |assets| assets.sources().await)?;
+		ids.retain(|id| id.ends_with(&suffix));
+		Ok(ids)
 	}
 
 	/// Returns every folder under the asset directory that holds a source asset, in a development build: `/` for the
@@ -243,17 +241,16 @@ impl DefaultInspector {
 	///
 	/// Use it to let a person pick where a new source asset goes, then write it with [`Self::write_source_asset`].
 	pub fn source_folders(&self) -> Result<Vec<String>, String> {
-		self.on_store("Source folders could not be listed.", |store| async move {
-			Ok(folders_of(&with_assets(store, async |assets| assets.sources().await).await?))
-		})
+		let ids = self.on_assets("Source folders could not be listed.", async |assets| assets.sources().await)?;
+		Ok(folders_of(&ids))
 	}
 
 	/// Returns the bytes of the source asset `id`, unchanged, in a development build: a `.bemx` graph's text or a PNG
 	/// image's encoded pixels alike. Next, write a changed text back with [`Self::write_source_asset`].
 	pub fn read_source_asset(&self, id: &str) -> Result<Vec<u8>, String> {
-		self.on_store("The source asset could not be read.", |store| async move {
-			let id = id.to_owned();
-			with_assets(store, async move |assets| assets.read_source(&id).await).await
+		let id = id.to_owned();
+		self.on_assets("The source asset could not be read.", async move |assets| {
+			assets.read_source(&id).await
 		})
 	}
 
@@ -262,9 +259,9 @@ impl DefaultInspector {
 	/// The application then bakes again what read it, as after any source change. Only in-process tools write: the
 	/// HTTP inspector has no authentication, so it never calls this.
 	pub fn write_source_asset(&self, id: &str, text: &str) -> Result<(), String> {
-		self.on_store("The source asset could not be written.", |store| async move {
-			let (id, text) = (id.to_owned(), text.to_owned());
-			with_assets(store, async move |assets| assets.write_source(&id, text.as_bytes()).await).await
+		let (id, text) = (id.to_owned(), text.to_owned());
+		self.on_assets("The source asset could not be written.", async move |assets| {
+			assets.write_source(&id, text.as_bytes()).await
 		})
 	}
 
@@ -272,19 +269,28 @@ impl DefaultInspector {
 	/// has a sidecar of its own, in a development build. Next, change one with [`Self::set_image_setting`]. The rules
 	/// are specified under [Source assets](/docs/reference/inspector#source-assets).
 	pub fn image_settings(&self, id: &str) -> Result<ResolvedImageSettings, String> {
-		self.on_store("The image settings could not be read.", |store| async move {
-			let id = id.to_owned();
-			with_assets(store, async move |assets| assets.image_settings(&id).await).await
+		let id = id.to_owned();
+		self.on_assets("The image settings could not be read.", async move |assets| {
+			assets.image_settings(&id).await
 		})
 	}
 
 	/// Sets `setting` in the sidecar of the standalone image source `id`, creating the sidecar when it's missing, in a
 	/// development build. The application then bakes the image again, as after any source change.
 	pub fn set_image_setting(&self, id: &str, setting: ImageSetting) -> Result<(), String> {
-		self.on_store("The image setting could not be changed.", |store| async move {
-			let id = id.to_owned();
-			with_assets(store, async move |assets| assets.set_image_setting(&id, setting).await).await
+		let id = id.to_owned();
+		self.on_assets("The image setting could not be changed.", async move |assets| {
+			assets.set_image_setting(&id, setting).await
 		})
+	}
+
+	/// Runs `operation` on the application's asset manager.
+	fn on_assets<T: Send + 'static>(
+		&self,
+		failure: &str,
+		operation: impl AsyncFnOnce(&resource_management::asset::manager::AssetManager) -> Result<T, String> + Send + 'static,
+	) -> Result<T, String> {
+		self.on_store(failure, |store| with_assets(store, operation))
 	}
 
 	/// Runs `operation` on the application's resource manager, on the calling thread under a runtime of its own, and

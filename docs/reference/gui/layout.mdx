@@ -254,6 +254,26 @@ the evaluation size, so a root anchored to the end or the center follows the
 evaluation size. A non-finite distance counts as 0. An absolute position given
 as a plain x and y is a start anchor on both axes.
 
+#### Fallbacks
+
+An absolute position can keep its container clear of a box, such as the pointer,
+by naming other places to try. It carries its own anchor pair, up to three
+fallback pairs, and one keep-out box in layout units from the viewport's
+top-left corner.
+
+| Rule | Value |
+| --- | --- |
+| Candidates | The position's own pair, then each fallback in the order given |
+| Candidate box | The container's logical box at that pair: its laid-out size, which is the same for every candidate, against the parent's box, before visual transforms |
+| Overlap | The candidate box and the keep-out box share area, or the keep-out box has no area and lies inside the candidate box. Boxes that only touch don't overlap. |
+| Pair taken | The first candidate that doesn't overlap the keep-out box; the position's own pair when every candidate overlaps it |
+| No keep-out box | The position's own pair is taken |
+| Choice | The index of the pair taken, readable after layout: 0 for the position's own pair, then 1 to 3 for the fallbacks in order |
+
+The keep-out box is a value the position holds. Layout doesn't follow the
+pointer, so a container moves to another candidate only when its position, its
+size, or its parent's box changes.
+
 ## Depth
 
 Depth decides what paints over what, and what a pointer hits first. It's local

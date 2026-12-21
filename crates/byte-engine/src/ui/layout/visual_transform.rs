@@ -279,6 +279,7 @@ mod tests {
 			content: Size::new(100, 40),
 			display_offset: Offset::new(0, 0),
 			hit_testable: false,
+			position_choice: 0,
 		};
 		let physical_positions = (0..=10)
 			.map(|step| {

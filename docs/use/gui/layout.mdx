@@ -40,6 +40,52 @@ window's layout size to `Engine::evaluate` and the anchored elements follow
 every resize; see [Keep an interface the same size on every display](#keep-an-interface-the-same-size-on-every-display).
 Inside a container, the anchor measures from that container's box.
 
+## Keep an element from appearing under the pointer
+
+A notification that appears where the pointer is covers what the player was
+about to click. To avoid that, give the position other places to try and the
+spot to stay clear of. Layout takes the first place where the element, at its
+real size, doesn't cover that spot.
+
+Read the pointer once, before you declare the element. The position keeps that
+spot, so the element doesn't move away when the pointer later moves onto it.
+
+```rust
+use byte_engine::ui::{Anchor, LayoutExtent, Position, Sizing};
+
+let pointer = root.pointer().await.position;
+let note = root
+	.element("note")
+	.container(move |c| {
+		c.position(
+			// The bottom-right corner, or the top-right one when the pointer is there.
+			Position::anchored(Anchor::End(16.0), Anchor::End(16.0))
+				.or(Anchor::End(16.0), Anchor::Start(16.0))
+				.clear_of(pointer),
+		)
+		.width(320.into())
+		.height(Sizing::fit())
+	})
+	.await;
+```
+
+A position holds up to three places added with `or`, tried in order. When none
+is clear, the element takes its first place.
+
+To learn where the element landed, such as to slide it in from the nearest
+edge, wait for its first layout and read the choice: 0 is the position's own
+place, and 1 to 3 are the places added with `or`.
+
+```rust
+note.extent_change(LayoutExtent::default()).await;
+let from_top = note.position_choice().await == Some(1);
+```
+
+Layout tests the places again whenever the element's size or its parent's box
+changes, such as when the window resizes. To keep the element where it first
+landed, set its position to that place alone with `update_container`. See
+[Fallbacks](/docs/reference/gui/layout#fallbacks) for the exact rules.
+
 ## Keep an interface the same size on every display
 
 Lay your interface out at the window's layout size, not its size in pixels.
@@ -217,6 +263,8 @@ put it. See [Scrolling](/docs/reference/gui/layout#scrolling).
 
 ## Rust API
 
+- [`Position`](/docs/api/latest/byte_engine/ui/geometry/Position)
+- [`Context::position_choice`](/docs/api/latest/byte_engine/ui/Context)
 - [`Sizing`](/docs/api/latest/byte_engine/ui/geometry/Sizing)
 - [`LayoutExtent`](/docs/api/latest/byte_engine/ui/layout/LayoutExtent)
 - [`Context::extent_change`](/docs/api/latest/byte_engine/ui/Context)

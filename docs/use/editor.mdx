@@ -309,9 +309,11 @@ panel. The panel reaches your game through the inspector, so its commands also w
 ## See warnings and errors
 
 While the editor is open, each warning and error your application logs shows as a toast in the window's bottom-right
-corner: what happened, over its likely cause. The newest toast is in front, with up to two older ones behind it. Move
-the pointer over them to spread them out and keep them from leaving; otherwise each one leaves after four seconds, or
-when you click its ×. A message that repeats counts up on its toast instead of adding another.
+corner: what happened, over its likely cause. A toast that would appear under the pointer shows in the top-right corner
+instead, so it never covers what you're about to click. In each corner the newest toast is in front, with the older
+ones behind it, up to three toasts in all. Move the pointer over a corner's toasts to spread them out and keep them
+from leaving; otherwise each one leaves after four seconds, or when you click its ×. A message that repeats counts up
+on its toast instead of adding another.
 
 Toasts show what `log.level` lets through, which is only errors unless you change it. To see warnings too, run with
 `RUST_LOG=warn` or set [`log.level`](/docs/reference/console#parameters) to `warn`.

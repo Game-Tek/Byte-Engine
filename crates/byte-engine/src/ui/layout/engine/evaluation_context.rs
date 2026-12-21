@@ -265,6 +265,18 @@ impl<C: 'static> EvaluationContext<C> {
 		self.read(|runtime, id| runtime.geometry.get(&id).map(|published| published.geometry))
 	}
 
+	/// Reads which place the last layout took for this absolutely positioned container, or `None` before it was laid
+	/// out: 0 for its position's own anchors, then 1 to 3 for the places added with
+	/// [`Position::or`](crate::ui::Position::or), in order. A component reads it to follow where its container landed,
+	/// such as a notification that enters from the edge it's against.
+	///
+	/// Await the first [`Self::extent_change`] before reading, so the container has been laid out. Next, to keep the
+	/// container at that place whatever moves later, set its position to that place alone with
+	/// [`Self::update_container`].
+	pub fn position_choice(&self) -> Read<C, Option<u8>> {
+		self.read(|runtime, id| runtime.geometry.get(&id).map(|published| published.position_choice))
+	}
+
 	/// Waits until this element's [`LayoutExtent`] differs from `known`, then resolves with the new one.
 	///
 	/// Use it to follow what the engine decides about a container's size:

@@ -1939,7 +1939,9 @@ use crate::rendering::{
 		Installed, InstalledBackground, InstalledFeature, InstalledPasses, InstalledSceneBackground, MainPlace,
 		MainRenderTarget, PassHints, RenderFeature, RenderFeatureId, RenderPass, RenderPassBuilder, RenderPassState,
 		SceneBackground, SceneBackgroundFrame, SinkScope,
-		pixel_steps::{Fusion, InstalledStep, InstalledSteps, PixelRun, PixelStep, Planned, load_fusions, plan},
+		pixel_steps::{
+			Fusion, InstalledStep, InstalledSteps, PixelRun, PixelStep, Planned, has_adjacent_steps, load_fusions, plan,
+		},
 	},
 };
 use crate::{

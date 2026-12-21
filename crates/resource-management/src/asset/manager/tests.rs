@@ -1435,3 +1435,30 @@ async fn validators_reject_oversized_resources_on_every_store_path_without_stori
 		"Rejected resource '2048.slice.script'. The payload is 2048 bytes, over the 1024-byte limit."
 	);
 }
+
+#[r#async::test]
+async fn concurrent_roots_share_epoch_while_sequential_roots_catch_edits() {
+	let s = Scripted::with_files(&[
+		("shared.script", "payload v1"),
+		("a.script", "dep shared.script"),
+		("b.script", "dep shared.script"),
+	]);
+	s.bake_if_stale("a.script").await.unwrap();
+	s.bake_if_stale("b.script").await.unwrap();
+
+	let epoch_before = s.manager.epoch.load(Ordering::Acquire);
+	s.manager.with_workers(async |workers| {
+		utils::r#async::try_join_all([workers.bake_if_stale("a.script"), workers.bake_if_stale("b.script")])
+			.await
+			.unwrap();
+	});
+	// Both concurrent roots ran in one burst, so epoch advanced once rather than once per root.
+	assert_eq!(s.manager.epoch.load(Ordering::Acquire), epoch_before + 1);
+	assert_eq!(s.bakes("shared.script"), 1);
+
+	// A source edit between bursts is still caught by the next sequential root.
+	s.add("shared.script", "payload v2");
+	s.bake_if_stale("a.script").await.unwrap();
+	assert_eq!(s.manager.epoch.load(Ordering::Acquire), epoch_before + 2);
+	assert_eq!(s.bakes("shared.script"), 2);
+}

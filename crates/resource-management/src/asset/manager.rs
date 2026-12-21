@@ -113,7 +113,12 @@ struct RootInFlight<'w, 's> {
 
 impl<'w, 's> RootInFlight<'w, 's> {
 	fn enter(workers: &'w AssetWorkers<'s>) -> Self {
-		workers.manager.roots_in_flight.fetch_add(1, Ordering::AcqRel);
+		let previous = workers.manager.roots_in_flight.fetch_add(1, Ordering::AcqRel);
+		// Without `verify_once`, advance epoch when a new burst starts after going idle so edits missed by the watcher
+		// are still caught, while concurrent roots in the same burst share one freshness cache.
+		if previous == 0 && !workers.manager.verify_once {
+			workers.manager.epoch.fetch_add(1, Ordering::AcqRel);
+		}
 		Self { workers, left: false }
 	}
 
@@ -746,11 +751,6 @@ impl<'s> AssetWorkers<'s> {
 	/// Refreshes tracked root `id` in the background and publishes updates via [`crate::resource::ResourceUpdateListener`] when newer.
 	#[cfg(debug_assertions)]
 	pub(crate) fn refresh(&self, id: &str) {
-		// Stand in for a root request by advancing epoch so cached checks don't mask source edits.
-		if !self.manager.verify_once {
-			self.manager.epoch.fetch_add(1, Ordering::AcqRel);
-		}
-
 		if begin_reload(&mut self.manager.hot_reload.lock().reloads, id) {
 			self.dispatch_reload(id.to_owned());
 		}
@@ -869,11 +869,6 @@ impl<'s> AssetWorkers<'s> {
 		}
 
 		let is_root = matches!(origin, BakeOrigin::Root | BakeOrigin::Background);
-
-		// Without `verify_once`, advance epoch per root request so edits missed by the watcher are still caught.
-		if matches!(origin, BakeOrigin::Root) && !self.manager.verify_once {
-			self.manager.epoch.fetch_add(1, Ordering::AcqRel);
-		}
 
 		// Counting starts before admission, so roots still waiting for memory keep the flush from running early.
 		let root = is_root.then(|| RootInFlight::enter(self));

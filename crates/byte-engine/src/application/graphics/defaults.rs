@@ -355,6 +355,7 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 			.assembled_resources()
 			.iter()
 			.chain(shader_variants_resources())
+			.chain(std::iter::once(&resource_management::resources::shading::pipeline::FUSION_CATALOG_ID))
 			.map(|id| (*id).to_string())
 			.collect(),
 	);

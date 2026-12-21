@@ -14,7 +14,6 @@ use crate::rendering::{
 	Sink,
 	debug::debug_views::{DebugViewSettings, DebugViews, MAX_VIEWS_PER_PASS},
 	render_pass::bypass::ImageBypassPass,
-	shaders::set_layout::{Layer, SetLayouts},
 	targets::render_targets::{Placement, RenderTargets, TargetScale},
 };
 
@@ -54,14 +53,6 @@ pub trait RenderFeature: Sized + 'static {
 
 	/// Builds the pass of the sink whose graph `builder` builds, when the sink joins the render graph.
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> Self::Pass;
-
-	/// Returns the layers whose descriptor sets [`Self::create_pass`] creates, each with a shader its layout is read from.
-	///
-	/// The renderer reads them in the background and builds no pass before they arrived. Next, get each layout from
-	/// [`RenderPassBuilder::layouts`]. A pass that creates its sets from its published pipelines declares none.
-	fn layers(&self) -> &[Layer] {
-		&[]
-	}
 
 	/// Whether passes draw over `main` via [`RenderPassBuilder::draw_over_main`] instead of replacing it, letting trailing overlays draw directly onto the final target.
 	fn draws_over(&self) -> bool {
@@ -673,8 +664,6 @@ pub struct RenderPassBuilder<'a> {
 	external_writable_targets: Vec<(String, ghi::ImageOrSwapchain)>,
 	images: &'a mut RenderTargets,
 	pipeline_manager: crate::rendering::PipelineManagerClient,
-	/// The layouts of every layer a scene pipeline or feature declared.
-	layouts: &'a SetLayouts,
 	/// The targets a scene pipeline asked the scene background to fill; see [`Self::create_scene_background`].
 	scene_background: Option<SceneBackgroundTargets>,
 	/// Fallback copy forwarding `main` when the pass is idle and aliasing is unavailable.
@@ -697,7 +686,6 @@ impl<'a> RenderPassBuilder<'a> {
 		sink_id: usize,
 		final_target: MainRenderTarget,
 		pipeline_manager: crate::rendering::PipelineManagerClient,
-		layouts: &'a SetLayouts,
 		node: crate::rendering::targets::render_targets::RenderNode,
 		place: MainPlace,
 		debug_view_settings: DebugViewSettings,
@@ -714,7 +702,6 @@ impl<'a> RenderPassBuilder<'a> {
 			external_writable_targets: Vec::new(),
 			images,
 			pipeline_manager,
-			layouts,
 			scene_background: None,
 			main_copy: None,
 			gpu_counters: Vec::new(),
@@ -1095,13 +1082,6 @@ impl<'a> RenderPassBuilder<'a> {
 	/// Returns a client for requesting pipelines shared by renderer dependants.
 	pub fn pipeline_manager(&self) -> &crate::rendering::PipelineManagerClient {
 		&self.pipeline_manager
-	}
-
-	/// Returns the layouts of the layers this pass declared with [`RenderFeature::layers`], or its scene pipeline with
-	/// [`crate::rendering::pipelines::pipeline_manager::PipelineManager::layers`]. Next, create a set with
-	/// [`SetLayouts::create_set`].
-	pub fn layouts(&self) -> &'a SetLayouts {
-		self.layouts
 	}
 
 	/// Whether this pass is terminal and must use [`Self::create_main_render_target`] rather than [`Self::render_to`].

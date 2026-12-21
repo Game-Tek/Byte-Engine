@@ -4,18 +4,43 @@
 use super::*;
 
 impl PipelineManager for VisibilityPipelineManager {
-	fn layers(&self) -> &[Layer] {
-		&self.layers
+	fn try_build(&mut self, context: &mut ghi::implementation::Context) -> bool {
+		if self.world.is_some() {
+			return true;
+		}
+		if self
+			.layout_pipelines
+			.iter()
+			.any(|&(layer, pipeline)| self.pipeline_manager.layout(pipeline, layer).is_none())
+		{
+			return false;
+		}
+		let mut layouts = SetLayouts::default();
+		for &(layer, pipeline) in &self.layout_pipelines {
+			let layout = self
+				.pipeline_manager
+				.layout(pipeline, layer)
+				.expect("Layout was verified present above.");
+			layouts.insert(layer, layout);
+		}
+		if let Some(build) = self.build.take() {
+			let mut world = build(context, layouts);
+			for pending in self.pending_sinks.drain(..) {
+				world.finish_sink(context, pending);
+			}
+			self.world = Some(world);
+		}
+		self.world.is_some()
 	}
 
-	fn build(&mut self, context: &mut ghi::implementation::Context, layouts: &SetLayouts) {
-		if let Some(build) = self.build.take() {
-			self.world = Some(build(context, layouts));
-		}
+	fn is_ready(&self) -> bool {
+		self.world.is_some()
 	}
 
 	fn update(&mut self, transforms: &ShownTransforms) {
-		self.world().update(transforms);
+		if let Some(world) = &mut self.world {
+			world.update(transforms);
+		}
 	}
 
 	fn prepare<'a>(
@@ -29,21 +54,118 @@ impl PipelineManager for VisibilityPipelineManager {
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		fields: &Fields,
 	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
-		self.world()
-			.prepare(frame, sinks, frame_allocator, transforms, alley, time, background, fields)
+		let Some(world) = &mut self.world else {
+			return SmallVec::new();
+		};
+		world.prepare(frame, sinks, frame_allocator, transforms, alley, time, background, fields)
 	}
 
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
-		self.world().create_sink(sink_id, render_pass_builder);
-	}
-}
+		// Lit and depth keep a copy per frame in flight: reflection rays read the light and depth the previous frame left.
+		// In deferred mode, opaque lighting, subsurface, and transparents all write `Lit` as a render-target attachment,
+		// so omitting `Uses::Storage` avoids `MTLTextureUsage::ShaderWrite` and preserves Apple Silicon hardware lossless
+		// compression across every pass that reads or writes `Lit`.
+		let lit_uses = if self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
+			ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::TransferDestination
+		} else {
+			ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage | ghi::Uses::TransferDestination
+		};
+		let lit = render_pass_builder.create_history_target(
+			ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, lit_uses).name("Lit"),
+			1,
+		);
+		let depth = render_pass_builder.create_history_target(
+			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil | ghi::Uses::Image)
+				.name("Depth")
+				.optimized_clear_value(ghi::ClearValue::Depth(0.0)),
+			1,
+		);
+		// One 32-bit visibility ID per pixel, which names the drawn triangle through the frame's work items.
+		let visibility = render_pass_builder.create_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image)
+				.name("Visibility"),
+		);
+		// The transparent draw's nearest blended surface, resolved in tile memory so it never writes `Depth`.
+		let transparent_depth = render_pass_builder.create_transient_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil).name("Transparent Depth"),
+		);
+		// The blended layer's visibility IDs, which only a frame that takes screen queries stores to `Visibility`.
+		let transparent_visibility = render_pass_builder.create_transient_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget).name("Transparent Visibility"),
+		);
+		let transparent_reflections = create_transparent_reflection_targets(render_pass_builder);
+		render_pass_builder.alias("Depth", "depth");
+		render_pass_builder.alias("Lit", "main");
+		render_pass_builder.create_scene_background(crate::rendering::render_pass::SceneBackgroundTargets {
+			color: lit.into(),
+			depth: depth.into(),
+		});
+		let indirect_diffuse = create_indirect_diffuse_targets(render_pass_builder);
+		let diffuse_radiance = self
+			.settings
+			.features()
+			.ssgi
+			.then(|| create_diffuse_radiance_target(render_pass_builder));
+		let sun_visibility = create_sun_visibility_targets(render_pass_builder, self.settings.features().shadowed_suns);
+		let ambient_occlusion = create_ambient_occlusion_targets(render_pass_builder);
+		let fog_light = create_fog_light_target(render_pass_builder);
+		let backdrop = create_backdrop_target(render_pass_builder);
+		let subsurface = self
+			.settings
+			.features()
+			.subsurface
+			.then(|| create_subsurface_targets(render_pass_builder));
+		let velocity = create_velocity_targets(render_pass_builder);
+		let shading_rate = self
+			.settings
+			.features()
+			.shading_rate
+			.then(|| create_shading_rate_targets(render_pass_builder));
+		let gbuffer = (self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred)
+			.then(|| super::super::render_pass::create_gbuffer_targets(render_pass_builder));
+		let stage_counters = super::super::render_pass::StageCounters::new(render_pass_builder);
+		let surfel_gi = self.settings.features().surfel_gi && self.ray_tracing;
+		let surfels = surfel_gi.then(|| create_surfel_targets(render_pass_builder));
+		let probe_gi = self.settings.features().probe_gi && self.ray_tracing;
+		// A pass declares at most eight views, so the two after material evaluation's are surfel GI's when it is built
+		// in, and probe GI's otherwise.
+		let debug_views = render_pass_builder.debug_views(if surfel_gi {
+			&SURFEL_DEBUG_VIEW_NAMES
+		} else if probe_gi {
+			&PROBE_DEBUG_VIEW_NAMES
+		} else {
+			&super::super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES
+		});
 
-impl VisibilityPipelineManager {
-	/// Returns the built world.
-	fn world(&mut self) -> &mut VisibilityWorld {
-		self.world.as_mut().expect(
-			"The visibility pipeline isn't built. The most likely cause is that its renderer drew or updated it before `PipelineManager::build`. Build it first.",
-		)
+		let pending = PendingSink {
+			id: sink_id,
+			targets: SinkTargets {
+				lit,
+				depth,
+				visibility: visibility.into(),
+				transparent_depth: transparent_depth.into(),
+				transparent_visibility: transparent_visibility.into(),
+				transparent_reflections,
+				indirect_diffuse,
+				diffuse_radiance,
+				surfels,
+				sun_visibility,
+				ambient_occlusion,
+				fog_light,
+				backdrop,
+				subsurface,
+				velocity,
+				gbuffer,
+				shading_rate,
+			},
+			stage_counters,
+			debug_views,
+		};
+		if let Some(world) = &mut self.world {
+			world.finish_sink(render_pass_builder.context(), pending);
+		} else {
+			self.pending_sinks.push(pending);
+		}
 	}
 }
 
@@ -621,119 +743,23 @@ impl VisibilityWorld {
 		commands
 	}
 
-	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
-		// Lit and depth keep a copy per frame in flight: reflection rays read the light and depth the previous frame left.
-		// In deferred mode, opaque lighting, subsurface, and transparents all write `Lit` as a render-target attachment,
-		// so omitting `Uses::Storage` avoids `MTLTextureUsage::ShaderWrite` and preserves Apple Silicon hardware lossless
-		// compression across every pass that reads or writes `Lit`.
-		let lit_uses = if self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
-			ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::TransferDestination
-		} else {
-			ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage | ghi::Uses::TransferDestination
-		};
-		let lit = render_pass_builder.create_history_target(
-			ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, lit_uses).name("Lit"),
-			1,
-		);
-		let depth = render_pass_builder.create_history_target(
-			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil | ghi::Uses::Image)
-				.name("Depth")
-				.optimized_clear_value(ghi::ClearValue::Depth(0.0)),
-			1,
-		);
-		// One 32-bit visibility ID per pixel, which names the drawn triangle through the frame's work items.
-		let visibility = render_pass_builder.create_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget | ghi::Uses::Image)
-				.name("Visibility"),
-		);
-		// The transparent draw's nearest blended surface, resolved in tile memory so it never writes `Depth`.
-		let transparent_depth = render_pass_builder.create_transient_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::Depth32, ghi::Uses::DepthStencil).name("Transparent Depth"),
-		);
-		// The blended layer's visibility IDs, which only a frame that takes screen queries stores to `Visibility`.
-		let transparent_visibility = render_pass_builder.create_transient_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget).name("Transparent Visibility"),
-		);
-		let transparent_reflections = create_transparent_reflection_targets(render_pass_builder);
-		render_pass_builder.alias("Depth", "depth");
-		render_pass_builder.alias("Lit", "main");
-		render_pass_builder.create_scene_background(crate::rendering::render_pass::SceneBackgroundTargets {
-			color: lit.into(),
-			depth: depth.into(),
-		});
-		let indirect_diffuse = create_indirect_diffuse_targets(render_pass_builder);
-		let diffuse_radiance = self
-			.settings
-			.features()
-			.ssgi
-			.then(|| create_diffuse_radiance_target(render_pass_builder));
-		let sun_visibility = create_sun_visibility_targets(render_pass_builder, self.settings.features().shadowed_suns);
-		let ambient_occlusion = create_ambient_occlusion_targets(render_pass_builder);
-		let fog_light = create_fog_light_target(render_pass_builder);
-		let backdrop = create_backdrop_target(render_pass_builder);
-		let subsurface = self
-			.settings
-			.features()
-			.subsurface
-			.then(|| create_subsurface_targets(render_pass_builder));
-		let velocity = create_velocity_targets(render_pass_builder);
-		let shading_rate = self
-			.settings
-			.features()
-			.shading_rate
-			.then(|| create_shading_rate_targets(render_pass_builder));
-		let gbuffer = (self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred)
-			.then(|| super::super::render_pass::create_gbuffer_targets(render_pass_builder));
-		let stage_counters = super::super::render_pass::StageCounters::new(render_pass_builder);
-		let surfel_gi = self.surfel_pool.is_some();
-		let surfels = surfel_gi.then(|| create_surfel_targets(render_pass_builder));
-		let probe_gi = self.probe_volume.is_some();
-		// A pass declares at most eight views, so the two after material evaluation's are surfel GI's when it is built
-		// in, and probe GI's otherwise.
-		let debug_views = render_pass_builder.debug_views(if surfel_gi {
-			&SURFEL_DEBUG_VIEW_NAMES
-		} else if probe_gi {
-			&PROBE_DEBUG_VIEW_NAMES
-		} else {
-			&super::super::materials::shader_generator::MATERIAL_DEBUG_VIEW_NAMES
-		});
-
-		let layouts = render_pass_builder.layouts();
-		let context = render_pass_builder.context();
+	fn finish_sink(&mut self, context: &mut ghi::implementation::Context, pending: PendingSink) {
 		let render_pass = VisibilityRenderPass::new(
 			context,
-			layouts,
+			&self.layouts,
 			self.pipeline_manager.clone(),
 			self.scene.descriptor_set,
 			self.scene.views_buffer.into(),
 			self.scene.lighting_data,
 			self.scene.decal_table,
-			SinkTargets {
-				lit,
-				depth,
-				visibility: visibility.into(),
-				transparent_depth: transparent_depth.into(),
-				transparent_visibility: transparent_visibility.into(),
-				transparent_reflections,
-				indirect_diffuse,
-				diffuse_radiance,
-				surfels,
-				sun_visibility,
-				ambient_occlusion,
-				fog_light,
-				backdrop,
-				subsurface,
-				velocity,
-				gbuffer,
-				shading_rate,
-			},
+			pending.targets,
 			&self.shadow_maps,
 			&self.virtual_shadow_maps,
-			stage_counters,
+			pending.stage_counters,
 			self.settings.features(),
 			self.settings.instance_capacity.meshlet_groups,
-			probe_gi,
-			debug_views,
+			self.probe_volume.is_some(),
+			pending.debug_views,
 			self.blue_noise,
 			self.cortao_tables,
 			self.geometry.previous_vertex_deltas,
@@ -741,7 +767,7 @@ impl VisibilityWorld {
 		);
 		context.write(&self.environment.bound.descriptor_writes(render_pass.material_evaluation()));
 		self.sink_states.push(SinkState {
-			id: sink_id,
+			id: pending.id,
 			render_pass,
 		});
 	}

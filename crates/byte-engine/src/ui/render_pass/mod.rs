@@ -3,7 +3,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 use ghi::{
-	context::{Context as _, ContextCreate as _},
+	context::ContextCreate as _,
 	submission::command_buffer::{
 		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
 		CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode,
@@ -59,6 +59,18 @@ use snapshot::update_from_render;
 use uploads::*;
 
 use crate::ui::components::image::ImageSource;
+
+/// Descriptor sets of a [`UiRenderPass`], created lazily on the first frame its pipelines are published.
+struct UiDescriptorSets {
+	/// The layout of [`Self::descriptor_set`], which names the ubershader's bindings when frames rebind them.
+	layout: SetLayout,
+	descriptor_set: ghi::DescriptorSetHandle,
+	/// One descriptor set per blur stage, indexed like [`UI_BLUR_STAGES`].
+	blur_sets: [ghi::DescriptorSetHandle; UI_BLUR_STAGES.len()],
+	blur_resolve_descriptor_set: ghi::DescriptorSetHandle,
+	/// Descriptor set for [`Presentation::Over`] or [`Presentation::Composite`]; `None` for [`Presentation::Layer`].
+	present_set: Option<ghi::DescriptorSetHandle>,
+}
 
 /// The `UiText` struct owns the glyph outlines and GPU buffers of the text renderer.
 struct UiText {
@@ -138,9 +150,12 @@ pub struct UiRenderPass {
 	primitives: Vec<UiPrimitive>,
 	/// Which frame sequences' copies of the primitive and mask buffers hold the prepared frame's records.
 	primitive_copies_current: [bool; ghi::MAX_FRAMES_IN_FLIGHT],
-	/// The layout of [`Self::descriptor_set`], which names the ubershader's bindings when frames rebind them.
-	layout: SetLayout,
-	descriptor_set: ghi::DescriptorSetHandle,
+	/// Created lazily on the first frame the UI pipelines are published.
+	sets: Option<UiDescriptorSets>,
+	/// Placeholder 1x1 texture bound to unused ubershader texture slots.
+	unused_texture: ghi::BaseImageHandle,
+	/// Scene image under the UI, or `None` on a camera-less window.
+	scene: Option<ghi::ImageOrSwapchain>,
 	image_sampler: ghi::SamplerHandle,
 	image_textures: HashMap<u64, UiImageTexture>,
 	/// Owned image textures no slot uses, kept for the next bitmap, since GHI images are never destroyed.
@@ -155,15 +170,12 @@ pub struct UiRenderPass {
 	blur_filter_pipeline: crate::rendering::PipelineRef,
 	/// The blur chain's images, indexed like [`UI_BLUR_IMAGES`].
 	blur_images: [ghi::BaseImageHandle; UI_BLUR_IMAGES.len()],
-	/// One descriptor set per blur stage, indexed like [`UI_BLUR_STAGES`].
-	blur_sets: [ghi::DescriptorSetHandle; UI_BLUR_STAGES.len()],
 	/// Whether the ubershader's blur bindings hold the blur outputs, which exist once a blur sizes them.
 	blur_textures_bound: bool,
 	/// Persistent premultiplied UI layer; only damaged regions are cleared and redrawn.
 	layer: ghi::BaseImageHandle,
 	/// Scene under layer for one region: a blur's backdrop, or the frame output of a [`Presentation::Composite`].
 	composite_pipeline: crate::rendering::PipelineRef,
-	blur_resolve_descriptor_set: ghi::DescriptorSetHandle,
 	/// How the layer reaches the sink's frame.
 	presentation: Presentation,
 	/// Quad record clearing damaged regions (transparent record 0, or trailing opaque record when layer is the frame).
@@ -376,13 +388,12 @@ enum Presentation {
 	/// Blends the layer in place onto `main` over only the painted region.
 	Over {
 		pipeline: crate::rendering::PipelineRef,
-		descriptor_set: ghi::DescriptorSetHandle,
 		main: ghi::ImageOrSwapchain,
 	},
 	/// The sink has no scene, so the layer is `main`: it is cleared to opaque black, and later passes read it directly.
 	Layer,
 	/// Compute-composites scene + layer into a replacement `main` (used when `main` is unblendable or terminal without a scene).
-	Composite { descriptor_set: ghi::DescriptorSetHandle },
+	Composite { output: ghi::ImageOrSwapchain },
 }
 
 /// Drawable UI snapshot converted via [`Self::adopt`] so [`engine::Render`] drops immediately and returns buffers to the engine; pass to [`UiRenderPass::update`].
@@ -546,7 +557,6 @@ impl UiRenderPass {
 			layer_over_pipeline,
 		] = Self::request_pipelines(&pipeline_manager);
 
-		let layouts = render_pass_builder.layouts();
 		let context = render_pass_builder.context();
 		let uploads = UiUploadStaging::new(context);
 
@@ -570,49 +580,9 @@ impl UiRenderPass {
 				.extent(Extent::square(1)),
 			)
 			.into();
-		let layout = layouts.get(UI_LAYER).clone();
-		let descriptor_set = layout.create_set(context, "UI");
-		context.write(&[
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("primitives"), primitive_buffer.into()),
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("masks"), mask_buffer.into()),
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("paints"), paint_buffer.into()),
-			ghi::DescriptorWrite::buffer(
-				descriptor_set,
-				layout.slot("material_parameters"),
-				material_parameter_buffer.into(),
-			),
-			ghi::DescriptorWrite::combined_image_sampler(
-				descriptor_set,
-				layout.slot("full_blurred_texture"),
-				unused_texture,
-				image_sampler,
-				ghi::Layouts::Read,
-			),
-			ghi::DescriptorWrite::combined_image_sampler(
-				descriptor_set,
-				layout.slot("half_blurred_texture"),
-				unused_texture,
-				image_sampler,
-				ghi::Layouts::Read,
-			),
-		]);
-		for slot in 0..UI_TEXTURE_SLOTS {
-			context.write(&[ghi::DescriptorWrite::combined_image_sampler_array(
-				descriptor_set,
-				layout.slot("textures"),
-				unused_texture,
-				image_sampler,
-				ghi::Layouts::Read,
-				slot,
-			)]);
-		}
 		let text = {
 			let curve_buffer = context.build_buffer(per_frame_storage("UI Glyph Curves"));
 			let band_buffer = context.build_buffer(per_frame_storage("UI Glyph Bands"));
-			context.write(&[
-				ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_curves"), curve_buffer.into()),
-				ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_bands"), band_buffer.into()),
-			]);
 			UiText {
 				glyphs: UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
 				curve_buffer,
@@ -621,10 +591,6 @@ impl UiRenderPass {
 		};
 		let path_curve_buffer = context.build_buffer(per_frame_storage("UI Path Curves"));
 		let path_band_buffer = context.build_buffer(per_frame_storage("UI Path Bands"));
-		context.write(&[
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("path_curves"), path_curve_buffer.into()),
-			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("path_bands"), path_band_buffer.into()),
-		]);
 		let blur_images: [ghi::BaseImageHandle; UI_BLUR_IMAGES.len()] = std::array::from_fn(|index| {
 			// Shadows draw their caster into the backdrop, so it is a render target as well as the resolve's output.
 			let uses = if index == UI_BLUR_BACKDROP {
@@ -642,46 +608,10 @@ impl UiRenderPass {
 		});
 		let main_attachment_image: ghi::BaseImageHandle = main_attachment.into();
 		// Without a scene the composites place the layer over black, so their sets have no scene binding.
-		let (composite_layer, composite_pipeline) = match scene {
-			Some(_) => (UI_COMPOSITE_LAYER, scene_composite_pipeline),
-			None => (UI_LAYER_COMPOSITE_LAYER, layer_composite_pipeline),
+		let composite_pipeline = match scene {
+			Some(_) => scene_composite_pipeline,
+			None => layer_composite_pipeline,
 		};
-		let composite_layout = layouts.get(composite_layer);
-		let blur_resolve_descriptor_set = composite_layout.create_set(context, "UI Backdrop Resolve");
-		// Every composite set reads the same scene and layer; the sets differ only in the image they write.
-		let write_composite_set =
-			|context: &mut ghi::implementation::Context, set: ghi::DescriptorSetHandle, result: ghi::ImageOrSwapchain| {
-				context.write(&[
-					ghi::DescriptorWrite::image(
-						set,
-						composite_layout.slot("layer"),
-						main_attachment_image,
-						ghi::Layouts::General,
-					),
-					match result {
-						ghi::ImageOrSwapchain::Image(image) => {
-							ghi::DescriptorWrite::image(set, composite_layout.slot("result"), image, ghi::Layouts::General)
-						}
-						ghi::ImageOrSwapchain::Swapchain(swapchain) => {
-							ghi::DescriptorWrite::swapchain(set, composite_layout.slot("result"), swapchain)
-						}
-					},
-				]);
-				match scene {
-					Some(ghi::ImageOrSwapchain::Image(scene)) => context.write(&[ghi::DescriptorWrite::image(
-						set,
-						composite_layout.slot("scene"),
-						scene,
-						ghi::Layouts::General,
-					)]),
-					// A blur over the final target resolves its backdrop from the window's own image.
-					Some(ghi::ImageOrSwapchain::Swapchain(scene)) => {
-						context.write(&[ghi::DescriptorWrite::swapchain(set, composite_layout.slot("scene"), scene)]);
-					}
-					None => {}
-				}
-			};
-		write_composite_set(context, blur_resolve_descriptor_set, blur_images[UI_BLUR_BACKDROP].into());
 		// Composite into a new `main` when incoming `main` isn't blendable or a terminal pass has no `main`.
 		let presentation = match (over, scene) {
 			(Some(main), _) => {
@@ -692,13 +622,8 @@ impl UiRenderPass {
 					pipeline_manager.request_pipeline_for_target(LAYER_OVER_PIPELINE, main.format())
 				};
 				let main = main.into();
-				let context = render_pass_builder.context();
-				let descriptor_set = layouts.create_set(context, UI_LAYER_OVER_LAYER, "UI Layer Over", |set| {
-					[set.sampled("layer", main_attachment_image, image_sampler)]
-				});
 				Presentation::Over {
 					pipeline: layer_over_pipeline,
-					descriptor_set,
 					main,
 				}
 			}
@@ -713,21 +638,9 @@ impl UiRenderPass {
 							.name(name),
 					)
 					.into();
-				let context = render_pass_builder.context();
-				let descriptor_set = composite_layout.create_set(context, "UI Composite");
-				write_composite_set(context, descriptor_set, output);
-				Presentation::Composite { descriptor_set }
+				Presentation::Composite { output }
 			}
 		};
-		let context = render_pass_builder.context();
-		let blur_sets = UI_BLUR_STAGES.map(|(name, source, output)| {
-			layouts.create_set(context, UI_BLUR_LAYER, name, |set| {
-				[
-					set.sampled("source_texture", blur_images[source], image_sampler),
-					set.image("result_texture", blur_images[output]),
-				]
-			})
-		});
 		Self {
 			name,
 			caches: UiGeometryCaches::default(),
@@ -748,8 +661,9 @@ impl UiRenderPass {
 			paint_buffer,
 			primitives: Vec::new(),
 			primitive_copies_current: [false; ghi::MAX_FRAMES_IN_FLIGHT],
-			layout,
-			descriptor_set,
+			sets: None,
+			unused_texture,
+			scene,
 			image_sampler,
 			image_textures: HashMap::default(),
 			spare_image_textures: Vec::new(),
@@ -760,11 +674,9 @@ impl UiRenderPass {
 			blur_downsample_pipeline,
 			blur_filter_pipeline,
 			blur_images,
-			blur_sets,
 			blur_textures_bound: false,
 			layer: main_attachment_image,
 			composite_pipeline,
-			blur_resolve_descriptor_set,
 			presentation,
 			layer_clear: 0,
 			follows_scene: scene.is_some(),
@@ -785,6 +697,142 @@ impl UiRenderPass {
 			font_revision: 0,
 			uploads,
 		}
+	}
+
+	/// Creates and writes the pass's descriptor sets once its compiled pipelines publish their layouts.
+	fn ensure_sets(&mut self, frame: &mut ghi::implementation::Frame) -> bool {
+		if self.sets.is_some() {
+			return true;
+		}
+		let Some(layout) = self.pipeline_manager.layout(self.pipeline, UI_LAYER) else {
+			return false;
+		};
+		let composite_layer = match self.scene {
+			Some(_) => UI_COMPOSITE_LAYER,
+			None => UI_LAYER_COMPOSITE_LAYER,
+		};
+		let Some(composite_layout) = self.pipeline_manager.layout(self.composite_pipeline, composite_layer) else {
+			return false;
+		};
+		let Some(blur_layout) = self.pipeline_manager.layout(self.blur_downsample_pipeline, UI_BLUR_LAYER) else {
+			return false;
+		};
+		let over_layout = match self.presentation {
+			Presentation::Over { pipeline, .. } => {
+				let Some(over_layout) = self.pipeline_manager.layout(pipeline, UI_LAYER_OVER_LAYER) else {
+					return false;
+				};
+				Some(over_layout)
+			}
+			_ => None,
+		};
+
+		let descriptor_set = layout.create_set(frame, "UI");
+		frame.write(&[
+			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("primitives"), self.primitive_buffer.into()),
+			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("masks"), self.mask_buffer.into()),
+			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("paints"), self.paint_buffer.into()),
+			ghi::DescriptorWrite::buffer(
+				descriptor_set,
+				layout.slot("material_parameters"),
+				self.material_parameter_buffer.into(),
+			),
+			ghi::DescriptorWrite::combined_image_sampler(
+				descriptor_set,
+				layout.slot("full_blurred_texture"),
+				self.unused_texture,
+				self.image_sampler,
+				ghi::Layouts::Read,
+			),
+			ghi::DescriptorWrite::combined_image_sampler(
+				descriptor_set,
+				layout.slot("half_blurred_texture"),
+				self.unused_texture,
+				self.image_sampler,
+				ghi::Layouts::Read,
+			),
+			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_curves"), self.text.curve_buffer.into()),
+			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("glyph_bands"), self.text.band_buffer.into()),
+			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("path_curves"), self.path_curve_buffer.into()),
+			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("path_bands"), self.path_band_buffer.into()),
+		]);
+		for slot in 0..UI_TEXTURE_SLOTS {
+			frame.write(&[ghi::DescriptorWrite::combined_image_sampler_array(
+				descriptor_set,
+				layout.slot("textures"),
+				self.unused_texture,
+				self.image_sampler,
+				ghi::Layouts::Read,
+				slot,
+			)]);
+		}
+
+		let blur_resolve_descriptor_set = composite_layout.create_set(frame, "UI Backdrop Resolve");
+		let layer = self.layer;
+		let scene = self.scene;
+		let write_composite_set =
+			|frame: &mut ghi::implementation::Frame, set: ghi::DescriptorSetHandle, result: ghi::ImageOrSwapchain| {
+				frame.write(&[
+					ghi::DescriptorWrite::image(set, composite_layout.slot("layer"), layer, ghi::Layouts::General),
+					match result {
+						ghi::ImageOrSwapchain::Image(image) => {
+							ghi::DescriptorWrite::image(set, composite_layout.slot("result"), image, ghi::Layouts::General)
+						}
+						ghi::ImageOrSwapchain::Swapchain(swapchain) => {
+							ghi::DescriptorWrite::swapchain(set, composite_layout.slot("result"), swapchain)
+						}
+					},
+				]);
+				match scene {
+					Some(ghi::ImageOrSwapchain::Image(scene)) => frame.write(&[ghi::DescriptorWrite::image(
+						set,
+						composite_layout.slot("scene"),
+						scene,
+						ghi::Layouts::General,
+					)]),
+					// A blur over the final target resolves its backdrop from the window's own image.
+					Some(ghi::ImageOrSwapchain::Swapchain(scene)) => {
+						frame.write(&[ghi::DescriptorWrite::swapchain(set, composite_layout.slot("scene"), scene)]);
+					}
+					None => {}
+				}
+			};
+		write_composite_set(frame, blur_resolve_descriptor_set, self.blur_images[UI_BLUR_BACKDROP].into());
+
+		let present_set = match self.presentation {
+			Presentation::Over { .. } => {
+				let over_layout = over_layout.expect("Presentation::Over checked its layout above.");
+				let set = over_layout.create_set(frame, "UI Layer Over");
+				let binder = over_layout.binder(set);
+				frame.write(&[binder.sampled("layer", self.layer, self.image_sampler)]);
+				Some(set)
+			}
+			Presentation::Layer => None,
+			Presentation::Composite { output } => {
+				let set = composite_layout.create_set(frame, "UI Composite");
+				write_composite_set(frame, set, output);
+				Some(set)
+			}
+		};
+
+		let blur_sets = UI_BLUR_STAGES.map(|(name, source, output)| {
+			let set = blur_layout.create_set(frame, name);
+			let binder = blur_layout.binder(set);
+			frame.write(&[
+				binder.sampled("source_texture", self.blur_images[source], self.image_sampler),
+				binder.image("result_texture", self.blur_images[output]),
+			]);
+			set
+		});
+
+		self.sets = Some(UiDescriptorSets {
+			layout,
+			descriptor_set,
+			blur_sets,
+			blur_resolve_descriptor_set,
+			present_set,
+		});
+		true
 	}
 
 	/// Binds an image to a texture slot and returns `(slot, Option<owned_to_upload>)`, or `None` if all slots are active.
@@ -849,9 +897,10 @@ impl UiRenderPass {
 			if let Some(UiImageBinding::Owned(owned)) = bound {
 				self.spare_image_textures.push(owned);
 			}
+			let sets = self.sets.as_ref().expect("UI descriptor sets are created before applying geometry.");
 			frame.write(&[ghi::DescriptorWrite::combined_image_sampler_array(
-				self.descriptor_set,
-				self.layout.slot("textures"),
+				sets.descriptor_set,
+				sets.layout.slot("textures"),
 				binding.image(),
 				self.image_sampler,
 				ghi::Layouts::Read,
@@ -1054,17 +1103,18 @@ impl UiRenderPass {
 				}
 			}
 			if !self.blur_textures_bound {
+				let sets = self.sets.as_ref().expect("UI descriptor sets are created before applying geometry.");
 				frame.write(&[
 					ghi::DescriptorWrite::combined_image_sampler(
-						self.descriptor_set,
-						self.layout.slot("full_blurred_texture"),
+						sets.descriptor_set,
+						sets.layout.slot("full_blurred_texture"),
 						self.blur_images[UI_BLUR_FULL_OUTPUT],
 						self.image_sampler,
 						ghi::Layouts::Read,
 					),
 					ghi::DescriptorWrite::combined_image_sampler(
-						self.descriptor_set,
-						self.layout.slot("half_blurred_texture"),
+						sets.descriptor_set,
+						sets.layout.slot("half_blurred_texture"),
 						self.blur_images[UI_BLUR_HALF_OUTPUT],
 						self.image_sampler,
 						ghi::Layouts::Read,
@@ -1355,14 +1405,16 @@ fn separable_blur(
 fn record_present(
 	command_buffer: &mut ghi::implementation::CommandBufferRecording,
 	presentation: Presentation,
+	present_set: Option<ghi::DescriptorSetHandle>,
 	pipeline: ghi::PipelineHandle,
 	extent: Extent,
 	painted: Option<UiPixelRegion>,
 ) {
 	match presentation {
-		Presentation::Over {
-			descriptor_set, main, ..
-		} => {
+		Presentation::Over { main, .. } => {
+			let Some(descriptor_set) = present_set else {
+				return;
+			};
 			// The layer is transparent outside what the UI paints, so only those pixels are blended.
 			let Some(painted) = painted else {
 				return;
@@ -1382,7 +1434,10 @@ fn record_present(
 			render_pass.end_render_pass();
 		}
 		Presentation::Layer => {}
-		Presentation::Composite { descriptor_set } => {
+		Presentation::Composite { .. } => {
+			let Some(descriptor_set) = present_set else {
+				return;
+			};
 			let full = UiPixelRegion::full(extent);
 			dispatch_region(
 				command_buffer,
@@ -1469,10 +1524,6 @@ impl RenderFeature for UiOverlay {
 
 	fn draws_over(&self) -> bool {
 		true
-	}
-
-	fn layers(&self) -> &[crate::rendering::Layer] {
-		&UI_LAYERS
 	}
 
 	fn update(&mut self) {
@@ -1633,6 +1684,14 @@ impl UiRenderPass {
 		let blur_downsample_pipeline = self.pipeline_manager.pipeline(self.blur_downsample_pipeline)?;
 		let blur_filter_pipeline = self.pipeline_manager.pipeline(self.blur_filter_pipeline)?;
 		let composite_pipeline = self.pipeline_manager.pipeline(self.composite_pipeline)?;
+		let presentation = self.presentation;
+		let present_pipeline = match presentation {
+			Presentation::Over { pipeline, .. } => self.pipeline_manager.pipeline(pipeline)?,
+			_ => composite_pipeline,
+		};
+		if !self.ensure_sets(frame) {
+			return None;
+		}
 		let extent = sink.extent();
 
 		if staged != Some(extent) {
@@ -1645,11 +1704,8 @@ impl UiRenderPass {
 			// Only damaged frames draw primitives, so only they need their copies current.
 			self.upload_frame_copies(frame);
 		}
-		let presentation = self.presentation;
-		let present_pipeline = match presentation {
-			Presentation::Over { pipeline, .. } => self.pipeline_manager.pipeline(pipeline)?,
-			_ => composite_pipeline,
-		};
+		let sets = self.sets.as_ref()?;
+		let present_set = sets.present_set;
 		// Where the layer is the frame it starts opaque, so later passes read finished pixels with no composite.
 		let layer_is_frame = matches!(presentation, Presentation::Layer);
 		let clear_color = if layer_is_frame {
@@ -1667,7 +1723,7 @@ impl UiRenderPass {
 			}
 			return Some(crate::rendering::render_pass::allocate_render_command(
 				frame_allocator,
-				move |command_buffer| record_present(command_buffer, presentation, present_pipeline, extent, painted),
+				move |command_buffer| record_present(command_buffer, presentation, present_set, present_pipeline, extent, painted),
 			));
 		}
 		let prepared = self
@@ -1675,9 +1731,9 @@ impl UiRenderPass {
 			.as_ref()
 			.expect("UI prepared frame must exist after a rebuild. The most likely cause is a rebuild that returned early.");
 
-		let descriptor_set = self.descriptor_set;
-		let blur_sets = self.blur_sets;
-		let blur_resolve_descriptor_set = self.blur_resolve_descriptor_set;
+		let descriptor_set = sets.descriptor_set;
+		let blur_sets = sets.blur_sets;
+		let blur_resolve_descriptor_set = sets.blur_resolve_descriptor_set;
 		let blur_extent = self.blur_extent;
 		let layer = self.layer;
 		let blur_backdrop = self.blur_images[UI_BLUR_BACKDROP];
@@ -1854,7 +1910,7 @@ impl UiRenderPass {
 					},
 				);
 				// The layer goes over the scene only after every damaged region has been redrawn.
-				record_present(command_buffer, presentation, present_pipeline, extent, painted);
+				record_present(command_buffer, presentation, present_set, present_pipeline, extent, painted);
 			},
 		))
 	}

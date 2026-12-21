@@ -50,40 +50,35 @@ uses it, so editing the layer rebakes them.
 
 ## Build and bind the set in Rust
 
-Each baked shader holds the whole layout of every layer its `main` takes. Name the layer by its path from the asset
-root, with the resource ID of one shader that takes it, and return it from your feature's `layers`:
+Each baked shader holds the whole layout of every layer its `main` takes. Request a pipeline that uses one of those
+shaders via `PipelineManagerClient`, and create the descriptor set lazily in `prepare` once `PipelineManagerClient::layout`
+returns its `SetLayout`:
 
 ```rust
-use byte_engine::rendering::{Layer, RenderFeature, RenderPassBuilder};
+use byte_engine::rendering::{PipelineManagerClient, PipelineRef, RenderPassBuilder, SetLayout};
 
-const FRAME: Layer = Layer::new("::shaders::layouts::frame::FrameSet", "shaders/sprite.vertex.besl");
+const FRAME_LAYER: &str = "::shaders::layouts::frame::FrameSet";
 
-impl RenderFeature for Sprites {
-	// ...
+// In `RenderFeature::create_pass`:
+let pipeline_manager = builder.pipeline_manager().clone();
+let pipeline = pipeline_manager.request_pipeline("shaders/sprite.pipeline");
 
-	fn layers(&self) -> &[Layer] {
-		&[FRAME]
-	}
-
-	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> SpritePass {
-		let layouts = builder.layouts();
-		let set = layouts.create_set(builder.context(), FRAME, "Frame", |set| [set.buffer("frame", self.frame_buffer)]);
-		// ...
-	}
-}
+// In `RenderPass::prepare`:
+let layout: SetLayout = pipeline_manager.layout(pipeline, FRAME_LAYER)?;
+let set = layout.create_set(frame, "Frame");
+let binder = layout.binder(set);
+frame.write(&[binder.buffer("frame", self.frame_buffer)]);
 ```
 
-The renderer reads the layouts in the background and calls `create_pass` once they arrived. If the shader fails to
-bake or doesn't take the layer, the log says so, and no frame draws until you fix it and restart.
+`PipelineManagerServer` publishes a pipeline's `SetLayout`s as soon as its baked shaders are read — before native GPU
+pipeline compilation finishes — so `PipelineManagerClient::layout` becomes available without blocking startup or
+duplicating shader reads.
 
-`create_set` writes the resources by the names the layer gives them. When a later frame writes more of them, keep
-`layouts.get(FRAME).clone()` in the pass and write through its `binder`.
+`binder` writes resources by the names the layer gives them. When a later frame writes more of them, keep the
+`SetLayout` in the pass and write through its `binder`.
 
-A scene pipeline returns its layers from `PipelineManager::layers`, and creates the sets its sinks share in
-`PipelineManager::build`.
-
-When only one pipeline takes the layer, you can create the set later, once the pipeline compiled, and declare nothing:
-`PipelineManagerClient::layout` returns the layout from the published pipeline.
+A scene pipeline that shares sets across sinks can build them lazily in `PipelineManager::try_build` once its
+layout-provider pipelines publish their layouts.
 
 A set matches every shader baked against that version of the layer. If you edit the layer while the application runs,
 the set keeps the old version, and binding it fails with an error that names the layer. Restart the application.
@@ -93,7 +88,6 @@ can hold and how a shader's sets are ordered.
 
 ## Rust API
 
-- [`Layer`](/docs/api/latest/byte_engine/rendering/shaders/set_layout/Layer)
-- [`SetLayouts`](/docs/api/latest/byte_engine/rendering/shaders/set_layout/SetLayouts)
 - [`SetLayout`](/docs/api/latest/byte_engine/rendering/shaders/set_layout/SetLayout)
+- [`SetBinder`](/docs/api/latest/byte_engine/rendering/shaders/set_layout/SetBinder)
 - [`set_layout` module](/docs/api/latest/byte_engine/rendering/shaders/set_layout)

@@ -5,7 +5,6 @@ use crate::{
 		ShownTransforms, Sink,
 		fields::Fields,
 		render_pass::{RenderPassBuilder, RenderPassReturn, SceneBackgroundFrame},
-		shaders::set_layout::{Layer, SetLayouts},
 	},
 	simulation::time::MediaTime,
 };
@@ -25,19 +24,18 @@ pub trait PipelineManager {
 		std::any::type_name::<Self>().rsplit("::").next().unwrap_or_default()
 	}
 
-	/// Returns the layers whose descriptor sets the manager creates, each with a shader its layout is read from.
+	/// Attempts to finish building GPU state that depends on compiled pipeline layouts.
 	///
-	/// The renderer asks once, when the manager is added, and reads them in the background. Next, create the sets every
-	/// sink shares in [`Self::build`], and each sink's own in [`Self::create_sink`].
-	fn layers(&self) -> &[Layer] {
-		&[]
+	/// Returns `true` once the manager is ready to update and prepare frames. A manager whose state needs no
+	/// deferred layout setup is ready immediately.
+	fn try_build(&mut self, _context: &mut ghi::implementation::Context) -> bool {
+		true
 	}
 
-	/// Creates the GPU state every sink shares, with the layouts of every declared layer in `layouts`.
-	///
-	/// The renderer calls this once, when the layouts arrived, and calls none of the methods below before it. A manager
-	/// whose state needs no set of its own has nothing to do here.
-	fn build(&mut self, _context: &mut ghi::implementation::Context, _layouts: &SetLayouts) {}
+	/// Reports whether the manager has finished building its GPU state.
+	fn is_ready(&self) -> bool {
+		true
+	}
 
 	/// Adopts scene messages and requests resources before new windows are created.
 	///

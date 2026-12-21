@@ -28,6 +28,10 @@ impl AssetHandler for PrefabAssetHandler {
 		r#type == "prefab"
 	}
 
+	fn classes(&self, _: &str) -> &'static [&'static str] {
+		&["Prefab"]
+	}
+
 	fn identity(&self) -> u64 {
 		0
 	}

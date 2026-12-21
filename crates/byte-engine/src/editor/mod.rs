@@ -11,6 +11,7 @@ mod create;
 mod gym;
 mod interaction;
 mod kit;
+mod preparing;
 mod scene;
 mod shell;
 mod thumbnails;
@@ -24,6 +25,8 @@ use std::time::{Duration, Instant};
 pub use shell::Shell;
 pub use shell::{Button, Label, Panel};
 pub use views::icons::Icons;
+
+use resource_management::asset::Asset;
 
 use crate::accessibility::MotionPreference;
 use crate::application::graphics::GraphicsApplication;
@@ -135,6 +138,8 @@ pub struct Editor {
 	recent: Vec<(String, views::palette::Kind)>,
 	/// Reads the thumbnails the palette shows beside its resources, off the frame.
 	thumbnails: thumbnails::ThumbnailLoader,
+	/// The picked assets that still load or bake, off the frame.
+	preparing: preparing::Preparing,
 	/// The settings the palette asked the game to change, by event, until their systems answer.
 	settings: Vec<(ConfigurationEventId, String)>,
 	/// The physics world's answers to the carried mesh's ray queries.
@@ -229,6 +234,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 		palette_press: None,
 		recent: Vec::new(),
 		thumbnails: thumbnails::ThumbnailLoader::default(),
+		preparing: preparing::Preparing::default(),
 		settings: Vec::new(),
 		rays: app.world().factory::<RayQueryResponse>().listener(),
 		// What was logged before the editor existed isn't news.
@@ -404,6 +410,7 @@ impl Editor {
 		self.find_shown(polled);
 		self.adopt_hits();
 		self.report_settings(app);
+		self.adopt_prepared(app);
 		self.toast_log();
 		self.move_carry(app);
 		self.fly_camera(app);
@@ -445,7 +452,7 @@ impl Editor {
 			};
 			// The IDs are copied out, since handing a shell its thumbnails needs it mutably.
 			let ids: Vec<String> = (palette.results.iter())
-				.filter(|entry| entry.kind.has_thumbnail())
+				.filter(|entry| entry.has_thumbnail())
 				.map(|entry| entry.label.clone())
 				.collect();
 			let mut changed = false;
@@ -874,16 +881,11 @@ impl Editor {
 		self.pop(app);
 		match pick.asset {
 			gym::Asset::Prefab(id) => {
-				let position = self
-					.pointer_ray()
-					.and_then(interaction::carry::ground_point)
-					.unwrap_or(Point::origin());
-				self.engine
-					.ctx_mut()
-					.layers
-					.push(Layer::Carry(interaction::carry::Carry::prefab(&id, position, false)));
+				self.carry_prefab(app, &id, false);
 			}
-			gym::Asset::Mesh(settings) => self.carry_spawned(app, &pick.name, None, "mesh", settings, false),
+			gym::Asset::Mesh(settings) => {
+				self.carry_spawned(app, &pick.name, None, "mesh", settings, false);
+			}
 		}
 	}
 
@@ -1238,7 +1240,7 @@ impl Editor {
 		match shell.layers.top() {
 			Some(Layer::Carry(carry)) => {
 				match (phase, carry.held) {
-					(ActionPhase::Started, false) | (ActionPhase::Ended, true) => self.place_carry(app),
+					(ActionPhase::Started, false) | (ActionPhase::Ended, true) => self.place_carry(),
 					(ActionPhase::Cancelled, true) => self.pop(app),
 					_ => {}
 				}
@@ -1315,16 +1317,18 @@ impl Editor {
 		Some(view.ray([self.pointer.x, self.pointer.y]))
 	}
 
+	/// Returns where a carry starts: the ground under the pointer, or the origin when it points at none.
+	fn pointed_ground(&self) -> Point {
+		self.pointer_ray()
+			.and_then(interaction::carry::ground_point)
+			.unwrap_or(Point::origin())
+	}
+
 	/// Starts carrying `entry` at the ground under the pointer (`held` if dragged); meshes/lights spawn immediately, prefabs spawn on placement.
 	fn spawn_carry(&mut self, app: &mut GraphicsApplication, entry: &views::palette::Entry, held: bool) {
 		let (light, kind, settings) = match entry.kind {
 			views::palette::Kind::Prefab => {
-				let position = self
-					.pointer_ray()
-					.and_then(interaction::carry::ground_point)
-					.unwrap_or(Point::origin());
-				let carry = interaction::carry::Carry::prefab(&entry.label, position, held);
-				self.engine.ctx_mut().layers.push(Layer::Carry(carry));
+				self.carry_prefab(app, &entry.label, held);
 				return;
 			}
 			views::palette::Kind::Light(light) => {
@@ -1335,10 +1339,23 @@ impl Editor {
 			}
 			_ => (None, "mesh", serde_json::json!({ "resource": { "$resource": entry.label } })),
 		};
-		self.carry_spawned(app, entry.name(), light, kind, settings, held);
+		let root = self.carry_spawned(app, entry.name(), light, kind, settings, held);
+		// The renderer draws the mesh once it bakes. Only baking tells whether the file holds one at all.
+		if let Some(root) = root
+			&& !entry.baked
+		{
+			self.preparing.place_mesh(app.inspector(), &entry.label, root);
+		}
 	}
 
-	/// Spawns a carried mesh or light entity under the pointer until placed.
+	/// Starts carrying the prefab `id`, and loads it meanwhile, so it's likely ready where it's placed.
+	fn carry_prefab(&mut self, app: &GraphicsApplication, id: &str, held: bool) {
+		self.preparing.place_prefab(app.inspector(), id);
+		let carry = interaction::carry::Carry::prefab(id, self.pointed_ground(), held);
+		self.engine.ctx_mut().layers.push(Layer::Carry(carry));
+	}
+
+	/// Spawns a carried mesh or light entity under the pointer until placed, and returns its level's root.
 	fn carry_spawned(
 		&mut self,
 		app: &mut GraphicsApplication,
@@ -1347,11 +1364,8 @@ impl Editor {
 		kind: &str,
 		settings: serde_json::Value,
 		held: bool,
-	) {
-		let position = self
-			.pointer_ray()
-			.and_then(interaction::carry::ground_point)
-			.unwrap_or(Point::origin());
+	) -> Option<Handle> {
+		let position = self.pointed_ground();
 		let source = interaction::carry::level_source(name, &interaction::carry::placed(position, light), kind, settings);
 		// The handle is cloned so the application's alley can be borrowed for the spawn.
 		let inspector = app.inspector().clone();
@@ -1359,8 +1373,12 @@ impl Editor {
 			Ok(root) => {
 				let carry = interaction::carry::Carry::spawned(root, position, light, held);
 				self.engine.ctx_mut().layers.push(Layer::Carry(carry));
+				Some(root)
 			}
-			Err(error) => log::warn!("The editor couldn't place '{name}'. {error}"),
+			Err(error) => {
+				log::warn!("The editor couldn't place '{name}'. {error}");
+				None
+			}
 		}
 	}
 
@@ -1506,8 +1524,8 @@ impl Editor {
 		}
 	}
 
-	/// Finalizes a carried mesh/light or spawns a carried prefab at its position and selects it.
-	fn place_carry(&mut self, app: &mut GraphicsApplication) {
+	/// Finalizes and selects a carried mesh/light, or leaves a carried prefab to spawn at its position once it's loaded.
+	fn place_carry(&mut self) {
 		let layers = &mut self.engine.ctx_mut().layers;
 		if layers.carry_mut().is_none() {
 			return;
@@ -1518,14 +1536,8 @@ impl Editor {
 		let entity = match carry.load {
 			interaction::carry::Load::Spawned { entity, .. } => entity,
 			interaction::carry::Load::Prefab(id) => {
-				let inspector = app.inspector().clone();
-				match inspector.spawn_resource(&id, Transform::from_position(carry.position), app.alley_mut()) {
-					Ok(root) => level_entity_handle_from_root(root, 0),
-					Err(error) => {
-						log::warn!("The editor couldn't place prefab '{id}'. {error}");
-						return;
-					}
-				}
+				self.preparing.put_prefab(&id, carry.position);
+				return;
 			}
 		};
 		self.engine.ctx_mut().selected = Some(entity);
@@ -1777,10 +1789,11 @@ fn palette_entries(
 	match scope {
 		Scope::Nodes => {
 			if let Some(graph) = graph {
-				let materials = create::root_materials(app).into_iter();
+				let assets = assets(app, &["Material"]);
+				let materials = create::root_materials(app, &assets);
 				entries.extend(materials.filter(|(_, of)| of == graph).map(|(material, _)| Entry {
 					detail: "New variant".to_owned(),
-					..Entry::new(material, Kind::Material)
+					..Entry::asset(material, Kind::Material)
 				}));
 			}
 			let kinds = resource_management::formats::bemx::kinds::KINDS.iter();
@@ -1789,21 +1802,19 @@ fn palette_entries(
 		}
 		Scope::Configure => return settings().collect(),
 		Scope::Explore => {
-			explorable(app, &mut entries);
+			let assets = assets(app, &["Mesh", "Image", "Flipbook", "Material", "Variant"]);
+			explorable(app, &assets, &mut entries);
 			// Only the explorer opens meshes: everywhere else, a mesh is placed.
-			match app.inspector().resources("Mesh") {
-				Ok(meshes) => entries.extend(meshes.into_iter().map(|id| Entry::new(id, Kind::MeshPreview))),
-				Err(error) => log::warn!("The palette couldn't list the game's meshes. {error}"),
-			}
+			entries.extend(of_class(&assets, "Mesh").map(|asset| Entry::asset(asset, Kind::MeshPreview)));
 			return entries;
 		}
 		Scope::Materials => {
-			let materials = create::root_materials(app).into_iter();
-			return materials.map(|(material, _)| Entry::new(material, Kind::Material)).collect();
+			let assets = assets(app, &["Material"]);
+			let materials = create::root_materials(app, &assets);
+			return materials.map(|(material, _)| Entry::asset(material, Kind::Material)).collect();
 		}
 		Scope::Textures(_) => {
-			textures(app, &mut entries);
-			return entries;
+			return textures(&assets(app, &["Image", "Flipbook"])).collect();
 		}
 		Scope::Gyms => {
 			return app.inspector().source_assets("level").map_or_else(
@@ -1827,19 +1838,15 @@ fn palette_entries(
 		Scope::Waypoints | Scope::Entities => return entries,
 		Scope::All | Scope::Place => {}
 	}
-	match app.inspector().resources("Mesh") {
-		Ok(meshes) => entries.extend(meshes.into_iter().map(|id| Entry::new(id, Kind::Mesh))),
-		Err(error) => log::warn!("The palette couldn't list the game's meshes. {error}"),
-	}
-	// Prefer source prefabs in dev builds (baked on spawn) so deleted sources aren't listed and unbaked ones are; fall back to store.
-	match app
-		.inspector()
-		.source_assets("prefab")
-		.or_else(|_| app.inspector().resources("Prefab"))
-	{
-		Ok(prefabs) => entries.extend(prefabs.into_iter().map(|id| Entry::new(id, Kind::Prefab))),
-		Err(error) => log::warn!("The palette couldn't list the game's prefabs. {error}"),
-	}
+	let assets = assets(
+		app,
+		match scope {
+			Scope::All => &["Mesh", "Prefab", "Image", "Flipbook", "Material", "Variant"],
+			_ => &["Mesh", "Prefab"],
+		},
+	);
+	entries.extend(of_class(&assets, "Mesh").map(|asset| Entry::asset(asset, Kind::Mesh)));
+	entries.extend(of_class(&assets, "Prefab").map(|asset| Entry::asset(asset, Kind::Prefab)));
 	entries.extend(
 		interaction::carry::LIGHTS
 			.iter()
@@ -1851,35 +1858,46 @@ fn palette_entries(
 		entries.push(Entry::new("New level", Kind::NewLevel));
 		entries.push(Entry::new("New material", Kind::NewMaterial));
 		entries.push(Entry::new("New variant", Kind::NewVariant));
-		explorable(app, &mut entries);
+		explorable(app, &assets, &mut entries);
 		entries.extend(settings());
 	}
 	entries
 }
 
-/// Appends explorable resources (`.bemx` graphs, material variants, and source textures) to `entries`.
-fn explorable(app: &GraphicsApplication, entries: &mut Vec<views::palette::Entry>) {
+/// Lists the application's assets of `classes`, baked or not, or none when they can't be listed.
+fn assets(app: &GraphicsApplication, classes: &[&str]) -> Vec<Asset> {
+	app.inspector().assets(classes).unwrap_or_else(|error| {
+		log::warn!("The palette couldn't list the game's assets. {error}");
+		Vec::new()
+	})
+}
+
+/// The `assets` that are, or can bake to, a resource of `class`.
+fn of_class<'a>(assets: &'a [Asset], class: &str) -> impl Iterator<Item = &'a Asset> {
+	assets.iter().filter(move |asset| asset.classes.iter().any(|of| of == class))
+}
+
+/// Appends what the editor opens from source files to `entries`: `.bemx` graphs, and the material variants and textures
+/// in `assets`. A build without sources can open none of them, so it adds none.
+fn explorable(app: &GraphicsApplication, assets: &[Asset], entries: &mut Vec<views::palette::Entry>) {
 	use views::palette::{Entry, Kind};
 	match app.inspector().source_assets("bemx") {
 		Ok(graphs) => entries.extend(graphs.into_iter().map(|id| Entry::new(id, Kind::Graph))),
-		Err(error) => log::warn!("The palette couldn't list the game's material graphs. {error}"),
-	}
-	entries.extend(create::variants(app).into_iter().map(|id| Entry::new(id, Kind::Variant)));
-	textures(app, entries);
-}
-
-/// Adds the PNG and JPEG texture sources a development build can read to `entries`.
-fn textures(app: &GraphicsApplication, entries: &mut Vec<views::palette::Entry>) {
-	use views::palette::{Entry, Kind};
-	for extension in ["png", "jpg", "jpeg"] {
-		match app.inspector().source_assets(extension) {
-			Ok(textures) => entries.extend(textures.into_iter().map(|id| Entry::new(id, Kind::Texture))),
-			Err(error) => {
-				log::warn!("The palette couldn't list the game's textures. {error}");
-				// Every extension fails alike, so one warning is enough.
-				break;
-			}
+		Err(error) => {
+			log::warn!("The palette couldn't list the game's material graphs. {error}");
+			return;
 		}
 	}
+	entries.extend(create::variants(app, assets).map(|asset| Entry::asset(asset, Kind::Variant)));
+	entries.extend(textures(assets));
 }
 
+/// The PNG and JPEG images in `assets`, the formats the texture preview reads, but for those inside a model file.
+fn textures(assets: &[Asset]) -> impl Iterator<Item = views::palette::Entry> {
+	assets
+		.iter()
+		.filter(|asset| {
+			!asset.id.contains('#') && [".png", ".jpg", ".jpeg"].iter().any(|extension| asset.id.ends_with(extension))
+		})
+		.map(|asset| views::palette::Entry::asset(asset, views::palette::Kind::Texture))
+}

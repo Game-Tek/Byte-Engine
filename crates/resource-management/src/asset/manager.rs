@@ -458,6 +458,82 @@ impl AssetManager {
 		Ok(ids)
 	}
 
+	/// Lists every asset that is, or can bake to, a resource of one of `classes`, once each, in ID order, without baking
+	/// any. The rules are specified under [Assets](/docs/reference/inspector#assets).
+	///
+	/// It walks the asset storage once, however many classes it's asked for, so ask for all of them together. Next,
+	/// request the asset someone picks, which bakes it when it's missing or stale.
+	pub async fn assets(&self, classes: &[&str]) -> Result<Vec<asset::Asset>, String> {
+		let sources = self.storage_backend.discover().await?;
+		let files: HashSet<&str> = sources.iter().map(asset::AssetSource::id).collect();
+		let mut assets = Vec::new();
+
+		// What the store holds of the classes, but for what a deleted file left behind.
+		for class in classes {
+			let query = resource::storage_backend::Query::new(*class);
+			let page = self.resource_storage_backend.query(query).await.map_err(|error| {
+				format!(
+					"Assets could not be listed. The most likely cause is an unreadable resource store: {error:?}. Check the resources directory."
+				)
+			})?;
+			for (stored, _) in page.items {
+				let id = ResourceId::new(stored.id());
+				let base = id.get_base();
+				let base = base.as_ref();
+				// Only a format that lists its classes is known to bake from files; others may bake from none. The walk
+				// leaves out mounts that aren't discovered, so the file itself decides.
+				let gone = !files.contains(base)
+					&& !self.source_classes(base).is_empty()
+					&& self
+						.storage_backend
+						.version(ResourceId::new(base))
+						.await
+						.is_ok_and(|version| version == AssetVersion::missing());
+				if !gone && !self.is_excluded(stored.id()) {
+					assets.push(asset::Asset {
+						id: stored.id().to_owned(),
+						classes: vec![(*class).to_owned()],
+						baked: true,
+					});
+				}
+			}
+		}
+
+		// The files that can bake to one of the classes and never baked.
+		let listed: HashSet<&str> = assets.iter().map(|asset| asset.id.as_str()).collect();
+		let mut unbaked = Vec::new();
+		for source in &sources {
+			let id = source.id();
+			let candidates = self.source_classes(id);
+			if listed.contains(id)
+				|| !candidates.iter().any(|class| classes.contains(class))
+				|| self.is_excluded(id)
+				// A file stored as another class, such as a model that holds only an animation, isn't what was asked for.
+				|| self.resource_storage_backend.read(ResourceId::new(id)).await.is_some()
+			{
+				continue;
+			}
+			unbaked.push(asset::Asset {
+				id: id.to_owned(),
+				classes: candidates.iter().map(|class| (*class).to_owned()).collect(),
+				baked: false,
+			});
+		}
+		assets.append(&mut unbaked);
+		assets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+		Ok(assets)
+	}
+
+	/// Returns every class the source file `id` can bake to, by its format; none when no handler bakes it or its
+	/// handler doesn't say.
+	fn source_classes(&self, id: &str) -> &'static [&'static str] {
+		let asset_type = ResourceId::new(id).get_asset_type();
+		self.asset_handlers
+			.iter()
+			.find(|handler| handler.can_handle(asset_type))
+			.map_or(&[], |handler| handler.classes(asset_type))
+	}
+
 	/// Reads raw source bytes for `id` (pair with [`Self::write_source`]).
 	pub async fn read_source(&self, id: &str) -> Result<Vec<u8>, String> {
 		let bytes = self.storage_backend.resolve(ResourceId::new(id), &std::alloc::Global).await.map_err(|error| {
@@ -1715,7 +1791,11 @@ use std::{
 };
 
 use announcement;
-use utils::{Glob, hash::HashMap, sync::Mutex};
+use utils::{
+	Glob,
+	hash::{HashMap, HashSet},
+	sync::Mutex,
+};
 
 use super::bake_state::{BakeReporter, BakeTracker};
 #[cfg(debug_assertions)]

@@ -194,6 +194,29 @@ top, baking it first when it's missing or stale. A source that has
 no thumbnail, or a machine without a GPU to draw one, fails with the cause.
 Only in-process tools ask it.
 
+## Assets
+
+The asset query lists every asset that is, or can bake to, a resource of the
+classes it names, such as `Mesh`, once each, in ID order. Classes are named as
+in the [resource query](#resources). It bakes nothing.
+
+| Field | Value |
+| --- | --- |
+| `id` | The asset's ID. A source file and the resource stored under its ID are one asset. |
+| `baked` | `true` when the store holds a resource under the ID, even a [stale](/docs/reference/resource-management#freshness) one. |
+| `classes` | For a baked asset, the stored resource's class. Otherwise every class the file's format can bake to: a glTF, GLB, or FBX file is `Mesh` or `Animation`, a PNG or JPEG image is `Image` or `Flipbook`, and a `.bema` file is `Material` or `Variant`. |
+
+| Case | Listed |
+| --- | --- |
+| Unbaked source file | When one of its possible classes is named. |
+| Baked asset | When its stored class is named. A model file baked as an `Animation` isn't listed for `Mesh`. |
+| Resource stored under another ID than its source file's, such as one with a `#` fragment | When its class is named. |
+| Resource whose source file is gone | No, when its format lists its classes. |
+| [Excluded asset](/docs/reference/assets#excluded-assets) | No. |
+| Application that bakes nothing, such as a release build | Every stored resource of the classes, all baked. |
+
+The HTTP inspector answers one class with `GET /assets?class=Mesh`.
+
 ## Source assets
 
 In a development build, the inspector reaches the application's source

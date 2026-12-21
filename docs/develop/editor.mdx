@@ -37,6 +37,31 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
 
 The toast stack isn't in the kit yet; see "Editor kit" in `todo.md`.
 
+## Assets
+
+The designer works with assets and never bakes one on purpose. The palette
+lists them with `DefaultInspector::assets`, which merges the source files with
+the resource store; the [assets reference](/docs/reference/inspector#assets)
+defines the list. Using an asset requests it, which bakes it when it's missing
+or stale.
+
+A pick reads its asset on a thread of its own (`editor/preparing.rs`), and
+`Editor::adopt_prepared` acts on it in a later frame. A placed mesh spawns at
+once, and the renderer draws it when its bake ends. A model file's format
+doesn't say whether it holds a mesh, so an unbaked one also reads its class,
+and one that holds no mesh is removed again.
+
+A change must keep these rules:
+
+| Rule | Why |
+| --- | --- |
+| List what can be used through `assets`, in one call for all its classes. | Each call walks the asset directory on the frame's thread. |
+| Never ask for the thumbnail of an unbaked asset. | A thumbnail bakes its source, so browsing would start bakes. |
+| Never read a picked asset on the frame's thread. | Its bake can take seconds. |
+
+`assets_lists_each_source_and_stored_resource_once_and_says_whether_it_is_baked`
+in `crates/resource-management/src/asset/manager/tests.rs` guards the list.
+
 ## Gyms
 
 A gym is any `.level` source that the designer browses to pick an asset to

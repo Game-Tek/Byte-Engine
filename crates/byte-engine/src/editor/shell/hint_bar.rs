@@ -36,22 +36,7 @@ const LABEL_SIZE: f32 = 12.0;
 /// editor publishes in [`Shell::held`], [`Shell::dragged`], and [`Shell::finished`], so it runs only when those
 /// change or the wait ends.
 pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
-	let mut bar = ctx
-		.element("bar")
-		.container(|c| {
-			c.position(Position::anchored(Anchor::Center(0.0), Anchor::End(MARGIN)))
-				.width(Sizing::fit())
-				.height(HEIGHT.into())
-				.padding(PADDING, 0.0)
-				.corner_radius(CORNER)
-				.corner_exponent(SQUIRCLE)
-				.clip(false)
-				.opacity(0.0)
-				.flow(flow::centered_row_with_gap(HINT_GAP))
-				// Blurred, as the toolbar is, but denser, so its small text reads over a bright sky.
-				.style(panel(0.9))
-		})
-		.await;
+	let mut bar = pill(ctx, "bar", MARGIN).await;
 	let mut gesture = ctx.proactive(|shell: &Shell| (shell.held, shell.dragged, shell.finished));
 	// The offered bindings, and the rows showing them; both reused, so offering again allocates nothing.
 	let mut hints: Vec<&'static Binding> = Vec::new();
@@ -94,6 +79,57 @@ pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
 			bar.update_container(|c| c.opacity(0.0)).await;
 		}
 	}
+}
+
+/// How long a pick prepares before the shell says so, so an asset that's ready at once shows nothing.
+const PATIENCE: Duration = Duration::from_millis(200);
+
+/// Says which picked asset still loads or bakes, over the hint bar's place, for as long as the shell runs.
+///
+/// It follows [`Shell::preparing`], so it runs only when that changes or its wait ends.
+pub(super) async fn preparing(ctx: &mut EvaluationContext<Shell>) {
+	let mut pill = pill(ctx, "pill", MARGIN * 2.0 + HEIGHT).await;
+	let mut label = pill
+		.element("label")
+		.text("", |t| t.font_size(LABEL_SIZE).style([solid(GLASS_MUTED)]))
+		.await;
+	let mut name = ctx.proactive(|shell: &Shell| shell.preparing.clone());
+	let mut current = name.next().await.clone();
+	loop {
+		if let Some(asset) = &current {
+			select! {
+				next = name.next() => {
+					current = next.clone();
+					continue;
+				},
+				_ = ctx.wait(PATIENCE) => {},
+			}
+			label.update_text(|t| t.content(format!("Preparing {asset}…"))).await;
+			pill.update_container(|c| c.opacity(1.0)).await;
+		} else {
+			pill.update_container(|c| c.opacity(0.0)).await;
+		}
+		current = name.next().await.clone();
+	}
+}
+
+/// Declares the hidden pill `key`, centered `bottom` units above the window's bottom edge.
+async fn pill(ctx: &mut EvaluationContext<Shell>, key: &'static str, bottom: f32) -> EvaluationContext<Shell> {
+	ctx.element(key)
+		.container(|c| {
+			c.position(Position::anchored(Anchor::Center(0.0), Anchor::End(bottom)))
+				.width(Sizing::fit())
+				.height(HEIGHT.into())
+				.padding(PADDING, 0.0)
+				.corner_radius(CORNER)
+				.corner_exponent(SQUIRCLE)
+				.clip(false)
+				.opacity(0.0)
+				.flow(flow::centered_row_with_gap(HINT_GAP))
+				// Blurred, as the toolbar is, but denser, so its small text reads over a bright sky.
+				.style(panel(0.9))
+		})
+		.await
 }
 
 /// Declares `binding` as hint `index` in `bar`: its keycaps, then what it does. Returns the hint's row.

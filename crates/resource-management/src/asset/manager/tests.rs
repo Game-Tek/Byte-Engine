@@ -180,6 +180,10 @@ impl AssetHandler for ScriptedAssetHandler {
 		id == "script"
 	}
 
+	fn classes(&self, _: &str) -> &'static [&'static str] {
+		&["TestResource", "Marked"]
+	}
+
 	/// The file's own bake stores each fragment named `held…`.
 	fn producer(&self, id: ResourceId<'_>) -> Option<String> {
 		let fragment = id.get_fragment()?;
@@ -430,6 +434,38 @@ async fn excluded_assets_never_bake_nor_serve_what_needs_them() {
 	for id in ["wip/draft.script", "parent.script"] {
 		assert!(!s.stored(id).await, "{id}");
 	}
+}
+
+#[r#async::test]
+async fn assets_lists_each_source_and_stored_resource_once_and_says_whether_it_is_baked() {
+	let s = Scripted::with_files(&[
+		("baked.script", "marked\nout part"),
+		("deleted.script", "marked\nout part"),
+		("excluded.script", "marked"),
+		("other.script", ""),
+		("notes.unknown", ""),
+	]);
+	let s = s.next(|manager| manager.set_excluded_assets(vec![Glob::new("excluded.*")]));
+	let listed = async || {
+		let assets = s.manager.assets(&["Marked"]).await.unwrap();
+		assets.into_iter().map(|asset| (asset.id, asset.baked)).collect::<Vec<_>>()
+	};
+	let expect = |assets: &[(&str, bool)]| assets.iter().map(|(id, baked)| (id.to_string(), *baked)).collect::<Vec<_>>();
+
+	// Any script might bake to the class until it bakes.
+	assert_eq!(
+		listed().await,
+		expect(&[("baked.script", false), ("deleted.script", false), ("other.script", false)])
+	);
+
+	for id in ["baked.script", "deleted.script", "other.script"] {
+		s.bake(id).await.unwrap();
+	}
+	s.remove("deleted.script");
+
+	// The other script baked to another class, and the deleted one's resources are still stored.
+	assert!(s.stored("deleted.script").await);
+	assert_eq!(listed().await, expect(&[("baked.script", true), ("baked.script#part", true)]));
 }
 
 #[r#async::test]

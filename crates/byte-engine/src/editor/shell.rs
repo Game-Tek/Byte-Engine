@@ -108,6 +108,8 @@ pub struct Shell {
 	pub(crate) posts: Vec<(Handle, &'static str, String)>,
 	/// Normalized pointer position while dragging the gizmo (written only on change so the hint bar stays asleep).
 	pub(crate) dragged: Option<[f32; 2]>,
+	/// The name of the asset picked last that still loads or bakes, which the shell says it waits for.
+	pub(crate) preparing: Option<String>,
 	/// Whether a press ran a binding since the last modifiers went down, which finished what they started.
 	pub(crate) finished: bool,
 	/// Last fitted palette height used for hit-testing; see [`palette::contains`].
@@ -158,6 +160,7 @@ impl Shell {
 			panels: Vec::new(),
 			posts: Vec::new(),
 			dragged: None,
+			preparing: None,
 			finished: false,
 			palette_height: 0.0,
 			drawer_gone: true,
@@ -236,6 +239,9 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	root.element("gym").component(async |ctx| gym_view::gym_view(ctx).await).await;
 	root.element("palette").component(async |ctx| palette_view(ctx).await).await;
 	root.element("toasts").component(async |ctx| toasts::toasts(ctx).await).await;
+	root.element("preparing")
+		.component(async |ctx| hint_bar::preparing(ctx).await)
+		.await;
 	root.element("hints")
 		.component(async |ctx| hint_bar::hint_bar(ctx).await)
 		.await;
@@ -499,7 +505,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 							shell
 								.thumbnails
 								.get(&entry.label)
-								.filter(|_| entry.kind.has_thumbnail())
+								.filter(|_| entry.has_thumbnail())
 								.cloned()
 						})
 						.collect();
@@ -644,6 +650,11 @@ async fn palette_row(
 	if entry.name() != detail {
 		row.element("id")
 			.text(detail, |t| t.font_size(11.5).font(VALUE_FONT).style([solid(MUTED)]))
+			.await;
+	}
+	if !entry.baked {
+		row.element("unbaked")
+			.text("Not baked yet", |t| t.font_size(11.5).style([solid(ACCENT_LIGHT)]))
 			.await;
 	}
 }

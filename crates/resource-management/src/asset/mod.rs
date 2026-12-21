@@ -1128,6 +1128,20 @@ mod mesh_lod_settings_tests {
 pub mod mounts;
 pub mod storage_backend;
 
+/// The `Asset` struct is one asset a tool offers a person to use, whether or not it was baked yet.
+///
+/// [`AssetManager::assets`](manager::AssetManager::assets) lists them. Request an unbaked one from the
+/// [`ResourceManager`](crate::ResourceManager) next, which bakes it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Asset {
+	/// The ID that names both the asset's source file and the resource it bakes to.
+	pub id: String,
+	/// The stored resource's class once baked, or every class the source file can bake to before.
+	pub classes: Vec<String>,
+	/// Whether the store holds a resource under the ID, even a stale one.
+	pub baked: bool,
+}
+
 pub use mounts::Mounts;
 pub use provenance::{BakeInput, Provenance};
 #[cfg(debug_assertions)]

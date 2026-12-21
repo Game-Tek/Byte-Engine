@@ -149,6 +149,12 @@ says Cmd+K.
    with its parameters' defaults. A light starts a little above the surface you place it on, a cone or directional
    light facing down; select it to move or turn it.
 
+   The palette lists every model and prefab in your assets folder, so a file you just copied in is there the next time
+   you open it. A row that says **Not baked yet** names an asset your application hasn't used, and shows no thumbnail.
+   Place it as you do any other. The first time takes a moment, while a note at the bottom of the window says what's
+   being prepared. A mesh appears under the pointer once it's ready, and a prefab where you placed it. A model file
+   that holds only an animation looks like a mesh until you first place it; a toast then says it holds none.
+
    Before you type, the palette lists what you used most recently in it first.
 
    Press Cmd+K instead to search everything, material graphs and settings included. Press the shortcut again to close
@@ -184,7 +190,8 @@ says Cmd+K.
 7. To explore your resources, press Cmd+E and type part of a name. It finds your material graphs, material variants,
    meshes, and textures. Each opens in a window of its own beside the running game: what you opened fills the
    window, and a drawer on the right holds its name and its settings. Press Escape in the window, or close it, to
-   close it. Opening a resource that's already open does nothing.
+   close it. Opening a resource that's already open does nothing. A mesh that says **Not baked yet** opens once it's
+   ready.
 
    Open a mesh to see it lit on a stage of its own. Its drawer on the right shows its size in meters and its totals:
    primitives, materials, vertices, indices, triangles, and detail levels, and whether it has a skeleton. A second

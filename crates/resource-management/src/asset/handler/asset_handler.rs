@@ -2,6 +2,16 @@
 pub trait AssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool;
 
+	/// Returns every class a source file of `type` can bake to under its own ID, such as `Mesh` and `Animation` for a
+	/// model file.
+	///
+	/// [`AssetManager::assets`](crate::asset::manager::AssetManager::assets) lists files that never baked by it, and
+	/// leaves out what a deleted file of the type once baked. The default names none, so such files are listed only
+	/// by what the store holds.
+	fn classes(&self, _type: &str) -> &'static [&'static str] {
+		&[]
+	}
+
 	/// Returns whether recursive asset discovery should include a source handled by this implementation.
 	fn should_discover(&self, _id: ResourceId<'_>, _has_sidecar: bool) -> bool {
 		true
@@ -29,6 +39,8 @@ pub trait AssetHandler {
 pub trait DynAssetHandler: Send + Sync {
 	fn can_handle(&self, r#type: &str) -> bool;
 
+	fn classes(&self, r#type: &str) -> &'static [&'static str];
+
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool;
 
 	fn identity(&self) -> u64;
@@ -48,6 +60,10 @@ pub trait DynAssetHandler: Send + Sync {
 impl<T: AssetHandler + Send + Sync + 'static> DynAssetHandler for T {
 	fn can_handle(&self, r#type: &str) -> bool {
 		AssetHandler::can_handle(self, r#type)
+	}
+
+	fn classes(&self, r#type: &str) -> &'static [&'static str] {
+		AssetHandler::classes(self, r#type)
 	}
 
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool {

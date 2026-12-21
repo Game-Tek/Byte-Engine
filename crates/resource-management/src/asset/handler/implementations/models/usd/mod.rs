@@ -60,6 +60,10 @@ impl AssetHandler for UsdAssetHandler {
 		matches!(r#type, "usd" | "usda" | "usdc" | DISPLAY_COLOR_TYPE)
 	}
 
+	fn classes(&self, r#type: &str) -> &'static [&'static str] {
+		if r#type == DISPLAY_COLOR_TYPE { &[] } else { &["Level"] }
+	}
+
 	/// The bake of a layer's meshes stores each of them, and the bake of a cell's proxy what its surface draws with.
 	fn producer(&self, id: ResourceId<'_>) -> Option<String> {
 		if let Some(proxy) = cells::surface_producer(id) {

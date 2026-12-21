@@ -203,16 +203,27 @@
 		},
 		"/assets": {
 			"get": {
-				"operationId": "listSourceAssets",
-				"summary": "List source assets",
-				"description": "Returns the ID of every source asset whose name ends in one extension, such as `bemx`, in ID order. Development builds only.",
+				"operationId": "listAssets",
+				"summary": "List assets",
+				"description": "Lists assets in ID order. Send exactly one parameter. With `class`, returns every asset that is, or can bake to, that resource class, once each, and whether it's baked; it bakes nothing. With `extension`, returns the ID of every source asset whose name ends in that extension, in development builds only.",
 				"tags": ["Inspection"],
 				"parameters": [
 					{
+						"name": "class",
+						"in": "query",
+						"required": false,
+						"description": "The resource class, matched exactly, as the resource store names it. Not with `extension`.",
+						"schema": {
+							"type": "string",
+							"minLength": 1
+						},
+						"example": "Mesh"
+					},
+					{
 						"name": "extension",
 						"in": "query",
-						"required": true,
-						"description": "The file extension, without its dot, matched exactly.",
+						"required": false,
+						"description": "The file extension, without its dot, matched exactly. Not with `class`.",
 						"schema": {
 							"type": "string",
 							"minLength": 1
@@ -222,16 +233,38 @@
 				],
 				"responses": {
 					"200": {
-						"description": "The IDs, in ID order; empty when no source has the extension.",
+						"description": "With `class`, the assets; with `extension`, the IDs. Empty when nothing matches.",
 						"content": {
 							"application/json": {
 								"schema": {
-									"type": "array",
-									"items": {
-										"type": "string"
-									}
+									"oneOf": [
+										{
+											"type": "array",
+											"items": {
+												"$ref": "#/components/schemas/Asset"
+											}
+										},
+										{
+											"type": "array",
+											"items": {
+												"type": "string"
+											}
+										}
+									]
 								},
-								"example": ["materials/floor.bemx", "materials/pbr.bemx"]
+								"examples": {
+									"class": {
+										"summary": "Assets of a class",
+										"value": [
+											{ "id": "barrel.glb", "classes": ["Mesh"], "baked": true },
+											{ "id": "crate.glb", "classes": ["Mesh", "Animation"], "baked": false }
+										]
+									},
+									"extension": {
+										"summary": "Source assets with an extension",
+										"value": ["materials/floor.bemx", "materials/pbr.bemx"]
+									}
+								}
 							}
 						}
 					},
@@ -239,7 +272,7 @@
 						"$ref": "#/components/responses/BadRequest"
 					},
 					"503": {
-						"description": "A release build, an application without an asset directory or resource manager, or an asset directory that couldn't be read.",
+						"description": "An application without a resource manager, or an asset directory or store that couldn't be read. With `extension`, also a release build or an application without an asset directory.",
 						"content": {
 							"text/plain": {
 								"schema": {
@@ -1239,6 +1272,28 @@
 			}
 		},
 		"schemas": {
+			"Asset": {
+				"type": "object",
+				"description": "An asset the application has, baked or not.",
+				"required": ["id", "classes", "baked"],
+				"properties": {
+					"id": {
+						"type": "string",
+						"description": "The asset's ID, which names both its source file and its stored resource."
+					},
+					"classes": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "The stored resource's class once baked; every class the source can bake to before."
+					},
+					"baked": {
+						"type": "boolean",
+						"description": "Whether the store holds a resource under the ID."
+					}
+				}
+			},
 			"ScreenshotBatch": {
 				"type": "object",
 				"additionalProperties": false,

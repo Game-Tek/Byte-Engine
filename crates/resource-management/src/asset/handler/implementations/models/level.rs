@@ -79,6 +79,10 @@ impl AssetHandler for LevelAssetHandler {
 		r#type == "level"
 	}
 
+	fn classes(&self, _: &str) -> &'static [&'static str] {
+		&["Level"]
+	}
+
 	fn identity(&self) -> u64 {
 		// The threshold decides which placements a level stores as merged clusters. No threshold is zero.
 		self.merge_threshold.map_or(0, |threshold| threshold as u64 + 1)

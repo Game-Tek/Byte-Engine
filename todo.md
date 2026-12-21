@@ -405,6 +405,7 @@ Cmd+E explores the game's resources: material graphs open on the canvas and text
 
 - Preview a mesh from Cmd+E. Render images, isolated scenes (`GraphicsApplication::create_scene`), and GPU images in UI `image` elements now exist; what's left is the preview itself: stage the mesh in its own scene, orbit its camera, and show the render image in the explorer. Deferred on 2026-11-16.
 - Preview baked textures in builds without sources. Baked images are BC7; decoding needs the BC7 decoder in `resources/mips/bc7.rs` and a way to read a resource's binary streams through the inspector.
+- Import files from outside the assets folder, such as by dragging one from Finder onto the editor. The palette lists only what's already in the folder. Deferred on 2026-12-21.
 
 ## Editor levels (deferred)
 

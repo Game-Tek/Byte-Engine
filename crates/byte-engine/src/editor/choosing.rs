@@ -1,6 +1,8 @@
 //! Choosing what the palette offers: picking and remembering entries, settings, and opening the variants, meshes, and
 //! textures they name.
 
+use resource_management::resources::geometry::mesh::Mesh;
+
 use super::*;
 
 impl Editor {
@@ -220,9 +222,16 @@ impl Editor {
 		}
 	}
 
-	/// Opens the stored mesh `id` in a window of its own, on the stage, framed by the box that holds it.
-	pub(super) fn open_mesh(&mut self, app: &mut GraphicsApplication, id: &str) {
-		let mesh = app.inspector().mesh(id).and_then(|resource| {
+	/// Opens the mesh `id` in a window of its own once it's read, which bakes it first when it's missing or stale.
+	pub(super) fn open_mesh(&mut self, app: &GraphicsApplication, id: &str) {
+		if !self.resources.iter().any(|resource| resource.asset == id) {
+			self.preparing.open_mesh(app.inspector(), id);
+		}
+	}
+
+	/// Shows the read mesh `id` in a window of its own, on the stage, framed by the box that holds it.
+	pub(super) fn show_mesh(&mut self, app: &mut GraphicsApplication, id: &str, read: Result<Mesh, String>) {
+		let mesh = read.and_then(|resource| {
 			let bounds = resource.bounding_box().ok_or_else(|| {
 				"It has no primitives. The most likely cause is a model without geometry. Bake it again from a model that has some.".to_owned()
 			})?;
@@ -233,7 +242,7 @@ impl Editor {
 				let bounds = mesh.bounds;
 				self.open_resource(app, id, Layer::Mesh(mesh), Some(views::preview::Subject::Mesh(id, bounds)));
 			}
-			Err(error) => log::warn!("The editor couldn't preview '{id}'. {error}"),
+			Err(error) => self.toast_failure(&format!("The editor couldn't preview '{id}'. {error}")),
 		}
 	}
 

@@ -11,6 +11,11 @@ impl AssetHandler for ImageAssetHandler {
 		matches!(r#type, "png" | "jpg" | "jpeg" | "Image" | "image/png" | "image/jpeg")
 	}
 
+	fn classes(&self, _: &str) -> &'static [&'static str] {
+		// A `spritesheet` sidecar key makes the image a flipbook.
+		&["Image", "Flipbook"]
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 

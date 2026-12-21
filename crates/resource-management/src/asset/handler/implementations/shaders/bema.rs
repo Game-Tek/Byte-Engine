@@ -814,6 +814,11 @@ impl AssetHandler for BEMAAssetHandler {
 		matches!(r#type, "bema" | "uber" | "variants")
 	}
 
+	fn classes(&self, r#type: &str) -> &'static [&'static str] {
+		// Assembled shaders and shader variants have no source files.
+		if r#type == "bema" { &["Material", "Variant"] } else { &[] }
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		// Assembled shaders and shader variants have no asset: the renderer names them, and the bake gathers them from
 		// the stored materials.

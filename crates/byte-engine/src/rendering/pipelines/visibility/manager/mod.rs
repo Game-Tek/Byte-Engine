@@ -12,13 +12,11 @@ use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 use log::{error, warn};
 use resource_management::parameters::Parameters;
-use resource_management::resources::geometry::skeleton::SkinBinding;
+use resource_management::resources::geometry::skeleton::{SkinBinding, SkinPaletteError};
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
 use tracing::debug_span;
 use utils::hash::{HashMap, HashSet};
-
-use crate::rendering::fields::{FieldKind, Fields};
 use utils::{Extent, StableVec};
 
 use super::geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive};
@@ -32,8 +30,8 @@ use super::geometry::lod::{LodSettings, LodView, ResidentLods, WorldSphere};
 use super::geometry::mesh_dispatch::MeshWork;
 use super::geometry::residency::MeshResidencies;
 use super::geometry::skinning::{
-	DualQuaternion, MAX_SKINNING_MATRICES, SkinningDispatch, SkinningPaletteKind, SkinningPass, append_dual_quaternion_palette,
-	skinned_object_sphere,
+	DualQuaternion, MAX_SKINNING_MATRICES, SkinningDispatch, SkinningPaletteKind, SkinningPass, skinned_object_sphere,
+	write_dual_quaternion_palette,
 };
 use super::geometry::terrain::{TerrainChange, TerrainStreams};
 use super::geometry::{GeometryCapacity, GeometryHandles, allocate_deformed_vertices};
@@ -44,8 +42,8 @@ use super::layout::shader_data::{
 use super::layout::{
 	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION,
 	DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS,
-	MAX_MATERIALS, MAX_SINK_CAMERAS, NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET,
-	SHADOW_CASCADE_COUNT, SHADOW_VIEW_COUNT, VERTEX_UV_BUFFER_STRIDE,
+	MAX_MATERIALS, MAX_SINK_CAMERAS, NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT,
+	SHADOW_VIEW_COUNT, VERTEX_UV_BUFFER_STRIDE,
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
@@ -94,13 +92,14 @@ use crate::core::{
 	factory::{CreateMessage, Factory},
 	handle::Handle,
 };
-use crate::rendering::{Configured, Decal};
+use crate::rendering::fields::{FieldKind, Fields};
 use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
 use crate::rendering::lighting::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
 use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
+use crate::rendering::{Configured, Decal};
 use crate::rendering::{
 	Environment, Lightmap, PipelineManagerClient, RenderableMesh, RenderableTerrain, Resource, SetBinder, SetMaterialParameter,
 	ShownTransforms, Sink, UpdatePose,
@@ -515,13 +514,43 @@ impl EnvironmentState {
 	}
 }
 
+/// The `PaletteSource` struct names one palette a frame needs: the binding of a skin and the pose that poses it.
+#[derive(Clone, Copy)]
+struct PaletteSource<'a> {
+	binding: &'a SkinBinding,
+	pose: &'a [math::AffineMatrix],
+}
+
+/// The `PaletteJob` struct is one palette a lane writes: its source, the scratch the lane writes it to, and the kind
+/// it came out as.
+struct PaletteJob<'a> {
+	source: PaletteSource<'a>,
+	matrices: &'a mut [math::AffineMatrix],
+	dual_quaternions: &'a mut [DualQuaternion],
+	written: Result<SkinningPaletteKind, SkinPaletteError>,
+}
+
+/// Fewest palettes a lane takes on: fewer than this per lane don't pay for waking the lanes.
+const PALETTES_PER_LANE: usize = 16;
+
+/// Returns how many lanes write `palettes` palettes, at most `max_lanes`.
+fn palette_lanes(palettes: usize, max_lanes: usize) -> usize {
+	(palettes / PALETTES_PER_LANE).clamp(1, max_lanes.max(1))
+}
+
 /// The `SkinningFrame` struct accumulates this frame's palettes without allocating after the scene's high-water mark.
+///
+/// Ask for each instance's palette with [`Self::palette_index`], then write them all with [`Self::write`].
 #[derive(Default)]
 struct SkinningFrame {
 	matrices: Vec<math::AffineMatrix>,
 	dual_quaternions: Vec<DualQuaternion>,
-	/// Per-frame uploaded palette cache keyed by `(renderable, mesh, skin)` so primitives share one upload.
-	cache: HashMap<(Handle, MeshKey, u32), (u32, SkinningPaletteKind)>,
+	/// The frame's palette of each `(renderable, mesh, skin)`, as its index among the frame's sources, so primitives
+	/// share one upload.
+	cache: HashMap<(Handle, MeshKey, u32), usize>,
+	/// Where the lanes write the palettes, each in a range of its own, before they are packed in source order.
+	scratch_matrices: Vec<math::AffineMatrix>,
+	scratch_dual_quaternions: Vec<DualQuaternion>,
 }
 
 impl SkinningFrame {
@@ -537,45 +566,100 @@ impl SkinningFrame {
 		self.cache.clear();
 	}
 
-	/// Uploads a renderable's skin palette once per frame (dual quaternions for rigid poses, matrices otherwise).
-	fn palette(
-		&mut self,
-		handle: Handle,
-		key: (MeshKey, u32),
-		binding: &SkinBinding,
-		pose: &[math::AffineMatrix],
-	) -> Option<(u32, SkinningPaletteKind)> {
-		let cache_key = (handle, key.0, key.1);
-		if let Some(palette) = self.cache.get(&cache_key) {
-			return Some(*palette);
-		}
-		let matrix_base = self.matrices.len();
-		let matrix_end = matrix_base + binding.entries.len();
-		self.matrices.resize(matrix_end, math::AffineMatrix::identity());
-		if let Err(error) = binding.write_matrix_palette(pose, &mut self.matrices[matrix_base..matrix_end]) {
-			self.matrices.truncate(matrix_base);
-			error!("Visibility skin palette could not be written: {error}");
-			return None;
-		}
-		let dual_quaternion_base = self.dual_quaternions.len();
-		let (palette_base, kind, used) =
-			if append_dual_quaternion_palette(&self.matrices[matrix_base..matrix_end], &mut self.dual_quaternions) {
-				self.matrices.truncate(matrix_base);
-				(
-					dual_quaternion_base,
-					SkinningPaletteKind::DualQuaternion,
-					self.dual_quaternions.len(),
-				)
-			} else {
-				(matrix_base, SkinningPaletteKind::Matrix, matrix_end)
-			};
-		assert!(
-			used <= MAX_SKINNING_MATRICES,
-			"Visibility skin palette limit exceeded. The most likely cause is that active skins require more joint transforms than the visibility pipeline supports."
-		);
-		self.cache.insert(cache_key, (palette_base as u32, kind));
-		Some((palette_base as u32, kind))
+	/// Returns the index of a renderable's skin palette among the frame's sources. An index equal to `next`, the
+	/// number of sources so far, is a new palette, whose source the caller adds.
+	fn palette_index(&mut self, handle: Handle, key: (MeshKey, u32), next: usize) -> usize {
+		*self.cache.entry((handle, key.0, key.1)).or_insert(next)
 	}
+
+	/// Writes the palette of every source, on several lanes of `alley` when there are enough of them, and returns
+	/// where each one starts in its buffer and its kind (dual quaternions for rigid poses, matrices otherwise), or
+	/// `None` for a palette that couldn't be written.
+	///
+	/// The palettes are packed in source order, so the buffers hold what writing them one after another would.
+	fn write<'a>(
+		&mut self,
+		sources: &[PaletteSource<'_>],
+		alley: &mut Alley,
+		frame_allocator: &'a bumpalo::Bump,
+	) -> Vec<Option<(u32, SkinningPaletteKind)>, &'a bumpalo::Bump> {
+		let entries = sources.iter().map(|source| source.binding.entries.len()).sum::<usize>();
+		if self.scratch_matrices.len() < entries {
+			self.scratch_matrices.resize(entries, math::AffineMatrix::identity());
+			self.scratch_dual_quaternions.resize(entries, DualQuaternion::default());
+		}
+		// Each palette takes the next range of both scratch buffers, so no two lanes write the same entries.
+		let mut jobs = Vec::with_capacity_in(sources.len(), frame_allocator);
+		let (mut matrices, mut dual_quaternions) = (&mut self.scratch_matrices[..], &mut self.scratch_dual_quaternions[..]);
+		for source in sources {
+			let (job_matrices, rest_matrices) = matrices.split_at_mut(source.binding.entries.len());
+			let (job_dual_quaternions, rest_dual_quaternions) = dual_quaternions.split_at_mut(source.binding.entries.len());
+			(matrices, dual_quaternions) = (rest_matrices, rest_dual_quaternions);
+			jobs.push(PaletteJob {
+				source: *source,
+				matrices: job_matrices,
+				dual_quaternions: job_dual_quaternions,
+				written: Ok(SkinningPaletteKind::Matrix),
+			});
+		}
+		let lanes = palette_lanes(jobs.len(), crate::core::machine::performance_parallelism());
+		alley.for_each_mut(&mut jobs, lanes, |_, jobs| {
+			for job in jobs {
+				job.written = job
+					.source
+					.binding
+					.write_matrix_palette(job.source.pose, job.matrices)
+					.map(|()| {
+						if write_dual_quaternion_palette(job.matrices, job.dual_quaternions) {
+							SkinningPaletteKind::DualQuaternion
+						} else {
+							SkinningPaletteKind::Matrix
+						}
+					});
+			}
+		});
+		let mut palettes = Vec::with_capacity_in(jobs.len(), frame_allocator);
+		for job in &jobs {
+			palettes.push(match job.written {
+				Ok(kind) => {
+					let end = match kind {
+						SkinningPaletteKind::DualQuaternion => {
+							self.dual_quaternions.extend_from_slice(job.dual_quaternions);
+							self.dual_quaternions.len()
+						}
+						SkinningPaletteKind::Matrix => {
+							self.matrices.extend_from_slice(job.matrices);
+							self.matrices.len()
+						}
+					};
+					assert!(
+						end <= MAX_SKINNING_MATRICES,
+						"Visibility skin palette limit exceeded. The most likely cause is that active skins require more joint transforms than the visibility pipeline supports."
+					);
+					Some(((end - job.matrices.len()) as u32, kind))
+				}
+				Err(error) => {
+					error!("Visibility skin palette could not be written: {error}");
+					None
+				}
+			});
+		}
+		palettes
+	}
+}
+
+/// The `Deforming` struct is an instance that deforms this frame, kept between choosing it and finishing its record
+/// once the frame's palettes are written.
+struct Deforming {
+	deferred: Deferred,
+	/// The instance's record before the frame touched it, to tell whether it changed.
+	before: ShaderMeshInstance,
+	/// The instance's palette among the frame's sources, when a skin poses it.
+	palette: Option<usize>,
+	/// The first vertex of the instance's own range.
+	vertex_start: u32,
+	/// How many vertices the instance's skin, or its finest level, has.
+	vertex_count: u32,
 }
 
 /// Resolves a light's IES profile to `(intensity_scale, Option<texture>)`, falling back to its dimmer while loading.
@@ -1684,10 +1768,15 @@ impl VisibilityPipelineManager {
 
 	/// Resolves parameter blocks and queues skinning/displacement for visible [`Self::deformed`] instances, returning
 	/// `(rewritten_slots, moved_vertex_slots)` and pruning non-deforming entries.
+	///
+	/// It first chooses the instances that deform and the palettes they need, then writes the palettes on `alley`'s
+	/// lanes, and then finishes each chosen instance's record and dispatches in the order it chose them.
 	fn deform_instances(
 		&mut self,
 		frame: &mut ghi::implementation::Frame,
 		active_views: &[ViewFrustum],
+		alley: &mut Alley,
+		frame_allocator: &bumpalo::Bump,
 	) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
 		let render_info = &mut self.scene.render_info;
 		// The last recorded frame copied the new ranges' UVs.
@@ -1705,6 +1794,10 @@ impl VisibilityPipelineManager {
 		let mesh_data = &mut self.instance_records;
 		let mut rewritten = 0..0;
 		let mut moved = 0..0;
+		// The palettes the frame needs, in the order instances first ask for them.
+		let mut sources = Vec::new_in(frame_allocator);
+		// The instances that deform this frame, in the order of `self.deformed`.
+		let mut deforming = Vec::with_capacity_in(self.deformed.len(), frame_allocator);
 		for deferred in &self.deformed {
 			let slot = deferred.slot as usize;
 			let entity = self
@@ -1714,8 +1807,9 @@ impl VisibilityPipelineManager {
 				.expect("a deferred instance's entity is in the scene");
 			let shader_mesh_instance = &mut mesh_data[slot];
 			let before = *shader_mesh_instance;
-			// Every way out of this block leaves the record finished; the comparison after it says whether it changed.
-			'finish: {
+			// Every way out of this block but its end leaves the record finished; the comparison after it says whether
+			// it changed. An instance that reaches the end deforms, and is finished once its palette is written.
+			let finished = 'finish: {
 				shader_mesh_instance.set_parameter_block(
 					self.material_parameters
 						.block(entity.handle, shader_mesh_instance.material_index()),
@@ -1723,7 +1817,7 @@ impl VisibilityPipelineManager {
 				// An instance hidden by detail level selection draws in no view.
 				if self.instance_kept[slot].is_hidden() {
 					entity.deformed_last_frame = false;
-					break 'finish;
+					break 'finish true;
 				}
 				let pose = entity
 					.skinning
@@ -1732,7 +1826,7 @@ impl VisibilityPipelineManager {
 				if pose.is_none() && deferred.displacement.is_none() {
 					shader_mesh_instance.set_hidden(false);
 					entity.deformed_last_frame = false;
-					break 'finish;
+					break 'finish true;
 				}
 				let skin_binding = match (&entity.skinning, pose) {
 					(Some(skin), Some(pose)) => {
@@ -1767,7 +1861,7 @@ impl VisibilityPipelineManager {
 				if !visible {
 					shader_mesh_instance.set_hidden(true);
 					entity.deformed_last_frame = false;
-					break 'finish;
+					break 'finish true;
 				}
 				shader_mesh_instance.set_hidden(false);
 				// Allocate enough vertices for the skin or the finest LOD (which holds the most vertices).
@@ -1783,7 +1877,7 @@ impl VisibilityPipelineManager {
 				}
 				let OwnVertices::Allocated { range, uvs } = &mut entity.own_vertices else {
 					entity.deformed_last_frame = false;
-					break 'finish;
+					break 'finish true;
 				};
 				// Deformation only writes positions/normals; copy only newly reached rest UVs since LOD vertices are prefix-ordered.
 				let drawn = deferred.vertex_count.min(vertex_count);
@@ -1798,68 +1892,105 @@ impl VisibilityPipelineManager {
 					));
 					*uvs = drawn;
 				}
-				let previous_valid = entity.deformed_last_frame;
-				let mut posed = false;
-				if let Some((skin, pose, binding)) = skin_binding
-					&& let Some((palette_base, kind)) =
-						self.skinning_frame
-							.palette(entity.handle, (entity.mesh, skin.skin), binding, pose)
-				{
-					self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
-						source_vertex_base: skin.source_vertex_offset,
-						destination_vertex_base: range.start,
-						palette_base,
-						palette_count: binding.entries.len() as u32,
-						vertex_count: skin.vertex_count,
-						palette_kind: kind as u32,
-						previous_valid: u32::from(previous_valid),
-						bounds_min_x: skin.bounds_min[0],
-						bounds_min_y: skin.bounds_min[1],
-						bounds_min_z: skin.bounds_min[2],
-						bounds_extent_x: skin.bounds_extent[0],
-						bounds_extent_y: skin.bounds_extent[1],
-						bounds_extent_z: skin.bounds_extent[2],
-					});
-					posed = true;
-				}
-				// Displace posed vertices in place or rest vertices into the range; keep rest pose if dispatch table is full.
-				let displaced = deferred
-					.displacement
-					.filter(|_| self.scene.render_info.displacement_pipeline.is_some())
-					.filter(|displacement| {
-						let previous = if !previous_valid {
-							DisplacementPrevious::IsCurrent
-						} else if posed {
-							DisplacementPrevious::FromSkinning
-						} else {
-							DisplacementPrevious::FromRange
-						};
-						self.displacement_frame.push(DisplacementDispatch {
-							source_vertex_base: if posed { range.start } else { deferred.vertex_base },
-							destination_vertex_base: range.start,
-							vertex_count: if posed {
-								vertex_count
-							} else {
-								deferred.vertex_count.min(vertex_count)
-							},
-							instance_index: deferred.slot,
-							displacement_arm: displacement.arm,
-							previous: previous as u32,
-							first_chunk: 0,
-						})
-					});
-				entity.deformed_last_frame = posed || displaced.is_some();
-				// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
-				match (posed, displaced) {
-					(true, _) => shader_mesh_instance.set_own_vertices(range.start, None),
-					(false, Some(displacement)) => shader_mesh_instance.set_own_vertices(range.start, Some(displacement.bound)),
-					(false, None) => {}
-				}
-				if posed || displaced.is_some() {
-					moved = range_union(moved, slot..slot + 1);
-				}
+				let palette = skin_binding.map(|(skin, pose, binding)| {
+					let index = self
+						.skinning_frame
+						.palette_index(entity.handle, (entity.mesh, skin.skin), sources.len());
+					if index == sources.len() {
+						sources.push(PaletteSource { binding, pose });
+					}
+					index
+				});
+				deforming.push(Deforming {
+					deferred: *deferred,
+					before,
+					palette,
+					vertex_start: range.start,
+					vertex_count,
+				});
+				false
+			};
+			if finished && bytemuck::bytes_of(&*shader_mesh_instance) != bytemuck::bytes_of(&before) {
+				rewritten = range_union(rewritten, slot..slot + 1);
 			}
-			if bytemuck::bytes_of(&*shader_mesh_instance) != bytemuck::bytes_of(&before) {
+		}
+		let palettes = self.skinning_frame.write(&sources, alley, frame_allocator);
+		for Deforming {
+			deferred,
+			before,
+			palette,
+			vertex_start,
+			vertex_count,
+		} in &deforming
+		{
+			let (vertex_start, vertex_count) = (*vertex_start, *vertex_count);
+			let slot = deferred.slot as usize;
+			let entity = self
+				.scene
+				.scene_mesh_instances
+				.get_slot_mut(slot)
+				.expect("a deferred instance's entity is in the scene");
+			let shader_mesh_instance = &mut mesh_data[slot];
+			let previous_valid = entity.deformed_last_frame;
+			let mut posed = false;
+			if let Some(index) = *palette
+				&& let Some((palette_base, kind)) = palettes[index]
+				&& let Some(skin) = &entity.skinning
+			{
+				self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
+					source_vertex_base: skin.source_vertex_offset,
+					destination_vertex_base: vertex_start,
+					palette_base,
+					palette_count: sources[index].binding.entries.len() as u32,
+					vertex_count: skin.vertex_count,
+					palette_kind: kind as u32,
+					previous_valid: u32::from(previous_valid),
+					bounds_min_x: skin.bounds_min[0],
+					bounds_min_y: skin.bounds_min[1],
+					bounds_min_z: skin.bounds_min[2],
+					bounds_extent_x: skin.bounds_extent[0],
+					bounds_extent_y: skin.bounds_extent[1],
+					bounds_extent_z: skin.bounds_extent[2],
+				});
+				posed = true;
+			}
+			// Displace posed vertices in place or rest vertices into the range; keep rest pose if dispatch table is full.
+			let displaced = deferred
+				.displacement
+				.filter(|_| self.scene.render_info.displacement_pipeline.is_some())
+				.filter(|displacement| {
+					let previous = if !previous_valid {
+						DisplacementPrevious::IsCurrent
+					} else if posed {
+						DisplacementPrevious::FromSkinning
+					} else {
+						DisplacementPrevious::FromRange
+					};
+					self.displacement_frame.push(DisplacementDispatch {
+						source_vertex_base: if posed { vertex_start } else { deferred.vertex_base },
+						destination_vertex_base: vertex_start,
+						vertex_count: if posed {
+							vertex_count
+						} else {
+							deferred.vertex_count.min(vertex_count)
+						},
+						instance_index: deferred.slot,
+						displacement_arm: displacement.arm,
+						previous: previous as u32,
+						first_chunk: 0,
+					})
+				});
+			entity.deformed_last_frame = posed || displaced.is_some();
+			// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
+			match (posed, displaced) {
+				(true, _) => shader_mesh_instance.set_own_vertices(vertex_start, None),
+				(false, Some(displacement)) => shader_mesh_instance.set_own_vertices(vertex_start, Some(displacement.bound)),
+				(false, None) => {}
+			}
+			if posed || displaced.is_some() {
+				moved = range_union(moved, slot..slot + 1);
+			}
+			if bytemuck::bytes_of(&*shader_mesh_instance) != bytemuck::bytes_of(before) {
 				rewritten = range_union(rewritten, slot..slot + 1);
 			}
 		}

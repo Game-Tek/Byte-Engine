@@ -30,6 +30,10 @@ fn target_identity<'a>(builder: &ghi::resources::image::Builder<'a>) -> (&'a str
 /// A frame-allocated command that records one render pass.
 pub type RenderPassReturn<'a> = &'a (dyn RenderPassFunction + Send + Sync + 'a);
 
+/// The part of a pass's frame preparation that needs no frame, which [`RenderPass::build`] returns. The renderer
+/// calls it once, with an allocator for what the work allocates, on a thread other than the one that prepares frames.
+pub type RenderPassBuild<'a> = &'a mut (dyn FnMut(&bumpalo::Bump) + Send + 'a);
+
 /// Allocates a prepared render command in the application frame allocator.
 pub fn allocate_render_command<'a>(
 	frame_allocator: &'a bumpalo::Bump,
@@ -74,6 +78,21 @@ pub trait RenderPass<F> {
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>>;
+
+	/// Returns the part of this frame's preparation that needs no frame, for the renderer to run on another thread
+	/// while the scene prepares, or `None` when the pass has none. Allocate the work in `frame_allocator`.
+	///
+	/// The renderer calls it only while the pass is enabled, and calls [`Self::prepare`] after the work ran, in the
+	/// same frame and with a sink of the same extent. `prepare` must leave the frame as it would without the work,
+	/// because the renderer may also skip it. `feature` is shared, since the work of every sink's pass borrows it at once.
+	fn build<'a>(
+		&'a mut self,
+		_feature: &'a F,
+		_sink: &Sink,
+		_frame_allocator: &'a bumpalo::Bump,
+	) -> Option<RenderPassBuild<'a>> {
+		None
+	}
 
 	/// Maintenance work while bypassed (e.g. draining messages); `main` is forwarded automatically on `None` like [`Self::prepare`].
 	fn bypass<'a>(
@@ -217,6 +236,13 @@ pub(crate) trait InstalledPasses: InstalledFeature {
 	) -> Option<RenderPassReturn<'a>>;
 	/// Returns what the pass of `sink` asks of the sink's frame; see [`RenderPass::hints`].
 	fn hints(&self, sink: usize) -> PassHints;
+	/// Adds the frame-free work of every pass whose sink `sink_of` returns to `builds`; see [`RenderPass::build`].
+	fn build<'a>(
+		&'a mut self,
+		sink_of: &dyn Fn(usize) -> Option<Sink>,
+		frame_allocator: &'a bumpalo::Bump,
+		builds: &mut SmallVec<[RenderPassBuild<'a>; 8]>,
+	);
 }
 
 /// Prepares `pass` on the path `state` selects: [`RenderPass::prepare`] or [`RenderPass::bypass`].
@@ -338,6 +364,20 @@ where
 	fn hints(&self, sink: usize) -> PassHints {
 		self.pass(sink)
 			.map_or_else(PassHints::default, |pass| pass.hints(&self.feature))
+	}
+
+	fn build<'a>(
+		&'a mut self,
+		sink_of: &dyn Fn(usize) -> Option<Sink>,
+		frame_allocator: &'a bumpalo::Bump,
+		builds: &mut SmallVec<[RenderPassBuild<'a>; 8]>,
+	) {
+		let feature = &self.feature;
+		for (sink, pass) in &mut self.passes {
+			if let Some(sink) = sink_of(*sink) {
+				builds.extend(pass.build(feature, &sink, frame_allocator));
+			}
+		}
 	}
 }
 

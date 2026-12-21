@@ -165,3 +165,73 @@ fn gi_sizes_are_read_from_the_render_parameters_and_kept_in_range() {
 		assert!(error.contains(&reason), "{error}");
 	}
 }
+
+#[test]
+fn skin_palettes_pack_in_source_order_whatever_lanes_wrote_them() {
+	use resource_management::resources::geometry::skeleton::{SkinJoint, SkinPaletteEntry};
+
+	let entry = |joint| SkinPaletteEntry {
+		joint: SkinJoint::Node(joint),
+		adjusted_inverse_bind_matrix: math::AffineMatrix::identity(),
+	};
+	let two_joints = SkinBinding {
+		entries: vec![entry(0), entry(1)],
+	};
+	let three_joints = SkinBinding {
+		entries: vec![entry(0), entry(1), entry(2)],
+	};
+	let posed = |scale: f32, x: f32| {
+		math::AffineMatrix::from_columns([[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale], [x, 0.0, 0.0]])
+	};
+	// Enough palettes for several lanes: rigid poses, which pack as dual quaternions, scaled ones, which pack as
+	// matrices, and poses with too few joints, which can't be written.
+	let poses: Vec<Vec<math::AffineMatrix>> = (0..96)
+		.map(|index| {
+			let x = index as f32;
+			match index % 3 {
+				0 => vec![posed(1.0, x), posed(1.0, x + 0.5), posed(1.0, x + 0.25)],
+				1 => vec![posed(2.0, x), posed(1.0, x + 0.5), posed(3.0, x + 0.25)],
+				_ => vec![posed(1.0, x)],
+			}
+		})
+		.collect();
+	let sources: Vec<PaletteSource<'_>> = poses
+		.iter()
+		.enumerate()
+		.map(|(index, pose)| PaletteSource {
+			binding: if index % 2 == 0 { &two_joints } else { &three_joints },
+			pose,
+		})
+		.collect();
+
+	// What writing the palettes one after another gives.
+	let mut matrices = Vec::new();
+	let mut dual_quaternions = Vec::new();
+	let mut expected = Vec::new();
+	for source in &sources {
+		let mut palette = vec![math::AffineMatrix::identity(); source.binding.entries.len()];
+		let mut rigid = vec![DualQuaternion::default(); palette.len()];
+		expected.push(if source.binding.write_matrix_palette(source.pose, &mut palette).is_err() {
+			None
+		} else if write_dual_quaternion_palette(&palette, &mut rigid) {
+			dual_quaternions.extend_from_slice(&rigid);
+			Some((
+				(dual_quaternions.len() - rigid.len()) as u32,
+				SkinningPaletteKind::DualQuaternion,
+			))
+		} else {
+			matrices.extend_from_slice(&palette);
+			Some(((matrices.len() - palette.len()) as u32, SkinningPaletteKind::Matrix))
+		});
+	}
+	assert!(expected.contains(&None) && !matrices.is_empty() && !dual_quaternions.is_empty());
+
+	let mut alley = Alley::new();
+	let frame_allocator = bumpalo::Bump::new();
+	let mut frame = SkinningFrame::default();
+	let palettes = frame.write(&sources, &mut alley, &frame_allocator);
+
+	assert_eq!(palettes.as_slice(), expected.as_slice());
+	assert_eq!(frame.matrices, matrices);
+	assert_eq!(frame.dual_quaternions, dual_quaternions);
+}

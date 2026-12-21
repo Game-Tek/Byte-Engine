@@ -1361,6 +1361,36 @@ impl Alley {
 		}
 	}
 
+	/// Runs `job` on a worker while `caller` runs on this thread with the alley, and returns once both finished.
+	///
+	/// Use it to overlap one piece of work with work that dispatches on the alley itself: `caller` may call
+	/// [`Self::execute`], [`Self::execute_phased`], [`Self::for_each_mut`], and the other dispatches whose first lane
+	/// is the calling thread, and they run on as many lanes as without the job. `job` may borrow from the caller's
+	/// stack, and neither `caller` nor its result has to be `Send`. Every lane runs dispatches, so for the time of
+	/// the job one more thread than the machine has for them wants a core.
+	///
+	/// Both finish before a panic is returned, and the job's panic is returned before the caller's.
+	///
+	/// # Panics
+	///
+	/// A dispatch inside `caller` that hands the first worker work panics: [`Self::join`],
+	/// [`Self::execute_with_caller`], [`Self::join_with_mut`], and another `beside`.
+	#[allow(unsafe_code, reason = "One worker runs the job once, and this call waits for it.")]
+	pub fn beside<J, R, C>(&mut self, job: J, caller: impl FnOnce(&mut Self) -> C) -> std::thread::Result<(R, C)>
+	where
+		J: FnOnce() -> R + Send,
+		R: Send,
+	{
+		let slot = JoinSlot::new(job);
+		// SAFETY: The pool's first worker calls this once, so only that thread reaches the slot.
+		let run = |_worker: usize| unsafe { slot.run() };
+		// SAFETY: The job and what it borrows outlive `finish` below, which also runs when `caller` panics.
+		let started = unsafe { self.pool.start_beside(&run) };
+		let caller = catch_unwind(AssertUnwindSafe(|| caller(self)));
+		started.finish(&mut self.pool)?;
+		caller.map(|caller| (slot.into_result(), caller))
+	}
+
 	/// Runs `f` on every lane (calling thread runs lane 0) and returns lane-ordered results or the first panic; `&mut self` prevents nested deadlocks.
 	pub fn execute<R>(&mut self, f: impl AlleyFunction<R>) -> std::thread::Result<Vec<R>>
 	where

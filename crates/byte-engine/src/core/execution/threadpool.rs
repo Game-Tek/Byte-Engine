@@ -16,6 +16,8 @@ pub struct LanePool {
 	handles: Vec<JoinHandle<()>>,
 	/// How many dispatches the pool has handed out. A worker tells its next job from its last one by this number.
 	dispatches: u64,
+	/// Whether the first worker runs a job of [`Self::start_beside`], so that no dispatch may hand it another.
+	beside: bool,
 }
 
 impl LanePool {
@@ -60,6 +62,7 @@ impl LanePool {
 			threads,
 			handles,
 			dispatches: 0,
+			beside: false,
 		}
 	}
 
@@ -95,6 +98,10 @@ impl LanePool {
 			// Without workers there is nothing to hand over or wait for, so the dispatch touches none of their state.
 			return catch_unwind(AssertUnwindSafe(caller));
 		}
+		assert!(
+			!(self.beside && workers.start == 0),
+			"Lane-pool dispatch rejected. The dispatch names the first worker, which runs a job beside the caller. The most likely cause is an `Alley::join`, `Alley::execute_with_caller`, `Alley::join_with_mut`, or `Alley::beside` call inside the caller of `Alley::beside`; use a dispatch that the calling thread leads, such as `Alley::execute`."
+		);
 		let handed = &self.shared.workers[workers.clone()];
 		self.dispatches += 1;
 		let dispatch = self.dispatches;
@@ -132,6 +139,76 @@ impl LanePool {
 		match panic {
 			Some(payload) => Err(payload),
 			None => caller,
+		}
+	}
+
+	/// Hands `job` to the pool's first worker and returns at once, so that the calling thread goes on with work of
+	/// its own, dispatches of [`Self::run`] on the other workers included.
+	///
+	/// Call [`Beside::finish`] on the result to wait for the job.
+	///
+	/// # Panics
+	///
+	/// Panics if the first worker already runs a job handed over this way.
+	///
+	/// # Safety
+	///
+	/// The caller must call [`Beside::finish`] before `job`, or anything `job` borrows, ends, also when it unwinds.
+	#[allow(
+		unsafe_code,
+		reason = "The worker runs a job that the caller keeps alive until it finished."
+	)]
+	pub(super) unsafe fn start_beside<F>(&mut self, job: &F) -> Beside
+	where
+		F: Fn(usize) + Sync,
+	{
+		assert!(
+			!self.beside,
+			"Lane-pool job rejected. The first worker already runs a job beside the caller. The most likely cause is an `Alley::beside` call inside the caller of another; run both jobs in one, or the second on the calling thread."
+		);
+		self.beside = true;
+		self.dispatches += 1;
+		let dispatch = self.dispatches;
+		let worker = &self.shared.workers[0];
+		// SAFETY: The worker finished its last job, which the last dispatch that named it waited for, and reads this
+		// one only once it sees the dispatch handed over below.
+		unsafe { *worker.job.get() = Job::new(job) };
+		// Sequentially consistent with the worker's check before it sleeps, as in `run`.
+		worker.handed.store(dispatch, Ordering::SeqCst);
+		if worker.sleeping.load(Ordering::SeqCst) {
+			self.threads[0].unpark();
+		}
+		Beside {
+			shared: Arc::clone(&self.shared),
+			dispatch,
+		}
+	}
+}
+
+/// The `Beside` struct stands for a job that the pool's first worker runs while the calling thread goes on, so that
+/// the thread can wait for it later.
+///
+/// [`LanePool::start_beside`] returns it. Call [`Self::finish`] once the calling thread's own work is done.
+#[must_use = "the job borrows from its caller, which has to wait for it with `finish`"]
+pub(super) struct Beside {
+	/// The workers of the pool the job runs on. The job's caller may have replaced that pool since, so the wait
+	/// doesn't go through it.
+	shared: Arc<Shared>,
+	dispatch: u64,
+}
+
+impl Beside {
+	/// Waits until the job finished, lets `pool` hand its first worker work again, and returns the job's panic if it
+	/// panicked.
+	#[allow(unsafe_code, reason = "The worker's panic is read once the worker finished.")]
+	pub(super) fn finish(self, pool: &mut LanePool) -> ThreadResult<()> {
+		let worker = &self.shared.workers[..1];
+		wait_for(&self.shared, worker, self.dispatch, Waiting::default());
+		pool.beside = false;
+		// SAFETY: The worker finished, and writes its panic only while it runs a job.
+		match unsafe { (*worker[0].panic.get()).take() } {
+			Some(payload) => Err(payload),
+			None => Ok(()),
 		}
 	}
 }

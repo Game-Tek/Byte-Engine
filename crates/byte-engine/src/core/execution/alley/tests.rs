@@ -199,6 +199,77 @@ fn resource_join_runs_all_initializers_on_a_single_available_lane() {
 }
 
 #[test]
+fn beside_overlaps_a_job_with_dispatches_on_every_lane() {
+	let mut alley = Alley::with_parallelism(3);
+	// The barrier opens only when the job and every lane of the caller's dispatch wait at it together.
+	let barrier = Barrier::new(4);
+	let borrowed = AtomicUsize::new(0);
+	let local = NotSend::new(7);
+
+	let (job, (lanes, returned)) = alley
+		.beside(
+			|| {
+				barrier.wait();
+				borrowed.fetch_add(1, Ordering::Relaxed);
+				11
+			},
+			|alley| {
+				let lanes = unwrap_dispatch(alley.execute(|lane| {
+					barrier.wait();
+					lane.idx()
+				}));
+				(lanes, local)
+			},
+		)
+		.unwrap();
+
+	assert_eq!(job, 11);
+	assert_eq!(lanes, [0, 1, 2]);
+	assert_eq!(returned, local);
+	assert_eq!(borrowed.into_inner(), 1);
+}
+
+#[test]
+fn beside_waits_for_the_job_after_the_caller_panics_and_stays_usable() {
+	let mut alley = Alley::with_parallelism(2);
+	let finished = AtomicBool::new(false);
+
+	let result = alley.beside(
+		|| {
+			sleep(Duration::from_millis(20));
+			finished.store(true, Ordering::Release);
+		},
+		|_| panic!("caller failure"),
+	);
+
+	assert!(result.is_err());
+	assert!(finished.load(Ordering::Acquire));
+	assert_eq!(alley.beside(|| 1, |_| 2).unwrap(), (1, 2));
+}
+
+#[test]
+fn beside_returns_the_panic_of_its_job_after_the_caller_finished() {
+	let mut alley = Alley::with_parallelism(2);
+	let finished = AtomicBool::new(false);
+
+	let result = alley.beside(|| panic!("job failure"), |_| finished.store(true, Ordering::Release));
+
+	assert!(result.is_err());
+	assert!(finished.load(Ordering::Acquire));
+	assert_eq!(unwrap_dispatch(alley.execute(|lane| lane.idx())), [0, 1]);
+}
+
+#[test]
+fn a_dispatch_that_needs_the_busy_worker_fails_inside_beside() {
+	let mut alley = Alley::with_parallelism(2);
+
+	let result = alley.beside(|| (), |alley| alley.join((|| (),), || ()).map(|_| ()));
+
+	assert!(result.is_err());
+	assert_eq!(alley.join((|| 3,), || 4).unwrap(), ((3,), 4));
+}
+
+#[test]
 fn execute_returns_one_ordered_value_per_lane() {
 	let mut alley = Alley::with_parallelism(4);
 

@@ -30,6 +30,14 @@ passed, and then parks. Long spins slow everything down when the machine has
 more runnable threads than cores, and the yields keep closely spaced dispatches
 from paying for a wake.
 
+`Alley::beside` hands one job to the first worker and returns the alley to the
+caller, who dispatches on it while the job runs. Dispatches that the calling
+thread leads never use the first worker, because the thread takes its place as
+lane 0, so they run on as many lanes as without the job. The job is no lane: it
+enters no section and no lane waits for it. Only the end of `beside` does. For
+the time of the job, one more thread than the machine has for lanes wants a
+core.
+
 A dispatch of one lane, and every section on one lane, takes a path that touches
 no shared memory. The paths for several lanes stay out of line, so the one-lane
 code around them stays small.
@@ -94,6 +102,9 @@ leader back to remove it.
    no size takes no slot.
 6. The next dispatch numbers its sections past every number that a lane posted
    or kept.
+7. A job beside the caller changes no dispatch: the caller's dispatches keep
+   their lane count, and so their partitions and results. A dispatch that needs
+   the first worker while it runs such a job fails; it never waits for the job.
 
 ## Tests and benchmarks
 
@@ -105,7 +116,10 @@ leader back to remove it.
 | `no_lane_reaches_the_resource_while_another_runs_an_exclusive_stage` | 3 |
 | `lanes_that_mix_each_with_each_ref_fail_the_dispatch` and the other mismatch tests | 3 |
 | `each_keeps_values_for_any_number_of_lanes` and `a_dispatch_runs_any_number_of_sections_without_values` | 5 |
+| `beside_overlaps_a_job_with_dispatches_on_every_lane` | 7 |
+| `a_dispatch_that_needs_the_busy_worker_fails_inside_beside` | 7 |
 | `broadcasts_with_a_busy_lane` benchmark | 1 |
+| `beside_a_job` benchmark | 5, 7 |
 
 Run the tests, then the benchmarks before and after your change:
 

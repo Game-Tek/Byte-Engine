@@ -106,7 +106,9 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 			});
 		}
 
+		// A blur draws at full strength whatever its opacity, so a hidden element must list none.
 		if let Some(layer) = backdrop
+			&& element.placement.opacity > 0.0
 			&& let radius = backdrop_blur_radius(layer.backdrop_blur_radius * uniform)
 			&& radius > 0.0
 		{
@@ -240,7 +242,8 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 			let paint = UiPaint::resolve(&layer.color, path.placement.opacity, path_box);
 			let radius = backdrop_blur_radius(layer.backdrop_blur_radius * uniform_scale(path.placement.scale));
 			if radius > 0.0 {
-				if !std::mem::replace(&mut blurred, true) {
+				// As for a container, a hidden path must list no blur.
+				if !std::mem::replace(&mut blurred, true) && path.placement.opacity > 0.0 {
 					draw_list.blurs.push(UiBlurDrawElement {
 						place,
 						color: paint.color,

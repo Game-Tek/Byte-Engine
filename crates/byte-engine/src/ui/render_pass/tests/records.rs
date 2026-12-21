@@ -1,6 +1,7 @@
 //! Tests of the primitive record layout, gradients, layers, and image trimming.
 
 use super::*;
+use crate::ui::CurvePath;
 
 #[test]
 fn ui_fragment_besl_vm_clip_mask_suppresses_outside_pixels() {
@@ -80,6 +81,28 @@ fn draw_list_multiplies_effective_opacity_into_layers_and_text() {
 	});
 	assert_eq!((draw_list.elements[0].paint.color[3], draw_list.elements[1].paint.color[3]), (0.4, 0.3));
 	assert_eq!(draw_list.texts[0].color, RGBA::new(1.0, 1.0, 1.0, 0.2));
+}
+
+#[test]
+fn a_hidden_element_blurs_no_backdrop() {
+	let blurs = |opacity: f32| {
+		render_draw_list(Size::new(100, 100), async move |ctx| {
+			let glass = || ConcreteLayer::default().color(RGBA::new(0.0, 0.0, 0.0, 0.5).into()).backdrop_blur(16.0);
+			// The opacity is the parent's, so what the elements inherit decides.
+			let mut frame = ctx.element("frame").container(|c| c.opacity(opacity)).await;
+			let mut triangle = CurvePath::new(20.into(), 20.into());
+			triangle.push_line((0.0, 0.0), (20.0, 0.0));
+			triangle.push_line((20.0, 0.0), (0.0, 20.0));
+			frame.element("panel").container(|c| c.width(40.into()).height(20.into()).style(glass())).await;
+			frame
+				.element("outline")
+				.path(|p| p.outline(triangle).style(glass()))
+				.await;
+		})
+		.blurs
+		.len()
+	};
+	assert_eq!((blurs(0.0), blurs(0.5), blurs(1.0)), (0, 2, 2));
 }
 
 #[test]

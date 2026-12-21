@@ -33,7 +33,7 @@ follow [Measure performance](/docs/develop#measure-performance).
 | `pass.<name>` | One post-scene pass's own commands, without bypass copies, clears, or discards. |
 | `stage.<name>` | A GPU counter a pass declares, nested in its node, such as the visibility pipeline's stages. |
 | `@<sink>` suffix | The sink index when it isn't the first, as in `pass.bloom@2`. |
-| CPU spans | The application's tick and its phases, the renderer's preparation and recording phases, and audio rendering. |
+| CPU spans | The application's setup, its tick and the tick's phases, the renderer's preparation and recording phases, and audio rendering. |
 
 A tick's row lists only what that tick measured: the tick, the frame or null,
 the time, the delta, the presented flag, and a CPU and a GPU map from name to
@@ -43,6 +43,23 @@ statistics, and, per metric, its kind, count, mean, minimum, maximum, and the
 50th, 95th, and 99th percentiles by nearest rank. The `metrics-out` parameter
 writes the summary as JSON, or every retained row as NDJSON when the path ends
 in `.ndjson`.
+
+### Startup
+
+A span that closes before the first tick ends counts in the first tick's row,
+so the row of tick 0 holds the time of every setup step, such as
+`GraphicsApplication::new` and `Renderer::new`. The row's time counts from the
+start of `GraphicsApplication::new`.
+
+The moments below are tracing events at the info level, which the `trace`
+parameter prints with a timestamp. Metrics don't record them.
+
+| Event | Emitted when |
+| --- | --- |
+| `Window opened` | The renderer created a window and its swapchain. |
+| `First frame presented` | The first tick that presented a frame ended. |
+| `UI first drawn` | A UI pass, named by `pass`, recorded its first draw. |
+| `Editor opened` | The editor opened, each time it does. |
 
 ## Entities and messages
 

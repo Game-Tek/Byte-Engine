@@ -979,7 +979,7 @@ impl UiRenderPass {
 	// Keep every upload in one rebuild so the prepared frame always describes what the GPU buffers hold.
 	#[allow(clippy::too_many_lines)]
 	fn apply_geometry(&mut self, frame: &mut ghi::implementation::Frame, extent: Extent, frame_allocator: &bumpalo::Bump) {
-		let _span = tracing::debug_span!("Ui::apply_geometry").entered();
+		let _span = tracing::debug_span!("Ui::apply_geometry", pass = self.name).entered();
 		// Taken so the pass's own methods run below; the lists go back at the end to keep their storage.
 		let mut primitives = std::mem::take(&mut self.built);
 
@@ -1681,6 +1681,10 @@ impl UiRenderPass {
 		// A rebuild staged the texels its images need; they land before any draw samples them.
 		let uploads = self.uploads.take_copies(frame_allocator);
 		let damage: &'a [UiPixelRegion] = frame_allocator.alloc_slice_copy(&self.damage);
+		// The extent stays set once the pass drew, where the revision clears again to redraw the whole layer.
+		if self.layer_extent.is_none() {
+			tracing::info!(pass = name, "UI first drawn");
+		}
 		// The recorded command brings the layer up to the adopted revision at this extent.
 		self.layer_revision = self.adopted.revision;
 		self.layer_extent = Some(extent);

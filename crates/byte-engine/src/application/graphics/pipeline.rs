@@ -53,6 +53,7 @@ impl GraphicsApplication {
 	/// Installs the visibility-buffer PBR pipeline once per `scene` and queues its mesh/material/texture loader lanes.
 	/// Start the loading thread with [`GraphicsApplication::launch_deferred_tasks_thread`], then create an [`Environment`](crate::rendering::Environment) on `scene`.
 	pub fn setup_pbr_visibility_shading_render_pipeline(&mut self, scene: SceneId) {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_pbr_visibility_shading_render_pipeline").entered();
 		let scope = self.scene_messages(scene).clone();
 		let visibility_pipeline_settings = VisibilityPipelineSettings::from_parameters(
 			self.parameters().scope(rendering::pipelines::visibility::RENDER_PARAMETERS),
@@ -152,6 +153,7 @@ impl GraphicsApplication {
 		ui: &Factory<Render>,
 		fonts: crate::ui::Fonts<'_>,
 	) -> rendering::RenderFeatureId<UiOverlay> {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_ui_render_pass").entered();
 		use rendering::render_passes::camera_effects::motion_blur::{MotionBlur, MotionBlurPassSettings};
 
 		UiRenderPass::request_pipelines(&self.renderer.pipeline_manager_client());

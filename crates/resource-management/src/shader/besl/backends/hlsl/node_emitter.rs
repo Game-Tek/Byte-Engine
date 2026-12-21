@@ -461,63 +461,51 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 
 		self.emit_default_accessor_expression(string, left, right);
 	}
-	// Keep the intrinsic table contiguous because each arm defines one exact HLSL lowering contract.
-	#[allow(clippy::too_many_lines)]
-	fn emit_intrinsic_call(
+	fn emit_hit_value(&self, string: &mut String, name: &str) {
+		super::super::emit_call_data_hit_value::<Self>(string, name);
+	}
+	fn emit_backend_intrinsic_pre_body(
 		&mut self,
-		string: &mut String,
-		intrinsic: &besl::NodeId,
+		_string: &mut String,
+		name: &str,
 		arguments: &[besl::NodeId],
-		elements: &[besl::NodeId],
-	) {
-		let program = self.program;
-		let besl::Nodes::Intrinsic {
-			name,
-			elements: definition,
-			r#return,
-		} = program[intrinsic].node()
-		else {
-			unreachable!("An intrinsic call always calls an intrinsic.");
-		};
-		let name = program.text(*name);
-
+	) -> crate::shader::generator::IntrinsicPreBody {
 		let template = match name {
 			// Texture samples bypass intrinsic bodies.
 			// The accessor's resource and index come first, then the call's own arguments.
 			"sample" if arguments.len() == 3 => "$0.Sample($s0, float3($1, float($2)))",
 			"sample" => "$0.Sample($s0, $1)",
 			"sample_texture_2d_array_grad" => "$0$d1.SampleGrad($0_sampler$d1$,$2$,$3$,$4)",
-			// Ray tracing stage values are system values, or members of the hit a closest hit shades. See
-			// `ray_tracing.rs`.
+			// Ray tracing stage values are system values (see `ray_tracing.rs`).
 			"launch_index" => "DispatchRaysIndex()",
 			"launch_size" => "DispatchRaysDimensions()",
-			"hit_distance"
-			| "hit_custom_index"
-			| "hit_geometry_index"
-			| "hit_primitive_index"
-			| "hit_barycentrics"
-			| "ray_origin"
-			| "ray_direction" => return super::super::emit_call_data_hit_value::<Self>(string, name),
 			// These call the helpers the ray tracing prelude and the call struct declare. An acceleration structure
 			// binding is a global, so it passes like any other argument.
 			"intersect" => "_besl_intersect($*)",
 			"trace_occlusion" => "_besl_trace_occlusion($*)",
 			"invoke" => "_besl_invoke($*)",
-			// Every other intrinsic with a body emits its expansion.
-			_ if definition
-				.iter()
-				.any(|element| !matches!(program[element].node(), besl::Nodes::Parameter { .. })) =>
-			{
-				for element in elements {
-					self.emit_node_string(string, element);
-				}
-				return;
-			}
+			_ => return crate::shader::generator::IntrinsicPreBody::NotHandled,
+		};
+		crate::shader::generator::IntrinsicPreBody::Template(template)
+	}
+	// Keep the intrinsic table contiguous because each arm defines one exact HLSL lowering contract.
+	#[allow(clippy::too_many_lines)]
+	fn emit_backend_intrinsic(
+		&mut self,
+		string: &mut String,
+		name: &str,
+		definition: &[besl::NodeId],
+		return_type: &besl::NodeId,
+		arguments: &[besl::NodeId],
+		elements: &[besl::NodeId],
+	) -> Option<&'static str> {
+		let program = self.program;
+		let template = match name {
 			"pow" if arguments.len() == 2 && super::super::is_two(program, &arguments[0]) => "exp2($1)",
 			"fetch" if arguments.len() == 3 => "$0.Load(int4($1, int($2), 0))",
 			"fetch" => "$0.Load(int3($1, 0))",
 			// An input attachment is the attachment's image, read at the fragment's own pixel.
-			"load" if program.name(*r#return) == Some("vec4u") => {
+			"load" if program.name(*return_type) == Some("vec4u") => {
 				"uint4($0.Load(int3(int2(_besl_fragment_position.xy), 0)), 0u, 0u, 0u)"
 			}
 			"load" => "$0.Load(int3(int2(_besl_fragment_position.xy), 0))",
@@ -537,7 +525,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 				if name != "texture_lod" {
 					string.push_str(".x");
 				}
-				return;
+				return None;
 			}
 			"texture_cube_array_lod" => "$0.SampleLevel($s0, float4($1, float($2)), $3)",
 			"guard_image_bounds" => {
@@ -549,7 +537,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 					string.push_str(".GetDimensions(_besl_image_size.x, _besl_image_size.y, _besl_image_size.z); if (any(");
 					self.emit_node_string(string, &arguments[1]);
 					string.push_str(" >= _besl_image_size.xy)) { return; }");
-					return;
+					return None;
 				}
 				"uint2 _besl_image_size; $0.GetDimensions(_besl_image_size.x, _besl_image_size.y); if (any($1 >= _besl_image_size)) { return; }"
 			}
@@ -558,7 +546,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 				string.push_str("_besl_array_texture_size(");
 				self.emit_node_string(string, &image);
 				string.push(')');
-				return;
+				return None;
 			}
 			// A volume's size keeps the depth `GetDimensions` writes.
 			"image_size" if besl::is_volume_image(program, &arguments[0]) => "_besl_volume_size($0)",
@@ -601,8 +589,9 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			| "atomic_or"
 			| "atomic_xor" => {
 				// A store returns nothing, so its helper returns nothing.
-				let return_type = (name != "atomic_store").then(|| program.name(*r#return).unwrap_or("u32"));
-				return self.emit_hlsl_atomic_helper_call(string, name, arguments, return_type);
+				let return_type = (name != "atomic_store").then(|| program.name(*return_type).unwrap_or("u32"));
+				self.emit_hlsl_atomic_helper_call(string, name, arguments, return_type);
+				return None;
 			}
 			// A fragment's invocation coordinate is the pixel it covers.
 			"thread_id" if matches!(self.stage, Stages::Fragment { .. }) => "uint2(_besl_fragment_position.xy)",
@@ -624,11 +613,11 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			// HLSL's `sign` returns an integer of the argument's width, so the result is cast back to the float type.
 			"sign" => {
 				string.push_str("((");
-				string.push_str(program.name(*r#return).map_or("float", Self::translate_type));
+				string.push_str(program.name(*return_type).map_or("float", Self::translate_type));
 				string.push_str(")sign(");
 				self.emit_call_arguments(string, arguments);
 				string.push_str("))");
-				return;
+				return None;
 			}
 			// Every other intrinsic is one HLSL call, renamed where HLSL spells the operation differently.
 			_ => {
@@ -659,7 +648,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 					"subgroup_exclusive_count" => "WavePrefixCountBits",
 					"subgroup_broadcast_u32" | "subgroup_broadcast_f32" => "WaveReadLaneAt",
 					"subgroup_shuffle_xor_f32" => "_besl_subgroup_shuffle_xor_f32",
-					"fma" if program.name(*r#return).is_some_and(crate::shader::generator::is_f16_besl_type) => {
+					"fma" if program.name(*return_type).is_some_and(crate::shader::generator::is_f16_besl_type) => {
 						"_besl_fma_f16"
 					}
 					"fma" => "mad",
@@ -672,13 +661,13 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 						for element in elements {
 							self.emit_node_string(string, element);
 						}
-						return;
+						return None;
 					}
 				});
 				"($*)"
 			}
 		};
-		self.emit_template(string, template, arguments);
+		Some(template)
 	}
 	/// Writes the HLSL forms of a resource argument: `$s` the sampler paired with a texture, `$d` the subscript that
 	/// picks one element of a descriptor array, and `$c` the texel of an image at the coordinate the next argument holds.

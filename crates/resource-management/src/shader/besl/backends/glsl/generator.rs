@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use super::super::{is_two, prepare_shader_requirements, ray_tracing_payload_name, uses_ray_tracing};
 use crate::shader::generator::{
-	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_f16_besl_type,
+	IntrinsicPreBody, NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_f16_besl_type,
 	is_integer_besl_type, is_texture_besl_type, ordered_shader_nodes,
 };
 
@@ -743,37 +743,19 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 	fn is_reserved_identifier(name: &str) -> bool {
 		reserved::is_reserved(name)
 	}
-	// Keep the intrinsic table contiguous so unsupported names cannot silently drift between GLSL call forms.
-	#[allow(clippy::too_many_lines)]
-	fn emit_intrinsic_call(
+	fn emit_hit_value(&self, string: &mut String, name: &str) {
+		super::super::emit_call_data_hit_value::<Self>(string, name);
+	}
+	fn emit_backend_intrinsic_pre_body(
 		&mut self,
 		string: &mut String,
-		intrinsic: &besl::NodeId,
+		name: &str,
 		arguments: &[besl::NodeId],
-		elements: &[besl::NodeId],
-	) {
-		let program = self.program;
-		let besl::Nodes::Intrinsic {
-			name,
-			elements: definition,
-			r#return,
-		} = program[intrinsic].node()
-		else {
-			unreachable!("An intrinsic call always calls an intrinsic.");
-		};
-		let name = program.text(*name);
-
+	) -> IntrinsicPreBody {
 		let template = match name {
-			// Ray tracing built-ins and closest-hit payload members (see `ray_tracing.rs`).
+			// Ray tracing built-ins (see `ray_tracing.rs`).
 			"launch_index" => "gl_LaunchIDEXT",
 			"launch_size" => "gl_LaunchSizeEXT",
-			"hit_distance"
-			| "hit_custom_index"
-			| "hit_geometry_index"
-			| "hit_primitive_index"
-			| "hit_barycentrics"
-			| "ray_origin"
-			| "ray_direction" => return super::super::emit_call_data_hit_value::<Self>(string, name),
 			// These call the helpers the ray tracing prelude and the callable data declare.
 			"intersect" => "_besl_intersect($a0$,$1$,$2$,$3$,$4$,$5)",
 			"trace_occlusion" => "_besl_trace_occlusion($a0$,$1$,$2$,$3$,$4$,$5)",
@@ -797,26 +779,33 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				if name != "texture_lod" {
 					string.push_str(".x");
 				}
-				return;
+				return IntrinsicPreBody::Done;
 			}
 			"texture_cube_array_lod" => "textureLod($0$,vec4($1$,float($2))$,$3)",
-			// Every other intrinsic with a body emits its expansion.
-			_ if definition
-				.iter()
-				.any(|element| !matches!(program[element].node(), besl::Nodes::Parameter { .. })) =>
-			{
-				for element in elements {
-					self.emit_node(string, element);
-				}
-				return;
-			}
+			_ => return IntrinsicPreBody::NotHandled,
+		};
+		IntrinsicPreBody::Template(template)
+	}
+	// Keep the intrinsic table contiguous so unsupported names cannot silently drift between GLSL call forms.
+	#[allow(clippy::too_many_lines)]
+	fn emit_backend_intrinsic(
+		&mut self,
+		string: &mut String,
+		name: &str,
+		_definition: &[besl::NodeId],
+		return_type: &besl::NodeId,
+		arguments: &[besl::NodeId],
+		_elements: &[besl::NodeId],
+	) -> Option<&'static str> {
+		let program = self.program;
+		let template = match name {
 			// A sampled image is a texture without a sampler, which `texelFetch` reads like a fetch.
 			"image_load_u32" if reads_sampled_image(program, &arguments[0]) => "texelFetch($c0,0).x",
 			"image_load" if reads_sampled_image(program, &arguments[0]) => "texelFetch($c0,0)",
 			"fetch" if arguments.len() == 3 => "texelFetch($0$,ivec3(ivec2($1),int($2)),0)",
 			"fetch" => "texelFetch($0$,ivec2($1),0)",
 			// A subpass input reads the fragment's own pixel. An `r32ui` attachment's texel is the `x` of a `uvec4`.
-			"load" if program.name(*r#return) == Some("vec4u") => "uvec4(subpassLoad($0).x,0u,0u,0u)",
+			"load" if program.name(*return_type) == Some("vec4u") => "uvec4(subpassLoad($0).x,0u,0u,0u)",
 			"load" => "subpassLoad($0)",
 			"texture_size" => "uvec2($t0)",
 			"image_size" if besl::is_volume_image(program, &arguments[0]) => "uvec3($z0)",
@@ -838,7 +827,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"sincos" => "vec2(sin($0), cos($0))",
 			"round_to_i32" => "ivec2(round($0))",
 			"atomic_sub" => "atomicAdd($0$,-($1))",
-			"atomic_load" if program.name(*r#return) == Some("i32") => "atomicAdd($0$,0)",
+			"atomic_load" if program.name(*return_type) == Some("i32") => "atomicAdd($0$,0)",
 			"atomic_load" => "atomicAdd($0$,0u)",
 			// A fragment's invocation coordinate is the pixel it covers.
 			"thread_id" if matches!(self.stage, Stages::Fragment { .. }) => "uvec2(gl_FragCoord.xy)",
@@ -855,7 +844,8 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			// The task entry point emits the mesh grid from this count once `main` returns. See `mesh_shading.rs`.
 			"set_task_mesh_output_count" => {
 				let _ = write!(string, "{}=", mesh_shading::TASK_MESH_COUNT);
-				return self.emit_node(string, &arguments[0]);
+				self.emit_node(string, &arguments[0]);
+				return None;
 			}
 			"set_mesh_vertex_position" => "gl_MeshVerticesEXT[$0].gl_Position = $1",
 			"set_mesh_triangle" => "gl_PrimitiveTriangleIndicesEXT[$0] = $1",
@@ -896,7 +886,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				"($*)"
 			}
 		};
-		self.emit_template(string, template, arguments);
+		Some(template)
 	}
 	/// Emits custom placeholders: `$a` accel struct, `$g` texture array element, `$c` image+coord, `$t`/`$z` extents.
 	fn emit_template_argument(&mut self, string: &mut String, kind: u8, arguments: &[besl::NodeId], index: usize) {

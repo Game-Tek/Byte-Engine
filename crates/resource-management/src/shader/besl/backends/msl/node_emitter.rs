@@ -45,26 +45,16 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		Self::emit_type_name(string, self.program.name(*r#type).unwrap_or("void"));
 		string.push_str("{}");
 	}
-	// Keep the intrinsic table contiguous because each arm defines one exact Metal lowering contract.
-	#[allow(clippy::too_many_lines)]
-	fn emit_intrinsic_call(
+	fn emit_hit_value(&self, string: &mut String, name: &str) {
+		Generator::emit_hit_value(self, string, name);
+	}
+	fn emit_backend_intrinsic_pre_body(
 		&mut self,
 		string: &mut String,
-		intrinsic: &besl::NodeId,
+		name: &str,
 		arguments: &[besl::NodeId],
-		elements: &[besl::NodeId],
-	) {
+	) -> crate::shader::generator::IntrinsicPreBody {
 		let program = self.program;
-		let besl::Nodes::Intrinsic {
-			name,
-			elements: definition,
-			r#return: return_type,
-		} = program[intrinsic].node()
-		else {
-			unreachable!("An intrinsic call always calls an intrinsic.");
-		};
-		let name = program.text(*name);
-
 		let template = match name {
 			// Texture lowerings bypass intrinsic bodies.
 			// The accessor's resource and index come first, then the call's own arguments.
@@ -107,17 +97,9 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 					"$0, $s0, $1, $2)"
 				}
 			}
-			// Ray tracing stage values are kernel parameters, or members of the hit a closest hit shades. See
-			// `ray_tracing.rs`.
+			// Ray tracing stage values are kernel parameters (see `ray_tracing.rs`).
 			"launch_index" => LAUNCH_INDEX_ARGUMENT,
 			"launch_size" => LAUNCH_SIZE_ARGUMENT,
-			"hit_distance"
-			| "hit_custom_index"
-			| "hit_geometry_index"
-			| "hit_primitive_index"
-			| "hit_barycentrics"
-			| "ray_origin"
-			| "ray_direction" => return self.emit_hit_value(string, name),
 			// The helper runs the closest hit of the hit's record through the kernel's shader binding table, and passes it
 			// the addresses of the kernel's resources.
 			"invoke" => {
@@ -127,16 +109,23 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 				string.push_str(CONTEXT_ARGUMENT);
 				"$,$*)"
 			}
-			// Every other intrinsic with a body emits its expansion.
-			_ if definition
-				.iter()
-				.any(|element| !matches!(program[element].node(), besl::Nodes::Parameter { .. })) =>
-			{
-				for element in elements {
-					self.emit_node_string(string, element);
-				}
-				return;
-			}
+			_ => return crate::shader::generator::IntrinsicPreBody::NotHandled,
+		};
+		crate::shader::generator::IntrinsicPreBody::Template(template)
+	}
+	// Keep the intrinsic table contiguous because each arm defines one exact Metal lowering contract.
+	#[allow(clippy::too_many_lines)]
+	fn emit_backend_intrinsic(
+		&mut self,
+		string: &mut String,
+		name: &str,
+		_definition: &[besl::NodeId],
+		return_type: &besl::NodeId,
+		arguments: &[besl::NodeId],
+		_elements: &[besl::NodeId],
+	) -> Option<&'static str> {
+		let program = self.program;
+		let template = match name {
 			"pow" if arguments.len() == 2 && super::super::is_two(program, &arguments[0]) => "exp2($1)",
 			// BESL integer literals are unsigned, but C++ spells them as `int`, so `min(uint, 3)` matches no Metal
 			// overload exactly. Casting every argument selects the unsigned overload the lexer resolved.
@@ -227,7 +216,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 				if widen_u32 {
 					string.push_str(",0u,0u,0u)");
 				}
-				""
+				return None;
 			}
 			// The entry point received the attachment's value at the fragment's pixel as a `[[color(n)]]` parameter; an
 			// `r32ui` one is a `uint`, which `load` widens to the `vec4u` it returns.
@@ -294,7 +283,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 				"($*)"
 			}
 		};
-		self.emit_template(string, template, arguments);
+		Some(template)
 	}
 	/// Writes the Metal forms of a resource argument: `$r` a resource through the stage's resource context, `$s` the
 	/// sampler paired with a texture, and `$i` and `$l` the texture of a storage image and the layer it selects.

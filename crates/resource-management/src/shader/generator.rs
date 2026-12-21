@@ -586,6 +586,16 @@ fn is_numeric_literal(program: &besl::Program, node: &besl::NodeId) -> bool {
 	}
 }
 
+/// Outcome of [`NodeEmitter::emit_backend_intrinsic_pre_body`] before BESL intrinsic-body expansion runs.
+pub(crate) enum IntrinsicPreBody {
+	/// The backend already emitted the call directly into `string`.
+	Done,
+	/// Emit this template with [`NodeEmitter::emit_template`].
+	Template(&'static str),
+	/// Not handled pre-body; proceed to BESL body expansion and [`NodeEmitter::emit_backend_intrinsic`].
+	NotHandled,
+}
+
 /// Shared code-generation helpers for GLSL, HLSL, and MSL backends.
 pub(crate) trait NodeEmitter<'p> {
 	/// Returns the linked program with lifetime `'p` so callers can hold node refs across `&mut self` emissions.
@@ -694,14 +704,85 @@ pub(crate) trait NodeEmitter<'p> {
 		}
 	}
 
-	/// Emits a backend intrinsic call.
+	/// Emits a closest-hit stage value (`hit_distance`, `ray_origin`, etc.).
+	fn emit_hit_value(&self, string: &mut String, name: &str);
+
+	/// Emits backend intrinsics that must bypass BESL intrinsic-body expansion.
+	fn emit_backend_intrinsic_pre_body(
+		&mut self,
+		string: &mut String,
+		name: &str,
+		arguments: &[besl::NodeId],
+	) -> IntrinsicPreBody;
+
+	/// Emits backend intrinsics that do not expand a BESL body; returns an optional template for [`Self::emit_template`].
+	fn emit_backend_intrinsic(
+		&mut self,
+		string: &mut String,
+		name: &str,
+		definition: &[besl::NodeId],
+		return_type: &besl::NodeId,
+		arguments: &[besl::NodeId],
+		elements: &[besl::NodeId],
+	) -> Option<&'static str>;
+
+	/// Emits a BESL intrinsic call: hit values, pre-body backend lowerings, BESL body expansion, then backend lowerings.
 	fn emit_intrinsic_call(
 		&mut self,
 		string: &mut String,
 		intrinsic: &besl::NodeId,
 		arguments: &[besl::NodeId],
 		elements: &[besl::NodeId],
-	);
+	) {
+		let program = self.program();
+		let besl::Nodes::Intrinsic {
+			name,
+			elements: definition,
+			r#return,
+		} = program[intrinsic].node()
+		else {
+			unreachable!("An intrinsic call always calls an intrinsic.");
+		};
+		let name = program.text(*name);
+
+		match name {
+			"hit_distance"
+			| "hit_custom_index"
+			| "hit_geometry_index"
+			| "hit_primitive_index"
+			| "hit_barycentrics"
+			| "ray_origin"
+			| "ray_direction" => {
+				self.emit_hit_value(string, name);
+				return;
+			}
+			_ => {}
+		}
+
+		match self.emit_backend_intrinsic_pre_body(string, name, arguments) {
+			IntrinsicPreBody::Done => return,
+			IntrinsicPreBody::Template(template) => {
+				self.emit_template(string, template, arguments);
+				return;
+			}
+			IntrinsicPreBody::NotHandled => {}
+		}
+
+		// Every other intrinsic with a body emits its expansion.
+		if definition
+			.iter()
+			.any(|element| !matches!(program[element].node(), besl::Nodes::Parameter { .. }))
+		{
+			for element in elements {
+				self.emit_node(string, element);
+			}
+			return;
+		}
+
+		if let Some(template) = self.emit_backend_intrinsic(string, name, definition, r#return, arguments, elements) {
+			self.emit_template(string, template, arguments);
+		}
+	}
 
 	fn emit_separator(&self, string: &mut String) {
 		string.push_str(ShaderFormatting::new(self.minified()).comma_str());

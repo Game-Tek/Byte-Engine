@@ -1,6 +1,6 @@
 ---
 title: Editor design
-description: Understand how the editor's panels are put together from its kit, and how its gym browser spawns and picks, before you change them.
+description: Understand how the editor's panels are put together from its kit, and how its gym browser spawns and picks, and how it saves levels, before you change them.
 icon: PencilRuler
 ---
 
@@ -61,6 +61,43 @@ A change must keep these rules:
 
 `assets_lists_each_source_and_stored_resource_once_and_says_whether_it_is_baked`
 in `crates/resource-management/src/asset/manager/tests.rs` guards the list.
+
+## Saving levels
+
+The editor saves into the `.level` source, never into the baked resource, which
+only caches it. `editor/saving.rs` keeps the sum of every operation that
+`Editor::apply` applied since the last save, and
+[Saving](/docs/reference/editor/history-management#saving) defines what a save
+writes.
+
+- **Finding the file.** `Spawner::spawn` publishes a `LevelOrigin` on each
+  spawn's root. It turns a handle into a spawn index, and
+  `LevelText::spawn_order` turns a spawn index into a position in the file.
+- **Changing the text.** `LevelText` replaces only the bytes of the changed
+  payloads. A small scanner finds them in one pass: the `json5` parser reports
+  no positions, and `sonic-rs` and `serde_json` reject the comments and unquoted
+  keys that levels hold.
+- **Off the frame.** A save reads, changes, and writes on a thread of its own.
+  In an unoptimized build, changing 1,000 of the 62,660 entities of a 27 MB
+  level takes about a quarter of a second, nearly all of it the scan. Replacing
+  the file takes about 10 ms of that.
+- **No bake first.** A save doesn't check the level, which would cost over a
+  second. The bake that follows the write reports what's wrong with it.
+- **No loop.** The write makes the asset watcher bake the level again. Baking
+  never writes a source, and nothing spawns a level again when it bakes, so
+  that's where it ends.
+
+A change must keep these rules:
+
+| Rule | Why |
+| --- | --- |
+| Save the editor's operations, never the scene's state. | Physics and gameplay move entities too, and a level is what the designer made. |
+| Record an operation only in `Editor::apply`. | Edits, undos, and redos all go through it, so the sum stays right without watching the history. |
+| Add entities after the last one. | Positions of the entities already in the scene stay right. |
+| Tell the user about a change no file can take. | They would lose it without knowing. |
+
+The tests in `editor/saving.rs` and in
+`implementations/models/level/edit.rs` guard them.
 
 ## Gyms
 

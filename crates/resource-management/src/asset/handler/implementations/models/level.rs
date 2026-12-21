@@ -11,6 +11,8 @@
 //! meshes. The default handler merges nothing: a cluster is one mesh with one detail level, which shows as popping.
 //!
 //! A level whose settings hold a `cells` object is cut instead, by the [`cells`] module.
+pub mod edit;
+
 use std::{
 	collections::{BTreeMap, HashMap},
 	ops::Range,
@@ -505,7 +507,7 @@ fn numbers<const N: usize>(value: &Value) -> Option<[f32; N]> {
 /// ready to follow a statement of what failed.
 ///
 /// Also returns where each entity sits in the file, by spawn index, so a tool can find the source of a spawned
-/// entity, such as the one an editor's click lands on.
+/// entity, such as the one an editor's click lands on. Next, change that source with [`edit::LevelText`].
 pub fn bake_level(source: &[u8]) -> Result<(Level, Vec<u8>, Vec<usize>), String> {
 	let LevelSource { entities, .. } = parse(source)?;
 	let laid = lay_out(&entities, None)?;

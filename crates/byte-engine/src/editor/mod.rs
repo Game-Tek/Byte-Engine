@@ -12,6 +12,7 @@ mod gym;
 mod interaction;
 mod kit;
 mod preparing;
+mod saving;
 mod scene;
 mod shell;
 mod thumbnails;
@@ -134,6 +135,8 @@ pub struct Editor {
 	applying: Vec<interaction::history::Operation>,
 	/// What the editor changed in the game, to undo and redo.
 	history: interaction::history::History,
+	/// What the editor changed since the last save, and the levels it saves into.
+	saving: saving::Saving,
 	/// The palette result the pointer pressed, until it leaves the palette or is released.
 	palette_press: Option<usize>,
 	/// What the palette was last used for, newest first, by label and kind, which it lists first when it opens.
@@ -265,6 +268,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 		closing: false,
 		applying: Vec::new(),
 		history: interaction::history::History::default(),
+		saving: saving::Saving::new(app),
 		palette_press: None,
 		recent: Vec::new(),
 		thumbnails: thumbnails::ThumbnailLoader::default(),
@@ -412,6 +416,8 @@ impl Editor {
 		}
 
 		self.follow_windows(app);
+		self.saving.follow();
+		self.finish_save();
 		// Post last frame's shell edits before this frame's input so a pointer release ends the gesture after its final edit.
 		self.post_edit(app);
 		// The list is taken out while it's read, since a toggle needs the whole editor, and put back to keep its storage.
@@ -934,15 +940,17 @@ impl Editor {
 			return;
 		};
 		let name = format!("Waypoint {}", self.waypoints().len() + 1);
-		let source = interaction::carry::level_source(&name, &fly.transform(), "waypoint", serde_json::json!({}));
+		let entity = interaction::carry::level_entity(&name, &fly.transform(), "waypoint", serde_json::json!({}));
 		// The handle is cloned so the application's alley can be borrowed for the spawn.
 		let inspector = app.inspector().clone();
-		match inspector.spawn_level(&source, app.alley_mut()) {
-			Ok(_) => self
-				.engine
-				.ctx_mut()
-				.toasts
-				.post(log::Level::Info, &format!("Saved the view as {name}.")),
+		match inspector.spawn_level(&interaction::carry::level_source(&entity), app.alley_mut()) {
+			Ok(root) => {
+				self.saving.place(root, Some(level_entity_handle_from_root(root, 0)), entity);
+				self.engine.ctx_mut().toasts.post(
+					log::Level::Info,
+					&format!("Marked the view as {name}. Save the level to keep it."),
+				);
+			}
 			Err(error) => log::warn!("The editor couldn't save the view as a waypoint. {error}"),
 		}
 	}
@@ -1474,12 +1482,12 @@ impl Editor {
 		held: bool,
 	) -> Option<Handle> {
 		let position = self.pointed_ground();
-		let source = interaction::carry::level_source(name, &interaction::carry::placed(position, light), kind, settings);
+		let entity = interaction::carry::level_entity(name, &interaction::carry::placed(position, light), kind, settings);
 		// The handle is cloned so the application's alley can be borrowed for the spawn.
 		let inspector = app.inspector().clone();
-		match inspector.spawn_level(&source, app.alley_mut()) {
+		match inspector.spawn_level(&interaction::carry::level_source(&entity), app.alley_mut()) {
 			Ok(root) => {
-				let carry = interaction::carry::Carry::spawned(root, position, light, held);
+				let carry = interaction::carry::Carry::spawned(root, entity, position, light, held);
 				self.engine.ctx_mut().layers.push(Layer::Carry(carry));
 				Some(root)
 			}
@@ -1554,6 +1562,9 @@ impl Editor {
 			if self.drag.as_ref().is_some_and(|(dragged, _)| *dragged == handle) {
 				self.release_gizmo();
 			}
+			if !self.saving.forget(handle) {
+				self.saving.record_unsavable(handle);
+			}
 			if let Err(error) = app.inspector().post_message(DELETE_MESSAGE_TYPE, handle, "null") {
 				log::warn!("The editor couldn't delete the entity. {error} Check that the game registers inspector messages.");
 			}
@@ -1575,6 +1586,10 @@ impl Editor {
 		let Some(entity) = shell.scene.iter_mut().find(|entity| entity.handle == handle) else {
 			return;
 		};
+		// Transforms are the only edits a save writes so far.
+		if !matches!(change, views::fields::Change::Transform(_)) {
+			self.saving.record_unsavable(handle);
+		}
 		let (message_type, payload) = match change {
 			views::fields::Change::Transform(transform) => {
 				let delta = interaction::history::Delta::between(&entity.transform, &transform);
@@ -1642,7 +1657,16 @@ impl Editor {
 			return;
 		};
 		let entity = match carry.load {
-			interaction::carry::Load::Spawned { entity, .. } => entity,
+			interaction::carry::Load::Spawned {
+				root,
+				entity,
+				mut source,
+			} => {
+				let transform = interaction::carry::placed(carry.position, carry.light);
+				source["components"]["transform"] = saving::transform_payload(&transform);
+				self.saving.place(root, Some(entity), source);
+				entity
+			}
 			interaction::carry::Load::Prefab(id) => {
 				self.preparing.put_prefab(&id, carry.position);
 				return;
@@ -1825,7 +1849,9 @@ impl Editor {
 			.post_message(TRANSFORMATION_UPDATE_MESSAGE_TYPE, handle, &payload)
 		{
 			log::warn!("The editor couldn't move the entity. {error} Check that the game registers inspector messages.");
+			return;
 		}
+		self.saving.record(operation);
 	}
 
 	/// Ends a gizmo drag, leaving the entity as the last drag motion left it.

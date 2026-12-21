@@ -307,6 +307,7 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		|s| s.layers.graph().is_some(),
 		|editor, _| editor.request_graph_save(),
 	),
+	&runs(&[Key::Cmd, Key::S], "Save", undoes, |editor, app| editor.save_levels(app)),
 	// The scene list, whose selection steps through its rows as the palette's highlight does.
 	&repeating(
 		&[Key::Up],
@@ -395,8 +396,8 @@ fn chooses(s: &Situation) -> bool {
 	matches!(s.top(), Some(Layer::Palette(_) | Layer::Setting(_)))
 }
 
-/// Whether undo and redo apply: in the main window, while no field takes text and no drag is under way, whose held
-/// Cmd snaps and whose release records it in the history.
+/// Whether undo, redo, and saving the levels apply: in the main window, while no field takes text and no drag is under
+/// way, whose held Cmd snaps and whose release records it in the history.
 fn undoes(s: &Situation) -> bool {
 	s.scene && s.layers.open() && !s.dragging && !matches!(s.top(), Some(Layer::Typing))
 }

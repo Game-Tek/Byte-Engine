@@ -1,6 +1,6 @@
 ---
 title: History management
-description: Look up the operations the editor's undo and redo apply, the algebra they follow, and how edits group into steps on the two stacks.
+description: Look up the operations the editor's undo and redo apply, the algebra they follow, how edits group into steps on the two stacks, and what a save writes.
 icon: Undo2
 ---
 
@@ -79,3 +79,38 @@ entity the step changed.
 
 Undo and redo record nothing: they only move steps between the stacks. Both
 stacks last as long as the application runs.
+
+## Saving
+
+A save writes what the editor changed into the `.level` files the scene's
+entities came from.
+
+| Term | Definition |
+| --- | --- |
+| Unsaved change | For each entity, the sum of every operation applied to it since the last save, whether an edit, an undo, or a redo applied it. |
+| Placed entity | An entity the editor added to the scene: a mesh, a light, a prefab, or a waypoint. |
+| Current level | The `.level` that spawned first among those the scene still holds and that stand at the identity placement. |
+
+| Rule | Behavior |
+| --- | --- |
+| Transform | The entity's `transform` in the file becomes that transform plus the unsaved change. What the game did to the entity isn't part of it. |
+| No change | An unsaved change that moves no number of the transform by 0.0001 or more writes nothing. |
+| Placed entity | Added after the last entity of the current level as it was placed, with its unsaved change. |
+| Text | Only the changed `transform` payloads and the added entities change. All other text keeps its bytes, comments included; a comment inside a changed payload is lost. |
+| Undo and redo | A save changes neither stack. Undoing past a save is an unsaved change like any other. |
+| Failure | A level that can't be saved keeps its file as it was, and its changes stay unsaved. |
+
+A level isn't saved when its file holds another number of entities than the
+scene spawned from it. That's so after some changes from outside the editor,
+and for a level that [merges placements](/docs/reference/assets/levels#merged-placements)
+or is cut into [cells](/docs/reference/assets/levels#cells). A change from
+outside that only reorders entities isn't detected, and the save then changes
+the wrong ones.
+
+These changes aren't saved. The save reports how many entities have one:
+
+- Names, lights, and cameras.
+- Deletions of entities a file holds.
+- Entities that a prefab instance spawned, or that no `.level` placed.
+- Entities of a level that spawned at another placement than the identity.
+- Placed entities, while there is no current level.

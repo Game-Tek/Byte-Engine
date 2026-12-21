@@ -101,6 +101,15 @@ impl Neg for Operation {
 	}
 }
 
+/// Adds `operation` to `step`, a sum of operations with one for each entity: to that entity's, or as a new one.
+pub(crate) fn add_to_step(step: &mut Vec<Operation>, operation: Operation) {
+	let combined = step.iter_mut().find_map(|done| done.then(operation).map(|sum| (done, sum)));
+	match combined {
+		Some((done, sum)) => *done = sum,
+		None => step.push(operation),
+	}
+}
+
 /// The `History` struct keeps what the editor did as steps on two stacks, so Cmd+Z and Cmd+Shift+Z can take them back
 /// and apply them again. A step is a sum of operations, one per entity it changed; a pointer gesture records one step.
 #[derive(Default)]
@@ -133,14 +142,7 @@ impl History {
 	pub(crate) fn record(&mut self, operation: Operation) {
 		self.redo.clear();
 		match self.undo.last_mut() {
-			Some(step) if self.open => {
-				// An operation on an entity the step already changed adds to that entity's.
-				let combined = step.iter_mut().find_map(|done| done.then(operation).map(|sum| (done, sum)));
-				match combined {
-					Some((done, sum)) => *done = sum,
-					None => step.push(operation),
-				}
-			}
+			Some(step) if self.open => add_to_step(step, operation),
 			_ => {
 				self.undo.push(vec![operation]);
 				self.open = self.gesture;

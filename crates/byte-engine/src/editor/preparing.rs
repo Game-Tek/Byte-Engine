@@ -162,7 +162,13 @@ impl Editor {
 					let spawned = result(reading)
 						.and_then(|loaded| inspector.spawn_loaded(&loaded, Transform::from_position(at), app.alley_mut()));
 					match spawned {
-						Ok(root) => self.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0)),
+						Ok(root) => {
+							let transform = saving::transform_payload(&Transform::from_position(at));
+							let source =
+								serde_json::json!({ "prefab": { "resource": id }, "components": { "transform": transform } });
+							self.saving.place(root, None, source);
+							self.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+						}
 						Err(error) => self.toast_failure(&format!("The editor couldn't place prefab '{id}'. {error}")),
 					}
 				}
@@ -189,6 +195,7 @@ impl Editor {
 
 	/// Removes the level at `root`, which a pick spawned, and lets go of it when the pointer still carries it.
 	fn remove_placed(&mut self, app: &GraphicsApplication, root: Handle) {
+		self.saving.forget(root);
 		let shell = self.engine.ctx_mut();
 		shell.layers.close(|layer| {
 			matches!(

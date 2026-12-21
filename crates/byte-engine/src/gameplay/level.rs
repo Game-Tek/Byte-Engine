@@ -80,6 +80,30 @@ pub fn level_entity_handle_from_root(root: Handle, entity: u32) -> Handle {
 	Handle::from_id(root.id() + 1 + entity)
 }
 
+/// The `LevelOrigin` struct says which level or prefab a spawn came from, so a tool can trace a spawned entity back to
+/// the file that places it.
+///
+/// [`Spawner::spawn`] publishes it on the spawn's root. Follow `world.factory::<LevelOrigin>().listener()` from before
+/// the spawn, and find an entity's spawn index with [`Self::entity`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelOrigin {
+	/// The ID of the level or prefab that was loaded.
+	pub id: String,
+	/// How many entities the loaded level or prefab itself holds, without those of the prefabs it places.
+	pub entities: u32,
+	/// Where the spawn was placed.
+	pub transform: Transform,
+}
+
+impl LevelOrigin {
+	/// Returns the spawn index of the level's own entity that spawned as `handle` under `root`, or `None` when `handle`
+	/// is the root, belongs to a prefab the level places, or isn't of this spawn.
+	pub fn entity(&self, root: Handle, handle: Handle) -> Option<u32> {
+		let index = handle.id().checked_sub(root.id())?.checked_sub(1)?;
+		(index < self.entities).then_some(index)
+	}
+}
+
 /// The `EntityRef` struct lets a kind's payload name another entity of the same level or prefab.
 ///
 /// Use it as a field of a payload type passed to [`Spawner::register_with`], and turn it into the entity's handle
@@ -685,6 +709,14 @@ impl Spawner {
 			Some(parent) => world.factory::<SceneNode>().derive(root, SceneNode::under(parent)),
 			None => world.factory::<Scene>().derive(root, Scene),
 		}
+		world.factory::<LevelOrigin>().derive(
+			root,
+			LevelOrigin {
+				id: root_id.clone(),
+				entities: loaded.templates[0].level.entities,
+				transform: placement.transform,
+			},
+		);
 		for (expansion, planned) in expansions.iter().enumerate() {
 			let template = &templates[planned.template];
 			let owner = planned.owner.map_or(root, |(owner, entity)| handle(owner, entity));

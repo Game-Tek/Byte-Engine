@@ -155,6 +155,8 @@ pub struct RenderInfo {
 	pub(crate) displacement_pipeline: Option<ghi::PipelineHandle>,
 	/// The deferred lighting pipeline, once the lighting shader compiled. A deferred bake draws no frame before.
 	pub(crate) lighting_pipeline: Option<ghi::PipelineHandle>,
+	/// The layout of the set the lighting pipelines read the G-buffer through, once they compiled.
+	pub(crate) gbuffer_layout: Option<crate::rendering::SetLayout>,
 	/// The deferred local-lights pipeline, drawn before [`Self::lighting_pipeline`] when visible local lights exist.
 	pub(crate) local_lighting_pipeline: Option<ghi::PipelineHandle>,
 	/// How many decals this frame's decal table holds. The decal-cluster pass runs only when it isn't zero.

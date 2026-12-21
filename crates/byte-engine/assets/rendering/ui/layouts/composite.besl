@@ -1,8 +1,11 @@
 // The descriptor set of the UI composite pass: the scene, the premultiplied UI layer over it, and the image the
 // composite writes. The frame output and the backdrop resolve each bind one.
 
+// A window's own image can be the scene, and backends let shaders sample it without giving up direct presentation.
+composite_scene_texel: sampler<{ filter: nearest, address: clamp }>;
+
 Composite: layer {
-	scene: descriptor<{ type: StorageImage, binding: 0, access: read }>;
+	scene: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: composite_scene_texel }>;
 	layer: descriptor<{ type: StorageImage<rgba16f>, binding: 1, access: read }>;
 	result: descriptor<{ type: StorageImage, binding: 2, access: write }>;
 }

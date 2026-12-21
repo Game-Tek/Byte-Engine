@@ -11,6 +11,7 @@ use super::super::super::layout::{DECAL_CLUSTER_MASK_WORD_COUNT, DECAL_CLUSTER_M
 use super::super::Pipelines;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder};
 
 /// The `DecalClusterPass` struct buckets the decal table into one sink's light clusters before the opaque evaluation
@@ -29,6 +30,7 @@ impl DecalClusterPass {
 	/// pipeline. `cluster_parameters` is the light-cluster pass's upload of the sink's cluster grid.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		decal_table: ghi::BufferHandle<DecalTable>,
 		cluster_parameters: ghi::BufferHandle<LightClusterParameters>,
@@ -40,14 +42,13 @@ impl DecalClusterPass {
 			evaluation.buffer("decal_table", decal_table),
 			evaluation.buffer("decal_cluster_masks", masks),
 		]);
-		let descriptor_set =
-			set_layouts::create_set(context, set_layouts::DECAL_CLUSTERS, "Decal Cluster Descriptor Set", |set| {
-				[
-					set.buffer("decal_table", decal_table),
-					set.buffer("light_cluster_parameters", cluster_parameters),
-					set.buffer("decal_cluster_masks", masks),
-				]
-			});
+		let descriptor_set = layouts.create_set(context, set_layouts::DECAL_CLUSTERS, "Decal Cluster Descriptor Set", |set| {
+			[
+				set.buffer("decal_table", decal_table),
+				set.buffer("light_cluster_parameters", cluster_parameters),
+				set.buffer("decal_cluster_masks", masks),
+			]
+		});
 
 		Self {
 			descriptor_set,

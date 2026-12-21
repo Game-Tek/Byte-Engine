@@ -15,6 +15,7 @@ use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::GTAO_PIPELINES;
 use crate::rendering::shaders::lookup_textures::blue_noise_slice;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 const MIN_SAMPLES_PER_RAY: u32 = 1;
@@ -106,6 +107,7 @@ impl GtaoPass {
 	/// frame GTAO is the selected technique.
 	pub(in super::super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		min_depth_pyramid: ghi::ImageHandle,
 		view_descriptor_set: ghi::DescriptorSetHandle,
@@ -116,7 +118,7 @@ impl GtaoPass {
 		let noise_sampler = context.build_sampler(super::super::super::border_sampler());
 		// The evaluation reads it texel by texel at the pixel modulo its side. GTAO keeps no history, so the slice changes
 		// only while the sink is jittered, when temporal antialiasing averages the frames; see [`blue_noise_slice`].
-		let gtao_descriptor_set = set_layouts::create_set(context, set_layouts::GTAO, "GTAO Descriptor Set", |set| {
+		let gtao_descriptor_set = layouts.create_set(context, set_layouts::GTAO, "GTAO Descriptor Set", |set| {
 			[
 				set.buffer("gtao_parameters", parameters),
 				set.texture("depth_pyramid", min_depth_pyramid),

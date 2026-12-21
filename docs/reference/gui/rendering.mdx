@@ -25,7 +25,7 @@ blurred coverage may report more than the blur covers.
 | --- | --- |
 | Opaque contributor | A container fill layer whose color is a plain color or gradient with alpha 1 at every stop, that doesn't blur the backdrop, on a rectangle with no sector or trapezoid, unturned, with an inherited opacity of 1, and not moving this render. Strokes, shadows, materials, curves, paths, images, and text contribute nothing. |
 | Opaque rectangle | The largest overlap of the clip, a band of the display box, and a band of the clipping mask's box when there's a mask. A box's bands leave out its rounded corners: one spans its full width and is inset from the top and the bottom by the larger corner reach at that edge, the other spans its full height and is inset from the left and the right the same way. Both are first inset by the feather: the layer's for the display box, the mask's for its box. A corner reaches its fitted radius in the display box and its inner corner in the mask. |
-| Blurred contributor | A container fill layer that blurs the backdrop, with an inherited opacity of 1, not moving this render, whose color the blur draws at alpha 1: a plain color with alpha 1, a gradient whose start has alpha 1, or a material. |
+| Blurred contributor | A container fill layer that blurs the backdrop, with an inherited opacity of 1, not moving this render. |
 | Blurred rectangle | The display box inset by the layer's feather, intersected with the clip, or the bounds of that rectangle turned for a turned element. Corners count as covered. |
 | Contained | A rectangle inside one already listed of the same coverage adds nothing, and one that contains listed rectangles replaces them. |
 | Opaque past 8 | The smallest rectangles by area are dropped. |

@@ -402,6 +402,8 @@ pub struct Renderer {
 	window_graphs: SmallVec<[SinkId; 16]>,
 	/// The fusions runs of pixel steps use, and the passes they group the registrations into.
 	fusions: FusionCatalog,
+	/// The layouts of the layers scene pipelines and features declared, which their passes create sets from.
+	layers: layers::LayerCatalog,
 	/// Whether runs of pixel steps use fusions; `render.fusion`.
 	fusion_enabled: bool,
 	/// Fusion catalog source; `None` until [`Self::set_resource_manager`] leaves each step unfused.
@@ -430,6 +432,8 @@ pub struct Renderer {
 
 	/// Every scene pipeline with the scene it draws. A manager's index is its [`PipelineManagerId`].
 	pipeline_managers: SmallVec<[(SceneId, Box<dyn PipelineManager>); 16]>,
+	/// How many of [`Self::pipeline_managers`], from the first, are built. The rest wait for their set layouts.
+	built_pipeline_managers: usize,
 	pipeline_compilation_client: crate::rendering::PipelineManagerClient,
 	pipeline_compilation_manager: crate::rendering::pipelines::pipeline_compilation::PipelineManager,
 
@@ -590,6 +594,7 @@ impl Renderer {
 			registrations: SmallVec::with_capacity(16),
 			window_graphs: SmallVec::new(),
 			fusions: FusionCatalog::Unread,
+			layers: layers::LayerCatalog::default(),
 			fusion_enabled,
 			resource_manager: None,
 			scene_background: None,
@@ -606,6 +611,7 @@ impl Renderer {
 			fields,
 			build_allocator: bumpalo::Bump::new(),
 			pipeline_managers: SmallVec::with_capacity(8),
+			built_pipeline_managers: 0,
 			pipeline_compilation_client,
 			pipeline_compilation_manager,
 
@@ -686,12 +692,12 @@ impl Renderer {
 
 	/// Registers a [`PipelineManager`] for `scene` (whose [`PipelineManager::prepare`] drains loader events each frame);
 	/// next add passes with [`Self::add_render_pass`] or open a window with [`Self::create_window`].
-	pub fn add_pipeline_manager(&mut self, scene: SceneId, mut pipeline_manager: impl PipelineManager + 'static) {
+	pub fn add_pipeline_manager(&mut self, scene: SceneId, pipeline_manager: impl PipelineManager + 'static) {
 		assert!(
 			scene.index() < self.scenes.len(),
 			"Scene pipeline names an unknown scene. The most likely cause is a scene id from another renderer. Install scene pipelines for `SceneId::WORLD` or a scene `Renderer::create_scene` returned."
 		);
-		let pipeline_manager_id = self.pipeline_managers.len();
+		self.layers.declare(pipeline_manager.layers());
 		// Existing sinks initialize immediately; deferred sinks do so on their first active frame.
 		let sinks: SmallVec<[SinkId; 16]> = self
 			.sink_cameras
@@ -699,11 +705,16 @@ impl Renderer {
 			.map(|shown| shown.sink)
 			.filter(|sink_id| !self.pending_sink_initializations.contains(sink_id) && scene_of(&self.sinks, *sink_id) == scene)
 			.collect();
-		for sink_id in sinks {
-			self.create_manager_sink(&mut pipeline_manager, pipeline_manager_id, sink_id);
-		}
-
 		self.pipeline_managers.push((scene, Box::new(pipeline_manager)));
+		if !sinks.is_empty() && self.wait_for_layouts() {
+			// The manager builds through `self`, so it steps out of the list while it does.
+			let (scene, mut pipeline_manager) = self.pipeline_managers.pop().expect("the manager was just added");
+			let pipeline_manager_id = self.pipeline_managers.len();
+			for sink_id in sinks {
+				self.create_manager_sink(&mut *pipeline_manager, pipeline_manager_id, sink_id);
+			}
+			self.pipeline_managers.push((scene, pipeline_manager));
+		}
 	}
 
 	/// Adds an empty scene; attach pipelines with [`Self::add_pipeline_manager`] and show it with [`Self::create_render_image`].
@@ -723,6 +734,7 @@ impl Renderer {
 			sink_id,
 			final_target,
 			self.pipeline_compilation_client.clone(),
+			&self.layers.layouts,
 			node,
 			place,
 			self.debug_view_settings,
@@ -821,7 +833,9 @@ impl Renderer {
 	/// Adopts out-of-step transforms and starts scene resource requests before frame setup borrows `context`.
 	pub(crate) fn update(&mut self) {
 		self.shown_transforms.adopt();
-		for (_, pipeline_manager) in &mut self.pipeline_managers {
+		// Managers whose layouts arrived are built here, so they adopt this tick's messages below.
+		self.layouts_ready();
+		for (_, pipeline_manager) in &mut self.pipeline_managers[..self.built_pipeline_managers] {
 			pipeline_manager.update(&self.shown_transforms);
 		}
 	}
@@ -874,10 +888,10 @@ impl Renderer {
 		self.acquire_swapchain_images(|sink| screenshot_requests.iter().any(|(captured, _)| *captured == sink));
 		self.redraw_requested = false;
 
-		// Sinks wait for the fusion catalog, and deferred sinks also for the first frame to be presented.
+		// Sinks wait for the fusion catalog and the declared set layouts, and deferred sinks also for the first frame to be presented.
 		if (self.started_frame_count > 0 || !self.defer_first_frame_sink_setup)
 			&& !self.pending_sink_initializations.is_empty()
-			&& self.fusions_planned()
+			&& self.scene_sinks_ready()
 		{
 			for sink_id in std::mem::take(&mut self.pending_sink_initializations) {
 				self.initialize_scene_sink(sink_id);
@@ -1119,7 +1133,7 @@ impl Renderer {
 				// Per-manager sink slice and prepared commands.
 				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, RenderPassReturn<'a>); 16]>);
 				let fields = &mut self.fields;
-				let pipeline_managers = &mut self.pipeline_managers;
+				let pipeline_managers = &mut self.pipeline_managers[..self.built_pipeline_managers];
 				let (debug_view_registry, scene_debug_views) = (&self.debug_views, &self.scene_debug_views);
 				let renderer_sinks = &self.sinks;
 				let sinks_mut = &mut sinks;
@@ -1580,7 +1594,8 @@ impl Renderer {
 		match window {
 			Ok((window, handles, window_extent)) => {
 				// Tile functions write swapchains as render attachments, so only compute-backed tiles or debug views need `Storage`.
-				let mut swapchain_uses = ghi::Uses::RenderTarget | ghi::Uses::TransferSource;
+				// A UI drawn over the window samples it for its backdrop blurs.
+				let mut swapchain_uses = ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::TransferSource;
 				if !self.context.supports_tile_functions() || self.debug_view_settings.enabled {
 					swapchain_uses |= ghi::Uses::Storage;
 				}
@@ -1677,7 +1692,7 @@ impl Renderer {
 		for view in 0..xr_display.views.len() {
 			let swapchain = self.context.bind(
 				ghi::context::SwapchainTarget::XrView(view),
-				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::TransferSource,
+				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::Image | ghi::Uses::TransferSource,
 			);
 			let sink_id = self.sinks.len();
 			self.sinks.push(Some(SinkTarget::XrView {
@@ -1745,7 +1760,8 @@ impl Renderer {
 			camera,
 			last_shown: None,
 		});
-		if (self.defer_first_frame_sink_setup && self.started_frame_count == 0) || !self.fusions_planned() {
+		let ready = self.scene_sinks_ready();
+		if (self.defer_first_frame_sink_setup && self.started_frame_count == 0) || !ready {
 			// Defer pipeline warmup so first-paint window presentation stays fast.
 			self.pending_sink_initializations.push(sink_id);
 		} else {
@@ -1940,6 +1956,7 @@ use crate::{
 };
 
 mod graph;
+mod layers;
 #[cfg(test)]
 mod tests;
 mod windows;

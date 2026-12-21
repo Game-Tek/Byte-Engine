@@ -29,6 +29,7 @@ use crate::configuration::{Read, Setting};
 use crate::rendering::debug::debug_views::DEBUG_VIEW_TARGETS_BINDING;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::PROBE_GI_PIPELINES;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout, Sink};
 
 /// The probes of one cascade along each axis, and the cascades. Match `PROBE_GRID_X`, `PROBE_GRID_Y`, `PROBE_GRID_Z`, and
@@ -263,13 +264,14 @@ impl ProbeVolume {
 	/// light table, whose point and cone lights light what the probes' rays hit.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		ray_budget: u32,
 		spacing: f32,
 		environment: ResidentEnvironment,
 		lighting_data: ghi::BufferHandle<LightingData>,
 	) -> Self {
-		let probe_volume_layout = set_layouts::layout(set_layouts::PROBE_VOLUME);
+		let probe_volume_layout = layouts.get(set_layouts::PROBE_VOLUME);
 		let volume_set = probe_volume_layout.create_set(context, "Probe Volume Descriptor Set");
 		let probe_budget = ray_budget / PROBE_RAYS;
 		// Every buffer starts zeroed: unset probes, an empty schedule, and zero hit counts.
@@ -309,7 +311,7 @@ impl ProbeVolume {
 			environment_irradiance,
 			environment_specular,
 		]);
-		let update_set = set_layouts::create_set(context, set_layouts::PROBE_GI, "Probe GI Descriptor Set", |set| {
+		let update_set = layouts.create_set(context, set_layouts::PROBE_GI, "Probe GI Descriptor Set", |set| {
 			[
 				set.buffer("probe_gi_parameters", update_parameters),
 				set.buffer("probe_priorities", priorities),
@@ -322,7 +324,7 @@ impl ProbeVolume {
 			]
 		});
 		Self {
-			volume_layout: probe_volume_layout,
+			volume_layout: probe_volume_layout.clone(),
 			volume_set,
 			update_set,
 			pipelines: Pipelines::request(pipeline_manager, PROBE_GI_PIPELINES),
@@ -477,23 +479,23 @@ impl ProbeResolvePass {
 	/// and `debug_views` the sink's debug target pool.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		min_depth_pyramid: &MinDepthPyramidPass,
 		targets: IndirectDiffuseTargets,
 		debug_views: &crate::rendering::DebugViews,
 	) -> Self {
 		let parameters = context.build_buffer(super::super::frame_buffer("Probe Resolve Parameters"));
-		let descriptor_set =
-			set_layouts::create_set(context, set_layouts::PROBE_RESOLVE, "Probe Resolve Descriptor Set", |set| {
-				set.image_elements(DEBUG_VIEW_TARGETS_BINDING, debug_views.targets())
-					.chain([
-						set.buffer("probe_resolve_parameters", parameters),
-						set.image("history_output", targets.history),
-						set.image("normal_output", targets.normals),
-					])
-					.collect::<Vec<_>>()
-			});
+		let descriptor_set = layouts.create_set(context, set_layouts::PROBE_RESOLVE, "Probe Resolve Descriptor Set", |set| {
+			set.image_elements(DEBUG_VIEW_TARGETS_BINDING, debug_views.targets())
+				.chain([
+					set.buffer("probe_resolve_parameters", parameters),
+					set.image("history_output", targets.history),
+					set.image("normal_output", targets.normals),
+				])
+				.collect::<Vec<_>>()
+		});
 		Self {
-			screen_trace_descriptor_set: min_depth_pyramid.screen_trace_descriptor_set,
+			screen_trace_descriptor_set: min_depth_pyramid.screen_trace_set(),
 			descriptor_set,
 			parameters,
 		}

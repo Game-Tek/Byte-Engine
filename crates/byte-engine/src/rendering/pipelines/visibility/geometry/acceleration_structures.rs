@@ -23,6 +23,7 @@ use super::super::geometry::{GeometryHandles, MeshData};
 use super::super::layout::set_layouts;
 use crate::core::handle::Handle;
 use crate::rendering::scene::renderable::mesh::MeshKey;
+use crate::rendering::shaders::set_layout::SetLayouts;
 
 /// The triangles of bottom-level builds one frame records. Meshes past it wait for later frames, but a frame always
 /// builds at least one mesh, so a mesh larger than the budget still builds.
@@ -264,13 +265,18 @@ impl SceneAccelerationStructures {
 	///
 	/// `instances` is the most instances, and geometry records, a frame places. Returns `None` when `geometry` keeps no
 	/// flat triangle lists, which means the device doesn't trace rays.
-	pub(crate) fn new(context: &mut ghi::implementation::Context, geometry: &GeometryHandles, instances: u32) -> Option<Self> {
+	pub(crate) fn new(
+		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
+		geometry: &GeometryHandles,
+		instances: u32,
+	) -> Option<Self> {
 		let flat_triangle_indices = geometry.flat_triangle_indices?;
 		let top_level = context.create_top_level_acceleration_structure(Some("Scene Top Level"), instances);
 		let geometry_records = context.build_buffer(
 			super::super::layout::builders::frame_buffer("Ray Tracing Geometry Records").length(instances as usize),
 		);
-		let descriptor_set = set_layouts::create_set(context, set_layouts::RAY_TRACED_SCENE, "Ray-Traced Scene", |set| {
+		let descriptor_set = layouts.create_set(context, set_layouts::RAY_TRACED_SCENE, "Ray-Traced Scene", |set| {
 			[
 				ghi::DescriptorWrite::acceleration_structure(set.set(), set.slot("scene_structure"), top_level),
 				set.buffer("flat_triangle_indices", flat_triangle_indices),

@@ -188,13 +188,11 @@ const MODULE_SETS: [&[&str]; 6] = [
 	&DISPLACEMENT_MODULES,
 ];
 
-/// Loads [`MODULE_SETS`] from embedded engine modules for unit tests without a bake.
+/// Loads [`MODULE_SETS`] from the crate's assets for unit tests without a bake.
 #[cfg(test)]
 pub(in super::super) fn embedded_modules() -> ProgramModules {
-	use crate::rendering::shaders::set_layout::{ENGINE_MODULES, module_source};
-
-	ProgramModules::load(&MODULE_SETS, |file| module_source(ENGINE_MODULES, file))
-		.expect("The visibility layer modules failed to load. The most likely cause is a layer module that is missing from `ENGINE_MODULES` or doesn't parse.")
+	ProgramModules::load(&MODULE_SETS, crate::rendering::shaders::set_layout::engine_module)
+		.expect("The visibility layer modules failed to load. The most likely cause is a layer module that is missing from `assets/rendering` or doesn't parse.")
 }
 
 /// Wraps `main` with `layers` parameters and attaches `modules` from `files`.

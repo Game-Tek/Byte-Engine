@@ -19,6 +19,7 @@ use crate::rendering::PipelineManagerClient;
 use crate::rendering::pipelines::visibility::layout::VIEW_COUNT;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
+use crate::rendering::shaders::set_layout::SetLayouts;
 
 /// The pyramid has a fixed extent, so its mip count does not depend on the sink's. Culling maps it over the whole
 /// screen, whatever the sink's aspect ratio.
@@ -88,6 +89,7 @@ impl OcclusionCulling {
 	/// frame.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		depth: ghi::BaseImageHandle,
 		meshlet_groups: u32,
@@ -113,19 +115,18 @@ impl OcclusionCulling {
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Kept Meshlets"),
 		);
 		let kept_meshlets_readback = context.build_buffer(super::readback_buffer("Kept Meshlets Readback"));
-		let descriptor_set =
-			set_layouts::create_set(context, set_layouts::OCCLUSION, "Occlusion Culling Descriptor Set", |set| {
-				[
-					// The layer fixes the max_depth_pyramid's minimum sampler.
-					set.texture("occlusion_pyramid", max_depth_pyramid),
-					set.buffer("occlusion_visibility", visibility),
-					set.buffer("page_hierarchy", page_hierarchy),
-					set.buffer("kept_meshlets", kept_meshlets),
-				]
-			});
+		let descriptor_set = layouts.create_set(context, set_layouts::OCCLUSION, "Occlusion Culling Descriptor Set", |set| {
+			[
+				// The layer fixes the max_depth_pyramid's minimum sampler.
+				set.texture("occlusion_pyramid", max_depth_pyramid),
+				set.buffer("occlusion_visibility", visibility),
+				set.buffer("page_hierarchy", page_hierarchy),
+				set.buffer("kept_meshlets", kept_meshlets),
+			]
+		});
 		// The base stage writes the first levels from the depth, and the tail stage reduces the last of them into the rest.
 		let build_descriptor_sets = [
-			set_layouts::create_set(
+			layouts.create_set(
 				context,
 				set_layouts::HIZ_BASE,
 				"Occlusion Pyramid Base Descriptor Set",
@@ -136,7 +137,7 @@ impl OcclusionCulling {
 						.collect::<Vec<_>>()
 				},
 			),
-			set_layouts::create_set(
+			layouts.create_set(
 				context,
 				set_layouts::HIZ_TAIL,
 				"Occlusion Pyramid Tail Descriptor Set",

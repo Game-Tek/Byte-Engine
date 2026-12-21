@@ -28,6 +28,8 @@ use smallvec::SmallVec;
 use utils::Extent;
 use utils::hash::{HashMap, HashSet};
 
+use super::layout::set_layouts;
+use crate::rendering::SetLayout;
 use super::geometry::lod::ResidentLods;
 use super::geometry::{
 	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, LodLoad, MeshData, PreparedLevels, PreparedMesh,
@@ -433,6 +435,8 @@ pub(crate) enum VisibilityLoaderEvent {
 	DisplacementShaderReady {
 		keys: Box<[u32]>,
 		pipeline: ghi::PipelineHandle,
+		/// The layout of the pass's own set; see [`set_layouts::DISPLACEMENT`].
+		layout: SetLayout,
 	},
 	/// The displacement shader failed to load or compile. Displaced instances keep the shader they had.
 	DisplacementShaderUnavailable {
@@ -442,6 +446,8 @@ pub(crate) enum VisibilityLoaderEvent {
 	LightingShaderReady {
 		pipeline: ghi::PipelineHandle,
 		local_pipeline: ghi::PipelineHandle,
+		/// The layout of the G-buffer's set, which both pipelines take; see [`set_layouts::GBUFFER`].
+		gbuffer_layout: SetLayout,
 	},
 	/// The deferred lighting shader failed to load or compile. A deferred bake draws no frame without it.
 	LightingShaderUnavailable {
@@ -937,8 +943,11 @@ impl VisibilityLoaderClient {
 				PipelineState::Pending => {}
 				PipelineState::Ready(pipeline) => {
 					// The publication ends here, so its keys move into the event.
+					let layout = pipelines
+						.layout(publication.pipeline, set_layouts::DISPLACEMENT)
+						.expect("Expected the displacement pipeline to take the `DisplacementVertices` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`.");
 					if let Some(UberShaderPublication { keys, .. }) = self.displacement_shader.take() {
-						events.push(VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline });
+						events.push(VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline, layout });
 					}
 				}
 				PipelineState::Failed => {
@@ -957,6 +966,9 @@ impl VisibilityLoaderClient {
 					events.push(VisibilityLoaderEvent::LightingShaderReady {
 						pipeline,
 						local_pipeline,
+						gbuffer_layout: pipelines
+							.layout(primary, set_layouts::GBUFFER)
+							.expect("Expected the deferred lighting pipeline to take the `GBuffer` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
 					});
 					self.lighting_shader = None;
 				}
@@ -1330,9 +1342,7 @@ impl VisibilityLoader {
 			.graph()
 			.is_ok_and(|graph| graph.surface().subsurface_radius.is_some());
 		// A material bakes its evaluation shader, then a closest-hit shader when the project traces rays.
-		let shader_of = |stage| {
-			material.shader(stage).map(|shader| shader.to_string())
-		};
+		let shader_of = |stage| material.shader(stage).map(|shader| shader.to_string());
 		// Pipelines mode compiles opaque materials individually; all transparent and uber materials key into uber shaders.
 		let blended = matches!(alpha_mode, AlphaMode::Blend);
 		let evaluation = match self.material_evaluation {

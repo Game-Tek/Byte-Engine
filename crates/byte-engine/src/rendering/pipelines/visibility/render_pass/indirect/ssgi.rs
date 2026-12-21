@@ -22,6 +22,7 @@ use super::super::{ComputeStage, Pipelines, SinkHistory};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::SSGI_PIPELINES;
 use crate::rendering::shaders::lookup_textures::BLUE_NOISE_SLICES;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The render-graph name of the diffuse light leaving opaque surfaces, which rays sample one frame later.
@@ -148,6 +149,7 @@ impl SsgiPass {
 	/// pyramid, and its view data in material evaluation.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		min_depth_pyramid: &MinDepthPyramidPass,
 		targets: IndirectDiffuseTargets,
@@ -158,21 +160,20 @@ impl SsgiPass {
 		let point_sampler = min_depth_pyramid.trace_sampler;
 		let IndirectDiffuseTargets { raw, normals, history } = targets;
 		let parameters_descriptor_set =
-			set_layouts::create_set(context, set_layouts::SSGI, "SSGI Parameters Descriptor Set", |set| {
+			layouts.create_set(context, set_layouts::SSGI, "SSGI Parameters Descriptor Set", |set| {
 				[set.buffer("ssgi_parameters", parameters)]
 			});
-		let trace_descriptor_set =
-			set_layouts::create_set(context, set_layouts::SSGI_TRACE, "SSGI Trace Descriptor Set", |set| {
-				[
-					set.image("raw_output", raw),
-					set.image("normal_output", normals),
-					// Point sampling keeps a hit's light from blending with the background next to the hit object.
-					set.sampled_with_frame("previous_radiance_map", diffuse_radiance, point_sampler, -1),
-					set.sampled("blue_noise", blue_noise, point_sampler),
-				]
-			});
+		let trace_descriptor_set = layouts.create_set(context, set_layouts::SSGI_TRACE, "SSGI Trace Descriptor Set", |set| {
+			[
+				set.image("raw_output", raw),
+				set.image("normal_output", normals),
+				// Point sampling keeps a hit's light from blending with the background next to the hit object.
+				set.sampled_with_frame("previous_radiance_map", diffuse_radiance, point_sampler, -1),
+				set.sampled("blue_noise", blue_noise, point_sampler),
+			]
+		});
 		let temporal_descriptor_set =
-			set_layouts::create_set(context, set_layouts::SSGI_TEMPORAL, "SSGI Temporal Descriptor Set", |set| {
+			layouts.create_set(context, set_layouts::SSGI_TEMPORAL, "SSGI Temporal Descriptor Set", |set| {
 				[
 					set.sampled("raw_radiance", raw, point_sampler),
 					set.image("history_output", history),
@@ -187,7 +188,7 @@ impl SsgiPass {
 					set.sampled_with_frame("previous_surface_normals", normals, point_sampler, -1),
 				]
 			});
-		let screen_trace = min_depth_pyramid.screen_trace_descriptor_set;
+		let screen_trace = min_depth_pyramid.screen_trace_set();
 
 		Self {
 			trace_descriptor_sets: [screen_trace, parameters_descriptor_set, trace_descriptor_set],

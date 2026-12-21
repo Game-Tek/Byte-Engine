@@ -72,7 +72,7 @@ fn blur_builds_an_adaptive_composite_primitive_at_display_scale() {
 	assert_eq!((blur.resolution_mix, blur.full_kernel, blur.half_kernel), (1.0, UiBlurKernel::gaussian(expected_sigma), UiBlurKernel::gaussian(blur_half_sigma(expected_sigma))));
 	assert_eq!(blur.half_regions.filter.vertical, UiPixelRegion { origin: [8, 18], extent: Extent::rectangle(34, 44) });
 	assert_eq!(primitives.len(), 1);
-	assert_eq!((primitives[0].kind(), primitives[0].bounds, primitives[0].radii, primitives[0].data0, primitives[0].color), (UI_KIND_BLUR, [20.0, 40.0, 80.0, 120.0], [16.0; 4], shape_bits(2.0, true, false), [0.0, 0.0, 0.0, 1.0]));
+	assert_eq!((primitives[0].kind(), primitives[0].bounds, primitives[0].radii, primitives[0].data0, primitives[0].color), (UI_KIND_BLUR, [20.0, 40.0, 80.0, 120.0], [16.0; 4], shape_bits(2.0, true, false), [0.45, 0.0, 0.0, 1.0].map(|value| value as f16)));
 }
 
 #[test]

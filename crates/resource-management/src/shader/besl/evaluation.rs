@@ -17,11 +17,11 @@ pub(crate) use reflection::{collect_bindings, collect_set_nodes, hlsl_narrow_ele
 /// `read` returns the source of a module file by its path from the asset root, such as `byte_engine/layouts/scene.besl`,
 /// or `None` when it doesn't exist. The set has every binding marked as used.
 ///
-/// A renderer uses it to build a descriptor set it shares with its shaders from the same source the shaders are baked
-/// from. Next, persist the set with [`crate::resources::shading::material::SetInterface::new`]; its identity equals the
+/// Use it in a tool or test that checks a layer's source. A renderer reads its layouts from baked shaders instead, whose
+/// interfaces hold each layer they take. Next, persist the set with [`crate::resources::shading::material::SetInterface::new`]; its identity equals the
 /// identity of the set every shader that takes the layer was baked with.
 pub fn reflect_layer(layer: &str, read: impl Fn(&str) -> Option<String>) -> Result<SetUsage, String> {
-	// Reflecting a layer is a one-off link while a renderer builds its layouts, so this link owns its built-ins.
+	// Reflecting a layer is a one-off link, so this link owns its built-ins.
 	let builtins = besl::Builtins::new();
 	let failed = |error: besl::CompilationError| {
 		format!(

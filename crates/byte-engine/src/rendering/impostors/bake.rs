@@ -47,7 +47,7 @@ use crate::rendering::pipelines::visibility::materials::{
 };
 use crate::rendering::resources::loading::Loader;
 use crate::rendering::scene::renderable::mesh::MeshSource;
-use crate::rendering::shaders::set_layout::SetLayout;
+use crate::rendering::shaders::set_layout::{SetLayout, SetLayouts};
 use crate::rendering::{GraphicsDevice, PipelineManagerClient, PipelineRef, PipelineState, View};
 
 /// The solid and masked visibility pipelines, one-sided then double-sided, in the order of [`WorkRange`].
@@ -149,8 +149,19 @@ fn bake(resources: ResourceManager, request: ImpostorRequest) -> Result<Impostor
 		let mut loaded = load_scene(&mut client, [&source], None).await?;
 		let shaders = BakeShaders::new(&request.shaders, &pipelines)?;
 		let arms = material_arms(&resources, &loaded, &shaders).await?;
+		let layouts_error = |error| format!("that its set layouts couldn't be read ({error})");
+		let mut layouts = SetLayouts::read(&resources, [set_layouts::SCENE, set_layouts::OCCLUSION])
+			.await
+			.map_err(layouts_error)?;
+		// Only the bake shader takes the visibility buffer.
+		layouts.extend(
+			SetLayouts::read_shader(&resources, &shaders.surface_shader, [set_layouts::VISIBILITY_BUFFER.path()])
+				.await
+				.map_err(layouts_error)?,
+		);
 		let mut bake = Bake::new(
 			&mut render,
+			&layouts,
 			&device,
 			&handles,
 			pipelines,
@@ -186,6 +197,8 @@ struct BakeShaders {
 	/// The pipelines of [`VISIBILITY_PIPELINES`], in order.
 	visibility: [PipelineRef; 4],
 	surface: PipelineRef,
+	/// The resource ID of the bake shader, which the model's bake chose.
+	surface_shader: Box<str>,
 }
 
 impl BakeShaders {
@@ -217,6 +230,7 @@ impl BakeShaders {
 			bake_keys: bake.keys.clone().into_boxed_slice(),
 			visibility,
 			surface: pipelines.request_pipeline_with_fragment(IMPOSTOR_BAKE_PIPELINE, &bake.shader),
+			surface_shader: bake.shader.as_str().into(),
 		})
 	}
 }
@@ -312,6 +326,7 @@ impl Bake {
 	#[allow(clippy::too_many_arguments)]
 	fn new(
 		render: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		device: &GraphicsDevice,
 		handles: &GeometryHandles,
 		pipelines: PipelineManagerClient,
@@ -414,7 +429,7 @@ impl Bake {
 				.extent(Extent::square(1)),
 		);
 
-		let scene_layout = set_layouts::layout(set_layouts::SCENE);
+		let scene_layout = layouts.get(set_layouts::SCENE).clone();
 		let scene_set = scene_layout.create_set(render, "Impostor Bake Scene");
 		let binder = scene_layout.binder(scene_set);
 		render.write(&[
@@ -436,7 +451,7 @@ impl Bake {
 			binder.buffer("frame", frame_buffer),
 			binder.texture("blue_noise", placeholder),
 		]);
-		let occlusion_set = set_layouts::create_set(render, set_layouts::OCCLUSION, "Impostor Bake Occlusion", |set| {
+		let occlusion_set = layouts.create_set(render, set_layouts::OCCLUSION, "Impostor Bake Occlusion", |set| {
 			[
 				set.texture("occlusion_pyramid", placeholder),
 				set.buffer("occlusion_visibility", occlusion_visibility),
@@ -446,7 +461,7 @@ impl Bake {
 		});
 
 		let targets = FrameTargets::new(render, request.settings.frame_resolution());
-		let visibility_buffer_set = set_layouts::create_set(
+		let visibility_buffer_set = layouts.create_set(
 			render,
 			set_layouts::VISIBILITY_BUFFER,
 			"Impostor Bake Visibility Buffer",

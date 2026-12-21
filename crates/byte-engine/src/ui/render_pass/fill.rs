@@ -109,7 +109,7 @@ pub(super) fn build_ui_path_geometry<'a>(
 				Ok(mut primitive) => {
 					let sigma = blur_sigma((blur.radius * radius_scale).clamp(0.0, 64.0));
 					primitive.header = UI_KIND_PATH_BLUR;
-					primitive.color = [0.0, 0.0, 0.0, blur_resolution_mix(sigma) as f16];
+					primitive.color = blur_color(blur.color[3], blur_resolution_mix(sigma)).map(|value| value as f16);
 					primitive.set_mask(masks.index(None, blur.place.clip_mask, sx, sy));
 					primitive
 				}

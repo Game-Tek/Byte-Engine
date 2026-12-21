@@ -32,6 +32,7 @@ use crate::configuration::{Read, Setting};
 use crate::rendering::debug::debug_views::DEBUG_VIEW_TARGETS_BINDING;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::SURFEL_GI_PIPELINES;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout, Sink};
 
 /// The surfel capacities a renderer accepts. A power of two in this range keeps every scan over surfels in whole
@@ -332,13 +333,14 @@ impl SurfelPool {
 	/// the scene's light table, whose lights light what the rays hit.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		capacity: u32,
 		ray_budget: u32,
 		environment: ResidentEnvironment,
 		lighting_data: ghi::BufferHandle<LightingData>,
 	) -> Self {
-		let surfel_gi_layout = set_layouts::layout(set_layouts::SURFEL_GI);
+		let surfel_gi_layout = layouts.get(set_layouts::SURFEL_GI);
 		let descriptor_set = surfel_gi_layout.create_set(context, "Surfel GI Descriptor Set");
 		// Every buffer starts zeroed, which is an empty pool: no live slot, an empty free stack, and zero cell counts.
 		let records: ghi::BufferHandle<[SurfelRecord]> = context.build_buffer(device_buffer("Surfel Records", capacity));
@@ -397,7 +399,7 @@ impl SurfelPool {
 		]);
 		context.write(&environment_writes(set, environment));
 		Self {
-			layout: surfel_gi_layout,
+			layout: surfel_gi_layout.clone(),
 			descriptor_set,
 			pipelines: Pipelines::request(pipeline_manager, SURFEL_GI_PIPELINES),
 			parameters,
@@ -571,6 +573,7 @@ impl SurfelResolvePass {
 	/// `surfels` its images from [`create_surfel_targets`], and `debug_views` its debug target pool.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		min_depth_pyramid: &MinDepthPyramidPass,
 		indirect_diffuse: IndirectDiffuseTargets,
 		surfels: SurfelTargets,
@@ -583,17 +586,16 @@ impl SurfelResolvePass {
 				.length(MAX_SPAWN_TILES as usize),
 		);
 		let point_sampler = min_depth_pyramid.trace_sampler;
-		let descriptor_set =
-			set_layouts::create_set(context, set_layouts::SURFEL_RESOLVE, "Surfel Resolve Descriptor Set", |set| {
-				set.image_elements(DEBUG_VIEW_TARGETS_BINDING, debug_views.targets())
-					.chain([
-						set.buffer("surfel_resolve_parameters", parameters),
-						set.buffer("surfel_spawns", spawns),
-						set.image("normal_output", indirect_diffuse.normals),
-					])
-					.collect::<Vec<_>>()
-			});
-		let temporal_descriptor_set = set_layouts::create_set(
+		let descriptor_set = layouts.create_set(context, set_layouts::SURFEL_RESOLVE, "Surfel Resolve Descriptor Set", |set| {
+			set.image_elements(DEBUG_VIEW_TARGETS_BINDING, debug_views.targets())
+				.chain([
+					set.buffer("surfel_resolve_parameters", parameters),
+					set.buffer("surfel_spawns", spawns),
+					set.image("normal_output", indirect_diffuse.normals),
+				])
+				.collect::<Vec<_>>()
+		});
+		let temporal_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::SURFEL_TEMPORAL,
 			"Surfel Temporal Descriptor Set",
@@ -614,7 +616,7 @@ impl SurfelResolvePass {
 			},
 		);
 		let spatial_descriptor_set =
-			set_layouts::create_set(context, set_layouts::SURFEL_SPATIAL, "Surfel Spatial Descriptor Set", |set| {
+			layouts.create_set(context, set_layouts::SURFEL_SPATIAL, "Surfel Spatial Descriptor Set", |set| {
 				[
 					set.sampled("surfel_temporal_history", surfels.history, point_sampler),
 					set.sampled("surfel_temporal_weights", surfels.weights, point_sampler),
@@ -623,7 +625,7 @@ impl SurfelResolvePass {
 				]
 			});
 		Self {
-			screen_trace_descriptor_set: min_depth_pyramid.screen_trace_descriptor_set,
+			screen_trace_descriptor_set: min_depth_pyramid.screen_trace_set(),
 			descriptor_set,
 			temporal_descriptor_set,
 			spatial_descriptor_set,

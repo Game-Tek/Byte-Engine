@@ -1,7 +1,10 @@
 //! The toasts the editor shows for the game's warnings and errors, stacked as Sonner stacks them.
 //!
-//! This module holds what each toast says, how long it has shown, and where the stack places it. The editor posts the
-//! log's warnings and errors here, and the shell draws each toast as a card that eases toward its placement.
+//! This module holds what each toast says, how long it has shown, and where its stack places it. The editor posts
+//! the log's warnings and errors here, and the shell draws each toast as a card that eases toward its placement.
+//!
+//! A toast appears in the window's bottom-right corner, or in the top-right one when the pointer is where its card
+//! would land, so each corner keeps its own stack.
 
 /// How long a toast shows before it leaves on its own, in seconds, as Sonner's default.
 pub(crate) const LIFETIME: f32 = 4.0;
@@ -23,6 +26,26 @@ const SHRINK: f32 = 0.05;
 /// The gap between toasts while the stack is spread out.
 const GAP: f32 = 14.0;
 
+/// The `Corner` enum names the window corner a toast's card is in, which sets the stack it joins and the way that
+/// stack runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Corner {
+	/// The bottom-right corner, where the stack runs upward.
+	Bottom,
+	/// The top-right corner, where the stack runs downward.
+	Top,
+}
+
+impl Corner {
+	/// Which way the corner's stack runs from its front card: -1 is up, 1 is down.
+	pub(crate) fn direction(self) -> f32 {
+		match self {
+			Corner::Bottom => -1.0,
+			Corner::Top => 1.0,
+		}
+	}
+}
+
 /// The `Toast` struct is one warning or error the stack shows.
 #[derive(Clone, Debug)]
 pub(crate) struct Toast {
@@ -35,6 +58,9 @@ pub(crate) struct Toast {
 	pub(crate) detail: String,
 	/// How many times the message was posted while the toast showed.
 	pub(crate) count: u32,
+	/// The corner the toast's card landed in, which the card reports once it's laid out. Until then the toast holds
+	/// no place in a stack.
+	pub(crate) corner: Option<Corner>,
 	/// Whether the pointer is over the toast's card.
 	pub(crate) hovered: bool,
 	/// The card's height, which grows with its wrapped lines and which the card reports, so the spread-out stack
@@ -46,7 +72,8 @@ pub(crate) struct Toast {
 	leaving: Option<f32>,
 }
 
-/// The `Placement` struct is where the stack puts a toast's card, relative to the front card's resting place.
+/// The `Placement` struct is where a stack puts a toast's card, relative to the resting place of its corner's front
+/// card.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
 	/// How far down the card sits, in pixels; negative is up.
@@ -58,13 +85,13 @@ pub(crate) struct Placement {
 	pub(crate) depth: i32,
 }
 
-/// The `Toasts` struct is the stack: every toast showing or leaving, oldest first.
+/// The `Toasts` struct is both corners' stacks: every toast showing or leaving, oldest first.
 #[derive(Default)]
 pub(crate) struct Toasts {
 	list: Vec<Toast>,
 	next_id: u64,
-	/// How much longer the stack stays spread out after the pointer left it.
-	linger: f32,
+	/// How much longer each corner's stack stays spread out after the pointer left it, indexed by [`Corner`].
+	linger: [f32; 2],
 }
 
 impl Toasts {
@@ -90,6 +117,7 @@ impl Toasts {
 					title: title.to_string(),
 					detail: detail.to_string(),
 					count: 1,
+					corner: None,
 					hovered: false,
 					height: HEIGHT,
 					shown: 0.0,
@@ -114,15 +142,16 @@ impl Toasts {
 	}
 
 	/// Ages the toasts by `dt` seconds: those past their lifetime start leaving, and those done leaving are dropped.
-	/// While the stack is spread out, showing toasts don't age, so one being read doesn't leave.
+	/// While a stack is spread out, its showing toasts don't age, so one being read doesn't leave.
 	pub(crate) fn advance(&mut self, dt: f32) {
-		self.linger = if self.list.iter().any(|toast| toast.hovered) {
-			LINGER
-		} else {
-			(self.linger - dt).max(0.0)
-		};
-		let expanded = self.expanded();
+		for corner in [Corner::Bottom, Corner::Top] {
+			let hovered = self.list.iter().any(|toast| toast.hovered && toast.corner == Some(corner));
+			let linger = &mut self.linger[corner as usize];
+			*linger = if hovered { LINGER } else { (*linger - dt).max(0.0) };
+		}
+		let linger = self.linger;
 		for toast in &mut self.list {
+			let expanded = toast.corner.is_some_and(|corner| linger[corner as usize] > 0.0);
 			match &mut toast.leaving {
 				Some(leaving) => *leaving += dt,
 				None if !expanded => {
@@ -137,9 +166,9 @@ impl Toasts {
 		self.list.retain(|toast| toast.leaving.is_none_or(|leaving| leaving < EXIT));
 	}
 
-	/// Whether the stack is spread out, which it is while the pointer is over it and shortly after.
-	pub(crate) fn expanded(&self) -> bool {
-		self.linger > 0.0
+	/// Whether `corner`'s stack is spread out, which it is while the pointer is over it and shortly after.
+	fn expanded(&self, corner: Corner) -> bool {
+		self.linger[corner as usize] > 0.0
 	}
 
 	/// Every toast showing or leaving, oldest first.
@@ -152,22 +181,36 @@ impl Toasts {
 		self.list.iter_mut().find(|toast| toast.id == id)
 	}
 
-	/// Returns where the stack puts the toast `id`'s card, or `None` once it's dropped.
+	/// Returns where its corner's stack puts the toast `id`'s card, or `None` once it's dropped.
 	///
-	/// The newest showing toast is at the front. Collapsed, each older one peeks out a little higher and smaller
-	/// behind it; spread out, each sits above the next by that card's height and a gap. A leaving toast keeps its place
-	/// and fades out.
+	/// The newest showing toast of a corner is at the front. Collapsed, each older one peeks out a little further
+	/// along the stack and smaller behind it; spread out, each sits past the next by that card's height and a gap. The
+	/// bottom corner's stack runs upward and the top corner's downward. A leaving toast keeps its place and fades out,
+	/// and a toast whose card hasn't reported its corner waits unseen.
 	pub(crate) fn placement(&self, id: u64) -> Option<Placement> {
 		let at = self.list.iter().position(|toast| toast.id == id)?;
 		let toast = &self.list[at];
-		// The showing toasts in front of this one; a leaving one no longer holds a place.
-		let newer = || self.list[at + 1..].iter().filter(|newer| newer.leaving.is_none());
-		let behind = newer().count();
-		let (y, scale) = if self.expanded() {
-			(-newer().map(|newer| newer.height + GAP).sum::<f32>(), 1.0)
-		} else {
-			(-(behind as f32) * PEEK, 1.0 - behind as f32 * SHRINK)
+		let Some(corner) = toast.corner else {
+			return Some(Placement {
+				y: 0.0,
+				scale: 1.0,
+				opacity: 0.0,
+				depth: 0,
+			});
 		};
+		// The showing toasts in front of this one in its corner; a leaving one no longer holds a place.
+		let newer = || {
+			self.list[at + 1..]
+				.iter()
+				.filter(move |newer| newer.leaving.is_none() && newer.corner == Some(corner))
+		};
+		let behind = newer().count();
+		let (reach, scale) = if self.expanded(corner) {
+			(newer().map(|newer| newer.height + GAP).sum::<f32>(), 1.0)
+		} else {
+			(behind as f32 * PEEK, 1.0 - behind as f32 * SHRINK)
+		};
+		let y = reach * corner.direction();
 		let opacity = if toast.leaving.is_some() || behind >= VISIBLE {
 			0.0
 		} else {
@@ -205,6 +248,14 @@ mod tests {
 
 	const FAILURE: &str = "The level could not be spawned. The most likely cause is a typo. Check the ID.\nmore";
 
+	/// Posts `message` as a warning whose card landed in `corner`, and returns the toast's id.
+	fn post_in(toasts: &mut Toasts, corner: Corner, message: &str) -> u64 {
+		toasts.post(log::Level::Warn, message);
+		let toast = toasts.list.last_mut().unwrap();
+		toast.corner = Some(corner);
+		toast.id
+	}
+
 	#[test]
 	fn a_message_shows_what_happened_over_its_cause() {
 		let mut toasts = Toasts::default();
@@ -217,9 +268,9 @@ mod tests {
 	#[test]
 	fn a_repeated_message_counts_on_one_toast_brought_to_the_front() {
 		let mut toasts = Toasts::default();
-		toasts.post(log::Level::Error, FAILURE);
-		toasts.post(log::Level::Warn, "Another thing.");
-		toasts.post(log::Level::Error, FAILURE);
+		post_in(&mut toasts, Corner::Bottom, FAILURE);
+		post_in(&mut toasts, Corner::Bottom, "Another thing.");
+		toasts.post(log::Level::Warn, FAILURE);
 
 		let list = toasts.list();
 		assert_eq!(list.len(), 2);
@@ -236,7 +287,7 @@ mod tests {
 	fn the_stack_shows_three_and_older_ones_leave() {
 		let mut toasts = Toasts::default();
 		for message in ["One.", "Two.", "Three.", "Four."] {
-			toasts.post(log::Level::Warn, message);
+			post_in(&mut toasts, Corner::Bottom, message);
 		}
 		let first = toasts.list()[0].id;
 		assert_eq!(toasts.placement(first).unwrap().opacity, 0.0, "the oldest fades out");
@@ -249,8 +300,7 @@ mod tests {
 	#[test]
 	fn a_toast_leaves_after_its_lifetime_unless_the_stack_is_spread_out() {
 		let mut toasts = Toasts::default();
-		toasts.post(log::Level::Warn, "Once.");
-		let id = toasts.list()[0].id;
+		let id = post_in(&mut toasts, Corner::Bottom, "Once.");
 
 		toasts.get_mut(id).unwrap().hovered = true;
 		toasts.advance(LIFETIME * 2.0);
@@ -265,9 +315,8 @@ mod tests {
 	#[test]
 	fn collapsed_toasts_peek_above_the_front_and_spread_out_under_the_pointer() {
 		let mut toasts = Toasts::default();
-		toasts.post(log::Level::Warn, "Old.");
-		toasts.post(log::Level::Warn, "New.");
-		let [old, new] = [toasts.list()[0].id, toasts.list()[1].id];
+		let old = post_in(&mut toasts, Corner::Bottom, "Old.");
+		let new = post_in(&mut toasts, Corner::Bottom, "New.");
 
 		let (behind, front) = (toasts.placement(old).unwrap(), toasts.placement(new).unwrap());
 		assert!(behind.y < front.y && behind.scale < front.scale && behind.depth < front.depth);
@@ -276,5 +325,36 @@ mod tests {
 		toasts.advance(0.0);
 		assert_eq!(toasts.placement(old).unwrap().y, -(HEIGHT + GAP));
 		assert_eq!(toasts.placement(old).unwrap().scale, 1.0);
+	}
+
+	#[test]
+	fn a_toast_waits_unseen_until_its_card_reports_a_corner() {
+		let mut toasts = Toasts::default();
+		let old = post_in(&mut toasts, Corner::Bottom, "Old.");
+		toasts.post(log::Level::Warn, "New.");
+		let new = toasts.list()[1].id;
+
+		assert_eq!(toasts.placement(new).unwrap().opacity, 0.0);
+		assert_eq!(toasts.placement(old).unwrap().y, 0.0, "a toast without a corner moved the stack");
+	}
+
+	#[test]
+	fn each_corner_keeps_its_own_stack() {
+		let mut toasts = Toasts::default();
+		let bottom = post_in(&mut toasts, Corner::Bottom, "Bottom.");
+		let top_old = post_in(&mut toasts, Corner::Top, "Top, old.");
+		let top_new = post_in(&mut toasts, Corner::Top, "Top, new.");
+
+		assert_eq!(toasts.placement(bottom).unwrap().y, 0.0, "the other corner's toasts moved the stack");
+		assert_eq!(toasts.placement(top_old).unwrap().y, PEEK, "the top corner's stack runs downward");
+
+		toasts.get_mut(top_new).unwrap().hovered = true;
+		toasts.advance(LIFETIME);
+		assert_eq!(toasts.placement(top_old).unwrap().y, HEIGHT + GAP);
+		assert_eq!(
+			toasts.placement(bottom).unwrap().opacity,
+			0.0,
+			"a hovered corner kept the other corner's toast from leaving"
+		);
 	}
 }

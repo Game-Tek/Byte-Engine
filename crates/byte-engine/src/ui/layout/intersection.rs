@@ -571,6 +571,7 @@ mod tests {
 			content: Size::new(10.0, 10.0),
 			display_offset: crate::ui::flow::Offset::new(0, 0),
 			hit_testable: true,
+			position_choice: 0,
 		};
 		for (x, y) in [(95.0, 0.0), (0.0, 95.0)] {
 			let mut acceleration = MouseClickAcceleration::default();

@@ -50,6 +50,9 @@ pub(crate) struct LayoutElement {
 	/// element; see [Placement motion](/docs/reference/gui/layout#placement-motion).
 	pub(crate) display_offset: Offset,
 	pub(crate) hit_testable: bool,
+	/// Which of its position's places an absolutely positioned container took: 0 for the position's own, then its
+	/// fallbacks in order. See [Fallbacks](/docs/reference/gui/layout#fallbacks).
+	pub(crate) position_choice: u8,
 }
 
 impl LayoutElement {
@@ -578,6 +581,8 @@ fn layout_elements<'a>(
 			content: size,
 			display_offset: Offset::new(0, 0),
 			hit_testable: element.primitive.hit_testable(),
+			// The parent's placement loop writes the place it took.
+			position_choice: 0,
 		});
 		let Primitives::Container(container) = &element.primitive else {
 			return;
@@ -610,15 +615,10 @@ fn layout_elements<'a>(
 					(false, false) => offer_share(child, offered, shares),
 				};
 				let child_size = measure.size(child_index, available);
-				let flow_output = match child_container.map(|value| value.position) {
-					// Absolute positions are anchored to the parent's box.
-					Some(Position::Absolute { x, y }) => FlowOutput::new(
-						Offset::new(
-							origin.x() + x.offset(size.x(), child_size.x()),
-							origin.y() + y.offset(size.y(), child_size.y()),
-						),
-						cursor,
-					),
+				// Absolute positions are anchored to the parent's box, at the first of their places that is clear.
+				let absolute = child_container.and_then(|value| value.position.resolve(origin, size, child_size));
+				let flow_output = match absolute {
+					Some((offset, _)) => FlowOutput::new(offset, cursor),
 					_ if reset => FlowOutput::new(Offset::new(0.0, 0.0), cursor),
 					_ => container.flow.call(FlowInput::new(
 						inner,
@@ -637,6 +637,9 @@ fn layout_elements<'a>(
 					slots,
 					output,
 				);
+				if let Some((_, choice)) = absolute {
+					output[slots[child_index]].position_choice = choice;
+				}
 				if !reset {
 					cursor = flow_output.next_cursor();
 					if !anchored {
@@ -770,16 +773,12 @@ fn layout_elements<'a>(
 	for &root in &roots {
 		let element = &tree.elements[root];
 		let size = measure.size(root, available_space);
-		let offset = match &element.primitive {
-			Primitives::Container(Container {
-				position: Position::Absolute { x, y },
-				..
-			}) => Offset::new(
-				x.offset(available_space.x(), size.x()),
-				y.offset(available_space.y(), size.y()),
-			),
-			_ => Offset::new(0.0, 0.0),
+		// A root's parent box is the viewport.
+		let absolute = match &element.primitive {
+			Primitives::Container(container) => container.position.resolve(Offset::new(0.0, 0.0), available_space, size),
+			_ => None,
 		};
+		let (offset, choice) = absolute.unwrap_or((Offset::new(0.0, 0.0), 0));
 		place(
 			tree,
 			root,
@@ -790,6 +789,7 @@ fn layout_elements<'a>(
 			&mut slots,
 			&mut elements,
 		);
+		elements[slots[root]].position_choice = choice;
 	}
 
 	let mut next = 0;

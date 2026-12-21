@@ -168,3 +168,74 @@ fn a_held_key_presses_the_focused_element_again_on_each_repeat() {
 	}
 	assert_eq!(*engine.ctx(), 3);
 }
+
+/// Mounts a 40 by 20 note against the bottom-right corner of a 100 by 100 window, with `fallbacks` to try, that stays
+/// clear of where the pointer stood when it was declared. Returns the note's top-left corner and the place it read.
+fn note_clear_of_pointer(pointer: (f32, f32), fallbacks: &'static [(Anchor, Anchor)]) -> ((f32, f32), Option<u8>) {
+	let mut engine = mount(None::<u8>, async move |ctx| {
+		let pointer = ctx.pointer().await.position;
+		let position = fallbacks
+			.iter()
+			.fold(Position::anchored(Anchor::End(0.0), Anchor::End(0.0)), |position, &(x, y)| position.or(x, y))
+			.clear_of(pointer);
+		let note = ctx.element("note").container(move |c| c.position(position).width(40.into()).height(20.into())).await;
+		note.extent_change(LayoutExtent::default()).await;
+		let choice = note.position_choice().await;
+		ctx.with(move |read| *read = choice).await;
+	});
+	engine.pointer_moved(pt100(pointer.0, pointer.1));
+	eval100(&mut engine);
+	let logical = engine.find(["note"]).unwrap().logical;
+	((logical.x(), logical.y()), *engine.ctx())
+}
+
+#[test]
+fn a_position_takes_its_first_place_clear_of_the_keep_out_box() {
+	const TOP_RIGHT: (Anchor, Anchor) = (Anchor::End(0.0), Anchor::Start(0.0));
+	const TOP_LEFT: (Anchor, Anchor) = (Anchor::Start(0.0), Anchor::Start(0.0));
+	const SAME_PLACE: (Anchor, Anchor) = (Anchor::End(0.0), Anchor::End(0.0));
+	// The pointer is elsewhere, so the note keeps its own place.
+	assert_eq!(note_clear_of_pointer((10.0, 50.0), &[TOP_RIGHT]), ((60.0, 80.0), Some(0)));
+	// The pointer is where the note would land, so it takes the fallback.
+	assert_eq!(note_clear_of_pointer((80.0, 90.0), &[TOP_RIGHT]), ((60.0, 0.0), Some(1)));
+	// Fallbacks are tried in order, past one that is under the pointer too.
+	assert_eq!(note_clear_of_pointer((80.0, 90.0), &[SAME_PLACE, TOP_LEFT]), ((0.0, 0.0), Some(2)));
+	// No place is clear, so the note stays where it was asked to be.
+	assert_eq!(note_clear_of_pointer((80.0, 90.0), &[SAME_PLACE]), ((60.0, 80.0), Some(0)));
+	assert_eq!(note_clear_of_pointer((80.0, 90.0), &[]), ((60.0, 80.0), Some(0)));
+}
+
+#[test]
+fn a_placed_container_stays_when_the_pointer_moves_onto_it() {
+	let mut engine = mount_unit(async move |ctx| {
+		let pointer = ctx.pointer().await.position;
+		let position = Position::anchored(Anchor::End(0.0), Anchor::End(0.0))
+			.or(Anchor::End(0.0), Anchor::Start(0.0))
+			.clear_of(pointer);
+		ctx.element("note").container(move |c| c.position(position).width(40.into()).height(20.into())).await;
+	});
+	engine.pointer_moved(pt100(10.0, 10.0));
+	eval100(&mut engine);
+	engine.pointer_moved(pt100(80.0, 90.0));
+	eval_n(&mut engine, Size::new(100, 100), 2);
+	let logical = engine.find(["note"]).unwrap().logical;
+	assert_eq!((logical.x(), logical.y()), (60.0, 80.0));
+}
+
+#[test]
+fn a_keep_out_box_overlaps_by_area_and_not_by_touching() {
+	// A 40 by 20 note against the bottom-right corner of a 100 by 100 window covers x 60 to 100 and y 80 to 100.
+	for (keep_out, top) in [
+		(Geometry::new(Location3::new(20, 80, 0), Size::new(40, 20)), 80.0),
+		(Geometry::new(Location3::new(20, 80, 0), Size::new(41, 20)), 0.0),
+	] {
+		let mut engine = mount_unit(async move |ctx| {
+			let position = Position::anchored(Anchor::End(0.0), Anchor::End(0.0))
+				.or(Anchor::End(0.0), Anchor::Start(0.0))
+				.clear_of(keep_out);
+			ctx.element("note").container(move |c| c.position(position).width(40.into()).height(20.into())).await;
+		});
+		eval100(&mut engine);
+		assert_eq!(engine.find(["note"]).unwrap().logical.y(), top);
+	}
+}

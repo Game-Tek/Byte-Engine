@@ -1,18 +1,19 @@
-//! Draws the toast stack in the window's bottom-right corner: one card per toast, easing toward the place
-//! [`Toasts::placement`](crate::editor::views::toasts::Toasts::placement) gives it.
+//! Draws the toast stacks: one card per toast, easing toward the place
+//! [`Toasts::placement`](crate::editor::views::toasts::Toasts::placement) gives it. A card lands in the window's
+//! bottom-right corner, or in the top-right one when the pointer is where it would land.
 
 use super::{Shell, find_icon};
 use crate::editor::kit;
 use crate::editor::kit::theme::{CORNER, MARGIN, MUTED, SQUIRCLE, TEXT, hex, panel, solid};
 use crate::editor::views::icons;
-use crate::editor::views::toasts::WIDTH;
+use crate::editor::views::toasts::{Corner, WIDTH};
 use crate::ui::animation::{Animation, Smoothing};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
 use crate::ui::{Anchor, LayoutExtent, Position, Sizing, Transform, UiPoint, flow};
 use crate::utils::r#async::select;
 
-/// How far below its place a new card starts, so it rises in.
+/// How far past its place a new card starts, on the side its stack doesn't run toward, so it slides in.
 const ENTER: f32 = 24.0;
 /// How fast a card closes on its place: half the distance in this many seconds.
 const HALF_LIFE: f32 = 0.05;
@@ -49,14 +50,23 @@ pub(super) async fn toasts(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
-/// The holder of toast `id`'s card, against the window's bottom-right corner, at the depth the stack gives the toast:
-/// a toast posted again comes to the front, so its card's order among the others changes.
+/// Where a holder sits in the window's bottom-right and top-right corners.
+const BOTTOM: (Anchor, Anchor) = (Anchor::End(MARGIN), Anchor::End(MARGIN));
+const TOP: (Anchor, Anchor) = (Anchor::End(MARGIN), Anchor::Start(MARGIN));
+
+/// The holder of toast `id`'s card, against a corner of the window, at the depth the stack gives the toast: a toast
+/// posted again comes to the front, so its card's order among the others changes.
+///
+/// The holder lands in the bottom-right corner unless the pointer is where its card would be, and then in the
+/// top-right one. Layout decides that with the card's real size; the holder then stays in that corner.
 async fn holder_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
+	// Where the pointer is now, as the toast appears; the holder doesn't move away from a pointer that comes later.
+	let pointer = ctx.pointer().await.position;
 	let mut holder = ctx
 		.element("holder")
 		.container(move |c| {
-			// Anchored at its bottom, the holder grows upward with its card's wrapped lines.
-			c.position(Position::anchored(Anchor::End(MARGIN), Anchor::End(MARGIN)))
+			// Anchored at the window's edge, the holder grows away from it with its card's wrapped lines.
+			c.position(Position::anchored(BOTTOM.0, BOTTOM.1).or(TOP.0, TOP.1).clear_of(pointer))
 				.width(WIDTH.into())
 				.height(Sizing::fit())
 				.clip(false)
@@ -66,6 +76,20 @@ async fn holder_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 		.element("card")
 		.component(async move |card| card_view(card, id).await)
 		.await;
+	// The first layout sized the holder by its card and chose its corner.
+	holder.extent_change(LayoutExtent::default()).await;
+	let (corner, (x, y)) = match holder.position_choice().await {
+		Some(1) => (Corner::Top, TOP),
+		_ => (Corner::Bottom, BOTTOM),
+	};
+	// The holder keeps that corner alone, so no later layout, such as after a window resize, moves it to the other.
+	holder.update_container(move |c| c.position(Position::anchored(x, y))).await;
+	ctx.with(move |shell: &mut Shell| {
+		if let Some(toast) = shell.toasts.get_mut(id) {
+			toast.corner = Some(corner);
+		}
+	})
+	.await;
 	let mut depth = ctx.proactive(move |shell: &Shell| shell.toasts.placement(id).map(|placement| placement.depth));
 	loop {
 		if let Some(depth) = *depth.next().await {
@@ -159,12 +183,32 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 	})
 	.await;
 
+	// The card stays unseen until its holder reports the corner layout put it in, which sets the way it slides in.
+	let mut corner = ctx.proactive(move |shell: &Shell| {
+		let toast = shell.toasts.list().iter().find(|toast| toast.id == id)?;
+		Some(toast.corner)
+	});
+	let corner = loop {
+		match *corner.next().await {
+			Some(Some(corner)) => break corner,
+			Some(None) => {}
+			// The stack dropped the toast; the stack removes the card next.
+			None => return,
+		}
+	};
+	// A card slides in from the window's edge, against its stack's direction, and shrinks toward the edge its stack
+	// runs to, so the cards behind the front one peek out past it.
+	let enter = -corner.direction() * ENTER;
+	let origin = match corner {
+		Corner::Bottom => UiPoint::new(0.5, 0.0),
+		Corner::Top => UiPoint::new(0.5, 1.0),
+	};
 	// The card's offset, scale, and opacity, chasing its placement, which moves as the stack spreads and toasts leave.
 	// The engine moves the card while it chases.
 	let card_id = card.id();
 	let look = ctx
 		.animation(
-			Animation::new([ENTER, 1.0, 0.0], Smoothing::default().half_life(HALF_LIFE)),
+			Animation::new([enter, 1.0, 0.0], Smoothing::default().half_life(HALF_LIFE)),
 			move |frame, v| {
 				let [y, scale, opacity] = v.current;
 				frame.update_container(card_id, |c| {
@@ -172,7 +216,7 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 						Transform::identity()
 							.translate_y(y)
 							.scale(scale)
-							.origin(UiPoint::new(0.5, 0.0)),
+							.origin(origin),
 					)
 					.opacity(opacity)
 				});
@@ -229,5 +273,37 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 			shown_count = repeats;
 			count.update_text(move |t| t.content(format_args!("{repeats}×"))).await;
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::simulation::time::MediaTime;
+	use crate::ui::{Engine, Size};
+
+	/// Shows `message` with the pointer at `pointer`, in layout units of an 800 by 600 window, and returns the corner
+	/// its card landed in.
+	fn post_with_pointer_at(engine: &mut Engine<Shell>, pointer: (f32, f32), message: &str) -> Option<Corner> {
+		let size = Size::new(800, 600);
+		engine.pointer_moved(UiPoint::new(pointer.0 * 2.0 / size.x() - 1.0, 1.0 - pointer.1 * 2.0 / size.y()));
+		engine.ctx_mut().toasts.post(log::Level::Warn, message);
+		for _ in 0..3 {
+			engine.advance_clock(MediaTime::from_seconds_f32(0.016));
+			engine.evaluate(size, &bumpalo::Bump::new());
+		}
+		engine.ctx().toasts.list().iter().find(|toast| toast.title == message)?.corner
+	}
+
+	#[test]
+	fn a_toast_lands_in_the_top_corner_when_the_pointer_is_where_its_card_would_be() {
+		let mut engine = Engine::with_context(Shell::new(Size::new(800, 600), icons::merged(&[])));
+		engine.mount(async |ctx| toasts(ctx).await);
+
+		// The pointer is near the bottom of the bottom-right card's place, so only a card with its real height covers it.
+		assert_eq!(post_with_pointer_at(&mut engine, (700.0, 560.0), "Under."), Some(Corner::Top));
+		assert_eq!(post_with_pointer_at(&mut engine, (100.0, 100.0), "Clear."), Some(Corner::Bottom));
+		let first = &engine.ctx().toasts.list()[0];
+		assert_eq!(first.corner, Some(Corner::Top), "a toast left its corner after the pointer moved away");
 	}
 }

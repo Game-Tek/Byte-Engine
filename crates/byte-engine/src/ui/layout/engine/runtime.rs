@@ -354,6 +354,8 @@ pub(super) struct Published {
 	/// The logical and content sizes layout resolved, before visual transforms, which an [`ExtentChangeFuture`]
 	/// compares.
 	pub(super) extent: LayoutExtent,
+	/// Which of its position's places the element took; see [`EvaluationContext::position_choice`].
+	pub(super) position_choice: u8,
 }
 
 impl Published {
@@ -366,6 +368,7 @@ impl Published {
 				size: placed.size,
 				content: placed.content,
 			},
+			position_choice: placed.position_choice,
 		}
 	}
 }

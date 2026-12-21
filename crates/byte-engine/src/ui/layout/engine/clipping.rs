@@ -276,6 +276,7 @@ pub(super) fn clipped_hit_elements<'a>(
 			content: entry.size,
 			display_offset: crate::ui::flow::Offset::new(0, 0),
 			hit_testable: element.hit_testable,
+			position_choice: element.position_choice,
 		});
 	}
 

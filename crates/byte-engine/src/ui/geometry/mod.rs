@@ -4,7 +4,7 @@ pub(super) mod point;
 pub mod scale;
 pub mod transform;
 pub(super) mod vector;
-use crate::ui::flow::{Location3, Size};
+use crate::ui::flow::{Location3, Offset, Size};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Depth {
@@ -19,7 +19,15 @@ pub enum Depth {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Position {
 	Flow,
-	Absolute { x: Anchor, y: Anchor },
+	Absolute {
+		x: Anchor,
+		y: Anchor,
+		/// The places layout tries after `x` and `y`, filled from the front; see [`Position::or`].
+		fallbacks: [Option<(Anchor, Anchor)>; 3],
+		/// The box no place may overlap, in layout units from the viewport's top-left corner; see
+		/// [`Position::clear_of`].
+		keep_out: Option<Geometry>,
+	},
 }
 
 impl Position {
@@ -33,8 +41,96 @@ impl Position {
 	}
 
 	/// Places the container against its parent's box with one [`Anchor`] per axis, so it follows the parent's size.
+	///
+	/// Next, to keep the container from landing under the pointer, add other places with [`Self::or`] and the box to
+	/// stay clear of with [`Self::clear_of`].
 	pub fn anchored(x: Anchor, y: Anchor) -> Self {
-		Self::Absolute { x, y }
+		Self::Absolute {
+			x,
+			y,
+			fallbacks: [None; 3],
+			keep_out: None,
+		}
+	}
+
+	/// Adds a place layout tries when the ones before it would put the container over the box given to
+	/// [`Self::clear_of`], such as the opposite corner for a notification. A position holds up to three; layout tries
+	/// them in the order added. See [Fallbacks](/docs/reference/gui/layout#fallbacks).
+	///
+	/// Next, call [`Self::clear_of`]; without a box to stay clear of, layout never tries a fallback.
+	pub fn or(mut self, x: Anchor, y: Anchor) -> Self {
+		if let Self::Absolute { fallbacks, .. } = &mut self {
+			let free = fallbacks.iter_mut().find(|pair| pair.is_none());
+			debug_assert!(
+				free.is_some(),
+				"A position was given a fourth fallback. The most likely cause is a list of places longer than a position holds. Keep the three most useful fallbacks."
+			);
+			if let Some(free) = free {
+				*free = Some((x, y));
+			}
+		}
+		self
+	}
+
+	/// Sets the box the container stays clear of, in layout units from the viewport's top-left corner: layout takes
+	/// the first of this position's places, its own and then those added with [`Self::or`], that doesn't overlap it.
+	///
+	/// Pass a [`crate::ui::UiPoint`] to stay clear of one spot, such as the pointer position read once with
+	/// [`crate::ui::EvaluationContext::pointer`] before the container is declared. The position keeps the box it was
+	/// given, so the container doesn't move away when the pointer later moves onto it.
+	///
+	/// Next, read which place layout took with [`crate::ui::EvaluationContext::position_choice`].
+	pub fn clear_of(mut self, keep_out: impl Into<Geometry>) -> Self {
+		if let Self::Absolute { keep_out: held, .. } = &mut self {
+			*held = Some(keep_out.into());
+		}
+		self
+	}
+
+	/// Resolves an absolute position for a container of size `child` in a parent box of size `parent` at `origin`,
+	/// in layout units: the container's offset and the index of the place taken, 0 for the position's own. Returns
+	/// `None` for a position in the flow.
+	///
+	/// A container's size doesn't depend on which place it takes, so every candidate is tested with the same `child`.
+	#[inline]
+	pub(crate) fn resolve(self, origin: Offset, parent: Size, child: Size) -> Option<(Offset, u8)> {
+		let Self::Absolute {
+			x,
+			y,
+			fallbacks,
+			keep_out,
+		} = self
+		else {
+			return None;
+		};
+		let at = |(x, y): (Anchor, Anchor)| {
+			Offset::new(
+				origin.x() + x.offset(parent.x(), child.x()),
+				origin.y() + y.offset(parent.y(), child.y()),
+			)
+		};
+		let own = at((x, y));
+		let Some(keep_out) = keep_out else {
+			return Some((own, 0));
+		};
+		// Strict comparisons, so boxes that only touch don't overlap and a box without area overlaps when inside.
+		let clear = |offset: Offset| {
+			!(keep_out.x() < offset.x() + child.x()
+				&& keep_out.right() > offset.x()
+				&& keep_out.y() < offset.y() + child.y()
+				&& keep_out.bottom() > offset.y())
+		};
+		if clear(own) {
+			return Some((own, 0));
+		}
+		let fallback = fallbacks
+			.iter()
+			.flatten()
+			.enumerate()
+			.map(|(index, &pair)| (at(pair), index as u8 + 1))
+			.find(|&(offset, _)| clear(offset));
+		// With no clear place, the container stays where it was asked to be.
+		Some(fallback.unwrap_or((own, 0)))
 	}
 }
 
@@ -87,6 +183,13 @@ impl From<(u32, u32)> for Position {
 impl From<(f32, f32)> for Position {
 	fn from((x, y): (f32, f32)) -> Self {
 		Self::absolute(x, y)
+	}
+}
+
+impl From<point::UiPoint> for Geometry {
+	/// A box without area at `point`, such as the pointer's position for [`Position::clear_of`].
+	fn from(point: point::UiPoint) -> Self {
+		Self::new(Location3::new(point.x, point.y, 0), Size::new(0, 0))
 	}
 }
 

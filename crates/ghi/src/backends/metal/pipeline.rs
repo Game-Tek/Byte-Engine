@@ -11,17 +11,12 @@ use objc2_metal::MTLVisibleFunctionTable as _;
 
 use super::*;
 
-/// The Metal Shading Language version source shaders compile at: 4.1, which macOS 27 introduced.
-///
-/// objc2-metal names versions only up to 4.0, so the value is built the way Metal encodes one: the major version in the
-/// high 16 bits and the minor version in the low 16.
+/// MSL 4.1 (macOS 27), encoded manually since `objc2-metal` only names up to 4.0.
 const LANGUAGE_VERSION: mtl::MTLLanguageVersion = mtl::MTLLanguageVersion((4 << 16) + 1);
 /// The page that specifies samplers a shader fixes in BESL, which Metal builds on every GPU.
 const SAMPLERS_DOCS_PATH: &str = "reference/besl/interface#samplers";
 
-/// Updates the CAMetalLayer's drawable size to match the view's backing size, but only when
-/// the size has actually changed. Calling `setDrawableSize` unconditionally invalidates the
-/// layer's drawable pool, forcing Metal to allocate new drawables every frame.
+/// Updates `layer`'s drawable size only on change because unconditional `setDrawableSize` invalidates Metal's drawable pool.
 pub(crate) fn update_layer_extent(layer: &CAMetalLayer, view: &NSView) -> Extent {
 	let logical_size = view.frame().size;
 	let new_size = view.convertSizeToBacking(logical_size);
@@ -149,8 +144,7 @@ pub(crate) fn build_texture_descriptor(description: ImageDescription) -> Retaine
 		unsafe { descriptor.setDepth(extent.depth() as _) };
 	}
 	descriptor.setUsage(utils::texture_usage_from_uses(uses));
-	// Only GPU commands access images, so they live in private storage. A transient image's values never leave the
-	// render pass, so it lives in tile memory and takes no device memory at all.
+	// GPU-only images use private storage; transient images stay memoryless in tile memory.
 	descriptor.setResourceOptions(if uses.contains(crate::Uses::Transient) {
 		mtl::MTLResourceOptions::StorageModeMemoryless
 	} else {
@@ -174,8 +168,7 @@ pub(crate) fn build_sampler(
 	descriptor.setMinFilter(utils::sampler_min_mag_filter(builder.filtering_mode));
 	descriptor.setMagFilter(utils::sampler_min_mag_filter(builder.filtering_mode));
 	descriptor.setMipFilter(utils::sampler_mip_filter(builder.mip_map_mode));
-	// Only Apple10 GPUs reduce in a sampler. A shader that fixes its sampler in BESL reduces in shader code instead, so
-	// no device needs to fall back.
+	// Hardware sampler reduction requires Apple10; BESL-fixed samplers reduce in shader code on older GPUs.
 	assert!(
 		builder.reduction_mode == crate::SamplingReductionModes::WeightedAverage
 			|| device.supportsFamily(mtl::MTLGPUFamily::Apple10),
@@ -258,10 +251,7 @@ fn build_metal4_function_descriptor(
 	unsafe { Retained::cast_unchecked::<mtl::MTL4FunctionDescriptor>(specialized_function) }
 }
 
-/// Maps a portable blend mode to its Metal `(source_rgb, destination)` blend factors, or `None` when blending is
-/// disabled.
-///
-/// Alpha uses `One` for the source factor and the same destination factor, matching Vulkan and DX12.
+/// Maps portable blend mode to Metal `(src_rgb, dst)` factors (alpha uses `One` src, matching Vulkan/DX12).
 fn blend_factors(
 	blend: crate::resources::pipelines::raster::BlendMode,
 ) -> Option<(mtl::MTLBlendFactor, mtl::MTLBlendFactor)> {
@@ -309,12 +299,7 @@ fn configure_metal4_render_targets(
 	}
 }
 
-/// Returns the first argument ID of each resource of `layout`, and how many IDs the layout takes.
-///
-/// IDs are dense and follow slot order: a resource takes one ID per array element, and a combined image sampler
-/// takes its textures first and then as many samplers. An ID is also the index of the resource's 64-bit entry in the
-/// set's argument buffer. The MSL generator in resource-management declares its argument-buffer structs by the same
-/// rule, so every shader that declares a layout reads one buffer.
+/// Dense argument-buffer ID bases per resource and total IDs (combined samplers allocate textures then samplers, matching MSL codegen).
 pub(crate) fn argument_bases(layout: &crate::resources::shader::DescriptorSetLayout) -> (Box<[u32]>, u32) {
 	let mut next = 0u32;
 	let bases = layout
@@ -348,39 +333,29 @@ pub(crate) struct PipelineResource {
 #[derive(Clone)]
 pub(crate) struct PipelineSet {
 	pub(crate) layout: crate::resources::shader::DescriptorSetLayout,
-	/// The layout resources the shaders use, ordered by position in the layout. Only they are the pipeline's
-	/// accesses, and only they need a resource written.
+	/// Used resources in layout order; only these participate in hazard tracking and require bound resources.
 	pub(crate) resources: Vec<PipelineResource>,
 	/// The stages that read the set and the buffer index their argument tables take it at.
 	pub(crate) bindings: SmallVec<[(crate::Stages, u32); 3]>,
-	/// A value that is equal for two pipelines that use the same resources of the layout from the same stages, so
-	/// they share the set's resource uses. See [`SetUses`].
+	/// Hash of used resources + stages so pipelines with identical access patterns share [`SetUses`].
 	pub(crate) usage: u64,
 }
 
-/// The `PipelineLayout` struct exists to retain what a pipeline needs bound: the descriptor sets its shaders declare
-/// and its push-constant storage.
+/// Retained descriptor sets and push-constant size required to bind a pipeline.
 #[derive(Clone)]
 pub(crate) struct PipelineLayout {
 	pub(crate) sets: Vec<PipelineSet>,
 	pub(crate) push_constant_size: usize,
 }
 
-/// The `DescriptorBindingKey` struct identifies what one binding of descriptor sets was resolved from: a pipeline and
-/// every bound frame-local descriptor set at its version.
-///
-/// Recording compares keys to decide whether an encoder's bound sets, or their retained resource uses, still apply.
+/// Cache key (`pipeline` + bound set versions) used during recording to skip redundant set binds and hazard plans.
 #[derive(Clone, PartialEq)]
 pub(crate) struct DescriptorBindingKey {
 	pub(crate) pipeline: graphics_hardware_interface::PipelineHandle,
 	pub(crate) sets: SmallVec<[(crate::resources::descriptors::DescriptorSetHandle, u64); 4]>,
 }
 
-/// The `SetUses` struct keeps the resource accesses of every pipeline that uses one descriptor set the same way, so
-/// hazard tracking resolves them once per set, and plans a set's reads once per encoder however many pipelines bind
-/// it there.
-///
-/// The descriptor set retains it while the set keeps the version it records.
+/// Cached per-set resource accesses (valid for one `version`) shared across pipelines with matching [`PipelineSet::usage`].
 #[derive(Clone)]
 pub(crate) struct SetUses {
 	/// The [`PipelineSet::usage`] the uses were resolved for.
@@ -399,19 +374,14 @@ pub(crate) struct Shader {
 	pub(crate) library: Retained<ProtocolObject<dyn mtl::MTLLibrary>>,
 	pub(crate) entry_point: String,
 	pub(crate) threadgroup_size: Option<Extent>,
-	/// The machine code of a closest-hit shader, once for each set of specialization constants a pipeline used it
-	/// with. Ray tracing pipelines link these instead of compiling the shader again, so building a pipeline with one
-	/// more hit group compiles only that group.
+	/// Cached compiled closest-hit binary functions per specialization set so adding hit groups only compiles new ones.
 	pub(crate) binary_functions: Vec<(Box<[crate::resources::pipelines::SpecializationMapEntry]>, BinaryFunction)>,
 }
 
 /// A visible function compiled to machine code, which any ray tracing pipeline of the device can link.
 pub(crate) type BinaryFunction = Retained<ProtocolObject<dyn mtl::MTL4BinaryFunction>>;
 
-/// The `Pipeline` struct owns one compiled Metal pipeline and the resource layout its shaders declare.
-///
-/// A [`Factory`] can build it away from the render thread; pass it to [`Frame::intern_raster_pipeline`],
-/// [`Frame::intern_compute_pipeline`], or [`Frame::intern_ray_tracing_pipeline`] to get a handle for recording.
+/// Compiled Metal pipeline + layout built by a [`Factory`]; intern via [`Frame::intern_raster_pipeline`], [`Frame::intern_compute_pipeline`], or [`Frame::intern_ray_tracing_pipeline`].
 #[derive(Clone)]
 pub struct Pipeline {
 	pub(crate) pipeline: PipelineState,
@@ -430,10 +400,7 @@ impl Pipeline {
 		}
 	}
 
-	/// Returns the raster state that draws apply.
-	///
-	/// Draws bind the render pipeline before they read it, which already rejects other pipelines, so a failure here
-	/// means recording state is corrupt.
+	/// Returns raster state (callers must have bound a raster pipeline first).
 	pub(crate) fn raster(&self) -> &RasterState {
 		match &self.pipeline {
 			PipelineState::Raster(raster) => raster,
@@ -460,8 +427,7 @@ pub(crate) enum PipelineState {
 		state: Retained<ProtocolObject<dyn mtl::MTLComputePipelineState>>,
 		threadgroup_size: Option<Extent>,
 	},
-	/// Metal has no ray tracing pipeline state: the ray generation shader is a compute kernel that calls each hit's
-	/// closest hit through a visible function table, which a shader binding table fills from `hit_groups`.
+	/// Metal emulates RT pipelines as a compute raygen kernel calling closest-hit `hit_groups` via a visible function table.
 	RayTracing {
 		state: Retained<ProtocolObject<dyn mtl::MTLComputePipelineState>>,
 		/// The closest hit of each hit group, as the function a table entry of this pipeline can call.
@@ -470,8 +436,7 @@ pub(crate) enum PipelineState {
 	Tile(TileState),
 }
 
-/// The `TileState` struct keeps what a tile pass needs to run a tile pipeline: the render pipeline state, the tile
-/// the pass must use, and the threadgroup memory the pass reserves.
+/// Render pipeline state, tile dimensions, and threadgroup memory reservations for a tile pass.
 #[derive(Clone)]
 pub(crate) struct TileState {
 	pub(crate) state: Retained<ProtocolObject<dyn mtl::MTLRenderPipelineState>>,
@@ -485,26 +450,17 @@ pub(crate) struct TileState {
 	pub(crate) outputs: Box<[crate::Formats]>,
 }
 
-/// The `ShaderBindingTable` struct keeps the records of a shader binding table as the visible function table a trace
-/// binds, so a ray generation kernel runs a hit's closest hit by indexing the table with the hit's record.
+/// Visible function table backing a ray tracing shader binding table.
 pub(crate) struct ShaderBindingTable {
 	pub(crate) name: Option<String>,
-	/// The pipeline the last write was for and the table it filled, or `None` before the first write.
-	///
-	/// Each write fills a new table, and a recording keeps the table its traces bind until they complete, so traces
-	/// recorded before a write keep their records.
+	/// Latest written `(pipeline, table)`; each write allocates a fresh table so in-flight traces keep prior records.
 	pub(crate) written: Option<(
 		graphics_hardware_interface::PipelineHandle,
 		Retained<ProtocolObject<dyn mtl::MTLVisibleFunctionTable>>,
 	)>,
 }
 
-/// Fills a new visible function table of `pipeline` whose entry `i` calls the closest hit of hit group
-/// `hit_groups[i]`.
-///
-/// # Panics
-///
-/// Panics when `pipeline` isn't a ray tracing pipeline, or when an entry names a hit group the pipeline doesn't have.
+/// Allocates a visible function table mapping entry `i` to `hit_groups[i]` (panics on non-RT pipeline or invalid group).
 pub(crate) fn build_shader_binding_table(
 	pipeline: &Pipeline,
 	hit_groups: &[u32],
@@ -529,8 +485,7 @@ pub(crate) fn build_shader_binding_table(
 	for (record, &group) in hit_groups.iter().enumerate() {
 		// check_records checked that every record names one of the pipeline's hit groups.
 		let function = &functions[group as usize];
-		// SAFETY: Every closest hit the pipeline links has the signature the table's entries share, and `record` is
-		// below the table's function count.
+		// SAFETY: All linked closest-hit functions share the table signature and `record < function_count`.
 		unsafe { table.setFunction_atIndex(Some(function), record) };
 	}
 	if let Some(label) = label {
@@ -554,11 +509,7 @@ pub(crate) struct RasterState {
 	pub(crate) mesh_threadgroup_size: Option<Extent>,
 }
 
-/// Builds the private Metal pipeline layout from the descriptor set layouts each shader stage declares.
-///
-/// `parameters` select the stage shaders from `shaders`, the shaders of the factory that builds the pipeline. Each
-/// stage takes each set it uses at the buffer index of the set's position among the sets its shader declares, the
-/// index its native source declares the set's argument buffer at. Stages that declare the same layout share its set.
+/// Builds [`PipelineLayout`] by merging identical stage descriptor sets and mapping each used set to its MSL buffer index.
 fn build_pipeline_layout(
 	shaders: &[Shader],
 	parameters: &[crate::resources::pipelines::ShaderParameter],
@@ -571,8 +522,7 @@ fn build_pipeline_layout(
 			stage, descriptor_sets, ..
 		} = &shaders[parameter.handle.index() as usize];
 
-		// Each set binds at the index of its position, whichever sets before it the shader takes. A layout the shader
-		// uses no resource of has no argument buffer in its source, so it binds nowhere.
+		// Bind each used set at its declared position; unused sets have no argument buffer in MSL.
 		for (index, shader_set) in descriptor_sets.iter().enumerate() {
 			if shader_set.used() == 0 {
 				continue;
@@ -606,15 +556,7 @@ fn build_pipeline_layout(
 	finish_pipeline_layout(sets, push_constant_ranges)
 }
 
-/// Builds the private Metal pipeline layout of a ray tracing pipeline.
-///
-/// The ray generation kernel takes every set its shader declares at consecutive buffer indices, whether it uses the
-/// set or not, because it hands each set's address to the closest hits it calls. A closest hit can therefore only
-/// declare sets the kernel takes, at the same positions.
-///
-/// # Panics
-///
-/// Panics when a closest-hit shader declares a set the ray generation shader doesn't declare at the same position.
+/// Builds a ray tracing [`PipelineLayout`]: raygen binds all sets consecutively to forward them to closest hits (panics on mismatch).
 fn build_ray_tracing_layout(shaders: &[Shader], builder: &crate::resources::pipelines::ray_tracing::Builder) -> PipelineLayout {
 	let ray_generation = &shaders[builder.ray_generation.handle.index() as usize];
 	let mut sets: Vec<PipelineSet> = ray_generation
@@ -687,8 +629,7 @@ fn finish_pipeline_layout(
 	}
 }
 
-/// A [`Factory`] compiles every shader and pipeline, both detached ones and those a [`Context`] creates through
-/// the factory it owns. Pipelines refer to shaders by the handles their own factory returned.
+/// Shared shader/pipeline compiler for detached [`Factory`] instances and [`Context`]-owned factories.
 impl crate::device::Device for Factory {
 	type Context = crate::backends::metal::context::Context;
 	type Allocator = std::alloc::Global;
@@ -912,10 +853,7 @@ impl crate::device::Device for Factory {
 		}
 	}
 
-	/// Compiles a tile pipeline from one of this factory's tile shaders, whose threadgroup size is the threads that
-	/// run for each tile.
-	///
-	/// The threadgroup doesn't have to cover the tile, so each thread can write several pixels of it.
+	/// Compiles a tile pipeline; threadgroup may be smaller than the tile when each thread writes multiple pixels.
 	fn create_tile_pipeline(&mut self, builder: crate::resources::pipelines::tile::Builder) -> Self::RasterPipeline {
 		let shader = &self.shaders[builder.shader.handle.index() as usize];
 		assert!(
@@ -975,11 +913,7 @@ impl crate::device::Device for Factory {
 		}
 	}
 
-	/// Links a ray tracing pipeline from this factory's shaders: the ray generation kernel, with the binary function
-	/// of each hit group's closest hit.
-	///
-	/// The factory compiles a closest hit only the first time a pipeline uses it with a set of specialization
-	/// constants, so building the pipeline again with one more hit group compiles that group and links the rest.
+	/// Links a raygen kernel with cached closest-hit binary functions so rebuilding with new hit groups compiles only new ones.
 	fn create_ray_tracing_pipeline(&mut self, builder: crate::resources::pipelines::ray_tracing::Builder) -> Self::RayTracingPipeline {
 		let ray_generation = &self.shaders[builder.ray_generation.handle.index() as usize];
 		crate::resources::pipelines::ray_tracing::check_ray_generation_stage(
@@ -991,9 +925,7 @@ impl crate::device::Device for Factory {
 		let ray_generation_function =
 			build_metal4_function_descriptor(ray_generation, builder.ray_generation.specialization_map);
 		let layout = build_ray_tracing_layout(&self.shaders, &builder);
-		// The capture layer fails to wrap Metal 4 binary functions before linking them. Link IR during
-		// capture launches instead; retain binary compilation caching for ordinary launches.
-		// Xcode can inject capture support without setting MTL_CAPTURE_ENABLED in the process environment.
+		// GPU capture fails to wrap Metal 4 binary functions, so statically link IR during captures (Xcode may inject without env var).
 		// SAFETY: The process-wide capture manager is available on every supported macOS version.
 		let capturing = unsafe { mtl::MTLCaptureManager::sharedCaptureManager() }
 			.supportsDestination(mtl::MTLCaptureDestination::GPUTraceDocument);
@@ -1087,11 +1019,7 @@ impl Factory {
 		name.filter(|_| self.settings.debug_labels).map(NSString::from_str)
 	}
 
-	/// Returns the binary function of a hit group's closest-hit shader with the group's specialization constants,
-	/// compiling it the first time a pipeline of this factory uses that combination.
-	///
-	/// A closest hit takes tens of milliseconds to compile and microseconds to link, so pipelines rebuilt as materials
-	/// load compile only the closest hits they did not use before.
+	/// Returns (compiling once and caching) the closest-hit binary function for `hit_group` to avoid ms-scale recompiles on rebuilds.
 	fn closest_hit_function(&mut self, hit_group: &crate::resources::pipelines::ShaderParameter) -> BinaryFunction {
 		let index = hit_group.handle.index() as usize;
 		let shader = &self.shaders[index];
@@ -1106,8 +1034,7 @@ impl Factory {
 		}
 
 		let descriptor = mtl::MTL4BinaryFunctionDescriptor::new();
-		// Metal identifies a binary function by its name, and generated shaders all name their entry point the same,
-		// so the name adds the shader and the specialization.
+		// Disambiguate shared `besl_main` entry points by shader index and specialization count.
 		let name = format!("{}.{index}.{}", shader.entry_point, shader.binary_functions.len());
 		descriptor.setName(&NSString::from_str(&name));
 		descriptor.setFunctionDescriptor(&build_metal4_function_descriptor(shader, hit_group.specialization_map));

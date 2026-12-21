@@ -1,10 +1,5 @@
-//! GPU geometry storage for the visibility pipeline: parallel vertex streams, meshlet and detail level records, skinning
-//! sources, and, for ray tracing, flat triangle lists.
-//!
-//! [`PreparedMesh`] is built on a loader lane without touching GPU state. [`GeometryBuffers::append_mesh`] then
-//! takes a free range of every stream from [`GeometryRanges`], and returns the [`MeshData`] that owns those ranges,
-//! with the copies the loader records to fill them. Releasing a mesh hands its [`MeshRanges`] to [`RetiredRanges`],
-//! which gives them back once no frame in flight reads them.
+//! Visibility GPU geometry storage: parallel vertex/meshlet/LOD/skinning streams and optional flat RT triangles.
+//! [`PreparedMesh`] prepares off-thread, [`GeometryBuffers::append_mesh`] allocates [`MeshRanges`], and [`RetiredRanges`] recycles them after in-flight frames finish.
 
 #![expect(
 	clippy::disallowed_types,
@@ -51,20 +46,13 @@ pub(crate) const SKINNING_NORMAL_STRIDE: usize = std::mem::size_of::<RuntimeVert
 pub(crate) const SKINNING_JOINTS_STRIDE: usize = std::mem::size_of::<[u16; 4]>();
 pub(crate) const SKINNING_WEIGHTS_STRIDE: usize = std::mem::size_of::<u32>();
 
-/// The `GeometryCapacity` struct sizes the scene-wide geometry buffers that every resident mesh is appended to.
-///
-/// All loaded meshes share these buffers, so size them for the most geometry an application keeps resident at once.
-/// A mesh whose coarsest levels do not fit is rejected when it is uploaded. Finer levels load only while an instance
-/// wants them, and the levels no instance wants give their room back when another mesh needs it. Set it with
-/// the startup parameters under
-/// [`super::GEOMETRY_CAPACITY_PARAMETER_PREFIX`], such as `render.geometry.triangle-capacity`.
+/// Scene-wide element capacities for shared geometry buffers (`super::GEOMETRY_CAPACITY_PARAMETER_PREFIX`).
+/// Base coarsest LODs reject on overflow; finer LODs stream in and evict as needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeometryCapacity {
 	/// Vertices across every resident mesh. Each vertex stores a position, a normal, and a UV.
 	pub vertices: u32,
-	/// Posed and displaced vertices owned by active deformed instances, placed in `[0..deformed_vertices)` of the
-	/// resident vertex streams and paired one-to-one with `previous_vertex_deltas`. May be zero when the scene has no
-	/// skinned or displaced instances.
+	/// Deformed vertex prefix `[0..deformed_vertices)` paired with `previous_vertex_deltas` (may be 0 if no skinning/displacement).
 	pub deformed_vertices: u32,
 	/// Meshlet-local vertex indices across every mesh. Each meshlet stores one per vertex it references.
 	pub vertex_indices: u32,
@@ -74,9 +62,7 @@ pub struct GeometryCapacity {
 	pub levels: u32,
 	/// Bind-pose vertices of meshes that use GPU skinning.
 	pub skinning_vertices: u32,
-	/// Whether every meshlet also stores its vertices in its own order, 12 bytes per vertex index (14-bit AABB
-	/// position, 11-bit octahedral normal, and half-float UV), so mesh stages and material evaluation read them
-	/// contiguously. Deformed instances and rays keep reading the indexed vertices.
+	/// Enables 12-byte meshlet-local packed vertices for contiguous shading/mesh reads (deformed/RT paths still use indexed streams).
 	pub meshlet_vertices: bool,
 }
 
@@ -129,8 +115,7 @@ impl GeometryCapacity {
 	}
 }
 
-/// The `GeometryCounts` struct measures one mesh in elements of each geometry stream, so the loader knows how much of
-/// each stream to take before it places the mesh.
+/// Per-stream element counts for a mesh so the loader can reserve space before placement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GeometryCounts {
 	pub(crate) vertices: u32,
@@ -143,10 +128,7 @@ pub(crate) struct GeometryCounts {
 	pub(crate) flat_triangles: u32,
 }
 
-/// The `MeshRanges` struct names the elements of every geometry stream one resident mesh owns.
-///
-/// [`GeometryRanges::take`] hands them out when a mesh is placed. Release them with [`RetiredRanges::retire`] once no
-/// renderable draws the mesh, so the loader can place other meshes there.
+/// Owned stream ranges for a resident mesh; returned by [`GeometryRanges::take`] and freed via [`RetiredRanges::retire`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MeshRanges {
 	pub(crate) vertices: Range<u32>,
@@ -162,11 +144,7 @@ pub(crate) struct MeshRanges {
 	pub(crate) flat_triangles: Range<u32>,
 }
 
-/// The `GeometryRanges` struct tracks the free elements of every geometry stream, so meshes and posed skinned instances
-/// can be placed in the space released ones leave.
-///
-/// The loader takes whole meshes with [`Self::take`]; the render thread takes deformed instances' vertices with
-/// [`allocate_deformed_vertices`]. Both share one value through [`GeometryHandles::ranges`].
+/// Free-range allocators for every geometry stream, shared via [`GeometryHandles::ranges`] between loader and render thread.
 pub(crate) struct GeometryRanges {
 	/// Offset where static mesh vertices begin, right after the deformed vertex prefix `[0..deformed_vertex_capacity)`.
 	deformed_vertex_capacity: u32,
@@ -181,8 +159,7 @@ pub(crate) struct GeometryRanges {
 }
 
 impl GeometryRanges {
-	/// Takes `length` contiguous deformed vertices from `[0..deformed_vertex_capacity)`, or returns `None` when the
-	/// deformed vertex capacity can't hold them.
+	/// Reserves `length` contiguous deformed vertices from `[0..deformed_vertex_capacity)`, or `None` if full.
 	pub(crate) fn take_deformed_vertices(&mut self, length: u32) -> Option<Range<u32>> {
 		self.deformed_vertices
 			.take(length as usize, 1)
@@ -206,11 +183,7 @@ impl GeometryRanges {
 		}
 	}
 
-	/// Takes room for a mesh of `counts` in every stream, or returns the name of the first stream that lacks a free
-	/// range that large and takes nothing.
-	///
-	/// A mesh is placed whole or not at all, so every stream is checked before any is taken. The caller decides
-	/// whether a full stream is an error: a base mesh that does not fit is, a finer detail level waits for room.
+	/// Atomically reserves all streams for `counts`, or returns the first full stream name without allocating.
 	pub(crate) fn take(&mut self, counts: &GeometryCounts) -> Result<MeshRanges, &'static str> {
 		let streams = [
 			(&self.vertices, counts.vertices, "vertex"),
@@ -275,8 +248,7 @@ impl GeometryRanges {
 	}
 }
 
-/// Takes `length` deformed vertices from `ranges`, logging the error for `element` when the deformed vertex capacity
-/// can't hold them.
+/// Allocates `length` deformed vertices from `ranges`, logging a capacity error for `element` if full.
 pub(crate) fn allocate_deformed_vertices(ranges: &Mutex<GeometryRanges>, length: u32, element: &str) -> Option<Range<u32>> {
 	let range = ranges
 		.lock()
@@ -290,11 +262,7 @@ pub(crate) fn allocate_deformed_vertices(ranges: &Mutex<GeometryRanges>, length:
 	range
 }
 
-/// The `RetiredRanges` struct holds the ranges of released meshes until no frame in flight can read them, so the
-/// loader never overwrites geometry a submitted frame still draws.
-///
-/// The render thread retires a mesh's [`MeshRanges`] after its last renderable left the scene, then calls
-/// [`Self::give_back_completed`] every frame once that frame waited for its fence.
+/// Defers returning released [`MeshRanges`] until in-flight frames complete so uploads never overwrite live draws.
 #[derive(Default)]
 pub(crate) struct RetiredRanges {
 	/// Each mesh's ranges with the first frame that no longer reads them, in retirement order.
@@ -307,10 +275,7 @@ impl RetiredRanges {
 		self.retired.push((first_unread_frame, ranges));
 	}
 
-	/// Gives back to `ranges` every retired mesh that no frame in flight reads once `frame_index` started.
-	///
-	/// Starting a frame waits for the fence of the frame [`ghi::MAX_FRAMES_IN_FLIGHT`] earlier, so a range retired
-	/// for `first_unread_frame` is free from frame `first_unread_frame + MAX_FRAMES_IN_FLIGHT` on.
+	/// Returns ranges retired at least `ghi::MAX_FRAMES_IN_FLIGHT` frames before `frame_index`.
 	pub(crate) fn give_back_completed(&mut self, frame_index: u64, ranges: &Mutex<GeometryRanges>) {
 		if self.retired.is_empty() {
 			return;
@@ -332,18 +297,13 @@ pub(crate) struct MeshData {
 	pub(crate) primitives: Vec<ResidentPrimitive>,
 	/// Number of global pose matrices expected from a renderable using this mesh.
 	pub(crate) skeleton_node_count: u32,
-	/// The skin bindings the mesh's primitives name by index. Instances read them through the resident mesh, so the
-	/// mesh is their one owner.
+	/// Mesh-owned skin bindings indexed by primitives; instances read them through the resident mesh.
 	pub(crate) skins: Box<[SkinBinding]>,
 	/// The elements of every stream the mesh owns. Primitive offsets are relative to each range's start.
 	pub(crate) ranges: MeshRanges,
 }
 
-/// The `PrimitiveBlock` struct locates one primitive's finer detail levels, placed in ranges of their own so they load
-/// and release apart from the rest of its mesh.
-///
-/// [`GeometryBuffers::append_primitives`] places them. Overlay [`Self::lods`] on the primitive's base levels to draw
-/// them, and release [`Self::ranges`] with [`RetiredRanges::retire`] once no instance draws them.
+/// Independently allocated finer-LOD block for one primitive; overlay [`Self::lods`] on base levels and retire [`Self::ranges`] when unused.
 #[derive(Debug, Clone)]
 pub(crate) struct PrimitiveBlock {
 	pub(crate) ranges: MeshRanges,
@@ -351,20 +311,14 @@ pub(crate) struct PrimitiveBlock {
 	pub(crate) lods: ResidentLods,
 }
 
-/// The `LodLoad` struct names one primitive's part in a load of finer detail levels and carries back where
-/// they landed.
-///
-/// [`residency::MeshResidencies::end_frame`] lists them, [`GeometryBuffers::append_primitives`] fills in each
-/// [`Self::block`], and the same list returns to the residencies with the load's outcome, so a load allocates no list
-/// of its own.
+/// One primitive's finer-LOD load request and output [`Self::block`], reused round-trip to avoid extra allocations.
 #[derive(Debug, Clone)]
 pub(crate) struct LodLoad {
 	/// The primitive's index in its mesh.
 	pub(crate) primitive: u32,
 	/// The finest level to load. The load holds the primitive's levels from it down to, but not including, its coarsest.
 	pub(crate) finest: u8,
-	/// The [`ShaderPrimitiveLod`] record of the primitive's coarsest level, in its mesh's base block, which the coarsest
-	/// loaded level links to. [`super::loader::VisibilityLoaderClient::request_mesh_levels`] fills it in.
+	/// Base-block coarsest [`ShaderPrimitiveLod`] record that the coarsest loaded level chains to.
 	pub(crate) coarsest: u32,
 	/// Where the levels landed: `None` until the load places them, and after it when the geometry buffers had no room.
 	pub(crate) block: Option<PrimitiveBlock>,
@@ -374,18 +328,15 @@ pub(crate) struct LodLoad {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResidentPrimitive {
 	pub(crate) material_index: u32,
-	/// The primitive's detail levels. The levels this mesh holds are resident; once the mesh is placed they name
-	/// buffer elements.
+	/// Resident LOD table (buffer-relative once placed).
 	pub(crate) lods: ResidentLods,
-	/// Object-space sphere around full detail, as xyz center and w radius. Detail level selection measures the
-	/// instance's distance with it.
+	/// Object-space full-detail bounding sphere `[cx, cy, cz, r]` used for LOD distance selection.
 	pub(crate) bounding_sphere: [f32; 4],
 	/// The primitive's first vertex, relative to the owning mesh's.
 	pub(crate) vertex_offset: u32,
 	/// The primitive's vertices this mesh holds: a prefix of its baked vertices, enough for its resident levels.
 	pub(crate) vertex_count: u32,
-	/// The primitive's full-detail triangles in [`GeometryHandles::flat_triangle_indices`], relative to the mesh's
-	/// first. Zero triangles when the pipeline keeps no flat lists, or for a skinned primitive, which rays never hit.
+	/// Mesh-relative flat triangle range in [`GeometryHandles::flat_triangle_indices`] (0 if unflattened or skinned).
 	pub(crate) flat_triangle_offset: u32,
 	pub(crate) flat_triangle_count: u32,
 	/// First vertex in the compact bind-pose skinning buffers, once resident.
@@ -398,18 +349,13 @@ pub(crate) struct ResidentPrimitive {
 	pub(crate) skin: Option<u32>,
 }
 
-/// The `GeometryHandles` struct names the GPU streams every visibility stage reads.
-///
-/// Handles are stable for the life of the pipeline, so the render thread clones this value at construction. The loader
-/// and the render thread share [`Self::ranges`], which decides where the next mesh lands.
+/// Stable GPU buffer handles for visibility geometry streams, cloned on the render thread and shared with the loader via [`Self::ranges`].
 #[derive(Clone)]
 pub(crate) struct GeometryHandles {
 	/// The element count of every stream below.
 	pub(crate) capacity: GeometryCapacity,
 	pub(crate) vertex_positions: ghi::BufferHandle<[[f32; 3]]>,
-	/// Each deformed vertex's object-space delta (`previous - current`) as a `vec3f16`, at the vertex's own element in
-	/// `[0..capacity.deformed_vertices)`. Skinning and displacement write it before/while replacing `vertex_positions`,
-	/// and material evaluation adds it back to find where a deforming surface was. Only the GPU writes it.
+	/// GPU-written `previous - current` object-space delta (`vec3f16`) for deformed vertices `[0..deformed_vertices)`, used for motion vectors.
 	pub(crate) previous_vertex_deltas: ghi::BufferHandle<[ghi::pod::Vec3f16]>,
 	/// Octahedrally encoded normals, two UNORM16 components each.
 	pub(crate) vertex_normals: ghi::BufferHandle<[RuntimeVertexNormal]>,
@@ -418,41 +364,31 @@ pub(crate) struct GeometryHandles {
 	pub(crate) vertex_lightmap_uvs: ghi::BufferHandle<[RuntimeVertexLightmapUv]>,
 	/// Meshlet-local indices into the vertex buffers.
 	pub(crate) vertex_indices: ghi::BufferHandle<[u16]>,
-	/// Each meshlet vertex's position and UV, at the element its index has in `vertex_indices`. One element long, and
-	/// never written, when [`GeometryCapacity::meshlet_vertices`] is off.
+	/// Packed meshlet-local vertices aligned with `vertex_indices` (1-element dummy if [`GeometryCapacity::meshlet_vertices`] is off).
 	pub(crate) meshlet_vertices: ghi::BufferHandle<[ShaderMeshletVertex]>,
 	/// Triangles as indices into `vertex_indices`.
 	pub(crate) meshlet_triangles: ghi::BufferHandle<[[u8; 3]]>,
 	pub(crate) meshlets: ghi::BufferHandle<[ShaderMeshletData]>,
 	/// One record per resident detail level, which instances name.
 	pub(crate) primitive_lods: ghi::BufferHandle<[ShaderPrimitiveLod]>,
-	/// Each primitive's full-detail triangles as three indices relative to its first vertex, the form acceleration
-	/// structures and hit shaders read. Present only when the pipeline traces rays.
+	/// Primitive-relative flat triangles for RT acceleration structures and hit shaders (present only when tracing rays).
 	pub(crate) flat_triangle_indices: Option<ghi::BufferHandle<[[u16; 3]]>>,
 	/// Bind-pose attributes packed only for primitives that participate in GPU skinning.
 	pub(crate) skinning_rest_positions: ghi::BufferHandle<[[u32; 2]]>,
 	pub(crate) skinning_rest_normals: ghi::BufferHandle<[RuntimeVertexNormal]>,
 	pub(crate) skinning_joints: ghi::BufferHandle<[[u16; 4]]>,
 	pub(crate) skinning_weights: ghi::BufferHandle<[u32]>,
-	/// The free elements of every stream, which the loader takes mesh ranges from and the render thread takes posed
-	/// skinned instance vertices from.
+	/// Shared free-range allocator for mesh uploads and render-thread deformed vertex allocations.
 	pub(crate) ranges: Arc<Mutex<GeometryRanges>>,
 }
 
-/// The `GeometryBuffers` struct places meshes in the free space of the geometry streams as they become resident.
-///
-/// It lives with the loader. Its handles name the render context's streams as the loader context imported them.
+/// Loader-side wrapper over imported [`GeometryHandles`] for placing resident meshes into free stream ranges.
 pub(crate) struct GeometryBuffers {
 	handles: GeometryHandles,
 }
 
 impl GeometryHandles {
-	/// Creates every geometry stream with the element count `capacity` gives it, and the flat triangle lists when
-	/// `ray_tracing` is set.
-	///
-	/// `capacity` comes from [`super::VisibilityPipelineSettings::geometry_capacity`], which holds only validated values.
-	/// Set `ray_tracing` when surfel GI is built in and the device traces rays. Next, hand the handles to
-	/// [`GeometryBuffers::import`] so the loader can append meshes.
+	/// Allocates all geometry buffers for validated `capacity` (plus flat triangles when `ray_tracing` is enabled).
 	pub(crate) fn new(context: &mut ghi::implementation::Context, capacity: GeometryCapacity, ray_tracing: bool) -> Self {
 		debug_assert!(capacity.validate().is_ok());
 		let geometry = ghi::Uses::Vertex | ghi::Uses::AccelerationStructureBuild | ghi::Uses::Storage;
@@ -544,19 +480,13 @@ impl GeometryBuffers {
 		}
 	}
 
-	/// Places a prepared mesh in free ranges of every stream and returns where it lives with the copies that fill it.
-	///
-	/// `material_indices` supplies the render-thread material slot for each prepared primitive. Every resident level
-	/// of the returned primitives names buffer elements. Nothing is reserved when the mesh does not fit, so partial
-	/// residency is never published; the error says which stream was full, or `None` for a primitive no instance can
-	/// draw. Hand the copies to the loader with the mesh's staging lease, and publish the mesh only once they finished.
+	/// Atomically places a prepared mesh into free ranges, returning [`MeshData`] and upload copies (or `Err(Some(stream))` if full, `Err(None)` if unaddressable).
 	pub(crate) fn append_mesh(
 		&mut self,
 		prepared: &mut PreparedMesh,
 		material_indices: &[u32],
 	) -> Result<(MeshData, SmallVec<[BufferRegion; 16]>), Option<&'static str>> {
-		// Task shaders address an instance's meshlets relative to the first one of the level it draws, with a bounded
-		// index width. So the limit applies to each level, not to the primitive's levels together.
+		// Task shaders index meshlets relative to a level's first meshlet, so the cap applies per level.
 		let levels = prepared
 			.primitives
 			.iter()
@@ -706,12 +636,7 @@ impl GeometryBuffers {
 		Ok((mesh, copies))
 	}
 
-	/// Places each primitive of `primitives` in free ranges of its own, so each loads and releases apart from the
-	/// others, by filling in its block, and returns the copies that fill them from `prepared`.
-	///
-	/// A primitive without room keeps no block and takes nothing, while the others still land. Returns `Err` with the
-	/// meshlet count of a level no instance can address, and places nothing. Hand the copies to the loader with the
-	/// prepared mesh's staging lease, and publish the blocks only once they finished.
+	/// Places each primitive's finer LODs in independent ranges (skipping ones that don't fit) and returns upload copies.
 	pub(crate) fn append_primitives(
 		&mut self,
 		prepared: &mut PreparedMesh,

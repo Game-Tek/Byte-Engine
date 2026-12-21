@@ -1,5 +1,4 @@
-//! The interfaces a bake builds shader programs through: the generators that turn material graphs into BESL, the
-//! transform renderers apply to standalone programs, the shader compiler, and the prepared shaders they exchange.
+//! Bake-time shader program interfaces: material [`ProgramGenerator`], standalone [`ProgramTransform`], shader compiler, and prepared shaders.
 
 use utils::Extent;
 
@@ -15,67 +14,34 @@ use crate::shader::besl::evaluation::ProgramEvaluation;
 use crate::shader::generator::{ShaderGenerationSettings, Stages};
 use crate::types::{AlphaMode, ShaderTypes};
 
-/// The `ProgramGenerator` trait turns a material's BEMX graph into the BESL program its renderer evaluates.
-///
-/// Each renderer owns how a material reaches its output: the entry point, the bindings, the shader stage, and the code
-/// around the surface. Install one per material domain with `AssetManager::set_program_generator`, so
-/// every material of that domain, such as every `World` material from `.bema`, glTF, and FBX files, targets its
-/// renderer.
-/// Generators write node values with [`bemx::besl::Lowering`].
+/// Lowers a material's BEMX graph into renderer-specific BESL (install per domain via `AssetManager::set_program_generator`, using [`bemx::besl::Lowering`]).
 pub trait ProgramGenerator: Send + Sync {
 	/// Returns the producer asset to link against when this generator bakes a raster fragment.
 	fn raster_producer(&self) -> Option<&str> {
 		None
 	}
 
-	/// Returns a fingerprint of everything that decides what the generator builds besides a material's graph and
-	/// parameters and the module files it brings in: its code and its configuration, such as the features it builds in.
-	///
-	/// The asset manager records it with every material it bakes, so a changed generator makes them stale.
+	/// Fingerprint of generator code/config (excluding graph, params, and modules) recorded to invalidate stale bakes.
 	fn identity(&self) -> u64;
 
-	/// Returns the sets of modules the generator's programs bring in, each module as a path from the asset root such
-	/// as `::byte_engine::rendering::visibility::layouts::scene`.
-	///
-	/// The bake reads each set's files, and the files of the modules those use, from the assets, and passes them to
-	/// the `generate` methods as [`ProgramModules`]. Reading them there records each file as a source of the material,
-	/// so editing a module bakes the materials that bring it in again. A generator whose programs bring in no modules
-	/// keeps the default.
+	/// Asset-root module sets this generator imports; tracked as bake inputs and passed to `generate` via [`ProgramModules`].
 	fn module_sets(&self) -> &[&[&str]] {
 		&[]
 	}
 
-	/// Returns the domains whose material variants this generator's per-material programs hold code for, such as the
-	/// decals a surface shader blends over its own material.
-	///
-	/// The bake of each material of this generator's domain finds every variant of these domains among the assets,
-	/// bakes it, keys it with [`Self::embedded_key`], and passes one arm per key to [`Self::generate`] as `embedded`.
-	/// The material depends on each one, and on the set of them, so adding, removing, or editing one bakes every
-	/// material of this domain again. A generator of an embedded domain must not embed this one back. A generator
-	/// whose programs hold only their own material keeps the default.
+	/// Domains whose variants are baked, keyed via [`Self::embedded_key`], and passed as `embedded` to [`Self::generate`] (must not cycle).
 	fn embedded_domains(&self) -> &[&str] {
 		&[]
 	}
 
-	/// Returns the key this generator's per-material programs match the embedded `material` by, or `None` when they
-	/// hold no code for it. Two variants that share a program and static values share a key, and so one arm.
-	///
-	/// The renderer computes the same key at run time to pick the arm. A generator that names
-	/// [`Self::embedded_domains`] implements this.
+	/// Runtime-matching arm key for an embedded `material` (`None` to skip); equal programs + static values share a key.
 	fn embedded_key(&self, material: &AssembledMaterial<'_>) -> Result<Option<u32>, String> {
 		let _ = material;
 		Ok(None)
 	}
 
-	/// Builds the BESL program that evaluates `graph` for a material whose parameters are `parameters`, in the order
-	/// the renderer binds them, and the settings of the stage it runs in, or `None` when the renderer evaluates its
-	/// materials in shaders it assembles after the bake instead. The bake names the settings after the shader it stores
-	/// and stores the material's [`MaterialProgram`](crate::resources::shading::material::MaterialProgram) either way.
-	///
-	/// `embedded` holds one arm per [`Self::embedded_key`] of the stored variants of [`Self::embedded_domains`], in key
-	/// order, and is empty for a generator that names none. `modules` holds the files of [`Self::module_sets`]. Returns
-	/// the error text to report when the graph needs something the renderer cannot supply, such as a parameter
-	/// `parameters` does not declare.
+	/// Builds the per-material BESL program and stage settings (or `None` for assembled shaders); [`MaterialProgram`](crate::resources::shading::material::MaterialProgram) is always stored.
+	/// `embedded` carries [`Self::embedded_key`] arms in key order; `modules` holds [`Self::module_sets`].
 	fn generate<'a>(
 		&self,
 		graph: &'a bemx::Graph,
@@ -84,11 +50,7 @@ pub trait ProgramGenerator: Send + Sync {
 		modules: &'a ProgramModules,
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String>;
 
-	/// Builds the closest-hit BESL program that reports `graph`'s surface to the rays that hit it, or `None` when the
-	/// renderer traces no rays.
-	///
-	/// The bake stores the shader beside the one [`Self::generate`] builds, and the renderer's ray tracing pipelines run
-	/// it for hits on surfaces of the material. Returns the error text to report, as [`Self::generate`] does.
+	/// Builds the optional closest-hit BESL program stored alongside [`Self::generate`] for ray tracing.
 	fn generate_hit<'a>(
 		&self,
 		graph: &'a bemx::Graph,
@@ -99,56 +61,31 @@ pub trait ProgramGenerator: Send + Sync {
 		Ok(None)
 	}
 
-	/// Returns whether this generator builds the assembled shader `id`, a `.uber` resource ID its renderer names.
-	///
-	/// The bake asks every installed generator. Every generator that claims the shader adds the materials of its own
-	/// domain, keyed by its [`Self::assembled_key`], and the claiming generator of the first domain in name order
-	/// builds the shader from all of them. So a renderer that draws several domains, such as `World` and `Impostor`,
-	/// installs one generator per domain that claims the same shaders. A generator that assembles no shaders keeps the
-	/// default.
+	/// Reports whether this generator contributes its domain's [`Self::assembled_key`] arms to `.uber` shader `id` (first claiming domain builds it).
 	fn assembles(&self, id: &str) -> bool {
 		let _ = id;
 		false
 	}
 
-	/// Narrows `query`, which already asks for the `Variant` resources of this generator's domain, to the variants the
-	/// assembled shader `id` can evaluate, by their indexed properties such as `alpha_mode`.
-	///
-	/// The bake depends on every variant the query matches, so a narrower query keeps edits to variants the shader
-	/// never evaluates from rebaking it. It must match every variant [`Self::assembled_key`] keeps. A generator that
-	/// assembles no shaders, or whose shaders can evaluate any variant of the domain, keeps the default.
+	/// Narrows `query` to variants `id` can evaluate (must be a superset of [`Self::assembled_key`]) so irrelevant edits don't rebake `id`.
 	fn assembled_query(&self, id: &str, query: Query) -> Result<Query, String> {
 		let _ = id;
 		Ok(query)
 	}
 
-	/// Returns the key of the arm that evaluates `material`, a material of this generator's domain, in the assembled
-	/// shader `id`, a `.uber` resource ID the renderer names, or `None` when that shader leaves the material out.
-	///
-	/// Materials with equal keys must generate equal code, because the shader holds one arm per key. The renderer
-	/// computes the same key for a material at runtime to find out whether a baked shader evaluates it.
+	/// Arm key for `material` in `.uber` shader `id` (`None` to omit); equal keys must generate identical code and match runtime lookup.
 	fn assembled_key(&self, id: &str, material: &AssembledMaterial<'_>) -> Result<Option<u32>, String> {
 		let _ = (id, material);
 		Err(NO_ASSEMBLED_SHADERS.to_string())
 	}
 
-	/// Returns the specialization constants a material variant gives each shader of its material, by the shader's
-	/// stage, for every stage whose program declares some.
-	///
-	/// `variable_values` holds, for each of its variables in declaration order, the components of the value when it is
-	/// static, or `None` for a dynamic value or an image, as
-	/// [`VariantModel::variable_values`] gives them. The renderer specializes the material's shaders with the same
-	/// constants when it draws the variant. On DX12, which has no specialization constants, the bake compiles one
-	/// variant of each shader for every distinct set the variants in the store give it; see `SHADER_VARIANTS`. A
-	/// generator whose programs declare no specialization constants keeps the default.
+	/// Per-stage specialization constants from [`VariantModel::variable_values`] (used at pipeline creation, or AOT-baked on DX12 via `SHADER_VARIANTS`).
 	fn specializations(&self, variable_values: &[Option<&[f32]>]) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
 		let _ = variable_values;
 		Vec::new()
 	}
 
-	/// Builds the assembled shader `id`, with one arm for each of `arms`, and the settings to compile it with.
-	///
-	/// The bake calls it once all materials are baked, with every material [`Self::assembled_key`] keeps.
+	/// Builds assembled `.uber` shader `id` from all deduplicated [`Self::assembled_key`] `arms`.
 	fn generate_assembled<'a>(
 		&self,
 		id: &str,
@@ -160,19 +97,14 @@ pub trait ProgramGenerator: Send + Sync {
 	}
 }
 
-/// The `ProgramModules` struct holds the module files a [`ProgramGenerator`]'s programs bring in, one list per set
-/// of [`ProgramGenerator::module_sets`].
-///
-/// A bake loads them from the asset files and passes them to the generator, which attaches the list of the set a
-/// program brings in with [`besl::attach_modules`]. Outside a bake, build one with [`Self::load`].
+/// Loaded module files for each set in [`ProgramGenerator::module_sets`], attached via [`besl::attach_modules`] (or built via [`Self::load`]).
 #[derive(Default)]
 pub struct ProgramModules {
 	sets: Vec<(Vec<String>, Vec<besl::LoadedModule>)>,
 }
 
 impl ProgramModules {
-	/// Loads every set of `sets`, and the modules they use, with `read`, which returns the source of a module file
-	/// named by its path from the asset root, or `None` when the file doesn't exist.
+	/// Loads all `sets` and their transitive imports via `read` (asset-root path -> source).
 	pub fn load(sets: &[&[&str]], mut read: impl FnMut(&str) -> Option<String>) -> Result<Self, besl::CompilationError> {
 		let mut modules = Self::default();
 		for set in sets {
@@ -201,11 +133,7 @@ pub(crate) fn uses(modules: &[&str]) -> String {
 	modules.iter().map(|module| format!("use {module}::*;")).collect()
 }
 
-/// The `AssembledMaterial` struct is one material variant an assembled evaluation shader can evaluate, or a
-/// per-material program can embed: its program and the values that specialize it.
-///
-/// The bake reads one for every variant in the store and passes them to [`ProgramGenerator::assembled_key`], and
-/// passes the ones of a generator's [`ProgramGenerator::embedded_domains`] to [`ProgramGenerator::embedded_key`].
+/// Material variant passed to [`ProgramGenerator::assembled_key`] and [`ProgramGenerator::embedded_key`].
 pub struct AssembledMaterial<'a> {
 	pub graph: &'a bemx::Graph,
 	/// The parameters the program binds, in binding order.
@@ -219,9 +147,7 @@ pub struct AssembledMaterial<'a> {
 	pub domain: &'a str,
 }
 
-/// The `AssembledArm` struct is one arm of an assembled evaluation shader: the code that evaluates the materials
-/// whose key is `key`. Pass every arm to [`ProgramGenerator::generate_assembled`], or the embedded ones to
-/// [`ProgramGenerator::generate`].
+/// One keyed arm for [`ProgramGenerator::generate_assembled`] or [`ProgramGenerator::generate`] (`embedded`).
 pub struct AssembledArm<'a> {
 	/// The key, as the decimal literal the shader matches.
 	pub key: &'a str,
@@ -229,8 +155,7 @@ pub struct AssembledArm<'a> {
 	pub material: &'a AssembledMaterial<'a>,
 }
 
-/// The `MaterialParameter` struct declares one value or texture a material supplies, so a generated program can bind
-/// what a graph's parameter and image nodes name.
+/// Material parameter declaration bound into generated programs for graph parameter/image nodes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaterialParameter {
 	pub name: String,
@@ -242,16 +167,14 @@ pub struct MaterialParameter {
 pub enum ParameterKind {
 	/// A constant of the given type, which [`bemx::Node::Parameter`] reads. Its value is compiled into the program.
 	Value(bemx::Type),
-	/// A value of the given type, which [`bemx::Node::Parameter`] reads, that the application can change while the
-	/// material is in use. The program reads it from memory the renderer writes.
+	/// Runtime-mutable value read by [`bemx::Node::Parameter`] from renderer-updated memory.
 	Dynamic(bemx::Type),
 	/// A texture, which [`bemx::Node::Image`] samples.
 	Texture,
 }
 
 impl ParameterKind {
-	/// Returns the kind of a `.bema` variable of `data_type` (`float`, `vec2f`, `vec3f`, `vec4f`, or `Texture2D`), or `None`
-	/// for a data type no variable can have. A texture is never dynamic.
+	/// Parses a `.bema` variable type (`float`, `vec2f`, `vec3f`, `vec4f`, or non-dynamic `Texture2D`).
 	pub(crate) fn from_data_type(data_type: &str, dynamic: bool) -> Option<Self> {
 		let r#type = match data_type {
 			"float" => bemx::Type::Float,
@@ -278,29 +201,16 @@ impl ParameterKind {
 	}
 }
 
-/// The `ProgramTransform` trait lets a renderer adapt standalone BESL programs before they link, such as by adding
-/// the helper functions every one of its shaders may call.
-///
-/// Install one with `AssetManager::set_program_transform`.
-/// Materials do not go through it: they are BEMX
-/// graphs that a [`ProgramGenerator`] turns into whole programs.
+/// Adapts standalone BESL ASTs before linking (install via `AssetManager::set_program_transform`; materials use [`ProgramGenerator`]).
 pub trait ProgramTransform: Send + Sync {
 	/// Returns `program` adapted to the renderer, before it links.
 	fn transform<'a>(&self, program: besl::parser::Node<'a>) -> besl::parser::Node<'a>;
 
-	/// Returns a fingerprint of everything that decides what [`Self::transform`] returns for a program: the
-	/// transform's code and its configuration, such as the features it builds in.
-	///
-	/// The asset manager records it with every standalone shader it bakes, so a changed transform makes them stale.
+	/// Fingerprint of transform code/config recorded with standalone shaders to invalidate stale bakes.
 	fn identity(&self) -> u64;
 }
 
-/// The `ShaderCompiler` trait lets every handler compile shaders through the platform toolchain in production and
-/// through a test double in handler tests.
-///
-/// It covers only the toolchain step: linking and lowering always run, in `BakeContext::prepare_shader`. The asset
-/// manager owns one, which handlers reach through `BakeContext::compile_prepared`. A new manager uses
-/// [`PlatformShaderCompilerAdapter`]; tests replace it with `AssetManager::set_shader_compiler`.
+/// Compiles linked/lowered shaders via the platform toolchain ([`PlatformShaderCompilerAdapter`]) or a test double.
 pub(crate) trait ShaderCompiler: Send + Sync {
 	/// Compiles `shader`, already linked and lowered, into the shader `id`.
 	fn compile<'a>(
@@ -309,18 +219,13 @@ pub(crate) trait ShaderCompiler: Send + Sync {
 		id: &'a str,
 	) -> crate::r#async::BoxedFuture<'a, Result<(Shader, Box<[u8]>), String>>;
 
-	/// Describes the toolchain, with its version and flags, so a shader compiled by another one is stale. A compiler
-	/// that runs no toolchain, such as a test double, keeps the default.
+	/// Toolchain version/flags identity for cache invalidation (test doubles keep the default).
 	fn identity(&self) -> crate::r#async::BoxedFuture<'_, Result<String, String>> {
 		Box::pin(async { Ok("no toolchain".to_string()) })
 	}
 }
 
-/// The `PlatformShaderCompilerAdapter` struct keeps asset baking on the platform compiler selected by resource
-/// management.
-///
-/// It owns the [`PlatformToolchain`] every bake of its asset manager compiles with, so concurrent bakes share the
-/// toolchain's identity, headers, and in-flight compiles.
+/// Production [`ShaderCompiler`] owning one shared [`PlatformToolchain`] across concurrent bakes.
 pub(crate) struct PlatformShaderCompilerAdapter {
 	toolchain: PlatformToolchain,
 }
@@ -348,10 +253,7 @@ impl ShaderCompiler for PlatformShaderCompilerAdapter {
 	}
 }
 
-/// Links a parsed shader and reflects its resource interface before platform lowering starts, and returns the stage the
-/// platform runs it as, which differs from `stage` only for a `Tile` shader on a platform without tile functions.
-///
-/// `name` names the layout of the descriptors the shader declares itself; layers name their own by their paths.
+/// Links a parsed shader, reflects its interface (`name` names its own set layout), and returns its lowered stage.
 #[cfg(test)]
 pub(crate) fn prepare_shader<'b>(
 	builtins: &'b besl::Builtins,
@@ -381,8 +283,7 @@ fn prepare_shader_with_options<'b>(
 		program.flatten_descriptor_sets();
 	}
 
-	// A tile shader's outputs are reflected first. Platforms without tile functions then turn them into storage images,
-	// which the set evaluation below reflects as one more set.
+	// Reflect tile outputs first so non-tile platforms can lower them into an extra storage-image set.
 	let tile = match stage {
 		Stages::Tile { tile, .. } => Some(tile::reflect(tile, name, &program)?),
 		_ => None,
@@ -439,10 +340,7 @@ fn prepare_shader_with_options<'b>(
 	))
 }
 
-/// The `PreparedBeslShader` struct holds a linked and lowered BESL shader whose platform compilation has not run yet.
-///
-/// Generated material shaders use it to reuse a stored binary when [`Self::cache_key`] matches. Create it with
-/// [`prepare_besl_shader`], then call [`Self::compile`] when no stored binary matches.
+/// Linked and lowered BESL shader awaiting compilation (check [`Self::cache_key`] before [`Self::compile`]).
 #[derive(Clone)]
 pub(crate) struct PreparedBeslShader {
 	stage: ShaderTypes,
@@ -452,9 +350,7 @@ pub(crate) struct PreparedBeslShader {
 	source: Option<String>,
 }
 
-/// Links a parsed shader, reflects its resource interface, and lowers it to platform source without compiling it.
-///
-/// Next, call [`PreparedBeslShader::compile`].
+/// Links, reflects, and lowers a parsed shader to platform source ready for [`PreparedBeslShader::compile`].
 pub(crate) fn prepare_besl_shader(
 	builtins: &besl::Builtins,
 	parsed: besl::parser::Node<'_>,
@@ -520,11 +416,7 @@ impl PreparedBeslShader {
 		&self.interface
 	}
 
-	/// Returns a key that changes whenever compiling this shader could produce a different binary.
-	///
-	/// The key covers the lowered platform source, which already reflects the program generator or transform, the BESL backend,
-	/// and the generation settings, together with the stage, the compiler diagnostic name, and `compiler_identity`
-	/// from [`PlatformToolchain::identity`].
+	/// Content hash over platform, stage, [`PlatformToolchain::identity`], diagnostic name, and lowered source.
 	pub(crate) fn cache_key(&self, compiler_identity: &str) -> u64 {
 		use std::io::Write as _;
 
@@ -540,21 +432,13 @@ impl PreparedBeslShader {
 		u128::from_le_bytes(context.finalize().0) as u64
 	}
 
-	/// Gives the specialization constants of this shader's HLSL the values of `constants`, for the DX12 variants a
-	/// bake compiles beside the shader; see [`crate::resources::shading::material::ShaderVariants`].
-	///
-	/// DX12 has no specialization constants, so each variant compiles the HLSL with the constants defined ahead of it.
-	/// Compile the result as any other shader, so it gets the same DXC flags.
+	/// Prepends HLSL `#define`s for `constants` to compile DX12 AOT [`crate::resources::shading::material::ShaderVariants`].
 	pub(crate) fn define_hlsl_specialization(&mut self, constants: &[crate::resources::shading::material::SpecializationConstant]) {
 		let defines = crate::shader::besl::backends::hlsl::specialization_defines(constants);
 		self.lowered.source.insert_str(0, &defines);
 	}
 
-	/// Compiles this shader with the platform toolchain and returns its resource model and binary payload.
-	///
-	/// The compiled resource interface and workgroup must match semantic reflection, so a backend that drifts from
-	/// BESL fails the bake instead of producing a shader the renderer binds wrongly. Next, store the shader and its
-	/// payload with the handler's `BakeContext`.
+	/// Compiles via `toolchain` and verifies compiled workgroup size matches reflection to catch backend drift.
 	pub(crate) async fn compile(self, toolchain: &PlatformToolchain, id: &str) -> Result<(Shader, Box<[u8]>), String> {
 		let compiled = self.lowered.compile(toolchain).await?;
 
@@ -584,8 +468,7 @@ impl PreparedBeslShader {
 /// The error [`ProgramGenerator`]'s assembled-shader methods report for a renderer that assembles no shaders.
 const NO_ASSEMBLED_SHADERS: &str = "This renderer assembles no evaluation shaders. The most likely cause is a bake of a `.uber` resource in a project whose renderer evaluates each material with its own shader. Bake only the resources the renderer's material evaluation mode names.";
 
-/// The `LinkingShaderCompiler` struct stands in for the platform toolchain in tests and keeps the interface reflection
-/// found, so tests depend only on BESL generation, linking, and lowering.
+/// Test [`ShaderCompiler`] stub that preserves reflected interfaces without invoking a platform toolchain.
 #[cfg(test)]
 pub(crate) struct LinkingShaderCompiler;
 

@@ -43,11 +43,7 @@ impl<Space> PartialEq for Intersection<Space> {
 }
 
 impl<Space> Intersection<Space> {
-	/// Creates a contact from the unit `normal` from shape A toward shape B, the overlap `depth`, and the contact
-	/// point on each shape.
-	///
-	/// The point on shape A is where it reaches furthest into shape B, and the other way around, so the two are
-	/// `depth` apart along `normal`.
+	/// Creates a contact with unit `normal` (A -> B), overlap `depth`, and deepest points (`depth` apart along `normal`).
 	pub fn new(normal: UnitVector<Space>, depth: f32, point_on_a: Point<Space>, point_on_b: Point<Space>) -> Self {
 		Self {
 			normal,
@@ -180,16 +176,13 @@ pub fn ray_aabb_intersection<Space>(ray: &Ray<Space>, aabb: &AABB<Space>) -> Opt
 	(entry <= exit && exit >= 0.0).then(|| entry.max(0.0))
 }
 
-/// Returns whether `sphere` is inside or touches every plane of a frustum.
-///
-/// Each plane normal must point toward the inside of the frustum.
+/// Returns whether `sphere` is inside or touches every frustum plane (inward-pointing normals).
 pub fn sphere_in_frustum<Space>(sphere: &Sphere<Space>, frustum_planes: &[Plane<Space>; 6]) -> bool {
 	frustum_planes.iter().all(|plane| plane.is_sphere_in_half_space(sphere))
 }
 
 /// Returns the contact between two overlapping or tangent spheres.
-// Inlined because the capsule tests end in this one, which would otherwise leave every caller with a call to a shared
-// copy. With that call, physics steps of capsule piles were 2% to 3% slower on an Apple M4.
+// Inlined so capsule tests avoid a shared call (2–3% faster capsule-pile physics on M4).
 #[inline]
 pub fn sphere_vs_sphere<Space>(sphere_a: &Sphere<Space>, sphere_b: &Sphere<Space>) -> Option<Intersection<Space>> {
 	let offset = sphere_b.center() - sphere_a.center();
@@ -212,9 +205,7 @@ pub fn sphere_vs_sphere<Space>(sphere_a: &Sphere<Space>, sphere_b: &Sphere<Space
 }
 
 /// Returns the contact between two overlapping axis-aligned boxes.
-// Always inlined because physics tests every pair of boxes with it, from a function that tests every other pair of
-// shapes too and is large enough that the compiler would leave this as a call. With that call, physics steps of box
-// piles were 3% to 4% slower on an Apple M4.
+// Always inlined into the large narrow-phase dispatch to avoid a call (3–4% faster box-pile physics on M4).
 #[inline(always)]
 pub fn aabb_vs_aabb<Space>(a: &AABB<Space>, b: &AABB<Space>) -> Option<Intersection<Space>> {
 	let (a_min, a_max) = (a.min().to_array(), a.max().to_array());
@@ -227,9 +218,7 @@ pub fn aabb_vs_aabb<Space>(a: &AABB<Space>, b: &AABB<Space>) -> Option<Intersect
 		return None;
 	}
 
-	// Choose the shallowest axis, which is the minimum translation direction. Everything after this reads that
-	// axis by index instead of branching on it: the axis changes from one pair of boxes to the next with no
-	// pattern, so a processor would guess such branches wrong about as often as right.
+	// Index the shallowest axis branchlessly to avoid ~50% branch mispredictions across random box pairs.
 	let axis = shallowest_axis(overlap);
 	// Only the selected axis contributes to the normal's orientation. The sign points from A's center to B's.
 	let a_center = a_min[axis] + (a_max[axis] - a_min[axis]) * 0.5;
@@ -314,29 +303,20 @@ pub fn sphere_vs_aabb<Space>(sphere: &Sphere<Space>, aabb: &AABB<Space>) -> Opti
 	})
 }
 
-/// Returns the contact between a capsule and a sphere that overlap or touch.
-///
-/// The capsule is shape A, so the normal points from the capsule toward the sphere.
+/// Returns the contact between an overlapping/touching capsule (shape A) and sphere.
 pub fn capsule_vs_sphere<Space>(capsule: &Capsule<Space>, sphere: &Sphere<Space>) -> Option<Intersection<Space>> {
-	// A capsule is a sphere swept along its segment, so it touches another shape where the sphere around the
-	// segment's nearest point does.
+	// A capsule is a swept sphere, so reduce to the sphere at the segment's closest point.
 	let nearest = closest_point_on_segment(capsule.start(), capsule.end(), sphere.center());
 	sphere_vs_sphere(&Sphere::new(nearest, capsule.radius()), sphere)
 }
 
-/// Returns the contact between two capsules that overlap or touch.
-///
-/// Capsules that lie side by side touch along a stretch. Their contact is in the middle of it.
+/// Returns the contact between two overlapping/touching capsules (midpoint of shared stretch when parallel).
 pub fn capsule_vs_capsule<Space>(a: &Capsule<Space>, b: &Capsule<Space>) -> Option<Intersection<Space>> {
 	let (on_a, on_b) = closest_points_between_segments([a.start(), a.end()], [b.start(), b.end()]);
 	sphere_vs_sphere(&Sphere::new(on_a, a.radius()), &Sphere::new(on_b, b.radius()))
 }
 
-/// Returns the contact between a capsule and an axis-aligned box that overlap or touch.
-///
-/// The capsule is shape A, so the normal points from the capsule toward the box. A capsule that lies along a face
-/// touches it along a stretch, and its contact is in the middle of it. A capsule whose segment enters the box is
-/// pushed out through the face nearest to the deepest of the segment's two ends and the middle of the part inside.
+/// Returns the contact between a capsule (shape A) and AABB (midpoint on parallel face, or deepest endpoint/midpoint if penetrating).
 pub fn capsule_vs_aabb<Space>(capsule: &Capsule<Space>, aabb: &AABB<Space>) -> Option<Intersection<Space>> {
 	let nearest = closest_point_on_segment_to_aabb(capsule.start(), capsule.end(), aabb);
 	sphere_vs_aabb(&Sphere::new(nearest, capsule.radius()), aabb)
@@ -353,16 +333,12 @@ fn closest_point_on_segment<Space>(start: Point<Space>, end: Point<Space>, point
 	start + along * ((point - start).dot(along) / length_squared).clamp(0.0, 1.0)
 }
 
-/// Returns the closest pair of points between two segments, each given as its two ends: first the point on `a`,
-/// then the point on `b`.
-///
-/// Parallel segments are equally close along a stretch. The points are then in the middle of it.
+/// Closest point pair `(on_a, on_b)` between two segments (midpoint of overlap when parallel).
 fn closest_points_between_segments<Space>(a: [Point<Space>; 2], b: [Point<Space>; 2]) -> (Point<Space>, Point<Space>) {
 	let (a_along, b_along) = (a[1] - a[0], b[1] - b[0]);
 	let axis = parallel_axis(a_along.to_array());
 	if let (Some(axis), true) = (axis, axis == parallel_axis(b_along.to_array())) {
-		// Both segments run along one axis, as those of upright capsules do, so only their coordinates on that axis
-		// decide where they are closest: where they are side by side, or else at their facing ends.
+		// Fast path for axis-aligned parallel segments (e.g. upright capsules): reduce to 1D interval overlap.
 		let reach = |segment: [Point<Space>; 2]| {
 			let (first, second) = (segment[0].to_array()[axis], segment[1].to_array()[axis]);
 			(first.min(second), first.max(second))
@@ -390,8 +366,7 @@ fn closest_points_between_segments<Space>(a: [Point<Space>; 2], b: [Point<Space>
 	let (a_offset, b_offset) = (a_along.dot(between), b_along.dot(between));
 	let alignment = a_along.dot(b_along);
 
-	// Where the lines through the segments pass closest, as a share of the way along `a`. The divisor is the squared
-	// area the two segments span, which is zero when they are parallel or one of them has no length.
+	// Closest parameter along `a`; `spanned` is the squared area (zero when parallel or degenerate).
 	let spanned = a_length * b_length - alignment * alignment;
 	let share = if spanned > f32::EPSILON * a_length * b_length {
 		((alignment * b_offset - a_offset * b_length) / spanned).clamp(0.0, 1.0)
@@ -404,8 +379,7 @@ fn closest_points_between_segments<Space>(a: [Point<Space>; 2], b: [Point<Space>
 		0.0
 	};
 
-	// The closest point on `b` to that point may be one of `b`'s ends, which in turn may be closer to another point
-	// of `a`.
+	// Re-project `on_b` back onto `a` in case `on_b` clamped to an endpoint of `b`.
 	let on_b = closest_point_on_segment(b[0], b[1], a[0] + a_along * share);
 	(closest_point_on_segment(a[0], a[1], on_b), on_b)
 }
@@ -415,11 +389,7 @@ fn parallel_axis(along: [f32; 3]) -> Option<usize> {
 	(0..3).find(|axis| along[*axis] != 0.0 && (0..3).all(|other| other == *axis || along[other] == 0.0))
 }
 
-/// Returns the point of the segment from `start` to `end` that is closest to `aabb`.
-///
-/// A segment that runs beside a face, or through the box, has a stretch of points that are all as close as each
-/// other. Of the two ends and the middle of that stretch, this returns the one deepest inside the box, and the
-/// middle when none is deeper than the others.
+/// Closest point on segment `start..end` to `aabb` (picks deepest of ends/midpoint along tied stretches).
 fn closest_point_on_segment_to_aabb<Space>(start: Point<Space>, end: Point<Space>, aabb: &AABB<Space>) -> Point<Space> {
 	let (origin, along) = (start.to_array(), (end - start).to_array());
 	let (min, max) = (aabb.min().to_array(), aabb.max().to_array());
@@ -445,9 +415,7 @@ fn closest_point_on_segment_to_aabb<Space>(start: Point<Space>, end: Point<Space
 	};
 
 	if let Some(axis) = parallel_axis(along) {
-		// The segment runs along one axis, as that of an upright capsule does, so its distance to the box only
-		// changes with its coordinate on that axis. It stays the same between the two faces across the axis, and
-		// past them the nearer end is closest.
+		// Fast path for axis-aligned segments (e.g. upright capsules): distance varies only along that axis.
 		let crossings = [min[axis], max[axis]].map(|face| (face - origin[axis]) / along[axis]);
 		let (enters, leaves) = (crossings[0].min(crossings[1]), crossings[0].max(crossings[1]));
 		let (from, to) = (enters.max(0.0), leaves.min(1.0));
@@ -460,8 +428,7 @@ fn closest_point_on_segment_to_aabb<Space>(start: Point<Space>, end: Point<Space
 		};
 	}
 
-	// The times, from zero at `start` to one at `end`, at which the segment crosses the plane of a box face. Between
-	// two neighboring times the segment stays on one side of every face.
+	// Slab-plane crossing times in (0, 1); between adjacent times the segment stays on one side of every face.
 	let mut times = [0.0f32; 8];
 	let mut count = 1;
 	for axis in 0..3 {
@@ -478,17 +445,14 @@ fn closest_point_on_segment_to_aabb<Space>(start: Point<Space>, end: Point<Space
 	let times = &mut times[..=count];
 	times.sort_unstable_by(f32::total_cmp);
 
-	// The distance to a box never falls again once it has started to grow along a line. So the closest point is in
-	// the first stretch between two times where the distance stops falling.
+	// Squared distance to an AABB is unimodal along a line, so stop at the first non-decreasing stretch.
 	for stretch in times.windows(2) {
 		let (from, to) = (stretch[0], stretch[1]);
 		if to <= from {
-			// The segment crosses two planes at once, through an edge or a corner of the box.
+			// Segment crosses two planes simultaneously at an edge or corner.
 			continue;
 		}
-		// Half the rate at which the squared distance changes is `offset + rate * time` over this stretch. Only the
-		// axes along which the segment is outside the box add to it, and the middle of the stretch tells which those
-		// are without landing on a face.
+		// Half-derivative `offset + rate * t` of squared distance over this stretch (midpoint classifies outside axes).
 		let middle = (from + to) * 0.5;
 		let (mut offset, mut rate) = (0.0, 0.0);
 		for axis in 0..3 {
@@ -518,21 +482,12 @@ fn closest_point_on_segment_to_aabb<Space>(start: Point<Space>, end: Point<Space
 	end
 }
 
-/// Returns the contact between two boxes that are turned any way and overlap or touch.
-///
-/// The normal is the direction in which the boxes have the shortest way out of each other, which is either a
-/// direction that a side of one of them faces, or one square to an edge of each, when two edges cross. The contact
-/// points are in the middle of the part of each box that is deepest in the other: a corner, the middle of an edge or
-/// of a side, or where the two edges that cross are closest. Boxes that rest on each other touch over a whole patch,
-/// of which these are one pair of points.
+/// Returns minimum-translation contact between two oriented boxes (face normal or edge-edge cross product).
 pub fn obb_vs_obb<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Option<Intersection<Space>> {
 	obb_overlap(a, b).map(|overlap| overlap.contact(a, b))
 }
 
-/// The `ObbOverlap` struct holds the direction two oriented boxes overlap least along and how much, for code that
-/// builds its own contact points from that, as the patch two boxes touch over is built.
-///
-/// Get one from [`obb_overlap`]. [`Self::contact`] returns the contact [`obb_vs_obb`] would.
+/// Minimum-overlap axis and depth between two OBBs from [`obb_overlap`] (for patch/manifold builders; [`Self::contact`] builds one point).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObbOverlap<Space = WorldSpace> {
 	normal: UnitVector<Space>,
@@ -580,13 +535,11 @@ impl<Space> ObbOverlap<Space> {
 			}
 			ObbSeparation::Edges(i, j) => {
 				let (a_axis, b_axis) = (a.axes()[i].into_vector(), b.axes()[j].into_vector());
-				// The two edges that cross: on each box, the edge along that axis that is furthest toward the other
-				// box. Leaving the axis out of the direction gives the middle of that edge.
+				// Closest points on the two facing edges (removing each edge's axis yields its midpoint).
 				let across = |axis: Vector<Space>, toward: Vector<Space>| toward - axis * axis.dot(toward);
 				let a_middle = a.furthest_middle(across(a_axis, normal.into_vector()));
 				let b_middle = b.furthest_middle(across(b_axis, -normal.into_vector()));
-				// Where the lines through the two edges pass closest, as distances along each from its middle, kept
-				// within the edge.
+				// Closest distances along each edge from its midpoint, clamped to half-extents.
 				let apart = b_middle - a_middle;
 				let (along_a, along_b) = (apart.dot(a_axis), apart.dot(b_axis));
 				let cosine = a_axis.dot(b_axis);
@@ -604,27 +557,18 @@ impl<Space> ObbOverlap<Space> {
 	}
 }
 
-/// Returns the direction two oriented boxes overlap least along and how much, or `None` when they are apart.
-///
-/// This is all of [`obb_vs_obb`] but its contact points. Use it to find the whole patch that two boxes touch over,
-/// which starts from the side that faces the other box.
+/// SAT minimum-overlap result between two OBBs without contact points (`None` if separated); see [`obb_vs_obb`].
 pub fn obb_overlap<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Option<ObbOverlap<Space>> {
 	let (a_axes, b_axes) = (a.axes().map(UnitVector::into_vector), b.axes().map(UnitVector::into_vector));
 	let (a_half, b_half) = (a.half_extents(), b.half_extents());
 	let between = b.center() - a.center();
 
-	// Two boxes are apart exactly when some direction has a gap between how far they reach along it, and only
-	// fifteen directions have to be tried: the three that the sides of each box face, and the nine that are square
-	// to one edge of each. Everything is worked out in the first box's own frame, where its axes are the coordinate
-	// axes: `turn` holds the second box's axes there, and `offset` the way to its center.
+	// 15-axis SAT in `a`'s frame (`turn` = B axes in A frame, `offset` = B center in A frame).
 	let turn: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| a_axes[i].dot(b_axes[j])));
 	let spread = turn.map(|row| row.map(f32::abs));
 	let offset: [f32; 3] = std::array::from_fn(|i| between.dot(a_axes[i]));
 
-	// The direction with the least overlap is the shortest way out. Each is kept with how far the second box's
-	// center is along it, whose sign tells which way along it leads from the first box to the second.
-	// A direction only replaces an earlier one when it overlaps less by more than rounding. Boxes that rest side on
-	// side overlap as little along the direction either side faces, and the earlier one is kept from step to step.
+	// Require a clear margin over rounding so resting face-on-face boxes keep a stable axis across steps.
 	let clearly_under = |least: f32| least - 1e-5 * (1.0 + least);
 	let mut side: Option<(f32, f32, ObbSeparation)> = None;
 	let mut shallowest_side = |depth: f32, along: f32, separation: ObbSeparation| {
@@ -652,12 +596,7 @@ pub fn obb_overlap<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Opt
 	}
 	let side = side?;
 
-	// The cross product of two edges is square to both, and as long as the sine of the angle between them, which
-	// the overlap along it has to be divided by. The directions are compared before that division, by their squares,
-	// so that only one that turns out to be the least pays for a square root. A direction between two edges has to
-	// overlap clearly less than the sides do to count at all: where sides face each other, one often overlaps as
-	// little as the sides' own direction, give or take rounding, and the sides' direction is kept then, so that boxes
-	// that rest on each other do not get a normal that flickers between the two.
+	// Compare squared edge-edge depths to defer sqrt, and bias toward face normals to prevent flickering on resting boxes.
 	let mut least = side.0 - 1e-4 * (1.0 + side.0);
 	let mut crossing: Option<(f32, f32, ObbSeparation)> = None;
 	for i in 0..3 {
@@ -701,8 +640,7 @@ pub fn obb_overlap<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Opt
 	})
 }
 
-/// The `ObbSeparation` enum names the direction two oriented boxes overlap least along, which says what they touch
-/// with: a side of one box, or an edge of each.
+/// Separating feature of an [`ObbOverlap`]: a face of either box or a pair of crossing edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObbSeparation {
 	/// The direction that a pair of the first box's sides faces, by the index of its axis.
@@ -770,8 +708,7 @@ fn collision_at_time<Space>(
 	let moved_a = Sphere::new(sphere_a.center() + a_velocity * toi, sphere_a.radius());
 	let moved_b = Sphere::new(sphere_b.center() + b_velocity * toi, sphere_b.radius());
 	if moved_a.center() == moved_b.center() {
-		// Coincident dynamic centers have no geometric normal. Use relative motion directly instead
-		// of creating and replacing the static contact's known fallback normal.
+		// Coincident centers have no geometric normal; derive it from relative velocity directly.
 		let normal = (b_velocity - a_velocity)
 			.normalized()
 			.unwrap_or_else(|_| UnitVector::x_axis());
@@ -924,8 +861,7 @@ mod tests {
 		assert_float_eq_with_epsilon!(inside_contact.depth(), 0.51, 0.000001);
 	}
 
-	/// Returns a capsule that stands on the origin: 0.5 in radius and 2 tall, so its cap centers are at heights 0.5
-	/// and 1.5.
+	/// Upright capsule at origin (radius 0.5, height 2.0, cap centers at y = 0.5 and 1.5).
 	fn standing_capsule() -> Capsule<WorldSpace> {
 		Capsule::new(Point::new(0.0, 0.5, 0.0), Point::new(0.0, 1.5, 0.0), 0.5)
 	}
@@ -1074,9 +1010,7 @@ mod tests {
 
 	#[test]
 	fn a_barely_tilted_capsule_touches_like_an_upright_one() {
-		// An upright capsule's segment runs along one axis, which has closed forms. A tilt too small to matter takes
-		// the general search instead, and both have to agree. The tilt is along the wall below, so it brings neither
-		// end closer to it.
+		// Verify the axis-aligned closed form agrees with the general path for a tiny non-closing tilt.
 		let tilted = |capsule: &Capsule<WorldSpace>| {
 			Capsule::new(capsule.start(), capsule.end() + Vector::new(0.0, 0.0, 1e-4), capsule.radius())
 		};
@@ -1202,8 +1136,7 @@ mod tests {
 
 	#[test]
 	fn a_turned_box_touches_a_side_with_its_edge() {
-		// A cube turned an eighth of a turn about z stands on an edge, the square root of two below its middle, which
-		// is 0.1 into the top of a floor.
+		// Cube rotated 45 deg around Z rests on an edge (sqrt(2) below center), penetrating floor by 0.1.
 		let floor = oriented([0.0, -0.5, 0.0], [4.0, 0.5, 4.0], crate::Orientation::identity());
 		let cube = oriented(
 			[1.0, std::f32::consts::SQRT_2 - 0.1, 0.5],
@@ -1229,8 +1162,7 @@ mod tests {
 
 	#[test]
 	fn boxes_whose_edges_cross_touch_where_the_edges_are_closest() {
-		// Two cubes turned an eighth of a turn, one about z and one about x, so that the first has an edge along z on
-		// top and the second an edge along x underneath. The edges cross, 0.2 into each other.
+		// Two 45-deg cubes whose top Z-edge and bottom X-edge cross with 0.2 overlap.
 		let reach = std::f32::consts::SQRT_2;
 		let lower = oriented(
 			[0.0, 0.0, 0.0],
@@ -1272,8 +1204,7 @@ mod tests {
 
 		let contact = obb_vs_obb(&large, &small).expect("one box is inside the other");
 
-		// It leaves through that side once all of it has passed: its far edge is the square root of an eighth
-		// behind its middle.
+		// Exits through +X once its far edge (sqrt(0.125) behind center) clears the side.
 		assert!((contact.normal().into_vector() - Vector::new(1.0, 0.0, 0.0)).length() <= 1e-5);
 		assert_float_eq_with_epsilon!(contact.depth(), 0.5 + 0.125f32.sqrt(), 1e-5);
 	}

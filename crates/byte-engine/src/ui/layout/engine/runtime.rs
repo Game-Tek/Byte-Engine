@@ -12,12 +12,8 @@ use crate::{
 	ui::animation::{Animatable, Animation, Motion, Values},
 };
 
-/// The `UiTask` struct is what the runtime keeps for one spawned component beside its future in the [`Scheduler`]:
-/// the scope that ends it and the waits its futures registered.
-///
-/// A wait stays registered only while the task keeps polling the future that made it: after each poll,
-/// [`poll_ready_tasks`] drops the waits that poll did not register again. See [`UiPoll`] for how a wait future
-/// reaches its task.
+/// Per-task metadata paired with its [`Scheduler`] future: owning scope and active waits.
+/// Waits expire automatically unless re-registered on each poll ([`poll_ready_tasks`], [`UiPoll`]).
 #[derive(Default)]
 pub(crate) struct UiTask {
 	pub(super) owner: ScopeId,
@@ -30,12 +26,9 @@ pub(crate) struct UiTask {
 	pub(super) timer_waits: Vec<Registration<Instant>>,
 	/// Each element whose extent this task waits to change, with the extent it last knew.
 	pub(super) extent_waits: Vec<Registration<(Id, LayoutExtent)>>,
-	/// The poll that last registered a wait on a polled value, which [`poll_reads`] wakes after context writes.
-	/// A task needs one entry however many polled values it waits on, since one poll reads them all.
+	/// Poll number of the last proactive-read wait (one slot covers all polled reads in a task, woken by [`poll_reads`]).
 	pub(super) read_wait: Option<u64>,
-	/// The poll that last registered a wait on an element's focus or pressed state, which
-	/// [`Runtime::wake_state_waits`] wakes after any change of either; see [`super::FocusChangeFuture`] and
-	/// [`super::PressChangeFuture`].
+	/// Poll number of the last focus/pressed wait, woken by [`Runtime::wake_state_waits`].
 	pub(super) state_wait: Option<u64>,
 }
 
@@ -52,10 +45,7 @@ impl UiTask {
 		self.state_wait = None;
 	}
 
-	/// Drops every wait the poll numbered `poll` did not register again.
-	///
-	/// A future that its task stopped polling, such as the losing branch of a selection, was dropped or put aside,
-	/// so its wait must not deliver input or keep the engine ticking.
+	/// Prunes waits not renewed during `poll` so dropped/unpolled `select!` branches stop receiving input or ticks.
 	pub(super) fn keep_waits_from(&mut self, poll: u64) {
 		self.frame_waits.retain(|wait| wait.polled == poll);
 		self.events.keep_waits_from(poll);
@@ -83,15 +73,7 @@ fn register<K: PartialEq>(waits: &mut Vec<Registration<K>>, key: K, poll: u64) {
 	}
 }
 
-/// The `UiInput` trait describes one kind of input a component waits for on an element, such as a pointer event or
-/// a key.
-///
-/// Wait for one with [`ContainerContext::on`], [`ContainerContext::on_key`], or [`ContainerContext::on_text_edit`];
-/// each returns an [`InputFuture`] that resolves with the next matching input for its element.
-///
-/// [`ContainerContext::on`]: crate::ui::EvaluationContext::on
-/// [`ContainerContext::on_key`]: crate::ui::EvaluationContext::on_key
-/// [`ContainerContext::on_text_edit`]: crate::ui::EvaluationContext::on_text_edit
+/// Targeted UI input kind awaited via [`EvaluationContext::on`], [`EvaluationContext::on_key`], or [`EvaluationContext::on_text_edit`].
 pub trait UiInput: Clone + 'static {
 	/// What a wait selects among the inputs for its element, such as the pointer event kind.
 	type Filter: PartialEq + Copy;
@@ -103,10 +85,7 @@ pub trait UiInput: Clone + 'static {
 	fn matches(&self, filter: Self::Filter) -> bool;
 }
 
-/// The `Routes` trait finds a task's [`Channel`] for one input kind, so delivery code is written once.
-///
-/// [`Runtime::push_event`] delivers every kind through it. A new input kind implements [`UiInput`], adds one [`Channel`] to
-/// [`UiTask`], and implements `Routes` for the task.
+/// Maps a [`UiInput`] kind to its [`Channel`] on [`UiTask`] for generic [`Runtime::push_event`] delivery.
 pub(super) trait Routes<E: UiInput> {
 	fn channel(&mut self) -> &mut Channel<E>;
 }
@@ -166,9 +145,7 @@ impl Routes<UiTextEditEvent> for UiTask {
 	}
 }
 
-/// The `Channel` struct holds one task's waits for one input kind and the inputs delivered to them.
-///
-/// An input is kept only when the task waits for it; see [`Runtime::push_event`].
+/// Per-task inbox and active wait list for one [`UiInput`] kind (only buffers awaited inputs; see [`Runtime::push_event`]).
 pub(super) struct Channel<E: UiInput> {
 	/// Delivered inputs the task has not taken yet, in delivery order.
 	inbox: VecDeque<E>,
@@ -190,10 +167,7 @@ impl<E: UiInput> Channel<E> {
 		register(&mut self.waits, (target, filter), poll);
 	}
 
-	/// Moves `input` into the inbox when a wait selects it, and returns whether one did; `false` keeps nothing.
-	///
-	/// The wait stays until a poll stops renewing it, so every input of one batch, such as two characters typed in
-	/// one frame, reaches the task in order instead of only the first.
+	/// Queues `input` if any wait matches (waits persist across a frame so batched inputs all arrive in order).
 	fn deliver(&mut self, input: &E) -> bool {
 		let delivered = self
 			.waits
@@ -230,11 +204,7 @@ impl<E: UiInput> Channel<E> {
 	}
 }
 
-/// The `FrameWait` struct keeps one pending [`RenderFuture`] and the frame it counts from.
-///
-/// A frame wait its task stopped polling, as the losing branch of a selection is, stays until the poll ends. A new
-/// frame wait first polled in that poll takes over its frame, so a component that selects over events and frames in a
-/// loop still sees every frame while events keep winning.
+/// Pending [`RenderFuture`] wait; unpolled waits hand off their `seen` frame to new waits so `select!` loops never miss frames.
 pub(super) struct FrameWait {
 	/// Identifies the [`RenderFuture`] that owns this wait.
 	pub(super) token: u64,
@@ -244,10 +214,7 @@ pub(super) struct FrameWait {
 	pub(super) polled: u64,
 }
 
-/// The `ScopeId` struct identifies one mounted scope so the tasks spawned inside it end with it.
-///
-/// Scope paths can repeat between live mounts, so ownership uses this identity instead,
-/// which an engine never hands out twice.
+/// Monotonic mounted-scope identity (never reused, unlike scope paths) so child tasks end with their mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(super) struct ScopeId(std::num::NonZeroU64);
@@ -270,8 +237,7 @@ pub(super) fn sanitize_opacity(opacity: f32) -> f32 {
 }
 
 pub struct Runtime {
-	/// The mounted components' tasks, which reuse an ended task's storage and waker, so a screen that opens again
-	/// allocates none.
+	/// Mounted component tasks; ended task storage and wakers are recycled across remounts.
 	pub(super) tasks: Scheduler<UiTask>,
 	/// Reused by [`Self::end_tasks`] to collect the tasks it ends.
 	ending: Vec<TaskId>,
@@ -292,25 +258,21 @@ pub struct Runtime {
 	pub(super) clock: FrameClock,
 	/// Whether animations move or jump to their targets; see [`super::Engine::set_motion`].
 	pub(super) motion: crate::accessibility::MotionPreference,
-	/// The animations components hold handles to, which each frame ticks; see `tick_animations`. A handle's
-	/// drop removes its animation through [`UiCommand::RemoveAnimation`].
+	/// Handle-owned animations ticked each frame; handle drop sends [`UiCommand::RemoveAnimation`].
 	pub(super) animations: StableVec<Animated>,
 	/// The scroll of every container that was scrolled; see [Scrolling](/docs/reference/gui/layout#scrolling).
 	pub(super) scroll: super::scroll_motion::ScrollMotion,
 }
 
-/// The `Focus` struct is the element one layer gives keys and typed text, so each modal or overlay keeps its own while
-/// the layers under it keep theirs.
+/// Focused element within a single depth layer so overlays keep focus independent of lower layers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Focus {
-	/// The absolute-depth container that starts the layer, or `None` for the base layer; see
-	/// [`RetainedTree::layer_of`](super::super::retained_tree::RetainedTree::layer_of).
+	/// Absolute-depth layer root, or `None` for the base layer (see [`RetainedTree::layer_of`](super::super::retained_tree::RetainedTree::layer_of)).
 	pub(super) layer: Option<Id>,
 	pub(super) element: Id,
 }
 
-/// The `FrameClock` enum is where frame times come from: the wall clock, until the host advances time by hand, such
-/// as a test that steps through an animation, and from then on only what it advanced.
+/// Frame delta source: wall clock until manually advanced (e.g. deterministic animation tests).
 pub(super) enum FrameClock {
 	/// When the previous frame began, `None` before the first.
 	Wall(Option<Instant>),
@@ -319,8 +281,7 @@ pub(super) enum FrameClock {
 }
 
 impl FrameClock {
-	/// The longest frame time the wall clock reports, so a frame after a stall or an idle stretch doesn't jump an
-	/// animation to its end.
+	/// Caps wall-clock frame delta so stalls or idle periods don't snap animations to completion.
 	const MAX_WALL_FRAME: f32 = 1.0 / 30.0;
 
 	/// Starts a frame and returns the time since the previous one.
@@ -351,8 +312,7 @@ impl FrameClock {
 pub(super) struct Published {
 	/// The transformed boxes a geometry read reports.
 	pub(super) geometry: ElementGeometry,
-	/// The logical and content sizes layout resolved, before visual transforms, which an [`ExtentChangeFuture`]
-	/// compares.
+	/// Pre-transform logical and content sizes compared by [`ExtentChangeFuture`].
 	pub(super) extent: LayoutExtent,
 	/// Which of its position's places the element took; see [`EvaluationContext::position_choice`].
 	pub(super) position_choice: u8,
@@ -384,8 +344,7 @@ impl Runtime {
 		self.animations.remove(id);
 	}
 
-	/// Moves every animation that moves or changed by this frame's time, writes its frame into `tree`, and wakes the
-	/// tasks waiting on it.
+	/// Ticks active animations into `tree` and wakes tasks waiting on them.
 	pub(super) fn tick_animations(&mut self, tree: &mut RetainedTree) {
 		let (elapsed, motion) = (self.frame_time, self.motion);
 		for animated in self.animations.iter_mut() {
@@ -461,10 +420,7 @@ impl Runtime {
 		}
 	}
 
-	/// Ends every task the predicate selects and drops its future.
-	///
-	/// A dropped future may own mounted scopes, which send the commands that end them; see
-	/// [`UiPoll::apply_commands`].
+	/// Ends matching tasks; dropped futures may enqueue scope-removal commands (see [`UiPoll::apply_commands`]).
 	pub(super) fn end_tasks(&mut self, select: impl Fn(&UiTask) -> bool) {
 		let mut ending = std::mem::take(&mut self.ending);
 		ending.extend(self.tasks.iter().filter(|(_, task)| select(task)).map(|(id, _)| id));
@@ -491,11 +447,7 @@ impl Runtime {
 		});
 	}
 
-	/// Starts a frame wait for a [`RenderFuture`] polled for the first time and returns its token and frame.
-	///
-	/// The wait takes over the frame of a wait its task has not polled in this poll yet, which is usually one it
-	/// dropped. Frames that began while that wait was pending then still count. Otherwise it counts from the current
-	/// frame.
+	/// Allocates a [`RenderFuture`] token, inheriting any unpolled wait's `seen` frame so missed frames still fire.
 	pub(super) fn start_frame_wait(&mut self, task: TaskId, poll: u64) -> (u64, u64) {
 		self.next_frame_token += 1;
 		let token = self.next_frame_token;
@@ -574,10 +526,7 @@ impl Runtime {
 		}
 	}
 
-	/// Wakes every task that waits for an extent the last layout changed.
-	///
-	/// Call it after publishing geometry. The woken wait resolves when its task is polled later in the same
-	/// evaluation, so a component sees the new extent before the next layout.
+	/// Wakes tasks whose watched extent changed after geometry publication (resolves within the same evaluation).
 	pub(super) fn wake_extent_changes(&mut self) {
 		let geometry = &self.geometry;
 		self.tasks.wake_each(|task| {
@@ -588,11 +537,7 @@ impl Runtime {
 		});
 	}
 
-	/// Delivers an input to every task that waits for it.
-	///
-	/// Inputs that fire while nobody awaits them are discarded instead of queuing for a later wait. An input already
-	/// delivered to a task's inbox stays: several inputs can land in one frame, and a component reads them one wait
-	/// at a time.
+	/// Delivers `input` to awaiting tasks (discarded if unawaited; buffered in-order per task if multiple arrive in one frame).
 	pub(super) fn push_event<E: UiInput>(&mut self, input: E)
 	where
 		UiTask: Routes<E>,
@@ -647,16 +592,14 @@ impl Runtime {
 		self.focus.iter().any(|focus| focus.element == target)
 	}
 
-	/// Returns the boxes of the element keys reach, as a geometry read reports them, or `None` when no layer has a
-	/// placed focused element.
+	/// Returns the focused element's geometry boxes, or `None` if no layer has a placed focused element.
 	pub(super) fn focus_box(&self) -> Option<ElementGeometry> {
 		self.focused()
 			.and_then(|id| self.geometry.get(&id))
 			.map(|published| published.geometry)
 	}
 
-	/// Returns the element keys and text input reach: the focused element of the highest-painting layer among the
-	/// elements the last layout placed.
+	/// Returns the placed focused element in the highest-painting depth layer.
 	pub(super) fn focused(&self) -> Option<Id> {
 		let geometry = &self.geometry;
 		// The base layer paints under every absolute-depth layer; a layer whose container isn't placed takes nothing.
@@ -681,14 +624,12 @@ impl Runtime {
 		}
 	}
 
-	/// Wakes every task that waits on an element's focus or pressed state, so its next poll checks it again. Both
-	/// change rarely, so waking every waiter is cheaper than tracking which element each one waits on.
+	/// Broadcast-wakes all focus/pressed state waiters (changes are rare, avoiding per-element waiter tracking).
 	pub(super) fn wake_state_waits(&mut self) {
 		self.tasks.wake_each(|task| task.state_wait.is_some());
 	}
 
-	/// Replaces the pressed elements, one by the pointer and one by Enter, waking state waits when they changed. See
-	/// [Pressed state](/docs/reference/gui/interaction#pressed-state).
+	/// Updates `[pointer, Enter]` pressed elements and wakes state waiters on change.
 	pub(super) fn set_pressed(&mut self, pressed: [Option<Id>; 2]) {
 		if self.pressed != pressed {
 			self.pressed = pressed;
@@ -731,18 +672,15 @@ impl Runtime {
 	}
 }
 
-// Animations the runtime owns and ticks, whatever their value and motion; the handles components hold live in
-// `animations`.
+// Type-erased runtime-owned animations stored in `animations`.
 
-/// The `AnimationFrame` struct lets an animation's every-frame callback edit the elements its value drives, any number
-/// of them, by id; get an element's id from [`EvaluationContext::id`].
+/// Per-frame callback context for editing elements by [`EvaluationContext::id`] from an animation.
 pub struct AnimationFrame<'a> {
 	tree: &'a mut RetainedTree,
 }
 
 impl AnimationFrame<'_> {
-	/// Edits the container `target` with `setup`, as [`EvaluationContext::update_container`] does. An element removed
-	/// since is skipped, so an animation can outlive what it drove.
+	/// Edits container `target` (like [`EvaluationContext::update_container`]); silently skips removed targets.
 	pub fn update_container(&mut self, target: Id, setup: impl Setup<Container>) {
 		let updated = self.tree.update_element(target, |element, spares| {
 			super::properties::properties::<Container>(element, spares)
@@ -762,18 +700,15 @@ impl AnimationFrame<'_> {
 /// The callback an animation calls on each frame it moves; see [`EvaluationContext::animation`].
 pub(super) type FrameCallback<V> = Box<dyn FnMut(&mut AnimationFrame<'_>, Values<V>)>;
 
-/// Identifies an animation in [`Runtime::animations`]. Slots are reused, so a handle whose animation was removed
-/// finds nothing instead of its successor.
+/// Generational handle into [`Runtime::animations`] so dropped handles never alias reused slots.
 pub(super) type AnimationId = StableVecHandle;
 
-/// The `Animated` struct is one animation the engine ticks, with the bookkeeping every animation needs whatever its
-/// value and motion: the frames it wrote and the tasks waiting for its next one.
+/// Type-erased animation entry with tick counter and waiter list.
 pub(super) struct Animated {
 	pub(super) animation: Box<dyn Tick>,
 	/// How many frames the engine wrote, which [`AnimationWait`] compares.
 	pub(super) ticks: u64,
-	/// The tasks waiting on an [`AnimationWait`], woken by the next write. A task that stopped waiting is woken
-	/// once more for nothing, which costs one poll.
+	/// Tasks awaiting [`AnimationWait`] (woken on next tick; stale waiters cost one harmless poll).
 	pub(super) waiting: SmallVec<[TaskId; 1]>,
 }
 
@@ -781,14 +716,11 @@ pub(super) struct Animated {
 pub(super) struct Slot<V: Animatable, M: Motion> {
 	pub(super) animation: Animation<V, M>,
 	pub(super) frame: FrameCallback<V>,
-	/// Whether the component changed the animation since the engine last wrote it, so a snap or a retarget is drawn even
-	/// when it leaves the animation at rest.
+	/// Forces one tick after a snap or retarget even if the animation is already at rest.
 	pub(super) changed: bool,
 }
 
-/// The `Tick` trait is how the engine reaches every animation it ticks whatever its value and motion.
-///
-/// It extends [`Any`] so a handle's futures, which know the value and motion, downcast to their [`Slot`].
+/// Type-erased animation stepping interface; extends [`Any`] for handle downcasts to [`Slot`].
 pub(super) trait Tick: Any {
 	/// Whether the animation moves or was changed, so the engine needs a frame for it.
 	fn wants_tick(&self) -> bool;
@@ -796,8 +728,7 @@ pub(super) trait Tick: Any {
 	fn tick(&mut self, elapsed: crate::simulation::time::MediaTime, motion: MotionPreference, tree: &mut RetainedTree);
 }
 
-/// Moves `animation` on by `elapsed`, or straight to its target under reduced `motion`, so neither an engine-ticked
-/// animation nor a run plays out its motion for a player who asked for less.
+/// Steps `animation` by `elapsed`, or snaps to target under [`MotionPreference::Reduced`].
 pub(super) fn advance<V: Animatable, M: Motion>(
 	animation: &mut Animation<V, M>,
 	elapsed: crate::simulation::time::MediaTime,
@@ -822,11 +753,7 @@ impl<V: Animatable + 'static, M: Motion + 'static> Tick for Slot<V, M> {
 }
 
 impl Runtime {
-	/// Returns the slot of the animation `id`, which the engine owns, beside its frame count and waiting tasks.
-	///
-	/// # Panics
-	///
-	/// Panics when the animation was removed, which only its handle's drop does, so a live handle always finds it.
+	/// Downcasts animation `id` to its typed [`Slot`], tick count, and waiters; panics if removed.
 	pub(super) fn animation_slot<V: Animatable + 'static, M: Motion + 'static>(
 		&mut self,
 		id: AnimationId,

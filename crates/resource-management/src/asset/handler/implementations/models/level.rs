@@ -1,16 +1,5 @@
-//! Level asset baking.
-//!
-//! Baking does everything that doesn't need the application's component types: it parses the JSON5 text, checks
-//! ids, parents, and references, orders entities parents first, and groups the payloads by kind as parsed tokens.
-//! What's left for spawning is decoding each kind's tokens into its type and publishing it.
-//!
-//! A handler made with [`LevelAssetHandler::merging`] also reads one kind pair, `mesh` with `transform`: the
-//! entities that place one mesh more often than its threshold become a few entities, each drawing a cluster mesh that
-//! holds a cluster of neighboring placements. `repeated_placements` finds those entities, `merge_group` clusters
-//! them and stores each cluster as a mesh of its own, and `cluster_entities` rewrites them to draw the cluster
-//! meshes. The default handler merges nothing: a cluster is one mesh with one detail level, which shows as popping.
-//!
-//! A level whose settings hold a `cells` object is cut instead, by the [`cells`] module.
+//! Level asset baking: parses JSON5, validates IDs/parents/refs, orders parents-first, and tokenizes components by kind.
+//! [`LevelAssetHandler::merging`] optionally clusters repeated static mesh placements; `cells` levels are cut via [`cells`].
 use std::{
 	collections::{BTreeMap, HashMap},
 	ops::Range,
@@ -33,10 +22,7 @@ use crate::{
 	},
 };
 
-/// The `LevelAssetHandler` struct exists to bake `.level` files into levels that spawn without parsing text.
-///
-/// The default handler keeps every entity. Register one made with [`Self::merging`] to draw heavily repeated
-/// placements as merged clusters.
+/// Bakes `.level` files into binary token layouts; use [`Self::merging`] to cluster heavily repeated mesh placements.
 #[derive(Default)]
 pub struct LevelAssetHandler {
 	/// A mesh resource that a level places more often than this bakes into merged clusters of its placements.
@@ -44,19 +30,14 @@ pub struct LevelAssetHandler {
 }
 
 impl LevelAssetHandler {
-	/// Creates a handler that bakes each mesh resource a level places more than `threshold` times into clusters of
-	/// its placements, each stored as one mesh that holds the cluster's copies.
-	///
-	/// Use it for scenes whose per-instance cost matters more than smooth detail changes: every copy of a cluster
-	/// changes detail level together. Register it with the asset manager in place of the default handler.
+	/// Bakes meshes placed more than `threshold` times into merged cluster meshes (trades per-instance LOD for lower draw cost).
 	pub fn merging(threshold: usize) -> Self {
 		Self {
 			merge_threshold: Some(threshold),
 		}
 	}
 
-	/// Merges the placements of each mesh `entities` place more often than the threshold, and returns the entities of
-	/// the level `level` with clusters in their place.
+	/// Merges meshes placed above threshold into cluster meshes and replaces their entities.
 	async fn merge_placements(&self, context: &BakeContext<'_>, level: &str, entities: Vec<EntitySource>) -> Vec<EntitySource> {
 		// Each mesh placed often enough merges into clusters, numbered across the level in file order.
 		let mut merges = Vec::new();
@@ -104,8 +85,7 @@ impl AssetHandler for LevelAssetHandler {
 				let take = |index: usize| entities[index].take().expect("a cut takes each entity once");
 				cells::cut(&context, id, settings, &boxes, take).await?
 			}
-			// A cut level merges nothing: its cells only spawn near a viewpoint, where copies that change detail
-			// together would show.
+			// Cut levels don't merge: cells stream near the viewer where shared cluster LOD pops would show.
 			None => self.merge_placements(&context, id.as_ref(), entities).await,
 		};
 		let LaidOut { level, payload, .. } = lay_out(&entities, None).map_err(report)?;
@@ -115,9 +95,7 @@ impl AssetHandler for LevelAssetHandler {
 	}
 }
 
-/// Starts the bake of every resource `level` links and of every prefab its instances place, without waiting for them,
-/// so they bake while the level is stored and spawned. Resources it references on request bake when something requests
-/// them.
+/// Kicks off non-blocking bakes for all linked resources and prefabs (skipping `on_request` ones) during level storage.
 pub(in super::super) fn start_linked_bakes(context: &BakeContext<'_>, level: &Level) {
 	// Instances repeat their prefab, so link each ID once instead of once per placement.
 	let prefabs = level.instances.iter().map(|instance| instance.resource.as_str());
@@ -131,10 +109,7 @@ pub(in super::super) fn start_linked_bakes(context: &BakeContext<'_>, level: &Le
 	}
 }
 
-/// Clusters `group`'s placements and stores each cluster as a mesh, numbered from `first`, as cluster meshes of the
-/// level `level`. Returns the numbers of the stored clusters, or `None` for a mesh that can't merge.
-///
-/// A mesh that can't merge is reported and left to its entities, since the level still draws without the merge.
+/// Clusters `group`'s placements into numbered cluster meshes (`None` on failure, leaving original entities intact).
 async fn merge_group(context: &BakeContext<'_>, level: &str, group: &MergeGroup, first: usize) -> Option<Range<usize>> {
 	let leave = |cause: &str| {
 		log::warn!(
@@ -174,8 +149,7 @@ async fn merge_group(context: &BakeContext<'_>, level: &str, group: &MergeGroup,
 		Some(capacity) if capacity > 0 => capacity,
 		_ => return leave("The most likely cause is that the mesh has no primitives. Fix the mesh, or place another one."),
 	};
-	// A cluster bakes as the merged mesh does. Lightmap UVs only exist where the bake builds in lightmaps, so the merged
-	// mesh having them says the cluster should too.
+	// Match the source mesh's sidecar settings and lightmap UV presence.
 	let Ok(sidecar) = context.load_sidecar(ResourceId::new(&group.mesh)).await else {
 		return leave(UNBAKED);
 	};
@@ -226,8 +200,7 @@ fn cluster_mesh_id(level: &str, number: usize) -> String {
 	format!("{level}#cluster/{number}")
 }
 
-/// Bakes `primitives` of `mesh` once at each of `placements` into one mesh with the vertex `layout` and `settings`,
-/// and stores it as `id`. Returns the cause and its fix when the mesh doesn't bake or store.
+/// Bakes `primitives` at every `placement` into one cluster mesh stored at `id`.
 async fn bake_cluster(
 	context: &BakeContext<'_>,
 	id: &str,
@@ -267,11 +240,7 @@ struct MergeGroup {
 	placements: Vec<Placement>,
 }
 
-/// Finds the meshes that `entities` place more than `threshold` times, with the entities that place them.
-///
-/// Only an entity that nothing can refer to and that holds nothing but the placement counts: no `id`, and no
-/// component besides `mesh` with a `resource` source and `transform`. Entities group by mesh and parent, so a merged
-/// group still belongs to one parent.
+/// Finds anonymous `(mesh, transform)`-only entities placed > `threshold` times, grouped by `(mesh, parent)` in file order.
 fn repeated_placements(entities: &[EntitySource], threshold: usize) -> Vec<MergeGroup> {
 	let mut groups = Vec::<MergeGroup>::new();
 	// Where each mesh and parent pair's group is, so groups keep the order their first entity has in the file.
@@ -295,12 +264,7 @@ fn repeated_placements(entities: &[EntitySource], threshold: usize) -> Vec<Merge
 	groups
 }
 
-/// Replaces the entities of each group in `merges` with one entity for each of the group's paired cluster meshes of
-/// the level `level`, and returns the level's entities.
-///
-/// A cluster entity holds a `mesh` with the `resource` source that names its cluster mesh, and no transform, since the
-/// cluster mesh holds its copies where they were placed. The clusters take the place of the group's first entity,
-/// and belong to the group's parent.
+/// Replaces each merged group's entities with transformless cluster mesh entities placed at the group's first entity under its parent.
 fn cluster_entities(entities: Vec<EntitySource>, level: &str, merges: &[(MergeGroup, Range<usize>)]) -> Vec<EntitySource> {
 	// The clusters that take each entity's place, and whether the entity itself leaves.
 	let mut clusters_at: Vec<Option<Range<usize>>> = entities.iter().map(|_| None).collect();
@@ -376,9 +340,7 @@ pub(super) fn segment_proxy(entity: &EntitySource) -> Option<&str> {
 	Some(resource)
 }
 
-/// Reads the components of each entity of a stored level back, in spawn order, without its ids, parents, or instances.
-///
-/// Returns `None` when `payload` doesn't hold what `level` describes.
+/// Reconstructs stored entity components in spawn order (without ids/parents/instances); `None` if payload is malformed.
 pub(super) fn stored_components(level: &Level, payload: &[u8]) -> Option<Vec<EntitySource>> {
 	let mut components: Vec<_> = (0..level.entities).map(|_| Vec::new()).collect();
 	for kind in &level.kinds {
@@ -399,10 +361,7 @@ pub(super) fn stored_components(level: &Level, payload: &[u8]) -> Option<Vec<Ent
 	)
 }
 
-/// Reads the value that starts with `token` and goes on in `tokens`, as [`write_value`] wrote it.
-///
-/// Returns `None` for a malformed value and for a reference to an entity or a parameter, which only means something
-/// within its level.
+/// Decodes one token value as written by [`write_value`]; `None` for malformed tokens or level-local entity/param refs.
 fn read_value(token: Token<'_>, tokens: &mut Tokens<'_, '_>) -> Option<Value> {
 	Some(match token {
 		Token::Null => Value::Null,
@@ -438,10 +397,7 @@ fn read_value(token: Token<'_>, tokens: &mut Tokens<'_, '_>) -> Option<Value> {
 	})
 }
 
-/// Returns how a `transform` payload places its entity, where a missing payload or field takes the identity's value.
-///
-/// Returns `None` for a payload the `transform` kind rejects, so its entity stays and the spawn reports it, and for
-/// a zero scale, which leaves no surface to merge.
+/// Parses a `transform` payload into a [`Placement`] (`None` if invalid or zero-scaled, leaving it unmerged).
 fn placement(transform: Option<&Value>) -> Option<Placement> {
 	let (mut position, mut scale, mut orientation) = ([0.0; 3], [1.0; 3], [0.0, 0.0, 0.0, 1.0]);
 	match transform {
@@ -489,14 +445,7 @@ fn numbers<const N: usize>(value: &Value) -> Option<[f32; N]> {
 	Some(numbers)
 }
 
-/// Parses a `.level` source, checks it, and lays it out as the level's model and payload.
-///
-/// Tools and tests that spawn a level from memory call it directly. It clusters no placements, which needs the baked
-/// meshes: bake the level through its asset handler for that. Returns the cause and fix of the first problem found,
-/// ready to follow a statement of what failed.
-///
-/// Also returns where each entity sits in the file, by spawn index, so a tool can find the source of a spawned
-/// entity, such as the one an editor's click lands on.
+/// Parses and lays out a `.level` in memory without mesh clustering; returns `(level, payload, spawn_to_file_order)`.
 pub fn bake_level(source: &[u8]) -> Result<(Level, Vec<u8>, Vec<usize>), String> {
 	let LevelSource { entities, .. } = parse(source)?;
 	let laid = lay_out(&entities, None)?;
@@ -522,10 +471,7 @@ pub(in super::super) struct LaidOut {
 	pub(in super::super) order: Vec<usize>,
 }
 
-/// Checks `entities` and lays them out as a level's model and payload.
-///
-/// `parameters` are a prefab's parameters with their defaults, which its payloads may refer to; a level has none and
-/// rejects every parameter reference.
+/// Validates `entities` and lays out their binary payload (`parameters` present only for prefabs; levels reject `$parameter`).
 pub(in super::super) fn lay_out(entities: &[EntitySource], parameters: Option<&Object>) -> Result<LaidOut, String> {
 	let count = u32::try_from(entities.len())
 		.ok()
@@ -745,9 +691,7 @@ fn index_ids(entities: &[EntitySource]) -> Result<HashMap<&str, usize>, String> 
 	Ok(ids)
 }
 
-/// Returns the entities' file positions ordered so each parent comes before its children, otherwise in file order.
-///
-/// Returns the position of an entity on a parent cycle when the parents don't form a tree.
+/// Returns entity file indices ordered parents-first (preserving file order), or `Err(index)` on a parent cycle.
 fn parents_first(parents: &[Option<usize>]) -> Result<Vec<usize>, usize> {
 	#[derive(Clone, Copy, PartialEq)]
 	enum State {
@@ -795,9 +739,7 @@ struct KindColumn {
 	runs: Vec<u32>,
 }
 
-/// Groups every component by kind, in spawn order, encoding each payload as tokens.
-///
-/// `references` resolves the entity and parameter references the payloads hold.
+/// Groups components by kind in spawn order, tokenizing payloads and resolving entity/parameter `references`.
 fn group_kinds<'s>(
 	entities: &'s [EntitySource],
 	order: &[usize],
@@ -833,10 +775,7 @@ fn group_kinds<'s>(
 	Ok(kinds)
 }
 
-/// Appends `value` to `writer` as tokens, writing `$entity`, `$parameter`, and `$resource` objects as references, and
-/// records each resource it references in `resources`.
-///
-/// The error completes a sentence about the value.
+/// Encodes `value` as tokens (resolving `$entity`/`$parameter`/`$resource` and recording `resources`); errors complete a sentence.
 fn write_value<'v>(
 	writer: &mut TokenWriter,
 	value: &'v Value,
@@ -912,8 +851,7 @@ fn write_value<'v>(
 	Ok(())
 }
 
-/// Returns the value of a resource reference's `on_request` field, or `None` for a reference without the field or any
-/// other object.
+/// Returns a resource reference's `on_request` flag, or `None` if absent or not a resource reference.
 fn on_request(fields: &[(String, Value)]) -> Result<Option<bool>, String> {
 	if !fields.iter().any(|(key, _)| key == RESOURCE_REFERENCE) {
 		return Ok(None);
@@ -936,11 +874,7 @@ fn links(resources: &ResourceReferences<'_>, on_request: bool) -> Vec<Link> {
 		.collect()
 }
 
-/// Returns the ID an object's `$resource` field names, or `None` for an object without the field.
-///
-/// `fields` are the object's fields and `as_str` reads a value as a string, so files parsed into other value types,
-/// such as sequences, report references the way levels do. The error completes a sentence about the object: a
-/// malformed reference, or one with an empty ID.
+/// Extracts a `$resource` ID from generic object `fields`, rejecting malformed or empty-ID references.
 pub(in super::super) fn resource_reference<'v, V: 'v>(
 	fields: impl IntoIterator<Item = (&'v String, &'v V)>,
 	as_str: impl Fn(&'v V) -> Option<&'v str>,
@@ -954,8 +888,7 @@ pub(in super::super) fn resource_reference<'v, V: 'v>(
 	Ok(id)
 }
 
-/// Returns the string an object holding the field `marker` refers to, or `None` for an object without it. An object
-/// with the field and anything else, or with a field that isn't a string, is a malformed `noun` reference.
+/// Extracts the sole string field `marker` if present, rejecting extra fields or non-string values.
 fn reference<'v, V: 'v>(
 	fields: impl IntoIterator<Item = (&'v String, &'v V)>,
 	as_str: impl Fn(&'v V) -> Option<&'v str>,
@@ -986,9 +919,7 @@ fn pairs(fields: &[(String, Value)]) -> impl Iterator<Item = (&String, &Value)> 
 	fields.iter().map(|(key, value)| (key, value))
 }
 
-/// Appends `value` to `writer` as tokens, where no entity or parameter can be referred to.
-///
-/// A resource reference is written, but nothing links it, since the value isn't part of a bake.
+/// Encodes a standalone `value` as tokens without entity/parameter resolution or resource linking.
 pub(in super::super) fn write_plain_value(writer: &mut TokenWriter, value: &Value) -> Result<(), String> {
 	write_value(writer, value, &References::default(), &mut ResourceReferences::new())
 }
@@ -1059,8 +990,7 @@ impl EntitySource {
 		&self.components
 	}
 
-	/// Returns an entity with no id, parent, or prefab that holds `components`, for importers that lay out levels
-	/// from other formats.
+	/// Constructs an anonymous entity holding `components`, for format importers.
 	pub(in super::super) fn with_components(components: Object) -> Self {
 		Self {
 			id: None,
@@ -1071,8 +1001,7 @@ impl EntitySource {
 	}
 }
 
-/// The `InstanceSource` struct is the authored form of an entity's `prefab` field: the prefab it places and the
-/// parameters it sets.
+/// Authored `prefab` field on an entity: prefab resource ID and parameter overrides.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstanceSource {
@@ -1081,8 +1010,7 @@ struct InstanceSource {
 	parameters: Object,
 }
 
-/// The `Value` enum is one authored payload value, kept apart from serde_json so that repeated keys and non-finite
-/// numbers are rejected instead of folded away, and keys keep their order.
+/// Authored payload value (separate from `serde_json::Value` to reject duplicate keys/non-finite floats and preserve key order).
 pub(in super::super) enum Value {
 	Null,
 	Bool(bool),
@@ -1293,8 +1221,7 @@ mod tests {
 	/// The triangles of the mesh a `.leaf` file bakes into. None share a vertex, so 36 copies fit one primitive.
 	const LEAF_TRIANGLES: u32 = 600;
 
-	/// The `LeafHandler` struct bakes any `.leaf` file into a mesh of separate triangles, for levels to place, and
-	/// `leaf.variant` into the alpha-masked variant that mesh draws with.
+	/// Test handler baking `.leaf` into separate triangles and `leaf.variant` into an alpha-masked variant.
 	struct LeafHandler;
 
 	impl asset::handler::AssetHandler for LeafHandler {
@@ -1359,8 +1286,7 @@ mod tests {
 		}
 	}
 
-	/// Bakes a level that places `leaf.leaf` `count` times along x, one unit apart, beside one entity with an `id`
-	/// and one with a `name`, which also place it. Returns the level, its payload, and the baked resources.
+	/// Bakes a level with `count` mergeable `leaf.leaf` placements plus two non-mergeable ones (id + extra component).
 	async fn bake_placements(count: usize) -> (Level, Vec<u8>, ResourceManager) {
 		let assets = asset::storage_backend::tests::TestStorageBackend::new();
 		let resources = resource::storage_backend::MemoryStorageBackend::new();

@@ -1,11 +1,5 @@
-//! Storage that the lanes of an [`Alley`](super::Alley) dispatch write side by side without locks.
-//!
-//! A stage that runs on every lane reaches its data through a shared reference, so the data has to say which lane
-//! may write which part of it. The types here hold that rule and check it: [`LaneOwned`] gives every lane a slot of
-//! its own, and [`LaneRanges`] gives every lane a range of one array, or the items that the lane's share of a batch
-//! of [`PairBatches`](super::PairBatches) claims. Both are lent to one alley with `lend`, and both switch between
-//! lanes writing their own part and everyone reading everything, which takes exclusive access and so happens in a
-//! stage that runs on one lane, such as [`ConcreteLane::broadcast_mut`].
+//! Lock-free lane-partitioned storage for [`Alley`](super::Alley) dispatches: [`LaneOwned`] (per-lane slots) and [`LaneRanges`] (disjoint slices or [`PairBatches`](super::PairBatches)).
+//! Both are bound to one alley via `lend` and switch between split writes and joined reads in single-lane stages (e.g. [`ConcreteLane::broadcast_mut`]).
 
 #![expect(
 	clippy::disallowed_types,
@@ -22,34 +16,22 @@ use utils::{StableVec, stable_vec::SlotsMut};
 
 use super::{ConcreteLane, Lane as _, shared_range};
 
-/// The `AlleyId` struct names one [`Alley`](super::Alley), so that storage lent to its lanes can tell them from the
-/// lanes of any other alley.
-///
-/// Get it from [`Alley::id`](super::Alley::id) and pass it to [`LaneOwned::lend`] or [`LaneRanges::lend`].
+/// Unique identity for a live [`Alley`](super::Alley) (from [`Alley::id`](super::Alley::id)), passed to `lend`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlleyId(NonZeroUsize);
 
 impl AlleyId {
-	/// Returns the identifier of the alley that owns `allocation`, a heap allocation that lives exactly as long as the
-	/// alley and moves with it.
-	///
-	/// No two live alleys own the same allocation, so no two live alleys share an identifier. An alley created after
-	/// another one is dropped may reuse its address, which is harmless: lanes of a dropped alley no longer run, so
-	/// storage lent to it still reaches the lanes of only one running alley.
+	/// Derives an id from the address of an alley-owned heap allocation (unique among live alleys; reuse after drop is harmless).
 	pub(super) fn owning<T>(allocation: &T) -> Self {
 		Self(NonZeroUsize::new(std::ptr::from_ref(allocation).addr()).expect("A reference is never null."))
 	}
 }
 
-/// The `Padded` struct keeps a value on cache lines of its own, so that a lane that writes it does not slow down the
-/// lane that writes the next one.
+/// Cache-line-aligned wrapper preventing false sharing between adjacent lane slots.
 #[repr(align(128))]
 pub(super) struct Padded<T>(pub(super) T);
 
-/// Panics unless `lane` belongs to the alley that storage was lent to.
-///
-/// Two lanes of one alley never have the same index while both run, because an alley runs one dispatch at a time.
-/// Lanes of different alleys do, so only one alley's lanes may reach storage that is split by lane index.
+/// Panics unless `lane` belongs to the alley that owns this storage (distinct alleys can share lane indices).
 pub(super) fn check_lent(lent_to: Option<AlleyId>, lane: &ConcreteLane<'_>) {
 	assert!(
 		lent_to == Some(lane.alley()),
@@ -65,14 +47,7 @@ pub(super) fn take(taken: &Cell<bool>) {
 	);
 }
 
-/// The `LaneOwned` struct gives every lane of a dispatch a value of its own to write without a lock, which one lane
-/// can then collect, or every lane read.
-///
-/// Use it for what lanes produce side by side, such as each lane's share of a result. Before a dispatch, call
-/// [`Self::lend`] and [`Self::grow`]. In a stage that runs on every lane, each lane reaches its value with
-/// [`Self::own`]. A stage that runs on one lane has exclusive access, and reads every value with
-/// [`Self::iter_mut`]. To let every lane read every value, call [`Self::join`] in such a stage, and then
-/// [`Self::all`] from the lanes, until [`Self::split`].
+/// Per-lane lock-free storage: call [`Self::lend`] and [`Self::grow`] before dispatch, [`Self::own`] per lane, and [`Self::iter_mut`] or [`Self::join`]/[`Self::all`] in single-lane stages.
 pub struct LaneOwned<S> {
 	slots: Vec<Padded<Slot<S>>>,
 	/// The alley whose lanes may take the slots.
@@ -88,11 +63,7 @@ struct Slot<S> {
 	value: UnsafeCell<S>,
 }
 
-// SAFETY: Through a shared reference, a slot is only reached by `own` and by `all`. `own` only reaches the slot of a
-// lane of the one alley the storage is lent to, and no two running lanes of an alley share an index, so no two
-// threads reach one slot. It refuses while the storage is joined, and `all` refuses unless it is, and changing that
-// takes exclusive access, so no slot is read while a lane writes it. A lane's value moves to that lane's thread, so
-// values have to be `Send`; `all` asks for `Sync` itself.
+// SAFETY: `own` restricts writes to unique lane indices of one lent alley while unjoined, `all` only reads while joined (requiring `Sync`), and switching requires `&mut self`; `S: Send` covers cross-thread access.
 #[allow(unsafe_code, reason = "Lanes each reach their own slot.")]
 unsafe impl<S: Send> Sync for LaneOwned<S> {}
 
@@ -112,8 +83,7 @@ impl<S> LaneOwned<S> {
 		self.lent_to = Some(alley);
 	}
 
-	/// Makes sure there is a slot for each of `lanes` lanes. Slots are only added, so each lane keeps the value it
-	/// had.
+	/// Grows storage to at least `lanes` slots, preserving existing slot values.
 	pub fn grow(&mut self, lanes: usize)
 	where
 		S: Default,
@@ -128,8 +98,7 @@ impl<S> LaneOwned<S> {
 		}
 	}
 
-	/// Lets every lane read every slot with [`Self::all`], and keeps lanes from taking their own until
-	/// [`Self::split`].
+	/// Switches to shared read mode via [`Self::all`], blocking [`Self::own`] until [`Self::split`].
 	pub fn join(&mut self) {
 		self.joined = true;
 	}
@@ -139,18 +108,12 @@ impl<S> LaneOwned<S> {
 		self.joined = false;
 	}
 
-	/// Returns every slot's value, in lane order. Use it in a stage that runs on one lane, to collect what the lanes
-	/// left.
+	/// Iterates over all slots mutably in lane order (single-lane collection).
 	pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = &mut S> {
 		self.slots.iter_mut().map(|slot| slot.0.value.get_mut())
 	}
 
-	/// Returns this lane's value, for the lane to read and write until the returned guard is dropped.
-	///
-	/// # Panics
-	///
-	/// Panics if the slots are not lent to the lane's alley, if they are joined, if the lane has no slot, or if the
-	/// lane still holds its value from an earlier call.
+	/// Exclusively borrows this lane's slot until dropped; panics if unlent, joined, out of bounds, or already taken.
 	pub fn own<'a>(&'a self, lane: &ConcreteLane<'_>) -> Owned<'a, S> {
 		check_lent(self.lent_to, lane);
 		assert!(
@@ -167,11 +130,7 @@ impl<S> LaneOwned<S> {
 		Owned { slot: &slot.0 }
 	}
 
-	/// Returns every slot's value, in lane order, once [`Self::join`] let every lane read them.
-	///
-	/// # Panics
-	///
-	/// Panics unless the slots are joined.
+	/// Iterates over all slots immutably in lane order; panics unless [`Self::join`]ed.
 	#[allow(unsafe_code, reason = "Joined slots are only read.")]
 	pub fn all(&self) -> impl ExactSizeIterator<Item = &S> + Clone
 	where
@@ -181,8 +140,7 @@ impl<S> LaneOwned<S> {
 			self.joined,
 			"Lane storage is not joined. The most likely cause is reading every lane's slot before a one-lane stage called `join`."
 		);
-		// SAFETY: While the slots are joined, `own` hands out no value, and nothing else writes one through a shared
-		// reference. Leaving that state takes exclusive access, which ends these references first.
+		// SAFETY: Joined mode blocks `own` writes, and leaving joined mode requires `&mut self`.
 		self.slots.iter().map(|slot| unsafe { &*slot.0.value.get() })
 	}
 }
@@ -197,8 +155,7 @@ impl<S> Deref for Owned<'_, S> {
 
 	#[allow(unsafe_code, reason = "The guard is the only access to its lane's slot.")]
 	fn deref(&self) -> &S {
-		// SAFETY: `LaneOwned::own` made this guard for the one lane that may reach the slot, and marked the slot
-		// taken so that the lane gets no second guard.
+		// SAFETY: `LaneOwned::own` proved unique lane access and marked the slot taken.
 		unsafe { &*self.slot.value.get() }
 	}
 }
@@ -217,15 +174,8 @@ impl<S> Drop for Owned<'_, S> {
 	}
 }
 
-/// The `SplitByRange` trait describes storage whose items different threads can change at the same time, as long as
-/// each keeps to its own range of them. Implement it to let [`LaneRanges`] split that storage between lanes.
-///
-/// # Safety
-///
-/// Pieces of ranges that do not overlap must reach different memory, and none may reach what the storage's methods
-/// that take a shared reference write. A piece of a range that reaches past [`Self::count`] must be cut short or
-/// panic. What [`Self::reborrow`] returns must reach no more than the piece it was made from. If the storage is
-/// `Sync`, its pieces must be sound to use from another thread than the one that owns it.
+/// Storage partitionable into disjoint mutable ranges for [`LaneRanges`].
+/// # Safety: Disjoint ranges must not alias or overlap `&self` writes, out-of-bounds ranges must clamp/panic, `reborrow` must stay within its piece, and pieces of `Sync` storage must be usable across threads.
 #[allow(unsafe_code, reason = "Implementors promise that pieces of different ranges are apart.")]
 pub unsafe trait SplitByRange {
 	/// What one thread gets of its range, such as a slice of it.
@@ -236,32 +186,21 @@ pub unsafe trait SplitByRange {
 	/// Returns the number of items that ranges are taken of.
 	fn count(&self) -> usize;
 
-	/// Returns the items in `range`, for one thread to change.
-	///
-	/// # Safety
-	///
-	/// Until the last use of the piece, nothing else may reach the items in `range`: not another piece of a range
-	/// that overlaps, and not any other method of the storage, on any thread.
+	/// Returns a mutable piece for `range`.
+	/// # Safety: Caller must ensure exclusive access to `range` across all threads for the piece's lifetime.
 	#[allow(unsafe_code, reason = "The caller keeps everything else from the range.")]
 	unsafe fn piece(&self, range: Range<usize>) -> Self::Piece<'_>;
 
-	/// Returns `piece` again, for as long as it is borrowed here. [`RangeOwned`] hands a lane its piece this way, so
-	/// that the lane cannot keep it past the guard.
+	/// Reborrows `piece` for the guard's borrow lifetime so [`RangeOwned`] cannot leak it.
 	fn reborrow<'piece>(piece: &'piece mut Self::Piece<'_>) -> Self::Piece<'piece>;
 }
 
-/// The `LaneCells` struct holds an array that lanes write side by side, each its own items. Put it in a
-/// [`LaneRanges`] to give each lane a range of it.
-///
-/// It reads like a slice. Size it with [`Self::resize`].
+/// Slice-backed `UnsafeCell` array for disjoint parallel writes via [`LaneRanges`]; resize with [`Self::resize`].
 pub struct LaneCells<T> {
 	pub(super) items: Vec<UnsafeCell<T>>,
 }
 
-// SAFETY: A shared reference only reads the items, except through `SplitByRange::piece` and through what
-// `LaneRanges` hands out of the items it wraps. A piece is unsafe to make, and its maker keeps every other access
-// from the items it writes, as `LaneRanges` does for its own. Items move to other threads that way, so they have to
-// be `Send` as well.
+// SAFETY: `&self` only reads unless callers uphold `SplitByRange::piece` / `LaneRanges` exclusivity; `T: Send + Sync` covers cross-thread access.
 #[allow(unsafe_code, reason = "Writers through a shared reference keep to their own items.")]
 unsafe impl<T: Send + Sync> Sync for LaneCells<T> {}
 
@@ -286,8 +225,7 @@ impl<T> Deref for LaneCells<T> {
 
 	#[allow(unsafe_code, reason = "Cells have the layout of their items.")]
 	fn deref(&self) -> &[T] {
-		// SAFETY: An `UnsafeCell<T>` is laid out like a `T`. Whoever writes an item through a shared reference
-		// promised that nothing reads it meanwhile.
+		// SAFETY: `UnsafeCell<T>` is layout-compatible with `T`, and no concurrent writer aliases while `&self` is read.
 		unsafe { std::slice::from_raw_parts(self.items.as_ptr().cast::<T>(), self.items.len()) }
 	}
 }
@@ -300,8 +238,7 @@ impl<T> DerefMut for LaneCells<T> {
 	}
 }
 
-// SAFETY: A piece is a slice of the range it was asked for, and slices of ranges that do not overlap are apart.
-// Slicing past the end panics. No method writes through a shared reference.
+// SAFETY: Non-overlapping sub-slices are disjoint, out-of-bounds panics, and no `&self` method mutates.
 #[allow(unsafe_code, reason = "Slices of ranges that do not overlap are apart.")]
 unsafe impl<T> SplitByRange for LaneCells<T> {
 	type Piece<'a>
@@ -316,8 +253,7 @@ unsafe impl<T> SplitByRange for LaneCells<T> {
 	#[allow(unsafe_code, reason = "The caller keeps everything else from the range.")]
 	unsafe fn piece(&self, range: Range<usize>) -> &mut [T] {
 		let cells = &self.items[range];
-		// SAFETY: The cells allow writing through a shared reference, and the caller keeps everything else from
-		// them, so this is the only access to these items.
+		// SAFETY: Caller guarantees exclusive access to `range` through `UnsafeCell`.
 		unsafe { std::slice::from_raw_parts_mut(UnsafeCell::raw_get(cells.as_ptr()), cells.len()) }
 	}
 
@@ -326,8 +262,7 @@ unsafe impl<T> SplitByRange for LaneCells<T> {
 	}
 }
 
-// SAFETY: A piece yields the values of the slots in its range, which are apart from those of other slots, and
-// leaves out the slots past the last one. `StableVec` writes nothing through a shared reference.
+// SAFETY: Disjoint slot ranges do not alias, trailing out-of-bounds slots are skipped, and no `&self` method mutates.
 #[allow(unsafe_code, reason = "The values of different slots are apart.")]
 unsafe impl<T> SplitByRange for StableVec<T> {
 	type Piece<'a>
@@ -358,19 +293,11 @@ pub(super) enum RangeSplit {
 	Even(usize),
 	/// Each lane's range starts at its entry of `starts` and ends at the next one.
 	At,
-	/// Each lane has the items that its share of the groups of one batch names, in the batches the storage keeps.
-	/// See [`PairBatches`](super::PairBatches).
+	/// Partitioned by [`PairBatches`](super::PairBatches) groups.
 	Batches,
 }
 
-/// The `LaneRanges` struct gives every lane of a dispatch a range of one array to write without a lock, while it
-/// keeps the ranges apart.
-///
-/// Use it for work that every lane does to its own stretch of some items. Before a dispatch, call [`Self::lend`].
-/// With exclusive access, as a stage that runs on one lane has, call [`Self::split`] to give lanes balanced ranges
-/// or [`Self::split_at`] to choose where each starts. In a stage that runs on every lane, each lane reaches its
-/// range with [`Self::own`]. Call [`Self::join`] to let every lane read every item with [`Self::all`] instead,
-/// which is also how new storage starts.
+/// Lock-free disjoint range partitioning of `C` across alley lanes: [`Self::lend`], then [`Self::split`]/[`Self::split_at`] for [`Self::own`] or [`Self::join`] for [`Self::all`].
 pub struct LaneRanges<C> {
 	pub(super) items: C,
 	/// The alley whose lanes may take ranges.
@@ -380,17 +307,11 @@ pub struct LaneRanges<C> {
 	starts: Vec<usize>,
 	/// For each lane, whether it holds its part of the items. Only that lane reads or writes its entry.
 	pub(super) taken: Vec<Padded<Cell<bool>>>,
-	/// The batches of the items that [`RangeSplit::Batches`] splits them by. They live here, beside the items they
-	/// name, so that a lane can only reach items through the batches of these items.
+	/// Pair batches coupled to these items for [`RangeSplit::Batches`] access.
 	pub(super) batches: super::pair_batches::PairBatches,
 }
 
-// SAFETY: Through a shared reference, the items are only reached by `own` and by `all`. `own` only gives a lane of
-// the one alley the storage is lent to its own range, no two running lanes of an alley share an index, and the
-// ranges of different lanes do not overlap, so no two threads reach one item. It refuses while the storage is
-// joined, and `all` refuses unless it is, and changing that takes exclusive access, so no item is read while a lane
-// writes it. A lane's entry of `taken` is only reached by that lane. `SplitByRange` makes pieces of `Sync` storage
-// sound to use from other threads.
+// SAFETY: `own` hands each unique lane of one lent alley a disjoint range while split, `all` reads only while joined, switching requires `&mut self`, `taken[i]` is lane-local, and `SplitByRange + Sync` makes pieces cross-thread sound.
 #[allow(unsafe_code, reason = "Lanes each reach their own range.")]
 unsafe impl<C: SplitByRange + Sync> Sync for LaneRanges<C> {}
 
@@ -418,23 +339,13 @@ impl<C> LaneRanges<C> {
 		self.lent_to = Some(alley);
 	}
 
-	/// Gives each of `lanes` lanes a balanced range of the items to take with [`Self::own`], and keeps lanes from
-	/// reading the others' until [`Self::join`].
-	///
-	/// The ranges follow the number of items as it is when a lane takes its range, so items can be added or removed
-	/// in between.
+	/// Splits into balanced ranges for `lanes` (computed dynamically from current item count on [`Self::own`]).
 	pub fn split(&mut self, lanes: usize) {
 		self.split = RangeSplit::Even(lanes);
 		self.track(lanes);
 	}
 
-	/// Gives each lane the range from its entry of `starts` to the next one, to take with [`Self::own`], and keeps
-	/// lanes from reading the others' until [`Self::join`]. `starts` has one entry for each lane and then the end of
-	/// the last lane's range.
-	///
-	/// # Panics
-	///
-	/// Panics if `starts` do not ascend.
+	/// Splits by explicit ascending boundary offsets `starts` (length = lanes + 1); panics if not sorted.
 	pub fn split_at(&mut self, starts: impl IntoIterator<Item = usize>) {
 		self.starts.clear();
 		self.starts.extend(starts);
@@ -446,8 +357,7 @@ impl<C> LaneRanges<C> {
 		self.track(self.starts.len().saturating_sub(1));
 	}
 
-	/// Lets every lane read every item with [`Self::all`], and keeps lanes from taking ranges until the items are
-	/// split again.
+	/// Switches to shared read mode via [`Self::all`], blocking [`Self::own`] until re-split.
 	pub fn join(&mut self) {
 		self.split = RangeSplit::Joined;
 	}
@@ -457,11 +367,7 @@ impl<C> LaneRanges<C> {
 		&mut self.items
 	}
 
-	/// Returns the items, once [`Self::join`] let every lane read them.
-	///
-	/// # Panics
-	///
-	/// Panics while the items are split.
+	/// Returns shared access to all items; panics if not [`Self::join`]ed.
 	pub fn all(&self) -> &C {
 		assert!(
 			matches!(self.split, RangeSplit::Joined),
@@ -479,12 +385,7 @@ impl<C> LaneRanges<C> {
 }
 
 impl<C: SplitByRange> LaneRanges<C> {
-	/// Returns this lane's range of the items, for the lane to read and write until the returned guard is dropped.
-	///
-	/// # Panics
-	///
-	/// Panics if the items are not lent to the lane's alley, if they are joined, if they are split between fewer
-	/// lanes than this one's index, or if the lane still holds its range from an earlier call.
+	/// Exclusively borrows this lane's range until dropped; panics if unlent, joined, batch-split, out of bounds, or already taken.
 	#[allow(unsafe_code, reason = "Lanes of one alley take ranges that do not overlap.")]
 	pub fn own<'a>(&'a self, lane: &ConcreteLane<'_>) -> RangeOwned<'a, C> {
 		check_lent(self.lent_to, lane);
@@ -504,20 +405,13 @@ impl<C: SplitByRange> LaneRanges<C> {
 		};
 		let taken = &self.taken[index].0;
 		take(taken);
-		// SAFETY: The lane belongs to the one alley these items are lent to, and no two running lanes of an alley
-		// share an index. The ranges of different indices do not overlap: balanced ranges never do, and the other
-		// ones follow starts that ascend. `taken` keeps this lane from a second piece of its range until the guard
-		// that holds this one is dropped, and nothing reads the items while they are split.
+		// SAFETY: Unique lane index of lent alley + disjoint even/ascending ranges + `taken` guard + no reads while split guarantee exclusive access.
 		let piece = unsafe { self.items.piece(range.clone()) };
 		RangeOwned { piece, range, taken }
 	}
 }
 
-/// The `RangeOwned` struct lends a lane its range of a [`LaneRanges`] until it is dropped.
-///
-/// [`Self::items`] returns what the storage gives of a range: an iterator over slots and values for a
-/// [`StableVec`], and a slice for [`LaneCells`], which this also reads like. [`Self::range`] tells which items
-/// those are.
+/// RAII guard for one lane's [`LaneRanges`] slice; access via [`Self::items`], [`Self::range`], or `Deref` for [`LaneCells`].
 pub struct RangeOwned<'a, C: SplitByRange + 'a> {
 	/// The lane's items. They are only handed out for as long as this guard is borrowed, so that none outlives it.
 	piece: C::Piece<'a>,
@@ -624,8 +518,7 @@ pub(super) mod tests {
 		assert_eq!(slots.iter_mut().map(|slot| *slot).collect::<Vec<_>>(), [11, 12, 13]);
 	}
 
-	/// Runs `stages` on one lane of `alley` with `storage`, and returns what it panicked with, if it did. One lane
-	/// runs on the calling thread, so what comes back is what that lane panicked with.
+	/// Runs `stages` on one lane (calling thread) and returns its panic message, if any.
 	fn refusal<T: Send + Sync>(
 		alley: &mut Alley,
 		storage: &mut T,

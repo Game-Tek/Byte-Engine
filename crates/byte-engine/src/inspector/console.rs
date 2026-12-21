@@ -1,10 +1,5 @@
-//! The terminal console: a full-screen view of the application's log or its bakes, with a command line under it.
-//!
-//! The console is a second transport over the [`DefaultInspector`], beside the
-//! [`HttpInspectorServer`](super::http::HttpInspectorServer). [`GraphicsApplication`] starts it with [`spawn`]. Its
-//! `set` command changes a runtime setting through [`DefaultInspector::update_configuration`]; `entities` finds
-//! entities through [`DefaultInspector::entities`], and `post` changes one through [`DefaultInspector::post_message`].
-//! See the [console reference](/docs/reference/console) for the screen, the keys, and the commands.
+//! Full-screen terminal console transport over [`DefaultInspector`] (alongside [`HttpInspectorServer`](super::http::HttpInspectorServer)).
+//! Started by [`spawn`] from [`GraphicsApplication`]; supports `set`, `entities`, `post`, and `help`.
 //!
 //! [`GraphicsApplication`]: crate::application::graphics::GraphicsApplication
 
@@ -89,8 +84,7 @@ const COMMANDS: [CommandSpec; 4] = [
 	},
 ];
 
-/// The modifier that, with a view's number, shows that view: Cmd on macOS, as for its terminals' tabs, and Alt
-/// elsewhere, which every terminal reports and the desktop leaves alone, unlike Super.
+/// Modifier for numbered view switching: Cmd on macOS, Alt elsewhere (avoids desktop Super grabs).
 const VIEW_MODIFIER: KeyModifiers = if cfg!(target_os = "macos") {
 	KeyModifiers::SUPER
 } else {
@@ -112,23 +106,11 @@ const COMPLETION_ROWS: usize = 8;
 /// How often the entities view refreshes, since entities move and spawn without the console hearing of it.
 const ENTITIES_REFRESH: Duration = Duration::from_millis(250);
 
-/// The stream the asset manager reports its bakes on; see the
-/// [bake stream reference](/docs/reference/resource-management#bake-stream).
+/// Asset manager bake stream name.
 const BAKES_STREAM: &str = "bakes";
 
-/// Starts the console on an application thread when the `enabled` parameter isn't `false` and both standard input and
-/// standard output are terminals. Otherwise it returns `None` and never touches the terminal, so runs in pipelines,
-/// test harnesses, and agents keep their standard input and output.
-///
-/// The console ends when `events` delivers [`Events::Close`]; join the returned thread on shutdown so the terminal is
-/// restored before the process exits.
-///
-/// # Parameters
-/// Read from `parameters`, the `console` subtree of the application's:
-/// - `enabled`: Starts the console (`true`) or never starts it (`false`). Set it to `false` when the application reads
-///   standard input or writes standard output itself. The default is `true`.
-///
-/// Next, type `help` in the terminal, or see the [console reference](/docs/reference/console).
+/// Spawns the console thread when `console.enabled` isn't `false` and stdio are TTYs (otherwise `None` so pipes/tests stay untouched).
+/// Ends on [`Events::Close`]; join the returned thread on shutdown to restore the terminal.
 pub fn spawn(
 	inspector: EntityHandle<DefaultInspector>,
 	waker: LoopWaker,
@@ -166,8 +148,7 @@ pub fn spawn(
 		}
 		ratatui::restore();
 
-		// The screen the log was drawn on is gone; write the log where it would have gone without the console, so it
-		// stays in the terminal's history.
+		// Replay captured logs to stderr after leaving alternate screen so they remain in scrollback.
 		let mut stderr = io::stderr().lock();
 		for entry in log_capture::end() {
 			let _ = writeln!(stderr, "{}", entry.text);
@@ -200,9 +181,7 @@ fn run(
 		}
 		let now = Instant::now();
 		console.collect_results(inspector, now);
-		// Redraw only when a line arrived, a key or resize changed the screen, a result came in, a stream record
-		// arrived for the bakes view, a second passed while it shows bakes running, or the entities view is due to
-		// refresh.
+		// Redraw only when logs, input, results, active bakes, or the entities refresh interval advance.
 		let elapsed = now.saturating_duration_since(start);
 		let view = console.shown_view();
 		let revision = (
@@ -261,8 +240,7 @@ fn latest_bakes(inspector: &DefaultInspector) -> Option<(Instant, BakeState)> {
 	Some((received, state))
 }
 
-/// The `View` enum is what the console's pane shows; [`VIEW_MODIFIER`] and a view's number shows it, and F2 shows the
-/// next one.
+/// Active console pane view, switched via [`VIEW_MODIFIER`]+digit or F2.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum View {
 	#[default]
@@ -324,8 +302,7 @@ struct Awaiting {
 	reported_pending: bool,
 }
 
-/// The `Console` struct is what the console shows and edits, apart from the terminal, so keys and commands can be
-/// tested without one.
+/// Terminal-independent console state so keys and commands can be unit-tested without a TTY.
 #[derive(Default)]
 struct Console {
 	/// The command line being typed.
@@ -357,14 +334,12 @@ struct Console {
 /// The `Completion` struct is the list Tab opened over the command line, which further presses of Tab cycle through.
 #[derive(Debug, Default)]
 struct Completion {
-	/// The character index in the command line where the completed word starts. A candidate replaces the line from
-	/// here to the cursor.
+	/// Character index where the completed word starts (replaced up to cursor).
 	start: usize,
 	candidates: Vec<Candidate>,
 	/// The candidate in the command line, once Tab has cycled to one.
 	selected: Option<usize>,
-	/// What the word holds and accepts, such as "render.motion-blur.taps is 8 and takes a whole number from 1 through
-	/// 32".
+	/// Current value and accepted-input hint shown under the completion list.
 	hint: Option<String>,
 }
 
@@ -461,10 +436,7 @@ impl Console {
 		None
 	}
 
-	/// Completes the word before the cursor from the commands and the declared `parameters`.
-	///
-	/// One candidate replaces the word. Several replace it with the text they all start with and open the list; while
-	/// the list is open, each further call puts the next candidate, or the previous one when not `forward`, in the line.
+	/// Completes the word before the cursor; inserts a unique match or opens/cycles the candidate list.
 	fn complete(&mut self, sources: &Sources, forward: bool) {
 		self.revision += 1;
 		if let Some(completion) = self.completion.as_mut().filter(|completion| completion.candidates.len() > 1) {
@@ -506,8 +478,7 @@ impl Console {
 						.map_or(shared.len().min(candidate.text.len()), |((at, _), _)| at);
 					&shared[..length]
 				});
-				// A fuzzy candidate, such as a handle found by name, needn't start with the word; the text the
-				// candidates share then isn't the word made longer, so the word stays as typed.
+				// Keep typed text when fuzzy matches (e.g. handle-by-name) don't extend it.
 				let word: String = before.chars().skip(start).collect();
 				if starts_with_ignore_case(shared, &word) {
 					self.replace_word(start, shared);
@@ -581,8 +552,7 @@ impl Console {
 		}
 	}
 
-	/// Returns the view the pane shows: the entities while an `entities` command is being typed, so the lookup shows
-	/// each key's result, and otherwise the view F2 chose.
+	/// Shows the entities view live while typing an `entities` command; otherwise the selected view.
 	fn shown_view(&self) -> View {
 		if self.typed_entity_search().is_some() {
 			View::Entities
@@ -591,8 +561,7 @@ impl Console {
 		}
 	}
 
-	/// Reports every awaited `set` the owning system answered, and says once that a `set` is pending when its system
-	/// hasn't answered within [`RESULT_WAIT`].
+	/// Reports completed `set` updates and warns once if an owning system hasn't answered within [`RESULT_WAIT`].
 	fn collect_results(&mut self, inspector: &DefaultInspector, now: Instant) {
 		let mut reports = Vec::new();
 		self.awaiting.retain_mut(|awaiting| {
@@ -626,9 +595,7 @@ impl Console {
 		self.revision += 1;
 	}
 
-	/// Draws the pane's view, the command line, and the status line. `bakes` is the latest bake state with when it
-	/// arrived, `entities` are the entities the entities view filters, and `now` is when the frame is drawn, which
-	/// running bakes' times count to.
+	/// Draws the active view, completion overlay, command prompt, and status line as of `now`.
 	fn draw(
 		&mut self,
 		frame: &mut Frame,
@@ -666,8 +633,7 @@ impl Console {
 				frame.render_widget(Paragraph::new(bake_rows(bakes, now)), inner);
 			}
 			View::Entities => {
-				// While an `entities` command is being typed, the view follows each key; otherwise it keeps the last
-				// command's search.
+				// Live-filter while typing `entities`, otherwise retain the last submitted search.
 				let search = self.typed_entity_search().unwrap_or(&self.entity_search);
 				let found = find_entities(entities, search);
 				// Rows past the pane's bottom are cut; a narrower search brings an entity into view.
@@ -698,8 +664,7 @@ impl Console {
 		frame.render_widget(Paragraph::new(Line::from(status).dim()), status_area);
 	}
 
-	/// Returns the rows the log pane shows: the lines wrapped to the pane's width, the newest at the bottom, moved up
-	/// by [`Self::scroll`], which this lowers until the oldest row is at the top at most.
+	/// Returns wrapped log rows newest-at-bottom, clamping [`Self::scroll`] so the pane never overscrolls empty.
 	fn log_rows<'a>(&mut self, entries: &'a VecDeque<Entry>, area: Rect) -> Vec<Line<'a>> {
 		let width = (area.width as usize).max(1);
 		let height = area.height as usize;
@@ -727,12 +692,7 @@ impl Console {
 	}
 }
 
-/// Returns the bakes view's rows for `bakes`, the latest bake state and when it arrived, as of `now`: the totals, the
-/// running bakes with how long each has run, and the latest bakes to end.
-///
-/// Both lists are trees: each bake sits under the ID that asked for it, named relative to that ID, so a row says why
-/// its asset bakes. A requester that isn't in the list, such as a resource whose freshness is being checked, is a
-/// dim row without a time.
+/// Builds bakes view rows (totals, running, finished) as trees nested under each requester; non-baking requesters show dim.
 fn bake_rows(bakes: Option<&(Instant, BakeState)>, now: Instant) -> Vec<Line<'_>> {
 	let Some((received, state)) = bakes else {
 		return vec![Line::raw("No bake was reported yet.").dim()];
@@ -778,9 +738,7 @@ fn bake_rows(bakes: Option<&(Instant, BakeState)>, now: Instant) -> Vec<Line<'_>
 	rows
 }
 
-/// Pushes a row for each of `bakes`, its requesters outermost first, its ID, and its value, nested under its
-/// requesters. `columns` draws a bake's value as the nine columns before its ID; a requester that isn't in `bakes`
-/// leaves them blank and shows dim.
+/// Pushes indented bake tree rows, rendering 9-column `columns` values or dim blank columns for non-baking requesters.
 fn push_tree<'a, T: Copy>(
 	rows: &mut Vec<Line<'a>>,
 	bakes: impl Iterator<Item = (&'a [String], &'a str, T)>,
@@ -796,9 +754,7 @@ fn push_tree<'a, T: Copy>(
 	});
 }
 
-/// The `BakeTree` struct arranges a list of bakes under the IDs that asked for them, for the bakes view to draw.
-///
-/// Build it with [`BakeTree::new`], then walk it in drawing order with [`BakeTree::visit`].
+/// Tree nesting bakes under their requesters; build with [`BakeTree::new`] and traverse with [`BakeTree::visit`].
 struct BakeTree<'a, T> {
 	nodes: Vec<BakeNode<'a, T>>,
 	/// The nodes without a requester, in the order of the list.
@@ -814,8 +770,7 @@ struct BakeNode<'a, T> {
 }
 
 impl<'a, T: Copy> BakeTree<'a, T> {
-	/// Arranges `bakes`, each its requesters outermost first, its ID, and its value, keeping the list's order among
-	/// siblings.
+	/// Builds a requester tree from `(requested_by, id, value)` tuples while preserving sibling order.
 	fn new(bakes: impl Iterator<Item = (&'a [String], &'a str, T)>) -> Self {
 		let mut tree = Self {
 			nodes: Vec::new(),
@@ -834,8 +789,7 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 		tree
 	}
 
-	/// Returns the child of `parent`, or the root when `parent` is `None`, that `matches`, adding one for `id` when none
-	/// does.
+	/// Finds a matching child under `parent` (or root if `None`), inserting a new node if absent.
 	fn child(&mut self, parent: Option<usize>, id: &'a str, matches: impl Fn(&BakeNode<'a, T>) -> bool) -> usize {
 		let siblings = match parent {
 			Some(parent) => &self.nodes[parent].children,
@@ -857,8 +811,7 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 		index
 	}
 
-	/// Calls `row` for each node, parents before their children: with its guide, the tree's lines from the root down to
-	/// it, its ID relative to its parent's, and its value.
+	/// Walks nodes parent-first, passing tree guide, parent-relative ID, and optional value to `row`.
 	fn visit(&self, mut row: impl FnMut(&str, &'a str, Option<T>)) {
 		// One guide is grown and cut back as the walk goes down and up, so no row copies its parent's.
 		let mut guide = String::new();
@@ -867,8 +820,7 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 		}
 	}
 
-	/// Visits node `index` and the nodes under it. `last` is whether the node is the last of its siblings, or `None`
-	/// for a root, which hangs from no line.
+	/// Recursively visits `index` and its children (`last` is `None` for roots).
 	fn visit_node(
 		&self,
 		index: usize,
@@ -901,8 +853,7 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 	}
 }
 
-/// Returns `id` without the part it shares with `parent`, so a row under its requester names only what differs: a
-/// subresource keeps its `#fragment`, and a file keeps the path after the directories both share.
+/// Strips `parent`'s shared directory prefix (or keeps `#fragment`) so nested rows only show what differs.
 fn relative_id<'a>(parent: &str, id: &'a str) -> &'a str {
 	let shared = parent
 		.char_indices()
@@ -1008,13 +959,8 @@ impl Candidate {
 	}
 }
 
-/// Returns what the last word of `before`, the command line up to the cursor, can become: the character index where
-/// the word starts, the candidates in order, and what the word accepts when it's a value.
-///
-/// The first word completes to a command. The name after `set` completes to a declared parameter one dotted segment at
-/// a time, so `render.` offers `render.gi.` and `render.lod.` before their settings. The value after a name completes
-/// to the words its setting accepts. The word after `post` completes to a message type, and the next one looks up an
-/// entity by name and completes to its handle.
+/// Computes `(word_start, candidates, hint)` for the token before the cursor.
+/// Completes commands, dotted `set` parameter segments/values, and `post` message types/entity handles.
 fn candidates(before: &str, sources: &Sources) -> (usize, Vec<Candidate>, Option<String>) {
 	let parameters = sources.parameters;
 	let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
@@ -1117,8 +1063,7 @@ fn candidates(before: &str, sources: &Sources) -> (usize, Vec<Candidate>, Option
 	}
 }
 
-/// Draws the completion list over the bottom rows of `pane`, the pane's inside, just above the command line: the
-/// candidates, the one in the line highlighted, then what the word accepts.
+/// Draws the completion popup over the bottom rows of `pane` with selection highlight and value hint.
 fn draw_completion(frame: &mut Frame, completion: &Completion, pane: Rect) {
 	// Scroll the list so the selected candidate stays among the shown rows.
 	let first = completion
@@ -1156,8 +1101,7 @@ fn draw_completion(frame: &mut Frame, completion: &Completion, pane: Rect) {
 	frame.render_widget(Paragraph::new(rows), area);
 }
 
-/// Returns the entities view's rows: how many entities `found` holds of `total`, then up to `height - 1` entities
-/// with their handle, name, position, and types.
+/// Builds entity view rows: match summary header plus up to `height - 1` handle/name/position/type rows.
 fn entity_rows<'a>(found: &[&'a InspectedEntity], total: usize, search: &str, height: usize) -> Vec<Line<'a>> {
 	let mut rows = Vec::with_capacity(height.min(found.len() + 1));
 	let summary = if search.trim().is_empty() {
@@ -1207,8 +1151,7 @@ fn short_types(entity: &InspectedEntity) -> String {
 	shown
 }
 
-/// Pushes the Rust type `name` with every path cut to its last segment, so `alloc::vec::Vec<core::option::Option<u8>>`
-/// becomes `Vec<Option<u8>>`.
+/// Appends Rust type `name` with every module path stripped to its final segment.
 fn push_short_type(shown: &mut String, name: &str) {
 	let mut path_start = 0;
 	for (at, character) in name.char_indices() {
@@ -1600,8 +1543,7 @@ mod tests {
 		let mut console = Console::default();
 		assert_eq!(tab(&mut console, "set render."), "set render.");
 		let rows = draw(&mut console, &VecDeque::new(), 60, 8);
-		// The list sits on the pane's bottom rows, above the command line. A name with a space can't be typed, so the
-		// `atmosphere sky` pass isn't offered.
+		// Sits above the command line; names with spaces (like `atmosphere sky`) are omitted.
 		assert_eq!(
 			rows[3..5].iter().map(|row| row.trim_matches(['│', ' '])).collect::<Vec<_>>(),
 			["render.gi.", "render.lod.",]
@@ -1698,8 +1640,7 @@ mod tests {
 		// The level only waits on the model, so it's a dim row without a time.
 		assert!(shown[3].contains("│          levels/forest.bel "), "{shown:?}");
 		assert!(buffer[(11, 3)].modifier.contains(ratatui::style::Modifier::DIM));
-		// The model shares no directory with the level, so it keeps its whole ID; it's the level's only bake, so its
-		// branch ends there.
+		// No shared directory keeps full ID; only child ends the branch.
 		assert!(shown[4].contains("2.4s ╰─ models/tree.glb"), "{shown:?}");
 		// The bark has a sibling below it, so its line runs on past the bark's own bakes to the leaves.
 		assert!(shown[5].contains("300ms    ├─ #bark"), "{shown:?}");
@@ -1716,8 +1657,7 @@ mod tests {
 		assert!(shown[10].contains("✓    50ms ╰─ leaf.png"), "{shown:?}");
 	}
 
-	/// The `World` struct is an inspector over a world scope that tests spawn entities into and whose
-	/// `TransformationUpdate` messages `post` can send.
+	/// Test harness inspector over a world scope supporting `TransformationUpdate` posts.
 	struct World {
 		inspector: DefaultInspector,
 		scope: MessageScope,

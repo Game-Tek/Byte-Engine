@@ -5,23 +5,11 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-/// The `PipelineRef` struct keeps a stable reference to a requested pipeline.
-///
-/// The manager derives it from the resource ID passed to [`PipelineManagerClient::request_pipeline`], or from every
-/// input of a `SpecializedComputePipelineRequest`. Requests with equal inputs share one compiled pipeline.
-///
-/// Poll it with [`PipelineManagerClient::get`] during frame preparation. A
-/// compiled pipeline becomes visible only after the renderer publishes results
-/// at the start of a frame.
+/// Stable key for a coalesced pipeline request; poll via [`PipelineManagerClient::get`] after frame-start publication.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PipelineRef(u64);
 
-/// The `SpecializedComputePipelineRequest` struct describes a specialized compute pipeline by everything it compiles from.
-///
-/// Material variants that use the same shader, specialization constants, and
-/// push-constant ranges share one pipeline, even when they bind different
-/// textures. Pass this request to
-/// [`PipelineManagerClient::request_specialized_compute_pipeline`].
+/// Specialized compute pipeline inputs; equal shader, constants, and push-constant ranges coalesce into one pipeline.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SpecializedComputePipelineRequest {
 	shader_id: String,
@@ -44,12 +32,7 @@ impl SpecializedComputePipelineRequest {
 	}
 }
 
-/// The `RayTracingPipelineRequest` struct describes a ray tracing pipeline by everything it compiles from: its ray
-/// generation shader, and the closest-hit shader and specialization constants of each hit group, in group order.
-///
-/// Pass it to [`PipelineManagerClient::request_ray_tracing_pipeline`]. A request with more hit groups is another
-/// pipeline, so keep tracing with the published one until the new one publishes. Each compilation server's factory
-/// compiles a closest hit once per set of constants, so a request that only adds groups compiles only the new ones.
+/// Ray tracing pipeline inputs (raygen + ordered hit groups); adding groups compiles a new pipeline while reusing cached closest-hit shaders.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct RayTracingPipelineRequest {
 	ray_generation: String,
@@ -57,8 +40,7 @@ pub(crate) struct RayTracingPipelineRequest {
 }
 
 impl RayTracingPipelineRequest {
-	/// Creates a request from the ray generation shader's resource ID and the closest hit of each hit group, in group
-	/// order.
+	/// Creates a request from the raygen shader ID and ordered hit-group closest-hit shaders.
 	pub(crate) fn new(ray_generation: impl Into<String>, hit_groups: Vec<HitGroupShader>) -> Self {
 		Self {
 			ray_generation: ray_generation.into(),
@@ -67,11 +49,7 @@ impl RayTracingPipelineRequest {
 	}
 }
 
-/// The `TilePipelineRequest` struct describes a tile pipeline by everything it compiles from: its pipeline resource,
-/// whose shader is a `Tile` stage shader, and the formats of the outputs the pass binds, in location order.
-///
-/// Pass it to [`PipelineManagerClient::request_tile_pipeline`]. Passes that bind outputs of the same formats share one
-/// pipeline.
+/// Tile pipeline inputs (resource ID + ordered output formats); passes with matching output formats share one pipeline.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct TilePipelineRequest {
 	pipeline_id: String,
@@ -88,11 +66,7 @@ impl TilePipelineRequest {
 	}
 }
 
-/// The `HitGroupShader` struct names one hit group of a ray tracing pipeline: a closest-hit shader and the constants that
-/// specialize it.
-///
-/// Materials that share both share the hit group, so a pipeline links each such shader once. List them in a
-/// [`RayTracingPipelineRequest`].
+/// One ray tracing hit group's closest-hit shader and specialization constants; materials matching both share the group.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct HitGroupShader {
 	/// The closest-hit shader's resource ID.
@@ -119,12 +93,10 @@ pub(crate) struct ComputePipeline {
 	pub(crate) sets: Arc<[SetLayout]>,
 }
 
-/// The `TilePipeline` struct provides a published tile pipeline, the outputs its shader writes, and how a pass records
-/// it on this platform.
+/// Published tile pipeline, its reflected outputs, and how this platform dispatches it.
 pub(crate) struct TilePipeline {
 	pub(crate) handle: ghi::PipelineHandle,
-	/// The descriptor set layouts the pipeline's shader declares, in the order it declares them. On platforms that run
-	/// the shader as compute, they include the set that holds the outputs.
+	/// Declared descriptor set layouts in order (includes the output storage-image set on compute-fallback platforms).
 	pub(crate) sets: Arc<[SetLayout]>,
 	/// The shader's tile and outputs, in location order.
 	pub(crate) interface: resource_management::resources::shading::material::TileInterface,
@@ -136,13 +108,11 @@ pub(crate) struct TilePipeline {
 pub(crate) enum NativeTile {
 	/// A tile function that a tile pass dispatches over the outputs, which are the pass's color attachments.
 	TileFunction,
-	/// A compute shader whose outputs are storage images in its sets. Each workgroup of `workgroup` threads covers one
-	/// tile.
+	/// Compute-fallback shader writing storage images in its sets; each `workgroup` covers one tile.
 	Compute { workgroup: utils::Extent },
 }
 
-/// The `ComputePipelines` struct lends published pipeline entries under one read lock, so descriptor adoption reads
-/// reflected layouts without copying them and pollers check many pipeline states with one lock.
+/// Read-locked view of published pipelines so callers inspect layouts or poll many states under one lock.
 pub(crate) struct ComputePipelines<'a>(utils::sync::RwLockReadGuard<'a, HashMap<PipelineRef, PipelineEntry>>);
 
 impl ComputePipelines<'_> {
@@ -162,11 +132,7 @@ impl ComputePipelines<'_> {
 	}
 }
 
-/// The `PipelineManagerClient` struct lets renderer dependants request and poll
-/// asynchronously compiled pipelines without blocking.
-///
-/// Clone this client for each dependant. Requests with the same inputs
-/// are coalesced before they reach a compilation server.
+/// Non-blocking, cloneable client that coalesces identical pipeline requests before queuing compilation.
 #[derive(Clone)]
 pub struct PipelineManagerClient {
 	shared: Arc<PipelineManagerShared>,
@@ -183,12 +149,7 @@ impl PipelineManagerClient {
 		})
 	}
 
-	/// Requests the raster pipeline resource `id` with `target` as the format of its first attachment, in place of the
-	/// format the pipeline lists.
-	///
-	/// Use it for a pass that draws onto an image whose format is known only when its sink is built, such as the
-	/// target `crate::rendering::RenderPassBuilder::draw_over_main` returns. Equal requests return the same
-	/// [`PipelineRef`] and compile once.
+	/// Requests raster pipeline `id` with its first attachment overridden to `target` (for sink-dependent formats).
 	pub(crate) fn request_pipeline_for_target(&self, id: &str, target: ghi::Formats) -> PipelineRef {
 		self.request(PipelineRequestKind::Resource {
 			id: id.to_string(),
@@ -197,11 +158,7 @@ impl PipelineManagerClient {
 		})
 	}
 
-	/// Requests the raster pipeline resource `id` with the fragment shader `fragment`, a shader resource ID, in place of
-	/// the fragment shader the pipeline lists, or as its fragment shader when it lists none.
-	///
-	/// Use it for a fragment shader the bake assembles, whose ID changes with what it holds. Equal requests return the
-	/// same [`PipelineRef`] and compile once.
+	/// Requests raster pipeline `id` with `fragment` overriding or supplying its fragment shader (for bake-assembled shaders).
 	pub(crate) fn request_pipeline_with_fragment(&self, id: &str, fragment: &str) -> PipelineRef {
 		self.request(PipelineRequestKind::Resource {
 			id: id.to_string(),
@@ -210,24 +167,17 @@ impl PipelineManagerClient {
 		})
 	}
 
-	/// Requests a specialized compute pipeline without waiting for shader loading or compilation.
-	///
-	/// Equal requests return the same [`PipelineRef`] and compile once.
+	/// Requests a specialized compute pipeline asynchronously; equal requests coalesce into one [`PipelineRef`].
 	pub(crate) fn request_specialized_compute_pipeline(&self, request: SpecializedComputePipelineRequest) -> PipelineRef {
 		self.request(PipelineRequestKind::SpecializedCompute(request))
 	}
 
-	/// Requests a ray tracing pipeline without waiting for shader loading or compilation.
-	///
-	/// Equal requests return the same [`PipelineRef`] and compile once.
+	/// Requests a ray tracing pipeline asynchronously; equal requests coalesce into one [`PipelineRef`].
 	pub(crate) fn request_ray_tracing_pipeline(&self, request: RayTracingPipelineRequest) -> PipelineRef {
 		self.request(PipelineRequestKind::RayTracing(request))
 	}
 
-	/// Requests a tile pipeline without waiting for shader loading or compilation.
-	///
-	/// Equal requests return the same [`PipelineRef`] and compile once. Next, read the published pipeline with
-	/// [`ComputePipelines::tile`].
+	/// Requests a tile pipeline asynchronously; read the published result via [`ComputePipelines::tile`].
 	pub(crate) fn request_tile_pipeline(&self, request: TilePipelineRequest) -> PipelineRef {
 		self.request(PipelineRequestKind::Tile(request))
 	}
@@ -246,10 +196,7 @@ impl PipelineManagerClient {
 			.map_or(0, |entry| entry.published_revision)
 	}
 
-	/// Recompiles requests rooted at a resource replaced by development asset baking.
-	///
-	/// A pipeline resource inherits its shaders' sources, so a shader edit updates the pipeline root without naming
-	/// the shader. Clear every prepared shader so the rebuilt pipelines read the new bytes.
+	/// Recompiles pipelines rooted at a rebaked resource, clearing cached shaders so rebuilds read fresh bytes.
 	pub(crate) fn resource_updated(&self, id: &str) {
 		self.shared.shaders.lock().clear();
 		let requests = {
@@ -286,19 +233,12 @@ impl PipelineManagerClient {
 		}
 	}
 
-	/// Returns the descriptor set layouts a published pipeline's shaders declare, or `None` while it is unavailable.
-	///
-	/// A pipeline of several stages reports each layout once, with the bindings any stage reaches marked as used. Next,
-	/// create the pipeline's sets with `crate::rendering::shaders::set_layout::create_sets`.
+	/// Returns merged descriptor set layouts across all stages of a published pipeline, or `None` if unavailable.
 	pub fn sets(&self, pipeline: PipelineRef) -> Option<Arc<[SetLayout]>> {
 		self.shared.entries.read().get(&pipeline).and_then(|entry| entry.sets.clone())
 	}
 
-	/// Borrows the published compute pipelines and the metadata needed for descriptor adoption.
-	///
-	/// Keep the returned view short-lived: it holds a read lock on every pipeline entry that blocks
-	/// [`PipelineManager::publish`] and new requests until it is dropped. Do not call other client methods while
-	/// holding it.
+	/// Borrows published pipelines under a read lock; keep short-lived as it blocks [`PipelineManager::publish`] and new requests.
 	pub(crate) fn compute_pipelines(&self) -> ComputePipelines<'_> {
 		ComputePipelines(self.shared.entries.read())
 	}
@@ -341,29 +281,18 @@ impl PipelineManagerClient {
 	}
 }
 
-/// The `PipelineManagerServer` struct compiles requests using one detached GHI
-/// factory.
-///
-/// Call [`Self::run`] directly from a dedicated thread. The server does not own
-/// or spawn that thread, so a future thread pool can run the same work loop.
+/// Compiles pipeline requests on a detached GHI factory; run [`Self::run`] on a caller-owned thread.
 pub struct PipelineManagerServer {
 	factory: ghi::implementation::Factory,
 	shared: Arc<PipelineManagerShared>,
-	/// Shaders this server's factory already created, keyed by shader resource ID.
-	///
-	/// Each handle is reused only while the shared cache still hands out the same
-	/// prepared shader, so a rebaked shader gets a new handle.
+	/// Cached factory shader handles keyed by ID; reused only while the shared `PreparedShader` Arc matches.
 	shaders: HashMap<String, (Arc<PreparedShader>, ghi::ShaderHandle)>,
 	requests: kanal::AsyncReceiver<PipelineRequest>,
 	completions: kanal::Sender<PipelineCompletion>,
 }
 
 impl PipelineManagerServer {
-	/// Compiles requests with shaders and pipelines read from `resources` until every client sender is dropped.
-	///
-	/// Pass `refreshes` when something recompiles the pipelines whose resources a rebake replaces, such as the proof
-	/// [`crate::rendering::renderer::Renderer::set_resource_manager`] returns. The server then compiles from stored
-	/// pipelines and shaders while their fresh bakes run. Without it, each compilation waits for current resources.
+	/// Compiles requests until all clients drop; pass `refreshes` to compile stored assets while rebakes run.
 	pub async fn run(
 		mut self,
 		resources: crate::core::EntityHandle<resource_management::ResourceManager>,
@@ -388,9 +317,7 @@ impl PipelineManagerServer {
 		}
 	}
 
-	/// Loads one complete pipeline dependency graph before performing native compilation. A raster pipeline takes
-	/// `fragment`, a shader resource ID, as its fragment shader when it is given, and `target` as the format of its
-	/// first attachment when it is given.
+	/// Loads a pipeline's dependency graph and compiles it, optionally overriding its fragment shader or first attachment format.
 	async fn compile_resource_pipeline(
 		&mut self,
 		resources: resource_management::resource::Requests<'_>,
@@ -436,8 +363,7 @@ impl PipelineManagerServer {
 				depth_compare,
 				..
 			} => {
-				// Shader reads and debug bakes are independent of mutable GHI state, so
-				// prepare every shader before adopting handles in descriptor order.
+				// Prepare all shaders concurrently before adopting handles in descriptor order.
 				let mut prepared =
 					utils::r#async::try_join_all(shaders.iter().map(|shader| shared_shader(&self.shared, resources, shader)))
 						.await?;
@@ -595,8 +521,7 @@ impl PipelineManagerServer {
 		))
 	}
 
-	/// Compiles a tile pipeline as its shader was baked for this platform: a tile function for the requested output
-	/// formats, or the compute shader that stands in for it.
+	/// Compiles a tile pipeline as a native tile function or its compute fallback, matching how the shader was baked.
 	async fn compile_tile_pipeline(
 		&mut self,
 		resources: resource_management::resource::Requests<'_>,
@@ -643,8 +568,7 @@ impl PipelineManagerServer {
 			));
 		}
 
-		// A tile shader runs as a tile function where it was baked as one, and as the compute shader it was baked as
-		// on platforms without tile functions.
+		// Dispatch as native tile function where baked as one, else compute fallback.
 		if matches!(prepared.stage, ghi::ShaderTypes::Tile) {
 			let handle = self.adopt_shader(&prepared)?;
 			let builder =
@@ -732,11 +656,7 @@ impl PipelineManagerServer {
 	}
 }
 
-/// Fails with an error that names the first closest-hit shader in `hits` whose payload differs from the payload the
-/// `ray_generation` shader passes. Each shader comes as its id and its reflected payload.
-///
-/// Metal links a closest-hit shader that takes another payload without an error, and the two shaders then read each
-/// other's bytes as their own, so the reflected layouts are the only guard.
+/// Rejects closest-hit shaders whose reflected payload differs from `ray_generation`, since Metal links mismatches silently.
 fn check_ray_payloads<'a>(
 	ray_generation: (&str, Option<&RayPayload>),
 	hits: impl IntoIterator<Item = (&'a str, Option<&'a RayPayload>)>,
@@ -762,9 +682,7 @@ fn check_ray_payloads<'a>(
 	))
 }
 
-/// The `PreparedShader` struct keeps resource-owned shader inputs ready for ordered GHI adoption.
-///
-/// It is immutable once prepared, so every compilation server shares one copy through [`shared_shader`].
+/// Immutable resource-owned shader inputs shared across compilation servers via [`shared_shader`].
 struct PreparedShader {
 	id: String,
 	stage: ghi::ShaderTypes,
@@ -773,8 +691,7 @@ struct PreparedShader {
 	/// The descriptor set layouts the shader declares, in the order it declares them.
 	sets: Arc<[SetLayout]>,
 	backing: resource_management::resource::reader::ResourceReaderBacking,
-	/// The hash of the shader's bytes, which names them to GHI so its pipeline cache can know the shader across runs
-	/// without reading the bytes.
+	/// Content hash so GHI's pipeline cache can identify the shader without re-reading its bytes.
 	hash: u64,
 	/// The payload the shader passes through ray tracing, or `None` for a shader outside ray tracing pipelines.
 	ray_payload: Option<RayPayload>,
@@ -784,11 +701,7 @@ struct PreparedShader {
 	variants: Option<DxilVariants>,
 }
 
-/// The `DxilVariants` struct keeps the DXIL a DX12 bake compiled for each specialization of one shader, which GHI picks
-/// from by the specialization map a pipeline gives the shader.
-///
-/// DX12 has no specialization constants, so only DXIL shaders have them; other platforms specialize when they create
-/// pipelines. [`dxil_variants`] reads them with the shader.
+/// Pre-specialized DXIL bytecode variants; DX12 lacks runtime specialization constants so [`dxil_variants`] loads them up front.
 struct DxilVariants {
 	/// Each variant's specialization map and the byte range of its DXIL in `backing`.
 	variants: Vec<(Vec<ghi::resources::pipelines::SpecializationMapEntry>, std::ops::Range<usize>)>,
@@ -796,11 +709,7 @@ struct DxilVariants {
 }
 
 impl PreparedShader {
-	/// Returns the pipeline parameter for this shader's `handle` in one factory.
-	///
-	/// SPIR-V shaders are created from a keyed source, so GHI keeps none of their code and each pipeline is lent the
-	/// bytes instead. They are usually a mapped file, which is only read from disk if the pipeline has to be
-	/// compiled.
+	/// Returns the shader parameter for `handle`, lending mapped SPIR-V bytes so GHI only reads disk on cache miss.
 	fn parameter<'a>(&'a self, handle: &'a ghi::ShaderHandle) -> ghi::ShaderParameter<'a> {
 		use resource_management::resources::shading::material::ShaderArtifact;
 
@@ -815,10 +724,7 @@ impl PreparedShader {
 /// The `ShaderPreparation` type is one shader's pending or finished preparation, shared by every compilation server.
 type ShaderPreparation = announcement::Announcement<Result<Arc<PreparedShader>, String>>;
 
-/// Returns the prepared shader for `id`, reading the resource only when no server prepared it yet.
-///
-/// The first server to ask reads the shader. Servers that ask while it reads wait for its result, and later
-/// requests reuse it, failures included. Development rebakes clear the cache.
+/// Deduplicates shader loads across compilation servers; concurrent callers wait on the first, and rebakes clear the cache.
 async fn shared_shader(
 	shared: &PipelineManagerShared,
 	resources: resource_management::resource::Requests<'_>,
@@ -864,9 +770,7 @@ fn shader_type_to_ghi(stage: resource_management::types::ShaderTypes) -> ghi::Sh
 	}
 }
 
-/// Borrows persisted shader bytes in the source representation expected by GHI.
-///
-/// `variants` are a DXIL shader's specializations, which only [`ghi::resources::shader::Sources::DXIL`] takes.
+/// Borrows persisted shader bytes as a GHI source (`variants` is used only for DXIL specializations).
 fn shader_artifact_source<'a>(
 	artifact: &'a resource_management::resources::shading::material::ShaderArtifact,
 	workgroup_size: Option<utils::Extent>,
@@ -923,8 +827,7 @@ async fn prepare_shader(resources: resource_management::resource::Requests<'_>, 
 	})?;
 	// Validate persisted source metadata before mutable GHI adoption begins.
 	let _ = shader_artifact_source(&artifact, workgroup, backing.as_slice(), hash, &[])?;
-	// Other platforms specialize when they create pipelines, so only DXIL shaders read variants. No pipeline recompiles
-	// when the shared variant list changes, so it waits for its bake instead of answering with the stored one.
+	// Only DXIL pre-bakes variants; wait on the shared variant list since pipelines don't recompile when it changes.
 	let variants = match artifact {
 		resource_management::resources::shading::material::ShaderArtifact::Dxil => {
 			dxil_variants(resources.manager(), id).await?
@@ -945,12 +848,7 @@ async fn prepare_shader(resources: resource_management::resource::Requests<'_>, 
 	})
 }
 
-/// Reads the DXIL variants a DX12 bake compiled for the shader `id`, or `None` when no material variant specializes it.
-///
-/// The bake lists the shaders it compiled variants for in the resource
-/// [`SHADER_VARIANTS`](resource_management::asset::handler::implementations::shaders::bema::SHADER_VARIANTS), so a shader it
-/// doesn't list costs no further request. A store without that list has no variants; GHI names the variant a pipeline
-/// then misses.
+/// Loads pre-baked DXIL variants for `id` if listed in [`SHADER_VARIANTS`](resource_management::asset::handler::implementations::shaders::bema::SHADER_VARIANTS), avoiding extra requests otherwise.
 async fn dxil_variants(resources: &resource_management::ResourceManager, id: &str) -> Result<Option<DxilVariants>, String> {
 	use resource_management::asset::handler::implementations::shaders::bema::{SHADER_VARIANTS, shader_variants_id};
 	use resource_management::resources::shading::material::{ShaderVariants, SpecializedShaders};
@@ -991,10 +889,7 @@ async fn dxil_variants(resources: &resource_management::ResourceManager, id: &st
 	Ok(Some(DxilVariants { variants, backing }))
 }
 
-/// Converts a specialization constant a program generator lists into the GHI constant a pipeline takes.
-///
-/// The loader specializes pipelines with it and DX12 shaders name their variants with it, so the two maps are equal
-/// whenever the values are.
+/// Converts a shader specialization constant into a GHI entry so runtime pipelines and DX12 variant maps match.
 pub(crate) fn specialization_entry(
 	constant: &resource_management::resources::shading::material::SpecializationConstant,
 ) -> ghi::resources::pipelines::SpecializationMapEntry {
@@ -1023,8 +918,7 @@ fn data_type(format: resource_management::resources::shading::pipeline::Format) 
 	}
 }
 
-/// Returns the GHI descriptor of the pipeline attachment `value`, in `format` when it is given instead of the format
-/// the attachment lists.
+/// Converts a pipeline attachment to its GHI descriptor, overriding its format when `format` is given.
 fn attachment(
 	value: &resource_management::resources::shading::pipeline::Attachment,
 	format: Option<ghi::Formats>,
@@ -1082,8 +976,7 @@ mod tests {
 		)
 	}
 
-	/// Equal requests share one reference and one compilation, such as two material variants that differ only in their
-	/// textures, and requests that differ in their shader, constants, push constants, or kind compile separately.
+	/// Equal requests coalesce into one compilation; differing shaders, constants, push constants, or kinds compile separately.
 	#[test]
 	fn equal_requests_enqueue_one_compilation_and_different_ones_compile_separately() {
 		let (client, requests) = client();
@@ -1144,8 +1037,7 @@ mod tests {
 		assert!(check_ray_payloads(("shade", Some(&surface)), [("legacy", None)]).is_err());
 	}
 
-	/// An update rebuilds the pipeline it names under the same reference with a new revision, and every specialized
-	/// pipeline that reads the shader it names, and nothing else.
+	/// Resource updates rebuild matching resource and specialized pipelines under the same ref with incremented revisions.
 	#[test]
 	fn resource_updates_rebuild_every_pipeline_that_reads_them() {
 		let (client, requests) = client();
@@ -1179,8 +1071,7 @@ mod tests {
 	}
 }
 
-/// The `PipelineManager` struct owns compilation result publication for the
-/// renderer.
+/// Owns frame-boundary publication of compiled pipelines for the renderer.
 pub(crate) struct PipelineManager {
 	shared: Arc<PipelineManagerShared>,
 	completions: kanal::Receiver<PipelineCompletion>,
@@ -1220,10 +1111,7 @@ impl PipelineManager {
 		)
 	}
 
-	/// Interns all completed work and publishes one stable availability snapshot.
-	///
-	/// Each completion takes the entry lock once. A completion for a superseded revision is dropped, and a failed
-	/// rebuild keeps the previously published pipeline.
+	/// Interns completed pipelines into a frame snapshot, dropping superseded revisions and keeping prior pipelines on rebuild failure.
 	pub(crate) fn publish(&mut self, frame: &mut ghi::implementation::Frame) {
 		while let Ok(Some(completion)) = self.completions.try_recv() {
 			let mut entries = self.shared.entries.write();
@@ -1314,8 +1202,7 @@ struct PipelineRequest {
 
 #[derive(Clone, Hash)]
 enum PipelineRequestKind {
-	/// A pipeline resource, with `fragment` as its fragment shader and `target` as the format of its first attachment
-	/// when they are given.
+	/// Pipeline resource with optional fragment-shader and first-attachment-format overrides.
 	Resource {
 		id: String,
 		fragment: Option<String>,

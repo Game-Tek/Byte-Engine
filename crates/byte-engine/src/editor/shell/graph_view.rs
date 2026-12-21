@@ -1,15 +1,5 @@
-//! The graph canvas: while a material graph is open, it fills the graph's window and draws its nodes and wires.
-//!
-//! Dragging the canvas pans it, and scrolling zooms it about the pointer. A node's values are fields: dragging across
-//! a number changes it, and clicking one takes typed text, where empty text returns the value to its default.
-//! Dragging out of a node's output draws a wire that connects to the input it's dropped on; dragging a wire off an
-//! input moves it, or disconnects it when dropped on empty canvas. The dragged wire's plug eases after the pointer,
-//! faces along the wire and turns into a socket it nears, and settles into the socket a drop connects it to. A node's ×
-//! removes it, and the palette adds nodes.
-//! A bar floating over the canvas's top-left corner names the graph and says whether it has unsaved changes; its Save
-//! button, or Cmd+S, asks the editor to write the graph. Closing the window, or Escape, closes the graph. The canvas is
-//! declared each time a graph opens and when the window resizes, and removed when it closes; an edit that changes the
-//! nodes, their rows, or the wires declares the nodes again. Zooming scales the layer that holds them.
+//! Material graph canvas: pan/zoom viewport, editable node fields, magnetic wire dragging, and top-left status/save bar.
+//! Redeclares the world on structural/wire edits or resize; zoom scales the world layer in place.
 
 use resource_management::formats::bemx::Type;
 use serde_json::Value as Json;
@@ -42,27 +32,19 @@ const ZOOM_STEP: f32 = 1.15;
 const GRID_MATERIAL: &str = "byte_engine/editor/graph-grid.bema";
 /// The width of the bar's Save button.
 const SAVE_WIDTH: f32 = 48.0;
-/// A plug's diameter, in graph units. A socket is the half of it cut into the node's edge, and a wire's end holds the
-/// other half, outside the edge, so a connected socket and its wire close into one round plug.
+/// Plug diameter in graph units (half socket inside node edge, half knob outside).
 const SOCKET: f32 = 14.0;
-/// The width of the ring around a connected plug. The halves under it are drawn that much smaller, so their edges sit
-/// under the ring's solid part instead of showing a fringe of their color past its anti-aliased edge, as a border's
-/// background is clipped to its padding box.
+/// Outer ring width around a connected plug; inner halves inset by this to prevent anti-aliased color fringes.
 const RING: f32 = 1.0;
 /// How far behind a knob's flat face its cable ends, inside the knob, so the cable never shows past the face.
 const KNOB_DEPTH: f32 = (SOCKET * 0.5 - RING) * 0.5;
-/// How long the dragged knob takes to cover half its way to the pointer, or to the socket it settles into, and to turn
-/// half its way to its heading.
+/// Smoothing half-life (seconds) for dragged knob position and heading.
 const PLUG_HALF_LIFE: f32 = 0.03;
-/// How near the nearest input socket the dragged knob starts turning to face into it, and how near it faces into it
-/// fully: the reach a drop plugs in within.
+/// Distance range `(start, full)` where a dragged knob rotates to face the nearest input socket.
 const FACE_REACH: (f32, f32) = (ROW_HEIGHT * 3.0, PLUG_REACH);
-/// How near the nearest input socket the dragged knob starts leaving the pointer for it, and how near it sits in it:
-/// the reach a drop plugs in within. The pull starts close, half a row past that reach, so it never tugs a knob the
-/// pointer is taking past a node.
+/// Distance range `(start, full)` where a dragged knob magnetically snaps toward a socket (tight so passing drags aren't tugged).
 const PULL_REACH: (f32, f32) = (PLUG_REACH + ROW_HEIGHT * 0.5, PLUG_REACH);
-/// How much dragging one graph unit across a number changes it: one pixel at a zoom of 1, so a zoomed-out field
-/// changes as much across its own width as it does at full size.
+/// Numeric scrub delta per graph unit so scrubbing feels identical across zoom levels.
 const SCRUB_STEP: f64 = 0.01;
 /// The color of a value the file leaves out, which its kind gives.
 const DEFAULT_VALUE: RGBA = hex(0x8A8F98, 0.6);
@@ -86,8 +68,7 @@ struct View {
 }
 
 impl View {
-	/// The view that fits `bounds`, the graph's left, top, right, and bottom, into a canvas `size` pixels large,
-	/// centered, and never zoomed in past 1.
+	/// Fits graph `bounds` centered inside `size` without zooming in past 1.0.
 	fn fitting(bounds: [f32; 4], size: [f32; 2]) -> Self {
 		let [left, top, right, bottom] = bounds;
 		let (width, height) = ((right - left).max(1.0), (bottom - top).max(1.0));
@@ -101,8 +82,7 @@ impl View {
 		}
 	}
 
-	/// The transform that places the graph's layer: panned by `pan` and scaled by `zoom` about its top-left corner, so
-	/// the graph is laid out in its own units and the zoom costs no new declarations.
+	/// World-layer transform (pan + top-left zoom) so zooming requires no node redeclaration.
 	fn transform(self) -> Transform {
 		Transform::identity()
 			.origin(UiPoint::zero())
@@ -121,8 +101,7 @@ impl View {
 		View { pan, ..self }
 	}
 
-	/// The view after zooming by `factor` about `anchor`, a point of the canvas in pixels, which stays over the same
-	/// point of the graph.
+	/// Zooms by `factor` while keeping the graph point under pixel `anchor` stationary.
 	fn zoomed(self, factor: f32, anchor: [f32; 2]) -> Self {
 		let zoom = (self.zoom * factor).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
 		let scale = zoom / self.zoom;
@@ -136,8 +115,7 @@ impl View {
 	}
 }
 
-/// Declares the open graph's canvas and its bar and keeps them current until the graph closes, then returns the layer
-/// holding both for removal.
+/// Runs the open graph canvas and status bar until closed or resized, returning the root layer for removal.
 async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 	let viewport = ctx.with(|shell: &mut Shell| shell.viewport).await;
 	// The canvas is the window's whole content; the bar floats over its top-left corner.
@@ -220,8 +198,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 	let mut shown_status = None;
 	// The wires the world last drew, to tell which one a drop added.
 	let mut known_wires = wires_of(ctx).await;
-	// The dragged cable's knob pose, its position and the angle its face points at, which follows the pointer and
-	// settles into the socket a drop connects it to.
+	// Smoothed `[x, y, facing]` pose of the dragged cable's knob.
 	let pose = ctx
 		.animation(
 			Animation::new([0.0; 3], Smoothing::default().half_life(PLUG_HALF_LIFE)),
@@ -229,8 +206,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 		)
 		.await;
 	let mut cable = Cable::default();
-	// What the canvas and bar show of the shell: whether the graph is open, its revisions, the window's size, and the wire
-	// being dragged.
+	// Reactive snapshot of open state, structural/status revisions, viewport size, and active wire drag.
 	let mut state = ctx.proactive(|shell: &Shell| {
 		let graph = shell.layers.graph();
 		let pending = graph.and_then(|graph| {
@@ -339,8 +315,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 	}
 }
 
-/// Declares the graph's nodes and wires under `canvas`, in graph units, in a layer the view's transform pans and
-/// scales; returns the layer, which panning and zooming transform again.
+/// Declares the transformable graph world layer (wires, nodes, and plugs) in graph units.
 async fn draw_world(
 	ctx: &mut EvaluationContext<Shell>,
 	canvas: &mut EvaluationContext<Shell>,
@@ -388,8 +363,7 @@ async fn draw_world(
 		})
 		.await;
 
-	// The wires go under the nodes, as one curve per type, in its color: each runs out of its output to the right and
-	// into its input from the left, between the backs of the knobs its ends hold.
+	// Batch wires under nodes as one colored curve per BEMX type.
 	for (index, kind) in WIRE_TYPES.into_iter().enumerate() {
 		let mut typed = wires.iter().filter(|(_, wire_kind)| *wire_kind == kind).peekable();
 		if typed.peek().is_none() {
@@ -498,8 +472,7 @@ async fn draw_world(
 
 		for (row_index, row) in graph_node.rows.iter().enumerate() {
 			let row_top = HEADER_HEIGHT + row_index as f32 * ROW_HEIGHT;
-			// Inputs have sockets, filled in the color of the wire that drives them; every value but a wired input can be
-			// edited.
+			// Inputs show colored sockets when wired; unwired inputs and settings are editable.
 			let link = links.iter().find(|wire| wire.to == index && wire.row == row_index);
 			let connected = match row {
 				Row::Input { source, .. } => Some(
@@ -557,9 +530,7 @@ async fn draw_world(
 			}
 		}
 	}
-	// Each wire's ends hold the outer halves of the plugs its sockets show the inner halves of: the knob at its output
-	// faces left, into the node, and the one at its input faces right. They're declared after the nodes, so a node's drop
-	// shadow, which reaches past its edge, doesn't darken them; inset under the ring the socket draws, they don't cover it.
+	// Draw outer plug halves after nodes so node drop shadows don't darken them; inset under socket rings.
 	for (index, ((from, to), kind)) in wires.iter().enumerate() {
 		let color = wire_color(*kind);
 		plug(&mut world, ("plug out", index), *from, std::f32::consts::PI, color).await;
@@ -568,9 +539,7 @@ async fn draw_world(
 	world
 }
 
-/// The value of row `row` of node `node`, as a field a screen reader calls `label`: dragging across a number changes it
-/// by [`SCRUB_STEP`] a graph unit, and a click without dragging takes typed text. It shows the value again whenever the
-/// graph's values change.
+/// Editable node row field supporting horizontal number scrubbing ([`SCRUB_STEP`]) and click-to-type.
 async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize, label: String) {
 	// A part of the node's surface rather than a well of its own, sized to the canvas's grid.
 	let mut well = kit::Field::declare(ctx, "well", NODE_WIDTH * 0.52, false, move |c| {
@@ -697,9 +666,7 @@ enum Half {
 }
 
 impl Half {
-	/// Declares this half of a plug under `square`, a [`SOCKET`]-wide square centered on the plug, with `style`: the
-	/// plug's circle shrunk by `inset` on every side, clipped to this half, so both halves and the [`ring`] around them
-	/// share one outline.
+	/// Draws this clipped plug half inside `square`, inset by `inset` to align with the shared [`ring`].
 	async fn draw(self, square: &mut EvaluationContext<Shell>, inset: f32, style: impl IntoIterator<Item = ConcreteLayer>) {
 		let radius = SOCKET * 0.5;
 		// The clip's left edge in the square, and the circle's left edge in the clip.
@@ -745,10 +712,7 @@ async fn plug_square(
 		.await
 }
 
-/// Declares the half of a plug a wire's end holds, a knob in the wire's `color`, centered on `center` with its flat face
-/// there and pointing along `facing`, in radians clockwise from the right. A half circle drawn as a sector turns to any
-/// heading, where a clipped circle could only face along an axis. It has no edge of its own: the socket draws one ring
-/// around both halves, so they read as one circle.
+/// Draws a rotatable half-circle wire knob (as a `Sector`) centered on `center` facing `facing`; ring is drawn by the socket.
 async fn plug(world: &mut EvaluationContext<Shell>, key: impl Into<ElementKey>, center: [f32; 2], facing: f32, color: RGBA) {
 	let mut square = plug_square(world, key, center).await;
 	// The knob lies behind its face: the half circle whose middle points away from `facing`.
@@ -779,8 +743,7 @@ async fn ring(square: &mut EvaluationContext<Shell>) {
 		.await;
 }
 
-/// Declares a socket centered on `center`: the `half` of a plug inside the node, as [`seat`] draws it. A socket with a `grip` drags a wire out of it, starting as
-/// `grip` describes.
+/// Draws a node socket via [`seat`], wrapping it in a draggable [`wire_handle`] when `grip` is present.
 async fn socket(
 	node: &mut EvaluationContext<Shell>,
 	key: &str,
@@ -801,9 +764,7 @@ async fn socket(
 	}
 }
 
-/// A socket that drags a wire: pressing it starts `grip` as the graph's pending wire, dragging moves the wire's loose
-/// end, and releasing drops it with [`Graph::drop_wire`]. The whole plug's square takes the press, so the pointer
-/// needn't find the half the socket draws.
+/// Draggable socket using the full [`SOCKET`] square as hit target; calls [`Graph::drop_wire`] on release.
 async fn wire_handle(ctx: &mut EvaluationContext<Shell>, grip: PendingWire, half: Half, connected: Option<RGBA>) {
 	let mut handle = ctx
 		.element("grip")
@@ -854,9 +815,7 @@ async fn wire_handle(ctx: &mut EvaluationContext<Shell>, grip: PendingWire, half
 	}
 }
 
-/// Draws a socket's `half` of a plug in `square`. While a wire's plug sits in it, the half is the wire's color like
-/// the knob, so the plug reads as one solid circle, inside the ring around both halves; the node draws over the wires,
-/// so the ring goes here, over the knob too. While it's empty, it's a dark recess cut into the node, with its own edge.
+/// Draws a socket's inner plug half: colored + shared ring when connected, or dark recessed cutout when empty.
 async fn seat(square: &mut EvaluationContext<Shell>, half: Half, connected: Option<RGBA>) {
 	if let Some(color) = connected {
 		// Inset under the ring, as the knob is, so their fills meet edge to edge and end under the ring's solid part.
@@ -878,8 +837,7 @@ async fn seat(square: &mut EvaluationContext<Shell>, half: Half, connected: Opti
 	}
 }
 
-/// The fill of a connected plug's halves: its wire's `color`, lighter at the top as if lit from above. Both halves use
-/// it over the same box, so their shading lines up across the seam.
+/// Top-lit vertical gradient fill shared by both plug halves so shading matches across the seam.
 fn plug_fill(color: RGBA) -> ConcreteLayer {
 	// A fifth of the way to white, as the accent's own highlight is.
 	let lit = |channel: f32| channel + (1.0 - channel) * 0.2;
@@ -896,9 +854,7 @@ const WIRE_TYPES: [Option<Type>; 5] = [
 	Some(Type::Vector4),
 ];
 
-/// The color of a wire that carries `kind`, its source's type, which also fills the plugs at its ends: green for a float,
-/// yellow for a two-component vector, orange for three, as colors are, purple for four, and blue for a wire whose type
-/// BEMX can't tell yet, such as one out of a node that misses a required input.
+/// Wire/plug color by BEMX type (float green, vec2 yellow, vec3 orange, vec4 purple, unresolved blue).
 fn wire_color(kind: Option<Type>) -> RGBA {
 	match kind {
 		Some(Type::Float) => ACCENT,
@@ -909,9 +865,7 @@ fn wire_color(kind: Option<Type>) -> RGBA {
 	}
 }
 
-/// The curve of a cable from the output at `start` to a knob at `end` whose face points along `facing`, as its start,
-/// its two control points, and its end. It runs between the backs of the two knobs, so it never shows past a face, and
-/// leaves each knob along the knob's axis: out of the output to the right, and into the far knob from behind.
+/// Computes cubic Bézier points between the backs of two knobs (inset by [`KNOB_DEPTH`]) aligned to each knob's axis.
 fn cable_curve(start: [f32; 2], end: [f32; 2], facing: f32) -> [[f32; 2]; 4] {
 	let heading = [facing.cos(), facing.sin()];
 	let from = [start[0] + KNOB_DEPTH, start[1]];
@@ -925,8 +879,7 @@ fn cable_curve(start: [f32; 2], end: [f32; 2], facing: f32) -> [[f32; 2]; 4] {
 	]
 }
 
-/// The dragged cable, from `start`, its source's output, to its knob at `pose`, a position and the angle its face points
-/// at, in `color`, drawn under `world` over the nodes; returns its box, which the canvas removes when the cable moves.
+/// Draws the active dragged cable and both knobs above nodes in a tightly bounded container.
 async fn pending_wire(
 	world: &mut EvaluationContext<Shell>,
 	start: [f32; 2],
@@ -972,8 +925,7 @@ async fn pending_wire(
 	place
 }
 
-/// The `Dragged` struct is the wire being dragged as the graph holds it: its source, the source's output, its loose
-/// end, and the wire it was picked up from, if any.
+/// Snapshot of an in-progress wire drag (source, output, loose end, and optional detached wire).
 #[derive(Clone, Copy, PartialEq)]
 struct Dragged {
 	from: usize,
@@ -982,9 +934,7 @@ struct Dragged {
 	detached: Option<Wire>,
 }
 
-/// The `Cable` struct is the dragged cable the canvas draws over the graph: where it starts, the wire it stands for,
-/// and its box. It lives from the grab until the drop, or, when the drop connects it, until its knob settles into the
-/// socket.
+/// Visual overlay for an active or settling wire drag, hiding the underlying world wire until settled.
 #[derive(Default)]
 struct Cable {
 	/// The source's output, while a cable shows.
@@ -1012,8 +962,7 @@ impl Cable {
 		self.moved = true;
 	}
 
-	/// Draws the cable again into `world` when it moved since it was last drawn, with the knob's `pose`. Returns
-	/// `true` when a settling cable arrived at its socket, so the caller hands over to the wire the world draws.
+	/// Redraws the dragged cable when `pose` moved; returns `true` once a settling cable reaches its socket.
 	async fn redraw(
 		&mut self,
 		pose: &AnimationHandle<Shell, [f32; 3], Smoothing>,
@@ -1045,10 +994,7 @@ impl Cable {
 		self.settling.or(self.detached)
 	}
 
-	/// Follows the graph's dragged wire, `dragged`, with the knob's `pose`. A grab starts the cable where the wire's end
-	/// is, facing right as a knob at rest does. A drag heads the knob for the pointer and turns its face along the line
-	/// from the source's output. A drop that `added` a wire from this source settles the knob into that wire's socket,
-	/// facing right again, and any other drop ends the cable.
+	/// Drives knob `pose` across grab, magnetic drag, and connect-settle/cancel transitions.
 	async fn follow(
 		&mut self,
 		pose: &AnimationHandle<Shell, [f32; 3], Smoothing>,
@@ -1119,9 +1065,7 @@ impl Cable {
 	}
 }
 
-/// The way the dragged knob faces: along `heading`, the line from its source's output, while it's far from every input
-/// socket, and turning into the way a plugged knob faces, right, into the node, as it nears the nearest one,
-/// `socket` away. The turn eases in and out over [`FACE_REACH`], so it never jumps.
+/// Smoothly blends knob `heading` toward 0 (facing right into socket) across [`FACE_REACH`].
 fn approach(heading: f32, socket: Option<f32>) -> f32 {
 	use std::f32::consts::{PI, TAU};
 	let Some(distance) = socket else {
@@ -1135,10 +1079,7 @@ fn approach(heading: f32, socket: Option<f32>) -> f32 {
 	heading + toward * weight
 }
 
-/// Where the dragged knob sits: under the pointer, at `end`, while it's far from every input socket, and drawn toward
-/// the nearest one, at `socket`, as it nears it, until it sits in it within the reach a drop plugs in within, so the
-/// knob shows which socket a drop lands in. The pull eases in and out over [`PULL_REACH`], so the knob never jumps; it
-/// only hops between two sockets when the pointer crosses the line halfway between them, which the pose smooths.
+/// Smoothly pulls knob position `end` toward `socket` across [`PULL_REACH`] to preview snap-on-drop.
 fn pulled(end: [f32; 2], socket: Option<[f32; 2]>) -> [f32; 2] {
 	let Some(socket) = socket else {
 		return end;
@@ -1149,8 +1090,7 @@ fn pulled(end: [f32; 2], socket: Option<[f32; 2]>) -> [f32; 2] {
 	[end[0] + (socket[0] - end[0]) * weight, end[1] + (socket[1] - end[1]) * weight]
 }
 
-/// The angle that points the same way as `angle` and lies within half a turn of `current`, so a knob turns the short
-/// way round.
+/// Wraps `angle` within `±π` of `current` so knob rotation takes the shortest arc.
 fn nearest_turn(angle: f32, current: f32) -> f32 {
 	use std::f32::consts::{PI, TAU};
 	current + (angle - current + PI).rem_euclid(TAU) - PI

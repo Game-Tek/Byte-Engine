@@ -1,13 +1,5 @@
-//! Temporal antialiasing: resolves detail finer than a pixel by blending jittered frames, each reprojected through the
-//! scene's velocity, while rejecting history that no longer matches the scene so moving objects leave no trails.
-//!
-//! [`TaaPass`] asks its sink for [jitter](crate::rendering::Sink::with_jitter), which makes the visibility pipeline
-//! write the `Velocity` and `Reactive` targets the pass reads. Install it with
-//! `crate::application::graphics::GraphicsApplication::setup_taa_render_pass` in place of SMAA. See the temporal antialiasing design note.
-//!
-//! The pass blends with one [`TemporalTechnique`]: the engine's own resolve shader, or a vendor temporal upscaler, such
-//! as MetalFX. Both can render the scene below the window's resolution and upscale it; see the
-//! [render scale](/docs/reference/rendering#render-scale) specification.
+//! Temporal antialiasing and upscaling via [`TemporalTechnique::Engine`] or a vendor upscaler (e.g. MetalFX).
+//! Requests sink [jitter](crate::rendering::Sink::with_jitter) so the visibility pipeline writes `Velocity` and `Reactive` targets.
 
 use ghi::{
 	context::{Context as _, ContextCreate as _},
@@ -27,10 +19,7 @@ use crate::{
 	},
 };
 
-/// The `TemporalTechnique` enum names how the temporal antialiasing pass blends frames, so an application can trade the
-/// engine's own resolve for a vendor upscaler. Both upscale by [`TaaPassSettings::scale`].
-///
-/// Set it through [`TaaPassSettings::technique`] or the `render.taa.technique` parameter.
+/// Temporal resolve backend (`render.taa.technique`); both upscale by [`TaaPassSettings::scale`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TemporalTechnique {
 	/// The engine's own resolve shader, which runs on every device.
@@ -45,25 +34,18 @@ impl TemporalTechnique {
 	const NAMES: &'static [&'static str] = &["engine", "metalfx"];
 }
 
-/// The `TaaPassSettings` struct defines how strongly the history weighs against each new frame.
-///
-/// Pass it to `crate::application::graphics::GraphicsApplication::setup_taa_render_pass`. The `render.taa.` parameters change it at
-/// runtime.
+/// History blending, clamping, technique, and render-scale settings (`render.taa.*`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TaaPassSettings {
-	/// The history's least weight, which a moving pixel gets when its color changed, and any pixel when it moves fast.
-	/// Lower follows change faster and leaves less trail, and shows more of each frame's aliasing.
+	/// Minimum history weight for moving/changed pixels (lower reduces trails, increases aliasing).
 	pub feedback_min: f32,
-	/// The history's greatest weight, which a pixel gets while it holds still. Higher is smoother and slower to follow
-	/// change.
+	/// Maximum history weight for stationary pixels (higher is smoother, slower to react).
 	pub feedback_max: f32,
-	/// How many standard deviations of the 3 × 3 neighborhood the history may stray from its mean before it's clipped.
-	/// Lower rejects stale history sooner, and lets more flicker through.
+	/// 3×3 neighborhood variance clip radius in standard deviations (lower rejects ghosting sooner, flickers more).
 	pub variance_gamma: f32,
 	/// How the pass blends frames. A technique the device lacks resolves with [`TemporalTechnique::Engine`].
 	pub technique: TemporalTechnique,
-	/// The fraction of the window's pixel size, on each axis, the scene renders at, above 0 and at most 1. Held to the
-	/// range the technique supports: 0.5 through 1 for [`TemporalTechnique::Engine`], and the device's for an upscaler.
+	/// Per-axis render scale in `(0, 1]`, clamped to `[0.5, 1]` for `Engine` or device bounds for vendor upscalers.
 	pub scale: f32,
 }
 
@@ -157,11 +139,7 @@ impl TaaPassSettings {
 	];
 }
 
-/// The `Taa` struct holds the settings every sink's [`TaaPass`] resolves with, so a runtime parameter changes the
-/// antialiasing of every window at once.
-///
-/// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for `render.taa.`, and register it with
-/// `crate::rendering::Renderer::add_render_pass`, or with `crate::application::graphics::GraphicsApplication::setup_taa_render_pass`.
+/// Feature sharing [`TaaPassSettings`] across every sink's [`TaaPass`] via `render.taa.`.
 pub struct Taa {
 	configured: Configured<TaaPassSettings>,
 }
@@ -200,8 +178,7 @@ impl RenderFeature for Taa {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct TaaShaderData {
-	/// Row 3 of the previous view-projection times the inverse of this frame's jittered one; see
-	/// [`previous_depth_row`].
+	/// Row 3 of `prev_vp * inv(curr_vp)` for depth reprojection; see [`previous_depth_row`].
 	pub(crate) previous_depth_row: [f32; 4],
 	/// This frame's and the previous frame's [depth unprojection](View::depth_unprojection).
 	pub(crate) depth_unproject: [f32; 2],
@@ -223,35 +200,29 @@ pub(crate) struct TaaShaderData {
 /// The debug views the pass declares, in the order `taa/resolve.besl` numbers them from `0`.
 const TAA_DEBUG_VIEWS: [&str; 4] = ["velocity", "disocclusion", "reactive", "taa-frames"];
 
-/// The render scales the engine's resolve takes. Below half, an output pixel gets a sample of its own too rarely for
-/// the history to hold detail; the bound is the engine's own choice.
+/// Engine render-scale bounds; below 0.5 output pixels receive samples too rarely to hold detail.
 const ENGINE_SCALES: (f32, f32) = (0.5, 1.0);
 
-/// How fast a sample's weight falls with its squared distance from an output pixel's center while the resolve
-/// upscales: the Gaussian fit to a Blackman-Harris window that Karis gives in *High Quality Temporal Supersampling*.
+/// Upscaling sample-weight falloff (Karis Gaussian fit to Blackman-Harris).
 const SAMPLE_FALLOFF: f32 = 2.29;
 
 /// The format of the history, which keeps the blend's precision across frames and the frame count in alpha.
 const HISTORY_FORMAT: ghi::Formats = ghi::Formats::RGBA16F;
 
-/// The `TaaPass` struct resolves a jittered sink's frames into one antialiased image with as little ghosting as the
-/// scene's velocity allows.
+/// Per-sink TAA pass resolving jittered frames into antialiased output via engine shader or vendor upscaler.
 pub struct TaaPass {
 	parameters: ghi::BufferHandle<TaaShaderData>,
 	resolve_pass: simple_tile::Pass,
 	debug_views: DebugViews,
-	/// The images and formats a vendor upscaler reads and writes, or `None` when the device has none. It writes the
-	/// output's stand-in, a storage image; see [`crate::rendering::render_pass::PassHints::writes_main_stand_in`].
+	/// Vendor upscaler targets (writes a storage stand-in via `PassHints::writes_main_stand_in`), or `None` if unsupported.
 	upscaler_images: Option<UpscalerImages>,
 	/// The vendor upscaler built for the current render and output extents.
 	upscaler: Option<BuiltUpscaler>,
-	/// The frame this pass resolved last, or `None` when it didn't resolve the frame before this one, whose history
-	/// then holds nothing usable.
+	/// Last resolved frame's state, or `None` when history is invalid.
 	previous: Option<PreviousFrame>,
 }
 
-/// The `PreviousFrame` struct records what the frame before this one resolved with, so the pass can tell when its
-/// history no longer matches.
+/// Prior frame metadata for detecting history invalidation across resizes, cuts, or technique switches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PreviousFrame {
 	render_extent: Extent,
@@ -264,8 +235,7 @@ struct PreviousFrame {
 	view: View,
 }
 
-/// The `UpscalerImages` struct holds what a vendor upscaler needs from the sink's targets, read once when the pass is
-/// built.
+/// Sink target handles and formats required by a vendor temporal upscaler.
 #[derive(Clone, Copy, Debug)]
 struct UpscalerImages {
 	color: ghi::BaseImageHandle,
@@ -290,12 +260,7 @@ struct BuiltUpscaler {
 }
 
 impl TaaPass {
-	/// Creates a TAA pass for one sink, which resolves with the settings of its [`Taa`] feature, and remaps `main` for
-	/// downstream passes. It warns when the device can't run `requested`, the technique the feature asks for now.
-	///
-	/// # Panics
-	///
-	/// Panics when the sink has no `Velocity` target, because its scene pipeline isn't the visibility pipeline.
+	/// Creates a TAA pass remapping `main` (warns if `requested` is unsupported; panics without `Velocity`).
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, requested: TemporalTechnique) -> Self {
 		let source = render_pass_builder.read_from("main");
 		let velocity = render_pass_builder.read_from("Velocity");
@@ -306,9 +271,7 @@ impl TaaPass {
 		let output = render_pass_builder.create_output_main_render_target(
 			ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("TAA Output"),
 		);
-		// A vendor upscaler writes a storage image, which an Apple GPU can't keep compressed for the passes that read it
-		// afterward. So the upscaler writes a stand-in for the output, and the engine's resolve the output itself. A
-		// pass that writes the window directly has no stand-in, and so no upscaler.
+		// Vendor upscalers require Storage (which disables Apple GPU compression), so write a stand-in instead of `output`.
 		let scales = render_pass_builder.context().temporal_upscaler_scale_range();
 		let upscaler_images = scales.and_then(|scales| {
 			let upscaled = render_pass_builder.create_main_stand_in("TAA Upscaled", ghi::Uses::Storage)?;
@@ -338,8 +301,7 @@ impl TaaPass {
 		let debug_views = render_pass_builder.debug_views(&TAA_DEBUG_VIEWS);
 		let parameters = render_pass_builder.create_parameters("TAA Parameters");
 		let context = render_pass_builder.context();
-		// The history's Catmull-Rom taps land between texels and blend through the linear filter; every other input is
-		// fetched texel by texel.
+		// Linear for Catmull-Rom history taps; nearest for exact texel fetches on all other inputs.
 		let linear = context.build_sampler(ghi::resources::sampler::Builder::new());
 		let nearest = context.build_sampler(
 			ghi::resources::sampler::Builder::new()
@@ -380,14 +342,12 @@ impl TaaPass {
 		}
 	}
 
-	/// Returns the technique the pass resolves with under `settings`: the requested one, or the engine's own when the
-	/// device lacks it.
+	/// Effective technique under `settings`, falling back to `Engine` if the device lacks an upscaler.
 	fn technique(&self, settings: &TaaPassSettings) -> TemporalTechnique {
 		resolved_technique(settings.technique, self.upscaler_images.is_some())
 	}
 
-	/// Returns the upscaler for this frame's extents, building it again when they changed, or `None` when the device
-	/// rejected it.
+	/// Returns the upscaler for current extents, rebuilding on resize or disabling on device error.
 	fn upscaler(
 		&mut self,
 		frame: &mut ghi::implementation::Frame,
@@ -445,8 +405,7 @@ fn resolved_technique(requested: TemporalTechnique, has_upscaler: bool) -> Tempo
 	}
 }
 
-/// Returns the render scale `technique` renders at: `requested` held to [`ENGINE_SCALES`] for the engine's resolve,
-/// and to the device's `upscaler_scales` for an upscaler.
+/// Clamps `requested` render scale to `ENGINE_SCALES` or `upscaler_scales`.
 fn technique_render_scale(technique: TemporalTechnique, requested: f32, upscaler_scales: (f32, f32)) -> f32 {
 	let (min, max) = match technique {
 		TemporalTechnique::Engine => ENGINE_SCALES,
@@ -455,8 +414,7 @@ fn technique_render_scale(technique: TemporalTechnique, requested: f32, upscaler
 	requested.clamp(min, max)
 }
 
-/// Returns `previous` when `technique` can carry its history into `sink`'s frame: the sink's
-/// [history continues](Sink::history_continues), and `previous` ran the same technique at the same extents.
+/// Returns `previous` if the sink's history continues with the same technique and extents.
 fn continued_history(previous: Option<PreviousFrame>, sink: &Sink, technique: TemporalTechnique) -> Option<PreviousFrame> {
 	previous.filter(|previous| {
 		sink.history_continues()
@@ -465,14 +423,10 @@ fn continued_history(previous: Option<PreviousFrame>, sink: &Sink, technique: Te
 	})
 }
 
-/// Builds a vendor upscaler's inputs for `sink` from `images`, resetting its history unless it
-/// [continues](continued_history) from `previous`. Also returns the exposure scale the history is relative to from this
-/// frame on.
+/// Builds vendor upscaler inputs and returns the history's baseline exposure scale.
 fn upscaler_inputs(images: UpscalerImages, sink: &Sink, previous: Option<PreviousFrame>) -> (ghi::upscaler::Inputs, f32) {
 	let history = continued_history(previous, sink, TemporalTechnique::MetalFx);
-	// MetalFX divides the color by the pre-exposure and keeps its history in half floats. The full camera exposure
-	// of a sunlit scene is about 2⁻¹⁵, which would push the color past their range, so the pre-exposure is relative to
-	// the frame the history started on: near 1, and still rescaling the history when the exposure changes.
+	// Keep MetalFX pre-exposure relative to history start (~1.0) so sunlit exposure (~2^-15) doesn't overflow f16 history.
 	let history_exposure = history.map_or(sink.exposure_scale(), |previous| previous.history_exposure);
 	let inputs = ghi::upscaler::Inputs {
 		color: images.color,
@@ -546,8 +500,7 @@ impl RenderPass<Taa> for TaaPass {
 		_sink: &Sink,
 		_frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
-		// A bypassed frame writes no history, so the frame after it starts the history over. The renderer forwards
-		// `main` on its own.
+		// Bypassed frames write no history, so reset next frame; the renderer forwards `main`.
 		self.previous = None;
 		None
 	}
@@ -567,8 +520,7 @@ impl RenderPass<Taa> for TaaPass {
 	}
 }
 
-/// Builds one sink's resolve constants from `settings`, where `history` is the frame the history holds, or `None`
-/// when the history holds nothing usable.
+/// Builds per-sink TAA resolve constants (`history` is `None` when reset).
 fn taa_shader_data(
 	settings: &TaaPassSettings,
 	sink: &Sink,
@@ -576,8 +528,7 @@ fn taa_shader_data(
 	shown: ShownDebugViews,
 ) -> TaaShaderData {
 	let render_extent = sink.render_extent();
-	// The resolve's shared tile holds the render pixels of a 16 x 16 output tile only while the render extent is no
-	// larger than the output extent; `ENGINE_SCALES` ends at 1.
+	// Shared tile assumes render extent <= output extent (guaranteed by `ENGINE_SCALES`).
 	debug_assert!(
 		render_extent.width() <= sink.output_extent().width() && render_extent.height() <= sink.output_extent().height(),
 		"TAA render extent {render_extent:?} exceeds the output extent {:?}. The most likely cause is a render scale above 1. Hold `render.taa.scale` to at most 1.",
@@ -611,12 +562,7 @@ fn taa_shader_data(
 	}
 }
 
-/// Returns row 3 of `previous`'s view-projection times the inverse of `current`'s, the view `Depth` rasterized through.
-///
-/// `current`'s inverse view-projection takes a pixel's (ndc, d, 1) to the world point divided by its linear depth, and
-/// row 3 of a perspective view-projection gives the point's linear depth in that view. So the row dotted with
-/// (ndc, d, 1) and scaled by the linear depth is the depth the point had in `previous`. Jitter shears only x and y, so
-/// the previous view's jitter changes nothing.
+/// Row 3 of `previous.vp * inv(current.vp)` to reproject linear depth into `previous` (invariant to previous jitter).
 fn previous_depth_row(current: View, previous: View) -> [f32; 4] {
 	let matrix = previous.view_projection() * math::inverse(current.view_projection());
 	// Matrices index row by row.
@@ -648,11 +594,9 @@ mod tests {
 		assert_eq!(TAA_DEBUG_VIEWS.len(), 4);
 	}
 
-	/// The `Fixture` struct holds one resolve's inputs over a square image: the current frame, given per render pixel,
-	/// a wall at [`SURFACE_Z`] with uniform motion, and uniform previous depth, reactive mask, and history.
+	/// Test fixture for one resolve over a square wall at [`SURFACE_Z`] with uniform motion, depth, reactive, and history.
 	struct Fixture {
-		/// The side of the render extent, which the current frame, velocities, and reactive mask have. The history and
-		/// the result have [`SIDE`].
+		/// Render extent side (history and result use [`SIDE`]).
 		render_side: u32,
 		/// The frame's jitter, in render pixels.
 		jitter: [f32; 2],
@@ -672,8 +616,7 @@ mod tests {
 	}
 
 	impl Fixture {
-		/// A still surface whose current frame is `color` at every pixel, over a history of `history` blended for
-		/// `frames` frames.
+		/// Still surface of `color` over `history` accumulated for `frames` frames.
 		fn still(color: [f32; 3], history: [f32; 3], frames: u32) -> Self {
 			Self {
 				render_side: SIDE,
@@ -697,8 +640,7 @@ mod tests {
 			self
 		}
 
-		/// Makes the current frame a checkerboard of `dark` and `light`, with `light` at [`PIXEL`], and at the render
-		/// pixel under it at half scale.
+		/// Fills `current` with a `dark`/`light` checkerboard (`light` at [`PIXEL`]).
 		fn checkered(mut self, dark: [f32; 3], light: [f32; 3]) -> Self {
 			let side = self.render_side;
 			for (index, texel) in self.current.iter_mut().enumerate() {
@@ -811,8 +753,7 @@ mod tests {
 		}
 	}
 
-	/// A history inside the neighborhood's box pulls the pixel toward it, and the count grows by one. A history blended
-	/// over `n` frames weighs at most n / (n + 1), so a young history follows the scene.
+	/// Verifies valid history pulls toward it by age `n / (n + 1)` and increments frame count.
 	#[test]
 	fn a_matching_history_pulls_the_pixel_toward_it_by_its_age() {
 		let (old, history) = Fixture::still(LIGHT, BETWEEN, 100).checkered(DARK, LIGHT).run();
@@ -822,9 +763,7 @@ mod tests {
 		assert!(young[0] > old[0] + 0.01, "young {young:?}, old {old:?}");
 	}
 
-	/// A reset frame, a frame whose history falls off screen, a disoccluded pixel, and a fully reactive pixel each take
-	/// the current color and start the count over. A surface that moved toward the camera since the previous frame, so
-	/// its previous depth is larger, keeps its history: only something in front of it drops the history.
+	/// Verifies reset, off-screen, disoccluded, and reactive pixels reject history while approaching surfaces keep it.
 	#[test]
 	fn rejected_history_leaves_the_current_color() {
 		let nearer = Fixture {
@@ -859,9 +798,7 @@ mod tests {
 		assert_gray(reactive.run().0, LIGHT[0]);
 	}
 
-	/// A still wall that the camera backs away from was nearer in the previous frame, and keeps its history: the
-	/// surface's previous depth is its current depth reprojected into the previous view. Something nearer than that
-	/// reprojected depth still drops the history.
+	/// Verifies depth reprojection keeps history on a static wall during camera motion unless occluded.
 	#[test]
 	fn a_still_wall_keeps_its_history_while_the_camera_moves() {
 		let backing_away = Fixture {
@@ -878,8 +815,7 @@ mod tests {
 		assert_eq!(occluded.run().1[3], 0.0);
 	}
 
-	/// The motion comes from the nearest surface around the pixel, so the edge of a moving object follows the object: a
-	/// nearer neighbor whose motion leaves the screen drops the pixel's history, though the wall under it stands still.
+	/// Verifies dilated nearest-depth velocity drives edge pixels even over a static background.
 	#[test]
 	fn the_nearest_neighbor_moves_the_pixel() {
 		let fixture = Fixture {
@@ -889,9 +825,7 @@ mod tests {
 		assert_eq!(fixture.run().1[3], 0.0);
 	}
 
-	/// A still pixel whose jittered samples swap between two colors every frame, as grass and its shadow do, settles
-	/// into the ripple of the maximum feedback, (1 − f) |b − a| / (1 + f), instead of the minimum's, which the luma
-	/// difference would pick for samples that never match the history.
+	/// Verifies stationary jittered checkerboard settles within `feedback_max` ripple instead of `feedback_min` flicker.
 	#[test]
 	fn a_still_pixel_averages_its_jitter_instead_of_flickering() {
 		let mut history = (BETWEEN, 100);
@@ -910,8 +844,7 @@ mod tests {
 		assert!(ripple < bound * 1.5, "ripple {ripple}, bound {bound}");
 	}
 
-	/// A pixel moving at 2 pixels per frame lets a changed color through sooner than a still one, so the luma difference
-	/// still guards moving pixels against trails.
+	/// Verifies moving pixels respond faster to color changes than still ones to prevent trails.
 	#[test]
 	fn a_moving_pixel_follows_a_changed_color_sooner() {
 		let still = Fixture::still(LIGHT, BETWEEN, 100).checkered(DARK, LIGHT);
@@ -923,8 +856,7 @@ mod tests {
 		assert!(moving[0] > still[0] + 0.005, "still {still:?}, moving {moving:?}");
 	}
 
-	/// A history far brighter than anything around the pixel is clipped to the neighborhood before it blends, so a
-	/// bright object that moved away leaves no trail.
+	/// Verifies out-of-neighborhood history is clipped before blending to avoid bright trails.
 	#[test]
 	fn a_stale_history_is_clipped_to_the_neighborhood() {
 		let (result, _) = Fixture::still(LIGHT, [20.0, 20.0, 20.0], 100).checkered(DARK, LIGHT).run();
@@ -934,10 +866,7 @@ mod tests {
 		assert_gray(flat, LIGHT[0]);
 	}
 
-	/// A still, flat frame rendered at half scale resolves to its own color. While the resolve upscales, a pixel takes
-	/// more of the frame the nearer the frame's sample lies to its center, as the sample weight of the temporal
-	/// antialiasing specification gives it. At half scale, a jitter of a quarter render pixel puts the sample on
-	/// [`PIXEL`]'s center, and the opposite jitter a whole pixel away on each axis.
+	/// Verifies upscaling weights samples by distance to output pixel center.
 	#[test]
 	fn a_nearer_sample_weighs_more_while_upscaling() {
 		let (flat, _) = Fixture::still(LIGHT, LIGHT, 100).at_half_scale([0.25, 0.25]).run();
@@ -959,9 +888,7 @@ mod tests {
 		);
 	}
 
-	/// While the resolve upscales, a pixel's current color is the samples around it filtered by how near they lie, as
-	/// the current color of the temporal antialiasing specification gives it. With no history, a pixel as far from
-	/// four samples of a checkerboard shows a color between them, and a pixel under a sample shows that sample.
+	/// Verifies upscaling with no history filters surrounding samples by proximity.
 	#[test]
 	fn a_pixel_between_samples_filters_them_while_upscaling() {
 		let fixture = |jitter| {
@@ -979,9 +906,7 @@ mod tests {
 		);
 	}
 
-	/// A device without the requested upscaler resolves with the engine's shader, which holds `render.taa.scale` to
-	/// its own range, as the temporal antialiasing specification gives it, and an upscaler renders at the requested
-	/// scale, held to the range the device takes.
+	/// Verifies missing upscaler falls back to `Engine` and clamps render scale per technique.
 	#[test]
 	fn a_missing_upscaler_falls_back_to_the_engine() {
 		assert_eq!(technique_render_scale(TemporalTechnique::MetalFx, 0.67, (0.33, 1.0)), 0.67);
@@ -999,9 +924,7 @@ mod tests {
 		assert_eq!(technique_render_scale(TemporalTechnique::Engine, 0.33, (0.33, 1.0)), 0.5);
 	}
 
-	/// MetalFX gets motion pointing back to the previous frame, the jitter as the sink holds it, the exposure relative to the frame
-	/// its history started on, and a reset whenever the frame before it didn't run MetalFX at the same extents or the sink
-	/// cut.
+	/// Verifies MetalFX motion negation, jitter, relative pre-exposure, and reset conditions.
 	#[test]
 	fn upscaler_inputs_follow_the_metalfx_conventions() {
 		let image = crate::rendering::renderer::tests::image_handle;

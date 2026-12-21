@@ -1,29 +1,5 @@
-//! Input identities are opaque and zero is invalid. Seats, device classes, devices, triggers, and actions
-//! use 31-bit registration indices. Reuse declarations across ticks.
-//!
-//! Device-independent input actions, collected once and pulled by layered sinks.
-//!
-//! Input runs in two steps. Every source event, whether a window key, a mouse
-//! button, a gamepad control, or a replayed sample, is recorded into one
-//! [`InputCollector`]. Then each consumer owns an [`InputSink`] that declares
-//! its actions and pulls them from the collector once per tick. The sink's
-//! consumer answers [`Capture::Captured`] for the actions it handles, which
-//! keeps the source event from reaching later sinks. That is how a UI takes a
-//! click before gameplay sees it.
-//!
-//! Typical headed applications call `GraphicsApplication::setup_default_input`, let
-//! `GraphicsApplication` record window and gamepad events, and declare
-//! [`Action`] values through
-//! `GraphicsApplication::world`.
-//! Applications that layer input own the collector and its sinks; translate
-//! window events with `process_default_window_input`. Use [`utils`] to
-//! register the standard mouse, keyboard, or gamepad classes.
-//!
-//! [`Value`] is the erased value passed through the runtime; typed action
-//! declarations use [`mapping::trigger::InputValue`] to constrain supported value types.
-//!
-//! See [Respond to input](/docs/use/input) for the action and sink workflow,
-//! and [Input](/docs/reference/input) for the device, trigger, and action model.
+//! Device-independent input: source events record into [`InputCollector`], and layered [`InputSink`]s pull and [`Capture::Captured`] actions per tick.
+//! Handles are nonzero 31-bit registration indices; reuse declarations across ticks. [`Value`] is the runtime-erased payload.
 
 use super::utils::RGBA;
 use crate::core::handle::Handle;
@@ -77,11 +53,7 @@ pub use mapping::trigger::{TriggerHandle, TriggerReference};
 use math::Quaternion;
 pub use queue::SinkHandle;
 
-/// The [`Types`] enum identifies the value representation accepted by input
-/// triggers and actions.
-///
-/// It serializes as the `type` tag of a reflected [`Value`], such as `"Vector3"`, so an inspector client can build a
-/// `TriggerAction` payload an action accepts.
+/// Value representation accepted by triggers and actions; serializes as the reflected [`Value`] `type` tag.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 // Match Value's discriminator order so runtime type checks need no remapping table.
 pub enum Types {
@@ -110,8 +82,7 @@ pub enum Types {
 #[derive(Debug, Copy, Clone, PartialEq, facet::Facet)]
 #[repr(C)]
 #[facet(opaque, proxy = SerializableValue)]
-/// The [`Value`] enum carries device and action values through the non-generic
-/// input runtime.
+/// Erased device and action value carried through the non-generic input runtime.
 pub enum Value {
 	/// A boolean value.
 	Bool(bool),
@@ -214,9 +185,7 @@ impl_from_value!(
 );
 
 impl Value {
-	/// Returns `true` if this value is equal to the default value for its type.
-	///
-	/// Used by `TickPolicy::WhileActive` to determine whether to emit events.
+	/// Returns `true` when equal to its type's neutral value (used by `TickPolicy::WhileActive`).
 	pub fn is_default(&self) -> bool {
 		match self {
 			Value::Bool(v) => !v,
@@ -292,8 +261,7 @@ impl Types {
 	}
 }
 
-/// The `Function` enum identifies how an input value is transformed before it
-/// reaches an action.
+/// How an input value is transformed before action evaluation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Function {
 	/// Passes the mapped value through without curve-specific remapping.
@@ -302,29 +270,21 @@ pub enum Function {
 	Sphere,
 }
 
-/// The `TickPolicy` enum controls how frequently an action emits events through the event channel.
-///
-/// Applications use this policy to choose event-driven or poll-driven handling
-/// for each action.
+/// Controls how frequently an action emits events (event-driven vs poll-driven).
 #[derive(Copy, Clone, Debug, PartialEq, Default)]
 pub enum TickPolicy {
 	/// Emits events only when a trigger value changes. This is the default.
 	#[default]
 	OnChange,
-	/// Emits events when a trigger value changes, and again while the value is held, paced by the [`Repeat`] mode,
-	/// with the phase [`ActionPhase::Repeated`]. Use it for actions that step through something while a control is
-	/// held, such as deleting text or moving through a list; `OnChangeAndRepeat(Repeat::default())` suits most. See
-	/// [Repeat](/docs/reference/input/actions#repeat).
+	/// Emits on change and periodically while held via [`Repeat`] with [`ActionPhase::Repeated`].
 	OnChangeAndRepeat(Repeat),
-	/// Emits events every frame while the action's resolved value is non-default
-	/// (e.g. while a key is held, while a stick is displaced from center).
+	/// Emits every frame while the resolved value is non-default.
 	WhileActive,
 	/// Emits events every frame, regardless of the action's current value.
 	Always,
 }
 
-/// The `Extract` trait recovers typed values from the input runtime's
-/// erased [`Value`] representation.
+/// Recovers a typed value from an erased runtime [`Value`].
 pub trait Extract<T: InputValue> {
 	/// Returns the stored value as the requested input type.
 	fn extract(&self) -> T;
@@ -364,11 +324,7 @@ impl_extract_value!(
 	Sphere => Sphere, Sphere,
 );
 
-/// The `ValueMapping` struct binds a trigger value to the transform
-/// used before action evaluation.
-///
-/// `From` implementations for values use [`Function::Linear`] as the default
-/// transform, so callers can pass plain values when no custom mapping is needed.
+/// Trigger value transform applied before action evaluation; `From` defaults to [`Function::Linear`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ValueMapping {
 	pub(crate) function: Function,
@@ -385,10 +341,7 @@ pub struct ValueMapping {
 	pub(crate) field: Option<AngularField>,
 }
 
-/// The `Invert` struct names the axes a binding flips, such as a look stick's vertical axis for a player who expects
-/// pushing up to look down.
-///
-/// Give it to a binding with [`ValueMapping::invert`]. See [Axis inversion](/docs/reference/input/value-mapping#axis-inversion).
+/// Axes flipped by a binding via [`ValueMapping::invert`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Invert {
 	/// Whether a Float's value, or a Vector2's or Circle's `x`, changes sign.
@@ -397,11 +350,7 @@ pub struct Invert {
 	pub y: bool,
 }
 
-/// The `ClassDefaults` struct holds what a device class's triggers take where a binding or an action sets none of its
-/// own, such as a gamepad's dead zone and curve from the player's settings, or the keyboard's repeat timing.
-///
-/// Set them with [`InputCollector::set_float_dead_zone`], [`InputCollector::set_vector_dead_zone`],
-/// [`InputCollector::set_response_curve`], [`InputCollector::set_actuation`], and [`InputCollector::set_repeat`].
+/// Per-device-class fallback settings (dead zones, curve, actuation, repeat) used when a binding omits its own.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct ClassDefaults {
 	/// The dead zone of Float values, such as triggers.
@@ -414,11 +363,7 @@ pub(crate) struct ClassDefaults {
 	pub(crate) repeat: Option<RepeatTiming>,
 }
 
-/// The `DeadZone` struct keeps a resting stick or trigger from moving anything, and lets a worn one still reach its
-/// full value, for players whose controllers drift or whose hands can't push a stick all the way.
-///
-/// Give one to a binding with [`ValueMapping::dead_zone`], or to every stick or every analog trigger of a device class
-/// with [`InputCollector::set_vector_dead_zone`] or [`InputCollector::set_float_dead_zone`]. See [Dead zones](/docs/reference/input/value-mapping#dead-zones).
+/// Radial dead zone eliminating stick/trigger drift below `inner` and saturating to 1 at `outer`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DeadZone {
 	/// The magnitude at and below which a value is zero.
@@ -431,8 +376,7 @@ impl DeadZone {
 	/// The dead zone from 0 to 1, which leaves every value as it is.
 	pub const OFF: Self = Self { inner: 0.0, outer: 1.0 };
 
-	/// Creates a dead zone that zeroes magnitudes up to `inner` and reaches magnitude 1 at `outer`, or returns why the
-	/// bounds can't make one.
+	/// Creates a dead zone (`0 <= inner < outer <= 1`), or returns an error describing invalid bounds.
 	pub fn new(inner: f32, outer: f32) -> Result<Self, String> {
 		if (0.0..outer).contains(&inner) && outer <= 1.0 {
 			Ok(Self { inner, outer })
@@ -448,8 +392,7 @@ impl DeadZone {
 		(self.inner, self.outer)
 	}
 
-	/// The magnitude the scaled radial rule gives a value of `magnitude`: zero up to the inner bound, then rising to 1
-	/// at the outer one.
+	/// Applies scaled radial remapping: 0 up to `inner`, rising linearly to 1 at `outer`.
 	pub(crate) fn magnitude(self, magnitude: f32) -> f32 {
 		if magnitude <= self.inner {
 			0.0
@@ -459,12 +402,7 @@ impl DeadZone {
 	}
 }
 
-/// The `AngularField` struct lets a stick, or any two-axis source, press a Boolean action while it points one way, so
-/// a stick can move through a menu as a D-pad does.
-///
-/// Give one to each binding with [`ValueMapping::field`]: four fields of half-width 45 make four directions, and
-/// eight of half-width 22.5 make eight. How far the stick must be pushed comes from the binding's [`Actuation`]. See
-/// [Angular fields](/docs/reference/input/value-mapping#angular-fields).
+/// Directional sector letting a 2-axis source actuate a Boolean action via [`ValueMapping::field`] and [`Actuation`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AngularField {
 	/// The angle the field points at, in degrees counter-clockwise from right, in `[0, 360)`.
@@ -476,11 +414,7 @@ pub struct AngularField {
 }
 
 impl AngularField {
-	/// Creates a field centered on `center` degrees, counter-clockwise from right with `y` up, reaching
-	/// `half_width` degrees to either side, or returns why it can't make one.
-	///
-	/// Next, give it a margin with [`Self::margin`] to keep a stick held near a border from switching fields back and
-	/// forth.
+	/// Creates a field at `center` degrees (CCW from right) with `half_width` in `(0, 180]`; add hysteresis via [`Self::margin`].
 	pub fn new(center: f32, half_width: f32) -> Result<Self, String> {
 		if !center.is_finite() || !(half_width > 0.0 && half_width <= 180.0) {
 			return Err(format!(
@@ -494,9 +428,7 @@ impl AngularField {
 		})
 	}
 
-	/// Makes a released field press only once the value points `margin` degrees inside its half-width, while it still
-	/// releases at the half-width, so a stick resting on the border between two fields presses neither again and
-	/// again. Returns why the margin can't be used.
+	/// Adds entry hysteresis `margin` (degrees inside `half_width`) so sticks near a border don't chatter.
 	pub fn margin(self, margin: f32) -> Result<Self, String> {
 		if !(margin >= 0.0 && margin < self.half_width) {
 			return Err(format!(
@@ -512,8 +444,7 @@ impl AngularField {
 		(self.center, self.half_width, self.margin)
 	}
 
-	/// Returns whether a value at (`x`, `y`) holds the action pressed, given whether it was pressed and the points
-	/// that decide how far the value must reach.
+	/// Returns whether `(x, y)` holds the field pressed using actuation and angular hysteresis.
 	pub(crate) fn pressed(self, x: f32, y: f32, actuation: Actuation, was_pressed: bool) -> bool {
 		let magnitude = x.hypot(y);
 		// The smaller of the two angles between the value and the center, from 0 to 180 degrees.
@@ -530,11 +461,7 @@ impl AngularField {
 	}
 }
 
-/// The `Actuation` struct makes an analog trigger press a Boolean action once per pull, such as a gamepad's right
-/// trigger that fires, so noise near rest and movement while held don't press it again.
-///
-/// Give one to a binding with [`ValueMapping::actuation`], or to every trigger of a device class with
-/// [`InputCollector::set_actuation`]. See [Actuation](/docs/reference/input/value-mapping#actuation).
+/// Hysteresis thresholds for converting an analog trigger into a single Boolean press without chatter.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Actuation {
 	/// The magnitude at and above which a released action becomes `true`.
@@ -550,8 +477,7 @@ impl Actuation {
 		release: 0.45,
 	};
 
-	/// Creates an actuation that presses at `press` and releases at `release`, or returns why the points can't make
-	/// one.
+	/// Creates an actuation (`0 <= release < press <= 1`), or returns an error for invalid bounds.
 	pub fn new(press: f32, release: f32) -> Result<Self, String> {
 		if (0.0..press).contains(&release) && press <= 1.0 {
 			Ok(Self { press, release })
@@ -567,8 +493,7 @@ impl Actuation {
 		(self.press, self.release)
 	}
 
-	/// Returns whether a trigger at `magnitude` holds the action pressed, given whether it was pressed. Between the
-	/// points the action keeps `was_pressed`, which is what keeps a held trigger from pressing again.
+	/// Applies press/release hysteresis so values between thresholds preserve `was_pressed`.
 	pub(crate) fn pressed(self, magnitude: f32, was_pressed: bool) -> bool {
 		if was_pressed {
 			magnitude > self.release
@@ -592,10 +517,7 @@ impl ValueMapping {
 		}
 	}
 
-	/// Gives this binding its own response curve exponent in place of its device class's: above 1 for finer control
-	/// near rest, below 1 for quicker response off rest. 1 turns the curve off for the binding.
-	///
-	/// Panics when `exponent` isn't a finite number above 0.
+	/// Overrides the device class response curve exponent (> 0; 1 disables); panics if non-finite or <= 0.
 	pub fn response_curve(mut self, exponent: f32) -> Self {
 		assert!(
 			exponent.is_finite() && exponent > 0.0,
@@ -605,29 +527,25 @@ impl ValueMapping {
 		self
 	}
 
-	/// Flips the axes `invert` names, such as `y` for a look stick. See
-	/// [Axis inversion](/docs/reference/input/value-mapping#axis-inversion).
+	/// Flips the axes specified by `invert`.
 	pub fn invert(mut self, invert: Invert) -> Self {
 		self.invert = invert;
 		self
 	}
 
-	/// Gives this binding its own dead zone in place of its device class's, such as for a stick that needs a wider
-	/// one. A [`DeadZone`] from 0 to 1 turns dead zones off for the binding.
+	/// Overrides the device class dead zone (`DeadZone::OFF` disables it for this binding).
 	pub fn dead_zone(mut self, dead_zone: DeadZone) -> Self {
 		self.dead_zone = Some(dead_zone);
 		self
 	}
 
-	/// Gives this binding its own press and release points in place of its device class's, such as a lighter pull
-	/// for a trigger that fires. See [Actuation](/docs/reference/input/value-mapping#actuation).
+	/// Overrides the device class press/release actuation thresholds for this binding.
 	pub fn actuation(mut self, actuation: Actuation) -> Self {
 		self.actuation = Some(actuation);
 		self
 	}
 
-	/// Makes a Vector2 or Circle source, such as a stick, press a Boolean action while it points into `field`, such as
-	/// up for a menu. See [Angular fields](/docs/reference/input/value-mapping#angular-fields).
+	/// Maps a 2-axis source pointing into `field` to a Boolean press.
 	pub fn field(mut self, field: AngularField) -> Self {
 		self.field = Some(field);
 		self
@@ -677,10 +595,7 @@ pub enum ActionPhase {
 }
 
 #[derive(Clone, Debug)]
-/// The `ActionEvent` struct carries resolved action input to application code.
-///
-/// Inspector clients can target a named action with a reflected [`Value`]
-/// payload. Those posts use the same event channel as physical input.
+/// Resolved action input dispatched to application code (also used by inspector reflected [`Value`] posts).
 pub struct ActionEvent {
 	/// The seat that triggered the action event.
 	seat_handle: SeatHandle,
@@ -713,11 +628,7 @@ impl ActionEvent {
 		}
 	}
 
-	/// Reports an interaction its sink ended instead of a physical release.
-	///
-	/// A cancelled drag carries its last position; other actions carry their neutral
-	/// value. Check it before committing
-	/// an interaction that a release would normally complete, such as a drag.
+	/// Returns `true` when the sink cancelled the interaction instead of a physical release; do not commit drags.
 	pub fn is_cancelled(&self) -> bool {
 		self.phase == ActionPhase::Cancelled
 	}

@@ -1,13 +1,5 @@
-//! Asynchronous configuration messages used by debugging adapters and engine systems.
-//!
-//! Create a [`Configuration`], register one [`ConfigurationPort`] for each owned
-//! parameter prefix, then submit updates with [`Configuration::update`]. The
-//! consuming system keeps each update pending until it can report either
-//! [`ConfigurationUpdateState::Set`] or [`ConfigurationUpdateState::NotSet`].
-//!
-//! Each system also declares the names it takes, and the value each holds, with [`ConfigurationPort::declare`], so
-//! adapters can list them with [`Configuration::parameters`], show their values, and describe what they accept with
-//! [`Accepts`]. A system's [`ConfigurationPort::set`] reports keep those values current.
+//! Asynchronous prefix-routed runtime configuration via [`Configuration`] and [`ConfigurationPort`].
+//! Systems declare parameters with [`Accepts`] via [`ConfigurationPort::declare`] and resolve [`Configuration::update`] events as [`ConfigurationUpdateState::Set`] or [`ConfigurationUpdateState::NotSet`].
 
 #![expect(
 	clippy::disallowed_types,
@@ -37,10 +29,7 @@ pub struct ConfigurationEventId(std::num::NonZeroU64);
 
 const _: () = assert!(size_of::<Option<ConfigurationEventId>>() == size_of::<u64>());
 
-/// The `ConfigurationValue` enum carries the small set of values shared by configuration adapters and systems.
-///
-/// Untagged JSON reads in variant order, so a whole number becomes an [`Self::Integer`] and only a number with a
-/// fraction or exponent becomes a [`Self::Float`].
+/// Configuration value shared across adapters and systems; untagged JSON tries [`Self::Integer`] before [`Self::Float`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ConfigurationValue {
@@ -94,17 +83,13 @@ impl ConfigurationValue {
 }
 
 impl ConfigurationValue {
-	/// Reads text a person typed as JSON, as the inspector's configuration route does, so `true`, `2`, and `0.5` keep
-	/// their types; anything else, such as `off`, is text.
-	///
-	/// Adapters such as the console and the editor's palette read typed values with it before [`Configuration::update`].
+	/// Parses user text as JSON so `true`/numbers keep their types, falling back to [`Self::Text`].
 	pub fn from_typed(text: &str) -> Self {
 		serde_json::from_str(text).unwrap_or_else(|_| Self::Text(text.to_string()))
 	}
 }
 
-/// Shows the value as a person would type it: a number that came from 32-bit floating point without the digits the
-/// widening added, such as `0.1` rather than `0.10000000149011612`.
+/// Formats values concisely, printing exact `f32` values without `f64` widening noise.
 impl std::fmt::Display for ConfigurationValue {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
@@ -130,11 +115,7 @@ impl From<String> for ConfigurationValue {
 	}
 }
 
-/// The `Accepts` enum describes the values one runtime setting takes, so its owning system reads them the same way
-/// every setting does and adapters such as the console can complete and describe them.
-///
-/// Systems name it in a `Setting` table or pass it to [`ConfigurationPort::declare`]; adapters read it back from
-/// [`Parameter::accepts`].
+/// Value schema for a runtime setting, shared by validation, error messages, and completion (via [`ConfigurationPort::declare`] / [`Parameter::accepts`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Accepts {
 	/// `true` or `false`.
@@ -182,8 +163,7 @@ pub enum Read {
 }
 
 impl Read {
-	/// Returns what [`Accepts::Bool`] read. A setting calls it only from its own `apply`, where its `accepts` decides
-	/// the variant.
+	/// Unwraps [`Self::Bool`]; only call from an `apply` matching [`Accepts::Bool`].
 	pub fn bool(self) -> bool {
 		match self {
 			Self::Bool(value) => value,
@@ -270,8 +250,7 @@ impl Accepts {
 		}
 	}
 
-	/// Describes the accepted values in a phrase that completes "Set it to …", such as "a whole number from 1
-	/// through 32".
+	/// Formats accepted values as a phrase completing `"Set it to …"`.
 	pub fn describe(self) -> String {
 		match self {
 			Self::Bool => "`true` or `false`".to_string(),
@@ -308,19 +287,13 @@ fn list_words(words: &[&str], conjunction: &str) -> String {
 	}
 }
 
-/// The `Setting` struct is one runtime setting of a system whose settings are a copyable value `S`, such as the
-/// visibility pipeline's detail level controls.
-///
-/// A system lists its settings in a `&'static [Setting<S>]` table, declares it with [`ConfigurationPort::declare`]
-/// when it gets its port, and applies queued updates with [`ConfigurationPort::drain`] each frame. The table is the one
-/// place a setting's name and accepted values live, so reading, error messages, and completion agree.
+/// Declarative runtime setting entry for a copyable struct `S` (declared via [`ConfigurationPort::declare`], applied via [`ConfigurationPort::drain`]).
 #[cfg(feature = "headed")]
 pub(crate) struct Setting<S> {
 	/// The name inside the port's prefix, such as `bias` under `render.lod.`.
 	pub(crate) name: &'static str,
 	pub(crate) accepts: Accepts,
-	/// Stores a read value in the settings, or returns why the system can't take it, such as a startup-only size
-	/// asked to change. Values outside [`Self::accepts`] never reach it.
+	/// Applies a validated [`Read`] to `S` or returns a rejection reason (values outside [`Self::accepts`] never reach it).
 	pub(crate) apply: fn(S, Read) -> Result<S, String>,
 	/// Reads the setting's value out of the settings, as [`Self::accepts`] would read it, so adapters can show it.
 	pub(crate) value: fn(S) -> Read,
@@ -400,8 +373,7 @@ impl ConfigurationUpdate {
 		self.id
 	}
 
-	/// Returns the parameter name inside the prefix the receiving port registered, so a system reads its
-	/// parameters by their own names wherever its caller placed them.
+	/// Returns the parameter name stripped of the receiving port's prefix.
 	pub fn parameter(&self) -> &str {
 		&self.parameter
 	}
@@ -412,9 +384,7 @@ impl ConfigurationUpdate {
 	}
 }
 
-/// The `Parameter` struct is one runtime setting a system declared, as adapters list it: the console completes its
-/// name, and the editor's palette finds it and shows its value before setting a new one with
-/// [`Configuration::update`].
+/// Declared runtime parameter listed for adapters (console completion, editor palette) before [`Configuration::update`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {
 	/// The full name, such as `render.lod.bias`; inside a route, the name after its prefix.
@@ -453,10 +423,7 @@ impl Default for Configuration {
 }
 
 impl Configuration {
-	/// Creates an empty configuration exchange.
-	///
-	/// Next, call [`Self::register`] before submitting matching updates through
-	/// [`Self::update`].
+	/// Creates an empty configuration exchange; call [`Self::register`] before [`Self::update`].
 	pub fn new() -> Self {
 		Self {
 			state: Arc::new(Mutex::new(ConfigurationState {
@@ -468,11 +435,7 @@ impl Configuration {
 		}
 	}
 
-	/// Registers the system that owns parameters beginning with `prefix`, which the caller chooses: the port
-	/// delivers each parameter by the rest of its name.
-	///
-	/// Next, keep the returned port with that system and call
-	/// [`ConfigurationPort::read`] when the system is ready to queue updates.
+	/// Registers a [`ConfigurationPort`] for `prefix` (delivering suffix-stripped names via [`ConfigurationPort::read`]).
 	pub fn register(&self, prefix: &str) -> ConfigurationPort {
 		let (sender, receiver) = sync_channel(CONFIGURATION_PORT_CAPACITY);
 		let mut state = self.state.lock();
@@ -490,11 +453,7 @@ impl Configuration {
 		}
 	}
 
-	/// Queues a value for every system that owns the longest matching parameter prefix: one, or each that shares it,
-	/// such as the scene pipeline of every scene.
-	///
-	/// The returned event starts as pending, and the first system to report finishes it. Use [`Self::event`] to inspect
-	/// the system-reported result later.
+	/// Routes `value` to all ports sharing the longest matching prefix; inspect the pending result via [`Self::event`].
 	pub fn update(&self, parameter: impl Into<String>, value: impl Into<ConfigurationValue>) -> ConfigurationEventId {
 		let parameter = parameter.into();
 		let value = value.into();
@@ -569,11 +528,7 @@ impl Configuration {
 		id
 	}
 
-	/// Returns every parameter the registered systems declared, by full name in name order, with the values each
-	/// accepts and holds. A parameter that systems sharing a prefix all declare is listed once.
-	///
-	/// Adapters such as the console use it to complete and describe names; a system that declared nothing still
-	/// takes updates under its prefix.
+	/// Lists all declared parameters sorted by full name (deduplicated across shared prefixes) for completion and UI.
 	pub fn parameters(&self) -> Vec<Parameter> {
 		let state = self.state.lock();
 		let mut parameters: Vec<Parameter> = state
@@ -602,8 +557,7 @@ impl Configuration {
 		self.state.lock().events.iter().cloned().collect()
 	}
 
-	/// Returns the retained events requested or changed after `revision`, in request order, and the revision to pass
-	/// next. Pass `0` to read every retained event.
+	/// Returns retained events changed after `revision` in request order plus the new revision (`0` returns all).
 	pub fn changes_since(&self, revision: u64) -> (Vec<ConfigurationEvent>, u64) {
 		let state = self.state.lock();
 		let changed = state
@@ -644,8 +598,7 @@ impl ConfigurationPort {
 		let Some(event) = state.events.iter().find(|event| event.id == id) else {
 			return;
 		};
-		// The event names the parameter in full; the route keeps it by the name inside the prefix. Every route that
-		// shares the prefix took the update, so each holds the value.
+		// Strip prefix and update all routes sharing this prefix so their listed values stay current.
 		let name = event
 			.parameter
 			.strip_prefix(self.prefix.as_str())
@@ -663,13 +616,7 @@ impl ConfigurationPort {
 		finish_event(&self.state, id, ConfigurationUpdateState::NotSet { reason: reason.into() });
 	}
 
-	/// Declares the parameters this port's system takes, by their names inside the prefix, with the values each
-	/// accepts and holds now, replacing those declared before.
-	///
-	/// A system with a `Setting` table declares it once, as
-	/// `port.declare(SETTINGS.iter().map(|setting| setting.parameter(settings)))`; a system whose names change while it
-	/// runs, such as the installed render passes, declares them again on each change. Next, [`Configuration::parameters`]
-	/// lists them, and each [`Self::set`] keeps its value current.
+	/// Replaces this port's declared suffix parameters for [`Configuration::parameters`]; [`Self::set`] keeps values current.
 	pub fn declare<N: Into<String>>(&self, parameters: impl IntoIterator<Item = (N, Accepts, ConfigurationValue)>) {
 		let parameters = parameters
 			.into_iter()
@@ -682,10 +629,7 @@ impl ConfigurationPort {
 		self.state.lock().routes[self.route].parameters = parameters;
 	}
 
-	/// Applies every queued update to `settings` with the setting `table` names, and reports each result.
-	///
-	/// Systems with runtime controls call this once per frame before they use their settings. An update whose name
-	/// isn't in `table`, or whose value its setting doesn't accept, is reported as not set with what to use instead.
+	/// Drains queued updates into `settings` using `table` and reports each as set or not set.
 	// Only render settings use setting tables today, and they exist only in headed builds.
 	#[cfg(feature = "headed")]
 	pub(crate) fn drain<S: Copy>(&self, settings: &mut S, table: &[Setting<S>]) {
@@ -701,10 +645,7 @@ impl ConfigurationPort {
 	}
 }
 
-/// Applies `value` to the setting of `table` called `name`, returning the updated settings and the value in effect, or
-/// why it wasn't set. `prefix` is where the port placed the table's names, so errors give full names.
-///
-/// [`ConfigurationPort::drain`] calls it for each queued update.
+/// Applies `value` to `name` in `table` (using `prefix` for full-name errors); called by [`ConfigurationPort::drain`].
 #[cfg(feature = "headed")]
 pub(crate) fn apply_setting<S: Copy>(
 	settings: S,
@@ -735,8 +676,7 @@ fn finish_event(state: &Arc<Mutex<ConfigurationState>>, id: ConfigurationEventId
 	finish(&mut state.lock(), id, result);
 }
 
-/// Completes the pending event `id` with `result`, and returns whether it did: a finished or forgotten event stays as
-/// it was.
+/// Transitions a pending event `id` to `result` once, returning `false` if already finished or missing.
 fn finish(state: &mut ConfigurationState, id: ConfigurationEventId, result: ConfigurationUpdateState) -> bool {
 	let revision = state.revision + 1;
 	let Some(event) = state.events.iter_mut().find(|event| event.id == id) else {
@@ -762,10 +702,7 @@ pub(crate) fn resolve_application_path(
 	)
 }
 
-/// Returns the application directory: the Cargo package of a development binary, or the executable's directory
-/// otherwise.
-///
-/// The application's `config.json`, `resources`, and `assets` default to it, and the `app` asset mount reads from it.
+/// Returns the application directory (`CARGO_MANIFEST_DIR` in debug builds, else the executable's directory) for default config/assets.
 pub(crate) fn application_directory() -> std::path::PathBuf {
 	// Cargo provides the application manifest directory while running development binaries.
 	#[cfg(debug_assertions)]
@@ -788,11 +725,7 @@ pub(crate) fn application_directory() -> std::path::PathBuf {
 		.to_path_buf()
 }
 
-/// Returns the directory the application writes what it can always rebuild, such as the pipeline cache: `cache.path`
-/// when set, `cache` in the [application directory](application_directory) in a debug build, and otherwise the user's
-/// cache directory for the application `name`.
-///
-/// Nothing creates it here; each writer creates what it writes.
+/// Resolves the rebuildable cache directory (`cache.path`, debug `application_directory/cache`, or OS user cache); does not create it.
 pub(crate) fn cache_directory(
 	name: &str,
 	parameter: Option<&resource_management::parameters::Parameter>,
@@ -807,8 +740,7 @@ pub(crate) fn cache_directory(
 	user_cache_directory(name).unwrap_or_else(|| application_directory().join("cache"))
 }
 
-/// Returns the platform's per-user cache directory for the application `name`, or `None` when the environment doesn't
-/// name the user's home.
+/// Returns the platform per-user cache directory for `name`, or `None` if home env vars are unset.
 fn user_cache_directory(name: &str) -> Option<std::path::PathBuf> {
 	let variable = |name: &str| {
 		std::env::var_os(name)
@@ -826,11 +758,7 @@ fn user_cache_directory(name: &str) -> Option<std::path::PathBuf> {
 	}
 }
 
-/// Returns `parameters` with the cache paths resolved against `cache`, the [cache directory](cache_directory): `cache.path`
-/// set to it, and `render.pipeline-cache.path` set to its file inside it, or removed when
-/// `render.pipeline-cache.enabled` is `false`.
-///
-/// The application resolves them once at startup, so the renderer and the device read one absolute path.
+/// Resolves `cache.path` and `render.pipeline-cache.path` once at startup against `cache` (omitting pipeline cache if disabled).
 pub(crate) fn resolve_cache_parameters(
 	mut parameters: Vec<resource_management::parameters::Parameter>,
 	cache: &std::path::Path,

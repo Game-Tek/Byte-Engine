@@ -26,19 +26,12 @@ mod preferences;
 use game_mouse::GameMice;
 use preferences::PreferenceWatch;
 
-/// The pointer AppKit's delegates, observers, and Game Controller handlers reach the app's [`CallbackState`]
-/// through.
-///
-/// AppKit calls them back from inside the pump's own calls, such as `sendEvent:` during a live resize,
-/// `runModal`, or `makeKeyAndOrderFront:`, so no `&mut` to the state may be held across a call that turns the run
-/// loop; see [`super::callbacks`].
+/// Shared pointer to [`CallbackState`] for AppKit/GC callbacks; never hold `&mut` across run-loop calls (see [`super::callbacks`]).
 type State = super::callbacks::Shared<CallbackState>;
 
-/// The `CallbackState` struct holds what AppKit's callbacks and the pump both change, so each has one owner: the
-/// [`App`], which frees it after every callback that reaches it is gone.
+/// State shared between AppKit callbacks and the pump, owned by [`App`] and freed after all callbacks detach.
 struct CallbackState {
-	/// Events in arrival order. Delegates push into the same queue as the pump, so focus transitions keep their order
-	/// across windows.
+	/// Arrival-ordered events shared by delegates and pump so cross-window focus transitions stay ordered.
 	events: VecDeque<Event>,
 	/// What each open window last reported, so repeated notifications report only changes.
 	windows: Vec<WindowReports>,
@@ -88,16 +81,13 @@ struct Window {
 	id: WindowId,
 	window: Retained<NSWindow>,
 	_delegate: Retained<WindowDelegate>,
-	/// Answers the assistive technology that reads the window's content view; see
-	/// [`crate::platform::window::App::update_accessibility`].
+	/// Answers assistive technology on the content view; see [`crate::platform::window::App::update_accessibility`].
 	accessibility: accesskit_macos::SubclassingAdapter,
 	/// Whether the window was the key window when the adapter last heard, so it hears of each change once.
 	accessibility_focused: bool,
 }
 
-/// The `AccessibilityHandler` struct lets the AppKit accessibility adapter report to the pump: that assistive
-/// technology started reading a window, and the actions it asks for. The adapter calls it on the main thread, from
-/// AppKit's accessibility queries, which run while the pump is in AppKit rather than in the shared state.
+/// Forwards AppKit accessibility queries/actions on the main thread into the pump's event queue.
 struct AccessibilityHandler {
 	state: Shared<CallbackState>,
 	window: WindowId,
@@ -127,9 +117,7 @@ impl accesskit::ActionHandler for AccessibilityHandler {
 	}
 }
 
-/// The `CursorCapture` struct keeps the state of the one cursor that windows created with
-/// [`Features::CAPTURE_CURSOR`] hold, so the pump can engage, follow, and release it, and the shape each window shows
-/// it in while it's free.
+/// Tracks cursor capture (`Features::CAPTURE_CURSOR`) and per-window free-cursor shapes.
 #[derive(Default)]
 struct CursorCapture {
 	/// Windows that capture the cursor while they have focus.
@@ -138,8 +126,7 @@ struct CursorCapture {
 	shapes: Vec<(WindowId, Pointer)>,
 	/// The window holding the cursor and the screen point, in Core Graphics coordinates, the cursor is held at.
 	held: Option<(WindowId, NSPoint)>,
-	/// The cursor jump from warps since the last motion event, with `y` growing downward like `NSEvent.deltaY`.
-	/// AppKit adds a warp to the next motion delta, so the pump subtracts it there.
+	/// Accumulated warp offset (downward `y`) subtracted from the next AppKit motion delta.
 	warp: (f64, f64),
 }
 
@@ -169,8 +156,7 @@ impl CursorCapture {
 	fn hold(&mut self, window: WindowId, point: NSPoint) {
 		let from = NSEvent::mouseLocation();
 		let (warp_x, warp_y) = self.warp;
-		// `mouseLocation` grows upward from the main display's bottom while Core Graphics grows downward from its top,
-		// so both coordinates convert to the downward-growing deltas AppKit reports.
+		// Convert `mouseLocation` (bottom-up) and CG `point` (top-down) into AppKit's downward-growing deltas.
 		let to_y = primary_display_height().map_or(point.y, |height| height - point.y);
 		self.warp = (warp_x + point.x - from.x, warp_y + from.y - to_y);
 		let _ = CGWarpMouseCursorPosition(point);
@@ -248,8 +234,7 @@ fn post_wake_event() {
 	) else {
 		return;
 	};
-	// SAFETY: AppKit documents `postEvent:atStart:` as callable from secondary threads, and the shared application
-	// object exists because the app that hands out wakers created it on the main thread.
+	// SAFETY: `postEvent:atStart:` is thread-safe per AppKit docs, and the main-thread app already created sharedApplication.
 	let app = NSApplication::sharedApplication(unsafe { MainThreadMarker::new_unchecked() });
 	app.postEvent_atStart(&event, false);
 }
@@ -343,11 +328,7 @@ define_class!(
 );
 
 define_class!(
-	/// The `EngineWindow` class lets every engine window take keyboard focus, decorated or not.
-	///
-	/// AppKit only makes a window the key window, the one keyboard events go to, when it has a title bar, unless the
-	/// window says otherwise. A borderless window would leave key presses without a window, and AppKit would beep at
-	/// each one.
+	/// `NSWindow` subclass allowing borderless windows to become key/main so AppKit doesn't beep on key presses.
 	#[unsafe(super(NSWindow, NSResponder, NSObject))]
 	#[thread_kind = MainThreadOnly]
 	struct EngineWindow;
@@ -400,8 +381,7 @@ define_class!(
 
 		#[unsafe(method(applicationDidChangeScreenParameters:))]
 		fn application_did_change_screen_parameters(&self, _notification: &NSNotification) {
-			// A display mode change reaches the application, not the windows, so report it for every window. Reading the
-			// windows and their screens only queries AppKit, so it runs no callback.
+			// Display mode changes notify the app, not windows; broadcast to all windows without invoking callbacks.
 			let windows = NSApp(self.mtm()).windows();
 			self.ivars().state.with(|state| {
 				state.events.extend(windows.iter().map(|window| Event::Window {
@@ -453,10 +433,7 @@ impl WindowDelegate {
 		})
 	}
 
-	/// Reports the window's visibility when it differs from the last report.
-	///
-	/// Occlusion and miniaturization notifications arrive in either order around one transition, so each one
-	/// re-reads the full state instead of trusting what its own notification implies.
+	/// Reports visibility changes by re-reading full occlusion/miniaturization state (notifications can arrive in any order).
 	fn update_visibility(&self, notification: &NSNotification) {
 		let Some(window) = notification.object().and_then(|object| object.downcast::<NSWindow>().ok()) else {
 			return;
@@ -522,10 +499,7 @@ fn screen_refresh_interval(window: &NSWindow) -> Option<std::time::Duration> {
 	(frames_per_second > 0).then(|| std::time::Duration::from_secs_f64(1.0 / frames_per_second as f64))
 }
 
-/// Returns whether any part of the window can be seen on a display.
-///
-/// AppKit marks a window occluded when other windows fully cover it, when it is on another space, and when it is
-/// minimized. The miniaturized check also covers the minimize animation, before the occlusion state catches up.
+/// Returns whether the window is visible (checks miniaturized too because occlusion lags the minimize animation).
 fn window_is_visible(window: &NSWindow) -> bool {
 	window.occlusionState().contains(NSWindowOcclusionState::Visible) && !window.isMiniaturized()
 }
@@ -541,23 +515,20 @@ fn window_id(window: &NSWindow) -> WindowId {
 	WindowId::from_raw(window as *const NSWindow as u64)
 }
 
-/// Returns whether `window` is one [`App::create_window`] made, as opposed to one AppKit shows for the app, such as a
-/// dialog. Only the former's input becomes events; AppKit handles the rest.
+/// Returns whether `window` is an app-created window (excluding AppKit dialogs, which handle their own input).
 fn is_app_window(window: &NSWindow) -> bool {
 	window
 		.delegate()
 		.is_some_and(|delegate| delegate.isKindOfClass(WindowDelegate::class()))
 }
 
-/// Returns the height of the display holding the menu bar, which anchors both AppKit and Core Graphics screen
-/// coordinates.
+/// Height of the menu-bar display anchoring AppKit and Core Graphics screen coordinates.
 fn primary_display_height() -> Option<f64> {
 	let mtm = MainThreadMarker::new()?;
 	Some(NSScreen::screens(mtm).firstObject()?.frame().size.height)
 }
 
-/// Returns the center of the window's content in Core Graphics screen coordinates, where `y` grows downward from the
-/// top of the display holding the menu bar.
+/// Center of `window`'s content in top-down Core Graphics screen coordinates.
 fn content_center(window: &NSWindow) -> Option<NSPoint> {
 	let view = window.contentView()?;
 	let frame = window.convertRectToScreen(view.convertRect_toView(view.bounds(), None));
@@ -588,8 +559,7 @@ fn contains(rect: NSRect, point: NSPoint) -> bool {
 	(0.0..=rect.size.width).contains(&x) && (0.0..=rect.size.height).contains(&y)
 }
 
-/// Normalizes the window center to `0` and edges to `-1` and `1`, preserving
-/// captured positions outside the window so callers can reject an outside drop.
+/// Normalizes window center to `0` and edges to `-1..1`, preserving outside coordinates so callers can reject outside drops.
 fn normalize_mouse_position(point: NSPoint, content_frame: NSRect) -> Option<(f32, f32)> {
 	let width = content_frame.size.width as f32;
 	let height = content_frame.size.height as f32;
@@ -619,19 +589,14 @@ fn pixel_extent_to_window_points(extent: utils::Extent, scale_factor: f64) -> NS
 	)
 }
 
-/// Returns the devices an AppKit mouse event reports to: always the cursor, and the mouse too when `mouse` is set
-/// because no Game Controller mouse reports for it.
+/// Returns pointer device, plus mouse when no Game Controller mouse is active.
 fn pointing_devices(mouse: bool) -> impl Iterator<Item = PointingDevice> {
 	[Some(PointingDevice::Pointer), mouse.then_some(PointingDevice::Mouse)]
 		.into_iter()
 		.flatten()
 }
 
-/// Maps an AppKit mouse-button event type and its button number to the button it changes and whether it was pressed.
-///
-/// AppKit reports every button past the first two as an "other" button, so only number 2 is the middle one; side
-/// buttons, such as back and forward, have no engine button, as on the other platforms. Returns `None` for every
-/// other event.
+/// Maps AppKit mouse button events to `(MouseKeys, pressed)` (number 2 is middle; side buttons ignored).
 fn mouse_button(event_type: NSEventType, number: isize) -> Option<(MouseKeys, bool)> {
 	match event_type {
 		NSEventType::LeftMouseDown => Some((MouseKeys::Left, true)),
@@ -644,8 +609,7 @@ fn mouse_button(event_type: NSEventType, number: isize) -> Option<(MouseKeys, bo
 	}
 }
 
-/// Samples the event's position before a button transition so its drag endpoint
-/// stays correct when AppKit coalesces or omits a separate motion event.
+/// Emits pointer position before a button transition so drag endpoints stay accurate when AppKit coalesces motion.
 fn append_pointer_position(window: &NSWindow, event: &NSEvent, time: u64, push: &mut impl FnMut(Events)) {
 	let Some(content_view) = window.contentView() else {
 		return;
@@ -759,8 +723,7 @@ impl App {
 				NSWindowStyleMask::empty()
 			};
 
-		// SAFETY: The frame, style mask, and backing mode form a valid designated NSWindow initializer call on the main
-		// thread, and `EngineWindow` adds no state the initializer would leave unset.
+		// SAFETY: Valid designated `NSWindow` initializer on the main thread; `EngineWindow` adds no ivars.
 		let window: Retained<NSWindow> = Retained::into_super(unsafe {
 			msg_send![
 				EngineWindow::alloc(mtm),
@@ -780,8 +743,7 @@ impl App {
 			state.windows.push(WindowReports {
 				window: id,
 				zoomed: false,
-				// A missed `true` would leave an on-demand loop asleep over stale contents, while an extra one only asks
-				// for a frame, so the first report that the window can be seen always goes out.
+				// Start false so the first visible report always fires and never leaves an on-demand loop asleep.
 				visible: false,
 			})
 		});
@@ -815,15 +777,13 @@ impl App {
 		self.next_window_cascade_top_left = Some((next.x as f64, next.y as f64));
 
 		if features.contains(Features::BACKGROUND) {
-			// The window is never ordered in and the app never activates, so nothing on the desktop moves. An accessory
-			// app also has no Dock icon or menu bar to take over.
+			// Never order in or activate background windows; Accessory avoids a Dock icon/menu bar.
 			app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 		} else {
 			window.makeKeyAndOrderFront(None);
 			app.activate();
 		}
-		// Placement can select a display with a different backing scale than the
-		// screen used to request the window. Publish the actual pixels before input.
+		// Publish actual backing size after placement in case the window landed on a different-scale display.
 		if let Some((width, height)) = drawable_size(&window) {
 			delegate.push(Events::Resize {
 				width,
@@ -850,8 +810,7 @@ impl App {
 		Ok(id)
 	}
 
-	/// Hands `update` to the assistive technology reading the window; see
-	/// [`crate::platform::window::App::update_accessibility`].
+	/// Hands `update` to assistive technology; see [`crate::platform::window::App::update_accessibility`].
 	pub(crate) fn update_accessibility(&mut self, id: WindowId, update: accesskit::TreeUpdate) {
 		let Some(window) = self.windows.iter_mut().find(|window| window.id == id) else {
 			return;
@@ -904,8 +863,7 @@ impl App {
 		let app = NSApp(self.mtm);
 		let state = self.state.pointer();
 
-		// Only the first dequeue waits; a nil date drains what is queued without waiting. Events queued by delegates
-		// before the wait must not sleep behind it.
+		// Wait only on the first dequeue and only if no delegate/dialog events are already queued.
 		let mut expiration = match wait {
 			Wait::Immediate => None,
 			Wait::Until(deadline) => Some(NSDate::dateWithTimeIntervalSinceNow(
@@ -933,11 +891,9 @@ impl App {
 				continue;
 			}
 
-			// Input without a target window, such as motion over the desktop, and input to AppKit's own windows, such
-			// as dialogs, still reaches AppKit below.
+			// Non-app windows (dialogs, desktop) still pass through to AppKit below.
 			let window = event.window(self.mtm).filter(|window| is_app_window(window));
-			// The shape to show once AppKit handled the event, since AppKit may reset the cursor while it does, such as
-			// when the pointer comes back from a window edge.
+			// Re-apply cursor shape after `sendEvent` in case AppKit reset it (e.g. from a window edge).
 			let mut shape = None;
 			if let Some(window) = &window {
 				let time = (event.timestamp() * 1000.0) as u64;
@@ -968,8 +924,7 @@ impl App {
 						| NSEventType::LeftMouseDragged
 						| NSEventType::RightMouseDragged
 						| NSEventType::OtherMouseDragged => {
-							// Motion reports both the relative movement and the normalized position. A held cursor stays
-							// at the window's center, so only the movement is meaningful.
+							// Emit relative motion and normalized position (omit meaningless center position while captured).
 							let (dx, dy) = cursor.take_motion(event.deltaX(), event.deltaY());
 							for device in pointing_devices(mouse_from_appkit) {
 								push(Events::MouseMove {
@@ -987,8 +942,7 @@ impl App {
 							}
 						}
 						NSEventType::ScrollWheel => {
-							// A trackpad or a Magic Mouse reports points; a line-based wheel reports lines, which scroll
-							// Chromium's 40 points each.
+							// Precise devices report points; line wheels report lines (40 pts each, matching Chromium).
 							let scale = if event.hasPreciseScrollingDeltas() { 1.0 } else { POINTS_PER_COCOA_LINE };
 							let dx = event.scrollingDeltaX() as f32 * scale;
 							let dy = event.scrollingDeltaY() as f32 * scale;
@@ -1017,11 +971,7 @@ impl App {
 				});
 			}
 
-			// AppKit owns native window interactions such as title-bar drags,
-			// close controls, and live resize; re-dispatch after translating input.
-			// Delegates push into the same queue during `sendEvent`, keeping arrival order.
-			// Keyboard events to the app's windows are consumed here because the default responder chain
-			// treats unhandled key presses as errors and plays the system beep. Dialogs need theirs.
+			// Re-dispatch to AppKit for native chrome/resizing/dialogs, but swallow app key events to avoid system beeps.
 			if window.is_none()
 				|| !matches!(
 					event_type,
@@ -1060,11 +1010,7 @@ impl App {
 		std::iter::from_fn(move || state.with(|state| state.events.pop_front()))
 	}
 
-	/// Holds the cursor for the focused capturing window, follows that window's center, and releases the cursor when
-	/// no capturing window has focus.
-	///
-	/// A hold waits until no mouse button is down, so the click that focuses a window or drags its title bar ends
-	/// before the cursor disappears.
+	/// Holds/tracks cursor capture for the focused capturing window once mouse buttons are released (so focus/drag clicks end).
 	fn update_cursor_capture(&mut self, app: &NSApplication) {
 		let target = app
 			.keyWindow()
@@ -1102,8 +1048,7 @@ impl App {
 		}
 	}
 
-	/// Adds `window` to the windows that capture the cursor, or removes it; see
-	/// [`crate::platform::window::App::set_cursor_capture`]. The pump holds the cursor for a capturing window that has focus.
+	/// Toggles cursor capture for `id` while focused; see [`crate::platform::window::App::set_cursor_capture`].
 	pub(crate) fn set_cursor_capture(&mut self, id: WindowId, captures: bool) {
 		if self.window(id).is_none() {
 			return;
@@ -1114,8 +1059,7 @@ impl App {
 		}
 	}
 
-	/// Records the shape `window` shows the cursor in, and shows it at once when the free cursor is over the focused
-	/// window; see [`crate::platform::window::App::set_pointer`]. The pump shows it again on every motion over the window.
+	/// Sets `id`'s cursor shape (applied immediately if hovered and uncaptured); see [`crate::platform::window::App::set_pointer`].
 	pub(crate) fn set_pointer(&mut self, id: WindowId, pointer: Pointer) {
 		let Some(window) = self.window(id) else {
 			return;
@@ -1158,17 +1102,12 @@ impl Drop for App {
 		while let Some(id) = self.windows.last().map(|window| window.id) {
 			self.destroy_window(id);
 		}
-		// The application keeps its delegate unretained, so it must not call it once the app is gone. The fields drop
-		// after this: the observers detach, and the callback state is freed last.
+		// Detach unretained delegate before fields drop (observers detach, then callback state frees last).
 		NSApp(self.mtm).setDelegate(None);
 	}
 }
 
-/// Returns whether `character`, from an AppKit key event, is text the key typed.
-///
-/// Control characters, such as those Enter and Backspace type, arrive as `Events::Key` instead. AppKit also reports
-/// keys that type no text, such as the arrows and function keys, as characters in the Unicode private-use range it
-/// reserves for them, U+F700 to U+F8FF (`NSUpArrowFunctionKey` and its neighbors); those aren't text either.
+/// Filters out control chars (`Events::Key`) and AppKit's private-use function-key range (`U+F700..=U+F8FF`).
 fn types_text(character: char) -> bool {
 	!character.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&character)
 }
@@ -1214,9 +1153,7 @@ impl ModifierState {
 	}
 }
 
-/// Updates one side of a modifier pair from the flag both sides share and returns its new state when it changed.
-///
-/// While the opposite side is held, the shared flag stays on, so another event for this side toggles it.
+/// Updates one side of a modifier pair from the shared flag (toggling if the opposite side keeps the flag on).
 fn update_modifier_side(current: &mut bool, other: &mut bool, flag_on: bool) -> Option<bool> {
 	if !flag_on {
 		*other = false;

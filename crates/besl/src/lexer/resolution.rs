@@ -15,14 +15,7 @@ pub(super) enum DescendantSearch {
 	NonIntrinsic,
 }
 
-/// Resolves a node reference by searching the current lexical scope chain.
-///
-/// A function in the chain is one the lookup runs inside, so its parameters are visible. Its earlier locals are visible
-/// too: the lexer pushes each statement onto the chain after the function, so the chain searches them before it
-/// reaches the function. Functions reached while searching an enclosing scope keep theirs private. See
-/// [`find_descendant`].
-///
-/// A path such as `noise::hash` resolves through [`resolve_path`].
+/// Resolves a bare name (via lexical `chain`, seeing current function params/prior locals, see [`find_descendant`]) or path via [`resolve_path`].
 pub(super) fn get_reference(program: &Program, chain: &[NodeId], name: &str) -> Option<NodeId> {
 	// Most names hold no `:`, and the character test needs no substring searcher, so it runs first.
 	if name.contains(':') && name.contains("::") {
@@ -35,8 +28,7 @@ pub(super) fn get_reference(program: &Program, chain: &[NodeId], name: &str) -> 
 
 /// Resolves the bare name `name` through the lexical scope chain, as [`get_reference`] describes.
 fn find_reference(program: &Program, chain: &[NodeId], name: Name) -> Option<NodeId> {
-	// Each level searches its own subtree. The root's built-ins, which every lookup that reaches the root would scan,
-	// answer from a shared index instead (see `Program::builtins_named`); the program's own declarations are scanned.
+	// Search each scope; root built-ins use a shared index (`Program::builtins_named`) instead of scanning.
 	for node in chain.iter().rev() {
 		let reference = match program[node].node() {
 			Nodes::Intrinsic { .. } => find_descendant(program, node, name, DescendantSearch::Any),
@@ -58,11 +50,7 @@ fn find_reference(program: &Program, chain: &[NodeId], name: Name) -> Option<Nod
 	None
 }
 
-/// Resolves a path such as `lighting::brdf::ggx` to the declaration it names.
-///
-/// The first segment is `crate` (the root), `self` (the innermost module of `chain`), one or more `super` (each one
-/// module further out), or a name visible from `chain`, usually a module. Each later segment names a declaration of
-/// the module before it.
+/// Resolves a `::`-separated path (`::root`, `crate`, `self`, `super`, or visible module) to its declaration.
 pub(super) fn resolve_path(program: &Program, chain: &[NodeId], path: &str) -> Option<NodeId> {
 	// A path from the asset root starts at the module from the asset root that its start names.
 	if let Some(rest) = path.strip_prefix("::") {
@@ -100,9 +88,7 @@ pub(super) fn resolve_path(program: &Program, chain: &[NodeId], path: &str) -> O
 	Some(current)
 }
 
-/// Returns the scope chain of the module at `path`, a list of module names from the program root, as code inside that
-/// module sees it: the root first, then each module down to it. `chain` is the chain of the code asking, which holds
-/// the scope of the modules from the asset root while those link.
+/// Builds the root-to-module scope chain for `path` (falling back to `chain` for scopes still being linked).
 pub(super) fn module_chain(program: &Program, chain: &[NodeId], path: &[&str]) -> Option<Vec<NodeId>> {
 	let mut modules = vec![*chain.first()?];
 	for segment in path {
@@ -119,9 +105,7 @@ pub(super) fn module_chain(program: &Program, chain: &[NodeId], path: &[&str]) -
 	Some(modules)
 }
 
-/// Resolves `path`, a path from the asset root without its leading `::`, among the modules from the asset root that
-/// the program holds in its `::` scope. The module is the one whose name starts the path; the rest names a declaration
-/// in it.
+/// Resolves an asset-root `path` (without leading `::`) inside the program's `::` scope.
 fn resolve_root_path(program: &Program, chain: &[NodeId], path: &str) -> Option<NodeId> {
 	// No node is named `::` until a module from the asset root links, so there is nothing to resolve before that.
 	let root_modules = program.find_name("::")?;
@@ -156,11 +140,7 @@ fn resolve_root_path(program: &Program, chain: &[NodeId], path: &str) -> Option<
 	Some(current)
 }
 
-/// Finds `name` among the declarations of one scope, as code inside the scope sees them: the scope's own declarations
-/// first, then the names its `use` declarations bring in, explicit ones before `*` ones.
-///
-/// A nested module is a namespace, so the search never looks inside one. Code reaches its declarations through a path
-/// or a `use`.
+/// Resolves `name` in one scope: local decls, explicit `use`, glob `use`, then non-module descendants (modules are namespaces).
 fn find_in_scope(program: &Program, children: &[NodeId], name: Name) -> Option<NodeId> {
 	find_named_child(program, children, name)
 		.or_else(|| children.iter().find_map(|child| imported(program, child, name, false)))
@@ -173,8 +153,7 @@ fn find_in_scope(program: &Program, children: &[NodeId], name: Name) -> Option<N
 		})
 }
 
-/// Returns the declaration `name` that the `use` declaration `node` brings into its scope. `glob` selects whether
-/// `use module::*;` declarations or explicit ones answer.
+/// Resolves `name` imported by `use` node (`glob` selects `use module::*;` vs explicit alias).
 fn imported(program: &Program, node: &NodeId, name: Name, glob: bool) -> Option<NodeId> {
 	let node = &program[node];
 	let Nodes::Use { name: alias, target } = node.node() else {
@@ -191,10 +170,7 @@ fn imported(program: &Program, node: &NodeId, name: Name, glob: bool) -> Option<
 	}
 }
 
-/// Resolves a type name to its struct declaration.
-///
-/// Only struct nodes declare types. Accepting any named node would let a type name such as `root` or a function's own
-/// name point back at an ancestor, which forms an `Rc` cycle that is never freed.
+/// Resolves a type name to a `Struct` node (restricting to structs prevents self-referential `Rc` cycles).
 pub(super) fn resolve_type(program: &mut Program, chain: &[NodeId], type_name: &str) -> Result<NodeId, LexError> {
 	let existing = get_reference(program, chain, type_name);
 	if let Some(existing) = existing.filter(|node| matches!(program[node].node(), Nodes::Struct { .. })) {
@@ -235,8 +211,7 @@ pub(super) fn resolve_descriptor_type(
 			));
 		}
 		let element = resolve_type(program, chain, resource_type)?;
-		// Records (user structs and built-in vectors) have fields; numeric scalars are field-less built-ins that still
-		// have a byte representation. Empty structs, `bool`, `void`, and resource handles have none.
+		// Storable elements are non-empty structs/vectors or numeric scalars (not `bool`, `void`, empty structs, or handles).
 		let storable = match program[element].node() {
 			Nodes::Struct { fields, .. } if !fields.is_empty() => true,
 			Nodes::Struct { name, .. } => super::ast::STORABLE_SCALAR_TYPES.contains(&program.text(*name)),
@@ -303,8 +278,7 @@ pub(super) fn resolve_descriptor_type(
 		struct_name => {
 			let r#struct = resolve_type(program, chain, struct_name)?;
 			let members = match program[r#struct].node() {
-				// A scalar built-in is a field-less struct, and so is an empty struct: neither gives a buffer a member
-				// that backends can lay out, read, or write.
+				// Reject field-less scalars/empty structs because buffers require laid-out struct members.
 				Nodes::Struct { fields, .. } if fields.is_empty() => {
 					return Err(LexError::invalid(format!(
 						"Buffer descriptor type `{struct_name}` has no members. The most likely cause is a scalar, such as `u32`, or an empty struct used as a buffer's type. Declare `{struct_name}[]` and use element 0, or give the struct a member. See {}.",
@@ -396,13 +370,9 @@ pub(super) fn resolve_member(program: &Program, chain: &[NodeId], name: &str) ->
 	get_reference(program, chain, name).ok_or_else(|| LexError::UndeclaredName { name: name.to_string() })
 }
 
-/// Resolves the name after `.` in `left.name` to a member of `left`'s type.
-///
-/// Member names form their own namespace, so a local, binding, or field named `name` elsewhere in scope never
-/// shadows the member.
+/// Resolves `.name` on `left`'s type in its own member namespace so locals/bindings never shadow it.
 pub(super) fn resolve_accessed_member(program: &Program, left: &NodeId, name: &str) -> Result<NodeId, LexError> {
-	// A member its owner lacks is a misspelling, never a declaration that comes too late, so it reports its own error
-	// rather than an undeclared name, which `explain_declaration_order` would match against later declarations.
+	// Report missing members as invalid (not undeclared) so `explain_declaration_order` won't misdiagnose them.
 	let missing = |owner: Option<&str>| {
 		LexError::invalid(match owner {
 			Some(owner) => format!(
@@ -464,9 +434,7 @@ pub(super) fn find_descendant(program: &Program, node: &NodeId, child_name: Name
 	}
 
 	let result = match program[node].node() {
-		// Lexical lookup sees only declared names. Struct fields, a value's type members, and resource members are
-		// reached through `value.member` (see `resolve_accessed_member`), and a function's parameters and locals are
-		// private to it.
+		// Lexical lookup skips struct/resource members (use `.member`) and private function bodies.
 		Nodes::Struct { .. }
 		| Nodes::Member { .. }
 		| Nodes::Parameter { .. }
@@ -477,8 +445,7 @@ pub(super) fn find_descendant(program: &Program, node: &NodeId, child_name: Name
 		{
 			None
 		}
-		// The root's built-ins can only be found by their own name, so the root asks the built-in index before it
-		// scans the program's own declarations.
+		// Check root built-in index before scanning program declarations.
 		Nodes::Scope { .. } if mode == DescendantSearch::NonIntrinsic && *node == program.root() => program
 			.builtins_named(child_name)
 			.first()
@@ -636,8 +603,7 @@ pub(super) fn find_in_expression(
 	mode: DescendantSearch,
 ) -> Option<NodeId> {
 	match expression {
-		// Only assignment declarations on the left enter the surrounding lexical scope. A store such as
-		// `views.views[i] = …` declares nothing, so its accesses must not shadow later names.
+		// Only LHS variable declarations enter scope; plain stores must not shadow names.
 		Expressions::Operator { left, .. } if mode == DescendantSearch::NonIntrinsic => is_declaration(program, left)
 			.then(|| find_descendant(program, left, child_name, mode))
 			.flatten(),
@@ -767,18 +733,12 @@ pub(super) fn intrinsic_matches_parameters(program: &Program, intrinsic: &NodeId
 pub(super) fn expression_matches_type(program: &Program, expression: &NodeId, expected_type: &NodeId) -> bool {
 	infer_expression_type(program, expression)
 		.map(|actual_type| program[actual_type].get_name() == program[expected_type].get_name())
-		// Resource bindings do not expose a value type until backend lowering. Their
-		// arity still selects the correct overload, and known value arguments remain checked.
+		// Untyped resource bindings match permissively; arity and known value args still select the overload.
 		.unwrap_or(true)
 }
 
-/// Returns the type node of the value `expression` produces, or `None` when linking cannot know it, such as for a
-/// resource binding.
-///
-/// Overload resolution uses it to pick an intrinsic, and shader backends use it to choose type-dependent spellings,
-/// such as a matrix product. It accepts linked expressions and the declarations they reference. Built-in types of
-/// literals and comparisons are the program's built-ins, which [`Program::new`] declares, so compare the result by
-/// [`Node::get_name`] rather than by node id.
+/// Infers `expression`'s type node (`None` for untyped resource bindings) for overload/backend selection.
+/// Built-ins come from [`Program::new`], so compare results by [`Node::get_name`] rather than node ID.
 pub fn infer_expression_type(program: &Program, expression: &NodeId) -> Option<NodeId> {
 	match program[expression].node() {
 		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
@@ -791,8 +751,7 @@ pub fn infer_expression_type(program: &Program, expression: &NodeId) -> Option<N
 			if let Some(element) = runtime_buffer_array_element(program, left) {
 				Some(element)
 			} else if is_layered_image_reference(program, left) {
-				// The binding stores its native image shape rather than a linked handle type. Leaving this layer view
-				// unknown keeps overload matching permissive without allocating a second built-in registry.
+				// Keep layer views untyped to preserve permissive overload matching without a second built-in registry.
 				None
 			} else if matches!(program[left].node(), Nodes::Workgroup { .. } | Nodes::TaskPayload { .. }) {
 				infer_member_type(program, left)
@@ -856,11 +815,7 @@ pub(super) fn is_layered_image_reference(program: &Program, expression: &NodeId)
 	})
 }
 
-/// Reports whether `expression` names one sampled texture: a texture binding, or one element of a texture descriptor
-/// array, as `textures[index]` selects.
-///
-/// The lexer rejects an index on such a texture. A sampled texture reads a layer through an intrinsic's `layer`
-/// argument, so a descriptor array spends its brackets on the element alone.
+/// Reports whether `expression` is a sampled texture (or texture array element), which forbids further indexing.
 pub(super) fn is_sampled_texture(program: &Program, expression: &NodeId) -> bool {
 	let is_texture_binding = |expression: &NodeId, array: bool| {
 		expression_source(program, expression).is_some_and(|source| {
@@ -953,10 +908,7 @@ pub(super) fn infer_literal_type(program: &Program, value: &str) -> Option<NodeI
 	}
 }
 
-/// Returns the built-in type named `name`, never a declaration of the program that shares its name.
-///
-/// Every program interns the built-ins' names, so finding the name costs one hash lookup, as the built-in index did
-/// when it was keyed by text.
+/// Looks up built-in type `name` directly (never shadowed by user declarations) via interned name.
 pub(super) fn builtin_type(program: &Program, name: &str) -> Option<NodeId> {
 	program
 		.find_name(name)
@@ -974,8 +926,7 @@ pub(super) fn infer_member_type(program: &Program, source: &NodeId) -> Option<No
 		| Nodes::Specialization { r#type, .. }
 		| Nodes::Const { r#type, .. } => Some(*r#type),
 		Nodes::Expression(Expressions::VariableDeclaration { r#type, .. }) => Some(*r#type),
-		// An integer texture is the one resource whose type overload resolution needs: its reads return unsigned
-		// integers, so they take the overloads of the unsigned texture types. Other resources stay untyped.
+		// Integer textures expose unsigned built-in types so reads pick unsigned overloads; float textures stay untyped.
 		Nodes::Binding {
 			r#type: BindingTypes::CombinedImageSampler {
 				format, texels: Some(_), ..
@@ -1033,9 +984,7 @@ pub(super) fn is_index(program: &Program, right: &NodeId) -> bool {
 	matches!(program[right].node(), Nodes::Expression(Expressions::Expression { .. }))
 }
 
-/// Returns the element type that indexing `indexed` selects, or `None` when it is unknown.
-///
-/// The index expression's own type says nothing about the element, so overload selection must not use it.
+/// Returns element type of `indexed[i]` (`None` if unknown; ignores index type so overload selection stays sound).
 fn indexed_element_type(program: &Program, indexed: &NodeId) -> Option<NodeId> {
 	let source = expression_source(program, indexed).unwrap_or(*indexed);
 	let indexed_type = match program[source].node() {
@@ -1048,8 +997,7 @@ fn indexed_element_type(program: &Program, indexed: &NodeId) -> Option<NodeId> {
 		Nodes::TaskPayload { format, .. } => return Some(*format),
 		_ => infer_member_type(program, &source)?,
 	};
-	// Array types are structs whose template is the element type. Matrices index their columns and vectors their
-	// components, and both declare those as same-typed fields.
+	// Arrays store element type in `template`; vectors/matrices store uniform-typed component/column fields.
 	match program[indexed_type].node() {
 		Nodes::Struct {
 			template: Some(element), ..
@@ -1122,21 +1070,14 @@ pub(super) fn resolve_call_target(
 		&& parameters
 			.iter()
 			.all(|parameter| expression_has_reliable_type(program, parameter));
-	// Resource expressions do not always expose a value type during linking, so keep the established fallback only when
-	// overload matching lacked enough information. Fully known intrinsic arguments must match their declared types.
+	// Reject mismatched intrinsic calls when all argument types are known; allow fallback for untyped resources.
 	if mismatched_intrinsic_with_known_types {
 		return Err(LexError::FunctionCallParametersDoNotMatchFunctionParameters);
 	}
 	Ok(r#type)
 }
 
-/// Reports a use of a declaration that comes after its user, which fails to link as an undeclared name or an undefined
-/// type because each declaration can only use the declarations before it.
-///
-/// `declarations` starts with the declaration whose linking failed with `error` and goes on with the declarations
-/// after it in the same scope. When one of those declares the undeclared name, or is a struct named as the undefined
-/// type, the result names both declarations and says how to fix the order. Every other error passes through unchanged.
-/// Scopes call this only after a failure, so linking a valid program never pays for it.
+/// Rewrites undeclared-name/type errors when a later sibling declares the target (called only on failure).
 pub(super) fn explain_declaration_order(error: LexError, declarations: &[parser::Node]) -> LexError {
 	let (name, struct_only) = match &error {
 		LexError::UndeclaredName { name } => (name, false),
@@ -1160,8 +1101,7 @@ pub(super) fn explain_declaration_order(error: LexError, declarations: &[parser:
 	))
 }
 
-/// Returns `declaration` when it occupies `name` in its scope, where a lookup by name would find it. A module is a
-/// namespace, so the declarations inside one never occupy a name of the scope that holds it.
+/// Returns `declaration` if it directly occupies `name` in its scope (modules do not expose inner names).
 fn find_declaration<'d, 'a>(declaration: &'d parser::Node<'a>, name: &str) -> Option<&'d parser::Node<'a>> {
 	(declaration.name() == Some(name)).then_some(declaration)
 }
@@ -1203,8 +1143,7 @@ pub(super) fn resolve_call_target_in_node(
 	name: Name,
 	parameters: &[NodeId],
 ) -> Option<NodeId> {
-	// A built-in is a candidate only by its own name, and holds no declaration a call could reach, so the root asks the
-	// built-in index before it scans the program's own declarations.
+	// Check root built-in index before scanning program declarations.
 	if *node == program.root() {
 		let builtin = program
 			.builtins_named(name)
@@ -1233,8 +1172,7 @@ pub(super) fn resolve_call_target_in_node(
 	})
 }
 
-/// Returns `node` when it is a declaration named `name` that a call with `parameters` can target: an intrinsic whose
-/// parameters match, or a function or struct constructor with as many parameters.
+/// Returns `node` if it is a matching intrinsic, function, or struct constructor for `name` and `parameters`.
 fn call_candidate(program: &Program, node: &NodeId, name: Name, parameters: &[NodeId]) -> Option<NodeId> {
 	let matches = match program[node].node() {
 		Nodes::Intrinsic {
@@ -1370,8 +1308,7 @@ fn instantiate_intrinsic_node(program: &mut Program, node: &NodeId, instantiatio
 			let statements = instantiate_intrinsic_block(program, statements, instantiation);
 			Node::for_loop(initializer, condition, update, statements)
 		}
-		// Definition nodes and outer-scope references remain shared. Only structured body nodes can contain
-		// implementation-local values that need a fresh declaration per intrinsic call.
+		// Share outer/definition nodes; only structured body nodes need fresh per-call instantiation.
 		_ => Node::new(node),
 	};
 	program.add(instantiated)

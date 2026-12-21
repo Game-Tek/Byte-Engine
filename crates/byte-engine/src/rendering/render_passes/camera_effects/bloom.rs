@@ -14,36 +14,24 @@ use crate::{
 
 const MAX_BLOOM_LEVELS: u32 = 6;
 
-/// The `BloomPassSettings` struct defines the intent and shaping controls for a reusable HDR bloom stage.
-///
-/// Pass it to `crate::application::graphics::GraphicsApplication::setup_bloom_render_pass` or [`Bloom::new`].
+/// Energy-conserving HDR bloom and halation settings passed to [`Bloom::new`].
 #[derive(Clone, Copy, Debug)]
 pub struct BloomPassSettings {
-	/// Share of each pixel's light that moves into the glow's tail, from `0.0`, which passes the scene through, to
-	/// `1.0`. The glow adds no light: what the tail gains, the pixel it came from loses.
+	/// Fraction (`0.0..=1.0`) of each pixel's light moved into the glow tail (energy-conserving).
 	pub scatter: f32,
-	/// How fast the tail falls off with distance, as the power `p` of about `1 / distance^p`. `2.0` reaches furthest,
-	/// with every pyramid level carrying the same share; `3.0` keeps the glow close to its source.
+	/// Distance falloff power `p` (`~1 / d^p`; `2.0` reaches farthest, `3.0` stays tight).
 	pub tail_exponent: f32,
-	/// Share of each red, green, and blue channel's light that moves into its halo, from `0.0` to one less the
-	/// scatter. Film scatters red light back from its base, so `[0.02, 0.006, 0.0]` gives a faint red-orange fringe;
-	/// the default of zero in every channel turns halation off. Each channel's halo comes from that channel's light.
+	/// Per-channel RGB halation fraction (`0.0..=1.0 - scatter`); e.g. `[0.02, 0.006, 0.0]` for red-orange film fringe.
 	pub halation: [f32; 3],
-	/// Radius of each channel's halo as a share of the sink's height. The halo centers on the pyramid level whose
-	/// texels span the radius, so it keeps its size relative to the frame, in steps of one level.
+	/// Per-channel halo radius as a fraction of sink height (mapped to matching pyramid levels).
 	pub halation_radius: [f32; 3],
-	/// Scene-linear brightness, after exposure, that a texel is held to before it spreads. A highlight's tail is as
-	/// bright as the highlight, so a low ceiling starves it. `4096.0` is twelve stops above display white and keeps a
-	/// mirror reflection of the sun, at the half-float limit, from hazing the whole frame.
+	/// Post-exposure linear brightness ceiling (`4096.0` = 12 stops above white) preventing extreme speculars from hazing the frame.
 	pub max_brightness: f32,
 	/// Width of each upsample blur in texels of the level being blurred. Larger values spread the glow further.
 	pub radius: f32,
 	/// Pyramid depth, from `1` to `6`. Each level halves the resolution and doubles the glow's reach.
 	pub levels: u32,
-	/// Whether the prefilter weighs each pixel of a 2x2 block by its brightness before averaging the block, so a
-	/// cluster of bright pixels can't flicker the glow. Off, the default, each block is one bilinear read, which reads
-	/// the scene a quarter as often; a lone bright pixel is still held back, but a cluster of them glows more. The
-	/// `render.bloom.pixel-weights` parameter changes it at runtime.
+	/// If `true`, Karis-weights each pixel of 2×2 blocks to suppress bright-cluster flicker; `false` uses 1 bilinear tap (`render.bloom.pixel-weights`).
 	pub pixel_weights: bool,
 }
 
@@ -71,19 +59,13 @@ impl BloomPassSettings {
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[field_setting!("pixel-weights", bool, pixel_weights)];
 }
 
-/// The `Bloom` struct holds the settings every sink's [`BloomPass`] draws with, so a runtime parameter changes the glow
-/// of every window at once.
-///
-/// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for the prefix the application gives bloom, and
-/// register it with `crate::rendering::Renderer::add_render_pass`, or with
-/// `crate::application::graphics::GraphicsApplication::setup_bloom_render_pass`.
+/// Feature sharing [`BloomPassSettings`] across every sink's [`BloomPass`].
 pub struct Bloom {
 	configured: Configured<BloomPassSettings>,
 }
 
 impl Bloom {
-	/// Creates the feature that starts at `settings` and applies the runtime updates queued on `configuration`. The
-	/// pyramid depth keeps its starting value, because each pass sizes its levels once.
+	/// Creates the feature at `settings` with runtime updates from `configuration` (`levels` is fixed at pass creation).
 	pub fn new(settings: BloomPassSettings, configuration: ConfigurationPort) -> Self {
 		Self {
 			configured: Configured::new(configuration, BloomPassSettings::SETTINGS, settings),
@@ -112,31 +94,24 @@ impl RenderFeature for Bloom {
 	}
 }
 
-/// The `BloomShaderData` struct mirrors the `BloomParameters` layout shared by the bloom extract, upsample, and
-/// composite shaders.
-///
-/// [`crate::rendering::render_passes::camera_effects::lens_flare::LensFlarePass`] reuses the extract and composite shaders, so it
-/// fills this layout too.
+/// Uniform layout matching `BloomParameters` shared by bloom and [`crate::rendering::render_passes::camera_effects::lens_flare::LensFlarePass`].
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct BloomShaderData {
-	/// Threshold, soft knee, composite strength, and brightness ceiling. Bloom thresholds nothing; the lens flare
-	/// thresholds its highlights and adds itself with its intensity.
+	/// `[threshold, soft_knee, composite_strength, max_brightness]` (bloom uses only ceiling; lens flare uses threshold/strength).
 	pub(crate) prefilter: [f32; 4],
 	/// Upsample radius in `x`; the other lanes are unused.
 	pub(crate) filter: [f32; 4],
 	/// A climb's per-channel weight for its same-resolution level, its share of the glow.
 	pub(crate) same_weight: [f32; 4],
-	/// A climb's per-channel weight for the blurred levels below it: one, except the deepest climb, which gives the
-	/// coarsest level its share.
+	/// Per-channel weight for blurred lower levels (`1.0`, or coarsest weight on the deepest climb).
 	pub(crate) low_weight: [f32; 4],
 	/// The share of each channel's light the composite moves into the glow, the sum of every level's weight.
 	pub(crate) scatter: [f32; 4],
 }
 
 impl BloomShaderData {
-	/// Returns the shader data of the climb that builds `level`, of `level_count`, from the per-level `weights` that
-	/// [`BloomPassSettings::level_weights`] returns. The climb that builds level `0` is the composite's, and the prefilter reads it too.
+	/// Builds shader data for climbing `level` of `level_count` (level 0 is shared by prefilter and composite).
 	fn climb(settings: BloomPassSettings, weights: &LevelWeights, level: usize, level_count: usize) -> Self {
 		let low = if level_count == 1 {
 			// A one-level pyramid has nothing below its top, and the composite reads a stand-in there.
@@ -164,10 +139,7 @@ impl BloomShaderData {
 type LevelWeights = [[f32; 3]; MAX_BLOOM_LEVELS as usize];
 
 impl BloomPassSettings {
-	/// Returns each level's per-channel weight for a sink `sink_height` pixels tall: the scatter spread over the tail,
-	/// level `k` in proportion to `r^k` with `r = 2^(2 - p)`, plus each channel's halation spread over a bump centered on
-	/// the level whose texels span its radius. Each spread sums to one before its share scales it, so a channel's weights
-	/// sum to its scatter plus its halation.
+	/// Per-level RGB weights combining geometric scatter tail (`2^(2-p)`) and per-channel halation bump centered on `halation_radius * sink_height`.
 	fn level_weights(self, level_count: usize, sink_height: u32) -> LevelWeights {
 		let scatter = self.scatter.clamp(0.0, 1.0);
 		let ratio = 2f32.powf(2.0 - self.tail_exponent);
@@ -176,8 +148,7 @@ impl BloomPassSettings {
 		let mut weights = [[0.0; 3]; MAX_BLOOM_LEVELS as usize];
 		for channel in 0..3 {
 			let halation = self.halation[channel].clamp(0.0, 1.0 - scatter);
-			// Level `k`'s texels span `2^(k + 1)` pixels. Holding the center inside the pyramid keeps a level within half a
-			// level of it, so the bump never sums to zero.
+			// Clamp center inside `[0, last_level]` so at least one level sits within 0.5 levels and `halo_sum > 0`.
 			let radius = self.halation_radius[channel] * sink_height as f32;
 			let center = (radius / 2.0).max(f32::MIN_POSITIVE).log2().clamp(0.0, last_level);
 			let halo = |level: usize| (-2.0 * (level as f32 - center).powi(2)).exp();
@@ -193,18 +164,8 @@ impl BloomPassSettings {
 /// The render-graph target holding the finished half-resolution bloom pyramid that [`BloomCompositePass`] blends onto `main`.
 pub(crate) const BLOOM_PYRAMID_TARGET: &str = "Bloom Pyramid";
 
-/// The `BloomPass` struct builds the half-resolution glow pyramid from HDR `main`, leaving `main` untouched so
-/// [`BloomCompositePass`] can blend the glow in the same fused tile pass as color correction, grading, and grain.
-///
-/// It models the lens's point spread function: it moves a share of every pixel's light into a long, faint tail and
-/// adds none, so highlights glow over darker neighbors instead of growing brighter. Film halation, a halo of a set
-/// radius per channel, rides the same pyramid as per-channel level weights, so it costs no extra pass. The pass
-/// prefilters the HDR `main` target into a half-resolution pyramid with Jimenez's 13-tap filter, using a
-/// brightness-weighted average on the first level so single bright texels do not flicker, then climbs back up with a
-/// tent blur per level into `BLOOM_PYRAMID_TARGET`. Install it with
-/// `crate::application::graphics::GraphicsApplication::setup_bloom_render_pass`, which pairs it with
-/// [`BloomComposite`]. Toggle the pyramid with `render.pass.bloom` and choose the prefilter with
-/// `render.bloom.pixel-weights`.
+/// Builds the energy-conserving half-res HDR bloom/halation pyramid into `BLOOM_PYRAMID_TARGET` using Jimenez's 13-tap prefilter and tent upsamples.
+/// Leaves `main` untouched so [`BloomCompositePass`] fuses into the post-processing tile pass.
 pub struct BloomPass {
 	/// One buffer per climb, indexed by the level it builds. The prefilter reads level `0`'s.
 	parameters: Vec<ghi::BufferHandle<BloomShaderData>>,
@@ -221,8 +182,7 @@ pub struct BloomPass {
 impl Entity for BloomPass {}
 
 impl BloomPass {
-	/// Creates a bloom pyramid pass whose levels `settings` size, writing the finished half-resolution glow to
-	/// `BLOOM_PYRAMID_TARGET` without replacing `main`.
+	/// Creates the bloom pyramid pass targeting `BLOOM_PYRAMID_TARGET` without replacing `main`.
 	// Keep the paired downsample and upsample resource graph together so level indices remain symmetric.
 	#[allow(clippy::too_many_lines)]
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: BloomPassSettings) -> Self {
@@ -253,8 +213,7 @@ impl BloomPass {
 			.enumerate()
 			.map(|(level, name)| pyramid_target(name, level, if level == 0 { output_uses } else { ghi::Uses::Storage }))
 			.collect::<Vec<_>>();
-		// Every level below the coarsest is climbed into its own image, ending at level 0 (`BLOOM_PYRAMID_TARGET`).
-		// A one-level pyramid still climbs level 0 to apply its per-channel weight into `BLOOM_PYRAMID_TARGET`.
+		// Every level below coarsest climbs into its own target; a 1-level pyramid still weights level 0 into `BLOOM_PYRAMID_TARGET`.
 		let upsample_count = level_count.saturating_sub(1).max(1);
 		let upsample_images = [
 			BLOOM_PYRAMID_TARGET,
@@ -367,8 +326,7 @@ impl BloomPass {
 		}
 	}
 
-	/// Writes each climb's weights for a sink `sink_height` pixels tall into its per-frame parameter buffer before
-	/// dispatch. The halation radius is a share of the sink's height, so the weights follow the sink's size.
+	/// Uploads per-climb weights for `sink_height` (halation radius scales with sink height).
 	fn write_parameters(&self, frame: &mut ghi::implementation::Frame, settings: BloomPassSettings, sink_height: u32) {
 		let weights = settings.level_weights(self.level_count, sink_height);
 		for (level, parameters) in self.parameters.iter().enumerate() {
@@ -431,10 +389,7 @@ impl RenderPass<Bloom> for BloomPass {
 	}
 }
 
-/// The `BloomComposite` struct registers the fusible pixel step that blends `BLOOM_PYRAMID_TARGET` onto `main`.
-///
-/// Installed automatically right after [`Bloom`] by `GraphicsApplication::setup_bloom_render_pass`, so bloom
-/// compositing fuses into the same full-resolution tile pass as color correction, color grading, and film grain.
+/// Fusible pixel-step feature blending `BLOOM_PYRAMID_TARGET` onto `main` in the post-processing tile pass.
 pub struct BloomComposite {
 	pub settings: BloomPassSettings,
 }
@@ -451,8 +406,7 @@ impl RenderFeature for BloomComposite {
 	}
 }
 
-/// The `BloomCompositePass` struct is the [`crate::rendering::render_pass::pixel_steps::PixelStep`] that blends
-/// `BLOOM_PYRAMID_TARGET` onto `main`.
+/// [`crate::rendering::render_pass::pixel_steps::PixelStep`] blending `BLOOM_PYRAMID_TARGET` onto `main`.
 pub struct BloomCompositePass {
 	settings: BloomPassSettings,
 	level_count: usize,
@@ -537,12 +491,10 @@ mod tests {
 
 	/// The tile and lanes per tile side of the extract, as `bloom/extract.besl.bead` declares them.
 	const EXTRACT_TILE: (u32, u32) = (16, 8);
-	/// The tile and lanes per tile side of the upsample composite, as `bloom/upsample-composite.besl.bead` declares
-	/// them.
+	/// Tile size and lane width of `bloom/upsample-composite.besl.bead`.
 	const UPSAMPLE_COMPOSITE_TILE: (u32, u32) = (32, 16);
 
-	/// Runs the lanes of tile `position`, `tile` pixels wide with `width` lanes along each side, over outputs of
-	/// `extent`.
+	/// Executes one `(tile, width)` workgroup at `position` over `extent`.
 	fn run_tile(
 		program: &ExecutableProgram,
 		descriptors: &mut DescriptorBindings<'_>,
@@ -575,9 +527,7 @@ mod tests {
 		rgba(&result, [0, 0])
 	}
 
-	/// Runs the prefilter over a whole `size` by `size` source, every tile of it, without threshold or ceiling, weighing
-	/// each block's pixels or reading each block with one bilinear tap as `pixel_weights` says. Each lane filters a 2x2
-	/// block of destination texels, so a tile's 8x8 lanes cover its 16x16 texels.
+	/// Runs the tiled prefilter over a `size`×`size` image (8×8 lanes covering 16×16 output texels per tile).
 	fn extract_image(size: u32, source_texels: &[[f32; 4]], pixel_weights: bool) -> Texture {
 		let program = compile_source(if pixel_weights {
 			BLOOM_EXTRACT_PIXELS_BESL
@@ -601,10 +551,7 @@ mod tests {
 		result
 	}
 
-	/// Verifies that the prefilter is the same centered filter at every destination texel: the glow around a bright
-	/// block is mirror-symmetric, and moving the block by whole destination texels moves the glow unchanged, whether
-	/// the filter's footprint stays inside one lane's 2x2 texels, spans several lanes, or straddles the next workgroup's
-	/// tile.
+	/// Verifies the prefilter is mirror-symmetric and shift-invariant across lane and workgroup-tile boundaries.
 	#[test]
 	fn bloom_extract_besl_vm_filters_alike_across_tiles() {
 		for pixel_weights in [true, false] {
@@ -633,8 +580,7 @@ mod tests {
 				.collect()
 		};
 
-		// The 13-tap footprint is centered on the block under its destination texel, so the glow mirrors across both
-		// axes and the diagonal.
+		// 13-tap footprint is centered on the destination texel, so glow mirrors across axes and diagonal.
 		let reference = glow_around(5);
 		for index in 0..25 {
 			let (x, y) = (index % 5, index / 5);
@@ -643,8 +589,7 @@ mod tests {
 			}
 		}
 
-		// Each lane filters two destination texels along each axis, and texel 16 starts the second tile, so
-		// these blocks put the footprint on either side of a lane's first texel and of the tile edge.
+		// Test blocks straddling 2x2 lane boundaries and the tile edge at texel 16.
 		for block in [6, 7, 14, 15, 16, 17] {
 			for (actual, expected) in glow_around(block).into_iter().zip(&reference) {
 				assert_rgba_close(actual, *expected, 1e-6);
@@ -652,8 +597,7 @@ mod tests {
 		}
 	}
 
-	/// Verifies threshold rejection, soft-knee extraction, and the brightness ceiling through the production bloom
-	/// program.
+	/// Verifies threshold rejection, soft-knee extraction, and brightness ceiling.
 	#[test]
 	fn bloom_extract_pixels_besl_vm_applies_threshold_knee_and_ceiling() {
 		for (source_color, threshold, soft_knee, ceiling, expected) in [
@@ -678,9 +622,7 @@ mod tests {
 			.collect()
 	}
 
-	/// Verifies that the prefilter, with or without pixel weights, holds a lone bright texel under one half whatever its
-	/// brightness, because each group of blocks holds it in one block only, keeps a uniform field's light, and holds an
-	/// infinite or NaN texel to a finite glow.
+	/// Verifies prefilter suppresses lone fireflies (< 0.5), preserves uniform fields, and sanitizes Inf/NaN.
 	#[test]
 	fn bloom_extract_besl_vm_holds_back_fireflies_and_keeps_light() {
 		let uniform = vec![[0.25, 0.5, 0.75, 1.0]; 32 * 32];
@@ -729,8 +671,7 @@ mod tests {
 		assert_rgba_close(downsample_image(2, &firefly)[0], [1.0, 1.0, 1.0, 1.0], 1e-5);
 	}
 
-	/// Runs one upsample step from a `low_size` level onto a `high_size` level with the given radius and per-channel
-	/// weights for the same-resolution and the lower level, returning every result texel in row-major order.
+	/// Runs one upsample pass from `low_size` onto `high_size` with `radius` and per-channel weights.
 	fn upsample(
 		low_size: u32,
 		low_texels: &[[f32; 4]],
@@ -767,8 +708,7 @@ mod tests {
 			.collect()
 	}
 
-	/// Reads `texels`, `size` texels square, at continuous texel coordinates where integers are texel centers, the way
-	/// a bilinear, clamp-addressed sampler does.
+	/// Software clamp-addressed bilinear sample at continuous texel coordinates (integers = texel centers).
 	fn bilinear(texels: &[[f32; 4]], size: u32, x: f32, y: f32) -> [f32; 3] {
 		let texel = |column: f32, row: f32| {
 			let clamp = |coordinate: f32| coordinate.clamp(0.0, (size - 1) as f32) as u32;
@@ -784,10 +724,7 @@ mod tests {
 		})
 	}
 
-	/// Verifies that each climbed texel is the same-resolution texel plus the lower level blurred with a 3x3 tent of
-	/// bilinear taps `radius` lower-level texels apart, weighted 4, 2, and 1 out of 16, and each level weighted per
-	/// channel, both for radii whose taps fold into four and for wider ones, at every phase between the levels and
-	/// along the clamped borders.
+	/// Verifies upsample matches a 3×3 bilinear tent (4:2:1/16) plus per-channel weights across radii and borders.
 	#[test]
 	fn bloom_upsample_besl_vm_climbs_with_a_bilinear_tent() {
 		const LOW_SIZE: u32 = 5;
@@ -849,8 +786,7 @@ mod tests {
 		rgba(&result, [0, 0])
 	}
 
-	/// Verifies additive bloom, the zero-intensity passthrough branch, and that a scene texel at the half-float limit
-	/// stays finite when the glow is added.
+	/// Verifies additive composite, zero-intensity passthrough, and `f16` saturation.
 	#[test]
 	fn bloom_composite_besl_vm_adds_bloom_within_the_half_float_range() {
 		let scene_color = [0.2, 0.3, 0.4, 0.6];
@@ -870,9 +806,7 @@ mod tests {
 		}
 	}
 
-	/// Runs the fused top-level upsample and composite over a `size` by `size` scene, one tile at a time, with the
-	/// bloom pass's shader data. Each of a tile's 16x16 lanes writes a 2x2 block of pixels, so a tile covers 32x32 of
-	/// them. The top level is half the scene's size and the level below it a quarter, both rounded down.
+	/// Runs the tiled fused top-level upsample+composite (16×16 lanes covering 32×32 pixels per tile).
 	fn upsample_composite(
 		size: u32,
 		scene_texels: &[[f32; 4]],
@@ -921,8 +855,7 @@ mod tests {
 		}
 	}
 
-	/// Returns the shader data of every climb of a `levels`-level pyramid on a sink `height` pixels tall, indexed by
-	/// the level it builds, as `BloomPass` writes it.
+	/// Builds per-climb `BloomShaderData` for a `levels`-level pyramid on a `height`-pixel sink.
 	fn climbs(settings: BloomPassSettings, levels: usize, height: u32) -> Vec<BloomShaderData> {
 		let weights = settings.level_weights(levels, height);
 		(0..levels.saturating_sub(1).max(1))
@@ -950,10 +883,7 @@ mod tests {
 			.collect()
 	}
 
-	/// Verifies that the fused pass blends exactly what the upsample pass followed by a bilinear blend would: the top
-	/// level built from both levels, filtered bilinearly to the scene's resolution and normalized, across tile
-	/// boundaries. The odd size leaves a partial tile and 2x2 blocks that straddle the image's edge, and halves to a top
-	/// level that is not exactly half the scene.
+	/// Verifies fused upsample+composite matches separate upsample+bilinear blend for even and odd sizes.
 	#[test]
 	fn bloom_upsample_composite_besl_vm_matches_separate_upsample_and_blend() {
 		for size in [64, 39] {
@@ -961,8 +891,7 @@ mod tests {
 		}
 	}
 
-	/// Compares the fused pass with the upsample pass followed by a bilinear blend over a `size` by `size` scene, with
-	/// weights that differ per channel.
+	/// Compares fused pass against separate upsample + bilinear blend on a `size`×`size` scene.
 	fn assert_upsample_composite_matches_separate_passes(size: u32) {
 		let scene = varied_texels(size * size, 0.0);
 		let low = varied_texels((size / 4) * (size / 4), 1.0);
@@ -1000,9 +929,7 @@ mod tests {
 		}
 	}
 
-	/// Verifies that a one-level pyramid blends its only level and nothing from the level bound below it, that zero
-	/// scatter passes the scene through, and that a scene texel that overflowed to infinity is stored as the largest
-	/// finite half float.
+	/// Verifies 1-level isolation, zero-scatter passthrough, and `f16` clamping on Inf inputs.
 	#[test]
 	fn bloom_upsample_composite_besl_vm_weights_the_level_below_and_passes_through_at_zero() {
 		let scene = [[0.2, 0.3, 0.4, 0.6]; 16 * 16];
@@ -1024,8 +951,7 @@ mod tests {
 		assert_rgba_close(rgba(&overflowed, [3, 12]), [65504.0, 50.5, 50.5, 1.0], 1e-2);
 	}
 
-	/// Runs the pass's whole chain over a `size` by `size` scene, as `BloomPass` records it: the prefilter, the
-	/// downsamples, the climbs, and the fused composite over `levels` levels.
+	/// Runs the full bloom chain (extract, downsample, upsample, fused composite) over `levels`.
 	fn bloom(size: u32, scene: &[[f32; 4]], settings: BloomPassSettings, levels: usize) -> Texture {
 		let data = climbs(settings, levels, size);
 		let texels = |image: &Texture, size: u32| -> Vec<[f32; 4]> {
@@ -1089,8 +1015,7 @@ mod tests {
 			.collect()
 	}
 
-	/// Verifies that bloom adds no light: a field of one brightness passes through unchanged at any scatter, tail, and
-	/// halation.
+	/// Verifies energy conservation: uniform fields pass through unchanged for any scatter, tail, or halation.
 	#[test]
 	fn bloom_besl_vm_passes_a_uniform_field_through() {
 		const SIZE: u32 = 64;
@@ -1102,17 +1027,14 @@ mod tests {
 			settings(0.5, 3.0, [0.3, 0.1, 0.0], [0.1, 0.05, 0.2]),
 		] {
 			let result = bloom(SIZE, &scene, settings, 4);
-			// The prefilter keeps its blocks in half floats, about three significant digits, so 30 can come back a few
-			// thousandths off.
+			// Prefilter uses f16 workgroup memory (~3 significant digits), so allow 1e-2 tolerance at 30.0.
 			for coordinate in [[0, 0], [17, 40], [63, 63]] {
 				assert_rgba_close(rgba(&result, coordinate), [0.5, 2.0, 30.0, 1.0], 1e-2);
 			}
 		}
 	}
 
-	/// Verifies that a highlight gives its scatter to darker neighbors as a tail that fades with distance and grows no
-	/// brighter, and that a larger tail exponent keeps the glow closer to its source: brighter beside it, dimmer far
-	/// away.
+	/// Verifies highlights shed energy into a decaying tail whose reach tightens with higher `tail_exponent`.
 	#[test]
 	fn bloom_besl_vm_spreads_a_highlight_into_a_falling_tail() {
 		const SIZE: u32 = 64;
@@ -1155,9 +1077,7 @@ mod tests {
 		);
 	}
 
-	/// Verifies that halation in one channel fringes a white highlight in that channel alone and leaves the others as
-	/// they were, and that each channel's halo reaches its own radius: the channel with the smaller radius glows
-	/// brighter beside the highlight, and the one with the larger radius further out.
+	/// Verifies per-channel halation isolates channels and places each halo at its configured radius.
 	#[test]
 	fn bloom_besl_vm_halation_is_per_channel() {
 		const SIZE: u32 = 64;

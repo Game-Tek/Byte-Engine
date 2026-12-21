@@ -1,16 +1,5 @@
-//! Spawning baked levels and prefabs: their entities, published on the world scope.
-//!
-//! A [`Spawner`] maps each kind name a level or prefab uses to the component type it publishes. Register your
-//! application's kinds next to the engine's ([`Spawner::with_engine_kinds`]), create the systems that follow those
-//! components, then [`Loaded::load`] a level or prefab and call [`Spawner::spawn`]. Delete the returned handle to
-//! unload what spawned through the [`SceneGraph`](crate::gameplay::SceneGraph).
-//!
-//! A prefab spawns either directly, many times from one [`Loaded`], or from an instance: a level or prefab entity
-//! that places it. Spawning expands every instance before it takes handles, so a spawn stays one run of handles that
-//! publishes all or nothing.
-//!
-//! Spawning is built to be fast: baking already parsed the text, ordered the entities, and grouped the components by
-//! kind, so a spawn takes one run of handles, decodes each kind in one pass, and publishes each kind as one batch.
+//! Spawning baked levels and prefabs onto the world scope via [`Spawner`] and [`Loaded`].
+//! Expands all nested prefabs upfront so a spawn reserves one contiguous handle run and publishes all-or-nothing in batched passes; delete the root handle to unload via [`SceneGraph`](crate::gameplay::SceneGraph).
 
 mod kinds;
 #[cfg(feature = "headed")]
@@ -61,29 +50,17 @@ const TRANSFORM: &str = "transform";
 /// How many instances deep a spawn expands prefabs, counted from what was loaded.
 pub const MAX_NESTING: u32 = 16;
 
-/// The `Spawner` struct is the registry of everything a level or prefab can place, and the one place that spawns them.
-///
-/// Build it once at startup: start from [`Self::with_engine_kinds`], add your application's kinds with
-/// [`Self::register`] or [`Self::register_with`], then call [`Self::spawn`] for each [`Loaded`] level or prefab.
-/// Next, have each of your systems listen on its kind's factory, `world.factory::<T>().listener()`, before the spawn,
-/// and give a kind behavior with [`Runtime::attach`](crate::gameplay::Runtime::attach).
+/// Registry mapping baked level/prefab kind names to component decoders; build from [`Self::with_engine_kinds`] and call [`Self::spawn`].
 pub struct Spawner {
 	kinds: HashMap<Cow<'static, str>, Box<dyn Kind>>,
 }
 
-/// Returns the handle a spawn gave entity `entity` of the level or prefab it loaded, from the spawn's root, the
-/// handle [`Spawner::spawn`] returned.
-///
-/// The root comes first in the spawn's run of handles, so entity `entity` is `entity + 1` handles after it. Use it to
-/// reach an entity you just spawned, such as to move or select it.
+/// Computes the handle for entity `entity` from the spawn `root` returned by [`Spawner::spawn`] (`root + 1 + entity`).
 pub fn level_entity_handle_from_root(root: Handle, entity: u32) -> Handle {
 	Handle::from_id(root.id() + 1 + entity)
 }
 
-/// The `EntityRef` struct lets a kind's payload name another entity of the same level or prefab.
-///
-/// Use it as a field of a payload type passed to [`Spawner::register_with`], and turn it into the entity's handle
-/// with [`Self::handle`] in the converter. A level writes it as `{ "$entity": "<id>" }`.
+/// Payload field `{ "$entity": "<id>" }` referencing another entity in the same level/prefab; resolve via [`Self::handle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityRef {
@@ -98,11 +75,7 @@ impl EntityRef {
 	}
 }
 
-/// The `ResourceRef` struct lets a kind's payload name a resource, so baking the level starts the resource's bake.
-///
-/// Use it as a field of a payload type passed to [`Spawner::register_with`] wherever the kind takes a resource ID, and
-/// request the resource with [`Self::id`] in the system that uses it. A level writes it as
-/// `{ "$resource": "<resource ID>" }`. See [resource references](/docs/reference/assets/levels#resource-references).
+/// Payload field `{ "$resource": "<id>" }` linking a resource so level baking bakes it too; read via [`Self::id`].
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceRef {
@@ -122,18 +95,13 @@ impl ResourceRef {
 	}
 }
 
-/// The `Loaded` struct holds a baked level or prefab and every prefab its instances reach, ready to spawn.
-///
-/// Load it once with [`Self::load`] and spawn it as often as needed with [`Spawner::spawn`], such as one prefab for
-/// every unit a player builds. Tools and tests that bake in memory build it with [`Self::level`] or [`Self::prefab`]
-/// and add the prefabs it places with [`Self::with_prefab`] or [`Self::complete`].
+/// Baked level/prefab plus all transitively referenced prefabs and hull shapes; load via [`Self::load`] and spawn repeatedly with [`Spawner::spawn`].
 pub struct Loaded {
 	/// What was loaded first, then the prefabs its instances reach.
 	templates: Vec<Template>,
 	/// The index in `templates` of each held level or prefab, by ID.
 	indices: HashMap<String, usize>,
-	/// The collision shape of each hull set the held levels and prefabs reference, by the set's ID. Built once at
-	/// load, so every body that names a set shares its shape and no spawn builds one.
+	/// Prebuilt collision shapes per referenced hull set ID so spawns share them without rebuilding.
 	hull_shapes: HashMap<String, Shapes>,
 }
 
@@ -183,13 +151,7 @@ impl Loaded {
 		self
 	}
 
-	/// The spawn index of the entity of the loaded level or prefab that placed the spawned entity `entity`, counted
-	/// from the first handle after the root: the entity itself when it's one of the level's own, or the instance whose
-	/// prefab spawned it, at any depth. `None` past the last entity a spawn of it adds.
-	///
-	/// Use it to trace a handle a query found back to what the level's file placed, such as the entity an editor's
-	/// click lands on. It follows the handle order [`Spawner::spawn`] gives; see
-	/// [spawning](/docs/reference/assets/levels#spawning).
+	/// Returns the root-level entity or instance index that placed spawned `entity` (following [`Spawner::spawn`] handle order), or `None` if out of range.
 	pub fn placer(&self, entity: u32) -> Option<u32> {
 		let root = &self.templates.first()?.level;
 		if entity < root.entities {
@@ -206,27 +168,19 @@ impl Loaded {
 		None
 	}
 
-	/// How many handles a spawn of the loaded level or prefab takes: its root, then every entity, its prefabs' included.
-	/// `None` when a prefab it reaches isn't held, so it can't spawn.
-	///
-	/// They run from the root that [`Spawner::spawn`] returns. Next, pass both to
-	/// [`DrawReadyQuery::new`](crate::rendering::DrawReadyQuery::new) to learn when the spawn draws.
+	/// Total handles a spawn consumes (root + all expanded entities), or `None` if a nested prefab is missing.
 	pub fn handle_count(&self) -> Option<u32> {
 		self.spawned(&self.templates.first()?.id, 0)?.checked_add(1)
 	}
 
-	/// The spawn index of the loaded level's or prefab's own entity whose `id` is `id`, or `None` when none has it.
-	///
-	/// Turn it into the spawned entity's handle with [`level_entity_handle_from_root`]. It scans the ids, so look an
-	/// entity up once, as a sequence does for the `setup/id` references it resolves, not on every step.
+	/// Linearly scans root entity IDs for `id`, returning its spawn index for [`level_entity_handle_from_root`].
 	pub fn entity_index(&self, id: &str) -> Option<u32> {
 		let root = self.templates.first()?;
 		let payload = root.payload.bytes()?;
 		(0..root.level.entities).find(|&entity| root.level.id(payload, entity) == Some(id))
 	}
 
-	/// How many entities a spawn of the held prefab `id` adds, its nested prefabs' included, or `None` when a prefab
-	/// it reaches isn't held or the nesting passes [`MAX_NESTING`].
+	/// Counts entities added by `id` (including nested prefabs), or `None` if missing or exceeding [`MAX_NESTING`].
 	fn spawned(&self, id: &str, depth: u32) -> Option<u32> {
 		if depth > MAX_NESTING {
 			return None;
@@ -237,11 +191,7 @@ impl Loaded {
 		})
 	}
 
-	/// Requests the level or prefab `id` from `resources`, and every prefab its instances reach.
-	///
-	/// An ID that ends in `.prefab` loads a prefab; any other loads a level. Payloads are read in place where the store
-	/// maps its files, so they aren't copied. Await it on the thread that owns the world, for example with
-	/// `build_single_threaded_async_runtime().block_on(..)` at startup, then spawn with [`Spawner::spawn`].
+	/// Loads a level or `.prefab` and all transitively referenced prefabs/hulls in place from `resources` without copying payloads.
 	pub async fn load(resources: &ResourceManager, id: &str) -> Result<Self, String> {
 		let template = if id.ends_with(".prefab") {
 			let (prefab, payload) = request::<Prefab>(resources, id).await?;
@@ -258,10 +208,7 @@ impl Loaded {
 		Self::from_template(template).complete(resources).await
 	}
 
-	/// Requests from `resources` every prefab that the held levels' and prefabs' instances place and that isn't held.
-	///
-	/// Each prefab loads once, however many instances place it. The prefabs one level or prefab places load at once,
-	/// since baking it already started their bakes.
+	/// Concurrently loads every missing referenced prefab (once per ID) and hull set from `resources`.
 	pub async fn complete(mut self, resources: &ResourceManager) -> Result<Self, String> {
 		// Templates are visited in the order they were added, so a newly loaded prefab's instances are visited too.
 		let mut next = 0;
@@ -287,11 +234,7 @@ impl Loaded {
 		self.load_hulls(resources).await
 	}
 
-	/// Requests from `resources` every hull set the held levels and prefabs reference, and builds its collision
-	/// shape.
-	///
-	/// A hull set's ID always has a `hulls/` fragment, which is how its links are told from a level's other
-	/// resources without asking the store for each one's class.
+	/// Loads all referenced `hulls/` fragment resources and builds their collision shapes once.
 	async fn load_hulls(mut self, resources: &ResourceManager) -> Result<Self, String> {
 		let mut missing = Vec::<&str>::new();
 		for link in self.templates.iter().flat_map(|template| &template.level.resources) {
@@ -316,8 +259,7 @@ impl Loaded {
 		Ok(self)
 	}
 
-	/// Holds the hull set `hull`, baked in memory as `id`, for the bodies that name it. Tools and tests use it where
-	/// [`Self::load`] would request the set.
+	/// Inserts an in-memory hull set `hull` under `id` for tools and tests.
 	pub fn with_hull(mut self, id: impl Into<String>, hull: &Hull) -> Result<Self, String> {
 		let id = id.into();
 		let shape = kinds::hull_shape(&id, hull)?;
@@ -325,11 +267,7 @@ impl Loaded {
 		Ok(self)
 	}
 
-	/// Returns the collision shape of the hull set `id`, when a held level or prefab references it.
-	///
-	/// Use it in a converter registered with [`Spawner::register_with_loaded`] to give a component the shape of a
-	/// baked hull, as the `body` kind does, then hand the shape to
-	/// [`Body::new`](crate::simulation::physics::Body::new).
+	/// Returns the prebuilt collision shape for hull set `id` (used in [`Spawner::register_with_loaded`] converters).
 	pub fn hull_shape(&self, id: &str) -> Option<&Shapes> {
 		self.hull_shapes.get(id)
 	}
@@ -384,11 +322,7 @@ where
 	Ok((reference.into_resource(), Payload::Read(payload)))
 }
 
-/// The `Placement` struct says where one spawn places its entities and what it sets the spawned prefab's parameters to.
-///
-/// The default places a level as it was authored: at the identity transform, as its own scene. Build one with
-/// [`Self::at`], then chain [`Self::under`] and [`Self::with_parameters`] as needed, and pass it to
-/// [`Spawner::spawn`].
+/// Transform, optional parent, and prefab parameter overrides for a [`Spawner::spawn`] call.
 #[derive(Default)]
 pub struct Placement {
 	transform: Transform,
@@ -413,10 +347,7 @@ impl Placement {
 		}
 	}
 
-	/// Sets the spawned prefab's parameters from `values`, a struct or map from parameter name to value.
-	///
-	/// A parameter `values` doesn't name takes its default. Returns the cause and fix when `values` doesn't serialize
-	/// to an object of plain values.
+	/// Encodes prefab parameter overrides from a serializable map/struct; omitted parameters keep their defaults.
 	pub fn with_parameters(self, values: &impl serde::Serialize) -> Result<Self, String> {
 		let failed = |cause: String| format!("The parameter values could not be encoded. {cause}");
 		let values = serde_json::to_value(values).map_err(|error| {
@@ -438,18 +369,12 @@ impl Default for Spawner {
 }
 
 impl Spawner {
-	/// Creates a spawner that knows no kinds but `transform`, which every spawner reads itself to place entities.
-	/// Most applications start from [`Self::with_engine_kinds`] instead.
+	/// Creates an empty spawner (handles `transform` only); most apps start from [`Self::with_engine_kinds`].
 	pub fn new() -> Self {
 		Self { kinds: HashMap::new() }
 	}
 
-	/// Registers `kind`, whose payloads decode straight into `T` and are published as they are.
-	///
-	/// Use it for plain data components that derive `serde::Deserialize`; deny unknown fields so a misspelled field
-	/// fails the spawn. When the payload needs checking or turning into another type, such as one holding a
-	/// [`Handle`], use [`Self::register_with`]. To start a task for every entity that gets one, call
-	/// [`Runtime::attach`](crate::gameplay::Runtime::attach) for `T`.
+	/// Registers a plain `DeserializeOwned` component `T` published directly; use [`Self::register_with`] when conversion is needed.
 	pub fn register<T>(&mut self, kind: impl Into<Cow<'static, str>>) -> Result<(), String>
 	where
 		T: DeserializeOwned + Clone + Send + Sync + 'static,
@@ -457,11 +382,7 @@ impl Spawner {
 		self.register_with(kind, |component: T| Ok(component))
 	}
 
-	/// Registers `kind`, whose payloads decode into `D` and are published as the `T` that `convert` returns.
-	///
-	/// `convert` runs once per component before anything of the spawn is published, so an `Err` stops the whole
-	/// spawn. Return the cause and the fix, as a sentence that completes "the component doesn't fit its kind:".
-	/// Large spawns convert on several threads at once, so keep `convert` a pure function of its payload.
+	/// Registers `kind` decoding `D` via pure, parallel-safe `convert` into `T`; any error aborts the spawn before publishing.
 	pub fn register_with<D, T>(
 		&mut self,
 		kind: impl Into<Cow<'static, str>>,
@@ -474,11 +395,7 @@ impl Spawner {
 		self.register_with_loaded(kind, move |payload, _| convert(payload))
 	}
 
-	/// Registers `kind` as [`Self::register_with`] does, with a `convert` that also reads what the spawned
-	/// [`Loaded`] holds.
-	///
-	/// Use it for a kind whose component needs something loaded with the level, such as the shape of a hull set
-	/// from [`Loaded::hull_shape`].
+	/// Like [`Self::register_with`], also passing `&Loaded` to `convert` (e.g. for [`Loaded::hull_shape`]).
 	pub fn register_with_loaded<D, T>(
 		&mut self,
 		kind: impl Into<Cow<'static, str>>,
@@ -497,10 +414,7 @@ impl Spawner {
 		)
 	}
 
-	/// Registers `kind` as one this build skips: its components aren't decoded or published.
-	///
-	/// Use it for kinds that only some builds follow, such as rendering kinds on a headless server, so one level
-	/// spawns in every build.
+	/// Skips decoding and publishing `kind` (e.g. rendering kinds in headless builds).
 	pub fn ignore(&mut self, kind: impl Into<Cow<'static, str>>) -> Result<(), String> {
 		self.insert(kind.into(), Box::new(Ignored))
 	}
@@ -531,16 +445,8 @@ impl Spawner {
 		}
 	}
 
-	/// Publishes every entity of `loaded`, and of every prefab its instances place, on `world`, and returns the
-	/// spawn's root, which they all belong to.
-	///
-	/// `placement` places the entities and sets a loaded prefab's parameters. Every component is decoded before
-	/// anything is published, so an error leaves the world untouched. Systems created after the spawn don't see it,
-	/// so create them first.
-	///
-	/// The components decode on every lane of `alley`, and the spawn returns once they're published, so the caller,
-	/// usually the application's tick through [`GraphicsApplication::alley_mut`](crate::application::graphics::GraphicsApplication::alley_mut),
-	/// doesn't run on while a level is half spawned.
+	/// Decodes all entities and nested prefabs of `loaded` in parallel on `alley`, then atomically publishes them on `world`, returning the root handle.
+	/// Errors leave `world` untouched; create listening systems before spawning.
 	pub fn spawn(
 		&self,
 		world: &MessageScope,
@@ -645,8 +551,7 @@ impl Spawner {
 			})
 		})?;
 
-		// Transforms compose with their expansion's placement in expansion order, so an instance's own world transform
-		// is known before its prefab is placed at it.
+		// Compose transforms in expansion order so each instance's world transform is ready for its nested prefab.
 		let mut decoded = decoded.into_iter().map(Some).collect::<Vec<_>>();
 		let mut transforms = vec![Vec::<(u32, Transform)>::new(); expansions.len()];
 		let mut placements = Vec::<Transform>::with_capacity(expansions.len());
@@ -868,10 +773,7 @@ impl<'p> Planner<'_, '_, 'p> {
 	}
 }
 
-/// Returns the value of each parameter of `template`: the one `set` names, otherwise the parameter's default.
-///
-/// `defaults` are the template's values and `strings` the index of their string table. Rejects a value for a
-/// parameter the template doesn't declare.
+/// Resolves `template`'s parameters from overrides in `set` or `defaults`, rejecting undeclared parameter names.
 fn resolve<'v, 'p>(
 	template: &Template,
 	set: impl Iterator<Item = (&'v NamedValue, Argument<'p>)>,
@@ -934,13 +836,9 @@ fn read_strings(mut bytes: &[u8]) -> Option<Vec<&str>> {
 /// The cause of a spawn whose expanded prefabs place more entities than one run of handles holds.
 const TOO_MANY: &str = "its instances place more entities than one spawn holds. Place fewer instances per spawn.";
 
-/// The `Kind` trait decodes one kind's components, keeping their type out of the spawner.
-///
-/// A spawn decodes several runs of one kind at once, on separate lanes of an alley.
+/// Type-erased decoder for one kind, invoked concurrently across alley lanes.
 trait Kind: Send + Sync {
-	/// Decodes and converts the `count` components of one run, or reports the first that fails.
-	///
-	/// `loaded` is what is being spawned, for kinds that read what loaded with it.
+	/// Decodes and converts `count` components in one run, returning the first failing index and reason.
 	fn decode(
 		&self,
 		values: TokenDeserializer<'_, '_>,
@@ -1019,10 +917,7 @@ fn run_length(column: &LevelKind, run: u32) -> u32 {
 	(column.count - run * RUN).min(RUN)
 }
 
-/// Calls `decode` for every index below `count`, spread over the lanes of `alley`, and returns the results in index
-/// order, or the error of the lowest index that failed.
-///
-/// One index or one lane decodes on the calling thread, so small levels wake no workers.
+/// Runs `decode` over `0..count` across `alley` lanes (or inline for <= 1 item/lane), preserving index order.
 fn decode_all<T: Send>(
 	alley: &mut Alley,
 	count: usize,

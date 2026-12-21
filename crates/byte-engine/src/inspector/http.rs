@@ -29,91 +29,23 @@ use crate::{
 };
 
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a level request waits for the application to spawn it. Prefabs load from the store first, so it allows
-/// more than a screenshot.
+/// Level spawn timeout (longer than screenshots because prefabs may load from the store first).
 const LEVEL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The `HttpInspectorServer` struct exposes the Byte Engine Inspection Protocol
-/// through an HTTP API.
-///
-/// Clients use this server to inspect factory-created entities and drain
-/// passive publication ranges. `GET /entities` returns each numeric `target`,
-/// its Rust `types`, and a `properties` object with every tracked value it has:
-/// its `name` and its latest `transform`. Filter entities with an
-/// exact `name`, `type`, or both. `GET /messages` returns the `scope`, complete
-/// generic `type`, `first_sequence`, and `count` for each route that published
-/// since the previous request. Payloads remain opaque. `GET /messages/types`
-/// returns each registered protocol `type` and the reflected shape of its JSON
-/// `payload` so editor clients can build controls before posting a message.
-///
-/// `POST /messages` accepts message types registered through
-/// [`DefaultInspector::register_message`]. To move an entity, send a JSON object with
-/// `type: "TransformationUpdate"`, its numeric `target` handle, and the complete
-/// reflected [`Transform`](crate::simulation::space::Transform) payload. To remove an
-/// entity, send `type: "Delete"` or `type: "Destroy"` with its target and a
-/// reflected unit payload represented by JSON `null`.
-/// To drive a named action created through
-/// `GraphicsApplication::world`,
-/// resolve its target with `GET /entities?name=<action>` and send `type:
-/// "TriggerAction"` with a reflected [`Value`](crate::input::Value).
-///
-/// `POST /configuration` changes a runtime setting while the application runs. Send a JSON object with the full
-/// `parameter` name, such as `render.lod.force`, and its `value`; the response is the update's event, and
-/// `GET /configuration` or the `configuration` events of `GET /events` report when the owning system set or refused
-/// it.
-///
-/// The server shares the [`DefaultInspector`] handle, so another transport can
-/// serve a second protocol surface from the same handle.
-/// `GET /screenshots?sink=<index>` returns one image. Add `target=<name>` to read
-/// a scene target, `pass=<name>` to read it right after that pass, and
-/// `previous=true` to read the copy of a history target that the previous frame
-/// wrote. Add `format=exr` for a lossless HDR image or `format=raw` for the GPU
-/// bytes. To debug several targets from the same frame, `POST /screenshots` with
-/// a JSON `captures` list; the response is `multipart/form-data` with one part
-/// per capture.
-///
-/// `GET /metrics` summarizes the CPU time of every engine span and the GPU time of
-/// every scene pipeline, render pass, and stage timed inside them over the retained ticks, in milliseconds,
-/// with `count`, `mean`, `min`, `max`, `p50`, `p95`, and `p99`. Add
-/// `since=<tick>` to summarize only later ticks and `presented=true` to count only
-/// ticks that could reach the screen. `GET /metrics/frames` streams the retained
-/// ticks themselves as NDJSON, one object per line with `tick`, `frame`, `time`,
-/// `dt`, `presented`, and `cpu` and `gpu` maps; it takes the same filters plus
-/// `limit=<count>` to keep only the newest rows. GPU values of the last frames in
-/// flight arrive once those frames complete.
-///
-/// `GET /events` reports what changed since a client's cursor: ended ticks, GPU
-/// times of completed frames, configuration changes, and the application closing.
-/// Call it without `after` to get a cursor, then pass each response's `cursor` as
-/// `after` with `wait=<milliseconds>` to wait for the next events. It doesn't wake
-/// an idle application.
-///
-/// See the [inspector reference](/docs/reference/inspector) for its endpoints, payloads, and limits.
+/// HTTP transport over a shared [`DefaultInspector`] exposing entities, messages ([`DefaultInspector::register_message`], [`Transform`](crate::simulation::space::Transform), [`Value`](crate::input::Value)), configuration, screenshots, metrics, assets, levels, and event streaming.
+/// See the [inspector reference](/docs/reference/inspector) for endpoint schemas and limits.
 pub struct HttpInspectorServer {
 	_server: ListeningServer,
 }
 
-/// The port the inspector serves on unless the `inspector.port` parameter names another or another application
-/// already uses it.
+/// Default inspector port unless `inspector.port` overrides it or it is already in use.
 pub const DEFAULT_PORT: u16 = 6680;
 
-/// The addresses the inspector serves on unless the `inspector.address` parameter names another, so only this machine
-/// reaches it.
+/// Default loopback bind addresses so only the local machine can reach the unauthenticated inspector.
 const LOOPBACK: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
 
 impl HttpInspectorServer {
-	/// Starts the HTTP inspector transport, on the loopback interface unless `address` names another.
-	///
-	/// Next, request `GET /entities` to verify that the application is available.
-	///
-	/// # Parameters
-	/// Read from `parameters`, the `inspector` subtree of the application's:
-	/// - `address`: The IPv4 or IPv6 address to serve on, such as `0.0.0.0` or `::` to reach the inspector from
-	///   another machine. Defaults to both loopback addresses. An address that is not loopback is logged as a
-	///   warning, because the inspector has no authentication. A value that is not an address stops startup.
-	/// - `port`: The port to serve on. Defaults to [`DEFAULT_PORT`], or to a free port the system picks when that one
-	///   is in use, which is logged as a warning. A named port that is in use, or a value that is not a port, stops
-	///   startup.
+	/// Starts the HTTP inspector using `inspector.address` (default loopback; warns if remote) and `inspector.port` (default [`DEFAULT_PORT`] with OS fallback).
 	pub fn new(inspector: EntityHandle<DefaultInspector>, waker: LoopWaker, parameters: impl Parameters) -> Self {
 		let address: Option<IpAddr> = parameters
 			.get_parameter("address")
@@ -150,8 +82,7 @@ impl HttpInspectorServer {
 		addresses: impl IntoIterator<Item = SocketAddr>,
 	) -> io::Result<Self> {
 		let mut server = Server::new(move |request| {
-			// Waiting for events only reads; waking the loop for it would make every tick end a wait and start the
-			// next tick, so an idle application would never idle.
+			// Don't wake an idle loop for passive `/events` waits or every tick would self-trigger the next.
 			let reads_events = request.method() == Method::GET && request.uri().path() == "/events";
 			let response = handle_request(&inspector, &waker, request);
 			// A request is input to the application, like a window event, so an idle loop runs after it.
@@ -173,11 +104,7 @@ impl HttpInspectorServer {
 	}
 }
 
-/// Returns `preferred` when every address in `addresses` can listen on it, otherwise a free port the system picks for
-/// all of them, logged as a warning.
-///
-/// Ports are probed and released before the server binds them, because a server that binds one address and fails on
-/// another keeps listening on the first.
+/// Probes `preferred` across all `addresses` (falling back to an OS-picked port) before binding so partial binds don't leak.
 fn free_port(addresses: &[IpAddr], preferred: u16) -> io::Result<u16> {
 	// Port 0 lets the system pick for the first address; the later addresses then probe that same port.
 	let bind_all = |port| {
@@ -283,8 +210,7 @@ fn source_assets_response(inspector: &DefaultInspector, query: Option<&str>) -> 
 	}
 }
 
-/// Answers one source asset's bytes, unchanged, from a query naming exactly one `id`. The HTTP inspector only
-/// reads sources; it has no authentication, so writing them is left to in-process tools.
+/// Streams raw source asset bytes (read-only because the HTTP inspector has no authentication).
 fn source_asset_response(inspector: &DefaultInspector, query: Option<&str>) -> Response<Body> {
 	let id = match single_parameter("Source asset request", query, "id", "materials/floor.bemx") {
 		Ok(id) => id,
@@ -299,8 +225,7 @@ fn source_asset_response(inspector: &DefaultInspector, query: Option<&str>) -> R
 	}
 }
 
-/// Returns the value of `name` from a query that names it once and nothing else, or why the `request` is refused,
-/// with an `example` value.
+/// Extracts a single required query parameter `name`, or returns a formatted error with `example`.
 fn single_parameter(request: &str, query: Option<&str>, name: &str, example: &str) -> Result<String, String> {
 	match query.map(|query| parse_query(query, [&[name]])) {
 		Some(Ok([Some(value)])) => Ok(value),
@@ -415,8 +340,7 @@ fn metrics_frames_response(inspector: &DefaultInspector, query: Option<&str>) ->
 
 const EVENTS_QUERY_ERROR: &str = "Events query is invalid. The most likely cause is a field other than `after`, `wait`, or `events`, a cursor that no response returned, a `wait` that isn't a number of milliseconds up to 30000, or an event other than `tick`, `gpu`, or `configuration`. Pass the `cursor` of the previous response unchanged.";
 
-/// Parses `after`, `wait`, and `events`, rejecting unknown fields, cursors no response returned, and waits above
-/// [`MAX_EVENT_WAIT`].
+/// Parses `after`, `wait` (<= [`MAX_EVENT_WAIT`]), and `events`, rejecting unknown or invalid fields.
 fn parse_events_query(query: Option<&str>) -> Result<(Option<EventCursor>, Duration, EventFilter), ()> {
 	let [after, wait, events] = match query {
 		Some(query) => parse_query(query, [&["after"], &["wait"], &["events"]])?,
@@ -496,8 +420,7 @@ fn message_response(inspector: &DefaultInspector, body: &mut Body) -> Response<B
 	}
 }
 
-/// The `ConfigurationRequest` struct is the body of `POST /configuration`: one startup parameter to change while the
-/// application runs.
+/// Body of `POST /configuration` for updating a runtime parameter.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigurationRequest {
@@ -506,8 +429,7 @@ struct ConfigurationRequest {
 	value: ConfigurationValue,
 }
 
-/// Queues one configuration update and answers with its event, which starts pending unless no system owns the
-/// parameter.
+/// Queues a configuration update and returns its pending (or immediately rejected) event.
 fn configuration_response(inspector: &DefaultInspector, body: &mut Body) -> Response<Body> {
 	let request: ConfigurationRequest = match serde_json::from_reader(body) {
 		Ok(request) => request,
@@ -679,10 +601,7 @@ fn screenshots_response(inspector: &DefaultInspector, waker: &LoopWaker, body: &
 		.expect("Screenshot HTTP response is valid. The most likely cause of failure is an invalid static header name.")
 }
 
-/// Captures every request in one frame and encodes each image, or returns the HTTP status and message of the first
-/// failure.
-///
-/// Encoding runs on this transport thread so HDR encoders never delay a graphics frame.
+/// Captures `captures` in one frame and encodes on this HTTP thread so HDR encoding never stalls rendering.
 fn capture_screenshots(
 	inspector: &DefaultInspector,
 	waker: &LoopWaker,
@@ -786,9 +705,7 @@ fn screenshot_error(error: ScreenshotError) -> (StatusCode, String) {
 	(status, message.to_string())
 }
 
-/// Returns the HTTP headers that describe one encoded capture.
-///
-/// Raw images also report their row pitch, which can include GPU padding.
+/// Builds HTTP metadata headers for an encoded capture (including row pitch for raw GPU readbacks).
 fn capture_headers(capture: &CaptureRequest, encoded: &EncodedCapture) -> impl Iterator<Item = (&'static str, String)> {
 	[
 		Some(("Content-Type", capture.format.content_type().to_string())),

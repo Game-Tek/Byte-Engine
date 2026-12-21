@@ -1,20 +1,5 @@
-//! Surfel global illumination: surfels on the surfaces the camera sees trace rays to gather bounce light, which opaque
-//! material evaluation reads in place of SSGI's on a device that traces rays.
-//!
-//! Build it in with `render.surfel-gi.enabled` and select it with `render.gi.technique` set to `surfels`. The
-//! visibility pipeline manager picks which source lights each frame's indirect diffuse light; see
-//! [`super::super::GiSettings`]. One [`SurfelPool`] serves every sink: the first sink
-//! records its frame-wide stages, which age, count, and list the surfels in a grid around its camera, check that a share
-//! of them still lie on a surface, trace and shade their rays, fold the rays' light into each surfel's estimate, and spawn
-//! surfels where rays hit surfaces no surfel covers. Each sink's [`SurfelResolvePass`] then estimates its pixels' light
-//! from the grid and asks for the surfels its view misses, blends that estimate into the pixels' history by how much
-//! its surfels are trusted, and filters the result for material evaluation. The Reference's surfel GI rules describe
-//! what the stages do.
-//!
-//! Surfel GI follows webgiya by Jure Triglav, which builds on "Global Illumination Based on Surfels" by Henrik Halén,
-//! Andreas Brinck, Kyle Hayward, and Xiangshun Bei. Its temporal and spatial reconstruction, and the surfels its rays'
-//! hits spawn, follow kajiya by Tomasz Stachowiak and Embark Studios, which is also the reference its quality and cost
-//! are measured against. See `THIRD_PARTY_NOTICES.md`.
+//! Surfel global illumination: one shared [`SurfelPool`] updates, traces, and integrates surfels for the first sink, while each sink's [`SurfelResolvePass`] resolves, temporally blends, and filters indirect diffuse light.
+//! Follows webgiya / Halén et al. for surfels and kajiya for temporal/spatial reconstruction and hit-spawns (see `THIRD_PARTY_NOTICES.md`).
 
 use std::ops::RangeInclusive;
 
@@ -34,8 +19,7 @@ use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::SURFEL_GI_PIPELINES;
 use crate::rendering::{PipelineManagerClient, SetBinder, SetLayout, Sink};
 
-/// The surfel capacities a renderer accepts. A power of two in this range keeps every scan over surfels in whole
-/// blocks of 1,024, and 2^24 is the most surfel slots a ray record's 24 bits name.
+/// Valid power-of-two surfel capacities: whole 1,024-element scan blocks up to the 24-bit ray slot limit.
 pub(crate) const SURFEL_CAPACITY_RANGE: RangeInclusive<u32> = 1 << 10..=1 << 24;
 /// The surfel capacity of a renderer that doesn't set one.
 pub(crate) const DEFAULT_SURFEL_CAPACITY: u32 = 32_768;
@@ -50,11 +34,9 @@ pub(crate) const DEFAULT_SURFEL_RAY_BUDGET: u32 = 16_384;
 const SURFEL_CELL_COUNT: u32 = 262_144;
 /// A cascade-zero cell's side in meters. The grid moves in whole cells of it.
 const SURFEL_CELL_SIZE: f32 = 0.2;
-/// The most cells the grid lists one surfel in, so the cell lists keep this many entries for each pool slot. Matches
-/// `SURFEL_LISTING_LIMIT` in `layouts/surfel_gi.besl`.
+/// Max cells per surfel, sizing cell entry storage; matches `SURFEL_LISTING_LIMIT` in `layouts/surfel_gi.besl`.
 const SURFEL_LISTING_LIMIT: u32 = 32;
-/// The threads that walk one surfel's cells in the count pass and the scatter. Matches `SURFEL_GRID_LANES` in
-/// `layouts/surfel_gi.besl`.
+/// Threads per surfel in count and scatter; matches `SURFEL_GRID_LANES` in `layouts/surfel_gi.besl`.
 const SURFEL_GRID_LANES: u32 = 4;
 /// The elements one workgroup of the scan covers, and its threads.
 const SURFEL_SCAN_GROUP_ELEMENTS: u32 = 1_024;
@@ -63,36 +45,25 @@ const SURFEL_SCAN_WORKGROUP_SIZE: u32 = 256;
 const SURFEL_TRACE_WORKGROUP_SIZE: u32 = 64;
 /// The most spawn requests rays' hits make in a frame. Matches `SURFEL_MAX_HIT_SPAWNS` in `layouts/surfel_gi.besl`.
 const SURFEL_MAX_HIT_SPAWNS: u32 = 64;
-/// The frames between two support checks of one surfel, and so the pool slots one thread of the check covers. Matches
-/// `SURFEL_VALIDATE_PERIOD` in `surfel-validate.besl`.
+/// Frames between support checks per surfel; matches `SURFEL_VALIDATE_PERIOD` in `surfel-validate.besl`.
 const SURFEL_VALIDATE_PERIOD: u32 = 8;
 /// Each surfel's guide cells, half floats, and its radial depth cells, four moments each.
 const SURFEL_GUIDE_CELLS: u32 = 64;
 const SURFEL_DEPTH_CELLS: u32 = 16;
-/// The resolve and the reconstruction run at half the sink resolution, in 8 × 8 workgroups; each resolve workgroup makes
-/// one spawn tile.
+/// Half-resolution resolve/reconstruction divisor and 8×8 workgroup (one spawn tile per group).
 const SURFEL_RESOLVE_DIVISOR: u32 = 2;
 const SURFEL_RESOLVE_WORKGROUP_WIDTH: u32 = 8;
-/// The spawn tiles one sink's request buffer holds: one per 16 × 16 pixels of an 8K (7680 × 4320) sink. A larger sink
-/// asks for surfels only in the tiles that fit.
+/// Spawn tile buffer capacity: 16×16-pixel tiles covering 8K (larger sinks spawn only within fitting tiles).
 const MAX_SPAWN_TILES: u32 = (7_680 / 16) * (4_320 / 16);
-/// The chance that one resolve pixel one meter away asks for a surfel in a frame, times the resolve's pixel count.
-/// The chance grows with depth, so distant surfaces, which take fewer pixels, still fill in (webgiya's 5000 / 64).
+/// Spawn probability at 1m scaled by resolve pixel count (webgiya 5000 / 64); grows with depth to fill distant surfaces.
 const SPAWN_RATE: f32 = 78.125;
 
-/// The render-graph name of the half-resolution light the resolve accumulates from its estimates: pre-exposed light in
-/// RGB and the hit fraction in alpha. The next frame's resolve reprojects it, and the spatial pass filters it into
-/// `Indirect Diffuse History`.
+/// Half-res temporal surfel light (pre-exposed RGB, hit fraction A), filtered into `Indirect Diffuse History`.
 pub(crate) const SURFEL_HISTORY_TARGET: &str = "Surfel History";
-/// The render-graph name of what each `Surfel History` texel holds besides its light: the confidence it accumulated
-/// in R, and the variance of its light's luminance in G.
+/// Half-res confidence (R) and luminance variance (G) paired with [`SURFEL_HISTORY_TARGET`].
 pub(crate) const SURFEL_HISTORY_WEIGHTS_TARGET: &str = "Surfel History Weights";
 
-/// The `SurfelTargets` struct names the render-graph images surfel GI keeps for one sink besides SSGI's, which it
-/// writes in SSGI's place.
-///
-/// They are render targets so the renderer sizes them with the sink and they can be captured by name for debugging.
-/// Create them with [`create_surfel_targets`] for a sink that surfel GI can light.
+/// Per-sink render-graph targets for surfel GI history (created via [`create_surfel_targets`]).
 #[derive(Clone, Copy)]
 pub(crate) struct SurfelTargets {
 	/// Named [`SURFEL_HISTORY_TARGET`].
@@ -101,10 +72,7 @@ pub(crate) struct SurfelTargets {
 	pub(crate) weights: ghi::ImageHandle,
 }
 
-/// Creates the surfel GI render-graph targets for the sink that `render_pass_builder` sets up.
-///
-/// Next, pass them to the visibility render pass in [`super::super::SinkTargets`], which hands them to the sink's
-/// [`SurfelResolvePass`].
+/// Creates per-sink surfel GI history targets to pass into [`super::super::SinkTargets`].
 pub(crate) fn create_surfel_targets(
 	render_pass_builder: &mut crate::rendering::render_pass::RenderPassBuilder<'_>,
 ) -> SurfelTargets {
@@ -119,8 +87,7 @@ pub(crate) fn create_surfel_targets(
 	}
 }
 
-/// The `SurfelGiParameters` struct carries one frame's settings of every surfel stage. It matches the struct of the
-/// same name in `layouts/surfel_gi.besl`.
+/// Per-frame surfel stage parameters; matches `SurfelGiParameters` in `layouts/surfel_gi.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct SurfelGiParameters {
@@ -135,11 +102,7 @@ struct SurfelGiParameters {
 	environment_intensity: f32,
 }
 
-/// The `SurfelLight` struct carries the exposures one frame's surfel light is stored at, and the environment's scale.
-/// The scene's lights reach the rays' hits through the light table [`SurfelPool::new`] binds.
-///
-/// The visibility pipeline manager fills it from the first sink and the scene each frame surfel GI lights, and hands it
-/// to [`SurfelPool::prepare`].
+/// Frame exposure and environment scale passed to [`SurfelPool::prepare`].
 #[derive(Clone, Copy)]
 pub(crate) struct SurfelLight {
 	/// Multiplies this frame's stored light, as the lit image's exposure does.
@@ -150,8 +113,7 @@ pub(crate) struct SurfelLight {
 	pub(crate) environment_intensity: f32,
 }
 
-/// The `SurfelIrradiance` struct is one surfel's light estimate. It matches `SurfelIrradiance` in
-/// `layouts/surfel_gi.besl`; only the GPU reads and writes it.
+/// GPU-only surfel light estimate; matches `SurfelIrradiance` in `layouts/surfel_gi.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct SurfelIrradiance {
@@ -168,8 +130,7 @@ struct SurfelIrradiance {
 	_padding: u32,
 }
 
-/// The `SurfelRayResult` struct is what one ray brings back. It matches `SurfelRayResult` in `layouts/surfel_gi.besl`;
-/// only the GPU reads and writes it.
+/// GPU-only traced ray result; matches `SurfelRayResult` in `layouts/surfel_gi.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct SurfelRayResult {
@@ -180,8 +141,7 @@ struct SurfelRayResult {
 	flags: u32,
 }
 
-/// The `SurfelRecord` struct is one surfel as lookups read it. It matches `SurfelRecord` in `layouts/surfel_gi.besl`;
-/// only the GPU reads and writes it.
+/// GPU-only surfel lookup record; matches `SurfelRecord` in `layouts/surfel_gi.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct SurfelRecord {
@@ -192,8 +152,7 @@ struct SurfelRecord {
 	irradiance: ghi::pod::Vec4f16,
 }
 
-/// The `SurfelState` struct is the lifecycle of one pool slot. It matches `SurfelState` in `layouts/surfel_gi.besl`;
-/// only the GPU reads and writes it.
+/// GPU-only pool slot lifecycle; matches `SurfelState` in `layouts/surfel_gi.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct SurfelState {
@@ -205,8 +164,7 @@ struct SurfelState {
 	bounce: u32,
 }
 
-/// The `SurfelHitSpawn` struct is one spawn request a ray's hit made. It matches `SurfelHitSpawn` in
-/// `layouts/surfel_gi.besl`; only the GPU reads and writes it.
+/// GPU-only ray-hit spawn request; matches `SurfelHitSpawn` in `layouts/surfel_gi.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct SurfelHitSpawn {
@@ -214,8 +172,7 @@ struct SurfelHitSpawn {
 	normal: u32,
 }
 
-/// The `SurfelPoolCounts` struct is the pool's allocator and its counts, which the host reads back for logging. It
-/// matches `SurfelPool` in `layouts/surfel_gi.besl`.
+/// Pool allocator and readback counters; matches `SurfelPool` in `layouts/surfel_gi.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct SurfelPoolCounts {
@@ -250,8 +207,7 @@ pub(crate) struct SurfelPoolCounts {
 	pub(crate) last_bounced: u32,
 }
 
-/// The `SurfelResolveParameters` struct carries one sink's resolve settings for a frame. It matches the struct of the
-/// same name in `layouts/surfel_resolve.besl`.
+/// Per-sink resolve parameters; matches `SurfelResolveParameters` in `layouts/surfel_resolve.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct SurfelResolveParameters {
@@ -271,8 +227,7 @@ struct SurfelResolveParameters {
 	_padding_1: u32,
 }
 
-/// The `SurfelSpawn` struct is one tile's spawn request. It matches `SurfelSpawn` in `layouts/surfel_resolve.besl`;
-/// only the GPU reads and writes it.
+/// GPU-only tile spawn request; matches `SurfelSpawn` in `layouts/surfel_resolve.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct SurfelSpawn {
@@ -282,24 +237,17 @@ struct SurfelSpawn {
 	requested: u32,
 }
 
-/// Returns the scan's workgroups for a pool of `capacity` slots: every cell, every slot's wanted priority and regular
-/// rays, and the grand total, 1,024 elements per workgroup.
+/// Prefix-scan workgroups covering all cells, priority/regular ray wants, and grand total.
 fn scan_group_count(capacity: u32) -> u32 {
 	(SURFEL_CELL_COUNT + capacity * 2 + 1).div_ceil(SURFEL_SCAN_GROUP_ELEMENTS)
 }
 
-/// Snaps `position` down to whole cascade-zero cells, so the grid moves only by whole cells and keeps its lists
-/// stable while the camera moves within one.
+/// Snaps `position` to cascade-zero cells so the grid stays stable while the camera moves within a cell.
 fn snapped_grid_origin(position: [f32; 3]) -> [f32; 3] {
 	position.map(|coordinate| (coordinate / SURFEL_CELL_SIZE).floor() * SURFEL_CELL_SIZE)
 }
 
-/// The `SurfelPool` struct holds the surfels surfel GI keeps on the surfaces the first sink's camera sees, and the grid
-/// that lists them per cell, for every sink that surfel GI lights.
-///
-/// The visibility pipeline manager creates one when the project builds surfel GI in and the device traces rays. Each
-/// frame surfel GI lights, call [`Self::prepare`] once, and hand the result to every sink's
-/// [`super::super::VisibilityRenderPass::prepare`].
+/// Shared surfel pool and spatial grid following the first sink; call [`Self::prepare`] once per frame for all sinks.
 pub(crate) struct SurfelPool {
 	/// The layout of [`Self::descriptor_set`], which names its bindings when another environment is bound.
 	layout: SetLayout,
@@ -324,12 +272,7 @@ fn environment_writes(set: SetBinder<'_>, environment: ResidentEnvironment) -> [
 }
 
 impl SurfelPool {
-	/// Creates an empty pool of `capacity` surfels whose rays share `ray_budget` rays a frame, and requests the surfel GI
-	/// pipelines.
-	///
-	/// Take both sizes from [`super::super::super::VisibilityPipelineSettings`], which validated them at startup.
-	/// `environment` is the bound environment; bind the next one with [`Self::environment_writes`]. `lighting_data` is
-	/// the scene's light table, whose lights light what the rays hit.
+	/// Allocates the surfel pool for `capacity` surfels and `ray_budget` rays/frame, and requests its pipelines.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		pipeline_manager: &PipelineManagerClient,
@@ -408,18 +351,12 @@ impl SurfelPool {
 		}
 	}
 
-	/// Returns the write that binds `environment`'s specular levels, whose light rays that miss bring back.
-	///
-	/// The visibility pipeline manager writes it whenever it binds another environment.
+	/// Descriptor write rebinding `environment`'s specular levels for missed rays.
 	pub(crate) fn environment_writes(&self, environment: ResidentEnvironment) -> [ghi::DescriptorWrite; 1] {
 		environment_writes(self.layout.binder(self.descriptor_set), environment)
 	}
 
-	/// Uploads this frame's surfel settings and returns the frame's surfel work, or `None` while a surfel GI pipeline
-	/// is still compiling, in which case surfel GI can't light the frame.
-	///
-	/// `sink` is the first sink, whose camera the grid follows. `light` carries the frame's exposures, `tracing` the
-	/// sets and the pipeline the rays trace and shade with, and `hits` where the trace keeps their hits.
+	/// Uploads per-frame surfel parameters and builds frame-wide stages, or `None` while pipelines are compiling.
 	pub(crate) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
@@ -466,8 +403,7 @@ impl SurfelPool {
 			extent: Extent::line(threads),
 			workgroup: Extent::line(SURFEL_SCAN_WORKGROUP_SIZE),
 		};
-		// The trace and shade passes read the scene and its acceleration structures before the surfel set, as every
-		// closest-hit shader's sets must be the first of the shade pass's.
+		// Scene and RT sets must come first so closest-hit shaders' set indices align.
 		let traced_sets = [
 			tracing.scene,
 			tracing.ray_traced_scene,
@@ -525,19 +461,16 @@ impl SurfelPool {
 	}
 }
 
-/// The `SurfelFrame` struct holds one frame's surfel work: the frame-wide stages, which the first sink records, and the
-/// pipelines every sink's resolve runs.
+/// Frame-wide surfel stages (recorded by the first sink) and pipelines for per-sink resolves.
 #[derive(Clone, Copy)]
 pub(crate) struct SurfelFrame {
 	/// The economy and cell count, the three scan passes, and the scatter, in recording order.
 	pub(in super::super) grid: [ComputeStage; 5],
 	/// Traces the granted rays, sorts their hits, and lights what they hit.
 	pub(in super::super) rays: RayStages<4>,
-	/// Checks that a share of the surfels still lie on a surface. It reads the acceleration structures and the radius
-	/// the grid wrote.
+	/// Validates a slice of surfels against acceleration structures using grid radii.
 	pub(in super::super) validate: ComputeStage<3>,
-	/// Folds the rays into every live surfel's estimate and record, which the resolve reads, then turns the spawn
-	/// requests of the rays' hits into surfels.
+	/// Integrates traced rays into surfel estimates, then spawns surfels from ray-hit requests.
 	pub(in super::super) update: [ComputeStage; 2],
 	/// The pool counts and the frame's readback copy, which the frame copies them into after the update.
 	pub(in super::super) counts: (ghi::BaseBufferHandle, ghi::BaseBufferHandle),
@@ -547,11 +480,7 @@ pub(crate) struct SurfelFrame {
 	spatial: ghi::PipelineHandle,
 }
 
-/// The `SurfelResolvePass` struct lights one sink's opaque pixels from the surfel pool, and asks for the surfels its
-/// view misses.
-///
-/// It writes the images SSGI writes, so material evaluation reads either source the same way. It runs inside the
-/// screen-space stages, in SSGI's slots, after the first sink recorded the frame's grid.
+/// Per-sink surfel resolve, allocation, and spatial filter; writes SSGI's targets so shading reads either interchangeably.
 pub(in super::super) struct SurfelResolvePass {
 	/// The screen view constants and the depth pyramid the stages rebuild surfaces from.
 	screen_trace_descriptor_set: ghi::DescriptorSetHandle,
@@ -565,10 +494,7 @@ pub(in super::super) struct SurfelResolvePass {
 }
 
 impl SurfelResolvePass {
-	/// Wires the resolve, allocation, temporal accumulation, and spatial descriptor sets of one sink.
-	///
-	/// `min_depth_pyramid` must run first. `indirect_diffuse` are the sink's indirect diffuse images, which the stages write,
-	/// `surfels` its images from [`create_surfel_targets`], and `debug_views` its debug target pool.
+	/// Creates descriptor sets for resolve, allocation, temporal accumulation, and spatial filtering (requires `min_depth_pyramid` first).
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
 		min_depth_pyramid: &MinDepthPyramidPass,
@@ -631,12 +557,7 @@ impl SurfelResolvePass {
 		}
 	}
 
-	/// Uploads this frame's resolve settings and returns the sink's three surfel dispatches.
-	///
-	/// `surfels` is the frame's surfel work from [`SurfelPool::prepare`]. `history` describes the previous frame's view
-	/// and exposure, or is `None` when its images don't hold this sink's data; only a frame that surfel GI lit leaves
-	/// surfel history. `exposure` is the shared lighting exposure uploaded for every sink in this frame, and
-	/// `shown` the surfel views to write, from [`crate::rendering::DebugViews::shown`].
+	/// Uploads resolve parameters and builds the sink's three dispatches (`history` is `None` if last frame wasn't surfel-lit).
 	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
@@ -705,12 +626,10 @@ impl SurfelResolvePass {
 	}
 }
 
-/// The `SurfelResolveStages` struct holds one sink's surfel dispatches, so the visibility pass can record each among the
-/// other screen-space passes' stages of the same rank.
+/// One sink's surfel dispatches, interleaved with screen-space passes of the same rank.
 #[derive(Clone, Copy)]
 pub(in super::super) struct SurfelResolveStages {
-	/// Estimates the sink's pixels' light from the grid, blends it into their reprojected history by its confidence,
-	/// and elects each tile's spawn and despawn.
+	/// Resolves surfel light, temporally blends by confidence, and elects tile spawn/despawn requests.
 	pub(in super::super) resolve: ComputeStage<4>,
 	/// Turns the spawn requests into surfels.
 	pub(in super::super) allocate: ComputeStage<2>,
@@ -718,10 +637,7 @@ pub(in super::super) struct SurfelResolveStages {
 	pub(in super::super) spatial: ComputeStage<4>,
 }
 
-/// The `SurfelGiSettings` struct holds the startup surfel GI values that runtime updates can't change, so the
-/// visibility pipeline manager can accept them and reject any change.
-///
-/// [`super::super::GiSettings`] selects surfel GI at runtime.
+/// Startup-only surfel GI config values accepted as-is at runtime and rejected on change; see [`super::super::GiSettings`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SurfelGiSettings {
 	/// Whether the project built surfel GI into its shaders.
@@ -731,10 +647,7 @@ pub(crate) struct SurfelGiSettings {
 }
 
 impl SurfelGiSettings {
-	/// Creates the controls of a renderer that built surfel GI in when `built_in`, and whose surfel buffers hold
-	/// `surfel_capacity` surfels and `ray_budget` rays.
-	///
-	/// Take all three from [`super::super::super::VisibilityPipelineSettings`], which validated them at startup.
+	/// Stores validated startup surfel GI flags and buffer sizes.
 	pub(crate) fn new(built_in: bool, surfel_capacity: u32, ray_budget: u32) -> Self {
 		Self {
 			built_in,
@@ -743,10 +656,7 @@ impl SurfelGiSettings {
 		}
 	}
 
-	/// The runtime settings, named inside the `render.surfel-gi.` port.
-	///
-	/// Whether surfel GI is built in, the surfel capacity, and the ray budget are decided once, at startup. Their
-	/// startup values, which every port receives, are accepted as they are; any other value is not set.
+	/// `render.surfel-gi.` settings; startup-only, so unchanged startup values pass and edits fail.
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
 		Setting::bool(
 			"enabled",

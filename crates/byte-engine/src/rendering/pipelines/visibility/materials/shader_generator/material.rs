@@ -1,5 +1,4 @@
-//! Writes the body of a material-evaluation shader: the statements that compute a BEMX surface and hand it to the
-//! lighting suffix.
+//! Lowers BEMX material graphs into BESL shader bodies for evaluation, hits, coverage, displacement, decals, and impostors.
 
 use besl::parser::Node;
 use resource_management::formats::bemx::{
@@ -11,20 +10,14 @@ use resource_management::shader::program::{MaterialParameter, ParameterKind};
 use super::ast::MaterialReconstructionFeatures;
 use crate::rendering::pipelines::visibility::layout::MAX_MATERIAL_FIELDS;
 
-/// The `MaterialStage` struct supplies what a BEMX graph reads from the pixel material evaluation reconstructs, and
-/// records which optional attributes it reached.
-///
-/// The prefix only reconstructs texture coordinates and the tangent frame for a material that reads them, so the
-/// stage notes every read while the graph is lowered. A ray tracing hit has no screen, so it supplies fixed values for
-/// what material evaluation reads of the screen and the scene behind the surface.
+/// BEMX lowering stage for material evaluation and ray hits, tracking optional attributes (UVs, tangent frame) so prefixes omit unused work.
 struct MaterialStage<'a> {
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
 	features: MaterialReconstructionFeatures,
 	/// Whether the stage shades a ray tracing hit rather than a pixel.
 	hit: bool,
-	/// Whether texture reads for the current surface channel should use anisotropic filtering (`base_color` and
-	/// `normal`) or isotropic explicit-LOD filtering (`roughness`, `occlusion`, `metalness`, etc.).
+	/// True for anisotropic channels (`base_color`, `normal`), false for isotropic explicit-LOD auxiliary channels.
 	anisotropic: bool,
 }
 
@@ -53,8 +46,7 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 			Input::Time => frame_time(),
 			// A hit lies at no place on the screen, so it reads the screen's middle.
 			Input::ScreenPosition if self.hit => bemx::besl::constant(&bemx::Value::Vector2([0.5, 0.5])),
-			// The prefix's normalized device coordinates of the pixel's centre, moved to run from zero at the top-left
-			// corner to one at the bottom-right one.
+			// Map pixel-center NDC to [0, 1] top-left screen coordinates.
 			Input::ScreenPosition => Node::call(
 				"vec2f",
 				[("x", "+"), ("y", "-")]
@@ -85,8 +77,7 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 
 				["uv_derivative_x", "uv_derivative_y"]
 			}
-			// A hit's screen position holds still, and a pixel's moves by one pixel to its neighbour: half the prefix's
-			// step in normalized device coordinates, which span two units across the screen.
+			// Screen position step is 0 on hits, else half the 2-unit NDC step per pixel.
 			Input::ScreenPosition => {
 				let step = if self.hit {
 					Node::literal_expression("0.0")
@@ -237,11 +228,7 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 	}
 }
 
-/// The `CoverageStage` struct supplies what a BEMX graph's `opacity` reads in the masked raster passes, whose fragments
-/// carry only the vertex UV.
-///
-/// The coverage prefix declares `vertex_uv`, the instance's `material_word`, and its `material_index`, and the stage
-/// reads the material table entry's fields one at a time instead of copying the entry.
+/// BEMX lowering stage for masked raster coverage passes (only UV, time, and per-field material lookups).
 struct CoverageStage<'a> {
 	parameters: &'a [MaterialParameter],
 }
@@ -274,23 +261,16 @@ impl<'a> Stage<'a> for CoverageStage<'a> {
 	}
 }
 
-/// The geometric property, named as MaterialX names it, that reads a vertex's position in its instance's object space.
-/// Only the displacement stage supplies it.
+/// MaterialX object-space rest-position property, supported only in the displacement stage.
 const OBJECT_POSITION_PROPERTY: &str = "Pobject";
 
-/// The `DisplacementStage` struct supplies what a BEMX graph's `displacement` reads in the displacement pass, which
-/// runs once per vertex before anything draws the surface.
-///
-/// The displacement prefix declares the vertex's world-space `rest_position` and `rest_normal`, its `vertex_uv`, the
-/// instance's `material_word`, and its `material_index`. A vertex has no screen, neighbours, or tangent frame, so
-/// the stage carries none of them, and images read their full-size mip level.
+/// BEMX lowering stage for per-vertex displacement (rest position/normal, UV, `Pobject`; no screen/tangents, mip 0 textures).
 struct DisplacementStage<'a> {
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
 }
 
-/// Returns a read of the material table entry `material_index` names, for the stages whose prefix declares the index
-/// and not a copy of the entry.
+/// Indexes `scene.materials.materials[material_index]` for stages that don't copy the material entry.
 fn indexed_material<'a>() -> Node<'a> {
 	Node::accessor(
 		Node::accessor(scene_member("materials"), Node::member_expression("materials")),
@@ -309,14 +289,12 @@ impl<'a> Stage<'a> for DisplacementStage<'a> {
 		}
 	}
 
-	/// Supplies `Pobject`, the vertex's rest position in the instance's object space, which the prefix reads before it
-	/// places the vertex in the world. It's how a graph keeps a plant's base still wherever the plant stands.
+	/// Supplies `Pobject` (object-space rest position) so graphs can anchor bases regardless of world placement.
 	fn property(&mut self, name: &'a str, r#type: bemx::Type) -> Option<Node<'a>> {
 		(name == OBJECT_POSITION_PROPERTY && r#type == bemx::Type::Vector3).then(|| Node::member_expression("object_position"))
 	}
 
-	/// Reads the field at the vertex's rest position unless the graph gives another, so wind that moves a vertex
-	/// doesn't feed back into where the vertex reads the wind.
+	/// Samples vector fields at rest position by default so wind displacement doesn't feed back into itself.
 	fn field(&mut self, name: &'a str, at: Node<'a>) -> Result<Node<'a>, LowerError> {
 		field_read(self.graph, name, indexed_material(), at)
 	}
@@ -324,9 +302,7 @@ impl<'a> Stage<'a> for DisplacementStage<'a> {
 	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
 		let slot = texture_slot(self.parameters, texture)?;
 		let material = indexed_material();
-		// No difference across a vertex selects the full-size level, as the reference specifies.
-		// A vertex has no neighbours to measure a footprint by, so it reads the full-size level, as the reference
-		// specifies.
+		// Vertices have no screen-space footprint, so always sample mip 0.
 		Ok(Node::call(
 			"texture_lod",
 			vec![
@@ -345,11 +321,7 @@ impl<'a> Stage<'a> for DisplacementStage<'a> {
 	}
 }
 
-/// Returns the statements that compute `graph`'s `displacement` into the `vec3f` local `displacement`, which the
-/// displacement prefix declares, for the displacement pass.
-///
-/// Only the nodes `displacement` reaches are lowered. A graph whose `displacement` reads what a vertex doesn't carry,
-/// such as the tangent frame or the screen, fails with [`LowerError::UnavailableInput`].
+/// Lowers `graph`'s `displacement` into the `displacement` local; fails on unavailable vertex inputs.
 pub(super) fn displacement_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
@@ -364,10 +336,7 @@ pub(super) fn displacement_body<'a>(
 	Ok(statements)
 }
 
-/// Returns the slot of texture parameter `texture` in its material's table entry.
-///
-/// Texture parameters take slots in the order the material declares them, which is the order its variant binds images
-/// to `material.textures`.
+/// Returns `texture`'s slot in `material.textures` (matches declaration and variant binding order).
 fn texture_slot(parameters: &[MaterialParameter], texture: &str) -> Result<usize, LowerError> {
 	parameters
 		.iter()
@@ -378,11 +347,7 @@ fn texture_slot(parameters: &[MaterialParameter], texture: &str) -> Result<usize
 		})
 }
 
-/// Returns a read of the vector field `name` at the `vec3f` world position `at`, through the field slot the material
-/// table entry `material` holds for it.
-///
-/// A material's fields take the entry's `fields` in the order `graph` first names them, which is the order the
-/// visibility manager resolves [`resource_management::resources::shading::material::MaterialProgram::fields`] in.
+/// Lowers a vector-field read at `at` through `material.fields` (in graph-discovery order).
 fn field_read<'a>(graph: &bemx::Graph, name: &str, material: Node<'a>, at: Node<'a>) -> Result<Node<'a>, LowerError> {
 	let index = graph
 		.fields()
@@ -406,8 +371,7 @@ fn field_read<'a>(graph: &bemx::Graph, name: &str, material: Node<'a>, at: Node<
 
 /// Returns a read of the bindless texture index in slot `slot` of the material table entry `material`.
 fn material_texture<'a>(material: Node<'a>, slot: usize) -> Node<'a> {
-	// Index access keeps an expression on its right side so the linked AST can distinguish `textures[slot]` from
-	// `.field`.
+	// Keep index as an expression node so the AST distinguishes `textures[slot]` from `.field`.
 	let material_textures = Node::accessor(material, Node::member_expression("textures"));
 	Node::accessor(
 		material_textures,
@@ -415,17 +379,14 @@ fn material_texture<'a>(material: Node<'a>, slot: usize) -> Node<'a> {
 	)
 }
 
-/// Returns a read of the value parameter `name` of type `type`: the parameter's own name for a static one, which the
-/// generator declares, or the instance's entry for a dynamic one. `material_word` is the instance record's
-/// `material` word, whose high half names where its parameter block starts.
+/// Lowers static or dynamic value parameter `name` (dynamic offsets use `material_word >> 16`).
 fn parameter_read<'a>(
 	parameters: &[MaterialParameter],
 	name: &'a str,
 	r#type: bemx::Type,
 	material_word: Node<'a>,
 ) -> Result<Node<'a>, LowerError> {
-	// Dynamic parameters take entries of the instance's parameter block in the order the material declares them,
-	// which is the order the renderer writes their values in.
+	// Dynamic entries follow material declaration order to match renderer uploads.
 	let mut entry = 0u32;
 	for parameter in parameters {
 		match parameter.kind {
@@ -452,11 +413,7 @@ fn parameter_read<'a>(
 	})
 }
 
-/// Returns the statements that compute `graph`'s `opacity` into the `f32` local `opacity`, which the coverage prefix
-/// declares, for the masked raster passes.
-///
-/// Only the nodes `opacity` reaches are lowered. A graph whose `opacity` reads geometry other than texture coordinates
-/// fails with [`LowerError::UnavailableInput`].
+/// Lowers `graph`'s `opacity` into `opacity` for masked raster passes; fails on non-UV geometry inputs.
 pub(super) fn coverage_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
@@ -464,8 +421,7 @@ pub(super) fn coverage_body<'a>(
 	opacity_body(graph, CoverageStage { parameters })
 }
 
-/// Lowers `graph`'s `opacity`, or the default opacity, into the `f32` local `opacity` under `stage`, for the raster
-/// passes that test coverage.
+/// Lowers `graph`'s `opacity` (or default) into the `opacity` local under `stage`.
 fn opacity_body<'a, S: Stage<'a>>(graph: &'a bemx::Graph, stage: S) -> Result<Vec<Node<'a>>, LowerError> {
 	let mut lowering = Lowering::new(graph, stage);
 	let opacity = value_or_default(&mut lowering, graph.surface().opacity, bemx::Surface::DEFAULT_OPACITY)?;
@@ -474,8 +430,7 @@ fn opacity_body<'a, S: Stage<'a>>(graph: &'a bemx::Graph, stage: S) -> Result<Ve
 	Ok(statements)
 }
 
-/// Assigns `albedo`, from `base_color` and the graph's opacity, then `metalness`, `roughness`, `occlusion`, and
-/// `emission`: the surface outputs every evaluation stage writes, in the precision the lighting suffix reads them.
+/// Lowers and assigns `albedo`, `metalness`, `roughness`, `occlusion`, and `emission` at suffix precision.
 fn assign_surface_channels<'a, S: Stage<'a>>(
 	statements: &mut Vec<Node<'a>>,
 	lowering: &mut Lowering<'a, S>,
@@ -508,15 +463,8 @@ fn assign_surface_channels<'a, S: Stage<'a>>(
 	Ok(())
 }
 
-/// Returns the statements that compute `graph`'s surface and assign it to the material outputs the lighting suffix
-/// reads, with the pixel attributes they need reconstructed.
-///
-/// The outputs are the half-precision locals the prefix declares: `albedo`, `metalness`, `roughness`, `occlusion`,
-/// `emission`, and `normal` in the tangent frame, and `translucency`, `subsurface_radius`, and `subsurface_thickness`
-/// for a graph that sets them. Every output but the
-/// normal, `transmission`, and `translucency` is written, with BEMX's default for a
-/// surface input the graph leaves out, so the prefix's own defaults never decide what a material shades with. Each
-/// output's statements come right before its assignment, so a sampled texel lives no longer than its first use needs.
+/// Lowers `graph` into material-evaluation outputs and returns required reconstruction features.
+/// Emits statements immediately before each assignment to minimize live register pressure; unset inputs use BEMX defaults.
 pub(super) fn material_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
@@ -536,13 +484,11 @@ pub(super) fn material_body<'a>(
 
 	let base_color = value_or_default(&mut lowering, surface.base_color, bemx::Surface::DEFAULT_BASE_COLOR)?;
 	let base_color = lowering.addressable(base_color);
-	// Auxiliary channels (opacity, metalness, roughness, occlusion, emission, transmission, translucency, subsurface)
-	// sample isotropically via explicit mip LOD to avoid anisotropic filtering overhead on scalar/auxiliary maps.
+	// Sample auxiliary channels isotropically with explicit LOD to avoid anisotropic overhead.
 	lowering.stage().anisotropic = false;
 	assign_surface_channels(&mut statements, &mut lowering, &surface, base_color)?;
 
-	// Transmitted light can exceed half-float range before exposure scales it, so it stays in full precision, and only a
-	// material that writes it makes the suffix add it.
+	// Keep transmission in f32 (can exceed f16 before exposure) and only emit when authored.
 	if let Some(transmission) = surface.transmission {
 		let value = lowering.value(transmission)?;
 		lowering.stage().features.writes_transmission = true;
@@ -551,17 +497,14 @@ pub(super) fn material_body<'a>(
 		statements.push(Node::member_assignment("transmission", value.syntax));
 	}
 
-	// Only a translucent material declares this output's readers, so only it writes the output: the suffix of any
-	// other material holds no far-side lighting.
+	// Only translucent materials include far-side lighting in their suffix.
 	if let Some(translucency) = surface.translucency {
 		let value = lowering.value(translucency)?;
 		lowering.stage().features.writes_translucency = true;
 		assign(&mut statements, &mut lowering, "translucency", "vec3f16", value.syntax);
 	}
 
-	// The suffix scatters the diffuse light of a material that writes a radius, and passes light through the thickness
-	// of one that writes a thickness. Both outputs default below zero, which means unset, so an uber shader's other
-	// arms skip the code at run time. A project without subsurface scattering drops every statement that reads them.
+	// Subsurface outputs default negative (unset) so uber-shader arms without them skip scattering at runtime.
 	if let Some(radius) = surface.subsurface_radius {
 		let value = lowering.value(radius)?;
 		assign(&mut statements, &mut lowering, "subsurface_radius", "vec3f16", value.syntax);
@@ -606,12 +549,7 @@ pub(super) fn material_body<'a>(
 	Ok((statements, stage.features))
 }
 
-/// Returns the statements that compute what a ray tracing hit reads of `graph`'s surface, with the hit attributes they
-/// need reconstructed.
-///
-/// The outputs are the half-precision locals the hit prefix declares: `albedo`, the base color, `metalness`, and
-/// `emission`. Rays carry only diffuse light, so the hit leaves out the normal, roughness, occlusion, and opacity, and
-/// lowers none of the nodes only those read.
+/// Lowers `graph` into ray-hit diffuse outputs (`albedo`, `metalness`, `emission`), skipping unused channels.
 pub(super) fn material_hit_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
@@ -658,8 +596,7 @@ fn value_or_default<'a, S: Stage<'a>>(
 	}
 }
 
-/// Appends the statements written so far, then assigns `value`, narrowed to the compact evaluation type `narrow`, to
-/// the output `name`.
+/// Drains pending statements and assigns `narrow(value)` to `name`.
 fn assign<'a, S: Stage<'a>>(
 	statements: &mut Vec<Node<'a>>,
 	lowering: &mut Lowering<'a, S>,
@@ -681,12 +618,7 @@ fn frame_time<'a>() -> Node<'a> {
 	Node::accessor(scene_member("frame"), Node::member_expression("time"))
 }
 
-/// The `DecalStage` struct supplies what a `Decal` domain graph reads inside the decal loop of an opaque evaluation
-/// shader: the decal's box coordinates as texture coordinates, the surface under it, and the decal material's own
-/// table entry and parameters.
-///
-/// The loop of [`super::sources::MATERIAL_EVALUATION_DECALS_SOURCE`] declares the `decal_` locals the stage reads.
-/// What a decal reads of the pixel, the view, and the screen is what the surface's own material reads.
+/// BEMX lowering stage for `Decal` graphs inside [`super::sources::MATERIAL_EVALUATION_DECALS_SOURCE`].
 struct DecalStage<'a> {
 	surface: MaterialStage<'a>,
 }
@@ -750,12 +682,7 @@ impl<'a> Stage<'a> for DecalStage<'a> {
 	}
 }
 
-/// Returns the statements of one decal material's arm in the decal loop: they compute `graph`'s `opacity` into the
-/// decal's coverage, skip the decal where it covers nothing, and blend every surface input the graph connects into
-/// the surface by that coverage, as the rendering reference's decals specify. An input the graph leaves out keeps
-/// the surface's value.
-///
-/// A graph that sets a surface input a decal can't change, or reads something the decal loop doesn't hold, fails.
+/// Lowers a `Decal` arm: computes coverage, early-exits when 0, and blends connected surface channels into the surface.
 pub(super) fn decal_body<'a>(graph: &'a bemx::Graph, parameters: &'a [MaterialParameter]) -> Result<Vec<Node<'a>>, String> {
 	let surface = *graph.surface();
 	for (name, input) in [
@@ -852,8 +779,7 @@ pub(super) fn decal_body<'a>(graph: &'a bemx::Graph, parameters: &'a [MaterialPa
 	Ok(statements)
 }
 
-/// The geometric properties of the `Impostor` domain, as the impostors reference lists them, with their types. The
-/// prologues of [`super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE`] declare each under its own name.
+/// `Impostor` domain properties declared by [`super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE`].
 const IMPOSTOR_PROPERTIES: [(&str, bemx::Type); 6] = [
 	("impostor_base_color", bemx::Type::Vector3),
 	("impostor_normal", bemx::Type::Vector3),
@@ -863,19 +789,13 @@ const IMPOSTOR_PROPERTIES: [(&str, bemx::Type); 6] = [
 	("impostor_coverage", bemx::Type::Float),
 ];
 
-/// The properties the impostor raster shaders blend, which an Impostor material's `opacity` can read there. The raster
-/// prologue, [`super::sources::IMPOSTOR_RASTER_PROLOGUE_SOURCE`], reads no normal or surface layer.
+/// Subset of impostor properties available in [`super::sources::IMPOSTOR_RASTER_PROLOGUE_SOURCE`].
 const IMPOSTOR_RASTER_PROPERTIES: [&str; 2] = ["impostor_base_color", "impostor_coverage"];
 
-/// The `ImpostorStage` struct supplies what an `Impostor` domain graph reads: the blended values of the impostor's
-/// frames, as geometric properties, its parameters, and the time.
-///
-/// An impostor replaces a mesh's geometry, so the stage carries none of it, and its surface comes from its baked
-/// views, so it samples no image. In the raster shaders it carries only [`IMPOSTOR_RASTER_PROPERTIES`].
+/// BEMX lowering stage for `Impostor` graphs (blended atlas properties, parameters, time; no mesh geometry or custom textures).
 struct ImpostorStage<'a> {
 	parameters: &'a [MaterialParameter],
-	/// Whether the stage is an impostor raster shader's, whose fragments carry the instance's material word, rather
-	/// than material evaluation's.
+	/// True in impostor raster shaders (reads `material_word` and only [`IMPOSTOR_RASTER_PROPERTIES`]).
 	raster: bool,
 }
 
@@ -912,10 +832,7 @@ const IMPOSTOR_TEXTURES: [&str; 3] = ["albedo", "normal_depth", "surface"];
 /// The static `float` variables an Impostor material holds its bake's settings in.
 const IMPOSTOR_STATIC_VALUES: [&str; 2] = ["frames", "projection"];
 
-/// Returns the statements that start an Impostor material's arm: the bindless indices of its atlas layers, in
-/// `impostor_textures`, then the frame blend prologue of material evaluation, or of the raster shaders for `raster`.
-///
-/// Fails when the material doesn't declare the variables the impostors reference requires of the domain.
+/// Emits `impostor_textures` and the frame-blend prologue after validating required Impostor variables.
 pub(super) fn impostor_prologue<'a>(parameters: &[MaterialParameter], raster: bool) -> Result<Vec<Node<'a>>, String> {
 	let missing = |name: &str, kind: &str| {
 		format!(
@@ -961,12 +878,7 @@ pub(super) fn impostor_prologue<'a>(parameters: &[MaterialParameter], raster: bo
 	Ok(statements)
 }
 
-/// Returns the statements that compute an `Impostor` domain graph's surface into material evaluation's outputs, after
-/// [`impostor_prologue`] declared the blended values.
-///
-/// The outputs are those [`material_body`] writes, but the graph's `normal` is in world space and replaces the
-/// surface's own, `base_normal`, so the suffix uses it unrotated. A graph that connects an output the domain leaves
-/// out, or that reads what the domain doesn't carry, fails.
+/// Lowers an `Impostor` graph's surface into evaluation outputs (world-space `normal` writes `base_normal`); rejects unsupported outputs.
 pub(super) fn impostor_material_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],
@@ -1008,8 +920,7 @@ pub(super) fn impostor_material_body<'a>(
 	Ok(statements)
 }
 
-/// Returns the statements that compute an `Impostor` domain graph's `opacity` into the `f32` local `opacity` the
-/// impostor raster sources declare, after the raster [`impostor_prologue`].
+/// Lowers an `Impostor` graph's `opacity` into `opacity` after the raster [`impostor_prologue`].
 pub(super) fn impostor_coverage_body<'a>(
 	graph: &'a bemx::Graph,
 	parameters: &'a [MaterialParameter],

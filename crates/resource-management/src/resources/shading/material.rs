@@ -16,14 +16,12 @@ pub struct Material {
 	/// The material's compiled shaders. A consumer requests the one of the stage it draws with by its ID.
 	pub shaders: Vec<MaterialShader>,
 
-	/// The domain the material belongs to, such as `World` for the scene renderer or `UI` for the user interface. Only
-	/// the renderer of that domain draws it.
+	/// Renderer domain (e.g. `World`, `UI`); only that domain's renderer draws the material.
 	pub domain: String,
 
 	pub parameters: Vec<ParameterModel>,
 
-	/// The program the material's surface code is generated from, which the shaders a renderer assembles at the end of
-	/// a bake, such as the masked passes' coverage shaders, read.
+	/// Source graph and parameter bindings retained for post-bake assembled shaders.
 	pub program: MaterialProgram,
 }
 
@@ -45,32 +43,22 @@ pub struct MaterialModel {
 	pub program: MaterialProgram,
 }
 
-/// The `MaterialProgram` struct keeps what a material's surface code is generated from: its BEMX graph and the
-/// parameters the code binds.
-///
-/// A renderer that evaluates every material in shaders it assembles once all materials are baked, such as the
-/// visibility pipeline's uber material evaluation, reads it back with [`MaterialProgram::graph`] and
-/// [`MaterialProgram::parameters`] instead of loading a compiled shader.
+/// Retained BEMX graph and parameter bindings read via [`MaterialProgram::graph`] / [`MaterialProgram::parameters`] by assembled-shader renderers.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct MaterialProgram {
 	/// The graph, as JSON of [`crate::formats::bemx::Graph`].
 	pub(crate) graph: String,
 	/// The parameters the generated code binds, in the order the renderer binds them.
 	pub(crate) parameters: Vec<ProgramParameter>,
-	/// A hash of the graph and the parameters. Materials with equal identities generate the same code for equal static
-	/// values, so a renderer can share one copy of it.
+	/// Hash of graph + parameters; equal identities + static values generate identical code and can be deduplicated.
 	pub identity: u64,
-	/// Whether the graph reads the scene behind the surface, which only a blended material may. A renderer copies that
-	/// scene only for the frames that draw such a material.
+	/// Whether the graph reads the opaque backdrop (blended only; triggers backdrop copy only on frames drawing it).
 	pub reads_backdrop: bool,
-	/// Whether the graph sets the surface's translucency, see [`crate::formats::bemx::Graph::is_translucent`]. A renderer
-	/// evaluates such a material with code that lights its far side, apart from the materials that carry none.
+	/// Whether the graph is translucent ([`crate::formats::bemx::Graph::is_translucent`]), enabling far-side shading.
 	pub translucent: bool,
-	/// Whether the graph sets the surface's displacement, see [`crate::formats::bemx::Graph::displaces`]. A renderer moves the
-	/// vertices of such a material before it draws them.
+	/// Whether the graph displaces vertices ([`crate::formats::bemx::Graph::displaces`]).
 	pub displaces: bool,
-	/// The names of the vector fields the graph reads, see [`crate::formats::bemx::Graph::fields`]. A renderer resolves
-	/// each to the field that has the name while the material draws.
+	/// Vector field names read by the graph ([`crate::formats::bemx::Graph::fields`]), resolved at draw time.
 	pub fields: Vec<String>,
 }
 
@@ -83,10 +71,7 @@ pub(crate) struct ProgramParameter {
 	pub(crate) dynamic: bool,
 }
 
-/// The `MaterialShader` struct names one compiled shader of a material with the stage it runs as, so a renderer picks
-/// the shader it needs without loading any of them.
-///
-/// Next, request the shader as a [`Shader`] by [`Link::id`], or hand the ID to the pipeline that compiles it.
+/// Stage-tagged link to a compiled [`Shader`] so renderers select the stage they need before loading via [`Link::id`].
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct MaterialShader {
 	pub stage: ShaderTypes,
@@ -179,8 +164,7 @@ pub struct VariantVariableModel {
 	pub name: String,
 	pub r#type: String,
 	pub value: ValueModel,
-	/// Whether the application can change the value at runtime. A dynamic value is the default the renderer starts
-	/// from; a static one is compiled into the material's program.
+	/// If `true`, value is a runtime-mutable default; if `false`, compiled statically into the program.
 	pub dynamic: bool,
 }
 
@@ -192,17 +176,14 @@ pub struct Variant {
 	pub alpha_mode: AlphaMode,
 	/// Whether both faces of the surface are drawn, which the variant may change from its material's.
 	pub double_sided: bool,
-	/// The longest offset, in meters, that the material's displacement moves a vertex by, or zero for a material that
-	/// doesn't displace. A renderer grows the bounds it culls the surface's instances by with it. The variant may
-	/// change it from its material's.
+	/// Max vertex displacement offset in meters (0 if none) used to expand culling bounds; overridable per variant.
 	pub displacement_bound: f32,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct VariantModel {
 	pub material: Link<MaterialModel>,
-	/// The material's [domain](Material::domain), kept here so a query finds the variants of one domain without
-	/// reading their materials.
+	/// Denormalized [domain](Material::domain) so queries filter variants by domain without loading materials.
 	pub domain: String,
 	pub variables: Vec<VariantVariableModel>,
 	/// See [`Variant::alpha_mode`].
@@ -214,37 +195,30 @@ pub struct VariantModel {
 }
 
 impl Variant {
-	/// Returns the components of each static value the variant gives its material, in declaration order. They are the
-	/// values a renderer that assembles its evaluation shaders keys the variant's code by, and they equal
-	/// [`VariantModel::static_values`] of the stored variant.
+	/// Static parameter components in declaration order (matches [`VariantModel::static_values`]) used to key assembled code.
 	pub fn static_values(&self) -> impl Iterator<Item = &[f32]> {
 		self.variable_values().flatten()
 	}
 
-	/// Returns, for each variable in declaration order, the components of its value when it is static, or `None` for
-	/// a dynamic value or an image. A program generator reads it to list the variant's specialization constants, which
-	/// are numbered by the variable's position; it equals [`VariantModel::variable_values`] of the stored variant.
+	/// Per-variable static components (`None` for dynamic/image, matches [`VariantModel::variable_values`]) for specialization constants.
 	pub fn variable_values(&self) -> impl Iterator<Item = Option<&[f32]>> {
 		static_components(&self.variables)
 	}
 }
 
 impl VariantModel {
-	/// Returns the components of each static value the stored variant gives its material, in declaration order; see
-	/// [`Variant::static_values`].
+	/// Static parameter components in declaration order; see [`Variant::static_values`].
 	pub fn static_values(&self) -> impl Iterator<Item = &[f32]> {
 		self.variable_values().flatten()
 	}
 
-	/// Returns the components of each variable's value when it is static, by variable; see
-	/// [`Variant::variable_values`].
+	/// Per-variable static components (`None` for dynamic/image); see [`Variant::variable_values`].
 	pub fn variable_values(&self) -> impl Iterator<Item = Option<&[f32]>> {
 		static_components(&self.variables)
 	}
 }
 
-/// Returns, for each variable in declaration order, the components of its value when it is static, or `None` for a
-/// dynamic value or an image.
+/// Per-variable static components in declaration order (`None` for dynamic values or images).
 fn static_components(variables: &[VariantVariableModel]) -> impl Iterator<Item = Option<&[f32]>> {
 	variables.iter().map(|variable| {
 		if variable.dynamic {
@@ -281,8 +255,7 @@ impl crate::Model for VariantModel {
 	}
 }
 
-/// Indexes a variant by name, by the domain of its material, so each renderer can query its own materials, and by its
-/// own alpha mode, so an assembled shader that evaluates one mode depends only on the variants of that mode.
+/// Indexes variants by name, domain, and alpha mode so assembled shaders query only their relevant subset.
 fn variant_queryable_properties(id: &str, domain: &str, alpha_mode: AlphaMode) -> Vec<crate::QueryableProperty> {
 	let property = |name: &str, value: &str| crate::QueryableProperty {
 		name: name.to_string(),
@@ -411,17 +384,11 @@ impl From<crate::shader::besl::evaluation::BindingUsage> for Binding {
 	}
 }
 
-/// The `SetInterface` struct preserves one descriptor set layout a shader declares, so the renderer can create a
-/// descriptor set for it, bind resources to it by name, and share it between every shader whose `main` takes the same
-/// layer.
-///
-/// `bindings` holds the whole layout, because the native set must look the same to every shader that shares it.
-/// `used` records which bindings this shader can reach; only those are its resource accesses, and only those need a
-/// resource before the shader runs. Compare layouts with [`Self::identity`].
+/// Persisted descriptor set layout shared across shaders taking the same layer (compare via [`Self::identity`]).
+/// `bindings` holds the full native layout; `used` bitmask marks only bindings this shader actually accesses.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SetInterface {
-	/// The path of the layer that declares the set, or the shader's own name for the descriptors the shader declares
-	/// itself. Diagnostics name the set with it.
+	/// Layer path (or shader name for shader-owned descriptors), used in diagnostics.
 	pub layout: String,
 	/// Every binding of the layout, ordered by slot.
 	pub bindings: Vec<Binding>,
@@ -467,12 +434,7 @@ impl SetInterface {
 		self.bindings.iter().find(|binding| binding.name == name)
 	}
 
-	/// Returns a value that is equal for two layouts exactly when their bindings are equal: names, slots, kinds,
-	/// counts, strides, and access.
-	///
-	/// A descriptor set created for one layout can be bound wherever a shader declares a layout of the same identity.
-	/// The layout's name and the bindings a shader uses are not part of it, so a set built from a layer's source matches
-	/// every shader baked from that source, and a shader baked from an older layer does not.
+	/// Structural hash of `bindings` (ignoring `layout` name and `used` mask) so compatible descriptor sets can be shared.
 	pub fn identity(&self) -> u64 {
 		layout_identity(&self.bindings)
 	}
@@ -531,19 +493,15 @@ fn layout_identity(bindings: &[Binding]) -> u64 {
 	hash
 }
 
-/// The `ShaderInterface` struct preserves what a baked shader needs from the renderer: its workgroup and the
-/// descriptor set layouts it declares.
+/// Reflected shader metadata (varyings, workgroup, descriptor set layouts, ray payload, tile info) needed by renderers.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ShaderInterface {
 	/// Named vertex or mesh outputs and fragment inputs, excluding hardware built-ins.
 	pub varyings: Vec<RasterVarying>,
 	pub workgroup_size: Option<(u32, u32, u32)>,
-	/// The descriptor set layouts the shader declares: one per layer with descriptors its `main` takes, in parameter
-	/// order, then its own.
+	/// Descriptor set layouts: one per descriptor-bearing layer `main` takes (in parameter order), then shader-owned.
 	pub sets: Vec<SetInterface>,
-	/// The payload the shader passes through ray tracing: the one a closest-hit shader takes, or the one a ray
-	/// generation shader's `invoke` calls pass. `None` for every other shader. Ray tracing pipeline assembly requires
-	/// every shader of a pipeline to pass the same payload.
+	/// Ray tracing payload (closest-hit input or raygen `invoke` payload); must match across all shaders in a RT pipeline.
 	pub ray_payload: Option<crate::shader::besl::evaluation::RayPayload>,
 	/// The tile and the outputs of a `Tile` shader; `None` for every other stage.
 	pub tile: Option<TileInterface>,
@@ -559,13 +517,7 @@ pub struct RasterVarying {
 	pub per_primitive: bool,
 }
 
-/// The `TileInterface` struct records what a render pass needs to run a `Tile` shader: the tile it runs on and the
-/// outputs it writes.
-///
-/// A pass binds every output to an image of the outputs' extent. Where [`Shader::stage`] is `Tile`, the shader is a
-/// Metal tile function whose outputs are the pass's color attachments, in location order, so their images need
-/// render-target usage and never shader-write usage. Where it's `Compute`, the platform has no tile functions, and the
-/// outputs are write-only storage images that bind by name.
+/// Tile pass metadata: [`Shader::stage`] `Tile` binds outputs as Metal color attachments; `Compute` fallback binds write-only storage images.
 #[derive(
 	Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
@@ -574,8 +526,7 @@ pub struct TileInterface {
 	pub size: u32,
 	/// The outputs in location order.
 	pub outputs: Vec<TileOutput>,
-	/// The bytes a render pass reserves for each threadgroup argument of the Metal tile function, a multiple of 16
-	/// each, in argument order. Empty where the shader runs as compute, whose workgroup storage needs no reservation.
+	/// Per-argument Metal threadgroup memory bytes (16-byte aligned); empty when lowered to compute.
 	pub threadgroup_memory: Vec<u32>,
 }
 
@@ -635,8 +586,7 @@ pub enum ShaderArtifact {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Shader {
-	/// The stage the platform artifact runs as. It's the stage the source declares in its `.besl.bead` file, except that
-	/// a `Tile` shader runs as `Compute` on platforms without tile functions; [`ShaderInterface::tile`] is set either way.
+	/// Effective platform stage (`Tile` lowers to `Compute` without tile functions, while [`ShaderInterface::tile`] stays set).
 	pub stage: ShaderTypes,
 	pub interface: ShaderInterface,
 	pub artifact: ShaderArtifact,
@@ -644,12 +594,7 @@ pub struct Shader {
 
 super::super::impl_direct_resource!(Shader, "Shader");
 
-/// The `AssembledShader` struct is an evaluation shader a bake assembles from every material the store holds, with
-/// the keys of the materials it evaluates.
-///
-/// A renderer that evaluates materials this way, such as the visibility pipeline's uber material evaluation,
-/// requests it by the ID of its asset, compiles [`Self::shader`], and draws a material only once [`Self::keys`] holds
-/// the key its program generator gives that material.
+/// Uber shader assembled from stored materials; renderers compile [`Self::shader`] and draw materials whose key is in [`Self::keys`].
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct AssembledShader {
 	/// The compiled shader.
@@ -665,11 +610,7 @@ fn assembled_shader_references(shader: &AssembledShader) -> Vec<&str> {
 	vec![shader.shader.as_str()]
 }
 
-/// The `SpecializationValue` enum is the value a renderer gives one specialization constant of a shader.
-///
-/// A [`crate::shader::program::ProgramGenerator`] returns these for each material variant, and
-/// a renderer converts them to its graphics API's constants. Floats keep their bits, so two values are equal, ordered,
-/// and hashed by exactly what a shader would read.
+/// Specialization constant value from [`crate::shader::program::ProgramGenerator`]; floats store raw bits for exact equality/hashing.
 #[derive(
 	Clone,
 	Copy,
@@ -697,8 +638,7 @@ pub enum SpecializationValue {
 }
 
 impl SpecializationValue {
-	/// Returns the float value of `components`, as wide as their count: one, three, or four components. Returns `None`
-	/// for any other count.
+	/// Packs 1, 3, or 4 floats as raw bits (`None` for other lengths).
 	pub fn from_components(components: &[f32]) -> Option<Self> {
 		Some(match *components {
 			[x] => Self::F32(x.to_bits()),
@@ -709,10 +649,7 @@ impl SpecializationValue {
 	}
 }
 
-/// The `SpecializationConstant` struct gives one specialization constant of a shader, named by its ID, a value.
-///
-/// A program generator lists the constants a material variant specializes each of its shaders with; see
-/// [`crate::shader::program::ProgramGenerator::specializations`].
+/// ID-tagged specialization value from [`crate::shader::program::ProgramGenerator::specializations`].
 #[derive(
 	Clone,
 	Copy,
@@ -734,13 +671,7 @@ pub struct SpecializationConstant {
 	pub value: SpecializationValue,
 }
 
-/// The `ShaderVariants` struct holds the DXIL of a shader once for each set of specialization constants a material
-/// variant in the store gives it.
-///
-/// DX12 has no specialization constants, so a bake for DX12 compiles every set it gathers ahead of time. The renderer
-/// requests it by [`crate::asset::handler::implementations::shaders::bema::shader_variants_id`] for a shader whose artifact is
-/// [`ShaderArtifact::Dxil`], and hands the variants to the graphics API with the shader. Its payload is the DXIL of
-/// every variant, one after another.
+/// AOT-compiled DXIL variants per specialization set for [`ShaderArtifact::Dxil`] shaders (at [`crate::asset::handler::implementations::shaders::bema::shader_variants_id`]; payload holds concatenated DXIL).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ShaderVariants {
 	/// The variants, each with its constants sorted by ID.
@@ -749,10 +680,7 @@ pub struct ShaderVariants {
 
 super::super::impl_direct_resource!(ShaderVariants, "ShaderVariants");
 
-/// The `SpecializedShaders` struct lists the shaders a DX12 bake stored [`ShaderVariants`] for.
-///
-/// It is the resource [`crate::asset::handler::implementations::shaders::bema::SHADER_VARIANTS`] names. A renderer reads it to
-/// learn whether a shader has variants before requesting them, so a shader no variant specializes costs no request.
+/// Index at [`crate::asset::handler::implementations::shaders::bema::SHADER_VARIANTS`] listing shaders with DX12 [`ShaderVariants`] to avoid pointless requests.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SpecializedShaders {
 	/// The shaders, in ascending order of ID.
@@ -761,8 +689,7 @@ pub struct SpecializedShaders {
 
 super::super::impl_direct_resource!(SpecializedShaders, "SpecializedShaders");
 
-/// The `ShaderVariant` struct is one compiled specialization of a shader in [`ShaderVariants`]: its constants and
-/// where its DXIL sits in the payload.
+/// One compiled DXIL specialization entry inside [`ShaderVariants`] (constants + payload slice).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ShaderVariant {
 	/// The constants, sorted by ID.

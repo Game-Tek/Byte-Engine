@@ -34,24 +34,19 @@ use crate::ui::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LayoutElement {
 	pub(crate) id: Id,
-	/// The element's index in the tree it was laid out from, so walks over a
-	/// snapshot need no ID hashing; see [`retained_tree::RetainedTree::index_of`].
+	/// Tree index (see [`retained_tree::RetainedTree::index_of`]) so snapshot walks avoid ID hashing.
 	pub(crate) index: usize,
 	pub(crate) position: Location3,
 	/// The logical size: what the parent's flow placed, what hits test against, and what transform origins follow.
 	pub(crate) size: Size,
-	/// The size the element is seen at, from the same top-left corner: what paints, clips descendants, and damages.
-	/// It equals [`Self::size`] for every element but a container with a display size; see [`Container::display_width`].
+	/// Painted/clip/damage size from the same top-left corner; differs from [`Self::size`] only via [`Container::display_width`].
 	pub(crate) display_size: Size,
-	/// How far the element's flow children reach, before transforms; the logical size for a leaf and on a fit axis.
-	/// See [Content extent](/docs/reference/gui/layout#content-extent).
+	/// Pre-transform extent of flow children (equals logical size for leaves and fit axes).
 	pub(crate) content: Size,
-	/// How far the display box is drawn from [`Self::position`] on the screen, while a placement spring moves the
-	/// element; see [Placement motion](/docs/reference/gui/layout#placement-motion).
+	/// Screen-space shift from [`Self::position`] during placement spring motion.
 	pub(crate) display_offset: Offset,
 	pub(crate) hit_testable: bool,
-	/// Which of its position's places an absolutely positioned container took: 0 for the position's own, then its
-	/// fallbacks in order. See [Fallbacks](/docs/reference/gui/layout#fallbacks).
+	/// Chosen absolute-position fallback index (0 for primary, 1..=3 for fallbacks).
 	pub(crate) position_choice: u8,
 }
 
@@ -61,8 +56,7 @@ impl LayoutElement {
 		Geometry::new(self.position, self.display_size).translated(self.display_offset)
 	}
 
-	/// The display box where it stands without its placement shift, at the logical box's top-left corner, which
-	/// hit testing clips descendants by.
+	/// Unshifted display box at logical top-left, used to clip descendant hit tests.
 	pub(crate) fn unshifted_display_geometry(&self) -> Geometry {
 		Geometry::new(self.position, self.display_size)
 	}
@@ -76,12 +70,7 @@ impl LayoutElement {
 	}
 }
 
-/// The `ElementGeometry` struct reports where an element was laid out in the last evaluated frame, as two boxes that
-/// share a top-left corner.
-///
-/// Read it with [`crate::ui::EvaluationContext::geometry`]. Use [`Self::logical`] for interaction, such as turning a
-/// pointer position into a local one or anchoring a popover, since hits test against it and it never animates while
-/// a container's display size does. Use [`Self::display`] to follow what is seen. Both include visual transforms.
+/// Last-frame transformed boxes for an element (via [`crate::ui::EvaluationContext::geometry`]): [`Self::logical`] for hits/anchoring, [`Self::display`] for visuals.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ElementGeometry {
 	/// The box at the element's logical size, which pointer hits test against.
@@ -90,24 +79,17 @@ pub struct ElementGeometry {
 	pub display: Geometry,
 }
 
-/// The `LayoutExtent` struct lets a component follow what layout decided about an element's size: the size a fit container
-/// took, and whether a container's children overflow it, such as to fade a list's edges or size a scrollbar.
-///
-/// Both sizes are logical, before visual transforms, so scrolling content with a transform never changes them. Get
-/// one from [`crate::ui::EvaluationContext::extent_change`], and pass the last one you acted on to the next wait. The default,
-/// all zeros, suits the first wait.
+/// Pre-transform logical and content sizes (via [`crate::ui::EvaluationContext::extent_change`]) for fit sizing and overflow/scrollbars.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LayoutExtent {
 	/// The logical size layout resolved, which the parent's flow placed.
 	pub size: Size,
-	/// How far the flow children reach, plus the far padding. See
-	/// [Content extent](/docs/reference/gui/layout#content-extent).
+	/// Reach of flow children plus far padding.
 	pub content: Size,
 }
 
 impl LayoutExtent {
-	/// Returns how far the content reaches past the logical size on each axis, at least 0: the most a component can
-	/// scroll its content on that axis.
+	/// Clamped positive content overflow per axis (maximum scroll extent).
 	pub fn overflow(&self) -> Size {
 		Size::new(
 			(self.content.x() - self.size.x()).max(0.0),
@@ -116,10 +98,7 @@ impl LayoutExtent {
 	}
 }
 
-/// The `RenderPlacement` struct holds where and how one render list entry draws, whatever its kind.
-///
-/// Every entry of a [`engine::Render`] carries one, so the render build patches it in place when only the element's
-/// geometry or inherited appearance moved, and the render pass converts it the same way for every kind.
+/// Common placement/appearance header on every [`engine::Render`] entry so geometry-only updates patch in place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RenderPlacement {
 	/// The element's compact render order; see [`IdedElement::serial`].
@@ -138,10 +117,7 @@ pub(crate) struct RenderPlacement {
 	pub(crate) motion: u32,
 }
 
-/// The `RenderMotion` struct records where a moving element was drawn in the previous render, so the render pass can
-/// blur it along its motion; see [`engine::Render::motion`].
-///
-/// Every field is in layout units and unrotated, like the current [`RenderPlacement`] it pairs with.
+/// Previous-frame unrotated layout box/clip/mask for motion blur; see [`engine::Render::motion`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RenderMotion {
 	/// The previous display box.
@@ -160,8 +136,7 @@ pub(crate) struct RenderMotion {
 pub(crate) struct RenderElement {
 	pub(crate) placement: RenderPlacement,
 	pub(crate) style: ConcreteStyle,
-	/// The corner radii as the container sets them, top left, top right, bottom right, bottom left; the render pass
-	/// fits them to the box.
+	/// Container corner radii `[TL, TR, BR, BL]`, clamped to box size by the render pass.
 	pub(crate) corner_radii: [f32; 4],
 	pub(crate) corner_exponent: f32,
 	pub(crate) shape: Option<ContainerShape>,
@@ -200,9 +175,7 @@ pub(crate) struct RenderPathElement {
 	pub(crate) view_box: Option<[f32; 2]>,
 	pub(crate) style: ConcreteStyle,
 	/// Unscaled segments in path units, shared with the draw list; the pass packs them once per content key.
-	// Shared, not owned: the render's element, the next render that reuses an unchanged path, and every layer the
-	// render pass draws the path with (fill, shadow, blur) all hold the same segments, copied only when the path
-	// changes.
+	// Shared across unchanged renders and draw layers (fill/shadow/blur) to avoid cloning on every frame.
 	pub(crate) segments: std::sync::Arc<[CurveSegment]>,
 }
 
@@ -218,20 +191,15 @@ pub(crate) struct RenderCurveElement {
 pub(crate) struct ClipMask {
 	pub(crate) geometry: Geometry,
 	pub(crate) feather: EdgeFeather,
-	/// Each corner's radii (across, down), top left, top right, bottom right, bottom left: elliptical when a border's
-	/// sides differ; see [`crate::ui::components::container::inner_corners`].
+	/// Per-corner `[rx, ry]` radii `[TL, TR, BR, BL]` (elliptical when borders differ; see [`crate::ui::components::container::inner_corners`]).
 	pub(crate) corners: [[f32; 2]; 4],
 	pub(crate) corner_exponent: f32,
 }
 
-/// The `IdedElement` struct is one node of the retained tree: an element's identity, the look every kind shares,
-/// and its kind-specific [`Primitives`] state.
-///
-/// Declarations and edits write the node through [`engine::Properties`]; layout, hit testing, and rendering read it.
+/// Retained tree node holding identity, shared visual properties, and kind-specific [`Primitives`] (edited via [`engine::Properties`]).
 pub struct IdedElement {
 	pub(crate) id: Id,
-	/// The element's compact render order: its place among the elements the tree created, which render data and
-	/// render-pass caches use instead of the 64-bit id.
+	/// Compact creation-order render serial used by render caches instead of the 64-bit id.
 	pub(crate) serial: u32,
 	/// Last mutation of this node, used by its measurement cache.
 	pub(crate) revision: u64,
@@ -246,23 +214,17 @@ pub struct IdedElement {
 	pub(crate) primitive: Primitives,
 }
 
-/// The `EngineMotion` struct is the motion the engine moves an element with, which only the visual pass applies, so a
-/// change to it never replays layout.
+/// Engine-driven visual offsets applied only in the visual pass so motion never replays layout.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct EngineMotion {
-	/// How far the element is drawn from where its parent's flow placed it, in the parent's layout units, while its
-	/// parent's placement spring moves it there; see [Placement motion](/docs/reference/gui/layout#placement-motion).
+	/// Parent-space offset from flow position during placement spring motion.
 	pub(crate) placement_shift: Offset,
-	/// A scrolling container's scroll: the target is how far its flow children are moved left and up, which hits and
-	/// drawing follow, and the current value is where they're drawn while a spring brings them there; see
-	/// [Scrolling](/docs/reference/gui/layout#scrolling).
+	/// Container scroll target (hit-tested) and spring-interpolated drawn offset.
 	pub(crate) scroll: crate::ui::Values<Offset>,
 }
 
 impl IdedElement {
-	/// Makes a node with the default look: no transform, full opacity, and one white fill layer, except for a
-	/// container, which paints nothing until it is styled, so a container that only arranges its children needs no
-	/// setup.
+	/// Creates a node with default visuals (containers start unstyled so layout-only wrappers paint nothing).
 	pub(crate) fn new(id: Id, serial: u32, revision: u64, primitive: Primitives) -> Self {
 		let style = match primitive {
 			Primitives::Container(_) => ConcreteStyle::new(),
@@ -284,8 +246,7 @@ impl IdedElement {
 // Cache keys include the node revision and parent space, so size changes naturally propagate.
 type Measurement = Option<(u64, Size, Size)>;
 
-/// Resolves and caches the primitive size used by placement and its parent flow. Text measures at its font size times
-/// `text_scale`.
+/// Resolves and caches an element's measured size (scaling text fonts by `text_scale`).
 fn measure_element(
 	element: &IdedElement,
 	available: Size,
@@ -319,8 +280,7 @@ fn measure_element(
 	size
 }
 
-/// The width `text` wraps to, in multiples of its font size times `text_scale`, when it's `width` wide: `None` unless
-/// it wraps.
+/// Returns `text` wrap width in ems (at `font_size * text_scale`), or `None` when non-wrapping.
 pub(crate) fn text_wrap(text: &crate::ui::Text, width: f32, text_scale: f32) -> Option<f32> {
 	(text.settings().wrap && !text.editable).then(|| width / (text.settings().font_size * text_scale).max(1.0))
 }
@@ -330,10 +290,7 @@ pub(crate) fn box_size(width: Sizing, height: Sizing, available: Size) -> Size {
 	Size::new(width.calculate(available.x()), height.calculate(available.y()))
 }
 
-/// Returns `size` with the container's fit axes replaced by the matching axes of `fit`.
-///
-/// It offers a fit container's children the space the container itself was offered on its fit axes, so a relative
-/// child never measures against the size it helps decide, and it writes the content extent into the fit axes.
+/// Replaces fit axes of `size` with `fit` (so relative children measure against offered space, not unresolved fit size).
 fn on_fit_axes(container: &Container, size: Size, fit: Size) -> Size {
 	let pick = |sizing: Sizing, fit: f32, size: f32| if sizing == Sizing::Fit { fit } else { size };
 	Size::new(
@@ -375,8 +332,7 @@ fn offer_share(child: &IdedElement, offered: Size, shares: [Option<f32>; 2]) -> 
 	Size::new(pick(width, shares[0], offered.x()), pick(height, shares[1], offered.y()))
 }
 
-/// Returns `size` less the container's padding on both sides of each axis: the space its flow sees and offers its
-/// children.
+/// Subtracts container padding on both sides of each axis for inner flow space.
 fn inside_padding(container: &Container, size: Size) -> Size {
 	let padding = container.padding;
 	Size::new(
@@ -385,10 +341,7 @@ fn inside_padding(container: &Container, size: Size) -> Size {
 	)
 }
 
-/// The `Measure` struct resolves element sizes for one layout pass.
-///
-/// Leaf and fixed-size elements hit the per-element cache, which outlives the pass. A fit container's size depends
-/// on its descendants, which that cache can't key on, so it is measured once per pass and kept in [`Self::fits`].
+/// Single-pass sizer: uses persistent cache for fixed/leaf nodes and per-pass [`Self::fits`] for fit containers.
 struct Measure<'t, 'a> {
 	tree: &'t retained_tree::RetainedTree,
 	text: &'t mut TextSystem,
@@ -417,11 +370,9 @@ impl Measure<'_, '_> {
 		size
 	}
 
-	/// Runs the content pass of a fit container: places its flow children from a zero cursor and returns the
-	/// container's size, with each fit axis set to the children's extent.
+	/// Measures a fit container's flow children from zero to resolve its fit axes.
 	fn content(&mut self, index: usize, container: &Container, available: Size) -> Size {
-		// Fit axes resolve to 0 for the flow, so centering flows pack from the cursor instead of spreading over space
-		// the container doesn't take yet.
+		// Fit axes start at 0 so centering flows pack tightly instead of spreading across unknown space.
 		let resolve = |sizing: Sizing, available: f32| {
 			if sizing == Sizing::Fit {
 				0.0
@@ -442,8 +393,7 @@ impl Measure<'_, '_> {
 		on_fit_axes(container, resolved, Size::new(right + padding.x(), bottom + padding.y()))
 	}
 
-	/// Runs the flow of the container at `index` from (`x`, `y`) over its flow children, each offered `offered` with
-	/// its share of `shares`, and returns the far edges they reach, at least (`x`, `y`).
+	/// Runs `container`'s flow from `(x, y)` over its flow children and returns their max `(right, bottom)` reach.
 	#[allow(clippy::too_many_arguments)]
 	fn extent(
 		&mut self,
@@ -479,9 +429,7 @@ impl Measure<'_, '_> {
 		(right, bottom)
 	}
 
-	/// Returns each axis's share of free space for the fill children of the container at `index`, or `None` on an axis
-	/// that isn't the flow's main axis or that no flow child fills. `inner` is the parent size the flow sees and
-	/// `offered` the space it offers its children. See [Fill](/docs/reference/gui/layout#fill).
+	/// Computes equal main-axis free-space shares for `Sizing::Fill` flow children (`None` off the main axis).
 	fn fill_shares(&mut self, index: usize, container: &Container, inner: Size, offered: Size) -> [Option<f32>; 2] {
 		let tree = self.tree;
 		let mut fills = [0u32; 2];
@@ -518,8 +466,7 @@ impl Measure<'_, '_> {
 		inside_padding(container, space)
 	}
 
-	/// Returns the point of the element at `index`'s box, laid out at `size`, that a centering flow lines up: a
-	/// container's visual center, or the middle of the box. See [Visual center](/docs/reference/gui/layout#visual-center).
+	/// Returns the container's visual center point (defaulting to box midpoint) for centering flows.
 	fn visual_center(&self, index: usize, size: Size) -> Offset {
 		let [x, y] = match &self.tree.elements[index].primitive {
 			Primitives::Container(container) => container.visual_center.unwrap_or([0.5, 0.5]),
@@ -552,8 +499,7 @@ fn layout_elements<'a>(
 	};
 	measure.fits.resize(tree.elements.len(), None);
 
-	// Placement uses the size already measured for the parent's flow. Visual transforms
-	// remain a later pass and cannot move the flow cursor or change sibling sizing.
+	// Placement uses pre-measured sizes; visual transforms run later and never affect flow.
 	#[allow(clippy::too_many_arguments)]
 	fn place(
 		tree: &retained_tree::RetainedTree,
@@ -566,8 +512,7 @@ fn layout_elements<'a>(
 		output: &mut Vec<LayoutElement, &bumpalo::Bump>,
 	) {
 		let element = &tree.elements[index];
-		// A child follows its parent anywhere, negative coordinates included, such as a canvas panned past the
-		// viewport's top-left corner. The paint walk below assigns the depth once every element is placed.
+		// Children follow parent coordinates (even negative, e.g. panned canvas); z-depth is assigned in the paint walk below.
 		let position = Location3::new(offset.x(), offset.y(), 0);
 		slots[index] = output.len();
 		output.push(LayoutElement {
@@ -593,8 +538,7 @@ fn layout_elements<'a>(
 		let inner = inside_padding(container, size);
 		let offered = measure.offered_to_children(index, container, size);
 		let shares = measure.fill_shares(index, container, inner, offered);
-		// The far edges the flow children reach from the container's position, the same rule as a fit extent, so a
-		// component can tell whether they overflow the container.
+		// Track flow children's far reach (matching fit extent) so components can detect overflow.
 		let (mut right, mut bottom) = (container.padding.x(), container.padding.y());
 		// Absolute-depth layers start from the viewport after ordinary flow children.
 		for reset_layer in [false, true] {
@@ -672,17 +616,14 @@ fn layout_elements<'a>(
 				_ => siblings.push((1, child)),
 			}
 		}
-		// The sort is stable, so children at the same depth keep their declaration order. Siblings usually share one
-		// depth, and skipping their sort also skips the scratch buffer a stable sort of a long list allocates.
+		// Stable sort preserves declaration order; skip when already sorted (common case) to avoid scratch allocation.
 		let level = &mut siblings[start..];
 		if !level.is_sorted_by_key(|&(depth, _)| depth) {
 			level.sort_by_key(|&(depth, _)| depth);
 		}
 	}
 
-	// Depth is an element's rank in the paint order. A container is painted before its children and
-	// its children in the order of their relative depths, so a subtree takes one contiguous range of
-	// ranks and none of its elements can end up over or under another component's.
+	// Assigns contiguous z-paint ranks per subtree (parent before children, sorted by relative depth).
 	fn rank(
 		tree: &retained_tree::RetainedTree,
 		index: usize,
@@ -709,10 +650,7 @@ fn layout_elements<'a>(
 		siblings.truncate(start);
 	}
 
-	/// The `Layers` struct queues the absolute-depth layers that wait to be ranked, lowest depth first and in the
-	/// order they were found among equals.
-	///
-	/// It is a binary min-heap in the frame allocator, which `std::collections::BinaryHeap` can't use.
+	/// Frame-allocated min-heap of pending absolute-depth layers ordered by `(depth, discovery_order)`.
 	struct Layers<'a> {
 		/// Each layer's depth, the order it was found in, and its element.
 		heap: Vec<(i32, usize, usize), &'a bumpalo::Bump>,
@@ -763,8 +701,7 @@ fn layout_elements<'a>(
 		}
 	}
 
-	// The viewport parents every root: each element declared directly in a mount, and each one whose parent was
-	// removed without it. It offers the evaluation size and has no flow, so roots overlap from its corner.
+	// Viewport parents all root elements without flow, so roots overlap from `(0, 0)`.
 	let mut roots = Vec::new_in(frame_allocator);
 	roots.extend((0..tree.elements.len()).filter(|&index| tree.parent(index).is_none()));
 	let mut slots = Vec::with_capacity_in(tree.elements.len(), frame_allocator);
@@ -804,9 +741,7 @@ fn layout_elements<'a>(
 		let root = siblings[sibling].1;
 		rank(tree, root, &mut next, &slots, &mut siblings, &mut layers, &mut elements);
 	}
-	// Absolute-depth layers leave their parent and paint above all ordinary content, lowest first and
-	// in tree order among equals. A layer found inside another one is ranked after it, which keeps it
-	// above the layer that opened it.
+	// Rank absolute-depth layers above ordinary content in `(depth, discovery)` order; nested layers queue after their host.
 	while let Some(index) = layers.pop() {
 		rank(tree, index, &mut next, &slots, &mut siblings, &mut layers, &mut elements);
 	}
@@ -825,8 +760,7 @@ mod tests {
 	use super::engine::properties::detached_container;
 	use crate::ui::{font::TextSystem, layout::IdedElement, primitive::Primitives};
 
-	/// Lays out test containers whose parent and child pairs refer to their array indexes, in paint order; each
-	/// element's [`LayoutElement::index`] is its container's array index.
+	/// Lays out test containers by array-index parent/child pairs; [`LayoutElement::index`] equals input index.
 	fn layout(
 		containers: impl IntoIterator<Item = Container>,
 		relations: &[(usize, usize)],
@@ -900,8 +834,7 @@ mod tests {
 		}
 	}
 
-	/// Returns the size of the first container in a `[root, fit, children...]` fixture laid out in a 400 by 300 viewport,
-	/// with every child under the fit container.
+	/// Returns resolved size of `fit` with `children` inside a 400×300 root.
 	fn fit_size(fit: Container, children: impl IntoIterator<Item = Container>) -> Size {
 		let children: std::vec::Vec<Container> = children.into_iter().collect();
 		let relations: std::vec::Vec<(usize, usize)> = std::iter::once((0, 1))
@@ -1080,29 +1013,25 @@ mod tests {
 		let absolute = |depth| detached_container(move |c| c.depth(Depth::absolute(depth)));
 		// The containers, their parent and child pairs, and the depth each one paints at.
 		for (containers, relations, expected) in [
-			// root -> [raised -> raised_child, regular]: the regular sibling paints first although it is declared last,
-			// and the raised child follows its parent.
+			// Raised sibling paints after regular sibling; raised child follows its parent.
 			(
 				vec![plain(), relative(2), plain(), plain()],
 				&[(0, 1), (1, 2), (0, 3)][..],
 				&[0, 2, 3, 1][..],
 			),
-			// root -> [first -> overlay -> overlay_child, second -> second_child]: a relative depth stays inside its
-			// component, under everything in the next one.
+			// Relative depth stays scoped inside its component subtree.
 			(
 				vec![plain(), plain(), relative(8), plain(), plain(), plain()],
 				&[(0, 1), (1, 2), (2, 3), (0, 4), (4, 5)],
 				&[0, 1, 2, 3, 4, 5],
 			),
-			// root -> [toolbar -> modal -> modal_child, graph -> overlay -> overlay_child]: an absolute depth paints
-			// above a deeper, later component.
+			// Absolute depth paints above later components regardless of their relative depth.
 			(
 				vec![plain(), plain(), absolute(1), plain(), plain(), relative(8), plain()],
 				&[(0, 1), (1, 2), (2, 3), (0, 4), (4, 5), (5, 6)],
 				&[0, 1, 5, 6, 2, 3, 4],
 			),
-			// root -> [toast -> popup, modal -> nested_modal]: absolute layers stack by value and above their host, so
-			// the modals come first, the nested one over its host, then the toast and the popup it opened.
+			// Absolute layers stack by value and above their host.
 			(
 				vec![plain(), absolute(4), absolute(1), absolute(1), absolute(1)],
 				&[(0, 1), (0, 2), (2, 3), (1, 4)],
@@ -1184,8 +1113,7 @@ mod tests {
 
 	#[test]
 	fn a_centering_flow_lines_up_a_containers_visual_center() {
-		// A 24 pixel box whose visual center sits 1.5 pixels left of its middle, as a play triangle's does: the flow
-		// moves the box right by as much. Without one, the box centers by its middle.
+		// Visual center 1.5px left of midpoint shifts a centered 24px box right by 1.5px.
 		for (center, x) in [(Some([0.4375, 0.5]), 39.5), (None, 38.0)] {
 			let icon = detached_container(|c| c.size(Sizing::pixels(24)).visual_center(center));
 			let root = detached_container(|c| c.flow(flow::center));

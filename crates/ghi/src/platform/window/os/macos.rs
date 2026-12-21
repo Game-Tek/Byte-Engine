@@ -720,7 +720,6 @@ impl App {
 		let game_mice = GameMice::new(state.pointer());
 		let preferences = PreferenceWatch::new(state.pointer());
 		app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-		app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
 		Ok(App {
 			mtm,
@@ -819,6 +818,7 @@ impl App {
 			// app also has no Dock icon or menu bar to take over.
 			app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 		} else {
+			app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 			window.makeKeyAndOrderFront(None);
 			app.activate();
 		}

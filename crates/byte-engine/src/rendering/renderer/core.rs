@@ -1553,6 +1553,11 @@ impl Renderer {
 		}
 	}
 
+	/// Installs a pre-connected windowing app so the first [`Self::create_window`] skips connecting.
+	pub(crate) fn set_window_app(&mut self, app: ghi::platform::window::App) {
+		self.app = Some(app);
+	}
+
 	/// Creates a window's swapchain and sink; pair with [`Self::create_camera`] and update via [`Self::set_window_features`].
 	pub fn create_window(&mut self, handle: Handle, window: Window) {
 		let _span = tracing::debug_span!("Renderer::create_window").entered();

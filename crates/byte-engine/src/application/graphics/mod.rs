@@ -253,7 +253,8 @@ impl GraphicsApplication {
 		let debug_view_configuration = configuration.register(DEBUG_VIEW_CONFIGURATION);
 		let debug_views = Arc::new(rendering::DebugViewCatalog::default());
 		let renderer_debug_views = Arc::clone(&debug_views);
-		// The store and the CPU services open on the alley's workers while graphics creation stays on the caller.
+		// The store and CPU services open on worker lanes while the windowing system and graphics device initialize
+		// on the main thread (which AppKit requires and Metal's `!Send` device handles live on).
 		let ((resource_storage, services), (graphics_device, mut renderer, pipeline_compilation_servers)) = alley
 			.join(
 				(
@@ -347,6 +348,10 @@ impl GraphicsApplication {
 					},
 				),
 				|| {
+					let window_app = debug_span!("GraphicsApplication::connect_window_app").in_scope(|| {
+						// Headless or non-main-thread callers fall back to lazy connection on first window creation.
+						ghi::platform::window::App::new("main_window").ok()
+					});
 					let graphics_device = debug_span!("GraphicsDevice::new").in_scope(|| {
 						rendering::GraphicsDevice::new(
 							render_parameters,
@@ -355,7 +360,7 @@ impl GraphicsApplication {
 						)
 					});
 					let _span = debug_span!("Renderer::new").entered();
-					let (renderer, servers) = rendering::renderer::Renderer::new(
+					let (mut renderer, servers) = rendering::renderer::Renderer::new(
 						&graphics_device,
 						&world_messages,
 						render_parameters,
@@ -365,6 +370,9 @@ impl GraphicsApplication {
 						Arc::clone(&metrics),
 						unattended.is_some(),
 					);
+					if let Some(app) = window_app {
+						renderer.set_window_app(app);
+					}
 					(graphics_device, renderer, servers)
 				},
 			)

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Cell proxies bake a surface for meshes with an [impostor](docs/reference/assets/index.mdx). The bake failed because it expected its rays to meet the impostor. Rays now never meet a primitive that takes over from others at a distance.
 - Breaking: a backdrop blur fades with its element's opacity, and an element at opacity 0 no longer blurs what's behind it. The alpha of the blurred layer's color no longer counts, as [styles](docs/reference/gui/styles.mdx) now says.
 - On Metal, a backdrop blur over a window shows the scene again instead of black. Shaders can read a Metal swapchain bound with `Uses::Image`, and it still presents without a copy.
 - Impostors have [thumbnails](docs/reference/assets/index.mdx#thumbnails), which show the baked view nearest to their mesh's thumbnail. A mesh with an impostor shows itself instead of the impostor's box, and `Mesh::bounding_box` leaves out primitives that take over from others at a distance. BELD's full bake no longer tries to draw a model's materials, whose variants hold their textures, and its warning about failed thumbnails no longer blames only a missing GPU.

@@ -21,6 +21,7 @@ use resource_management::asset::proxy::{ProxySurface, ProxySurfaceBaker, ProxySu
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::shading::material::Variant as ResourceVariant;
 use utils::Extent;
+use utils::hash::HashSet;
 
 use super::surface::{TexelSums, resolve};
 use crate::rendering::baking::{BakeGpu, BakeJob, BakeSession, bake_on};
@@ -214,11 +215,18 @@ fn rasterize(request: &ProxySurfaceRequest) -> Vec<LightmapTexel> {
 	texels
 }
 
-/// Returns each loaded material's arm in the transfer shader, by table slot, and checks the shader holds every
-/// material the sources draw with.
+/// Returns the arm in the transfer shader of each loaded material rays can meet, by table slot, and checks the shader
+/// holds them all. Rays never meet a primitive that takes over from others at a distance, such as an impostor.
 async fn material_arms(resources: &ResourceManager, loaded: &LoadedScene, keys: &[u32]) -> Result<Vec<u32>, String> {
 	let mut arms = vec![u32::MAX; MAX_MATERIALS];
-	for (id, slot, _, _) in &loaded.materials {
+	let met = loaded
+		.meshes
+		.values()
+		.flat_map(|(mesh, _)| &mesh.primitives)
+		.filter(|primitive| !primitive.lods.takes_over())
+		.map(|primitive| primitive.material_index)
+		.collect::<HashSet<_>>();
+	for (id, slot, _, _) in loaded.materials.iter().filter(|(_, slot, _, _)| met.contains(slot)) {
 		let reference: Reference<ResourceVariant> = resources
 			.request(id)
 			.await

@@ -56,7 +56,8 @@ pub(crate) struct PrimitiveGeometry {
 	/// The bind-pose vertices in the vertex position buffer.
 	pub(crate) vertices: Range<u32>,
 	/// The triangles in the flat triangle buffer, as indices relative to the first vertex. Empty for a skinned
-	/// primitive, so rays pass through the shapes skinning deforms.
+	/// primitive, so rays pass through the shapes skinning deforms, and for one that takes over from others at a
+	/// distance, such as an impostor's box, so rays meet only the mesh's own surfaces.
 	pub(crate) triangles: Range<u32>,
 }
 
@@ -68,10 +69,15 @@ impl PrimitiveGeometry {
 			.map(|primitive| {
 				let vertices = mesh.ranges.vertices.start + primitive.vertex_offset;
 				let triangles = mesh.ranges.flat_triangles.start + primitive.flat_triangle_offset;
+				let triangle_count = if primitive.lods.takes_over() {
+					0
+				} else {
+					primitive.flat_triangle_count
+				};
 				Self {
 					material: primitive.material_index,
 					vertices: vertices..vertices + primitive.vertex_count,
-					triangles: triangles..triangles + primitive.flat_triangle_count,
+					triangles: triangles..triangles + triangle_count,
 				}
 			})
 			.collect()
@@ -457,6 +463,7 @@ impl SceneAccelerationStructures {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::rendering::pipelines::visibility::geometry::{MeshRanges, ResidentLods, ResidentPrimitive, lod::ResidentLod};
 	use crate::rendering::scene::renderable::mesh::resource_key;
 
 	fn primitive(material: u32, triangles: Range<u32>) -> PrimitiveGeometry {
@@ -513,6 +520,31 @@ mod tests {
 		assert_eq!(
 			opaque_geometries(&primitives, |material| &alpha_modes[material as usize]),
 			[0, 3]
+		);
+	}
+
+	#[test]
+	fn rays_never_meet_a_primitive_that_takes_over_at_a_distance() {
+		let primitive = |error, flat_triangle_offset| ResidentPrimitive {
+			flat_triangle_offset,
+			flat_triangle_count: 4,
+			lods: ResidentLods::new(&[ResidentLod {
+				error,
+				resident: true,
+				..ResidentLod::default()
+			}]),
+			..ResidentPrimitive::default()
+		};
+		let mesh = MeshData {
+			primitives: vec![primitive(0.0, 0), primitive(0.2, 4)],
+			skeleton_node_count: 0,
+			skins: Default::default(),
+			ranges: MeshRanges::default(),
+		};
+
+		assert_eq!(
+			opaque_geometries(&PrimitiveGeometry::of_mesh(&mesh), |_| &AlphaMode::Opaque),
+			[0]
 		);
 	}
 

@@ -58,10 +58,17 @@ pub(super) fn blur_footprint(blur: &UiBlurDrawElement, viewport: Extent, sx: f32
 /// Adds the footprint of every backdrop blur whose result may change this frame, so the blur runs again and the UI
 /// over it is redrawn.
 ///
-/// A blur over a scene follows it, so `follows_scene` damages every visible blur. Without a scene a blur reads only
-/// the layer, so its result changes only where damage reaches its footprint; one it reaches is damaged whole, and its
+/// `scene_coverage` is what the UI covers of the scene drawn under it, or `None` without a scene. A blur over a scene
+/// follows it, so it is damaged every frame, unless one opaque rectangle holds its whole footprint: whether that paint
+/// is under the blur or over it, no scene shows in the result. A blur that doesn't follow the scene reads only the
+/// layer, so its result changes only where damage reaches its footprint; one it reaches is damaged whole, and its
 /// footprint may reach another blur, so this repeats until no footprint is added. Pass the damage the frame has so far.
-pub(super) fn blur_footprints(draw_list: &UiDrawList, viewport: Extent, follows_scene: bool, damage: &mut Vec<UiPixelRegion>) {
+pub(super) fn blur_footprints(
+	draw_list: &UiDrawList,
+	viewport: Extent,
+	scene_coverage: Option<&crate::rendering::ScreenCoverage>,
+	damage: &mut Vec<UiPixelRegion>,
+) {
 	let [sx, sy] = pixel_scale(viewport, draw_list.layout_size);
 	let footprints = || {
 		draw_list
@@ -69,9 +76,18 @@ pub(super) fn blur_footprints(draw_list: &UiDrawList, viewport: Extent, follows_
 			.iter()
 			.filter_map(move |blur| blur_footprint(blur, viewport, sx, sy))
 	};
-	if follows_scene {
-		damage.extend(footprints());
-		return;
+	if let Some(coverage) = scene_coverage {
+		let [width, height] = viewport_size(viewport);
+		let hides_scene = |footprint: UiPixelRegion| {
+			let (origin, end) = (footprint.origin, footprint.end());
+			coverage.opaque().iter().any(|[x0, y0, x1, y1]| {
+				x0 * width <= origin[0] as f32
+					&& y0 * height <= origin[1] as f32
+					&& end[0] as f32 <= x1 * width
+					&& end[1] as f32 <= y1 * height
+			})
+		};
+		damage.extend(footprints().filter(|&footprint| !hides_scene(footprint)));
 	}
 	// Each footprint is added at most once, so the loop ends after at most one pass per blur.
 	loop {

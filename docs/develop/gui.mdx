@@ -59,8 +59,8 @@ chain of revisions:
   revision redraws only inside those rectangles. Anyone else redraws everything.
   A viewport change reports no base, meaning everything changed.
 - `UiRenderPass` keeps a persistent UI layer. Each frame it clears and redraws
-  only the damaged pixel regions (plus every visible backdrop blur, which
-  samples the scene rendered that frame), then presents the layer. Primitives,
+  only the damaged pixel regions (plus every backdrop blur that shows the
+  scene, which is new each frame), then presents the layer. Primitives,
   uploads, and glyph residency are rebuilt only for the elements touching that
   damage, and only when the adopted render revision, the viewport extent, the
   glyph generation, or the damaged regions change. A frame with no damage
@@ -1025,9 +1025,12 @@ past the edge then clamps to the edge texel exactly as on viewport-sized images.
 The filter and reduction stages take their regions in image coordinates; the
 resolve, the caster draw, and the ubershader take the window.
 
-A blur runs again only when its result can change. Over a scene, every visible
-blur runs each frame, because the renderer draws a new scene under it. Without
-a scene, a blur reads only the layer, so it runs again only when the frame's
+A blur runs again only when its result can change. Over a scene, a blur runs
+each frame, because the renderer draws a new scene under it. A blur whose whole
+footprint lies in one of the render's
+[opaque rectangles](/docs/reference/gui/rendering#render-output), such as an
+icon on a solid panel, shows none of the scene. It reads only the layer, as
+every blur does without a scene, so it runs again only when the frame's
 damage reaches the pixels it reads. It then damages its whole footprint, which
 can reach another blur in turn. A UI whose only change is elsewhere keeps its
 blurred pixels in the layer and skips the chain.
@@ -1057,6 +1060,8 @@ the production shaders across radii, display scales, and patterns.
 runs the chain in a window at the far corner of an odd viewport and inside it,
 against viewport-sized images, and fills scratch images with NaN to check that
 no stage reads a stale texel.
+`a_blur_whose_whole_footprint_is_over_opaque_ui_does_not_follow_the_scene`
+guards which blurs follow the scene.
 `damage_a_blur_reads_redoes_it_and_every_blur_its_footprint_reaches` guards
 when a blur runs.
 

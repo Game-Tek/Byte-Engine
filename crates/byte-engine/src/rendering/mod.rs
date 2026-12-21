@@ -73,7 +73,7 @@ pub use scene::renderable::{mesh::RenderableMesh, terrain::RenderableTerrain};
 pub use scene::shown_transforms::ShownTransforms;
 pub(crate) use shaders::material_parameter::MaterialParameterTarget;
 pub use shaders::material_parameter::SetMaterialParameter;
-pub use shaders::set_layout::{SetBinder, SetLayout};
+pub use shaders::set_layout::{Layer, SetBinder, SetLayout, SetLayouts};
 pub use targets::camera::{AutoExposure, Camera, CameraUpdate};
 pub use targets::render_image::{RenderImage, RenderImageReady, SetRenderImageExtent};
 pub use targets::render_targets::{Placement, RenderTargets, TargetId, TargetSet};

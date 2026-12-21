@@ -110,8 +110,8 @@ pub(crate) struct DescriptorSet {
 	pub(crate) descriptors: Vec<Option<Descriptor>>,
 	/// The first argument ID of each layout resource; see [`argument_bases`].
 	pub(crate) argument_bases: Box<[u32]>,
-	/// The frame sequence this copy belongs to. Its swapchain entries name the images that sequence renders into.
-	sequence: u8,
+	/// The frame sequence this copy belongs to. Its swapchain entries name the surface that sequence renders into.
+	pub(crate) sequence: u8,
 	/// The argument buffer contents: one GPU address or resource ID per argument ID. Entries without a resource are
 	/// zero.
 	pub(crate) words: Vec<u64>,
@@ -246,17 +246,19 @@ impl DescriptorSet {
 				self.words[word] = resource_id(structure.gpuResourceID());
 				pin(allocation(&**structure));
 			}
-			// Each frame sequence renders into its own swapchain image. A sequence has none until it acquires the
-			// swapchain, which encodes the entry again.
+			// Each frame sequence renders into the drawable it acquired, or into its own proxy image. A sequence has
+			// neither until it acquires the swapchain, which encodes the entry again.
 			Some(Descriptor::Swapchain { handle }) => {
-				self.words[word] = match resources.swapchains[handle.index() as usize].images[self.sequence as usize] {
-					Some(image) => {
-						let image = resources.images.resource(image);
-						pin(allocation(&*image.texture));
-						resource_id(image.texture.gpuResourceID())
-					}
-					None => 0,
-				};
+				let swapchain = &resources.swapchains[handle.index() as usize];
+				let sequence = self.sequence as usize;
+				let texture = swapchain.direct_texture(sequence).or_else(|| {
+					let image = swapchain.images[sequence]?;
+					Some(resources.images.resource(image).texture.clone())
+				});
+				self.words[word] = texture.map_or(0, |texture| {
+					pin(allocation(&*texture));
+					resource_id(texture.gpuResourceID())
+				});
 			}
 		}
 
@@ -349,8 +351,8 @@ pub(crate) struct Swapchain {
 	pub view: Retained<NSView>,
 	/// Whether frames render directly into [`Self::drawables`] instead of [`Self::images`] when a drawable is acquired.
 	///
-	/// Enabled whenever the swapchain's [`Self::uses`] exclude descriptor-bound shader access (`Storage` and `Image`),
-	/// avoiding the offscreen backing allocation and presentation copy.
+	/// Enabled whenever the swapchain's [`Self::uses`] exclude shader writes (`Storage`), avoiding the offscreen backing
+	/// allocation and presentation copy.
 	pub direct_drawable: bool,
 	/// The proxy image each frame sequence renders into when [`Self::direct_drawable`] is `false` or when an immediate
 	/// window yields no drawable. A sequence gets its image the first time it falls back at a nonzero extent.
@@ -373,4 +375,15 @@ pub(crate) struct Swapchain {
 	/// The drawable each frame sequence acquired for this frame: rendered into directly when [`Self::direct_drawable`]
 	/// is `true`, or copied into at presentation otherwise.
 	pub drawables: [Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>; MAX_FRAMES_IN_FLIGHT],
+}
+
+impl Swapchain {
+	/// Returns the texture of the drawable frame sequence `sequence` renders into directly, or `None` when it renders
+	/// into its proxy image. Attachments and descriptor entries both ask here, so they name the same surface.
+	pub(crate) fn direct_texture(&self, sequence: usize) -> Option<Retained<ProtocolObject<dyn mtl::MTLTexture>>> {
+		self.drawables[sequence]
+			.as_ref()
+			.filter(|_| self.direct_drawable)
+			.map(|drawable| drawable.texture())
+	}
 }

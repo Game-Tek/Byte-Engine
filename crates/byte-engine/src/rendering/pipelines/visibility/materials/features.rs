@@ -30,13 +30,9 @@ pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "mat
 /// The pass that lists each light cluster's decals, named as `Pipelines::request` takes it.
 pub(crate) const DECAL_PIPELINES: [&str; 1] = ["decal-clusters"];
 
-/// [`MaterialEvaluationMode::Deferred`] pipelines (`deferred-vertex` stays baked for shared passes).
-pub(crate) const DEFERRED_PIPELINES: [&str; 4] = [
-	"deferred-surface",
-	"deferred-lighting",
-	"deferred-lighting-local",
-	"deferred-background",
-];
+/// [`MaterialEvaluationMode::Deferred`] pipelines (`deferred-vertex` stays baked for shared passes, and
+/// `deferred-background` because every mode reads the visibility buffer set's layout from it).
+pub(crate) const DEFERRED_PIPELINES: [&str; 3] = ["deferred-surface", "deferred-lighting", "deferred-lighting-local"];
 
 /// Probe GI compute pipelines in recording order (ray shade comes from [`super::super::ray_tracing::HitShading`]).
 pub(crate) const PROBE_GI_PIPELINES: [&str; 6] = [
@@ -958,13 +954,15 @@ mod tests {
 			"deferred-surface.pipeline",
 			"deferred-lighting.pipeline",
 			"deferred-lighting-local.pipeline",
-			"deferred-background.pipeline",
-			"deferred-background.besl",
 		] {
 			let id = format!("byte_engine/rendering/visibility/{asset}");
 			assert!(pipelines.excludes(&id), "asset: {asset}");
 			assert!(uber.excludes(&id), "asset: {asset}");
 			assert!(!deferred.excludes(&id), "asset: {asset}");
+		}
+		// Every mode reads the visibility buffer set's layout from the background shader.
+		for features in [pipelines, pipeline_tiles, uber, deferred] {
+			assert!(!features.excludes("byte_engine/rendering/visibility/deferred-background.besl"));
 		}
 		// Every mode blends decals, so each keeps the decal-cluster pass until a project leaves decals out.
 		for extension in ["pipeline", "besl"] {

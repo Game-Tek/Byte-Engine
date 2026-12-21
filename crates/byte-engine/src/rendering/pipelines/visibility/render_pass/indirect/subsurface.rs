@@ -14,6 +14,7 @@ use super::super::min_depth_pyramid::{ScreenViewData, screen_view_data};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::SUBSURFACE_PIPELINES;
 use crate::rendering::shaders::lookup_textures::blue_noise_slice;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The `SubsurfaceTargets` struct holds the full-size images opaque material evaluation leaves for the subsurface pass.
@@ -123,6 +124,7 @@ impl SubsurfacePass {
 	/// each pixel's disk while the sink is jittered. The pass adds scattered light into `lit` as a color attachment.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		depth: ghi::BaseImageHandle,
 		lit: ghi::ImageHandle,
@@ -131,7 +133,7 @@ impl SubsurfacePass {
 	) -> Self {
 		let view_data = context.build_buffer(super::super::frame_buffer("Subsurface View Data"));
 		let parameters = context.build_buffer(super::super::frame_buffer("Subsurface Parameters"));
-		let descriptor_set = set_layouts::create_set(context, set_layouts::SUBSURFACE, "Subsurface Descriptor Set", |set| {
+		let descriptor_set = layouts.create_set(context, set_layouts::SUBSURFACE, "Subsurface Descriptor Set", |set| {
 			[
 				set.buffer("view", view_data),
 				set.texture("depth", depth),

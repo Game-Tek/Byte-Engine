@@ -23,6 +23,7 @@ use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::CORTAO_PIPELINES;
 use crate::rendering::shaders::lookup_textures::create_lookup_texture;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// The hemisphere rays the trace counts, one bit each in a texel of the occluder table.
@@ -375,6 +376,7 @@ impl CortaoPass {
 	/// `min_depth_pyramid` must run first. Next, call [`Self::prepare`] each frame CORTAO is the selected technique.
 	pub(in super::super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		min_depth_pyramid: &MinDepthPyramidPass,
 		targets: AmbientOcclusionTargets,
@@ -403,7 +405,7 @@ impl CortaoPass {
 		let point_sampler = context.build_sampler(super::super::super::point_sampler());
 
 		let prepass_descriptor_set =
-			set_layouts::create_set(context, set_layouts::CORTAO_PREPASS, "CORTAO Prepass Descriptor Set", |set| {
+			layouts.create_set(context, set_layouts::CORTAO_PREPASS, "CORTAO Prepass Descriptor Set", |set| {
 				[
 					set.buffer("parameters", parameters),
 					set.image_mip("level_0", packed, 0),
@@ -414,7 +416,7 @@ impl CortaoPass {
 					set.image("normal_output", normals),
 				]
 			});
-		let trace_descriptor_set = set_layouts::create_set(context, set_layouts::CORTAO, "CORTAO Descriptor Set", |set| {
+		let trace_descriptor_set = layouts.create_set(context, set_layouts::CORTAO, "CORTAO Descriptor Set", |set| {
 			[
 				set.buffer("parameters", parameters),
 				set.sampled("packed", packed, packed_sampler),
@@ -427,7 +429,7 @@ impl CortaoPass {
 		});
 
 		Self {
-			screen_trace_descriptor_set: min_depth_pyramid.screen_trace_descriptor_set,
+			screen_trace_descriptor_set: min_depth_pyramid.screen_trace_set(),
 			prepass_descriptor_set,
 			trace_descriptor_set,
 			pipelines: Pipelines::request(pipeline_manager, CORTAO_PIPELINES),

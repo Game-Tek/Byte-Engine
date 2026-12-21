@@ -1,7 +1,6 @@
 //! The simple render model provides a simplified rendering model for Byte-Engine applications. Useful for debugging and prototyping.
 
 use ghi::{
-	context::Context as _,
 	submission::command_buffer::{
 		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
@@ -13,13 +12,13 @@ use utils::RGBA;
 use crate::{
 	core::Entity,
 	rendering::{
-		SetLayout, Sink,
+		Sink,
 		pipelines::simple::{
 			CameraShaderData,
 			resource_manager::{SIMPLE_INDEX_CAPACITY, SIMPLE_VERTEX_CAPACITY},
 		},
 		render_pass::RenderPassFunction,
-		shaders::set_layout::ENGINE_MODULES,
+		shaders::set_layout::{Layer, SetLayouts},
 	},
 };
 
@@ -44,24 +43,26 @@ pub struct RenderPass {
 }
 
 /// The layer that declares the descriptor set the simple pipeline's shaders share, in `simple/layouts/scene.besl`.
-const SCENE_LAYER: &str = "::byte_engine::rendering::simple::layouts::scene::Scene";
+pub(super) const SCENE_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::simple::layouts::scene::Scene",
+	"byte_engine/rendering/simple/vertex.besl",
+);
 
 impl RenderPass {
 	pub fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		camera_data_buffer: ghi::BaseBufferHandle,
 		instance_data_buffer: ghi::BaseBufferHandle,
 		index: usize,
 		targets: [ghi::BaseImageHandle; 2],
 	) -> Self {
-		let layout = SetLayout::from_layer(SCENE_LAYER, ENGINE_MODULES);
-		let descriptor_set = layout.create_set(context, "Simple Scene Descriptor Set");
-		let scene = layout.binder(descriptor_set);
-
-		context.write(&[
-			scene.buffer("cameras", camera_data_buffer),
-			scene.buffer("instances", instance_data_buffer),
-		]);
+		let descriptor_set = layouts.create_set(context, SCENE_LAYER, "Simple Scene Descriptor Set", |scene| {
+			[
+				scene.buffer("cameras", camera_data_buffer),
+				scene.buffer("instances", instance_data_buffer),
+			]
+		});
 
 		// Reverse-Z depth clears to the far plane at 0, matching the target's optimized clear value.
 		let [main, depth] = targets;

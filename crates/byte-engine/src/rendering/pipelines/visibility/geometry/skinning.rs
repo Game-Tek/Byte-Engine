@@ -13,6 +13,7 @@ use super::super::layout::builders::frame_buffer;
 use super::lod::WorldSphere;
 use crate::rendering::PipelineManagerClient;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::shaders::set_layout::SetLayouts;
 
 const WORKGROUP_SIZE: u32 = 64;
 pub(crate) const MAX_SKINNING_MATRICES: usize = 65_536;
@@ -67,26 +68,26 @@ impl SkinningPass {
 	/// requests the skinning pipeline.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		geometry: &GeometryHandles,
 	) -> Self {
 		// The CPU writes each frame's palettes into that frame's copy.
 		let matrix_palette_buffer = context.build_buffer(frame_buffer("Visibility Skinning Matrix Palette"));
 		let dual_quaternion_palette_buffer = context.build_buffer(frame_buffer("Visibility Skinning Dual Quaternion Palette"));
-		let descriptor_set =
-			set_layouts::create_set(context, set_layouts::SKINNING, "Visibility Skinning Compute Set", |set| {
-				[
-					set.buffer("source_positions", geometry.skinning_rest_positions),
-					set.buffer("source_normals", geometry.skinning_rest_normals),
-					set.buffer("source_joints", geometry.skinning_joints),
-					set.buffer("source_weights", geometry.skinning_weights),
-					set.buffer("matrix_palette", matrix_palette_buffer),
-					set.buffer("dual_quaternion_palette", dual_quaternion_palette_buffer),
-					set.buffer("vertex_positions", geometry.vertex_positions),
-					set.buffer("previous_vertex_deltas", geometry.previous_vertex_deltas),
-					set.buffer("vertex_normals", geometry.vertex_normals),
-				]
-			});
+		let descriptor_set = layouts.create_set(context, set_layouts::SKINNING, "Visibility Skinning Compute Set", |set| {
+			[
+				set.buffer("source_positions", geometry.skinning_rest_positions),
+				set.buffer("source_normals", geometry.skinning_rest_normals),
+				set.buffer("source_joints", geometry.skinning_joints),
+				set.buffer("source_weights", geometry.skinning_weights),
+				set.buffer("matrix_palette", matrix_palette_buffer),
+				set.buffer("dual_quaternion_palette", dual_quaternion_palette_buffer),
+				set.buffer("vertex_positions", geometry.vertex_positions),
+				set.buffer("previous_vertex_deltas", geometry.previous_vertex_deltas),
+				set.buffer("vertex_normals", geometry.vertex_normals),
+			]
+		});
 		Self {
 			pipeline: pipeline_manager.request_pipeline("byte_engine/rendering/visibility/skinning.pipeline"),
 			descriptor_set,

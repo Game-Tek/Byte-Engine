@@ -27,6 +27,7 @@ use super::super::{OcclusionPhase, Pipelines, opaque_layer_pipelines, record_mes
 use crate::rendering::lighting::csm::MIN_CASTER_TEXELS;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink};
 
 /// Page table slots: one per page of every level.
@@ -72,9 +73,9 @@ pub(crate) struct VirtualShadowMark {
 /// [`Self::sampling_descriptor_set`]; the sink that records the frame-wide work records [`Self::prepare`] after its
 /// depth pyramid, before the screen-space passes.
 pub(crate) struct VirtualShadowMaps {
-	enabled: bool,
+	/// Absent when the map is disabled.
+	pages: Option<VirtualShadowPages>,
 	pool_pages: u32,
-	pages_descriptor_set: ghi::DescriptorSetHandle,
 	/// The set every sink's sun visibility resolve reads the map through.
 	pub(crate) sampling_descriptor_set: ghi::DescriptorSetHandle,
 	/// Each level's hierarchy of dirty pages, which every sink's occlusion set binds for the page draw's culling.
@@ -86,8 +87,13 @@ pub(crate) struct VirtualShadowMaps {
 	zeroed: [ghi::BaseBufferHandle; 6],
 	/// Set once a recording cleared them. The recording sets it, so a frame given up after preparing clears them again.
 	cleared: std::sync::Arc<std::sync::atomic::AtomicBool>,
-	page_pipelines: Option<Pipelines<8>>,
-	draw_pipelines: Option<Pipelines<2>>,
+}
+
+/// The `VirtualShadowPages` struct holds what the page passes and the page draw run with, which only an enabled map has.
+struct VirtualShadowPages {
+	descriptor_set: ghi::DescriptorSetHandle,
+	pipelines: Pipelines<8>,
+	draw_pipelines: Pipelines<2>,
 }
 
 impl VirtualShadowMaps {
@@ -96,6 +102,7 @@ impl VirtualShadowMaps {
 	/// whose bounds the invalidation keeps.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		enabled: bool,
 		settings: VirtualShadowSettings,
@@ -141,28 +148,33 @@ impl VirtualShadowMaps {
 			)
 			.into();
 
-		let pages_descriptor_set = set_layouts::create_set(
-			context,
-			set_layouts::VIRTUAL_SHADOW_PAGES,
-			"Virtual Shadow Pages Descriptor Set",
-			|set| {
-				[
-					set.buffer("page_table", page_table),
-					set.buffer("page_owners", page_owners),
-					set.buffer("page_origins", page_origins),
-					set.buffer("requests", requests),
-					set.buffer("page_lists", page_lists),
-					set.buffer("dispatches", dispatches),
-					set.buffer("page_hierarchy", page_hierarchy),
-					set.buffer("page_cells", page_cells),
-					set.buffer("page_frame", frame),
-					set.buffer("caster_bounds", caster_bounds),
-					set.buffer("caster_levels", caster_levels),
-					set.image("pool", pool),
-				]
-			},
-		);
-		let sampling_descriptor_set = set_layouts::create_set(
+		// Without virtual shadows no page pass is built in, so nothing takes the set.
+		let pages = enabled.then(|| VirtualShadowPages {
+			pipelines: Pipelines::request(pipeline_manager, PAGE_PIPELINES),
+			draw_pipelines: Pipelines::sides(pipeline_manager, "virtual-shadow"),
+			descriptor_set: layouts.create_set(
+				context,
+				set_layouts::VIRTUAL_SHADOW_PAGES,
+				"Virtual Shadow Pages Descriptor Set",
+				|set| {
+					[
+						set.buffer("page_table", page_table),
+						set.buffer("page_owners", page_owners),
+						set.buffer("page_origins", page_origins),
+						set.buffer("requests", requests),
+						set.buffer("page_lists", page_lists),
+						set.buffer("dispatches", dispatches),
+						set.buffer("page_hierarchy", page_hierarchy),
+						set.buffer("page_cells", page_cells),
+						set.buffer("page_frame", frame),
+						set.buffer("caster_bounds", caster_bounds),
+						set.buffer("caster_levels", caster_levels),
+						set.image("pool", pool),
+					]
+				},
+			),
+		});
+		let sampling_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::VIRTUAL_SHADOW_SAMPLING,
 			"Virtual Shadow Sampling Descriptor Set",
@@ -177,9 +189,8 @@ impl VirtualShadowMaps {
 			},
 		);
 		Self {
-			enabled,
+			pages,
 			pool_pages,
-			pages_descriptor_set,
 			sampling_descriptor_set,
 			page_hierarchy: page_hierarchy.into(),
 			frame,
@@ -193,14 +204,12 @@ impl VirtualShadowMaps {
 				caster_levels.into(),
 			],
 			cleared: Default::default(),
-			page_pipelines: enabled.then(|| Pipelines::request(pipeline_manager, PAGE_PIPELINES)),
-			draw_pipelines: enabled.then(|| Pipelines::sides(pipeline_manager, "virtual-shadow")),
 		}
 	}
 
 	/// Returns whether the sun samples this map instead of cascades.
 	pub(crate) fn enabled(&self) -> bool {
-		self.enabled
+		self.pages.is_some()
 	}
 
 	/// Creates one sink's marking state, which reads `depth`, the sink's opaque depth. Hand it to [`Self::prepare`]
@@ -208,11 +217,12 @@ impl VirtualShadowMaps {
 	pub(crate) fn create_mark(
 		&self,
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		depth: ghi::BaseImageHandle,
 	) -> VirtualShadowMark {
 		let view = context.build_buffer(super::super::frame_buffer("Virtual Shadow Mark View"));
 		let point_sampler = context.build_sampler(super::super::point_sampler());
-		let descriptor_set = set_layouts::create_set(
+		let descriptor_set = layouts.create_set(
 			context,
 			set_layouts::VIRTUAL_SHADOW_MARK,
 			"Virtual Shadow Mark Descriptor Set",
@@ -240,9 +250,10 @@ impl VirtualShadowMaps {
 	) -> Option<impl RenderPassFunction + use<>> {
 		use ghi::submission::frame::Frame as _;
 
-		let page_pipelines = self.page_pipelines.as_ref()?.resolve(pipeline_manager)?;
-		let [solid, double_sided] = self.draw_pipelines.as_ref()?.resolve(pipeline_manager)?;
-		let [free, invalidate, mark_pipeline, find_free, allocate, clear, hierarchy, cells] = page_pipelines;
+		let pages = self.pages.as_ref()?;
+		let [free, invalidate, mark_pipeline, find_free, allocate, clear, hierarchy, cells] =
+			pages.pipelines.resolve(pipeline_manager)?;
+		let [solid, double_sided] = pages.draw_pipelines.resolve(pipeline_manager)?;
 
 		let changed_records = data.changed_end.saturating_sub(data.changed_first);
 		*frame.map(self.frame) = data;
@@ -250,7 +261,7 @@ impl VirtualShadowMaps {
 
 		let cleared = self.cleared.clone();
 		let zeroed = self.zeroed;
-		let pages = self.pages_descriptor_set;
+		let pages = pages.descriptor_set;
 		let mark_set = mark.descriptor_set;
 		let indirect = self.dispatches;
 		let pool_pages = self.pool_pages;

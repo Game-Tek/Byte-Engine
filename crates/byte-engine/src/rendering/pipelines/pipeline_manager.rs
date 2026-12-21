@@ -5,6 +5,7 @@ use crate::{
 		ShownTransforms, Sink,
 		fields::Fields,
 		render_pass::{RenderPassBuilder, RenderPassReturn, SceneBackgroundFrame},
+		shaders::set_layout::{Layer, SetLayouts},
 	},
 	simulation::time::MediaTime,
 };
@@ -23,6 +24,20 @@ pub trait PipelineManager {
 	fn name(&self) -> &'static str {
 		std::any::type_name::<Self>().rsplit("::").next().unwrap_or_default()
 	}
+
+	/// Returns the layers whose descriptor sets the manager creates, each with a shader its layout is read from.
+	///
+	/// The renderer asks once, when the manager is added, and reads them in the background. Next, create the sets every
+	/// sink shares in [`Self::build`], and each sink's own in [`Self::create_sink`].
+	fn layers(&self) -> &[Layer] {
+		&[]
+	}
+
+	/// Creates the GPU state every sink shares, with the layouts of every declared layer in `layouts`.
+	///
+	/// The renderer calls this once, when the layouts arrived, and calls none of the methods below before it. A manager
+	/// whose state needs no set of its own has nothing to do here.
+	fn build(&mut self, _context: &mut ghi::implementation::Context, _layouts: &SetLayouts) {}
 
 	/// Adopts scene messages and requests resources before new windows are created.
 	///
@@ -54,7 +69,7 @@ pub trait PipelineManager {
 	/// [`SceneBackgroundFrame`]. A manager that asked for none ignores it.
 	///
 	/// `fields` holds the application's vector fields as this frame shows them. A manager whose shaders read fields
-	/// resolves their names with [`Fields::slot`] and binds [`Fields::set`]; see [`Fields`].
+	/// resolves their names with [`Fields::slot`] and binds them with [`Fields::write`]; see [`Fields`].
 	///
 	/// Return one command per sink that renders this frame, paired with that sink's [`Sink::index`]. A sink without
 	/// an entry records nothing, so the renderer clears the targets this manager would have written first.

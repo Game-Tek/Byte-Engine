@@ -79,6 +79,36 @@ is the number of registrations with that name and the sinks they reach.
 
 When a window or render image is removed, every feature drops that sink's pass.
 
+## Descriptor set layouts
+
+A pass creates its descriptor sets before any pipeline that takes them is
+compiled, so it needs their layouts early. Each baked shader stores the whole
+layout of every layer its `main` takes, and any shader that takes a layer gives
+the same one. A feature's `layers`, or a scene pipeline's, names each layer it
+creates sets of with one such shader.
+
+| Stage | Where | What happens |
+| --- | --- | --- |
+| Declare | `Renderer::add_render_pass`, `Renderer::add_pipeline_manager` | `LayerCatalog` in `renderer/core/layers.rs` collects the layers. |
+| Read | The `Set Layouts` thread | `SetLayouts::read` requests each distinct shader's record once, all together. It reads no shader code and waits for no pipeline. |
+| Build | `Renderer::update` | Each scene pipeline's `PipelineManager::build` runs once. The renderer calls none of its other methods before. |
+| Create | `Renderer::prepare` | Sinks and window graphs build their passes, which take the layouts from `RenderPassBuilder::layouts`. |
+
+A change must keep these true:
+
+- The render thread never parses BESL. Linking a layer's module took half a
+  second of a debug start before the layouts came from baked shaders.
+- A layer names a shader that's baked in every configuration that creates its
+  set. A bake leaves out the shaders of left-out features, so
+  `set_layouts::layers` lists the layers of the built-in ones only.
+  `layouts_are_read_only_from_shaders_the_features_bake` checks every
+  combination.
+- A layer that only an assembled shader takes isn't declared, since that shader
+  bakes after every material. The displacement and G-buffer sets are created
+  when the loader publishes their pipelines.
+- A failed read keeps every graph closed and logs why. Drawing some passes
+  without their sets would hide the cause.
+
 ## Pixel steps
 
 A pixel step registers the same way, with

@@ -59,10 +59,7 @@ fn element_coverage(element: &RenderElement) -> (Option<Geometry>, Option<Geomet
 		let feather = layer.feather.scaled(scale);
 		// Every fill with a blur radius skips painting; the first one blurs, as the render pass draws it.
 		if layer.backdrop_blur_radius > 0.0 {
-			if !std::mem::replace(&mut blur_seen, true)
-				&& layer.backdrop_blur_radius * uniform_scale(scale) > 0.0
-				&& blur_at_full_strength(&layer.color)
-			{
+			if !std::mem::replace(&mut blur_seen, true) && layer.backdrop_blur_radius * uniform_scale(scale) > 0.0 {
 				blur = inset(display, feather)
 					.and_then(|rect| clipped(rect, placement.clip))
 					.map(|rect| {
@@ -180,16 +177,6 @@ fn paints_opaque(color: &Color) -> bool {
 		Color::Value(rgba) => rgba.a >= 1.0,
 		Color::Gradient(gradient) => gradient.start.a >= 1.0 && gradient.end.a >= 1.0,
 		Color::Material(_) => false,
-	}
-}
-
-/// Reports whether a backdrop blur layer of `color` replaces the backdrop whole: the render pass draws the blur with a
-/// plain color's alpha, a gradient's start alpha, or full strength for a material.
-fn blur_at_full_strength(color: &Color) -> bool {
-	match color {
-		Color::Value(rgba) => rgba.a >= 1.0,
-		Color::Gradient(gradient) => gradient.start.a >= 1.0,
-		Color::Material(_) => true,
 	}
 }
 

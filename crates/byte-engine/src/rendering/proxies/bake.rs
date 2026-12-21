@@ -21,6 +21,7 @@ use resource_management::asset::proxy::{ProxySurface, ProxySurfaceBaker, ProxySu
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::shading::material::Variant as ResourceVariant;
 use utils::Extent;
+use utils::hash::HashSet;
 
 use super::surface::{TexelSums, resolve};
 use crate::rendering::baking::{BakeGpu, BakeJob, BakeSession, bake_on};
@@ -29,14 +30,24 @@ use crate::rendering::lighting::lightmaps::atlas::Rectangle;
 use crate::rendering::lighting::lightmaps::gpu::{LoadedScene, POLL_INTERVAL, TracedInstance, TracedScene, load_scene, upload};
 use crate::rendering::lighting::lightmaps::texels::{LightmapTexel, TexelRaster, TexelSurface};
 use crate::rendering::pipelines::pipeline_compilation::{HitGroupShader, PipelineManager, RayTracingPipelineRequest};
-use crate::rendering::pipelines::visibility::layout::MAX_MATERIALS;
+use crate::rendering::pipelines::visibility::layout::{MAX_MATERIALS, set_layouts};
 use crate::rendering::pipelines::visibility::materials::{PROXY_TRANSFER_HIT_SHADER, proxy_transfer_arm_key};
 use crate::rendering::scene::renderable::mesh::MeshSource;
-use crate::rendering::shaders::set_layout::{ENGINE_MODULES, SetLayout};
+use crate::rendering::shaders::set_layout::{Layer, SetLayouts};
 use crate::rendering::{GraphicsDevice, PipelineManagerClient, PipelineRef, PipelineState};
 
 /// The ray generation shader that casts the texels' rays.
 const PROXY_TRANSFER_SHADER: &str = "byte_engine/rendering/proxies/proxy-transfer.besl";
+/// The layers of the sets the bake creates, all read from the shader that casts the rays.
+const LAYERS: [Layer; 3] = [
+	Layer::new(set_layouts::SCENE.path(), PROXY_TRANSFER_SHADER),
+	Layer::new(set_layouts::RAY_TRACED_SCENE.path(), PROXY_TRANSFER_SHADER),
+	TRANSFER_LAYER,
+];
+const TRANSFER_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::proxies::layouts::proxy_transfer::ProxyTransfer",
+	PROXY_TRANSFER_SHADER,
+);
 /// The material every baked surface's variant is a variant of.
 const PROXY_MATERIAL: &str = "byte_engine/rendering/proxy.bema";
 /// The most texels one launch traces, so a launch ends well within the GPU's watchdog: each texel casts four rays
@@ -126,6 +137,9 @@ fn trace(
 		} = session;
 		let mut loaded = load_scene(&mut client, &sources, None).await?;
 		let arms = material_arms(&resources, &loaded, &request.hit_shader.keys).await?;
+		let layouts = SetLayouts::read(&resources, LAYERS)
+			.await
+			.map_err(|error| format!("that the bake's set layouts couldn't be read ({error})"))?;
 		// One instance per placement of every source. Parameter blocks are kept per instance; the bake sets none, so
 		// any handle the instance alone has will do, and zero is reserved.
 		let instances = request
@@ -149,6 +163,7 @@ fn trace(
 		// The closest-hit shader decides where a ray stops, so the rays meet materials of every alpha mode.
 		let scene = TracedScene::new(
 			&mut render,
+			&layouts,
 			&handles,
 			&mut loaded,
 			&instances,
@@ -156,7 +171,16 @@ fn trace(
 			&arms,
 			true,
 		);
-		let mut bake = Bake::new(&mut render, device, pipelines, pipeline_manager, scene, request, texels);
+		let mut bake = Bake::new(
+			&mut render,
+			&layouts,
+			device,
+			pipelines,
+			pipeline_manager,
+			scene,
+			request,
+			texels,
+		);
 		bake.prepare(&mut render).await?;
 		bake.trace(&mut render, request, texels.len() as u32);
 		Ok(bake.read(&mut render, texels.len()))
@@ -191,11 +215,18 @@ fn rasterize(request: &ProxySurfaceRequest) -> Vec<LightmapTexel> {
 	texels
 }
 
-/// Returns each loaded material's arm in the transfer shader, by table slot, and checks the shader holds every
-/// material the sources draw with.
+/// Returns the arm in the transfer shader of each loaded material rays can meet, by table slot, and checks the shader
+/// holds them all. Rays never meet a primitive that takes over from others at a distance, such as an impostor.
 async fn material_arms(resources: &ResourceManager, loaded: &LoadedScene, keys: &[u32]) -> Result<Vec<u32>, String> {
 	let mut arms = vec![u32::MAX; MAX_MATERIALS];
-	for (id, slot, _, _) in &loaded.materials {
+	let met = loaded
+		.meshes
+		.values()
+		.flat_map(|(mesh, _)| &mesh.primitives)
+		.filter(|primitive| !primitive.lods.takes_over())
+		.map(|primitive| primitive.material_index)
+		.collect::<HashSet<_>>();
+	for (id, slot, _, _) in loaded.materials.iter().filter(|(_, slot, _, _)| met.contains(slot)) {
 		let reference: Reference<ResourceVariant> = resources
 			.request(id)
 			.await
@@ -253,8 +284,10 @@ struct Bake {
 impl Bake {
 	/// Creates the transfer set and its buffers for `texels`, and requests the pipeline that runs the request's
 	/// closest-hit shader.
+	#[allow(clippy::too_many_arguments)]
 	fn new(
 		render: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		device: &GraphicsDevice,
 		pipelines: PipelineManagerClient,
 		pipeline_manager: PipelineManager,
@@ -271,11 +304,6 @@ impl Bake {
 			}],
 		));
 
-		let layout = SetLayout::from_layer(
-			"::byte_engine::rendering::proxies::layouts::proxy_transfer::ProxyTransfer",
-			ENGINE_MODULES,
-		);
-		let transfer_set = layout.create_set(render, "Proxy Surface Bake");
 		let parameters = render.build_buffer::<ProxyTransferParameters>(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Proxy Surface Bake Parameters")
@@ -295,14 +323,15 @@ impl Bake {
 		let color = sums(render, "Proxy Surface Bake Color");
 		let normal = sums(render, "Proxy Surface Bake Normal");
 		let surface = sums(render, "Proxy Surface Bake Surface");
-		let binder = layout.binder(transfer_set);
-		render.write(&[
-			binder.buffer("proxy_transfer_parameters", parameters),
-			binder.buffer("proxy_transfer_texels", texel_buffer),
-			binder.buffer("proxy_transfer_color", color),
-			binder.buffer("proxy_transfer_normal", normal),
-			binder.buffer("proxy_transfer_surface", surface),
-		]);
+		let transfer_set = layouts.create_set(render, TRANSFER_LAYER, "Proxy Surface Bake", |set| {
+			[
+				set.buffer("proxy_transfer_parameters", parameters),
+				set.buffer("proxy_transfer_texels", texel_buffer),
+				set.buffer("proxy_transfer_color", color),
+				set.buffer("proxy_transfer_normal", normal),
+				set.buffer("proxy_transfer_surface", surface),
+			]
+		});
 
 		let command_buffer = render.queue(queue).create_command_buffer(Some("Proxy Surface Bake"));
 		let synchronizer = render.create_synchronizer(Some("Proxy Surface Bake"), true);

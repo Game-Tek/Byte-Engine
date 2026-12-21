@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::rendering::Layer;
 use crate::ui::components::container::{ContainerShape, fitted_radii};
 use crate::ui::components::image::ImageSource;
 
@@ -16,15 +17,38 @@ pub(super) const MAIN_ATTACHMENT_FORMAT: ghi::Formats = ghi::Formats::RGBA16F;
 /// The pipeline that blends the layer over `main`, built for the layer's format unless a request names another.
 pub(super) const LAYER_OVER_PIPELINE: &str = "byte_engine/rendering/ui/layer-over.pipeline";
 /// Descriptor-set layer for the UI ubershader (`ui/layouts/ui.besl`).
-pub(super) const UI_LAYER: &str = "::byte_engine::rendering::ui::layouts::ui::Ui";
+pub(super) const UI_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::ui::layouts::ui::Ui",
+	"byte_engine/rendering/ui/ui-vertex.besl",
+);
 /// The layer that declares the descriptor set of the composite pass, in `ui/layouts/composite.besl`.
-pub(super) const UI_COMPOSITE_LAYER: &str = "::byte_engine::rendering::ui::layouts::composite::Composite";
+pub(super) const UI_COMPOSITE_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::ui::layouts::composite::Composite",
+	"byte_engine/rendering/ui/composite.besl",
+);
 /// The layer that declares the descriptor set of the composite pass on a sink without a scene.
-pub(super) const UI_LAYER_COMPOSITE_LAYER: &str = "::byte_engine::rendering::ui::layouts::composite::LayerComposite";
+pub(super) const UI_LAYER_COMPOSITE_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::ui::layouts::composite::LayerComposite",
+	"byte_engine/rendering/ui/layer-composite.besl",
+);
 /// The layer that declares the descriptor set of the draw that blends the layer onto `main` in place.
-pub(super) const UI_LAYER_OVER_LAYER: &str = "::byte_engine::rendering::ui::layouts::composite::LayerOver";
+pub(super) const UI_LAYER_OVER_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::ui::layouts::composite::LayerOver",
+	"byte_engine/rendering/ui/layer-over-fragment.besl",
+);
 /// The layer that declares the descriptor set of one backdrop blur stage, in `ui/layouts/backdrop_blur.besl`.
-pub(super) const UI_BLUR_LAYER: &str = "::byte_engine::rendering::ui::layouts::backdrop_blur::BackdropBlur";
+pub(super) const UI_BLUR_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::ui::layouts::backdrop_blur::BackdropBlur",
+	"byte_engine/rendering/ui/backdrop-blur-filter.besl",
+);
+/// Every layer the overlay creates sets of.
+pub(super) const UI_LAYERS: [Layer; 5] = [
+	UI_LAYER,
+	UI_COMPOSITE_LAYER,
+	UI_LAYER_COMPOSITE_LAYER,
+	UI_LAYER_OVER_LAYER,
+	UI_BLUR_LAYER,
+];
 /// Elements of the ubershader's texture array. Slot 0 is reserved; images occupy the rest.
 pub(super) const UI_TEXTURE_SLOTS: u32 = 32;
 pub(super) const UI_FIRST_IMAGE_TEXTURE_SLOT: u32 = 1;
@@ -129,6 +153,7 @@ pub(super) struct UiDrawElement {
 #[derive(Debug, Clone)]
 pub(super) struct UiBlurDrawElement {
 	pub(super) place: UiDrawPlace,
+	/// A shadow's color. A backdrop blur paints no color, so only its alpha counts: the element's opacity.
 	pub(super) color: [f32; 4],
 	/// The corner radii in layout units, as [`UiDrawElement::corner_radii`].
 	pub(super) corner_radii: [f32; 4],
@@ -561,7 +586,7 @@ pub(super) const UI_KIND_SLUG_GLYPH: u32 = 4;
 pub(super) const UI_KIND_SECTOR: u32 = 6;
 pub(super) const UI_KIND_SECTOR_BLUR: u32 = 7;
 pub(super) const UI_KIND_PATH: u32 = 8;
-/// A backdrop blur shaped by a path. Its resolution mix rides in `color.w`, since a backdrop blur paints no color.
+/// A backdrop blur shaped by a path. Its color is [`super::blur::blur_color`]'s, since a backdrop blur paints no color.
 pub(super) const UI_KIND_PATH_BLUR: u32 = 9;
 /// Gaussian outer shadow: `a` = offset/grown rect, `radii` = grown corners, `sides.x` = pixel sigma.
 pub(super) const UI_KIND_SHADOW: u32 = 10;
@@ -571,7 +596,7 @@ pub(super) const UI_KIND_INSET_SHADOW: u32 = 11;
 pub(super) const UI_KIND_SAMPLED_SHADOW: u32 = 12;
 /// A trapezoid layer. `a` is the box, `radii` the four fitted corner insets, and `sides` the stroke widths.
 pub(super) const UI_KIND_TRAPEZOID: u32 = 13;
-/// A backdrop blur shaped by a trapezoid. Its resolution mix rides in `color.w`, like every backdrop blur.
+/// A backdrop blur shaped by a trapezoid. Its color is packed like every backdrop blur's.
 pub(super) const UI_KIND_TRAPEZOID_BLUR: u32 = 14;
 /// The widest shadow sigma, in pixels, that the backdrop blur's filter can reach.
 pub(super) const UI_MAX_SAMPLED_SHADOW_SIGMA: f32 = UI_BLUR_SIGMA_SCALE * 8.0;
@@ -616,7 +641,7 @@ pub(super) fn curve_bits(piece: u32, count: u32, caps: u32) -> u32 {
 const _: () = assert!(MAX_CURVE_PIECES <= 255);
 
 /// 64-byte (one cache line) GPU quad record matching `layouts/ui.besl`, pulled as 6 vertices without vertex/index buffers.
-/// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]).
+/// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store their strength in `color.x` and resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct UiPrimitive {

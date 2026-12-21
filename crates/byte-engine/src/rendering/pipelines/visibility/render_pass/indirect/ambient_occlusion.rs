@@ -14,6 +14,7 @@ use ghi::context::ContextCreate as _;
 use utils::Extent;
 
 use crate::rendering::pipelines::visibility::materials::features::AMBIENT_OCCLUSION_PIPELINES;
+use crate::rendering::shaders::set_layout::SetLayouts;
 
 // The two techniques write the targets this module creates, then its denoise and upscale read them.
 pub(in super::super) mod cortao;
@@ -233,6 +234,7 @@ impl AmbientOcclusionPasses {
 	#[expect(clippy::too_many_arguments, reason = "Each argument is a resource the passes bind once.")]
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		depth: ghi::BaseImageHandle,
 		min_depth_pyramid: &super::super::min_depth_pyramid::MinDepthPyramidPass,
@@ -246,6 +248,7 @@ impl AmbientOcclusionPasses {
 			gtao: gtao.then(|| {
 				gtao::GtaoPass::new(
 					context,
+					layouts,
 					pipeline_manager,
 					min_depth_pyramid.min_depth_pyramid,
 					min_depth_pyramid.view_descriptor_set,
@@ -254,10 +257,11 @@ impl AmbientOcclusionPasses {
 				)
 			}),
 			cortao: cortao_tables
-				.map(|tables| cortao::CortaoPass::new(context, pipeline_manager, min_depth_pyramid, targets, tables)),
+				.map(|tables| cortao::CortaoPass::new(context, layouts, pipeline_manager, min_depth_pyramid, targets, tables)),
 			denoise: denoised.then(|| {
 				AmbientOcclusionDenoisePass::new(
 					context,
+					layouts,
 					pipeline_manager,
 					depth,
 					min_depth_pyramid.min_depth_pyramid,
@@ -346,6 +350,7 @@ impl AmbientOcclusionDenoisePass {
 	/// a technique ran.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		depth: ghi::BaseImageHandle,
 		min_depth_pyramid: ghi::ImageHandle,
@@ -355,7 +360,7 @@ impl AmbientOcclusionDenoisePass {
 		let depth_sampler =
 			context.build_sampler(super::super::border_sampler().max_lod((MIN_DEPTH_PYRAMID_MIP_COUNT - 1) as f32));
 		let ao_sampler = context.build_sampler(super::super::border_sampler());
-		let blur_descriptor_set = set_layouts::create_set(
+		let blur_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::AMBIENT_OCCLUSION_BLUR,
 			"Ambient Occlusion Blur X Descriptor Set",
@@ -369,7 +374,7 @@ impl AmbientOcclusionDenoisePass {
 				]
 			},
 		);
-		let upscale_descriptor_set = set_layouts::create_set(
+		let upscale_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::AMBIENT_OCCLUSION_UPSCALE,
 			"Ambient Occlusion Depth-Aware Upscale Descriptor Set",

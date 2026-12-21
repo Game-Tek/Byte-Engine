@@ -23,7 +23,6 @@ use crate::{
 	rendering::{
 		SetLayout, Sink,
 		render_pass::{PassHints, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn},
-		shaders::set_layout::ENGINE_MODULES,
 		warn_once,
 	},
 	ui::{
@@ -169,7 +168,7 @@ pub struct UiRenderPass {
 	presentation: Presentation,
 	/// Quad record clearing damaged regions (transparent record 0, or trailing opaque record when layer is the frame).
 	layer_clear: u32,
-	/// Whether a scene lies under the UI, so every visible backdrop blur must follow it each frame.
+	/// Whether a scene lies under the UI, so every backdrop blur that shows it must follow it each frame.
 	follows_scene: bool,
 	/// Full-res blur target extent from [`blur_image_extent`] (half-res targets use half).
 	blur_extent: Extent,
@@ -245,7 +244,8 @@ impl UiStaging<'_> {
 		}
 		// GPU images first, since a blur over one reads the picture it changes.
 		gpu_image_footprints(&self.adopted.data, extent, self.damage);
-		blur_footprints(&self.adopted.data, extent, self.follows_scene, self.damage);
+		let scene_coverage = self.follows_scene.then_some(&self.adopted.coverage);
+		blur_footprints(&self.adopted.data, extent, scene_coverage, self.damage);
 		merge_damage(self.damage, extent);
 	}
 
@@ -544,6 +544,7 @@ impl UiRenderPass {
 			layer_over_pipeline,
 		] = Self::request_pipelines(&pipeline_manager);
 
+		let layouts = render_pass_builder.layouts();
 		let context = render_pass_builder.context();
 		let uploads = UiUploadStaging::new(context);
 
@@ -567,7 +568,7 @@ impl UiRenderPass {
 				.extent(Extent::square(1)),
 			)
 			.into();
-		let layout = SetLayout::from_layer(UI_LAYER, ENGINE_MODULES);
+		let layout = layouts.get(UI_LAYER).clone();
 		let descriptor_set = layout.create_set(context, "UI");
 		context.write(&[
 			ghi::DescriptorWrite::buffer(descriptor_set, layout.slot("primitives"), primitive_buffer.into()),
@@ -638,17 +639,12 @@ impl UiRenderPass {
 				.into()
 		});
 		let main_attachment_image: ghi::BaseImageHandle = main_attachment.into();
-		// Tile-function swapchains lack `Uses::Storage`; fall back to layer-only blur while keeping `Presentation::Over`.
-		let scene_image = match scene {
-			Some(ghi::ImageOrSwapchain::Swapchain(_)) if context.supports_tile_functions() => None,
-			other => other,
-		};
 		// Without a scene the composites place the layer over black, so their sets have no scene binding.
-		let (composite_layer, composite_pipeline) = match scene_image {
+		let (composite_layer, composite_pipeline) = match scene {
 			Some(_) => (UI_COMPOSITE_LAYER, scene_composite_pipeline),
 			None => (UI_LAYER_COMPOSITE_LAYER, layer_composite_pipeline),
 		};
-		let composite_layout = SetLayout::from_layer(composite_layer, ENGINE_MODULES);
+		let composite_layout = layouts.get(composite_layer);
 		let blur_resolve_descriptor_set = composite_layout.create_set(context, "UI Backdrop Resolve");
 		// Every composite set reads the same scene and layer; the sets differ only in the image they write.
 		let write_composite_set =
@@ -669,7 +665,7 @@ impl UiRenderPass {
 						}
 					},
 				]);
-				match scene_image {
+				match scene {
 					Some(ghi::ImageOrSwapchain::Image(scene)) => context.write(&[ghi::DescriptorWrite::image(
 						set,
 						composite_layout.slot("scene"),
@@ -685,7 +681,7 @@ impl UiRenderPass {
 			};
 		write_composite_set(context, blur_resolve_descriptor_set, blur_images[UI_BLUR_BACKDROP].into());
 		// Composite into a new `main` when incoming `main` isn't blendable or a terminal pass has no `main`.
-		let presentation = match (over, scene_image) {
+		let presentation = match (over, scene) {
 			(Some(main), _) => {
 				// The final target has the swapchain's format, which the same blend is built for.
 				let layer_over_pipeline = if main.format() == MAIN_ATTACHMENT_FORMAT {
@@ -695,15 +691,9 @@ impl UiRenderPass {
 				};
 				let main = main.into();
 				let context = render_pass_builder.context();
-				let over_layout = SetLayout::from_layer(UI_LAYER_OVER_LAYER, ENGINE_MODULES);
-				let descriptor_set = over_layout.create_set(context, "UI Layer Over");
-				context.write(&[ghi::DescriptorWrite::combined_image_sampler(
-					descriptor_set,
-					over_layout.slot("layer"),
-					main_attachment_image,
-					image_sampler,
-					ghi::Layouts::Read,
-				)]);
+				let descriptor_set = layouts.create_set(context, UI_LAYER_OVER_LAYER, "UI Layer Over", |set| {
+					[set.sampled("layer", main_attachment_image, image_sampler)]
+				});
 				Presentation::Over {
 					pipeline: layer_over_pipeline,
 					descriptor_set,
@@ -728,25 +718,13 @@ impl UiRenderPass {
 			}
 		};
 		let context = render_pass_builder.context();
-		let blur_layout = SetLayout::from_layer(UI_BLUR_LAYER, ENGINE_MODULES);
 		let blur_sets = UI_BLUR_STAGES.map(|(name, source, output)| {
-			let set = blur_layout.create_set(context, name);
-			context.write(&[
-				ghi::DescriptorWrite::combined_image_sampler(
-					set,
-					blur_layout.slot("source_texture"),
-					blur_images[source],
-					image_sampler,
-					ghi::Layouts::Read,
-				),
-				ghi::DescriptorWrite::image(
-					set,
-					blur_layout.slot("result_texture"),
-					blur_images[output],
-					ghi::Layouts::General,
-				),
-			]);
-			set
+			layouts.create_set(context, UI_BLUR_LAYER, name, |set| {
+				[
+					set.sampled("source_texture", blur_images[source], image_sampler),
+					set.image("result_texture", blur_images[output]),
+				]
+			})
 		});
 		Self {
 			name,
@@ -787,7 +765,7 @@ impl UiRenderPass {
 			blur_resolve_descriptor_set,
 			presentation,
 			layer_clear: 0,
-			follows_scene: scene_image.is_some(),
+			follows_scene: scene.is_some(),
 			blur_extent: Extent::square(0),
 			adopted: AdoptedRender::default(),
 			layer_revision: None,
@@ -1465,6 +1443,10 @@ impl RenderFeature for UiOverlay {
 
 	fn draws_over(&self) -> bool {
 		true
+	}
+
+	fn layers(&self) -> &[crate::rendering::Layer] {
+		&UI_LAYERS
 	}
 
 	fn update(&mut self) {

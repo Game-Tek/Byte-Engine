@@ -13,6 +13,7 @@ use super::super::super::layout::{LIGHT_CLUSTER_COUNT, LIGHT_CLUSTER_MASK_WORD_C
 use super::super::Pipelines;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder, Sink};
 
 /// The `LightClusterPass` struct buckets the light table into one sink's clusters before material evaluation reads them.
@@ -37,6 +38,7 @@ impl LightClusterPass {
 	/// Creates the cluster masks, binds them for material evaluation, and requests the bucketing pipeline.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		lighting_data: ghi::BufferHandle<LightingData>,
 		evaluation: SetBinder<'_>,
@@ -48,14 +50,13 @@ impl LightClusterPass {
 			evaluation.buffer("light_cluster_masks", masks),
 			evaluation.buffer("light_cluster_parameters", parameters),
 		]);
-		let descriptor_set =
-			set_layouts::create_set(context, set_layouts::LIGHT_CLUSTERS, "Light Cluster Descriptor Set", |set| {
-				[
-					set.buffer("lighting_data", lighting_data),
-					set.buffer("light_cluster_parameters", parameters),
-					set.buffer("light_cluster_masks", masks),
-				]
-			});
+		let descriptor_set = layouts.create_set(context, set_layouts::LIGHT_CLUSTERS, "Light Cluster Descriptor Set", |set| {
+			[
+				set.buffer("lighting_data", lighting_data),
+				set.buffer("light_cluster_parameters", parameters),
+				set.buffer("light_cluster_masks", masks),
+			]
+		});
 
 		Self {
 			descriptor_set,

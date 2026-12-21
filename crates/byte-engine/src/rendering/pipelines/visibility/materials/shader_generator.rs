@@ -198,13 +198,11 @@ const MODULE_SETS: [&[&str]; 7] = [
 	&PROXY_TRANSFER_HIT_MODULES,
 ];
 
-/// Loads [`MODULE_SETS`] from embedded engine modules for unit tests without a bake.
+/// Loads [`MODULE_SETS`] from the crate's assets for unit tests without a bake.
 #[cfg(test)]
 pub(in super::super) fn embedded_modules() -> ProgramModules {
-	use crate::rendering::shaders::set_layout::{ENGINE_MODULES, module_source};
-
-	ProgramModules::load(&MODULE_SETS, |file| module_source(ENGINE_MODULES, file))
-		.expect("The visibility layer modules failed to load. The most likely cause is a layer module that is missing from `ENGINE_MODULES` or doesn't parse.")
+	ProgramModules::load(&MODULE_SETS, crate::rendering::shaders::set_layout::engine_module)
+		.expect("The visibility layer modules failed to load. The most likely cause is a layer module that is missing from `assets/rendering` or doesn't parse.")
 }
 
 /// Wraps `main` with `layers` parameters and attaches `modules` from `files`.
@@ -1223,8 +1221,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		parameters: &'a [MaterialParameter],
 		modules: &'a ProgramModules,
 	) -> Result<Option<Node<'a>>, String> {
-		// Rays shade the surface without its decals.
-		if !self.features.generates_hit_shaders() || self.domain == MaterialDomain::Decal {
+		// Rays hit only the mesh's own primitives: never its impostor, and never the decals on it.
+		if !self.features.generates_hit_shaders() || self.domain != MaterialDomain::World {
 			return Ok(None);
 		}
 		let (body, features) = material::material_hit_body(graph, parameters).map_err(|error| error.to_string())?;

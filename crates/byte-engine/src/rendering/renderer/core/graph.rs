@@ -3,6 +3,26 @@
 
 use super::*;
 
+/// Starts `read` on a thread of its own named `name`, so building the graph never waits for the resource store, and
+/// returns where its answer arrives. The channel disconnects without one when `read` panics.
+pub(super) fn read_in_background<T: Send + 'static>(
+	name: &str,
+	read: impl AsyncFnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::Builder::new()
+		.name(name.to_string())
+		.spawn(move || {
+			let runtime = compio::runtime::Runtime::new().expect(
+				"Failed to create a background reader's runtime. The most likely cause is that the system ran out of file descriptors or threads. Close other applications, or raise the process's limits.",
+			);
+			// The renderer may have closed before the answer arrived.
+			let _ = sender.send(runtime.block_on(read()));
+		})
+		.expect("Failed to start reading in the background. The most likely cause is that the process ran out of threads. Free some threads, or raise the process's thread limit.");
+	receiver
+}
+
 impl Renderer {
 	/// Changes the state of every registration named `name`, and with it the state of every pass they built.
 	///
@@ -28,6 +48,7 @@ impl Renderer {
 	/// replaces the feature an earlier one set, and returns the same id.
 	pub fn set_scene_background<B: SceneBackground>(&mut self, background: B) -> RenderFeatureId<B> {
 		self.assert_graph_open("scene background");
+		self.layers.declare(background.layers());
 		let registration = registration(
 			background.name(),
 			SinkScope::All,
@@ -72,6 +93,7 @@ impl Renderer {
 				);
 			}
 		}
+		self.layers.declare(feature.layers());
 		let index = self.push_registration(registration(
 			feature.name(),
 			scope,
@@ -92,6 +114,7 @@ impl Renderer {
 		F::Pass: PixelStep<F>,
 	{
 		self.assert_graph_open("pixel step");
+		self.layers.declare(feature.layers());
 		let index = self.push_registration(registration(
 			feature.name(),
 			SinkScope::All,
@@ -131,18 +154,9 @@ impl Renderer {
 			self.fusions = FusionCatalog::Planned(self.plan(&[]));
 			return;
 		};
-		let (sender, receiver) = std::sync::mpsc::channel();
-		std::thread::Builder::new()
-			.name("Fusion Catalog".to_string())
-			.spawn(move || {
-				let runtime = compio::runtime::Runtime::new().expect(
-					"Failed to create the fusion catalog's runtime. The most likely cause is that the system ran out of file descriptors or threads.",
-				);
-				// The renderer may have closed before the catalog was read.
-				let _ = sender.send(runtime.block_on(load_fusions(&resources)));
-			})
-			.expect("Failed to start reading the fusion catalog. The most likely cause is that the process ran out of threads. Free some threads, or raise the process's thread limit.");
-		self.fusions = FusionCatalog::Loading(receiver);
+		self.fusions = FusionCatalog::Loading(read_in_background("Fusion Catalog", async move || {
+			load_fusions(&resources).await
+		}));
 	}
 
 	/// Reports whether the fusion catalog is read and the passes are planned, adopting the catalog when it arrived.
@@ -257,10 +271,12 @@ impl Renderer {
 	}
 
 	/// Builds the passes registered for each open window without a camera, which closes those windows' graphs.
+	/// They wait until the set layouts they declared are read.
 	pub(super) fn build_window_graphs(&mut self) {
-		let mut built = false;
+		if self.unbuilt_window_graph().is_none() || !self.layouts_ready() {
+			return;
+		}
 		while let Some(sink_id) = self.unbuilt_window_graph() {
-			built = true;
 			let window = self.sinks[sink_id]
 				.as_ref()
 				.expect("Only open windows build graphs.")
@@ -273,9 +289,7 @@ impl Renderer {
 			self.add_sink_passes(sink_id, &passes, false);
 			self.window_graphs.push(sink_id);
 		}
-		if built {
-			self.declare_render_passes();
-		}
+		self.declare_render_passes();
 	}
 
 	/// Builds `works` as the sink's post-scene nodes, in order, and returns whether one of them is terminal.

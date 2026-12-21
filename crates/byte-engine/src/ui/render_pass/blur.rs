@@ -24,6 +24,12 @@ pub(super) fn blur_resolution_mix(sigma_pixels: f32) -> f32 {
 	t * t * (3.0 - 2.0 * t)
 }
 
+/// Packs the color of a backdrop blur's record. The blur paints the blurred backdrop, not a color, so red carries the
+/// strength it draws at, the element's opacity, and alpha the resolution mix.
+pub(super) fn blur_color(strength: f32, resolution_mix: f32) -> [f32; 4] {
+	[strength, 0.0, 0.0, resolution_mix]
+}
+
 /// Returns the full-resolution pixels a blur of `sigma_pixels` reads past its quad, through the paths it uses.
 ///
 /// The backdrop it resolves and the damage around it both reach this far, so the layer under every pixel it reads is

@@ -643,12 +643,10 @@ impl<'a> CommandBufferRecording<'a> {
 	/// The surface reports the swapchain's uses. Returns `None` in the same cases as [`Self::surface`].
 	pub(super) fn swapchain_surface(&self, handle: crate::resources::swapchain::SwapchainHandle) -> Option<Surface> {
 		let swapchain = self.device.swapchains.get(handle.index() as usize)?;
-		if swapchain.direct_drawable
-			&& let Some(drawable) = &swapchain.drawables[self.sequence_index as usize]
-		{
+		if let Some(texture) = swapchain.direct_texture(self.sequence_index as usize) {
 			return Some(Surface {
 				resource: SurfaceResource::Drawable(handle),
-				texture: drawable.texture(),
+				texture,
 				format: SWAPCHAIN_FORMAT,
 				extent: swapchain.extent,
 				array_layers: 1,

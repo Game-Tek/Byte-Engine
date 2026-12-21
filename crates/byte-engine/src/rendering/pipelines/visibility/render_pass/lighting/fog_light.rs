@@ -20,6 +20,7 @@ use super::shadows::ShadowMaps;
 use crate::rendering::lighting::fog::{FOG_LIGHT_TARGET, FogLayerShaderData, pixel_to_camera_offset};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::shaders::lookup_textures::blue_noise_slice;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{ExponentialHeightFog, FogLayer, PipelineManagerClient, Sink};
 
 /// The march runs at half the sink resolution.
@@ -191,6 +192,7 @@ impl FogLightPass {
 	/// depth.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		base_descriptor_set: ghi::DescriptorSetHandle,
 		lighting_data: ghi::BufferHandle<LightingData>,
@@ -205,7 +207,7 @@ impl FogLightPass {
 		let point_sampler = context.build_sampler(super::super::point_sampler());
 		// Gathers ignore filtering, and the border keeps a point light's cube lookups on their own texels.
 		let shadow_sampler = context.build_sampler(super::super::border_sampler());
-		let descriptor_set = set_layouts::create_set(context, set_layouts::FOG_LIGHT, "Fog Light Descriptor Set", |set| {
+		let descriptor_set = layouts.create_set(context, set_layouts::FOG_LIGHT, "Fog Light Descriptor Set", |set| {
 			shadow_maps
 				.local_map_writes(set, shadow_sampler)
 				.chain([

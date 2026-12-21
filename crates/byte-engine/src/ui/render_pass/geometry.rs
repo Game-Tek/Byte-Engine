@@ -663,8 +663,7 @@ fn blur_primitive(blur: &UiBlurDrawElement, viewport: Extent, sx: f32, sy: f32, 
 	Some(UiPrimitive {
 		bounds,
 		a: [original[0], original[1], rect_width, rect_height],
-		// A backdrop blur paints the blurred backdrop, not a color, so its color's alpha carries the resolution mix.
-		color: half([0.0, 0.0, 0.0, resolution_mix]),
+		color: half(blur_color(blur.color[3], resolution_mix)),
 		header,
 		data0,
 		radii,

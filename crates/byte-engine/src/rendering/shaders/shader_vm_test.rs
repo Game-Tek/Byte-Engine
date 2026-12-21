@@ -40,12 +40,8 @@ pub(crate) fn with_engine_modules(source: &str) -> besl::parser::Node<'static> {
 			"Failed to load the modules of a test shader: {error:?}. The most likely cause is a `use` that names a module file that does not exist."
 		)
 	};
-	let read = |file: &str| {
-		let file = file.strip_prefix("byte_engine/")?;
-		std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(file)).ok()
-	};
 	let modules: &'static [besl::LoadedModule] =
-		Vec::leak(besl::ModuleLoader::load(source, read).unwrap_or_else(|error| failed(error)));
+		Vec::leak(besl::ModuleLoader::load(source, super::set_layout::engine_module).unwrap_or_else(|error| failed(error)));
 	let mut program = besl::parse(source).unwrap_or_else(|error| {
 		panic!("Failed to parse a test shader: {error:?}. The most likely cause is invalid BESL syntax.")
 	});
@@ -80,7 +76,7 @@ pub(crate) fn link_pixel_chain<'b>(builtins: &'b besl::Builtins, steps: &[&str])
 	let sources = steps.iter().map(|step| asset_source(step)).collect::<Vec<_>>();
 	let sources = sources.iter().map(String::as_str).collect::<Vec<_>>();
 	let read = |file: ChainFile<'_>| match file {
-		ChainFile::Root(path) => std::fs::read_to_string(assets.join(path.strip_prefix("byte_engine/")?)).ok(),
+		ChainFile::Root(path) => super::set_layout::engine_module(path),
 		ChainFile::BesideStep(index, path) => {
 			std::fs::read_to_string(assets.join("rendering").join(steps[index]).parent()?.join(path)).ok()
 		}

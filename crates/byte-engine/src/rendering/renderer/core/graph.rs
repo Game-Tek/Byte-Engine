@@ -16,7 +16,7 @@ impl Renderer {
 	/// Asserts that no sink has closed the render graph, so a registration for every sink still reaches every sink.
 	pub(super) fn assert_graph_open(&self, what: &str) {
 		assert!(
-			self.sinks.is_empty(),
+			self.graph.sinks.is_empty(),
 			"Render graph is already closed. The most likely cause is that a {what} was registered after creating a window or render image. Register every pass before creating the first window or render image."
 		);
 	}
@@ -63,9 +63,12 @@ impl Renderer {
 		match scope {
 			SinkScope::All | SinkScope::Windows => self.assert_graph_open("post-scene render pass"),
 			SinkScope::Window(window) => {
-				let built = self
-					.sink_of(window)
-					.is_some_and(|sink_id| self.window_graphs.contains(&sink_id));
+				let built = self.sink_of(window).is_some_and(|sink_id| {
+					matches!(
+						self.graph.sinks[sink_id].as_ref().map(|entry| &entry.mode),
+						Some(SinkMode::WindowGraph { built: true })
+					)
+				});
 				assert!(
 					!built,
 					"Render graph of the window is already closed. The most likely cause is that a pass was registered for a window a frame after the window was created. Register every pass of a window right after creating it."
@@ -177,17 +180,118 @@ impl Renderer {
 		plan(&registrations, fusions)
 	}
 
+	/// The sink of an open window without a camera that has passes registered and none built yet.
+	pub(super) fn unbuilt_window_graph(&self) -> Option<SinkId> {
+		self.graph.sinks.iter().enumerate().find_map(|(sink_id, entry)| {
+			let entry = entry.as_ref()?;
+			let SinkTarget::Window { handle, .. } = entry.target else {
+				return None;
+			};
+			let unbuilt = matches!(entry.mode, SinkMode::WindowGraph { built: false })
+				&& self
+					.registrations
+					.iter()
+					.any(|registration| registration.scope == SinkScope::Window(handle));
+			unbuilt.then_some(sink_id)
+		})
+	}
+
+	/// Builds the passes registered for each open window without a camera, which closes those windows' graphs.
+	pub(super) fn build_window_graphs(&mut self) {
+		let mut built = false;
+		while let Some(sink_id) = self.unbuilt_window_graph() {
+			built = true;
+			let window = self.graph.sinks[sink_id]
+				.as_ref()
+				.expect("Only open windows build graphs.")
+				.target
+				.handle();
+			let passes = (0..self.registrations.len())
+				.filter(|index| self.registrations[*index].scope == SinkScope::Window(window))
+				.map(Planned::Pass)
+				.collect::<SmallVec<[_; 4]>>();
+			// A window without a camera has no scene, so there is a `main` only after a pass that replaces it.
+			self.graph.add_sink_passes(&mut self.registrations, sink_id, &passes, false);
+			if let Some(SinkMode::WindowGraph { built }) = self.graph.sinks[sink_id].as_mut().map(|entry| &mut entry.mode) {
+				*built = true;
+			}
+		}
+		if built {
+			self.declare_render_passes();
+		}
+	}
+
+	/// Declares a `render.pass.<name>` parameter for every registration, so adapters such as the console list the
+	/// passes this application has.
+	pub(super) fn declare_render_passes(&self) {
+		declare_render_passes(
+			&self.configuration,
+			self.registrations
+				.iter()
+				.map(|registration| (registration.name, registration.state)),
+		);
+	}
+
+	/// Instantiates all planned post-scene passes for a given sink.
+	pub(super) fn add_post_scene_render_passes_for_sink(&mut self, sink_id: SinkId) {
+		let FusionCatalog::Planned(planned) = &self.fusions else {
+			unreachable!("Sinks initialize only after the fusion catalog is planned.");
+		};
+		// A render image leaves out the passes registered for windows alone, and its last remaining pass writes it.
+		let image = matches!(
+			self.graph.sinks[sink_id],
+			Some(SinkEntry {
+				target: SinkTarget::Image { .. },
+				..
+			})
+		);
+		let works = planned
+			.iter()
+			.filter(|entry| match entry {
+				Planned::Pass(index) => !image || self.registrations[*index].scope == SinkScope::All,
+				Planned::Run { .. } => true,
+			})
+			.collect::<SmallVec<[_; 16]>>();
+		// The scene pipelines built before this, so a `main` here is the scene's.
+		let scene_main = self.graph.render_targets.get("main", sink_id).is_some();
+		let terminal = self.graph.add_sink_passes(&mut self.registrations, sink_id, works, scene_main);
+		self.declare_render_passes();
+
+		// A graph whose passes are all overlays, or that has none, has no terminal pass that can receive the final
+		// target directly, so the scene's `main` is copied into it, under the overlays. A graph without a scene has no
+		// scene color to copy, so presenting the acquired swapchain is the complete frame operation in that case.
+		let final_target = self.graph.final_target(sink_id);
+		if !terminal && scene_main {
+			let mut builder = self.graph.sink_builder(sink_id, RenderNode::Presentation, MainPlace::Before);
+			let source = builder.read_from("main");
+			let copy = builder.bypass_copy(source, final_target);
+			builder.record_node();
+			self.graph.sinks[sink_id]
+				.as_mut()
+				.expect("Only open sinks build passes.")
+				.tails
+				.push(SinkTail::Presentation(copy));
+		}
+
+		// The debug views tile over everything, so their pass is the sink's last node.
+		if self.graph.debug_view_settings.enabled {
+			let mut builder = self.graph.sink_builder(sink_id, RenderNode::DebugView, MainPlace::Before);
+			let pool = builder.debug_view_pool(ghi::AccessPolicies::READ);
+			let present = DebugViewPresentPass::new(&mut builder, &pool, final_target.into());
+			builder.record_node();
+			self.graph.sinks[sink_id]
+				.as_mut()
+				.expect("Only open sinks build passes.")
+				.tails
+				.push(SinkTail::DebugView(present));
+		}
+	}
+}
+
+impl GraphState {
 	/// Builds one node of a sink's graph doing `work` and adds it after the sink's other nodes; `place` says where the
 	/// node stands relative to the sink's terminal node, which must write the final target.
-	///
-	/// `registrations` are the renderer's, which step aside while the builder borrows `self`.
-	pub(super) fn add_sink_pass(
-		&mut self,
-		registrations: &mut [Registration],
-		sink_id: SinkId,
-		place: MainPlace,
-		work: &Planned,
-	) {
+	fn add_sink_pass(&mut self, registrations: &mut [Registration], sink_id: SinkId, place: MainPlace, work: &Planned) {
 		let node_id = self.pass_nodes.len();
 		// An overlay over the final target records after the node or copy that fills that target.
 		let node = match place {
@@ -243,51 +347,15 @@ impl Renderer {
 		});
 	}
 
-	/// The sink of an open window without a camera that has passes registered and none built yet.
-	pub(super) fn unbuilt_window_graph(&self) -> Option<SinkId> {
-		self.open_windows().find_map(|(sink_id, _, handle)| {
-			let unbuilt = !self.window_graphs.contains(&sink_id)
-				&& !self.sink_cameras.iter().any(|shown| shown.sink == sink_id)
-				&& self
-					.registrations
-					.iter()
-					.any(|registration| registration.scope == SinkScope::Window(handle));
-			unbuilt.then_some(sink_id)
-		})
-	}
-
-	/// Builds the passes registered for each open window without a camera, which closes those windows' graphs.
-	pub(super) fn build_window_graphs(&mut self) {
-		let mut built = false;
-		while let Some(sink_id) = self.unbuilt_window_graph() {
-			built = true;
-			let window = self.sinks[sink_id]
-				.as_ref()
-				.expect("Only open windows build graphs.")
-				.handle();
-			let passes = (0..self.registrations.len())
-				.filter(|index| self.registrations[*index].scope == SinkScope::Window(window))
-				.map(Planned::Pass)
-				.collect::<SmallVec<[_; 4]>>();
-			// A window without a camera has no scene, so there is a `main` only after a pass that replaces it.
-			self.add_sink_passes(sink_id, &passes, false);
-			self.window_graphs.push(sink_id);
-		}
-		if built {
-			self.declare_render_passes();
-		}
-	}
-
 	/// Builds `works` as the sink's post-scene nodes, in order, and returns whether one of them is terminal.
 	/// `scene_main` says whether a scene pipeline of the sink wrote a `main`.
 	pub(super) fn add_sink_passes<'w>(
 		&mut self,
+		registrations: &mut [Registration],
 		sink_id: SinkId,
 		works: impl IntoIterator<Item = &'w Planned, IntoIter: Clone>,
 		scene_main: bool,
 	) -> bool {
-		// Every pass builds through `self`, so the registrations step aside while they do.
-		let mut registrations = std::mem::take(&mut self.registrations);
 		let works = works.into_iter();
 		let overlays = works
 			.clone()
@@ -299,63 +367,8 @@ impl Renderer {
 			.collect::<SmallVec<[_; 16]>>();
 		let places = main_places(&overlays, scene_main);
 		for (work, place) in works.zip(&places) {
-			self.add_sink_pass(&mut registrations, sink_id, *place, work);
+			self.add_sink_pass(registrations, sink_id, *place, work);
 		}
-		self.registrations = registrations;
 		places.contains(&MainPlace::Terminal)
-	}
-
-	/// Declares a `render.pass.<name>` parameter for every registration, so adapters such as the console list the
-	/// passes this application has.
-	pub(super) fn declare_render_passes(&self) {
-		declare_render_passes(
-			&self.configuration,
-			self.registrations
-				.iter()
-				.map(|registration| (registration.name, registration.state)),
-		);
-	}
-
-	/// Instantiates all planned post-scene passes for a given sink.
-	pub(super) fn add_post_scene_render_passes_for_sink(&mut self, sink_id: SinkId) {
-		// The plan steps aside while the passes build through `self`.
-		let FusionCatalog::Planned(planned) = std::mem::replace(&mut self.fusions, FusionCatalog::Unread) else {
-			unreachable!("Sinks initialize only after the fusion catalog is planned.");
-		};
-		// A render image leaves out the passes registered for windows alone, and its last remaining pass writes it.
-		let image = matches!(self.sinks[sink_id], Some(SinkTarget::Image { .. }));
-		let works = planned
-			.iter()
-			.filter(|entry| match entry {
-				Planned::Pass(index) => !image || self.registrations[*index].scope == SinkScope::All,
-				Planned::Run { .. } => true,
-			})
-			.collect::<SmallVec<[_; 16]>>();
-		// The scene pipelines built before this, so a `main` here is the scene's.
-		let scene_main = self.render_targets.get("main", sink_id).is_some();
-		let terminal = self.add_sink_passes(sink_id, works, scene_main);
-		self.fusions = FusionCatalog::Planned(planned);
-		self.declare_render_passes();
-
-		// A graph whose passes are all overlays, or that has none, has no terminal pass that can receive the final
-		// target directly, so the scene's `main` is copied into it, under the overlays. A graph without a scene has no
-		// scene color to copy, so presenting the acquired swapchain is the complete frame operation in that case.
-		let final_target = self.final_target(sink_id);
-		if !terminal && scene_main {
-			let mut builder = self.sink_builder(sink_id, RenderNode::Presentation, MainPlace::Before);
-			let source = builder.read_from("main");
-			let copy = builder.bypass_copy(source, final_target);
-			builder.record_node();
-			self.sink_tails.push((sink_id, SinkTail::Presentation(copy)));
-		}
-
-		// The debug views tile over everything, so their pass is the sink's last node.
-		if self.debug_view_settings.enabled {
-			let mut builder = self.sink_builder(sink_id, RenderNode::DebugView, MainPlace::Before);
-			let pool = builder.debug_view_pool(ghi::AccessPolicies::READ);
-			let present = DebugViewPresentPass::new(&mut builder, &pool, final_target.into());
-			builder.record_node();
-			self.sink_tails.push((sink_id, SinkTail::DebugView(present)));
-		}
 	}
 }

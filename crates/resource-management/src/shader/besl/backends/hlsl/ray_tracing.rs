@@ -74,30 +74,13 @@ fn holds_16_bit_values(program: &besl::Program, type_node: &besl::NodeId) -> boo
 }
 
 impl<'p> Generator<'p> {
-	/// Reports whether the shader needs the ray tracing prelude: it is a ray tracing stage, runs ray queries, or
-	/// declares a `Hit` or an acceleration structure.
-	pub(crate) fn uses_ray_tracing(&self, stage: Stages, order: &[besl::NodeId], requirements: &IntrinsicRequirements) -> bool {
-		let program = self.program;
-		stage.is_ray_tracing()
-			|| requirements.uses_intersect
-			|| requirements.uses_trace_occlusion
-			|| order.iter().any(|node| super::super::declares_ray_tracing(program, node))
-	}
-
 	/// Emits what a shader that uses ray tracing declares before its own code: the `Hit` struct and the helpers of the
 	/// ray queries the shader runs.
 	///
 	/// The shader's own emission skips the `Hit` node, so the struct is declared once, before the helpers return it.
 	pub(crate) fn emit_ray_tracing_prelude(&self, string: &mut String, requirements: &IntrinsicRequirements) {
+		super::super::emit_hit_struct(self, string, Self::emit_type_name);
 		let hit = besl::HIT_STRUCT;
-		let _ = write!(string, "struct {hit}{{");
-		for (name, r#type) in besl::HIT_MEMBERS {
-			Self::emit_type_name(string, r#type);
-			string.push(' ');
-			Self::identifier(name).push_to(string);
-			string.push(';');
-		}
-		string.push_str("};\n");
 
 		let member = |name: &str| Self::identifier(name).to_string();
 		let fill_hit = |record: &str, distance: &str, custom: &str, geometry: &str, primitive: &str, barycentrics: &str| {

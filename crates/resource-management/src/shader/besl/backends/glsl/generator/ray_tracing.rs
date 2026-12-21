@@ -23,17 +23,6 @@ pub(crate) const CALL_DATA: &str = "_besl_call_data";
 pub(crate) const CLOSEST_HIT_MAIN: &str = "_besl_closest_hit_main";
 
 impl<'p> Generator<'p> {
-	/// Reports whether the shader needs GLSL's ray tracing support: it is a ray tracing stage, runs ray queries, or
-	/// declares a `Hit` or an acceleration structure.
-	pub(super) fn uses_ray_tracing(&self, stage: Stages, order: &[besl::NodeId], uses_ray_queries: bool) -> bool {
-		let program = self.program;
-		stage.is_ray_tracing()
-			|| uses_ray_queries
-			|| order
-				.iter()
-				.any(|node| super::super::super::declares_ray_tracing(program, node))
-	}
-
 	/// Reports whether the shader needs ray queries: it declares an acceleration structure, or tests rays against one.
 	pub(super) fn uses_ray_queries(&self, order: &[besl::NodeId], requirements: &IntrinsicRequirements) -> bool {
 		let program = self.program;
@@ -55,15 +44,7 @@ impl<'p> Generator<'p> {
 	///
 	/// The shader's own emission skips the `Hit` node, so the struct is declared once, before the helpers return it.
 	pub(super) fn emit_ray_tracing_prelude(&self, string: &mut String, requirements: &IntrinsicRequirements) {
-		self.emit_named_struct_start(string, besl::HIT_STRUCT);
-		for (name, r#type) in besl::HIT_MEMBERS {
-			self.emit_indentation(string, 1);
-			Self::emit_type_name(string, r#type);
-			string.push(' ');
-			Self::identifier(name).push_to(string);
-			self.emit_statement_end(string);
-		}
-		self.emit_struct_declaration_end(string);
+		super::super::super::emit_hit_struct(self, string, Self::emit_type_name);
 
 		let hit = besl::HIT_STRUCT;
 		if requirements.uses_intersect {

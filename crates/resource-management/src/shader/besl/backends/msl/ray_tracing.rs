@@ -41,17 +41,13 @@ impl<'p> Generator<'p> {
 	/// declares a `Hit` or an acceleration structure, in its own code or in a descriptor set it takes.
 	pub(crate) fn uses_ray_tracing(&self, stage: Stages, order: &[besl::NodeId], requirements: &IntrinsicRequirements) -> bool {
 		let program = self.program;
-		let declares_ray_tracing = super::super::declares_ray_tracing;
-		stage.is_ray_tracing()
-			|| requirements.uses_intersect
-			|| requirements.uses_trace_occlusion
-			|| order.iter().any(|node| declares_ray_tracing(program, node))
+		super::super::uses_ray_tracing(program, stage, order, requirements)
 			|| self
 				.argument_sets
 				.iter()
 				.flatten()
 				.flatten()
-				.any(|node| declares_ray_tracing(program, node))
+				.any(|node| super::super::declares_ray_tracing(program, node))
 	}
 
 	/// Emits what a shader that uses ray tracing declares before its own code: the `Hit` struct, the addresses a ray
@@ -60,15 +56,7 @@ impl<'p> Generator<'p> {
 	/// The shader's own emission skips the `Hit` node, so the struct is declared once, before the helpers return it.
 	pub(crate) fn emit_ray_tracing_prelude(&self, string: &mut String, stage: Stages, requirements: &IntrinsicRequirements) {
 		// Vectors are packed, as in every struct a buffer holds, so a hit has one layout in buffers and in calls.
-		self.emit_named_struct_start(string, besl::HIT_STRUCT);
-		for (name, r#type) in besl::HIT_MEMBERS {
-			self.emit_indentation(string, 1);
-			Self::emit_buffer_member_type(string, r#type);
-			string.push(' ');
-			Self::identifier(name).push_to(string);
-			self.emit_statement_end(string);
-		}
-		self.emit_struct_declaration_end(string);
+		super::super::emit_hit_struct(self, string, Self::emit_buffer_member_type);
 
 		if stage.is_ray_tracing() {
 			// A closest hit finds set `i` at position `i`. Its sets are the kernel's first sets, so the struct it declares

@@ -1240,14 +1240,9 @@ async fn variant_model<'v>(
 	let values = buffered_in_order(value_requests, 8).await?;
 	let variables = material_repr
 		.parameters
-		.iter()
+		.into_iter()
 		.zip(values)
-		.map(|(parameter, value)| VariantVariableModel {
-			value,
-			name: parameter.name.clone(),
-			r#type: parameter.r#type.clone(),
-			dynamic: parameter.dynamic,
-		})
+		.map(|(parameter, value)| VariantVariableModel { value, ..parameter })
 		.collect();
 	// A variant keeps each of its material's coverage settings it leaves out.
 	let (alpha_mode, double_sided) =
@@ -1435,7 +1430,7 @@ use crate::{
 	r#async::spawn_cpu_task,
 	online_docs_url, resource,
 	resources::shading::material::{
-		AssembledShader, MaterialModel, MaterialProgram, MaterialShader, ParameterModel, ProgramParameter, RenderModel, Shader, ShaderVariant,
+		AssembledShader, MaterialModel, MaterialProgram, MaterialShader, ParameterModel, ProgramParameter, Shader, ShaderVariant,
 		ShaderVariants, SpecializationConstant, SpecializedShaders, ValueModel, VariantModel, VariantVariableModel,
 	},
 	shader::{

@@ -46,14 +46,7 @@ impl<'p> Generator<'p> {
 		self.stage = shader_compilation_settings.stage;
 		let mut string = String::with_capacity(2048);
 		let order = ordered_shader_nodes(program, main_function_node, "HLSL");
-		crate::shader::generator::validate_workgroup_storage_stage(program, &shader_compilation_settings.stage, &order)?;
-		crate::shader::generator::validate_raster_builtins(program, &shader_compilation_settings.stage, &order)?;
-		let requirements = intrinsic_requirements(program, &order);
-		if requirements.uses_subgroup_intrinsics
-			&& !matches!(self.stage, Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. })
-		{
-			return Err(());
-		}
+		let requirements = prepare_shader_requirements(program, self.stage, &order, false)?;
 		self.mesh_uses_render_target_array_index = requirements.uses_render_target_array_index;
 		self.task_payloads.clear();
 		self.mesh_outputs.clear();
@@ -81,7 +74,7 @@ impl<'p> Generator<'p> {
 		self.raster_outputs.sort_by_key(|node| io_order(program, node));
 		self.mesh_outputs.sort_by_key(|node| io_order(program, node));
 		self.generate_hlsl_header_block(&mut string, shader_compilation_settings, &requirements);
-		if self.uses_ray_tracing(self.stage, &order, &requirements) {
+		if uses_ray_tracing(program, self.stage, &order, &requirements) {
 			self.emit_ray_tracing_prelude(&mut string, &requirements);
 		}
 		emit_set_bases(program, &mut string, &order, ShaderFormatting::new(self.minified).break_str())?;
@@ -94,15 +87,7 @@ impl<'p> Generator<'p> {
 		}
 
 		// Ray tracing stages exchange the payload in a call struct, which is declared right after the payload's struct.
-		let payload = match self.stage {
-			Stages::RayGeneration => super::super::invoke_payload(program, &order),
-			Stages::ClosestHit => match program[main_function_node].node() {
-				besl::Nodes::Function { return_type, .. } => Some(*return_type),
-				_ => None,
-			},
-			_ => None,
-		};
-		let payload = payload.and_then(|payload| program[payload].get_name());
+		let payload = ray_tracing_payload_name(program, self.stage, main_function_node, &order);
 
 		// Each constructed user struct gets its factory right after its declaration. Constructor calls are emitted after
 		// the struct they construct, so the factories are inserted once emission has recorded every call.

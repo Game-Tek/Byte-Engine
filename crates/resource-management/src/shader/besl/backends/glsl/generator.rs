@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use super::super::{intrinsic_requirements, is_two};
+use super::super::{is_two, prepare_shader_requirements, ray_tracing_payload_name, uses_ray_tracing};
 use crate::shader::generator::{
 	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_integer_besl_type,
 	is_texture_besl_type, ordered_shader_nodes,
@@ -112,14 +112,12 @@ impl<'p> Generator<'p> {
 			}
 		}
 		let push_constants = hoist_push_constant(program, &mut order);
-		crate::shader::generator::validate_workgroup_storage_stage(program, &shader_compilation_settings.stage, &order)?;
+		let requirements = prepare_shader_requirements(program, self.stage, &order, false)?;
 		self.task_payloads = order
 			.iter()
 			.filter(|node| matches!(program[*node].node(), besl::Nodes::TaskPayload { .. }))
 			.cloned()
 			.collect();
-		crate::shader::generator::validate_raster_builtins(program, &shader_compilation_settings.stage, &order)?;
-		let requirements = intrinsic_requirements(program, &order);
 		let ray_queries = self.uses_ray_queries(&order, &requirements);
 		let features = Features {
 			// Reachable code needs native 16-bit floating-point arithmetic when it declares or converts to an f16 type.
@@ -129,7 +127,7 @@ impl<'p> Generator<'p> {
 				}),
 			subgroups: requirements.uses_subgroup_intrinsics,
 			ray_queries,
-			ray_tracing: self.uses_ray_tracing(self.stage, &order, ray_queries),
+			ray_tracing: uses_ray_tracing(program, self.stage, &order, &requirements),
 			primitive_inputs: order
 				.iter()
 				.any(|node| matches!(program[node].node(), besl::Nodes::Input { per_primitive: true, .. })),
@@ -140,13 +138,6 @@ impl<'p> Generator<'p> {
 			samplers,
 			push_constants,
 		};
-		if features.subgroups
-			&& !matches!(
-				shader_compilation_settings.stage,
-				Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. }
-			) {
-			return Err(());
-		}
 
 		self.generate_glsl_header_block(&mut string, shader_compilation_settings, &features);
 		if features.ray_tracing {
@@ -154,15 +145,7 @@ impl<'p> Generator<'p> {
 		}
 
 		// Ray tracing stages exchange the payload as callable data, which is declared right after the payload's struct.
-		let payload = match self.stage {
-			Stages::RayGeneration => super::super::invoke_payload(program, &order),
-			Stages::ClosestHit => match program[main_function_node].node() {
-				besl::Nodes::Function { return_type, .. } => Some(*return_type),
-				_ => None,
-			},
-			_ => None,
-		};
-		let payload = payload.and_then(|payload| program[payload].get_name());
+		let payload = ray_tracing_payload_name(program, self.stage, main_function_node, &order);
 		for node in order {
 			if node == *main_function_node {
 				self.emit_entry_point(&mut string, &node)?;

@@ -188,17 +188,7 @@ impl<'p> Generator<'p> {
 		order: &[besl::NodeId],
 	) -> Result<String, ()> {
 		let program = self.program;
-		crate::shader::generator::validate_workgroup_storage_stage(program, &shader_compilation_settings.stage, order)?;
-		crate::shader::generator::validate_raster_builtins(program, &shader_compilation_settings.stage, order)?;
-		let intrinsic_requirements = intrinsic_requirements(program, order);
-		if intrinsic_requirements.uses_subgroup_intrinsics
-			&& !matches!(
-				shader_compilation_settings.stage,
-				Stages::Compute { .. } | Stages::Tile { .. } | Stages::Task { .. } | Stages::Mesh { .. }
-			)
-		{
-			return Err(());
-		}
+		let intrinsic_requirements = prepare_shader_requirements(program, shader_compilation_settings.stage, order, true)?;
 		self.collect_packed_mat4x3_members(order);
 		self.hidden_contexts = analyze_hidden_contexts(program, order);
 

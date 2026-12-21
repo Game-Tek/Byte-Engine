@@ -1,12 +1,10 @@
-use serde::Serialize;
-
 use crate::{
 	Link, Reference, Solver, resource,
 	resource::solver::SolveError,
 	types::{AlphaMode, ShaderTypes},
 };
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Material {
 	pub(crate) double_sided: bool,
 	pub(crate) alpha_mode: AlphaMode,
@@ -25,23 +23,7 @@ pub struct Material {
 	pub program: MaterialProgram,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct MaterialModel {
-	pub(crate) double_sided: bool,
-	pub(crate) alpha_mode: AlphaMode,
-	/// See [`Variant::displacement_bound`].
-	pub(crate) displacement_bound: f32,
-
-	pub(crate) shaders: Vec<MaterialShader>,
-
-	/// See [`Material::domain`].
-	pub domain: String,
-
-	pub parameters: Vec<ParameterModel>,
-
-	/// See [`Material::program`].
-	pub program: MaterialProgram,
-}
+pub type MaterialModel = Material;
 
 /// Retained BEMX graph and parameter bindings read via [`MaterialProgram::graph`] / [`MaterialProgram::parameters`] by assembled-shader renderers.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -98,10 +80,10 @@ impl Material {
 	}
 }
 
-super::super::impl_resource_model!(Material, MaterialModel, "Material", references = material_references);
+super::super::impl_direct_resource!(Material, "Material", references = material_references);
 
 /// Lists the material's shaders, then the images its parameters name.
-fn material_references(material: &MaterialModel) -> Vec<&str> {
+fn material_references(material: &Material) -> Vec<&str> {
 	material
 		.shaders
 		.iter()
@@ -123,50 +105,7 @@ fn image_reference(value: &ValueModel) -> Option<&str> {
 	}
 }
 
-impl crate::StoredModel for MaterialModel {
-	type Resource = Material;
-
-	fn solve_stored<'de>(
-		gr: crate::SerializableResource,
-		reader: crate::resource::resource_handler::MultiResourceReader,
-		_: &'de dyn resource::ReadStorageBackend,
-	) -> crate::r#async::BoxedFuture<'de, Result<Reference<Material>, SolveError>> {
-		crate::r#async::future(async move {
-			let MaterialModel {
-				double_sided,
-				alpha_mode,
-				displacement_bound,
-				shaders,
-				domain,
-				parameters,
-				program,
-			} = crate::from_slice(&gr.resource).map_err(|e| SolveError::DeserializationFailed(e.to_string()))?;
-
-			Ok(Reference::from_stored(
-				gr,
-				Material {
-					double_sided,
-					displacement_bound,
-					alpha_mode,
-					shaders,
-					domain,
-					parameters,
-					program,
-				},
-				reader,
-			))
-		})
-	}
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct VariantVariableModel {
-	pub name: String,
-	pub r#type: String,
-	pub value: ValueModel,
-	/// If `true`, value is a runtime-mutable default; if `false`, compiled statically into the program.
-	pub dynamic: bool,
-}
+pub type VariantVariableModel = ParameterModel;
 
 #[derive(Debug, serde::Serialize)]
 pub struct Variant {
@@ -306,7 +245,9 @@ impl crate::StoredModel for VariantModel {
 pub use crate::shader::besl::evaluation::{BindingKind, TextureView};
 
 /// The `Binding` struct preserves one flat shader resource requirement in persisted material artifacts.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(
+	Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct Binding {
 	pub name: String,
 	pub slot: u32,
@@ -369,21 +310,6 @@ impl Binding {
 	}
 }
 
-impl From<crate::shader::besl::evaluation::BindingUsage> for Binding {
-	/// Persists one reflected BESL binding, keeping its authored name for runtime lookups.
-	fn from(binding: crate::shader::besl::evaluation::BindingUsage) -> Self {
-		Self::named(
-			binding.name,
-			binding.slot,
-			binding.kind,
-			binding.count,
-			binding.buffer_stride,
-			binding.read,
-			binding.write,
-		)
-	}
-}
-
 /// Persisted descriptor set layout shared across shaders taking the same layer (compare via [`Self::identity`]).
 /// `bindings` holds the full native layout; `used` bitmask marks only bindings this shader actually accesses.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -401,7 +327,7 @@ impl SetInterface {
 	pub fn new(set: crate::shader::besl::evaluation::SetUsage, own_layout: &str) -> Self {
 		Self {
 			layout: set.layout.unwrap_or_else(|| own_layout.to_string()),
-			bindings: set.bindings.into_iter().map(Binding::from).collect(),
+			bindings: set.bindings,
 			used: set.used,
 		}
 	}
@@ -700,14 +626,6 @@ pub struct ShaderVariant {
 	pub size: u32,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct RenderModel {
-	/// The name of the model.
-	pub name: String,
-	/// The render pass of the model.
-	pub pass: String,
-}
-
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ValueModel {
 	Scalar(f32),
@@ -723,12 +641,6 @@ pub struct ParameterModel {
 	pub r#type: String,
 	pub name: String,
 	pub value: ValueModel,
-	/// Whether the application can change the value at runtime; see [`VariantVariableModel::dynamic`].
+	/// If `true`, value is a runtime-mutable default; if `false`, compiled statically into the program.
 	pub dynamic: bool,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub enum Property {
-	Factor(ValueModel),
-	Texture(String),
 }

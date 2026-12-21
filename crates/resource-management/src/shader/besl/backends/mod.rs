@@ -737,6 +737,77 @@ pub(crate) struct IntrinsicRequirements {
 	pub(crate) uses_texture_size: bool,
 }
 
+/// Validates stage-specific storage, raster builtins, and subgroup usage, returning the shader's intrinsic requirements.
+pub(crate) fn prepare_shader_requirements(
+	program: &besl::Program,
+	stage: crate::shader::generator::Stages,
+	order: &[besl::NodeId],
+	allow_tile_subgroups: bool,
+) -> Result<IntrinsicRequirements, ()> {
+	crate::shader::generator::validate_workgroup_storage_stage(program, &stage, order)?;
+	crate::shader::generator::validate_raster_builtins(program, &stage, order)?;
+	let requirements = intrinsic_requirements(program, order);
+	let subgroups_allowed = matches!(
+		stage,
+		crate::shader::generator::Stages::Compute { .. }
+			| crate::shader::generator::Stages::Task { .. }
+			| crate::shader::generator::Stages::Mesh { .. }
+	) || (allow_tile_subgroups && matches!(stage, crate::shader::generator::Stages::Tile { .. }));
+	if requirements.uses_subgroup_intrinsics && !subgroups_allowed {
+		return Err(());
+	}
+	Ok(requirements)
+}
+
+/// Reports whether the shader needs ray tracing support: it is a ray tracing stage, runs ray queries, or
+/// declares a `Hit` or an acceleration structure.
+pub(crate) fn uses_ray_tracing(
+	program: &besl::Program,
+	stage: crate::shader::generator::Stages,
+	order: &[besl::NodeId],
+	requirements: &IntrinsicRequirements,
+) -> bool {
+	stage.is_ray_tracing()
+		|| requirements.uses_intersect
+		|| requirements.uses_trace_occlusion
+		|| order.iter().any(|node| declares_ray_tracing(program, node))
+}
+
+/// Returns the payload struct name for ray tracing stages (`invoke` payload for ray generation, return type for closest hit).
+pub(crate) fn ray_tracing_payload_name(
+	program: &besl::Program,
+	stage: crate::shader::generator::Stages,
+	main: &besl::NodeId,
+	order: &[besl::NodeId],
+) -> Option<besl::Name> {
+	let payload = match stage {
+		crate::shader::generator::Stages::RayGeneration => invoke_payload(program, order),
+		crate::shader::generator::Stages::ClosestHit => match program[main].node() {
+			besl::Nodes::Function { return_type, .. } => Some(*return_type),
+			_ => None,
+		},
+		_ => None,
+	};
+	payload.and_then(|payload| program[payload].get_name())
+}
+
+/// Emits the ray-tracing `Hit` struct using `emit_member_type` for each field's backend type.
+pub(crate) fn emit_hit_struct<'a, G: crate::shader::generator::NodeEmitter<'a>>(
+	generator: &G,
+	string: &mut String,
+	emit_member_type: impl Fn(&mut String, &str),
+) {
+	generator.emit_named_struct_start(string, besl::HIT_STRUCT);
+	for (name, r#type) in besl::HIT_MEMBERS {
+		generator.emit_indentation(string, 1);
+		emit_member_type(string, r#type);
+		string.push(' ');
+		G::identifier(name).push_to(string);
+		generator.emit_statement_end(string);
+	}
+	generator.emit_struct_declaration_end(string);
+}
+
 /// Records the intrinsics that the code of every node in `order` calls, walking each body once.
 ///
 /// It does not search the bodies of called functions, so pass every emitted function, as

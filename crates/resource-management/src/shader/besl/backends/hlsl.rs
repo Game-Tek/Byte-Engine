@@ -5,8 +5,7 @@ use super::{
 	ray_tracing_payload_name, runtime_buffer_element, uses_ray_tracing,
 };
 use crate::shader::generator::{
-	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_integer_besl_type,
-	ordered_shader_nodes,
+	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, is_integer_besl_type, ordered_shader_nodes,
 };
 
 mod analysis;

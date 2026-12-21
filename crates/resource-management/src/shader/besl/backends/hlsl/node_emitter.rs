@@ -459,17 +459,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			return;
 		}
 
-		self.emit_wrapped_expression(string, left);
-		// BESL numeric access always remains an HLSL subscript, including when
-		// its left side is itself an array-element expression.
-		if !right_is_member {
-			string.push('[');
-			self.emit_node_string(string, right);
-			string.push(']');
-		} else {
-			string.push('.');
-			self.emit_node_string(string, right);
-		}
+		self.emit_default_accessor_expression(string, left, right);
 	}
 	// Keep the intrinsic table contiguous because each arm defines one exact HLSL lowering contract.
 	#[allow(clippy::too_many_lines)]
@@ -507,7 +497,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 			| "hit_primitive_index"
 			| "hit_barycentrics"
 			| "ray_origin"
-			| "ray_direction" => return Self::emit_hit_value(string, name),
+			| "ray_direction" => return super::super::emit_call_data_hit_value::<Self>(string, name),
 			// These call the helpers the ray tracing prelude and the call struct declare. An acceleration structure
 			// binding is a global, so it passes like any other argument.
 			"intersect" => "_besl_intersect($*)",
@@ -669,7 +659,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 					"subgroup_exclusive_count" => "WavePrefixCountBits",
 					"subgroup_broadcast_u32" | "subgroup_broadcast_f32" => "WaveReadLaneAt",
 					"subgroup_shuffle_xor_f32" => "_besl_subgroup_shuffle_xor_f32",
-					"fma" if matches!(program.name(*r#return), Some("f16" | "vec2f16" | "vec3f16" | "vec4f16")) => {
+					"fma" if program.name(*r#return).is_some_and(crate::shader::generator::is_f16_besl_type) => {
 						"_besl_fma_f16"
 					}
 					"fma" => "mad",

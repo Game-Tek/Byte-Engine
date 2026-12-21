@@ -8,60 +8,29 @@ impl<'p> Generator<'p> {
 
 	/// Emits the fixed vertex output and the authored per-vertex and per-primitive mesh outputs.
 	pub(crate) fn emit_mesh_output_structs(&self, string: &mut String) {
-		let formatting = ShaderFormatting::new(self.minified);
-		self.emit_named_struct_start(string, "VertexOutput");
-		formatting.push_indentation(string, 1);
-		// Raster positions are invariant, so a second draw over the same triangles reaches the depth a first one wrote.
-		string.push_str("precise float4 position : SV_Position");
-		formatting.push_statement_end(string);
-		self.emit_mesh_output_fields(string, true);
-		self.emit_struct_declaration_end(string);
-
-		self.emit_named_struct_start(string, "PrimitiveOutput");
-		if self.mesh_uses_render_target_array_index {
-			formatting.push_indentation(string, 1);
-			string.push_str("uint32_t render_target_array_index : SV_RenderTargetArrayIndex");
-			formatting.push_statement_end(string);
-		}
-		self.emit_mesh_output_fields(string, false);
-		self.emit_struct_declaration_end(string);
-	}
-
-	/// Emits the mesh output arrays of one rate as fields of their native vertex or primitive struct.
-	fn emit_mesh_output_fields(&self, string: &mut String, vertex_rate: bool) {
-		let program = self.program;
-		let formatting = ShaderFormatting::new(self.minified);
-		for output in &self.mesh_outputs {
-			let output = &program[output];
-			let besl::Nodes::Output {
-				name,
-				location,
-				format,
-				count: Some(_),
-				per_vertex,
-			} = output.node()
-			else {
-				continue;
-			};
-			if *per_vertex != vertex_rate {
-				continue;
-			}
-
-			formatting.push_indentation(string, 1);
-			let format = &program[format];
-			let besl_type = program.text(format.get_name().unwrap());
-			let type_name = Self::translate_type(besl_type);
-			if is_integer_besl_type(besl_type) {
-				string.push_str("nointerpolation ");
-			}
-			let _ = write!(
-				string,
-				"{} {} : TEXCOORD{location}",
-				type_name,
-				Self::identifier(program.text(*name))
-			);
-			formatting.push_statement_end(string);
-		}
+		super::super::emit_mesh_output_structs(
+			self,
+			string,
+			&self.mesh_outputs,
+			// Raster positions are invariant, so a second draw over the same triangles reaches the depth a first one wrote.
+			"precise float4 position : SV_Position",
+			self.mesh_uses_render_target_array_index
+				.then_some("uint32_t render_target_array_index : SV_RenderTargetArrayIndex"),
+			|string, name, format, location| {
+				self.emit_indentation(string, 1);
+				let besl_type = self.program.name(*format).unwrap();
+				if is_integer_besl_type(besl_type) {
+					string.push_str("nointerpolation ");
+				}
+				let _ = write!(
+					string,
+					"{} {} : TEXCOORD{location}",
+					Self::translate_type(besl_type),
+					Self::identifier(name)
+				);
+				self.emit_statement_end(string);
+			},
+		);
 	}
 
 	/// Emits raster stage I/O as mutable entry-point parameters because HLSL semantic globals are immutable.

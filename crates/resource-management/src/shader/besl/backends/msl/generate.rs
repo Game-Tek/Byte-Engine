@@ -37,10 +37,12 @@ impl<'p> Generator<'p> {
 		let main = program.get_main().ok_or(())?;
 		self.tile_threadgroup_memory.clear();
 		let mut order = ordered_shader_nodes(program, &main, "MSL");
-		Self::append_declared_bindings(program, &program.root(), &mut order);
-		if matches!(shader_compilation_settings.stage, Stages::RayGeneration) {
-			Self::append_declared_push_constant(program, &program.root(), &mut order);
-		}
+		Self::append_declared_resources(
+			program,
+			&program.root(),
+			&mut order,
+			matches!(shader_compilation_settings.stage, Stages::RayGeneration),
+		);
 		self.collect_argument_sets(&program.root(), shader_compilation_settings.stage.is_ray_tracing())?;
 		self.generate_order(shader_compilation_settings, &main, &order)
 	}
@@ -100,8 +102,14 @@ impl<'p> Generator<'p> {
 		Ok(())
 	}
 
-	/// Appends authored binding declarations without traversing unreachable executable nodes.
-	fn append_declared_bindings(program: &besl::Program, node: &besl::NodeId, order: &mut Vec<besl::NodeId>) {
+	/// Appends authored binding (and, when `include_push_constant`, push-constant) declarations and their storage
+	/// structs without traversing unreachable executable nodes.
+	fn append_declared_resources(
+		program: &besl::Program,
+		node: &besl::NodeId,
+		order: &mut Vec<besl::NodeId>,
+		include_push_constant: bool,
+	) {
 		match program[node].node() {
 			besl::Nodes::Binding { r#type, .. } => {
 				match r#type {
@@ -122,6 +130,14 @@ impl<'p> Generator<'p> {
 					order.push(*node);
 				}
 			}
+			besl::Nodes::PushConstant { members } if include_push_constant => {
+				for member in members {
+					Self::append_storage_type_declarations(program, member, order);
+				}
+				if !order.contains(node) {
+					order.push(*node);
+				}
+			}
 			// A layer's set belongs to the shader only when `main` takes the layer.
 			besl::Nodes::Scope { children, .. }
 			| besl::Nodes::Layer {
@@ -130,33 +146,7 @@ impl<'p> Generator<'p> {
 				..
 			} => {
 				for child in children {
-					Self::append_declared_bindings(program, child, order);
-				}
-			}
-			_ => {}
-		}
-	}
-
-	/// Appends the push constant block `program` declares, and the structs its members use, when code reachable from
-	/// `main` doesn't reach it.
-	fn append_declared_push_constant(program: &besl::Program, node: &besl::NodeId, order: &mut Vec<besl::NodeId>) {
-		match program[node].node() {
-			besl::Nodes::PushConstant { members } => {
-				for member in members {
-					Self::append_storage_type_declarations(program, member, order);
-				}
-				if !order.contains(node) {
-					order.push(*node);
-				}
-			}
-			besl::Nodes::Scope { children, .. }
-			| besl::Nodes::Layer {
-				members: children,
-				entry: Some(_),
-				..
-			} => {
-				for child in children {
-					Self::append_declared_push_constant(program, child, order);
+					Self::append_declared_resources(program, child, order, include_push_constant);
 				}
 			}
 			_ => {}
@@ -455,26 +445,18 @@ impl<'p> Generator<'p> {
 	/// Emits an accessor path without converting its final packed matrix storage value.
 	pub(crate) fn emit_accessor_expression_raw(&mut self, string: &mut String, left: &besl::NodeId, right: &besl::NodeId) {
 		let program = self.program;
-		self.emit_wrapped_expression(string, left);
 		// Array buffers are element pointers; struct buffers point at their wrapper.
 		if runtime_buffer_element(program, left).is_some() {
+			self.emit_wrapped_expression(string, left);
 			string.push('[');
 			self.emit_node_string(string, right);
 			string.push(']');
 		} else if program[left].node().is_buffer_binding(program) {
+			self.emit_wrapped_expression(string, left);
 			string.push_str("->");
 			self.emit_node_string(string, right);
-		} else if !matches!(
-			program[right].node(),
-			besl::Nodes::Expression(besl::Expressions::Member { .. })
-		) && program[left].node().is_indexable(program)
-		{
-			string.push('[');
-			self.emit_node_string(string, right);
-			string.push(']');
 		} else {
-			string.push('.');
-			self.emit_node_string(string, right);
+			self.emit_default_accessor_expression(string, left, right);
 		}
 	}
 

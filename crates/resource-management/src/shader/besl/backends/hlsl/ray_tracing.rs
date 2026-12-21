@@ -9,21 +9,9 @@
 
 use std::fmt::Write as _;
 
-use super::super::{IntrinsicRequirements, hit_member};
+use super::super::{CALL_DATA, CALL_STRUCT, CLOSEST_HIT_MAIN, IntrinsicRequirements};
 use super::Generator;
 use crate::shader::generator::{NodeEmitter, ShaderFormatting, Stages};
-
-/// Names the struct a ray generation shader and the closest hits it runs exchange: the payload, then the hit.
-pub(crate) const CALL_STRUCT: &str = "_besl_call";
-
-/// Names a closest hit's copy of the call it shades, which its helpers read the hit from.
-///
-/// DXR passes a callable shader its data as an entry point parameter, which helpers can't reach, so the entry point
-/// copies it into this static and back.
-pub(crate) const CALL_DATA: &str = "_besl_call_data";
-
-/// Names the function that runs a closest hit's `main`, which the callable entry point calls.
-pub(crate) const CLOSEST_HIT_MAIN: &str = "_besl_closest_hit_main";
 
 /// Names the form a payload takes inside [`CALL_STRUCT`]: the payload with each 16-bit member widened to 32 bits.
 ///
@@ -228,30 +216,9 @@ impl<'p> Generator<'p> {
 	///
 	/// Fails when `main` doesn't take the payload as its only parameter.
 	pub(crate) fn emit_closest_hit_entry_point(&mut self, string: &mut String, main: &besl::NodeId) -> Result<(), ()> {
-		let program = self.program;
 		// Entry normalization leaves the payload as the only parameter of a `main` that returns it. `main` stays a
 		// function of its own, so its `return` statements keep returning the payload.
-		{
-			let node = &program[main];
-			let besl::Nodes::Function {
-				params,
-				return_type,
-				statements,
-				..
-			} = node.node()
-			else {
-				return Err(());
-			};
-			if params.len() != 1 {
-				return Err(());
-			}
-			Self::emit_type_name(string, program.name(*return_type).ok_or(())?);
-			let _ = write!(string, " {CLOSEST_HIT_MAIN}(");
-			self.emit_function_parameters(string, params);
-			ShaderFormatting::new(self.minified).push_block_start(string);
-			self.emit_function_statement_block(string, statements, 1);
-			self.emit_block_end(string);
-		}
+		self.emit_function_as(string, main, CLOSEST_HIT_MAIN, 1)?;
 		let break_str = ShaderFormatting::new(self.minified).break_str();
 		let _ = write!(string, "[shader(\"callable\")]{break_str}void ");
 		Self::identifier("main").push_to(string);
@@ -260,10 +227,5 @@ impl<'p> Generator<'p> {
 			"(inout {CALL_STRUCT} data){{{CALL_DATA}=data;{CALL_DATA}.payload={WIDEN_PAYLOAD}({CLOSEST_HIT_MAIN}({NARROW_PAYLOAD}({CALL_DATA}.payload)));data={CALL_DATA};}}{break_str}"
 		);
 		Ok(())
-	}
-
-	/// Writes the value of a closest hit's stage value `name`, such as `hit_distance`: a member of the hit it shades.
-	pub(crate) fn emit_hit_value(string: &mut String, name: &str) {
-		let _ = write!(string, "{CALL_DATA}.hit.{}", Self::identifier(hit_member(name)));
 	}
 }

@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 
 use utils::Extent;
 
@@ -518,8 +519,13 @@ impl Settings {
 	}
 }
 
+/// True for 16-bit floating-point BESL scalar and vector types.
+pub(crate) fn is_f16_besl_type(name: &str) -> bool {
+	matches!(name, "f16" | "vec2f16" | "vec3f16" | "vec4f16")
+}
+
 fn type_uses_f16(program: &besl::Program, r#type: &besl::NodeId) -> bool {
-	matches!(program.name(*r#type), Some("f16" | "vec2f16" | "vec3f16" | "vec4f16"))
+	program.name(*r#type).is_some_and(is_f16_besl_type)
 }
 
 /// Reports whether a node resolves to a value that uses f16 components.
@@ -534,7 +540,7 @@ fn expression_uses_f16(program: &besl::Program, node: &besl::NodeId) -> bool {
 		| besl::Nodes::Specialization { r#type, .. }
 		| besl::Nodes::Const { r#type, .. }
 		| besl::Nodes::Expression(besl::Expressions::VariableDeclaration { r#type, .. }) => type_uses_f16(program, r#type),
-		besl::Nodes::Struct { name, .. } => matches!(program.text(*name), "f16" | "vec2f16" | "vec3f16" | "vec4f16"),
+		besl::Nodes::Struct { name, .. } => is_f16_besl_type(program.text(*name)),
 		besl::Nodes::Function { return_type, .. }
 		| besl::Nodes::Intrinsic {
 			r#return: return_type, ..
@@ -712,6 +718,63 @@ pub(crate) trait NodeEmitter<'p> {
 		string.push_str(ShaderFormatting::new(self.minified()).break_str());
 	}
 
+	/// Emits a complete `struct <name> { <members...> };` declaration.
+	fn emit_named_struct(&mut self, string: &mut String, name: impl std::fmt::Display, members: &[besl::NodeId]) {
+		let formatting = ShaderFormatting::new(self.minified());
+		self.emit_named_struct_start(string, name);
+		emit_statement_block(string, formatting, members, 1, |string, member| self.emit_node(string, member));
+		self.emit_struct_declaration_end(string);
+	}
+
+	/// Emits a workgroup-shared declaration (`<qualifier> <type> <name>[<count>];`).
+	fn emit_workgroup_declaration(
+		&self,
+		string: &mut String,
+		qualifier: &str,
+		indent: usize,
+		name: &str,
+		format: &besl::NodeId,
+		count: Option<NonZeroUsize>,
+	) {
+		self.emit_indentation(string, indent);
+		let _ = write!(
+			string,
+			"{qualifier} {} {}",
+			Self::type_identifier(self.program().name(*format).unwrap()),
+			Self::identifier(name)
+		);
+		if let Some(count) = count {
+			let _ = write!(string, "[{count}]");
+		}
+		self.emit_statement_end(string);
+	}
+
+	/// Emits a C-style constant declaration (`<qualifier> T name[N] = { ... };`) with brace-initialization for native arrays.
+	fn emit_c_const_node(
+		&mut self,
+		string: &mut String,
+		qualifier: &str,
+		name: &str,
+		r#type: &besl::NodeId,
+		value: &besl::NodeId,
+	) {
+		let program = self.program();
+		let type_name = program.name(*r#type).unwrap();
+		string.push_str(qualifier);
+		string.push(' ');
+		Self::emit_c_declaration(string, name, type_name);
+		string.push_str(" = ");
+		// Short scalar arrays lower to vectors; only native arrays take a brace initializer.
+		if let Some(elements) = array_constructor_elements(program, value) {
+			string.push('{');
+			self.emit_call_arguments(string, elements);
+			string.push('}');
+		} else {
+			self.emit_node(string, value);
+		}
+		self.emit_statement_end(string);
+	}
+
 	/// Emits the shared task/mesh payload struct with each `task_payload` array in order so both stages match layouts.
 	fn emit_task_payload_struct<'a>(
 		&self,
@@ -822,9 +885,18 @@ pub(crate) trait NodeEmitter<'p> {
 
 	/// Emits `left.right` or `left[right]`, parenthesizing compound `left` since postfix ops bind tighter.
 	fn emit_accessor_expression(&mut self, string: &mut String, left: &besl::NodeId, right: &besl::NodeId) {
+		self.emit_default_accessor_expression(string, left, right);
+	}
+
+	/// Default `left.right` / `left[right]` emission for backends whose [`Self::emit_accessor_expression`] override
+	/// handles backend-specific targets first and delegates the general case here.
+	fn emit_default_accessor_expression(&mut self, string: &mut String, left: &besl::NodeId, right: &besl::NodeId) {
 		let program = self.program();
 		self.emit_wrapped_expression(string, left);
-		if program[left].node().is_indexable(program) {
+		if !matches!(
+			program[right].node(),
+			besl::Nodes::Expression(besl::Expressions::Member { .. })
+		) {
 			string.push('[');
 			self.emit_node(string, right);
 			string.push(']');
@@ -832,6 +904,37 @@ pub(crate) trait NodeEmitter<'p> {
 			string.push('.');
 			self.emit_node(string, right);
 		}
+	}
+
+	/// Emits `function` under unescaped backend `name` after verifying its parameter count.
+	fn emit_function_as(
+		&mut self,
+		string: &mut String,
+		function: &besl::NodeId,
+		name: &str,
+		expected_parameters: usize,
+	) -> Result<(), ()> {
+		let program = self.program();
+		let besl::Nodes::Function {
+			params,
+			return_type,
+			statements,
+			..
+		} = program[function].node()
+		else {
+			return Err(());
+		};
+		if params.len() != expected_parameters {
+			return Err(());
+		}
+		Self::emit_type_name(string, program.name(*return_type).ok_or(())?);
+		let _ = write!(string, " {name}(");
+		self.emit_function_parameters(string, params);
+		self.emit_function_extra_parameters(string, function, name, !params.is_empty());
+		ShaderFormatting::new(self.minified()).push_block_start(string);
+		self.emit_function_statement_block(string, statements, 1);
+		self.emit_block_end(string);
+		Ok(())
 	}
 
 	fn emit_function_node(
@@ -941,11 +1044,7 @@ pub(crate) trait NodeEmitter<'p> {
 		if template.is_some() || is_builtin_struct_type(name) {
 			return;
 		}
-
-		let formatting = ShaderFormatting::new(self.minified());
-		self.emit_named_struct_start(string, Self::identifier(name));
-		emit_statement_block(string, formatting, fields, 1, |string, field| self.emit_node(string, field));
-		self.emit_struct_declaration_end(string);
+		self.emit_named_struct(string, Self::identifier(name), fields);
 	}
 
 	/// Emits a local/parameter declaration (default GLSL-style `T[N] x`; override for C-style `T x[N]`).

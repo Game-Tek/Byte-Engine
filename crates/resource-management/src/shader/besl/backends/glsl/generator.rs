@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 use super::super::{is_two, prepare_shader_requirements, ray_tracing_payload_name, uses_ray_tracing};
 use crate::shader::generator::{
-	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_integer_besl_type,
-	is_texture_besl_type, ordered_shader_nodes,
+	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_f16_besl_type,
+	is_integer_besl_type, is_texture_besl_type, ordered_shader_nodes,
 };
 
 pub(super) mod mesh_shading;
@@ -123,7 +123,7 @@ impl<'p> Generator<'p> {
 			// Reachable code needs native 16-bit floating-point arithmetic when it declares or converts to an f16 type.
 			f16: requirements.uses_f16
 				|| order.iter().any(|node| {
-					matches!(program[node].node(), besl::Nodes::Struct { name, .. } if matches!(program.text(*name), "f16" | "vec2f16" | "vec3f16" | "vec4f16"))
+					matches!(program[node].node(), besl::Nodes::Struct { name, .. } if is_f16_besl_type(program.text(*name)))
 				}),
 			subgroups: requirements.uses_subgroup_intrinsics,
 			ray_queries,
@@ -172,31 +172,6 @@ impl<'p> Generator<'p> {
 				Ok(())
 			}
 		}
-	}
-
-	/// Emits `main` under unescaped backend `name` after verifying its parameter count.
-	fn emit_main_as(&mut self, string: &mut String, main: &besl::NodeId, name: &str, parameters: usize) -> Result<(), ()> {
-		let program = self.program;
-		let node = &program[main];
-		let besl::Nodes::Function {
-			params,
-			return_type,
-			statements,
-			..
-		} = node.node()
-		else {
-			return Err(());
-		};
-		if params.len() != parameters {
-			return Err(());
-		}
-		Self::emit_type_name(string, program.name(*return_type).ok_or(())?);
-		let _ = write!(string, " {name}(");
-		self.emit_function_parameters(string, params);
-		ShaderFormatting::new(self.minified).push_block_start(string);
-		self.emit_function_statement_block(string, statements, 1);
-		self.emit_block_end(string);
-		Ok(())
 	}
 
 	/// Emits the GLSL version, stage, extension, and layout declarations.
@@ -369,8 +344,14 @@ impl<'p> Generator<'p> {
 		};
 		match r#type {
 			besl::BindingTypes::CombinedImageSampler { format, texels, .. } => {
-				string.push_str(combined_sampler_type(format, texels.is_some()));
-				string.push('(');
+				let unsigned = texels.is_some();
+				let prefix = if unsigned { "u" } else { "" };
+				let suffix = if unsigned && format != "Texture3D" {
+					"2D"
+				} else {
+					texture_shape_suffix(format)
+				};
+				let _ = write!(string, "{prefix}sampler{suffix}(");
 				self.emit_texture_and_sampler(string, binding, index);
 				string.push(')');
 			}
@@ -478,12 +459,12 @@ impl<'p> Generator<'p> {
 
 	/// Declares, once per shader, the resource heap alias that a texture parameter of BESL type `type_name` reads.
 	fn declare_parameter_texture(&mut self, string: &mut String, type_name: &str) {
-		let texture_type = parameter_texture_type(type_name);
-		let bit = match texture_type {
-			"texture3D" => 1,
-			"textureCube" => 2,
-			"textureCubeArray" => 4,
-			"texture2DArray" => 8,
+		let suffix = texture_shape_suffix(type_name);
+		let bit = match suffix {
+			"3D" => 1,
+			"Cube" => 2,
+			"CubeArray" => 4,
+			"2DArray" => 8,
 			_ => 16,
 		};
 		if self.declared_parameter_textures & bit != 0 {
@@ -492,7 +473,7 @@ impl<'p> Generator<'p> {
 		self.declared_parameter_textures |= bit;
 		let _ = write!(
 			string,
-			"layout(descriptor_heap,descriptor_stride={RESOURCE_DESCRIPTOR_STRIDE}) uniform {texture_type} _besl_{texture_type}[];{}",
+			"layout(descriptor_heap,descriptor_stride={RESOURCE_DESCRIPTOR_STRIDE}) uniform texture{suffix} _besl_texture{suffix}[];{}",
 			ShaderFormatting::new(self.minified).break_str()
 		);
 	}
@@ -650,40 +631,14 @@ fn interface_type(besl_type: &str) -> &str {
 	}
 }
 
-/// Returns the samplerless resource-heap texture declaration for `format` (`unsigned` for integer texels).
-fn texture_declaration(format: &str, unsigned: bool) -> &'static str {
-	match (format, unsigned) {
-		("Texture3D", true) => "uniform utexture3D",
-		(_, true) => "uniform utexture2D",
-		("Texture3D", false) => "uniform texture3D",
-		("TextureCube", false) => "uniform textureCube",
-		("TextureCubeArray", false) => "uniform textureCubeArray",
-		("ArrayTexture2D", false) => "uniform texture2DArray",
-		(_, false) => "uniform texture2D",
-	}
-}
-
-/// Returns the GLSL texture type that a texture parameter of BESL type `type_name` reads its texture as.
-fn parameter_texture_type(type_name: &str) -> &'static str {
-	match type_name {
-		"Texture3D" => "texture3D",
-		"TextureCube" => "textureCube",
-		"TextureCubeArray" => "textureCubeArray",
-		"ArrayTexture2D" => "texture2DArray",
-		_ => "texture2D",
-	}
-}
-
-/// Returns the combined GLSL sampler type for `format` (`unsigned` for integer texels).
-fn combined_sampler_type(format: &str, unsigned: bool) -> &'static str {
-	match (format, unsigned) {
-		("Texture3D", true) => "usampler3D",
-		(_, true) => "usampler2D",
-		("Texture3D", false) => "sampler3D",
-		("TextureCube", false) => "samplerCube",
-		("TextureCubeArray", false) => "samplerCubeArray",
-		("ArrayTexture2D", false) => "sampler2DArray",
-		(_, false) => "sampler2D",
+/// Returns the GLSL dimensionality suffix (`2D`, `3D`, `Cube`, `CubeArray`, `2DArray`) for a BESL texture shape.
+fn texture_shape_suffix(format: &str) -> &'static str {
+	match format {
+		"Texture3D" => "3D",
+		"TextureCube" => "Cube",
+		"TextureCubeArray" => "CubeArray",
+		"ArrayTexture2D" => "2DArray",
+		_ => "2D",
 	}
 }
 
@@ -818,7 +773,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			| "hit_primitive_index"
 			| "hit_barycentrics"
 			| "ray_origin"
-			| "ray_direction" => return Self::emit_hit_value(string, name),
+			| "ray_direction" => return super::super::emit_call_data_hit_value::<Self>(string, name),
 			// These call the helpers the ray tracing prelude and the callable data declare.
 			"intersect" => "_besl_intersect($a0$,$1$,$2$,$3$,$4$,$5)",
 			"trace_occlusion" => "_besl_trace_occlusion($a0$,$1$,$2$,$3$,$4$,$5)",
@@ -1029,12 +984,11 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			&& is_texture_besl_type(type_name)
 		{
 			let parameter = Self::identifier(program.text(name));
+			let suffix = texture_shape_suffix(type_name);
 			let _ = write!(
 				string,
-				"{}(_besl_{}[nonuniformEXT({parameter})],{SAMPLER_HEAP}[nonuniformEXT({parameter}_sampler)])",
 				// A function's texture parameter never holds an integer texture; the lexer rejects the call.
-				combined_sampler_type(type_name, false),
-				parameter_texture_type(type_name),
+				"sampler{suffix}(_besl_texture{suffix}[nonuniformEXT({parameter})],{SAMPLER_HEAP}[nonuniformEXT({parameter}_sampler)])",
 			);
 			return true;
 		}
@@ -1094,19 +1048,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			self.emit_binding_access(string, &binding, Some(right));
 			return;
 		}
-		self.emit_wrapped_expression(string, left);
-		if !matches!(
-			program[right].node(),
-			besl::Nodes::Expression(besl::Expressions::Member { .. })
-		) && program[left].node().is_indexable(program)
-		{
-			string.push('[');
-			self.emit_node(string, right);
-			string.push(']');
-		} else {
-			string.push('.');
-			self.emit_node(string, right);
-		}
+		self.emit_default_accessor_expression(string, left, right);
 	}
 
 	// Lowers GLSL-specific nodes (bindings, stage interfaces) and delegates the rest to `NodeEmitter::emit_common_node`.
@@ -1224,16 +1166,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			besl::Nodes::Workgroup { name, format, count }
 				if matches!(self.stage, Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. }) =>
 			{
-				let _ = write!(
-					string,
-					"shared {} {}",
-					Self::type_identifier(program.name(*format).unwrap()),
-					Self::identifier(program.text(*name))
-				);
-				if let Some(count) = count {
-					let _ = write!(string, "[{count}]");
-				}
-				let _ = write!(string, ";{break_char}");
+				self.emit_workgroup_declaration(string, "shared", 0, program.text(*name), format, *count);
 			}
 			// The first payload array declares the payload struct, which holds all of them.
 			besl::Nodes::TaskPayload { .. } => {
@@ -1336,28 +1269,29 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				self.declare_set(string, placement.set);
 				// A sampled image is a texture without a sampler, which takes no format or access qualifier.
 				let sampled_image = r#type.is_sampled_image(*read, *write);
-				let binding_type = match r#type {
+				let (prefix, kind, suffix) = match r#type {
 					besl::BindingTypes::Image { format, shape } => {
-						use besl::ImageShape::{Flat, Layered, Volume};
 						let unsigned = format.as_deref().and_then(besl::UnsignedTexels::from_token).is_some();
-						match (sampled_image, unsigned, shape) {
-							(true, true, Flat) => "uniform utexture2D",
-							(true, false, Flat) => "uniform texture2D",
-							(false, true, Flat) => "uniform uimage2D",
-							(false, false, Flat) => "uniform image2D",
-							(true, true, Layered) => "uniform utexture2DArray",
-							(true, false, Layered) => "uniform texture2DArray",
-							(false, true, Layered) => "uniform uimage2DArray",
-							(false, false, Layered) => "uniform image2DArray",
-							(true, true, Volume) => "uniform utexture3D",
-							(true, false, Volume) => "uniform texture3D",
-							(false, true, Volume) => "uniform uimage3D",
-							(false, false, Volume) => "uniform image3D",
-						}
+						let suffix = match shape {
+							besl::ImageShape::Flat => "2D",
+							besl::ImageShape::Layered => "2DArray",
+							besl::ImageShape::Volume => "3D",
+						};
+						(
+							if unsigned { "u" } else { "" },
+							if sampled_image { "texture" } else { "image" },
+							suffix,
+						)
 					}
 					// The texture alone lives in the resource heap; its sampler is combined with it where it is read.
 					besl::BindingTypes::CombinedImageSampler { format, texels, .. } => {
-						texture_declaration(format, texels.is_some())
+						let unsigned = texels.is_some();
+						let suffix = if unsigned && format != "Texture3D" {
+							"2D"
+						} else {
+							texture_shape_suffix(format)
+						};
+						(if unsigned { "u" } else { "" }, "texture", suffix)
 					}
 					besl::BindingTypes::AccelerationStructure
 					| besl::BindingTypes::Buffer { .. }
@@ -1386,7 +1320,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 					_ if *write && !*read => "writeonly ",
 					_ => "",
 				};
-				let _ = write!(string, ") {access}{binding_type} ");
+				let _ = write!(string, ") {access}uniform {prefix}{kind}{suffix} ");
 				let _ = write!(string, "{}", crate::shader::generator::binding_global(program.text(*name)));
 				string.push_str("[]");
 

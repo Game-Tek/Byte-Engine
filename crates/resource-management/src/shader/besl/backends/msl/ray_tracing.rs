@@ -6,6 +6,7 @@
 //! becomes a `[[visible]]` function that reaches its push constant and descriptor sets through the addresses the kernel
 //! passes it, because a visible function has no argument table of its own.
 
+use super::super::CLOSEST_HIT_MAIN;
 use super::*;
 
 /// Names the kernel parameter that holds the point of the launch grid an invocation runs for.
@@ -29,9 +30,6 @@ pub(crate) const CONTEXT_STRUCT: &str = "_besl_ray_context";
 
 /// The function type of every closest hit: it updates the payload from the hit and the kernel's addresses.
 pub(crate) const CLOSEST_HIT_TYPE: &str = "_besl_closest_hit";
-
-/// Names the function that runs a closest hit's `main`, which the visible entry point calls.
-const CLOSEST_HIT_MAIN: &str = "_besl_closest_hit_main";
 
 /// Names the visible entry point's payload parameter.
 const PAYLOAD_ARGUMENT: &str = "_besl_payload";
@@ -255,30 +253,14 @@ impl<'p> Generator<'p> {
 		context: RayTracingStageContext,
 	) -> Result<(), ()> {
 		let program = self.program;
-		let node = &program[main];
-		let besl::Nodes::Function {
-			params,
-			return_type,
-			statements,
-			..
-		} = node.node()
-		else {
+		let besl::Nodes::Function { return_type, .. } = program[main].node() else {
 			return Err(());
 		};
-		// Entry normalization leaves the payload as the only parameter of a `main` that returns it.
-		if params.len() != 1 {
-			return Err(());
-		}
-		let payload = &program[return_type];
-		let payload = Self::type_identifier(program.text(payload.get_name().ok_or(())?));
+		let payload = Self::type_identifier(program.name(*return_type).ok_or(())?);
 
+		// Entry normalization leaves the payload as the only parameter of a `main` that returns it.
 		// `main` stays a function of its own, so its `return` statements keep returning the payload.
-		let _ = write!(string, "{payload} {CLOSEST_HIT_MAIN}(");
-		self.emit_function_parameters(string, params);
-		self.emit_hidden_context(string, main, true, true);
-		ShaderFormatting::new(self.minified).push_block_start(string);
-		self.emit_statement_block(string, statements, 1);
-		self.emit_block_end(string);
+		self.emit_function_as(string, main, CLOSEST_HIT_MAIN, 1)?;
 
 		let _ = write!(
 			string,

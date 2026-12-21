@@ -148,20 +148,6 @@ impl<'p> Generator<'p> {
 		let program = self.program;
 		let formatting = ShaderFormatting::new(self.minified);
 		let return_type_name = program.name(*return_type).unwrap().to_string();
-		if self.task_payloads.is_empty() {
-			self.emit_function_attributes(string, node, "main");
-			Self::emit_type_name(string, &return_type_name);
-			string.push(' ');
-			// `main` is reserved, so the entry point is written as `besl_main` like any other escaped name.
-			Self::identifier("main").push_to(string);
-			string.push('(');
-			self.emit_call_arguments(string, params);
-			self.emit_function_extra_parameters(string, node, "main", !params.is_empty());
-			formatting.push_block_start(string);
-			self.emit_function_statement_block(string, statements, 1);
-			self.emit_block_end(string);
-			return;
-		}
 
 		// Every amplification lane contributes to one payload, so it must use group-shared storage.
 		string.push_str("groupshared ObjectPayload payload;");
@@ -380,7 +366,7 @@ impl<'p> Generator<'p> {
 				..
 			} => {
 				// The shared emitter escapes the reserved `main` to the `besl_main` entry point.
-				if program.text(*name) == "main" && matches!(self.stage, Stages::Task { .. }) {
+				if program.text(*name) == "main" && matches!(self.stage, Stages::Task { .. }) && !self.task_payloads.is_empty() {
 					self.emit_hlsl_task_entry(string, this_node, statements, return_type, params);
 				} else if program.text(*name) == "main" && matches!(self.stage, Stages::RayGeneration) {
 					self.emit_ray_generation_entry_point(string, statements);
@@ -400,12 +386,8 @@ impl<'p> Generator<'p> {
 				if !self.minified {
 					string.push_str("// Root constants\n");
 				}
-				self.emit_named_struct_start(string, "PushConstant");
 				let members = self.windowed_members(members);
-				emit_statement_block(string, formatting, &members, 1, |string, member| {
-					self.emit_node_string(string, member)
-				});
-				self.emit_struct_declaration_end(string);
+				self.emit_named_struct(string, "PushConstant", &members);
 				let _ = write!(
 					string,
 					"ConstantBuffer<PushConstant> push_constant : register(b0, space0);{break_char}"
@@ -490,16 +472,7 @@ impl<'p> Generator<'p> {
 				}
 			}
 			besl::Nodes::Workgroup { name, format, count } => {
-				let _ = write!(
-					string,
-					"groupshared {} {}",
-					Self::type_identifier(program.name(*format).unwrap()),
-					Self::identifier(program.text(*name))
-				);
-				if let Some(count) = count {
-					let _ = write!(string, "[{count}]");
-				}
-				let _ = write!(string, ";{break_char}");
+				self.emit_workgroup_declaration(string, "groupshared", 0, program.text(*name), format, *count);
 			}
 			besl::Nodes::Binding {
 				name,
@@ -524,12 +497,8 @@ impl<'p> Generator<'p> {
 
 				match r#type {
 					besl::BindingTypes::Buffer { members } => {
-						self.emit_named_struct_start(string, format_args!("_{name}", name = program.text(*name)));
 						let members = self.windowed_members(members);
-						emit_statement_block(string, formatting, &members, 1, |string, member| {
-							self.emit_node_string(string, member)
-						});
-						self.emit_struct_declaration_end(string);
+						self.emit_named_struct(string, format_args!("_{name}", name = program.text(*name)), &members);
 
 						emit_descriptor_declaration(
 							string,
@@ -675,7 +644,7 @@ impl<'p> Generator<'p> {
 				}
 			}
 			besl::Nodes::Const { name, r#type, value } => {
-				self.emit_const_node(string, program.text(*name), r#type, value);
+				self.emit_c_const_node(string, "static const", program.text(*name), r#type, value);
 			}
 			_ => self.emit_common_node(string, this_node),
 		}

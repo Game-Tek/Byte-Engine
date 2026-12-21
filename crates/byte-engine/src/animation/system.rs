@@ -287,8 +287,6 @@ pub struct AnimationSystem {
 	players: Vec<AnimationGraphPlayer>,
 	/// Each animator's entity to its index in `animated` and `players`.
 	player_indices: std::collections::HashMap<Handle, usize>,
-	/// Each DDS writer's owner to its index in `streams`.
-	stream_indices: std::collections::HashMap<Handle, usize>,
 	bone_anchor_creations: DefaultListener<CreateMessage<Anchor<Bone, Handle>>>,
 	parented: DefaultChannel<ParentedTransformationUpdate>,
 	unparented: DefaultChannel<UnparentTransformation>,
@@ -338,7 +336,6 @@ impl AnimationSystem {
 			animated: Vec::new(),
 			players: Vec::new(),
 			player_indices: std::collections::HashMap::new(),
-			stream_indices: std::collections::HashMap::new(),
 			bone_anchor_creations: scope.factory().listener(),
 			parented: scope.channel::<ParentedTransformationUpdate>(),
 			unparented: scope.channel::<UnparentTransformation>(),
@@ -481,14 +478,6 @@ impl AnimationSystem {
 		self.player_indices.get(&handle).copied()
 	}
 
-	/// Points `stream_indices` at the stream that `swap_remove` moved into `index`.
-	fn reindex_stream(&mut self, index: usize) {
-		let moved = self.streams.get(index).map(|(owner, _)| *owner);
-		if let Some(owner) = moved {
-			self.stream_indices.insert(owner, index);
-		}
-	}
-
 	/// Takes the latest sequenced clip sent to each animator; a release hands it back to its graph.
 	fn apply_sequences(&mut self) {
 		while let Some(message) = self.sequence_requests.read() {
@@ -542,14 +531,8 @@ impl AnimationSystem {
 			// A DDS has its own entity lifetime; deleting it detaches its writer even when its target remains alive.
 			let mut index = 0;
 			while index < self.streams.len() {
-				let removed_here = {
-					let (owner, stream) = &self.streams[index];
-					*owner == deleted || stream.entity() == deleted
-				};
-				if removed_here {
-					let (owner, removed) = self.streams.swap_remove(index);
-					self.stream_indices.remove(&owner);
-					self.reindex_stream(index);
+				if self.streams[index].0 == deleted || self.streams[index].1.entity() == deleted {
+					let (_, removed) = self.streams.remove(index);
 					if let Some(player) = self.index_of(removed.entity()) {
 						let replacement = self
 							.streams
@@ -571,9 +554,8 @@ impl AnimationSystem {
 		while let Some(created) = self.stream_creations.read() {
 			let owner = created.handle();
 			let stream = created.data().clone();
-			if let Some(index) = self.stream_indices.remove(&owner) {
-				let previous = self.streams.swap_remove(index).1;
-				self.reindex_stream(index);
+			if let Some(index) = self.streams.iter().position(|(k, _)| *k == owner) {
+				let previous = self.streams.remove(index).1;
 				if previous.entity() != stream.entity()
 					&& let Some(player) = self.index_of(previous.entity())
 				{
@@ -583,7 +565,6 @@ impl AnimationSystem {
 			if let Some(index) = self.index_of(stream.entity()) {
 				self.players[index].set_stream(Some(stream.clone()));
 			}
-			self.stream_indices.insert(owner, self.streams.len());
 			self.streams.push((owner, stream));
 		}
 	}

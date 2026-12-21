@@ -9,11 +9,7 @@ pub(crate) struct CompiledAudioGraph {
 	pub(crate) resource_id: String,
 	/// The channel its playback joins, or `None` for `master`; the authored graph's, set when it's published.
 	pub(crate) channel: Option<Cow<'static, str>>,
-	pub(crate) playback_mode: SamplePlaybackMode,
-	pub(crate) playback_rate: PlaybackRate,
-	pub(crate) processors: AudioProcessors,
-	pub(crate) muted: bool,
-	pub(crate) muted_drain_latency: usize,
+	pub(crate) plan: AudioGraphRenderPlan,
 }
 
 impl CompiledAudioGraph {
@@ -21,22 +17,13 @@ impl CompiledAudioGraph {
 	/// resource loads.
 	pub(crate) fn into_parts(self) -> (String, AudioGraphRenderPlan) {
 		// The channel was read when the playback was routed, so the plan doesn't carry it.
-		(
-			self.resource_id,
-			AudioGraphRenderPlan {
-				playback_mode: self.playback_mode,
-				playback_rate: self.playback_rate,
-				processors: self.processors,
-				muted: self.muted,
-				muted_drain_latency: self.muted_drain_latency,
-			},
-		)
+		(self.resource_id, self.plan)
 	}
 }
 
 /// The `AudioGraphRenderPlan` struct preserves validated playback and
 /// processing state while the graph's sample resource loads.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct AudioGraphRenderPlan {
 	pub(crate) playback_mode: SamplePlaybackMode,
 	pub(crate) playback_rate: PlaybackRate,
@@ -104,23 +91,50 @@ impl AudioProcessor {
 	}
 
 	/// Prepares this processor for a sample of `channels` channels before it crosses to the audio worker.
-	pub(crate) fn prepare(self, channels: usize) -> SmallBox<dyn RuntimeAudioProcessor + Send, S4> {
+	pub(crate) fn prepare(self, channels: usize) -> RuntimeAudioProcessor {
 		match self {
-			Self::Gain(gain) => smallbox!(GainProcessor(gain)),
+			Self::Gain(gain) => RuntimeAudioProcessor::Gain(gain),
 			// Each channel keeps its own phase-vocoder state.
-			Self::PitchShift(ratio) => smallbox!(PitchShiftChannels(
-				(0..channels).map(|_| pitch_shift::PitchShiftProcessor::new(ratio)).collect()
-			)),
-			Self::Custom(function) => smallbox!(CustomFunctionProcessor(function.create())),
+			Self::PitchShift(ratio) => RuntimeAudioProcessor::PitchShift(
+				(0..channels).map(|_| pitch_shift::PitchShiftProcessor::new(ratio)).collect(),
+			),
+			Self::Custom(function) => RuntimeAudioProcessor::Custom(function.create()),
 		}
 	}
 }
 
-/// The `RuntimeAudioProcessor` trait provides allocation-free block processing
-/// after a graph has been prepared.
-pub(crate) trait RuntimeAudioProcessor {
+/// Allocation-free runtime block processor prepared for the audio worker.
+pub(crate) enum RuntimeAudioProcessor {
+	Gain(f32),
+	PitchShift(Box<[pitch_shift::PitchShiftProcessor]>),
+	Custom(RuntimeCustomFunction),
+}
+
+impl RuntimeAudioProcessor {
 	/// Processes one block of `channels` equal planar runs, one per channel of the sample, in place.
-	fn process(&mut self, context: &mut AudioProcessContext, time: AudioGraphTime, samples: &mut [f32], channels: usize);
+	pub(crate) fn process(
+		&mut self,
+		context: &mut AudioProcessContext,
+		time: AudioGraphTime,
+		samples: &mut [f32],
+		channels: usize,
+	) {
+		match self {
+			Self::Gain(gain) => {
+				for sample in samples {
+					*sample *= *gain;
+				}
+			}
+			Self::PitchShift(shifters) => {
+				debug_assert_eq!(channels, shifters.len());
+				let frames = samples.len() / channels;
+				for (shifter, run) in shifters.iter_mut().zip(samples.chunks_exact_mut(frames.max(1))) {
+					shifter.process(&mut context.pitch_shift, run);
+				}
+			}
+			Self::Custom(function) => function(time, samples, channels),
+		}
+	}
 }
 
 /// The `AudioProcessContext` struct holds state that every playback on one
@@ -139,42 +153,6 @@ impl AudioProcessContext {
 		Self {
 			pitch_shift: pitch_shift::PitchShiftPlans::new(),
 		}
-	}
-}
-
-/// The `PitchShiftChannels` struct shifts each channel of a sample with its own phase-vocoder state.
-struct PitchShiftChannels(Box<[pitch_shift::PitchShiftProcessor]>);
-
-// The pitch shifters borrow the worker's shared FFT plans for each block.
-impl RuntimeAudioProcessor for PitchShiftChannels {
-	fn process(&mut self, context: &mut AudioProcessContext, _time: AudioGraphTime, samples: &mut [f32], channels: usize) {
-		debug_assert_eq!(channels, self.0.len());
-		let frames = samples.len() / channels;
-		for (shifter, run) in self.0.iter_mut().zip(samples.chunks_exact_mut(frames.max(1))) {
-			shifter.process(&mut context.pitch_shift, run);
-		}
-	}
-}
-
-/// The `GainProcessor` struct keeps one multiplier inline in its runtime node
-/// box for block processing.
-struct GainProcessor(f32);
-
-impl RuntimeAudioProcessor for GainProcessor {
-	fn process(&mut self, _context: &mut AudioProcessContext, _time: AudioGraphTime, samples: &mut [f32], _channels: usize) {
-		for sample in samples {
-			*sample *= self.0;
-		}
-	}
-}
-
-/// The `CustomFunctionProcessor` struct owns one playback's mutable custom
-/// closure state.
-struct CustomFunctionProcessor(RuntimeCustomFunction);
-
-impl RuntimeAudioProcessor for CustomFunctionProcessor {
-	fn process(&mut self, _context: &mut AudioProcessContext, time: AudioGraphTime, samples: &mut [f32], channels: usize) {
-		(self.0)(time, samples, channels);
 	}
 }
 

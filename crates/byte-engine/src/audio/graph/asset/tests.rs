@@ -54,8 +54,8 @@ fn a_nested_graph_plays_as_if_written_in_place() {
 	let compiled = graph.select().expect("a valid graph should select");
 
 	assert_eq!(compiled.resource_id, "audio/a.wav");
-	assert_eq!(compiled.playback_rate, PlaybackRate::from_rate(2.0));
-	assert_eq!(&compiled.processors[..], &[AudioProcessor::Gain(0.5)]);
+	assert_eq!(compiled.plan.playback_rate, PlaybackRate::from_rate(2.0));
+	assert_eq!(&compiled.plan.processors[..], &[AudioProcessor::Gain(0.5)]);
 }
 
 #[test]

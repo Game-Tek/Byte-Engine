@@ -3,12 +3,17 @@
 
 use super::*;
 
-impl Editor {
+impl EditorState {
 	/// Answers Enter, or a click, on the palette's `entry`: opens a setting's value over the palette to type a new one,
 	/// or closes the palette and [`Self::choose`]s the entry.
-	pub(super) fn pick_entry(&mut self, app: &mut GraphicsApplication, entry: &views::palette::Entry) {
+	pub(super) fn pick_entry(
+		&mut self,
+		engine: &mut Engine<Shell>,
+		app: &mut GraphicsApplication,
+		entry: &views::palette::Entry,
+	) {
 		self.remember(entry);
-		let layers = &mut self.engine.ctx_mut().layers;
+		let layers = &mut engine.ctx_mut().layers;
 		if let Some(setting) = views::palette::Setting::new(entry) {
 			layers.push(Layer::Setting(setting));
 			return;
@@ -20,29 +25,36 @@ impl Editor {
 		};
 		// The textures palette answers the parameter that opened it.
 		if let Some(views::palette::Scope::Textures(parameter)) = palette {
-			self.engine.ctx_mut().variant_edit = Some((parameter, serde_json::Value::String(entry.label.clone())));
+			engine
+				.ctx_mut()
+				.queue(shell::ShellAction::EditVariant(parameter, serde_json::Value::String(entry.label.clone())));
 			return;
 		}
 		if let Some(views::palette::Scope::Folders(what)) = &palette {
 			// A new material opens its graph on the canvas, to build its surface, and a new variant opens to change its
 			// parameters.
 			if let Some(next) = create::create(app, &entry.label, what) {
-				self.choose(app, &next, false);
+				self.choose(engine, app, &next, false);
 			}
 			return;
 		}
-		self.choose(app, entry, false);
+		self.choose(engine, app, entry, false);
 	}
 
 	/// Opens the palette on `scope` over what's open, which offers new variants of the open graph's materials.
-	pub(super) fn open_palette(&mut self, app: &GraphicsApplication, scope: views::palette::Scope) {
+	pub(super) fn open_palette(
+		&mut self,
+		engine: &mut Engine<Shell>,
+		app: &GraphicsApplication,
+		scope: views::palette::Scope,
+	) {
 		// The editor lists the waypoints itself, from the scene or the gym; the inspector lists everything else.
 		let entries = match scope {
-			views::palette::Scope::Waypoints => (self.waypoints().into_iter().enumerate())
+			views::palette::Scope::Waypoints => (self.waypoints(engine).into_iter().enumerate())
 				.map(|(index, (name, _))| views::palette::Entry::new(name, views::palette::Kind::Waypoint(index)))
 				.collect(),
 			// An entity without a name goes by its type, as its row in the scene list does.
-			views::palette::Scope::Entities => (self.engine.ctx().scene.iter())
+			views::palette::Scope::Entities => (engine.ctx().scene.iter())
 				.map(|entity| views::palette::Entry {
 					detail: entity.kind.clone(),
 					..views::palette::Entry::new(
@@ -51,11 +63,11 @@ impl Editor {
 					)
 				})
 				.collect(),
-			_ => palette_entries(app, &scope, self.engine.ctx().layers.graph().map(|graph| graph.id.as_str())),
+			_ => palette_entries(app, &scope, engine.ctx().layers.graph().map(|graph| graph.id.as_str())),
 		};
 		// A thumbnail read before may be stale, since its source can change while the editor runs.
 		self.thumbnails.refresh();
-		self.engine
+		engine
 			.ctx_mut()
 			.layers
 			.push(Layer::Palette(views::palette::State::new(scope, entries, &self.recent)));
@@ -72,8 +84,8 @@ impl Editor {
 	}
 
 	/// Sets the setting being typed to the picked or typed value, and closes it with the palette that found it.
-	pub(super) fn set_setting(&mut self, app: &GraphicsApplication) {
-		let layers = &mut self.engine.ctx_mut().layers;
+	pub(super) fn set_setting(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication) {
+		let layers = &mut engine.ctx_mut().layers;
 		let Some(setting) = layers.setting_mut() else {
 			return;
 		};
@@ -104,11 +116,17 @@ impl Editor {
 
 	/// Acts on the palette's `entry`: adds a node of its kind to the open graph, opens a material graph on the canvas
 	/// or a texture in the preview panel, or carries what it places, `held` when dragged out of the palette.
-	pub(super) fn choose(&mut self, app: &mut GraphicsApplication, entry: &views::palette::Entry, held: bool) {
+	pub(super) fn choose(
+		&mut self,
+		engine: &mut Engine<Shell>,
+		app: &mut GraphicsApplication,
+		entry: &views::palette::Entry,
+		held: bool,
+	) {
 		let id = entry.label.as_str();
 		match entry.kind {
 			views::palette::Kind::Node => {
-				if let Some(graph) = self.engine.ctx_mut().layers.graph_mut()
+				if let Some(graph) = engine.ctx_mut().layers.graph_mut()
 					&& let Some(kind) = resource_management::formats::bemx::kinds::kind(id)
 				{
 					graph.add(kind);
@@ -140,17 +158,17 @@ impl Editor {
 					views::palette::Kind::NewVariant => views::palette::Scope::Materials,
 					_ => views::palette::Scope::Folders(views::palette::Create::Variant(id.to_owned())),
 				};
-				return self.open_palette(app, scope);
+				return self.open_palette(engine, app, scope);
 			}
-			views::palette::Kind::BrowseGym => return self.open_palette(app, views::palette::Scope::Gyms),
-			views::palette::Kind::Gym => return self.open_gym(app, id),
-			views::palette::Kind::Waypoint(index) => return self.go_to(app, index),
-			views::palette::Kind::SaveWaypoint => return self.save_waypoint(app),
-			views::palette::Kind::Entity(entity) => return self.look_at(app, entity),
+			views::palette::Kind::BrowseGym => return self.open_palette(engine, app, views::palette::Scope::Gyms),
+			views::palette::Kind::Gym => return self.open_gym(engine, app, id),
+			views::palette::Kind::Waypoint(index) => return self.go_to(engine, app, index),
+			views::palette::Kind::SaveWaypoint => return self.save_waypoint(engine, app),
+			views::palette::Kind::Entity(entity) => return self.look_at(engine, app, entity),
 			// Only the folders palette lists folders, which picking an entry answers.
 			views::palette::Kind::Folder => return,
 			_ => {
-				self.spawn_carry(app, entry, held);
+				self.spawn_carry(engine, app, entry, held);
 				return;
 			}
 		}
@@ -163,31 +181,8 @@ impl Editor {
 			views::graph::Graph::open(id, &text)
 		});
 		match opened {
-			Ok(graph) => self.open_resource(app, id, Layer::Graph(graph), None),
+			Ok(graph) => self.queue_resource(id, Layer::Graph(graph), None),
 			Err(error) => log::warn!("The editor couldn't open the material graph. {error}"),
-		}
-	}
-
-	/// Writes the setting the texture's properties panel changed to the texture's sidecar, and reads back what the
-	/// texture now bakes with, for the panel to show.
-	pub(super) fn edit_texture(&mut self, app: &GraphicsApplication) {
-		if self.engine.ctx().texture_edit.is_none() {
-			return;
-		}
-		let shell = self.engine.ctx_mut();
-		let Some(setting) = shell.texture_edit.take() else {
-			return;
-		};
-		let Some(texture) = shell.layers.texture_mut() else {
-			return;
-		};
-		let inspector = app.inspector();
-		match inspector
-			.set_image_setting(&texture.id, setting)
-			.and_then(|()| inspector.image_settings(&texture.id))
-		{
-			Ok(settings) => texture.settings = Some(settings),
-			Err(error) => log::warn!("The editor couldn't change the settings of '{}'. {error}", texture.id),
 		}
 	}
 
@@ -197,26 +192,8 @@ impl Editor {
 		let opened = create::read_material(app, id)
 			.and_then(|source| views::variant::Variant::open(id, source, |parent| create::read_material(app, parent)));
 		match opened {
-			Ok(variant) => self.open_resource(app, id, Layer::Variant(variant), Some(views::preview::Subject::Material(id))),
+			Ok(variant) => self.queue_resource(id, Layer::Variant(variant), Some(PendingPreview::Material)),
 			Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
-		}
-	}
-
-	/// Writes the parameter the variant window changed to the variant's file, which the game then bakes again.
-	pub(super) fn edit_variant(&mut self, app: &GraphicsApplication) {
-		if self.engine.ctx().variant_edit.is_none() {
-			return;
-		}
-		let shell = self.engine.ctx_mut();
-		let Some((name, value)) = shell.variant_edit.take() else {
-			return;
-		};
-		let Some(variant) = shell.layers.variant_mut() else {
-			return;
-		};
-		let source = variant.set(&name, value);
-		if let Err(error) = app.inspector().write_source_asset(&variant.id, &source) {
-			log::warn!("The editor couldn't save '{}'. {error}", variant.id);
 		}
 	}
 
@@ -231,7 +208,7 @@ impl Editor {
 		match mesh {
 			Ok(mesh) => {
 				let bounds = mesh.bounds;
-				self.open_resource(app, id, Layer::Mesh(mesh), Some(views::preview::Subject::Mesh(id, bounds)));
+				self.queue_resource(id, Layer::Mesh(mesh), Some(PendingPreview::Mesh(bounds)));
 			}
 			Err(error) => log::warn!("The editor couldn't preview '{id}'. {error}"),
 		}
@@ -261,9 +238,45 @@ impl Editor {
 					preview,
 					settings,
 				};
-				self.open_resource(app, id, Layer::Texture(texture), None);
+				self.queue_resource(id, Layer::Texture(texture), None);
 			}
 			Err(error) => log::warn!("The editor couldn't preview '{id}'. {error}"),
 		}
+	}
+}
+
+/// Writes the setting the texture's properties panel changed to the texture's sidecar, and reads back what the
+/// texture now bakes with, for the panel to show.
+pub(super) fn edit_texture(
+	engine: &mut Engine<Shell>,
+	app: &GraphicsApplication,
+	setting: resource_management::asset::ImageSetting,
+) {
+	let Some(texture) = engine.ctx_mut().layers.texture_mut() else {
+		return;
+	};
+	let inspector = app.inspector();
+	match inspector
+		.set_image_setting(&texture.id, setting)
+		.and_then(|()| inspector.image_settings(&texture.id))
+	{
+		Ok(settings) => texture.settings = Some(settings),
+		Err(error) => log::warn!("The editor couldn't change the settings of '{}'. {error}", texture.id),
+	}
+}
+
+/// Writes the parameter the variant window changed to the variant's file, which the game then bakes again.
+pub(super) fn edit_variant(
+	engine: &mut Engine<Shell>,
+	app: &GraphicsApplication,
+	name: &str,
+	value: serde_json::Value,
+) {
+	let Some(variant) = engine.ctx_mut().layers.variant_mut() else {
+		return;
+	};
+	let source = variant.set(name, value);
+	if let Err(error) = app.inspector().write_source_asset(&variant.id, &source) {
+		log::warn!("The editor couldn't save '{}'. {error}", variant.id);
 	}
 }

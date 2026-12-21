@@ -255,7 +255,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 				}
 			},
 			_ = save.on(Events::Actuated) => {
-				ctx.with(|shell: &mut Shell| shell.save_graph = true).await;
+				ctx.with(|shell: &mut Shell| shell.queue(super::ShellAction::SaveGraph)).await;
 			},
 			_ = save.on(Events::PointerEntered) => save_hovered = true,
 			_ = save.on(Events::PointerExited) => save_hovered = false,

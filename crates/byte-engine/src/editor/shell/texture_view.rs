@@ -311,7 +311,9 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 			None => {
 				ctx.with(move |shell: &mut Shell| {
 					let on = shell.layers.texture().and_then(|texture| texture.settings).and_then(|settings| property.switched(&settings));
-					shell.texture_edit = on.and_then(|on| property.toggled(on));
+					if let Some(setting) = on.and_then(|on| property.toggled(on)) {
+						shell.queue(super::ShellAction::EditTexture(setting));
+					}
 				})
 				.await;
 			}
@@ -336,7 +338,7 @@ async fn coverage_field(ctx: &mut EvaluationContext<Shell>, control: &mut Evalua
 			value.update_text(|t| t.content("")).await;
 			// Text that isn't `off` or a cutoff from 0 to 1 changes nothing.
 			if let Some(setting) = field.type_text("", typing).await.as_deref().and_then(parse_coverage) {
-				ctx.with(move |shell: &mut Shell| shell.texture_edit = Some(setting)).await;
+				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditTexture(setting))).await;
 			}
 			shown = None;
 		}

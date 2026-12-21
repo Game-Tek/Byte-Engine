@@ -42,6 +42,21 @@ use crate::ui::{Anchor, LayoutExtent, Position, Size, Sizing, Transform, UiPoint
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
+/// One-shot commands queued by UI components on [`Shell`] for [`Editor`](crate::editor::Editor) to drain each frame.
+pub(crate) enum ShellAction {
+	EditEntity(Handle, Change),
+	DeleteEntity(Handle),
+	PostMessage(Handle, &'static str, String),
+	PlaceGym,
+	SaveGraph,
+	EditTexture(resource_management::asset::ImageSetting),
+	EditVariant(String, serde_json::Value),
+	OpenPalette(crate::editor::views::palette::Scope),
+	CopyText(String),
+	TurnPreview([f32; 2], [f32; 2]),
+	ZoomPreview(f32),
+}
+
 /// Reactive UI state updated by [`Editor::frame`](crate::editor::Editor::frame); custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
 pub struct Shell {
 	/// The window's layout size, its pixels over [`Self::scale`]; see [Scale](/docs/reference/gui#scale).
@@ -64,28 +79,14 @@ pub struct Shell {
 	pub(crate) layers: Layers,
 	/// What the gizmo does to the selection, as the toolbar picked it.
 	pub(crate) tool: Tool,
-	/// The last change the properties panel made, and the entity it changed, until the editor posts it to the game.
-	pub(crate) edit: Option<(Handle, Change)>,
-	/// Whether the canvas asked to save the open graph, until the editor writes it through the inspector.
-	pub(crate) save_graph: bool,
-	/// The setting the texture's properties panel changed, until the editor writes it to the texture's sidecar.
-	pub(crate) texture_edit: Option<resource_management::asset::ImageSetting>,
+	/// Queued UI→Editor commands drained once per frame.
+	pub(crate) pending: smallvec::SmallVec<[ShellAction; 4]>,
 	/// The editor's own camera, while the game window shows it instead of the game's.
 	pub(crate) view_camera: Option<Handle>,
-	/// Pending variant parameter edit `(name, value)` queued for the editor to write to disk.
-	pub(crate) variant_edit: Option<(String, serde_json::Value)>,
-	/// The palette a panel asked for, such as the textures a variant's parameter can show, until the editor opens it.
-	pub(crate) ask_palette: Option<crate::editor::views::palette::Scope>,
 	/// The image the gym being browsed is drawn into, once the renderer opened it.
 	pub(crate) gym_image: Option<crate::ghi::ImageHandle>,
-	/// Whether the gym's Place button was clicked, until the editor carries the pick into the scene.
-	pub(crate) place_gym: bool,
 	/// The image the window's preview is drawn into, once the renderer opened it.
 	pub(crate) preview: Option<crate::ghi::ImageHandle>,
-	/// Pending arcball drag `(start, end)` to rotate the preview subject; see [`crate::editor::views::preview::Framing::turn`].
-	pub(crate) turn: Option<([f32; 2], [f32; 2])>,
-	/// How many steps the preview was scrolled closer, until the editor moves its camera by them.
-	pub(crate) zoom: f32,
 	/// Whether the preview window's drawers should show: while what the window shows fits between them.
 	pub(crate) drawer_open: bool,
 	/// Preview drawer visibility `[0, 1]` used to center the preview subject in the remaining room.
@@ -94,18 +95,12 @@ pub struct Shell {
 	pub(crate) drawers: [f32; 2],
 	/// Forced mesh preview LOD from the level slider, or `None` for automatic distance selection.
 	pub(crate) detail_level: Option<u32>,
-	/// The entity the properties panel's trash button deleted, until the editor posts the deletion to the game.
-	pub(crate) delete: Option<Handle>,
 	/// The game's warnings and errors, shown as toasts.
 	pub(crate) toasts: crate::editor::views::toasts::Toasts,
 	/// Currently held keys (e.g. Alt+click on a material name copies its resource ID).
 	pub(crate) held: crate::editor::interaction::bindings::Held,
-	/// Text a click asked to put on the clipboard, until the editor puts it there.
-	pub(crate) copy: Option<String>,
 	/// The panels the application registered for its component types, which the entity panel shows at its bottom.
 	pub(crate) panels: Vec<panels::Registration>,
-	/// Queued custom panel inspector messages `(entity, type, json)` waiting to be posted.
-	pub(crate) posts: Vec<(Handle, &'static str, String)>,
 	/// Normalized pointer position while dragging the gizmo (written only on change so the hint bar stays asleep).
 	pub(crate) dragged: Option<[f32; 2]>,
 	/// Whether a press ran a binding since the last modifiers went down, which finished what they started.
@@ -136,27 +131,17 @@ impl Shell {
 			shown: Vec::new(),
 			layers: Layers::default(),
 			tool: Tool::Move,
-			edit: None,
-			delete: None,
-			save_graph: false,
-			texture_edit: None,
-			variant_edit: None,
-			ask_palette: None,
+			pending: smallvec::SmallVec::new(),
 			gym_image: None,
-			place_gym: false,
 			view_camera: None,
 			preview: None,
-			turn: None,
-			zoom: 0.0,
 			drawer_open: true,
 			drawer_shown: 0.0,
 			drawers: [0.0; 2],
 			detail_level: None,
 			toasts: Default::default(),
 			held: Default::default(),
-			copy: None,
 			panels: Vec::new(),
-			posts: Vec::new(),
 			dragged: None,
 			finished: false,
 			palette_height: 0.0,
@@ -166,7 +151,12 @@ impl Shell {
 		}
 	}
 
-	/// Removes the selected entity from local state immediately and queues [`Self::delete`] for the game.
+	/// Queues a one-shot UI→Editor command to be drained on the editor's next pass.
+	pub(crate) fn queue(&mut self, action: ShellAction) {
+		self.pending.push(action);
+	}
+
+	/// Removes the selected entity from local state immediately and queues its deletion for the game.
 	fn delete_selection(&mut self) {
 		let Some(selected) = self.selected.take() else {
 			return;
@@ -174,13 +164,13 @@ impl Shell {
 		self.scene.retain(|entity| entity.handle != selected);
 		self.shown.retain(|handle| *handle != selected);
 		self.scene_revision += 1;
-		self.delete = Some(selected);
+		self.queue(ShellAction::DeleteEntity(selected));
 	}
 
-	/// Queues `change` in [`Self::edit`] for the selected entity to be applied and posted by the editor.
+	/// Queues `change` for the selected entity to be applied and posted by the editor.
 	fn edit_selection(&mut self, change: Change) {
 		if let Some(selected) = self.selected {
-			self.edit = Some((selected, change));
+			self.queue(ShellAction::EditEntity(selected, change));
 		}
 	}
 

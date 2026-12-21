@@ -66,13 +66,24 @@ impl AssetHandler for ThumbnailAssetHandler {
 		let request = match class.as_str() {
 			"Image" => {
 				let (image, payload) = load::<Image>(&context, &source).await?;
-				let texture =
-					append_texture(image.resource(), image.streams().unwrap_or_default(), &payload, &mut input).map_err(|cause| fail(&cause))?;
+				let texture = append_texture(
+					image.resource(),
+					image.streams().unwrap_or_default(),
+					&payload,
+					THUMBNAIL_EXTENT,
+					&mut input,
+				)
+				.map_err(|cause| fail(&cause))?;
 				ThumbnailRequest::Texture(texture)
 			}
 			"Material" => {
 				context.bake_dependency::<MaterialModel>(&source).await?;
 				let material = context.request::<Material>(&source).await?;
+				if let Some(parameter) = material.resource().program.unset_parameter(&material.resource().parameters) {
+					return Err(fail(&format_args!(
+						"Its source '{source}' gives its parameter '{parameter}' no value. The most likely cause is a model's material, which leaves its values to its variants. Request the thumbnail of a variant instead."
+					)));
+				}
 				material_request(&context, material.resource(), &[], &mut input)
 					.await
 					.map_err(|cause| fail(&cause))?
@@ -145,7 +156,7 @@ async fn material_request(
 			parameters.push((parameter.name.clone(), parameter_value(&parameter.value)));
 		}
 	}
-	let program = material_program(&graph, &parameters)?;
+	let program = material_program(&material.domain, &graph, &parameters)?;
 
 	// A material only links its images, so they may still be baking; the picture reads them, so make them current.
 	context
@@ -160,7 +171,13 @@ async fn material_request(
 		let (reference, payload) = load::<Image>(context, image).await.map_err(|_| {
 			format!("The image '{image}' the material samples couldn't be read. The most likely cause is a failed bake of it.")
 		})?;
-		textures.push(append_texture(reference.resource(), reference.streams().unwrap_or_default(), &payload, input)?);
+		textures.push(append_texture(
+			reference.resource(),
+			reference.streams().unwrap_or_default(),
+			&payload,
+			program.image_side,
+			input,
+		)?);
 	}
 	Ok(ThumbnailRequest::Material {
 		source: program.source,
@@ -345,6 +362,9 @@ mod tests {
 				.await
 				.unwrap_or_else(|error| panic!("The thumbnail of '{source}' should bake: {error:?}"));
 		}
+		// The cube's material leaves its texture to the variant, so it has no picture of its own.
+		let material = of_class("Material");
+		assert!(manager.bake(&thumbnail_id(&material)).await.is_err());
 		let storage = manager.memory_storage();
 
 		// The image fills the square thumbnail.

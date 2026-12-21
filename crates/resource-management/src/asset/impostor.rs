@@ -5,6 +5,7 @@
 use crate::{
 	ProcessedAsset, Link, ResourceId, ResourceManager,
 	asset::handler::{BakeContext, LoadErrors, implementations::shaders::bema::assemble_shader},
+	formats::bemx,
 	processing::processors::{
 		ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding,
 		impostor::{IMPOSTOR_FRAGMENT, ImpostorAtlas, ImpostorLayer, ImpostorSettings, impostor_layer_id, impostor_variant_id},
@@ -25,6 +26,17 @@ pub(crate) const IMPOSTOR_BAKER_SETTING: &str = "impostor_baker";
 
 /// The domain an impostor's material must belong to.
 pub const IMPOSTOR_DOMAIN: &str = "Impostor";
+
+/// The geometric properties a graph of the [`IMPOSTOR_DOMAIN`] reads with `geompropvalue`, with their types. A program
+/// that draws an impostor declares each it carries as a local of the same name.
+pub const IMPOSTOR_PROPERTIES: [(&str, bemx::Type); 6] = [
+	("impostor_base_color", bemx::Type::Vector3),
+	("impostor_normal", bemx::Type::Vector3),
+	("impostor_roughness", bemx::Type::Float),
+	("impostor_metalness", bemx::Type::Float),
+	("impostor_occlusion", bemx::Type::Float),
+	("impostor_coverage", bemx::Type::Float),
+];
 
 const DOCS_PATH: &str = "reference/rendering/impostors";
 

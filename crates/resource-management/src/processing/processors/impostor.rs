@@ -33,6 +33,15 @@ impl ImpostorProjection {
 			ImpostorProjection::Octahedral => 1.0,
 		}
 	}
+
+	/// Returns the projection a `projection` variable of value `value` names, the inverse of [`Self::material_value`].
+	pub fn from_material_value(value: f32) -> Self {
+		if value < 0.5 {
+			ImpostorProjection::HemiOctahedral
+		} else {
+			ImpostorProjection::Octahedral
+		}
+	}
 }
 
 /// The `ImpostorSettings` struct carries a model's `impostor` block from its BEAD file to the impostor bake.

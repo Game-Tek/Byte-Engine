@@ -20,10 +20,10 @@ use crate::{
 ///
 /// Next, read the level with [`BakedPrimitive::read`].
 pub fn level_within(primitive: &Primitive, error: f32) -> Option<u8> {
-	// Errors never fall from one level to the next, and only a primitive that takes over starts above zero.
-	if primitive.lods.first()?.error > 0.0 {
+	if primitive.takes_over() {
 		return None;
 	}
+	// Errors never fall from one level to the next.
 	primitive
 		.lods
 		.iter()

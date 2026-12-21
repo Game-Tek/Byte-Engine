@@ -51,6 +51,17 @@ fn impostor_material<'a>(
 	}
 }
 
+/// Verifies an impostor material bakes no hit shader in a project that traces rays: rays hit the mesh's primitives instead.
+#[test]
+fn an_impostor_material_gets_no_hit_shader() {
+	let (modules, graph, parameters) = (embedded_modules(), graph(IMPOSTOR_GRAPH), impostor_parameters());
+	let hit = materials::hit_generator()
+		.impostors()
+		.generate_hit(&graph, &parameters, &modules)
+		.expect("an impostor graph should bake while the project traces rays");
+	assert!(hit.is_none());
+}
+
 /// Verifies both impostor raster shaders link with an impostor's arm, and without any.
 #[test]
 fn the_impostor_raster_programs_link() {

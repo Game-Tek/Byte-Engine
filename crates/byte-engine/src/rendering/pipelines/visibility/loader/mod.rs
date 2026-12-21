@@ -1371,8 +1371,11 @@ impl VisibilityLoader {
 				))
 			}
 		};
+		// Rays never hit impostors or decals, so those materials bake no hit shader.
 		if self.flat_triangles
 			&& hit_group.is_none()
+			&& !impostor
+			&& !decal
 			&& !self
 				.reported_missing_hit_shader
 				.swap(true, std::sync::atomic::Ordering::Relaxed)

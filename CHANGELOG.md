@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Impostors have [thumbnails](docs/reference/assets/index.mdx#thumbnails), which show the baked view nearest to their mesh's thumbnail. A mesh with an impostor shows itself instead of the impostor's box, and `Mesh::bounding_box` leaves out primitives that take over from others at a distance. BELD's full bake no longer tries to draw a model's materials, whose variants hold their textures, and its warning about failed thumbnails no longer blames only a missing GPU.
+- Impostors bake in projects that build in surfel GI, probe GI, or baked GI. Their materials used to fail on a closest-hit shader that [rays never run](docs/reference/rendering/visibility/impostors.mdx#detail-level). Decal materials no longer log that they lack one.
 - You can see where startup time goes. The setup steps are now CPU spans, which the first tick's metrics row holds, and the first window, the first frame, a UI's first draw, and the editor's opening are [events](docs/reference/inspector.mdx#startup) that `--trace` prints.
 - `--trace` prints spans and events as documented. It used to print neither, because the metrics layer turned events off for every other layer, Tracy included.
 - Breaking: large bakes are much faster and their stores smaller: a map of 850,000 meshes bakes in 19 minutes instead of 52, and its index takes 3.7 GB instead of 11.2 GB. Bake your assets again. Three things changed:

@@ -1135,8 +1135,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		parameters: &'a [MaterialParameter],
 		modules: &'a ProgramModules,
 	) -> Result<Option<Node<'a>>, String> {
-		// Rays shade the surface without its decals.
-		if !self.features.generates_hit_shaders() || self.domain == MaterialDomain::Decal {
+		// Rays hit only the mesh's own primitives: never its impostor, and never the decals on it.
+		if !self.features.generates_hit_shaders() || self.domain != MaterialDomain::World {
 			return Ok(None);
 		}
 		let (body, features) = material::material_hit_body(graph, parameters).map_err(|error| error.to_string())?;

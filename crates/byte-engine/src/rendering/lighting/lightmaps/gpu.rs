@@ -168,7 +168,8 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 			settings.environment.as_deref(),
 		)
 		.await?;
-		let layout = lay_out(&scene, &loaded, &settings)?;
+		let alpha_modes = alpha_modes(&loaded);
+		let layout = lay_out(&scene, &loaded, &alpha_modes, &settings)?;
 		let mut bake = Bake::new(
 			&mut render,
 			&device,
@@ -177,6 +178,7 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 			pipeline_manager,
 			&scene,
 			&mut loaded,
+			alpha_modes,
 			&settings,
 		);
 		bake.prepare(&mut render).await?;
@@ -500,8 +502,6 @@ pub(crate) async fn load_scene<'a>(
 	};
 	let mut materials_wanted = HashSet::<String>::default();
 	let mut textures_wanted = HashSet::<String>::default();
-	let mut materials_loaded = HashSet::<String>::default();
-	let mut textures_loaded = 0;
 	loop {
 		while let Some(event) = client.poll() {
 			match event {
@@ -522,11 +522,9 @@ pub(crate) async fn load_scene<'a>(
 						description,
 					} => {
 						textures_wanted.extend(description.texture_ids.iter().flatten().cloned());
-						materials_loaded.insert(id.clone());
 						loaded.materials.push((id, slot, record, description));
 					}
 					BakeResident::Texture { slot, image } => {
-						textures_loaded += 1;
 						loaded.textures.push((slot, image));
 					}
 					BakeResident::Environment(environment) => loaded.environment = Some(environment),
@@ -534,9 +532,10 @@ pub(crate) async fn load_scene<'a>(
 				Event::Failed { key, error } => return Err(format!("that {key:?} couldn't load, likely {error}")),
 			}
 		}
+		// `Loader` coalesces requests by `BakeKey`, so each distinct material and texture arrives at most once.
 		let done = loaded.meshes.len() == meshes_wanted.len()
-			&& materials_wanted.iter().all(|id| materials_loaded.contains(id))
-			&& textures_loaded == textures_wanted.len()
+			&& loaded.materials.len() == materials_wanted.len()
+			&& loaded.textures.len() == textures_wanted.len()
 			&& (environment.is_none() || loaded.environment.is_some());
 		if done {
 			return Ok(loaded);
@@ -581,8 +580,12 @@ struct BakeTexels {
 }
 
 /// Packs atlas rectangles for opaque primitives with lightmap UVs (masked/blended are skipped and use environment light).
-fn lay_out(scene: &LevelScene, loaded: &LoadedScene, settings: &TraceSettings) -> Result<BakeLayout, String> {
-	let alpha_modes = alpha_modes(loaded);
+fn lay_out(
+	scene: &LevelScene,
+	loaded: &LoadedScene,
+	alpha_modes: &[AlphaMode],
+	settings: &TraceSettings,
+) -> Result<BakeLayout, String> {
 	let mut lit = Vec::new();
 	let mut unlit = HashMap::<MeshKey, UnlitMesh>::default();
 	let mut sides = Vec::new();
@@ -755,6 +758,23 @@ pub(super) struct LightmapBakeParameters {
 	pub(super) launch_offset: u32,
 }
 
+/// Descriptor sets and layouts owned by [`Bake`].
+struct BakeDescriptors {
+	/// The layout of [`Self::scene_set`], which names its texture array when the bake binds an image.
+	scene_layout: SetLayout,
+	scene_set: ghi::DescriptorSetHandle,
+	lights_set: ghi::DescriptorSetHandle,
+	bake_layout: SetLayout,
+	bake_set: ghi::DescriptorSetHandle,
+}
+
+/// One-shot textures and environment uploaded by the loader, bound on the first settle frame.
+struct PendingResources {
+	images: Vec<(u32, ghi::implementation::DetachedImage)>,
+	environment: Option<EnvironmentMaps>,
+	environment_sampler: ghi::SamplerHandle,
+}
+
 /// GPU state for one lightmap bake: descriptor sets, acceleration structures, and trace/dilate pipelines.
 struct Bake {
 	queue: ghi::QueueHandle,
@@ -768,16 +788,9 @@ struct Bake {
 	dilate: crate::rendering::PipelineRef,
 	traced: Vec<TracedPrimitive>,
 	alpha_modes: Vec<AlphaMode>,
-	/// The images the loading timeline uploaded, which the first frame interns and binds.
-	pending_images: Vec<(u32, ghi::implementation::DetachedImage)>,
-	environment: Option<EnvironmentMaps>,
-	environment_sampler: ghi::SamplerHandle,
-	/// The layout of [`Self::scene_set`], which names its texture array when the bake binds an image.
-	scene_layout: SetLayout,
-	scene_set: ghi::DescriptorSetHandle,
-	lights_set: ghi::DescriptorSetHandle,
-	bake_set: ghi::DescriptorSetHandle,
-	bake_layout: SetLayout,
+	/// Images and environment uploaded by the loader, flushed once during [`Self::prepare`].
+	pending: Option<PendingResources>,
+	descriptors: BakeDescriptors,
 	parameters: ghi::BufferHandle<LightmapBakeParameters>,
 	environment_intensity: f32,
 	page: PageBuffers,
@@ -879,6 +892,7 @@ impl Bake {
 		pipeline_manager: PipelineManager,
 		scene: &LevelScene,
 		loaded: &mut LoadedScene,
+		alpha_modes: Vec<AlphaMode>,
 		settings: &TraceSettings,
 	) -> Self {
 		let queue = device.graphics_queue();
@@ -897,7 +911,6 @@ impl Bake {
 
 		// Materials: their records, hit groups, and parameter blocks.
 		let mut materials = vec![MaterialData::default(); MAX_MATERIALS];
-		let alpha_modes = alpha_modes(loaded);
 		let mut double_sided = vec![false; MAX_MATERIALS];
 		let mut parameters = MaterialParameters::new();
 		for (id, slot, record, description) in &loaded.materials {
@@ -1057,14 +1070,18 @@ impl Bake {
 			dilate,
 			traced,
 			alpha_modes,
-			pending_images: std::mem::take(&mut loaded.textures),
-			environment: loaded.environment.take(),
-			environment_sampler,
-			scene_layout,
-			scene_set,
-			lights_set,
-			bake_set,
-			bake_layout,
+			pending: Some(PendingResources {
+				images: std::mem::take(&mut loaded.textures),
+				environment: loaded.environment.take(),
+				environment_sampler,
+			}),
+			descriptors: BakeDescriptors {
+				scene_layout,
+				scene_set,
+				lights_set,
+				bake_layout,
+				bake_set,
+			},
 			parameters,
 			environment_intensity,
 			page,
@@ -1106,8 +1123,13 @@ impl Bake {
 
 	/// Pumps frames until acceleration structures finish building and both pipelines compile.
 	async fn prepare(&mut self, render: &mut ghi::implementation::Context) -> Result<(), String> {
+		let mut pending = self.pending.take();
 		loop {
-			self.run_frame(render, LightmapBakeParameters::default(), FrameWork::Settle);
+			self.run_frame(
+				render,
+				LightmapBakeParameters::default(),
+				FrameWork::Settle(pending.take()),
+			);
 			match self.pipelines.get(self.dilate) {
 				PipelineState::Failed => return Err("that the dilation pipeline failed to compile".to_string()),
 				_ if self.structures.built() && self.shading.settled() && self.pipelines.pipeline(self.dilate).is_some() => {
@@ -1193,8 +1215,8 @@ impl Bake {
 		encoded
 	}
 
-	/// Executes one synchronous bake frame: binds arrivals, publishes pipelines, builds AS, uploads parameters, records `work`, and waits.
-	fn run_frame(&mut self, render: &mut ghi::implementation::Context, parameters: LightmapBakeParameters, work: FrameWork) {
+	/// Executes one synchronous bake frame: publishes pipelines, builds AS, uploads parameters, records `work`, and waits.
+	fn run_frame(&mut self, render: &mut ghi::implementation::Context, parameters: LightmapBakeParameters, mut work: FrameWork) {
 		let bump = bumpalo::Bump::new();
 		let frame_index = self.frame;
 		self.frame += 1;
@@ -1208,14 +1230,7 @@ impl Bake {
 			shading,
 			traced,
 			alpha_modes,
-			pending_images,
-			environment,
-			environment_sampler,
-			scene_layout,
-			scene_set,
-			lights_set,
-			bake_set,
-			bake_layout,
+			descriptors,
 			parameters: parameters_buffer,
 			..
 		} = self;
@@ -1225,17 +1240,24 @@ impl Bake {
 			*synchronizer,
 			|execution| {
 				let frame = execution.frame().expect("the bake requests a frame");
-				for (slot, image) in pending_images.drain(..) {
-					let image = frame.intern_image(image);
-					frame.write(&[scene_layout.binder(*scene_set).texture_element("textures", image, slot)]);
-				}
-				if let Some(environment) = environment.take() {
-					let specular = frame.intern_image(environment.specular_image);
-					frame.write(&[bake_layout.binder(*bake_set).sampled(
-						"lightmap_environment_specular",
-						specular,
-						*environment_sampler,
-					)]);
+				if let FrameWork::Settle(pending) = &mut work
+					&& let Some(pending) = pending.take()
+				{
+					for (slot, image) in pending.images {
+						let image = frame.intern_image(image);
+						frame.write(&[descriptors
+							.scene_layout
+							.binder(descriptors.scene_set)
+							.texture_element("textures", image, slot)]);
+					}
+					if let Some(environment) = pending.environment {
+						let specular = frame.intern_image(environment.specular_image);
+						frame.write(&[descriptors.bake_layout.binder(descriptors.bake_set).sampled(
+							"lightmap_environment_specular",
+							specular,
+							pending.environment_sampler,
+						)]);
+					}
 				}
 				pipeline_manager.publish(frame);
 				let alpha_modes = &*alpha_modes;
@@ -1250,19 +1272,24 @@ impl Bake {
 					}
 					recording.build_top_level_acceleration_structure(structure_work.top_level, structure_work.instances);
 					match work {
-						FrameWork::Settle => {}
+						FrameWork::Settle(_) => {}
 						FrameWork::Trace { launches } => {
 							if let Some((pipeline, table)) = hit {
 								recording
 									.bind_ray_tracing_pipeline(pipeline)
-									.bind_descriptor_sets(&[*scene_set, ray_traced_scene, *lights_set, *bake_set])
+									.bind_descriptor_sets(&[
+										descriptors.scene_set,
+										ray_traced_scene,
+										descriptors.lights_set,
+										descriptors.bake_set,
+									])
 									.trace_rays(table, Extent::line(launches));
 							}
 						}
 						FrameWork::Dilate { pipeline, extent } => {
 							recording
 								.bind_compute_pipeline(pipeline)
-								.bind_descriptor_sets(&[*bake_set])
+								.bind_descriptor_sets(&[descriptors.bake_set])
 								.dispatch(ghi::DispatchExtent::new(
 									Extent::rectangle(extent, extent),
 									Extent::square(DILATE_WORKGROUP),
@@ -1280,8 +1307,8 @@ impl Bake {
 
 /// The `FrameWork` enum is what one bake frame records after the acceleration structures.
 enum FrameWork {
-	/// Nothing: the frame only builds and compiles.
-	Settle,
+	/// Nothing: the frame only builds, compiles, and (once) binds pending loader images.
+	Settle(Option<PendingResources>),
 	/// One batch of paths, from `launches` guide groups while learning and from as many texels after.
 	Trace { launches: u32 },
 	/// One dilation pass over the `extent` × `extent` image.

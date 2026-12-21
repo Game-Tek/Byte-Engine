@@ -11,6 +11,7 @@ use std::{
 	collections::{HashMap, hash_map::Entry},
 	marker::PhantomData,
 	num::NonZeroU32,
+	ops::Range,
 	sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -512,17 +513,22 @@ impl Spawner {
 		let handle = |expansion: usize, entity: u32| Handle::from_id(first_entity + expansions[expansion].first + entity);
 
 		// Each run of each kind of each expansion decodes on its own, so they spread over the fast cores.
-		let runs = expansions
-			.iter()
-			.enumerate()
-			.flat_map(|(expansion, planned)| {
-				templates[planned.template]
-					.columns
-					.iter()
-					.enumerate()
-					.flat_map(move |(column, checked)| (0..checked.column.run_count()).map(move |run| (expansion, column, run)))
-			})
-			.collect::<Vec<_>>();
+		let mut runs = Vec::new();
+		let mut transform_runs: Vec<Option<Range<usize>>> = Vec::with_capacity(expansions.len());
+		for (expansion, planned) in expansions.iter().enumerate() {
+			let template = &templates[planned.template];
+			let mut transform_range = None;
+			for (column, checked) in template.columns.iter().enumerate() {
+				let start = runs.len();
+				for run in 0..checked.column.run_count() {
+					runs.push((expansion, column, run));
+				}
+				if Some(column) == template.transform {
+					transform_range = Some(start..runs.len());
+				}
+			}
+			transform_runs.push(transform_range);
+		}
 		let decoded = decode_all(alley, runs.len(), |index| {
 			let (expansion, column_index, run) = runs[index];
 			let planned = &expansions[expansion];
@@ -552,7 +558,6 @@ impl Spawner {
 		})?;
 
 		// Compose transforms in expansion order so each instance's world transform is ready for its nested prefab.
-		let mut decoded = decoded.into_iter().map(Some).collect::<Vec<_>>();
 		let mut transforms = vec![Vec::<(u32, Transform)>::new(); expansions.len()];
 		let mut placements = Vec::<Transform>::with_capacity(expansions.len());
 		for (expansion, planned) in expansions.iter().enumerate() {
@@ -567,19 +572,16 @@ impl Spawner {
 				}
 			};
 			let template = &templates[planned.template];
-			if let Some(column_index) = template.transform {
+			if let (Some(column_index), Some(range)) = (template.transform, transform_runs[expansion].clone()) {
 				let column = &template.columns[column_index];
 				let mut entities = column.column.entities(template.payload).ok_or_else(malformed)?;
-				for (index, &(run_expansion, run_column, _)) in runs.iter().enumerate() {
-					if run_expansion != expansion || run_column != column_index {
-						continue;
-					}
-					let Some(Run::Transforms(locals)) = decoded[index].take() else {
+				for run in &decoded[range] {
+					let Run::Transforms(locals) = run else {
 						unreachable!("The transform column decodes into transforms.");
 					};
 					for local in locals {
 						let entity = entities.next().ok_or_else(malformed)?;
-						transforms[expansion].push((entity, at.compose(&local)));
+						transforms[expansion].push((entity, at.compose(local)));
 					}
 				}
 			}
@@ -602,26 +604,28 @@ impl Spawner {
 					)
 				}));
 		}
+		for (expansion, expansion_transforms) in transforms.into_iter().enumerate() {
+			if !expansion_transforms.is_empty() {
+				world.factory::<Transform>().derive_many(
+					expansion_transforms
+						.into_iter()
+						.map(|(entity, transform)| (handle(expansion, entity), transform)),
+				);
+			}
+		}
 		// Runs are in expansion order, then kind order, then entity order, so each kind's entities are taken run by run.
 		let mut entities = None;
 		let mut current = None;
-		for (&(expansion, column_index, run), components) in runs.iter().zip(decoded) {
+		for (&(expansion, column_index, run), decoded) in runs.iter().zip(decoded) {
+			let Run::Components(components) = decoded else {
+				continue;
+			};
 			let template = &templates[expansions[expansion].template];
 			let column = &template.columns[column_index];
 			if current != Some((expansion, column_index)) {
 				current = Some((expansion, column_index));
 				entities = column.column.entities(template.payload);
-				if Some(column_index) == template.transform {
-					world.factory::<Transform>().derive_many(
-						std::mem::take(&mut transforms[expansion])
-							.into_iter()
-							.map(|(entity, transform)| (handle(expansion, entity), transform)),
-					);
-				}
 			}
-			let Some(Run::Components(components)) = components else {
-				continue;
-			};
 			let entities = entities.as_mut().ok_or_else(malformed)?;
 			let length = run_length(column.column, run) as usize;
 			components.publish(

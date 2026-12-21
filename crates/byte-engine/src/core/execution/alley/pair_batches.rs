@@ -34,6 +34,19 @@ pub struct PairBatches {
 }
 
 impl PairBatches {
+	/// Empty batches for [`LaneRanges::batches`](super::LaneRanges::batches) before any [`Self::rebuild`].
+	pub(super) const fn empty() -> Self {
+		Self {
+			order: Vec::new(),
+			ends: Vec::new(),
+			leftover: Vec::new(),
+			assigned: Vec::new(),
+			taken: Vec::new(),
+			pairs: Vec::new(),
+			fixed: Vec::new(),
+		}
+	}
+
 	/// Marks an entry of an item as one the item only reads. Any number of a batch's items can read an entry that
 	/// none writes, such as a body that contacts never move.
 	pub const FIXED: u32 = 1 << 31;

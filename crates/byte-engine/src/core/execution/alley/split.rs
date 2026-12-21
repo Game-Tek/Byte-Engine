@@ -307,8 +307,8 @@ pub struct LaneRanges<C> {
 	starts: Vec<usize>,
 	/// For each lane, whether it holds its part of the items. Only that lane reads or writes its entry.
 	pub(super) taken: Vec<Padded<Cell<bool>>>,
-	/// Pair batches coupled to these items for [`RangeSplit::Batches`] access.
-	pub(super) batches: super::pair_batches::PairBatches,
+	/// Pair batches coupled to these items for [`RangeSplit::Batches`] access, lazily allocated on first rebuild.
+	pub(super) batches: Option<Box<super::pair_batches::PairBatches>>,
 }
 
 // SAFETY: `own` hands each unique lane of one lent alley a disjoint range while split, `all` reads only while joined, switching requires `&mut self`, `taken[i]` is lane-local, and `SplitByRange + Sync` makes pieces cross-thread sound.
@@ -330,7 +330,7 @@ impl<C> LaneRanges<C> {
 			split: RangeSplit::Joined,
 			starts: Vec::new(),
 			taken: Vec::new(),
-			batches: super::pair_batches::PairBatches::default(),
+			batches: None,
 		}
 	}
 

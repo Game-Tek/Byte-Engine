@@ -1911,7 +1911,7 @@ fn update_indexes(
 	resource_key: [u8; 16],
 	insert: bool,
 ) {
-	let mut apply = |table: &mut redb::Table<&[u8], [u8; 16]>, key: &[u8]| {
+	let apply = |table: &mut redb::Table<&[u8], [u8; 16]>, key: &[u8]| {
 		if insert {
 			table.insert(key, resource_key).unwrap();
 		} else {

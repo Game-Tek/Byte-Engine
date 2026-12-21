@@ -424,6 +424,9 @@ pub struct Renderer {
 
 	/// The application's vector fields, lent to every scene pipeline and brought up to date before any of them records.
 	fields: crate::rendering::fields::Fields,
+	/// What the passes' frame-free work allocates for one frame; see [`crate::rendering::RenderPass::build`]. It is
+	/// apart from the application's frame allocator because a worker allocates from it while the frame prepares.
+	build_allocator: bumpalo::Bump,
 
 	/// Every scene pipeline with the scene it draws. A manager's index is its [`PipelineManagerId`].
 	pipeline_managers: SmallVec<[(SceneId, Box<dyn PipelineManager>); 16]>,
@@ -601,6 +604,7 @@ impl Renderer {
 			pending_debug_view_configuration: VecDeque::new(),
 
 			fields,
+			build_allocator: bumpalo::Bump::new(),
 			pipeline_managers: SmallVec::with_capacity(8),
 			pipeline_compilation_client,
 			pipeline_compilation_manager,
@@ -1076,28 +1080,65 @@ impl Renderer {
 					}
 				}
 
-				// Fields come up to date first, so every scene pipeline and pass reads what this frame shows.
-				let fields_command = self.fields.prepare(frame, transforms, time, frame_allocator);
-				let fields = &self.fields;
+				// The frame-free work of the enabled passes, which a worker runs while this thread prepares the fields and
+				// the scenes. The scene background stays here, since the scene pipelines prepare it.
+				self.build_allocator.reset();
+				let mut background_registration = None;
+				let mut builds = SmallVec::<[crate::rendering::render_pass::RenderPassBuild<'_>; 8]>::new();
+				for (index, registration) in self.registrations.iter_mut().enumerate() {
+					if self.scene_background == Some(index) {
+						background_registration = Some(registration);
+						continue;
+					}
+					if registration.state != RenderPassState::Enabled {
+						continue;
+					}
+					if let RegistrationKind::Pass(passes) = &mut registration.kind {
+						// Each pass builds for the sink its node prepares with, apart from the debug views it shows.
+						let sink_of = |sink_id: SinkId| {
+							let node = self
+								.pass_nodes
+								.iter()
+								.find(|node| node.sink == sink_id && matches!(node.work, NodeWork::Pass(pass) if pass == index))?;
+							let sink = sinks.iter().find(|sink| sink.index() == sink_id)?;
+							Some(if node.at_output { sink.at_output() } else { *sink })
+						};
+						passes.build(&sink_of, frame_allocator, &mut builds);
+					}
+				}
+				let builds_empty = builds.is_empty();
+				let build_allocator = &mut self.build_allocator;
+				let build_passes = move || {
+					let _span = debug_span!("Renderer::build_render_passes").entered();
+					for build in &mut builds {
+						build(build_allocator);
+					}
+				};
 
 				// Per-manager sink slice and prepared commands.
 				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, RenderPassReturn<'a>); 16]>);
-				let pipeline_manager_commands: SmallVec<[ManagerCommands<'_>; 16]> = {
+				let fields = &mut self.fields;
+				let pipeline_managers = &mut self.pipeline_managers;
+				let (debug_view_registry, scene_debug_views) = (&self.debug_views, &self.scene_debug_views);
+				let renderer_sinks = &self.sinks;
+				let sinks_mut = &mut sinks;
+				let scene_frame = &mut *frame;
+				let prepare_scenes = move |alley: &mut crate::core::execution::alley::Alley| {
+					let frame = scene_frame;
+					// Fields come up to date first, so every scene pipeline and pass reads what this frame shows.
+					let fields_command = fields.prepare(frame, transforms, time, frame_allocator);
+					let fields = &*fields;
 					let _span = debug_span!("Renderer::prepare_pipeline_managers").entered();
-					let registrations = &mut self.registrations;
-					let background = self.scene_background;
-					let (debug_view_registry, scene_debug_views) = (&self.debug_views, &self.scene_debug_views);
-					let sinks = &mut sinks;
-					self.pipeline_managers
+					let sinks = sinks_mut;
+					let pipeline_manager_commands: SmallVec<[ManagerCommands<'_>; 16]> = pipeline_managers
 						.iter_mut()
 						.enumerate()
 						.map(|(pipeline_manager_id, (scene, pipeline_manager))| {
-							let start = sinks.partition_point(|sink| scene_of(&self.sinks, sink.index()).index() < scene.index());
-							let end = sinks.partition_point(|sink| scene_of(&self.sinks, sink.index()).index() <= scene.index());
+							let start = sinks.partition_point(|sink| scene_of(renderer_sinks, sink.index()).index() < scene.index());
+							let end = sinks.partition_point(|sink| scene_of(renderer_sinks, sink.index()).index() <= scene.index());
 							// The scene background is lent to the manager, which prepares it where it chooses.
-							let (installed, state) = match background {
-								Some(index) => {
-									let registration = &mut registrations[index];
+							let (installed, state) = match background_registration.as_deref_mut() {
+								Some(registration) => {
 									let state = registration.state;
 									(Some(registration.background()), state)
 								}
@@ -1121,7 +1162,18 @@ impl Renderer {
 							);
 							(start..end, commands)
 						})
-						.collect()
+						.collect();
+					(fields_command, pipeline_manager_commands)
+				};
+				// Without work to overlap, the scenes prepare here and no worker wakes.
+				let (fields_command, pipeline_manager_commands) = if builds_empty {
+					drop(build_passes);
+					prepare_scenes(alley)
+				} else {
+					alley
+						.beside(build_passes, prepare_scenes)
+						.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+						.1
 				};
 
 				// A list of render pass commands with their pass and sink indices and the counter that times them.

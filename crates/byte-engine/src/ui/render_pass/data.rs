@@ -1254,6 +1254,21 @@ pub(super) struct UiPrimitives<'a> {
 	pub(super) dropped_paths: usize,
 }
 
+/// The `UiBuilt` struct holds what a frame needs of a [`UiPrimitives`] build, in storage the pass keeps across builds,
+/// so the build can be made on one thread and applied to the frame on another.
+#[derive(Default)]
+pub(super) struct UiBuilt {
+	pub(super) primitives: Vec<UiPrimitive>,
+	pub(super) steps: Vec<UiStep>,
+	/// Each image primitive and the draw-list image it shows.
+	pub(super) images: Vec<(u32, u32)>,
+	/// `(primitive, material_fill)` pairs in record order.
+	pub(super) materials: Vec<(u32, u32)>,
+	pub(super) truncated: bool,
+	pub(super) dropped_glyphs: usize,
+	pub(super) dropped_paths: usize,
+}
+
 pub(super) struct UiImageTexture {
 	pub(super) version: u64,
 	pub(super) extent: (u32, u32),

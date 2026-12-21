@@ -790,6 +790,17 @@ from each primitive, and the fragment shader branches on the primitive's kind.
 A primitive is constant across its quad, so each branch is coherent, and a plain
 square fill skips the corner, stroke, and mask math entirely.
 
+A frame's preparation has two halves. `UiStaging::stage` needs no frame: it
+works out the frame's damage and, when the draw list, the extent, or the damage
+changed, builds the primitives, outlines, masks, and paints. `apply_geometry`
+then uploads what was built and describes it as the prepared frame.
+`RenderPass::build` hands the first half to the renderer, which runs it on a
+worker while the scene prepares; see
+[A frame](/docs/develop/rendering/render-features#a-frame). `UiStaging` borrows
+only the fields that half works on, because the pass as a whole can't leave its
+thread. When the half didn't run for a frame, `prepare_ui` runs it itself, so
+both ways prepare the same frame.
+
 ### The primitive record
 
 `UiPrimitive` in `ui/render_pass/data.rs` and `Primitive` in

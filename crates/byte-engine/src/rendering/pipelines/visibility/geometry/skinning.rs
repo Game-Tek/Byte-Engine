@@ -179,12 +179,15 @@ pub(crate) fn skinned_object_sphere(binding: &SkinBinding, pose: &[AffineMatrix]
 	Some([center[0], center[1], center[2], radius])
 }
 
-/// Appends a dual-quaternion palette when every matrix is a finite proper rigid transform; otherwise appends nothing.
-pub(crate) fn append_dual_quaternion_palette(matrices: &[AffineMatrix], output: &mut Vec<DualQuaternion>) -> bool {
+/// Writes `matrices` to `output` as dual quaternions when every matrix is a finite proper rigid transform; otherwise
+/// writes nothing and returns `false`. `output` is as long as `matrices`.
+pub(crate) fn write_dual_quaternion_palette(matrices: &[AffineMatrix], output: &mut [DualQuaternion]) -> bool {
 	if !matrices.iter().all(is_rigid_transform) {
 		return false;
 	}
-	output.extend(matrices.iter().map(dual_quaternion_from_rigid_transform));
+	for (quaternion, matrix) in output.iter_mut().zip(matrices) {
+		*quaternion = dual_quaternion_from_rigid_transform(matrix);
+	}
 	true
 }
 
@@ -335,10 +338,9 @@ mod tests {
 		let half_sqrt = std::f32::consts::FRAC_1_SQRT_2;
 		let columns = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [2.0, 4.0, 6.0]];
 		let matrix = AffineMatrix::from_columns(columns);
-		let mut output = Vec::new();
+		let mut output = [DualQuaternion::default()];
 
-		assert!(append_dual_quaternion_palette(&[matrix], &mut output));
-		assert_eq!(output.len(), 1);
+		assert!(write_dual_quaternion_palette(&[matrix], &mut output));
 		for (actual, expected) in output[0].real.into_iter().zip([0.0, 0.0, half_sqrt, half_sqrt]) {
 			math::assert_float_eq!(actual, expected);
 		}
@@ -368,9 +370,9 @@ mod tests {
 		let non_finite = with(3, 0, f32::NAN);
 
 		for matrix in [scaled, sheared, reflected, non_finite] {
-			let mut output = vec![DualQuaternion::default()];
-			assert!(!append_dual_quaternion_palette(&[identity, matrix], &mut output));
-			assert_eq!(output, vec![DualQuaternion::default()]);
+			let mut output = [DualQuaternion::default(); 2];
+			assert!(!write_dual_quaternion_palette(&[identity, matrix], &mut output));
+			assert_eq!(output, [DualQuaternion::default(); 2]);
 		}
 	}
 

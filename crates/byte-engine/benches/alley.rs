@@ -50,6 +50,22 @@ fn execute_dispatch(bencher: Bencher, parallelism: usize) {
 	});
 }
 
+/// Measures a dispatch on every lane while a job runs beside it, against `execute_dispatch` without one.
+#[divan::bench(args = [1, 2, 4, 8])]
+fn beside_a_job(bencher: Bencher, parallelism: usize) {
+	let mut alley = Alley::with_parallelism(parallelism);
+
+	bencher.counter(ItemsCount::new(parallelism)).bench_local(|| {
+		let (job, results) = alley
+			.beside(
+				|| divan::black_box(1usize),
+				|alley| finish_dispatch(alley.execute(|lane| divan::black_box(lane.idx()))),
+			)
+			.unwrap_or_else(|payload| resume_unwind(payload));
+		divan::black_box((job, results));
+	});
+}
+
 /// Measures a dispatch whose workers went to sleep, as a frame's first dispatch finds them.
 #[divan::bench(args = [2, 4, 8], sample_count = 64, sample_size = 1)]
 fn execute_dispatch_after_idle(bencher: Bencher, parallelism: usize) {

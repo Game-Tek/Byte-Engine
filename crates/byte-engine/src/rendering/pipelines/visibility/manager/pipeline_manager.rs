@@ -265,7 +265,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		drop(shadows);
 		// Skinned and displaced instances move their vertices only when visible in at least one active view. Their
 		// bounds change with them, so the virtual shadow map's pages over them are drawn again.
-		let (rewritten, moved) = self.deform_instances(frame, &active_views);
+		let (rewritten, moved) = self.deform_instances(frame, &active_views, alley, frame_allocator);
 		self.virtual_shadow_changes = range_union(self.virtual_shadow_changes.clone(), range_union(rewritten.clone(), moved));
 		for stale in &mut self.stale_records {
 			*stale = range_union(stale.clone(), rewritten.clone());
@@ -476,7 +476,8 @@ impl PipelineManager for VisibilityPipelineManager {
 				let query_stages = render_pass.prepare_screen_queries(frame, &points);
 				let local_lights_scissor = if self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred {
 					let lighting_data = frame.map(self.scene.lighting_data);
-					let local_lights = &lighting_data.lights[lighting_data.directional_count as usize..lighting_data.count as usize];
+					let local_lights =
+						&lighting_data.lights[lighting_data.directional_count as usize..lighting_data.count as usize];
 					super::super::render_pass::local_lights_scissor(local_lights, &sink.view(), sink.extent(), exposure)
 				} else {
 					None

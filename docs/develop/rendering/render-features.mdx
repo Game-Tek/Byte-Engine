@@ -28,11 +28,24 @@ atomics, and a feature's state changes in one place.
 2. `RenderFeature::update` runs once per registration at the start of the frame,
    before any of its passes prepare. A feature drains its configuration port
    here, so every sink sees the same settings in one frame.
-3. Each sink's pass prepares, in graph order: `RenderPass::prepare` while the
+3. `RenderPass::build` runs for each sink's pass while the registration is
+   enabled, and returns the part of the pass's preparation that needs no frame,
+   or nothing. The renderer runs that work on a worker, with
+   [`Alley::beside`](/docs/develop/core/alley#how-a-dispatch-runs), while the
+   fields and the scene pipelines prepare.
+4. Each sink's pass prepares, in graph order: `RenderPass::prepare` while the
    registration is enabled, and `RenderPass::bypass` while it's bypassed. A
    pass that returns no command leaves `main` unchanged; it never forwards
    `main` itself. See
    [the `main` chain](/docs/develop/rendering/sink-targets#the-main-chain).
+
+The work of `RenderPass::build` runs on another thread, so it has to be `Send`:
+it borrows the fields of the pass it works on and nothing else of it, and it
+reads the feature only before it starts, since the feature isn't lent to the
+worker. It allocates from the allocator it's called with, which lives for the
+frame, so what `prepare` needs of the result moves to storage the pass keeps.
+`prepare` must leave the frame as it would without the work: a pass that builds
+runs the same function in `prepare` when the work didn't run.
 
 `RenderFeature::draws_over` tells the renderer, before it builds a sink, that
 the feature's passes are overlays, which draw over `main` instead of replacing

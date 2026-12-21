@@ -33,6 +33,14 @@ posed instance by transforming its bind-pose sphere through its skin palette
 (`skinned_object_sphere`) and skips skinning, palette upload, and vertex-range
 allocation while the instance lies outside every active camera and shadow view.
 
+`deform_instances` works in three stages. It first chooses the instances that
+deform and lists the palettes they need, one for each renderable's skin, in the
+order instances first ask for them. `SkinningFrame::write` then writes every
+palette on the alley's lanes, each into a range of scratch storage of its own,
+once there are enough palettes to pay for waking the lanes. Last, it packs the
+palettes into the upload buffers in list order and finishes each instance's
+record and dispatch in the order it chose them.
+
 ## Vertex ranges come from one allocator
 
 Meshes and skinned instances share one budget, the geometry vertex capacity.
@@ -74,8 +82,12 @@ reason: its first writes are ordered after every earlier read.
   on every posed instance, so culling doesn't use bind-pose bounds.
 - Keep allocator bookkeeping separate from buffer writes, and test it as its
   own unit.
+- Pack palettes in the order instances first ask for them, whatever lane wrote
+  them, so a palette's place in its buffer doesn't depend on the lane count.
 
 The skinning layout tests and the skinning VM tests in
 `rendering/pipelines/visibility/geometry/skinning.rs` guard the shader's output
 encoding; the `RangeAllocator` tests in `crates/utils/src/range_allocator.rs`
-guard range reuse and running out.
+guard range reuse and running out;
+`skin_palettes_pack_in_source_order_whatever_lanes_wrote_them` in
+`rendering/pipelines/visibility/manager/tests.rs` guards the palette order.

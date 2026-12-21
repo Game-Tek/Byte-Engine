@@ -106,12 +106,8 @@ impl SetLayout {
 	}
 }
 
-/// The `Layer` struct names a BESL layer whose descriptor set the renderer creates, and a baked shader to read the set's
-/// layout from.
-///
-/// Declare one constant per shared set, and return it from [`crate::rendering::RenderFeature::layers`] or
-/// [`crate::rendering::pipelines::pipeline_manager::PipelineManager::layers`]. Next, get the layout with
-/// [`SetLayouts::get`] where the set is created.
+/// The `Layer` struct names a BESL layer and a baked shader whose interface declares it (used by offline bakers and
+/// visibility layout reflection).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layer {
 	path: &'static str,
@@ -145,10 +141,8 @@ impl AsRef<str> for Layer {
 	}
 }
 
-/// The `SetLayouts` struct holds the layouts of the layers passes declared, so a pass can create its sets when it is
-/// built.
-///
-/// The renderer reads them in the background and lends them through [`crate::rendering::RenderPassBuilder::layouts`].
+/// The `SetLayouts` struct maps BESL layer paths to their [`SetLayout`]s, populated from compiled pipelines or
+/// offline shader reads via [`SetLayouts::read`].
 #[derive(Default)]
 pub struct SetLayouts(HashMap<&'static str, SetLayout>);
 
@@ -208,11 +202,11 @@ impl SetLayouts {
 	///
 	/// # Panics
 	///
-	/// Panics when no pass declared the layer.
+	/// Panics when `layer` was not inserted or read.
 	pub fn get(&self, layer: Layer) -> &SetLayout {
 		self.0.get(layer.path).unwrap_or_else(|| {
 			panic!(
-				"Layer `{}` was not read. The most likely cause is that the pass that creates the set doesn't declare the layer. Return it from the pass's `layers`.",
+				"Layer `{}` was not resolved. The most likely cause is that no compiled pipeline providing the layer was added to `SetLayouts`.",
 				layer.path
 			)
 		})
@@ -237,9 +231,9 @@ impl SetLayouts {
 		set
 	}
 
-	/// Whether the layout of `layer` was read.
-	pub(crate) fn contains(&self, layer: Layer) -> bool {
-		self.0.contains_key(layer.path)
+	/// Inserts `layout` under `path`.
+	pub(crate) fn insert(&mut self, path: &'static str, layout: SetLayout) {
+		self.0.insert(path, layout);
 	}
 
 	/// Adds the layouts of `other`.

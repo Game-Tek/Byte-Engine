@@ -301,11 +301,10 @@ impl PipelineManagerClient {
 		self.shared.entries.read().get(&pipeline).and_then(|entry| entry.sets.clone())
 	}
 
-	/// Returns the layout of the layer at the path `layer` that a published pipeline's shaders take, or `None` while the
-	/// pipeline is unavailable or when none of them takes it.
+	/// Returns the layout of the layer at the path `layer` that a pipeline's shaders take, or `None` before its shaders
+	/// have been read or when none of them takes it.
 	///
-	/// Use it for a set that only this pipeline and others published with it need. A set that must exist sooner takes its
-	/// layout from [`crate::rendering::RenderPassBuilder::layouts`]. Next, create the set with [`SetLayout::create_set`].
+	/// Next, create the set with [`SetLayout::create_set`].
 	pub fn layout(&self, pipeline: PipelineRef, layer: &str) -> Option<SetLayout> {
 		self.compute_pipelines().layout(pipeline, layer)
 	}
@@ -375,6 +374,15 @@ pub struct PipelineManagerServer {
 }
 
 impl PipelineManagerServer {
+	/// Publishes a pipeline's descriptor set layouts as soon as its shaders are read, before native GPU pipeline
+	/// compilation finishes, so passes waiting only for layouts can build immediately.
+	fn publish_sets(&self, key: PipelineRef, revision: u64, sets: &Arc<[SetLayout]>) {
+		let mut entries = self.shared.entries.write();
+		if let Some(entry) = entries.get_mut(&key).filter(|entry| entry.requested_revision == revision) {
+			entry.sets = Some(sets.clone());
+		}
+	}
+
 	/// Compiles requests with shaders and pipelines read from `resources` until every client sender is dropped.
 	///
 	/// Pass `refreshes` when something recompiles the pipelines whose resources a rebake replaces, such as the proof
@@ -389,11 +397,12 @@ impl PipelineManagerServer {
 		while let Ok(PipelineRequest { key, revision, kind }) = self.requests.recv().await {
 			let result = match kind {
 				PipelineRequestKind::Resource { id, fragment, target } => {
-					self.compile_resource_pipeline(resources, &id, fragment.as_deref(), target)
+					self.compile_resource_pipeline(resources, key, revision, &id, fragment.as_deref(), target)
 						.await
 				}
 				PipelineRequestKind::SpecializedCompute(request) => {
-					self.compile_specialized_compute_pipeline(resources, request).await
+					self.compile_specialized_compute_pipeline(resources, key, revision, request)
+						.await
 				}
 				PipelineRequestKind::RayTracing(request) => self.compile_ray_tracing_pipeline(resources, request).await,
 				PipelineRequestKind::Tile(request) => self.compile_tile_pipeline(resources, request).await,
@@ -410,6 +419,8 @@ impl PipelineManagerServer {
 	async fn compile_resource_pipeline(
 		&mut self,
 		resources: resource_management::resource::Requests<'_>,
+		key: PipelineRef,
+		revision: u64,
 		id: &str,
 		fragment: Option<&str>,
 		target: Option<ghi::Formats>,
@@ -438,6 +449,7 @@ impl PipelineManagerServer {
 			)),
 			PipelineKind::Compute { shader, .. } => {
 				let prepared = shared_shader(&self.shared, resources, shader).await?;
+				self.publish_sets(key, revision, &prepared.sets);
 				let (pipeline, workgroup) = self.compile_compute(&prepared, &ranges, &[], &pipeline.name)?;
 				Ok((DetachedPipeline::Compute { pipeline, workgroup }, prepared.sets.clone()))
 			}
@@ -469,6 +481,8 @@ impl PipelineManagerServer {
 					prepared.retain(|shader| !matches!(shader.stage, ghi::ShaderTypes::Fragment));
 					prepared.push(fragment);
 				}
+				let sets = SetLayout::merged(prepared.iter().flat_map(|shader| shader.sets.iter()));
+				self.publish_sets(key, revision, &sets);
 				let loaded = prepared
 					.iter()
 					.map(|shader| self.adopt_shader(shader))
@@ -519,10 +533,7 @@ impl PipelineManagerServer {
 						}
 						resource_management::resources::shading::pipeline::DepthCompare::Always => raster::DepthCompare::Always,
 					});
-				Ok((
-					DetachedPipeline::Raster(self.factory.create_raster_pipeline(builder)),
-					SetLayout::merged(prepared.iter().flat_map(|shader| shader.sets.iter())),
-				))
+				Ok((DetachedPipeline::Raster(self.factory.create_raster_pipeline(builder)), sets))
 			}
 		}
 	}
@@ -531,6 +542,8 @@ impl PipelineManagerServer {
 	async fn compile_specialized_compute_pipeline(
 		&mut self,
 		resources: resource_management::resource::Requests<'_>,
+		key: PipelineRef,
+		revision: u64,
 		request: SpecializedComputePipelineRequest,
 	) -> Result<(DetachedPipeline, Arc<[SetLayout]>), String> {
 		let SpecializedComputePipelineRequest {
@@ -544,6 +557,7 @@ impl PipelineManagerServer {
 				"Specialized compute pipeline uses non-compute shader '{shader_id}'. The most likely cause is that the material variant references the wrong shader stage."
 			));
 		}
+		self.publish_sets(key, revision, &prepared.sets);
 		let (pipeline, workgroup) = self.compile_compute(&prepared, &push_constant_ranges, &specialization, &shader_id)?;
 		Ok((DetachedPipeline::Compute { pipeline, workgroup }, prepared.sets.clone()))
 	}

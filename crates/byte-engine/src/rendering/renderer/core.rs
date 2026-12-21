@@ -402,8 +402,6 @@ pub struct Renderer {
 	window_graphs: SmallVec<[SinkId; 16]>,
 	/// The fusions runs of pixel steps use, and the passes they group the registrations into.
 	fusions: FusionCatalog,
-	/// The layouts of the layers scene pipelines and features declared, which their passes create sets from.
-	layers: layers::LayerCatalog,
 	/// Whether runs of pixel steps use fusions; `render.fusion`.
 	fusion_enabled: bool,
 	/// Fusion catalog source; `None` until [`Self::set_resource_manager`] leaves each step unfused.
@@ -432,8 +430,6 @@ pub struct Renderer {
 
 	/// Every scene pipeline with the scene it draws. A manager's index is its [`PipelineManagerId`].
 	pipeline_managers: SmallVec<[(SceneId, Box<dyn PipelineManager>); 16]>,
-	/// How many of [`Self::pipeline_managers`], from the first, are built. The rest wait for their set layouts.
-	built_pipeline_managers: usize,
 	pipeline_compilation_client: crate::rendering::PipelineManagerClient,
 	pipeline_compilation_manager: crate::rendering::pipelines::pipeline_compilation::PipelineManager,
 
@@ -594,7 +590,6 @@ impl Renderer {
 			registrations: SmallVec::with_capacity(16),
 			window_graphs: SmallVec::new(),
 			fusions: FusionCatalog::Unread,
-			layers: layers::LayerCatalog::default(),
 			fusion_enabled,
 			resource_manager: None,
 			scene_background: None,
@@ -611,7 +606,6 @@ impl Renderer {
 			fields,
 			build_allocator: bumpalo::Bump::new(),
 			pipeline_managers: SmallVec::with_capacity(8),
-			built_pipeline_managers: 0,
 			pipeline_compilation_client,
 			pipeline_compilation_manager,
 
@@ -697,7 +691,6 @@ impl Renderer {
 			scene.index() < self.scenes.len(),
 			"Scene pipeline names an unknown scene. The most likely cause is a scene id from another renderer. Install scene pipelines for `SceneId::WORLD` or a scene `Renderer::create_scene` returned."
 		);
-		self.layers.declare(pipeline_manager.layers());
 		// Existing sinks initialize immediately; deferred sinks do so on their first active frame.
 		let sinks: SmallVec<[SinkId; 16]> = self
 			.sink_cameras
@@ -706,7 +699,7 @@ impl Renderer {
 			.filter(|sink_id| !self.pending_sink_initializations.contains(sink_id) && scene_of(&self.sinks, *sink_id) == scene)
 			.collect();
 		self.pipeline_managers.push((scene, Box::new(pipeline_manager)));
-		if !sinks.is_empty() && self.wait_for_layouts() {
+		if !sinks.is_empty() {
 			// The manager builds through `self`, so it steps out of the list while it does.
 			let (scene, mut pipeline_manager) = self.pipeline_managers.pop().expect("the manager was just added");
 			let pipeline_manager_id = self.pipeline_managers.len();
@@ -734,7 +727,6 @@ impl Renderer {
 			sink_id,
 			final_target,
 			self.pipeline_compilation_client.clone(),
-			&self.layers.layouts,
 			node,
 			place,
 			self.debug_view_settings,
@@ -811,8 +803,10 @@ impl Renderer {
 
 	/// Reports whether a new frame is needed; passes adopt pending inputs while answering, so call after tick publication.
 	pub(crate) fn needs_frame(&mut self) -> bool {
-		let mut needs_frame =
-			self.redraw_requested || !self.pending_sink_initializations.is_empty() || self.unbuilt_window_graph().is_some();
+		let mut needs_frame = self.redraw_requested
+			|| !self.pending_sink_initializations.is_empty()
+			|| self.unbuilt_window_graph().is_some()
+			|| self.pipeline_managers.iter().any(|(_, manager)| !manager.is_ready());
 		// Ask every registration so each adopts its inputs this tick, even when an earlier one already answered.
 		for registration in &mut self.registrations {
 			needs_frame |= registration.installed().needs_frame();
@@ -833,10 +827,10 @@ impl Renderer {
 	/// Adopts out-of-step transforms and starts scene resource requests before frame setup borrows `context`.
 	pub(crate) fn update(&mut self) {
 		self.shown_transforms.adopt();
-		// Managers whose layouts arrived are built here, so they adopt this tick's messages below.
-		self.layouts_ready();
-		for (_, pipeline_manager) in &mut self.pipeline_managers[..self.built_pipeline_managers] {
-			pipeline_manager.update(&self.shown_transforms);
+		for (_, pipeline_manager) in &mut self.pipeline_managers {
+			if pipeline_manager.try_build(&mut self.context) {
+				pipeline_manager.update(&self.shown_transforms);
+			}
 		}
 	}
 
@@ -888,10 +882,17 @@ impl Renderer {
 		self.acquire_swapchain_images(|sink| screenshot_requests.iter().any(|(captured, _)| *captured == sink));
 		self.redraw_requested = false;
 
-		// Sinks wait for the fusion catalog and the declared set layouts, and deferred sinks also for the first frame to be presented.
+		// Build any pipeline manager whose layout-provider shaders published since `update`.
+		for (_, pipeline_manager) in &mut self.pipeline_managers {
+			if !pipeline_manager.is_ready() && pipeline_manager.try_build(&mut self.context) {
+				pipeline_manager.update(&self.shown_transforms);
+			}
+		}
+
+		// Sinks wait for the fusion catalog, and deferred sinks also for the first frame to be presented.
 		if (self.started_frame_count > 0 || !self.defer_first_frame_sink_setup)
 			&& !self.pending_sink_initializations.is_empty()
-			&& self.scene_sinks_ready()
+			&& self.fusions_planned()
 		{
 			for sink_id in std::mem::take(&mut self.pending_sink_initializations) {
 				self.initialize_scene_sink(sink_id);
@@ -1133,7 +1134,7 @@ impl Renderer {
 				// Per-manager sink slice and prepared commands.
 				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, RenderPassReturn<'a>); 16]>);
 				let fields = &mut self.fields;
-				let pipeline_managers = &mut self.pipeline_managers[..self.built_pipeline_managers];
+				let pipeline_managers = &mut self.pipeline_managers;
 				let (debug_view_registry, scene_debug_views) = (&self.debug_views, &self.scene_debug_views);
 				let renderer_sinks = &self.sinks;
 				let sinks_mut = &mut sinks;
@@ -1760,7 +1761,7 @@ impl Renderer {
 			camera,
 			last_shown: None,
 		});
-		let ready = self.scene_sinks_ready();
+		let ready = self.fusions_planned();
 		if (self.defer_first_frame_sink_setup && self.started_frame_count == 0) || !ready {
 			// Defer pipeline warmup so first-paint window presentation stays fast.
 			self.pending_sink_initializations.push(sink_id);
@@ -1958,7 +1959,6 @@ use crate::{
 };
 
 mod graph;
-mod layers;
 #[cfg(test)]
 mod tests;
 mod windows;

@@ -99,7 +99,6 @@ use crate::rendering::pipelines::pipeline_manager::PipelineManager;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
 use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
-use crate::rendering::shaders::set_layout::Layer;
 use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{Configured, Decal};
 use crate::rendering::{
@@ -751,20 +750,36 @@ struct SinkState {
 	render_pass: VisibilityRenderPass,
 }
 
+/// Sink targets and counters created before [`VisibilityWorld`] finished building its descriptor sets.
+struct PendingSink {
+	id: usize,
+	targets: SinkTargets,
+	stage_counters: super::render_pass::StageCounters,
+	debug_views: crate::rendering::DebugViews,
+}
+
 /// Visibility-buffer world [`PipelineManager`]; register via [`crate::rendering::Renderer::add_pipeline_manager`].
 ///
-/// It listens to its world from the start, and builds its GPU state once the renderer read its layers' set layouts.
+/// It listens to its world from the start, requests its layout-provider pipelines immediately, and builds its GPU
+/// state once those compiled pipelines publish their descriptor set layouts.
 pub struct VisibilityPipelineManager {
-	/// The layers the world's sets are created from; see [`set_layouts::layers`].
-	layers: Vec<Layer>,
-	/// Builds [`Self::world`] from what [`Self::new`] started. Taken by [`PipelineManager::build`].
-	build: Option<Box<dyn FnOnce(&mut ghi::implementation::Context, &SetLayouts) -> VisibilityWorld>>,
+	settings: VisibilityPipelineSettings,
+	ray_tracing: bool,
+	pipeline_manager: PipelineManagerClient,
+	/// `(layer_path, pipeline_ref)` pairs whose published layouts build [`Self::world`].
+	layout_pipelines: Vec<(&'static str, crate::rendering::PipelineRef)>,
+	/// Builds [`Self::world`] from what [`Self::new`] started. Taken by [`PipelineManager::try_build`].
+	build: Option<Box<dyn FnOnce(&mut ghi::implementation::Context, SetLayouts) -> VisibilityWorld>>,
+	/// Sinks created before [`Self::world`] was built; promoted in [`PipelineManager::try_build`].
+	pending_sinks: Vec<PendingSink>,
 	world: Option<VisibilityWorld>,
 }
 
 /// The `VisibilityWorld` struct is a built visibility pipeline: its scene, its passes, and the GPU state every sink
 /// shares.
 struct VisibilityWorld {
+	/// Resolved descriptor set layouts, kept so sinks added after startup build immediately.
+	layouts: SetLayouts,
 	/// Domain façade for requesting resources and consuming readiness changes.
 	loader: VisibilityLoaderClient,
 	/// Retained storage for readiness events awaiting renderer adoption.
@@ -943,8 +958,8 @@ struct VisibilityWorld {
 }
 
 impl VisibilityPipelineManager {
-	/// Subscribes to `world`, takes the runtime settings, and requests the shaders every scene needs from the active
-	/// `loader`. The scene's buffers and sets follow in [`PipelineManager::build`].
+	/// Subscribes to `world`, takes the runtime settings, and requests the shaders and layout-provider pipelines every
+	/// scene needs. The scene's buffers and sets follow in [`PipelineManager::try_build`].
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		queue: ghi::QueueHandle,
@@ -1046,12 +1061,17 @@ impl VisibilityPipelineManager {
 		let material_parameter_listener = world.channel::<SetMaterialParameter>().listener();
 		let deletions_listener = world.channel::<DeleteMessage>().listener();
 		let ray_tracing = context.supports_ray_tracing();
-		let layers = set_layouts::layers(settings.features(), ray_tracing);
-		let build = move |context: &mut ghi::implementation::Context, layouts: &SetLayouts| {
+		let layout_pipelines: Vec<(&'static str, crate::rendering::PipelineRef)> =
+			set_layouts::layout_pipelines(settings.features(), ray_tracing)
+				.into_iter()
+				.map(|(layer, pipeline)| (layer, pipeline_manager.request_pipeline(pipeline)))
+				.collect();
+		let manager_pipeline_client = pipeline_manager.clone();
+		let build = move |context: &mut ghi::implementation::Context, layouts: SetLayouts| {
 			let environment = create_fallback_environment(context, queue, loader.environment_sampler);
 			let blue_noise = create_blue_noise_texture(context, queue);
 			let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
-			let skinning_pass = SkinningPass::new(context, layouts, &pipeline_manager, &geometry);
+			let skinning_pass = SkinningPass::new(context, &layouts, &pipeline_manager, &geometry);
 			let displacement_pass = DisplacementPass::new(context);
 			// The CPU writes each table into each frame's copy; the ones it copies whole are transfer destinations too.
 			let host_buffer = |name, uses| {
@@ -1071,11 +1091,11 @@ impl VisibilityPipelineManager {
 				context.build_buffer(host_buffer("Visibility Mesh Instances", ghi::Uses::empty()).length(instances));
 			let lighting_data = context.build_buffer(host_buffer("Lighting Data", copied));
 			let decal_table = context.build_buffer(host_buffer("Decal Table", ghi::Uses::empty()));
-			let scene_layout = layouts.get(set_layouts::SCENE);
+			let scene_layout = layouts.get(set_layouts::SCENE).clone();
 			let descriptor_set = scene_layout.create_set(context, "Scene Descriptor Set");
 			let mesh_work = MeshWork::new(
 				context,
-				layouts,
+				&layouts,
 				&pipeline_manager,
 				scene_layout.binder(descriptor_set),
 				mesh_instances_buffer,
@@ -1085,14 +1105,14 @@ impl VisibilityPipelineManager {
 			);
 			let shadow_maps = ShadowMaps::new(
 				context,
-				layouts,
+				&layouts,
 				&pipeline_manager,
 				settings.directional_shadow_map_resolution,
 			);
 			// The first sun samples a virtual shadow map instead of cascades under the virtual technique.
 			let virtual_shadow_maps = VirtualShadowMaps::new(
 				context,
-				layouts,
+				&layouts,
 				&pipeline_manager,
 				settings.directional_shadow_technique == DirectionalShadowTechnique::Virtual,
 				settings.virtual_shadows(),
@@ -1101,7 +1121,7 @@ impl VisibilityPipelineManager {
 			let surfel_pool = (settings.features().surfel_gi && ray_tracing).then(|| {
 				SurfelPool::new(
 					context,
-					layouts,
+					&layouts,
 					&pipeline_manager,
 					settings.surfel_capacity,
 					settings.surfel_ray_budget,
@@ -1112,7 +1132,7 @@ impl VisibilityPipelineManager {
 			let probe_volume = (settings.features().probe_gi && ray_tracing).then(|| {
 				ProbeVolume::new(
 					context,
-					layouts,
+					&layouts,
 					&pipeline_manager,
 					settings.probe_ray_budget,
 					settings.probe_spacing,
@@ -1121,7 +1141,7 @@ impl VisibilityPipelineManager {
 				)
 			});
 			let acceleration_structures = (surfel_pool.is_some() || probe_volume.is_some())
-				.then(|| SceneAccelerationStructures::new(context, layouts, &geometry, settings.instance_capacity.instances))
+				.then(|| SceneAccelerationStructures::new(context, &layouts, &geometry, settings.instance_capacity.instances))
 				.flatten();
 			// Only one technique lights a frame, so they share room for the hits of the larger ray budget.
 			let ray_hits = [
@@ -1131,7 +1151,7 @@ impl VisibilityPipelineManager {
 			.into_iter()
 			.flatten()
 			.max()
-			.map(|ray_budget| RayHits::new(context, layouts, &pipeline_manager, ray_budget));
+			.map(|ray_budget| RayHits::new(context, &layouts, &pipeline_manager, ray_budget));
 			let surfel_shading = acceleration_structures
 				.as_ref()
 				.filter(|_| surfel_pool.is_some())
@@ -1160,6 +1180,7 @@ impl VisibilityPipelineManager {
 				scene.buffer("vertex_lightmap_uvs", geometry.vertex_lightmap_uvs),
 			]);
 			VisibilityWorld {
+				layouts,
 				blue_noise,
 				cortao_tables,
 				loader,
@@ -1287,8 +1308,12 @@ impl VisibilityPipelineManager {
 			}
 		};
 		Self {
-			layers,
+			settings,
+			ray_tracing,
+			pipeline_manager: manager_pipeline_client,
+			layout_pipelines,
 			build: Some(Box::new(build)),
+			pending_sinks: Vec::new(),
 			world: None,
 		}
 	}

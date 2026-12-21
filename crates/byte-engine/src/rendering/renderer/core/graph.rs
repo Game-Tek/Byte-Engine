@@ -48,7 +48,6 @@ impl Renderer {
 	/// replaces the feature an earlier one set, and returns the same id.
 	pub fn set_scene_background<B: SceneBackground>(&mut self, background: B) -> RenderFeatureId<B> {
 		self.assert_graph_open("scene background");
-		self.layers.declare(background.layers());
 		let registration = registration(
 			background.name(),
 			SinkScope::All,
@@ -93,7 +92,6 @@ impl Renderer {
 				);
 			}
 		}
-		self.layers.declare(feature.layers());
 		let index = self.push_registration(registration(
 			feature.name(),
 			scope,
@@ -114,7 +112,6 @@ impl Renderer {
 		F::Pass: PixelStep<F>,
 	{
 		self.assert_graph_open("pixel step");
-		self.layers.declare(feature.layers());
 		let index = self.push_registration(registration(
 			feature.name(),
 			SinkScope::All,
@@ -282,9 +279,8 @@ impl Renderer {
 	}
 
 	/// Builds the passes registered for each open window without a camera, which closes those windows' graphs.
-	/// They wait until the set layouts they declared are read.
 	pub(super) fn build_window_graphs(&mut self) {
-		if self.unbuilt_window_graph().is_none() || !self.layouts_ready() {
+		if self.unbuilt_window_graph().is_none() {
 			return;
 		}
 		while let Some(sink_id) = self.unbuilt_window_graph() {

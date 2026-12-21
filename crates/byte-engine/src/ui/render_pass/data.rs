@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::rendering::Layer;
 use crate::ui::components::container::{ContainerShape, fitted_radii};
 use crate::ui::components::image::ImageSource;
 
@@ -17,38 +16,15 @@ pub(super) const MAIN_ATTACHMENT_FORMAT: ghi::Formats = ghi::Formats::RGBA16F;
 /// The pipeline that blends the layer over `main`, built for the layer's format unless a request names another.
 pub(super) const LAYER_OVER_PIPELINE: &str = "byte_engine/rendering/ui/layer-over.pipeline";
 /// Descriptor-set layer for the UI ubershader (`ui/layouts/ui.besl`).
-pub(super) const UI_LAYER: Layer = Layer::new(
-	"::byte_engine::rendering::ui::layouts::ui::Ui",
-	"byte_engine/rendering/ui/ui-vertex.besl",
-);
+pub(super) const UI_LAYER: &str = "::byte_engine::rendering::ui::layouts::ui::Ui";
 /// The layer that declares the descriptor set of the composite pass, in `ui/layouts/composite.besl`.
-pub(super) const UI_COMPOSITE_LAYER: Layer = Layer::new(
-	"::byte_engine::rendering::ui::layouts::composite::Composite",
-	"byte_engine/rendering/ui/composite.besl",
-);
+pub(super) const UI_COMPOSITE_LAYER: &str = "::byte_engine::rendering::ui::layouts::composite::Composite";
 /// The layer that declares the descriptor set of the composite pass on a sink without a scene.
-pub(super) const UI_LAYER_COMPOSITE_LAYER: Layer = Layer::new(
-	"::byte_engine::rendering::ui::layouts::composite::LayerComposite",
-	"byte_engine/rendering/ui/layer-composite.besl",
-);
+pub(super) const UI_LAYER_COMPOSITE_LAYER: &str = "::byte_engine::rendering::ui::layouts::composite::LayerComposite";
 /// The layer that declares the descriptor set of the draw that blends the layer onto `main` in place.
-pub(super) const UI_LAYER_OVER_LAYER: Layer = Layer::new(
-	"::byte_engine::rendering::ui::layouts::composite::LayerOver",
-	"byte_engine/rendering/ui/layer-over-fragment.besl",
-);
+pub(super) const UI_LAYER_OVER_LAYER: &str = "::byte_engine::rendering::ui::layouts::composite::LayerOver";
 /// The layer that declares the descriptor set of one backdrop blur stage, in `ui/layouts/backdrop_blur.besl`.
-pub(super) const UI_BLUR_LAYER: Layer = Layer::new(
-	"::byte_engine::rendering::ui::layouts::backdrop_blur::BackdropBlur",
-	"byte_engine/rendering/ui/backdrop-blur-filter.besl",
-);
-/// Every layer the overlay creates sets of.
-pub(super) const UI_LAYERS: [Layer; 5] = [
-	UI_LAYER,
-	UI_COMPOSITE_LAYER,
-	UI_LAYER_COMPOSITE_LAYER,
-	UI_LAYER_OVER_LAYER,
-	UI_BLUR_LAYER,
-];
+pub(super) const UI_BLUR_LAYER: &str = "::byte_engine::rendering::ui::layouts::backdrop_blur::BackdropBlur";
 /// Elements of the ubershader's texture array. Slot 0 is reserved; images occupy the rest.
 pub(super) const UI_TEXTURE_SLOTS: u32 = 32;
 pub(super) const UI_FIRST_IMAGE_TEXTURE_SLOT: u32 = 1;

@@ -8,6 +8,30 @@
 use super::super::materials::features::VisibilityFeatures;
 use crate::rendering::shaders::set_layout::Layer;
 
+/// Returns `(layer_path, pipeline_id)` pairs whose compiled pipelines publish every layout the visibility pipeline
+/// creates sets from under `features` and `ray_tracing`.
+pub(crate) fn layout_pipelines(features: VisibilityFeatures, ray_tracing: bool) -> Vec<(&'static str, &'static str)> {
+	layers(features, ray_tracing)
+		.into_iter()
+		.map(|layer| (layer.path(), pipeline_for(layer, features)))
+		.collect()
+}
+
+/// Returns the `.pipeline` resource ID that compiles `layer`'s shader under `features`.
+fn pipeline_for(layer: Layer, features: VisibilityFeatures) -> &'static str {
+	match layer.shader() {
+		"byte_engine/rendering/visibility/meshlet-task.besl" => "byte_engine/rendering/visibility/visibility.pipeline",
+		"byte_engine/rendering/visibility/default-hit.besl" => {
+			if features.surfel_gi {
+				"byte_engine/rendering/visibility/surfel-trace.pipeline"
+			} else {
+				"byte_engine/rendering/visibility/probe-trace.pipeline"
+			}
+		}
+		shader => pipeline_of_shader(shader),
+	}
+}
+
 /// Names each layer at its `path`, relative to `::byte_engine::rendering::visibility`, with the shader beside the
 /// layouts' directory that its layout is read from, and lists every one in `ALL`.
 macro_rules! layouts {
@@ -19,6 +43,17 @@ macro_rules! layouts {
 				concat!("byte_engine/rendering/visibility/", $shader, ".besl"),
 			);
 		)+
+		/// Maps each layout's shader ID (whose stem matches a `.pipeline` of the same name) to its `.pipeline` ID.
+		fn pipeline_of_shader(shader: &'static str) -> &'static str {
+			match shader {
+				$(
+					concat!("byte_engine/rendering/visibility/", $shader, ".besl") => {
+						concat!("byte_engine/rendering/visibility/", $shader, ".pipeline")
+					}
+				)+
+				other => unreachable!("Unexpected visibility layout shader `{other}`."),
+			}
+		}
 		/// Every layer, so a test can check each one reflects.
 		#[cfg(test)]
 		const ALL: &[Layer] = &[$($name),+];
@@ -329,12 +364,10 @@ mod tests {
 					..VisibilityFeatures::default()
 				};
 				for ray_tracing in [false, true] {
-					for layer in layers(features, ray_tracing) {
+					for (layer, pipeline) in layout_pipelines(features, ray_tracing) {
 						assert!(
-							!features.excludes(layer.shader()),
-							"{} is read from {}, which {features:?} leaves out",
-							layer.path(),
-							layer.shader()
+							!features.excludes(pipeline),
+							"{layer} is read from {pipeline}, which {features:?} leaves out"
 						);
 					}
 				}

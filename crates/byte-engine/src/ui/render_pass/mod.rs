@@ -112,9 +112,6 @@ const UI_BLUR_HALF_Y: usize = 4;
 pub struct UiRenderPass {
 	/// The pass's name, which its state, GPU counter, and render targets go by.
 	name: &'static str,
-	caches: UiGeometryCaches,
-	masks: UiMaskTable,
-	paints: UiPaintTable,
 	pipeline_manager: crate::rendering::PipelineManagerClient,
 	pipeline: crate::rendering::PipelineRef,
 	/// The ubershader with blending disabled: a scissored quad is the hardware clear for one damaged region.
@@ -135,8 +132,6 @@ pub struct UiRenderPass {
 	primitive_buffer: ghi::BufferHandle<[UiPrimitive; MAX_UI_PRIMITIVES]>,
 	mask_buffer: ghi::BufferHandle<[UiClipMaskEntry; MAX_UI_MASKS]>,
 	paint_buffer: ghi::BufferHandle<[UiPaintEntry; MAX_UI_PAINTS]>,
-	/// Prepared records kept across frames so each frame-in-flight copy uploads on its own turn.
-	primitives: Vec<UiPrimitive>,
 	/// Which frame sequences' copies of the primitive and mask buffers hold the prepared frame's records.
 	primitive_copies_current: [bool; ghi::MAX_FRAMES_IN_FLIGHT],
 	/// The layout of [`Self::descriptor_set`], which names the ubershader's bindings when frames rebind them.
@@ -148,8 +143,6 @@ pub struct UiRenderPass {
 	spare_image_textures: Vec<ghi::BaseImageHandle>,
 	/// Carries the texels of UI images and the glyph atlas into their images.
 	uploads: UiUploadStaging,
-	text: UiText,
-	paths: UiPathCurves,
 	path_curve_buffer: ghi::BufferHandle<[[f32; 4]; UI_SLUG_CURVE_CAPACITY]>,
 	path_band_buffer: ghi::BufferHandle<[u32; UI_SLUG_BAND_CAPACITY]>,
 	blur_downsample_pipeline: crate::rendering::PipelineRef,
@@ -169,28 +162,14 @@ pub struct UiRenderPass {
 	presentation: Presentation,
 	/// Quad record clearing damaged regions (transparent record 0, or trailing opaque record when layer is the frame).
 	layer_clear: u32,
-	/// Whether a scene lies under the UI, so every visible backdrop blur must follow it each frame.
-	follows_scene: bool,
 	/// Full-res blur target extent from [`blur_image_extent`] (half-res targets use half).
 	blur_extent: Extent,
-	/// This sink's copy of the adopted UI, so each sink draws it on its own schedule.
-	adopted: AdoptedRender,
-	/// Revision and extent whose pixels the layer currently holds.
-	layer_revision: Option<engine::RenderRevision>,
-	layer_extent: Option<Extent>,
-	damage: Vec<UiPixelRegion>,
-	prepared: Option<UiPreparedFrame>,
-	/// The geometry [`UiStaging::build_geometry`] built, which [`Self::apply_geometry`] uploads and records.
-	built: UiBuilt,
-	/// Whether `built` holds geometry that no frame applied yet.
-	built_pending: bool,
-	/// The extent the work of [`RenderPass::build`] staged this frame for, so [`Self::prepare_ui`] doesn't stage again.
-	staged: Option<Extent>,
+	/// Frame-free geometry, damage, and outline staging state borrowed directly by [`RenderPass::build`].
+	geometry: UiGeometryState,
 	reported_capacity_limit: bool,
 	reported_dropped_glyphs: bool,
 	reported_image_limit: bool,
 	reported_dropped_paths: bool,
-	text_system: TextSystem,
 }
 
 impl Entity for UiRenderPass {}
@@ -207,31 +186,35 @@ fn adopt_render(own: &mut AdoptedRender, caches: &mut UiGeometryCaches, adopted:
 	own.clone_from(adopted);
 }
 
-/// The `UiStaging` struct borrows the part of a [`UiRenderPass`] that the frame-free part of a frame's preparation
-/// reads and writes, so that part can run on another thread while the rest of the pass stays on its own.
-///
-/// [`UiRenderPass::staging`] returns it. Call [`Self::stage`] once per frame.
-struct UiStaging<'a> {
+/// Owned frame-free geometry and staging state for [`UiRenderPass`], borrowed directly by [`RenderPass::build`] so
+/// CPU geometry work can run off-thread while GPU resources stay on the render pass.
+struct UiGeometryState {
+	/// Revision and extent whose pixels the layer currently holds.
 	layer_revision: Option<engine::RenderRevision>,
 	layer_extent: Option<Extent>,
+	/// Whether a scene lies under the UI, so every visible backdrop blur must follow it each frame.
 	follows_scene: bool,
-	adopted: &'a mut AdoptedRender,
-	caches: &'a mut UiGeometryCaches,
-	damage: &'a mut Vec<UiPixelRegion>,
-	text: &'a mut UiText,
-	paths: &'a mut UiPathCurves,
-	prepared: &'a Option<UiPreparedFrame>,
-	masks: &'a mut UiMaskTable,
-	paints: &'a mut UiPaintTable,
-	text_system: &'a mut TextSystem,
-	primitives: &'a mut Vec<UiPrimitive>,
-	built: &'a mut UiBuilt,
-	built_pending: &'a mut bool,
-	/// Set by the work of [`RenderPass::build`] once it staged a frame.
-	staged: &'a mut Option<Extent>,
+	/// This sink's copy of the adopted UI, so each sink draws it on its own schedule.
+	adopted: AdoptedRender,
+	caches: UiGeometryCaches,
+	damage: Vec<UiPixelRegion>,
+	text: UiText,
+	paths: UiPathCurves,
+	prepared: Option<UiPreparedFrame>,
+	masks: UiMaskTable,
+	paints: UiPaintTable,
+	text_system: TextSystem,
+	/// Prepared records kept across frames so each frame-in-flight copy uploads on its own turn.
+	primitives: Vec<UiPrimitive>,
+	/// The geometry [`Self::build_geometry`] built, which [`UiRenderPass::apply_geometry`] uploads and records.
+	built: UiBuilt,
+	/// Whether `built` holds geometry that no frame applied yet.
+	built_pending: bool,
+	/// The extent the work of [`RenderPass::build`] staged this frame for, so [`UiRenderPass::prepare_ui`] doesn't stage again.
+	staged: Option<Extent>,
 }
 
-impl UiStaging<'_> {
+impl UiGeometryState {
 	/// Computes pixel damage (incremental when layer matches `damage_base`, else full; always includes active blurs/GPU images).
 	fn frame_damage(&mut self, extent: Extent) {
 		self.damage.clear();
@@ -239,14 +222,14 @@ impl UiStaging<'_> {
 			&& self.layer_revision == self.adopted.damage_base
 			&& self.layer_extent == Some(extent);
 		if relative {
-			pixel_damage(&self.adopted.damage_rects, self.adopted.data.layout_size, extent, self.damage);
+			pixel_damage(&self.adopted.damage_rects, self.adopted.data.layout_size, extent, &mut self.damage);
 		} else if self.layer_revision != self.adopted.revision || self.layer_extent != Some(extent) {
 			self.damage.push(UiPixelRegion::full(extent));
 		}
 		// GPU images first, since a blur over one reads the picture it changes.
-		gpu_image_footprints(&self.adopted.data, extent, self.damage);
-		blur_footprints(&self.adopted.data, extent, self.follows_scene, self.damage);
-		merge_damage(self.damage, extent);
+		gpu_image_footprints(&self.adopted.data, extent, &mut self.damage);
+		blur_footprints(&self.adopted.data, extent, self.follows_scene, &mut self.damage);
+		merge_damage(&mut self.damage, extent);
 	}
 
 	/// Does the part of a frame's preparation that needs no frame: works out the frame's damage and, when the adopted
@@ -264,14 +247,14 @@ impl UiStaging<'_> {
 		let path_generation = self.paths.generation();
 		if !self.damage.is_empty()
 			&& !self.prepared.as_ref().is_some_and(|prepared| {
-				prepared.matches(self.adopted.revision, extent, glyph_generation, path_generation, self.damage)
+				prepared.matches(self.adopted.revision, extent, glyph_generation, path_generation, &self.damage)
 			}) {
 			self.build_geometry(extent, motion_blur, allocator);
 		}
 	}
 
 	/// Builds the primitives, glyph and path outlines, masks, and paints of the adopted draw list at `extent` into
-	/// [`UiRenderPass::built`]. It touches no frame, so it may run on a thread other than the one that prepares the frame.
+	/// `self.built`. It touches no frame, so it may run on a thread other than the one that prepares the frame.
 	fn build_geometry(
 		&mut self,
 		extent: Extent,
@@ -295,9 +278,9 @@ impl UiStaging<'_> {
 			build_ui_slug_geometry(
 				&self.adopted.data,
 				extent,
-				self.text_system,
+				&mut self.text_system,
 				&mut self.text.glyphs,
-				self.masks,
+				&mut self.masks,
 				frame_allocator,
 				damage,
 			)
@@ -306,38 +289,30 @@ impl UiStaging<'_> {
 			build_ui_path_geometry(
 				&self.adopted.data,
 				extent,
-				self.paths,
-				self.masks,
-				self.paints,
+				&mut self.paths,
+				&mut self.masks,
+				&mut self.paints,
 				frame_allocator,
 				damage,
 			)
 		});
-		let primitives = build_ui_primitives(
+		// Reuse the larger retained primitive buffer so steady-state rebuilds never allocate.
+		if self.built.primitives.capacity() < self.primitives.capacity() {
+			std::mem::swap(&mut self.built.primitives, &mut self.primitives);
+		}
+		build_ui_primitives(
 			&self.adopted.data,
 			extent,
 			frame_allocator,
-			std::mem::take(self.primitives),
-			Some(&mut *self.caches),
-			self.masks,
-			self.paints,
+			&mut self.built,
+			Some(&mut self.caches),
+			&mut self.masks,
+			&mut self.paints,
 			text.as_ref(),
 			paths.as_ref(),
 			damage,
 		);
-		// The build outlives the allocator it was made in, so what the frame needs of it moves to retained storage.
-		let built = &mut *self.built;
-		built.primitives = primitives.primitives;
-		built.steps.clear();
-		built.steps.extend_from_slice(&primitives.steps);
-		built.images.clear();
-		built.images.extend_from_slice(&primitives.images);
-		built.materials.clear();
-		built.materials.extend_from_slice(&primitives.materials);
-		built.truncated = primitives.truncated;
-		built.dropped_glyphs = primitives.dropped_glyphs;
-		built.dropped_paths = primitives.dropped_paths;
-		*self.built_pending = true;
+		self.built_pending = true;
 	}
 }
 
@@ -707,9 +682,6 @@ impl UiRenderPass {
 		});
 		Self {
 			name,
-			caches: UiGeometryCaches::default(),
-			masks: UiMaskTable::default(),
-			paints: UiPaintTable::default(),
 			pipeline_manager,
 			pipeline,
 			clear_pipeline,
@@ -723,17 +695,14 @@ impl UiRenderPass {
 			primitive_buffer,
 			mask_buffer,
 			paint_buffer,
-			primitives: Vec::new(),
 			primitive_copies_current: [false; ghi::MAX_FRAMES_IN_FLIGHT],
 			layout,
 			descriptor_set,
 			image_sampler,
 			image_textures: HashMap::default(),
 			spare_image_textures: Vec::new(),
-			paths: UiPathCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
 			path_curve_buffer,
 			path_band_buffer,
-			text,
 			blur_downsample_pipeline,
 			blur_filter_pipeline,
 			blur_images,
@@ -744,21 +713,29 @@ impl UiRenderPass {
 			blur_resolve_descriptor_set,
 			presentation,
 			layer_clear: 0,
-			follows_scene: scene_image.is_some(),
 			blur_extent: Extent::square(0),
-			adopted: AdoptedRender::default(),
-			layer_revision: None,
-			layer_extent: None,
-			damage: Vec::new(),
-			prepared: None,
-			built: UiBuilt::default(),
-			built_pending: false,
-			staged: None,
+			geometry: UiGeometryState {
+				layer_revision: None,
+				layer_extent: None,
+				follows_scene: scene_image.is_some(),
+				adopted: AdoptedRender::default(),
+				caches: UiGeometryCaches::default(),
+				damage: Vec::new(),
+				text,
+				paths: UiPathCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
+				prepared: None,
+				masks: UiMaskTable::default(),
+				paints: UiPaintTable::default(),
+				text_system: TextSystem::with_fonts(fonts),
+				primitives: Vec::new(),
+				built: UiBuilt::default(),
+				built_pending: false,
+				staged: None,
+			},
 			reported_capacity_limit: false,
 			reported_dropped_glyphs: false,
 			reported_image_limit: false,
 			reported_dropped_paths: false,
-			text_system: TextSystem::with_fonts(fonts),
 			uploads,
 		}
 	}
@@ -769,7 +746,7 @@ impl UiRenderPass {
 		frame: &mut ghi::implementation::Frame,
 		source: usize,
 	) -> Option<(u32, Option<ghi::BaseImageHandle>)> {
-		let image = &self.adopted.data.images[source];
+		let image = &self.geometry.adopted.data.images[source];
 		let (image_id, version, extent) = (image.image_id, image.version, (image.source_width, image.source_height));
 		let external = match &image.source {
 			ImageSource::Gpu(handle) => Some(ghi::BaseImageHandle::from(*handle)),
@@ -784,7 +761,7 @@ impl UiRenderPass {
 					.find(|slot| self.image_textures.values().all(|texture| texture.slot != *slot))
 					.or_else(|| {
 						// Evict an unused slot and recycle its owned texture.
-						let shown = &self.adopted.data.images;
+						let shown = &self.geometry.adopted.data.images;
 						let stale = self
 							.image_textures
 							.keys()
@@ -856,7 +833,7 @@ impl UiRenderPass {
 
 	/// Stages changed bitmap texels for pre-draw buffer-to-image copies.
 	fn stage_uploads(&mut self, frame: &mut ghi::implementation::Frame, images: &[(ghi::BaseImageHandle, usize)]) {
-		let sources = &self.adopted.data.images;
+		let sources = &self.geometry.adopted.data.images;
 		let image_region = |source: usize| ghi::resources::image::Region {
 			offset: [0, 0],
 			size: [sources[source].source_width, sources[source].source_height],
@@ -883,13 +860,13 @@ impl UiRenderPass {
 
 	/// Adopts an [`AdoptedRender`] (revisions are per-[`engine::Engine`]; unchanged revisions skip geometry rebuilds).
 	pub fn update(&mut self, adopted: &AdoptedRender) {
-		adopt_render(&mut self.adopted, &mut self.caches, adopted);
+		adopt_render(&mut self.geometry.adopted, &mut self.geometry.caches, adopted);
 	}
 
 	/// Pixel bounds of all painted UI (plus damage margin), or `None` if empty.
 	fn painted_region(&self, extent: Extent) -> Option<UiPixelRegion> {
-		let rect = self.adopted.painted?;
-		let [sx, sy] = pixel_scale(extent, self.adopted.data.layout_size);
+		let rect = self.geometry.adopted.painted?;
+		let [sx, sy] = pixel_scale(extent, self.geometry.adopted.data.layout_size);
 		UiPixelRegion::from_bounds(scaled_bounds(rect, sx, sy), UI_DAMAGE_MARGIN_PIXELS, extent)
 	}
 
@@ -910,35 +887,13 @@ impl UiRenderPass {
 		self.resolve_pipelines().is_some()
 	}
 
-	/// Borrows what the frame-free part of a frame's preparation works on; see [`UiStaging`].
-	fn staging(&mut self) -> UiStaging<'_> {
-		UiStaging {
-			layer_revision: self.layer_revision,
-			layer_extent: self.layer_extent,
-			follows_scene: self.follows_scene,
-			adopted: &mut self.adopted,
-			caches: &mut self.caches,
-			damage: &mut self.damage,
-			text: &mut self.text,
-			paths: &mut self.paths,
-			prepared: &self.prepared,
-			masks: &mut self.masks,
-			paints: &mut self.paints,
-			text_system: &mut self.text_system,
-			primitives: &mut self.primitives,
-			built: &mut self.built,
-			built_pending: &mut self.built_pending,
-			staged: &mut self.staged,
-		}
-	}
-
-	/// Uploads the geometry [`UiStaging::build_geometry`] built and describes it as the prepared frame.
+	/// Uploads the geometry [`UiGeometryState::build_geometry`] built and describes it as the prepared frame.
 	// Keep every upload in one rebuild so the prepared frame always describes what the GPU buffers hold.
 	#[allow(clippy::too_many_lines)]
 	fn apply_geometry(&mut self, frame: &mut ghi::implementation::Frame, extent: Extent, frame_allocator: &bumpalo::Bump) {
 		let _span = tracing::debug_span!("Ui::apply_geometry", pass = self.name).entered();
 		// Taken so the pass's own methods run below; the lists go back at the end to keep their storage.
-		let mut primitives = std::mem::take(&mut self.built);
+		let mut primitives = std::mem::take(&mut self.geometry.built);
 
 		let mut images_without_texture = 0;
 		let mut image_uploads = bumpalo::collections::Vec::new_in(frame_allocator);
@@ -984,20 +939,21 @@ impl UiRenderPass {
 		});
 
 		// Earlier frames may still draw the previous records, so each frame's copy receives these on its own frame.
-		self.primitives = std::mem::take(&mut primitives.primitives);
+		self.geometry.primitives = std::mem::take(&mut primitives.primitives);
 		self.primitive_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
 
 		self.prepare_blur_targets(frame, &primitives.steps, extent);
 
 		// The previous frame is replaced below; retain its step, damage, and run allocations across rebuilds.
 		let (mut steps, mut damage, mut runs) = self
+			.geometry
 			.prepared
 			.take()
 			.map(|prepared| (prepared.steps, prepared.damage, prepared.runs))
 			.unwrap_or_default();
 		steps.clear();
 		steps.extend_from_slice(&primitives.steps);
-		damage.clone_from(&self.damage);
+		damage.clone_from(&self.geometry.damage);
 		// Record moving and material runs (materials always draw still).
 		runs.clear();
 		let push_run = |runs: &mut Vec<(u32, u32, UiRun)>, index: u32, kind: UiRun| match runs.last_mut() {
@@ -1007,11 +963,11 @@ impl UiRenderPass {
 		for &(index, slot) in &material_pipelines.records {
 			push_run(&mut runs, index, UiRun::Material(slot));
 		}
-		if self.masks.has_motion() {
+		if self.geometry.masks.has_motion() {
 			let mut materials = material_pipelines.records.iter().map(|&(index, _)| index).peekable();
-			for (index, primitive) in self.primitives.iter().enumerate() {
+			for (index, primitive) in self.geometry.primitives.iter().enumerate() {
 				let index = index as u32;
-				if materials.next_if_eq(&index).is_none() && self.masks.moves(primitive.mask()) {
+				if materials.next_if_eq(&index).is_none() && self.geometry.masks.moves(primitive.mask()) {
 					push_run(&mut runs, index, UiRun::Moving);
 				}
 			}
@@ -1021,25 +977,25 @@ impl UiRenderPass {
 
 		// Keep record 0 transparent for shadow casters; append an opaque clear quad when `Presentation::Layer`.
 		self.layer_clear = 0;
-		if matches!(self.presentation, Presentation::Layer) && self.primitives.len() < MAX_UI_PRIMITIVES {
-			self.layer_clear = self.primitives.len() as u32;
-			self.primitives.push(UiPrimitive {
+		if matches!(self.presentation, Presentation::Layer) && self.geometry.primitives.len() < MAX_UI_PRIMITIVES {
+			self.layer_clear = self.geometry.primitives.len() as u32;
+			self.geometry.primitives.push(UiPrimitive {
 				color: [0.0, 0.0, 0.0, 1.0],
 				..clear_primitive(extent)
 			});
 		}
 
-		self.prepared = Some(UiPreparedFrame {
-			revision: self.adopted.revision,
+		self.geometry.prepared = Some(UiPreparedFrame {
+			revision: self.geometry.adopted.revision,
 			extent,
-			glyph_generation: self.text.generation(),
-			path_generation: self.paths.generation(),
+			glyph_generation: self.geometry.text.generation(),
+			path_generation: self.geometry.paths.generation(),
 			damage,
 			steps,
 			runs,
 			material_pipelines: material_pipelines.pipelines,
 		});
-		self.built = primitives;
+		self.geometry.built = primitives;
 	}
 
 	/// Grows active blur images to fit `steps`'s largest backdrop and binds the blur outputs on first use.
@@ -1105,10 +1061,10 @@ impl UiRenderPass {
 			return placement;
 		}
 		self.poll_materials();
-		let pixels_per_unit = pixel_scale(extent, self.adopted.data.layout_size);
+		let pixels_per_unit = pixel_scale(extent, self.geometry.adopted.data.layout_size);
 		let mut over_capacity = false;
 		for &(record, fill) in materials {
-			let fill = &self.adopted.data.materials[fill as usize];
+			let fill = &self.geometry.adopted.data.materials[fill as usize];
 			let primitive = &mut primitives[record as usize];
 			let state = self.material_states.entry(fill.material.id.to_string()).or_insert_with(|| {
 				self.materials.request(&fill.material.id);
@@ -1137,7 +1093,7 @@ impl UiRenderPass {
 			let first = self.material_parameters.len();
 			// A material fill has no gradient, so its paint entry carries its placement instead.
 			let paint = if first + layout.entries.len() <= MAX_UI_MATERIAL_PARAMETERS {
-				self.paints.push(UiPaintEntry {
+				self.geometry.paints.push(UiPaintEntry {
 					axis: [
 						pixels_per_unit[0] * fill.scale[0],
 						pixels_per_unit[1] * fill.scale[1],
@@ -1213,18 +1169,23 @@ impl UiRenderPass {
 
 	/// Uploads primitives, masks, paints, and outlines into the current frame-in-flight copy if dirty.
 	fn upload_frame_copies(&mut self, frame: &mut ghi::implementation::Frame) {
-		self.text.glyphs.upload(frame, self.text.curve_buffer, self.text.band_buffer);
-		self.paths.upload(frame, self.path_curve_buffer, self.path_band_buffer);
+		self.geometry
+			.text
+			.glyphs
+			.upload(frame, self.geometry.text.curve_buffer, self.geometry.text.band_buffer);
+		self.geometry
+			.paths
+			.upload(frame, self.path_curve_buffer, self.path_band_buffer);
 
 		let sequence = frame.key().sequence_index() as usize;
 		if self.primitive_copies_current[sequence] {
 			return;
 		}
-		frame.map(self.primitive_buffer)[..self.primitives.len()].copy_from_slice(&self.primitives);
-		let masks = self.masks.entries();
+		frame.map(self.primitive_buffer)[..self.geometry.primitives.len()].copy_from_slice(&self.geometry.primitives);
+		let masks = self.geometry.masks.entries();
 		frame.map(self.mask_buffer)[..masks.len()].copy_from_slice(masks);
 		// Entry zero is never read, so a frame without gradients or materials copies nothing.
-		let paints = self.paints.entries();
+		let paints = self.geometry.paints.entries();
 		if paints.len() > 1 {
 			frame.map(self.paint_buffer)[..paints.len()].copy_from_slice(paints);
 		}
@@ -1586,17 +1547,17 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 		let motion_blur = feature.motion_blur_settings(sink);
 		let extent = sink.extent();
 		let pipelines_ready = self.pipelines_ready();
-		let mut staging = self.staging();
+		let geometry = &mut self.geometry;
 		Some(frame_allocator.alloc(move |allocator: &bumpalo::Bump| {
 			// The same steps `prepare` starts with, so a frame prepares alike whether or not this ran for it.
-			adopt_render(staging.adopted, staging.caches, adopted);
+			adopt_render(&mut geometry.adopted, &mut geometry.caches, adopted);
 			// The frame draws nothing in these cases, as `prepare_ui` decides by the same checks, and then stages itself
 			// once it draws: a pipeline may finish compiling between this and the frame.
-			if (staging.adopted.data.is_empty() && staging.layer_revision.is_none()) || !pipelines_ready {
+			if (geometry.adopted.data.is_empty() && geometry.layer_revision.is_none()) || !pipelines_ready {
 				return;
 			}
-			staging.stage(extent, motion_blur, allocator);
-			*staging.staged = Some(extent);
+			geometry.stage(extent, motion_blur, allocator);
+			geometry.staged = Some(extent);
 		}))
 	}
 
@@ -1625,11 +1586,11 @@ impl UiRenderPass {
 			Presentation::Over { .. } | Presentation::Composite { .. } => None,
 			Presentation::Layer => {
 				let extent = sink.extent();
-				if self.layer_revision.is_none() && self.layer_extent == Some(extent) {
+				if self.geometry.layer_revision.is_none() && self.geometry.layer_extent == Some(extent) {
 					return None;
 				}
-				self.layer_revision = None;
-				self.layer_extent = Some(extent);
+				self.geometry.layer_revision = None;
+				self.geometry.layer_extent = Some(extent);
 				let layer = self.layer;
 				Some(crate::rendering::render_pass::allocate_render_command(
 					frame_allocator,
@@ -1656,12 +1617,13 @@ impl UiRenderPass {
 			if self.materials_settled() {
 				// The prepared frame left the materials out, so it is built again, and the whole layer redrawn.
 				self.material_waiting = false;
-				self.layer_revision = None;
-				self.prepared = None;
+				self.geometry.layer_revision = None;
+				self.geometry.prepared = None;
 			}
 		}
 		// Lagging until drawn, unless an empty UI has never drawn anything.
-		self.layer_revision != self.adopted.revision && !(self.adopted.data.is_empty() && self.layer_revision.is_none())
+		self.geometry.layer_revision != self.geometry.adopted.revision
+			&& !(self.geometry.adopted.data.is_empty() && self.geometry.layer_revision.is_none())
 	}
 
 	/// Prepares GPU commands drawing the adopted UI with optional `motion_blur`.
@@ -1675,8 +1637,8 @@ impl UiRenderPass {
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
 		// The extent the renderer already staged this frame for, beside the scene; see [`RenderPass::build`].
-		let staged = self.staged.take();
-		if self.adopted.data.is_empty() && self.layer_revision.is_none() {
+		let staged = self.geometry.staged.take();
+		if self.geometry.adopted.data.is_empty() && self.geometry.layer_revision.is_none() {
 			// Nothing was ever drawn into the layer, so the scene, or black without one, is the complete output.
 			return self.bypass_ui(sink, frame_allocator);
 		}
@@ -1684,12 +1646,12 @@ impl UiRenderPass {
 		let extent = sink.extent();
 
 		if staged != Some(extent) {
-			self.staging().stage(extent, motion_blur, frame_allocator);
+			self.geometry.stage(extent, motion_blur, frame_allocator);
 		}
-		if std::mem::take(&mut self.built_pending) {
+		if std::mem::take(&mut self.geometry.built_pending) {
 			self.apply_geometry(frame, extent, frame_allocator);
 		}
-		if !self.damage.is_empty() {
+		if !self.geometry.damage.is_empty() {
 			// Only damaged frames draw primitives, so only they need their copies current.
 			self.upload_frame_copies(frame);
 		}
@@ -1704,7 +1666,7 @@ impl UiRenderPass {
 		let layer_clear = self.layer_clear;
 		let name = self.name;
 		let painted = self.painted_region(extent);
-		if self.damage.is_empty() {
+		if self.geometry.damage.is_empty() {
 			// Layer is already current; skip presentation if standalone or empty overlay.
 			if layer_is_frame || (painted.is_none() && matches!(presentation, Presentation::Over { .. })) {
 				return None;
@@ -1715,6 +1677,7 @@ impl UiRenderPass {
 			));
 		}
 		let prepared = self
+			.geometry
 			.prepared
 			.as_ref()
 			.expect("UI prepared frame must exist after a rebuild. The most likely cause is a rebuild that returned early.");
@@ -1736,14 +1699,14 @@ impl UiRenderPass {
 		);
 		// A rebuild staged the texels its images need; they land before any draw samples them.
 		let uploads = self.uploads.take_copies(frame_allocator);
-		let damage: &'a [UiPixelRegion] = frame_allocator.alloc_slice_copy(&self.damage);
+		let damage: &'a [UiPixelRegion] = frame_allocator.alloc_slice_copy(&self.geometry.damage);
 		// The extent stays set once the pass drew, where the revision clears again to redraw the whole layer.
-		if self.layer_extent.is_none() {
+		if self.geometry.layer_extent.is_none() {
 			tracing::info!(pass = name, "UI first drawn");
 		}
 		// The recorded command brings the layer up to the adopted revision at this extent.
-		self.layer_revision = self.adopted.revision;
-		self.layer_extent = Some(extent);
+		self.geometry.layer_revision = self.geometry.adopted.revision;
+		self.geometry.layer_extent = Some(extent);
 
 		Some(crate::rendering::render_pass::allocate_render_command(
 			frame_allocator,

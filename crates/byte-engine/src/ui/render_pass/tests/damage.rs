@@ -117,11 +117,9 @@ fn only_elements_touching_damage_get_primitives() {
 		..Default::default()
 	};
 	let drawn = |damage: Option<&[UiPixelRegion]>| -> Vec<f32> {
-		build_ui_primitives(&draw_list, Extent::square(100), &arena, Vec::new(), None, &mut UiMaskTable::default(), &mut UiPaintTable::default(), None, None, damage)
-			.primitives[1..]
-			.iter()
-			.map(|p| p.bounds[0])
-			.collect()
+		let mut output = UiBuilt::default();
+		build_ui_primitives(&draw_list, Extent::square(100), &arena, &mut output, None, &mut UiMaskTable::default(), &mut UiPaintTable::default(), None, None, damage);
+		output.primitives[1..].iter().map(|p| p.bounds[0]).collect()
 	};
 	assert_eq!(drawn(None), [0.0, 50.0]);
 	assert_eq!(drawn(Some(&[region(55, 55, 2, 2)])), [50.0]);

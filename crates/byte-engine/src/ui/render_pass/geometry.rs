@@ -3,29 +3,332 @@
 use super::*;
 use crate::ui::components::container::fitted_radii;
 
-/// Builds one frame's primitives for the elements touching `damage`; `None` builds everything.
+/// Tie-break order when two draw-list kinds share a depth and order key (blurs sit under their element's layers).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DrawKind {
+	Blur,
+	Element,
+	Curve,
+	Image,
+	Text,
+	Path,
+}
+
+/// Shared per-frame emission state for [`build_ui_primitives`] so each draw-list kind shares capacity and truncation rules.
+struct PrimitiveBuilder<'a, 'b> {
+	viewport: Extent,
+	viewport_bounds: [f32; 4],
+	sx: f32,
+	sy: f32,
+	radius_scale: f32,
+	damage: Option<&'a [UiPixelRegion]>,
+	output: &'a mut UiBuilt,
+	draw_first: usize,
+	cached_kernels: Option<(f32, UiBlurKernel, UiBlurKernel)>,
+	caches: Option<&'a mut UiGeometryCaches>,
+	masks: &'a mut UiMaskTable,
+	paints: &'a mut UiPaintTable,
+	cubics: Vec<[[f32; 2]; 4], &'b bumpalo::Bump>,
+}
+
+impl PrimitiveBuilder<'_, '_> {
+	/// Ensures at least `needed` primitive slots remain; otherwise marks the build truncated and returns `false`.
+	#[inline]
+	fn has_room(&mut self, needed: usize) -> bool {
+		if self.output.primitives.len() + needed > MAX_UI_PRIMITIVES {
+			self.output.truncated = true;
+			return false;
+		}
+		true
+	}
+
+	/// Appends as many primitives from `slice` as capacity allows, marking truncation if any do not fit.
+	#[inline]
+	fn push_slice(&mut self, slice: &[UiPrimitive]) {
+		let count = slice.len().min(MAX_UI_PRIMITIVES - self.output.primitives.len());
+		self.output.primitives.extend_from_slice(&slice[..count]);
+		self.output.truncated |= count < slice.len();
+	}
+
+	/// Emits one offscreen-blurred shape/path shadow or one backdrop blur.
+	fn emit_blur(&mut self, blur: &UiBlurDrawElement, path_primitive: Option<UiPrimitive>) {
+		if let Some(shadow) = blur.shadow {
+			self.emit_shadow_blur(blur, shadow, path_primitive);
+		} else {
+			self.emit_backdrop_blur(blur, path_primitive);
+		}
+	}
+
+	fn emit_shadow_blur(&mut self, blur: &UiBlurDrawElement, shadow: UiShapeShadow, path_primitive: Option<UiPrimitive>) {
+		let caster = match &blur.path {
+			Some(_) => path_primitive,
+			None => shape_caster(blur, shadow, self.sx, self.sy),
+		};
+		let Some(mut caster) = caster else {
+			return;
+		};
+		let sigma_pixels = (shadow.sigma * self.radius_scale).clamp(0.0, UI_MAX_SAMPLED_SHADOW_SIGMA);
+		let reach = sigma_pixels * SHADOW_EXTENT_SIGMAS + 1.0;
+		let [x0, y0, x1, y1] = caster.bounds;
+		let spread = intersect_bounds([x0 - reach, y0 - reach, x1 + reach, y1 + reach], self.viewport_bounds);
+		let bounds = clipped_bounds(spread, blur.place.clip, self.sx, self.sy);
+		if is_empty_bounds(bounds) {
+			return;
+		}
+		let margin = UI_DAMAGE_MARGIN_PIXELS;
+		let damaged = [bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin];
+		if !damage_intersects(self.damage, turned_bounds(damaged, blur.place.clip_mask, self.sx, self.sy)) {
+			return;
+		}
+		if !self.has_room(2) {
+			return;
+		}
+		let mask = self.masks.index(None, blur.place.clip_mask, self.sx, self.sy);
+		caster.set_mask(mask);
+		// The filter is planned from a backdrop blur radius, whose sigma is `scale * sqrt(radius)`.
+		let effective_radius = (sigma_pixels / UI_BLUR_SIGMA_SCALE).powi(2).clamp(0.0, 64.0);
+		let resolution_mix = blur_resolution_mix(sigma_pixels);
+		let first = self.output.primitives.len();
+		self.output.primitives.push(caster);
+		blur_step(
+			&mut self.output.steps,
+			self.draw_first..first,
+			bounds,
+			self.viewport,
+			&mut self.cached_kernels,
+			effective_radius,
+			resolution_mix,
+			UiBlurSource::Shape {
+				first: first as u32,
+				count: 1,
+			},
+		);
+		self.draw_first = self.output.primitives.len();
+		let mut sampled = UiPrimitive {
+			bounds,
+			color: half(blur.color),
+			radii: half([resolution_mix, 0.0, 0.0, 0.0]),
+			header: UI_KIND_SAMPLED_SHADOW,
+			..UiPrimitive::default()
+		};
+		sampled.set_mask(mask);
+		self.output.primitives.push(sampled);
+	}
+
+	fn emit_backdrop_blur(&mut self, blur: &UiBlurDrawElement, path_primitive: Option<UiPrimitive>) {
+		let effective_radius = (blur.radius * self.radius_scale).clamp(0.0, 64.0);
+		let sigma_pixels = blur_sigma(effective_radius);
+		let resolution_mix = blur_resolution_mix(sigma_pixels);
+		let primitive = match &blur.path {
+			Some(_) => path_primitive,
+			None => blur_primitive(blur, self.viewport, self.sx, self.sy, resolution_mix),
+		};
+		let Some(mut primitive) = primitive else {
+			return;
+		};
+		if !self.has_room(1) {
+			return;
+		}
+		primitive.set_mask(self.masks.index(None, blur.place.clip_mask, self.sx, self.sy));
+		// The draw list gives a path blur no fade, so its band location in `data0` stays.
+		if let Some(fade) = layer_fade_mask(
+			blur.place.position,
+			blur.place.size,
+			blur.fade,
+			blur.corner_radii,
+			blur.corner_exponent,
+		) {
+			primitive.set_fade(self.masks.index(None, Some(fade), self.sx, self.sy));
+		}
+		// A moving blur's quad sweeps past its bounds, and the blurred backdrop must cover all of it.
+		let reach = match self.masks.motion_of(primitive.mask()) {
+			Some(motion) => intersect_bounds(motion.swept(primitive.bounds), self.viewport_bounds),
+			None => primitive.bounds,
+		};
+		// The blur reads the layer below it, so the primitives so far are drawn first.
+		blur_step(
+			&mut self.output.steps,
+			self.draw_first..self.output.primitives.len(),
+			reach,
+			self.viewport,
+			&mut self.cached_kernels,
+			effective_radius,
+			resolution_mix,
+			UiBlurSource::Backdrop,
+		);
+		self.draw_first = self.output.primitives.len();
+		self.output.primitives.push(primitive);
+	}
+
+	/// Emits one rectangle, sector, trapezoid, or shadow layer.
+	fn emit_element(&mut self, element: &UiDrawElement) {
+		if element.place.size[0] * self.sx <= 0.0 || element.place.size[1] * self.sy <= 0.0 || element.paint.alpha() <= 0.0 {
+			// Omit element if 0 sized in any dimension or if fully transparent
+			return;
+		}
+		if matches!(element.layer_kind, LayerKind::Stroke { .. }) && largest(element.stroke_widths) <= 0.0 {
+			return;
+		}
+		if !element.place.damaged(
+			self.damage,
+			self.sx,
+			self.sy,
+			UI_DAMAGE_MARGIN_PIXELS + shadow_outset(element.layer_kind, self.sx, self.sy),
+		) {
+			return;
+		}
+		let (sx, sy) = (self.sx, self.sy);
+		let primitive = match self.caches.as_deref_mut() {
+			Some(caches) => {
+				// Depth only orders the merge. It shifts whenever an element is added earlier in
+				// the paint order, which must not invalidate a settled rectangle.
+				let key = UiDrawElement {
+					place: UiDrawPlace {
+						depth: 0,
+						..element.place
+					},
+					..*element
+				};
+				caches
+					.rectangles
+					.get(element.place.order, &key, || rectangle_primitive(element, sx, sy))
+			}
+			None => rectangle_primitive(element, sx, sy),
+		};
+		let Some(mut primitive) = primitive else {
+			return;
+		};
+		if !self.has_room(1) {
+			return;
+		}
+		// Mask and paint indices belong to this frame's tables, so a retained primitive gets its own each frame.
+		primitive.set_mask(self.masks.index(None, element.place.clip_mask, self.sx, self.sy));
+		// The draw list gives a shadow no fade, so its shape in `data0` stays.
+		if let Some(fade) = layer_fade_mask(
+			element.place.position,
+			element.place.size,
+			element.fade,
+			element.corner_radii,
+			element.corner_exponent,
+		) {
+			primitive.set_fade(self.masks.index(None, Some(fade), self.sx, self.sy));
+		}
+		// A gradient's axis is placed from the element's own rectangle, which a shadow's offset doesn't move.
+		if !element.paint.is_flat() {
+			let origin = snapped_rect(element.place.position, element.place.size, self.sx, self.sy);
+			primitive.set_paint(
+				self.paints
+					.index(&element.paint.placed([origin[0], origin[1]], [self.sx, self.sy])),
+			);
+		}
+		if let Some(material) = element.paint.material {
+			self.output.materials.push((self.output.primitives.len() as u32, material));
+		}
+		self.output.primitives.push(primitive);
+	}
+
+	/// Emits quadratic pieces for one stroked curve.
+	fn emit_curve(&mut self, curve: &UiCurveDrawElement) {
+		let stroke_width = curve.stroke_width * self.radius_scale;
+		if curve.paint.alpha() <= 0.0 || !stroke_width.is_finite() || stroke_width <= 0.0 {
+			return;
+		}
+		let half_width = stroke_width * 0.5;
+		if !curve
+			.place
+			.damaged(self.damage, self.sx, self.sy, half_width + CURVE_AA_WIDTH_PIXELS + UI_DAMAGE_MARGIN_PIXELS)
+		{
+			return;
+		}
+		let mask = self.masks.index(curve.place.clip, curve.place.clip_mask, self.sx, self.sy);
+		// Every piece of the curve shares one paint entry.
+		let paint = curve
+			.paint
+			.placed([curve.place.position[0] * self.sx, curve.place.position[1] * self.sy], [self.sx, self.sy]);
+		let paint_index = self.paints.index(&paint);
+		self.cubics.clear();
+		self.cubics.extend(
+			curve
+				.segments
+				.iter()
+				.filter_map(|segment| segment_cubic(segment, curve.place.position, self.sx, self.sy)),
+		);
+		for index in 0..self.cubics.len() {
+			let cubic = self.cubics[index];
+			// A smooth joint is split between its two segments, and a corner is rounded by the segment that starts at it.
+			let smooth_start = index > 0 && joins_smoothly(&self.cubics[index - 1], &cubic);
+			let shared_end = self.cubics.get(index + 1).is_some_and(|next| joined(&cubic, next));
+			let caps = if smooth_start { 0 } else { UI_CURVE_CAP_START } | if shared_end { 0 } else { UI_CURVE_CAP_END };
+			let count = curve_piece_count(&cubic);
+			for piece in 0..count {
+				if !self.has_room(1) {
+					return;
+				}
+				let mut primitive = UiPrimitive {
+					bounds: [cubic[0][0], cubic[0][1], cubic[1][0], cubic[1][1]],
+					a: [cubic[2][0], cubic[2][1], cubic[3][0], cubic[3][1]],
+					color: half(paint.color),
+					radii: half([half_width, 0.0, 0.0, 0.0]),
+					header: UI_KIND_CURVE,
+					data0: curve_bits(piece, count, caps),
+					..UiPrimitive::default()
+				};
+				primitive.set_mask(mask);
+				primitive.set_paint(paint_index);
+				self.output.primitives.push(primitive);
+			}
+		}
+	}
+
+	/// Emits one image quad and records its source index for texture slot binding.
+	fn emit_image(&mut self, image: &UiImageDrawElement, source_index: u32) {
+		if !should_draw_image(image) {
+			return;
+		}
+		if !image.place.damaged(self.damage, self.sx, self.sy, UI_DAMAGE_MARGIN_PIXELS) {
+			return;
+		}
+		let (sx, sy) = (self.sx, self.sy);
+		let primitive = match self.caches.as_deref_mut() {
+			Some(caches) => {
+				let key = (image.place.position, image.place.size, image.place.clip, image.opacity);
+				caches.images.get(image.place.order, &key, || image_primitive(image, sx, sy))
+			}
+			None => image_primitive(image, sx, sy),
+		};
+		let Some(mut primitive) = primitive else {
+			return;
+		};
+		if !self.has_room(1) {
+			return;
+		}
+		primitive.set_mask(self.masks.index(None, image.place.clip_mask, self.sx, self.sy));
+		self.output.images.push((self.output.primitives.len() as u32, source_index));
+		self.output.primitives.push(primitive);
+	}
+}
+
+/// Builds one frame's primitives for the elements touching `damage` directly into `output`; `None` builds everything.
 ///
 /// The draw list keeps one array per element type, each already in painter order, so the arrays
 /// are merged by depth and then by element. Every primitive lands in one buffer, and only a
 /// backdrop blur, which reads what was drawn below it, splits the frame into more than one draw.
 ///
-/// `text` holds the glyphs a text renderer prepared for the same draw list and damage. `primitives` is the storage
-/// the records are written into; its contents are replaced and its capacity is reused. Masks and paints land in this
-/// frame's `masks` and `paints`, which the records name by index.
-// Keep the merge and every capacity check in one pass so painter order and truncation cannot diverge between kinds.
-#[allow(clippy::too_many_lines)]
-pub(super) fn build_ui_primitives<'a>(
+/// `text` holds the glyphs a text renderer prepared for the same draw list and damage. `output`'s vectors are cleared
+/// and their capacity reused. Masks and paints land in this frame's `masks` and `paints`, which the records name by index.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_ui_primitives(
 	draw_list: &UiDrawList,
 	viewport: Extent,
-	frame_allocator: &'a bumpalo::Bump,
-	mut primitives: Vec<UiPrimitive>,
+	frame_allocator: &bumpalo::Bump,
+	output: &mut UiBuilt,
 	mut caches: Option<&mut UiGeometryCaches>,
 	masks: &mut UiMaskTable,
 	paints: &mut UiPaintTable,
 	text: Option<&UiTextGeometry<'_>>,
 	paths: Option<&UiPathGeometry<'_>>,
 	damage: Option<&[UiPixelRegion]>,
-) -> UiPrimitives<'a> {
+) {
 	// A render cannot contain more images than the engine's 32-bit element IDs allow.
 	debug_assert!(u32::try_from(draw_list.images.len()).is_ok());
 	let [viewport_width, viewport_height] = viewport_size(viewport);
@@ -46,348 +349,125 @@ pub(super) fn build_ui_primitives<'a>(
 	// blur-heavy frames: the same instruction count, but more stalls (the `blur_regions_and_kernels` benchmark). The old
 	// contents are discarded either way, and the capacity still at least doubles like `reserve`, so a slowly growing
 	// frame does not reallocate every time.
-	primitives.clear();
-	if primitives.capacity() < capacity {
-		let grown = capacity.max(primitives.capacity() * 2);
-		primitives = Vec::with_capacity(grown);
+	output.primitives.clear();
+	if output.primitives.capacity() < capacity {
+		let grown = capacity.max(output.primitives.capacity() * 2);
+		output.primitives = Vec::with_capacity(grown);
 	}
-	let mut output = UiPrimitives {
-		primitives,
-		steps: Vec::with_capacity_in(draw_list.blurs.len() * 2 + 1, frame_allocator),
-		images: Vec::with_capacity_in(draw_list.images.len(), frame_allocator),
-		materials: Vec::with_capacity_in(draw_list.materials.len(), frame_allocator),
-		truncated: false,
-		dropped_glyphs: text.map_or(0, |text| text.dropped_glyphs),
-		dropped_paths: paths.map_or(0, |paths| paths.dropped_paths),
-	};
+	output.steps.clear();
+	output.images.clear();
+	output.materials.clear();
+	output.truncated = false;
+	output.dropped_glyphs = text.map_or(0, |text| text.dropped_glyphs);
+	output.dropped_paths = paths.map_or(0, |paths| paths.dropped_paths);
 	output.primitives.push(clear_primitive(viewport));
-	let mut draw_first = output.primitives.len();
+	let draw_first = output.primitives.len();
 
-	// Adjacent blurs often share a radius; their dispatch regions still remain independent.
-	let mut cached_kernels: Option<(f32, UiBlurKernel, UiBlurKernel)> = None;
-	let mut cubics = Vec::new_in(frame_allocator);
-	// A blur goes under its own element's layers, and the remaining ties keep the order the types were listed in.
+	let mut builder = PrimitiveBuilder {
+		viewport,
+		viewport_bounds,
+		sx,
+		sy,
+		radius_scale,
+		damage,
+		output,
+		draw_first,
+		// Adjacent blurs often share a radius; their dispatch regions still remain independent.
+		cached_kernels: None,
+		caches,
+		masks,
+		paints,
+		cubics: Vec::new_in(frame_allocator),
+	};
 	let (mut blurs, mut elements, mut curves, mut images, mut texts, mut fills) = (0, 0, 0, 0, 0, 0);
 	loop {
 		let heads = [
-			draw_list.blurs.get(blurs).map(|blur| blur.place.order_key()),
-			draw_list.elements.get(elements).map(|element| element.place.order_key()),
-			draw_list.curves.get(curves).map(|curve| curve.place.order_key()),
-			draw_list.images.get(images).map(|image| image.place.order_key()),
-			draw_list.texts.get(texts).map(|text| text.place.order_key()),
-			draw_list.paths.get(fills).map(|path| path.place.order_key()),
+			draw_list.blurs.get(blurs).map(|blur| (blur.place.order_key(), DrawKind::Blur)),
+			draw_list
+				.elements
+				.get(elements)
+				.map(|element| (element.place.order_key(), DrawKind::Element)),
+			draw_list
+				.curves
+				.get(curves)
+				.map(|curve| (curve.place.order_key(), DrawKind::Curve)),
+			draw_list
+				.images
+				.get(images)
+				.map(|image| (image.place.order_key(), DrawKind::Image)),
+			draw_list.texts.get(texts).map(|text| (text.place.order_key(), DrawKind::Text)),
+			draw_list.paths.get(fills).map(|path| (path.place.order_key(), DrawKind::Path)),
 		];
-		let Some((_, next)) = heads
-			.iter()
-			.enumerate()
-			.filter_map(|(kind, head)| head.map(|head| (head, kind)))
-			.min()
-		else {
+		let Some((_, next)) = heads.into_iter().flatten().min() else {
 			break;
 		};
-		// Capacity is checked where a primitive is pushed, so an element that draws nothing never counts against it.
-		let full = output.primitives.len() == MAX_UI_PRIMITIVES;
 
 		match next {
-			0 => {
+			DrawKind::Blur => {
 				let blur = &draw_list.blurs[blurs];
+				let path_primitive = paths.and_then(|paths| paths.blurs.get(blurs).copied().flatten());
 				blurs += 1;
-				if let Some(shadow) = blur.shadow {
-					let caster = match &blur.path {
-						Some(_) => paths.and_then(|paths| paths.blurs.get(blurs - 1).copied().flatten()),
-						None => shape_caster(blur, shadow, sx, sy),
-					};
-					let Some(mut caster) = caster else {
-						continue;
-					};
-					let sigma_pixels = (shadow.sigma * radius_scale).clamp(0.0, UI_MAX_SAMPLED_SHADOW_SIGMA);
-					let reach = sigma_pixels * SHADOW_EXTENT_SIGMAS + 1.0;
-					let [x0, y0, x1, y1] = caster.bounds;
-					let spread = intersect_bounds([x0 - reach, y0 - reach, x1 + reach, y1 + reach], viewport_bounds);
-					let bounds = clipped_bounds(spread, blur.place.clip, sx, sy);
-					if is_empty_bounds(bounds) {
-						continue;
-					}
-					let margin = UI_DAMAGE_MARGIN_PIXELS;
-					let damaged = [bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin];
-					if !damage_intersects(damage, turned_bounds(damaged, blur.place.clip_mask, sx, sy)) {
-						continue;
-					}
-					if output.primitives.len() + 2 > MAX_UI_PRIMITIVES {
-						output.truncated = true;
-						break;
-					}
-					let mask = masks.index(None, blur.place.clip_mask, sx, sy);
-					caster.set_mask(mask);
-					// The filter is planned from a backdrop blur radius, whose sigma is `scale * sqrt(radius)`.
-					let effective_radius = (sigma_pixels / UI_BLUR_SIGMA_SCALE).powi(2).clamp(0.0, 64.0);
-					let resolution_mix = blur_resolution_mix(sigma_pixels);
-					let first = output.primitives.len();
-					output.primitives.push(caster);
-					blur_step(
-						&mut output.steps,
-						draw_first..first,
-						bounds,
-						viewport,
-						&mut cached_kernels,
-						effective_radius,
-						resolution_mix,
-						UiBlurSource::Shape {
-							first: first as u32,
-							count: 1,
-						},
-					);
-					draw_first = output.primitives.len();
-					let mut sampled = UiPrimitive {
-						bounds,
-						color: half(blur.color),
-						radii: half([resolution_mix, 0.0, 0.0, 0.0]),
-						header: UI_KIND_SAMPLED_SHADOW,
-						..UiPrimitive::default()
-					};
-					sampled.set_mask(mask);
-					output.primitives.push(sampled);
-					continue;
-				}
-				let effective_radius = (blur.radius * radius_scale).clamp(0.0, 64.0);
-				let sigma_pixels = blur_sigma(effective_radius);
-				let resolution_mix = blur_resolution_mix(sigma_pixels);
-				let primitive = match &blur.path {
-					Some(_) => paths.and_then(|paths| paths.blurs.get(blurs - 1).copied().flatten()),
-					None => blur_primitive(blur, viewport, sx, sy, resolution_mix),
-				};
-				let Some(mut primitive) = primitive else {
-					continue;
-				};
-				if full {
-					output.truncated = true;
-					break;
-				}
-				primitive.set_mask(masks.index(None, blur.place.clip_mask, sx, sy));
-				// The draw list gives a path blur no fade, so its band location in `data0` stays.
-				if let Some(fade) = layer_fade_mask(
-					blur.place.position,
-					blur.place.size,
-					blur.fade,
-					blur.corner_radii,
-					blur.corner_exponent,
-				) {
-					primitive.set_fade(masks.index(None, Some(fade), sx, sy));
-				}
-				// A moving blur's quad sweeps past its bounds, and the blurred backdrop must cover all of it.
-				let reach = match masks.motion_of(primitive.mask()) {
-					Some(motion) => intersect_bounds(motion.swept(primitive.bounds), viewport_bounds),
-					None => primitive.bounds,
-				};
-				// The blur reads the layer below it, so the primitives so far are drawn first.
-				blur_step(
-					&mut output.steps,
-					draw_first..output.primitives.len(),
-					reach,
-					viewport,
-					&mut cached_kernels,
-					effective_radius,
-					resolution_mix,
-					UiBlurSource::Backdrop,
-				);
-				draw_first = output.primitives.len();
-				output.primitives.push(primitive);
+				builder.emit_blur(blur, path_primitive);
 			}
-			1 => {
+			DrawKind::Element => {
 				let element = &draw_list.elements[elements];
 				elements += 1;
-				if element.place.size[0] * sx <= 0.0 || element.place.size[1] * sy <= 0.0 || element.paint.alpha() <= 0.0 {
-					// Omit element if 0 sized in any dimension or if fully transparent
-					continue;
-				}
-				if matches!(element.layer_kind, LayerKind::Stroke { .. }) && largest(element.stroke_widths) <= 0.0 {
-					continue;
-				}
-				if !element.place.damaged(
-					damage,
-					sx,
-					sy,
-					UI_DAMAGE_MARGIN_PIXELS + shadow_outset(element.layer_kind, sx, sy),
-				) {
-					continue;
-				}
-				let primitive = match caches.as_deref_mut() {
-					Some(caches) => {
-						// Depth only orders the merge. It shifts whenever an element is added earlier in
-						// the paint order, which must not invalidate a settled rectangle.
-						let key = UiDrawElement {
-							place: UiDrawPlace {
-								depth: 0,
-								..element.place
-							},
-							..*element
-						};
-						caches
-							.rectangles
-							.get(element.place.order, &key, || rectangle_primitive(element, sx, sy))
-					}
-					None => rectangle_primitive(element, sx, sy),
-				};
-				if let Some(mut primitive) = primitive {
-					if full {
-						output.truncated = true;
-						break;
-					}
-					// Mask and paint indices belong to this frame's tables, so a retained primitive gets its own each frame.
-					primitive.set_mask(masks.index(None, element.place.clip_mask, sx, sy));
-					// The draw list gives a shadow no fade, so its shape in `data0` stays.
-					if let Some(fade) = layer_fade_mask(
-						element.place.position,
-						element.place.size,
-						element.fade,
-						element.corner_radii,
-						element.corner_exponent,
-					) {
-						primitive.set_fade(masks.index(None, Some(fade), sx, sy));
-					}
-					// A gradient's axis is placed from the element's own rectangle, which a shadow's offset doesn't move.
-					if !element.paint.is_flat() {
-						let origin = snapped_rect(element.place.position, element.place.size, sx, sy);
-						primitive.set_paint(paints.index(&element.paint.placed([origin[0], origin[1]], [sx, sy])));
-					}
-					if let Some(material) = element.paint.material {
-						output.materials.push((output.primitives.len() as u32, material));
-					}
-					output.primitives.push(primitive);
-				}
+				builder.emit_element(element);
 			}
-			2 => {
+			DrawKind::Curve => {
 				let curve = &draw_list.curves[curves];
 				curves += 1;
-				let stroke_width = curve.stroke_width * radius_scale;
-				if curve.paint.alpha() <= 0.0 || !stroke_width.is_finite() || stroke_width <= 0.0 {
-					continue;
-				}
-				let half_width = stroke_width * 0.5;
-				if !curve
-					.place
-					.damaged(damage, sx, sy, half_width + CURVE_AA_WIDTH_PIXELS + UI_DAMAGE_MARGIN_PIXELS)
-				{
-					continue;
-				}
-				let mask = masks.index(curve.place.clip, curve.place.clip_mask, sx, sy);
-				// Every piece of the curve shares one paint entry.
-				let paint = curve
-					.paint
-					.placed([curve.place.position[0] * sx, curve.place.position[1] * sy], [sx, sy]);
-				let paint_index = paints.index(&paint);
-				cubics.clear();
-				cubics.extend(
-					curve
-						.segments
-						.iter()
-						.filter_map(|segment| segment_cubic(segment, curve.place.position, sx, sy)),
-				);
-				for (index, cubic) in cubics.iter().enumerate() {
-					// A smooth joint is split between its two segments, and a corner is rounded by the segment that starts at it.
-					let smooth_start = index > 0 && joins_smoothly(&cubics[index - 1], cubic);
-					let shared_end = cubics.get(index + 1).is_some_and(|next| joined(cubic, next));
-					let caps =
-						if smooth_start { 0 } else { UI_CURVE_CAP_START } | if shared_end { 0 } else { UI_CURVE_CAP_END };
-					let count = curve_piece_count(cubic);
-					for piece in 0..count {
-						if output.primitives.len() == MAX_UI_PRIMITIVES {
-							output.truncated = true;
-							break;
-						}
-						let mut primitive = UiPrimitive {
-							bounds: [cubic[0][0], cubic[0][1], cubic[1][0], cubic[1][1]],
-							a: [cubic[2][0], cubic[2][1], cubic[3][0], cubic[3][1]],
-							color: half(paint.color),
-							radii: half([half_width, 0.0, 0.0, 0.0]),
-							header: UI_KIND_CURVE,
-							data0: curve_bits(piece, count, caps),
-							..UiPrimitive::default()
-						};
-						primitive.set_mask(mask);
-						primitive.set_paint(paint_index);
-						output.primitives.push(primitive);
-					}
-				}
+				builder.emit_curve(curve);
 			}
-			3 => {
+			DrawKind::Image => {
 				let image = &draw_list.images[images];
 				let source_index = images as u32;
 				images += 1;
-				if !should_draw_image(image) {
-					continue;
-				}
-				if !image.place.damaged(damage, sx, sy, UI_DAMAGE_MARGIN_PIXELS) {
-					continue;
-				}
-				let primitive = match caches.as_deref_mut() {
-					Some(caches) => {
-						let key = (image.place.position, image.place.size, image.place.clip, image.opacity);
-						caches.images.get(image.place.order, &key, || image_primitive(image, sx, sy))
-					}
-					None => image_primitive(image, sx, sy),
-				};
-				if let Some(mut primitive) = primitive {
-					if full {
-						output.truncated = true;
-						break;
-					}
-					primitive.set_mask(masks.index(None, image.place.clip_mask, sx, sy));
-					output.images.push((output.primitives.len() as u32, source_index));
-					output.primitives.push(primitive);
-				}
+				builder.emit_image(image, source_index);
 			}
-			4 => {
+			DrawKind::Text => {
 				let label = text.and_then(|text| Some(&text.primitives[text.labels.get(texts)?.clone()]));
 				texts += 1;
-				let Some(label) = label else {
-					continue;
-				};
-				let count = label.len().min(MAX_UI_PRIMITIVES - output.primitives.len());
-				output.primitives.extend_from_slice(&label[..count]);
-				output.truncated |= count < label.len();
+				if let Some(label) = label {
+					builder.push_slice(label);
+				}
 			}
-			_ => {
+			DrawKind::Path => {
 				let fill = paths.and_then(|paths| Some(&paths.primitives[paths.ranges.get(fills)?.clone()]));
 				fills += 1;
-				let Some(fill) = fill else {
-					continue;
-				};
-				let count = fill.len().min(MAX_UI_PRIMITIVES - output.primitives.len());
-				output.primitives.extend_from_slice(&fill[..count]);
-				output.truncated |= count < fill.len();
+				if let Some(fill) = fill {
+					builder.push_slice(fill);
+				}
 			}
 		}
-		if output.truncated {
+		if builder.output.truncated {
 			break;
 		}
 	}
 
-	output.steps.push(UiStep::Draw {
+	let draw_first = builder.draw_first;
+	builder.output.steps.push(UiStep::Draw {
 		first: draw_first as u32,
-		count: (output.primitives.len() - draw_first) as u32,
+		count: (builder.output.primitives.len() - draw_first) as u32,
 	});
-	output.truncated |= text.is_some_and(|text| text.truncated)
+	builder.output.truncated |= text.is_some_and(|text| text.truncated)
 		|| paths.is_some_and(|paths| paths.truncated)
-		|| masks.truncated
-		|| paints.truncated;
-
-	output
+		|| builder.masks.truncated
+		|| builder.paints.truncated;
 }
 
 /// Builds reference primitives without text and without retaining surface data.
-///
-/// `primitives` is reused like the render pass's retained storage; take it back from the result to reuse it again.
 #[cfg(test)]
-pub(super) fn build_ui_primitives_uncached<'a>(
+pub(super) fn build_ui_primitives_uncached(
 	draw_list: &UiDrawList,
 	viewport: Extent,
-	arena: &'a bumpalo::Bump,
-	primitives: Vec<UiPrimitive>,
+	arena: &bumpalo::Bump,
 	masks: &mut UiMaskTable,
 	paints: &mut UiPaintTable,
-) -> UiPrimitives<'a> {
-	build_ui_primitives(draw_list, viewport, arena, primitives, None, masks, paints, None, None, None)
+) -> UiBuilt {
+	let mut output = UiBuilt::default();
+	build_ui_primitives(draw_list, viewport, arena, &mut output, None, masks, paints, None, None, None);
+	output
 }
 
 /// Trims pixel `bounds` to a layout-unit `clip`, snapped to whole pixels like every rectangle.
@@ -486,7 +566,7 @@ fn blur_kernels(
 // stack temporary and a call on every blur, which made blur-heavy frames measurably slower.
 #[inline(always)]
 fn blur_step(
-	steps: &mut Vec<UiStep, &bumpalo::Bump>,
+	steps: &mut Vec<UiStep>,
 	draw: std::ops::Range<usize>,
 	bounds: [f32; 4],
 	viewport: Extent,

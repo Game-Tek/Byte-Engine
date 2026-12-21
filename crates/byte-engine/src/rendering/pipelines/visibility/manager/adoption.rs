@@ -70,61 +70,65 @@ impl VisibilityPipelineManager {
 					self.adopt_material(material, evaluation);
 					materials_changed = true;
 				}
-				VisibilityLoaderEvent::UberShaderReady { variant, keys, pipeline } => {
-					self.adopt_uber_shader(
-						variant,
-						keys,
-						UberShaderPayload {
-							pipeline,
-							name: if variant.translucent {
-								"Translucent Uber Shader".into()
-							} else {
-								"Uber Shader".into()
+				VisibilityLoaderEvent::AssembledShaderReady(shader) => match shader {
+					CompiledAssembledShader::Uber { variant, keys, pipeline } => {
+						self.adopt_uber_shader(
+							variant,
+							keys,
+							UberShaderPayload {
+								pipeline,
+								name: if variant.translucent {
+									"Translucent Uber Shader".into()
+								} else {
+									"Uber Shader".into()
+								},
 							},
-						},
-					);
-					materials_changed = true;
-				}
-				VisibilityLoaderEvent::CoverageShadersReady { keys, pipelines } => {
-					self.scene.render_info.coverage_pipelines = Some(pipelines);
-					self.coverage_arms.publish(keys, ());
-					self.refresh_materials(|material| material.coverage_arm.is_some());
-					materials_changed = true;
-				}
-				VisibilityLoaderEvent::CoverageShadersUnavailable { error } => {
-					self.coverage_arms.abandon();
-					materials_changed = true;
-					error!("The coverage shaders of the masked passes are unavailable: {error}");
-				}
-				VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline } => {
-					self.scene.render_info.displacement_pipeline = Some(pipeline);
-					self.displacement_arms.publish(keys, ());
-					self.refresh_materials(|material| material.displacement.is_some());
-					materials_changed = true;
-				}
-				VisibilityLoaderEvent::DisplacementShaderUnavailable { error } => {
-					self.displacement_arms.abandon();
-					materials_changed = true;
-					error!("The displacement shader is unavailable: {error}");
-				}
-				VisibilityLoaderEvent::LightingShaderReady {
-					pipeline,
-					local_pipeline,
-				} => {
-					self.scene.render_info.lighting_pipeline = Some(pipeline);
-					self.scene.render_info.local_lighting_pipeline = Some(local_pipeline);
-				}
-				VisibilityLoaderEvent::LightingShaderUnavailable { error } => {
-					error!("The deferred lighting shader is unavailable, so no frame draws: {error}");
-				}
-				VisibilityLoaderEvent::UberShaderUnavailable { variant, error } => {
-					self.uber_shaders[variant.index()].abandon();
-					materials_changed = true;
-					error!(
-						"The uber material evaluation shader {} is unavailable: {error}",
-						variant.shader()
-					);
-				}
+						);
+						materials_changed = true;
+					}
+					CompiledAssembledShader::Coverage { keys, pipelines } => {
+						self.scene.render_info.coverage_pipelines = Some(pipelines);
+						self.coverage_arms.publish(keys, ());
+						self.refresh_materials(|material| material.coverage_arm.is_some());
+						materials_changed = true;
+					}
+					CompiledAssembledShader::Displacement { keys, pipeline } => {
+						self.scene.render_info.displacement_pipeline = Some(pipeline);
+						self.displacement_arms.publish(keys, ());
+						self.refresh_materials(|material| material.displacement.is_some());
+						materials_changed = true;
+					}
+					CompiledAssembledShader::Lighting {
+						pipeline,
+						local_pipeline,
+					} => {
+						self.scene.render_info.lighting_pipeline = Some(pipeline);
+						self.scene.render_info.local_lighting_pipeline = Some(local_pipeline);
+					}
+				},
+				VisibilityLoaderEvent::AssembledShaderUnavailable { kind, error } => match kind {
+					AssembledShaderKind::Uber(variant) => {
+						self.uber_shaders[variant.index()].abandon();
+						materials_changed = true;
+						error!(
+							"The uber material evaluation shader {} is unavailable: {error}",
+							variant.shader()
+						);
+					}
+					AssembledShaderKind::Coverage => {
+						self.coverage_arms.abandon();
+						materials_changed = true;
+						error!("The coverage shaders of the masked passes are unavailable: {error}");
+					}
+					AssembledShaderKind::Displacement => {
+						self.displacement_arms.abandon();
+						materials_changed = true;
+						error!("The displacement shader is unavailable: {error}");
+					}
+					AssembledShaderKind::Lighting => {
+						error!("The deferred lighting shader is unavailable, so no frame draws: {error}");
+					}
+				},
 				VisibilityLoaderEvent::MaterialUnavailable { index } => {
 					materials_changed |= self.readiness.set_material_drawable(index, false);
 				}

@@ -47,8 +47,8 @@ use super::layout::{
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
-	FailedSlot, MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
-	VisibilityLoaderClient, VisibilityLoaderEvent,
+	AssembledShaderKind, CompiledAssembledShader, FailedSlot, MaterialDisplacement, MaterialEvaluator, ResidentEnvironment,
+	ResidentMaterial, ResidentTexture, TextureArray, VisibilityLoaderClient, VisibilityLoaderEvent,
 };
 use super::materials::features::{
 	CONTACT_SHADOWS_ENABLED_PARAMETER, DECALS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MaterialEvaluationMode,

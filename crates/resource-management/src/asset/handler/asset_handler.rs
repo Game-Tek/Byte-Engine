@@ -870,6 +870,13 @@ impl<'a> BakeContext<'a> {
 		self.asset_manager.impostor_baker.as_deref()
 	}
 
+	/// Returns the baker that draws the textures of cell proxies, or `None` when the manager has none.
+	pub fn proxy_surface_baker(&self) -> Option<&'a dyn crate::asset::proxy::ProxySurfaceBaker> {
+		// Recorded even without a baker, so installing one later makes proxies with baked surfaces stale.
+		self.setting(crate::asset::proxy::PROXY_SURFACE_BAKER_SETTING);
+		self.asset_manager.proxy_surface_baker.as_deref()
+	}
+
 	/// Lazily emits an intermediate product (`<resource_id>.<ext>`) to the [`BakeInterceptor`](crate::asset::intercept::BakeInterceptor) only if wanted.
 	pub fn intercept(&self, name: impl fmt::Display, produce: impl FnOnce() -> Vec<u8>) {
 		let Some(interceptor) = &self.asset_manager.interceptor else {

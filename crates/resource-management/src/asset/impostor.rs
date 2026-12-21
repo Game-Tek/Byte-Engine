@@ -6,7 +6,7 @@ use crate::{
 	ProcessedAsset, Link, ResourceId, ResourceManager,
 	asset::handler::{BakeContext, LoadErrors, implementations::shaders::bema::assemble_shader},
 	processing::processors::{
-		ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding,
+		Semantic,
 		impostor::{IMPOSTOR_FRAGMENT, ImpostorAtlas, ImpostorLayer, ImpostorSettings, impostor_layer_id, impostor_variant_id},
 		mesh::MeshProcessorSession,
 	},
@@ -112,19 +112,8 @@ pub(crate) async fn commit_model_mesh(
 	// The baker draws the mesh as the renderer loads it, so the mesh, its materials' images, and the bake's shaders
 	// are stored before it starts.
 	super::commit_mesh(context, url, mesh, materials).await?;
-	let mut images = Vec::new();
-	for material in materials {
-		let variant = context.request::<Variant>(material.id().as_ref()).await?;
-		for variable in &variant.resource().variables {
-			if let ValueModel::Image(image) = &variable.value
-				&& !images.iter().any(|known: &String| known == image.id().as_ref())
-			{
-				images.push(image.id().to_string());
-			}
-		}
-	}
-	context.bake_dependencies::<Image>(&images, 8).await?;
 	let ids = materials.iter().map(|material| material.id().to_string()).collect::<Vec<_>>();
+	super::bake_material_images(context, ids.iter().map(String::as_str)).await?;
 	let shader_prefix = format!("{}#{IMPOSTOR_FRAGMENT}/shaders/", url.get_base().as_ref());
 	let mut shaders = Vec::with_capacity(baker.shaders().len());
 	for shader in baker.shaders() {
@@ -230,32 +219,5 @@ async fn store_layer(
 		ImpostorLayer::Albedo => (Semantic::Albedo, Gamma::SRGB, Some(alpha_cutoff)),
 		ImpostorLayer::NormalDepth | ImpostorLayer::Surface => (Semantic::Other, Gamma::Linear, None),
 	};
-	let settings = ImageProcessorSettings {
-		mips: true,
-		compression: true,
-		coverage,
-		cpu_readable: false,
-	};
-	let mut data = Vec::with_capacity_in(texels.len(), context.allocator());
-	data.extend_from_slice(&texels);
-	drop(texels);
-	let image = context
-		.image_processor()
-		.process_owned_in(
-			semantic,
-			gamma,
-			settings,
-			|| {
-				Ok(OwnedImageSource {
-					extent: utils::Extent::square(resolution),
-					channels: SourceChannels::RGBA,
-					encoding: SourceEncoding::U8,
-					data,
-				})
-			},
-			context.allocator(),
-		)
-		.await?;
-	let (asset, data) = image.into_asset(ResourceId::new(id));
-	context.store(asset, &data).await.map(drop)
+	super::store_rgba_image(context, id, semantic, gamma, coverage, resolution, texels).await
 }

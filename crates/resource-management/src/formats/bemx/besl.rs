@@ -111,6 +111,16 @@ pub trait Stage<'a> {
 		Err(LowerError::UnavailableField { name: name.to_string() })
 	}
 
+	/// Returns a `vec3f` BESL expression of the unit world-space normal that `normal`, a `vec3f`, is in the object space
+	/// of the instance being shaded, or `None` to fail with [`LowerError::UnavailableObjectSpace`].
+	///
+	/// The default refuses, for stages that shade no instance or that run before the instance is placed.
+	fn object_normal(&mut self, normal: Node<'a>) -> Option<Node<'a>> {
+		let _ = normal;
+
+		None
+	}
+
 	/// Reads domain-specific [`GraphNode::GeometricProperty`] `name` (held constant across a pixel), or `None` for [`LowerError::UnavailableProperty`].
 	fn property(&mut self, name: &'a str, r#type: Type) -> Option<Node<'a>> {
 		let _ = (name, r#type);
@@ -526,6 +536,15 @@ impl<'a, S: Stage<'a>> Lowering<'a, S> {
 				let value = self.input(*value);
 
 				self.magnitude(value)
+			}
+			GraphNode::TransformNormal { value } => {
+				let normal = self.input(*value).syntax;
+				let world = self
+					.stage
+					.object_normal(normal)
+					.ok_or(LowerError::UnavailableObjectSpace { node: id })?;
+
+				self.bind(result, world)
 			}
 			GraphNode::Extract { value, index } => {
 				let value = self.addressable(self.input(*value));
@@ -1184,6 +1203,8 @@ pub enum LowerError {
 	UnavailableBackdrop { node: NodeId },
 	/// A `geompropvalue` node names a property the stage's domain doesn't carry.
 	UnavailableProperty { node: NodeId, name: String },
+	/// A `transformnormal` node reads the object space of an instance in a stage that shades none.
+	UnavailableObjectSpace { node: NodeId },
 	/// Image node samples a texture in a domain that forbids material images (e.g., impostors).
 	UnavailableImage { name: String },
 	/// A field node reads a vector field in a stage that has no world position to read it at.
@@ -1229,6 +1250,11 @@ impl Display for LowerError {
 			LowerError::UnavailableProperty { node, name } => write!(
 				f,
 				"BEMX node #{} reads the geometric property '{name}', which this material's domain doesn't carry. The most likely cause is a misspelt property or a graph written for another domain. Use a property the domain lists. See {docs}.",
+				node.index()
+			),
+			LowerError::UnavailableObjectSpace { node } => write!(
+				f,
+				"BEMX node #{} turns a normal out of object space, which this material's domain or this surface input doesn't have. The most likely cause is a `transformnormal` node in a UI or decal material, or one that `displacement` reads. Read the normal in world space instead. See {docs}.",
 				node.index()
 			),
 			LowerError::UnavailableImage { name } => write!(

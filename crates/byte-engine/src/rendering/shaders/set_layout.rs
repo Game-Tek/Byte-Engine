@@ -45,6 +45,7 @@ pub(crate) const ENGINE_MODULES: &[(&str, &str)] = engine_modules![
 	"layouts/lut.besl",
 	"layouts/sky_parameters.besl",
 	"lightmaps/layouts/lightmap_bake.besl",
+	"proxies/layouts/proxy_transfer.besl",
 	"simple/layouts/scene.besl",
 	"ui/layouts/backdrop_blur.besl",
 	"ui/layouts/composite.besl",

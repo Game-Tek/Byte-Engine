@@ -37,7 +37,7 @@ use super::super::layout::{
 };
 use super::features::{
 	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_BAKE_SHADER, IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER,
-	MaterialEvaluationMode, UBER_MATERIAL_SHADERS, UberVariant,
+	MaterialEvaluationMode, PROXY_TRANSFER_HIT_SHADER, UBER_MATERIAL_SHADERS, UberVariant,
 };
 use crate::rendering::shaders::common_shader_generator::common_shader_module;
 
@@ -96,6 +96,15 @@ pub(in super::super) const MATERIAL_HIT_MODULES: [&str; 3] = [
 	"::byte_engine::rendering::visibility::layouts::scene_records",
 	"::byte_engine::rendering::visibility::layouts::scene",
 	"::byte_engine::rendering::visibility::layouts::ray_traced_scene",
+];
+
+/// The modules a proxy surface bake's closest-hit shader brings in: those of every closest-hit shader, and the module
+/// that declares its payload.
+const PROXY_TRANSFER_HIT_MODULES: [&str; 4] = [
+	MATERIAL_HIT_MODULES[0],
+	MATERIAL_HIT_MODULES[1],
+	MATERIAL_HIT_MODULES[2],
+	"::byte_engine::rendering::proxies::layouts::proxy_transfer",
 ];
 
 /// The layer every coverage shader's `main` takes: the scene set, which the masked raster passes bind first.
@@ -179,13 +188,14 @@ pub(crate) const MESHLET_DRAW_PUSH_CONSTANT_MEMBERS: [(&str, &str); 10] = [
 /// The bytes of [`MESHLET_DRAW_PUSH_CONSTANT_MEMBERS`], where a transparent shader's material evaluation members start.
 pub(in super::super) const MESHLET_DRAW_PUSH_CONSTANT_SIZE: u32 = MESHLET_DRAW_PUSH_CONSTANT_MEMBERS.len() as u32 * 4;
 
-const MODULE_SETS: [&[&str]; 6] = [
+const MODULE_SETS: [&[&str]; 7] = [
 	&MATERIAL_EVALUATION_MODULES,
 	&LIGHTING_MODULES,
 	&FORWARD_MODULES,
 	&COVERAGE_MODULES,
 	&MATERIAL_HIT_MODULES,
 	&DISPLACEMENT_MODULES,
+	&PROXY_TRANSFER_HIT_MODULES,
 ];
 
 /// Loads [`MODULE_SETS`] from embedded engine modules for unit tests without a bake.
@@ -509,6 +519,65 @@ impl VisibilityShaderGenerator {
 		Ok(root)
 	}
 
+	/// Builds the closest-hit shader of a proxy surface bake, keyed by [`proxy_transfer_arm_key`], for
+	/// [`ProgramGenerator::generate_assembled`].
+	///
+	/// One shader serves every hit record of the bake: it rebuilds the hit point as every material's own closest-hit
+	/// shader does, runs the arm of the hit's material, and reports the whole surface in a `ProxyTransferSurface`
+	/// payload, where a material's own shader reports only what a path of diffuse light reads.
+	pub(crate) fn proxy_transfer_program<'a>(
+		&self,
+		arms: &'a [AssembledArm<'a>],
+		modules: &'a ProgramModules,
+	) -> Result<Node<'a>, String> {
+		let bodies = arms
+			.iter()
+			.map(|arm| {
+				Ok((
+					arm,
+					material::material_transfer_body(arm.material.graph, arm.material.parameters)
+						.map_err(|error| error.to_string())?,
+				))
+			})
+			.collect::<Result<Vec<_>, String>>()?;
+		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, features))| *features));
+
+		let mut statements = proxy_transfer_prefix_statements(features);
+		// The bake checks that the shader holds every material it traces, so no hit reaches the last arm, which the
+		// ray passes.
+		statements.push(arm_dispatch(
+			Node::member_expression("material_arm"),
+			bodies,
+			|_, (mut body, features)| {
+				body.extend(proxy_transfer_normal_statements(features));
+				Ok(body)
+			},
+			vec![Node::member_assignment(
+				"albedo",
+				Node::call("vec4f16", ["0.0", "0.0", "0.0", "-1.0"].map(Node::literal_expression).to_vec()),
+			)],
+		)?);
+		statements.extend(proxy_transfer_suffix_statements());
+
+		let main = Node::function(
+			"main",
+			vec![
+				Node::parameter("input", "StageInput"),
+				Node::parameter("payload", "ProxyTransferSurface"),
+			],
+			"ProxyTransferSurface",
+			statements,
+		);
+		let mut root = layered_program(
+			main,
+			&MATERIAL_HIT_LAYERS,
+			&PROXY_TRANSFER_HIT_MODULES,
+			modules.get(&PROXY_TRANSFER_HIT_MODULES),
+		)?;
+		root.add(self.hit_scope.to_vec());
+		Ok(root)
+	}
+
 	/// Builds the deferred lighting fragment shader ([`MaterialEvaluationMode::Deferred`]) reading the G-buffer into shared lighting statements via [`ProgramGenerator::generate_assembled`].
 	pub(crate) fn lighting_program<'a>(&self, modules: &'a ProgramModules) -> Result<Node<'a>, String> {
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
@@ -682,6 +751,8 @@ enum AssembledShader {
 	Impostor(CoveragePass),
 	/// The surface shader of impostor bakes; see [`IMPOSTOR_BAKE_SHADER`].
 	ImpostorBake,
+	/// The closest-hit shader of proxy surface bakes; see [`PROXY_TRANSFER_HIT_SHADER`].
+	ProxyTransfer,
 }
 
 impl AssembledShader {
@@ -695,6 +766,9 @@ impl AssembledShader {
 		}
 		if id == IMPOSTOR_BAKE_SHADER {
 			return Ok(Self::ImpostorBake);
+		}
+		if id == PROXY_TRANSFER_HIT_SHADER {
+			return Ok(Self::ProxyTransfer);
 		}
 		if id == LIGHTING_SHADER {
 			return Ok(Self::Lighting);
@@ -773,6 +847,8 @@ salted_arm_key! {
 	pub fn displacement_arm_key => 3;
 	/// Returns the impostor bake shader arm key of an opaque or masked material. Never `u32::MAX`.
 	pub(crate) fn impostor_bake_arm_key => 4;
+	/// Stable FNV-1a key for a material's arm in the proxy transfer shader ([`PROXY_TRANSFER_HIT_SHADER`]).
+	pub(crate) fn proxy_transfer_arm_key => 7;
 	/// Returns the impostor raster shader arm key of an `Impostor` domain material. Never `u32::MAX`.
 	pub fn impostor_arm_key => 5;
 }
@@ -996,8 +1072,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			MaterialDomain::Impostor => named && (opaque_evaluation || IMPOSTOR_SHADERS.contains(&id)),
 			// The opaque evaluation shaders blend decals, so they hold the decal materials' arms.
 			MaterialDomain::Decal => named && opaque_evaluation && self.features.decals,
-			// Only impostor bakes ask for the impostor bake shader, so no bake assembles it unasked.
-			MaterialDomain::World => (named && !IMPOSTOR_SHADERS.contains(&id)) || id == IMPOSTOR_BAKE_SHADER,
+			// Only impostor and proxy surface bakes ask for their shaders, so no bake assembles either unasked.
+			MaterialDomain::World => {
+				(named && !IMPOSTOR_SHADERS.contains(&id)) || id == IMPOSTOR_BAKE_SHADER || id == PROXY_TRANSFER_HIT_SHADER
+			}
 		}
 	}
 
@@ -1025,6 +1103,8 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Displacement => return Ok(query),
 			// Opaque and masked materials alike; the key leaves out blended ones.
 			AssembledShader::ImpostorBake => return Ok(query),
+			// Rays stop at materials of every alpha mode.
+			AssembledShader::ProxyTransfer => return Ok(query),
 		};
 		Ok(query.eq("alpha_mode", alpha_mode.query_value()))
 	}
@@ -1061,6 +1141,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::ImpostorBake => (!matches!(material.alpha_mode, AlphaMode::Blend)
 				&& material.domain != IMPOSTOR_DOMAIN)
 				.then(|| impostor_bake_arm_key(material.identity, static_values)),
+			// A proxy stands for meshes, and for the proxies of the cells below it, never for an impostor.
+			AssembledShader::ProxyTransfer => {
+				(material.domain != IMPOSTOR_DOMAIN).then(|| proxy_transfer_arm_key(material.identity, static_values))
+			}
 			AssembledShader::Lighting | AssembledShader::LightingLocal => None,
 		})
 	}
@@ -1120,6 +1204,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::ImpostorBake => (
 				self.impostor_bake_program(arms, modules)?,
 				ShaderGenerationSettings::fragment().name("impostor_bake".to_string()),
+			),
+			AssembledShader::ProxyTransfer => (
+				self.proxy_transfer_program(arms, modules)?,
+				ShaderGenerationSettings::closest_hit().name("proxy_transfer_hit".to_string()),
 			),
 			AssembledShader::Displacement => (
 				self.displacement_program(arms, modules)?,

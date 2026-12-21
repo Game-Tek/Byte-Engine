@@ -243,6 +243,8 @@ these fields. Without the key, the level isn't cut.
 | `distance` | 4 × `size` | The `distance` of the segments of the smallest cells, in meters, above zero. |
 | `proxy.error` | `distance` / 1,000 | How far the proxy of a smallest cell may lie from the surfaces it stands for, in meters, above zero. |
 | `proxy.triangles` | `50000` | The triangles a proxy may hold at full detail, from 1,000 through 1,000,000. |
+| `proxy.surface` | `"baked"` | What a proxy draws with. `"baked"` gives it one material and textures of its own, as [baked surfaces](#baked-surfaces) defines. `"source"` draws it with the materials of its placements. |
+| `proxy.resolution` | `512` | The most texels along each side of a baked surface's textures: a power of two from 64 through 4,096. |
 
 An unknown field, or a value outside its range, fails the bake.
 
@@ -279,16 +281,16 @@ measured from what the proxy is made from:
 | --- | --- |
 | Left out | Each placement whose box has a diagonal of at most `e / 4`. The placement with the longest diagonal always stays. |
 | Source | The rest contribute the coarsest [detail level](/docs/reference/assets#detail-levels) of each mesh primitive whose error, times the largest magnitude of the placement's `scale`, is at most `e / 2`, or full detail when none is. A primitive that only [takes over](/docs/reference/assets#authored-detail-levels) from others at a distance, such as a billboard, contributes nothing. |
-| Merge | Triangles with the same material and the same [vertex properties](/docs/reference/assets#vertex-properties) become one primitive, with positions, normals, and tangents transformed. Mirrored placements keep their triangles facing out. |
+| Merge | With `proxy.surface = source`, triangles with the same material and the same [vertex properties](/docs/reference/assets#vertex-properties) become one primitive, with positions, normals, and tangents transformed. With `proxy.surface = baked`, every triangle becomes part of one primitive that keeps positions only. Mirrored placements keep their triangles facing out. |
 | Simplify | Each primitive loses as many triangles as it can within an error of `e / 4`. Its separate pieces stay separate, and pieces smaller than the error go. |
 | Join | When the result still has more than `proxy.triangles` triangles, vertices of a primitive within about `e / 4` of each other become one, whichever pieces they belong to. |
 | Last geometry | When simplifying or joining would leave none of the proxy's triangles, the geometry stays as it was before that step. |
 | Budget | A result with more than `proxy.triangles` triangles is discarded and made again with `e` multiplied by √2. The proxy is the first result that fits. When none does before `e` exceeds the diagonal of the segment's `bounds`, it's the one with the fewest triangles. |
-| Normals | In each primitive that has normals and lost triangles, a corner's normal becomes the sum of the normals of the triangles that touch its position and face within 45° of its own triangle, each weighted by its area, normalized. |
+| Normals | In each primitive that has normals and lost triangles, and in every primitive of a baked surface, a corner's normal becomes the sum of the normals of the triangles that touch its position and face within 45° of its own triangle, each weighted by its area, normalized. |
 
 | Rule | Behavior |
 | --- | --- |
-| Materials | A proxy draws with the materials of its placements, with at least one primitive for each that still has triangles. |
+| Materials | With `proxy.surface = source`, a proxy draws with the materials of its placements, with at least one primitive for each that still has triangles. With `proxy.surface = baked`, it draws with the one material of its [baked surface](#baked-surfaces). |
 | Primitives | Split as any model's are when they exceed the [primitive limits](/docs/reference/assets#primitive-limits). |
 | Detail levels | Generated from the proxy as for any model, with the default `lods` settings. Their errors are measured from the proxy. |
 | Precision | The level's [`precision`](/docs/reference/assets#precision) settings. |
@@ -297,17 +299,57 @@ measured from what the proxy is made from:
 | Missing meshes | A mesh that doesn't bake is left out, and the bake logs a warning that names it. A proxy left without any mesh fails its bake. |
 | Over budget | When `e` had to grow, the bake logs a warning that names the proxy and its final `e`. |
 
+#### Baked surfaces
+
+With `proxy.surface = baked`, a proxy has texture coordinates, three textures, and one material of its own. Each texel
+records the surface the proxy stands for at that point, read from the meshes the proxy is made from by tracing rays
+on the GPU.
+
+| Term | Definition |
+| --- | --- |
+| Sources | Every placement of the cell, left out of the proxy or not, at full detail and drawn with its own materials, and the proxy of each cell this one is the parent of, drawn with its baked surface. |
+| `e` | The error the proxy was made at, after the budget raised it. |
+| Side | The texels along each side of the proxy's square textures: the smallest power of two of at least `√A / e`, where `A` is the area of the proxy's triangles, no less than 64 and no more than `proxy.resolution`. |
+| Width | How far apart neighboring texels lie on the proxy: `√(A / U) / side`, where `U` is the share of the unit square the proxy's texture coordinates cover. |
+
+| Step | Behavior |
+| --- | --- |
+| Texture coordinates | The proxy's triangles are cut into charts, flattened, and packed into the unit square, as [generated lightmap UVs](/docs/reference/assets#lightmap-uvs) are, with gaps measured at the side. They become the proxy's `UV`. No two triangles overlap. |
+| Texels | A texel takes a point of the proxy and the proxy's normal there as a [lightmap texel](/docs/reference/assets#lightmaps) does: the point at its center where a triangle covers the center, or the nearest point of a triangle that only crosses it. A texel no triangle touches is empty. |
+| Rays | Each texel casts four rays. Each starts `2 × e` above the texel's point along the normal of the front face of the texel's triangle, moved a quarter of the width to one of the four diagonals of the triangle's plane, and runs against that normal for `4 × e`. |
+| Stop | A ray stops at the first surface that faces it, or at either side of a double-sided one, whose opacity counts. An opaque or blended material's always counts. A masked material's counts when it's at least the material's cutoff. The ray passes every other surface it meets, at most eight. |
+| Texture detail | A stop reads its material's textures at the detail level whose texels are as wide as the width. |
+| Covered | A ray that stops is covered. A ray that stops nowhere but passed a masked surface is clear. A ray that met nothing counts as neither. |
+| Texel value | The mean of what its covered rays read. Its coverage is the share of covered rays among its covered and clear ones. A texel whose rays are neither is empty. A texel with clear rays and no covered one has a coverage of 0, and takes the rest of its value from its neighbors as an empty texel does. |
+| Fill | An empty texel takes the mean of its neighbors that hold a value, pass after pass, until every texel holds one. A filled texel's coverage is the mean of its neighbors' too. |
+
+| Texture | Resource ID | Holds |
+| --- | --- | --- |
+| Albedo | `<proxy>/albedo` | The base color in RGB, sRGB-encoded, and the coverage in alpha. |
+| Normal | `<proxy>/normal` | The shading normal in level space, each axis mapped from −1 through 1 to 0 through 1. |
+| Surface | `<proxy>/surface` | The occlusion in R, the roughness in G, and the metalness in B. |
+
+| Rule | Behavior |
+| --- | --- |
+| Material | `<proxy>/material`, a variant of `byte_engine/rendering/proxy.bema` that names the three textures. It's masked with a cutoff of 0.5 when any texel's coverage is below 1, and opaque otherwise. It's single-sided. |
+| Vertex properties | Positions, normals, and `UV`. |
+| Left out | Emission, and everything else a source's material sets that the textures don't hold. A blended source is recorded as if it were opaque. |
+| Encoding | The textures have smaller levels and are compressed as any model's textures are. |
+| No tracer | The bake of a proxy fails when the application's baking has no proxy surface baker, or when the GPU can't trace rays. `proxy.surface = source` bakes without either. |
+
 #### Cell resources
 
 | Resource ID | Class | Holds |
 | --- | --- | --- |
 | `<level>#cells/<step>/<column>/<row>` | `Level` | One cell's placements and segments. |
 | `<level>#proxies/<step>/<column>/<row>` | `Mesh` | One cell's proxy. |
+| `<level>#proxies/<step>/<column>/<row>/albedo`, `/normal`, `/surface` | `Image` | The textures of the proxy's [baked surface](#baked-surfaces). |
+| `<level>#proxies/<step>/<column>/<row>/material` | `Variant` | The material of the proxy's baked surface. |
 
 | Rule | Behavior |
 | --- | --- |
 | Baked together | Baking the level stores the level of every cell, without starting the bakes of the meshes the cells place. |
-| Proxies | Baking the level starts the bake of every proxy and doesn't wait for them. A proxy waits for every mesh its cell places and for the proxies it's made from. |
+| Proxies | Baking the level starts the bake of every proxy and doesn't wait for them. A proxy waits for every mesh its cell places and for the proxies it's made from. The bake of a proxy stores its baked surface's textures and material. |
 | Changes | A change to the asset or its settings bakes the level, its cells, and its proxies again. A change to a mesh bakes the proxies that show it again, and the level when the mesh's bounds decided the cut. |
 | Unknown cells | A `cells/` or `proxies/` fragment that names no cell fails the bake. |
 

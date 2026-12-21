@@ -1,0 +1,29 @@
+// The surface of a cell's proxy, read from the three textures its bake recorded: the base color and coverage, the
+// shading normal in the proxy's own space, and the occlusion, roughness, and metalness. Every proxy's variant binds its
+// own textures, so the parent's empty image only stands in for them.
+{
+	nodes: [
+		{ name: "albedo_texel", node: "image", texture: "albedo", type: "vector4" },
+		{ name: "color", node: "swizzle", in: "albedo_texel", channels: "rgb" },
+		{ name: "coverage", node: "extract", in: "albedo_texel", index: 3 },
+
+		// Each axis is stored from 0 through 1. The proxy is drawn wherever its level is placed, so the normal turns
+		// with the instance.
+		{ name: "normal_texel", node: "image", texture: "normal", type: "vector4" },
+		{ name: "normal_stored", node: "swizzle", in: "normal_texel", channels: "rgb" },
+		{ name: "normal_doubled", node: "multiply", in1: "normal_stored", in2: 2 },
+		{ name: "normal_object", node: "subtract", in1: "normal_doubled", in2: [1, 1, 1] },
+		{ name: "normal", node: "transformnormal", in: "normal_object", fromspace: "object", tospace: "world" },
+
+		{ name: "surface_texel", node: "image", texture: "surface", type: "vector4" },
+		{ name: "occlusion", node: "extract", in: "surface_texel", index: 0 },
+		{ name: "roughness", node: "extract", in: "surface_texel", index: 1 },
+		{ name: "metalness", node: "extract", in: "surface_texel", index: 2 },
+
+		{
+			name: "surface", node: "surface",
+			base_color: "color", opacity: "coverage", normal: "normal",
+			occlusion: "occlusion", roughness: "roughness", metalness: "metalness",
+		},
+	],
+}

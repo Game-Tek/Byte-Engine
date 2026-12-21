@@ -1260,6 +1260,7 @@ impl GraphicsApplication {
 			self.loader = LoaderState::Pending(rendering::resources::loading::Loader::new(
 				&self.graphics_device,
 				self.application.parameters().scope("render.loading"),
+				self.graphics_device.create_io_queue(ghi::io::ResourceIoQueueType::Concurrent),
 			));
 		}
 		let LoaderState::Pending(loader) = &mut self.loader else {

@@ -5,11 +5,11 @@
 //! closest-hit shaders, so the light it stores lines up with what the renderer draws. The renderer then reads the image
 //! through the [`Lightmap`](crate::rendering::Lightmap) component a level's `lightmap` kind publishes.
 
-mod atlas;
+pub(crate) mod atlas;
 pub(crate) mod bead;
 pub(crate) mod gpu;
 mod guides;
 pub(crate) mod scene;
 #[cfg(test)]
 mod tests;
-mod texels;
+pub(crate) mod texels;

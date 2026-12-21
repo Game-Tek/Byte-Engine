@@ -341,7 +341,8 @@ pub(crate) type DeferredTask = Box<dyn FnOnce(&compio::runtime::Runtime) + Send>
 /// The services are [`default_image_processor`], one [`VisibilityShaderGenerator`] that `.bema` `World` materials and
 /// glTF and FBX materials all target, one [`UiShaderGenerator`] that `.bema` `UI` materials target, and the [`CommonShaderGenerator`] transform, which leaves out of standalone shaders the
 /// features the parameters leave out. Impostors bake with the engine's impostor baker, which draws their atlases with the
-/// visibility renderer's shaders.
+/// visibility renderer's shaders, and the proxies of a level's cells bake their surfaces with the engine's proxy
+/// surface baker, which traces rays into the cells' meshes.
 pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[Parameter]) {
 	let features = VisibilityFeatures::from_parameters(parameters.scope(RENDER_PARAMETERS));
 
@@ -358,7 +359,15 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 	);
 	asset_manager.set_image_processor(default_image_processor());
 	// Impostors draw their atlases with the visibility renderer's own shaders.
-	asset_manager.set_impostor_baker(crate::rendering::impostors::bake::VisibilityBaker);
+	// The GPU bakes share one device and I/O queue, on a thread that lives as long as the bakers do.
+	let bake_worker = crate::rendering::baking::spawn_bake_worker();
+	asset_manager.set_impostor_baker(crate::rendering::impostors::bake::VisibilityBaker {
+		worker: bake_worker.clone(),
+	});
+	// Cell proxies record their surfaces by tracing rays into the cell's meshes, read with the materials' own code.
+	asset_manager.set_proxy_surface_baker(crate::rendering::proxies::bake::TransferBaker {
+		worker: bake_worker.clone(),
+	});
 	let visibility = VisibilityShaderGenerator::with_features(features);
 	// Impostor materials share the visibility renderer's shaders, with the frame blend in front of their graphs.
 	asset_manager.set_program_generator(resource_management::asset::impostor::IMPOSTOR_DOMAIN, visibility.impostors());
@@ -403,7 +412,7 @@ pub fn configure_default_baking(asset_manager: &mut AssetManager, parameters: &[
 		.add_asset_handler(resource_management::asset::handler::implementations::thumbnail::ThumbnailAssetHandler::default());
 	// Only a project that builds baked GI in traces lightmaps, which needs a GPU that traces rays.
 	if features.baked_gi {
-		asset_manager.add_asset_handler(crate::gameplay::level::lightmap::LightmapAssetHandler);
+		asset_manager.add_asset_handler(crate::gameplay::level::lightmap::LightmapAssetHandler { worker: bake_worker });
 	}
 }
 

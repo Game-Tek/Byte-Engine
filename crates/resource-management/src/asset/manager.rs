@@ -10,6 +10,7 @@ pub struct AssetManager {
 	/// The renderer's adaptation every standalone BESL program goes through before it links.
 	pub(in crate::asset) program_transform: Option<Box<dyn ProgramTransform>>,
 	pub(in crate::asset) impostor_baker: Option<Box<dyn crate::asset::impostor::ImpostorBaker>>,
+	pub(in crate::asset) proxy_surface_baker: Option<Box<dyn crate::asset::proxy::ProxySurfaceBaker>>,
 	/// The compiler every handler that bakes shaders compiles them with.
 	pub(in crate::asset) shader_compiler: Box<dyn ShaderCompiler>,
 	/// The BESL built-ins every shader a handler bakes links against, built once for the manager.
@@ -182,6 +183,7 @@ impl AssetManager {
 			program_generators: HashMap::default(),
 			program_transform: None,
 			impostor_baker: None,
+			proxy_surface_baker: None,
 			shader_compiler: Box::new(PlatformShaderCompilerAdapter::new()),
 			besl_builtins: besl::Builtins::new(),
 			interceptor: None,
@@ -359,6 +361,13 @@ impl AssetManager {
 	pub fn set_impostor_baker<B: crate::asset::impostor::ImpostorBaker + 'static>(&mut self, baker: B) {
 		self.declare_setting(crate::asset::impostor::IMPOSTOR_BAKER_SETTING, baker.identity());
 		self.impostor_baker = Some(Box::new(baker));
+	}
+
+	/// Installs the baker that draws the textures of cell proxies; without it, a level cut into cells bakes its
+	/// proxies only with `cells.proxy.surface = "source"`.
+	pub fn set_proxy_surface_baker<B: crate::asset::proxy::ProxySurfaceBaker + 'static>(&mut self, baker: B) {
+		self.declare_setting(crate::asset::proxy::PROXY_SURFACE_BAKER_SETTING, baker.identity());
+		self.proxy_surface_baker = Some(Box::new(baker));
 	}
 
 	/// Replaces the platform compiler every shader bakes with, so tests can bake shaders without a platform toolchain.

@@ -22,7 +22,9 @@ pub mod debug;
 pub mod decal;
 pub mod device;
 pub mod fields;
+pub(crate) mod baking;
 pub(crate) mod impostors;
+pub(crate) mod proxies;
 
 pub mod particles;
 pub mod resources;

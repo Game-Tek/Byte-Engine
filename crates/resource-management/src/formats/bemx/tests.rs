@@ -185,6 +185,25 @@ fn json_mistakes_name_the_node_they_are_in() {
 	}
 }
 
+/// Verifies `transformnormal` reads the one pair of spaces the reference lists, written or left out.
+#[test]
+fn a_normal_transform_goes_from_object_space_to_world_space_only() {
+	let parse = |fields: &str| {
+		json::parse(&format!(
+			r#"{{ nodes: [{{ name: "turned", node: "transformnormal", in: [0.0, 1.0, 0.0]{fields} }}, {{ name: "surface", node: "surface", normal: "turned" }}] }}"#
+		))
+	};
+
+	for fields in ["", r#", fromspace: "object", tospace: "world""#] {
+		let graph = parse(fields).expect("The graph should parse.");
+		let normal = graph.surface().normal.expect("The surface reads the node.");
+		assert!(matches!(graph.node(normal), Node::TransformNormal { .. }), "{fields}");
+	}
+	for fields in [r#", fromspace: "world""#, r#", tospace: "tangent""#, r#", fromspace: "model", tospace: "world""#] {
+		assert!(parse(fields).is_err(), "{fields} should not parse");
+	}
+}
+
 #[test]
 fn json_documents_pick_their_surface() {
 	assert_eq!(

@@ -767,6 +767,26 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 }
 
 #[test]
+pub(super) fn the_proxy_transfer_program_links() {
+	use resource_management::types::AlphaMode::{Mask, Opaque};
+
+	let (builtins, modules, generator) = (besl::Builtins::new(), embedded_modules(), material_generator());
+	let (masked, plain) = (graph(MASKED_GRAPH), graph(DYNAMIC_GRAPH));
+	let (mp, pp) = (masked_parameters(), dynamic_parameters());
+	let sv = [vec![vec![0.5]], vec![vec![0.75]]];
+	let keys = [
+		super::super::proxy_transfer_arm_key(1, sv[0].concat()).to_string(),
+		super::super::proxy_transfer_arm_key(2, sv[1].concat()).to_string(),
+	];
+	let mats = [world_material(&masked, &mp, &sv[0], Mask(0.5)), world_material(&plain, &pp, &sv[1], Opaque)];
+	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm { key: &keys[i], material: &mats[i] });
+	for arms in [&arms[..], &[]] {
+		let program = generator.proxy_transfer_program(arms, &modules).expect("proxy transfer program");
+		besl::lex(&builtins, program).unwrap_or_else(|e| panic!("proxy transfer link: {e:?}"));
+	}
+}
+
+#[test]
 pub(super) fn the_impostor_bake_program_links() {
 	use resource_management::types::AlphaMode::{Mask, Opaque};
 

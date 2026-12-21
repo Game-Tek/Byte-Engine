@@ -58,30 +58,10 @@ impl GraphicsApplication {
 		let visibility_pipeline_settings = VisibilityPipelineSettings::from_parameters(
 			self.parameters().scope(rendering::pipelines::visibility::RENDER_PARAMETERS),
 		);
-		let [
-			ambient_occlusion_configuration,
-			gtao_configuration,
-			cortao_configuration,
-			gi_configuration,
-			surfel_gi_configuration,
-			probe_gi_configuration,
-			contact_shadow_configuration,
-			reflection_configuration,
-			shading_rate_configuration,
-			lod_configuration,
-		] = [
-			"render.ambient-occlusion.",
-			"render.gtao.",
-			"render.cortao.",
-			"render.gi.",
-			"render.surfel-gi.",
-			"render.probe-gi.",
-			"render.contact-shadows.",
-			"render.reflections.",
-			"render.shading-rate.",
-			"render.lod.",
-		]
-		.map(|prefix| self.configure(prefix));
+		let runtime_settings = rendering::pipelines::visibility::VisibilityRuntimeSettings::new(
+			|prefix| self.configure(prefix),
+			&visibility_pipeline_settings,
+		);
 
 		let application_resource_manager = self.resource_manager.clone();
 		let (loader, renderer) = self.loader_and_renderer_mut();
@@ -115,16 +95,7 @@ impl GraphicsApplication {
 			geometry,
 			visibility_loader,
 			pipeline_manager,
-			ambient_occlusion_configuration,
-			gtao_configuration,
-			cortao_configuration,
-			gi_configuration,
-			surfel_gi_configuration,
-			probe_gi_configuration,
-			contact_shadow_configuration,
-			reflection_configuration,
-			shading_rate_configuration,
-			lod_configuration,
+			runtime_settings,
 			visibility_pipeline_settings,
 		);
 		self.renderer.add_pipeline_manager(scene, visibility_pipeline_manager);

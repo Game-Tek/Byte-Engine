@@ -3,6 +3,14 @@
 
 use super::*;
 
+/// Identifies which shared assembled shader lacks a loaded material's arm.
+#[derive(Clone, Copy)]
+enum MissingArm {
+	Uber(UberVariant),
+	Coverage,
+	Displacement,
+}
+
 impl VisibilityPipelineManager {
 	/// Finishes renderer-specific adoption of loaded resources and publishes only fully usable ones.
 	///
@@ -65,8 +73,8 @@ impl VisibilityPipelineManager {
 				VisibilityLoaderEvent::UberShaderReady { variant, keys, pipeline } => {
 					self.adopt_uber_shader(
 						variant,
-						UberShader {
-							keys,
+						keys,
+						UberShaderPayload {
 							pipeline,
 							name: if variant.translucent {
 								"Translucent Uber Shader".into()
@@ -79,7 +87,7 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::CoverageShadersReady { keys, pipelines } => {
 					self.scene.render_info.coverage_pipelines = Some(pipelines);
-					self.coverage_arms.publish(keys);
+					self.coverage_arms.publish(keys, ());
 					self.refresh_materials(|material| material.coverage_arm.is_some());
 					materials_changed = true;
 				}
@@ -90,7 +98,7 @@ impl VisibilityPipelineManager {
 				}
 				VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline } => {
 					self.scene.render_info.displacement_pipeline = Some(pipeline);
-					self.displacement_arms.publish(keys);
+					self.displacement_arms.publish(keys, ());
 					self.refresh_materials(|material| material.displacement.is_some());
 					materials_changed = true;
 				}
@@ -110,7 +118,7 @@ impl VisibilityPipelineManager {
 					error!("The deferred lighting shader is unavailable, so no frame draws: {error}");
 				}
 				VisibilityLoaderEvent::UberShaderUnavailable { variant, error } => {
-					self.uber_shaders_loading[variant.index()] = false;
+					self.uber_shaders[variant.index()].abandon();
 					materials_changed = true;
 					error!(
 						"The uber material evaluation shader {} is unavailable: {error}",
@@ -401,10 +409,9 @@ impl VisibilityPipelineManager {
 		match evaluation {
 			// Every per-material shader baked after a decal material holds its arm, and none lists its arms.
 			MaterialEvaluator::Pipeline(_) | MaterialEvaluator::Embedded(_) => true,
-			MaterialEvaluator::Arm(key) => self.uber_shaders
-				[UberVariant::of_arm(key, matches!(alpha_mode, AlphaMode::Blend)).index()]
-			.as_ref()
-			.is_some_and(|shader| shader.keys.binary_search(&key).is_ok()),
+			MaterialEvaluator::Arm(key) => {
+				self.uber_shaders[UberVariant::of_arm(key, matches!(alpha_mode, AlphaMode::Blend)).index()].holds(Some(key))
+			}
 		}
 	}
 
@@ -426,13 +433,16 @@ impl VisibilityPipelineManager {
 			.holds(displacement.map(|displacement| displacement.arm));
 		// Only an arm can be uncovered: a material's own pipeline always shades it.
 		if !evaluated && let MaterialEvaluator::Arm(key) = evaluation {
-			self.uncovered(UberVariant::of_arm(key, matches!(alpha_mode, AlphaMode::Blend)), name);
+			self.rebake_or_report(
+				MissingArm::Uber(UberVariant::of_arm(key, matches!(alpha_mode, AlphaMode::Blend))),
+				name,
+			);
 		}
 		if !tested {
-			self.untested(name);
+			self.rebake_or_report(MissingArm::Coverage, name);
 		}
 		if !moved {
-			self.unmoved(name);
+			self.rebake_or_report(MissingArm::Displacement, name);
 		}
 		evaluated && tested && moved
 	}
@@ -463,7 +473,7 @@ impl VisibilityPipelineManager {
 				MaterialEvaluator::Pipeline(_) | MaterialEvaluator::Embedded(_) => false,
 				MaterialEvaluator::Arm(key) => {
 					let variant = UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend));
-					!self.uber_shaders_loading[variant.index()] && !self.covers(material.evaluation, material.alpha_mode)
+					self.uber_shaders[variant.index()].failed(Some(key))
 				}
 			};
 			if evaluation_failed
@@ -475,84 +485,69 @@ impl VisibilityPipelineManager {
 		}
 	}
 
-	/// Handles a displacing material whose arm the displacement shader lacks. Development builds bake it again from
-	/// every material the store holds; release builds can't, so they report the material.
-	///
-	/// While the displacement shader is loading, or baking again for another material, its arrival checks the
-	/// materials again instead.
-	pub(super) fn unmoved(&mut self, material: &str) {
-		if self.displacement_arms.is_loading() {
-			return;
-		}
-		#[cfg(debug_assertions)]
-		{
-			let _ = material;
-			self.displacement_arms.start_loading();
-			self.loader.rebake_displacement_shader();
-		}
-		#[cfg(not(debug_assertions))]
-		error!(
-			"Visibility material {material} is not drawn. The most likely cause is that the displacement shader was baked before this displacing material. Bake the resources again with `beld bake`. See {}.",
-			crate::online_docs_url("use/resources/bake")
-		);
-	}
-
-	/// Handles a masked material whose arm the coverage shaders lack. Development builds bake them again from every
-	/// material the store holds; release builds can't, so they report the material.
-	///
-	/// While the coverage shaders are loading, or baking again for another material, their arrival checks the materials
-	/// again instead.
-	pub(super) fn untested(&mut self, material: &str) {
-		if self.coverage_arms.is_loading() {
-			return;
-		}
-		#[cfg(debug_assertions)]
-		{
-			let _ = material;
-			self.coverage_arms.start_loading();
-			self.loader.rebake_coverage_shaders();
-		}
-		#[cfg(not(debug_assertions))]
-		error!(
-			"Visibility material {material} is not drawn. The most likely cause is that the masked passes' coverage shaders were baked before this masked material. Bake the resources again with `beld bake`. See {}.",
-			crate::online_docs_url("use/resources/bake")
-		);
-	}
-
-	/// Publishes the newly compiled uber `shader` of `variant`, and makes every material of the variant available
+	/// Publishes the newly compiled uber shader of `variant`, and makes every material of the variant available
 	/// exactly when the shader holds its arm.
 	///
 	/// Next, call [`Self::rebuild_material_lists`] once the frame's events are adopted.
-	pub(super) fn adopt_uber_shader(&mut self, variant: UberVariant, shader: UberShader) {
-		self.uber_shaders[variant.index()] = Some(shader);
-		self.uber_shaders_loading[variant.index()] = false;
+	pub(super) fn adopt_uber_shader(&mut self, variant: UberVariant, keys: Box<[u32]>, payload: UberShaderPayload) {
+		self.uber_shaders[variant.index()].publish(keys, payload);
 		self.refresh_materials(|material| match material.evaluation {
 			MaterialEvaluator::Arm(key) => UberVariant::of_arm(key, matches!(material.alpha_mode, AlphaMode::Blend)) == variant,
 			MaterialEvaluator::Pipeline(_) | MaterialEvaluator::Embedded(_) => false,
 		});
 	}
 
-	/// Handles a material whose arm the uber shader of its `variant` lacks. Development builds bake the shader
-	/// again from every material the store holds; release builds can't, so they report the material.
+	/// Handles a material whose arm a shared shader lacks: dev builds rebake from stored materials; release builds log an error.
 	///
-	/// While the variant's shader is loading, or baking again for another material, its arrival checks the materials
-	/// again instead.
-	pub(super) fn uncovered(&mut self, variant: UberVariant, material: &str) {
-		let phase = variant.index();
-		if self.uber_shaders_loading[phase] {
+	/// While the shader is loading or rebaking for another material, its arrival rechecks the materials instead.
+	fn rebake_or_report(&mut self, missing: MissingArm, material: &str) {
+		let arms_loading = match missing {
+			MissingArm::Uber(variant) => self.uber_shaders[variant.index()].is_loading(),
+			MissingArm::Coverage => self.coverage_arms.is_loading(),
+			MissingArm::Displacement => self.displacement_arms.is_loading(),
+		};
+		if arms_loading {
 			return;
 		}
 		#[cfg(debug_assertions)]
 		{
 			let _ = material;
-			self.uber_shaders_loading[phase] = true;
-			self.loader.rebake_uber_shader(variant);
+			match missing {
+				MissingArm::Uber(variant) => {
+					self.uber_shaders[variant.index()].start_loading();
+					self.loader.rebake_uber_shader(variant);
+				}
+				MissingArm::Coverage => {
+					self.coverage_arms.start_loading();
+					self.loader.rebake_coverage_shaders();
+				}
+				MissingArm::Displacement => {
+					self.displacement_arms.start_loading();
+					self.loader.rebake_displacement_shader();
+				}
+			}
 		}
 		#[cfg(not(debug_assertions))]
-		error!(
-			"Visibility material {material} is not drawn. The most likely cause is that the uber material evaluation shaders were baked before this material. Bake the resources again with `beld bake`. See {}.",
-			crate::online_docs_url("use/resources/bake#choose-how-materials-are-evaluated")
-		);
+		{
+			let (cause, docs_path) = match missing {
+				MissingArm::Uber(_) => (
+					"the uber material evaluation shaders were baked before this material",
+					"use/resources/bake#choose-how-materials-are-evaluated",
+				),
+				MissingArm::Coverage => (
+					"the masked passes' coverage shaders were baked before this masked material",
+					"use/resources/bake",
+				),
+				MissingArm::Displacement => (
+					"the displacement shader was baked before this displacing material",
+					"use/resources/bake",
+				),
+			};
+			error!(
+				"Visibility material {material} is not drawn. The most likely cause is that {cause}. Bake the resources again with `beld bake`. See {}.",
+				crate::online_docs_url(docs_path)
+			);
+		}
 	}
 
 	/// Rebuilds the opaque and transparent material evaluation lists and gives every ready material its evaluation slot.
@@ -595,11 +590,14 @@ impl VisibilityPipelineManager {
 			if deferred && !variant.transparent && variant.translucent {
 				continue;
 			}
-			let Some(shader) = &self.uber_shaders[variant.index()] else {
+			let Some(shader) = self.uber_shaders[variant.index()].payload() else {
 				continue;
 			};
 			// The opaque phase's translucent shader leaves the background to the other one, so it waits for it.
-			if variant.translucent && !variant.transparent && self.uber_shaders[UberVariant::BACKGROUND.index()].is_none() {
+			if variant.translucent
+				&& !variant.transparent
+				&& self.uber_shaders[UberVariant::BACKGROUND.index()].payload().is_none()
+			{
 				continue;
 			}
 			let evaluations = if variant.transparent {

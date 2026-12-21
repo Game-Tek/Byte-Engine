@@ -361,25 +361,150 @@ impl VisibilityPipelineSettings {
 
 use self::readiness::ResourceReadiness;
 
-/// Tracks a shared assembled shader (coverage or displacement) so materials wait until their arm is published.
-struct PublishedArms {
-	/// The arm keys of the published shader, in ascending order, once it compiled.
-	keys: Option<Box<[u32]>>,
+/// Runtime-configurable pass settings drained each frame before sink recording.
+pub(crate) struct VisibilityRuntimeSettings {
+	ambient_occlusion: Configured<AmbientOcclusionSettings>,
+	gtao: Configured<GtaoSettings>,
+	cortao: Configured<CortaoSettings>,
+	gi: Configured<GiSettings>,
+	surfel_gi: Configured<SurfelGiSettings>,
+	probe_gi: Configured<ProbeGiSettings>,
+	contact_shadow: Configured<ContactShadowSettings>,
+	reflections: Configured<ReflectionSettings>,
+	shading_rate: Configured<ShadingRateSettings>,
+	lod: Configured<LodSettings>,
+}
+
+impl VisibilityRuntimeSettings {
+	/// Registers all visibility runtime configuration ports through `configure` with defaults matching `settings`.
+	pub(crate) fn new(
+		mut configure: impl FnMut(&str) -> ConfigurationPort,
+		settings: &VisibilityPipelineSettings,
+	) -> Self {
+		Self {
+			ambient_occlusion: Configured::new(
+				configure("render.ambient-occlusion."),
+				AmbientOcclusionSettings::SETTINGS,
+				AmbientOcclusionSettings::new(settings.features()),
+			),
+			gtao: Configured::new(
+				configure("render.gtao."),
+				GtaoSettings::SETTINGS,
+				GtaoSettings::new(settings.features().gtao),
+			),
+			cortao: Configured::new(
+				configure("render.cortao."),
+				CortaoSettings::SETTINGS,
+				CortaoSettings::new(settings.features().cortao),
+			),
+			gi: Configured::new(
+				configure("render.gi."),
+				GiSettings::SETTINGS,
+				GiSettings::new(settings.features()),
+			),
+			surfel_gi: Configured::new(
+				configure("render.surfel-gi."),
+				SurfelGiSettings::SETTINGS,
+				SurfelGiSettings::new(
+					settings.features().surfel_gi,
+					settings.surfel_capacity,
+					settings.surfel_ray_budget,
+				),
+			),
+			probe_gi: Configured::new(
+				configure("render.probe-gi."),
+				ProbeGiSettings::SETTINGS,
+				ProbeGiSettings::new(
+					settings.features().probe_gi,
+					settings.probe_ray_budget,
+					settings.probe_spacing,
+				),
+			),
+			contact_shadow: Configured::new(
+				configure("render.contact-shadows."),
+				ContactShadowSettings::SETTINGS,
+				ContactShadowSettings::default(),
+			),
+			reflections: Configured::new(
+				configure("render.reflections."),
+				ReflectionSettings::SETTINGS,
+				ReflectionSettings::default(),
+			),
+			shading_rate: Configured::new(
+				configure("render.shading-rate."),
+				ShadingRateSettings::SETTINGS,
+				ShadingRateSettings::default(),
+			),
+			lod: Configured::new(configure("render.lod."), LodSettings::SETTINGS, LodSettings::default()),
+		}
+	}
+
+	/// Drains every runtime configuration port, constraining features left out of the baked shaders.
+	fn drain(&mut self, features: VisibilityFeatures) {
+		self.lod.drain();
+		self.ambient_occlusion.drain();
+		self.gtao.drain();
+		self.cortao.drain();
+		self.gi.drain();
+		self.surfel_gi.drain();
+		self.probe_gi.drain();
+		self.reflections.drain();
+		self.shading_rate.drain();
+		// A feature left out of the shaders stays off, whatever the runtime asks for.
+		self.contact_shadow.drain_constrained(|mut settings| {
+			settings.enabled = built_in_or_off(settings.enabled, features.contact_shadows, CONTACT_SHADOWS_ENABLED_PARAMETER);
+			settings
+		});
+	}
+}
+
+/// Tracks one-shot diagnostic warnings while their triggering condition holds.
+#[derive(Default)]
+struct ReportedWarnings {
+	light_limit: bool,
+	shadow_budget: bool,
+	instance_limit: bool,
+	surfel_gi_fallback: bool,
+	sink_cameras: bool,
+	decal_overflow: bool,
+	decals_left_out: bool,
+}
+
+/// Tracks a shared assembled shader (coverage, displacement, or uber) so materials wait until their arm is published.
+struct PublishedArms<T = ()> {
+	/// The sorted arm keys and payload of the published shader once it compiled.
+	published: Option<(Box<[u32]>, T)>,
 	/// Prevents duplicate rebakes while the shader is already loading or baking.
 	loading: bool,
 }
 
-impl PublishedArms {
+impl<T> PublishedArms<T> {
 	/// A shader that is loading and holds no arm yet.
 	const LOADING: Self = Self {
-		keys: None,
+		published: None,
 		loading: true,
 	};
 
-	/// Publishes the newly compiled shader, which holds the arms of `keys`.
-	fn publish(&mut self, keys: Box<[u32]>) {
-		self.keys = Some(keys);
+	/// A shader that is not loading and holds no arm.
+	const IDLE: Self = Self {
+		published: None,
+		loading: false,
+	};
+
+	/// Creates a tracker in the initial `loading` state with no published arms.
+	const fn new(loading: bool) -> Self {
+		if loading { Self::LOADING } else { Self::IDLE }
+	}
+
+	/// Publishes the newly compiled shader, which holds the sorted arms of `keys` and `payload`.
+	fn publish(&mut self, keys: Box<[u32]>, payload: T) {
+		self.published = Some((keys, payload));
 		self.loading = false;
+	}
+
+	/// Returns the published payload, if the shader has compiled.
+	fn payload(&self) -> Option<&T> {
+		self.published.as_ref().map(|(_, payload)| payload)
 	}
 
 	/// Returns whether the shader is loading, or baking again, so a material it lacks waits for it.
@@ -405,7 +530,11 @@ impl PublishedArms {
 
 	/// Returns whether the published shader holds `arm`: always for a material without one.
 	fn holds(&self, arm: Option<u32>) -> bool {
-		arm.is_none_or(|arm| self.keys.as_ref().is_some_and(|keys| keys.binary_search(&arm).is_ok()))
+		arm.is_none_or(|arm| {
+			self.published
+				.as_ref()
+				.is_some_and(|(keys, _)| keys.binary_search(&arm).is_ok())
+		})
 	}
 }
 
@@ -431,10 +560,8 @@ struct LoadedMaterial {
 	scatters: bool,
 }
 
-/// Compiled uber material-evaluation shader for one phase and its sorted arm keys.
-struct UberShader {
-	/// The keys of its arms, in ascending order.
-	keys: Box<[u32]>,
+/// Compiled uber material-evaluation shader pipeline and dispatch name for one phase.
+struct UberShaderPayload {
 	pipeline: ghi::PipelineHandle,
 	/// The name of its dispatch in the material lists, made once so rebuilding the lists does not allocate it.
 	name: Arc<str>,
@@ -837,9 +964,7 @@ pub struct VisibilityPipelineManager {
 	/// Adopted materials indexed by material table slot.
 	loaded_materials: Vec<Option<LoadedMaterial>>,
 	/// Compiled uber shaders in [`UberVariant::ALL`] order (uber evaluation mode only).
-	uber_shaders: [Option<UberShader>; 4],
-	/// Prevents duplicate uber rebakes while a variant is already loading/baking.
-	uber_shaders_loading: [bool; 4],
+	uber_shaders: [PublishedArms<UberShaderPayload>; 4],
 	/// The coverage shaders, which test masked materials.
 	coverage_arms: PublishedArms,
 	/// The displacement shader, which moves displacing materials' vertices.
@@ -865,13 +990,8 @@ pub struct VisibilityPipelineManager {
 	/// Instance range and prior count changed since the last VSM update so removals also invalidate pages.
 	virtual_shadow_changes: std::ops::Range<usize>,
 	virtual_shadow_records: usize,
-	/// Whether a technique evaluates ambient occlusion, and which one.
-	ambient_occlusion: Configured<AmbientOcclusionSettings>,
-	gtao: Configured<GtaoSettings>,
-	cortao: Configured<CortaoSettings>,
-	gi: Configured<GiSettings>,
-	surfel_gi: Configured<SurfelGiSettings>,
-	probe_gi: Configured<ProbeGiSettings>,
+	/// Runtime-configurable pass settings drained before sink recording.
+	runtime_settings: VisibilityRuntimeSettings,
 	/// Whether the device traces rays, which surfel GI and probe GI need to light a frame.
 	ray_tracing: bool,
 	/// Shared surfel GI pool; `None` if stripped from shaders or ray tracing is unavailable.
@@ -892,30 +1012,18 @@ pub struct VisibilityPipelineManager {
 	rebuild_scratch: Vec<LaneScratch>,
 	/// Slot-ordered instances finished per frame by [`Self::deform_instances`] (skinned, displaced, or pending parameter blocks).
 	deformed: Vec<Deferred>,
-	/// Suppresses duplicate ray-traced GI fallback warnings while selected.
-	reported_surfel_gi_fallback: bool,
-	contact_shadow: Configured<ContactShadowSettings>,
-	reflections: Configured<ReflectionSettings>,
-	shading_rate: Configured<ShadingRateSettings>,
-	lod: Configured<LodSettings>,
 	/// Decides which meshes load finer detail levels and whose finer levels to release for room.
 	mesh_residencies: MeshResidencies,
 	/// Sinks recorded last frame with their view/extent; per-frame history is only valid while extent matches.
 	recorded_sinks: SmallVec<[Sink; 4]>,
-	/// Whether a scene showed in more sinks than it has camera views for, so that's logged once.
-	warned_sink_cameras: bool,
 	/// The exposure the previous frame's light was multiplied by. Every recorded sink shares it.
 	recorded_exposure: f32,
 	/// The exposure the surfel pool's light was stored at by the last frame surfel GI lit.
 	surfel_exposure: f32,
 	/// Previous frame's indirect-diffuse source, determining which history images are valid.
 	recorded_indirect_diffuse: Option<IndirectDiffuseSource>,
-	/// Whether the light-count, shadow-budget, and left-out-feature warnings were reported while their condition holds.
-	reported_limits: [bool; 3],
-	/// Whether the warning that the scene holds more than [`MAX_DECALS`] decals was reported while it does.
-	reported_decal_overflow: bool,
-	/// Whether the warning that decals exist in a project that left them out of its shaders was reported while they do.
-	reported_decals_left_out: bool,
+	/// Suppresses duplicate diagnostic warnings while each triggering condition holds.
+	warnings: ReportedWarnings,
 	pub(crate) scene: VisibilityScene,
 	/// Each sink's visibility render pass, by sink id.
 	sink_states: Vec<SinkState>,
@@ -934,68 +1042,9 @@ impl VisibilityPipelineManager {
 		geometry: GeometryHandles,
 		mut loader: VisibilityLoaderClient,
 		pipeline_manager: PipelineManagerClient,
-		ambient_occlusion_configuration: ConfigurationPort,
-		gtao_configuration: ConfigurationPort,
-		cortao_configuration: ConfigurationPort,
-		gi_configuration: ConfigurationPort,
-		surfel_gi_configuration: ConfigurationPort,
-		probe_gi_configuration: ConfigurationPort,
-		contact_shadow_configuration: ConfigurationPort,
-		reflection_configuration: ConfigurationPort,
-		shading_rate_configuration: ConfigurationPort,
-		lod_configuration: ConfigurationPort,
+		runtime_settings: VisibilityRuntimeSettings,
 		settings: VisibilityPipelineSettings,
 	) -> Self {
-		let ambient_occlusion = Configured::new(
-			ambient_occlusion_configuration,
-			AmbientOcclusionSettings::SETTINGS,
-			AmbientOcclusionSettings::new(settings.features()),
-		);
-		let gtao = Configured::new(
-			gtao_configuration,
-			GtaoSettings::SETTINGS,
-			GtaoSettings::new(settings.features().gtao),
-		);
-		let cortao = Configured::new(
-			cortao_configuration,
-			CortaoSettings::SETTINGS,
-			CortaoSettings::new(settings.features().cortao),
-		);
-		let gi = Configured::new(gi_configuration, GiSettings::SETTINGS, GiSettings::new(settings.features()));
-		let surfel_gi = Configured::new(
-			surfel_gi_configuration,
-			SurfelGiSettings::SETTINGS,
-			SurfelGiSettings::new(
-				settings.features().surfel_gi,
-				settings.surfel_capacity,
-				settings.surfel_ray_budget,
-			),
-		);
-		let probe_gi = Configured::new(
-			probe_gi_configuration,
-			ProbeGiSettings::SETTINGS,
-			ProbeGiSettings::new(
-				settings.features().probe_gi,
-				settings.probe_ray_budget,
-				settings.probe_spacing,
-			),
-		);
-		let contact_shadow = Configured::new(
-			contact_shadow_configuration,
-			ContactShadowSettings::SETTINGS,
-			ContactShadowSettings::default(),
-		);
-		let reflections = Configured::new(
-			reflection_configuration,
-			ReflectionSettings::SETTINGS,
-			ReflectionSettings::default(),
-		);
-		let shading_rate = Configured::new(
-			shading_rate_configuration,
-			ShadingRateSettings::SETTINGS,
-			ShadingRateSettings::default(),
-		);
-		let lod = Configured::new(lod_configuration, LodSettings::SETTINGS, LodSettings::default());
 		let environment = create_fallback_environment(context, queue, loader.environment_sampler);
 		let blue_noise = create_blue_noise_texture(context, queue);
 		let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
@@ -1166,8 +1215,8 @@ impl VisibilityPipelineManager {
 			geometry,
 			posed_uv_copies_recorded: false,
 			loaded_materials: Vec::new(),
-			uber_shaders: [None, None, None, None],
-			uber_shaders_loading: UberVariant::ALL.map(|variant| variant.loads_in(settings.features().material_evaluation)),
+			uber_shaders: UberVariant::ALL
+				.map(|variant| PublishedArms::new(variant.loads_in(settings.features().material_evaluation))),
 			coverage_arms: PublishedArms::LOADING,
 			displacement_arms: PublishedArms::LOADING,
 			loaded_ies_profiles: HashMap::default(),
@@ -1187,12 +1236,7 @@ impl VisibilityPipelineManager {
 			virtual_shadow_levels: None,
 			virtual_shadow_changes: 0..0,
 			virtual_shadow_records: 0,
-			ambient_occlusion,
-			gtao,
-			cortao,
-			gi,
-			surfel_gi,
-			probe_gi,
+			runtime_settings,
 			ray_tracing,
 			surfel_pool,
 			probe_volume,
@@ -1203,20 +1247,12 @@ impl VisibilityPipelineManager {
 			traced_primitives: Vec::new(),
 			rebuild_scratch: Vec::new(),
 			deformed: Vec::new(),
-			reported_surfel_gi_fallback: false,
-			contact_shadow,
-			reflections,
-			shading_rate,
-			lod,
 			mesh_residencies: MeshResidencies::default(),
 			recorded_sinks: SmallVec::new(),
-			warned_sink_cameras: false,
 			recorded_exposure: 1.0,
 			surfel_exposure: 1.0,
 			recorded_indirect_diffuse: None,
-			reported_limits: [false; 3],
-			reported_decal_overflow: false,
-			reported_decals_left_out: false,
+			warnings: ReportedWarnings::default(),
 			scene: VisibilityScene {
 				scene_mesh_instances: StableVec::new(),
 				skinning_poses: HashMap::default(),
@@ -1314,14 +1350,14 @@ impl VisibilityPipelineManager {
 	/// Uploads resident decals to the frame's decal table and returns the count (warns once on overflow, or when the project left decals out).
 	fn write_decals(&mut self, frame: &mut ghi::implementation::Frame) -> u32 {
 		let decals = self.scene.decals.len();
-		crate::rendering::warn_once(&mut self.reported_decal_overflow, decals > MAX_DECALS, || {
+		crate::rendering::warn_once(&mut self.warnings.decal_overflow, decals > MAX_DECALS, || {
 			format!(
 				"Drew only the first {MAX_DECALS} of the scene's {decals} decals. The most likely cause is that the application creates decals without deleting old ones. Delete the oldest decal's handle when you create a new one, for example by keeping the last 64 handles in a ring. See {}.",
 				crate::online_docs_url("use/decals#place-a-decal")
 			)
 		});
 		let built_in = self.settings.features().decals;
-		crate::rendering::warn_once(&mut self.reported_decals_left_out, decals > 0 && !built_in, || {
+		crate::rendering::warn_once(&mut self.warnings.decals_left_out, decals > 0 && !built_in, || {
 			format!(
 				"Decals were not drawn. The most likely cause is `{RENDER_PARAMETERS}.{DECALS_ENABLED_PARAMETER} = false` at startup, which leaves decals out of the project's shaders. Use `{RENDER_PARAMETERS}.{DECALS_ENABLED_PARAMETER} = true` in `config.json`, then bake again with `beld bake`. See {}.",
 				crate::online_docs_url("use/decals#leave-decals-out-of-the-bake")
@@ -1585,26 +1621,13 @@ impl VisibilityPipelineManager {
 
 	/// Drains runtime AO/GI/shadow/LOD configuration ports before sink recording.
 	fn apply_runtime_settings(&mut self) {
-		self.lod.drain();
-		self.ambient_occlusion.drain();
-		self.gtao.drain();
-		self.cortao.drain();
-		self.gi.drain();
-		self.surfel_gi.drain();
-		self.probe_gi.drain();
-		self.reflections.drain();
-		self.shading_rate.drain();
-		let features = self.settings.features();
-		// A feature left out of the shaders stays off, whatever the runtime asks for.
-		self.contact_shadow.drain_constrained(|mut settings| {
-			settings.enabled = built_in_or_off(settings.enabled, features.contact_shadows, CONTACT_SHADOWS_ENABLED_PARAMETER);
-			settings
-		});
+		self.runtime_settings.drain(self.settings.features());
+		let gi = self.runtime_settings.gi.settings();
 		crate::rendering::warn_once(
-			&mut self.reported_surfel_gi_fallback,
-			self.gi.settings().enabled && self.gi.settings().technique.traces_rays() && !self.ray_tracing,
+			&mut self.warnings.surfel_gi_fallback,
+			gi.enabled && gi.technique.traces_rays() && !self.ray_tracing,
 			|| {
-				let technique = match self.gi.settings().technique {
+				let technique = match gi.technique {
 					IndirectDiffuseSource::Probes => "Probe GI",
 					_ => "Surfel GI",
 				};
@@ -1739,7 +1762,7 @@ impl VisibilityPipelineManager {
 			self.deformed.clear();
 			self.deformed
 				.extend(self.rebuild_scratch.iter().flat_map(|lane| &lane.deferred).copied());
-			crate::rendering::warn_once(&mut self.reported_limits[2], left_out > 0, || {
+			crate::rendering::warn_once(&mut self.warnings.instance_limit, left_out > 0, || {
 				format!(
 					"Visibility left {left_out} instances out of a frame. The most likely cause is that the scene shows more mesh primitives than the {capacity} instances the pipeline holds; raise `render.instances.capacity`."
 				)

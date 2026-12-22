@@ -6,7 +6,6 @@ authors = ["Facundo Villa <facundovilla961@gmail.com>"]
 description = "Byte-Engine transport protocol primitives for local and remote sessions."
 license = "MIT"
 repository = "https://github.com/Game-Tek/Byte-Engine"
-homepage = "https://github.com/Game-Tek/Byte-Engine"
 documentation = "https://docs.rs/byte-engine-betp"
 readme = "../../README.md"
 keywords = ["byte-engine", "networking", "protocol", "transport"]
@@ -21,9 +20,7 @@ rustc-args = ["-C", "target-feature=+aes,+sse2"]
 rustdoc-args = ["-C", "target-feature=+aes,+sse2"]
 
 [dependencies]
-utils = { package = "byte-engine-utils", path = "../utils", version = "0.2.0" }
 
-tinyvec	 = "1.10.0"
 
 [lints]
 workspace = true

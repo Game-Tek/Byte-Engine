@@ -351,10 +351,6 @@ dependencies = [
 [[package]]
 name = "byte-engine-betp"
 version = "0.2.0"
-dependencies = [
- "byte-engine-utils",
- "tinyvec",
-]
 
 [[package]]
 name = "byte-engine-ghi"

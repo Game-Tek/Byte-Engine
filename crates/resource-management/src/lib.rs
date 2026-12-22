@@ -6,7 +6,7 @@
 #![feature(stmt_expr_attributes)]
 #![feature(future_join)]
 #![feature(portable_simd)]
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 // Existing resource code favors explicit asset pipeline APIs and allocator-aware buffers; these lint classes are tracked as style debt, not warning output.
 #![allow(
 	clippy::await_holding_lock,

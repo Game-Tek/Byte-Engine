@@ -4,7 +4,7 @@ set -euo pipefail
 
 # rustdoc JSON is unstable. This toolchain must produce the format version that
 # RUSTDOC_FORMAT_VERSION in docs-site/src/lib/rustdoc/format.ts names; change both together.
-readonly TOOLCHAIN="nightly-2026-08-31"
+readonly TOOLCHAIN="nightly-2026-12-22"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 readonly JSON_TARGET="$REPOSITORY_ROOT/target/api-docs-json"

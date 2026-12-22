@@ -1,6 +1,5 @@
 //! Shared allocation, callable, collection, and data-conversion utilities for Byte-Engine crates.
 
-#![feature(allocator_api)]
 
 pub type BoxedFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
 

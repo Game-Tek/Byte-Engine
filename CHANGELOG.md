@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Breaking: Byte-Engine needs `nightly-2026-12-22`, which compiles the `byte-engine` crate about a quarter faster. [Pin it in your project](docs/use/setup/project.mdx#pin-the-rust-toolchain). The crate no longer uses `generic_const_exprs`.
 - The editor saves. Press Cmd+S to write what you moved, renamed, set, placed, and deleted into your `.level` files, which keep their other text and comments; see [Saving](docs/reference/editor/history-management.mdx#saving). `Spawner::spawn` publishes a `LevelOrigin` on each root, and a tool of your own can change a level's text with `LevelText`.
 - Undo and redo in the editor cover names, light and camera settings, placements, and deletions, not only transforms.
 - Levels place cameras with the [`camera`](docs/reference/assets/levels.mdx#kinds) kind, and the editor's **Save view as camera** command adds one where you look from.

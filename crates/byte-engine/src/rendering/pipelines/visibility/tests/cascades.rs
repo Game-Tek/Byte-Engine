@@ -63,9 +63,9 @@ pub(super) fn receiver_fit_scene() -> ReceiverFitScene {
 			let ray_y = y as f32 * screen.pixel_to_ray_mul[1] + screen.pixel_to_ray_add[1];
 			// One unit of view-space depth along the pixel's ray, in world space.
 			let step = camera_to_world * maths_rs::Vec4f::new(ray_x, ray_y, 1.0, 0.0);
-			let floor = (step.y < 0.0).then(|| -position.y / step.y);
+			let floor = (step.y < 0.0).then_some(-position.y / step.y);
 			let wall = (step.z > 0.0)
-				.then(|| (RECEIVER_FIT_WALL_Z - position.z) / step.z)
+				.then_some((RECEIVER_FIT_WALL_Z - position.z) / step.z)
 				.filter(|distance| (0.0..=RECEIVER_FIT_WALL_HEIGHT).contains(&(position.y + distance * step.y)));
 			let distance = [floor, wall].into_iter().flatten().reduce(f32::min);
 			let depth = distance.map_or(0.0, |distance| {

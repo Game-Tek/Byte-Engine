@@ -50,7 +50,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    use byte_engine::editor::views::icons;
 
    let icons = [
-       (icons::ENTITY, "icons/cube.svg"),
+       (icons::MESH_ENTITY, "icons/cube.svg"),
        (icons::PLACE_MESH, "icons/cube.svg"),
    ];
    let mut editor = byte_engine::editor::install(
@@ -115,10 +115,14 @@ says Cmd+K.
    Enter or Escape, or click elsewhere, to give the keys back to the camera.
 
 3. Click an entity in the game view, or its row in the scene list, to select it. Press the Up and Down arrow keys to
-   select the previous or next entity in the list; hold one to keep moving. A drawer slides out of the entity's row and shows the
-   entity's name, its transform while it has one, and its camera or light settings. A light shows its color and
-   intensity in the form it was authored in, such as a temperature in kelvin and a flux in lumens. Its shadow range
-   shows `auto` until you set it; type `auto` to hand it back to the renderer.
+   select the previous or next entity in the list; hold one to keep moving. The panel beside the list, empty until
+   then, joins the entity's row and shows the entity's name, its transform while it has one, and its camera or light
+   settings. A light shows its color and intensity in the form it was authored in, such as a temperature in kelvin and
+   a flux in lumens. Its shadow range shows `auto` until you set it; type `auto` to hand it back to the renderer.
+
+   While an entity is selected, the scene list shrinks to a strip of icons to make room for the panel: a camera, a
+   light bulb, a cube for a mesh, and two tiles for anything else. Rest the pointer on the strip, or search the scene,
+   and the list grows back over the panel for you to pick another entity. Move the pointer away to shrink it again.
 
    To rename the entity, click its name, type the new one, and press Enter; Escape keeps the old name. An entity
    without a name shows its type, which you can type over to name it. Like the meshes you place, a new name lasts while

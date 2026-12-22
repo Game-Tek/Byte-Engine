@@ -4,12 +4,12 @@
 //! typed text takes a [`Typing`] hook, which it calls as the typing starts and ends, so the application can stand its
 //! shortcuts down meanwhile, such as the editor keeping Escape from closing it.
 
-use super::surfaces::text_style;
+use super::surfaces::{icon, text_style};
 use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, SQUIRCLE, TextRole};
 use crate::rendering::Pointer;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
-use crate::ui::{Container, ElementKey, Setup, flow};
+use crate::ui::{Container, ElementKey, Setup, Vector, flow};
 use crate::utils::r#async::{FusedFuture, FutureExt as _, select};
 
 /// The hook a field calls with `true` as typing into it starts and `false` as it ends; see the module's documentation.
@@ -181,7 +181,8 @@ pub(crate) struct SearchField<C: 'static> {
 
 impl<C: 'static> SearchField<C> {
 	/// Declares a search field `width` wide and `height` tall under `parent`, whose copy is `font_size` large and whose
-	/// hint says `hint` while it's empty; `padding` keeps the copy off the well's sides.
+	/// hint says `hint` while it's empty; `padding` keeps what it holds off the well's sides. A `mark` goes before the
+	/// copy, as wide as its size.
 	pub(crate) async fn declare(
 		parent: &mut EvaluationContext<C>,
 		key: impl Into<ElementKey>,
@@ -189,6 +190,7 @@ impl<C: 'static> SearchField<C> {
 		padding: f32,
 		font_size: f32,
 		hint: &str,
+		mark: Option<(&Vector, f32)>,
 	) -> Self {
 		let mut well = parent
 			.element(key)
@@ -207,6 +209,13 @@ impl<C: 'static> SearchField<C> {
 					.style(theme::well())
 			})
 			.await;
+		if let Some((mark, size)) = mark {
+			let mut lead = well
+				.element("lead")
+				.container(|c| c.width((size + padding).into()).height(size.into()).flow(flow::row))
+				.await;
+			icon(&mut lead, mark, size, theme::MUTED).await;
+		}
 		let input = well
 			.element("input")
 			.text_field("", |t| t.font_size(font_size).style([theme::solid(theme::TEXT)]))

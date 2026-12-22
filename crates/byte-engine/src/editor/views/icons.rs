@@ -25,8 +25,16 @@ pub const TOAST_NOTE: &str = "toast-note";
 pub const TOAST_WARNING: &str = "toast-warning";
 /// The badge of a toast that reports an error.
 pub const TOAST_ERROR: &str = "toast-error";
-/// The mark on each entity's row in the scene list.
+/// The mark on the scene list's row of an entity that's no camera, light, or mesh.
 pub const ENTITY: &str = "entity";
+/// The mark on a camera's row in the scene list.
+pub const CAMERA_ENTITY: &str = "camera-entity";
+/// The mark on a light's row in the scene list.
+pub const LIGHT_ENTITY: &str = "light-entity";
+/// The mark on the scene list's row of an entity that draws a mesh.
+pub const MESH_ENTITY: &str = "mesh-entity";
+/// The mark in the scene list's search field.
+pub const SEARCH_SCENE: &str = "search-scene";
 /// The palette entry that places a mesh.
 pub const PLACE_MESH: &str = "place-mesh";
 /// The palette entry that places a prefab.
@@ -71,7 +79,7 @@ pub const SAVE_WAYPOINT: &str = "save-waypoint";
 pub const FIND_ENTITY: &str = "find-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 28] = [
+pub const PURPOSES: [&str; 32] = [
 	DELETE_ENTITY,
 	CLOSE_TOAST,
 	REMOVE_NODE,
@@ -79,6 +87,10 @@ pub const PURPOSES: [&str; 28] = [
 	TOAST_WARNING,
 	TOAST_ERROR,
 	ENTITY,
+	CAMERA_ENTITY,
+	LIGHT_ENTITY,
+	MESH_ENTITY,
+	SEARCH_SCENE,
 	PLACE_MESH,
 	PLACE_PREFAB,
 	PLACE_POINT_LIGHT,
@@ -160,6 +172,10 @@ fn own(purpose: &str) -> Vector {
 			&[pill([10.7, 5.4, 13.3, 13.6]), pill([10.5, 15.6, 13.5, 18.6])],
 			ERROR,
 		),
+		CAMERA_ENTITY => camera(),
+		LIGHT_ENTITY => bulb(),
+		MESH_ENTITY => cube(),
+		SEARCH_SCENE => magnifier(),
 		_ => tiles(),
 	}
 }
@@ -226,6 +242,68 @@ fn tiles() -> Vector {
 	outline(&mut back, &rectangle([7.0, 1.0, 23.0, 17.0], 5.0), 0.0);
 	let front = rectangle([1.0, 7.0, 17.0, 23.0], 5.0);
 	picture(VectorLayer::plain(back, FillRule::NonZero), glass(&front, &[], CLEAR))
+}
+
+/// A movie camera: a lens hood, in the place's color, behind a glass body.
+fn camera() -> Vector {
+	let mut hood = Vec::new();
+	outline(
+		&mut hood,
+		&[Corner(8.0, 12.0, 1.0), Corner(23.0, 4.0, 2.5), Corner(23.0, 20.0, 2.5)],
+		0.0,
+	);
+	let body = rectangle([1.0, 5.0, 17.0, 19.0], 4.5);
+	picture(VectorLayer::plain(hood, FillRule::NonZero), glass(&body, &[], CLEAR))
+}
+
+/// A light bulb: a round bulb, in the place's color, in a glass socket.
+fn bulb() -> Vector {
+	let mut bulb = Vec::new();
+	outline(&mut bulb, &rectangle([3.5, 1.0, 20.5, 18.0], 8.5), 0.0);
+	let socket = rectangle([7.0, 13.0, 17.0, 23.0], 3.5);
+	picture(VectorLayer::plain(bulb, FillRule::NonZero), glass(&socket, &[], CLEAR))
+}
+
+/// A cube seen from a corner, in the place's color, with one side of glass.
+fn cube() -> Vector {
+	let mut cube = Vec::new();
+	let hexagon = [
+		Corner(12.0, 0.5, 2.0),
+		Corner(22.0, 6.25, 2.0),
+		Corner(22.0, 17.75, 2.0),
+		Corner(12.0, 23.5, 2.0),
+		Corner(2.0, 17.75, 2.0),
+		Corner(2.0, 6.25, 2.0),
+	];
+	outline(&mut cube, &hexagon, 0.0);
+	let side = [
+		Corner(2.0, 6.25, 2.0),
+		Corner(12.0, 12.0, 1.0),
+		Corner(12.0, 23.5, 2.0),
+		Corner(2.0, 17.75, 2.0),
+	];
+	picture(VectorLayer::plain(cube, FillRule::NonZero), glass(&side, &[], CLEAR))
+}
+
+/// A magnifier: a handle, in the place's color, behind a glass lens.
+fn magnifier() -> Vector {
+	// Half the handle's thickness, across its diagonal.
+	const HALF: f32 = 1.4;
+	const RADIUS: f32 = HALF * std::f32::consts::SQRT_2;
+	let (low, high) = (12.0, 21.0);
+	let mut handle = Vec::new();
+	outline(
+		&mut handle,
+		&[
+			Corner(low + HALF, low - HALF, RADIUS),
+			Corner(high + HALF, high - HALF, RADIUS),
+			Corner(high - HALF, high + HALF, RADIUS),
+			Corner(low - HALF, low + HALF, RADIUS),
+		],
+		0.0,
+	);
+	let lens = rectangle([1.5, 1.5, 17.5, 17.5], 8.0);
+	picture(VectorLayer::plain(handle, FillRule::NonZero), glass(&lens, &[], CLEAR))
 }
 
 /// The top and bottom colors of glass without a tint of its own.

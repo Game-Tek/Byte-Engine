@@ -96,14 +96,23 @@ pub(crate) fn panel() -> [ConcreteLayer; 4] {
 	]
 }
 
-/// A [`panel`] as tall as the window that opened out of a selected [`row`] on its left, edged in the same line, so the
-/// two read as one shape. The line where they meet is the caller's to draw.
-pub(crate) fn opened() -> [ConcreteLayer; 4] {
-	let [shadow, fill, highlight, _] = panel();
-	[shadow, fill, highlight, selection_edge().stroke_sides([0.0, 1.0, 0.0, 0.0])]
+/// A [`panel`] against the window's left edge that covers another as far as `over`, from 0, level with it, to 1, above
+/// it with a shadow. It has no line on its right, where the two run into each other.
+pub(crate) fn shelf(over: f32) -> [ConcreteLayer; 5] {
+	let [_, fill, highlight, edge] = panel();
+	// The shadow falls on another dark panel, so it's near black at the edge and gone within the strip that shows of
+	// that panel; a wide, even one would only look like a darker panel.
+	let shadow = |alpha: f32, across: f32, blur: f32| solid(hex(0x000000, alpha * over)).drop_shadow([across, 0.0], blur);
+	[
+		shadow(0.75, 9.0, 18.0),
+		shadow(0.8, 3.0, 8.0),
+		fill,
+		highlight,
+		edge.stroke_sides([1.0, 0.0, 1.0, 1.0]),
+	]
 }
 
-/// A selected row's tint where a panel [`opened`] out of it: it fades toward the panel instead of ending at it.
+/// A selected row's tint where it opens into the panel on its right: it fades toward the panel instead of ending at it.
 pub(crate) fn opening() -> ConcreteLayer {
 	ConcreteLayer::default()
 		.color(LinearGradient::relative([0.0, 0.0], [1.0, 0.0], hex(ACCENT_RGB, 0.22), hex(ACCENT_RGB, 0.0)).into())

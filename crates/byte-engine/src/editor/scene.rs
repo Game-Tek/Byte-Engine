@@ -6,6 +6,7 @@
 use serde::Deserialize as _;
 
 use crate::core::handle::Handle;
+use crate::editor::views::icons;
 use crate::inspector::{
 	CONE_LIGHT_UPDATE_MESSAGE_TYPE, DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, POINT_LIGHT_UPDATE_MESSAGE_TYPE,
 };
@@ -106,6 +107,19 @@ impl SceneEntity {
 	pub(crate) fn label(&self) -> &str {
 		if self.name.is_empty() { &self.kind } else { &self.name }
 	}
+
+	/// The purpose of the icon that marks the entity's row, by what it is; see [`icons`].
+	pub(crate) fn icon(&self) -> &'static str {
+		if self.camera.is_some() {
+			icons::CAMERA_ENTITY
+		} else if self.light.is_some() {
+			icons::LIGHT_ENTITY
+		} else if self.properties.iter().any(|(name, _)| *name == "mesh") {
+			icons::MESH_ENTITY
+		} else {
+			icons::ENTITY
+		}
+	}
 }
 
 /// Builds the scene from the inspector's `entities`, keeping only entities with a transform, sorted by label.
@@ -151,14 +165,13 @@ pub(crate) fn collect(entities: &[InspectedEntity]) -> Vec<SceneEntity> {
 }
 
 /// Whether going from the `old` scene to the `new` one changes the rows the list shows: an entity appeared,
-/// disappeared, or was renamed. A moved entity or a changed camera changes only values the entity's drawer reads on
-/// its own.
+/// disappeared, was renamed, or became another kind of thing, such as a mesh once its mesh is known. A moved entity or a
+/// changed camera changes only values the entity's drawer reads on its own.
 pub(crate) fn relisted(old: &[SceneEntity], new: &[SceneEntity]) -> bool {
 	old.len() != new.len()
-		|| new
-			.iter()
-			.zip(old)
-			.any(|(new, old)| new.handle != old.handle || new.name != old.name || new.kind != old.kind)
+		|| new.iter().zip(old).any(|(new, old)| {
+			new.handle != old.handle || new.name != old.name || new.kind != old.kind || new.icon() != old.icon()
+		})
 }
 
 /// Returns the handles of the `scene` entities the overview lists for `search`, in the order it lists them.

@@ -489,6 +489,9 @@ pub(in super::super) struct BufferTransitionState {
 	pub(in super::super) state: TransitionState,
 }
 
+/// Ranged transition states tracked for one Vulkan buffer; most buffers track one or two ranges.
+pub(in super::super) type BufferTransitionStates = smallvec::SmallVec<[BufferTransitionState; 2]>;
+
 #[derive(Clone, Copy)]
 /// The `MemoryBackedResourceCreationResult` struct provides a resource and its memory requirements for allocation.
 pub(crate) struct MemoryBackedResourceCreationResult<T> {

@@ -111,8 +111,38 @@ control that's already down, which is what a platform repeat is, and
 repeat that arrives after a seat reset can't start a new press. The typed text
 a repeat adds still arrives as its own character record.
 
+## Capture and combinations
+
+Two mechanisms decide who a key press belongs to, and each keeps its state in
+one place.
+
+- Between sinks, `input/queue.rs` keeps a captured press with its owner until
+  release. A sink that had already pulled the press started something with it, so
+  it needs the release as well. The queue can't tell those sinks by their
+  handles, because the application's own sink is the first one created and the
+  last one pulled. When a sink captures a press, the queue marks every sink whose
+  cursor has passed it as a witness, one bit each, and hides the control
+  only from the others. Comparing cursors later instead would break as soon as a sink
+  skips a pull. The bits limit a collector to 32 sinks.
+- Inside a sink, `input/devices/sink.rs` keeps the
+  [combinations](/docs/reference/input/combinations) its actions bind, sorted by
+  key and then by most modifiers. A press takes the first whose modifiers are
+  held and stores it as the key's claim. Every binding then compares its modifiers
+  with the claim's, so one rule covers plain bindings, combinations, drags, and
+  toggles.
+
+A combination reads its modifiers only at the press. The claim and the action
+then end together, at the key's release, and no modifier record has to drive the
+action. A sink without combinations only pays for checking that it has none.
+
 ## Rules a change must keep
 
+- Show a release to every sink that was shown its press. An action whose release
+  is hidden stays held and misses its next press too.
+- Decide a key's claim only when it's pressed, and free it only after its release has
+  resolved, so the combination's action sees the release.
+- Keep modifiers unclaimed. A game that sprints on Shift must not stop because
+  the player pressed Shift and E.
 - Keep the edge rule to Boolean actions in direct mode. Toggle presses and
   transient records always publish, since each one is an event of its own.
 - Read actuation after the dead zone and response curve, so a player's dead

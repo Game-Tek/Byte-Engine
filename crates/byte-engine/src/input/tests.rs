@@ -29,6 +29,7 @@ use crate::{
 };
 
 fn bind(src: impl Into<TriggerReference>) -> ActionBindingDescription { ActionBindingDescription::new(src) }
+fn save() -> ActionBindingDescription { bind("Keyboard.S").with("Keyboard.Shortcut") }
 fn ms(n: u64) -> Duration { Duration::from_millis(n) }
 fn v2(x: f32, y: f32) -> Value { Value::Vector2(Axis2::new(x, y)) }
 fn pass(_: &ResolvedAction) -> bool { false }
@@ -114,6 +115,12 @@ impl Fixture {
 	}
 
 	fn pull_pass(&mut self, sink: &mut Sink) -> Vec<ResolvedAction> { self.pull(sink, pass) }
+	/// Records each control in order in one tick and returns what the sink's actions resolved to.
+	fn play(&mut self, sink: &mut Sink, controls: &[(&'static str, bool)]) -> Vec<(Handle, Value)> {
+		for &(name, pressed) in controls { self.record(name, pressed); }
+		self.pull_pass(sink).into_iter().map(|a| (a.handle.unwrap(), a.value)).collect()
+	}
+
 	fn values(&mut self, sink: &mut Sink) -> Vec<Value> { self.pull_pass(sink).into_iter().map(|a| a.value).collect() }
 	fn phases(&mut self, sink: &mut Sink) -> Vec<ActionPhase> { self.pull_pass(sink).into_iter().map(|a| a.phase).collect() }
 
@@ -164,6 +171,16 @@ impl Sink {
 			"Action",
 			&[bind("Keyboard.W").mapped(Axis2::new(0.0, 1.0).into()), bind("Keyboard.D").mapped(Axis2::new(1.0, 0.0).into())],
 			Types::Vector2,
+		)
+	}
+
+	/// Declares forward and back flight on W and S, which repeats while held.
+	fn fly(&mut self) -> Handle {
+		self.action_with(
+			"Fly",
+			&[bind("Keyboard.W").mapped(1.0f32.into()), bind("Keyboard.S").mapped((-1.0f32).into())],
+			Types::Float,
+			TickPolicy::WhileActive,
 		)
 	}
 
@@ -633,6 +650,49 @@ fn capturing_a_press_does_not_take_a_release_captured_by_an_earlier_sink() {
 }
 
 #[test]
+fn a_sink_that_passed_a_press_sees_its_release_after_a_later_sink_captured_it() {
+	// The last sink to pull is the first one created, as an application's own sink is.
+	let (mut f, mut last, mut first) = Fixture::with_two_sinks();
+	let mut after = f.sink();
+	for sink in [&mut last, &mut first, &mut after] { sink.button("Keyboard.S", TickPolicy::OnChange); }
+
+	for pressed in [true, false, true, false] {
+		f.record("Keyboard.S", pressed);
+		assert_eq!(f.values(&mut first), [Value::Bool(pressed)]);
+		assert_eq!(f.pull(&mut last, |_| true).iter().map(|a| a.value).collect::<Vec<_>>(), [Value::Bool(pressed)]);
+		assert!(f.pull_pass(&mut after).is_empty());
+	}
+}
+
+#[test]
+fn a_key_a_later_sink_captured_still_contributes_to_the_direction_of_the_sink_that_passed_it() {
+	let (mut f, mut first, mut last) = Fixture::with_two_sinks();
+	first.wd_dir();
+	last.button("Keyboard.W", TickPolicy::OnChange);
+
+	f.record("Keyboard.W", true);
+	f.pull_pass(&mut first);
+	f.pull(&mut last, |_| true);
+	f.record("Keyboard.D", true);
+	assert_eq!(f.values(&mut first), [Value::Vector2(Axis2::new(1.0, 1.0).normalized())]);
+}
+
+#[test]
+fn an_earlier_sink_capturing_a_release_leaves_it_to_the_sink_that_captured_the_press() {
+	let (mut f, mut first, mut last) = Fixture::with_two_sinks();
+	first.button("Keyboard.S", TickPolicy::OnChange);
+	last.button("Keyboard.S", TickPolicy::OnChange);
+
+	f.record("Keyboard.S", true);
+	f.pull_pass(&mut first);
+	f.pull(&mut last, |_| true);
+	f.record("Keyboard.S", false);
+	f.pull(&mut first, |_| true);
+	first.sink.capture_pending(&mut f.collector);
+	assert_eq!(f.values(&mut last), [Value::Bool(false)]);
+}
+
+#[test]
 fn a_later_capture_cannot_change_an_earlier_direction_in_the_same_tick() {
 	let (mut f, mut ui, mut game) = Fixture::with_two_sinks();
 	ui.button("Keyboard.W", TickPolicy::OnChange);
@@ -966,6 +1026,7 @@ fn saved_bindings_read_back_as_the_same_document() {
 			"Move": ["Keyboard.Down", { "source": "Keyboard.W", "value": [0, 0, 1] }],
 			"Select": [{ "source": "Pointer.Position", "triggered_by": "Pointer.LeftButton", "on": "drag" }],
 			"Crouch": [{ "source": "Keyboard.Space", "on": "toggle" }],
+			"Save": [{ "source": "Keyboard.S", "with": ["Keyboard.Shortcut", "Keyboard.Alt"] }],
 			"Look": [{ "source": "Pointer.Position", "dead_zone": [0.25, 0.75], "actuation": [0.75, 0.25], "curve": 2.0, "invert": ["y"] }],
 			"Jump": [{ "source": "Pointer.Position", "field": [90.0, 45.0] }, { "source": "Pointer.Position", "field": [270.0, 22.5, 10.0] }]
 		} }"#,
@@ -985,6 +1046,8 @@ fn bindings_documents_reject_unknown_members() {
 		(r#"{ "actions": { "Jump": [{ "triggered_by": "Keyboard.W" }] } }"#, "`source`"),
 		(r#"{ "actions": { "Jump": [{ "source": "Keyboard.W", "on": "hold" }] } }"#, "`on`"),
 		(r#"{ "actions": { "Jump": [{ "source": "Keyboard.W", "value": [1] }] } }"#, "`value`"),
+		(r#"{ "actions": { "Save": [{ "source": "Keyboard.S", "with": "Keyboard.Shift" }] } }"#, "`with`"),
+		(r#"{ "actions": { "Save": [{ "source": "Keyboard.S", "with": [] }] } }"#, "`with`"),
 		(r#"{ "actions": { "Move": [{ "source": "Gamepad.LeftStick", "dead_zone": [0.9, 0.2] }] } }"#, "`dead_zone`"),
 		(r#"{ "actions": { "Move": [{ "source": "Gamepad.LeftStick", "dead_zone": 0.2 }] } }"#, "`dead_zone`"),
 		(r#"{ "actions": { "Fire": [{ "source": "Gamepad.RightTrigger", "actuation": [0.2, 0.9] }] } }"#, "`actuation`"),
@@ -1203,5 +1266,225 @@ fn an_angular_field_needs_a_half_width_up_to_180_and_a_margin_of_zero_or_more() 
 	assert!(field.margin(44.0).is_ok());
 	for m in [-1.0, 45.0, f32::NAN] {
 		assert!(field.margin(m).is_err(), "{m}");
+	}
+}
+
+const DOWN: Value = Value::Bool(true);
+const UP: Value = Value::Bool(false);
+
+#[test]
+fn a_combination_keeps_its_key_from_plain_bindings_until_release_even_when_the_modifier_goes_first() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let fly = game.fly();
+	let save = game.action("Save", &[save()], Types::Boolean);
+
+	assert_eq!(f.play(&mut game, &[("Keyboard.Shortcut", true), ("Keyboard.S", true)]), [(save, DOWN)]);
+	assert!(f.play(&mut game, &[("Keyboard.Shortcut", false)]).is_empty());
+	assert!(f.play(&mut game, &[]).is_empty());
+	assert_eq!(f.play(&mut game, &[("Keyboard.S", false)]), [(save, UP)]);
+	assert_eq!(f.play(&mut game, &[("Keyboard.S", true)]), [(fly, Value::Float(-1.0))]);
+}
+
+#[test]
+fn a_combination_resolves_the_same_when_every_event_arrives_in_one_tick() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let fly = game.fly();
+	let save = game.action("Save", &[save()], Types::Boolean);
+	let resolved = f.play(
+		&mut game,
+		&[
+			("Keyboard.Shortcut", true),
+			("Keyboard.S", true),
+			("Keyboard.Shortcut", false),
+			("Keyboard.S", false),
+			("Keyboard.S", true),
+		],
+	);
+	assert_eq!(resolved, [(save, DOWN), (save, UP), (fly, Value::Float(-1.0))]);
+}
+
+#[test]
+fn a_key_already_down_when_the_modifier_goes_down_keeps_its_plain_binding() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let fly = game.fly();
+	game.action("Save", &[save()], Types::Boolean);
+
+	assert_eq!(f.play(&mut game, &[("Keyboard.S", true)]), [(fly, Value::Float(-1.0))]);
+	assert_eq!(f.play(&mut game, &[("Keyboard.Shortcut", true)]), [(fly, Value::Float(-1.0))]);
+	assert_eq!(f.play(&mut game, &[("Keyboard.S", true)]), [(fly, Value::Float(-1.0))], "a key repeat");
+	assert_eq!(f.play(&mut game, &[("Keyboard.S", false)]), [(fly, Value::Float(0.0))]);
+}
+
+#[test]
+fn a_claimed_key_adds_nothing_to_the_values_other_keys_drive() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let turn = game.wd_dir();
+	game.action("Close", &[bind("Keyboard.W").with("Keyboard.Shortcut")], Types::Boolean);
+
+	f.play(&mut game, &[("Keyboard.Shortcut", true), ("Keyboard.W", true)]);
+	assert_eq!(f.play(&mut game, &[("Keyboard.D", true)]), [(turn, v2(1.0, 0.0))]);
+}
+
+#[test]
+fn a_combinations_direction_only_counts_while_its_modifiers_started_it() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let nudge = game.action(
+		"Nudge",
+		&[
+			bind("Keyboard.W").with("Keyboard.Alt").mapped(Axis2::new(0.0, 1.0).into()),
+			bind("Keyboard.D").mapped(Axis2::new(1.0, 0.0).into()),
+		],
+		Types::Vector2,
+	);
+	assert!(f.play(&mut game, &[("Keyboard.W", true)]).is_empty());
+	assert_eq!(f.play(&mut game, &[("Keyboard.D", true)]), [(nudge, v2(1.0, 0.0))]);
+}
+
+#[test]
+fn the_combination_with_the_most_held_modifiers_wins_and_leaves_modifiers_to_their_own_bindings() {
+	let (mut f, mut game) = Fixture::with_sink();
+	// The shorter combination comes first, so declaration order can't decide.
+	let undo = game.action("Undo", &[bind("Keyboard.Z").with("Keyboard.Shortcut")], Types::Boolean);
+	let redo = game.action("Redo", &[bind("Keyboard.Z").with("Keyboard.Shift").with("Keyboard.Shortcut")], Types::Boolean);
+	let sneak = game.named("Sneak", "Keyboard.Shift");
+
+	f.play(&mut game, &[("Keyboard.Shortcut", true)]);
+	assert_eq!(f.play(&mut game, &[("Keyboard.Z", true), ("Keyboard.Z", false)]), [(undo, DOWN), (undo, UP)]);
+	assert_eq!(f.play(&mut game, &[("Keyboard.Shift", true)]), [(sneak, DOWN)]);
+	assert_eq!(f.play(&mut game, &[("Keyboard.Z", true), ("Keyboard.Z", false)]), [(redo, DOWN), (redo, UP)]);
+	assert_eq!(f.play(&mut game, &[("Keyboard.Shift", false)]), [(sneak, UP)]);
+}
+
+#[test]
+fn a_tie_goes_to_the_first_declared_and_other_held_controls_do_not_prevent_a_match() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let first = game.action("First", &[bind("Keyboard.Z").with("Keyboard.Shift")], Types::Boolean);
+	game.action("Second", &[bind("Keyboard.Z").with("Keyboard.Alt")], Types::Boolean);
+	let twin = game.action("Twin", &[bind("Keyboard.Z").with("Keyboard.Shift")], Types::Boolean);
+
+	let held = [("Keyboard.Alt", true), ("Keyboard.Shift", true), ("Keyboard.W", true), ("Keyboard.Z", true)];
+	assert_eq!(f.play(&mut game, &held), [(first, DOWN), (twin, DOWN)]);
+}
+
+#[test]
+fn a_held_combination_repeats_until_its_key_is_released() {
+	let (mut f, mut game) = Fixture::with_sink();
+	game.action_with("Undo", &[save()], Types::Boolean, TickPolicy::OnChangeAndRepeat(Repeat::default()));
+	f.at(0);
+	f.play(&mut game, &[("Keyboard.Shortcut", true), ("Keyboard.S", true), ("Keyboard.Shortcut", false)]);
+	f.at(500);
+	assert_eq!(repeats(&f.pull_pass(&mut game)).len(), 1);
+	f.play(&mut game, &[("Keyboard.S", false)]);
+	f.at(1000);
+	assert!(f.pull_pass(&mut game).is_empty());
+}
+
+#[test]
+fn a_combination_starts_a_drag_or_a_click_on_its_button_and_the_plain_one_stays_out() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let position = bind("Pointer.Position");
+	let pan = game.action("Pan", &[position.dragged_by("Pointer.LeftButton").with("Pointer.RightButton")], Types::Vector2);
+	let select = game.action("Select", &[position.dragged_by("Pointer.LeftButton")], Types::Vector2);
+	let click = game.action("Click", &[position.triggered_by("Pointer.LeftButton")], Types::Vector2);
+	f.record("Pointer.Position", Axis2::new(0.5, 0.0));
+
+	let at = v2(0.5, 0.0);
+	let press = [("Pointer.LeftButton", true), ("Pointer.LeftButton", false)];
+	assert_eq!(f.play(&mut game, &press), [(select, at), (select, at), (click, at)]);
+	f.play(&mut game, &[("Pointer.RightButton", true)]);
+	assert_eq!(f.play(&mut game, &press), [(pan, at), (pan, at)]);
+}
+
+#[test]
+fn a_captured_combination_hides_its_key_from_later_sinks_and_a_passed_one_does_not() {
+	for captures in [true, false] {
+		let (mut f, mut tool, mut game) = Fixture::with_two_sinks();
+		tool.action("Save", &[save()], Types::Boolean);
+		game.button("Keyboard.S", TickPolicy::OnChange);
+
+		f.record("Keyboard.Shortcut", true);
+		f.record("Keyboard.S", true);
+		f.pull(&mut tool, |_| captures);
+		assert_eq!(f.values(&mut game), if captures { vec![] } else { vec![DOWN] });
+
+		f.record("Keyboard.Shortcut", false);
+		f.record("Keyboard.S", false);
+		f.pull_pass(&mut tool);
+		assert_eq!(f.values(&mut game), if captures { vec![] } else { vec![UP] });
+	}
+}
+
+#[test]
+fn a_modifier_an_earlier_sink_captured_does_not_count_as_held() {
+	let (mut f, mut tool, mut game) = Fixture::with_two_sinks();
+	tool.button("Keyboard.Shortcut", TickPolicy::OnChange);
+	let fly = game.fly();
+	game.action("Save", &[save()], Types::Boolean);
+
+	f.record("Keyboard.Shortcut", true);
+	f.pull(&mut tool, |_| true);
+	f.pull_pass(&mut game);
+	f.record("Keyboard.S", true);
+	f.pull_pass(&mut tool);
+	assert_eq!(f.play(&mut game, &[]), [(fly, Value::Float(-1.0))]);
+}
+
+#[test]
+fn rebinding_or_cancelling_a_held_combination_ends_it_and_leaves_its_key_claimed_until_release() {
+	for rebinds in [true, false] {
+		let (mut f, mut game) = Fixture::with_sink();
+		let fly = game.fly();
+		game.action("Save", &[save()], Types::Boolean);
+		f.play(&mut game, &[("Keyboard.Shortcut", true), ("Keyboard.S", true)]);
+		game.published();
+
+		if rebinds {
+			game.sink.rebind(&f.collector, "Save", &[bind("Keyboard.S")]).unwrap();
+		} else {
+			game.sink.cancel_seat(SeatHandle::stub());
+		}
+		assert!(matches!(&*game.published(), [event] if event.is_cancelled() && event.value() == UP));
+		f.record("Keyboard.W", true);
+		assert_eq!(f.play(&mut game, &[]), [(fly, Value::Float(1.0))]);
+		f.play(&mut game, &[("Keyboard.W", false), ("Keyboard.Shortcut", false), ("Keyboard.S", false)]);
+		assert!(f.play(&mut game, &[("Keyboard.S", true)]).contains(&(fly, Value::Float(-1.0))));
+	}
+}
+
+#[test]
+fn a_key_whose_release_was_lost_is_free_again_on_its_next_press() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let fly = game.fly();
+	game.action("Save", &[save()], Types::Boolean);
+	f.play(&mut game, &[("Keyboard.Shortcut", true), ("Keyboard.S", true)]);
+
+	f.collector.reset_seat(SeatHandle::stub());
+	game.sink.cancel_seat(SeatHandle::stub());
+	assert_eq!(f.play(&mut game, &[("Keyboard.S", true)]), [(fly, Value::Float(-1.0))]);
+}
+
+#[test]
+fn applied_combinations_replace_an_actions_bindings() {
+	let (mut f, mut game) = Fixture::with_sink();
+	let save = game.named("Save", "Keyboard.S");
+	let doc = Bindings::from_json(r#"{ "actions": { "Save": [{ "source": "Keyboard.W", "with": ["Keyboard.Alt"] }] } }"#).unwrap();
+	game.sink.apply(&f.collector, &doc).unwrap();
+	assert!(f.play(&mut game, &[("Keyboard.S", true), ("Keyboard.W", true), ("Keyboard.W", false)]).is_empty());
+	assert_eq!(f.play(&mut game, &[("Keyboard.Alt", true), ("Keyboard.W", true)]), [(save, DOWN)]);
+}
+
+#[test]
+fn a_combination_needs_distinct_held_boolean_controls_of_one_device_class() {
+	let (f, mut game) = Fixture::with_sink();
+	for (binding, name) in [
+		(save().with("Keyboard.Nowhere"), "Keyboard.Nowhere"),
+		(save().with("Keyboard.S"), "Keyboard.S"),
+		(save().with("Keyboard.Shortcut"), "Keyboard.Shortcut"),
+		(save().with("Pointer.LeftButton"), "Pointer.LeftButton"),
+		(bind("Pointer.Scroll").with("Pointer.LeftButton"), "Pointer.Scroll"),
+		(bind("Gamepad.A").with("Gamepad.LeftTrigger"), "Gamepad.LeftTrigger"),
+	] {
+		let error = game.sink.rebind(&f.collector, "Save", &[binding]).unwrap_err();
+		assert!(error.contains(name), "{error}");
 	}
 }

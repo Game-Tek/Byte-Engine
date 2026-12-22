@@ -223,6 +223,13 @@ pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 		// repeat adds arrives as a character event of its own.
 		if !matches!(event, ghi::platform::window::Events::Key { repeat: true, .. }) {
 			collector.record(seat, device, input::TriggerReference::Name(trigger), value, window);
+			// A modifier without its side stays down until both of its keys are up.
+			if let Some((either, other)) = input::utils::either_side(trigger) {
+				let down = input::Value::Bool(true);
+				let other = collector.value(seat, device, input::TriggerReference::Name(other));
+				let value = if other == Ok(down) { down } else { value };
+				collector.record(seat, device, input::TriggerReference::Name(either), value, window);
+			}
 		}
 		return false;
 	}
@@ -314,7 +321,9 @@ mod tests {
 	fn recorded(event: Events, device: impl Fn(&Devices) -> input::DeviceHandle, name: &'static str) -> input::Value {
 		let (mut collector, devices) = window_input();
 		assert!(!process_default_window_input(&mut collector, event, None));
-		assert_eq!(collector.source_events().len(), 1);
+		// A modifier key also reports without its side.
+		let either = matches!(event, Events::Key { key, .. } if input::utils::either_side(input::utils::keyboard_trigger(key)).is_some());
+		assert_eq!(collector.source_events().len(), if either { 2 } else { 1 });
 		collector
 			.value(
 				input::SeatHandle::stub(),
@@ -346,6 +355,42 @@ mod tests {
 				input::Value::Bool(true),
 				"{key:?}"
 			);
+		}
+	}
+
+	/// Verifies a modifier's sideless trigger follows both keys, for each pair the input reference lists.
+	#[test]
+	fn a_modifier_without_its_side_is_down_while_either_key_is() {
+		use ghi::platform::window::input::Keys;
+
+		for (left, right, name) in [
+			(Keys::ShiftLeft, Keys::ShiftRight, "Keyboard.Shift"),
+			(Keys::ControlLeft, Keys::ControlRight, "Keyboard.Control"),
+			(Keys::AltLeft, Keys::AltRight, "Keyboard.Alt"),
+			(Keys::MetaLeft, Keys::MetaRight, "Keyboard.Meta"),
+			(Keys::ShortcutLeft, Keys::ShortcutRight, "Keyboard.Shortcut"),
+		] {
+			let (mut collector, devices) = window_input();
+			for (key, pressed, down) in [
+				(left, true, true),
+				(right, true, true),
+				(left, false, true),
+				(right, false, false),
+			] {
+				let event = Events::Key {
+					seat: Seat::stub(),
+					pressed,
+					repeat: false,
+					key,
+				};
+				process_default_window_input(&mut collector, event, None);
+				let value = collector.value(
+					input::SeatHandle::stub(),
+					devices.keyboard,
+					input::TriggerReference::Name(name),
+				);
+				assert_eq!(value, Ok(input::Value::Bool(down)), "{key:?} {pressed}");
+			}
 		}
 	}
 

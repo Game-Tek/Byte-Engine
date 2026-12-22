@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Bind key combinations, such as Command and S to save, with [`ActionBindingDescription::with`](docs/use/input.mdx#bind-a-key-combination). While a combination has its key, the key's other bindings in the sink don't act, even when the modifier is released first. Players can rebind to combinations too, with the [`with`](docs/reference/input/bindings.mdx#binding) member.
+- `Keyboard.Shift`, `Control`, `Alt`, `Meta`, and `Shortcut` are down while [either side's key](docs/reference/input/index.mdx#device-classes) is, so a binding doesn't need one for each side.
+- An input sink that lets a press through now sees its release when a later sink captures the press. Its action used to stay held and miss the next press. One collector now serves at most 32 sinks. See [input layers](docs/reference/input/actions.mdx#input-layers).
 - Breaking: Byte-Engine needs `nightly-2026-12-22`, which compiles the `byte-engine` crate about a quarter faster. [Pin it in your project](docs/use/setup/project.mdx#pin-the-rust-toolchain). The crate no longer uses `generic_const_exprs`.
 - A UI text can be marked `decorative`, so screen readers skip it, and `Engine::measure_text` returns the size a text takes.
 - The [editor](docs/use/editor.mdx#edit-the-scene) opens on a main screen the first time in each run: your running game drawn as text in its own colors, with the BΞ logo and actions to edit the scene, search everything the editor can do, or start a level. Press Enter to turn the text back into the picture. The palette's **Main screen** entry brings it back.

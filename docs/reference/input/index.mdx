@@ -11,6 +11,7 @@ action events instead of checking raw keys and buttons. This page defines the
 devices and triggers that input comes from. The pages beside it define
 [actions](/docs/reference/input/actions),
 [value mapping](/docs/reference/input/value-mapping),
+[key combinations](/docs/reference/input/combinations),
 [player bindings](/docs/reference/input/bindings), and
 [device outputs](/docs/reference/input/outputs). To declare actions, read their
 events, and give each consumer its own sink, follow
@@ -48,6 +49,18 @@ reaches both `Keyboard.LeftControl` and `Keyboard.LeftShortcut` on Linux. Bind
 shortcuts to them, so users on each platform press the key they use in other
 applications. Show them by the platform's name, Cmd on macOS and Ctrl
 elsewhere.
+
+Some modifiers also report without their side, so a binding doesn't need one
+for each. Each of these inputs is `true` while either of its keys is down, and
+reports right after the key that changes it.
+
+| Input | Keys |
+| --- | --- |
+| `Keyboard.Shift` | `Keyboard.LeftShift`, `Keyboard.RightShift` |
+| `Keyboard.Control` | `Keyboard.LeftControl`, `Keyboard.RightControl` |
+| `Keyboard.Alt` | `Keyboard.LeftAlt`, `Keyboard.RightAlt` |
+| `Keyboard.Meta` | `Keyboard.LeftMeta`, `Keyboard.RightMeta` |
+| `Keyboard.Shortcut` | `Keyboard.LeftShortcut`, `Keyboard.RightShortcut` |
 
 A keyboard key names a physical position, not the character printed on it: the
 key right of Caps Lock is `Keyboard.A` on every layout, including those whose

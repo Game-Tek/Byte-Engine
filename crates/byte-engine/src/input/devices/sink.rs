@@ -13,13 +13,16 @@ use std::time::Duration;
 
 use log::warn;
 
-use super::super::mapping::TriggerMapping;
 use super::super::mapping::gesture::{self, Mode};
+use super::super::mapping::{Claim, Claims, Combination, TriggerMapping};
 use super::super::{
 	Action, ActionBindingDescription, ActionEvent, ActionHandle, ActionPhase, Binding, Bindings, ClassDefaults, DeviceHandle,
 	SeatHandle, TickPolicy, Types, Value,
 };
-use super::super::{devices::collector::InputCollector, queue::SinkHandle};
+use super::super::{
+	devices::collector::InputCollector,
+	queue::{Record, SinkHandle},
+};
 use crate::core::messaging::channel::{Channel as _, DefaultChannel};
 use crate::core::messaging::listener::{DefaultListener, Listener};
 use crate::core::{factory::CreateMessage, handle::Handle};
@@ -79,6 +82,11 @@ pub struct InputSink<A: Allocator + Clone = Global> {
 	drags: bool,
 	/// Every (control, action) pair a record can drive, sorted, so a record only visits its actions.
 	interest: Vec<(u32, u32), A>,
+	/// Every distinct combination the actions bind, sorted by key and then by most modifiers, so a press takes the first
+	/// that matches. Equal counts keep declaration order.
+	combinations: Vec<Combination, A>,
+	/// The held keys a combination claimed.
+	claims: Vec<Claim, A>,
 	/// What rebinding reads, kept apart from `actions` so the record loop doesn't stride over it.
 	rebinding: Rebinding<A>,
 }
@@ -122,6 +130,8 @@ impl<A: Allocator + Clone> InputSink<A> {
 			tick: 0,
 			drags: false,
 			interest: Vec::new_in(allocator.clone()),
+			combinations: Vec::new_in(allocator.clone()),
+			claims: Vec::new_in(allocator.clone()),
 			rebinding: Rebinding {
 				declared: Vec::new_in(allocator),
 				overrides: Vec::new(),
@@ -320,6 +330,19 @@ impl<A: Allocator + Clone> InputSink<A> {
 			}
 		}
 		action.mappings = mappings.into_boxed_slice();
+		// Rebuilt from every action, so an action's place decides ties and a dropped binding leaves nothing behind.
+		self.combinations.clear();
+		for mapping in self.actions.iter().flat_map(|action| &action.mappings) {
+			let combination = Combination {
+				key: mapping.key(),
+				modifiers: mapping.modifiers,
+			};
+			if !combination.modifiers.is_empty() && !self.combinations.contains(&combination) {
+				self.combinations.push(combination);
+			}
+		}
+		self.combinations
+			.sort_by_key(|combination| (combination.key, std::cmp::Reverse(combination.modifiers.iter().count())));
 		self.drags = self.actions.iter().any(|action| matches!(action.mode, Mode::Drag(_)));
 	}
 
@@ -371,6 +394,20 @@ impl<A: Allocator + Clone> InputSink<A> {
 			let Some(record) = queue.pending(sink, index) else {
 				continue;
 			};
+			// The press decides what its key drives until release; a sink without combinations decides nothing.
+			if record.value == Value::Bool(true) && !(self.combinations.is_empty() && self.claims.is_empty()) {
+				let held = |trigger| {
+					queue
+						.visible(sink, index, &(record.seat, record.device, trigger))
+						.is_some_and(|modifier| modifier.value == Value::Bool(true))
+				};
+				claim(&mut self.claims, &self.combinations, record, held);
+			}
+			let claims = Claims {
+				held: &self.claims,
+				seat: record.seat,
+				device: record.device,
+			};
 			let mut captured = false;
 			let first = self.interest.partition_point(|(trigger, _)| *trigger < record.trigger);
 			for &(_, id) in self.interest[first..]
@@ -384,9 +421,16 @@ impl<A: Allocator + Clone> InputSink<A> {
 					.iter()
 					.find(|held| held.seat == record.seat && held.device == record.device)
 					.map(|held| held.value);
-				let Some(mut resolution) =
-					gesture::resolve::<DRAGS, A>(action.r#type, &action.mappings, &mut action.mode, record, analog, was, read)
-				else {
+				let Some(mut resolution) = gesture::resolve::<DRAGS, A>(
+					action.r#type,
+					&action.mappings,
+					&mut action.mode,
+					record,
+					analog,
+					was,
+					claims,
+					read,
+				) else {
 					continue;
 				};
 				// A Boolean action publishes only its edges, so an analog trigger moving while held, or settling
@@ -428,6 +472,10 @@ impl<A: Allocator + Clone> InputSink<A> {
 					drag.captured |= taken;
 					captured |= drag.captured;
 				}
+			}
+			// The release was the claiming combination's too, so the key is only free after it resolved.
+			if !self.claims.is_empty() && record.value == Value::Bool(false) {
+				release(&mut self.claims, record);
 			}
 			if captured {
 				queue.claim(sink, index);
@@ -551,6 +599,30 @@ struct SinkAction<A: Allocator> {
 	handle: Option<Handle>,
 	/// Values retain capacity between ticks in the action's allocator.
 	values: Vec<Held, A>,
+}
+
+/// Gives a pressed key to the first of `combinations` whose modifiers are all `held`, or to its plain bindings.
+///
+/// `combinations` holds the ones with the most modifiers first. A claim left by a release that never arrived ends here.
+fn claim<A: Allocator>(claims: &mut Vec<Claim, A>, combinations: &[Combination], press: &Record, held: impl Fn(u32) -> bool) {
+	release(claims, press);
+	let first = combinations.partition_point(|combination| combination.key < press.trigger);
+	let winner = combinations[first..]
+		.iter()
+		.take_while(|combination| combination.key == press.trigger)
+		.find(|combination| combination.modifiers.iter().all(&held));
+	if let Some(&combination) = winner {
+		claims.push(Claim {
+			seat: press.seat,
+			device: press.device,
+			combination,
+		});
+	}
+}
+
+/// Frees the key `record` belongs to from the combination that claimed it, if any.
+fn release<A: Allocator>(claims: &mut Vec<Claim, A>, record: &Record) {
+	claims.retain(|claim| (claim.seat, claim.device, claim.combination.key) != record.source());
 }
 
 /// Checks that every binding of `action` resolves against `collector`'s triggers.

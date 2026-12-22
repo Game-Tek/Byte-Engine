@@ -1,5 +1,5 @@
 {
 	"title": "Input",
 	"icon": "Gamepad2",
-	"pages": ["actions", "value-mapping", "bindings", "outputs"]
+	"pages": ["actions", "value-mapping", "combinations", "bindings", "outputs"]
 }

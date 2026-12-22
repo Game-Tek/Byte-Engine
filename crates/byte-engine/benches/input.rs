@@ -203,6 +203,16 @@ fn held_directions_in<A: Allocator + Clone>(bencher: divan::Bencher, action_coun
 /// Measures a gameplay sink with many actions bound to distinct keys, two of which change per tick.
 #[divan::bench(sample_count = 100, sample_size = 1000)]
 fn bound_keys(bencher: divan::Bencher) {
+	bound_keys_in(bencher, false);
+}
+
+/// Measures the same workload when every key also has a combination, whose modifier is held.
+#[divan::bench(sample_count = 100, sample_size = 1000)]
+fn bound_combinations(bencher: divan::Bencher) {
+	bound_keys_in(bencher, true);
+}
+
+fn bound_keys_in(bencher: divan::Bencher, combinations: bool) {
 	use byte_engine::input::mapping::trigger::TriggerDescription;
 
 	let mut collector = InputCollector::new();
@@ -210,6 +220,7 @@ fn bound_keys(bencher: divan::Bencher) {
 	let keys: Vec<_> = (0..32)
 		.map(|key| collector.register_trigger(&class, &format!("Key{key}"), TriggerDescription::<bool>::default()))
 		.collect();
+	let modifier = collector.register_trigger(&class, "Modifier", TriggerDescription::<bool>::default());
 	let device = collector.create_device(&class);
 	let mut sink = InputSink::new(collector.add_sink(), byte_engine::core::standalone::channel());
 	let names: Vec<String> = (0..32).map(|key| format!("Deck.Key{key}")).collect();
@@ -222,7 +233,24 @@ fn bound_keys(bencher: divan::Bencher) {
 			&[ActionBindingDescription::new(name)],
 			TickPolicy::OnChange,
 		);
+		if combinations {
+			sink.create_action(
+				&collector,
+				"Combination",
+				Types::Boolean,
+				&[ActionBindingDescription::new(name).with(modifier)],
+				TickPolicy::OnChange,
+			);
+		}
 	}
+	collector.record(
+		SeatHandle::stub(),
+		device,
+		TriggerReference::Handle(modifier),
+		Value::Bool(combinations),
+		None,
+	);
+	sink.pull(&mut collector, |_| Capture::Passed);
 	bencher.bench_local(|| {
 		for pressed in [true, false] {
 			for key in [keys[3], keys[29]] {

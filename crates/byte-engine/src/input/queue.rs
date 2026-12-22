@@ -5,8 +5,10 @@
 //! dense table with one cell per seat, device, and trigger, so reading a
 //! control is an index computation rather than a hash. The queue applies the
 //! capture rules on its own: a captured press stays with its sink through
-//! the release, impulses never claim anything, and a
-//! record captured by one sink is invisible to every other sink.
+//! the release, impulses never claim anything, and a captured record is
+//! invisible to every other sink except the press's witnesses: the sinks that
+//! had already pulled the press when it was captured, which see it through its
+//! release so what they started can end.
 //! [`InputCollector`](super::InputCollector) validates values before pushing
 //! them here, and [`InputSink`](super::InputSink) reads through
 //! [`Queue::pending`] and [`Queue::visible`].
@@ -35,6 +37,9 @@ impl SinkHandle {
 	}
 }
 
+/// How many sinks one queue serves: a record keeps one witness bit per sink.
+const MAX_SINKS: usize = u32::BITS as usize;
+
 /// Identifies one physical control for a device and seat.
 pub(super) type Source = (u32, u32, u32);
 
@@ -52,7 +57,16 @@ pub(super) struct Record {
 	pub(super) sequence: u64,
 	/// An impulse: the record is a one-time sample, not the state of a held control.
 	pub(super) transient: bool,
-	owner: Option<SinkHandle>,
+	owner: Option<Owner>,
+}
+
+/// The `Owner` struct names who may still see a captured record.
+#[derive(Copy, Clone, Debug)]
+struct Owner {
+	/// The sink that captured the record.
+	sink: SinkHandle,
+	/// The sinks that pulled the press before `sink` captured it, one bit per sink index.
+	witnesses: u32,
 }
 
 impl Record {
@@ -69,6 +83,12 @@ impl Record {
 
 	pub(super) fn source(&self) -> Source {
 		(self.seat, self.device, self.trigger)
+	}
+
+	/// Reports whether another sink captured this record before `sink` saw the press it belongs to.
+	fn hidden(&self, sink: SinkHandle) -> bool {
+		self.owner
+			.is_some_and(|owner| owner.sink != sink && owner.witnesses & (1 << sink.index()) == 0)
 	}
 
 	/// Reports whether capturing this record keeps its control until release.
@@ -105,6 +125,10 @@ impl<A: Allocator + Clone> Queue<A> {
 
 	/// Registers a sink that starts reading at the next record.
 	pub(super) fn add_sink(&mut self) -> SinkHandle {
+		assert!(
+			self.cursors.len() < MAX_SINKS,
+			"Input sink capacity exceeded. The most likely cause is adding a sink every tick or for every screen instead of keeping it. Add each sink once and reuse it; one collector serves at most {MAX_SINKS}."
+		);
 		self.cursors.push(self.sequence);
 		SinkHandle::new(self.cursors.len() as u32 - 1)
 	}
@@ -140,7 +164,7 @@ impl<A: Allocator + Clone> Queue<A> {
 		self.retained.get(self.cell(source)).filter(|record| record.sequence != 0)
 	}
 
-	/// Appends a record, inheriting the sink that captured the press it continues.
+	/// Appends a record, inheriting the owner of the press it continues.
 	///
 	/// A down on a control that's already down, such as a platform key repeat, changes nothing and is dropped: sinks
 	/// time the repeats of held actions themselves.
@@ -229,23 +253,30 @@ impl<A: Allocator + Clone> Queue<A> {
 
 	/// Borrows the record at `index` when `sink` may act on it.
 	///
-	/// A record captured by another sink is hidden.
+	/// A record captured by another sink is hidden, unless `sink` pulled its press before the capture.
 	pub(super) fn pending(&self, sink: SinkHandle, index: usize) -> Option<&Record> {
 		let record = &self.records[index];
-		if record.owner.is_some_and(|owner| owner != sink) {
-			return None;
-		}
-		Some(record)
+		(!record.hidden(sink)).then_some(record)
 	}
 
 	/// Gives the record at `index` to `sink`, including the rest of a captured press.
+	///
+	/// A record that already has an owner keeps it: a witness may capture the release it's shown, but the sink that
+	/// captured the press still needs it.
 	pub(super) fn claim(&mut self, sink: SinkHandle, index: usize) {
 		let record = self.records[index];
-		debug_assert!(
-			record.owner.is_none_or(|owner| owner == sink),
-			"Input record is already captured. The most likely cause is a sink acting on a record it was not offered."
-		);
-		self.records[index].owner = Some(sink);
+		if record.owner.is_some() {
+			return;
+		}
+		// Handles don't say which sinks pull first, but a sink whose cursor passed the record has already seen it.
+		let witnesses = self
+			.cursors
+			.iter()
+			.enumerate()
+			.filter(|(_, cursor)| **cursor >= record.sequence)
+			.fold(0, |witnesses, (sink, _)| witnesses | 1 << sink);
+		let owner = Owner { sink, witnesses };
+		self.records[index].owner = Some(owner);
 		if !record.claims() {
 			return;
 		}
@@ -254,7 +285,7 @@ impl<A: Allocator + Clone> Queue<A> {
 		for next in &mut self.records[index + 1..] {
 			if next.source() == record.source() {
 				// An earlier sink may already hold a later record.
-				next.owner.get_or_insert(sink);
+				next.owner.get_or_insert(owner);
 				if next.value == Value::Bool(false) {
 					break;
 				}
@@ -262,12 +293,10 @@ impl<A: Allocator + Clone> Queue<A> {
 		}
 	}
 
-	/// Gives every record `sink` could still act on to that sink.
+	/// Gives every record no sink captured to `sink`.
 	pub(super) fn claim_pending(&mut self, sink: SinkHandle) {
 		for index in 0..self.records.len() {
-			if self.pending(sink, index).is_some() {
-				self.claim(sink, index);
-			}
+			self.claim(sink, index);
 		}
 	}
 
@@ -276,8 +305,7 @@ impl<A: Allocator + Clone> Queue<A> {
 	/// Reading at a position instead of the queue end keeps a click's snapshot at
 	/// the pointer position recorded before the click, not after it.
 	pub(super) fn visible(&self, sink: SinkHandle, position: usize, source: &Source) -> Option<&Record> {
-		self.record_at(position, source)
-			.filter(|record| record.owner.is_none_or(|owner| owner == sink))
+		self.record_at(position, source).filter(|record| !record.hidden(sink))
 	}
 
 	/// Borrows a control's latest record, queued or retained.

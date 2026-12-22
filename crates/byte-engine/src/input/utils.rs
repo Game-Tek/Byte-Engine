@@ -51,13 +51,19 @@ fn register_mouse_triggers<A: Allocator + Clone>(registry: &mut InputCollector<A
 ///
 /// The class exposes a Boolean trigger for every key in [`KEYBOARD_KEYS`]: letters (`A`), digits (`Num0`), numpad
 /// keys (`NumPad0`, `NumPadAdd`), modifiers (`LeftShift`, `RightControl`, `LeftAlt`, and `LeftShortcut`, the key the
-/// platform's shortcuts start with: Command on macOS, Control elsewhere), arrows (`Up`), function keys
+/// platform's shortcuts start with: Command on macOS, Control elsewhere), modifiers without a side
+/// (`Shift`, `Shortcut`), which are down while either key is, arrows (`Up`), function keys
 /// (`F1`), and named keys such as `Space`, `Escape`, and `Backspace`. Bind them as `Keyboard.<name>`. The
 /// `Character` trigger emits typed text as a `char`, one impulse per character.
 pub fn register_keyboard_device_class<A: Allocator + Clone>(registry: &mut InputCollector<A>) -> DeviceClassHandle {
 	let keyboard_device_class_handle = registry.register_device_class("Keyboard");
 
 	for name in KEYBOARD_KEYS {
+		registry.register_trigger(&keyboard_device_class_handle, name, TriggerDescription::<bool>::default());
+	}
+
+	for (name, _) in EITHER_SIDE {
+		let name = name.trim_start_matches("Keyboard.");
 		registry.register_trigger(&keyboard_device_class_handle, name, TriggerDescription::<bool>::default());
 	}
 
@@ -194,6 +200,26 @@ define_keyboard_keys! {
 	ScrollLock => "ScrollLock",
 	CapsLock => "CapsLock",
 	PrintScreen => "PrintScreen",
+}
+
+/// Every modifier the keyboard device class also exposes without its side, and the triggers of the two keys that hold it.
+const EITHER_SIDE: [(&str, [&str; 2]); 5] = [
+	("Keyboard.Shift", ["Keyboard.LeftShift", "Keyboard.RightShift"]),
+	("Keyboard.Control", ["Keyboard.LeftControl", "Keyboard.RightControl"]),
+	("Keyboard.Alt", ["Keyboard.LeftAlt", "Keyboard.RightAlt"]),
+	("Keyboard.Meta", ["Keyboard.LeftMeta", "Keyboard.RightMeta"]),
+	("Keyboard.Shortcut", ["Keyboard.LeftShortcut", "Keyboard.RightShortcut"]),
+];
+
+/// Returns the sideless trigger that `trigger` also drives, and the trigger of the key on the other side, which keeps
+/// it down, or `None` when `trigger` isn't a modifier with two sides.
+#[cfg(feature = "headed")]
+pub(crate) fn either_side(trigger: &str) -> Option<(&'static str, &'static str)> {
+	EITHER_SIDE.iter().find_map(|&(name, [left, right])| match trigger {
+		side if side == left => Some((name, right)),
+		side if side == right => Some((name, left)),
+		_ => None,
+	})
 }
 
 /// Registers the standard Byte Engine gamepad device class.

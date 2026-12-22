@@ -9,7 +9,7 @@ use std::alloc::Allocator;
 
 use super::devices::device::{Device, DeviceClass, DeviceClassHandle};
 use super::mapping::trigger::{Trigger, TriggerDescription, TriggerReference};
-use super::mapping::{Gate, TriggerMapping};
+use super::mapping::{Gate, Modifiers, TriggerMapping};
 use super::{ActionBindingDescription, DeviceHandle, InputValue, TriggerHandle, TriggerMode, Types, Value};
 
 /// The `Registry` struct keeps the declared input layout separate from the values it produces.
@@ -126,10 +126,11 @@ impl<A: Allocator + Clone> Registry<A> {
 		self.resolve(reference).map(|(_, trigger)| trigger.name.as_ref())
 	}
 
-	/// Resolves one binding's value source and its optional gating button.
+	/// Resolves one binding's value source, its optional gating button, and its modifiers.
 	///
 	/// Fails for an unknown trigger, or for a button that is not a retained
-	/// boolean control of the value source's own device class. The error
+	/// boolean control of the value source's own device class. Modifiers, and
+	/// the key they go with, follow the same rule. The error
 	/// explains which rule the binding breaks and how to fix it.
 	pub(super) fn resolve_binding(&self, binding: &ActionBindingDescription) -> Result<TriggerMapping, String> {
 		let (source, source_trigger) = self
@@ -167,12 +168,32 @@ impl<A: Allocator + Clone> Registry<A> {
 			None => Gate::None,
 		};
 
-		Ok(TriggerMapping {
+		let mut mapping = TriggerMapping {
 			source,
 			gate,
 			mapping: binding.mapping,
 			class: source_trigger.device_class_handle.index(),
-		})
+			modifiers: Modifiers::NONE,
+		};
+		let key = mapping.key();
+		for reference in binding.modifiers.iter().flatten() {
+			let (index, modifier) = self.resolve(reference).ok_or_else(|| unknown_trigger(reference))?;
+			let key_trigger = &self.triggers[key as usize];
+			let holds = |trigger: &Trigger<A>| trigger.r#type == Types::Boolean && !trigger.transient;
+			if !holds(key_trigger) || !holds(modifier) || modifier.device_class_handle != key_trigger.device_class_handle {
+				return Err(format!(
+					"Input binding modifier '{}' can't combine with key '{}'. The most likely cause is an analog or transient control, or controls of two device classes. Use a key and modifiers that are retained Boolean triggers of one device class.",
+					modifier.name, key_trigger.name,
+				));
+			}
+			mapping.modifiers = (index != key).then(|| mapping.modifiers.insert(index)).flatten().ok_or_else(|| {
+				format!(
+					"Input binding modifier '{}' is already part of the combination on key '{}'. The most likely cause is a control listed twice. Name the key and each modifier once.",
+					modifier.name, key_trigger.name,
+				)
+			})?;
+		}
+		Ok(mapping)
 	}
 
 	pub(super) fn device_count(&self) -> u32 {

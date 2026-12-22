@@ -1,0 +1,53 @@
+---
+title: Key combinations
+description: Look up when a binding with modifiers matches, which binding of a key wins, and how long a combination claims its key.
+icon: Command
+---
+
+A combination is a binding that needs other controls held when its key goes
+down, such as Command and S to save. A combination that matches claims its key,
+so the same key's plain binding, such as S to fly back, doesn't act. To bind
+one, follow [Bind a key combination](/docs/use/input#bind-a-key-combination).
+
+## Parts
+
+| Term | Definition |
+| --- | --- |
+| Key | The control that starts and ends the combination: the binding's `triggered_by` button, or without one its source. A Boolean trigger that isn't [transient](/docs/reference/input#triggers). |
+| Modifiers | One to four other controls that must be held when the key goes down. Each is a Boolean trigger on the key's device class that isn't transient. The order they're listed in doesn't matter. |
+| Plain binding | A binding without modifiers. |
+
+A binding that breaks one of these rules, or that names its key or the same
+modifier twice, is an error.
+
+## Matching
+
+A sink decides once for each press, when the key goes down.
+
+| Rule | Value |
+| --- | --- |
+| Match | A combination matches when every one of its modifiers is held for the key's seat and device. A modifier that an earlier sink captured doesn't count as held. |
+| Winner | Of the matching combinations on the key, the one with the most modifiers wins. On a tie, the one whose action was declared first wins. |
+| Same modifiers | Every binding of the key with the winner's modifiers acts, in every action that has one. |
+| Extra modifiers | Other held controls don't prevent a match: with Command, Shift, and S held, a combination of Command and S matches unless one with all three exists. |
+| No match | The key's plain bindings act. |
+| Modifier pressed later | Changes nothing. A key that's already down keeps the bindings its press chose. |
+
+## Claim
+
+The winning combination claims its key from the sink's other bindings.
+
+| Rule | Value |
+| --- | --- |
+| Length | From the press to the key's release, even when the modifiers are released first. The combination's action stays held for as long. |
+| Other bindings | They don't start, end, or change with the claimed key, and the key adds nothing to a value they combine, such as a movement direction. |
+| Modifiers | They aren't claimed. A plain binding of a modifier acts as usual. |
+| Repeat | An action that [repeats](/docs/reference/input/actions#repeat) does so until the key is released. |
+| Cancel | Cancelling or rebinding the action ends it, but its key stays claimed until release. |
+| Other sinks | A claim covers one sink. Later sinks see the key unless this sink captures the action; see [Input layers](/docs/reference/input/actions#input-layers). |
+| Lost release | Every press decides again, so a release that never arrives doesn't leave the key claimed. |
+
+## Rust API
+
+- [`ActionBindingDescription::with`](/docs/api/latest/byte_engine/input/ActionBindingDescription#method.with)
+- [`InputSink`](/docs/api/latest/byte_engine/input/InputSink)

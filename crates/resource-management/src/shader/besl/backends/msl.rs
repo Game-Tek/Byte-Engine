@@ -34,7 +34,7 @@ pub(crate) use ray_tracing::*;
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use super::super::{assert_fragments, link_fixture, link_ray_tracing_fixture, link_with_sample_grad};
+	use super::super::*;
 	use crate::shader::generator::{self, ShaderGenerationSettings};
 
 	fn generate(settings: &ShaderGenerationSettings, program: &mut besl::Program) -> String {
@@ -42,7 +42,7 @@ mod tests {
 		Generator::new(program).minified(true).generate(settings, &main).expect("Expected MSL generation")
 	}
 
-	fn lower_fixture(source: &str, settings: &ShaderGenerationSettings) -> String {
+	fn lower_msl(source: &str, settings: &ShaderGenerationSettings) -> String {
 		let builtins = besl::Builtins::new();
 		generate(settings, &mut link_fixture(&builtins, source))
 	}
@@ -57,16 +57,49 @@ mod tests {
 		let _ = (shader, name);
 	}
 
+	async fn check_msl(
+		name: &str,
+		source: &str,
+		settings: &ShaderGenerationSettings,
+		present: &[&str],
+		absent: &[&str],
+		should_compile: bool,
+	) -> String {
+		let shader = lower_msl(source, settings);
+		assert_fragments("MSL", name, &shader, present, absent);
+		if should_compile {
+			compile_natively(&shader, name).await;
+		}
+		shader
+	}
+
+	async fn check_compute(name: &str, source: &str, present: &[&str], absent: &[&str], should_compile: bool) {
+		check_msl(name, source, &ShaderGenerationSettings::compute(utils::Extent::square(8)), present, absent, should_compile).await;
+	}
+
+	async fn check_program(
+		name: &str,
+		mut program: besl::Program<'_>,
+		settings: &ShaderGenerationSettings,
+		present: &[&str],
+		absent: &[&str],
+		should_compile: bool,
+	) {
+		let shader = generate(settings, &mut program);
+		assert_fragments("MSL", name, &shader, present, absent);
+		if should_compile {
+			compile_natively(&shader, name).await;
+		}
+	}
+
 	#[compio::test]
-	async fn compute_fixtures_lower_to_msl() {
-		use super::super::*;
-		let cases: &[(&str, &str, &[&str], &[&str], bool)] = &[
+	async fn compute_packed_layouts_and_matrices_lower_to_msl() {
+		for (name, source, present, absent) in [
 			(
 				"affine-matrix-array",
 				"Palette: struct { matrices: mat4x3f[4] } palette: descriptor<{ type: Palette, binding: 0, access: read_write }>; main: fn (input: StageInput) -> void { let item: u32 = input.thread_id.x; let affine: mat4x3f = palette.matrices[item]; palette.matrices[item + 1] = affine; }",
-				&["device _besl_packed_float4x3* palette", "_besl_load_mat4x3(set0.palette[item])", "_besl_store_mat4x3(set0.palette[item+1],affine)"],
-				&[],
-				true,
+				&["device _besl_packed_float4x3* palette", "_besl_load_mat4x3(set0.palette[item])", "_besl_store_mat4x3(set0.palette[item+1],affine)"][..],
+				&[][..],
 			),
 			(
 				"packed-vector-matrix-products",
@@ -90,20 +123,6 @@ mod tests {
 					"set0.frame->projection*float4(set0.bodies[item].color)",
 				],
 				&[],
-				true,
-			),
-			(
-				"prefix-operators-and-if-values",
-				PREFIX_OPERATORS_AND_IF_VALUES,
-				&[
-					"((~set0.bodies[item].bits)^(flag?1:2))",
-					"((-(-set0.bodies[item].velocity))-(-set0.bodies[item].velocity))",
-					"((!flag)?set0.bodies[item].weight:half(1.0))",
-					"set0.frame->projection*float4(-set0.bodies[item].color)",
-					"set0.frame->projection*float4(flag?set0.bodies[item].color:set0.bodies[item].color)",
-				],
-				&[],
-				true,
 			),
 			(
 				"packed-vector-members",
@@ -128,15 +147,64 @@ mod tests {
 					"struct PushConstant{float offset;packed_float2 jitter;};",
 				],
 				&[],
-				true,
 			),
 			(
 				"scalar-runtime-array",
 				SCALAR_RUNTIME_ARRAY_COMPUTE,
 				&["const device packed_float3* positions", "const device ushort* indices", "const device uchar* corners", "device uint* results"],
 				&[],
-				true,
 			),
+			(
+				"buffer-memory-classes",
+				r#"
+				DispatchValues: struct { value: u32, }
+				Vertices: struct { values: u32[1024], }
+				Counters: struct { values: u32[1024], }
+				dispatch_values: descriptor<{ type: DispatchValues, binding: 0, access: read, memory: constant }>;
+				vertices: descriptor<{ type: Vertices, binding: 1, access: read, memory: device }>;
+				counters: descriptor<{ type: Counters, binding: 2, access: read_write, memory: device }>;
+				main: fn () -> void { let index: u32 = thread_id().x; counters.values[index] = vertices.values[index] + dispatch_values.value; }
+				"#,
+				&["constant _dispatch_values* dispatch_values [[id(0)]];", "const device uint* vertices [[id(1)]];", "device uint* counters [[id(2)]];"],
+				&[],
+			),
+			(
+				"packed-mat4x3",
+				r#"
+				Transform: struct { model: mat4x3f, tag: u32, }
+				Transforms: struct { values: Transform[2], direct: mat4x3f[2], }
+				transforms: descriptor<{ type: Transforms, binding: 0, access: read_write, memory: device }>;
+				main: fn() -> void {
+					let model: mat4x3f = transforms.values[0].model;
+					let position: vec3f = model * vec4f(1.0, 2.0, 3.0, 1.0);
+					let local: Transform = Transform(model, 7);
+					local.model = transforms.direct[0];
+					let local_position: vec3f = local.model * vec4f(4.0, 5.0, 6.0, 1.0);
+					transforms.values[1].model = local.model;
+					transforms.direct[1] = transforms.direct[0];
+					position; local_position;
+				}
+				"#,
+				&[
+					"struct _besl_packed_float4x3 { packed_float3 columns[4]; };",
+					"struct Transform{_besl_packed_float4x3 model;uint tag;};",
+					"_besl_packed_float4x3 direct[2]",
+					"float4x3 model=_besl_load_mat4x3(",
+					"float3 position=(model*float4(1.0,2.0,3.0,1.0));",
+					"float3 local_position=(_besl_load_mat4x3(local.model)*float4(4.0,5.0,6.0,1.0));",
+					"Transform local=Transform{_besl_pack_mat4x3(model),7};",
+					"_besl_store_mat4x3(",
+				],
+				&["mul("],
+			),
+		] {
+			check_compute(name, source, present, absent, true).await;
+		}
+	}
+
+	#[compio::test]
+	async fn compute_images_and_samplers_lower_to_msl() {
+		for (name, source, present, absent) in [
 			(
 				"layered-storage-image",
 				LAYERED_STORAGE_IMAGE_COMPUTE,
@@ -146,9 +214,8 @@ mod tests {
 					"set0.source.read(gid.xy,face)",
 					"set0.faces.write(texel*float(extent.x),gid.xy,face)",
 					"uint2(set0.faces.get_width(),set0.faces.get_height())",
-				],
-				&[],
-				true,
+				][..],
+				&[][..],
 			),
 			(
 				"volume-storage-image",
@@ -161,21 +228,18 @@ mod tests {
 					"uint3(set0.cells.get_width(),set0.cells.get_height(),set0.cells.get_depth())",
 				],
 				&[],
-				true,
 			),
 			(
 				"texture-lod-level-shadowing",
 				"depth_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>; sample_depth: fn (uv: vec2f, level: u32) -> f32 { return texture_lod(depth_texture, uv, f32(level)).x; } main: fn () -> void { sample_depth(vec2f(0.5, 0.5), 1); }",
 				&["metal::level(float(level))"],
 				&[],
-				true,
 			),
 			(
 				"gather",
 				"depth_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>; array_depth_texture: descriptor<{ type: Texture2DArray, binding: 1, access: read }>; main: fn () -> void { let quad: vec4f = gather(depth_texture, vec2f(0.5, 0.5)); let layer_quad: vec4f = gather(array_depth_texture, vec2f(0.5, 0.5), 1); quad; layer_quad; }",
 				&["set0.depth_texture.gather(set0.depth_texture_sampler, ", "set0.array_depth_texture.gather(set0.array_depth_texture_sampler, ", ", int2(0), component::x)"],
 				&[],
-				true,
 			),
 			(
 				"texture-parameter-sampler",
@@ -187,7 +251,6 @@ mod tests {
 					"first_layer_maximum(set0.array_depth_texture,set0.array_depth_texture_sampler,",
 				],
 				&[],
-				true,
 			),
 			(
 				"downsample-gather",
@@ -200,7 +263,6 @@ mod tests {
 					"texture.read(a, level).x",
 				],
 				&[],
-				true,
 			),
 			(
 				"fixed-samplers",
@@ -212,7 +274,6 @@ mod tests {
 					"set0.albedo.sample(set0.albedo_sampler,",
 				],
 				&[],
-				true,
 			),
 			(
 				"reducing-samplers",
@@ -234,52 +295,27 @@ mod tests {
 					"uint(lod + 0.5), texture.get_num_mip_levels() - 1",
 				],
 				&["reduction::"],
-				true,
-			),
-			(
-				"buffer-memory-classes",
-				r#"
-				DispatchValues: struct { value: u32, }
-				Vertices: struct { values: u32[1024], }
-				Counters: struct { values: u32[1024], }
-				dispatch_values: descriptor<{ type: DispatchValues, binding: 0, access: read, memory: constant }>;
-				vertices: descriptor<{ type: Vertices, binding: 1, access: read, memory: device }>;
-				counters: descriptor<{ type: Counters, binding: 2, access: read_write, memory: device }>;
-				main: fn () -> void { let index: u32 = thread_id().x; counters.values[index] = vertices.values[index] + dispatch_values.value; }
-				"#,
-				&["constant _dispatch_values* dispatch_values [[id(0)]];", "const device uint* vertices [[id(1)]];", "device uint* counters [[id(2)]];"],
-				&[],
-				true,
-			),
-			(
-				"local-array",
-				r#"
-				first: fn (values: vec4f[3], count: u32) -> vec4f { let copy: vec4f[3] = values; copy[0] = copy[min(count, 2)]; return copy[0]; }
-				main: fn () -> void {
-					let positions: vec4f[3] = vec4f[3](vec4f(0.0, 0.0, 0.0, 1.0), vec4f(1.0, 0.0, 0.0, 1.0), vec4f(0.0, 1.0, 0.0, 1.0));
-					positions[0] = positions[1];
-					let index: u32 = clamp(max(thread_idx(), 1), 0, 2);
-					first(positions, index);
-				}
-				"#,
-				&["metal::array<float4, 3> positions=metal::array<float4, 3>{", "float4 first(metal::array<float4, 3> values,", "metal::array<float4, 3> copy=values;", "min(uint(count),uint(2))"],
-				&["float4[3]"],
-				true,
 			),
 			(
 				"integer-textures",
 				INTEGER_TEXTURES,
 				&["texture2d<uint>", "texture3d<uint>", ".sample(", ".gather(", ".read(", "popcount(mask)", "as_type<uint>(depth)", "as_type<float>("],
 				&[],
-				true,
 			),
 			(
-				"find-lsb",
-				"result: descriptor<{ type: u32[], binding: 0, access: read_write }>; main: fn () -> void { let bits: u32 = 40; result[0] = find_lsb(bits); }",
-				&["value == 0u ? 0xffffffffu : ctz(value)", "_besl_find_lsb(bits)"],
+				"besl-fixed-slot-array",
+				"textures: descriptor<{ type: Texture2D, binding: 0, access: read, count: 4 }>; main: fn () -> void { sample(textures[0], vec2f(0.0, 0.0)); }",
+				&["texture2d<float> textures [[id(0)]][4];", "sampler textures_sampler [[id(4)]][4];", "set0.textures[0].sample(set0.textures_sampler[0]"],
 				&[],
-				true,
 			),
+		] {
+			check_compute(name, source, present, absent, true).await;
+		}
+	}
+
+	#[compio::test]
+	async fn compute_atomics_and_subgroups_lower_to_msl() {
+		for (name, source, present) in [
 			(
 				"subgroup-lane-id",
 				"lane: fn () -> u32 { return subgroup_lane_index(); } ordinary: fn () -> u32 { return 1; } main: fn () -> void { let lane_index: u32 = lane(); when lane_index == ordinary() { true => { lane_index; } false => {} } }",
@@ -288,39 +324,7 @@ mod tests {
 					"lane(gid,thread_index,threadgroup_position,simd_lane_id)",
 					"uint ordinary()",
 					"uint simd_lane_id [[thread_index_in_simdgroup]]",
-				],
-				&[],
-				true,
-			),
-			("else-chain", ELSE_CHAIN, &["if(n<1){n=2;}else if(n<4){n=3;}else{n=4;}"], &[], true),
-			("grouped-accessor-bases", GROUPED_ACCESSOR_BASES, &["float sum_y=(v+w).y;", "uint picked=(values)[i];"], &[], true),
-			(
-				"branch-values",
-				BRANCH_VALUES,
-				&[
-					"_besl_value_1=scale;float _besl_value_0;switch(n){",
-					"float weight=(_besl_value_1*_besl_value_0);",
-					"float _besl_value_2;if(n>1){float lit=(weight*weight);_besl_value_2=lit;}else{_besl_value_2=0.0;}",
-				],
-				&[],
-				true,
-			),
-			(
-				"match",
-				MATCH_IN_LOOP,
-				&[
-					"{bool besl_when_break_0=false;switch(i){case 0u:{n=1;break;}case 1u:case 2u:{besl_when_break_0=true;break;break;}default:{break;}}if(besl_when_break_0){break;}}",
-					"switch(uint(small)){case 65535u:{n=2;break;}default:{n=3;break;}}",
-				],
-				&[],
-				true,
-			),
-			(
-				"short-scalar-arrays",
-				SHORT_SCALAR_ARRAYS,
-				&["float3 scalar_f32()", "ushort3 scalar_u16()", "uint3 scalar_u32()", "uint3 mirror_indices(uint3 indices)", "float3 floats=scalar_f32();", "ushort3 shorts=scalar_u16();", "uint3 indices=mirror_indices(scalar_u32());"],
-				&[],
-				true,
+				][..],
 			),
 			(
 				"atomic-images-and-push-constants",
@@ -351,15 +355,11 @@ mod tests {
 					"atomic_load_explicit(&",
 					"atomic_store_explicit(&",
 				],
-				&[],
-				true,
 			),
 			(
 				"image-atomics",
 				IMAGE_ATOMICS,
 				&["texture2d<uint, access::read_write> flags", ".atomic_fetch_or(coord,4).x", ".atomic_fetch_max(coord,previous_flags+1).x", ".write(uint4(previous_depth),coord)"],
-				&[],
-				true,
 			),
 			(
 				"modern-half-atomics",
@@ -386,24 +386,6 @@ mod tests {
 					"isfinite(",
 					"isnormal(",
 				],
-				&[],
-				true,
-			),
-			(
-				"intrinsics",
-				"main: fn () -> void { let toward: vec3f = vec3f(1.0, -2.0, 0.0); let signs: vec3f = sign(toward); let gap: f32 = distance(toward, vec3f(0.0, 0.0, 0.0)); let doubled: vec2f = exp2(vec2f(1.0, 2.0)); let angle: f32 = radians(180.0); let inverse: f32 = inversesqrt(4.0); let trigonometry: vec2f = sincos(angle); let fused: vec2f = fma(vec2f(2.0, 3.0), vec2f(4.0, 5.0), vec2f(1.0, 2.0)); let rounded: vec2i = round_to_i32(vec2f(0.0 - 1.6, 2.4)); let full: f32 = pow(2.0, 3.0); let half: f16 = pow(f16(2.0), f16(3.0)); signs; gap; doubled; inverse; trigonometry; fused; rounded; full; half; }",
-				&[
-					"float3 signs=sign(toward);",
-					"float gap=distance(toward,float3(0.0,0.0,0.0));",
-					"float2 doubled=exp2(float2(1.0,2.0));",
-					"float angle=(180.0*(PI/180.0));",
-					"rsqrt(4.0)",
-					"float2 trigonometry=_besl_sincos(angle);",
-					"float2 fused=fma(float2(2.0,3.0),float2(4.0,5.0),float2(1.0,2.0));",
-					"int2 rounded=int2(round(float2(0.0-1.6,2.4)));",
-				],
-				&["pow("],
-				true,
 			),
 			(
 				"compute-workgroup",
@@ -415,8 +397,6 @@ mod tests {
 					"threadgroup_barrier(mem_flags::mem_threadgroup)",
 					"store_scratch(float(thread_index),gid,thread_index,threadgroup_position,scratch)",
 				],
-				&[],
-				true,
 			),
 			(
 				"compute-subgroup",
@@ -446,47 +426,99 @@ mod tests {
 					"simd_prefix_exclusive_sum(predicate ? 1u : 0u)",
 					"threadgroup uint scratch[1]",
 				],
+			),
+		] {
+			check_compute(name, source, present, &[], true).await;
+		}
+	}
+
+	#[compio::test]
+	async fn compute_control_flow_and_expressions_lower_to_msl() {
+		for (name, source, present) in [
+			(
+				"prefix-operators-and-if-values",
+				PREFIX_OPERATORS_AND_IF_VALUES,
+				&[
+					"((~set0.bodies[item].bits)^(flag?1:2))",
+					"((-(-set0.bodies[item].velocity))-(-set0.bodies[item].velocity))",
+					"((!flag)?set0.bodies[item].weight:half(1.0))",
+					"set0.frame->projection*float4(-set0.bodies[item].color)",
+					"set0.frame->projection*float4(flag?set0.bodies[item].color:set0.bodies[item].color)",
+				][..],
+			),
+			("else-chain", ELSE_CHAIN, &["if(n<1){n=2;}else if(n<4){n=3;}else{n=4;}"]),
+			("grouped-accessor-bases", GROUPED_ACCESSOR_BASES, &["float sum_y=(v+w).y;", "uint picked=(values)[i];"]),
+			(
+				"branch-values",
+				BRANCH_VALUES,
+				&[
+					"_besl_value_1=scale;float _besl_value_0;switch(n){",
+					"float weight=(_besl_value_1*_besl_value_0);",
+					"float _besl_value_2;if(n>1){float lit=(weight*weight);_besl_value_2=lit;}else{_besl_value_2=0.0;}",
+				],
+			),
+			(
+				"match",
+				MATCH_IN_LOOP,
+				&[
+					"{bool besl_when_break_0=false;switch(i){case 0u:{n=1;break;}case 1u:case 2u:{besl_when_break_0=true;break;break;}default:{break;}}if(besl_when_break_0){break;}}",
+					"switch(uint(small)){case 65535u:{n=2;break;}default:{n=3;break;}}",
+				],
+			),
+		] {
+			check_compute(name, source, present, &[], true).await;
+		}
+	}
+
+	#[compio::test]
+	async fn compute_arrays_intrinsics_and_names_lower_to_msl() {
+		for (name, source, present, absent, should_compile) in [
+			(
+				"local-array",
+				r#"
+				first: fn (values: vec4f[3], count: u32) -> vec4f { let copy: vec4f[3] = values; copy[0] = copy[min(count, 2)]; return copy[0]; }
+				main: fn () -> void {
+					let positions: vec4f[3] = vec4f[3](vec4f(0.0, 0.0, 0.0, 1.0), vec4f(1.0, 0.0, 0.0, 1.0), vec4f(0.0, 1.0, 0.0, 1.0));
+					positions[0] = positions[1];
+					let index: u32 = clamp(max(thread_idx(), 1), 0, 2);
+					first(positions, index);
+				}
+				"#,
+				&["metal::array<float4, 3> positions=metal::array<float4, 3>{", "float4 first(metal::array<float4, 3> values,", "metal::array<float4, 3> copy=values;", "min(uint(count),uint(2))"][..],
+				&["float4[3]"][..],
+				true,
+			),
+			(
+				"find-lsb",
+				"result: descriptor<{ type: u32[], binding: 0, access: read_write }>; main: fn () -> void { let bits: u32 = 40; result[0] = find_lsb(bits); }",
+				&["value == 0u ? 0xffffffffu : ctz(value)", "_besl_find_lsb(bits)"],
 				&[],
 				true,
 			),
 			(
-				"packed-mat4x3",
-				r#"
-				Transform: struct { model: mat4x3f, tag: u32, }
-				Transforms: struct { values: Transform[2], direct: mat4x3f[2], }
-				transforms: descriptor<{ type: Transforms, binding: 0, access: read_write, memory: device }>;
-				main: fn() -> void {
-					let model: mat4x3f = transforms.values[0].model;
-					let position: vec3f = model * vec4f(1.0, 2.0, 3.0, 1.0);
-					let local: Transform = Transform(model, 7);
-					local.model = transforms.direct[0];
-					let local_position: vec3f = local.model * vec4f(4.0, 5.0, 6.0, 1.0);
-					transforms.values[1].model = local.model;
-					transforms.direct[1] = transforms.direct[0];
-					position; local_position;
-				}
-				"#,
+				"short-scalar-arrays",
+				SHORT_SCALAR_ARRAYS,
+				&["float3 scalar_f32()", "ushort3 scalar_u16()", "uint3 scalar_u32()", "uint3 mirror_indices(uint3 indices)", "float3 floats=scalar_f32();", "ushort3 shorts=scalar_u16();", "uint3 indices=mirror_indices(scalar_u32());"],
+				&[],
+				true,
+			),
+			(
+				"intrinsics",
+				"main: fn () -> void { let toward: vec3f = vec3f(1.0, -2.0, 0.0); let signs: vec3f = sign(toward); let gap: f32 = distance(toward, vec3f(0.0, 0.0, 0.0)); let doubled: vec2f = exp2(vec2f(1.0, 2.0)); let angle: f32 = radians(180.0); let inverse: f32 = inversesqrt(4.0); let trigonometry: vec2f = sincos(angle); let fused: vec2f = fma(vec2f(2.0, 3.0), vec2f(4.0, 5.0), vec2f(1.0, 2.0)); let rounded: vec2i = round_to_i32(vec2f(0.0 - 1.6, 2.4)); let full: f32 = pow(2.0, 3.0); let half: f16 = pow(f16(2.0), f16(3.0)); signs; gap; doubled; inverse; trigonometry; fused; rounded; full; half; }",
 				&[
-					"struct _besl_packed_float4x3 { packed_float3 columns[4]; };",
-					"struct Transform{_besl_packed_float4x3 model;uint tag;};",
-					"_besl_packed_float4x3 direct[2]",
-					"float4x3 model=_besl_load_mat4x3(",
-					"float3 position=(model*float4(1.0,2.0,3.0,1.0));",
-					"float3 local_position=(_besl_load_mat4x3(local.model)*float4(4.0,5.0,6.0,1.0));",
-					"Transform local=Transform{_besl_pack_mat4x3(model),7};",
-					"_besl_store_mat4x3(",
+					"float3 signs=sign(toward);",
+					"float gap=distance(toward,float3(0.0,0.0,0.0));",
+					"float2 doubled=exp2(float2(1.0,2.0));",
+					"float angle=(180.0*(PI/180.0));",
+					"rsqrt(4.0)",
+					"float2 trigonometry=_besl_sincos(angle);",
+					"float2 fused=fma(float2(2.0,3.0),float2(4.0,5.0),float2(1.0,2.0));",
+					"int2 rounded=int2(round(float2(0.0-1.6,2.4)));",
 				],
-				&["mul("],
+				&["pow("],
 				true,
 			),
 			("const-array", CONST_ARRAY, &["constant float3 WEIGHTS = float3(0.5,0.25,0.125);", "float value=WEIGHTS[1];"], &[], true),
-			(
-				"besl-fixed-slot-array",
-				"textures: descriptor<{ type: Texture2D, binding: 0, access: read, count: 4 }>; main: fn () -> void { sample(textures[0], vec2f(0.0, 0.0)); }",
-				&["texture2d<float> textures [[id(0)]][4];", "sampler textures_sampler [[id(4)]][4];", "set0.textures[0].sample(set0.textures_sampler[0]"],
-				&[],
-				true,
-			),
 			(
 				"reserved-names",
 				r#"
@@ -554,32 +586,23 @@ mod tests {
 				&[],
 				true,
 			),
-		];
-
-		for (name, source, present, absent, should_compile) in cases {
-			let shader = lower_fixture(source, &ShaderGenerationSettings::compute(utils::Extent::square(8)));
-			assert_fragments("MSL", name, &shader, present, absent);
-			if *should_compile {
-				compile_natively(&shader, name).await;
-			}
+		] {
+			check_compute(name, source, present, absent, should_compile).await;
 		}
 	}
 
 	#[compio::test]
-	async fn raster_fixtures_lower_to_msl() {
-		use super::super::*;
-		let cases: &[(&str, bool, &str, &[&str], &[&str], bool)] = &[
+	async fn fragment_textures_and_attachments_lower_to_msl() {
+		let frag = ShaderGenerationSettings::fragment();
+		for (name, source, present, absent) in [
 			(
 				"runtime-array-texture-layer",
-				false,
 				RUNTIME_ARRAY_FRAGMENT,
-				&["const device Instance* instances [[id(2)]];", "texture2d_array<float> sprites [[id(0)]];", "Instance instance=set0.instances[", "set0.sprites.sample(set0.sprites_sampler, ", ", instance.sprite_id)"],
-				&[],
-				true,
+				&["const device Instance* instances [[id(2)]];", "texture2d_array<float> sprites [[id(0)]];", "Instance instance=set0.instances[", "set0.sprites.sample(set0.sprites_sampler, ", ", instance.sprite_id)"][..],
+				&[][..],
 			),
 			(
 				"descriptor-array-intrinsics",
-				false,
 				DESCRIPTOR_ARRAY_FRAGMENT,
 				&[
 					"uint2(set0.textures[set0.items[index].slot].get_width(),set0.textures[set0.items[index].slot].get_height())",
@@ -587,38 +610,18 @@ mod tests {
 					"set0.textures[set0.items[index].slot].sample(set0.textures_sampler[set0.items[index].slot], uv)",
 				],
 				&[],
-				true,
 			),
 			(
 				"texture-array-layer",
-				false,
 				TEXTURE_ARRAY_LAYER_FRAGMENT,
 				&[
 					"texture2d_array<float> sprite_textures [[id(0)]][8];",
 					"set0.sprite_textures[_besl_interface_texture_index].sample(set0.sprite_textures_sampler[_besl_interface_texture_index], _besl_interface_uv, _besl_interface_layer)",
 				],
 				&[],
-				true,
-			),
-			(
-				"primitive-index",
-				false,
-				PRIMITIVE_INDEX_FRAGMENT,
-				&["uint _besl_stage_primitive_index [[primitive_id]]", "float(_besl_stage_primitive_index)"],
-				&["primitive_index [[user(", "_besl_stage_primitive_index=_besl_stage_primitive_index;"],
-				true,
-			),
-			(
-				"bail-out",
-				false,
-				BAIL_OUT_FRAGMENT,
-				&["discard_fragment(); return out;", "discard_fragment(); return;", "discard_fragment(); return float{};", "discard_fragment(); return Shade{};"],
-				&["?"],
-				true,
 			),
 			(
 				"input-attachments",
-				false,
 				INPUT_ATTACHMENT_FRAGMENT,
 				&[
 					"struct _set0{texture2d<float> _besl_unused_albedo [[id(0)]];texture2d<float> _besl_unused_packed [[id(1)]];};",
@@ -630,11 +633,9 @@ mod tests {
 					"uint2 _besl_stage_pixel=uint2(_besl_fragment_position.xy);",
 				],
 				&["set0.albedo", "set0.packed"],
-				true,
 			),
 			(
 				"input-attachment-namesakes",
-				false,
 				INPUT_ATTACHMENT_NAMESAKES_FRAGMENT,
 				&[
 					"float4 besl_binding_albedo [[color(0)]],uint besl_binding_packed [[color(1)]])",
@@ -642,37 +643,48 @@ mod tests {
 					"return besl_binding_albedo*float(packed);",
 				],
 				&[],
-				true,
 			),
-			("fragment-pixel", false, FRAGMENT_PIXEL_FRAGMENT, &["uint2(_besl_fragment_position.xy)"], &[], true),
 			(
-				"fragment-depth-output",
-				false,
-				FRAGMENT_DEPTH_OUTPUT_FRAGMENT,
-				&["float _besl_output_depth [[depth(any)]];", "float4 _besl_output_color [[color(0)]];"],
-				&["[[color(1)]]"],
+				"besl-sample-intrinsic",
+				"image_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>; in_uv: input<vec2f, 0>; out_color_attachment: output<vec4f, 0>; main: fn() -> void { out_color_attachment = sample(image_texture, in_uv); }",
+				&["set0.image_texture.sample(set0.image_texture_sampler, in_uv)"],
+				&[],
+			),
+		] {
+			check_msl(name, source, &frag, present, absent, true).await;
+		}
+	}
+
+	#[compio::test]
+	async fn fragment_stage_io_and_control_flow_lower_to_msl() {
+		let frag = ShaderGenerationSettings::fragment();
+		for (name, source, present, absent, should_compile) in [
+			(
+				"primitive-index",
+				PRIMITIVE_INDEX_FRAGMENT,
+				&["uint _besl_stage_primitive_index [[primitive_id]]", "float(_besl_stage_primitive_index)"][..],
+				&["primitive_index [[user(", "_besl_stage_primitive_index=_besl_stage_primitive_index;"][..],
 				true,
 			),
-			("screen-derivatives", false, SCREEN_DERIVATIVES_FRAGMENT, &["dfdx(", "dfdy("], &[], false),
+			(
+				"bail-out",
+				BAIL_OUT_FRAGMENT,
+				&["discard_fragment(); return out;", "discard_fragment(); return;", "discard_fragment(); return float{};", "discard_fragment(); return Shade{};"],
+				&["?"],
+				true,
+			),
+			("fragment-pixel", FRAGMENT_PIXEL_FRAGMENT, &["uint2(_besl_fragment_position.xy)"], &[], true),
+			("fragment-depth-output", FRAGMENT_DEPTH_OUTPUT_FRAGMENT, &["float _besl_output_depth [[depth(any)]];", "float4 _besl_output_color [[color(0)]];"], &["[[color(1)]]"], true),
+			("screen-derivatives", SCREEN_DERIVATIVES_FRAGMENT, &["dfdx(", "dfdy("], &[], false),
 			(
 				"fragment-builtin-stage-io",
-				false,
 				"front_facing: input<bool, 0>; stencil: output<u32, 1>; sample_mask: output<u32, 2>; main: fn () -> void { front_facing; stencil; sample_mask; }",
 				&["struct FragmentInput{};", "uint stencil [[stencil]];", "uint sample_mask [[sample_mask]];", "bool front_facing [[front_facing]]"],
 				&["bool front_facing=front_facing;"],
 				false,
 			),
 			(
-				"besl-sample-intrinsic",
-				false,
-				"image_texture: descriptor<{ type: Texture2D, binding: 0, access: read }>; in_uv: input<vec2f, 0>; out_color_attachment: output<vec4f, 0>; main: fn() -> void { out_color_attachment = sample(image_texture, in_uv); }",
-				&["set0.image_texture.sample(set0.image_texture_sampler, in_uv)"],
-				&[],
-				true,
-			),
-			(
 				"besl-explicit-fragment-output",
-				false,
 				"FragmentOutput: struct { color: vec4f, } main: fn () -> FragmentOutput { return FragmentOutput(vec4f(1.0, 0.0, 0.0, 1.0)); }",
 				&[
 					"fragment FragmentOutput besl_main(FragmentInput in [[stage_in]],float4 _besl_fragment_position [[position]])",
@@ -682,17 +694,24 @@ mod tests {
 				&[],
 				true,
 			),
+		] {
+			check_msl(name, source, &frag, present, absent, should_compile).await;
+		}
+	}
+
+	#[compio::test]
+	async fn vertex_stage_io_and_helpers_lower_to_msl() {
+		let vertex = ShaderGenerationSettings::vertex();
+		for (name, source, present, absent, should_compile) in [
 			(
 				"structural-position",
-				true,
 				STRUCTURAL_POSITION_VERTEX,
-				&["struct VertexOutput{float4 position [[position, invariant]];float2 _besl_interface_uv", "float4 position=float4(float(_besl_stage_vertex_index),0.0,0.0,1.0);", "out.position=_besl_interface_position;"],
-				&["_besl_interface_position [[user("],
+				&["struct VertexOutput{float4 position [[position, invariant]];float2 _besl_interface_uv", "float4 position=float4(float(_besl_stage_vertex_index),0.0,0.0,1.0);", "out.position=_besl_interface_position;"][..],
+				&["_besl_interface_position [[user("][..],
 				true,
 			),
 			(
 				"render-target-array-index",
-				true,
 				LAYERED_VERTEX,
 				&["uint render_target_array_index [[render_target_array_index]];", "out.render_target_array_index=_besl_interface_render_target_array_index;"],
 				&["_besl_interface_render_target_array_index [[user("],
@@ -700,7 +719,6 @@ mod tests {
 			),
 			(
 				"vertex-invocation-indices",
-				true,
 				STAGE_INPUT_NAMESAKES_VERTEX,
 				&["struct VertexInput{};", "uint _besl_stage_vertex_index [[vertex_id]],uint _besl_stage_instance_index [[instance_id]]", "uint vertex_index=_besl_stage_vertex_index;", "uint instance_index=_besl_stage_instance_index;"],
 				&[],
@@ -708,7 +726,6 @@ mod tests {
 			),
 			(
 				"vertex-entry-point",
-				true,
 				r#"
 				Camera: struct { view_projection: mat4f, }
 				Cameras: struct { cameras: Camera[8], }
@@ -731,7 +748,6 @@ mod tests {
 			),
 			(
 				"raster-helpers",
-				true,
 				r#"
 				Camera: struct { view_projection: mat4f, }
 				Cameras: struct { cameras: Camera[1], }
@@ -751,7 +767,6 @@ mod tests {
 			),
 			(
 				"besl-raster-push-constant",
-				true,
 				r#"
 				push_constant: push_constant { transform: mat4f, color: vec4f, }
 				in_position: input<vec3f, 0>;
@@ -762,137 +777,137 @@ mod tests {
 				&[],
 				true,
 			),
-		];
-
-		for (name, vertex, source, present, absent, should_compile) in cases {
-			let settings = if *vertex { ShaderGenerationSettings::vertex() } else { ShaderGenerationSettings::fragment() };
-			let shader = lower_fixture(source, &settings);
-			assert_fragments("MSL", name, &shader, present, absent);
-			if *should_compile {
-				compile_natively(&shader, name).await;
-			}
+		] {
+			check_msl(name, source, &vertex, present, absent, should_compile).await;
 		}
 	}
 
 	#[compio::test]
-	async fn generator_program_fixtures_lower_to_msl() {
+	async fn program_bindings_and_storage_lower_to_msl() {
 		let b = &besl::Builtins::new();
 		let compute1 = ShaderGenerationSettings::compute(utils::Extent::line(1));
 		let compute8 = ShaderGenerationSettings::compute(utils::Extent::square(8));
 		let vertex = ShaderGenerationSettings::vertex();
 
-		let cases: [(&str, besl::Program<'_>, &ShaderGenerationSettings, &[&str], &[&str], bool); 9] = [
-			(
-				"bindings",
-				generator::tests::bindings(b),
-				&vertex,
-				&[
-					"struct _buff{float member;};",
-					"device _buff* buff [[buffer(0)]];",
-					"texture2d<float, access::write> image [[texture(1)]];",
-					"texture2d<float> texture [[texture(2)]];",
-					"sampler texture_sampler [[sampler(2)]];",
-					"void main(){buff;image;texture;}",
-				],
-				&[],
-				false,
-			),
-			(
-				"compute-bindings",
-				generator::tests::bindings(b),
-				&compute8,
-				&[
-					"struct _set0{device _buff* buff [[id(0)]];texture2d<float, access::write> image [[id(1)]];texture2d<float> texture [[id(2)]];sampler texture_sampler [[id(3)]];};",
-					"kernel void besl_main(uint3 gid [[thread_position_in_grid]],uint thread_index [[thread_index_in_threadgroup]],uint3 threadgroup_position [[threadgroup_position_in_grid]],constant _set0& set0 [[buffer(16)]])",
-					"set0.buff;set0.image;set0.texture;",
-				],
-				&[],
-				false,
-			),
-			("vec2u16-array", generator::tests::vec2u16_array_binding(b), &compute1, &["device packed_ushort2* buff"], &[], false),
-			("mixed-vec4u16", generator::tests::mixed_vec4u16_binding(b), &compute1, &["struct _buff{packed_ushort4 value;ushort tail;};"], &[], false),
-			(
-				"besl-f16-storage",
-				generator::tests::mixed_f16_storage_binding(b),
-				&compute1,
-				&[
-					"struct _buff{half scalar;packed_half2 uv;packed_half3 normal;packed_half4 color;};",
-					"half2(uv32)",
-					"float2(uv16)",
-					"half(0.5)",
-					"float(weight16)",
-					"half literal=half(0.25);",
-					"weight16*half(2.0)",
-					"uv16*half(2.0)",
-				],
-				&["struct vec2f16"],
-				true,
-			),
-			(
-				"specializations",
-				generator::tests::specializations(b),
-				&vertex,
-				&[
-					"constant bool enabled [[function_constant(0)]];",
-					"constant uint count [[function_constant(1)]];",
-					"constant float scale [[function_constant(2)]];",
-					"constant float color_x [[function_constant(4)]];",
-					"constant float color_y [[function_constant(5)]];",
-					"constant float color_z [[function_constant(6)]];",
-					"constant float3 color=float3(color_x,color_y,color_z);",
-					"void main(){enabled;count;scale;color;}",
-				],
-				&[],
-				false,
-			),
-			(
-				"push-constant",
-				generator::tests::push_constant(b),
-				&vertex,
-				&["struct PushConstant{uint material_id;};", "constant PushConstant& push_constant [[buffer(15)]];", "void main(){push_constant;}"],
-				&[],
-				false,
-			),
-			("const-variable", generator::tests::const_variable(b), &vertex, &["constant float besl_PI = 3.14;", "void main(){besl_PI;}"], &[], false),
-			("besl-fetch", generator::tests::texel_fetch(b), &compute8, &["float4 texel=set0.texture.read(coord);"], &[], true),
-		];
-
-		for (name, mut program, settings, present, absent, should_compile) in cases {
-			let shader = generate(settings, &mut program);
-			assert_fragments("MSL", name, &shader, present, absent);
-			if should_compile {
-				compile_natively(&shader, name).await;
-			}
-		}
+		check_program(
+			"bindings",
+			generator::tests::bindings(b),
+			&vertex,
+			&[
+				"struct _buff{float member;};",
+				"device _buff* buff [[buffer(0)]];",
+				"texture2d<float, access::write> image [[texture(1)]];",
+				"texture2d<float> texture [[texture(2)]];",
+				"sampler texture_sampler [[sampler(2)]];",
+				"void main(){buff;image;texture;}",
+			],
+			&[],
+			false,
+		)
+		.await;
+		check_program(
+			"compute-bindings",
+			generator::tests::bindings(b),
+			&compute8,
+			&[
+				"struct _set0{device _buff* buff [[id(0)]];texture2d<float, access::write> image [[id(1)]];texture2d<float> texture [[id(2)]];sampler texture_sampler [[id(3)]];};",
+				"kernel void besl_main(uint3 gid [[thread_position_in_grid]],uint thread_index [[thread_index_in_threadgroup]],uint3 threadgroup_position [[threadgroup_position_in_grid]],constant _set0& set0 [[buffer(16)]])",
+				"set0.buff;set0.image;set0.texture;",
+			],
+			&[],
+			false,
+		)
+		.await;
+		check_program("vec2u16-array", generator::tests::vec2u16_array_binding(b), &compute1, &["device packed_ushort2* buff"], &[], false).await;
+		check_program("mixed-vec4u16", generator::tests::mixed_vec4u16_binding(b), &compute1, &["struct _buff{packed_ushort4 value;ushort tail;};"], &[], false).await;
+		check_program(
+			"besl-f16-storage",
+			generator::tests::mixed_f16_storage_binding(b),
+			&compute1,
+			&[
+				"struct _buff{half scalar;packed_half2 uv;packed_half3 normal;packed_half4 color;};",
+				"half2(uv32)",
+				"float2(uv16)",
+				"half(0.5)",
+				"float(weight16)",
+				"half literal=half(0.25);",
+				"weight16*half(2.0)",
+				"uv16*half(2.0)",
+			],
+			&["struct vec2f16"],
+			true,
+		)
+		.await;
+		check_program("besl-fetch", generator::tests::texel_fetch(b), &compute8, &["float4 texel=set0.texture.read(coord);"], &[], true).await;
 	}
 
 	#[compio::test]
-	async fn task_and_mesh_fixtures_lower_to_msl() {
-		use super::super::*;
+	async fn program_metadata_lowers_to_msl() {
+		let b = &besl::Builtins::new();
+		let vertex = ShaderGenerationSettings::vertex();
+		check_program(
+			"specializations",
+			generator::tests::specializations(b),
+			&vertex,
+			&[
+				"constant bool enabled [[function_constant(0)]];",
+				"constant uint count [[function_constant(1)]];",
+				"constant float scale [[function_constant(2)]];",
+				"constant float color_x [[function_constant(4)]];",
+				"constant float color_y [[function_constant(5)]];",
+				"constant float color_z [[function_constant(6)]];",
+				"constant float3 color=float3(color_x,color_y,color_z);",
+				"void main(){enabled;count;scale;color;}",
+			],
+			&[],
+			false,
+		)
+		.await;
+		check_program(
+			"push-constant",
+			generator::tests::push_constant(b),
+			&vertex,
+			&["struct PushConstant{uint material_id;};", "constant PushConstant& push_constant [[buffer(15)]];", "void main(){push_constant;}"],
+			&[],
+			false,
+		)
+		.await;
+		check_program("const-variable", generator::tests::const_variable(b), &vertex, &["constant float besl_PI = 3.14;", "void main(){besl_PI;}"], &[], false).await;
+	}
+
+	#[compio::test]
+	async fn task_shaders_lower_to_msl() {
 		let task = ShaderGenerationSettings::task(utils::Extent::line(32), 32);
+		check_msl(
+			"besl-task-payload-fixture",
+			TASK_PAYLOAD_FIXTURE,
+			&task,
+			&[
+				"// besl-threadgroup-size:32,1,1",
+				"struct ObjectPayload{uint visible_meshlets[32];};",
+				"[[object, max_total_threadgroups_per_mesh_grid(32)]] void besl_main(",
+				"uint thread_position [[thread_position_in_grid]]",
+				"uint thread_index [[thread_index_in_threadgroup]]",
+				"object_data ObjectPayload& payload [[payload]]",
+				"mesh_grid_properties mesh_grid",
+				"threadgroup atomic_uint visible_count;",
+				"threadgroup_barrier(mem_flags::mem_threadgroup)",
+				"payload.visible_meshlets[payload_index]",
+				"mesh_grid.set_threadgroups_per_grid(uint3(",
+			],
+			&[],
+			true,
+		)
+		.await;
+		check_msl("task-subgroups", TASK_SUBGROUP_FIXTURE, &task, &["uint simd_lane_id [[thread_index_in_simdgroup]]"], &[], false).await;
+	}
+
+	#[compio::test]
+	async fn mesh_shaders_lower_to_msl() {
 		let mesh_full = ShaderGenerationSettings::mesh(64, 126, utils::Extent::line(128));
 		let mesh_small = ShaderGenerationSettings::mesh(3, 1, utils::Extent::line(32));
 
-		let cases: [(&str, &str, &ShaderGenerationSettings, &[&str], bool); 8] = [
-			(
-				"besl-task-payload-fixture",
-				TASK_PAYLOAD_FIXTURE,
-				&task,
-				&[
-					"// besl-threadgroup-size:32,1,1",
-					"struct ObjectPayload{uint visible_meshlets[32];};",
-					"[[object, max_total_threadgroups_per_mesh_grid(32)]] void besl_main(",
-					"uint thread_position [[thread_position_in_grid]]",
-					"uint thread_index [[thread_index_in_threadgroup]]",
-					"object_data ObjectPayload& payload [[payload]]",
-					"mesh_grid_properties mesh_grid",
-					"threadgroup atomic_uint visible_count;",
-					"threadgroup_barrier(mem_flags::mem_threadgroup)",
-					"payload.visible_meshlets[payload_index]",
-					"mesh_grid.set_threadgroups_per_grid(uint3(",
-				],
-				true,
-			),
+		for (name, source, settings, present, should_compile) in [
 			(
 				"besl-mesh-payload-fixture",
 				MESH_PAYLOAD_FIXTURE,
@@ -907,7 +922,7 @@ mod tests {
 					".render_target_array_index = 2",
 					".instance_index = meshlet_index",
 					".primitive_index = meshlet_index",
-				],
+				][..],
 				true,
 			),
 			(
@@ -960,25 +975,18 @@ mod tests {
 				false,
 			),
 			("mesh-workgroup", MESH_WORKGROUP_FIXTURE, &mesh_full, &["threadgroup uint cached[8];"], false),
-			("task-subgroups", TASK_SUBGROUP_FIXTURE, &task, &["uint simd_lane_id [[thread_index_in_simdgroup]]"], false),
 			("mesh-subgroups", MESH_SUBGROUP_FIXTURE, &mesh_small, &["uint simd_lane_id [[thread_index_in_simdgroup]]"], false),
-		];
-
-		for (name, source, settings, present, should_compile) in cases {
-			let shader = lower_fixture(source, settings);
-			assert_fragments("MSL", name, &shader, present, &[]);
+		] {
+			let shader = check_msl(name, source, settings, present, &[], should_compile).await;
 			if name == "mesh-intrinsics" {
 				assert_eq!(shader.matches("uint3(0,1,2)").count(), 1, "{shader}");
-			}
-			if should_compile {
-				compile_natively(&shader, name).await;
 			}
 		}
 	}
 
 	#[compio::test]
 	async fn tile_fixtures_lower_to_msl() {
-		let cases: [(&str, &str, ShaderGenerationSettings, &[&str], &[&str], bool); 3] = [
+		for (name, source, settings, present, absent, should_compile) in [
 			(
 				"besl-tile-fixture",
 				r#"
@@ -1008,8 +1016,8 @@ mod tests {
 					"_besl_offset=_besl_pixel-threadgroup_position.xy*16u",
 					"_besl_outputs=tile_block.read(ushort2(_besl_offset))",
 					"imageblock<_besl_tile_outputs, imageblock_layout_implicit> tile_block,uint2 output_extent)",
-				],
-				&[],
+				][..],
+				&[][..],
 				true,
 			),
 			(
@@ -1052,21 +1060,14 @@ mod tests {
 				&["besl_binding_previous"],
 				false,
 			),
-		];
-
-		for (name, source, settings, present, absent, should_compile) in cases {
-			let shader = lower_fixture(source, &settings);
-			assert_fragments("MSL", name, &shader, present, absent);
-			if should_compile {
-				compile_natively(&shader, name).await;
-			}
+		] {
+			check_msl(name, source, &settings, present, absent, should_compile).await;
 		}
 	}
 
 	#[compio::test]
 	async fn ray_tracing_fixtures_lower_to_msl() {
 		let builtins = besl::Builtins::new();
-		use super::super::*;
 		for (name, source, settings, present, absent) in [
 			(
 				"besl-ray-generation",
@@ -1113,20 +1114,26 @@ mod tests {
 			let name = root.intern(name);
 			root.add_to_root(besl::Node::specialization(name, ty, id));
 		}
-		let mut program = besl::compile_to_besl(
+		let program = besl::compile_to_besl(
 			"Output: struct { values: u32[1] } output: descriptor<{ type: Output, binding: 0, access: read_write }>; main: fn () -> void { when transparent { true => { output.values[0] = 1; } false => { output.values[0] = fallback; } } }",
 			root,
 		)
 		.unwrap();
-		let shader = generate(&ShaderGenerationSettings::compute(utils::Extent::line(1)), &mut program);
-		assert_fragments("MSL", "besl-specialization-branch", &shader, &["constant bool transparent [[function_constant(0)]];", "constant uint fallback [[function_constant(1)]];"], &[]);
-		compile_natively(&shader, "besl-specialization-branch").await;
+		check_program(
+			"besl-specialization-branch",
+			program,
+			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
+			&["constant bool transparent [[function_constant(0)]];", "constant uint fallback [[function_constant(1)]];"],
+			&[],
+			true,
+		)
+		.await;
 	}
 
 	#[compio::test]
 	async fn each_used_layout_becomes_one_argument_buffer() {
 		let builtins = besl::Builtins::new();
-		let mut program = link_fixture(&builtins, super::super::LAYOUT_SETS);
+		let mut program = link_fixture(&builtins, LAYOUT_SETS);
 		let shader = Generator::new(&mut program)
 			.minified(true)
 			.generate_program(&ShaderGenerationSettings::compute(utils::Extent::line(1)))
@@ -1150,7 +1157,8 @@ mod tests {
 	#[test]
 	fn a_descriptor_set_keeps_the_bindings_its_shader_does_not_reach() {
 		let builtins = besl::Builtins::new();
-		let mut program = link_fixture(&builtins,
+		let mut program = link_fixture(
+			&builtins,
 			"Payload: struct { value: f32, } Unused: struct { payload: Payload, } unused: descriptor<{ type: Unused, binding: 0, access: read, memory: constant }>; Used: struct { value: u32, } used: descriptor<{ type: Used, binding: 1, access: write, memory: device }>; main: fn () -> void { used.value = 7; }",
 		);
 		let shader = Generator::new(&mut program)
@@ -1208,21 +1216,18 @@ mod tests {
 	#[compio::test]
 	async fn anisotropic_fixed_sampler_arrays_sample_through_one_constexpr_sampler() {
 		let builtins = besl::Builtins::new();
-		let shader = generate(
-			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
-			&mut link_with_sample_grad(&builtins, super::super::ANISOTROPIC_FIXED_SAMPLER_ARRAY),
-		);
-		assert_fragments(
-			"MSL",
+		check_program(
 			"besl-anisotropic-fixed-sampler-array",
-			&shader,
+			link_with_sample_grad(&builtins, ANISOTROPIC_FIXED_SAMPLER_ARRAY),
+			&ShaderGenerationSettings::compute(utils::Extent::line(1)),
 			&[
 				"constexpr sampler _besl_textures_sampler(coord::normalized, filter::linear, mip_filter::linear, address::repeat, max_anisotropy(16));",
 				"set0.textures[2].sample(_besl_textures_sampler,",
 			],
 			&[],
-		);
-		compile_natively(&shader, "besl-anisotropic-fixed-sampler-array").await;
+			true,
+		)
+		.await;
 	}
 
 	#[test]
@@ -1236,7 +1241,7 @@ mod tests {
 	#[test]
 	#[should_panic(expected = "Metal mesh vertex outputs must be written next to `set_mesh_vertex_position`")]
 	fn vertex_mesh_output_without_its_position_is_rejected() {
-		lower_fixture(
+		lower_msl(
 			"out_uv: vertex_output<vec2f, 2, 64>; main: fn () -> void { let index: u32 = thread_idx(); out_uv[index] = vec2f(0.0, 1.0); }",
 			&ShaderGenerationSettings::mesh(64, 126, utils::Extent::line(128)),
 		);
@@ -1244,7 +1249,7 @@ mod tests {
 
 	#[test]
 	fn matrix_multiplication_preserves_operand_order_for_msl() {
-		let shader = lower_fixture(
+		let shader = lower_msl(
 			"main: fn (projection: mat4f, model: mat4f, position: vec4f) -> vec4f { return projection * model * position; }",
 			&ShaderGenerationSettings::vertex(),
 		);
@@ -1253,9 +1258,9 @@ mod tests {
 
 	#[test]
 	fn early_fragment_tests_mark_only_the_fragments_that_ask_for_them() {
-		let early = lower_fixture(super::super::FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment_with_early_tests());
+		let early = lower_msl(FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment_with_early_tests());
 		assert_string_contains!(early, "[[early_fragment_tests]] fragment ");
-		let late = lower_fixture(super::super::FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment());
+		let late = lower_msl(FRAGMENT_PIXEL_FRAGMENT, &ShaderGenerationSettings::fragment());
 		assert_string_does_not_contain!(late, "[[early_fragment_tests]] fragment ");
 	}
 }

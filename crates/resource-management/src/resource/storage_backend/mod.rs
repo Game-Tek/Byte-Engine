@@ -22,10 +22,28 @@ pub trait ReadStorageBackend: Sync + Send {
 	fn list(&self) -> BoxedFuture<'_, Result<Vec<SerializableResource>, String>>;
 	fn read<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>>;
 
+	/// Returns the metadata of `id` without opening its binary payload.
+	///
+	/// Call [`Self::read`] when you need the payload reader too.
+	fn read_metadata<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<SerializableResource>> {
+		Box::pin(async move { self.read(id).await.map(|(resource, _)| resource) })
+	}
+
 	fn query(
 		&self,
 		query: Query,
 	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>>;
+
+	/// Returns one page of matching resource metadata without opening any payload.
+	fn query_metadata(&self, query: Query) -> BoxedFuture<'_, Result<QueryPage<SerializableResource>, QueryError>> {
+		Box::pin(async move {
+			let page = self.query(query).await?;
+			Ok(QueryPage {
+				items: page.items.into_iter().map(|(stored, _)| stored).collect(),
+				cursor: page.cursor,
+			})
+		})
+	}
 
 	/// Returns what the store remembers about how `id` came to be stored, or `None` when it remembers nothing.
 	///

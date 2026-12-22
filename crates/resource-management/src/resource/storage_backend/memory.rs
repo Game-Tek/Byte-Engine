@@ -120,6 +120,14 @@ impl ReadStorageBackend for MemoryStorageBackend {
 		})
 	}
 
+	fn read_metadata<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<SerializableResource>> {
+		crate::r#async::future(async move {
+			let resources = self.resources.lock();
+			let (metadata, _) = resources.get(id.as_ref())?;
+			Some(crate::from_slice(metadata).unwrap())
+		})
+	}
+
 	/// Scans every resource in ID order, because a memory store holds only what one bake or test produced. The cursor
 	/// is the last ID a page returned.
 	fn query(
@@ -156,6 +164,44 @@ impl ReadStorageBackend for MemoryStorageBackend {
 				// A resource deleted since the scan is simply left out.
 				if let Some(item) = ReadStorageBackend::read(self, ResourceId::new(id)).await {
 					items.push(item);
+				}
+			}
+			Ok(QueryPage { items, cursor })
+		})
+	}
+
+	fn query_metadata(&self, query: Query) -> BoxedFuture<'_, Result<QueryPage<SerializableResource>, QueryError>> {
+		crate::r#async::future(async move {
+			if query.limit == 0 {
+				return Ok(QueryPage {
+					items: Vec::new(),
+					cursor: None,
+				});
+			}
+			let resources = self.resources.lock();
+			let after = query.cursor.as_ref().map(|cursor| cursor.token.as_slice());
+			let mut aligned = rkyv::util::AlignedVec::<16>::new();
+			let mut ids = Vec::new();
+			for (id, (metadata, _)) in resources.iter() {
+				if after.is_some_and(|after| id.as_bytes() <= after) {
+					continue;
+				}
+				aligned.clear();
+				aligned.extend_from_slice(metadata);
+				let archived =
+					crate::archived_from_slice::<SerializableResource>(&aligned).map_err(|_| QueryError::StorageFailure)?;
+				if query.matches_archived(archived) {
+					ids.push(id.as_str());
+				}
+			}
+			ids.sort_unstable();
+			let cursor = (ids.len() > query.limit).then(|| QueryCursor::new(ids[query.limit - 1].as_bytes().to_vec()));
+			ids.truncate(query.limit);
+
+			let mut items = Vec::with_capacity(ids.len());
+			for id in ids {
+				if let Some((metadata, _)) = resources.get(id) {
+					items.push(crate::from_slice(metadata).map_err(|_| QueryError::StorageFailure)?);
 				}
 			}
 			Ok(QueryPage { items, cursor })

@@ -41,10 +41,22 @@ pub(super) struct BoundaryEdge {
 	pub(super) vertices: [u32; 2],
 }
 
+/// The `BoundaryGrid` struct holds reusable flat CSR scratch buffers for [`boundary_crosses`], avoiding one `Vec`
+/// allocation per grid cell.
+#[derive(Default)]
+pub(super) struct BoundaryGrid {
+	/// Per-cell edge counts during pass 1, then per-cell write cursors during pass 2.
+	counts: Vec<u32>,
+	/// Prefix-sum start offset of each cell in `entries` (`cell_count + 1` elements).
+	offsets: Vec<u32>,
+	/// Flat array of edge indices grouped by cell.
+	entries: Vec<u32>,
+}
+
 /// Returns whether two of `edges` cross or touch other than at a welded vertex they share.
 ///
 /// Edges are bucketed in a uniform grid over their bounds, so only edges that share a cell are tested.
-pub(super) fn boundary_crosses(edges: &[BoundaryEdge], cells: &mut Vec<Vec<u32>>) -> bool {
+pub(super) fn boundary_crosses(edges: &[BoundaryEdge], grid: &mut BoundaryGrid) -> bool {
 	if edges.len() < 2 {
 		return false;
 	}
@@ -59,28 +71,62 @@ pub(super) fn boundary_crosses(edges: &[BoundaryEdge], cells: &mut Vec<Vec<u32>>
 		}
 	}
 	let side = (edges.len() as f64).sqrt().ceil().max(1.0) as usize;
+	let cell_count = side * side;
 	let extent = [0, 1].map(|axis| (maximum[axis] - minimum[axis]).max(f64::MIN_POSITIVE));
 	let cell_of = |value: f64, axis: usize| {
 		(((value - minimum[axis]) / extent[axis] * side as f64) as usize).min(side - 1)
 	};
-	// The grid only grows, so cells keep their memory across calls of different sizes.
-	if cells.len() < side * side {
-		cells.resize_with(side * side, Vec::new);
-	}
-	let cells = &mut cells[..side * side];
-	cells.iter_mut().for_each(Vec::clear);
-	for (index, edge) in edges.iter().enumerate() {
+
+	// Pass 1: count how many edges overlap each cell.
+	grid.counts.clear();
+	grid.counts.resize(cell_count, 0);
+	let mut total_entries = 0usize;
+	for edge in edges {
 		let [x0, x1] = [edge.from[0].min(edge.to[0]), edge.from[0].max(edge.to[0])].map(|x| cell_of(x, 0));
 		let [y0, y1] = [edge.from[1].min(edge.to[1]), edge.from[1].max(edge.to[1])].map(|y| cell_of(y, 1));
 		for y in y0..=y1 {
+			let row = y * side;
 			for x in x0..=x1 {
-				cells[y * side + x].push(index as u32);
+				grid.counts[row + x] += 1;
+				total_entries += 1;
 			}
 		}
 	}
-	for cell in cells.iter() {
-		for (position, &a) in cell.iter().enumerate() {
-			for &b in &cell[position + 1..] {
+
+	// Prefix sum into `offsets` and reuse `counts` as per-cell write cursors.
+	grid.offsets.clear();
+	grid.offsets.reserve(cell_count + 1);
+	let mut running = 0u32;
+	for count in &mut grid.counts {
+		grid.offsets.push(running);
+		let cell_entries = *count;
+		*count = running;
+		running += cell_entries;
+	}
+	grid.offsets.push(running);
+
+	// Pass 2: scatter edge indices into the flat CSR buffer.
+	grid.entries.resize(total_entries, 0);
+	for (index, edge) in edges.iter().enumerate() {
+		let [x0, x1] = [edge.from[0].min(edge.to[0]), edge.from[0].max(edge.to[0])].map(|x| cell_of(x, 0));
+		let [y0, y1] = [edge.from[1].min(edge.to[1]), edge.from[1].max(edge.to[1])].map(|y| cell_of(y, 1));
+		let index = index as u32;
+		for y in y0..=y1 {
+			let row = y * side;
+			for x in x0..=x1 {
+				let cursor = &mut grid.counts[row + x];
+				grid.entries[*cursor as usize] = index;
+				*cursor += 1;
+			}
+		}
+	}
+
+	for cell in 0..cell_count {
+		let start = grid.offsets[cell] as usize;
+		let end = grid.offsets[cell + 1] as usize;
+		let slice = &grid.entries[start..end];
+		for (position, &a) in slice.iter().enumerate() {
+			for &b in &slice[position + 1..] {
 				let (a, b) = (&edges[a as usize], &edges[b as usize]);
 				if a.vertices.iter().any(|vertex| b.vertices.contains(vertex)) {
 					continue;
@@ -130,7 +176,7 @@ pub(super) struct MapScratch {
 	local_of_vertex: Vec<u32>,
 	/// The welded vertex of each local vertex.
 	vertices: Vec<u32>,
-	pub(super) cells: Vec<Vec<u32>>,
+	pub(super) cells: BoundaryGrid,
 	boundary: Vec<BoundaryEdge>,
 }
 

@@ -89,7 +89,7 @@ pub struct Image {
 	pub cpu_readable: bool,
 	/// Baked lighting maps stored as named binary subresources of this image.
 	#[serde(default)]
-	pub ibl: Option<ImageIBL>,
+	pub ibl: Option<Box<ImageIBL>>,
 	/// Calibration metadata present when this image is a normalized photometric intensity map.
 	#[serde(default)]
 	pub photometry: Option<ImagePhotometry>,
@@ -120,7 +120,7 @@ mod tests {
 			array_layers: 1,
 			mip_count: 4,
 			cpu_readable: false,
-			ibl: Some(ImageIBL {
+			ibl: Some(Box::new(ImageIBL {
 				diffuse_irradiance: ImageSubresource {
 					format: Formats::RGBA16F,
 					gamma: Gamma::Linear,
@@ -135,7 +135,7 @@ mod tests {
 					mip_count: 8,
 					array_layers: 1,
 				},
-			}),
+			})),
 			photometry: None,
 		};
 		let model = Link::<Image>::new("texture.image");

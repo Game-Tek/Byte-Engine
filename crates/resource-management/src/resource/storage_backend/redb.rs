@@ -22,6 +22,8 @@ pub struct ReDBStorageBackend {
 	storage_mode: ResourceStorageMode,
 	image_compression: ResourceGpuCompressionPolicy,
 	packed_allocator: Option<PackedResourceAllocator>,
+	/// Read-only handle to `resources.pack` kept open in packed mode so reads map ranges without reopening the file.
+	packed_file: Option<std::fs::File>,
 	/// Whether the resources table was empty when opened.
 	opened_empty: bool,
 	/// Monotonic suffix for staging files; collisions retry with the next value.
@@ -256,12 +258,16 @@ impl ReDBStorageBackend {
 		packed_allocator: Option<PackedResourceAllocator>,
 		opened_empty: bool,
 	) -> Self {
+		let packed_file = (settings.storage_mode == ResourceStorageMode::Packed)
+			.then(|| std::fs::File::open(base_path.join(PACKED_RESOURCES_FILE)).ok())
+			.flatten();
 		Self {
 			db,
 			base_path,
 			storage_mode: settings.storage_mode,
 			image_compression: settings.image_compression,
 			packed_allocator,
+			packed_file,
 			opened_empty,
 			next_staging_file: AtomicU64::new(0),
 			unsynced_payloads: Mutex::new(Vec::new()),
@@ -424,6 +430,20 @@ impl ReDBStorageBackend {
 				(file, file_size, 0)
 			}
 			ResourceStorageMode::Packed => {
+				if let Some(file) = &self.packed_file {
+					let file_size = file.metadata().ok()?.len();
+					let reader = StoredResourceReader::mapped(
+						file,
+						file_size,
+						packed_offset?,
+						stored_size,
+						resource.size(),
+						resource.encoding(),
+						packed_lease,
+					)
+					.ok()?;
+					return Some(Box::new(reader));
+				}
 				let file = AsyncFile::open(self.base_path.join(PACKED_RESOURCES_FILE)).await.ok()?;
 				let file_size = file.metadata().await.ok()?.len();
 				(file, file_size, packed_offset?)
@@ -454,6 +474,16 @@ impl ReDBStorageBackend {
 
 		let (resource, packed_offset) = self.read_record(id)?;
 		Some((resource, packed_offset, None))
+	}
+
+	/// Reads resource metadata without opening any payload or packed-offset table.
+	fn read_metadata_record(&self, id: ResourceId) -> Option<SerializableResource> {
+		let read = self.begin_read().ok()?;
+		let table = read.open_table(RESOURCES_TABLE).ok()?;
+		table
+			.get(&id)
+			.ok()?
+			.map(|data| crate::from_slice::<SerializableResource>(data.value()).ok())?
 	}
 
 	/// Reads resource metadata and its optional packed offset from one redb snapshot.
@@ -672,7 +702,7 @@ impl ReDBStorageBackend {
 						u64::try_from(resource.stored_size()).expect("stored resource size should fit in u64"),
 					));
 				}
-				update_indexes(&mut class_table, &mut property_table, &resource, id.0, false);
+				update_resource_indexes(&mut class_table, &mut property_table, &resource, id.0, false);
 			}
 			let _ = resources_table.remove(&id);
 			let _ = packed_offsets.remove(&id);
@@ -825,7 +855,10 @@ impl ReDBStorageBackend {
 			}
 
 			items.push(resource_key);
-			last_key = Some(key.to_vec());
+			// Only the last item on a full page can become the continuation cursor.
+			if items.len() == query.limit {
+				last_key = Some(key.to_vec());
+			}
 		}
 
 		Ok(QueryPage {
@@ -859,6 +892,11 @@ impl ReadStorageBackend for ReDBStorageBackend {
 		id: crate::ResourceId<'a>,
 	) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>> {
 		Box::pin(self.read_resource(ResourceId::from(id.as_ref())))
+	}
+
+	fn read_metadata<'a>(&'a self, id: crate::ResourceId<'a>) -> BoxedFuture<'a, Option<SerializableResource>> {
+		let id = ResourceId::from(id.as_ref());
+		r#async::future(async move { self.read_metadata_record(id) })
 	}
 
 	fn query(
@@ -897,6 +935,50 @@ impl ReadStorageBackend for ReDBStorageBackend {
 						.await
 						.ok_or(QueryError::StorageFailure)?,
 				);
+			}
+
+			Ok(QueryPage {
+				items,
+				cursor: page.cursor,
+			})
+		})
+	}
+
+	fn query_metadata(&self, query: Query) -> BoxedFuture<'_, Result<QueryPage<SerializableResource>, QueryError>> {
+		r#async::future(async move {
+			if query.limit == 0 {
+				return Ok(QueryPage {
+					items: Vec::new(),
+					cursor: None,
+				});
+			}
+
+			if let Some(cursor) = &query.cursor
+				&& cursor.token.is_empty()
+			{
+				return Err(QueryError::InvalidCursor);
+			}
+
+			let page = self.query_index(&query)?;
+			if page.items.is_empty() && query.cursor.is_none() {
+				if self.opened_empty {
+					log::warn!(
+						"Query for {} resources matched nothing because the resource store was empty when opened. The most likely cause is a development run on a fresh store, which bakes resources only on first request; later runs will find them.",
+						query.class
+					);
+				} else {
+					log::info!("Query for {} resources matched nothing.", query.class);
+				}
+			}
+			let read = self.begin_read().map_err(|_| QueryError::StorageFailure)?;
+			let table = read.open_table(RESOURCES_TABLE).map_err(|_| QueryError::StorageFailure)?;
+			let mut items = Vec::with_capacity(page.items.len());
+			for resource_key in page.items {
+				let serialized = table
+					.get(&ResourceId(resource_key))
+					.map_err(|_| QueryError::StorageFailure)?
+					.ok_or(QueryError::StorageFailure)?;
+				items.push(crate::from_slice(serialized.value()).map_err(|_| QueryError::StorageFailure)?);
 			}
 
 			Ok(QueryPage {
@@ -1192,15 +1274,12 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 			for (resource_id, packed_range, producer, references, resource, serialized) in &prepared {
 				let mut replaced_range = None;
 				if let Some(existing) = resources_table.get(resource_id).map_err(|_| ())? {
-					let existing: SerializableResource = crate::from_slice(existing.value()).map_err(|_| ())?;
+					let existing = crate::archived_from_slice::<SerializableResource>(existing.value()).map_err(|_| ())?;
 					if self.storage_mode == ResourceStorageMode::Packed {
 						let offset = packed_offsets.get(resource_id).map_err(|_| ())?.ok_or(())?.value();
-						replaced_range = Some(PackedRange::new(
-							offset,
-							u64::try_from(existing.stored_size()).map_err(|_| ())?,
-						));
+						replaced_range = Some(PackedRange::new(offset, u64::from(existing.stored_size.to_native())));
 					}
-					update_indexes(&mut class_table, &mut property_table, &existing, resource_id.0, false);
+					remove_archived_indexes(&mut class_table, &mut property_table, existing, resource_id.0);
 				}
 				replaced_ranges.push(replaced_range);
 
@@ -1210,7 +1289,7 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 				} else {
 					let _ = packed_offsets.remove(resource_id);
 				}
-				update_indexes(&mut class_table, &mut property_table, resource, resource_id.0, true);
+				update_resource_indexes(&mut class_table, &mut property_table, resource, resource_id.0, true);
 
 				if let Some(producer) = producer {
 					let tables = match provenance.as_mut() {
@@ -1910,10 +1989,11 @@ fn extract_string(value: &QueryableValue) -> Option<&str> {
 	}
 }
 
-fn update_indexes(
+fn update_indexes<'a>(
 	class_table: &mut redb::Table<&[u8], [u8; 16]>,
 	property_table: &mut redb::Table<&[u8], [u8; 16]>,
-	resource: &SerializableResource,
+	class: &str,
+	properties: impl IntoIterator<Item = (&'a str, &'a str)>,
 	resource_key: [u8; 16],
 	insert: bool,
 ) {
@@ -1924,12 +2004,49 @@ fn update_indexes(
 			let _ = table.remove(key);
 		}
 	};
-	apply(class_table, &class_index_key(&resource.class, resource_key));
-	for QueryableProperty { name, value } in &resource.queryable_properties {
-		if let Some(value) = extract_string(value) {
-			apply(property_table, &property_index_key(&resource.class, name, value, resource_key));
-		}
+	apply(class_table, &class_index_key(class, resource_key));
+	for (name, value) in properties {
+		apply(property_table, &property_index_key(class, name, value, resource_key));
 	}
+}
+
+fn update_resource_indexes(
+	class_table: &mut redb::Table<&[u8], [u8; 16]>,
+	property_table: &mut redb::Table<&[u8], [u8; 16]>,
+	resource: &SerializableResource,
+	resource_key: [u8; 16],
+	insert: bool,
+) {
+	let properties = resource
+		.queryable_properties
+		.iter()
+		.filter_map(|QueryableProperty { name, value }| extract_string(value).map(|value| (name.as_str(), value)));
+	update_indexes(class_table, property_table, &resource.class, properties, resource_key, insert);
+}
+
+/// Removes index rows for an archived resource without deserializing it.
+fn remove_archived_indexes(
+	class_table: &mut redb::Table<&[u8], [u8; 16]>,
+	property_table: &mut redb::Table<&[u8], [u8; 16]>,
+	resource: &crate::ArchivedSerializableResource,
+	resource_key: [u8; 16],
+) {
+	use crate::resource::model::ArchivedQueryableValue;
+
+	let properties = resource.queryable_properties.iter().map(|property| {
+		let value = match &property.value {
+			ArchivedQueryableValue::String(value) => value.as_str(),
+		};
+		(property.name.as_str(), value)
+	});
+	update_indexes(
+		class_table,
+		property_table,
+		resource.class.as_str(),
+		properties,
+		resource_key,
+		false,
+	);
 }
 
 const RESOURCES_TABLE: redb::TableDefinition<[u8; 16], &[u8]> = redb::TableDefinition::new("resources");

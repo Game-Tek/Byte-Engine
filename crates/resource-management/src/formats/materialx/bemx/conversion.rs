@@ -1,6 +1,6 @@
 //! Walks a resolved MaterialX graph and adds the BEMX nodes that reproduce it.
 
-use std::collections::HashMap;
+use utils::hash::HashMap;
 
 use super::Texture;
 use super::error::ConvertError;
@@ -99,11 +99,11 @@ impl<'a, 'd> Converter<'a, 'd> {
 				parent: None,
 				arguments: Vec::new(),
 			}],
-			scopes: HashMap::new(),
-			expansions: HashMap::new(),
-			implementations: HashMap::new(),
-			values: HashMap::new(),
-			constants: HashMap::new(),
+			scopes: HashMap::default(),
+			expansions: HashMap::default(),
+			implementations: HashMap::default(),
+			values: HashMap::default(),
+			constants: HashMap::default(),
 			geometry: [None; 7],
 		}
 	}

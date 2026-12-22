@@ -5,7 +5,7 @@
 //! reuses it: one output image per path, growable staging, vertex, and index buffers, a pool of source images keyed by
 //! format and size, and one kernel per distinct material program.
 
-use std::collections::HashMap;
+use utils::hash::HashMap;
 
 use ghi::{
 	context::{Context as _, ContextCreate as _},
@@ -147,7 +147,7 @@ impl GPUThumbnailProcessor {
 			vertices,
 			indices,
 			images: Vec::new(),
-			materials: HashMap::new(),
+			materials: HashMap::default(),
 		})
 	}
 

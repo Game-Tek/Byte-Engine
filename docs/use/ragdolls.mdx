@@ -1,0 +1,285 @@
+---
+title: Build a ragdoll
+description: Turn an animated character into a ragdoll by reading its bones, giving each limb a physics body that poses its bone, and joining the bodies with constraints.
+icon: Bone
+---
+
+When a character is hit or falls, let physics take over its pose. Give each
+limb a body where the limb is, join the bodies as a skeleton is joined, and
+anchor the character's bones to them. The character then falls from the pose
+and with the speed it had.
+
+This page builds a torso and one arm. The other arm, the legs, and the head
+follow the same steps.
+
+## Prepare the character
+
+Set up two things when you create the character:
+
+- Add the `Scene` component. The limbs then belong to the character, and
+  deleting the character deletes them.
+- Create the [capsule that keeps it out of walls](/docs/use/characters) as an
+  entity of its own, not as a component of the character. You can then delete
+  the capsule when the ragdoll starts, so it doesn't push the limbs away.
+
+```rust
+let character = app.world()
+	.create(RenderableMesh::resource("characters/hero.glb"))
+	.with(animator)
+	.with(Transform::from_position(start))
+	.with(byte_engine::gameplay::Scene)
+	.handle();
+```
+
+## Describe the limbs
+
+Make a table of the limbs. Each one is a capsule from one bone to the next,
+and poses the first. Use the bone names of your skeleton, and masses that add
+up to a believable weight:
+
+```rust
+struct Limb {
+	bone: &'static str,
+	end: &'static str,
+	radius: f32,
+	mass: f32,
+}
+
+const HIPS: usize = 0;
+const CHEST: usize = 1;
+const UPPER_ARM: usize = 2;
+const FOREARM: usize = 3;
+
+const LIMBS: [Limb; 4] = [
+	Limb { bone: "Hips", end: "Spine2", radius: 0.12, mass: 14.0 },
+	Limb { bone: "Spine2", end: "Neck", radius: 0.14, mass: 26.0 },
+	Limb { bone: "LeftArm", end: "LeftForeArm", radius: 0.05, mass: 2.5 },
+	Limb { bone: "LeftForeArm", end: "LeftHand", radius: 0.04, mass: 2.0 },
+];
+```
+
+You don't need a limb for every bone. A bone without one, such as a finger,
+keeps its animated pose and moves with its parent.
+
+## Read where the bones are
+
+Anchor an empty entity to each bone. The animation system then reports where
+the bone is, relative to the character, in its next step. Wait for one report
+for each bone in a [gameplay task](/docs/use/gameplay-tasks), then delete the
+entities:
+
+```rust
+/// Returns where `bones` are in the world, for a `character` that stands at `standing`.
+async fn read_bones<const N: usize>(
+	world: &MessageScope,
+	character: Handle,
+	standing: &Transform,
+	bones: [&'static str; N],
+) -> [Transform; N] {
+	// Listen before creating the anchors, so no report is missed.
+	let mut reports = world.channel::<ParentedTransformationUpdate>().listener();
+	let marks = bones.map(|bone| {
+		let mark = world.create(SceneNode::under(character)).handle();
+		let anchor = world.create(Anchor::new(Bone::new(character, bone), mark)).handle();
+		(mark, anchor)
+	});
+
+	let mut places = [(); N].map(|_| Transform::identity());
+	for _ in 0..N {
+		let is_mark = |report: &ParentedTransformationUpdate| marks.iter().position(|(mark, _)| *mark == report.handle());
+		let report = reports.recv_where(|report| is_mark(report).is_some()).await;
+		if let Some(bone) = is_mark(&report) {
+			places[bone] = standing.compose(report.local());
+		}
+	}
+
+	let deletions = world.channel::<DeleteMessage>();
+	for (mark, anchor) in marks {
+		deletions.send(DeleteMessage::new(anchor));
+		deletions.send(DeleteMessage::new(mark));
+	}
+	places
+}
+```
+
+A misspelled bone name logs an error and is never reported, so the task keeps
+waiting. Check the log if a character doesn't fall.
+
+## Give each limb a body
+
+Place each body in the middle of its limb. A capsule runs along its +Y axis,
+so turn the body until +Y points from the first bone to the next:
+
+```rust
+/// Returns the transform halfway from `start` to `end` whose +Y axis points at `end`.
+fn between(start: Point, end: Point) -> Transform {
+	let along = (end - start).normalized().unwrap_or(UnitVector::y_axis());
+	// Turns +Y to +Z, which `orientation_from_direction` turns to the limb.
+	let upright = Orientation::try_from_axis_angle(UnitVector::<WorldSpace>::x_axis(), Radians::new(FRAC_PI_2))
+		.unwrap_or_default();
+	let orientation = orientation_from_direction(along).compose(upright);
+	Transform::new(start + (end - start) * 0.5, Scale::identity(), orientation)
+}
+```
+
+Create the body, then an anchor from the body to the bone. The anchor's offset
+is where the bone is relative to the body, which `relative_to` returns, so the
+bone stays in place as physics takes over:
+
+```rust
+/// Creates the body of `limb`, which poses its bone from now on.
+fn create_limb(
+	world: &MessageScope,
+	character: Handle,
+	limb: &Limb,
+	bone: &Transform,
+	end: Point,
+	velocity: Vector,
+) -> (Handle, Transform) {
+	let start = bone.get_position();
+	let place = between(start, end);
+	let shape = Shapes::capsule(limb.radius, start.distance_to(end) + 2.0 * limb.radius, Point::origin());
+	let body = world
+		.create(
+			Body::new(BodyTypes::Dynamic, shape)
+				.with_mass(limb.mass)
+				.with_friction(0.8)
+				.with_velocity(velocity),
+		)
+		.with(place.clone())
+		.with(SceneNode::under(character))
+		.handle();
+	world
+		.create(Anchor::new(body, Bone::new(character, limb.bone)).with_offset(bone.relative_to(&place)))
+		.with(SceneNode::under(character));
+	(body, place)
+}
+```
+
+## Join the limbs
+
+Use a `ball` constraint for the waist, neck, shoulders, and hips, and a `hinge`
+for the elbows and knees. A constraint takes its axis and anchors as each body
+has them, so turn them from the world into the bodies:
+
+```rust
+/// Returns `vector` as the body at `place` has it.
+fn local(place: &Transform, vector: Vector) -> Vector<LocalSpace> {
+	Vector::from_array(place.get_orientation().inverse().rotate_vector(vector).to_array())
+}
+
+/// Holds two bodies together at `point`.
+fn joined_at(joint: Constraint, first: &Transform, second: &Transform, point: Point) -> Constraint {
+	let anchor = |place: &Transform| Point::origin() + local(place, point - place.get_position());
+	joint.with_anchors(anchor(first), anchor(second))
+}
+
+/// Returns a ball joint at the start of the limb `second`, which leans up to `lean` and twists up to `twist` radians.
+fn ball(first: &(Handle, Transform), second: &(Handle, Transform), point: Point, lean: f32, twist: f32) -> Constraint {
+	let along = second.1.get_orientation().rotate_vector(Vector::new(0.0, 1.0, 0.0));
+	let axis = local(&first.1, along).normalized().unwrap_or(UnitVector::y_axis());
+	let twist = Radians::new(-twist)..=Radians::new(twist);
+	let joint = Constraint::ball(first.0, second.0, axis, Some(Radians::new(lean)), Some(twist));
+	joined_at(joint, &first.1, &second.1, point)
+}
+```
+
+Limits count from the pose the bodies start in, not from a rest pose. An elbow
+that's already bent has less left to fold and more to straighten, so subtract
+the bend it starts with:
+
+```rust
+/// Returns an elbow at `elbow`, which folds the forearm toward `ahead`, the way the character faces.
+fn elbow(upper: &(Handle, Transform), lower: &(Handle, Transform), elbow: Point, ahead: Vector) -> Constraint {
+	const FOLD: f32 = 2.4;
+	let up = Vector::new(0.0, 1.0, 0.0);
+	let upper_along = upper.1.get_orientation().rotate_vector(up);
+	let lower_along = lower.1.get_orientation().rotate_vector(up);
+	let bend = upper_along.dot(lower_along).clamp(-1.0, 1.0).acos();
+	// A bent arm shows which way it folds. A straight one doesn't, so use where the character faces.
+	let pin = if bend > 0.2 { upper_along.cross(lower_along) } else { upper_along.cross(ahead) };
+	let axis = local(&upper.1, pin).normalized().unwrap_or(UnitVector::x_axis());
+	let limit = Radians::new(-bend)..=Radians::new((FOLD - bend).max(0.0));
+	joined_at(Constraint::hinge(upper.0, lower.0, axis, Some(limit)), &upper.1, &lower.1, elbow)
+}
+```
+
+A knee is the same hinge with `-ahead`, because it folds backward.
+
+Bodies that a ball or hinge joins don't collide with each other, so the limbs
+can overlap at the joint.
+
+## Let the character fall
+
+Put the steps together. Stop moving the character before you call this,
+because its bones are placed relative to where it stands:
+
+```rust
+/// Turns `character`, which stands at `standing` and moves at `velocity`, into a ragdoll.
+async fn ragdoll(world: &MessageScope, character: Handle, capsule: Handle, standing: Transform, velocity: Vector) {
+	// Read both ends of every limb in the same frame: every bone, then every end.
+	let names: [_; 2 * LIMBS.len()] = std::array::from_fn(|index| match LIMBS.get(index) {
+		Some(limb) => limb.bone,
+		None => LIMBS[index - LIMBS.len()].end,
+	});
+	let bones = read_bones(world, character, &standing, names).await;
+	world.channel::<DeleteMessage>().send(DeleteMessage::new(capsule));
+
+	let limbs: [_; LIMBS.len()] = std::array::from_fn(|limb| {
+		create_limb(world, character, &LIMBS[limb], &bones[limb], bones[LIMBS.len() + limb].get_position(), velocity)
+	});
+	let start = |limb: usize| bones[limb].get_position();
+	let ahead = standing.get_orientation().rotate_vector(Vector::new(0.0, 0.0, 1.0));
+	let joints = [
+		ball(&limbs[HIPS], &limbs[CHEST], start(CHEST), 0.5, 0.4),
+		ball(&limbs[CHEST], &limbs[UPPER_ARM], start(UPPER_ARM), 1.4, 0.7),
+		elbow(&limbs[UPPER_ARM], &limbs[FOREARM], start(FOREARM), ahead),
+	];
+	for joint in joints {
+		world.create(joint).with(SceneNode::under(character));
+	}
+
+	// The animation system needs the character's place to pose its bones from the bodies.
+	world
+		.channel::<TransformationUpdate>()
+		.send(TransformationUpdate::new(character, standing));
+}
+```
+
+Spawn it on the character's task when the hit arrives, so it ends if the
+character is deleted:
+
+```rust
+let world = app.world().clone();
+tasks.spawn_on(character, move |_: Tasks<Game>| async move {
+	ragdoll(&world, character, capsule, standing, velocity).await;
+});
+```
+
+To let go of the ragdoll and return to the animation, delete the bodies.
+
+## Tune the fall
+
+- **Push the limb that was hit.** Add the push divided by the limb's mass to
+  that body's velocity in `create_limb`. Cap the speed it adds, or a light
+  forearm flies off.
+- **Keep each limb's own motion.** Read the bones in two consecutive ticks. Use
+  how far each limb moved, divided by the tick's time, as its velocity.
+- **Stiffen loose joints.** Add `with_resistance(Resistance::Linear { stiffness })`
+  to a joint that flops. Start with about 40 newton-meters per radian at the
+  waist and 4 at a shoulder.
+- **Follow the fall.** The character's entity stays where it stood. Listen for
+  the hips body's transformation updates to play a sound when it lands or to
+  keep a camera on it.
+
+## Rust API
+
+- [`Anchor`](/docs/api/latest/byte_engine/gameplay/anchor/Anchor)
+- [`Bone`](/docs/api/latest/byte_engine/animation/system/Bone)
+- [`Constraint`](/docs/api/latest/byte_engine/simulation/physics/constraint/Constraint)
+- [`Resistance`](/docs/api/latest/byte_engine/simulation/physics/constraint/Resistance)
+- [`Transform::relative_to`](/docs/api/latest/byte_engine/simulation/space/transform/Transform#method.relative_to)
+
+For the rules bones follow, see
+[Anchored bones](/docs/reference/animation/animators#anchored-bones). For joint
+limits, see [Constraints](/docs/reference/physics#constraints).

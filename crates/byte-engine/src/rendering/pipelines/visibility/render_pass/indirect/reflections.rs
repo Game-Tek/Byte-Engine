@@ -185,8 +185,11 @@ impl ScreenSpaceReflections {
 
 	/// Returns the reflection light pyramid's compiled pipelines, or `None` while one is still compiling, which holds
 	/// the frame back.
-	pub(in super::super) fn pipelines(&self, pipeline_manager: &PipelineManagerClient) -> Option<[ghi::PipelineHandle; 2]> {
-		self.pipelines.resolve(pipeline_manager)
+	pub(in super::super) fn pipelines(
+		&self,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+	) -> Option<[ghi::PipelineHandle; 2]> {
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Uploads this frame's reprojection into the previous frame's lit image and depth, the texel scales of the

@@ -5,7 +5,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use super::*;
 use crate::ui::style::uniform_scale;
@@ -37,6 +37,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 	draw_list.blurs.clear();
 	draw_list.images.clear();
 	draw_list.materials.clear();
+	draw_list.clip_masks.clear();
 	draw_list.motions.clear();
 	draw_list.motion_interval = render.motion_interval();
 	let mut curve_count = 0;
@@ -45,7 +46,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 	for element in render.elements() {
 		let place = UiDrawPlace::of(
 			&element.placement,
-			placement_clip_mask(render, &element.placement, &mut draw_list.motions),
+			placement_clip_mask(render, &element.placement, &mut draw_list.motions, &mut draw_list.clip_masks),
 		);
 		let size = element.placement.size;
 		// The box already follows the inherited scale; every length the layers draw with follows it here.
@@ -75,16 +76,19 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 				if !matches!(kind, LayerKind::Fill) {
 					continue;
 				}
-				paint.material = Some(draw_list.materials.len() as u32);
 				draw_list.materials.push(UiMaterialFill {
-					material: material.clone(),
+					material: (**material).clone(),
 					scale: element.placement.scale,
 				});
+				paint.material = NonZeroU32::new(draw_list.materials.len() as u32);
 			}
-			let stroke_widths = kind.stroke_widths();
-			if matches!(kind, LayerKind::Stroke { .. }) && stroke_widths.is_none() {
-				continue;
-			}
+			let kind = match kind {
+				LayerKind::Stroke { .. } => match kind.stroke_widths() {
+					Some(widths) => LayerKind::Stroke { widths },
+					None => continue,
+				},
+				other => other,
+			};
 			// A sector or trapezoid has no closed-form blur, so its outer shadow is blurred offscreen; inset ones are not drawn.
 			if let LayerKind::Shadow(shadow) = kind
 				&& shape.is_some()
@@ -111,7 +115,6 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 				corner_exponent: element.corner_exponent,
 				shape,
 				layer_kind: kind,
-				stroke_widths: stroke_widths.unwrap_or_default(),
 				// A shadow's own softness is its sigma, and fading it at the box's edge would cut an outer shadow off.
 				fade: match kind {
 					LayerKind::Shadow(_) => EdgeFeather::none(),
@@ -145,7 +148,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 	for curve in render.curves() {
 		let place = UiDrawPlace::of(
 			&curve.placement,
-			placement_clip_mask(render, &curve.placement, &mut draw_list.motions),
+			placement_clip_mask(render, &curve.placement, &mut draw_list.motions, &mut draw_list.clip_masks),
 		);
 		let size = curve.placement.size;
 
@@ -194,7 +197,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 	for path in render.paths() {
 		let place = UiDrawPlace::of(
 			&path.placement,
-			placement_clip_mask(render, &path.placement, &mut draw_list.motions),
+			placement_clip_mask(render, &path.placement, &mut draw_list.motions, &mut draw_list.clip_masks),
 		);
 		let size = path.placement.size;
 		// A relative gradient spans the path's box in path units: its view box, or its own size without one.
@@ -271,7 +274,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 		draw_list.images.push(UiImageDrawElement {
 			place: UiDrawPlace::of(
 				&image.placement,
-				placement_clip_mask(render, &image.placement, &mut draw_list.motions),
+				placement_clip_mask(render, &image.placement, &mut draw_list.motions, &mut draw_list.clip_masks),
 			),
 			image_id: image.image_id,
 			version: image.version,
@@ -283,7 +286,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 	}
 
 	for text in render.texts() {
-		let clip_mask = placement_clip_mask(render, &text.placement, &mut draw_list.motions);
+		let clip_mask = placement_clip_mask(render, &text.placement, &mut draw_list.motions, &mut draw_list.clip_masks);
 		let mut color = text.color;
 		color.a *= text.placement.opacity;
 		// Filter before touching retained strings so hidden text cannot discard reusable storage.

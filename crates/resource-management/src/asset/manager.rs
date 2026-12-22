@@ -1232,7 +1232,7 @@ impl<'s> AssetWorkers<'s> {
 		let mut inputs = inputs.into_inner();
 		// What the bake read back of its own resources is no input: it is the result.
 		inputs.retain(
-			|input| !matches!(input, BakeInput::Resource { id: read, .. } if read == id.as_ref() || outputs.contains(read)),
+			|input| !matches!(input, BakeInput::Resource { id: read, .. } if read == id.as_ref() || outputs.binary_search(read).is_ok()),
 		);
 
 		// Only bakes of `id` change its outputs, and one runs at a time.
@@ -1383,7 +1383,7 @@ impl<'s> AssetWorkers<'s> {
 		use utils::r#async::StreamExt as _;
 
 		let checks = inputs.iter().map(|input| {
-			let origin = origin();
+			let origin = &origin;
 
 			async move { (input, self.input_changed(input, origin).await) }
 		});
@@ -1404,12 +1404,12 @@ impl<'s> AssetWorkers<'s> {
 	}
 
 	/// Checks if one recorded input still matches, freshening referenced resources first.
-	async fn input_changed(&self, input: &BakeInput, origin: BakeOrigin<'s>) -> InputCheck {
+	async fn input_changed(&self, input: &BakeInput, origin: &impl Fn() -> BakeOrigin<'s>) -> InputCheck {
 		let changed = match input {
 			BakeInput::Source { id, version } => source_changed(id, version, self.manager.storage_backend.as_ref()).await,
 			BakeInput::Resource { id, fingerprint } => {
 				// The dispatch is boxed because the dependency's own check re-enters this function.
-				let baked = Box::pin(self.dispatch_bake_in_scope(id, BakeMode::IfStale, origin)).await;
+				let baked = Box::pin(self.dispatch_bake_in_scope(id, BakeMode::IfStale, origin())).await;
 				let current = match baked {
 					Ok(_) => self
 						.manager
@@ -1433,7 +1433,7 @@ impl<'s> AssetWorkers<'s> {
 			} => {
 				let query = BakeInput::recorded_query(class, predicates);
 
-				!matches!(self.query_matches(&query, origin).await, Ok((_, current)) if current == *fingerprint)
+				!matches!(self.query_matches(&query, origin()).await, Ok((_, current)) if current == *fingerprint)
 			}
 			BakeInput::Listing { pattern, fingerprint } => {
 				!matches!(self.manager.source_listing(pattern).await, Ok((_, current)) if current == *fingerprint)

@@ -859,7 +859,7 @@ pub(super) enum Atoms<'a> {
 		operator: crate::UnaryOperators,
 	},
 	/// A `when` used as an operand. It is a whole operand, so precedence treats it like a group.
-	Branch(Node<'a>),
+	Branch(Box<Node<'a>>),
 	VariableDeclaration {
 		name: &'a str,
 		r#type: TypeName<'a>,

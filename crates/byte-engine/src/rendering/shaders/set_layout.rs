@@ -475,14 +475,14 @@ pub const MAX_IMAGE_ARRAY_ELEMENTS: usize = 15;
 pub const CUBE_FACES: u32 = 6;
 
 /// The `Resource` enum names one concrete resource for a BESL binding, for [`create_sets`] to bind by name.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Resource {
 	Buffer(&'static str, ghi::BaseBufferHandle),
 	Image(&'static str, ghi::ImageOrSwapchain),
 	/// One mip of every face of a cube, through one 2D-array view; see [`Resource::cube_mip`].
 	CubeMip(&'static str, ghi::BaseImageHandle, u32),
 	/// The first `count` images of an arrayed storage-image binding, element by element.
-	ImageArray(&'static str, [Option<ghi::BaseImageHandle>; MAX_IMAGE_ARRAY_ELEMENTS]),
+	ImageArray(&'static str, Box<[Option<ghi::BaseImageHandle>; MAX_IMAGE_ARRAY_ELEMENTS]>),
 	CombinedImageSampler(&'static str, ghi::BaseImageHandle, ghi::SamplerHandle, ghi::Layouts),
 	/// The previous frame's copy of a per-frame image, such as a history target, with its sampler; see
 	/// [`Resource::previous_frame`].
@@ -522,7 +522,7 @@ impl Resource {
 		for (element, image) in elements.iter_mut().zip(images) {
 			*element = Some(*image);
 		}
-		Self::ImageArray(name, elements)
+		Self::ImageArray(name, Box::new(elements))
 	}
 
 	pub fn combined_image_sampler(
@@ -585,24 +585,24 @@ impl Resource {
 		slot: ghi::ResourceSlot,
 		writes: &mut SmallVec<[ghi::DescriptorWrite; 8]>,
 	) {
-		match *self {
+		match self {
 			Self::Buffer(_, buffer) => {
-				writes.push(ghi::DescriptorWrite::buffer(set, slot, buffer));
+				writes.push(ghi::DescriptorWrite::buffer(set, slot, *buffer));
 			}
 			Self::Image(_, ghi::ImageOrSwapchain::Image(image)) => {
-				writes.push(ghi::DescriptorWrite::image(set, slot, image, ghi::Layouts::General));
+				writes.push(ghi::DescriptorWrite::image(set, slot, *image, ghi::Layouts::General));
 			}
 			Self::Image(_, ghi::ImageOrSwapchain::Swapchain(swapchain)) => {
-				writes.push(ghi::DescriptorWrite::swapchain(set, slot, swapchain));
+				writes.push(ghi::DescriptorWrite::swapchain(set, slot, *swapchain));
 			}
 			// One 2D-array view holds the mip of every face, which the shader selects as `name[face]`.
 			Self::CubeMip(_, image, mip_level) => {
 				writes.push(ghi::DescriptorWrite::image_mip(
 					set,
 					slot,
-					image,
+					*image,
 					ghi::Layouts::General,
-					mip_level,
+					*mip_level,
 				));
 			}
 			Self::ImageArray(_, images) => {
@@ -617,12 +617,12 @@ impl Resource {
 			}
 			Self::CombinedImageSampler(_, image, sampler, layout) => {
 				writes.push(ghi::DescriptorWrite::combined_image_sampler(
-					set, slot, image, sampler, layout,
+					set, slot, *image, *sampler, *layout,
 				));
 			}
 			Self::PreviousFrame(_, image, sampler) => {
 				writes.push(
-					ghi::DescriptorWrite::combined_image_sampler(set, slot, image, sampler, ghi::Layouts::Read)
+					ghi::DescriptorWrite::combined_image_sampler(set, slot, *image, *sampler, ghi::Layouts::Read)
 						.with_frame_offset(-1),
 				);
 			}
@@ -912,21 +912,31 @@ mod tests {
 				.expect_err("Expected a missing resource")
 				.starts_with("Missing compute resource `source`.")
 		);
-		let duplicate = [resources[0], resources[1], resources[2], resources[2]];
+		let duplicate = [
+			resources[0].clone(),
+			resources[1].clone(),
+			resources[2].clone(),
+			resources[2].clone(),
+		];
 
 		assert!(
 			validate_resources(&layouts(&bindings), &duplicate)
 				.expect_err("Expected a duplicate resource")
 				.starts_with("Duplicate compute resource `source`.")
 		);
-		let wrong = [resources[0], resources[2], Resource::image("parameters", image)];
+		let wrong = [resources[0].clone(), resources[2].clone(), Resource::image("parameters", image)];
 
 		assert!(
 			validate_resources(&layouts(&bindings), &wrong)
 				.expect_err("Expected a resource type mismatch")
 				.starts_with("Compute resource `parameters` has the wrong type.")
 		);
-		let unknown = [resources[0], resources[1], resources[2], Resource::image("typo", image)];
+		let unknown = [
+			resources[0].clone(),
+			resources[1].clone(),
+			resources[2].clone(),
+			Resource::image("typo", image),
+		];
 
 		assert!(
 			validate_resources(&layouts(&bindings), &unknown)

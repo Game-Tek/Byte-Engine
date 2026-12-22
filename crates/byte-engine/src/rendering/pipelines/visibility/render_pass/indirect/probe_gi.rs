@@ -362,8 +362,10 @@ impl ProbeVolume {
 		tracing: RayTracing,
 		hits: &RayHits,
 	) -> Option<ProbeFrame> {
-		let [schedule, select, gather, trace, update, resolve] = self.pipelines.resolve(pipeline_manager)?;
-		let sort = hits.sort(pipeline_manager, self.ray_budget)?;
+		let pipelines = pipeline_manager.compute_pipelines();
+		let [schedule, select, gather, trace, update, resolve] = self.pipelines.resolve(&pipelines)?;
+		let sort = hits.sort(&pipelines, self.ray_budget)?;
+		drop(pipelines);
 		let eye = sink.view().eye();
 		let camera = [eye.x, eye.y, eye.z];
 		let frame_index = frame.key().frame_index();

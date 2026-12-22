@@ -26,6 +26,7 @@ struct PrimitiveBuilder<'a, 'b> {
 	draw_first: usize,
 	cached_kernels: Option<(f32, UiBlurKernel, UiBlurKernel)>,
 	caches: Option<&'a mut UiGeometryCaches>,
+	clip_masks: &'a [DrawClipMask],
 	masks: &'a mut UiMaskTable,
 	paints: &'a mut UiPaintTable,
 	cubics: Vec<[[f32; 2]; 4], &'b bumpalo::Bump>,
@@ -77,13 +78,14 @@ impl PrimitiveBuilder<'_, '_> {
 		}
 		let margin = UI_DAMAGE_MARGIN_PIXELS;
 		let damaged = [bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin];
-		if !damage_intersects(self.damage, turned_bounds(damaged, blur.place.clip_mask, self.sx, self.sy)) {
+		let clip_mask = resolve_clip_mask(self.clip_masks, blur.place.clip_mask);
+		if !damage_intersects(self.damage, turned_bounds(damaged, clip_mask, self.sx, self.sy)) {
 			return;
 		}
 		if !self.has_room(2) {
 			return;
 		}
-		let mask = self.masks.index(None, blur.place.clip_mask, self.sx, self.sy);
+		let mask = self.masks.index(None, clip_mask, self.sx, self.sy);
 		caster.set_mask(mask);
 		// The filter is planned from a backdrop blur radius, whose sigma is `scale * sqrt(radius)`.
 		let effective_radius = (sigma_pixels / UI_BLUR_SIGMA_SCALE).powi(2).clamp(0.0, 64.0);
@@ -129,7 +131,8 @@ impl PrimitiveBuilder<'_, '_> {
 		if !self.has_room(1) {
 			return;
 		}
-		primitive.set_mask(self.masks.index(None, blur.place.clip_mask, self.sx, self.sy));
+		let clip_mask = resolve_clip_mask(self.clip_masks, blur.place.clip_mask);
+		primitive.set_mask(self.masks.index(None, clip_mask, self.sx, self.sy));
 		// The draw list gives a path blur no fade, so its band location in `data0` stays.
 		if let Some(fade) = layer_fade_mask(
 			blur.place.position,
@@ -166,10 +169,11 @@ impl PrimitiveBuilder<'_, '_> {
 			// Omit element if 0 sized in any dimension or if fully transparent
 			return;
 		}
-		if matches!(element.layer_kind, LayerKind::Stroke { .. }) && largest(element.stroke_widths) <= 0.0 {
+		if matches!(element.layer_kind, LayerKind::Stroke { .. }) && element.layer_kind.stroke_widths().is_none() {
 			return;
 		}
 		if !element.place.damaged(
+			self.clip_masks,
 			self.damage,
 			self.sx,
 			self.sy,
@@ -180,11 +184,11 @@ impl PrimitiveBuilder<'_, '_> {
 		let (sx, sy) = (self.sx, self.sy);
 		let primitive = match self.caches.as_deref_mut() {
 			Some(caches) => {
-				// Depth only orders the merge. It shifts whenever an element is added earlier in
-				// the paint order, which must not invalidate a settled rectangle.
+				// Depth only orders the merge and clip_mask is applied below, so neither invalidates a settled rectangle.
 				let key = UiDrawElement {
 					place: UiDrawPlace {
 						depth: 0,
+						clip_mask: None,
 						..element.place
 					},
 					..*element
@@ -202,7 +206,8 @@ impl PrimitiveBuilder<'_, '_> {
 			return;
 		}
 		// Mask and paint indices belong to this frame's tables, so a retained primitive gets its own each frame.
-		primitive.set_mask(self.masks.index(None, element.place.clip_mask, self.sx, self.sy));
+		let clip_mask = resolve_clip_mask(self.clip_masks, element.place.clip_mask);
+		primitive.set_mask(self.masks.index(None, clip_mask, self.sx, self.sy));
 		// The draw list gives a shadow no fade, so its shape in `data0` stays.
 		if let Some(fade) = layer_fade_mask(
 			element.place.position,
@@ -222,7 +227,7 @@ impl PrimitiveBuilder<'_, '_> {
 			);
 		}
 		if let Some(material) = element.paint.material {
-			self.output.materials.push((self.output.primitives.len() as u32, material));
+			self.output.materials.push((self.output.primitives.len() as u32, material.get() - 1));
 		}
 		self.output.primitives.push(primitive);
 	}
@@ -235,6 +240,7 @@ impl PrimitiveBuilder<'_, '_> {
 		}
 		let half_width = stroke_width * 0.5;
 		if !curve.place.damaged(
+			self.clip_masks,
 			self.damage,
 			self.sx,
 			self.sy,
@@ -242,7 +248,8 @@ impl PrimitiveBuilder<'_, '_> {
 		) {
 			return;
 		}
-		let mask = self.masks.index(curve.place.clip, curve.place.clip_mask, self.sx, self.sy);
+		let clip_mask = resolve_clip_mask(self.clip_masks, curve.place.clip_mask);
+		let mask = self.masks.index(curve.place.clip, clip_mask, self.sx, self.sy);
 		// Every piece of the curve shares one paint entry.
 		let paint = curve.paint.placed(
 			[curve.place.position[0] * self.sx, curve.place.position[1] * self.sy],
@@ -292,7 +299,10 @@ impl PrimitiveBuilder<'_, '_> {
 		if !should_draw_image(image) {
 			return;
 		}
-		if !image.place.damaged(self.damage, self.sx, self.sy, UI_DAMAGE_MARGIN_PIXELS) {
+		if !image
+			.place
+			.damaged(self.clip_masks, self.damage, self.sx, self.sy, UI_DAMAGE_MARGIN_PIXELS)
+		{
 			return;
 		}
 		let (sx, sy) = (self.sx, self.sy);
@@ -309,7 +319,8 @@ impl PrimitiveBuilder<'_, '_> {
 		if !self.has_room(1) {
 			return;
 		}
-		primitive.set_mask(self.masks.index(None, image.place.clip_mask, self.sx, self.sy));
+		let clip_mask = resolve_clip_mask(self.clip_masks, image.place.clip_mask);
+		primitive.set_mask(self.masks.index(None, clip_mask, self.sx, self.sy));
 		self.output.images.push((self.output.primitives.len() as u32, source_index));
 		self.output.primitives.push(primitive);
 	}
@@ -382,6 +393,7 @@ pub(super) fn build_ui_primitives(
 		// Adjacent blurs often share a radius; their dispatch regions still remain independent.
 		cached_kernels: None,
 		caches,
+		clip_masks: &draw_list.clip_masks,
 		masks,
 		paints,
 		cubics: Vec::new_in(frame_allocator),
@@ -517,7 +529,7 @@ fn rectangle_primitive(element: &UiDrawElement, sx: f32, sy: f32) -> Option<UiPr
 	let rect_height = (original[3] - original[1]).max(0.0);
 	let radius_scale = sx.min(sy);
 	// A fill has no stroke widths, which is how the shader tells the two apart.
-	let [top, right, bottom, left] = element.stroke_widths;
+	let [top, right, bottom, left] = element.layer_kind.stroke_widths().unwrap_or_default();
 	let sides = [top * sy, right * sx, bottom * sy, left * sx];
 	let radii = pixel_radii(element.corner_radii, radius_scale, rect_width, rect_height);
 	let (header, data0, radii, sides) = match element.shape {

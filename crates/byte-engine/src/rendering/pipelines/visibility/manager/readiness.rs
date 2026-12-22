@@ -60,16 +60,53 @@ impl BitSet {
 	}
 }
 
-/// The `RenderableMaterials` enum is a compact per-instance token naming every distinct material a renderable needs.
+/// The `RenderableMaterials` struct is a compact per-instance token naming every distinct material a renderable needs.
 ///
 /// Single-material renderables store their material index inline with zero side storage; multi-material renderables
 /// reference a slot in [`ResourceReadiness`]. Retain this token on each `SceneMeshInstance` and pass
 /// it to [`ResourceReadiness::is_renderable_ready`] during admission and [`ResourceReadiness::remove_renderable`] once
 /// when the renderable is removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RenderableMaterials {
-	Single(u32),
-	Multi(u32),
+pub struct RenderableMaterials(u32);
+
+const _: () = assert!(std::mem::size_of::<RenderableMaterials>() == 4);
+
+impl RenderableMaterials {
+	/// MSB set marks a multi-material slot index; clear marks an inline single material index.
+	const MULTI_BIT: u32 = 1 << 31;
+	const INDEX_MASK: u32 = !Self::MULTI_BIT;
+
+	/// Creates a single-material readiness token for `material`.
+	#[inline]
+	pub fn single(material: u32) -> Self {
+		assert!(
+			material & Self::MULTI_BIT == 0,
+			"Material index {material} exceeds the 31-bit RenderableMaterials limit."
+		);
+		Self(material)
+	}
+
+	/// Creates a multi-material readiness token referencing `slot` in [`ResourceReadiness`].
+	#[inline]
+	fn multi(slot: u32) -> Self {
+		assert!(
+			slot & Self::MULTI_BIT == 0,
+			"Multi-material renderable slot {slot} exceeds the 31-bit RenderableMaterials limit."
+		);
+		Self(slot | Self::MULTI_BIT)
+	}
+
+	/// Returns whether this token references a multi-material slot.
+	#[inline]
+	pub fn is_multi(self) -> bool {
+		self.0 & Self::MULTI_BIT != 0
+	}
+
+	/// Returns the multi-material slot index when multi-material, or `None` when single.
+	#[inline]
+	fn as_multi(self) -> Option<u32> {
+		self.is_multi().then_some(self.0 & Self::INDEX_MASK)
+	}
 }
 
 /// The `ResourceReadiness` struct tracks whether textures, materials, and per-instance material sets are ready to draw.
@@ -179,7 +216,7 @@ impl ResourceReadiness {
 		}
 		match unique.len() {
 			0 => None,
-			1 => Some(RenderableMaterials::Single(unique[0])),
+			1 => Some(RenderableMaterials::single(unique[0])),
 			_ => {
 				let slot = if let Some(slot) = self.free_multi_slots.pop() {
 					self.multi_materials[slot as usize] = unique;
@@ -190,14 +227,14 @@ impl ResourceReadiness {
 					self.multi_materials.push(unique);
 					slot
 				};
-				Some(RenderableMaterials::Multi(slot))
+				Some(RenderableMaterials::multi(slot))
 			}
 		}
 	}
 
 	/// Releases any per-instance slot owned by `materials` in O(1) time.
 	pub fn remove_renderable(&mut self, materials: RenderableMaterials) {
-		if let RenderableMaterials::Multi(slot) = materials {
+		if let Some(slot) = materials.as_multi() {
 			self.multi_materials[slot as usize].clear();
 			self.free_multi_slots.push(slot);
 		}
@@ -206,29 +243,32 @@ impl ResourceReadiness {
 	/// Returns whether every material in `materials` is ready.
 	#[inline]
 	pub fn is_renderable_ready(&self, materials: RenderableMaterials) -> bool {
-		self.materials(&materials)
-			.iter()
-			.all(|&material| self.is_material_ready(material))
+		match materials.as_multi() {
+			None => self.is_material_ready(materials.0),
+			Some(slot) => self.multi_materials[slot as usize]
+				.iter()
+				.all(|&material| self.is_material_ready(material)),
+		}
 	}
 
 	/// Returns whether waiting for `materials` is over: every one of them is ready, or one can't become ready since it
 	/// or a texture it samples failed, so the renderable never draws.
 	pub(crate) fn is_renderable_settled(&self, materials: RenderableMaterials) -> bool {
-		self.is_renderable_ready(materials)
-			|| self.materials(&materials).iter().any(|&material| {
-				self.failed_materials.contains(material)
-					|| self.material_textures[material as usize]
-						.iter()
-						.any(|&texture| self.failed_textures.contains(texture))
-			})
-	}
-
-	/// Returns the distinct materials `materials` names.
-	#[inline]
-	fn materials<'a>(&'a self, materials: &'a RenderableMaterials) -> &'a [u32] {
-		match materials {
-			RenderableMaterials::Single(material) => std::slice::from_ref(material),
-			RenderableMaterials::Multi(slot) => &self.multi_materials[*slot as usize],
+		if self.is_renderable_ready(materials) {
+			return true;
+		}
+		let material_failed = |material: u32| {
+			self.failed_materials.contains(material)
+				|| self.material_textures[material as usize]
+					.iter()
+					.any(|&texture| self.failed_textures.contains(texture))
+		};
+		match materials.as_multi() {
+			None => material_failed(materials.0),
+			Some(slot) => self.multi_materials[slot as usize]
+				.iter()
+				.copied()
+				.any(material_failed),
 		}
 	}
 }
@@ -242,8 +282,8 @@ mod tests {
 		let mut readiness = ResourceReadiness::new(128, 128);
 		let single = readiness.add_renderable([2]).unwrap();
 		let multi = readiness.add_renderable([2, 7, 2]).unwrap();
-		assert_eq!(single, RenderableMaterials::Single(2));
-		assert!(matches!(multi, RenderableMaterials::Multi(_)));
+		assert_eq!(single, RenderableMaterials::single(2));
+		assert!(multi.is_multi());
 
 		// Material 2 needs textures 1 and 65 (across word boundary); material 7 needs no textures.
 		assert!(!readiness.set_material(2, [1, 65], true));

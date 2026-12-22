@@ -220,7 +220,7 @@ impl AtmosphereTables {
 		let multiple_scattering_pass = multiple_scattering_pipeline.bind(
 			"Sky Multiple Scattering LUT Descriptor Set",
 			&[
-				transmittance,
+				transmittance.clone(),
 				simple_compute::Resource::image("multiple_scattering_lut", multiple_scattering_lut),
 				simple_compute::Resource::buffer("parameters", parameters),
 			],
@@ -548,7 +548,7 @@ impl AtmosphereSkyEnvironment {
 			prefilter_pipeline.bind(
 				"Environment Prefilter Descriptor Set",
 				&[
-					radiance_texture,
+					radiance_texture.clone(),
 					simple_compute::Resource::cube_mip("result", specular, level as u32),
 				],
 			)

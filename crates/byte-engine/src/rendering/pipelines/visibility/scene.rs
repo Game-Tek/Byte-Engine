@@ -286,7 +286,9 @@ impl VisibilityScene {
 		update_instances(lights, &mut self.lights, |(_, _, light_transform)| {
 			*light_transform = transform.clone();
 		});
-		if let Some(decal) = self.decals.iter_mut().find(|decal| decal.handle == handle) {
+		if !self.decals.is_empty()
+			&& let Some(decal) = self.decals.iter_mut().find(|decal| decal.handle == handle)
+		{
 			decal.transform = transform.clone();
 		}
 	}
@@ -410,12 +412,21 @@ impl VisibilityScene {
 		// Rewrite the header and every current light, so a recycled frame sequence cannot retain a stale count or
 		// light. Entries past the count are never read, so they are left as they are. Shadows and IES profiles stay
 		// keyed by scene light index; only the table reorders the lights, suns first.
-		lighting_data.write(exposure, environment_intensity, || {
+		let directional_count = self
+			.lights
+			.iter()
+			.take(super::layout::MAX_LIGHTS)
+			.filter(|(_, light, _)| matches!(light, Lights::Direction(_)))
+			.count();
+		lighting_data.write(
+			exposure,
+			environment_intensity,
+			directional_count,
 			self.lights
 				.iter()
 				.enumerate()
-				.map(|(index, (_, light, transform))| light_data(light, transform, shadow_for(index), ies_profiles[index].1))
-		});
+				.map(|(index, (_, light, transform))| light_data(light, transform, shadow_for(index), ies_profiles[index].1)),
+		);
 	}
 }
 

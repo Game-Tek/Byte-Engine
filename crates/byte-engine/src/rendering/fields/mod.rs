@@ -178,12 +178,14 @@ impl Fields {
 		self.adopt_deletions();
 		self.adopt_creations(frame, transforms);
 		self.adopt_texels();
-		for (handle, transform) in transforms.changed() {
-			if let Some(slot) = self.slots.slot_of(*handle)
-				&& let Some(live) = &mut self.live[slot as usize]
-			{
-				live.box_to_world = transform.get_matrix();
-				self.records.fields[slot as usize] = FieldRecord::bound(live.box_to_world);
+		if self.live.iter().any(Option::is_some) {
+			for (handle, transform) in transforms.changed() {
+				if let Some(slot) = self.slots.slot_of(*handle)
+					&& let Some(live) = &mut self.live[slot as usize]
+				{
+					live.box_to_world = transform.get_matrix();
+					self.records.fields[slot as usize] = FieldRecord::bound(live.box_to_world);
+				}
 			}
 		}
 		// Each frame in flight has its own copy of the table, so every frame writes all of it.

@@ -177,6 +177,8 @@ pub struct BloomPass {
 	level_count: usize,
 	/// The GPU counters of the extract, downsample, and upsample stages, reported as `stage.bloom-<stage>`.
 	counters: [ghi::CounterHandle; 3],
+	/// Cached height-dependent pyramid weights, recomputed only when the sink height changes.
+	cached_weights: Option<(u32, LevelWeights)>,
 }
 
 impl Entity for BloomPass {}
@@ -323,12 +325,20 @@ impl BloomPass {
 			upsample_passes,
 			level_count,
 			counters,
+			cached_weights: None,
 		}
 	}
 
 	/// Uploads per-climb weights for `sink_height` (halation radius scales with sink height).
-	fn write_parameters(&self, frame: &mut ghi::implementation::Frame, settings: BloomPassSettings, sink_height: u32) {
-		let weights = settings.level_weights(self.level_count, sink_height);
+	fn write_parameters(&mut self, frame: &mut ghi::implementation::Frame, settings: BloomPassSettings, sink_height: u32) {
+		let weights = match self.cached_weights {
+			Some((height, weights)) if height == sink_height => weights,
+			_ => {
+				let weights = settings.level_weights(self.level_count, sink_height);
+				self.cached_weights = Some((sink_height, weights));
+				weights
+			}
+		};
 		for (level, parameters) in self.parameters.iter().enumerate() {
 			*frame.map(*parameters) = BloomShaderData::climb(settings, &weights, level, self.level_count);
 		}
@@ -412,6 +422,8 @@ pub struct BloomCompositePass {
 	level_count: usize,
 	resources: [simple_tile::Resource; 2],
 	parameters: ghi::BufferHandle<BloomShaderData>,
+	/// Cached height-dependent shader data, recomputed only when the sink height changes.
+	cached: Option<(u32, BloomShaderData)>,
 }
 
 impl Entity for BloomCompositePass {}
@@ -435,6 +447,7 @@ impl BloomCompositePass {
 				simple_tile::Resource::buffer("bloom_parameters", parameters),
 			],
 			parameters,
+			cached: None,
 		}
 	}
 }
@@ -452,8 +465,17 @@ impl crate::rendering::render_pass::pixel_steps::PixelStep<BloomComposite> for B
 		if self.settings.scatter <= 0.0 {
 			return false;
 		}
-		let weights = self.settings.level_weights(self.level_count, sink.extent().height());
-		*frame.map(self.parameters) = BloomShaderData::climb(self.settings, &weights, 0, self.level_count);
+		let height = sink.extent().height();
+		let data = match self.cached {
+			Some((cached_height, data)) if cached_height == height => data,
+			_ => {
+				let weights = self.settings.level_weights(self.level_count, height);
+				let data = BloomShaderData::climb(self.settings, &weights, 0, self.level_count);
+				self.cached = Some((height, data));
+				data
+			}
+		};
+		*frame.map(self.parameters) = data;
 		true
 	}
 }

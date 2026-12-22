@@ -39,9 +39,9 @@ impl VisibilityPass {
 	/// Returns this pass's compiled opaque pipelines, or `None` while one is still compiling, which holds the frame back.
 	pub(super) fn pipelines(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<[ghi::PipelineHandle; 2]> {
-		self.pipelines.resolve(pipeline_manager)
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Records the opaque layer's solid, masked, and both double-sided work ranges into the visibility buffers.

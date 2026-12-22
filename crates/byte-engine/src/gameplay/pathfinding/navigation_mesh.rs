@@ -123,14 +123,14 @@ enum Winding {
 }
 
 struct NavigationPolygon<Space> {
-	first_vertex: usize,
-	vertex_count: usize,
+	first_vertex: u32,
+	vertex_count: u16,
+	winding: Winding,
 	centroid: Point<Space>,
 	minimum_x: f32,
 	maximum_x: f32,
 	minimum_z: f32,
 	maximum_z: f32,
-	winding: Winding,
 }
 
 struct NavigationAdjacency<Space> {
@@ -229,19 +229,20 @@ impl<Space> NavigationMesh<Space> {
 			} else {
 				Winding::Clockwise
 			};
-			let first_vertex = polygon_vertices.len();
+			let first_vertex = u32::try_from(polygon_vertices.len()).expect("navigation mesh vertex index exceeds u32");
+			let vertex_count = u16::try_from(indices.len()).expect("navigation polygon vertex count exceeds u16");
 			let centroid = polygon_centroid(&vertices, &indices);
 			let [minimum_x, maximum_x, minimum_z, maximum_z] = polygon_bounds_xz(&vertices, &indices);
 			polygon_vertices.extend_from_slice(&indices);
 			polygons.push(NavigationPolygon {
 				first_vertex,
-				vertex_count: indices.len(),
+				vertex_count,
+				winding,
 				centroid,
 				minimum_x,
 				maximum_x,
 				minimum_z,
 				maximum_z,
-				winding,
 			});
 		}
 
@@ -385,6 +386,25 @@ impl<Space> NavigationMesh<Space> {
 		target: Point<Space>,
 		path: &'path mut Vec<Point<Space>>,
 	) -> Result<&'path [Point<Space>], NavigationPathError> {
+		let mut search = PathSearch::default();
+		let mut polygon_path = Vec::new();
+		self.find_path_into_with_scratch(start, target, &mut search, &mut polygon_path, path)
+	}
+
+	/// Finds a path while reusing `search`, `polygon_path`, and `path` so repeated queries do not allocate.
+	///
+	/// Existing output in `path` is cleared after both endpoints are validated and a polygon corridor is found.
+	/// On error, `path` remains unchanged. Keep one [`PathSearch`] and polygon buffer per caller that queries every
+	/// tick, and call [`Self::project_point`] between returned corners when movement must follow uneven terrain
+	/// continuously.
+	pub fn find_path_into_with_scratch<'path>(
+		&self,
+		start: Point<Space>,
+		target: Point<Space>,
+		search: &mut PathSearch<Point<Space>>,
+		polygon_path: &mut Vec<NodeHandle>,
+		path: &'path mut Vec<Point<Space>>,
+	) -> Result<&'path [Point<Space>], NavigationPathError> {
 		if !is_finite(start) {
 			return Err(NavigationPathError::NonFiniteStart);
 		}
@@ -398,8 +418,7 @@ impl<Space> NavigationMesh<Space> {
 		// straight line to the target crosses the portal, or the portal's nearest point to that line. Along a clear
 		// straight line the costs add up to its length, so no corridor around can look shorter, whatever shape the
 		// polygons have.
-		let mut polygon_path = Vec::new();
-		let reached = PathSearch::default().find_with(
+		let reached = search.find_with(
 			start_polygon,
 			start,
 			target_polygon,
@@ -409,7 +428,7 @@ impl<Space> NavigationMesh<Space> {
 				(distance_xz(entered, crossing), crossing)
 			},
 			|_, entered| distance_xz(entered, target),
-			&mut polygon_path,
+			polygon_path,
 		);
 		if !reached {
 			return Err(NavigationPathError::Unreachable);
@@ -452,7 +471,8 @@ impl<Space> NavigationMesh<Space> {
 	}
 
 	fn vertex_handles(&self, polygon: &NavigationPolygon<Space>) -> &[NavigationVertexHandle] {
-		&self.polygon_vertices[polygon.first_vertex..polygon.first_vertex + polygon.vertex_count]
+		let start = polygon.first_vertex as usize;
+		&self.polygon_vertices[start..start + polygon.vertex_count as usize]
 	}
 
 	fn adjacencies(&self, polygon: NodeHandle) -> Option<&[NavigationAdjacency<Space>]> {
@@ -638,7 +658,8 @@ fn build_adjacency<Space>(
 
 	for (polygon_index, polygon) in polygons.iter().enumerate() {
 		let polygon_handle = polygon_index as NodeHandle;
-		let handles = &polygon_vertices[polygon.first_vertex..polygon.first_vertex + polygon.vertex_count];
+		let start = polygon.first_vertex as usize;
+		let handles = &polygon_vertices[start..start + polygon.vertex_count as usize];
 		for (from, to) in handles.iter().copied().zip(handles.iter().copied().cycle().skip(1)) {
 			let key = if from < to { (from, to) } else { (to, from) };
 			let owner = EdgeOwner {

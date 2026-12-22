@@ -518,22 +518,23 @@ impl PipelineManager for ParticleManager {
 			let lit = pool.system.lit;
 			// Pipelines reach only what they read: the depth when the system collides, the environment when it is lit. A
 			// binding a pipeline doesn't reach may stay unbound.
-			let mut simulate_resources: SmallVec<[Resource; 4]> =
-				SmallVec::from_slice(&[frame_data, particles, draws]);
+			let mut simulate_resources = SmallVec::<[Resource; 4]>::new();
+			simulate_resources.extend([frame_data.clone(), particles.clone(), draws.clone()]);
 			if pool.system.collides {
-				simulate_resources.push(collision_depth);
+				simulate_resources.push(collision_depth.clone());
 			}
 			// Lit systems read the environment. Emissive systems read the drawing sink's depth, then their flipbook's
 			// frames when they have one.
-			let lit_resources = [frame_data, particles, views, irradiance];
+			let lit_resources = [frame_data.clone(), particles.clone(), views.clone(), irradiance.clone()];
 			let flipbook = pool
 				.flipbook
 				.map(|image| Resource::combined_image_sampler("flipbook", image, shared.sampler, ghi::Layouts::Read));
 			let emissive_resources = |sink_depth: ghi::BaseImageHandle| -> SmallVec<[Resource; 5]> {
 				let depth = Resource::combined_image_sampler("depth", sink_depth, shared.sampler, ghi::Layouts::Read);
-				let mut resources = SmallVec::from_slice(&[frame_data, particles, views, depth]);
-				if let Some(flipbook) = flipbook {
-					resources.push(flipbook);
+				let mut resources = SmallVec::new();
+				resources.extend([frame_data.clone(), particles.clone(), views.clone(), depth]);
+				if let Some(flipbook) = flipbook.as_ref() {
+					resources.push(flipbook.clone());
 				}
 				resources
 			};

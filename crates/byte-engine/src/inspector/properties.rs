@@ -9,10 +9,13 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-use std::{any::Any, collections::HashMap, sync::Arc};
+use std::{any::Any, sync::Arc};
 
 use serde::Serialize;
-use utils::sync::{Mutex, RwLock};
+use utils::{
+	hash::HashMap,
+	sync::{Mutex, RwLock},
+};
 
 use super::InspectedEntity;
 use crate::core::handle::Handle;
@@ -87,7 +90,7 @@ impl Properties {
 			!name.is_empty() && !tables.iter().any(|(registered, _)| *registered == name),
 			"Inspector property '{name}' could not be registered. The most likely cause is that its name is empty or already registered. Give each property the name clients read it by."
 		);
-		let table = Arc::new(Typed::<T>(Mutex::new(HashMap::new())));
+		let table = Arc::new(Typed::<T>(Mutex::new(HashMap::default())));
 		tables.push((name, Arc::clone(&table) as Arc<dyn Table>));
 		move |handle, value| {
 			table.0.lock().insert(handle, value);

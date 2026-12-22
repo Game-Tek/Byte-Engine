@@ -32,7 +32,7 @@ impl CommandBufferRecording<'_> {
 				self.initialize_group_member(image);
 			}
 		}
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
 		self.vulkan_consume_resources(
 			transition_scratch,
 			attachments.iter().map(|attachment| {
@@ -238,8 +238,10 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 			if !self.initialize_group_member(image) {
 				// An image outside a group only loses its contents: its next barrier starts from an undefined layout.
 				let handle = Handles::Image(self.get_internal_base_image_handle(image));
-				if let Some(state) = self.states.get_mut(&handle) {
+				if let Some(state) = self.device.states.get_mut(&handle) {
+					let previous = *state;
 					state.layout = vk::ImageLayout::UNDEFINED;
+					self.undo_states.push((handle, Some(previous)));
 				}
 			}
 		}
@@ -255,7 +257,7 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		for (image_handle, _) in textures {
 			self.initialize_group_member(*image_handle);
 		}
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
 		self.consume_resources(
 			transition_scratch,
 			textures.iter().map(|(image_handle, _)| {
@@ -306,7 +308,7 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 
 	fn copy_buffers(&mut self, copies: &[crate::BufferCopyDescriptor]) {
 		let copies = copies.iter().filter(|copy| copy.size > 0);
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
 		let consumption = |buffer, offset: usize, size: usize, access| {
 			let handle = self.get_internal_buffer_handle(buffer);
 			// A copy that reaches the buffer's end covers the rest of it, so tracking keeps no range past the end, where a
@@ -358,7 +360,7 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 	}
 
 	fn copy_buffer_to_images(&mut self, copies: &[crate::BufferImageCopyDescriptor]) {
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
 		self.consume_resources(
 			transition_scratch,
 			copies.iter().flat_map(|copy| {
@@ -396,7 +398,7 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 			self.record_buffer_to_image_copy(source_buffer, destination_image.image, region);
 		}
 
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
 		self.consume_resources(
 			transition_scratch,
 			copies.iter().map(|copy| Consumption {
@@ -440,7 +442,7 @@ impl CommandBufferRecording<'_> {
 				self.device
 					.cmd_fill_buffer(self.get_command_buffer().command_buffer, buffer, 0, vk::WHOLE_SIZE, 0);
 			}
-			self.states.insert(
+			self.set_state(
 				Handles::Buffer(handle),
 				TransitionState::new(
 					vk::PipelineStageFlags2::TRANSFER,

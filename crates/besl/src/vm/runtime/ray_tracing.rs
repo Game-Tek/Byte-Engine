@@ -4,7 +4,7 @@
 //! every instance, in order. Results match the GPU except where the BESL reference leaves them open, such as which of
 //! two equally near triangles a ray reports.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use super::super::*;
 
@@ -256,7 +256,7 @@ pub struct RayTracingPipeline {
 	pub(in super::super) ray_generation: ExecutableProgram,
 	pub(in super::super) hit_groups: Vec<ExecutableProgram>,
 	/// The slot of every descriptor any of the pipeline's programs declares, by name.
-	descriptor_slots: HashMap<String, ResourceSlot>,
+	descriptor_slots: FxHashMap<String, ResourceSlot>,
 }
 
 impl RayTracingPipeline {
@@ -272,7 +272,7 @@ impl RayTracingPipeline {
 			program.check_closest_hit(hit_group, &ray_generation)?;
 		}
 		// The programs read one set of bound resources, so a name has to mean one slot in all of them.
-		let mut descriptor_slots = HashMap::new();
+		let mut descriptor_slots = FxHashMap::default();
 		for program in std::iter::once(&ray_generation).chain(&hit_groups) {
 			program.place_descriptors_in(&mut descriptor_slots)?;
 		}

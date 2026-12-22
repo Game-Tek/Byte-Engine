@@ -25,8 +25,9 @@ pub(super) struct AccessibilityTree {
 /// The `Inputs` struct names what an update reads, so an unchanged one skips the build.
 #[derive(Clone, Copy, PartialEq)]
 struct Inputs {
-	tree: u64,
+	placement: u64,
 	semantics: u64,
+	text_content: u64,
 	layout: u64,
 	focus: Option<Id>,
 	window: [f64; 6],
@@ -60,8 +61,9 @@ impl AccessibilityTree {
 	/// update is a full tree.
 	pub(super) fn update(&mut self, sources: &Sources) -> Option<TreeUpdate> {
 		let inputs = Inputs {
-			tree: sources.tree.revisions.any,
+			placement: sources.tree.revisions.placement,
 			semantics: sources.tree.semantics,
+			text_content: sources.tree.text_content,
 			layout: sources.layout,
 			focus: sources.focus,
 			window: sources.window.as_coeffs(),
@@ -148,27 +150,27 @@ fn node_of(sources: &Sources, index: usize, published: &Published) -> Option<Nod
 			node
 		}
 		Primitives::Container(container)
-			if container.role.is_some()
-				|| container.label.is_some()
-				|| container.toggled.is_some()
-				|| container.value.is_some()
-				|| container.focusable
-				|| container.scroll.is_some() =>
+			if container.role().is_some()
+				|| container.label().is_some()
+				|| container.toggled().is_some()
+				|| container.value().is_some()
+				|| container.focusable()
+				|| container.scroll().is_some() =>
 		{
-			let mut node = Node::new(container.role.unwrap_or(Role::Group));
-			if let Some(label) = &container.label {
-				node.set_label(label.as_ref());
+			let mut node = Node::new(container.role().unwrap_or(Role::Group));
+			if let Some(label) = container.label() {
+				node.set_label(label);
 			}
-			if let Some(value) = &container.value {
-				node.set_value(value.as_ref());
+			if let Some(value) = container.value() {
+				node.set_value(value);
 			}
-			if let Some(toggled) = container.toggled {
+			if let Some(toggled) = container.toggled() {
 				node.set_toggled(toggled.into());
 			}
-			if container.takes_hits() || container.focusable {
+			if container.takes_hits() || container.focusable() {
 				node.add_action(Action::Click);
 			}
-			if container.focusable {
+			if container.focusable() {
 				node.add_action(Action::Focus);
 			}
 			if let Some((axis, _)) = sequence_axis(sources.tree, sources.placed, index) {
@@ -178,7 +180,7 @@ fn node_of(sources: &Sources, index: usize, published: &Published) -> Option<Nod
 					Orientation::Vertical
 				});
 			}
-			if let Some(scroll) = container.scroll {
+			if let Some(scroll) = container.scroll() {
 				let position = sources.scroll.values(element.id).target;
 				let end = published.extent.overflow();
 				node.add_action(Action::SetScrollOffset);

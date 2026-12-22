@@ -69,9 +69,12 @@ impl<const N: usize> Pipelines<N> {
 	}
 
 	/// Returns the compiled pipelines in request order, or `None` while any is still compiling.
-	pub(super) fn resolve(&self, pipeline_manager: &PipelineManagerClient) -> Option<[ghi::PipelineHandle; N]> {
-		let pipelines = self.0.map(|pipeline| pipeline_manager.pipeline(pipeline));
-		pipelines.iter().all(Option::is_some).then(|| pipelines.map(Option::unwrap))
+	pub(super) fn resolve(
+		&self,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+	) -> Option<[ghi::PipelineHandle; N]> {
+		let resolved = self.0.map(|pipeline| pipelines.pipeline(pipeline));
+		resolved.iter().all(Option::is_some).then(|| resolved.map(Option::unwrap))
 	}
 }
 
@@ -944,7 +947,11 @@ impl VisibilityRenderPass {
 		frame: &mut ghi::implementation::Frame,
 		points: &[[u32; 2]],
 	) -> Option<ScreenQueryStages> {
-		self.screen_query.prepare(frame, &self.pipeline_manager, points)
+		if points.is_empty() {
+			return None;
+		}
+		let pipelines = self.pipeline_manager.compute_pipelines();
+		self.screen_query.prepare(frame, &pipelines, points)
 	}
 
 	/// Reads completed screen query instance IDs via [`ScreenQueryPass::read`].
@@ -994,7 +1001,8 @@ impl VisibilityRenderPass {
 		count_meshlets: bool,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<impl RenderPassFunction + use<'a>> {
-		let pipeline_manager = &self.pipeline_manager;
+		// Acquire the pipeline table read lock once for all visibility sub-passes, and drop it before background work.
+		let pipelines = self.pipeline_manager.compute_pipelines();
 		let kept_meshlet_count = count_meshlets.then(|| self.occlusion.kept_meshlet_count());
 		// Cascades are fitted to the first sink's camera, so only it runs receiver fitting.
 		let receiver_fit = match frame_work {
@@ -1010,7 +1018,7 @@ impl VisibilityRenderPass {
 				Some(mark),
 			) => Some(virtual_maps.prepare(
 				frame,
-				pipeline_manager,
+				&pipelines,
 				data,
 				mark,
 				sink,
@@ -1028,12 +1036,12 @@ impl VisibilityRenderPass {
 				shadows: shadow_maps,
 				..
 			}) => (
-				Some((skinning, pipeline_manager.pipeline(skinning.pipeline)?)),
+				Some((skinning, pipelines.pipeline(skinning.pipeline)?)),
 				displacement,
-				Some((mesh_work, mesh_work.pipelines(pipeline_manager)?)),
+				Some((mesh_work, mesh_work.pipelines(&pipelines)?)),
 				Some(shadow_maps.prepare(
 					frame,
-					pipeline_manager,
+					&pipelines,
 					dispatches,
 					shadow_work,
 					self.visibility.descriptor_sets,
@@ -1044,7 +1052,7 @@ impl VisibilityRenderPass {
 			None => (None, None, None, None),
 		};
 		let [solid, double_sided, masked, double_sided_masked] = opaque_layer_pipelines(
-			self.visibility.pipelines(pipeline_manager)?,
+			self.visibility.pipelines(&pipelines)?,
 			render_info.coverage_pipelines.map(|coverage| coverage.visibility),
 		);
 		// The impostor layer draws last, with the impostor raster shader as its fragment.
@@ -1064,7 +1072,7 @@ impl VisibilityRenderPass {
 					None => None,
 				};
 				let background = if self.velocity.is_read(sink) {
-					Some(deferred.background_pipeline(pipeline_manager)?)
+					Some(deferred.background_pipeline(&pipelines)?)
 				} else {
 					None
 				};
@@ -1073,7 +1081,7 @@ impl VisibilityRenderPass {
 			None => None,
 		};
 		let material_prepasses = match &self.material_prepasses {
-			Some(prepasses) => Some((prepasses, prepasses.pipelines(pipeline_manager)?)),
+			Some(prepasses) => Some((prepasses, prepasses.pipelines(&pipelines)?)),
 			// In uber mode, wait for the opaque uber shader since it clears background pixels.
 			None if render_info.opaque_evaluations.is_empty() => return None,
 			None => None,
@@ -1081,7 +1089,7 @@ impl VisibilityRenderPass {
 		let cascade_masks = [shadow_work.updated_cascades(), shadow_work.drawn_cascades];
 		let cascade_fit = self.cascade_fit.prepare(
 			frame,
-			pipeline_manager,
+			&pipelines,
 			receiver_fit,
 			shadow_work.cascade_resolution,
 			cascade_masks,
@@ -1089,30 +1097,30 @@ impl VisibilityRenderPass {
 		)?;
 		let fitted_suns = receiver_fit.len() as u32;
 		let fits_receivers = fitted_suns > 0;
-		let [light_cluster_pipeline] = self.light_clusters.pipelines(pipeline_manager)?;
+		let [light_cluster_pipeline] = self.light_clusters.pipelines(&pipelines)?;
 		let decal_cluster_pipelines = optional_pipelines(self.decal_clusters.as_ref(), |decal_clusters| {
-			decal_clusters.pipelines(pipeline_manager)
+			decal_clusters.pipelines(&pipelines)
 		})?;
-		let min_depth_pyramid_pipelines = self.min_depth_pyramid.pipelines(pipeline_manager)?;
-		let reflection_light_pyramid_pipelines = self.reflections.pipelines(pipeline_manager)?;
-		let max_depth_pyramid = self.occlusion.prepare(pipeline_manager)?;
-		let sun_visibility_pipeline = self.sun_visibility.resolve_pipeline(pipeline_manager)?;
+		let min_depth_pyramid_pipelines = self.min_depth_pyramid.pipelines(&pipelines)?;
+		let reflection_light_pyramid_pipelines = self.reflections.pipelines(&pipelines)?;
+		let max_depth_pyramid = self.occlusion.prepare(&pipelines)?;
+		let sun_visibility_pipeline = self.sun_visibility.resolve_pipeline(&pipelines)?;
 		// A disabled pass neither records nor holds the frame back while its pipelines compile.
 		let contact_shadow_pipeline = self
 			.sun_visibility
-			.contact_shadow_pipeline(pipeline_manager, contact_shadow_settings.enabled)?;
+			.contact_shadow_pipeline(&pipelines, contact_shadow_settings.enabled)?;
 		// Only the selected technique's passes run, and the denoise only with one of them.
-		let ambient_occlusion_pipelines = self.ambient_occlusion.pipelines(pipeline_manager, ambient_occlusion)?;
+		let ambient_occlusion_pipelines = self.ambient_occlusion.pipelines(&pipelines, ambient_occlusion)?;
 		let subsurface_pipelines =
-			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(pipeline_manager))?;
+			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(&pipelines))?;
 		// Store transforms (and block on its pipeline) only when velocity is read or VRS is active.
 		let velocity_pipelines =
 			optional_pipelines(Some(&self.velocity).filter(|velocity| velocity.stores(sink)), |velocity| {
-				velocity.pipelines(pipeline_manager)
+				velocity.pipelines(&pipelines)
 			})?;
 		let lit_by_ssgi = indirect_diffuse == Some(IndirectDiffuseSource::ScreenSpace);
 		let ssgi = self.ssgi.as_ref().filter(|_| lit_by_ssgi);
-		let ssgi_pipelines = optional_pipelines(ssgi, |ssgi| ssgi.pipelines(pipeline_manager))?;
+		let ssgi_pipelines = optional_pipelines(ssgi, |ssgi| ssgi.pipelines(&pipelines))?;
 		let light_clusters = self.light_clusters.prepare(frame, sink, light_cluster_pipeline);
 		let decal_clusters = match (&self.decal_clusters, decal_cluster_pipelines) {
 			(Some(decal_clusters), Some([pipeline])) => decal_clusters.prepare(pipeline, render_info.decal_count),
@@ -1148,7 +1156,7 @@ impl VisibilityRenderPass {
 			.prepare(frame, sink, history, render_info.instance_slots, velocity_pipelines);
 		// Every frame of a project with variable rate shading rates its tiles, so its pipelines hold the frame back.
 		let shading_rate = match &self.shading_rate {
-			Some(pass) => Some(pass.prepare(frame, pipeline_manager, sink, history, exposure, shading_rate_settings)?),
+			Some(pass) => Some(pass.prepare(frame, &pipelines, sink, history, exposure, shading_rate_settings)?),
 			None => None,
 		};
 		// SSGI history exists only if SSGI also lit last frame: another source leaves no diffuse radiance for its rays.
@@ -1198,7 +1206,7 @@ impl VisibilityRenderPass {
 			reflection_light_pyramid_pipelines,
 		);
 		// Fog march falls back to unshadowed fog while compiling so it never stalls the frame.
-		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, pipeline_manager, sink, fog));
+		let fog_light = fog.and_then(|fog| self.fog_light.prepare(frame, &pipelines, sink, fog));
 		let screen_space_lighting = ScreenSpaceLighting {
 			ambient_occlusion: ambient_occlusion.is_some(),
 			ssgi: ssgi.is_some(),
@@ -1226,9 +1234,6 @@ impl VisibilityRenderPass {
 			material_debug_views,
 			lighting_pipeline,
 		);
-		// Prepare background/environment last so bail-outs above never drop one-time LUT builds; environment records first for GI/shading.
-		let background_command = background.prepare_background(frame, sink, frame_allocator);
-		let environment = frame_work.and_then(|_| background.prepare_environment(frame, sink, frame_allocator));
 		let extent = sink.extent();
 		// Transparent draws forward with active uber shaders; copy opaque backdrop only if a shader reads it.
 		let mut transparent_shaders = smallvec::SmallVec::<[ghi::PipelineHandle; 2]>::new();
@@ -1241,12 +1246,10 @@ impl VisibilityRenderPass {
 				}
 			}
 		}
-		let backdrop = reads_backdrop
-			.then(|| self.backdrop.prepare(pipeline_manager, extent))
-			.flatten();
+		let backdrop = reads_backdrop.then(|| self.backdrop.prepare(&pipelines, extent)).flatten();
 		let transparent = if !transparent_shaders.is_empty() && (backdrop.is_some() || !reads_backdrop) {
 			self.transparent.prepare(
-				pipeline_manager,
+				&pipelines,
 				transparent_shaders,
 				// The transparent uber shaders read no evaluation index.
 				screen_space_lighting.push_constant(0, camera_view, material_debug_views),
@@ -1258,6 +1261,11 @@ impl VisibilityRenderPass {
 		} else {
 			None
 		};
+		// Release the pipeline table read lock before background preparation may acquire pipeline locks of its own.
+		drop(pipelines);
+		// Prepare background/environment last so bail-outs above never drop one-time LUT builds; environment records first for GI/shading.
+		let background_command = background.prepare_background(frame, sink, frame_allocator);
+		let environment = frame_work.and_then(|_| background.prepare_environment(frame, sink, frame_allocator));
 		// Each stage records its counter only when it records commands, so an idle stage reports no time.
 		let counters = self.stage_counters;
 		let skinning = skinning.filter(|_| !render_info.skinning_dispatches.is_empty());

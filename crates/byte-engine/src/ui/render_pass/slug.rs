@@ -353,7 +353,9 @@ pub(super) fn build_ui_slug_geometry<'a>(
 	let mut glyph_capacity = 0usize;
 	for text in &draw_list.texts {
 		let clip = Some(pixel_clip(text.place.clip, sx, sy, viewport_clip)).filter(|clip| {
-			should_rasterize_text(text) && !clip.is_empty() && text.place.damaged(damage, sx, sy, UI_DAMAGE_MARGIN_PIXELS)
+			should_rasterize_text(text)
+				&& !clip.is_empty()
+				&& text.place.damaged(&draw_list.clip_masks, damage, sx, sy, UI_DAMAGE_MARGIN_PIXELS)
 		});
 		if clip.is_some() {
 			glyph_capacity = glyph_capacity.saturating_add(text.text.len());
@@ -380,7 +382,8 @@ pub(super) fn build_ui_slug_geometry<'a>(
 			let size = (text.font_size * font_scale).max(1.0);
 			let origin = [text.place.position[0] * sx, text.place.position[1] * sy];
 			let color = half(text.color.into());
-			let mask = masks.index(None, text.place.clip_mask, sx, sy);
+			let clip_mask = resolve_clip_mask(&draw_list.clip_masks, text.place.clip_mask);
+			let mask = masks.index(None, clip_mask, sx, sy);
 			text_system.place_outlines(&text.text, text.font, size, text.wrap, |placement| {
 				let Some(glyph) = glyphs.ensure(placement.face, placement.index, placement.outline) else {
 					geometry.dropped_glyphs += 1;

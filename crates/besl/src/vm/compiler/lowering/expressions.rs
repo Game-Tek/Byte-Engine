@@ -28,24 +28,17 @@ impl<'a> Compiler<'a> {
 		expression: &NodeId,
 		expected_type: &ValueType,
 	) -> Result<usize, VmError> {
-		let borrowed = &self.program[expression];
-		match borrowed.node() {
+		let program = self.program;
+		match program[expression].node() {
 			Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
-				let inner = elements[0];
-				self.compile_value_expression(&inner, expected_type)
+				self.compile_value_expression(&elements[0], expected_type)
 			}
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
-				let function = *function;
-				let parameters = parameters.clone();
-				self.compile_function_call_expression(&function, &parameters, expected_type)
+				self.compile_function_call_expression(function, parameters, expected_type)
 			}
 			Nodes::Expression(Expressions::IntrinsicCall {
 				intrinsic, arguments, ..
-			}) => {
-				let intrinsic = *intrinsic;
-				let arguments = arguments.clone();
-				self.compile_intrinsic_call_expression(&intrinsic, &arguments, expected_type)
-			}
+			}) => self.compile_intrinsic_call_expression(intrinsic, arguments, expected_type),
 			Nodes::Expression(Expressions::Operator {
 				operator: operator @ (Operators::LogicalAnd | Operators::LogicalOr),
 				left,

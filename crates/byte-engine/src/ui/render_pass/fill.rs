@@ -88,7 +88,8 @@ pub(super) fn build_ui_path_geometry<'a>(
 						primitive.header = UI_KIND_PATH;
 						primitive.color = [1.0; 4];
 						// The caster turns with its element, so the composite reads it where it was turned to.
-						primitive.set_mask(masks.index(None, blur.place.clip_mask, sx, sy));
+						let clip_mask = resolve_clip_mask(&draw_list.clip_masks, blur.place.clip_mask);
+						primitive.set_mask(masks.index(None, clip_mask, sx, sy));
 						Some(primitive)
 					}
 					Some(Err(Dropped)) => {
@@ -110,7 +111,8 @@ pub(super) fn build_ui_path_geometry<'a>(
 					let sigma = blur_sigma((blur.radius * radius_scale).clamp(0.0, 64.0));
 					primitive.header = UI_KIND_PATH_BLUR;
 					primitive.color = blur_color(blur.color[3], blur_resolution_mix(sigma)).map(|value| value as f16);
-					primitive.set_mask(masks.index(None, blur.place.clip_mask, sx, sy));
+					let clip_mask = resolve_clip_mask(&draw_list.clip_masks, blur.place.clip_mask);
+					primitive.set_mask(masks.index(None, clip_mask, sx, sy));
 					primitive
 				}
 				Err(Dropped) => {
@@ -147,6 +149,7 @@ pub(super) fn build_ui_path_geometry<'a>(
 			};
 			// Every damaged blur is drawn, but a fill is only built where the frame is redrawn.
 			let bounds = primitive.bounds;
+			let clip_mask = resolve_clip_mask(&draw_list.clip_masks, path.place.clip_mask);
 			if !damage_intersects(
 				damage,
 				turned_bounds(
@@ -156,7 +159,7 @@ pub(super) fn build_ui_path_geometry<'a>(
 						bounds[2] + UI_DAMAGE_MARGIN_PIXELS,
 						bounds[3] + UI_DAMAGE_MARGIN_PIXELS,
 					],
-					path.place.clip_mask,
+					clip_mask,
 					sx,
 					sy,
 				),
@@ -168,7 +171,7 @@ pub(super) fn build_ui_path_geometry<'a>(
 				continue;
 			}
 			primitive.header = UI_KIND_PATH;
-			primitive.set_mask(masks.index(None, path.place.clip_mask, sx, sy));
+			primitive.set_mask(masks.index(None, clip_mask, sx, sy));
 			let [ox, oy, scale_x, scale_y] = primitive.a;
 			// The axis is in path units with y down, so it maps like the quad and not like the packed curves.
 			let paint = path.paint.placed([ox, oy], [scale_x, scale_y]);

@@ -22,13 +22,13 @@ pub(crate) struct NativeCommand {
 	command_buffer: Retained<ProtocolObject<dyn mtl::MTL4CommandBuffer>>,
 	/// Allocations this recording uses. Submission hands them to the queue's [`QueueResidency`], which keeps them
 	/// resident and alive until the GPU finishes with them.
-	retained_allocations: SmallVec<[Retained<ProtocolObject<dyn mtl::MTLAllocation>>; 32]>,
+	retained_allocations: Vec<Retained<ProtocolObject<dyn mtl::MTLAllocation>>>,
 	/// Addresses of every allocation and object this recording retains, so repeats cost one set probe.
 	retained_addresses: ::utils::hash::HashSet<usize>,
-	retained_objects: SmallVec<[Retained<ProtocolObject<dyn NSObjectProtocol>>; 4]>,
+	retained_objects: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 	/// The argument buffers this recording reads. A descriptor set writes over its buffer only while no command
 	/// holds it, so holding one here keeps its contents as the recording bound them.
-	argument_buffers: SmallVec<[Arc<ArgumentBufferSnapshot>; 16]>,
+	argument_buffers: Vec<Arc<ArgumentBufferSnapshot>>,
 	/// The number of the recording in progress or in flight, or [`IDLE`]. The queue's [`QueueResidency`] shares it
 	/// to learn which recordings are still running, including when a recording is dropped without being submitted.
 	serial: Arc<AtomicU64>,
@@ -51,10 +51,10 @@ impl NativeCommand {
 		Self {
 			allocator,
 			command_buffer,
-			retained_allocations: SmallVec::new(),
+			retained_allocations: Vec::new(),
 			retained_addresses: ::utils::hash::HashSet::default(),
-			retained_objects: SmallVec::new(),
-			argument_buffers: SmallVec::new(),
+			retained_objects: Vec::new(),
+			argument_buffers: Vec::new(),
 			serial: Arc::new(AtomicU64::new(IDLE)),
 			tracked_recording: None,
 		}

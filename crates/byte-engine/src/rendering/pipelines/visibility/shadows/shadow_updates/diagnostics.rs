@@ -121,28 +121,52 @@ impl Warning {
 	}
 }
 
-impl ShadowMapStates {
-	pub(super) fn check_starvation(
-		&mut self,
+/// Debug-only starvation metadata captured during [`ShadowMapStates::plan`] and evaluated on [`ShadowMapStates::commit`].
+pub(super) struct PlannedStarvation {
+	skipped: Vec<(Unit, ShadowDraw, usize, f32, u64)>,
+	frame_share: u64,
+	total_cost: u64,
+}
+
+impl PlannedStarvation {
+	pub(super) fn collect(
 		selection: &ShadowLightSelection<'_>,
-		views: &ShadowViews,
 		competing: &[(Unit, f32, u64)],
 		drawn: &[bool],
 		frame_share: u64,
-	) {
-		self.warning.begin();
-		let round = competing
+	) -> Self {
+		let total_cost = competing.iter().map(|(_, _, cost)| *cost).sum();
+		let skipped = competing
 			.iter()
-			.map(|(_, _, cost)| *cost)
-			.sum::<u64>()
-			.div_ceil(frame_share.max(1));
-		for (&(unit, importance, cost), &draw) in competing.iter().zip(drawn) {
-			if draw {
-				continue;
-			}
+			.zip(drawn)
+			.filter_map(|(&(unit, importance, cost), &draw)| {
+				if draw {
+					return None;
+				}
+				let light = match unit {
+					Unit::Cascade { slot, .. } => selection.suns[slot].index,
+					Unit::Cone(position) => selection.cones[position].index,
+					Unit::PointFace { position, .. } => selection.points[position].index,
+				};
+				Some((unit, unit.draw(selection), light, importance, cost))
+			})
+			.collect();
+		Self {
+			skipped,
+			frame_share,
+			total_cost,
+		}
+	}
+}
+
+impl ShadowMapStates {
+	pub(super) fn check_starvation(&mut self, planned: &PlannedStarvation, views: &ShadowViews) {
+		self.warning.begin();
+		let round = planned.total_cost.div_ceil(planned.frame_share.max(1));
+		for &(unit, map, light, importance, cost) in &planned.skipped {
 			let state = self.state_mut(unit);
 			let age = state.age.saturating_add(1);
-			let missing_pixels = if !state.is_drawn() && (frame_share == 0 || u64::from(age) > round) {
+			let missing_pixels = if !state.is_drawn() && (planned.frame_share == 0 || u64::from(age) > round) {
 				importance.sqrt()
 			} else {
 				0.0
@@ -154,18 +178,13 @@ impl ShadowMapStates {
 				matches!(unit, Unit::Cascade { .. }),
 				missing_pixels,
 			) {
-				let light = match unit {
-					Unit::Cascade { slot, .. } => selection.suns[slot].index,
-					Unit::Cone(position) => selection.cones[position].index,
-					Unit::PointFace { position, .. } => selection.points[position].index,
-				};
-				self.warning.report(unit.draw(selection), light, age, error, cost);
+				self.warning.report(map, light, age, error, cost);
 			}
 		}
 	}
 
 	/// Only report work that the renderer actually recorded.
-	pub(crate) fn warn_if_starved(&self, budget: u64) {
+	pub(super) fn warn_if_starved(&self, budget: u64) {
 		if let Some((map, light, age, pixels, cost)) = self.warning.pending {
 			log::warn!(
 				"Shadow update starvation for light {light}, {:?} layer {}. Skipped {age} frames, estimated motion or missing coverage {pixels:.1} px. Map costs {cost} texels, render.shadow-maps.update-texels={budget}.",

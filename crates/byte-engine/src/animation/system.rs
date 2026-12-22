@@ -286,7 +286,7 @@ pub struct AnimationSystem {
 	animated: Vec<(Handle, usize)>,
 	players: Vec<AnimationGraphPlayer>,
 	/// Each animator's entity to its index in `animated` and `players`.
-	player_indices: std::collections::HashMap<Handle, usize>,
+	player_indices: utils::hash::HashMap<Handle, usize>,
 	bone_anchor_creations: DefaultListener<CreateMessage<Anchor<Bone, Handle>>>,
 	parented: DefaultChannel<ParentedTransformationUpdate>,
 	unparented: DefaultChannel<UnparentTransformation>,
@@ -335,7 +335,7 @@ impl AnimationSystem {
 			events: scope.channel::<AnimationEvent>(),
 			animated: Vec::new(),
 			players: Vec::new(),
-			player_indices: std::collections::HashMap::new(),
+			player_indices: utils::hash::HashMap::default(),
 			bone_anchor_creations: scope.factory().listener(),
 			parented: scope.channel::<ParentedTransformationUpdate>(),
 			unparented: scope.channel::<UnparentTransformation>(),

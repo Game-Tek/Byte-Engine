@@ -81,7 +81,7 @@ pub(crate) struct ShadowWork {
 	/// [`super::super::super::shadows::shadow_selection::retain_layout`].
 	pub(crate) layout: ShadowLayout,
 	/// The maps that draw this frame, ordered by image and then layer. See
-	/// [`super::super::super::shadows::shadow_updates::ShadowMapStates::update`].
+	/// [`super::super::super::shadows::shadow_updates::ShadowMapStates::plan`].
 	pub(crate) draws: ShadowDraws,
 }
 
@@ -362,7 +362,7 @@ impl ShadowMaps {
 	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
-		pipeline_manager: &PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		dispatches: PhaseDispatches,
 		work: &ShadowWork,
 		descriptor_sets: [ghi::DescriptorSetHandle; 2],
@@ -372,16 +372,16 @@ impl ShadowMaps {
 		use ghi::submission::frame::Frame as _;
 
 		let directional_pipelines = opaque_layer_pipelines(
-			self.directional_pipelines.resolve(pipeline_manager)?,
+			self.directional_pipelines.resolve(pipelines)?,
 			coverage.map(|coverage| coverage.directional),
 		);
 		let local_pipelines = opaque_layer_pipelines(
-			self.local_pipelines.resolve(pipeline_manager)?,
+			self.local_pipelines.resolve(pipelines)?,
 			coverage.map(|coverage| coverage.local),
 		);
 		// Impostors cast the shadow of their blended silhouette, which the impostor depth shader cuts and writes.
 		let [directional_impostor, local_impostor] = [1, 2].map(|pass| coverage.map(|coverage| coverage.impostor[pass]));
-		let [depth_pyramid_pipeline] = self.depth_pyramid_pipeline.resolve(pipeline_manager)?;
+		let [depth_pyramid_pipeline] = self.depth_pyramid_pipeline.resolve(pipelines)?;
 		// The layout counts only the suns that draw cascades, none under virtual shadow maps.
 		let cascade_count = SHADOW_CASCADE_COUNT * work.suns.len().min(work.layout.suns);
 		let runs = shadow_runs(&work.draws);
@@ -603,7 +603,7 @@ impl CascadeFitPass {
 	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
-		pipeline_manager: &PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		receiver_fit: &[[CascadeFrame; SHADOW_CASCADE_COUNT]],
 		cascade_resolution: u32,
 		[updated_cascades, drawn_cascades]: [u32; 2],
@@ -611,7 +611,7 @@ impl CascadeFitPass {
 	) -> Option<impl RenderPassFunction + use<>> {
 		use ghi::submission::frame::Frame as _;
 
-		let [cascade_fit_pipeline] = self.pipelines.resolve(pipeline_manager)?;
+		let [cascade_fit_pipeline] = self.pipelines.resolve(pipelines)?;
 		let fitted_cascades = (SHADOW_CASCADE_COUNT * receiver_fit.len()) as u32;
 		let fits_receivers = fitted_cascades > 0;
 		if fits_receivers {

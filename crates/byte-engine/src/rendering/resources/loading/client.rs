@@ -1,6 +1,6 @@
 //! The requesting half of the loading couple, owned by the render thread.
 
-use std::collections::HashSet;
+use utils::hash::HashSet;
 
 use super::lane::{LoadError, LoadPipeline, LoaderLane, Queues, Submission, spawn_lanes};
 use super::loader::Loader;
@@ -28,7 +28,7 @@ impl<P: LoadPipeline> LoaderClient<P> {
 		Self {
 			requests,
 			results,
-			sent: HashSet::new(),
+			sent: HashSet::default(),
 		}
 	}
 

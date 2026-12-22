@@ -87,7 +87,10 @@ impl Surface {
 }
 
 /// The `ActiveEncoder` enum holds the one native encoder a recording writes into at a time.
-#[expect(clippy::large_enum_variant, reason = "one encoder lives per recording; boxing the render pass would allocate on every pass")]
+#[expect(
+	clippy::large_enum_variant,
+	reason = "Boxing RenderPass allocates on every render pass start/end in the hot recording loop."
+)]
 enum ActiveEncoder {
 	/// Records dispatches and copies until another kind of command needs another encoder.
 	Compute(Retained<ProtocolObject<dyn mtl::MTL4ComputeCommandEncoder>>),
@@ -219,9 +222,10 @@ pub(super) fn texture_view(
 	);
 	// Images are labeled only when debug labels are enabled, so views follow the same setting.
 	if let Some(label) = texture.label() {
-		view.setLabel(Some(&NSString::from_str(&format!(
-			"{label} (mip {mip_level}, layers {layers:?})"
-		))));
+		use std::fmt::Write as _;
+		let mut writer = crate::submission::command_buffer::DebugLabelWriter::new();
+		let _ = write!(writer, "{label} (mip {mip_level}, layers {layers:?})");
+		view.setLabel(Some(&NSString::from_str(writer.as_str())));
 	}
 	view
 }

@@ -254,12 +254,15 @@ impl MeshWork {
 	}
 
 	/// Returns the build pipelines once they have compiled. Until then no frame can draw meshlets.
-	pub(crate) fn pipelines(&self, pipeline_manager: &PipelineManagerClient) -> Option<[ghi::PipelineHandle; 3]> {
+	pub(crate) fn pipelines(
+		&self,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+	) -> Option<[ghi::PipelineHandle; 3]> {
 		let [count, ranges, scatter] = self.pipelines;
 		Some([
-			pipeline_manager.pipeline(count)?,
-			pipeline_manager.pipeline(ranges)?,
-			pipeline_manager.pipeline(scatter)?,
+			pipelines.pipeline(count)?,
+			pipelines.pipeline(ranges)?,
+			pipelines.pipeline(scatter)?,
 		])
 	}
 

@@ -1,6 +1,6 @@
 //! BESL analysis and lowering into executable VM instructions.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use super::super::*;
 use super::support::*;
@@ -25,7 +25,7 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 		function_ids.insert(*function, index);
 	}
 
-	let mut descriptor_layouts = HashMap::new();
+	let mut descriptor_layouts = FxHashMap::default();
 	let mut functions = Vec::with_capacity(function_nodes.len());
 	for function in &function_nodes {
 		functions.push(Compiler::compile_function(
@@ -46,7 +46,7 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 			_ => None,
 		});
 
-	let mut descriptor_slots = HashMap::new();
+	let mut descriptor_slots = FxHashMap::default();
 	collect_descriptor_slots(program, &program.root(), &mut descriptor_slots);
 
 	Ok(ExecutableProgram {
@@ -65,7 +65,7 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 /// Two layers may give a descriptor the same name, such as a scene set's read-only `vertex_positions` and the copy a
 /// pass writes. The name then means the one in the later set, whatever order the layers' modules were attached in, so
 /// what a name binds doesn't change when a module gains a `use`. Bind the other one by its slot.
-fn collect_descriptor_slots(program: &Program, node: &NodeId, slots: &mut HashMap<String, ResourceSlot>) {
+fn collect_descriptor_slots(program: &Program, node: &NodeId, slots: &mut FxHashMap<String, ResourceSlot>) {
 	let borrowed = &program[node];
 	match borrowed.node() {
 		Nodes::Scope { children, .. } | Nodes::Layer { members: children, .. } => {
@@ -94,10 +94,10 @@ fn collect_descriptor_slots(program: &Program, node: &NodeId, slots: &mut HashMa
 
 /// Returns the payload of a closest-hit `main`, which takes a payload struct and returns the same type, or `None` for
 /// every other `main`, which takes nothing and returns nothing.
-fn closest_hit_payload(signature: &FunctionSignature) -> Result<Option<ValueType>, VmError> {
+fn closest_hit_payload(signature: &FunctionSignature<'_>) -> Result<Option<ValueType>, VmError> {
 	match (signature.params.as_slice(), &signature.return_type) {
 		([], None) => Ok(None),
-		([payload], Some(return_type @ ValueType::Struct { .. })) if payload.value_type == *return_type => {
+		([payload], Some(return_type @ ValueType::Struct(_))) if payload.value_type == *return_type => {
 			Ok(Some(return_type.clone()))
 		}
 		([], Some(return_type)) => Err(VmError::UnsupportedMainSignature {
@@ -155,7 +155,7 @@ struct Compiler<'a> {
 	register_types: Vec<Option<ValueType>>,
 	locals_by_reference: NodeMap<usize>,
 	return_type: Option<ValueType>,
-	descriptor_layouts: &'a mut HashMap<ResourceSlot, DescriptorLayout>,
+	descriptor_layouts: &'a mut FxHashMap<ResourceSlot, DescriptorLayout>,
 	/// The jump placeholders of each open loop, innermost last.
 	loops: Vec<LoopPatches>,
 }
@@ -293,7 +293,7 @@ impl<'a> Compiler<'a> {
 		program: &'a Program<'a>,
 		function: &NodeId,
 		function_ids: &'a NodeMap<usize>,
-		descriptor_layouts: &'a mut HashMap<ResourceSlot, DescriptorLayout>,
+		descriptor_layouts: &'a mut FxHashMap<ResourceSlot, DescriptorLayout>,
 		specializations: &'a SpecializationValues,
 	) -> Result<ExecutableFunction, VmError> {
 		let signature = extract_function_signature(program, function)?;
@@ -320,7 +320,7 @@ impl<'a> Compiler<'a> {
 			compiler.locals_by_reference.insert(param.node, reg);
 		}
 
-		for statement in &signature.statements {
+		for statement in signature.statements {
 			compiler.compile_statement(statement)?;
 		}
 

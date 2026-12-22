@@ -1166,7 +1166,7 @@ impl Renderer {
 					let fields = &*fields;
 					let _span = debug_span!("Renderer::prepare_pipeline_managers").entered();
 					let sinks = sinks_mut;
-					let pipeline_manager_commands: SmallVec<[ManagerCommands<'_>; 16]> = pipeline_managers
+					let pipeline_manager_commands: SmallVec<[ManagerCommands<'_>; 4]> = pipeline_managers
 						.iter_mut()
 						.enumerate()
 						.map(|(pipeline_manager_id, (scene, pipeline_manager))| {

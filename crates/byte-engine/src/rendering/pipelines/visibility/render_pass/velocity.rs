@@ -98,9 +98,9 @@ impl MotionState {
 	/// Returns the transform store's compiled pipeline, or `None` while it is still compiling, which holds the frame back.
 	pub(super) fn pipelines(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<[ghi::PipelineHandle; 1]> {
-		self.pipelines.resolve(pipeline_manager)
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Creates the parameters and the previous model-to-clip transforms, which `instance_capacity` sizes, and the set the

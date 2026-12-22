@@ -289,13 +289,13 @@ impl ShadingRatePass {
 	pub(super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
-		pipeline_manager: &PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		sink: &Sink,
 		history: Option<SinkHistory>,
 		exposure: f32,
 		settings: ShadingRateSettings,
 	) -> Option<ShadingRateStages> {
-		let [rate, fill, hardware] = self.pipelines.resolve(pipeline_manager)?;
+		let [rate, fill, hardware] = self.pipelines.resolve(pipelines)?;
 		let frame_index = frame.key().frame_index() as u32;
 		*frame.map(self.parameters) = shading_rate_parameters(
 			sink,

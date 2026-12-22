@@ -47,7 +47,8 @@ impl Device {
 		for (slot, view) in views.iter_mut().enumerate() {
 			view.StrideInBytes = command_buffer.vertex_strides.get(slot).copied().unwrap_or(0);
 		}
-		command_buffer.vertex_buffer_views = views.iter().copied().collect();
+		command_buffer.vertex_buffer_views.clear();
+		command_buffer.vertex_buffer_views.extend_from_slice(&views);
 
 		unsafe {
 			command_list.IASetVertexBuffers(0, Some(&views));

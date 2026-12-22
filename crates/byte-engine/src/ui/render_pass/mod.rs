@@ -1142,10 +1142,14 @@ impl UiRenderPass {
 		for &(record, fill) in materials {
 			let fill = &self.geometry.adopted.data.materials[fill as usize];
 			let primitive = &mut primitives[record as usize];
-			let state = self.material_states.entry(fill.material.id.to_string()).or_insert_with(|| {
+			let state = if let Some(state) = self.material_states.get(fill.material.id.as_ref()) {
+				state
+			} else {
 				self.materials.request(&fill.material.id);
-				UiMaterialState::Reading
-			});
+				self.material_states
+					.entry(fill.material.id.to_string())
+					.or_insert(UiMaterialState::Reading)
+			};
 			let ready = match state {
 				UiMaterialState::Ready { layout, pipeline } if self.pipeline_manager.pipeline(*pipeline).is_some() => {
 					Some((&*layout, *pipeline))

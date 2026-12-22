@@ -707,6 +707,7 @@ impl ResourcePlan {
 			let (primitive_vertex_index, primitive_triangle, primitive_meshlet, primitive_level) =
 				(vertex_index, triangle, meshlet, level_record);
 			let mut lods = [ResidentLod::default(); MAX_PRIMITIVE_LODS];
+			let mut resident_mask = 0u8;
 			for (level, lod) in primitive.lods.iter().enumerate() {
 				lods[level] = ResidentLod {
 					meshlet_count: lod.meshlet_count,
@@ -915,9 +916,9 @@ impl ResourcePlan {
 				lods[level] = ResidentLod {
 					level: level_record as u32,
 					vertex_base,
-					resident: true,
 					..lods[level]
 				};
+				resident_mask |= 1u8 << level;
 				level_record += 1;
 				let corrupt = || {
 					log::error!(
@@ -1024,7 +1025,8 @@ impl ResourcePlan {
 			primitives.push(PreparedPrimitive {
 				primitive: ResidentPrimitive {
 					material_index: 0,
-					lods: ResidentLods::new(&lods[..primitive.lods.len()]).replaced_at(primitive.replaced_at),
+					lods: ResidentLods::with_resident(&lods[..primitive.lods.len()], resident_mask)
+						.replaced_at(primitive.replaced_at),
 					bounding_sphere: primitive.bounding_sphere,
 					vertex_offset: vertex_base,
 					vertex_count: vertex as u32 - vertex_base,

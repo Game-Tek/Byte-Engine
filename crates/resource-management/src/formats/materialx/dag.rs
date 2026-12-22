@@ -14,7 +14,9 @@
 //!
 //! Next, walk the graph from [`Dag::materials`] in [`Dag::topological_order`].
 
-use std::{collections::HashMap, hash::RandomState};
+use std::collections::HashMap;
+
+use utils::hash::FxBuildHasher;
 
 use super::{
 	Alloc,
@@ -24,7 +26,7 @@ use super::{
 };
 
 /// A map drawing its storage from the same allocator as the graph it belongs to.
-type Map<'a, K, V> = HashMap<K, V, RandomState, Alloc<'a>>;
+type Map<'a, K, V> = HashMap<K, V, FxBuildHasher, Alloc<'a>>;
 
 /// A namespace and a name, which is how MaterialX addresses an element across files.
 ///
@@ -524,11 +526,11 @@ impl<'r, 'a> Resolver<'r, 'a> {
 			document,
 			allocator,
 			declarations: Vec::new_in(allocator),
-			declaration_by_name: HashMap::with_hasher_in(RandomState::new(), allocator),
-			declarations_by_category: HashMap::with_hasher_in(RandomState::new(), allocator),
-			implementations_by_graph: HashMap::with_hasher_in(RandomState::new(), allocator),
+			declaration_by_name: HashMap::with_hasher_in(FxBuildHasher, allocator),
+			declarations_by_category: HashMap::with_hasher_in(FxBuildHasher, allocator),
+			implementations_by_graph: HashMap::with_hasher_in(FxBuildHasher, allocator),
 			graphs: Vec::new_in(allocator),
-			graph_by_name: HashMap::with_hasher_in(RandomState::new(), allocator),
+			graph_by_name: HashMap::with_hasher_in(FxBuildHasher, allocator),
 			nodes: Vec::new_in(allocator),
 			scopes: Vec::new_in(allocator),
 			links: Vec::new_in(allocator),
@@ -893,7 +895,7 @@ impl<'r, 'a> Resolver<'r, 'a> {
 			file_prefix,
 		});
 
-		self.scopes.push(HashMap::with_hasher_in(RandomState::new(), self.allocator));
+		self.scopes.push(HashMap::with_hasher_in(FxBuildHasher, self.allocator));
 
 		id
 	}

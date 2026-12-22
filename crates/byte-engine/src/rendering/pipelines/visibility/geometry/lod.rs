@@ -19,9 +19,9 @@ pub(crate) struct ResidentLod {
 	pub(crate) vertex_count: u32,
 	/// Estimated largest distance, in model-space units, between this level's surface and full detail.
 	pub(crate) error: f32,
-	/// Whether the level's geometry is in the buffers, so an instance can draw it.
-	pub(crate) resident: bool,
 }
+
+const _: () = assert!(MAX_PRIMITIVE_LODS <= u8::BITS as usize);
 
 /// Fixed-size, copyable table of a primitive's LODs (finest first), avoiding per-instance heap allocation.
 /// Handles mutually exclusive LOD handoff: [`Self::replaced_at`] hides a primitive once a [takeover](Self::takes_over) primitive (e.g. billboard) appears at the same error.
@@ -29,6 +29,8 @@ pub(crate) struct ResidentLod {
 pub(crate) struct ResidentLods {
 	levels: [ResidentLod; MAX_PRIMITIVE_LODS],
 	count: u8,
+	/// Bitmask of resident levels (`1 << index`), matching `levels[..count]`.
+	resident_mask: u8,
 	/// The error from which other primitives of the mesh take this one's place, or infinity when none does.
 	replaced_at: f32,
 }
@@ -45,22 +47,28 @@ impl ResidentLods {
 		Self::new(&[ResidentLod {
 			meshlet_count,
 			vertex_count,
-			resident: true,
 			..ResidentLod::default()
 		}])
 	}
 
-	/// Collects a primitive's levels finest-first; levels may be non-contiguous since each names its own record.
+	/// Collects a primitive's levels finest-first with all levels marked resident; levels may be non-contiguous since each names its own record.
 	pub(crate) fn new(lods: &[ResidentLod]) -> Self {
+		Self::with_resident(lods, u8::MAX)
+	}
+
+	/// Collects a primitive's levels finest-first with residency specified by `resident_mask` (`1 << index`).
+	pub(crate) fn with_resident(lods: &[ResidentLod], resident_mask: u8) -> Self {
 		assert!(
 			(1..=MAX_PRIMITIVE_LODS).contains(&lods.len()),
 			"Mesh primitive has an unsupported number of detail levels. The most likely cause is a mesh resource that was not validated when it was solved."
 		);
 		let mut levels = [ResidentLod::default(); MAX_PRIMITIVE_LODS];
 		levels[..lods.len()].copy_from_slice(lods);
+		let valid_bits = ((1u16 << lods.len()) - 1) as u8;
 		Self {
 			levels,
 			count: lods.len() as u8,
+			resident_mask: resident_mask & valid_bits,
 			replaced_at: f32::INFINITY,
 		}
 	}
@@ -80,26 +88,60 @@ impl ResidentLods {
 		&self.levels[..self.count as usize]
 	}
 
-	pub(crate) fn levels_mut(&mut self) -> &mut [ResidentLod] {
-		&mut self.levels[..self.count as usize]
+	/// Returns whether detail level `index` is currently resident in the geometry buffers.
+	#[inline]
+	pub(crate) fn is_resident(&self, index: usize) -> bool {
+		index < self.count as usize && (self.resident_mask & (1u8 << index)) != 0
+	}
+
+	/// Iterates over resident levels finest-first.
+	pub(crate) fn resident_levels(&self) -> impl Iterator<Item = &ResidentLod> {
+		let mask = self.resident_mask;
+		self.levels()
+			.iter()
+			.enumerate()
+			.filter(move |(index, _)| (mask & (1u8 << index)) != 0)
+			.map(|(_, level)| level)
+	}
+
+	/// Iterates mutably over resident levels finest-first.
+	pub(crate) fn resident_levels_mut(&mut self) -> impl Iterator<Item = &mut ResidentLod> {
+		let mask = self.resident_mask;
+		self.levels[..self.count as usize]
+			.iter_mut()
+			.enumerate()
+			.filter(move |(index, _)| (mask & (1u8 << index)) != 0)
+			.map(|(_, level)| level)
+	}
+
+	/// Marks detail level `index` resident or non-resident.
+	#[cfg(test)]
+	pub(crate) fn set_resident(&mut self, index: usize, resident: bool) {
+		debug_assert!(index < self.count as usize);
+		if resident {
+			self.resident_mask |= 1u8 << index;
+		} else {
+			self.resident_mask &= !(1u8 << index);
+		}
 	}
 
 	/// Returns `wanted` if resident, else finest coarser resident level, else coarsest finer; `None` only if none is resident.
 	pub(crate) fn drawn(&self, wanted: usize) -> Option<ResidentLod> {
 		let levels = self.levels();
 		let wanted = wanted.min(levels.len() - 1);
-		levels[wanted..]
-			.iter()
-			.find(|level| level.resident)
-			.or_else(|| levels[..wanted].iter().rev().find(|level| level.resident))
-			.copied()
+		(wanted..levels.len())
+			.find(|&index| self.is_resident(index))
+			.or_else(|| (0..wanted).rev().find(|&index| self.is_resident(index)))
+			.map(|index| levels[index])
 	}
 
 	/// Overlays every resident level of `other`, a block holding other levels of the same primitive, onto this table.
 	pub(crate) fn overlay(&mut self, other: &ResidentLods) {
-		for (level, other) in self.levels_mut().iter_mut().zip(other.levels()) {
-			if other.resident {
-				*level = *other;
+		let len = self.count.min(other.count) as usize;
+		for index in 0..len {
+			if other.is_resident(index) {
+				self.levels[index] = other.levels[index];
+				self.resident_mask |= 1u8 << index;
 			}
 		}
 	}
@@ -140,8 +182,8 @@ impl ResidentLods {
 /// Cached LOD pick and validity error range so camera motion/zoom re-checks in one distance test while [`LodView::scales_alike`] holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Held {
-	/// What [`LodView::select`] returned.
-	pub(crate) wanted: Option<usize>,
+	/// What [`LodView::select`] returned (fits in `u8` since `MAX_PRIMITIVE_LODS <= 8`).
+	pub(crate) wanted: Option<u8>,
 	/// The world-space center of the instance's bounding sphere.
 	center: [f32; 3],
 	/// The world-space radius of the bounding sphere, which the allowed error's distance starts from.
@@ -152,7 +194,7 @@ pub(crate) struct Held {
 
 impl Held {
 	/// Returns a pick of `wanted` that never holds, so its instance is picked again every time it's followed.
-	pub(crate) const fn never(wanted: Option<usize>) -> Self {
+	pub(crate) const fn never(wanted: Option<u8>) -> Self {
 		Self {
 			wanted,
 			center: [0.0; 3],
@@ -162,7 +204,7 @@ impl Held {
 	}
 
 	/// Returns a pick of `wanted` that holds from anywhere.
-	pub(crate) const fn always(wanted: Option<usize>) -> Self {
+	pub(crate) const fn always(wanted: Option<u8>) -> Self {
 		Self {
 			wanted,
 			center: [0.0; 3],
@@ -313,7 +355,7 @@ impl LodView {
 
 	/// Picks the wanted LOD and the distance-error range over which it stays valid (always valid if forced or orthographic).
 	pub(crate) fn held(&self, lods: &ResidentLods, sphere: WorldSphere) -> Held {
-		let wanted = self.select(lods, sphere);
+		let wanted = self.select(lods, sphere).map(|level| level as u8);
 		let WorldSphere {
 			center,
 			radius: reach,
@@ -502,7 +544,6 @@ mod tests {
 				level,
 				meshlet_count,
 				error,
-				resident: true,
 				..ResidentLod::default()
 			}),
 		)
@@ -582,7 +623,6 @@ mod tests {
 		let billboard = ResidentLods::new(&[ResidentLod {
 			error: 0.5,
 			meshlet_count: 1,
-			resident: true,
 			..ResidentLod::default()
 		}]);
 		let shown = |z| {
@@ -691,7 +731,6 @@ mod tests {
 		let billboard = ResidentLods::new(&[ResidentLod {
 			error: 0.5,
 			meshlet_count: 1,
-			resident: true,
 			..ResidentLod::default()
 		}]);
 		// Distances on both sides of every switch: the plant's levels at errors 0.1 and 1, and the takeover at 0.5.
@@ -702,7 +741,7 @@ mod tests {
 			for z in distances.clone() {
 				let held = view.held(&lods, WorldSphere::new(&instance(0.0, z, 1.0), SPHERE));
 				assert_eq!(
-					held.wanted,
+					held.wanted.map(usize::from),
 					view.select(&lods, WorldSphere::new(&instance(0.0, z, 1.0), SPHERE))
 				);
 				if picks.last() != Some(&held.wanted) {
@@ -723,7 +762,7 @@ mod tests {
 						if held.holds(&moved) {
 							assert_eq!(
 								zoomed.select(&lods, WorldSphere::new(&instance(0.0, other, 1.0), SPHERE)),
-								held.wanted,
+								held.wanted.map(usize::from),
 								"picked at {z}, tested at {other} zoomed {zoom}"
 							);
 						}
@@ -778,16 +817,16 @@ mod tests {
 	#[test]
 	fn instances_draw_the_finest_resident_level_no_finer_than_they_want() {
 		let mut lods = three_levels();
-		lods.levels_mut()[0].resident = false;
-		lods.levels_mut()[1].resident = false;
+		lods.set_resident(0, false);
+		lods.set_resident(1, false);
 
 		// Wanting a level that isn't resident draws the next coarser resident one.
 		assert_eq!(lods.drawn(0).unwrap().meshlet_count, 2);
 		assert_eq!(lods.drawn(1).unwrap().meshlet_count, 2);
 
 		let mut refined = three_levels();
-		refined.levels_mut()[2].resident = false;
-		refined.levels_mut()[1].level = 40;
+		refined.set_resident(2, false);
+		refined.levels[1].level = 40;
 		lods.overlay(&refined);
 
 		assert_eq!(lods.drawn(0).unwrap().meshlet_count, 8);

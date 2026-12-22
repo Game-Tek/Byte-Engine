@@ -7,15 +7,16 @@
 
 use std::{
 	boxed::Box,
-	collections::{HashMap, VecDeque},
+	collections::VecDeque,
 	future::Future,
 	marker::PhantomData,
+	num::NonZeroU32,
 	pin::Pin,
 	task::{Context as TaskContext, Poll, Waker},
 };
 
 use smallvec::SmallVec;
-use utils::{RGBA, StableVec, StableVecHandle, r#async::FusedFuture};
+use utils::{RGBA, StableVec, StableVecHandle, r#async::FusedFuture, hash::HashMap};
 
 use super::{
 	ClipMask, ElementGeometry, ElementKey, Geometry, IdedElement, LayoutElement, LayoutExtent, RenderCurveElement,
@@ -72,7 +73,7 @@ struct InputState {
 	pointer: Pointer,
 	/// Whether [`Self::pointer`] changed since [`Engine::take_pointer_change`] last reported it.
 	pointer_changed: bool,
-	key_states: HashMap<Key, bool>,
+	key_states: [bool; 3],
 	key_presses: VecDeque<Key>,
 	/// Whether input arrived since the last evaluation, which the next one delivers; see [`Engine::next_tick`].
 	pending: bool,
@@ -107,6 +108,7 @@ struct FocusState {
 struct LayoutCache {
 	retained: Option<RetainedLayout>,
 	visual_state: Vec<VisualState>,
+	visual_masks: Vec<ClipMask>,
 	visual_state_key: Option<(u64, u64, Size)>,
 	measurements: Vec<super::Measurement>,
 	/// Flow placement stays in layout units while snapshots expose transformed surfaces.
@@ -157,10 +159,11 @@ impl LayoutCache {
 		if previous.is_some() && self.visual_state_key == previous && self.visual_state.len() == tree.elements.len() {
 			for &index in &self.dirty {
 				let element = &elements[self.placement_indices[index]];
-				self.visual_state[index] = inherited_visual_state(element, index, tree, &self.visual_state);
+				self.visual_state[index] =
+					inherited_visual_state(element, index, tree, &self.visual_state, &mut self.visual_masks);
 			}
 		} else {
-			prepare_visual_state(elements, tree, &mut self.visual_state);
+			prepare_visual_state(elements, tree, &mut self.visual_state, &mut self.visual_masks);
 		}
 		self.visual_state_key = Some(key);
 	}
@@ -783,7 +786,7 @@ impl<C: 'static> Engine<C> {
 			.into_iter()
 			.flat_map(|id| tree.ancestors(id))
 			.find_map(|id| match &tree.element(id)?.primitive {
-				Primitives::Container(container) => container.pointer,
+				Primitives::Container(container) => container.pointer(),
 				_ => None,
 			})
 			.unwrap_or_default();
@@ -1067,7 +1070,8 @@ impl<C: 'static> Engine<C> {
 	/// Updates `key` state for focused [`on_key`](crate::ui::EvaluationContext::on_key) waits; [`Key::Enter`] also actuates via [`Events::Actuated`] on release.
 	pub fn update_key_state(&mut self, key: Key, pressed: bool) {
 		self.input.pending = true;
-		let was_pressed = self.input.key_states.insert(key, pressed).unwrap_or(false);
+		let slot = &mut self.input.key_states[key as usize];
+		let was_pressed = std::mem::replace(slot, pressed);
 		if pressed == was_pressed {
 			return;
 		}
@@ -1082,7 +1086,7 @@ impl<C: 'static> Engine<C> {
 	/// Re-fires a held key for focused [`on_key`](crate::ui::EvaluationContext::on_key) waits without releasing it.
 	pub fn repeat_key(&mut self, key: Key) {
 		debug_assert!(
-			self.input.key_states.get(&key).copied().unwrap_or(false),
+			self.input.key_states[key as usize],
 			"A key repeated while it isn't held. The most likely cause is a press that never reached the UI engine. Pass the press to `update_key_state` first."
 		);
 		self.input.pending = true;
@@ -1153,7 +1157,7 @@ impl<C: 'static> Engine<C> {
 		let (Some(source), Some(point)) = (source, self.layout_point(position)) else {
 			return false;
 		};
-		let draggable = self.core.tree.container(source).is_some_and(|container| container.draggable);
+		let draggable = self.core.tree.container(source).is_some_and(|container| container.draggable());
 		let runtime = &mut self.core.runtime;
 		if !runtime.drag.press(source, point, draggable) {
 			return false;
@@ -1246,7 +1250,7 @@ impl<C: 'static> Engine<C> {
 		let runtime = &mut self.core.runtime;
 		let container = tree.container(id);
 		match request.action {
-			Action::Click if container.is_some_and(|container| container.takes_hits() || container.focusable) => {
+			Action::Click if container.is_some_and(|container| container.takes_hits() || container.focusable()) => {
 				self.input.clicks.push(id);
 			}
 			Action::Focus if tree.is_focusable(id) => runtime.request_focus(id, tree.layer_of(id)),
@@ -1255,11 +1259,11 @@ impl<C: 'static> Engine<C> {
 				runtime.scroll.reveal(tree, &layout, id);
 			}
 			Action::ScrollUp | Action::ScrollDown | Action::ScrollLeft | Action::ScrollRight => {
-				let Some(container) = container.filter(|container| container.scroll.is_some()) else {
+				let Some(container) = container.filter(|container| container.scroll().is_some()) else {
 					return;
 				};
 				let axis = usize::from(matches!(request.action, Action::ScrollUp | Action::ScrollDown));
-				if !container.scroll.is_some_and(|scroll| scroll.axes[axis]) {
+				if !container.scroll().is_some_and(|scroll| scroll.axes[axis]) {
 					return;
 				}
 				let distance = if matches!(request.data, Some(ActionData::ScrollUnit(ScrollUnit::Item))) {
@@ -1278,7 +1282,7 @@ impl<C: 'static> Engine<C> {
 			}
 			Action::SetScrollOffset => {
 				if let (Some(ActionData::SetScrollOffset(point)), Some(_)) =
-					(request.data, container.and_then(|container| container.scroll))
+					(request.data, container.and_then(|container| container.scroll()))
 				{
 					runtime.scroll.scroll_to(id, Offset::new(point.x as f32, point.y as f32));
 				}
@@ -1308,7 +1312,7 @@ impl<C: 'static> Engine<C> {
 		self.input.is_clicking = false;
 		self.input.clicks.clear();
 		self.input.scrolls.clear();
-		self.input.key_states.clear();
+		self.input.key_states = [false; 3];
 		self.input.key_presses.clear();
 		self.focus.text_edits.clear();
 		self.focus.accepts.clear();
@@ -1419,6 +1423,7 @@ impl RenderCache {
 			image_elements,
 			text_elements,
 			damage,
+			clip_masks,
 			motions,
 			painted,
 			opaque,
@@ -1473,6 +1478,9 @@ impl RenderCache {
 			visibility_unchanged = !flipped;
 		}
 		let incremental = incremental && visibility_unchanged;
+		if !incremental {
+			clip_masks.clear();
+		}
 		if !visibility_unchanged {
 			// Unstable sort on `(depth, offset)` preserves layout order on ties without allocating scratch.
 			self.depth_order.clear();
@@ -1512,7 +1520,7 @@ impl RenderCache {
 			}
 			let state = layout.visual_state[index];
 			let clip = state.paint_clip().as_rect();
-			let clip_mask = state.paint_mask();
+			let clip_mask = state.paint_mask(&layout.visual_masks);
 			let rotation = layout
 				.transforms
 				.get(index)
@@ -1591,12 +1599,24 @@ impl RenderCache {
 				join(painted, footprint.rect);
 			}
 			next_footprints[index] = Some(footprint);
+			let clip_mask_index = clip_mask.and_then(|mask| {
+				if incremental
+					&& let Some(slot) = lists.existing_clip_mask(&retained_element.primitive, &counts)
+					&& let Some(entry) = clip_masks.get_mut(slot.get() as usize - 1)
+				{
+					*entry = mask;
+					Some(slot)
+				} else {
+					clip_masks.push(mask);
+					NonZeroU32::new(clip_masks.len() as u32)
+				}
+			});
 			let placement = RenderPlacement {
 				id: retained_element.serial,
 				position: element.display_geometry().position,
 				size: element.display_size,
 				clip,
-				clip_mask,
+				clip_mask: clip_mask_index,
 				rotation,
 				opacity,
 				scale: state.scale,
@@ -1616,7 +1636,7 @@ impl RenderCache {
 		// Entries past the live prefix leave their buffers to the entries of later renders.
 		lists.truncate_and_recycle(&counts, spares);
 		// Coverage is read from the finished container list, so entries the walk kept in place count as well.
-		coverage::cover(lists.elements, size, opaque, blurred);
+		coverage::cover(lists.elements, clip_masks, size, opaque, blurred);
 
 		// Elements that were drawn last time and are now culled, removed, or truncated leave a hole.
 		for (index, previous) in previous_footprints.iter().enumerate() {
@@ -1681,6 +1701,17 @@ struct RenderLists<'a> {
 }
 
 impl RenderLists<'_> {
+	/// Returns the previous `clip_mask` slot held at `counts` for `primitive` (reused on incremental rebuilds).
+	fn existing_clip_mask(&self, primitive: &Primitives, counts: &RenderCounts) -> Option<NonZeroU32> {
+		match primitive {
+			Primitives::Container(_) => self.elements.get(counts.elements).and_then(|e| e.placement.clip_mask),
+			Primitives::Curve(_) => self.curves.get(counts.curves).and_then(|e| e.placement.clip_mask),
+			Primitives::Path(_) => self.paths.get(counts.paths).and_then(|e| e.placement.clip_mask),
+			Primitives::Image(_) => self.images.get(counts.images).and_then(|e| e.placement.clip_mask),
+			Primitives::Text(_) => self.texts.get(counts.texts).and_then(|e| e.placement.clip_mask),
+		}
+	}
+
 	/// Writes the next slot for `primitive`, patching only placement when `local_unchanged` holds.
 	#[inline]
 	#[allow(clippy::too_many_arguments)]
@@ -1702,7 +1733,7 @@ impl RenderLists<'_> {
 						style: recycle_layers(previous.map(|entry| &mut entry.style.layers), style, spares),
 						corner_radii: container.corner_radii,
 						corner_exponent: container.corner_exponent,
-						shape: container.shape,
+						shape: container.shape(),
 					}
 				})
 			}
@@ -1948,7 +1979,7 @@ fn sequence_order(
 	let Primitives::Container(container) = &tree.elements[parent].primitive else {
 		return None;
 	};
-	(along == axis).then_some((positive == flow_positive, container.focus_wraps))
+	(along == axis).then_some((positive == flow_positive, container.focus_wraps()))
 }
 
 /// Probes `index`'s container flow to return `(axis, positive)` for single-axis sequences, else `None`.
@@ -2116,6 +2147,8 @@ pub struct RenderContents {
 	damage: Vec<Geometry>,
 	/// The render this damage is relative to; `None` when everything changed, such as after a viewport resize.
 	damage_base: Option<RenderRevision>,
+	/// Clip masks indexed by 1-based [`RenderPlacement::clip_mask`].
+	clip_masks: Vec<ClipMask>,
 	/// Where each moving entry was in the previous render, indexed by [`RenderPlacement::motion`] minus one.
 	motions: Vec<super::RenderMotion>,
 	/// Seconds evaluated between the previous render and this one, which its motions span.
@@ -2143,6 +2176,7 @@ impl RenderContents {
 			revision: surface_revision,
 			damage: Vec::new(),
 			damage_base: None,
+			clip_masks: Vec::new(),
 			motions: Vec::new(),
 			motion_interval: 0.0,
 			painted: None,
@@ -2190,6 +2224,13 @@ impl Render {
 			+ self.path_elements.len()
 			+ self.image_elements.len()
 			+ self.text_elements.len()
+	}
+
+	/// The clip mask for `placement`, or `None` when it has none.
+	pub(crate) fn clip_mask(&self, placement: &RenderPlacement) -> Option<ClipMask> {
+		placement
+			.clip_mask
+			.and_then(|index| self.clip_masks.get(index.get() as usize - 1).copied())
 	}
 
 	/// Previous-render motion for `placement` (blurred over [`Self::motion_interval`] into [`RenderPlacement`]), or `None`.

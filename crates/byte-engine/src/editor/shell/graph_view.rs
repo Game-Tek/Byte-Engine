@@ -17,7 +17,7 @@ use serde_json::Value as Json;
 use super::resource_panels::{BASE_COLOR, base};
 use super::{Shell, find_icon, typing};
 use crate::editor::kit;
-use crate::editor::kit::theme::{self, ACCENT, AXIS_COLORS, CORNER, MARGIN, MUTED, SQUIRCLE, TEXT, VALUE_FONT, hairline, hex, panel, solid, top_highlight, vertical};
+use crate::editor::kit::theme::{self, ACCENT, AXIS_COLORS, MARGIN, MUTED, SQUIRCLE, TEXT, VALUE_FONT, hairline, hex, solid, top_highlight, vertical};
 use crate::editor::views::graph::{
 	Graph, HEADER_HEIGHT, NODE_WIDTH, PLUG_REACH, PendingWire, ROW_HEIGHT, Row, Source, Wire, distance,
 };
@@ -163,21 +163,14 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 		})
 		.await;
 	// Declared after the canvas, beside it, so it draws over the nodes the canvas holds and takes its own presses.
-	let mut bar = root
-		.element("bar")
-		.container(|c| {
-			c.position(Position::anchored(Anchor::Start(MARGIN), Anchor::Start(MARGIN)))
-				.width(Sizing::fit())
-				.height(BAR_HEIGHT.into())
-				.padding(14.0, 0.0)
-				.corner_radius(CORNER)
-				.corner_exponent(SQUIRCLE)
-				.clip(false)
-				.hit_testable(true)
-				.flow(flow::centered_row_with_gap(8))
-				.style(panel(0.9))
-		})
-		.await;
+	let mut bar = kit::glass(&mut root, "bar", |c| {
+		c.position(Position::anchored(Anchor::Start(MARGIN), Anchor::Start(MARGIN)))
+			.width(Sizing::fit())
+			.height(BAR_HEIGHT.into())
+			.padding(14.0, 0.0)
+			.flow(flow::centered_row_with_gap(8))
+	})
+	.await;
 	bar.element("name")
 		.text(&title, |t| t.font_size(13.0).style([solid(TEXT)]))
 		.await;
@@ -1164,9 +1157,7 @@ async fn wires_of(ctx: &mut EvaluationContext<Shell>) -> Vec<Wire> {
 
 /// A node's × in its header's right corner, which removes the node from the graph.
 async fn remove_button(ctx: &mut EvaluationContext<Shell>, node: usize) {
-	let icon = find_icon(ctx, icons::REMOVE_NODE)
-		.await
-		.expect("The editor draws its own icon to remove a node.");
+	let icon = find_icon(ctx, icons::REMOVE_NODE).await;
 	let mut button = kit::Button::declare(ctx, "well", kit::Look::Quiet(MUTED), kit::Face::Icon(&icon, 11.0), |c| {
 		c.width(20.into()).height(20.into()).label("Remove node")
 	}).await;

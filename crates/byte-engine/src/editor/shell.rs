@@ -26,7 +26,7 @@ pub(crate) use resource_panels::{fits, open_room};
 use crate::core::handle::Handle;
 use crate::editor::interaction::gizmo::Tool;
 use crate::editor::kit::theme::{
-	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, DANGER, FIELD_HEIGHT, HEADER_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP,
+	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, CORNER, DANGER, FIELD_HEIGHT, HEADER_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP,
 	ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
 };
 use crate::editor::kit::{self, theme};
@@ -224,9 +224,13 @@ pub(crate) const CONTENT_WIDTH: f32 = PROPERTIES_WIDTH - INSET * 2.0;
 const BLOCK_GAP: f32 = 12.0;
 /// The width of the name before each row of the transform block.
 const ROW_LABEL_WIDTH: f32 = 54.0;
+/// The size of the icon on a list's row.
+const ICON_SIZE: f32 = 14.0;
 const TOOL_WIDTH: f32 = 64.0;
 pub(crate) const TOOL_HEIGHT: f32 = 26.0;
-const TOOLBAR_HEIGHT: f32 = 40.0;
+/// Leaves the tools as much room as the difference between the toolbar's corner radius and theirs, so the corners are
+/// concentric.
+const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + (CORNER - CONTROL_CORNER) * 2.0;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
@@ -444,7 +448,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	let width = palette::WIDTH - palette::INSET * 2.0;
 	// The panel grows with its results, and the shell keeps the height it grows to in `Shell::palette_height`.
 	let mut height = palette::FIELD_HEIGHT + palette::INSET * 2.0;
-	let mut frame = kit::panel(ctx, "frame", 1.0, |c| {
+	let mut frame = kit::panel(ctx, "frame", |c| {
 		c.role(crate::ui::Role::Dialog)
 			.label("Command palette")
 			.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(palette::TOP)))
@@ -659,10 +663,10 @@ async fn palette_row(
 	}
 }
 
-/// Draws the icon of what choosing an entry of `kind` does, or a tinted square when the editor has no icon for it.
+/// Draws the icon of what choosing an entry of `kind` does.
 async fn row_icon(parent: &mut EvaluationContext<Shell>, kind: palette::Kind) {
 	let icon = find_icon(parent, kind.icon()).await;
-	kit::badge(parent, icon.as_ref(), 12.0, kind_tint(kind)).await;
+	kit::badge(parent, &icon, ICON_SIZE, kind_tint(kind)).await;
 }
 
 /// Color-coded icon gradient per [`palette::Kind`] so entry categories read at a glance.
@@ -699,7 +703,7 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
 	})
 	.await;
 	let icon = find_icon(ctx, icons::ENTITY).await;
-	kit::badge(&mut row.element, icon.as_ref(), 12.0, [ACCENT_LIGHT, ACCENT]).await;
+	kit::badge(&mut row.element, &icon, ICON_SIZE, [ACCENT_LIGHT, ACCENT]).await;
 	let mut label = kit::label(&mut row.element, "label", "", TextRole::Body).await;
 	let mut kind = kit::label(&mut row.element, "kind", "", TextRole::Detail).await;
 	// The scene's revision, which a rename advances, so the row reads its names only when they may have changed.
@@ -860,7 +864,7 @@ impl Fields {
 
 /// Declares the right-hand properties panel with its permanent entity block and returns [`Fields`] for dynamic blocks.
 async fn properties(root: &mut EvaluationContext<Shell>) -> Fields {
-	let mut panel_element = kit::panel(root, "properties", 1.0, |c| {
+	let mut panel_element = kit::panel(root, "properties", |c| {
 		c.role(crate::ui::Role::Group)
 			.label("Properties")
 			.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
@@ -898,7 +902,7 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 	let (mut transform_block, _) = kit::block(blocks, "transform", "Transform", width).await;
 	// Each row is one sunken well split three ways by two one-pixel dividers.
 	let vector_width = width - ROW_LABEL_WIDTH - 6.0;
-	let field_width = (vector_width - 2.0) / 3.0;
+	let field_width = vector_width / 3.0;
 	for (row, (label, settings)) in TRANSFORM.iter().enumerate() {
 		let mut line = transform_block
 			.element(("row", row))
@@ -930,13 +934,7 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 					.style(theme::well())
 			})
 			.await;
-		for (index, setting) in settings.iter().enumerate() {
-			if index > 0 {
-				vector
-					.element(("divider", index))
-					.container(|c| c.width(1.into()).height(14.into()).style([solid(hex(0xFFFFFF, 0.08))]))
-					.await;
-			}
+		for setting in settings.iter() {
 			vector
 				.element(setting.label)
 				.component(async move |ctx| setting_field(ctx, setting, field_width, false).await)
@@ -1001,9 +999,7 @@ async fn panel_block(
 /// Trash button deleting the selected entity; dimmed when nothing is selected.
 async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	const SIZE: f32 = 24.0;
-	let icon = find_icon(ctx, icons::DELETE_ENTITY)
-		.await
-		.expect("The editor draws its own icon to delete an entity.");
+	let icon = find_icon(ctx, icons::DELETE_ENTITY).await;
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(DANGER), kit::Face::Icon(&icon, 14.0), |c| {
 		c.width(SIZE.into())
 			.height(SIZE.into())
@@ -1026,9 +1022,9 @@ async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 }
 
 /// Looks up the editor icon for `purpose`; see [`crate::editor::views::icons`].
-pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static str) -> Option<Vector> {
+pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static str) -> Vector {
 	// Copy out only the one icon, since the shell can't stay borrowed across a declaration.
-	ctx.with(move |shell: &mut Shell| icons::find(&shell.icons, purpose).cloned()).await
+	ctx.with(move |shell: &mut Shell| icons::find(&shell.icons, purpose).clone()).await
 }
 
 /// Editable entity name field (shows `–` with no selection; ignores empty submissions).
@@ -1140,7 +1136,7 @@ async fn type_setting(ctx: &mut EvaluationContext<Shell>, field: &mut kit::Field
 
 /// Floating gizmo toolbar that slides in while an entity is selected and out otherwise; see [`drawer::head`].
 async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
-	let mut toolbar = kit::panel(ctx, "toolbar", 0.72, |c| {
+	let mut toolbar = kit::glass(ctx, "toolbar", |c| {
 		c.role(crate::ui::Role::Toolbar)
 			.label("Gizmo tools")
 			.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(MARGIN)))
@@ -1149,7 +1145,6 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 			.height(TOOLBAR_HEIGHT.into())
 			.padding((TOOLBAR_HEIGHT - TOOL_HEIGHT) * 0.5, 0.0)
 			.flow(flow::centered_row_with_gap(4))
-			// Translucent and blurred, so the game shows through it.
 			.transform(toolbar_transform(0.0))
 			.opacity(0.0)
 	})
@@ -1217,7 +1212,7 @@ mod tests {
 
 		let size = Size::new(800, 600);
 		let allocator = bumpalo::Bump::new();
-		let mut shell = super::Shell::new(size, super::icons::merged(&[]));
+		let mut shell = super::Shell::new(size, super::icons::defaults());
 		let graph = Graph::open("a.bemx", r#"{ nodes: [{ name: "surface", node: "surface", roughness: 0.5 }] }"#).unwrap();
 		shell.layers.push(Layer::Graph(graph));
 		let mut engine = Engine::with_context(shell);
@@ -1247,7 +1242,7 @@ mod tests {
 
 		let size = Size::new(800, 600);
 		let allocator = bumpalo::Bump::new();
-		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::merged(&[])));
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::defaults()));
 		engine.mount(async |ctx| super::shell(ctx).await);
 		engine.ctx_mut().layers.push(Layer::Scene);
 		for _ in 0..20 {
@@ -1282,7 +1277,7 @@ mod tests {
 
 		let size = Size::new(800, 600);
 		let allocator = bumpalo::Bump::new();
-		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::merged(&[])));
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::defaults()));
 		engine.mount(async |ctx| super::shell(ctx).await);
 		// Settles the editor one tenth of a second at a time, and returns how many frames it asked for.
 		let settle = |engine: &mut Engine<super::Shell>| {
@@ -1319,7 +1314,7 @@ mod tests {
 
 		let size = Size::new(800, 600);
 		let allocator = bumpalo::Bump::new();
-		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::merged(&[])));
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::defaults()));
 		engine.mount(async |ctx| super::shell(ctx).await);
 		let entries = vec![
 			Entry::new("textures/brick.png", Kind::Texture),
@@ -1370,7 +1365,7 @@ mod tests {
 			title: component,
 			mount: Rc::new(|_, _| Box::pin(async {})),
 		};
-		let mut shell = super::Shell::new(crate::ui::Size::new(800, 600), super::icons::merged(&[]));
+		let mut shell = super::Shell::new(crate::ui::Size::new(800, 600), super::icons::defaults());
 		shell.panels = vec![
 			registration("game::Npc"),
 			registration("game::Door"),

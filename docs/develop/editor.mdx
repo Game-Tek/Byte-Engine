@@ -33,7 +33,15 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   editor's hook pushes `Layer::Typing`, so Escape cancels the typing instead of
   closing a layer.
 - **Icons.** The icon registry is `Shell` state, so a view looks an icon up
-  with `find_icon` and hands the kit the `Vector`.
+  with `find_icon` and hands the kit the `Vector`. Every place has an icon: the
+  application's, or the editor's own from `views/icons.rs`. The editor's own are
+  frosted glass, a back shape behind a translucent front with a lit rim. Leave
+  the back shape without a paint when the icon must follow its place's color,
+  such as a delete button that turns red under the pointer.
+- **Panels and glass.** A panel that docks beside the scene uses the opaque
+  `panel`, and a bar that floats over the scene uses `glass`, whose edge is a
+  thin rim of light. A layer that blurs its backdrop paints no color, so keep
+  the glass's tint in a layer of its own.
 
 The toast stack isn't in the kit yet; see "Editor kit" in `todo.md`.
 

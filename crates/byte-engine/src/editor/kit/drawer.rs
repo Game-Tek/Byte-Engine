@@ -44,7 +44,7 @@ impl<C: 'static> Drawer<C> {
 			Side::Left => Anchor::Start(-TUCK),
 			Side::Right => Anchor::End(-TUCK),
 		};
-		let mut frame = panel(parent, key, 1.0, |c| {
+		let mut frame = panel(parent, key, |c| {
 			c.position(Position::anchored(anchor, Anchor::Start(0.0)))
 				.width((width + TUCK).into())
 				.height(height)

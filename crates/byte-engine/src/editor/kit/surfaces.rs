@@ -8,12 +8,31 @@ use crate::ui::{ConcreteLayer, Container, ElementKey, Setup};
 use crate::ui::{Sizing, Vector, VectorView, draw_vector, flow};
 use crate::utils::RGBA;
 
-/// Declares a raised panel under `parent`, its fill at `alpha`, which blurs what is behind it below 1. It takes
-/// presses, so a click on it never reaches what's behind it; `setup` places and sizes it, and can change any of that.
+/// Declares a raised panel under `parent`. It takes presses, so a click on it never reaches what's behind it; `setup`
+/// places and sizes it, and can change any of that.
 pub(crate) async fn panel<C: 'static>(
 	parent: &mut EvaluationContext<C>,
 	key: impl Into<ElementKey>,
-	alpha: f32,
+	setup: impl Setup<Container>,
+) -> EvaluationContext<C> {
+	surface(parent, key, theme::panel(), setup).await
+}
+
+/// Declares a pane of glass under `parent`, for a bar that floats over the scene. Like a [`panel`], it takes presses,
+/// and `setup` places and sizes it, and can change any of that.
+pub(crate) async fn glass<C: 'static>(
+	parent: &mut EvaluationContext<C>,
+	key: impl Into<ElementKey>,
+	setup: impl Setup<Container>,
+) -> EvaluationContext<C> {
+	surface(parent, key, theme::glass(), setup).await
+}
+
+/// Declares a container under `parent` with a panel's corners, painted in `layers`, that takes presses.
+async fn surface<C: 'static, const N: usize>(
+	parent: &mut EvaluationContext<C>,
+	key: impl Into<ElementKey>,
+	layers: [ConcreteLayer; N],
 	setup: impl Setup<Container>,
 ) -> EvaluationContext<C> {
 	parent
@@ -22,10 +41,10 @@ pub(crate) async fn panel<C: 'static>(
 			setup(
 				c.corner_radius(CORNER)
 					.corner_exponent(SQUIRCLE)
-					// The panel's shadow reaches past its box.
+					// The surface's shadow reaches past its box.
 					.clip(false)
 					.hit_testable(true)
-					.style(theme::panel(alpha)),
+					.style(layers),
 			)
 		})
 		.await
@@ -114,27 +133,11 @@ pub(crate) async fn labelled_row<C: 'static>(
 	line
 }
 
-/// Declares a badge `size` wide under `parent` that says what something is at a glance: `icon` lit from `tint`'s top
-/// to its bottom, or, without one, a small raised tile in those colors.
-pub(crate) async fn badge<C: 'static>(parent: &mut EvaluationContext<C>, icon: Option<&Vector>, size: f32, tint: [RGBA; 2]) {
+/// Declares a badge `size` wide under `parent` that says what something is at a glance: `icon`, whose layers without a
+/// paint of their own are lit from `tint`'s top to its bottom.
+pub(crate) async fn badge<C: 'static>(parent: &mut EvaluationContext<C>, icon: &Vector, size: f32, tint: [RGBA; 2]) {
 	let [top, bottom] = tint;
-	match icon {
-		Some(icon) => {
-			draw_vector(parent, "icon", icon, size, [ConcreteLayer::default().color(vertical(top, bottom))]).await;
-		}
-		None => {
-			parent
-				.element("icon")
-				.container(|c| {
-					c.width(size.into())
-						.height(size.into())
-						.corner_radius(size * 0.25)
-						.corner_exponent(SQUIRCLE)
-						.style(theme::tinted_tile(top, bottom))
-				})
-				.await;
-		}
-	}
+	draw_vector(parent, "icon", icon, size, [ConcreteLayer::default().color(vertical(top, bottom))]).await;
 }
 
 /// Declares `icon` `size` wide under `parent` in one `color`, and returns it, to recolor.
@@ -142,7 +145,7 @@ pub(crate) async fn icon<C: 'static>(parent: &mut EvaluationContext<C>, icon: &V
 	draw_vector(parent, "icon", icon, size, [solid(color)]).await
 }
 
-/// Declares a keycap `height` tall under `parent`, as wide as `text`, which names a key a shortcut takes.
+/// Declares a keycap `height` tall under `parent`, a pane of [`glass`], as wide as `text`, which names a key a shortcut takes.
 pub(crate) async fn keycap<C: 'static>(
 	parent: &mut EvaluationContext<C>,
 	key: impl Into<ElementKey>,
@@ -156,10 +159,12 @@ pub(crate) async fn keycap<C: 'static>(
 			c.width(Sizing::fit())
 				.height(height.into())
 				.padding(6.0, 0.0)
-				.corner_radius(CONTROL_CORNER - 1.0)
+				.corner_radius(CONTROL_CORNER)
 				.corner_exponent(SQUIRCLE)
-				.flow(flow::centered_row)
-				.style(theme::raised(false))
+				// The cap's shadow reaches past its box.
+				.clip(false)
+				.flow(flow::center)
+				.style(theme::keycap())
 		})
 		.await;
 	cap.element("text")

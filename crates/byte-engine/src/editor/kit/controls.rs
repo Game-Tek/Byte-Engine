@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 
-use super::surfaces::panel;
+use super::surfaces::glass;
 use super::theme::{self, ACCENT_RGB, MUTED, TEXT, cap, channel, darker, hex, solid, top_highlight, vertical};
 use crate::editor::views::drawer::arriving;
 use crate::ui::layout::engine::EvaluationContext;
@@ -171,7 +171,7 @@ impl<C: 'static> StepSlider<C> {
 		let names: Vec<String> = (0..count).map(|index| label(index).to_string()).collect();
 		let value = names[chosen].clone();
 		// The slider takes presses, so a drag on it never reaches what's behind it.
-		let mut pill = panel(parent, key, 0.85, move |c| {
+		let mut pill = glass(parent, key, move |c| {
 			// The caller names what the stops pick in `setup`.
 			setup(
 				c.width(width.into())

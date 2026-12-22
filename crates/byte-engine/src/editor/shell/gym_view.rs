@@ -50,7 +50,7 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 				.corner_radius(CORNER)
 				.corner_exponent(SQUIRCLE)
 				.clip(true)
-				.style(panel(1.0))
+				.style(panel())
 		})
 		.await;
 	let inner = width - 2.0 * gym::INSET;

@@ -4,7 +4,9 @@
 //! the editor, not a picture: [`DELETE_ENTITY`] is the button that deletes the selected entity, whatever it shows. Two
 //! places that share a picture today still take one icon each, so a game can tell them apart later.
 
-use crate::ui::{CurvePoint, CurveSegment, FillRule, Vector, VectorLayer};
+use crate::editor::kit::theme::{ERROR, INFO, WARNING, hex, vertical};
+use crate::ui::{CurvePoint, CurveSegment, FillRule, LinearGradient, Vector, VectorLayer};
+use crate::utils::RGBA;
 
 /// The `Icons` type names the icons the editor draws, as pairs of a purpose from this module and the SVG asset ID to
 /// load for it on the loading thread. Pass it to [`crate::editor::install`]; a purpose left out keeps the editor's own
@@ -111,133 +113,221 @@ pub(crate) fn warn_unknown(icons: Icons<'_>) {
 	}
 }
 
-/// The icons the editor and its windows draw: the editor's own vectors, each replaced by the game's icon for the same
-/// purpose, and the game's icons for places that otherwise draw a tile. Logs each name that isn't a purpose, since the
-/// editor never draws it.
-pub(crate) fn merged(icons: &[(&'static str, Vector)]) -> Box<[(&'static str, Vector)]> {
-	for (name, _) in icons {
-		if !PURPOSES.contains(name) {
-			log::warn!(
-				"The editor doesn't draw an icon named \"{name}\". The name is likely misspelled or names a picture instead of a place. Name it by one of the purposes in byte_engine::editor::views::icons, such as DELETE_ENTITY."
-			);
-		}
-	}
-	// The marks cut out of the toasts' badges: an i, and an exclamation point.
-	let info = [rectangle(7.1, 3.8, 8.9, 5.6), rectangle(7.1, 6.8, 8.9, 12.2)];
-	let exclamation = [rectangle(7.1, 3.6, 8.9, 9.6), rectangle(7.1, 10.8, 8.9, 12.6)];
-	let defaults = [
-		(DELETE_ENTITY, trash_can()),
-		(CLOSE_TOAST, cross()),
-		(REMOVE_NODE, cross()),
-		(TOAST_NOTE, badge(&info)),
-		(TOAST_WARNING, badge(&exclamation)),
-		(TOAST_ERROR, badge(&exclamation)),
-	];
-	let kept = defaults
-		.into_iter()
-		.filter(|(purpose, _)| !icons.iter().any(|(name, _)| name == purpose));
-	icons.iter().cloned().chain(kept).collect()
+/// The editor's own icon for every purpose, which it draws until the game's icon for the same one loads.
+pub(crate) fn defaults() -> Box<[(&'static str, Vector)]> {
+	PURPOSES.map(|purpose| (purpose, own(purpose))).into()
 }
 
-/// The icon for `purpose` among `icons`, or `None` when the place draws its own tile.
-pub(crate) fn find<'a>(icons: &'a [(&'static str, Vector)], purpose: &str) -> Option<&'a Vector> {
-	icons.iter().find(|(name, _)| *name == purpose).map(|(_, icon)| icon)
-}
-
-/// The corners of a rectangle, clockwise from its top left.
-fn rectangle(left: f32, top: f32, right: f32, bottom: f32) -> [(f32, f32); 4] {
-	[(left, top), (right, top), (right, bottom), (left, bottom)]
-}
-
-/// Appends `points` to `segments` as one closed contour of lines.
-fn contour(segments: &mut Vec<CurveSegment>, points: &[(f32, f32)]) {
-	for (index, &from) in points.iter().enumerate() {
-		segments.push(CurveSegment::Line {
-			from: from.into(),
-			to: points[(index + 1) % points.len()].into(),
-		});
-	}
-}
-
-/// A trash can in a 16 by 16 box: a lid with a handle over a hollow can with two slats. Its contours fill by the
-/// even-odd rule, so the can's inner outline cuts it hollow.
-fn trash_can() -> Vector {
-	let mut segments = Vec::new();
-	// The lid and its handle.
-	contour(&mut segments, &rectangle(2.0, 3.0, 14.0, 4.5));
-	contour(&mut segments, &rectangle(6.0, 1.25, 10.0, 3.0));
-	// The can, tapering toward its foot, and the hollow inside it.
-	contour(&mut segments, &[(3.0, 5.5), (13.0, 5.5), (12.2, 15.0), (3.8, 15.0)]);
-	contour(&mut segments, &[(4.5, 7.0), (11.5, 7.0), (10.9, 13.5), (5.1, 13.5)]);
-	// The slats, inside the hollow.
-	contour(&mut segments, &rectangle(6.4, 8.5, 7.3, 12.0));
-	contour(&mut segments, &rectangle(8.7, 8.5, 9.6, 12.0));
-	Vector::new([16.0, 16.0], vec![VectorLayer::plain(segments, FillRule::EvenOdd)])
-}
-
-/// An × in a 16 by 16 box: two crossed bars, which fill as one by the non-zero rule since both wind the same way.
-fn cross() -> Vector {
-	// Half a bar's thickness, across the bar's diagonal.
-	const HALF: f32 = 0.75;
-	let mut segments = Vec::new();
-	let (low, high) = (3.5, 12.5);
-	contour(
-		&mut segments,
-		&[
-			(low + HALF, low - HALF),
-			(high + HALF, high - HALF),
-			(high - HALF, high + HALF),
-			(low - HALF, low + HALF),
-		],
-	);
-	contour(
-		&mut segments,
-		&[
-			(high + HALF, low + HALF),
-			(low + HALF, high + HALF),
-			(low - HALF, high - HALF),
-			(high - HALF, low - HALF),
-		],
-	);
-	Vector::new([16.0, 16.0], vec![VectorLayer::plain(segments, FillRule::NonZero)])
-}
-
-/// A disc in a 16 by 16 box with `marks` cut out of it by the even-odd rule, so the card shows through them.
-fn badge(marks: &[[(f32, f32); 4]]) -> Vector {
-	// The distance of a quarter circle's control points from its ends, as a fraction of the radius, which keeps four
-	// cubics within 0.03 % of a circle.
-	const KAPPA: f32 = 0.552_284_8;
-	let (center, radius) = (8.0, 8.0);
-	let reach = radius * KAPPA;
-	let point = |x: f32, y: f32| CurvePoint::new(center + x, center + y);
-	let mut segments: Vec<CurveSegment> = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+/// The icon for `purpose` among `icons`, which hold one for each of [`PURPOSES`].
+pub(crate) fn find<'a>(icons: &'a [(&'static str, Vector)], purpose: &str) -> &'a Vector {
+	icons
 		.iter()
-		.zip([(0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0)])
-		.map(|(&(x, y), (nx, ny))| CurveSegment::Cubic {
-			from: point(x * radius, y * radius),
-			control0: point(x * radius - y * reach, y * radius + x * reach),
-			control1: point(nx * radius + ny * reach, ny * radius - nx * reach),
-			to: point(nx * radius, ny * radius),
-		})
-		.collect();
-	for mark in marks {
-		contour(&mut segments, mark);
-	}
-	Vector::new([16.0, 16.0], vec![VectorLayer::plain(segments, FillRule::EvenOdd)])
+		.find(|(name, _)| *name == purpose)
+		.map(|(_, icon)| icon)
+		.expect("The editor holds an icon for every purpose.")
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
+/// The editor's own icon for `purpose`.
+///
+/// The icons are drawn in a 24 by 24 box in a frosted glass style: a solid shape at the back, and a translucent one
+/// with a lit rim in front, which blurs the part of the back shape it covers. A back shape without a paint takes the
+/// place's color, such as red for a delete button under the pointer, and the glass picks that color up.
+fn own(purpose: &str) -> Vector {
+	match purpose {
+		DELETE_ENTITY => trash_can(),
+		CLOSE_TOAST | REMOVE_NODE => cross(),
+		TOAST_NOTE => badge(
+			&rectangle([1.0, 1.0, 23.0, 23.0], 11.0),
+			&[pill([10.5, 5.2, 13.5, 8.2]), pill([10.7, 10.2, 13.3, 18.6])],
+			INFO,
+		),
+		TOAST_WARNING => badge(
+			&[Corner(12.0, -1.6, 3.2), Corner(25.2, 21.5, 3.2), Corner(-1.2, 21.5, 3.2)],
+			&[pill([10.7, 6.8, 13.3, 14.2]), pill([10.5, 15.8, 13.5, 18.8])],
+			WARNING,
+		),
+		TOAST_ERROR => badge(
+			&[
+				Corner(7.44, 1.0, 7.0),
+				Corner(16.56, 1.0, 7.0),
+				Corner(23.0, 7.44, 7.0),
+				Corner(23.0, 16.56, 7.0),
+				Corner(16.56, 23.0, 7.0),
+				Corner(7.44, 23.0, 7.0),
+				Corner(1.0, 16.56, 7.0),
+				Corner(1.0, 7.44, 7.0),
+			],
+			&[pill([10.7, 5.4, 13.3, 13.6]), pill([10.5, 15.6, 13.5, 18.6])],
+			ERROR,
+		),
+		_ => tiles(),
+	}
+}
 
-	#[test]
-	fn a_games_icon_replaces_the_editors_own_for_its_purpose() {
-		let own = Vector::new([24.0, 24.0], Vec::new());
-		let icons = merged(&[(DELETE_ENTITY, own.clone()), (PLACE_MESH, own.clone())]);
-		assert!(find(&icons, DELETE_ENTITY) == Some(&own));
-		assert!(find(&icons, PLACE_MESH) == Some(&own));
-		// Places the game left alone keep the editor's own icon, and tiles stay tiles.
-		assert!(find(&icons, CLOSE_TOAST) == Some(&cross()));
-		assert!(find(&icons, PLACE_PREFAB).is_none());
+/// A trash can: a lid with a handle, in the place's color, behind a glass can with two slats cut out of it.
+fn trash_can() -> Vector {
+	let mut lid = Vec::new();
+	outline(&mut lid, &rectangle([2.5, 4.0, 21.5, 8.5], 2.0), 0.0);
+	outline(&mut lid, &rectangle([8.0, 1.0, 16.0, 7.0], 2.5), 0.0);
+	let can = [
+		Corner(4.5, 6.5, 1.5),
+		Corner(19.5, 6.5, 1.5),
+		Corner(18.4, 23.0, 3.5),
+		Corner(5.6, 23.0, 3.5),
+	];
+	let slats = [pill([8.7, 11.0, 10.5, 18.5]), pill([13.5, 11.0, 15.3, 18.5])];
+	picture(VectorLayer::plain(lid, FillRule::NonZero), glass(&can, &slats, CLEAR))
+}
+
+/// An ×: a bar in the place's color under a glass one.
+fn cross() -> Vector {
+	// Half a bar's thickness, across the bar's diagonal, and its corners' radius, which rounds its ends off.
+	const HALF: f32 = 1.4;
+	const RADIUS: f32 = HALF * std::f32::consts::SQRT_2;
+	let (low, high) = (4.5, 19.5);
+	let mut back = Vec::new();
+	outline(
+		&mut back,
+		&[
+			Corner(low + HALF, low - HALF, RADIUS),
+			Corner(high + HALF, high - HALF, RADIUS),
+			Corner(high - HALF, high + HALF, RADIUS),
+			Corner(low - HALF, low + HALF, RADIUS),
+		],
+		0.0,
+	);
+	let front = [
+		Corner(high + HALF, low + HALF, RADIUS),
+		Corner(low + HALF, high + HALF, RADIUS),
+		Corner(low - HALF, high - HALF, RADIUS),
+		Corner(high - HALF, low - HALF, RADIUS),
+	];
+	picture(VectorLayer::plain(back, FillRule::NonZero), glass(&front, &[], CLEAR))
+}
+
+/// A toast's badge: `shape` in glass of a `color`, with `marks` cut out of it that show a white copy of them behind.
+fn badge(shape: &[Corner], marks: &[[Corner; 4]], color: RGBA) -> Vector {
+	let mut copy = Vec::new();
+	for mark in marks {
+		// The copy reaches past the cuts, so the glass blurs its edge into a glow around them.
+		outline(&mut copy, mark, -0.75);
+	}
+	let copy = VectorLayer {
+		paint: Some(RGBA::white().into()),
+		..VectorLayer::plain(copy, FillRule::NonZero)
+	};
+	let tint = [RGBA { a: 0.8, ..color }, RGBA { a: 0.6, ..color }];
+	picture(copy, glass(shape, marks, tint))
+}
+
+/// Two overlapping tiles, the front one glass, for the places that tell what an entry is by its color alone.
+fn tiles() -> Vector {
+	let mut back = Vec::new();
+	outline(&mut back, &rectangle([7.0, 1.0, 23.0, 17.0], 5.0), 0.0);
+	let front = rectangle([1.0, 7.0, 17.0, 23.0], 5.0);
+	picture(VectorLayer::plain(back, FillRule::NonZero), glass(&front, &[], CLEAR))
+}
+
+/// The top and bottom colors of glass without a tint of its own.
+const CLEAR: [RGBA; 2] = [hex(0xE3E3E5, 0.6), hex(0xBBBBC0, 0.6)];
+
+/// A `back` shape behind a `glass` front, in the icons' box.
+fn picture(back: VectorLayer, glass: [VectorLayer; 2]) -> Vector {
+	let [front, rim] = glass;
+	Vector::new([24.0, 24.0], vec![back, front, rim])
+}
+
+/// A pane of glass in `shape` with `cuts` through it, shaded from the first `tint` at its top to the second at its
+/// bottom, which blurs what's behind it, and the rim of light around its edge, which fades out below its middle.
+fn glass(shape: &[Corner], cuts: &[[Corner; 4]], tint: [RGBA; 2]) -> [VectorLayer; 2] {
+	const RIM: f32 = 0.75;
+	let mut pane = Vec::new();
+	outline(&mut pane, shape, 0.0);
+	// The rim is what the even-odd rule leaves between the edge and a copy of it moved inward.
+	let mut rim = pane.clone();
+	outline(&mut rim, shape, RIM);
+	for cut in cuts {
+		outline(&mut pane, cut, 0.0);
+	}
+	let light = LinearGradient::relative([0.0, 0.0], [0.0, 0.6], RGBA::white(), hex(0xFFFFFF, 0.0));
+	[
+		VectorLayer {
+			segments: pane,
+			fill_rule: FillRule::EvenOdd,
+			paint: Some(vertical(tint[0], tint[1])),
+			backdrop_blur: 2.0,
+		},
+		VectorLayer {
+			paint: Some(light.into()),
+			..VectorLayer::plain(rim, FillRule::EvenOdd)
+		},
+	]
+}
+
+/// A corner of a convex outline: where its two edges would meet, and the radius that rounds it.
+#[derive(Clone, Copy)]
+struct Corner(f32, f32, f32);
+
+/// The corners of a rectangle with `[left, top, right, bottom]` edges, rounded by `radius`, clockwise from its top left.
+fn rectangle([left, top, right, bottom]: [f32; 4], radius: f32) -> [Corner; 4] {
+	[
+		Corner(left, top, radius),
+		Corner(right, top, radius),
+		Corner(right, bottom, radius),
+		Corner(left, bottom, radius),
+	]
+}
+
+/// A rectangle whose shorter sides are half circles.
+fn pill(edges: [f32; 4]) -> [Corner; 4] {
+	let [left, top, right, bottom] = edges;
+	rectangle(edges, (right - left).min(bottom - top) * 0.5)
+}
+
+/// Appends the convex outline through `corners`, clockwise, to `segments` as one closed contour, with every edge
+/// moved inward by `inset`, or outward where it's negative. The radii follow, so the corners stay concentric.
+fn outline(segments: &mut Vec<CurveSegment>, corners: &[Corner], inset: f32) {
+	let count = corners.len();
+	// The direction of the edge that leaves each corner.
+	let direction = |index: usize| {
+		let (Corner(x, y, _), Corner(to_x, to_y, _)) = (corners[index % count], corners[(index + 1) % count]);
+		let length = (to_x - x).hypot(to_y - y);
+		((to_x - x) / length, (to_y - y) / length)
+	};
+	// The curve around a corner, from its start on the incoming edge to its end on the outgoing one.
+	let arc = |index: usize| {
+		let Corner(x, y, radius) = corners[index % count];
+		let (in_x, in_y) = direction(index + count - 1);
+		let (out_x, out_y) = direction(index);
+		let cosine = in_x * out_x + in_y * out_y;
+		// Both edges move along their inward normals, which moves the corner along the normals' sum.
+		let shift = inset / (1.0 + cosine);
+		let (x, y) = (x - (in_y + out_y) * shift, y + (in_x + out_x) * shift);
+		let radius = (radius - inset).max(0.0);
+		// The tangents of a half and a quarter of the angle the outline turns by, which place the arc's ends and the
+		// control points of the cubic that follows it.
+		let half = (in_x * out_y - in_y * out_x) / (1.0 + cosine);
+		let quarter = half / (1.0 + (1.0 + half * half).sqrt());
+		let reach = radius * half;
+		let control = reach - radius * quarter * 4.0 / 3.0;
+		[
+			CurvePoint::new(x - in_x * reach, y - in_y * reach),
+			CurvePoint::new(x - in_x * control, y - in_y * control),
+			CurvePoint::new(x + out_x * control, y + out_y * control),
+			CurvePoint::new(x + out_x * reach, y + out_y * reach),
+		]
+	};
+	for index in 0..count {
+		let [from, control0, control1, to] = arc(index);
+		segments.push(CurveSegment::Cubic {
+			from,
+			control0,
+			control1,
+			to,
+		});
+		segments.push(CurveSegment::Line {
+			from: to,
+			to: arc(index + 1)[0],
+		});
 	}
 }

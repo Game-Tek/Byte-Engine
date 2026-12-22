@@ -215,7 +215,7 @@ fn assemble_fonts(slots: &[&'static str], loaded: &[(&'static str, Arc<[u8]>)]) 
 pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static str], icons: Icons<'_>) -> Editor {
 	let _span = tracing::debug_span!("Editor::install").entered();
 	views::icons::warn_unknown(icons);
-	let default_icons = views::icons::merged(&[]);
+	let default_icons = views::icons::defaults();
 	let renders = crate::core::standalone::factory();
 	// The gizmo draws over the game's frame, and the editor's panels over the gizmo.
 	let gizmo_feature = interaction::gizmo::register(app.renderer_mut());
@@ -514,27 +514,20 @@ impl Editor {
 		}
 
 		let mut icons_changed = false;
-		let mut merged_icons = None;
 		while let Some(event) = self.vector_loader.poll() {
 			match event {
 				LoadEvent::Ready { key, resident } => {
-					for &(purpose, asset_id) in &self.icon_assets {
-						if asset_id != key {
-							continue;
+					for (purpose, icon) in &mut self.icons {
+						if self.icon_assets.iter().any(|(name, asset)| name == purpose && *asset == key) {
+							*icon = resident.clone();
+							icons_changed = true;
 						}
-						let list = merged_icons.get_or_insert_with(|| self.icons.to_vec());
-						match list.iter_mut().find(|(name, _)| *name == purpose) {
-							Some((_, existing)) => *existing = resident.clone(),
-							None => list.push((purpose, resident.clone())),
-						}
-						icons_changed = true;
 					}
 				}
 				LoadEvent::Failed { error, .. } => log::error!("{error}"),
 			}
 		}
-		if icons_changed && let Some(list) = merged_icons {
-			self.icons = list.into_boxed_slice();
+		if icons_changed {
 			self.engine.ctx_mut().icons = self.icons.clone();
 			self.published = None;
 			for resource in &mut self.resources {

@@ -8,14 +8,12 @@ use crate::ui::{
 	Animation, AnimationHandle, Position, Smoothing, Transform,
 };
 
-/// The `Highlight` struct marks the picked row of a list, such as the scene's selected entity or the palette's
-/// highlighted result, and slides from row to row as the pick moves, on the curve the editor's camera glides on.
+/// The `Highlight` struct marks the picked row of a list, such as the palette's highlighted result, and slides from row to row as the pick moves, on the curve the editor's camera glides on.
 ///
 /// Declare it before the rows, so they draw over it. It moves by its transform, so following the pick never lays the
 /// list out again.
 pub(crate) struct Highlight<C: 'static> {
-	/// The mark itself, for a list that draws it another way.
-	pub(crate) frame: EvaluationContext<C>,
+	frame: EvaluationContext<C>,
 	slide: AnimationHandle<C, f32, Smoothing>,
 	/// Whether it shows, so it appears where it belongs instead of sliding in from the first row.
 	shown: bool,

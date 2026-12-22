@@ -527,17 +527,19 @@ pub(crate) fn light_data(
 			return LightData {
 				position: shader_vec3(direction),
 				color: shader_vec3(light.illuminance),
-				light_type: LightData::DIRECTIONAL,
+				flags: LightData::pack_flags(
+					LightData::DIRECTIONAL,
+					0,
+					shadow == LightShadow::Virtual,
+					light.blinds,
+				),
 				shadow_views,
 				shadow_layer,
-				virtual_shadow: u32::from(shadow == LightShadow::Virtual),
-				angular_radius_tangent: light.angular_radius_tangent(),
-				blinds: light.blinds,
 				..LightData::default()
 			};
 		}
-		Lights::Cone(light) => (light.emission(), light.cone_cosines(), 1),
-		Lights::Point(light) => (&light.emission, [0.0; 2], 0),
+		Lights::Cone(light) => (light.emission(), light.cone_cosines(), LightData::CONE),
+		Lights::Point(light) => (&light.emission, [0.0; 2], LightData::POINT),
 	};
 	let color = emission.color;
 	let (color, ies_profile, ies_c0_tangent) = match (emission.ies_profile(), ies_texture) {
@@ -560,16 +562,12 @@ pub(crate) fn light_data(
 		color: shader_vec3(color),
 		direction: shader_vec3(direction),
 		cone_cosines,
-		light_type,
+		flags: LightData::pack_flags(light_type, shadow_size_class, false, emission.blinds),
 		shadow_views,
-		shadow_size_class,
 		shadow_layer,
 		ies_profile,
 		ies_c0_tangent,
 		reach: light_reach(color),
-		angular_radius_tangent: 0.0,
-		blinds: emission.blinds,
-		..LightData::default()
 	}
 }
 
@@ -700,7 +698,7 @@ mod tests {
 		assert_eq!(directional_data.shadow_views, [5, 6, 7, 8]);
 		assert_eq!(directional_data.shadow_layer, 1);
 		assert_eq!(point_data.color, ghi::pod::Vec3f::splat(100.0));
-		assert_eq!(directional_data.light_type, 68);
-		assert_eq!(point_data.light_type, 0);
+		assert_eq!(directional_data.light_type(), LightData::DIRECTIONAL);
+		assert_eq!(point_data.light_type(), LightData::POINT);
 	}
 }

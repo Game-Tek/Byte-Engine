@@ -3,8 +3,8 @@
 //! the toolbar as an entity is selected and deselected, and a resource window's drawer as what the window shows needs
 //! the window's width or gives it back; the palette and the detail level slider arrive on the same curve.
 //!
-//! What follows the selection chases it on one curve of its own, [`following`]: the scene list's highlight slides to
-//! the selected entity's row, and the editor's camera glides to frame the entity, so both arrive together.
+//! What follows a pick chases it on one curve of its own, [`following`]: a list's highlight slides to the picked row, and
+//! the editor's camera glides to frame the entity Cmd+F found.
 //!
 //! A surface keeps how much of it shows as an [`Animation`] from 0, hidden, to 1, in place, which [`head`] turns
 //! toward open or closed; the editor keeps its render pass drawing until the scene drawer has left, [`EXIT`].
@@ -16,6 +16,11 @@ use crate::ui::{Animation, Easing, ease_in, ease_out_quart};
 pub(crate) const ENTER: f32 = 0.35;
 /// How long a drawer takes to leave once it closes, in seconds.
 pub(crate) const EXIT: f32 = 0.22;
+/// How long the scene drawer takes to grow whole once the pointer is on it, in seconds: short, as the pointer is already
+/// on its way to a row.
+pub(crate) const GROW: f32 = 0.18;
+/// How long the scene drawer takes to turn slim again, in seconds.
+pub(crate) const SHRINK: f32 = 0.12;
 
 /// The curve every surface of the editor arrives on, over `duration` seconds: fast at first, slowing smoothly into
 /// place, a quartic ease-out.
@@ -31,9 +36,9 @@ pub(crate) fn leaving(duration: f32) -> Easing {
 /// How long what follows the selection takes to cover half its way there, in seconds.
 const FOLLOW_HALF_LIFE: f32 = 0.015;
 
-/// The curve what follows the selection chases it on: the scene list's highlight sliding to the selected row and the
-/// editor's camera gliding to frame the selected entity. Both close the same share of their way in the same time, so
-/// they move and land together however far each has to go.
+/// The curve what follows a pick chases it on: a list's highlight sliding to the picked row and the editor's camera
+/// gliding to frame the selected entity. Both close the same share of their way in the same time, however far each has
+/// to go.
 pub(crate) fn following() -> Smoothing {
 	Smoothing::default().half_life(FOLLOW_HALF_LIFE)
 }

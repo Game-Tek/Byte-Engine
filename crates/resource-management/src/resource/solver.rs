@@ -54,7 +54,7 @@ impl<'de, M: StoredModel> Solver<'de, Reference<M::Resource>> for Link<M> {
 /// The `SolveError` enum reports why a stored model could not become a typed runtime resource.
 ///
 /// [`ResourceManager::request`](crate::ResourceManager::request) wraps it in
-/// [`RequestError::Solve`](crate::RequestError::Solve) together with the requested ID.
+/// [`RequestError`](crate::RequestError) together with the requested ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolveError {
 	/// The stored record or one of its dependencies could not be deserialized.

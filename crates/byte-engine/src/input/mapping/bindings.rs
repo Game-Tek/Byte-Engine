@@ -21,6 +21,7 @@ use super::super::{
 	ActionBindingDescription, Actuation, AngularField, Axis2, Axis3, DeadZone, Function, InputCollector, Invert, TriggerMode,
 	Value, ValueMapping,
 };
+use super::MAX_MODIFIERS;
 use crate::configuration::resolve_application_path;
 
 /// The `Bindings` struct holds the bindings a player chose in place of actions' defaults.
@@ -47,6 +48,8 @@ pub struct Binding {
 	pub triggered_by: Option<String>,
 	/// When [`Self::triggered_by`] drives the binding.
 	pub on: TriggerMode,
+	/// The `Class.Trigger` names of the modifiers that must be held when the binding's key goes down, at most four.
+	pub with: Vec<String>,
 	/// How the source's value maps into the action's value.
 	pub mapping: ValueMapping,
 }
@@ -58,6 +61,7 @@ impl Binding {
 			source: source.into(),
 			triggered_by: None,
 			on: TriggerMode::default(),
+			with: Vec::new(),
 			mapping: false.into(),
 		}
 	}
@@ -71,6 +75,12 @@ impl Binding {
 		if let Some(button) = &self.triggered_by {
 			description = description.triggered_by(collector.find_trigger(button)?);
 		}
+		if self.with.len() > MAX_MODIFIERS {
+			return Err(invalid("`with`", MODIFIERS_FORM));
+		}
+		for modifier in &self.with {
+			description = description.with(collector.find_trigger(modifier)?);
+		}
 		Ok(description.trigger_on(self.on))
 	}
 
@@ -83,10 +93,17 @@ impl Binding {
 			Some(button) => Some(collector.trigger_name(*button)?.to_string()),
 			None => None,
 		};
+		let with = description
+			.modifiers
+			.iter()
+			.flatten()
+			.map(|modifier| collector.trigger_name(*modifier).map(str::to_string))
+			.collect::<Option<_>>()?;
 		Some(Self {
 			source: collector.trigger_name(description.input_source)?.to_string(),
 			triggered_by,
 			on: description.trigger_mode,
+			with,
 			mapping: description.mapping,
 		})
 	}
@@ -193,6 +210,9 @@ impl Bindings {
 	}
 }
 
+/// What a binding's `with` member holds, for errors.
+const MODIFIERS_FORM: &str = "an array of 1 to 4 trigger names";
+
 /// Describes a player bindings member whose JSON type is wrong.
 fn invalid(member: &str, expected: &str) -> String {
 	format!(
@@ -221,6 +241,13 @@ fn parse_binding(binding: &Json) -> Result<Binding, String> {
 		Some("toggle") => TriggerMode::Toggle,
 		Some(_) => return Err(invalid("`on`", "`release`, `press`, `drag`, or `toggle`")),
 	};
+	if let Some(modifiers) = object.get("with") {
+		parsed.with = modifiers
+			.as_array()
+			.filter(|modifiers| (1..=MAX_MODIFIERS).contains(&modifiers.len()))
+			.and_then(|modifiers| modifiers.iter().map(|name| name.as_str().map(str::to_string)).collect())
+			.ok_or_else(|| invalid("`with`", MODIFIERS_FORM))?;
+	}
 	let function = match text("function")?.as_deref() {
 		None | Some("linear") => Function::Linear,
 		Some("sphere") => Function::Sphere,
@@ -294,12 +321,22 @@ fn parse_binding(binding: &Json) -> Result<Binding, String> {
 	if let Some(key) = object.keys().find(|key| {
 		!matches!(
 			key.as_str(),
-			"source" | "triggered_by" | "on" | "function" | "value" | "dead_zone" | "actuation" | "field" | "curve" | "invert"
+			"source"
+				| "triggered_by"
+				| "on"
+				| "with"
+				| "function"
+				| "value"
+				| "dead_zone"
+				| "actuation"
+				| "field"
+				| "curve"
+				| "invert"
 		)
 	}) {
 		return Err(invalid(
 			&format!("Member '{key}'"),
-			"absent; a binding only has `source`, `triggered_by`, `on`, `function`, `value`, `dead_zone`, `actuation`, `field`, `curve`, and `invert`",
+			"absent; a binding only has `source`, `triggered_by`, `on`, `with`, `function`, `value`, `dead_zone`, `actuation`, `field`, `curve`, and `invert`",
 		));
 	}
 	Ok(parsed)
@@ -332,7 +369,7 @@ fn parse_value(value: &Json) -> Result<Value, String> {
 fn write_binding(binding: &Binding) -> Json {
 	let default_mapping = ValueMapping::from(false);
 	let toggle = binding.on == TriggerMode::Toggle;
-	if binding.triggered_by.is_none() && !toggle && binding.mapping == default_mapping {
+	if binding.triggered_by.is_none() && !toggle && binding.with.is_empty() && binding.mapping == default_mapping {
 		return Json::String(binding.source.clone());
 	}
 	let mut object = Map::new();
@@ -350,6 +387,12 @@ fn write_binding(binding: &Binding) -> Json {
 	};
 	if let Some(on) = on {
 		object.insert("on".into(), on.into());
+	}
+	if !binding.with.is_empty() {
+		object.insert(
+			"with".into(),
+			binding.with.iter().map(|name| Json::from(name.as_str())).collect(),
+		);
 	}
 	if let Some(dead_zone) = binding.mapping.dead_zone {
 		let (inner, outer) = dead_zone.bounds();

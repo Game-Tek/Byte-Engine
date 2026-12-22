@@ -46,6 +46,8 @@ pub struct ActionBindingDescription {
 	pub(crate) input_source: TriggerReference,
 	pub(crate) trigger: Option<TriggerReference>,
 	pub(crate) trigger_mode: TriggerMode,
+	/// The controls that must be held when the binding's key goes down, filled from the front.
+	pub(crate) modifiers: [Option<TriggerReference>; MAX_MODIFIERS],
 	pub(crate) mapping: ValueMapping,
 }
 
@@ -59,8 +61,29 @@ impl ActionBindingDescription {
 			input_source: input_source.into(),
 			trigger: None,
 			trigger_mode: TriggerMode::default(),
+			modifiers: [None; MAX_MODIFIERS],
 			mapping: false.into(),
 		}
+	}
+
+	/// Makes this binding a combination, which needs `modifier` held when its key goes down, such as `Keyboard.S` with
+	/// `Keyboard.Shortcut` to save.
+	///
+	/// The key is the source, or the button in [`Self::triggered_by`]. A combination that matches keeps the key from
+	/// the sink's other bindings of it until the key is released, even when the modifier is released first. Call this
+	/// again for each further modifier; the matching combination with the most of them wins.
+	/// See [Key combinations](/docs/reference/input/combinations).
+	/// Next, pass this binding to [`Action::new`].
+	///
+	/// # Panics
+	///
+	/// Panics when the binding already has four modifiers.
+	pub fn with(mut self, modifier: impl Into<TriggerReference>) -> Self {
+		let vacant = self.modifiers.iter_mut().find(|modifier| modifier.is_none()).expect(
+			"An input binding can't take another modifier. The most likely cause is more than four calls to `with` on one binding. Use at most four modifiers.",
+		);
+		*vacant = Some(modifier.into());
+		self
 	}
 
 	/// Samples this source on release by default, using the same seat and
@@ -131,4 +154,5 @@ use std::borrow::Cow;
 use smallvec::SmallVec;
 
 use super::super::{TickPolicy, TriggerReference, Types};
+use super::MAX_MODIFIERS;
 use crate::input::ValueMapping;

@@ -102,8 +102,8 @@ fn clip_with_events(name: &str, end: f32, events: &[(&str, f32)]) -> PackedAnima
 	let track = NodeTrack {
 		node: 0,
 		translation: Some(TranslationCurve::Linear {
-			times: vec![0.0, 1.0],
-			values: vec![math::Vector::new(0.0, 0.0, 0.0), math::Vector::new(end, 0.0, 0.0)],
+			times: Box::from([0.0, 1.0]),
+			values: Box::from([math::Vector::new(0.0, 0.0, 0.0), math::Vector::new(end, 0.0, 0.0)]),
 		}),
 		rotation: None,
 		scale: None,
@@ -247,7 +247,10 @@ fn turning_player(interruptible: bool) -> (PlayerHarness, [AnimationStateId; 3])
 	let track = NodeTrack {
 		node: 0,
 		translation: None,
-		rotation: Some(RotationCurve::Linear { times: vec![0.0, 1.0], values: vec![math::Orientation::identity(), yaw(TURN)] }),
+		rotation: Some(RotationCurve::Linear {
+			times: Box::from([0.0, 1.0]),
+			values: Box::from([math::Orientation::identity(), yaw(TURN)]),
+		}),
 		scale: None,
 	};
 	// The turn's skeleton rests differently from the idle's, so it has its own ID: clips that name one ID share one
@@ -1098,10 +1101,13 @@ fn player_selectively_extracts_object_space_root_motion_across_a_remapped_scaled
 		source,
 		vec![NodeTrack {
 			node: 1,
-			translation: Some(TranslationCurve::Linear { times: vec![0.0, 1.0], values: vec![math::Vector::new(0.0, 100.0, 0.0), math::Vector::new(20.0, 110.0, -100.0)] }),
+			translation: Some(TranslationCurve::Linear {
+				times: Box::from([0.0, 1.0]),
+				values: Box::from([math::Vector::new(0.0, 100.0, 0.0), math::Vector::new(20.0, 110.0, -100.0)]),
+			}),
 			rotation: Some(RotationCurve::Linear {
-				times: vec![0.0, 1.0],
-				values: vec![math::Orientation::try_from_array([0.0, 0.0, 0.0, 1.0]).unwrap(), math::Orientation::try_from_array([0.0, 0.382_683_43, 0.0, 0.923_879_5]).unwrap()],
+				times: Box::from([0.0, 1.0]),
+				values: Box::from([math::Orientation::try_from_array([0.0, 0.0, 0.0, 1.0]).unwrap(), math::Orientation::try_from_array([0.0, 0.382_683_43, 0.0, 0.923_879_5]).unwrap()]),
 			}),
 			scale: None,
 		}],

@@ -8,7 +8,7 @@
 
 use std::alloc::Allocator;
 
-use super::super::mapping::{Gate, TriggerMapping};
+use super::super::mapping::{Claims, Gate, TriggerMapping};
 use super::super::queue::Record;
 use super::super::{ActionPhase, ClassDefaults, TickPolicy, Types, Value};
 use super::resolve::resolve_value;
@@ -62,11 +62,13 @@ pub(in super::super) fn mode_for<A: Allocator>(mappings: &[TriggerMapping], poli
 }
 
 /// Resolves the value `record` gives an action, through the control values `read` exposes.
+/// A key a combination claimed only drives the bindings `claims` leaves it.
 ///
 /// `DRAGS` is false for a sink without drag bindings, which keeps the drag
 /// state machine out of its record loop entirely. The loop measurably slows
 /// down when the drag path is merely present beside the direct path.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn resolve<'records, const DRAGS: bool, A: Allocator>(
 	kind: Types,
 	mappings: &[TriggerMapping],
@@ -74,22 +76,26 @@ pub(in super::super) fn resolve<'records, const DRAGS: bool, A: Allocator>(
 	record: &Record,
 	analog: &[ClassDefaults],
 	was: Option<Value>,
+	claims: Claims,
 	read: impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Resolution> {
 	if DRAGS
 		&& let Mode::Drag(drags) = mode
-		&& let Some(resolution) = resolve_drag(kind, mappings, drags, record, analog, &read)
+		&& let Some(resolution) = resolve_drag(kind, mappings, drags, record, analog, claims, &read)
 	{
 		return Some(resolution);
 	}
-	let mapping = mappings.iter().find(|mapping| match mapping.gate {
-		Gate::None => mapping.source == record.trigger,
-		Gate::Press(button) => button == record.trigger && record.value == Value::Bool(true),
-		Gate::Release(button) => button == record.trigger && record.value == Value::Bool(false),
-		Gate::Toggle(button) => button == record.trigger && record.value == Value::Bool(true),
-		Gate::Drag(_) => false,
+	let mapping = mappings.iter().find(|mapping| {
+		let driven = match mapping.gate {
+			Gate::None => mapping.source == record.trigger,
+			Gate::Press(button) => button == record.trigger && record.value == Value::Bool(true),
+			Gate::Release(button) => button == record.trigger && record.value == Value::Bool(false),
+			Gate::Toggle(button) => button == record.trigger && record.value == Value::Bool(true),
+			Gate::Drag(_) => false,
+		};
+		driven && claims.drives(mapping)
 	})?;
-	resolve_value(kind, mappings, mapping, record, analog, was, &read).map(|value| Resolution {
+	resolve_value(kind, mappings, mapping, record, analog, was, claims, &read).map(|value| Resolution {
 		value,
 		phase: ActionPhase::Updated,
 		drag: None,
@@ -107,6 +113,7 @@ fn resolve_drag<'records, A: Allocator>(
 	drags: &mut Vec<DragState, A>,
 	record: &Record,
 	analog: &[ClassDefaults],
+	claims: Claims,
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Resolution> {
 	for (binding, mapping, button) in mappings
@@ -127,7 +134,7 @@ fn resolve_drag<'records, A: Allocator>(
 			.find(|(_, drag)| drag.seat == record.seat && drag.device == record.device && drag.binding == binding);
 		let active = existing.is_some_and(|(_, drag)| drag.active);
 		let phase = match (is_button, record.value, active) {
-			(true, Value::Bool(true), false) => ActionPhase::Started,
+			(true, Value::Bool(true), false) if claims.drives(mapping) => ActionPhase::Started,
 			(true, Value::Bool(false), true) => ActionPhase::Ended,
 			(false, _, true) if read(button).is_some_and(|gate| gate.value == Value::Bool(true)) => ActionPhase::Updated,
 			_ => continue,
@@ -140,6 +147,7 @@ fn resolve_drag<'records, A: Allocator>(
 			record,
 			analog,
 			existing.map(|(_, drag)| drag.value),
+			claims,
 			read,
 		)
 		.or_else(|| existing.filter(|_| active).map(|(_, drag)| drag.value));

@@ -15,7 +15,7 @@ use utils::RGBA;
 
 use crate::{simulation::time::MediaTime, ui::flow::Offset, ui::flow::Size};
 
-/// The longest step a spring takes in one frame, in seconds, so a stalled frame can't make it unstable.
+/// The longest step a spring takes in one frame, in seconds, so a motion doesn't jump ahead after a stalled frame.
 const MAX_SPRING_STEP: f32 = 1.0 / 30.0;
 /// How close to its target a lane must stand, and how slowly a spring must move, to count as settled.
 const SETTLE_EPSILON: f32 = 0.001;
@@ -342,9 +342,26 @@ impl Motion for Spring {
 		if seconds <= 0.0 {
 			return;
 		}
-		let force = -self.stiffness * (state.value - target) - self.damping * state.velocity;
-		state.velocity += force / self.mass * seconds;
-		state.value += state.velocity * seconds;
+		// The exact motion of a damped spring over the step, so a stiff or heavily damped one can't gain energy from a
+		// long frame, as it would from adding up forces.
+		let pull = self.stiffness / self.mass;
+		let drag = self.damping / (2.0 * self.mass);
+		let (offset, velocity) = (state.value - target, state.velocity);
+		let rate = (drag * drag - pull).abs().sqrt();
+		// How much of the offset is left, and how far the speed carries it, by the end of the step.
+		let (left, carried) = if rate * seconds < 1e-3 {
+			let fade = (-drag * seconds).exp();
+			(fade, fade * seconds)
+		} else if drag * drag < pull {
+			let fade = (-drag * seconds).exp();
+			let (sin, cos) = (rate * seconds).sin_cos();
+			(fade * cos, fade * sin / rate)
+		} else {
+			let (slow, fast) = ((-(drag - rate) * seconds).exp(), (-(drag + rate) * seconds).exp());
+			((slow + fast) * 0.5, (slow - fast) * 0.5 / rate)
+		};
+		state.value = target + offset * left + (velocity + drag * offset) * carried;
+		state.velocity = velocity * left - (pull * offset + drag * velocity) * carried;
 	}
 
 	fn is_settled(&self, state: &SpringState, target: f32) -> bool {
@@ -537,6 +554,30 @@ mod tests {
 		(0..frames)
 			.map_while(|_| (!animation.is_settled()).then(|| animation.step(MediaTime::from_seconds_f32(frame))))
 			.collect()
+	}
+
+	/// A stiff or heavily damped spring lands on its target at a low frame rate, and stands in the same place at any.
+	#[test]
+	fn a_spring_of_any_strength_moves_the_same_at_every_frame_rate() {
+		for (stiffness, damping) in [(380.0, 16.0), (900.0, 60.0), (900.0, 200.0), (20_000.0, 40.0)] {
+			let spring = Spring::default().stiffness(stiffness).damping(damping);
+			let stand = |frames: usize| {
+				let mut animation = Animation::new(0.0, spring);
+				animation.set_target(100.0);
+				run(&mut animation, 0.1 / frames as f32, frames);
+				animation.current()
+			};
+			let (slow, fast) = (stand(3), stand(24));
+			assert!(
+				(slow - fast).abs() < 0.1,
+				"{stiffness}, {damping}: {slow} at 30 Hz, {fast} at 240 Hz"
+			);
+
+			let mut animation = Animation::new(0.0, spring);
+			animation.set_target(100.0);
+			run(&mut animation, 1.0 / 30.0, 300);
+			assert!(animation.is_settled(), "{stiffness}, {damping} never lands");
+		}
 	}
 
 	/// A new animation is settled where it starts and stays so when its motion changes; setting the same target again

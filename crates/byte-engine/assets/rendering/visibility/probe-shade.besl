@@ -23,7 +23,8 @@ probe_direct_light: fn (probe_gi_set: ProbeGi, ray_traced_scene: RayTracedScene,
 	let reach_scale: f32 = sqrt(max(probe_gi_set.probe_lighting_data.exposure, 0.0));
 	let light: vec3f = vec3f(0.0, 0.0, 0.0);
 	for (let index: u32 = 0; index < probe_gi_set.probe_lighting_data.light_count; index = index + 1) {
-		when probe_gi_set.probe_lighting_data.lights[index].type == DIRECTIONAL_LIGHT {
+		let light_type: u32 = light_type_of(probe_gi_set.probe_lighting_data.lights[index].flags);
+		when light_type == DIRECTIONAL_LIGHT {
 			true => {
 				// A sun keeps the direction its light travels in `position`.
 				let toward_sun: vec3f = -probe_gi_set.probe_lighting_data.lights[index].position;
@@ -56,7 +57,7 @@ probe_direct_light: fn (probe_gi_set: ProbeGi, ray_traced_scene: RayTracedScene,
 		let toward_light: vec3f = to_light * (1.0 / distance);
 		let cosine: f32 = dot(normal, toward_light);
 		let falloff: f32 = 1.0 / distance_squared;
-		when probe_gi_set.probe_lighting_data.lights[index].type == CONE_LIGHT {
+		when light_type == CONE_LIGHT {
 			true => {
 				let cone: vec2f = probe_gi_set.probe_lighting_data.lights[index].cone_cosines;
 				let along: f32 = 0.0 - dot(probe_gi_set.probe_lighting_data.lights[index].direction, toward_light);

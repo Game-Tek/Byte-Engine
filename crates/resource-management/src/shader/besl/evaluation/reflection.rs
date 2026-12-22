@@ -452,24 +452,36 @@ fn reflect_binding(program: &besl::Program, node: &besl::NodeId) -> Result<Bindi
 	} = binding.as_ref();
 
 	let (kind, buffer_stride) = match r#type {
-		besl::BindingTypes::Buffer { members } => (
-			BindingKind::StorageBuffer,
-			Some(reflected_storage_buffer_stride(program, members).map_err(|error| {
+		besl::BindingTypes::Buffer { members } => {
+			let stride = reflected_storage_buffer_stride(program, members).map_err(|error| {
 				format!(
 					"Failed to reflect storage-buffer binding '{name}'. {error}",
 					name = program.text(*name)
 				)
-			})?),
-		),
-		besl::BindingTypes::BufferArray { element, .. } => (
-			BindingKind::StorageBuffer,
-			Some(reflected_array_buffer_stride(program, element).map_err(|error| {
+			})?;
+			let stride = std::num::NonZeroU32::new(stride).ok_or_else(|| {
+				format!(
+					"Failed to reflect storage-buffer binding '{name}'. The most likely cause is a zero-byte storage-buffer element. Add at least one non-empty member.",
+					name = program.text(*name)
+				)
+			})?;
+			(BindingKind::StorageBuffer, Some(stride))
+		}
+		besl::BindingTypes::BufferArray { element, .. } => {
+			let stride = reflected_array_buffer_stride(program, element).map_err(|error| {
 				format!(
 					"Failed to reflect storage-buffer binding '{name}'. {error}",
 					name = program.text(*name)
 				)
-			})?),
-		),
+			})?;
+			let stride = std::num::NonZeroU32::new(stride).ok_or_else(|| {
+				format!(
+					"Failed to reflect storage-buffer binding '{name}'. The most likely cause is a zero-byte storage-buffer element. Use a non-empty element type.",
+					name = program.text(*name)
+				)
+			})?;
+			(BindingKind::StorageBuffer, Some(stride))
+		}
 		besl::BindingTypes::CombinedImageSampler { format, sampler, .. } => (
 			BindingKind::CombinedImageSampler {
 				view: match format.as_str() {

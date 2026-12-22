@@ -83,7 +83,7 @@ animation.
 | Motion | Parameters | A lane moves | A new target keeps | Settled |
 | --- | --- | --- | --- | --- |
 | Curve | Duration, curve | From where it stood when its target last changed, along the curve, reaching the target at the duration | Where it stands | Once the duration has passed |
-| Spring | Mass 1, stiffness 380, damping 16 | As a damped spring, stepped by at most a thirtieth of a second per frame | Where it stands and its speed | Within 0.001 of the target, at a speed below 0.001 |
+| Spring | Mass 1, stiffness 380, damping 16 | As a damped spring, the same at every frame rate for any mass, stiffness, and damping, stepped by at most a thirtieth of a second per frame | Where it stands and its speed | Within 0.001 of the target, at a speed below 0.001 |
 | Smoothing | Retention 0.01, or a half-life | Closes the same share of the distance left in equal times, so it never overshoots | Where it stands | Within 0.001 of the target |
 
 A curve of duration 0 reaches its target on the first frame. Retention is the

@@ -32,7 +32,8 @@ impl AssetHandler for PipelineAssetHandler {
 			PipelineKind::Compute { shader, .. } | PipelineKind::Tile { shader, .. } => {
 				*shader = context.bake_dependency::<Shader>(shader.as_str()).await?;
 			}
-			PipelineKind::Raster { shaders, .. } => {
+			PipelineKind::Raster(raster) => {
+				let shaders = &mut raster.shaders;
 				let mut stages = Vec::with_capacity(shaders.len());
 				let ids = shaders.iter().map(|shader| shader.to_string()).collect::<Vec<_>>();
 				for stage in context.bake_dependencies::<Shader>(&ids, 8).await? {

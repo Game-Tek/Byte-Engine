@@ -12,7 +12,7 @@ use crate::resources::{
 	image::{Image, flipbook::FlipbookModel},
 	shading::{material::Shader, particle_system::ParticleSystem},
 	shading::pipeline::{
-		Attachment, BlendMode, CullMode, FaceWinding, FillMode, Format, Pipeline, PipelineKind, PushConstantRange,
+		Attachment, BlendMode, CullMode, FaceWinding, FillMode, Format, Pipeline, PipelineKind, PushConstantRange, RasterPipeline,
 	},
 };
 
@@ -138,19 +138,21 @@ impl AssetHandler for ParticleSystemAssetHandler {
 			writes: true,
 		};
 		// Every draw shares one push constant and one rasterizer state; only the shaders and attachments differ.
-		let raster = |vertex: &str, fragment: &str, attachments: Vec<Attachment>| PipelineKind::Raster {
-			shaders: vec![shader_link(vertex), shader_link(fragment)],
-			push_constants: vec![PushConstantRange {
-				offset: 0,
-				size: generator::DRAW_PUSH_CONSTANT_SIZE,
-			}],
-			vertex_elements: Vec::new(),
-			attachments,
-			face_winding: FaceWinding::default(),
-			cull_mode: CullMode::None,
-			fill_mode: FillMode::Solid,
-			depth_write,
-			depth_compare: Default::default(),
+		let raster = |vertex: &str, fragment: &str, attachments: Vec<Attachment>| {
+			PipelineKind::Raster(Box::new(RasterPipeline {
+				shaders: vec![shader_link(vertex), shader_link(fragment)],
+				push_constants: vec![PushConstantRange {
+					offset: 0,
+					size: generator::DRAW_PUSH_CONSTANT_SIZE,
+				}],
+				vertex_elements: Vec::new(),
+				attachments,
+				face_winding: FaceWinding::default(),
+				cull_mode: CullMode::None,
+				fill_mode: FillMode::Solid,
+				depth_write,
+				depth_compare: Default::default(),
+			}))
 		};
 
 		// Stores one of the system's pipelines and returns how the system names it.

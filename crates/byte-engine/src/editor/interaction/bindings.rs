@@ -11,6 +11,7 @@ use crate::editor::interaction::gizmo::Tool;
 use crate::editor::shell::{Shell, ShellAction};
 use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette::Scope;
+use crate::input::ActionBindingDescription;
 use crate::ui::layout::engine::Engine;
 
 /// The `Key` enum names what a binding is pressed with: the keys the editor listens for, and the release that ends a
@@ -18,7 +19,7 @@ use crate::ui::layout::engine::Engine;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
 	/// The shortcut modifier, which starts shortcuts and snaps a drag: the platform's own, Command on macOS and
-	/// Control elsewhere; see [`ghi::platform::window::input::Keys::ShortcutLeft`].
+	/// Control elsewhere.
 	Cmd,
 	Shift,
 	/// Option on macOS.
@@ -41,7 +42,7 @@ pub(crate) enum Key {
 }
 
 impl Key {
-	/// Every key the editor makes an action for, the ones with [`Self::inputs`].
+	/// Every key the editor makes an action for, the ones with a [`Self::binding`].
 	pub(crate) const LISTENED: [Key; 15] = [
 		Key::Cmd,
 		Key::Shift,
@@ -60,27 +61,29 @@ impl Key {
 		Key::Escape,
 	];
 
-	/// The input sources the key's action binds, or none for a press another path answers: the release, or a typed
-	/// character, which [`Self::typed`] names.
-	pub(crate) fn inputs(self) -> &'static [&'static str] {
-		match self {
-			Key::Cmd => &["Keyboard.LeftShortcut", "Keyboard.RightShortcut"],
-			Key::Shift => &["Keyboard.LeftShift", "Keyboard.RightShift"],
-			Key::Alt => &["Keyboard.LeftAlt", "Keyboard.RightAlt"],
-			Key::K => &["Keyboard.K"],
-			Key::A => &["Keyboard.A"],
-			Key::E => &["Keyboard.E"],
-			Key::F => &["Keyboard.F"],
-			Key::G => &["Keyboard.G"],
-			Key::Period => &["Keyboard.Period"],
-			Key::S => &["Keyboard.S"],
-			Key::Z => &["Keyboard.Z"],
-			Key::Up => &["Keyboard.Up"],
-			Key::Down => &["Keyboard.Down"],
-			Key::Enter => &["Keyboard.Enter"],
-			Key::Escape => &["Keyboard.Escape"],
-			Key::Slash | Key::Release => &[],
-		}
+	/// What the key's action binds, or `None` for a press another path answers: the release, or a typed character, which
+	/// [`Self::typed`] names. The keys only shortcuts use bind as combinations with [`Self::Cmd`], which keeps them from
+	/// also flying the camera.
+	pub(crate) fn binding(self) -> Option<ActionBindingDescription> {
+		let shortcut = |input: &'static str| ActionBindingDescription::new(input).with("Keyboard.Shortcut");
+		Some(match self {
+			Key::Cmd => ActionBindingDescription::new("Keyboard.Shortcut"),
+			Key::Shift => ActionBindingDescription::new("Keyboard.Shift"),
+			Key::Alt => ActionBindingDescription::new("Keyboard.Alt"),
+			Key::K => shortcut("Keyboard.K"),
+			Key::A => shortcut("Keyboard.A"),
+			Key::E => shortcut("Keyboard.E"),
+			Key::F => shortcut("Keyboard.F"),
+			Key::G => shortcut("Keyboard.G"),
+			Key::Period => shortcut("Keyboard.Period"),
+			Key::S => shortcut("Keyboard.S"),
+			Key::Z => shortcut("Keyboard.Z"),
+			Key::Up => ActionBindingDescription::new("Keyboard.Up"),
+			Key::Down => ActionBindingDescription::new("Keyboard.Down"),
+			Key::Enter => ActionBindingDescription::new("Keyboard.Enter"),
+			Key::Escape => ActionBindingDescription::new("Keyboard.Escape"),
+			Key::Slash | Key::Release => return None,
+		})
 	}
 
 	/// The key's name on its keycap in the hint bar.

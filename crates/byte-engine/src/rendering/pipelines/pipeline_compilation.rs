@@ -369,7 +369,7 @@ impl PipelineManagerServer {
 		target: Option<ghi::Formats>,
 	) -> Result<(DetachedPipeline, Arc<[SetLayout]>), String> {
 		use ghi::{Device as _, resources::pipelines::raster};
-		use resource_management::resources::shading::pipeline::{CullMode, FaceWinding, FillMode, PipelineKind};
+		use resource_management::resources::shading::pipeline::{CullMode, FaceWinding, FillMode, PipelineKind, RasterPipeline};
 
 		let pipeline: resource_management::Reference<resource_management::resources::shading::pipeline::Pipeline> =
 			resources.request(id).await.map_err(|_| {
@@ -378,10 +378,12 @@ impl PipelineManagerServer {
 				)
 			})?;
 		let pipeline = pipeline.resource();
-		let (PipelineKind::Compute { push_constants, .. }
-		| PipelineKind::Raster { push_constants, .. }
-		| PipelineKind::Tile { push_constants, .. }
-		| PipelineKind::Fused { push_constants, .. }) = &pipeline.kind;
+		let push_constants = match &pipeline.kind {
+			PipelineKind::Compute { push_constants, .. }
+			| PipelineKind::Tile { push_constants, .. }
+			| PipelineKind::Fused { push_constants, .. } => push_constants,
+			PipelineKind::Raster(raster_pipeline) => &raster_pipeline.push_constants,
+		};
 		let ranges = push_constants
 			.iter()
 			.map(|range| ghi::resources::pipelines::PushConstantRange::new(range.offset, range.size))
@@ -396,17 +398,18 @@ impl PipelineManagerServer {
 				let (pipeline, workgroup) = self.compile_compute(&prepared, &ranges, &[], &pipeline.name)?;
 				Ok((DetachedPipeline::Compute { pipeline, workgroup }, prepared.sets.clone()))
 			}
-			PipelineKind::Raster {
-				shaders,
-				vertex_elements,
-				attachments,
-				face_winding,
-				cull_mode,
-				fill_mode,
-				depth_write,
-				depth_compare,
-				..
-			} => {
+			PipelineKind::Raster(raster_pipeline) => {
+				let RasterPipeline {
+					shaders,
+					vertex_elements,
+					attachments,
+					face_winding,
+					cull_mode,
+					fill_mode,
+					depth_write,
+					depth_compare,
+					..
+				} = raster_pipeline.as_ref();
 				// Prepare all shaders concurrently before adopting handles in descriptor order.
 				let mut prepared =
 					utils::r#async::try_join_all(shaders.iter().map(|shader| shared_shader(&self.shared, resources, shader)))

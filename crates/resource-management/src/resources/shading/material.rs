@@ -264,14 +264,21 @@ pub struct Binding {
 	pub slot: u32,
 	pub kind: BindingKind,
 	pub count: u32,
-	pub buffer_stride: Option<u32>,
+	pub buffer_stride: Option<std::num::NonZeroU32>,
 	pub read: bool,
 	pub write: bool,
 }
 
 impl Binding {
 	/// Builds one validated persisted shader resource requirement.
-	pub fn new(slot: u32, kind: BindingKind, count: u32, buffer_stride: Option<u32>, read: bool, write: bool) -> Self {
+	pub fn new(
+		slot: u32,
+		kind: BindingKind,
+		count: u32,
+		buffer_stride: Option<std::num::NonZeroU32>,
+		read: bool,
+		write: bool,
+	) -> Self {
 		assert!(
 			count > 0,
 			"Invalid resource count. The most likely cause is that a shader interface resource was declared with an empty array."
@@ -281,10 +288,7 @@ impl Binding {
 			"Invalid resource slot range. The most likely cause is that a persisted shader resource array extends beyond the flat slot space."
 		);
 		match (kind, buffer_stride) {
-			(BindingKind::StorageBuffer, Some(stride)) => assert!(
-				stride > 0,
-				"Invalid storage-buffer stride. The most likely cause is that shader reflection produced a zero-byte element."
-			),
+			(BindingKind::StorageBuffer, Some(_)) => {}
 			(BindingKind::StorageBuffer, None) => panic!(
 				"Missing storage-buffer stride. The most likely cause is that shader reflection was not retained in the persisted interface."
 			),
@@ -310,7 +314,7 @@ impl Binding {
 		slot: u32,
 		kind: BindingKind,
 		count: u32,
-		buffer_stride: Option<u32>,
+		buffer_stride: Option<std::num::NonZeroU32>,
 		read: bool,
 		write: bool,
 	) -> Self {
@@ -410,7 +414,7 @@ fn layout_identity(bindings: &[Binding]) -> u64 {
 		write(&[0, kind, view, u8::from(binding.read), u8::from(binding.write)]);
 		write(&binding.slot.to_le_bytes());
 		write(&binding.count.to_le_bytes());
-		write(&binding.buffer_stride.unwrap_or(0).to_le_bytes());
+		write(&binding.buffer_stride.map_or(0, std::num::NonZeroU32::get).to_le_bytes());
 		// A layout that fixes a texture's sampler binds differently from one that takes it from the application.
 		if let Some(sampler) = sampler {
 			write(&[

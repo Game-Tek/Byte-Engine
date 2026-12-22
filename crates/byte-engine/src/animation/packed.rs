@@ -297,7 +297,7 @@ fn timeline_of(channel: u32) -> usize {
 
 /// The `PackedTimeline` struct collects the curves keyed at one set of times while a clip is packed.
 struct PackedTimeline {
-	times: Vec<f32>,
+	times: Box<[f32]>,
 	/// Each curve's words for every key, key after key.
 	curves: Vec<Vec<u32>>,
 	/// The words each key's row holds: every curve's words for one key.
@@ -387,10 +387,9 @@ fn pack_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize>(
 		Curve::CubicSpline {
 			times,
 			values,
-			in_tangents,
-			out_tangents,
+			tangents,
 		} => {
-			for ((key, incoming), outgoing) in values.into_iter().zip(in_tangents).zip(out_tangents) {
+			for ((key, incoming), outgoing) in values.into_iter().zip(tangents.in_tangents).zip(tangents.out_tangents) {
 				words.extend(
 					[stored_key(key), incoming.components(), outgoing.components()]
 						.into_iter()
@@ -403,7 +402,8 @@ fn pack_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize>(
 	};
 	// Curves share a timeline only when their key times match exactly, so sharing never changes a sample.
 	let same_times = |timeline: &PackedTimeline| {
-		timeline.times.len() == times.len() && timeline.times.iter().zip(&times).all(|(a, b)| a.to_bits() == b.to_bits())
+		timeline.times.len() == times.len()
+			&& timeline.times.iter().zip(times.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
 	};
 	let index = match timelines.iter().position(same_times) {
 		Some(index) => index,
@@ -433,7 +433,7 @@ mod tests {
 	use resource_management::{
 		Link,
 		resources::{
-			geometry::animation::{Animation, NodeTrack, RotationCurve, ScaleCurve, TranslationCurve},
+			geometry::animation::{Animation, CubicTangents, NodeTrack, RotationCurve, ScaleCurve, TranslationCurve},
 			geometry::skeleton::{LocalTransform, Skeleton},
 		},
 	};
@@ -470,7 +470,7 @@ mod tests {
 	/// Builds tracks that cover every interpolation: some curves share their key times, one node has no track, and
 	/// `own_timelines` more nodes each have a translation keyed at times of its own.
 	fn mixed_tracks(own_timelines: usize) -> Vec<NodeTrack> {
-		let shared = vec![0.0, 0.25, 0.5, 1.0];
+		let shared: Box<[f32]> = Box::from([0.0, 0.25, 0.5, 1.0]);
 		let rotation = |key: usize| math::Orientation::try_from_array(ROTATIONS[key % ROTATIONS.len()]).expect("unit rotation");
 		let translation = |key: usize, node: usize| math::Vector::new(key as f32, node as f32 * 0.5, -(key as f32));
 		let mut tracks = vec![
@@ -483,12 +483,14 @@ mod tests {
 				rotation: Some(RotationCurve::CubicSpline {
 					times: shared.clone(),
 					values: (0..4).map(rotation).collect(),
-					in_tangents: (0..4).map(|key| [0.25 * key as f32, 0.0, -0.5, 0.125]).collect(),
-					out_tangents: (0..4).map(|key| [0.0, 0.5 * key as f32, 0.25, -0.125]).collect(),
+					tangents: Box::new(CubicTangents {
+						in_tangents: (0..4).map(|key| [0.25 * key as f32, 0.0, -0.5, 0.125]).collect(),
+						out_tangents: (0..4).map(|key| [0.0, 0.5 * key as f32, 0.25, -0.125]).collect(),
+					}),
 				}),
 				scale: Some(ScaleCurve::Step {
-					times: vec![0.0, 1.0],
-					values: vec![math::Scale::new(1.0, 2.0, 3.0), math::Scale::new(0.5, 0.5, 0.5)],
+					times: Box::from([0.0, 1.0]),
+					values: Box::from([math::Scale::new(1.0, 2.0, 3.0), math::Scale::new(0.5, 0.5, 0.5)]),
 				}),
 			},
 			NodeTrack {
@@ -514,7 +516,7 @@ mod tests {
 		tracks.extend((0..own_timelines).map(|timeline| {
 			let node = 4 + timeline;
 			// Every node's middle key sits at a time no other curve uses.
-			let times = vec![0.0, 0.3 + 0.01 * timeline as f32, 1.0];
+			let times = Box::from([0.0, 0.3 + 0.01 * timeline as f32, 1.0]);
 			NodeTrack {
 				node: node as u32,
 				translation: Some(TranslationCurve::Linear {
@@ -587,8 +589,8 @@ mod tests {
 			tracks: vec![NodeTrack {
 				node: 0,
 				translation: Some(TranslationCurve::Step {
-					times: vec![0.0],
-					values: vec![math::Vector::from_array([3.0, 0.0, 0.0])],
+					times: Box::from([0.0]),
+					values: Box::from([math::Vector::from_array([3.0, 0.0, 0.0])]),
 				}),
 				rotation: None,
 				scale: None,

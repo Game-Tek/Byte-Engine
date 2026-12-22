@@ -5,7 +5,7 @@
 
 use std::f32::consts::PI;
 
-use super::super::mapping::TriggerMapping;
+use super::super::mapping::{Claims, TriggerMapping};
 use super::super::queue::Record;
 use super::super::{Actuation, Axis2, Axis3, Circle, ClassDefaults, DeadZone, Function, Invert, Types, Value};
 
@@ -13,6 +13,7 @@ use super::super::{Actuation, Axis2, Axis3, Circle, ClassDefaults, DeadZone, Fun
 ///
 /// `was` is the action's value for the record's seat and device before this record, which a Float turning into a
 /// Boolean needs to keep its state between its [actuation](super::super::Actuation) points.
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn resolve_value<'records>(
 	kind: Types,
 	mappings: &[TriggerMapping],
@@ -20,6 +21,7 @@ pub(in super::super) fn resolve_value<'records>(
 	record: &Record,
 	analog: &[ClassDefaults],
 	was: Option<Value>,
+	claims: Claims,
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Value> {
 	// A gated binding converts the source value visible at the button's place in the queue.
@@ -79,12 +81,12 @@ pub(in super::super) fn resolve_value<'records>(
 			Value::Unicode(value) => Some(Value::Unicode(value)),
 			_ => unsupported_conversion(),
 		},
-		Types::Float => resolve_float(mappings, mapping, record, read).map(Value::Float),
+		Types::Float => resolve_float(mappings, mapping, record, claims, read).map(Value::Float),
 		// A bounded action resolves as its vector does, then takes the bound.
-		Types::Vector2 => resolve_vector2(mappings, record, read).map(Value::Vector2),
-		Types::Circle => resolve_vector2(mappings, record, read).map(|value| Value::Circle(value.into())),
-		Types::Vector3 => resolve_vector3(mappings, mapping, record, read).map(Value::Vector3),
-		Types::Sphere => resolve_vector3(mappings, mapping, record, read).map(|value| Value::Sphere(value.into())),
+		Types::Vector2 => resolve_vector2(mappings, record, claims, read).map(Value::Vector2),
+		Types::Circle => resolve_vector2(mappings, record, claims, read).map(|value| Value::Circle(value.into())),
+		Types::Vector3 => resolve_vector3(mappings, mapping, record, claims, read).map(Value::Vector3),
+		Types::Sphere => resolve_vector3(mappings, mapping, record, claims, read).map(|value| Value::Sphere(value.into())),
 		Types::Quaternion => match record.value {
 			Value::Quaternion(value) => Some(Value::Quaternion(value)),
 			_ => unsupported_conversion(),
@@ -120,12 +122,14 @@ fn resolve_float<'records>(
 	mappings: &[TriggerMapping],
 	mapping: &TriggerMapping,
 	record: &Record,
+	claims: Claims,
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<f32> {
 	match record.value {
 		Value::Bool(record_value) => {
 			// Opposing scalar bindings follow the most recently pressed control.
-			if let Some((active_mapping, _)) = active_boolean_mappings(mappings, read).max_by_key(|(_, record)| record.sequence)
+			if let Some((active_mapping, _)) =
+				active_boolean_mappings(mappings, claims, read).max_by_key(|(_, record)| record.sequence)
 			{
 				Some(value_as_float(active_mapping.mapping.value, true))
 			} else {
@@ -157,11 +161,12 @@ fn value_as_float(value: Value, record_value: bool) -> f32 {
 fn resolve_vector2<'records>(
 	mappings: &[TriggerMapping],
 	record: &Record,
+	claims: Claims,
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Axis2> {
 	match record.value {
 		Value::Bool(_) => {
-			let value = active_boolean_mappings(mappings, read).fold(Axis2::zero(), |sum, (mapping, _)| {
+			let value = active_boolean_mappings(mappings, claims, read).fold(Axis2::zero(), |sum, (mapping, _)| {
 				planar(mapping.mapping.value).map_or(sum, |value| sum + value)
 			});
 			Some(value.normalized())
@@ -196,11 +201,12 @@ fn resolve_vector3<'records>(
 	mappings: &[TriggerMapping],
 	mapping: &TriggerMapping,
 	record: &Record,
+	claims: Claims,
 	read: &impl Fn(u32) -> Option<&'records Record>,
 ) -> Option<Axis3> {
 	match record.value {
 		Value::Bool(_) => {
-			let value = active_boolean_mappings(mappings, read).fold(Axis3::zero(), |sum, (mapping, _)| {
+			let value = active_boolean_mappings(mappings, claims, read).fold(Axis3::zero(), |sum, (mapping, _)| {
 				spatial(mapping.mapping.value).map_or(sum, |value| sum + value)
 			});
 			Some(value.normalized())
@@ -223,11 +229,13 @@ fn resolve_vector3<'records>(
 /// Borrows active bindings directly; vector sums and scalar priority need no scratch storage.
 fn active_boolean_mappings<'a, 'records: 'a>(
 	mappings: &'a [TriggerMapping],
+	claims: Claims<'a>,
 	read: &'a impl Fn(u32) -> Option<&'records Record>,
 ) -> impl Iterator<Item = (&'a TriggerMapping, &'records Record)> + 'a {
-	mappings.iter().filter_map(|mapping| {
+	mappings.iter().filter_map(move |mapping| {
 		let record = read(mapping.source)?;
-		(record.value == Value::Bool(true)).then_some((mapping, record))
+		// A claimed key is down, but only for the bindings of the combination that claimed it.
+		(record.value == Value::Bool(true) && claims.drives(mapping)).then_some((mapping, record))
 	})
 }
 

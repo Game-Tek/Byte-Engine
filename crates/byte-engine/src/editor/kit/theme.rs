@@ -112,10 +112,19 @@ pub(crate) fn shelf(over: f32) -> [ConcreteLayer; 5] {
 	]
 }
 
-/// A selected row's tint where it opens into the panel on its right: it fades toward the panel instead of ending at it.
-pub(crate) fn opening() -> ConcreteLayer {
-	ConcreteLayer::default()
-		.color(LinearGradient::relative([0.0, 0.0], [1.0, 0.0], hex(ACCENT_RGB, 0.22), hex(ACCENT_RGB, 0.0)).into())
+/// The shade inside a selected row that looks cut into its panel, equally deep along every edge.
+pub(crate) fn recess() -> [ConcreteLayer; 2] {
+	[
+		solid(hex(0x000000, 0.7)).inset_shadow([0.0, 0.0], 4.0),
+		solid(hex(0x000000, 0.5)).inset_shadow([0.0, 0.0], 1.0),
+	]
+}
+
+/// The end of a [`recess`] that opens into the panel below, `across` layout units from the recess's left. It darkens as
+/// far as the recess's own panel stands `over` that one, to meet the shadow [`shelf`] throws past the edge.
+pub(crate) fn opening(across: f32, over: f32) -> ConcreteLayer {
+	let (clear, dark) = (hex(0x000000, 0.0), hex(0x000000, 0.75 * over));
+	ConcreteLayer::default().color(LinearGradient::new([across - 40.0, 0.0], [across, 0.0], clear, dark).into())
 }
 
 /// The line around what's selected.

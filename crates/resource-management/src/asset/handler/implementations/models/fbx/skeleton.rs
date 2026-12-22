@@ -244,5 +244,8 @@ pub(crate) fn import_linear_curve<K, V, T>(
 		values.push(value?);
 	}
 
-	Ok(Some(Curve::Linear { times, values }))
+	Ok(Some(Curve::Linear {
+		times: times.into_boxed_slice(),
+		values: values.into_boxed_slice(),
+	}))
 }

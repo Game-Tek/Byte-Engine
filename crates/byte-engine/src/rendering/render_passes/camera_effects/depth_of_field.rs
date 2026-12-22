@@ -89,12 +89,32 @@ pub struct DepthOfFieldPass {
 
 impl Entity for DepthOfFieldPass {}
 
-/// The `DepthOfField` struct registers depth of field with the bounds every sink's [`DepthOfFieldPass`] blurs within.
+/// The `DepthOfFieldSharedResources` struct holds the immutable blue-noise texture and linear sampler shared across
+/// every sink's [`DepthOfFieldPass`].
+#[derive(Clone, Copy)]
+struct DepthOfFieldSharedResources {
+	blue_noise: ghi::ImageHandle,
+	sampler: ghi::SamplerHandle,
+}
+
+/// The `DepthOfField` struct registers depth of field with the bounds every sink's [`DepthOfFieldPass`] blurs within,
+/// sharing its immutable blue-noise texture and sampler across sinks.
 ///
 /// Register it with `crate::rendering::Renderer::add_render_pass`, or with
 /// `crate::application::graphics::GraphicsApplication::setup_depth_of_field_render_pass`.
 pub struct DepthOfField {
 	pub settings: DepthOfFieldPassSettings,
+	shared: Option<DepthOfFieldSharedResources>,
+}
+
+impl DepthOfField {
+	/// Creates a depth-of-field render feature with `settings`, uploading its shared blue-noise texture and sampler
+	/// once on the first sink.
+	///
+	/// Register the returned feature with `crate::rendering::Renderer::add_render_pass`.
+	pub fn new(settings: DepthOfFieldPassSettings) -> Self {
+		Self { settings, shared: None }
+	}
 }
 
 impl RenderFeature for DepthOfField {
@@ -105,7 +125,8 @@ impl RenderFeature for DepthOfField {
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> DepthOfFieldPass {
-		DepthOfFieldPass::new(builder, self.settings)
+		let shared = *self.shared.get_or_insert_with(|| DepthOfFieldPass::upload_shared(builder));
+		DepthOfFieldPass::with_shared(builder, self.settings, shared)
 	}
 }
 
@@ -113,6 +134,26 @@ impl DepthOfFieldPass {
 	/// Creates a depth of field pass that reads the sink's scene and depth, blurs it within `settings`' bounds, and
 	/// remaps `main` for downstream passes.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: DepthOfFieldPassSettings) -> Self {
+		let shared = Self::upload_shared(render_pass_builder);
+		Self::with_shared(render_pass_builder, settings, shared)
+	}
+
+	/// Uploads the immutable blue-noise texture and creates the shared linear sampler used by every sink's pass.
+	fn upload_shared(render_pass_builder: &mut RenderPassBuilder) -> DepthOfFieldSharedResources {
+		let (context, pending) = render_pass_builder.context_and_pending();
+		// The prepare pass fetches texels by coordinate; the gather's far taps blend between texels, and
+		// the clamp keeps taps past the image's edge on its edge texels.
+		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
+		let blue_noise = crate::rendering::shaders::lookup_textures::create_blue_noise_texture(context, pending);
+		DepthOfFieldSharedResources { blue_noise, sampler }
+	}
+
+	/// Creates one sink's depth-of-field pass bound to previously uploaded shared resources.
+	fn with_shared(
+		render_pass_builder: &mut RenderPassBuilder,
+		settings: DepthOfFieldPassSettings,
+		shared: DepthOfFieldSharedResources,
+	) -> Self {
 		let blur_limits = blur_limits(settings);
 		if Some(blur_limits[0]) != settings.min_blur_diameter.or(Some(0.0))
 			|| Some(blur_limits[1]) != settings.max_blur_diameter.or(Some(MAX_BLUR_DIAMETER))
@@ -170,17 +211,14 @@ impl DepthOfFieldPass {
 			.map(|name| render_pass_builder.create_gpu_counter(name));
 
 		let parameters = render_pass_builder.create_parameters("Depth of Field Parameters");
-		let (context, pending) = render_pass_builder.context_and_pending();
-		let tile_reaches = context.build_buffer::<[f32]>(
+		let tile_reaches = render_pass_builder.context().build_buffer::<[f32]>(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Depth of Field Tile Reaches")
 				.length(MAX_TILES as usize),
 		);
-		// The prepare pass fetches texels by coordinate; the gather's far taps blend between texels, and
-		// the clamp keeps taps past the image's edge on its edge texels.
-		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
-		let blue_noise = crate::rendering::shaders::lookup_textures::create_blue_noise_texture(context, pending);
-		let read = |name, image| simple_compute::Resource::combined_image_sampler(name, image, sampler, ghi::Layouts::Read);
+		let read = |name, image| {
+			simple_compute::Resource::combined_image_sampler(name, image, shared.sampler, ghi::Layouts::Read)
+		};
 
 		let prepare_pass = prepare.bind(
 			"Depth of Field Prepare Descriptor Set",
@@ -206,7 +244,7 @@ impl DepthOfFieldPass {
 				simple_compute::Resource::buffer("parameters", parameters),
 				simple_compute::Resource::buffer("tile_reaches", tile_reaches),
 				simple_compute::Resource::image("result", gathered),
-				read("blue_noise", blue_noise.into()),
+				read("blue_noise", shared.blue_noise.into()),
 			],
 		);
 		let filter_pass = filter.bind(

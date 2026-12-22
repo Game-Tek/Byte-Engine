@@ -346,23 +346,23 @@ fn benchmark_animation(name: &str, node_count: usize, motion_scale: f32) -> (Ani
 			NodeTrack {
 				node: node as u32,
 				translation: Some(TranslationCurve::Linear {
-					times: vec![0.0, CLIP_DURATION_SECONDS],
-					values: vec![
+					times: Box::from([0.0, CLIP_DURATION_SECONDS]),
+					values: Box::from([
 						math::Vector::zero(),
 						math::Vector::new(motion_scale + node_phase * 0.1, 0.05, 0.0),
-					],
+					]),
 				}),
 				rotation: Some(RotationCurve::Linear {
-					times: vec![0.0, CLIP_DURATION_SECONDS],
-					values: vec![
+					times: Box::from([0.0, CLIP_DURATION_SECONDS]),
+					values: Box::from([
 						math::Orientation::identity(),
 						math::Orientation::try_from_array([0.0, 0.099_833_42, 0.0, 0.995_004_2])
 							.expect("benchmark rotation is a unit quaternion"),
-					],
+					]),
 				}),
 				scale: Some(ScaleCurve::Linear {
-					times: vec![0.0, CLIP_DURATION_SECONDS],
-					values: vec![math::Scale::identity(), math::Scale::from_array([1.0 + node_phase * 0.01; 3])],
+					times: Box::from([0.0, CLIP_DURATION_SECONDS]),
+					values: Box::from([math::Scale::identity(), math::Scale::from_array([1.0 + node_phase * 0.01; 3])]),
 				}),
 			}
 		})
@@ -372,7 +372,7 @@ fn benchmark_animation(name: &str, node_count: usize, motion_scale: f32) -> (Ani
 
 fn locomotion_clip(name: &str, node_count: usize, direction: [f32; 2], duration: f32) -> (Animation, Skeleton) {
 	let keys = (duration * LOCOMOTION_FRAME_RATE).round() as usize + 1;
-	let times: Vec<f32> = (0..keys).map(|key| key as f32 / LOCOMOTION_FRAME_RATE).collect();
+	let times: Box<[f32]> = (0..keys).map(|key| key as f32 / LOCOMOTION_FRAME_RATE).collect();
 	let sway = |time: f32, node: usize| (std::f32::consts::TAU * time / duration + node as f32 * 0.3).sin();
 	let tracks = (0..node_count)
 		.map(|node| {
@@ -410,7 +410,7 @@ fn locomotion_clip(name: &str, node_count: usize, direction: [f32; 2], duration:
 				}),
 				scale: (node == 0).then(|| ScaleCurve::Linear {
 					times: times.clone(),
-					values: vec![math::Scale::identity(); keys],
+					values: vec![math::Scale::identity(); keys].into_boxed_slice(),
 				}),
 			}
 		})

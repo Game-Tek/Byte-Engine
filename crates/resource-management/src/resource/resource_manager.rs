@@ -44,9 +44,15 @@ pub struct Refreshes(());
 
 const BAKING_APP_RESOURCES_DOCS_PATH: &str = "use/resources/bake";
 
-/// Why [`ResourceManager::request`] failed; formats cause/fix via [`Display`](std::fmt::Display) (see [Bake application resources](/docs/use/resources/bake)).
+/// The `RequestError` struct reports why [`ResourceManager::request`] failed; formats cause/fix via
+/// [`Display`](std::fmt::Display) (see [Bake application resources](/docs/use/resources/bake)).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RequestError {
+pub struct RequestError(Box<RequestErrorKind>);
+
+/// The `RequestErrorKind` enum classifies [`RequestError`] payloads on the heap so `Result<T, RequestError>` stays
+/// pointer-sized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RequestErrorKind {
 	/// The resource is not in storage and no asset manager can bake it.
 	Missing { id: String },
 	/// The development asset manager could not bake or find the resource.
@@ -64,11 +70,24 @@ pub enum RequestError {
 impl RequestError {
 	/// Returns the ID the caller requested.
 	pub fn id(&self) -> &str {
-		match self {
-			RequestError::Missing { id } | RequestError::Solve { id, .. } => id,
+		match self.0.as_ref() {
+			RequestErrorKind::Missing { id } | RequestErrorKind::Solve { id, .. } => id,
 			#[cfg(debug_assertions)]
-			RequestError::Bake { id, .. } => id,
+			RequestErrorKind::Bake { id, .. } => id,
 		}
+	}
+
+	/// Creates a missing-resource error for `id`.
+	fn missing(id: &str) -> Self {
+		Self(Box::new(RequestErrorKind::Missing { id: id.to_owned() }))
+	}
+
+	/// Creates a solve error for `id`.
+	fn solve(id: &str, source: SolveError) -> Self {
+		Self(Box::new(RequestErrorKind::Solve {
+			id: id.to_owned(),
+			source,
+		}))
 	}
 
 	/// Classifies one asset-manager failure, checking whether the engine asset link explains it.
@@ -83,11 +102,11 @@ impl RequestError {
 		) && (id == "byte_engine" || id.starts_with("byte_engine/"))
 			&& asset_manager.source_directory_accessible(std::path::Path::new("byte_engine")) == Some(false);
 
-		RequestError::Bake {
+		Self(Box::new(RequestErrorKind::Bake {
 			id: id.to_owned(),
 			source,
 			engine_assets_inaccessible,
-		}
+		}))
 	}
 }
 
@@ -95,8 +114,8 @@ impl std::fmt::Display for RequestError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		let guide = online_docs_url(BAKING_APP_RESOURCES_DOCS_PATH);
 
-		match self {
-			RequestError::Missing { id } => {
+		match self.0.as_ref() {
+			RequestErrorKind::Missing { id } => {
 				let (cause, fix) = if cfg!(debug_assertions) {
 					(
 						"The resource does not exist and no asset manager is available.",
@@ -115,7 +134,7 @@ impl std::fmt::Display for RequestError {
 				)
 			}
 			#[cfg(debug_assertions)]
-			RequestError::Bake {
+			RequestErrorKind::Bake {
 				id,
 				source,
 				engine_assets_inaccessible,
@@ -168,7 +187,7 @@ impl std::fmt::Display for RequestError {
 					"{summary}\n\n  Asset: {asset}\n  Cause: {cause}\n  Fix: {fix}\n  Guide: {guide}"
 				)
 			}
-			RequestError::Solve { id, source } => write!(
+			RequestErrorKind::Solve { id, source } => write!(
 				f,
 				"Could not load resource.\n\n  Resource: {id}\n  Cause: {source}\n  Fix: Bake the application resources again with BELD.\n  Guide: {guide}"
 			),
@@ -178,8 +197,8 @@ impl std::fmt::Display for RequestError {
 
 impl std::error::Error for RequestError {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		match self {
-			RequestError::Solve { source, .. } => Some(source),
+		match self.0.as_ref() {
+			RequestErrorKind::Solve { source, .. } => Some(source),
 			_ => None,
 		}
 	}
@@ -420,15 +439,15 @@ impl ResourceManager {
 			Store::Owned(store) => store
 				.read_metadata(ResourceId::new(id))
 				.await
-				.ok_or_else(|| RequestError::Missing { id: id.to_owned() }),
+				.ok_or_else(|| RequestError::missing(id)),
 			Store::Remote(remote) => {
 				let (reply, result) = oneshot::channel();
 				remote
 					.reads
 					.0
 					.send(StoreRequest::RequestMetadata { id: id.to_owned(), reply })
-					.map_err(|_| RequestError::Missing { id: id.to_owned() })?;
-				result.await.map_err(|_| RequestError::Missing { id: id.to_owned() })?
+					.map_err(|_| RequestError::missing(id))?;
+				result.await.map_err(|_| RequestError::missing(id))?
 			}
 		}
 	}
@@ -439,7 +458,7 @@ impl ResourceManager {
 			Store::Owned(store) => store
 				.read(ResourceId::new(id))
 				.await
-				.ok_or_else(|| RequestError::Missing { id: id.to_owned() }),
+				.ok_or_else(|| RequestError::missing(id)),
 			Store::Remote(remote) => {
 				let (reply, result) = oneshot::channel();
 				remote
@@ -450,8 +469,8 @@ impl ResourceManager {
 						refresh,
 						reply,
 					})
-					.map_err(|_| RequestError::Missing { id: id.to_owned() })?;
-				result.await.map_err(|_| RequestError::Missing { id: id.to_owned() })?
+					.map_err(|_| RequestError::missing(id))?;
+				result.await.map_err(|_| RequestError::missing(id))?
 			}
 		}
 	}
@@ -483,10 +502,7 @@ impl<'m> Requests<'m> {
 			Ok(reference) => Ok(reference),
 			// A stored record that no longer solves, such as one of an older resource model, waits for its bake.
 			Err(_) if self.refresh => Box::pin(manager.request(id)).await,
-			Err(source) => Err(RequestError::Solve {
-				id: id.to_owned(),
-				source,
-			}),
+			Err(source) => Err(RequestError::solve(id, source)),
 		}
 	}
 }
@@ -672,7 +688,7 @@ async fn request_resource(
 		return reads
 			.read(ResourceId::new(id))
 			.await
-			.ok_or_else(|| RequestError::Missing { id: id.to_owned() });
+			.ok_or_else(|| RequestError::missing(id));
 	};
 	// A record baked under settings the application no longer runs with may not work with it, so it waits for its bake.
 	#[cfg(debug_assertions)]
@@ -689,7 +705,7 @@ async fn request_resource(
 	#[cfg(debug_assertions)]
 	let missing = |source| RequestError::bake(id, source, workers.manager());
 	#[cfg(not(debug_assertions))]
-	let missing = |_: LoadMessages| RequestError::Missing { id: id.to_owned() };
+	let missing = |_: LoadMessages| RequestError::missing(id);
 	workers.bake_if_stale(id).await.map_err(missing)?;
 	let Some((stored, reader)) = reads.read(ResourceId::new(id)).await else {
 		return Err(missing(LoadMessages::NoAsset));
@@ -709,12 +725,12 @@ async fn request_metadata(
 		return reads
 			.read_metadata(ResourceId::new(id))
 			.await
-			.ok_or_else(|| RequestError::Missing { id: id.to_owned() });
+			.ok_or_else(|| RequestError::missing(id));
 	};
 	#[cfg(debug_assertions)]
 	let missing = |source| RequestError::bake(id, source, workers.manager());
 	#[cfg(not(debug_assertions))]
-	let missing = |_: LoadMessages| RequestError::Missing { id: id.to_owned() };
+	let missing = |_: LoadMessages| RequestError::missing(id);
 	workers.bake_if_stale(id).await.map_err(missing)?;
 	let Some(stored) = reads.read_metadata(ResourceId::new(id)).await else {
 		return Err(missing(LoadMessages::NoAsset));
@@ -760,7 +776,7 @@ fn host(store: Box<dyn StorageBackend>, requests: flume::Receiver<StoreRequest>)
 #[cfg(test)]
 mod tests {
 
-	use super::{RequestError, ResourceManager};
+	use super::{RequestErrorKind, ResourceManager};
 	use crate::{
 		ProcessedAsset, Link, ResourceId, r#async,
 		resource::{
@@ -831,8 +847,8 @@ mod tests {
 			.unwrap_err();
 
 		assert!(matches!(
-			error,
-			RequestError::Solve {
+			error.0.as_ref(),
+			RequestErrorKind::Solve {
 				id,
 				source: SolveError::UnreadableDependency { id: dependency },
 			} if id == "run.flipbook" && dependency == "frames.image"

@@ -373,7 +373,8 @@ fn binding_to_descriptor(binding: &Binding) -> ghi::ShaderResourceDescriptor {
 		BindingKind::StorageBuffer => descriptor(ghi::ResourceKind::StorageBuffer).buffer_stride(
 			binding
 				.buffer_stride
-				.expect("Missing persisted storage-buffer stride. The most likely cause is a stale shader interface resource."),
+				.expect("Missing persisted storage-buffer stride. The most likely cause is a stale shader interface resource.")
+				.get(),
 		),
 		BindingKind::CombinedImageSampler { view, sampler } => {
 			let view = match view {
@@ -745,7 +746,7 @@ mod tests {
 			kind,
 			count: 1,
 			slot,
-			buffer_stride: matches!(kind, BindingKind::StorageBuffer).then_some(4),
+			buffer_stride: matches!(kind, BindingKind::StorageBuffer).then_some(std::num::NonZeroU32::new(4).unwrap()),
 			read,
 			write,
 		}

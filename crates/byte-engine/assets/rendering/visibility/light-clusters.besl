@@ -29,7 +29,7 @@ main: fn (input: StageInput, light_clusters: LightClusters) -> void {
 	let mask: u32 = 0;
 	for (let bit: u32 = 0; bit < 32 && first_light + bit < light_count; bit = bit + 1) {
 		let light_index: u32 = first_light + bit;
-		let light_type: u32 = light_clusters.lighting_data.lights[light_index].type;
+		let light_type: u32 = light_type_of(light_clusters.lighting_data.lights[light_index].flags);
 		// Directional lights reach every pixel, and material evaluation lights it with them before it reads its cluster,
 		// so no cluster lists them.
 		when light_type == DIRECTIONAL_LIGHT {

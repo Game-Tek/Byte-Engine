@@ -16,7 +16,8 @@ scene_direct_light: fn (ray_traced_scene: RayTracedScene, lights: SceneLights, p
 	let shadow_origin: vec3f = position + normal * offset;
 	let light: vec3f = vec3f(0.0, 0.0, 0.0);
 	for (let index: u32 = 0; index < lights.lighting_data.light_count; index = index + 1) {
-		when lights.lighting_data.lights[index].type == DIRECTIONAL_LIGHT {
+		let light_type: u32 = light_type_of(lights.lighting_data.lights[index].flags);
+		when light_type == DIRECTIONAL_LIGHT {
 			true => {
 				// A sun keeps the direction its light travels in `position`.
 				let toward_sun: vec3f = -lights.lighting_data.lights[index].position;
@@ -49,7 +50,7 @@ scene_direct_light: fn (ray_traced_scene: RayTracedScene, lights: SceneLights, p
 		let toward_light: vec3f = to_light * (1.0 / distance);
 		let cosine: f32 = dot(normal, toward_light);
 		let falloff: f32 = 1.0 / distance_squared;
-		when lights.lighting_data.lights[index].type == CONE_LIGHT {
+		when light_type == CONE_LIGHT {
 			true => {
 				let cone: vec2f = lights.lighting_data.lights[index].cone_cosines;
 				let along: f32 = 0.0 - dot(lights.lighting_data.lights[index].direction, toward_light);

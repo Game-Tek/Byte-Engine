@@ -3,10 +3,34 @@
 // `fog_light.besl`, declares the buffer that holds the table. Material evaluation declares its own copy, which reads
 // the shadow assignments as an array.
 
-// The light types a record's `type` holds.
+// The light types a record's `flags` holds in bits 0..8.
 POINT_LIGHT: const u32 = 0;
 CONE_LIGHT: const u32 = 1;
 DIRECTIONAL_LIGHT: const u32 = 68;
+
+// Packed bit fields of `Light.flags`:
+// - bits 0..8: light type (`POINT_LIGHT`, `CONE_LIGHT`, `DIRECTIONAL_LIGHT`)
+// - bits 8..12: local shadow map size class
+// - bit 12: nonzero for the sun whose shadow lies in the virtual shadow map's pages instead of cascades
+// - bits 16..24: 8-bit unorm blinds factor
+LIGHT_FLAG_TYPE_MASK: const u32 = 255;
+LIGHT_FLAG_SHADOW_SIZE_CLASS_SHIFT: const u32 = 8;
+LIGHT_FLAG_SHADOW_SIZE_CLASS_MASK: const u32 = 15;
+LIGHT_FLAG_VIRTUAL_SHADOW: const u32 = 4096;
+LIGHT_FLAG_BLINDS_SHIFT: const u32 = 16;
+LIGHT_FLAG_BLINDS_MASK: const u32 = 255;
+
+light_type_of: fn (flags: u32) -> u32 {
+	return flags & LIGHT_FLAG_TYPE_MASK;
+}
+
+light_shadow_size_class: fn (flags: u32) -> u32 {
+	return (flags >> LIGHT_FLAG_SHADOW_SIZE_CLASS_SHIFT) & LIGHT_FLAG_SHADOW_SIZE_CLASS_MASK;
+}
+
+light_blinds: fn (flags: u32) -> u32 {
+	return (flags >> LIGHT_FLAG_BLINDS_SHIFT) & LIGHT_FLAG_BLINDS_MASK;
+}
 
 // One light of the table. A sun keeps the direction its light travels in `position` and its illuminance in `color`.
 Light: struct {
@@ -16,7 +40,9 @@ Light: struct {
 	direction: vec3f,
 	// The cosines of a cone's inner and outer half angles.
 	cone_cosines: vec2f,
-	type: u32,
+	// Packed light type (bits 0..8), shadow size class (bits 8..12), virtual shadow flag (bit 12), and 8-bit unorm
+	// blinds (bits 16..24).
+	flags: u32,
 	// A sun's four cascade views, or a cone's view or a point's first cube-face view in the first, zero without a shadow.
 	// Four scalars hold the bytes of the `u32[4]` that material evaluation declares, at the same offsets on every
 	// backend.
@@ -24,21 +50,11 @@ Light: struct {
 	shadow_view_1: u32,
 	shadow_view_2: u32,
 	shadow_view_3: u32,
-	// The size class of a cone or point light's map, which indexes the cone or point shadow map images.
-	shadow_size_class: u32,
-	// Nonzero for the sun whose shadow lies in the virtual shadow map's pages instead of cascades.
-	virtual_shadow: u32,
-	// How much the camera must face the light to see its light, as an 8-bit unorm. See the lighting reference's blinds.
-	blinds: u8,
-	_padding_byte: u8,
-	_padding_half: u16,
-	_padding_2: u32,
 	shadow_layer: u32,
 	ies_profile: u32,
 	ies_c0_tangent: vec2u16,
 	// How far the light reaches, in meters, past which material evaluation leaves it out.
 	reach: f32,
-	_angular_radius_tangent: f32,
 }
 
 LightingBuffer: struct {

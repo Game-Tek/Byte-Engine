@@ -117,7 +117,7 @@ struct TextureMetadata {
 ///
 /// The loader opens the backing file and waits for its reads before [`load_texture`] returns.
 struct NativeTextureUpload {
-	backing: ResourceGpuBacking,
+	backing: Box<ResourceGpuBacking>,
 	reference: Reference<ResourceImage>,
 }
 

@@ -53,7 +53,7 @@ pub(crate) fn database_of(source: &str, clips: &[(&str, &Animation)]) -> Result<
 
 pub(crate) fn clip(duration: f32, hips: impl Fn(f32) -> ([f32; 3], f32), foot: impl Fn(f32) -> [f32; 3]) -> Animation {
 	let keys = (duration * KEY_RATE).round() as usize + 1;
-	let times: Vec<f32> = (0..keys).map(|k| (k as f32 / KEY_RATE).min(duration)).collect();
+	let times: Box<[f32]> = (0..keys).map(|k| (k as f32 / KEY_RATE).min(duration)).collect();
 	let trans = |pts| Some(TranslationCurve::Linear { times: times.clone(), values: pts });
 	Animation {
 		name: None,

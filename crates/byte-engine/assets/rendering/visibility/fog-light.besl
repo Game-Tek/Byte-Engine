@@ -218,7 +218,8 @@ directional_light: fn (
 	let travel: vec3f = fog_light.lighting_data.lights[light_index].position;
 	// The scattering angle's cosine is also the light's facing, the same along the whole ray.
 	let facing: f32 = dot(direction, vec3f(0.0, 0.0, 0.0) - travel);
-	let blinds: u32 = u32(fog_light.lighting_data.lights[light_index].blinds);
+	let light_flags: u32 = fog_light.lighting_data.lights[light_index].flags;
+	let blinds: u32 = light_blinds(light_flags);
 	let scattering: f32 = phase(fog_light, facing) * blinds_weight(blinds, facing);
 	let first_view: u32 = fog_light.lighting_data.lights[light_index].shadow_view_0;
 	when first_view == 0 {
@@ -229,7 +230,7 @@ directional_light: fn (
 	}
 	// A sun under virtual shadow maps has no cascades, and lights its fog unshadowed for now.
 	// The bake strips this check when virtual shadow maps are disabled.
-	when fog_light.lighting_data.lights[light_index].virtual_shadow != 0 {
+	when (light_flags & LIGHT_FLAG_VIRTUAL_SHADOW) != 0 {
 		true => {
 			return scattering * (1.0 - full_transmittance);
 		}
@@ -333,11 +334,12 @@ local_light: fn (
 	let height: f32 = max(sqrt(squared_offset), 0.0001);
 	let first_angle: f32 = atan2(range.x - along, height);
 	let angle_span: f32 = atan2(range.y - along, height) - first_angle;
+	let light_flags: u32 = fog_light.lighting_data.lights[light_index].flags;
 	let shadow_view: u32 = fog_light.lighting_data.lights[light_index].shadow_view_0;
-	let size_class: u32 = fog_light.lighting_data.lights[light_index].shadow_size_class;
+	let size_class: u32 = light_shadow_size_class(light_flags);
 	let shadow_layer: u32 = fog_light.lighting_data.lights[light_index].shadow_layer;
 	let samples: u32 = fog_light.parameters.samples;
-	let blinds: u32 = u32(fog_light.lighting_data.lights[light_index].blinds);
+	let blinds: u32 = light_blinds(light_flags);
 	let gathered: f32 = 0.0;
 	for (let sample: u32 = 0; sample < samples; sample = sample + 1) {
 		let angle: f32 = first_angle + angle_span * (f32(sample) + noise) / f32(samples);
@@ -459,7 +461,7 @@ main: fn (input: StageInput, scene: Scene, fog_light: FogLight) -> void {
 			light_bits = light_bits & (light_bits - 1)
 		) {
 			let light_index: u32 = mask_word * 32 + find_lsb(light_bits);
-			let light_type: u32 = fog_light.lighting_data.lights[light_index].type;
+			let light_type: u32 = light_type_of(fog_light.lighting_data.lights[light_index].flags);
 			let scattered: f32 = 0.0;
 			when light_type == DIRECTIONAL_LIGHT {
 				true => {

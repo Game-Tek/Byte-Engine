@@ -55,7 +55,7 @@ main: fn (input: StageInput, scene: Scene, fog_light: FogLight) -> void {
 	let mask: u32 = 0;
 	for (let bit: u32 = 0; bit < 32 && first_light + bit < light_count; bit = bit + 1) {
 		let light_index: u32 = first_light + bit;
-		let light_type: u32 = fog_light.lighting_data.lights[light_index].type;
+		let light_type: u32 = light_type_of(fog_light.lighting_data.lights[light_index].flags);
 		// Directional lights light all the fog.
 		when light_type == DIRECTIONAL_LIGHT {
 			true => {

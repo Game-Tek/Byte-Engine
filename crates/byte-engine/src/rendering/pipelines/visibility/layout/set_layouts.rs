@@ -170,7 +170,8 @@ pub(crate) fn assert_strides<L: AsRef<str>>(records: &[(L, &str, usize)]) {
 			.and_then(|binding| binding.buffer_stride)
 			.unwrap_or_else(|| panic!("Expected the layout `{layer}` to declare the buffer `{name}`"));
 		assert_eq!(
-			stride as usize, *size,
+			stride.get() as usize,
+			*size,
 			"The host record of `{name}` in `{layer}` has another size than its stride."
 		);
 	}

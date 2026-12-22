@@ -18,24 +18,7 @@ pub enum PipelineKind {
 		#[serde(default)]
 		push_constants: Vec<PushConstantRange>,
 	},
-	Raster {
-		shaders: Vec<Link<Shader>>,
-		#[serde(default)]
-		push_constants: Vec<PushConstantRange>,
-		#[serde(default)]
-		vertex_elements: Vec<VertexElement>,
-		attachments: Vec<Attachment>,
-		#[serde(default)]
-		face_winding: FaceWinding,
-		#[serde(default)]
-		cull_mode: CullMode,
-		#[serde(default)]
-		fill_mode: FillMode,
-		#[serde(default = "default_depth_write")]
-		depth_write: bool,
-		#[serde(default)]
-		depth_compare: DepthCompare,
-	},
+	Raster(Box<RasterPipeline>),
 	/// A screen pass whose shader is a `Tile` stage shader. The pass that runs it supplies its outputs' formats, which
 	/// the pipeline is compiled for on platforms that run the shader as a tile function.
 	Tile {
@@ -57,12 +40,33 @@ pub enum PipelineKind {
 	},
 }
 
+/// The `RasterPipeline` struct holds the portable state needed by a raster [`PipelineKind`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct RasterPipeline {
+	pub shaders: Vec<Link<Shader>>,
+	#[serde(default)]
+	pub push_constants: Vec<PushConstantRange>,
+	#[serde(default)]
+	pub vertex_elements: Vec<VertexElement>,
+	pub attachments: Vec<Attachment>,
+	#[serde(default)]
+	pub face_winding: FaceWinding,
+	#[serde(default)]
+	pub cull_mode: CullMode,
+	#[serde(default)]
+	pub fill_mode: FillMode,
+	#[serde(default = "default_depth_write")]
+	pub depth_write: bool,
+	#[serde(default)]
+	pub depth_compare: DepthCompare,
+}
+
 impl PipelineKind {
 	/// Returns the name of the kind, as the `type` field of a `.pipeline` file and the `kind` query property spell it.
 	pub fn name(&self) -> &'static str {
 		match self {
 			Self::Compute { .. } => "compute",
-			Self::Raster { .. } => "raster",
+			Self::Raster(_) => "raster",
 			Self::Tile { .. } => "tile",
 			Self::Fused { .. } => "fused",
 		}
@@ -247,7 +251,7 @@ super::super::impl_direct_resource!(FusionCatalog, "FusionCatalog");
 fn pipeline_references(pipeline: &Pipeline) -> Vec<&str> {
 	match &pipeline.kind {
 		PipelineKind::Compute { shader, .. } | PipelineKind::Tile { shader, .. } => vec![shader.id().as_str()],
-		PipelineKind::Raster { shaders, .. } => shaders.iter().map(|shader| shader.id().as_str()).collect(),
+		PipelineKind::Raster(raster) => raster.shaders.iter().map(|shader| shader.id().as_str()).collect(),
 		PipelineKind::Fused { shader, steps, .. } => std::iter::once(shader.id().as_str())
 			.chain(steps.iter().map(|step| step.id().as_str()))
 			.collect(),

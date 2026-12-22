@@ -29,6 +29,51 @@ Follow this flow:
 Most headed applications use `GraphicsApplication::setup_default_input` for the first two steps and `process_default_window_input` for platform window events.
 That default path installs the standard mouse, keyboard, and gamepad names used by action bindings.
 
+## Bind a key combination
+
+Add `with` to a binding that needs a modifier, such as Command and S to save.
+While the combination has the key, the same key's other bindings don't act, so
+saving doesn't also fly the camera back:
+
+```rust
+let fly = Action::new(
+    "Fly",
+    &[
+        ActionBindingDescription::new("Keyboard.W").mapped(Axis3::from(forward()).into()),
+        ActionBindingDescription::new("Keyboard.S").mapped(Axis3::from(-forward()).into()),
+    ],
+    Types::Vector3,
+)
+.tick_policy(TickPolicy::WhileActive);
+
+let save = Action::new(
+    "Save",
+    &[ActionBindingDescription::new("Keyboard.S").with("Keyboard.Shortcut")],
+    Types::Boolean,
+);
+```
+
+`Keyboard.Shortcut` is Command on macOS and Control elsewhere, on either side of
+the keyboard. Use `Keyboard.Shift`, `Keyboard.Alt`, and `Keyboard.Control` the
+same way, or name one side, such as `Keyboard.LeftShift`.
+
+Call `with` once for each modifier. When several combinations match, the one
+with the most modifiers wins, so you can bind undo and redo side by side:
+
+```rust
+let undo = ActionBindingDescription::new("Keyboard.Z").with("Keyboard.Shortcut");
+let redo = ActionBindingDescription::new("Keyboard.Z")
+    .with("Keyboard.Shortcut")
+    .with("Keyboard.Shift");
+```
+
+A modifier's own bindings still act. If Shift alone moves the camera down, it
+does so while the player holds Command and Shift too.
+
+Bind the combination and the plain key in the same sink. Across sinks, capture
+the combination's action to keep its key from the sinks that pull later. For
+every rule, see [Key combinations](/docs/reference/input/combinations).
+
 ## Publish a value when a button is released
 
 A binding can publish one source's value when another source records a release
@@ -224,7 +269,8 @@ Capturing a press claims its control until it's released, so a drag keeps
 working when the pointer leaves the surface that started it, and the release
 reaches the sink that owns the drag. A control another sink captured contributes
 nothing to this sink's actions, so its held keys can't join your movement
-vector. A platform key repeat changes nothing, so a held key stays one hold.
+vector. If this sink pulled the press before a later sink captured it, the key
+stays yours to follow until its release. A platform key repeat changes nothing, so a held key stays one hold.
 
 Mark custom impulse controls with `TriggerDescription::transient()`. Standard
 mouse movement, scroll, and keyboard character controls already use this flag.
@@ -308,6 +354,11 @@ but doesn't choose a location for you.
    let (input, actions) = app.actions_mut();
    actions.rebind(input, "Jump", &[ActionBindingDescription::new(trigger)])?;
    ```
+
+   For a combination, add each modifier the player holds, such as
+   `ActionBindingDescription::new(trigger).with("Keyboard.Shift")`. The
+   modifier's press arrives first, so keep waiting until the player presses a key
+   that isn't a modifier.
 
    Call `actions.reset(input, "Jump")` to give the action back its defaults.
 

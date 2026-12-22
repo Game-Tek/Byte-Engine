@@ -1,6 +1,8 @@
 //! Choosing what the palette offers: picking and remembering entries, settings, and opening the variants, meshes, and
 //! textures they name.
 
+use resource_management::resources::geometry::mesh::Mesh;
+
 use super::*;
 
 impl EditorState {
@@ -163,7 +165,8 @@ impl EditorState {
 			views::palette::Kind::BrowseGym => return self.open_palette(engine, app, views::palette::Scope::Gyms),
 			views::palette::Kind::Gym => return self.open_gym(engine, app, id),
 			views::palette::Kind::Waypoint(index) => return self.go_to(engine, app, index),
-			views::palette::Kind::SaveWaypoint => return self.save_waypoint(engine, app),
+			views::palette::Kind::SaveWaypoint => return self.save_view(engine, app, false),
+			views::palette::Kind::SaveCamera => return self.save_view(engine, app, true),
 			views::palette::Kind::Entity(entity) => return self.look_at(engine, app, entity),
 			// Only the folders palette lists folders, which picking an entry answers.
 			views::palette::Kind::Folder => return,
@@ -197,9 +200,14 @@ impl EditorState {
 		}
 	}
 
-	/// Opens the stored mesh `id` in a window of its own, on the stage, framed by the box that holds it.
-	pub(super) fn open_mesh(&mut self, app: &mut GraphicsApplication, id: &str) {
-		let mesh = app.inspector().mesh(id).and_then(|resource| {
+	/// Opens the mesh `id` in a window of its own once it's read, which bakes it first when it's missing or stale.
+	pub(super) fn open_mesh(&mut self, app: &GraphicsApplication, id: &str) {
+		self.preparing.open_mesh(app.inspector(), id);
+	}
+
+	/// Shows the read mesh `id` in a window of its own, on the stage, framed by the box that holds it.
+	pub(super) fn show_mesh(&mut self, engine: &mut Engine<Shell>, id: &str, read: Result<Mesh, String>) {
+		let mesh = read.and_then(|resource| {
 			let bounds = resource.bounding_box().ok_or_else(|| {
 				"It has no primitives. The most likely cause is a model without geometry. Bake it again from a model that has some.".to_owned()
 			})?;
@@ -210,7 +218,7 @@ impl EditorState {
 				let bounds = mesh.bounds;
 				self.queue_resource(id, Layer::Mesh(mesh), Some(PendingPreview::Mesh(bounds)));
 			}
-			Err(error) => log::warn!("The editor couldn't preview '{id}'. {error}"),
+			Err(error) => toast_failure(engine, &format!("The editor couldn't preview '{id}'. {error}")),
 		}
 	}
 

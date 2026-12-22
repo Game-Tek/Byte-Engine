@@ -1,6 +1,7 @@
 //! Lowers BEMX material graphs into BESL shader bodies for evaluation, hits, coverage, displacement, decals, and impostors.
 
 use besl::parser::Node;
+use resource_management::asset::impostor::IMPOSTOR_PROPERTIES;
 use resource_management::formats::bemx::{
 	self,
 	besl::{Backdrop, Coordinates, Expression, Input, LowerError, Lowering, March, ScreenAxis, Stage, component, construct},
@@ -158,6 +159,25 @@ impl<'a> Stage<'a> for MaterialStage<'a> {
 				],
 			),
 		})
+	}
+
+	/// Turns `normal` by the instance's matrix the way both prefixes turn the vertex normal, with the `model` local
+	/// each declares.
+	fn object_normal(&mut self, normal: Node<'a>) -> Option<Node<'a>> {
+		let column = |index: &'static str| {
+			Node::accessor(
+				Node::member_expression("model"),
+				Node::sentence(vec![Node::literal_expression(index)]),
+			)
+		};
+
+		Some(Node::call(
+			"normalize",
+			vec![Node::call(
+				"transform_normal",
+				vec![column("0"), column("1"), column("2"), normal],
+			)],
+		))
 	}
 
 	fn field(&mut self, name: &'a str, at: Node<'a>) -> Result<Node<'a>, LowerError> {
@@ -516,32 +536,7 @@ pub(super) fn material_body<'a>(
 		assign(&mut statements, &mut lowering, "subsurface_thickness", "f16", value.syntax);
 	}
 
-	if let Some(normal) = surface.normal {
-		lowering.stage().anisotropic = true;
-		let tangent = match lowering.tangent_normal(normal)? {
-			// A normal map already holds the normal in the tangent frame the suffix rotates it out of.
-			Some(tangent) => tangent.syntax,
-			// Any other normal is in world space; the frame is orthonormal, so projecting onto it is exact.
-			None => {
-				let world = lowering.value(normal)?;
-				let world = lowering.addressable(world);
-				let tangent = lowering.stage().tangent_frame_axis("T");
-				let bitangent = lowering.stage().tangent_frame_axis("B");
-				let geometric = Node::member_expression("N");
-
-				Node::call(
-					"vec3f",
-					[tangent, bitangent, geometric]
-						.into_iter()
-						.map(|axis| Node::call("dot", vec![world.syntax.clone(), axis]))
-						.collect(),
-				)
-			}
-		};
-
-		lowering.stage().features.writes_normal = true;
-		assign(&mut statements, &mut lowering, "normal", "vec3f16", tangent);
-	}
+	assign_tangent_normal(&mut statements, &mut lowering, &surface)?;
 
 	let (remaining, stage) = lowering.finish();
 	statements.extend(remaining);
@@ -577,6 +572,78 @@ pub(super) fn material_hit_body<'a>(
 	let emission = value_or_default(&mut lowering, surface.emission, bemx::Surface::DEFAULT_EMISSION)?;
 	lowering.drain_statements_into(&mut statements);
 	statements.push(Node::member_assignment("emission", emission.syntax));
+
+	let (remaining, stage) = lowering.finish();
+	statements.extend(remaining);
+
+	Ok((statements, stage.features))
+}
+
+/// Assigns the graph's `normal`, in the tangent frame, to the output `normal`, for a graph that sets one. The stage's
+/// suffix turns it out of the frame.
+fn assign_tangent_normal<'a>(
+	statements: &mut Vec<Node<'a>>,
+	lowering: &mut Lowering<'a, MaterialStage<'a>>,
+	surface: &bemx::Surface,
+) -> Result<(), LowerError> {
+	if let Some(normal) = surface.normal {
+		lowering.stage().anisotropic = true;
+		let tangent = match lowering.tangent_normal(normal)? {
+			// A normal map already holds the normal in the tangent frame the suffix rotates it out of.
+			Some(tangent) => tangent.syntax,
+			// Any other normal is in world space; the frame is orthonormal, so projecting onto it is exact.
+			None => {
+				let world = lowering.value(normal)?;
+				let world = lowering.addressable(world);
+				let tangent = lowering.stage().tangent_frame_axis("T");
+				let bitangent = lowering.stage().tangent_frame_axis("B");
+				let geometric = Node::member_expression("N");
+
+				Node::call(
+					"vec3f",
+					[tangent, bitangent, geometric]
+						.into_iter()
+						.map(|axis| Node::call("dot", vec![world.syntax.clone(), axis]))
+						.collect(),
+				)
+			}
+		};
+
+		lowering.stage().features.writes_normal = true;
+		assign(statements, lowering, "normal", "vec3f16", tangent);
+	}
+
+	Ok(())
+}
+
+/// Returns the statements that compute everything a proxy's surface bake records of `graph`'s surface at a ray's hit,
+/// with the hit attributes they need reconstructed.
+///
+/// The outputs are the locals [`super::sources::PROXY_TRANSFER_DEFAULTS_SOURCE`] declares: `albedo` with the opacity
+/// in its alpha, `metalness`, `roughness`, `occlusion`, `emission`, and `normal` in the tangent frame for a graph
+/// that sets one. Unlike [`material_hit_body`], which reports only what diffuse light needs, it lowers the whole
+/// surface.
+pub(super) fn material_transfer_body<'a>(
+	graph: &'a bemx::Graph,
+	parameters: &'a [MaterialParameter],
+) -> Result<(Vec<Node<'a>>, MaterialReconstructionFeatures), LowerError> {
+	let surface = *graph.surface();
+	let mut lowering = Lowering::new(
+		graph,
+		MaterialStage {
+			graph,
+			parameters,
+			features: MaterialReconstructionFeatures::default(),
+			hit: true,
+			anisotropic: true,
+		},
+	);
+	let mut statements = Vec::with_capacity(graph.nodes().len() + 6);
+
+	let base_color = value_or_default(&mut lowering, surface.base_color, bemx::Surface::DEFAULT_BASE_COLOR)?;
+	let base_color = lowering.addressable(base_color);
+	assign_surface_channels(&mut statements, &mut lowering, &surface, base_color)?;
+	assign_tangent_normal(&mut statements, &mut lowering, &surface)?;
 
 	let (remaining, stage) = lowering.finish();
 	statements.extend(remaining);
@@ -779,20 +846,16 @@ pub(super) fn decal_body<'a>(graph: &'a bemx::Graph, parameters: &'a [MaterialPa
 	Ok(statements)
 }
 
-/// `Impostor` domain properties declared by [`super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE`].
-const IMPOSTOR_PROPERTIES: [(&str, bemx::Type); 6] = [
-	("impostor_base_color", bemx::Type::Vector3),
-	("impostor_normal", bemx::Type::Vector3),
-	("impostor_roughness", bemx::Type::Float),
-	("impostor_metalness", bemx::Type::Float),
-	("impostor_occlusion", bemx::Type::Float),
-	("impostor_coverage", bemx::Type::Float),
-];
-
-/// Subset of impostor properties available in [`super::sources::IMPOSTOR_RASTER_PROLOGUE_SOURCE`].
+/// The properties the impostor raster shaders blend, which an Impostor material's `opacity` can read there. The raster
+/// prologue, [`super::sources::IMPOSTOR_RASTER_PROLOGUE_SOURCE`], reads no normal or surface layer.
 const IMPOSTOR_RASTER_PROPERTIES: [&str; 2] = ["impostor_base_color", "impostor_coverage"];
 
-/// BEMX lowering stage for `Impostor` graphs (blended atlas properties, parameters, time; no mesh geometry or custom textures).
+/// The `ImpostorStage` struct supplies what an `Impostor` domain graph reads: the blended values of the impostor's
+/// frames, as geometric properties, its parameters, and the time. The prologues, such as
+/// [`super::sources::IMPOSTOR_EVALUATION_PROLOGUE_SOURCE`], declare each property under its own name.
+///
+/// An impostor replaces a mesh's geometry, so the stage carries none of it, and its surface comes from its baked
+/// views, so it samples no image. In the raster shaders it carries only [`IMPOSTOR_RASTER_PROPERTIES`].
 struct ImpostorStage<'a> {
 	parameters: &'a [MaterialParameter],
 	/// True in impostor raster shaders (reads `material_word` and only [`IMPOSTOR_RASTER_PROPERTIES`]).

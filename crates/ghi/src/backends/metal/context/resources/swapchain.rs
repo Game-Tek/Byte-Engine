@@ -67,6 +67,12 @@ impl Context {
 		if needs_proxy_images {
 			self.update_swapchain_images(swapchain_handle, extent);
 		}
+		// The layer hands out another drawable each frame, so the sets that read the swapchain name this frame's. The other
+		// sequences may still be drawing theirs and keep their entries.
+		if direct_drawable && nonzero_extent {
+			let swapchain = crate::resources::swapchain::SwapchainHandle::from_index(swapchain_handle.index());
+			self.rewrite_descriptors_for_handle(PrivateHandles::Swapchain(swapchain), Some(sequence_index));
+		}
 		let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];
 
 		let bits = swapchain.last_presented_time.load(std::sync::atomic::Ordering::Acquire);
@@ -115,9 +121,8 @@ impl Context {
 
 		if changed {
 			// Swapchain descriptors resolve to these images when encoded, so only a new backing invalidates them.
-			self.rewrite_descriptors_for_handle(PrivateHandles::Swapchain(crate::resources::swapchain::SwapchainHandle::from_index(
-				swapchain_handle.index(),
-			)));
+			let swapchain = crate::resources::swapchain::SwapchainHandle::from_index(swapchain_handle.index());
+			self.rewrite_descriptors_for_handle(PrivateHandles::Swapchain(swapchain), None);
 		}
 	}
 }

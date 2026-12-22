@@ -1,5 +1,7 @@
 //! Level asset baking: parses JSON5, validates IDs/parents/refs, orders parents-first, and tokenizes components by kind.
 //! [`LevelAssetHandler::merging`] optionally clusters repeated static mesh placements; `cells` levels are cut via [`cells`].
+
+pub mod edit;
 use std::{
 	collections::{BTreeMap, HashMap},
 	ops::Range,
@@ -60,9 +62,18 @@ impl AssetHandler for LevelAssetHandler {
 		r#type == "level"
 	}
 
+	fn classes(&self, _: &str) -> &'static [&'static str] {
+		&["Level"]
+	}
+
 	fn identity(&self) -> u64 {
 		// The threshold decides which placements a level stores as merged clusters. No threshold is zero.
 		self.merge_threshold.map_or(0, |threshold| threshold as u64 + 1)
+	}
+
+	/// The bake of a cell's proxy stores what its surface draws with.
+	fn producer(&self, id: ResourceId<'_>) -> Option<String> {
+		cells::surface_producer(id)
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
@@ -445,7 +456,7 @@ fn numbers<const N: usize>(value: &Value) -> Option<[f32; N]> {
 	Some(numbers)
 }
 
-/// Parses and lays out a `.level` in memory without mesh clustering; returns `(level, payload, spawn_to_file_order)`.
+/// Parses and lays out a `.level` in memory without mesh clustering; returns `(level, payload, spawn_to_file_order)` (edit source via [`edit::LevelText`]).
 pub fn bake_level(source: &[u8]) -> Result<(Level, Vec<u8>, Vec<usize>), String> {
 	let LevelSource { entities, .. } = parse(source)?;
 	let laid = lay_out(&entities, None)?;

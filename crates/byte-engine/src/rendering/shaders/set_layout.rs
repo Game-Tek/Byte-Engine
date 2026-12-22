@@ -1,9 +1,10 @@
 //! Descriptor set layouts the renderer shares with its shaders, and name-based binding of resources to them.
 //!
 //! A BESL layer, such as `Scene: layer { ... }` in a module file, is the single declaration of one descriptor set: the
-//! shaders whose `main` takes the layer are baked against it, and the renderer builds its [`SetLayout`] from the same
-//! module with [`SetLayout::from_layer`]. Resources are bound by the names the layer gives them, so no slot number is
-//! repeated in Rust.
+//! shaders whose `main` takes the layer are baked against it, and each baked shader holds the layer's whole layout. The
+//! renderer reads its [`SetLayout`] from one of those shaders: name the shader in a [`Layer`], or ask the published
+//! pipeline with [`crate::rendering::PipelineManagerClient::layout`]. Resources are bound by the names the layer gives
+//! them, so no slot number is repeated in Rust.
 
 #![expect(
 	clippy::disallowed_types,
@@ -16,112 +17,13 @@ use ghi::context::ContextCreate;
 use ghi::submission::frame::Frame as _;
 use resource_management::resources::shading::material::{Binding, BindingKind, SetInterface, TextureView};
 use smallvec::SmallVec;
-
-/// Embeds engine module files under `assets/rendering` as the path from the asset root and source pairs
-/// [`SetLayout::from_layer`] reads.
-macro_rules! engine_modules {
-	($($path:literal),+ $(,)?) => {
-		&[$((
-			concat!("byte_engine/rendering/", $path),
-			include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rendering/", $path)),
-		)),+]
-	};
-}
-
-/// The engine's module files that declare layers, and the modules those `use`, embedded so the renderer can build the
-/// layers' descriptor sets without reading assets. Add a module here when an engine set layout takes a layer it declares.
-pub(crate) const ENGINE_MODULES: &[(&str, &str)] = engine_modules![
-	"bloom/layouts/climb.besl",
-	"bloom/layouts/parameters.besl",
-	"depth_of_field/layouts/parameters.besl",
-	"film_grain/layouts/grain.besl",
-	"layouts/aces2_rec709_100nit.besl",
-	"layouts/acescct.besl",
-	"layouts/color.besl",
-	"layouts/environment_cube.besl",
-	"layouts/field_records.besl",
-	"layouts/fields.besl",
-	"layouts/fog.besl",
-	"layouts/lut.besl",
-	"layouts/sky_parameters.besl",
-	"lightmaps/layouts/lightmap_bake.besl",
-	"simple/layouts/scene.besl",
-	"ui/layouts/backdrop_blur.besl",
-	"ui/layouts/composite.besl",
-	"ui/layouts/ui.besl",
-	"visibility/layouts/ambient_occlusion_blur.besl",
-	"visibility/layouts/ambient_occlusion_upscale.besl",
-	"visibility/layouts/backdrop.besl",
-	"visibility/layouts/cascade_fit.besl",
-	"visibility/layouts/contact_shadows.besl",
-	"visibility/layouts/cortao.besl",
-	"visibility/layouts/cortao_common.besl",
-	"visibility/layouts/cortao_prepass.besl",
-	"visibility/layouts/decal_clusters.besl",
-	"visibility/layouts/decals.besl",
-	"visibility/layouts/depth_pyramid.besl",
-	"visibility/layouts/directional_shadows.besl",
-	"visibility/layouts/displacement.besl",
-	"visibility/layouts/gbuffer.besl",
-	"visibility/layouts/transparent_reflections.besl",
-	"visibility/layouts/depth_copy.besl",
-	"visibility/layouts/fog_light.besl",
-	"visibility/layouts/gtao.besl",
-	"visibility/layouts/half_resolution_view.besl",
-	"visibility/layouts/hiz_base.besl",
-	"visibility/layouts/hiz_tail.besl",
-	"visibility/layouts/light_clusters.besl",
-	"visibility/layouts/light_table.besl",
-	"visibility/layouts/material_dispatch.besl",
-	"visibility/layouts/material_evaluation.besl",
-	"visibility/layouts/occlusion.besl",
-	"visibility/layouts/pixel_materials.besl",
-	"visibility/layouts/probe_gi.besl",
-	"visibility/layouts/probe_resolve.besl",
-	"visibility/layouts/probe_volume.besl",
-	"visibility/layouts/ray_hits.besl",
-	"visibility/layouts/ray_traced_scene.besl",
-	"visibility/layouts/receiver_bounds.besl",
-	"visibility/layouts/sampling.besl",
-	"visibility/layouts/reflection_light_pyramid.besl",
-	"visibility/layouts/scene.besl",
-	"visibility/layouts/scene_lights.besl",
-	"visibility/layouts/scene_records.besl",
-	"visibility/layouts/screen_query.besl",
-	"visibility/layouts/screen_trace.besl",
-	"visibility/layouts/screen_view.besl",
-	"visibility/layouts/shading_rate.besl",
-	"visibility/layouts/shadow_depth_pyramid.besl",
-	"visibility/layouts/skinning.besl",
-	"visibility/layouts/subsurface.besl",
-	"visibility/layouts/velocity.besl",
-	"visibility/layouts/work_build.besl",
-	"visibility/layouts/ssgi.besl",
-	"visibility/layouts/ssgi_temporal.besl",
-	"visibility/layouts/ssgi_trace.besl",
-	"visibility/layouts/sun_visibility.besl",
-	"visibility/layouts/surfel_gi.besl",
-	"visibility/layouts/surfel_resolve.besl",
-	"visibility/layouts/surfel_spatial.besl",
-	"visibility/layouts/surfel_temporal.besl",
-	"visibility/layouts/visibility_buffer.besl",
-	"visibility/layouts/virtual_shadows.besl",
-];
-
-/// Returns the source of `file`, a module's path from the asset root, from a table of embedded modules such as
-/// [`ENGINE_MODULES`]. Pass it as the file reader of [`besl::ModuleLoader::load`].
-pub(crate) fn module_source(modules: &[(&str, &str)], file: &str) -> Option<String> {
-	modules
-		.iter()
-		.find(|(path, _)| *path == file)
-		.map(|(_, source)| (*source).to_string())
-}
+use utils::hash::HashMap;
 
 /// The `SetLayout` struct describes one descriptor set the renderer shares with its shaders: the GHI layout sets are
 /// created from, and the name each resource has in BESL.
 ///
-/// Build it from a BESL layer with [`Self::from_layer`], or from a published pipeline's interface with [`Self::new`].
-/// Next, create a set with [`Self::create_set`] and bind resources to it by name through [`Self::binder`]. Cloning is
+/// Get it from [`SetLayouts::get`] for a [`Layer`] a pass declares, or from
+/// [`crate::rendering::PipelineManagerClient::layout`] for a published pipeline. Next, create a set with [`Self::create_set`] and bind resources to it by name through [`Self::binder`]. Cloning is
 /// cheap; clones are the same layout.
 #[derive(Clone)]
 pub struct SetLayout {
@@ -140,23 +42,6 @@ impl SetLayout {
 			interface: Arc::new(interface.clone()),
 			layout,
 		}
-	}
-
-	/// Builds the layout of the layer at `layer`, a path from the asset root such as
-	/// `::byte_engine::rendering::visibility::layouts::scene::Scene`. `modules` holds the module files the layer's module
-	/// needs, as their paths from the asset root and their sources, such as `include_str!` of the files.
-	///
-	/// # Panics
-	///
-	/// Panics when the layer doesn't link or declares no descriptor. Both are errors in the application's own assets.
-	pub fn from_layer(layer: &str, modules: &[(&str, &str)]) -> Self {
-		let set = resource_management::shader::besl::evaluation::reflect_layer(layer, |file| module_source(modules, file))
-			.unwrap_or_else(|error| {
-				panic!(
-					"Layer `{layer}` could not be reflected. {error} Check that its module and the modules it uses are in the module table."
-				)
-			});
-		Self::new(&SetInterface::new(set, layer))
 	}
 
 	/// Returns each distinct layout of `sets` once, in first-seen order, with the bindings any of its copies uses
@@ -219,6 +104,160 @@ impl SetLayout {
 	pub fn binder(&self, set: ghi::DescriptorSetHandle) -> SetBinder<'_> {
 		SetBinder { layout: self, set }
 	}
+}
+
+/// The `Layer` struct names a BESL layer and a baked shader whose interface declares it (used by offline bakers and
+/// visibility layout reflection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layer {
+	path: &'static str,
+	shader: &'static str,
+}
+
+impl Layer {
+	/// Names the layer at `path`, a path from the asset root such as
+	/// `::byte_engine::rendering::visibility::layouts::scene::Scene`.
+	///
+	/// `shader` is the resource ID of a shader whose `main` takes the layer, such as `shaders/sprite.vertex.besl`. Any
+	/// one does, since each holds the layer's whole layout. Pick one that is baked whenever the set is needed.
+	pub const fn new(path: &'static str, shader: &'static str) -> Self {
+		Self { path, shader }
+	}
+
+	/// Returns the layer's path from the asset root.
+	pub const fn path(self) -> &'static str {
+		self.path
+	}
+
+	/// Returns the resource ID of the shader the layout is read from.
+	pub const fn shader(self) -> &'static str {
+		self.shader
+	}
+}
+
+impl AsRef<str> for Layer {
+	fn as_ref(&self) -> &str {
+		self.path
+	}
+}
+
+/// The `SetLayouts` struct maps BESL layer paths to their [`SetLayout`]s, populated from compiled pipelines or
+/// offline shader reads via `SetLayouts::read`.
+#[derive(Default)]
+pub struct SetLayouts(HashMap<&'static str, SetLayout>);
+
+impl SetLayouts {
+	/// Reads the layout of each of `layers` from its shader's stored interface, without the shader's code.
+	///
+	/// In development builds each shader is baked first when it is missing or stale, so the layouts match the shaders
+	/// the pipelines compile. Fails when a shader can't be read or doesn't take its layer.
+	pub(crate) async fn read(
+		resources: &resource_management::ResourceManager,
+		layers: impl IntoIterator<Item = Layer>,
+	) -> Result<Self, String> {
+		// Several layers often name one shader, which is read once.
+		let mut shaders = HashMap::<&'static str, Vec<&'static str>>::default();
+		for layer in layers {
+			shaders.entry(layer.shader).or_default().push(layer.path);
+		}
+		// The requests run together, so a store without the shaders bakes them in parallel.
+		let read = utils::r#async::try_join_all(shaders.into_iter().map(|(id, paths)| Self::read_shader(resources, id, paths)))
+			.await?;
+		let mut layouts = Self::default();
+		read.into_iter().for_each(|shader| layouts.extend(shader));
+		Ok(layouts)
+	}
+
+	/// Reads the layouts of the layers at `paths` from the stored interface of the shader `id`, as [`Self::read`] does.
+	///
+	/// Use it for a shader whose ID is only known at run time, such as one a bake assembled.
+	pub(crate) async fn read_shader(
+		resources: &resource_management::ResourceManager,
+		id: &str,
+		paths: impl IntoIterator<Item = &'static str>,
+	) -> Result<Self, String> {
+		use resource_management::{Reference, resources::shading::material::Shader};
+
+		let shader: Reference<Shader> = resources.request(id).await.map_err(|error| {
+			format!(
+				"Descriptor set layouts could not be read from shader '{id}'. The most likely cause is a shader that failed to bake, or a store baked with other `render.` parameters. Fix the shader, or bake the resources again. Request error: {error}"
+			)
+		})?;
+		let sets = &shader.resource().interface.sets;
+		paths
+			.into_iter()
+			.map(|path| {
+				let set = sets.iter().find(|set| set.layout == path).ok_or_else(|| {
+					format!(
+						"Shader '{id}' does not take layer `{path}`. The most likely cause is that the layer was removed from its `main`. Name a shader that takes the layer in the layer's `Layer`."
+					)
+				})?;
+				Ok((path, SetLayout::new(set)))
+			})
+			.collect::<Result<_, String>>()
+			.map(Self)
+	}
+
+	/// Returns the layout of `layer`.
+	///
+	/// # Panics
+	///
+	/// Panics when `layer` was not inserted or read.
+	pub fn get(&self, layer: Layer) -> &SetLayout {
+		self.0.get(layer.path).unwrap_or_else(|| {
+			panic!(
+				"Layer `{}` was not resolved. The most likely cause is that no compiled pipeline providing the layer was added to `SetLayouts`.",
+				layer.path
+			)
+		})
+	}
+
+	/// Creates one set of `layer` named `name`, and writes the resources `writes` binds to it by BESL name.
+	///
+	/// Use it for a set whose resources are all known when it is created; keep the layout from [`Self::get`] instead
+	/// when a later frame writes more of them. Next, bind the returned set when recording the pass.
+	pub fn create_set<W: AsRef<[ghi::DescriptorWrite]>>(
+		&self,
+		context: &mut ghi::implementation::Context,
+		layer: Layer,
+		name: &str,
+		writes: impl FnOnce(SetBinder<'_>) -> W,
+	) -> ghi::DescriptorSetHandle {
+		use ghi::context::Context as _;
+
+		let layout = self.get(layer);
+		let set = layout.create_set(context, name);
+		context.write(writes(layout.binder(set)).as_ref());
+		set
+	}
+
+	/// Inserts `layout` under `path`.
+	pub(crate) fn insert(&mut self, path: &'static str, layout: SetLayout) {
+		self.0.insert(path, layout);
+	}
+
+	/// Adds the layouts of `other`.
+	pub(crate) fn extend(&mut self, other: Self) {
+		self.0.extend(other.0);
+	}
+}
+
+/// Reflects `layer`, a layer's path, from its module under the crate's `assets/rendering`, so a test checks host records
+/// and layers against the source without baking a shader.
+#[cfg(test)]
+pub(crate) fn reflect(layer: impl AsRef<str>) -> SetLayout {
+	let layer = layer.as_ref();
+	let set = resource_management::shader::besl::evaluation::reflect_layer(layer, engine_module)
+		.unwrap_or_else(|error| panic!("Expected layer `{layer}` to reflect: {error}"));
+	SetLayout::new(&SetInterface::new(set, layer))
+}
+
+/// Returns the source of the engine module `file`, a path from the asset root, for tests that link modules without a
+/// store.
+#[cfg(test)]
+pub(crate) fn engine_module(file: &str) -> Option<String> {
+	let path = file.strip_prefix("byte_engine/")?;
+	std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(path)).ok()
 }
 
 /// The `SetBinder` struct builds the descriptor writes of one set by BESL resource name.

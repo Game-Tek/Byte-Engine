@@ -11,7 +11,10 @@ use std::{fmt, ops::Range};
 
 use crate::{
 	StreamDescription,
-	processing::gpu_worker::{GpuWorker, GpuWorkerError, LazyWorker},
+	processing::{
+		gpu_worker::{GpuWorker, GpuWorkerError, LazyWorker},
+		processors::impostor::{ImpostorProjection, frame_direction},
+	},
 	resources::{
 		geometry::mesh::Mesh,
 		image::Image,
@@ -139,12 +142,13 @@ impl ThumbnailRenderer {
 /// Appends to `input` the level of `image` a thumbnail samples, from the image's stored `payload`, and returns where
 /// it lies and how to show it.
 ///
-/// The level is the smallest whose longer side is at least [`THUMBNAIL_EXTENT`], or the base level when none is. Its
+/// The level is the smallest whose longer side is at least `side` texels, or the base level when none is. Its
 /// first layer is uploaded; three-channel levels gain an opaque alpha, since GPUs don't sample three-channel texels.
 pub(crate) fn append_texture(
 	image: &Image,
 	streams: &[StreamDescription],
 	payload: &[u8],
+	side: u32,
 	input: &mut Vec<u8>,
 ) -> Result<TextureSource, String> {
 	let extent_of = |level: u32| [(image.extent[0] >> level).max(1), (image.extent[1].max(1) >> level).max(1)];
@@ -152,7 +156,7 @@ pub(crate) fn append_texture(
 		.rev()
 		.find(|&level| {
 			let [width, height] = extent_of(level);
-			width.max(height) >= THUMBNAIL_EXTENT
+			width.max(height) >= side
 		})
 		.unwrap_or(0);
 	let extent = extent_of(level);
@@ -217,7 +221,7 @@ pub(crate) fn append_texture(
 /// The most triangles one flat draw holds, whose corners 16-bit indices can still count.
 const FLAT_DRAW_TRIANGLES: usize = (u16::MAX as usize + 1) / 3;
 
-/// Appends to `input` every primitive of `mesh` at full detail, from the mesh's stored `payload`: first the vertices,
+/// Appends to `input` every primitive of `mesh` seen up close at full detail, from the mesh's stored `payload`: first the vertices,
 /// as a position and a normal of three floats each, then the triangles' 16-bit indices. Returns the ranges of both and
 /// the draws that cover every primitive.
 ///
@@ -241,7 +245,7 @@ pub(crate) fn append_mesh(
 	let vertices_start = input.len();
 	let mut indices = Vec::<u16>::new();
 	let mut draws = Vec::with_capacity(mesh.primitives.len());
-	for primitive in mesh.primitives() {
+	for primitive in mesh.primitives().filter(|primitive| !primitive.takes_over()) {
 		// Each level's streams hold the vertices it adds to the coarser levels, which come first in the primitive's order.
 		let levels = || (0..primitive.lods.len() as u8).rev();
 		let positions = levels().filter_map(|level| mesh.positions(primitive, payload, level));
@@ -308,15 +312,44 @@ pub(crate) struct MeshCamera {
 /// radians. It is the editor preview's view, `VIEW` in `byte_engine::editor::views::preview`.
 const MESH_VIEW: [f32; 2] = [std::f32::consts::PI + 0.6, -0.35];
 
+/// Returns the right, up, and backward axes, in model space, of a viewer that looks along `forward` with +Y up, or +Z
+/// for a viewer that looks straight up or down, as impostor frames are baked.
+fn view_axes(forward: [f32; 3]) -> [[f32; 3]; 3] {
+	let reference = if forward[1].abs() > 0.99 {
+		[0.0, 0.0, 1.0]
+	} else {
+		[0.0, 1.0, 0.0]
+	};
+	let right = normalize(cross(forward, reference));
+	[right, cross(right, forward), forward.map(|component| -component)]
+}
+
+/// Returns the direction [`MESH_VIEW`] looks along, in model space.
+fn mesh_view_forward() -> [f32; 3] {
+	let [yaw, pitch] = MESH_VIEW;
+	[pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos()]
+}
+
+/// Returns the frame whose direction is nearest to where a mesh thumbnail looks from, so an impostor and its mesh show
+/// the same side: its column and row, and the right, up, and backward axes it was baked along.
+pub(crate) fn impostor_view(projection: ImpostorProjection, frames: u32) -> ([u32; 2], [[f32; 3]; 3]) {
+	let toward_viewer = mesh_view_forward().map(|component| -component);
+	let alignment = |frame: [u32; 2]| dot(frame_direction(projection, frames, frame), toward_viewer);
+	let frame = (0..frames)
+		.flat_map(|row| (0..frames).map(move |column| [column, row]))
+		.max_by(|&a, &b| alignment(a).total_cmp(&alignment(b)))
+		.expect("an atlas has frames");
+	(
+		frame,
+		view_axes(frame_direction(projection, frames, frame).map(|component| -component)),
+	)
+}
+
 /// Returns the orthographic camera that frames the box from `minimum` to `maximum` from [`MESH_VIEW`]: the sphere around
 /// the box spans 120 of the thumbnail's pixels, centered, and reverse-Z depth runs from 1 at its near side to 0 at its
 /// far side.
 pub(crate) fn mesh_camera(minimum: [f32; 3], maximum: [f32; 3]) -> MeshCamera {
-	let [yaw, pitch] = MESH_VIEW;
-	let forward = [pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos()];
-	let right = normalize(cross(forward, [0.0, 1.0, 0.0]));
-	let up = cross(right, forward);
-	let backward = forward.map(|component| -component);
+	let [right, up, backward] = view_axes(mesh_view_forward());
 
 	let center = [0, 1, 2].map(|axis| (minimum[axis] + maximum[axis]) * 0.5);
 	let half_diagonal = [0, 1, 2].map(|axis| (maximum[axis] - minimum[axis]) * 0.5);
@@ -420,6 +453,26 @@ mod tests {
 	}
 
 	#[test]
+	fn a_primitive_that_takes_over_at_a_distance_is_neither_drawn_nor_framed() {
+		let (mut mesh, payload, _) = crate::processing::processors::mesh::tests::detailed_mesh();
+		let drawn = |mesh: &Mesh| {
+			let mut input = Vec::new();
+			let (_, _, draws) = append_mesh(mesh, &payload, &mut input).unwrap();
+			(input, draws)
+		};
+		let (alone, bounds) = (drawn(&mesh), mesh.bounding_box());
+
+		let mut billboard = mesh.primitives[0].clone();
+		billboard.lods[0].error = 0.5;
+		let corner = |side: f32| math::Point::new(side, side, side);
+		billboard.bounding_box = math::AABB::new(corner(-1000.0), corner(1000.0));
+		mesh.primitives[0].replaced_at = Some(0.5);
+		mesh.primitives.push(billboard);
+		assert_eq!(drawn(&mesh), alone);
+		assert_eq!(mesh.bounding_box(), bounds);
+	}
+
+	#[test]
 	fn a_mesh_without_normals_draws_each_triangle_flat() {
 		let (mesh, payload, triangles) = crate::processing::processors::mesh::tests::mesh_without_normals();
 		let mut input = Vec::new();
@@ -511,7 +564,8 @@ mod tests {
 		let payload: Vec<u8> = (0..offset).map(|index| (index % 251) as u8).collect();
 
 		let mut input = vec![9];
-		let source = append_texture(&image, &streams, &payload, &mut input).expect("The image should upload.");
+		let source =
+			append_texture(&image, &streams, &payload, THUMBNAIL_EXTENT, &mut input).expect("The image should upload.");
 		// 128x64 is the smallest level with a side of at least 128.
 		assert_eq!(source.extent, [128, 64]);
 		assert_eq!(source.bytes, 1..1 + sizes[2]);
@@ -534,7 +588,8 @@ mod tests {
 		};
 		let streams = [StreamDescription::new("mip[0]", 6, 0)];
 		let mut input = Vec::new();
-		let source = append_texture(&image, &streams, &[1, 2, 3, 4, 5, 6], &mut input).expect("The image should upload.");
+		let source = append_texture(&image, &streams, &[1, 2, 3, 4, 5, 6], THUMBNAIL_EXTENT, &mut input)
+			.expect("The image should upload.");
 		assert_eq!(input, [1, 2, 3, 255, 4, 5, 6, 255]);
 		assert_eq!(source.format, ghi::Formats::RGBA8UNORM);
 		assert_eq!(source.mode, TextureMode::AsStored);

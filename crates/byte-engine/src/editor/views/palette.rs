@@ -103,6 +103,9 @@ pub(crate) struct Entry {
 	pub(crate) kind: Kind,
 	/// What the row says after the name, such as a setting's value; empty for most entries.
 	pub(crate) detail: String,
+	/// Whether what the entry names is ready to use. An asset that isn't bakes the first time it's opened or placed, so
+	/// its row says so and shows no thumbnail, which would bake it.
+	pub(crate) baked: bool,
 }
 
 /// The `Kind` enum is what choosing an entry does.
@@ -145,6 +148,8 @@ pub(crate) enum Kind {
 	Waypoint(usize),
 	/// Places a waypoint where the camera stands, looking where it looks.
 	SaveWaypoint,
+	/// Places a camera where the camera stands, looking where it looks.
+	SaveCamera,
 	/// Selects this entity of the scene and turns the camera's view onto it.
 	Entity(Handle),
 }
@@ -171,18 +176,9 @@ impl Kind {
 			Self::BrowseGym => BROWSE_GYMS,
 			Self::Gym => OPEN_GYM,
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
-			Self::SaveWaypoint => SAVE_WAYPOINT,
+			Self::SaveWaypoint | Self::SaveCamera => SAVE_WAYPOINT,
 			Self::Entity(_) => FIND_ENTITY,
 		}
-	}
-
-	/// Whether the entry names a stored image, material variant, root material, or mesh, whose row shows its
-	/// [thumbnail](/docs/reference/assets#thumbnails) once one is read.
-	pub(crate) fn has_thumbnail(self) -> bool {
-		matches!(
-			self,
-			Self::Mesh | Self::MeshPreview | Self::Texture | Self::Variant | Self::Material
-		)
 	}
 
 	/// Whether choosing the entry places something in the scene, so it can be dragged out of the palette.
@@ -197,7 +193,26 @@ impl Entry {
 			label: label.into(),
 			kind,
 			detail: String::new(),
+			baked: true,
 		}
+	}
+
+	/// The entry of an `asset` the inspector listed, which does what `kind` says.
+	pub(crate) fn asset(asset: &resource_management::asset::Asset, kind: Kind) -> Self {
+		Self {
+			baked: asset.baked,
+			..Self::new(asset.id.as_str(), kind)
+		}
+	}
+
+	/// Whether the entry names a baked image, material variant, root material, or mesh, whose row shows its
+	/// [thumbnail](/docs/reference/assets#thumbnails) once one is read.
+	pub(crate) fn has_thumbnail(&self) -> bool {
+		self.baked
+			&& matches!(
+				self.kind,
+				Kind::Mesh | Kind::MeshPreview | Kind::Texture | Kind::Variant | Kind::Material
+			)
 	}
 
 	/// The entry of a runtime setting, which shows its value.
@@ -206,6 +221,7 @@ impl Entry {
 			detail: parameter.value.to_string(),
 			label: parameter.name,
 			kind: Kind::Setting(parameter.accepts),
+			baked: true,
 		}
 	}
 
@@ -230,6 +246,7 @@ impl Entry {
 			| Kind::BrowseGym
 			| Kind::Waypoint(_)
 			| Kind::SaveWaypoint
+			| Kind::SaveCamera
 			| Kind::Entity(_) => &self.label,
 		}
 	}
@@ -581,6 +598,21 @@ mod tests {
 			Some("crate.glb"),
 			"down from the last goes to the first"
 		);
+	}
+
+	#[test]
+	fn only_a_baked_asset_asks_for_a_thumbnail() {
+		let entry = |baked, kind| {
+			let asset = resource_management::asset::Asset {
+				id: "crate.glb".to_owned(),
+				classes: vec!["Mesh".to_owned()],
+				baked,
+			};
+			Entry::asset(&asset, kind)
+		};
+		assert!(entry(true, Kind::Mesh).has_thumbnail());
+		assert!(!entry(false, Kind::Mesh).has_thumbnail());
+		assert!(!entry(true, Kind::Prefab).has_thumbnail());
 	}
 
 	#[test]

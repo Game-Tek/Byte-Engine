@@ -14,6 +14,7 @@ use super::super::{ComputeStage, Pipelines};
 use crate::rendering::PipelineManagerClient;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::RAY_HIT_PIPELINES;
+use crate::rendering::shaders::set_layout::SetLayouts;
 
 /// The material slots hits sort by, which `RayHitSort` in `layouts/ray_hits.besl` sizes its tables for.
 const HIT_KEYS: usize = super::super::super::layout::MAX_MATERIALS;
@@ -77,6 +78,7 @@ impl RayHits {
 	/// in, and requests the sort's pipelines.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		ray_budget: u32,
 	) -> Self {
@@ -86,7 +88,7 @@ impl RayHits {
 		let sort: ghi::BufferHandle<RayHitSort> =
 			context.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage).name("Ray Hit Sort"));
 		let sorted: ghi::BufferHandle<[u32]> = context.build_buffer(device_buffer("Ray Sorted Hits", ray_budget));
-		let descriptor_set = set_layouts::create_set(context, set_layouts::RAY_HITS, "Ray Hits Descriptor Set", |set| {
+		let descriptor_set = layouts.create_set(context, set_layouts::RAY_HITS, "Ray Hits Descriptor Set", |set| {
 			[
 				set.buffer("ray_hits", hits),
 				set.buffer("ray_hit_keys", keys),

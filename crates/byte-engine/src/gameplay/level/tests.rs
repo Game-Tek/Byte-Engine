@@ -1,7 +1,7 @@
 use math::{Orientation, Point, Scale};
 use resource_management::asset::handler::implementations::{models::level::bake_level, models::prefab::bake_prefab};
 
-use super::{EntityRef, Loaded, Placement, Spawner};
+use super::{EntityRef, LevelOrigin, Loaded, Placement, Spawner, level_entity_handle_from_root};
 use crate::{
 	core::{
 		execution::alley::Alley,
@@ -365,6 +365,55 @@ fn deleting_an_instance_deletes_its_prefab_and_deleting_the_root_deletes_every_e
 	let post = super::level_entity_handle_from_root(root, 0).id();
 	assert_eq!(deleted_ids(Handle::from_id(post)), [post, post + 3, post + 4]);
 	assert_eq!(deleted_ids(root), [root.id(), post + 1, post + 2]);
+}
+
+#[test]
+fn a_spawn_says_which_level_its_root_came_from() {
+	let world = MessageScope::standalone("world");
+	let mut origins = world.factory::<LevelOrigin>().listener();
+	let (level, payload, order) =
+		bake_level(br#"{ entities: [{ parent: "post" }, { id: "post", prefab: { resource: "soldier.prefab" } }] }"#).unwrap();
+	let (soldier, soldier_payload) = bake_prefab(SOLDIER.as_bytes()).unwrap();
+	let loaded = Loaded::level("test.level", level, payload).with_prefab("soldier.prefab", soldier, soldier_payload);
+	let root = spawner()
+		.spawn(&world, &loaded, Placement::default(), &mut Alley::with_parallelism(1))
+		.unwrap();
+
+	let published = drain(&mut origins);
+	let [(handle, origin)] = &published[..] else {
+		panic!("one spawn has one origin: {published:?}");
+	};
+	assert_eq!((*handle, origin.id.as_str()), (root, "test.level"));
+	let position = |offset| {
+		origin
+			.entity(root, Handle::from_id(root.id() + offset))
+			.map(|index| order[index as usize])
+	};
+	// The parent spawns first, though the file holds it last. The soldier's own entities aren't the level's.
+	assert_eq!([0, 1, 2, 3].map(position), [None, Some(1), Some(0), None]);
+}
+
+#[cfg(feature = "headed")]
+#[test]
+fn a_camera_spawns_with_the_settings_its_level_gives() {
+	use crate::rendering::Camera;
+
+	let world = MessageScope::standalone("world");
+	let mut cameras = world.factory::<Camera>().listener();
+	let spawn = |settings: &str| {
+		let source = format!("{{ entities: [{{ components: {{ camera: {settings} }} }}] }}");
+		let (level, payload, _) = bake_level(source.as_bytes()).unwrap();
+		let loaded = Loaded::level("test.level", level, payload);
+		Spawner::with_engine_kinds().spawn(&world, &loaded, Placement::default(), &mut Alley::with_parallelism(1))
+	};
+	// What the inspector shows for a camera is what a level holds, so an editor can write it back.
+	let camera = Camera::new().with_f_number(1.8).with_exposure(-2.0);
+	let root = spawn(&serde_json::to_string(&camera).unwrap()).unwrap();
+	let root = level_entity_handle_from_root(root, 0);
+	assert_eq!(drain(&mut cameras), [(root, camera)]);
+	spawn("{}").unwrap();
+	assert_eq!(drain(&mut cameras)[0].1, Camera::new());
+	assert!(spawn("{ near: 5, far: 1 }").is_err());
 }
 
 #[test]

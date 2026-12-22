@@ -27,6 +27,7 @@ use super::super::{
 use crate::rendering::lighting::csm::{CASTER_REACH, CascadeFrame, EDGE_TEXELS, MIN_CASTER_TEXELS, SIZE_STEPS_PER_OCTAVE};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink, View};
 
 /// The cascade depth pyramids' first level, as the log2 of its cells' side in shadow-map texels: 3 is 8x8-texel cells.
@@ -258,6 +259,7 @@ impl ShadowMaps {
 	/// [`Self::prepare`] with the first sink each frame.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		resolution: u32,
 	) -> Self {
@@ -302,7 +304,7 @@ impl ShadowMaps {
 		});
 		// The pyramid gathers texel quads, which no sampler filter or reduction touches.
 		let source_sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
-		let depth_pyramid_descriptor_set = set_layouts::create_set(
+		let depth_pyramid_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::SHADOW_DEPTH_PYRAMID,
 			"Directional Shadow Depth Pyramid Descriptor Set",
@@ -541,6 +543,7 @@ impl CascadeFitPass {
 	/// which finds the bounds.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		views: ghi::BaseBufferHandle,
 	) -> Self {
@@ -557,7 +560,7 @@ impl CascadeFitPass {
 		// The fit reads a cascade's drawn view only once a frame that drew it has written it.
 		let drawn_views: ghi::BufferHandle<[ShaderViewData; RECEIVER_FIT_CASCADES]> =
 			context.build_buffer(device_buffer("Directional Shadow Drawn Cascade Views", ghi::Uses::empty()));
-		let receiver_fit_descriptor_set = set_layouts::create_set(
+		let receiver_fit_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::CASCADE_FIT,
 			"Directional Shadow Receiver Fit Descriptor Set",

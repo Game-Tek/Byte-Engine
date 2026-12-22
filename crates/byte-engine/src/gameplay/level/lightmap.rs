@@ -28,6 +28,7 @@ use crate::gameplay::{
 	Spawner,
 	level::{Loaded, Placement},
 };
+use crate::rendering::baking::{BakeJob, bake_on};
 use crate::rendering::lighting::lightmaps::bead::LightmapBead;
 use crate::rendering::lighting::lightmaps::gpu::{LIGHTMAP_DILATE_PIPELINE, LIGHTMAP_TRACE_SHADER, TraceSettings, trace};
 use crate::rendering::lighting::lightmaps::scene::{LevelScene, SceneMesh};
@@ -52,8 +53,11 @@ const LIGHTMAP_UVS_DOCS_PATH: &str = "reference/assets#lightmap-uvs";
 /// [`Lightmap`](resource_management::resources::geometry::lightmap::Lightmap) under the file's ID. It needs a GPU that traces
 /// rays. `configure_default_baking` registers it
 /// when `render.baked-gi.enabled` is set; next, name the lightmap in the level with the `lightmap` kind.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LightmapAssetHandler;
+#[derive(Clone)]
+pub struct LightmapAssetHandler {
+	/// Where the traces run, from [`spawn_bake_worker`](crate::rendering::baking::spawn_bake_worker).
+	pub(crate) worker: flume::Sender<BakeJob>,
+}
 
 impl AssetHandler for LightmapAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
@@ -142,7 +146,10 @@ impl AssetHandler for LightmapAssetHandler {
 		));
 		// The trace blocks on the GPU, so it runs on a thread of its own while this bake serves what it reads.
 		let traced = context
-			.with_resource_thread("Lightmap Bake", move |resources| trace(resources, scene, settings))
+			.with_resource_thread("Lightmap Bake", {
+				let worker = self.worker.clone();
+				move |resources| bake_on(&worker, move |gpu| trace(gpu, resources, scene, settings))
+			})
 			.await?
 			.map_err(|cause| {
 				context.error(format_args!(

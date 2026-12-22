@@ -470,7 +470,7 @@ impl BEMAAssetHandler {
 				let values = variant.variable_values().collect::<Vec<_>>();
 				Ok((
 					shaders.iter().map(|(stage, id)| (*stage, id.as_str())).collect(),
-					generator.specializations(&values),
+					generator.specializations(&values, &mut context.parameter_recorder()),
 				))
 			})
 			.collect::<Result<Vec<_>, LoadErrors>>()?;
@@ -492,12 +492,12 @@ impl BEMAAssetHandler {
 			let embedded = embedded.arms(&embedded_materials);
 			let (program, settings) = match stage {
 				ShaderTypes::ClosestHit => (
-					generator.generate_hit(&graph, &parameters, &modules),
+					generator.generate_hit(&graph, &parameters, &modules, &mut context.parameter_recorder()),
 					closest_hit_material_stage(shader),
 				),
 				_ => {
 					let generated = generator
-						.generate(&graph, &parameters, &embedded, &modules)
+						.generate(&graph, &parameters, &embedded, &modules, &mut context.parameter_recorder())
 						.map_err(shader_fail)?;
 					let (program, settings) = generated.ok_or_else(|| shader_fail("Material shader has no program. Its generator omitted this stage. Bake again with matching renderer settings.".into()))?;
 					(Ok(Some(program)), settings.name(shader.to_string()))
@@ -574,9 +574,11 @@ impl BEMAAssetHandler {
 		let embedded_materials = embedded.materials();
 		let embedded = embedded.arms(&embedded_materials);
 		let program = generator
-			.generate(&graph, parameters, &embedded, &modules)
+			.generate(&graph, parameters, &embedded, &modules, &mut context.parameter_recorder())
 			.map_err(compile_error)?;
-		let hit_program = generator.generate_hit(&graph, parameters, &modules).map_err(compile_error)?;
+		let hit_program = generator
+			.generate_hit(&graph, parameters, &modules, &mut context.parameter_recorder())
+			.map_err(compile_error)?;
 
 		let hit_shader_id = format!("{}#hit-shader", material.as_ref());
 		let hit_compile_error = |error: String| {
@@ -751,6 +753,11 @@ async fn buffered_in_order<T, E>(
 impl AssetHandler for BEMAAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
 		matches!(r#type, "bema" | "uber" | "variants")
+	}
+
+	fn classes(&self, r#type: &str) -> &'static [&'static str] {
+		// Assembled shaders and shader variants have no source files.
+		if r#type == "bema" { &["Material", "Variant"] } else { &[] }
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
@@ -1048,7 +1055,13 @@ async fn store_generated_shaders(
 				// Keep `MaterialProgram` for assembled shaders; without an evaluation shader, its identity deduplicates entries.
 				let material_program = MaterialProgram::new(&material.graph, &parameters).map_err(compile_error)?;
 				let (prepared, key) = match generator
-					.generate(&material.graph, &parameters, &embedded, &modules)
+					.generate(
+						&material.graph,
+						&parameters,
+						&embedded,
+						&modules,
+						&mut context.parameter_recorder(),
+					)
 					.map_err(compile_error)?
 				{
 					Some((program, settings)) => {
@@ -1061,7 +1074,7 @@ async fn store_generated_shaders(
 				};
 				// Equal evaluation sources imply identical surface logic and therefore identical hit shaders.
 				let hit = generator
-					.generate_hit(&material.graph, &parameters, &modules)
+					.generate_hit(&material.graph, &parameters, &modules, &mut context.parameter_recorder())
 					.map_err(compile_error)?
 					.map(|program| context.prepare_shader(program, &hit_settings))
 					.transpose()
@@ -1143,7 +1156,9 @@ pub(crate) async fn assemble_shader(
 		.collect::<Vec<_>>();
 
 	let modules = load_program_modules(&context, generator).await.map_err(fail)?;
-	let (program, settings) = generator.generate_assembled(assembled, &arms, &modules).map_err(fail)?;
+	let (program, settings) = generator
+		.generate_assembled(assembled, &arms, &modules, &mut context.parameter_recorder())
+		.map_err(fail)?;
 	let prepared = context.prepare_shader(program, &settings).map_err(fail)?;
 	let compiler_identity = context.shader_compiler_identity().await.map_err(fail)?;
 	let shader_id = format!("{shader_prefix}{:016x}", prepared.cache_key(&compiler_identity));

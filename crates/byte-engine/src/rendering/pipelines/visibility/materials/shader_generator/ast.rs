@@ -3,7 +3,6 @@
 use besl::parser::{Node, Nodes};
 
 use super::sources::*;
-use crate::rendering::pipelines::visibility::VisibilityFeatures;
 use crate::rendering::pipelines::visibility::materials::features::remove_statements_reading;
 
 /// Parses one reusable BESL helper function from an isolated source scope.
@@ -132,14 +131,43 @@ pub(super) fn material_blended_sun_statements() -> Vec<Node<'static>> {
 	parse_besl_statements(MATERIAL_EVALUATION_BLENDED_SUN_SOURCE)
 }
 
-/// Statements that rebuild a ray tracing hit's surface before a closest-hit shader's material body runs.
-///
-/// Like [`material_evaluation_prefix_statements`], they interpolate texture coordinates and build the tangent frame
-/// only for a material that reads them.
+/// Statements that rebuild the hit point of a closest-hit shader with the attributes `features` asks for, before a
+/// material body runs.
 pub(super) fn material_hit_prefix_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
+	hit_prefix_statements(features, MATERIAL_HIT_FOOTPRINT_SOURCE, MATERIAL_HIT_DEFAULTS_SOURCE)
+}
+
+/// Statements that rebuild the hit point of a proxy surface bake's closest-hit shader for the union `features` of its
+/// arms, before the arms' dispatch.
+pub(super) fn proxy_transfer_prefix_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
+	hit_prefix_statements(features, PROXY_TRANSFER_FOOTPRINT_SOURCE, PROXY_TRANSFER_DEFAULTS_SOURCE)
+}
+
+/// Statements that write a proxy surface bake's payload after the arms' dispatch, ending with the shader's `return`.
+pub(super) fn proxy_transfer_suffix_statements() -> Vec<Node<'static>> {
+	parse_besl_statements(PROXY_TRANSFER_SUFFIX_SOURCE)
+}
+
+/// Statements that turn the normal an arm of a proxy surface bake's closest-hit shader wrote out of the tangent frame,
+/// or keep the hit's vertex normal for an arm that wrote none.
+pub(super) fn proxy_transfer_normal_statements(features: MaterialReconstructionFeatures) -> Vec<Node<'static>> {
+	parse_besl_statements(if features.writes_normal {
+		PROXY_TRANSFER_TANGENT_NORMAL_SOURCE
+	} else {
+		PROXY_TRANSFER_GEOMETRY_NORMAL_SOURCE
+	})
+}
+
+/// Builds a closest-hit prefix: the hit point, then the texture coordinates, position differences, and tangent frame
+/// `features` asks for, sized by the footprint `footprint` declares, then the outputs `defaults` declares.
+fn hit_prefix_statements(
+	features: MaterialReconstructionFeatures,
+	footprint: &'static str,
+	defaults: &'static str,
+) -> Vec<Node<'static>> {
 	let mut statements = parse_besl_statements(MATERIAL_HIT_PREFIX_SOURCE);
 	if features.needs_uv() || features.reads_position_difference {
-		statements.extend(parse_besl_statements(MATERIAL_HIT_FOOTPRINT_SOURCE));
+		statements.extend(parse_besl_statements(footprint));
 	}
 	if features.needs_uv() {
 		statements.extend(parse_besl_statements(MATERIAL_HIT_UV_SOURCE));
@@ -150,7 +178,7 @@ pub(super) fn material_hit_prefix_statements(features: MaterialReconstructionFea
 	if features.needs_tangent_frame() {
 		statements.extend(parse_besl_statements(MATERIAL_HIT_TANGENT_SOURCE));
 	}
-	statements.extend(parse_besl_statements(MATERIAL_HIT_DEFAULTS_SOURCE));
+	statements.extend(parse_besl_statements(defaults));
 	statements
 }
 
@@ -161,19 +189,19 @@ pub(super) fn material_hit_suffix_statements() -> Vec<Node<'static>> {
 
 /// Statements that light the material outputs after the material body runs.
 ///
-/// The code of every feature `visibility_features` leaves out is removed, so the shader declares none of its bindings.
+/// They hold the code of every feature; the program that takes them removes the left-out ones' with
+/// [`VisibilityFeatures::remove_left_out_code`](super::super::features::VisibilityFeatures::remove_left_out_code).
 ///
 /// `decals` is the decal block, which [`material_decal_statements`] builds from the decal materials' arms.
 pub(super) fn material_evaluation_suffix_statements<'a>(
 	features: MaterialReconstructionFeatures,
-	visibility_features: VisibilityFeatures,
 	decals: Vec<Node<'a>>,
 ) -> Vec<Node<'a>> {
 	let mut statements: Vec<Node<'a>> = material_normal_statements(features);
 	// Decals change the material's outputs before the surface resolve reads the albedo. A bake without decals strips it.
 	statements.extend(decals);
-	statements.extend(material_surface_resolve_statements(visibility_features));
-	statements.extend(material_lighting_statements(visibility_features, false, false, true));
+	statements.extend(material_surface_resolve_statements());
+	statements.extend(material_lighting_statements(false, false, true));
 	if !features.writes_transmission {
 		remove_statements_reading(&mut statements, "transmission");
 	}
@@ -233,10 +261,8 @@ pub(super) fn material_normal_statements(features: MaterialReconstructionFeature
 /// Statements that resolve what lighting reads of the surface beyond the material's outputs, see
 /// [`MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE`]. They run after [`material_normal_statements`], right before
 /// [`material_lighting_statements`] in a monolithic shader and before the G-buffer writes in a deferred surface shader.
-pub(super) fn material_surface_resolve_statements(visibility_features: VisibilityFeatures) -> Vec<Node<'static>> {
-	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE);
-	visibility_features.remove_left_out_code(&mut statements);
-	statements
+pub(super) fn material_surface_resolve_statements() -> Vec<Node<'static>> {
+	parse_besl_statements(MATERIAL_EVALUATION_SURFACE_RESOLVE_SOURCE)
 }
 
 /// Declares the deferred surface shaders' outputs, the G-buffer attachments, at their locations in the render pass.
@@ -262,14 +288,13 @@ pub(super) fn lit_fragment_output(location: u8) -> Node<'static> {
 	Node::output("lit_output", "vec4f", location)
 }
 
-/// Statements that light the material outputs and write the shown debug views, without the code of every feature
-/// `visibility_features` leaves out. An uber shader's scope reads the indirect diffuse taps from its tile window.
+/// Statements that light the material outputs and write the shown debug views, with the code of every feature, which the
+/// program that takes them strips of the left-out ones. An uber shader's scope reads the indirect diffuse taps from its tile window.
 /// When `fragment_output` is `true`, the lit color is written to the `lit_output` fragment attachment instead of the
 /// `lit_map` storage image. When `transparent_reflections` is `true`, the specular reflection is left out of the lit
 /// color and handed to the transparent phase's half-resolution trace instead. When `include_local_lights` is `false`,
 /// the clustered local-light loop is omitted because deferred mode evaluates local lights in a separate additive draw.
 pub(super) fn material_lighting_statements(
-	visibility_features: VisibilityFeatures,
 	fragment_output: bool,
 	transparent_reflections: bool,
 	include_local_lights: bool,
@@ -292,7 +317,6 @@ pub(super) fn material_lighting_statements(
 		MATERIAL_LIT_STORAGE_OUTPUT_SOURCE
 	}));
 	statements.extend(parse_besl_statements(MATERIAL_DEBUG_VIEW_SOURCE));
-	visibility_features.remove_left_out_code(&mut statements);
 	statements
 }
 

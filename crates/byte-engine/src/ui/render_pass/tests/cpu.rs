@@ -274,7 +274,7 @@ fn shadows_redraw_only_where_damaged() {
 	assert_eq!(drawn(&element, [28.0, 44.0, 32.0, 48.0]), [UI_KIND_SHADOW]);
 	assert!(drawn(&sector, [80.0, 80.0, 90.0, 90.0]).is_empty());
 	let mut footprints = Vec::new();
-	blur_footprints(&sector, Extent::square(100), true, &mut footprints);
+	blur_footprints(&sector, Extent::square(100), Some(&Default::default()), &mut footprints);
 	assert!(footprints.is_empty());
 }
 

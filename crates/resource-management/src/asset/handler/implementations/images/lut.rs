@@ -212,7 +212,7 @@ async fn bake_through(
 		)
 	};
 	let (wrapper, modules) = load_pixel_chain(context, &steps).await.map_err(could_not_link)?;
-	let program = chain_program(&wrapper, &modules, context.program_transform()).map_err(could_not_link)?;
+	let program = chain_program(&wrapper, &modules, |program| context.transform_program(program)).map_err(could_not_link)?;
 	// The table holds what BESL's own code computes, so a change of that code makes it stale.
 	context.setting(SHADER_CODE_SETTING);
 	let program =

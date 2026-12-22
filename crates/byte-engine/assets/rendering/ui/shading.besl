@@ -1009,10 +1009,11 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 		false => {}
 	}
 
-	// Backdrop blur. The shape's coverage is the source alpha.
+	// Backdrop blur. The shape's coverage, at the blur's strength, is the source alpha.
 	when kind == 1 || kind == 7 || kind == 9 || kind == 14 {
 		true => {
-			// A backdrop blur paints no color of its own, so its resolution mix rides in the color's alpha.
+			// A backdrop blur paints no color of its own, so its strength rides in the color's red and its resolution mix in
+			// the color's alpha.
 			let resolution_mix: f32 = f32(ui.primitives[index].color.w);
 			let blurred: vec4f = sample_backdrop(ui, backdrop, clamp(resolution_mix, 0.0, 1.0));
 			let shape: f32 = when kind {
@@ -1027,7 +1028,7 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 					pixel
 				),
 			};
-			return vec4f(blurred.x, blurred.y, blurred.z, shape);
+			return vec4f(blurred.x, blurred.y, blurred.z, shape * f32(ui.primitives[index].color.x));
 		}
 		false => {}
 	}

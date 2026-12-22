@@ -20,8 +20,12 @@ The work is split into layers so that each one can change alone. Every file name
    of their entities. Every handler that bakes a level calls it.
 3. `bake_proxy`, in the same file, picks the placements a proxy shows and the error it's made at, and tries again with
    a larger one until the proxy fits its budget.
-4. `ProxyGeometry`, in `processing/processors/mesh/proxy.rs`, merges the placements by material and reduces the result.
-   It knows nothing about levels or budgets.
+4. `ProxyGeometry`, in `processing/processors/mesh/proxy.rs`, merges the placements and reduces the result. It merges
+   them by material, or into one surface that it also unwraps when the proxy bakes a surface of its own. It knows
+   nothing about levels or budgets.
+5. `bake_surface`, in `asset/proxy.rs`, hands the finished geometry and the proxy's sources to the application's
+   `ProxySurfaceBaker` and stores the three textures and the material it returns. The trait is the boundary: this crate
+   has no GPU, so the engine's baker, covered in [Proxy surface bake](/docs/develop/rendering/proxies), traces the rays.
 
 ## Why cells nest
 
@@ -75,10 +79,44 @@ Last, every primitive that lost triangles gets new normals. A reduced surface ke
 from, and their old normals make flat walls shade as curves and whole trees go dark. That changes the tone of the
 picture when the proxy swaps, which is easier to notice than a change of shape.
 
-The reduction adds no texture or material, so a proxy draws with the materials its cell already uses.
+## Why a proxy has a surface of its own
+
+With `proxy.surface = source`, the reduction adds no texture or material, and a proxy draws with the materials its cell
+already uses. That has three costs. Edge collapse can't cross the border between two materials, so the triangle count
+stays high. A distant cell costs as many draws, materials, and textures as the near one. And every vertex property a
+material reads, such as a color, has to stay in the proxy.
+
+With `proxy.surface = baked`, the default, the proxy is one surface with one material, and its textures hold what the
+source surfaces looked like. This is attribute transfer after simplification (Cignoni, Montani, Rocchini, and Scopigno,
+*A general method for preserving attribute values on simplified meshes*, 1998), done the way production bakers do it:
+each texel casts rays along the simplified surface's normal, from both sides, and records the detailed surface it
+meets. Rays find the source by position, so it works for any material graph, for meshes without texture coordinates,
+and for textures that tile or overlap.
+
+A parent's proxy traces its cells' proxies with their baked materials, as its geometry is made from theirs. No bake
+loads more than one cell's sources.
+
+The source-material path stays, as the baseline to compare against and for bakes on a machine whose GPU can't trace
+rays.
+
+These lengths are the engine's own choices, not taken from a published method, and are the first things to tune:
+
+| Choice | Value | Why |
+| --- | --- | --- |
+| Texel width | The proxy's error `e` | Detail finer than the error can't be told apart at the swap distance. |
+| Ray reach | `2 × e` to each side | A proxy of step `n` can lie up to twice its error from the surfaces it stands for. |
+| Rays per texel | 4 | Enough to give edges a fractional coverage. |
+| Surfaces a ray may pass | 8 | Bounds the cost of a ray through a stack of masked cards. |
+| Ray direction | The triangle's front-face normal | A smoothed normal would make neighboring texels' rays cross on a coarse proxy. |
 
 ## Rules a change must keep
 
+- **The level bake never needs a GPU to cut.** Only a proxy with a baked surface asks for the baker, and a bake without
+  one fails with the setting that avoids it.
+- **A baked surface reads sources by position only.** It never assumes a source has texture coordinates, one material,
+  or a texture that fits the unit square.
+- **A change to the baker makes proxies stale.** `ProxySurfaceBaker::identity` is an input of every level that bakes a
+  surface, so raise it with any change to what the textures hold.
 - **A proxy fits its budget whenever some error allows it.** The proxies around a viewpoint are what bounds the memory of
   a distant world.
 - **The steps' errors add up to the proxy's.** The bake warns with that error, and the segment's `distance` is chosen by
@@ -95,5 +133,8 @@ The reduction adds no texture or material, so a proxy draws with the materials i
 
 - `cells/tests.rs` cuts generated levels and stages and checks which cell holds what, how cells nest, what stays in the
   level, and that a proxy follows what it's made from within its budget.
+- The same tests bake surfaces through a baker that paints a fixed color, and check the stored textures, the material,
+  the one-material mesh, the source-material path, and the error of a bake without a baker.
+- `mesh/proxy.rs` tests that the one-surface merge crosses materials and unwraps without overlap.
 - `repeat.rs` tests that every detail level reads back as its own surface, that mirrored placements face out, and that a
   reduced surface is shaded as the triangles it has left.

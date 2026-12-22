@@ -20,7 +20,10 @@ use super::level::{
 };
 use crate::{
 	ProcessedAsset,
-	asset::{BEADType, mesh_precision},
+	asset::{
+		BEADType, mesh_precision,
+		proxy::{ProxySampling, ProxySource, bake_surface},
+	},
 	processing::processors::mesh::{BakedPrimitive, MeshPrecision, MeshSettings, Placement, ProxyGeometry, level_within},
 	resource::reader::read_target::ReadTargetsMut,
 	resources::{
@@ -53,6 +56,12 @@ const MAX_STEPS: u32 = 16;
 /// merge across its axes, so as many as four can remain however long they get.
 const LAST_STEP_REMAINDER: usize = 4;
 
+/// How far above a texel a baked surface's rays start, in proxy errors. A proxy lies within its error of what it's
+/// made from, but along its own normal the distance can be longer.
+const SURFACE_REACH: f32 = 2.0;
+/// The fewest and the most texels along each side of a baked surface's textures that `cells.proxy.resolution` allows.
+const SURFACE_SIDES: std::ops::RangeInclusive<u32> = 64..=4096;
+
 /// How many meshes a bake that reads many of them asks for at once.
 const MESH_CONCURRENCY: usize = 8;
 
@@ -67,8 +76,23 @@ pub(super) struct CellSettings {
 	error: f32,
 	/// The triangles a proxy may hold at full detail.
 	triangles: u32,
+	/// What a proxy draws with.
+	surface: ProxySurfaceSource,
+	/// The most texels along each side of a baked surface's textures.
+	resolution: u32,
 	/// How finely proxies are stored, from the `precision` object beside `cells`.
 	precision: MeshPrecision,
+}
+
+/// The `ProxySurfaceSource` enum is the `cells.proxy.surface` setting: where a proxy's materials come from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ProxySurfaceSource {
+	/// One material and textures of the proxy's own, drawn from the surfaces it stands for.
+	#[default]
+	Baked,
+	/// The materials of the proxy's placements.
+	Source,
 }
 
 /// The `CellsManifest` struct is the `cells` object as written, before it's checked.
@@ -86,6 +110,8 @@ struct CellsManifest {
 struct ProxyManifest {
 	error: Option<f32>,
 	triangles: Option<u32>,
+	surface: ProxySurfaceSource,
+	resolution: Option<u32>,
 }
 
 impl CellSettings {
@@ -97,6 +123,8 @@ impl CellSettings {
 			distance: self.distance * scale,
 			error: self.error * scale,
 			triangles: self.triangles,
+			surface: self.surface,
+			resolution: self.resolution,
 			precision: self.precision,
 		}
 	}
@@ -124,11 +152,19 @@ impl CellSettings {
 				"`cells.proxy.triangles` is {triangles}, but it must be from 1,000 through 1,000,000"
 			));
 		}
+		let resolution = proxy.resolution.unwrap_or(512);
+		if !(resolution.is_power_of_two() && SURFACE_SIDES.contains(&resolution)) {
+			return Err(format!(
+				"`cells.proxy.resolution` is {resolution}, but it must be a power of two from 64 through 4,096"
+			));
+		}
 		Ok(Some(Self {
 			size,
 			distance,
 			error,
 			triangles,
+			surface: proxy.surface,
+			resolution,
 			precision,
 		}))
 	}
@@ -367,6 +403,23 @@ async fn static_mesh_bounds(context: &BakeContext<'_>, meshes: &[String]) -> Vec
 		.await
 }
 
+/// Returns the ID of the proxy whose bake stores the resource `id`, when `id` names a texture, the material, or a
+/// shader of a proxy's baked surface.
+pub(super) fn surface_producer(id: ResourceId<'_>) -> Option<String> {
+	let fragment = id.get_fragment()?;
+	let cell = fragment.as_ref().strip_prefix(PROXIES_FRAGMENT_PREFIX)?;
+	// A proxy's own ID ends with its row; what its surface stores carries a name after it.
+	let end = cell.match_indices('/').nth(2)?.0;
+	let [step, column, row] = parse_cell(&cell[..end])?;
+	Some(cell_id(
+		id.get_base().as_ref(),
+		PROXIES_FRAGMENT_PREFIX,
+		step as u32,
+		column,
+		row,
+	))
+}
+
 /// Returns whether `fragment` names a resource of a cell, which [`bake_cell_resource`] bakes.
 pub(super) fn is_cell_fragment(fragment: &str) -> bool {
 	fragment.starts_with(CELLS_FRAGMENT_PREFIX) || fragment.starts_with(PROXIES_FRAGMENT_PREFIX)
@@ -478,9 +531,12 @@ async fn bake_proxy(
 	// Raise the error until the proxy fits its budget, and fall back to the smallest one when none does.
 	let limit = diagonal(&bounds);
 	let mut error = settings.error;
+	let baked = settings.surface == ProxySurfaceSource::Baked;
 	let mut best: Option<(f32, usize, ProxyGeometry, Vec<String>)> = None;
 	loop {
-		let (mut geometry, materials) = merge(&context, &meshes, error).await.map_err(|cause| fail(&cause))?;
+		let (mut geometry, materials) = merge(&context, &meshes, error, baked)
+			.await
+			.map_err(|cause| fail(&cause))?;
 		geometry.simplify(error * REDUCTION_SHARE);
 		if geometry.triangle_count() > settings.triangles as usize {
 			geometry.join(error * REDUCTION_SHARE);
@@ -495,7 +551,7 @@ async fn bake_proxy(
 		}
 		error *= ERROR_STEP;
 	}
-	let (error, triangles, geometry, materials) = best.expect("the first try leaves a result");
+	let (error, triangles, mut geometry, materials) = best.expect("the first try leaves a result");
 	if error != settings.error || triangles > settings.triangles as usize {
 		context.warn(format_args!(
 			"Proxy '{}' has {triangles} triangles and lies up to {error} m from what it stands for. The most likely cause is that its cell holds more detail than {} triangles show at `cells.proxy.error = {}`. Raise `cells.proxy.triangles`, or lower `cells.size`; see {}.",
@@ -509,16 +565,49 @@ async fn bake_proxy(
 		precision: settings.precision,
 		..MeshSettings::default()
 	};
+	let materials = if baked {
+		// Texels as wide as the error show as much as the proxy's shape does from where it swaps.
+		let area = geometry.area();
+		let side = ((area.sqrt() / error).ceil() as u32)
+			.next_power_of_two()
+			.clamp(*SURFACE_SIDES.start(), settings.resolution);
+		if geometry.unwrap(side) {
+			log::debug!(
+				"Proxy '{}' has more charts than {side} × {side} texels keep apart.",
+				id.as_ref()
+			);
+		}
+		let covered = geometry.uv_area();
+		let surface = geometry
+			.surface()
+			.filter(|_| covered > 0.0)
+			.ok_or_else(|| fail("that its cell places no triangles with area. Remove the empty meshes from the cell"))?;
+		let sampling = ProxySampling {
+			side,
+			width: (area / covered).sqrt() / side as f32,
+			reach: error * SURFACE_REACH,
+		};
+		// Rays read every placement, the ones too small for the proxy's shape too, so their color still shows.
+		let sources = meshes
+			.into_iter()
+			.map(|mesh| ProxySource {
+				mesh: mesh.id,
+				placements: mesh.placements,
+			})
+			.collect();
+		vec![bake_surface(context, id, surface, sources, sampling).await?]
+	} else {
+		// A stored mesh names its variants by ID. Finishing the proxy reads their alpha modes, so each is read here,
+		// which also makes it an input of the proxy.
+		context
+			.bake_dependencies::<VariantModel>(&materials, MESH_CONCURRENCY)
+			.await?
+	};
 	let session = geometry.into_session(mesh_settings).map_err(|cause| {
 		fail(&format!(
 			"geometry the mesh processor rejects: {cause}. Lower `cells.proxy.triangles`"
 		))
 	})?;
-	// A stored mesh names its variants by ID. Finishing the proxy reads their alpha modes, so each is read here, which
-	// also makes it an input of the proxy.
-	let materials = context
-		.bake_dependencies::<VariantModel>(&materials, MESH_CONCURRENCY)
-		.await?;
 	commit_mesh(context, id, session, &materials).await
 }
 
@@ -557,9 +646,21 @@ async fn placed_meshes(context: &BakeContext<'_>, cell: &str) -> Result<Vec<Plac
 /// geometry with the ID of the material variant of each of its slots.
 ///
 /// Meshes load one at a time, so only the merged geometry stays in memory.
-async fn merge(context: &BakeContext<'_>, meshes: &[PlacedMesh], error: f32) -> Result<(ProxyGeometry, Vec<String>), String> {
+///
+/// With `one_surface`, the placements merge into one primitive whatever they draw with, for a proxy that bakes a
+/// surface of its own.
+async fn merge(
+	context: &BakeContext<'_>,
+	meshes: &[PlacedMesh],
+	error: f32,
+	one_surface: bool,
+) -> Result<(ProxyGeometry, Vec<String>), String> {
 	let longest = meshes.iter().flat_map(|mesh| &mesh.diagonals).copied().fold(0.0, f32::max);
-	let mut geometry = ProxyGeometry::default();
+	let mut geometry = if one_surface {
+		ProxyGeometry::one_surface()
+	} else {
+		ProxyGeometry::default()
+	};
 	let mut materials = Vec::<String>::new();
 	let mut levels = Vec::<Option<BakedPrimitive>>::new();
 	for placed in meshes {

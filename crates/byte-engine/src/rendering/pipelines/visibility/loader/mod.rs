@@ -28,6 +28,8 @@ use smallvec::SmallVec;
 use utils::Extent;
 use utils::hash::{HashMap, HashSet};
 
+use super::layout::set_layouts;
+use crate::rendering::SetLayout;
 use super::geometry::lod::ResidentLods;
 use super::geometry::{
 	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, LodLoad, MeshData, PreparedLevels, PreparedMesh,
@@ -412,11 +414,15 @@ pub(crate) enum CompiledAssembledShader {
 	Displacement {
 		keys: Box<[u32]>,
 		pipeline: ghi::PipelineHandle,
+		/// The layout of the pass's own set; see [`set_layouts::DISPLACEMENT`].
+		layout: SetLayout,
 	},
 	/// The deferred lighting shaders compiled.
 	Lighting {
 		pipeline: ghi::PipelineHandle,
 		local_pipeline: ghi::PipelineHandle,
+		/// The layout of the G-buffer's set, which both pipelines take; see [`set_layouts::GBUFFER`].
+		gbuffer_layout: SetLayout,
 	},
 }
 
@@ -913,13 +919,12 @@ impl VisibilityLoaderClient {
 
 		// Poll all pending pipelines under one read lock, visiting each material once.
 		let pipelines = self.pipeline_manager.compute_pipelines();
-		let mut poll_state = |pipeline| pipelines.state(pipeline);
 		for (variant, slot) in UberVariant::ALL.into_iter().zip(&mut self.uber_shaders) {
 			if let Some(event) = poll_assembled_shader(
 				slot,
 				AssembledShaderKind::Uber(variant),
-				&mut poll_state,
-				|keys, pipeline| CompiledAssembledShader::Uber { variant, keys, pipeline },
+				|pipeline| pipelines.state(pipeline),
+				|keys, _, pipeline| CompiledAssembledShader::Uber { variant, keys, pipeline },
 				"Its pipeline failed to compile. The most likely cause is a material whose surface code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.",
 			) {
 				events.push(event);
@@ -928,8 +933,14 @@ impl VisibilityLoaderClient {
 		if let Some(event) = poll_assembled_shader(
 			&mut self.displacement_shader,
 			AssembledShaderKind::Displacement,
-			&mut poll_state,
-			|keys, pipeline| CompiledAssembledShader::Displacement { keys, pipeline },
+			|pipeline| pipelines.state(pipeline),
+			|keys, pipeline_ref, pipeline| CompiledAssembledShader::Displacement {
+				keys,
+				pipeline,
+				layout: pipelines
+					.layout(pipeline_ref, set_layouts::DISPLACEMENT)
+					.expect("Expected the displacement pipeline to take the `DisplacementVertices` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
+			},
 			"Its pipeline failed to compile. The most likely cause is a material whose displacement code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.",
 		) {
 			events.push(event);
@@ -937,10 +948,13 @@ impl VisibilityLoaderClient {
 		if let Some(event) = poll_assembled_shader(
 			&mut self.lighting_shader,
 			AssembledShaderKind::Lighting,
-			&mut poll_state,
-			|(), [pipeline, local_pipeline]| CompiledAssembledShader::Lighting {
+			|pipeline| pipelines.state(pipeline),
+			|(), [primary, _], [pipeline, local_pipeline]| CompiledAssembledShader::Lighting {
 				pipeline,
 				local_pipeline,
+				gbuffer_layout: pipelines
+					.layout(primary, set_layouts::GBUFFER)
+					.expect("Expected the deferred lighting pipeline to take the `GBuffer` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
 			},
 			"Its pipeline failed to compile. The most likely cause is a lighting feature whose code the platform compiler rejects. Check the shader compilation errors logged above, fix that feature's lighting code, and bake again.",
 		) {
@@ -949,8 +963,8 @@ impl VisibilityLoaderClient {
 		if let Some(event) = poll_assembled_shader(
 			&mut self.coverage_shaders,
 			AssembledShaderKind::Coverage,
-			&mut poll_state,
-			|keys, pipelines| CompiledAssembledShader::Coverage { keys, pipelines },
+			|pipeline| pipelines.state(pipeline),
+			|keys, _, pipelines| CompiledAssembledShader::Coverage { keys, pipelines },
 			"A masked raster pipeline failed to compile. The most likely cause is a masked material whose opacity code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.",
 		) {
 			events.push(event);
@@ -1054,15 +1068,15 @@ fn poll_assembled_shader<M, P: PipelineGroup>(
 	slot: &mut Option<(M, P)>,
 	kind: AssembledShaderKind,
 	mut state: impl FnMut(PipelineRef) -> PipelineState,
-	ready: impl FnOnce(M, P::Ready) -> CompiledAssembledShader,
+	ready: impl FnOnce(M, P, P::Ready) -> CompiledAssembledShader,
 	error_message: &str,
 ) -> Option<VisibilityLoaderEvent> {
 	let (_, pipelines) = slot.as_ref()?;
 	match pipelines.try_resolve(&mut state) {
 		Ok(None) => None,
 		Ok(Some(resolved)) => {
-			let (meta, _) = slot.take()?;
-			Some(VisibilityLoaderEvent::AssembledShaderReady(ready(meta, resolved)))
+			let (meta, refs) = slot.take()?;
+			Some(VisibilityLoaderEvent::AssembledShaderReady(ready(meta, refs, resolved)))
 		}
 		Err(()) => {
 			*slot = None;
@@ -1402,8 +1416,11 @@ impl VisibilityLoader {
 				))
 			}
 		};
+		// Rays never hit impostors or decals, so those materials bake no hit shader.
 		if self.flat_triangles
 			&& hit_group.is_none()
+			&& !impostor
+			&& !decal
 			&& !self
 				.reported_missing_hit_shader
 				.swap(true, std::sync::atomic::Ordering::Relaxed)

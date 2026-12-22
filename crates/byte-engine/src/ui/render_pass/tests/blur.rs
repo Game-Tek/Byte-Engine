@@ -58,7 +58,7 @@ fn run_blur_composite_window_vm(
 ) -> [f32; 4] {
 	composite
 		.primitives
-		.write(Place::from(0).member("color"), Value::Vec4F16([0.0, 0.0, 0.0, resolution_mix].map(half::f16::from_f32)))
+		.write(Place::from(0).member("color"), Value::Vec4F16([1.0, 0.0, 0.0, resolution_mix].map(half::f16::from_f32)))
 		.unwrap();
 	composite.masks.write(Place::from(1).member("edges"), Value::Vec4F(feather_edges)).unwrap();
 	composite.run(

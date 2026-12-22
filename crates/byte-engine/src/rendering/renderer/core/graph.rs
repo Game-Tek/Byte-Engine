@@ -3,6 +3,26 @@
 
 use super::*;
 
+/// Starts `read` on a thread of its own named `name`, so building the graph never waits for the resource store, and
+/// returns where its answer arrives. The channel disconnects without one when `read` panics.
+pub(super) fn read_in_background<T: Send + 'static>(
+	name: &str,
+	read: impl AsyncFnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::Builder::new()
+		.name(name.to_string())
+		.spawn(move || {
+			let runtime = compio::runtime::Runtime::new().expect(
+				"Failed to create a background reader's runtime. The most likely cause is that the system ran out of file descriptors or threads. Close other applications, or raise the process's limits.",
+			);
+			// The renderer may have closed before the answer arrived.
+			let _ = sender.send(runtime.block_on(read()));
+		})
+		.expect("Failed to start reading in the background. The most likely cause is that the process ran out of threads. Free some threads, or raise the process's thread limit.");
+	receiver
+}
+
 impl Renderer {
 	/// Changes the state of every registration named `name`, and with it the state of every pass they built.
 	///
@@ -125,27 +145,24 @@ impl Renderer {
 
 	/// Starts reading the fusion catalog, once, when the render graph closes.
 	///
-	/// Without a resource manager or with `render.fusion` off, every pixel step is planned to run alone at once.
+	/// Without a resource manager, with `render.fusion` off, or when no two pixel steps are adjacent, every pixel step
+	/// is planned to run alone at once without touching the resource store.
 	pub(super) fn start_fusion_catalog(&mut self) {
 		if !matches!(self.fusions, FusionCatalog::Unread) {
 			return;
 		}
-		let Some(resources) = self.resource_manager.clone().filter(|_| self.fusion_enabled) else {
-			self.fusions = FusionCatalog::Planned(self.plan(&[]));
+		let registrations = self.post_scene_registrations();
+		let Some(resources) = self
+			.resource_manager
+			.clone()
+			.filter(|_| self.fusion_enabled && has_adjacent_steps(&registrations))
+		else {
+			self.fusions = FusionCatalog::Planned(plan(&registrations, &[]));
 			return;
 		};
-		let (sender, receiver) = std::sync::mpsc::channel();
-		std::thread::Builder::new()
-			.name("Fusion Catalog".to_string())
-			.spawn(move || {
-				let runtime = compio::runtime::Runtime::new().expect(
-					"Failed to create the fusion catalog's runtime. The most likely cause is that the system ran out of file descriptors or threads.",
-				);
-				// The renderer may have closed before the catalog was read.
-				let _ = sender.send(runtime.block_on(load_fusions(&resources)));
-			})
-			.expect("Failed to start reading the fusion catalog. The most likely cause is that the process ran out of threads. Free some threads, or raise the process's thread limit.");
-		self.fusions = FusionCatalog::Loading(receiver);
+		self.fusions = FusionCatalog::Loading(read_in_background("Fusion Catalog", async move || {
+			load_fusions(&resources).await
+		}));
 	}
 
 	/// Reports whether the fusion catalog is read and the passes are planned, adopting the catalog when it arrived.
@@ -167,16 +184,21 @@ impl Renderer {
 		true
 	}
 
-	/// Groups the registrations every sink with a camera records after its scene pipelines into the passes every such
-	/// sink records, with `fusions`.
-	pub(super) fn plan(&self, fusions: &[Fusion]) -> Vec<Planned> {
-		let registrations = (0..self.registrations.len())
+	/// Lists post-scene registrations in order as `(index, step_pipeline_id)`.
+	fn post_scene_registrations(&self) -> SmallVec<[(usize, Option<&'static str>); 16]> {
+		(0..self.registrations.len())
 			.filter(|index| self.registrations[*index].is_post_scene())
 			.map(|index| match &self.registrations[index].kind {
 				RegistrationKind::Step { pipeline, .. } => (index, Some(*pipeline)),
 				RegistrationKind::Pass(_) | RegistrationKind::Background(_) => (index, None),
 			})
-			.collect::<SmallVec<[_; 16]>>();
+			.collect()
+	}
+
+	/// Groups the registrations every sink with a camera records after its scene pipelines into the passes every such
+	/// sink records, with `fusions`.
+	pub(super) fn plan(&self, fusions: &[Fusion]) -> Vec<Planned> {
+		let registrations = self.post_scene_registrations();
 		plan(&registrations, fusions)
 	}
 

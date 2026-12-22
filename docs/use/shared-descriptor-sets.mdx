@@ -5,8 +5,8 @@ icon: Layers
 ---
 
 Share a descriptor set when several of your shaders read the same resources, such as a frame's camera or a
-sprite page. You declare the set once, as a layer in a BESL module, every shader takes the layer, and your renderer
-builds the set from the same module and binds the resources by the names the layer gives them.
+sprite page. You declare the set once, as a layer in a BESL module, every shader takes the layer, and your render pass
+creates the set from one of those shaders' layouts and binds the resources by the names the layer gives them.
 
 ## Declare the layer in a module
 
@@ -50,25 +50,38 @@ uses it, so editing the layer rebakes them.
 
 ## Build and bind the set in Rust
 
-Embed the module, then build the layer's set layout with `SetLayout::from_layer` in the render pass that creates the
-set, naming the layer by its path from the asset root. Keep the layout in the pass for as long as the pass writes the
-set:
+Each baked shader holds the whole layout of every layer its `main` takes. Request a pipeline that uses one of those
+shaders via `PipelineManagerClient`, and create the descriptor set lazily in `prepare` once `PipelineManagerClient::layout`
+returns its `SetLayout`:
 
 ```rust
-use byte_engine::rendering::SetLayout;
+use byte_engine::rendering::{PipelineManagerClient, PipelineRef, RenderPassBuilder, SetLayout};
 
-const MODULES: &[(&str, &str)] = &[(
-	"shaders/layouts/frame.besl",
-	include_str!("../assets/shaders/layouts/frame.besl"),
-)];
+const FRAME_LAYER: &str = "::shaders::layouts::frame::FrameSet";
 
-let frame_layout = SetLayout::from_layer("::shaders::layouts::frame::FrameSet", MODULES);
+// In `RenderFeature::create_pass`:
+let pipeline_manager = builder.pipeline_manager().clone();
+let pipeline = pipeline_manager.request_pipeline("shaders/sprite.pipeline");
+
+// In `RenderPass::prepare`:
+let layout: SetLayout = pipeline_manager.layout(pipeline, FRAME_LAYER)?;
+let set = layout.create_set(frame, "Frame");
+let binder = layout.binder(set);
+frame.write(&[binder.buffer("frame", self.frame_buffer)]);
 ```
 
-Create a set with `create_set`, and write its resources by name through `binder`, such as
-`frame_layout.binder(set).buffer("frame", buffer)`. A set built from a layer matches every shader baked against that
-version of the layer. If you edit the layer and run with shaders baked against the old version, binding fails with
-an error that names the layer.
+`PipelineManagerServer` publishes a pipeline's `SetLayout`s as soon as its baked shaders are read — before native GPU
+pipeline compilation finishes — so `PipelineManagerClient::layout` becomes available without blocking startup or
+duplicating shader reads.
+
+`binder` writes resources by the names the layer gives them. When a later frame writes more of them, keep the
+`SetLayout` in the pass and write through its `binder`.
+
+A scene pipeline that shares sets across sinks can build them lazily in `PipelineManager::try_build` once its
+layout-provider pipelines publish their layouts.
+
+A set matches every shader baked against that version of the layer. If you edit the layer while the application runs,
+the set keeps the old version, and binding it fails with an error that names the layer. Restart the application.
 
 The [layers and signatures](/docs/reference/besl/interface#layers-and-signatures) reference specifies what a layer
 can hold and how a shader's sets are ordered.
@@ -76,4 +89,5 @@ can hold and how a shader's sets are ordered.
 ## Rust API
 
 - [`SetLayout`](/docs/api/latest/byte_engine/rendering/shaders/set_layout/SetLayout)
+- [`SetBinder`](/docs/api/latest/byte_engine/rendering/shaders/set_layout/SetBinder)
 - [`set_layout` module](/docs/api/latest/byte_engine/rendering/shaders/set_layout)

@@ -6,13 +6,13 @@
 use std::hash::Hasher as _;
 
 use super::storage_backend::{AssetVersion, content_fingerprint};
-use crate::{SerializableResource, resource::storage_backend::Query};
+use crate::{SerializableResource, parameters::Parameter, resource::storage_backend::Query};
 
 /// The `BakeInput` enum names one thing a bake observed and the fingerprint it had, so a later request can tell
 /// whether it changed.
 ///
 /// A [`BakeContext`](crate::asset::handler::BakeContext) records inputs as a handler reads sources, bakes
-/// dependencies, runs queries, and reads settings. Handlers don't build these.
+/// dependencies, runs queries, and reads parameters and settings. Handlers don't build these.
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum BakeInput {
 	/// A source file, a sidecar, or a directory default, read or only checked for existence.
@@ -31,6 +31,11 @@ pub enum BakeInput {
 	/// A value the baking tool or application declared with
 	/// [`AssetManager::declare_setting`](crate::asset::manager::AssetManager::declare_setting).
 	Setting { name: String, fingerprint: u64 },
+	/// The parameter with this full name, or its absence. Only a hash of the value is kept, so the store holds no
+	/// configuration text.
+	Parameter { name: String, fingerprint: u64 },
+	/// Every parameter whose name starts with `prefix` and a `.`.
+	ParameterScope { prefix: String, fingerprint: u64 },
 }
 
 impl BakeInput {
@@ -50,6 +55,8 @@ impl BakeInput {
 			}
 			BakeInput::Listing { pattern, .. } => format!("listing:{pattern}"),
 			BakeInput::Setting { name, .. } => format!("setting:{name}"),
+			BakeInput::Parameter { name, .. } => format!("parameter:{name}"),
+			BakeInput::ParameterScope { prefix, .. } => format!("parameters:{prefix}"),
 		}
 	}
 
@@ -212,6 +219,26 @@ pub(crate) fn set_fingerprint<'a>(entries: impl IntoIterator<Item = (&'a str, u6
 		hasher.write_u64(fingerprint);
 	}
 	hasher.finish()
+}
+
+/// Returns the fingerprint of a parameter: a hash of its value, or zero when it isn't set.
+pub(crate) fn parameter_fingerprint(parameter: Option<&Parameter>) -> u64 {
+	let Some(parameter) = parameter else {
+		return 0;
+	};
+	let mut hasher = fingerprint_hasher();
+	write_str(&mut hasher, parameter.value());
+	// Zero is reserved for a parameter that isn't set.
+	hasher.finish().max(1)
+}
+
+/// Returns the fingerprint of a set of parameters, whatever order they arrive in.
+pub(crate) fn parameters_fingerprint<'a>(parameters: impl IntoIterator<Item = &'a Parameter>) -> u64 {
+	set_fingerprint(
+		parameters
+			.into_iter()
+			.map(|parameter| (parameter.name(), parameter_fingerprint(Some(parameter)))),
+	)
 }
 
 /// Returns the hasher every fingerprint that isn't a content hash is built with.

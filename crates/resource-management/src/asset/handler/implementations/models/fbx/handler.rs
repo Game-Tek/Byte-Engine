@@ -214,6 +214,11 @@ impl AssetHandler for FBXAssetHandler {
 		r#type.eq_ignore_ascii_case("fbx")
 	}
 
+	fn classes(&self, _: &str) -> &'static [&'static str] {
+		// The file's content and its `default_resource` setting decide which.
+		&["Mesh", "Animation"]
+	}
+
 	fn identity(&self) -> u64 {
 		// Lightmap UVs add a vertex stream to every mesh the handler bakes.
 		u64::from(self.lightmap_uvs)

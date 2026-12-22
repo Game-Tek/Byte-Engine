@@ -99,6 +99,7 @@ use crate::rendering::pipelines::pipeline_manager::PipelineManager;
 use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
 use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{Configured, Decal};
 use crate::rendering::{
 	Environment, Lightmap, PipelineManagerClient, RenderableMesh, RenderableTerrain, Resource, SetBinder, SetMaterialParameter,
@@ -272,6 +273,32 @@ impl VisibilityPipelineSettings {
 		settings.features = VisibilityFeatures::from_parameters(parameters);
 		settings.validate().unwrap_or_else(|reason| panic!("{reason}"));
 		settings
+	}
+
+	/// Clamps geometry, instance, shadow, and GI capacities for a small preview scene (such as the editor's resource
+	/// preview stage) while preserving every shader-baked feature flag.
+	pub(crate) fn for_preview(mut self) -> Self {
+		self.geometry_capacity = GeometryCapacity {
+			vertices: self.geometry_capacity.vertices.min(65536),
+			deformed_vertices: self.geometry_capacity.deformed_vertices.min(16384),
+			vertex_indices: self.geometry_capacity.vertex_indices.min(65536 * 2),
+			triangles: self.geometry_capacity.triangles.min(65536 * 2),
+			meshlets: self.geometry_capacity.meshlets.min(2048),
+			levels: self.geometry_capacity.levels.min(1024),
+			skinning_vertices: self.geometry_capacity.skinning_vertices.min(16384),
+			meshlet_vertices: self.geometry_capacity.meshlet_vertices,
+		};
+		self.instance_capacity = InstanceCapacity {
+			instances: self.instance_capacity.instances.min(64),
+			meshlet_groups: self.instance_capacity.meshlet_groups.min(4096),
+		};
+		self.shadow_map_budget_mib = self.shadow_map_budget_mib.min(4);
+		self.directional_shadow_map_resolution = self.directional_shadow_map_resolution.min(512);
+		self.surfel_capacity = self.surfel_capacity.min(*SURFEL_CAPACITY_RANGE.start());
+		self.surfel_ray_budget = self.surfel_ray_budget.min(SURFEL_RAY_BUDGET_STEP);
+		self.probe_ray_budget = self.probe_ray_budget.min(*PROBE_RAY_BUDGET_RANGE.start());
+		self.validate().unwrap_or_else(|reason| panic!("{reason}"));
+		self
 	}
 
 	/// Validates cross-field and range invariants, returning an error on the first violation.
@@ -873,8 +900,36 @@ struct SinkState {
 	render_pass: VisibilityRenderPass,
 }
 
+/// Sink targets and counters created before [`VisibilityWorld`] finished building its descriptor sets.
+struct PendingSink {
+	id: usize,
+	targets: SinkTargets,
+	stage_counters: super::render_pass::StageCounters,
+	debug_views: crate::rendering::DebugViews,
+}
+
 /// Visibility-buffer world [`PipelineManager`]; register via [`crate::rendering::Renderer::add_pipeline_manager`].
+///
+/// It listens to its world from the start, requests its layout-provider pipelines immediately, and builds its GPU
+/// state once those compiled pipelines publish their descriptor set layouts.
 pub struct VisibilityPipelineManager {
+	settings: VisibilityPipelineSettings,
+	ray_tracing: bool,
+	pipeline_manager: PipelineManagerClient,
+	/// `(layer_path, pipeline_ref)` pairs whose published layouts build [`Self::world`].
+	layout_pipelines: Vec<(&'static str, crate::rendering::PipelineRef)>,
+	/// Builds [`Self::world`] from what [`Self::new`] started. Taken by [`PipelineManager::try_build`].
+	build: Option<Box<dyn FnOnce(&mut ghi::implementation::Context, SetLayouts) -> VisibilityWorld>>,
+	/// Sinks created before [`Self::world`] was built; promoted in [`PipelineManager::try_build`].
+	pending_sinks: Vec<PendingSink>,
+	world: Option<VisibilityWorld>,
+}
+
+/// The `VisibilityWorld` struct is a built visibility pipeline: its scene, its passes, and the GPU state every sink
+/// shares.
+struct VisibilityWorld {
+	/// Resolved descriptor set layouts, kept so sinks added after startup build immediately.
+	layouts: SetLayouts,
 	/// Domain façade for requesting resources and consuming readiness changes.
 	loader: VisibilityLoaderClient,
 	/// Retained storage for readiness events awaiting renderer adoption.
@@ -1034,7 +1089,8 @@ pub struct VisibilityPipelineManager {
 }
 
 impl VisibilityPipelineManager {
-	/// Creates scene buffers, base descriptor set, and `world` message listeners around an active loader client.
+	/// Subscribes to `world`, takes the runtime settings, and requests the shaders and layout-provider pipelines every
+	/// scene needs. The scene's buffers and sets follow in [`PipelineManager::try_build`].
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		queue: ghi::QueueHandle,
@@ -1045,9 +1101,6 @@ impl VisibilityPipelineManager {
 		runtime_settings: VisibilityRuntimeSettings,
 		settings: VisibilityPipelineSettings,
 	) -> Self {
-		let environment = create_fallback_environment(context, queue, loader.environment_sampler);
-		let blue_noise = create_blue_noise_texture(context, queue);
-		let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
 		// Every mode draws the transparent phase with its uber shaders; only the uber modes shade the opaque one with them.
 		for variant in UberVariant::ALL
 			.into_iter()
@@ -1061,218 +1114,271 @@ impl VisibilityPipelineManager {
 		// All modes share coverage and displacement shaders.
 		loader.request_coverage_shaders();
 		loader.request_displacement_shader();
-		let skinning_pass = SkinningPass::new(context, &pipeline_manager, &geometry);
-		let displacement_pass = DisplacementPass::new(context, &geometry);
-		// The CPU writes each table into each frame's copy; the ones it copies whole are transfer destinations too.
-		let host_buffer = |name, uses| {
-			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | uses)
-				.name(name)
-				.host_access(ghi::HostAccess::Write)
-				.copies(ghi::Copies::PerFrame)
-		};
-		let copied = ghi::Uses::TransferDestination;
-		let materials_buffer = context.build_buffer(host_buffer("Materials Data", copied));
-		let material_evaluations_buffer = context.build_buffer(host_buffer("Material Evaluations", copied));
-		let material_parameters_buffer = context.build_buffer(host_buffer("Material Parameters", copied));
-		let views_buffer = context.build_buffer(host_buffer("Visibility Views Data", ghi::Uses::empty()));
-		let frame_buffer = context.build_buffer(host_buffer("Visibility Frame Data", ghi::Uses::empty()));
-		let instances = settings.instance_capacity.instances as usize;
-		let mesh_instances_buffer =
-			context.build_buffer(host_buffer("Visibility Mesh Instances", ghi::Uses::empty()).length(instances));
-		let lighting_data = context.build_buffer(host_buffer("Lighting Data", copied));
-		let decal_table = context.build_buffer(host_buffer("Decal Table", ghi::Uses::empty()));
-		let scene_layout = set_layouts::layout(set_layouts::SCENE);
-		let descriptor_set = scene_layout.create_set(context, "Scene Descriptor Set");
-		let mesh_work = MeshWork::new(
-			context,
-			&pipeline_manager,
-			scene_layout.binder(descriptor_set),
-			mesh_instances_buffer,
-			geometry.primitive_lods,
-			settings.instance_capacity.instances,
-			settings.instance_capacity.meshlet_groups,
-		);
-		let shadow_maps = ShadowMaps::new(context, &pipeline_manager, settings.directional_shadow_map_resolution);
-		// The first sun samples a virtual shadow map instead of cascades under the virtual technique.
-		let virtual_shadow_maps = VirtualShadowMaps::new(
-			context,
-			&pipeline_manager,
-			settings.directional_shadow_technique == DirectionalShadowTechnique::Virtual,
-			settings.virtual_shadows(),
-			settings.instance_capacity.instances,
-		);
+		// The world's messages wait in these until the scene is built.
+		let resource_listener = world.factory::<Resource>().listener();
+		let cone_light_listener = world.factory::<ConeLight>().listener();
+		let directional_light_listener = world.factory::<DirectionalLight>().listener();
+		let point_light_listener = world.factory::<PointLight>().listener();
+		let decal_listener = world.factory::<Decal>().listener();
+		let mesh_listener = world.factory::<RenderableMesh>().listener();
+		let terrain_listener = world.factory::<RenderableTerrain>().listener();
+		let environment_listener = world.factory::<Environment>().listener();
+		let lightmap_listener = world.factory::<Lightmap>().listener();
+		let screen_query_listener = world.factory::<crate::rendering::ScreenSceneQuery>().listener();
+		let screen_query_hits = world.factory();
+		let ready_query_listener = world.factory::<crate::rendering::DrawReadyQuery>().listener();
+		let ready_answers = world.factory();
+		let fog_listener = world.factory::<crate::rendering::ExponentialHeightFog>().listener();
+		let pose_listener = world.channel::<UpdatePose>().listener();
+		let material_parameter_listener = world.channel::<SetMaterialParameter>().listener();
+		let deletions_listener = world.channel::<DeleteMessage>().listener();
 		let ray_tracing = context.supports_ray_tracing();
-		let surfel_pool = (settings.features().surfel_gi && ray_tracing).then(|| {
-			SurfelPool::new(
+		let layout_pipelines: Vec<(&'static str, crate::rendering::PipelineRef)> =
+			set_layouts::layout_pipelines(settings.features(), ray_tracing)
+				.into_iter()
+				.map(|(layer, pipeline)| (layer, pipeline_manager.request_pipeline(pipeline)))
+				.collect();
+		let manager_pipeline_client = pipeline_manager.clone();
+		let build = move |context: &mut ghi::implementation::Context, layouts: SetLayouts| {
+			let environment = create_fallback_environment(context, queue, loader.environment_sampler);
+			let blue_noise = create_blue_noise_texture(context, queue);
+			let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
+			let skinning_pass = SkinningPass::new(context, &layouts, &pipeline_manager, &geometry);
+			let displacement_pass = DisplacementPass::new(context);
+			// The CPU writes each table into each frame's copy; the ones it copies whole are transfer destinations too.
+			let host_buffer = |name, uses| {
+				ghi::resources::buffer::Builder::new(ghi::Uses::Storage | uses)
+					.name(name)
+					.host_access(ghi::HostAccess::Write)
+					.copies(ghi::Copies::PerFrame)
+			};
+			let copied = ghi::Uses::TransferDestination;
+			let materials_buffer = context.build_buffer(host_buffer("Materials Data", copied));
+			let material_evaluations_buffer = context.build_buffer(host_buffer("Material Evaluations", copied));
+			let material_parameters_buffer = context.build_buffer(host_buffer("Material Parameters", copied));
+			let views_buffer = context.build_buffer(host_buffer("Visibility Views Data", ghi::Uses::empty()));
+			let frame_buffer = context.build_buffer(host_buffer("Visibility Frame Data", ghi::Uses::empty()));
+			let instances = settings.instance_capacity.instances as usize;
+			let mesh_instances_buffer =
+				context.build_buffer(host_buffer("Visibility Mesh Instances", ghi::Uses::empty()).length(instances));
+			let lighting_data = context.build_buffer(host_buffer("Lighting Data", copied));
+			let decal_table = context.build_buffer(host_buffer("Decal Table", ghi::Uses::empty()));
+			let scene_layout = layouts.get(set_layouts::SCENE).clone();
+			let descriptor_set = scene_layout.create_set(context, "Scene Descriptor Set");
+			let mesh_work = MeshWork::new(
 				context,
+				&layouts,
 				&pipeline_manager,
-				settings.surfel_capacity,
-				settings.surfel_ray_budget,
-				environment,
-				lighting_data,
-			)
-		});
-		let probe_volume = (settings.features().probe_gi && ray_tracing).then(|| {
-			ProbeVolume::new(
-				context,
-				&pipeline_manager,
-				settings.probe_ray_budget,
-				settings.probe_spacing,
-				environment,
-				lighting_data,
-			)
-		});
-		let acceleration_structures = (surfel_pool.is_some() || probe_volume.is_some())
-			.then(|| SceneAccelerationStructures::new(context, &geometry, settings.instance_capacity.instances))
-			.flatten();
-		// Only one technique lights a frame, so they share room for the hits of the larger ray budget.
-		let ray_hits = [
-			surfel_pool.as_ref().map(|_| settings.surfel_ray_budget),
-			probe_volume.as_ref().map(|_| settings.probe_ray_budget),
-		]
-		.into_iter()
-		.flatten()
-		.max()
-		.map(|ray_budget| RayHits::new(context, &pipeline_manager, ray_budget));
-		let mut hit_shading = |active, shader, label| {
-			(acceleration_structures.is_some() && active).then(|| HitShading::new(context, shader, label))
-		};
-		let surfel_shading = hit_shading(surfel_pool.is_some(), SURFEL_SHADE_SHADER, "surfel GI");
-		let probe_shading = hit_shading(probe_volume.is_some(), PROBE_SHADE_SHADER, "probe GI");
-		let scene = scene_layout.binder(descriptor_set);
-		context.write(&[
-			scene.buffer("views", views_buffer),
-			scene.buffer("frame", frame_buffer),
-			scene.texture("blue_noise", blue_noise),
-			scene.buffer("mesh_instances", mesh_instances_buffer),
-			scene.buffer("vertex_positions", geometry.vertex_positions),
-			scene.buffer("vertex_normals", geometry.vertex_normals),
-			scene.buffer("vertex_uvs", geometry.vertex_uvs),
-			scene.buffer("vertex_indices", geometry.vertex_indices),
-			scene.buffer("meshlet_vertices", geometry.meshlet_vertices),
-			scene.buffer("meshlet_triangles", geometry.meshlet_triangles),
-			scene.buffer("meshlets", geometry.meshlets),
-			scene.buffer("primitive_lods", geometry.primitive_lods),
-			scene.buffer("materials", materials_buffer),
-			scene.buffer("material_evaluations", material_evaluations_buffer),
-			scene.buffer("material_parameters", material_parameters_buffer),
-			scene.buffer("vertex_lightmap_uvs", geometry.vertex_lightmap_uvs),
-		]);
-		Self {
-			blue_noise,
-			cortao_tables,
-			loader,
-			resource_events: Vec::new(),
-			pipeline_manager,
-			resource_listener: world.factory::<Resource>().listener(),
-			cone_light_listener: world.factory::<ConeLight>().listener(),
-			directional_light_listener: world.factory::<DirectionalLight>().listener(),
-			point_light_listener: world.factory::<PointLight>().listener(),
-			decal_listener: world.factory::<Decal>().listener(),
-			mesh_listener: world.factory::<RenderableMesh>().listener(),
-			terrain_listener: world.factory::<RenderableTerrain>().listener(),
-			terrains: TerrainStreams::default(),
-			terrain_changes: Vec::new(),
-			terrain_requests: Vec::new(),
-			environment_listener: world.factory::<Environment>().listener(),
-			lightmap_listener: world.factory::<Lightmap>().listener(),
-			screen_query_listener: world.factory::<crate::rendering::ScreenSceneQuery>().listener(),
-			screen_queries: ScreenQueries::default(),
-			screen_query_hits: world.factory(),
-			ready_query_listener: world.factory::<crate::rendering::DrawReadyQuery>().listener(),
-			ready_queries: ReadyQueries::default(),
-			ready_answers: world.factory(),
-			lightmaps: Lightmaps::default(),
-			lightmap_pages: [None; MAX_LIGHTMAPS],
-			fog_listener: world.factory::<crate::rendering::ExponentialHeightFog>().listener(),
-			fog: None,
-			pose_listener: world.channel::<UpdatePose>().listener(),
-			material_parameter_listener: world.channel::<SetMaterialParameter>().listener(),
-			material_parameters: MaterialParameters::new(),
-			material_parameters_buffer,
-			deletions_listener: world.channel::<DeleteMessage>().listener(),
-			materials: Box::new([MaterialData::default(); MAX_MATERIALS]),
-			materials_buffer,
-			material_evaluations: Box::new([NO_EVALUATION; MAX_MATERIALS]),
-			material_evaluations_buffer,
-			// The default tables must reach every frame sequence too.
-			materials_copies_current: [false; ghi::MAX_FRAMES_IN_FLIGHT],
-			material_fields: Vec::new(),
-			fields_generation: None,
-			instance_records: vec![bytemuck::Zeroable::zeroed(); settings.instance_capacity.instances as usize],
-			instance_kept: Vec::new(),
-			instances_stale: true,
-			instances_moved: false,
-			refreshed_lods: HashSet::default(),
-			stale_records: std::array::from_fn(|_| 0..0),
-			stale_work: [true; ghi::MAX_FRAMES_IN_FLIGHT],
-			instances_lod_view: None,
-			mesh_work,
-			skinning_pass,
-			skinning_frame: SkinningFrame::default(),
-			displacement_pass,
-			displacement_frame: DisplacementFrame::default(),
-			geometry,
-			posed_uv_copies_recorded: false,
-			loaded_materials: Vec::new(),
-			uber_shaders: UberVariant::ALL
-				.map(|variant| PublishedArms::new(variant.loads_in(settings.features().material_evaluation))),
-			coverage_arms: PublishedArms::LOADING,
-			displacement_arms: PublishedArms::LOADING,
-			loaded_ies_profiles: HashMap::default(),
-			readiness: ResourceReadiness::new(MAX_BINDLESS_TEXTURES, MAX_MATERIALS),
-			environment: EnvironmentState {
-				requested: None,
-				bound: environment,
-				illuminance: None,
-				descriptors_dirty: false,
-			},
-			settings,
-			shadow_maps,
-			virtual_shadow_maps,
-			shadow_layout: ShadowLayout::default(),
-			shadow_slots: ShadowSlots::new(),
-			shadow_states: ShadowMapStates::default(),
-			virtual_shadow_levels: None,
-			virtual_shadow_changes: 0..0,
-			virtual_shadow_records: 0,
-			runtime_settings,
-			ray_tracing,
-			surfel_pool,
-			probe_volume,
-			acceleration_structures,
-			ray_hits,
-			surfel_shading,
-			probe_shading,
-			traced_primitives: Vec::new(),
-			rebuild_scratch: Vec::new(),
-			deformed: Vec::new(),
-			mesh_residencies: MeshResidencies::default(),
-			recorded_sinks: SmallVec::new(),
-			recorded_exposure: 1.0,
-			surfel_exposure: 1.0,
-			recorded_indirect_diffuse: None,
-			warnings: ReportedWarnings::default(),
-			scene: VisibilityScene {
-				scene_mesh_instances: StableVec::new(),
-				skinning_poses: HashMap::default(),
-				renderables: Default::default(),
-				lights: StableVec::new(),
-				light_handles: HashMap::default(),
-				decals: Vec::with_capacity(MAX_DECALS),
-				decal_table,
-				layout: scene_layout,
-				descriptor_set,
-				views_buffer,
-				frame_buffer,
+				scene_layout.binder(descriptor_set),
 				mesh_instances_buffer,
-				lighting_data,
-				render_info: Default::default(),
-			},
-			sink_states: Vec::new(),
+				geometry.primitive_lods,
+				settings.instance_capacity.instances,
+				settings.instance_capacity.meshlet_groups,
+			);
+			let shadow_maps = ShadowMaps::new(
+				context,
+				&layouts,
+				&pipeline_manager,
+				settings.directional_shadow_map_resolution,
+			);
+			// The first sun samples a virtual shadow map instead of cascades under the virtual technique.
+			let virtual_shadow_maps = VirtualShadowMaps::new(
+				context,
+				&layouts,
+				&pipeline_manager,
+				settings.directional_shadow_technique == DirectionalShadowTechnique::Virtual,
+				settings.virtual_shadows(),
+				settings.instance_capacity.instances,
+			);
+			let surfel_pool = (settings.features().surfel_gi && ray_tracing).then(|| {
+				SurfelPool::new(
+					context,
+					&layouts,
+					&pipeline_manager,
+					settings.surfel_capacity,
+					settings.surfel_ray_budget,
+					environment,
+					lighting_data,
+				)
+			});
+			let probe_volume = (settings.features().probe_gi && ray_tracing).then(|| {
+				ProbeVolume::new(
+					context,
+					&layouts,
+					&pipeline_manager,
+					settings.probe_ray_budget,
+					settings.probe_spacing,
+					environment,
+					lighting_data,
+				)
+			});
+			let acceleration_structures = (surfel_pool.is_some() || probe_volume.is_some())
+				.then(|| SceneAccelerationStructures::new(context, &layouts, &geometry, settings.instance_capacity.instances))
+				.flatten();
+			// Only one technique lights a frame, so they share room for the hits of the larger ray budget.
+			let ray_hits = [
+				surfel_pool.as_ref().map(|_| settings.surfel_ray_budget),
+				probe_volume.as_ref().map(|_| settings.probe_ray_budget),
+			]
+			.into_iter()
+			.flatten()
+			.max()
+			.map(|ray_budget| RayHits::new(context, &layouts, &pipeline_manager, ray_budget));
+			let surfel_shading = acceleration_structures
+				.as_ref()
+				.filter(|_| surfel_pool.is_some())
+				.map(|_| HitShading::new(context, SURFEL_SHADE_SHADER, "surfel GI"));
+			let probe_shading = acceleration_structures
+				.as_ref()
+				.filter(|_| probe_volume.is_some())
+				.map(|_| HitShading::new(context, PROBE_SHADE_SHADER, "probe GI"));
+			let scene = scene_layout.binder(descriptor_set);
+			context.write(&[
+				scene.buffer("views", views_buffer),
+				scene.buffer("frame", frame_buffer),
+				scene.texture("blue_noise", blue_noise),
+				scene.buffer("mesh_instances", mesh_instances_buffer),
+				scene.buffer("vertex_positions", geometry.vertex_positions),
+				scene.buffer("vertex_normals", geometry.vertex_normals),
+				scene.buffer("vertex_uvs", geometry.vertex_uvs),
+				scene.buffer("vertex_indices", geometry.vertex_indices),
+				scene.buffer("meshlet_vertices", geometry.meshlet_vertices),
+				scene.buffer("meshlet_triangles", geometry.meshlet_triangles),
+				scene.buffer("meshlets", geometry.meshlets),
+				scene.buffer("primitive_lods", geometry.primitive_lods),
+				scene.buffer("materials", materials_buffer),
+				scene.buffer("material_evaluations", material_evaluations_buffer),
+				scene.buffer("material_parameters", material_parameters_buffer),
+				scene.buffer("vertex_lightmap_uvs", geometry.vertex_lightmap_uvs),
+			]);
+			VisibilityWorld {
+				layouts,
+				blue_noise,
+				cortao_tables,
+				loader,
+				resource_events: Vec::new(),
+				pipeline_manager,
+				resource_listener,
+				cone_light_listener,
+				directional_light_listener,
+				point_light_listener,
+				decal_listener,
+				mesh_listener,
+				terrain_listener,
+				terrains: TerrainStreams::default(),
+				terrain_changes: Vec::new(),
+				terrain_requests: Vec::new(),
+				environment_listener,
+				lightmap_listener,
+				screen_query_listener,
+				screen_queries: ScreenQueries::default(),
+				screen_query_hits,
+				ready_query_listener,
+				ready_queries: ReadyQueries::default(),
+				ready_answers,
+				lightmaps: Lightmaps::default(),
+				lightmap_pages: [None; MAX_LIGHTMAPS],
+				fog_listener,
+				fog: None,
+				pose_listener,
+				material_parameter_listener,
+				material_parameters: MaterialParameters::new(),
+				material_parameters_buffer,
+				deletions_listener,
+				materials: Box::new([MaterialData::default(); MAX_MATERIALS]),
+				materials_buffer,
+				material_evaluations: Box::new([NO_EVALUATION; MAX_MATERIALS]),
+				material_evaluations_buffer,
+				// The default tables must reach every frame sequence too.
+				materials_copies_current: [false; ghi::MAX_FRAMES_IN_FLIGHT],
+				material_fields: Vec::new(),
+				fields_generation: None,
+				instance_records: vec![bytemuck::Zeroable::zeroed(); settings.instance_capacity.instances as usize],
+				instance_kept: Vec::new(),
+				instances_stale: true,
+				instances_moved: false,
+				refreshed_lods: HashSet::default(),
+				stale_records: std::array::from_fn(|_| 0..0),
+				stale_work: [true; ghi::MAX_FRAMES_IN_FLIGHT],
+				instances_lod_view: None,
+				mesh_work,
+				skinning_pass,
+				skinning_frame: SkinningFrame::default(),
+				displacement_pass,
+				displacement_frame: DisplacementFrame::default(),
+				geometry,
+				posed_uv_copies_recorded: false,
+				loaded_materials: Vec::new(),
+				uber_shaders: UberVariant::ALL
+					.map(|variant| PublishedArms::new(variant.loads_in(settings.features().material_evaluation))),
+				coverage_arms: PublishedArms::LOADING,
+				displacement_arms: PublishedArms::LOADING,
+				loaded_ies_profiles: HashMap::default(),
+				readiness: ResourceReadiness::new(MAX_BINDLESS_TEXTURES, MAX_MATERIALS),
+				environment: EnvironmentState {
+					requested: None,
+					bound: environment,
+					illuminance: None,
+					descriptors_dirty: false,
+				},
+				settings,
+				shadow_maps,
+				virtual_shadow_maps,
+				shadow_layout: ShadowLayout::default(),
+				shadow_slots: ShadowSlots::new(),
+				shadow_states: ShadowMapStates::default(),
+				virtual_shadow_levels: None,
+				virtual_shadow_changes: 0..0,
+				virtual_shadow_records: 0,
+				runtime_settings,
+				ray_tracing,
+				surfel_pool,
+				probe_volume,
+				acceleration_structures,
+				ray_hits,
+				surfel_shading,
+				probe_shading,
+				traced_primitives: Vec::new(),
+				rebuild_scratch: Vec::new(),
+				deformed: Vec::new(),
+				mesh_residencies: MeshResidencies::default(),
+				recorded_sinks: SmallVec::new(),
+				recorded_exposure: 1.0,
+				surfel_exposure: 1.0,
+				recorded_indirect_diffuse: None,
+				warnings: ReportedWarnings::default(),
+				scene: VisibilityScene {
+					scene_mesh_instances: StableVec::new(),
+					skinning_poses: HashMap::default(),
+					renderables: Default::default(),
+					lights: StableVec::new(),
+					light_handles: HashMap::default(),
+					decals: Vec::with_capacity(MAX_DECALS),
+					decal_table,
+					layout: scene_layout.clone(),
+					descriptor_set,
+					views_buffer,
+					frame_buffer,
+					mesh_instances_buffer,
+					lighting_data,
+					render_info: Default::default(),
+				},
+				sink_states: Vec::new(),
+			}
+		};
+		Self {
+			settings,
+			ray_tracing,
+			pipeline_manager: manager_pipeline_client,
+			layout_pipelines,
+			build: Some(Box::new(build)),
+			pending_sinks: Vec::new(),
+			world: None,
 		}
 	}
+}
 
+impl VisibilityWorld {
 	/* Scene changes */
 
 	/// Applies per-frame scene edits (poses, transforms, deletions) before drawing.

@@ -137,7 +137,7 @@ fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut
 		(&Method::GET, "/entities") => entities_response(inspector, request.uri().query()),
 		(&Method::POST, "/levels") => level_response(inspector, waker, request.body_mut()),
 		(&Method::GET, "/resources") => resources_response(inspector, request.uri().query()),
-		(&Method::GET, "/assets") => source_assets_response(inspector, request.uri().query()),
+		(&Method::GET, "/assets") => assets_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets/source") => source_asset_response(inspector, request.uri().query()),
 		(&Method::GET, "/events") => events_response(inspector, request.uri().query()),
 		(&Method::DELETE, "/") => {
@@ -198,14 +198,21 @@ fn resources_response(inspector: &DefaultInspector, query: Option<&str>) -> Resp
 	}
 }
 
-/// Lists the source assets with one extension, from a query naming exactly one `extension`.
-fn source_assets_response(inspector: &DefaultInspector, query: Option<&str>) -> Response<Body> {
-	let extension = match single_parameter("Source asset query", query, "extension", "bemx") {
-		Ok(extension) => extension,
-		Err(refusal) => return response(StatusCode::BAD_REQUEST, refusal),
+/// Lists the assets of one class, or the source assets with one extension, from a query naming exactly one `class` or
+/// one `extension`.
+fn assets_response(inspector: &DefaultInspector, query: Option<&str>) -> Response<Body> {
+	let listed = match query.map(|query| parse_query(query, [&["class"], &["extension"]])) {
+		Some(Ok([Some(class), None])) => inspector.assets(&[&class]).map(|assets| json_response(&assets)),
+		Some(Ok([None, Some(extension)])) => inspector.source_assets(&extension).map(|ids| json_response(&ids)),
+		_ => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				"Asset query is malformed. The most likely cause is a missing, empty, duplicate, or unknown parameter, or both of the known ones. Send exactly one `class`, such as `class=Mesh`, or one `extension`, such as `extension=bemx`.",
+			);
+		}
 	};
-	match inspector.source_assets(&extension) {
-		Ok(ids) => json_response(&ids),
+	match listed {
+		Ok(answer) => answer,
 		Err(error) => response(StatusCode::SERVICE_UNAVAILABLE, error),
 	}
 }
@@ -1365,11 +1372,13 @@ mod tests {
 			("GET", "/assets", "", 400),
 			("GET", "/assets?extension=", "", 400),
 			("GET", "/assets?kind=bemx", "", 400),
+			("GET", "/assets?class=Mesh&extension=glb", "", 400),
 			("GET", "/assets/source", "", 400),
 			("GET", "/assets/source?id=", "", 400),
 			// Valid queries without a resource manager.
 			("GET", "/resources?class=Mesh", "", 503),
 			("GET", "/assets?extension=bemx", "", 503),
+			("GET", "/assets?class=Mesh", "", 503),
 			("GET", "/assets/source?id=a.bemx", "", 404),
 			(
 				"POST",

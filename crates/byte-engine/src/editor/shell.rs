@@ -83,6 +83,8 @@ pub struct Shell {
 	pub(crate) pending: smallvec::SmallVec<[ShellAction; 4]>,
 	/// The editor's own camera, while the game window shows it instead of the game's.
 	pub(crate) view_camera: Option<Handle>,
+	/// The camera the game opened its window with, which other cameras in the scene don't replace.
+	pub(crate) game_camera: Option<Handle>,
 	/// The image the gym being browsed is drawn into, once the renderer opened it.
 	pub(crate) gym_image: Option<crate::ghi::ImageHandle>,
 	/// The image the window's preview is drawn into, once the renderer opened it.
@@ -103,6 +105,8 @@ pub struct Shell {
 	pub(crate) panels: Vec<panels::Registration>,
 	/// Normalized pointer position while dragging the gizmo (written only on change so the hint bar stays asleep).
 	pub(crate) dragged: Option<[f32; 2]>,
+	/// The name of the asset picked last that still loads or bakes, which the shell says it waits for.
+	pub(crate) preparing: Option<String>,
 	/// Whether a press ran a binding since the last modifiers went down, which finished what they started.
 	pub(crate) finished: bool,
 	/// Last fitted palette height used for hit-testing; see [`palette::contains`].
@@ -134,6 +138,7 @@ impl Shell {
 			pending: smallvec::SmallVec::new(),
 			gym_image: None,
 			view_camera: None,
+			game_camera: None,
 			preview: None,
 			drawer_open: true,
 			drawer_shown: 0.0,
@@ -143,6 +148,7 @@ impl Shell {
 			held: Default::default(),
 			panels: Vec::new(),
 			dragged: None,
+			preparing: None,
 			finished: false,
 			palette_height: 0.0,
 			drawer_gone: true,
@@ -176,12 +182,14 @@ impl Shell {
 
 	/// Active viewport camera for picking and gizmo rendering: the editor's fly camera if active, else the game's.
 	pub(crate) fn camera(&self) -> Option<Handle> {
-		self.view_camera.or_else(|| {
-			self.scene
-				.iter()
-				.find(|entity| entity.camera.is_some())
-				.map(|entity| entity.handle)
-		})
+		self.view_camera.or_else(|| self.game_view().map(|entity| entity.handle))
+	}
+
+	/// The camera the game shows: its window's, or else the first of the scene.
+	pub(crate) fn game_view(&self) -> Option<&SceneEntity> {
+		let mut cameras = self.scene.iter().filter(|entity| entity.camera.is_some());
+		let first = cameras.clone().next();
+		cameras.find(|entity| Some(entity.handle) == self.game_camera).or(first)
 	}
 
 	/// Bitmask of the first 64 [`Self::panels`] whose component type `entity` possesses.
@@ -226,6 +234,9 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	root.element("gym").component(async |ctx| gym_view::gym_view(ctx).await).await;
 	root.element("palette").component(async |ctx| palette_view(ctx).await).await;
 	root.element("toasts").component(async |ctx| toasts::toasts(ctx).await).await;
+	root.element("preparing")
+		.component(async |ctx| hint_bar::preparing(ctx).await)
+		.await;
 	root.element("hints")
 		.component(async |ctx| hint_bar::hint_bar(ctx).await)
 		.await;
@@ -489,7 +500,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 							shell
 								.thumbnails
 								.get(&entry.label)
-								.filter(|_| entry.kind.has_thumbnail())
+								.filter(|_| entry.has_thumbnail())
 								.cloned()
 						})
 						.collect();
@@ -636,6 +647,11 @@ async fn palette_row(
 			.text(detail, |t| t.font_size(11.5).font(VALUE_FONT).style([solid(MUTED)]))
 			.await;
 	}
+	if !entry.baked {
+		row.element("unbaked")
+			.text("Not baked yet", |t| t.font_size(11.5).style([solid(ACCENT_LIGHT)]))
+			.await;
+	}
 }
 
 /// Draws the icon of what choosing an entry of `kind` does, or a tinted square when the editor has no icon for it.
@@ -663,7 +679,8 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::BrowseGym
 		| palette::Kind::Gym
 		| palette::Kind::Waypoint(_)
-		| palette::Kind::SaveWaypoint => [hex(0xC9A4FF, 1.0), hex(0x8B5CF6, 1.0)],
+		| palette::Kind::SaveWaypoint
+		| palette::Kind::SaveCamera => [hex(0xC9A4FF, 1.0), hex(0x8B5CF6, 1.0)],
 	}
 }
 

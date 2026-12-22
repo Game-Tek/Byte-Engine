@@ -738,6 +738,32 @@ pub async fn load_font(resource_manager: &resource_management::ResourceManager, 
 	})
 }
 
+/// The `UiFontLoader` struct loads UI font assets on the application's loading thread so startup never blocks on font
+/// decoding or baking.
+pub struct UiFontLoader {
+	pub(crate) resources: crate::core::EntityHandle<resource_management::ResourceManager>,
+}
+
+impl crate::rendering::resources::loading::LoadPipeline for UiFontLoader {
+	type Key = String;
+	type Request = String;
+	type Resident = Arc<[u8]>;
+
+	fn key(request: &Self::Request) -> Self::Key {
+		request.clone()
+	}
+
+	async fn load(
+		&self,
+		id: String,
+		_lane: &mut crate::rendering::resources::loading::LoaderLane<Self>,
+	) -> Result<Arc<[u8]>, crate::rendering::resources::loading::LoadError> {
+		load_font(&self.resources, &id)
+			.await
+			.map_err(crate::rendering::resources::loading::LoadError)
+	}
+}
+
 fn collect_font_files(path: &Path, depth: usize) -> Vec<PathBuf> {
 	let mut fonts = Vec::new();
 

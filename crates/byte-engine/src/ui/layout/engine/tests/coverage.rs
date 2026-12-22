@@ -79,9 +79,7 @@ fn a_backdrop_blur_panel_covers_its_box_with_blur() {
 			c.width(60.into()).height(30.into()).absolute_position(40, 50).corner_radius(6.0).style(ConcreteLayer::default().backdrop_blur(16.0))
 		}).await;
 		root.element("faint").container(|c| {
-			c.size(20.into()).absolute_position(150, 150).style(
-				ConcreteLayer::default().color(RGBA::new(1.0, 1.0, 1.0, 0.5).into()).backdrop_blur(16.0),
-			)
+			c.size(20.into()).absolute_position(150, 150).opacity(0.5).style(ConcreteLayer::default().backdrop_blur(16.0))
 		}).await;
 	});
 	assert!(opaque.is_empty(), "{opaque:?}");

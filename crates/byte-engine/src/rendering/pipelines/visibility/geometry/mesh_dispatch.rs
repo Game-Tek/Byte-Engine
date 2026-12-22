@@ -22,6 +22,7 @@ use super::super::layout::{
 	MAX_ADDRESSABLE_INSTANCES, MAX_INSTANCE_MESHLETS, MESHLET_CULLING_TASK_GROUP_SIZE, ShaderPrimitiveLod,
 };
 use super::super::scene::{DrawnMeshInstance, RenderInfo};
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, PipelineRef};
 
 pub(crate) const MAX_WORK_ITEMS_PER_INSTANCE: usize = MAX_INSTANCE_MESHLETS.div_ceil(MESHLET_CULLING_TASK_GROUP_SIZE as usize);
@@ -141,6 +142,7 @@ impl MeshWork {
 	/// build pipelines. `meshes` and `primitive_lods` are the instance and detail level records the build reads.
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		scene: crate::rendering::SetBinder<'_>,
 		mesh_instances: ghi::BufferHandle<[ShaderMeshInstance]>,
@@ -170,7 +172,7 @@ impl MeshWork {
 			"Visibility Mesh Work Dispatches",
 			ghi::Uses::Storage | ghi::Uses::Indirect,
 		));
-		let descriptor_set = super::super::layout::set_layouts::create_set(
+		let descriptor_set = layouts.create_set(
 			context,
 			super::super::layout::set_layouts::WORK_BUILD,
 			"Visibility Mesh Work Set",

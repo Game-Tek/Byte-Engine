@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::{CellSettings, stored_components};
+use super::{CellSettings, ProxySurfaceSource, stored_components};
 use crate::{
 	asset::{
 		self,
@@ -12,17 +12,123 @@ use crate::{
 				level::{LevelAssetHandler, Object, Value},
 				usd::UsdAssetHandler,
 			},
-			shaders::bema::tests::MinimalTestShaderGenerator,
+			shaders::{
+				bema::{BEMAAssetHandler, tests::MinimalTestShaderGenerator},
+				besl::BESLShaderAssetHandler,
+			},
 		},
 		manager::AssetManager,
 		provenance::BakeInput,
+		proxy::{ProxyLayer, ProxySurface, ProxySurfaceBaker, ProxySurfaceRequest, proxy_layer_id, proxy_material_id},
 	},
 	r#async,
 	processing::processors::mesh::MeshPrecision,
 	resource,
 	resource::{reader::read_target::ReadTargetsMut, resource_manager::ResourceManager},
-	resources::geometry::{level::Level, mesh::Mesh},
+	resources::{
+		geometry::{level::Level, mesh::Mesh},
+		image::Image,
+		shading::material::Variant,
+	},
+	shader::{
+		ShaderGenerationSettings,
+		program::{AssembledArm, AssembledMaterial, LinkingShaderCompiler, MaterialParameter, ProgramGenerator, ProgramModules},
+	},
+	types::{AlphaMode, Streams, VertexSemantics},
 };
+
+/// The assets a surface bake reads besides the level: the ray generation shader, and the material of baked surfaces.
+const TRACE_SHADER: &str = "trace.besl";
+const HIT_SHADER: &str = "hit.uber";
+const PROXY_MATERIAL: &str = "proxy.bema";
+
+/// The `SurfaceTestGenerator` struct builds empty programs for the test materials, and assembles [`HIT_SHADER`] from
+/// them, so a surface bake runs without a renderer.
+struct SurfaceTestGenerator;
+
+impl ProgramGenerator for SurfaceTestGenerator {
+	fn identity(&self) -> u64 {
+		0
+	}
+
+	fn generate<'a>(
+		&self,
+		graph: &'a crate::formats::bemx::Graph,
+		parameters: &'a [MaterialParameter],
+		embedded: &'a [AssembledArm<'a>],
+		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
+	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
+		MinimalTestShaderGenerator.generate(graph, parameters, embedded, modules, read)
+	}
+
+	fn assembles(&self, id: &str) -> bool {
+		id == HIT_SHADER
+	}
+
+	fn assembled_key(&self, _: &str, material: &AssembledMaterial<'_>) -> Result<Option<u32>, String> {
+		Ok(Some(material.identity as u32))
+	}
+
+	fn generate_assembled<'a>(
+		&self,
+		_: &str,
+		_: &'a [AssembledArm<'a>],
+		_: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
+	) -> Result<(besl::parser::Node<'a>, ShaderGenerationSettings), String> {
+		Ok((
+			besl::parser::Node::root_with_children(vec![besl::parser::Node::main_function(Vec::new())]),
+			ShaderGenerationSettings::compute(utils::Extent::square(8)),
+		))
+	}
+}
+
+/// The `PaintingBaker` struct stands in for the renderer's baker: it fills every texture with one value, and its
+/// albedo's coverage with `coverage`.
+struct PaintingBaker {
+	coverage: u8,
+}
+
+impl ProxySurfaceBaker for PaintingBaker {
+	fn identity(&self) -> u64 {
+		0
+	}
+
+	fn ray_generation(&self) -> &'static str {
+		TRACE_SHADER
+	}
+
+	fn hit_shader(&self) -> &'static str {
+		HIT_SHADER
+	}
+
+	fn material(&self) -> &'static str {
+		PROXY_MATERIAL
+	}
+
+	fn bake(&self, request: ProxySurfaceRequest) -> Box<dyn FnOnce(ResourceManager) -> Result<ProxySurface, String> + Send> {
+		let coverage = self.coverage;
+		Box::new(move |_| {
+			let vertices = request.positions.len();
+			if request.indices.is_empty() || request.normals.len() != vertices || request.uvs.len() != vertices {
+				return Err("that the request holds no unwrapped triangles".to_string());
+			}
+			if request.sources.is_empty() || request.hit_shader.keys.is_empty() {
+				return Err("that the request names no sources or no materials".to_string());
+			}
+			let texels = (request.sampling.side * request.sampling.side) as usize;
+			let fill = |texel: [u8; 4]| texel.repeat(texels);
+			Ok(ProxySurface {
+				layers: [
+					fill([200, 100, 50, coverage]),
+					fill([128, 128, 255, 255]),
+					fill([255, 128, 0, 255]),
+				],
+			})
+		})
+	}
+}
 
 /// A cube one meter wide around its origin.
 const BOX: &str = r#"#usda 1.0
@@ -37,17 +143,40 @@ def Mesh "box"
 
 const BOX_MESH: &str = "box.usda#mesh/box";
 
-/// Returns an asset manager holding `files` and `box.usda`, with the handlers of levels and stages.
+/// Returns an asset manager holding `files` and `box.usda`, with the handlers of levels and stages, and a baker
+/// that paints the surfaces of proxies with full coverage.
 fn asset_manager(files: &[(&'static str, &str)]) -> AssetManager {
+	let mut manager = asset_manager_without_baker(files);
+	manager.set_proxy_surface_baker(PaintingBaker { coverage: 255 });
+	manager
+}
+
+/// Returns an asset manager holding `files`, `box.usda`, and what a surface bake reads, with the handlers of levels
+/// and stages but no proxy surface baker.
+fn asset_manager_without_baker(files: &[(&'static str, &str)]) -> AssetManager {
 	let assets = asset::storage_backend::tests::TestStorageBackend::new();
 	assets.add_file("box.usda", BOX.as_bytes());
+	assets.add_file(TRACE_SHADER, b"main: fn () -> void {}\n");
+	assets.add_file("trace.besl.bead", br#"{ "stage": "RayGeneration" }"#);
+	// The stand-in for the engine's proxy material declares no textures, so the tests need no image handler.
+	assets.add_file(PROXY_MATERIAL, br#"{ "domain": "World", "graph": "proxy.bemx", "variables": [] }"#);
+	assets.add_file(
+		"proxy.bemx",
+		br#"{ nodes: [
+			{ name: "color", node: "constant", value: [1, 1, 1] },
+			{ name: "surface", node: "surface", base_color: "color" },
+		] }"#,
+	);
 	for (name, source) in files {
 		assets.add_file(name, source.as_bytes());
 	}
 	let mut manager = AssetManager::new(assets, resource::storage_backend::MemoryStorageBackend::new());
-	manager.set_program_generator("World", MinimalTestShaderGenerator);
+	manager.set_program_generator("World", SurfaceTestGenerator);
+	manager.set_shader_compiler(LinkingShaderCompiler);
 	manager.add_asset_handler(UsdAssetHandler);
 	manager.add_asset_handler(LevelAssetHandler::default());
+	manager.add_asset_handler(BEMAAssetHandler);
+	manager.add_asset_handler(BESLShaderAssetHandler);
 	manager
 }
 
@@ -296,7 +425,8 @@ async fn cells_and_proxies_bake_when_requested_before_their_level() {
 #[r#async::test]
 async fn a_proxys_material_variants_are_inputs_of_its_bake() {
 	let source = stage([([1.0, 0.0, 1.0], 1.0), ([3.0, 0.0, 1.0], 1.0)]);
-	let manager = asset_manager(&[("town.usda", &source), ("town.usda.bead", "{ cells: { size: 10 } }")]);
+	let settings = r#"{ cells: { size: 10, proxy: { surface: "source" } } }"#;
+	let manager = asset_manager_without_baker(&[("town.usda", &source), ("town.usda.bead", settings)]);
 	let id = "town.usda#proxies/0/0/-1";
 	manager.bake(id).await.expect("the proxy should bake");
 
@@ -318,6 +448,75 @@ async fn a_proxys_material_variants_are_inputs_of_its_bake() {
 	assert_eq!(proxy.materials.len(), 1);
 	let variant = format!("resource:{}", proxy.materials[0].id().as_ref());
 	assert!(inputs.contains(&variant), "{variant} should be among {inputs:#?}");
+}
+
+/// Returns the stored variant `id`.
+async fn variant(resources: &ResourceManager, id: &str) -> Variant {
+	resources
+		.request::<Variant>(id)
+		.await
+		.unwrap_or_else(|_| panic!("variant '{id}' should be stored"))
+		.into_resource()
+}
+
+#[r#async::test]
+async fn a_baked_proxy_draws_with_one_material_and_textures_of_its_own() {
+	let source = stage([([1.0, 0.0, 1.0], 1.0), ([3.0, 0.0, 1.0], 1.0)]);
+	let files = [("town.usda", source.as_str()), ("town.usda.bead", "{ cells: { size: 10 } }")];
+	let id = "town.usda#proxies/0/0/-1";
+	let resources = bake(&files, &[id]).await;
+
+	let proxy = mesh(&resources, id).await;
+	assert_eq!(triangles(&proxy), 24);
+	let materials: Vec<String> = proxy.materials.iter().map(|material| material.id().to_string()).collect();
+	assert_eq!(materials, [proxy_material_id(id)]);
+	for primitive in &proxy.primitives {
+		assert!(primitive.stream(Streams::Vertices(VertexSemantics::UV), 0).is_some());
+		assert!(primitive.stream(Streams::Vertices(VertexSemantics::Normal), 0).is_some());
+		assert!(primitive.stream(Streams::Vertices(VertexSemantics::Color), 0).is_none());
+	}
+
+	let material = variant(&resources, &proxy_material_id(id)).await;
+	assert_eq!(material.alpha_mode, AlphaMode::Opaque);
+	for layer in ProxyLayer::ALL {
+		let texture = proxy_layer_id(id, layer);
+		let image = resources.request::<Image>(&texture).await;
+		// The boxes' 12 m² at the default error of 0.04 m ask for 87 texels a side, and the next power of two is 128.
+		assert_eq!(image.expect("the layer should be stored").resource().extent, [128, 128, 0], "{texture}");
+	}
+}
+
+#[r#async::test]
+async fn a_baked_proxy_with_clear_texels_is_masked() {
+	let source = stage([([1.0, 0.0, 1.0], 1.0)]);
+	let mut manager = asset_manager_without_baker(&[("town.usda", &source), ("town.usda.bead", "{ cells: { size: 10 } }")]);
+	manager.set_proxy_surface_baker(PaintingBaker { coverage: 0 });
+	let id = "town.usda#proxies/0/0/-1";
+	manager.bake(id).await.expect("the proxy should bake");
+	let resources = ResourceManager::from_boxed(manager.into_storage().1);
+	assert_eq!(variant(&resources, &proxy_material_id(id)).await.alpha_mode, AlphaMode::Mask(0.5));
+}
+
+#[r#async::test]
+async fn a_baked_surface_is_stored_by_its_proxys_bake() {
+	let source = stage([([1.0, 0.0, 1.0], 1.0)]);
+	let files = [("town.usda", source.as_str()), ("town.usda.bead", "{ cells: { size: 10 } }")];
+	// Asking for a texture before anything else bakes the proxy that stores it.
+	let texture = proxy_layer_id("town.usda#proxies/0/0/-1", ProxyLayer::Albedo);
+	let resources = bake(&files, &[&texture]).await;
+	mesh(&resources, "town.usda#proxies/0/0/-1").await;
+}
+
+#[r#async::test]
+async fn a_baked_proxy_needs_a_surface_baker() {
+	let source = stage([([1.0, 0.0, 1.0], 1.0)]);
+	let id = "town.usda#proxies/0/0/-1";
+	let baked = asset_manager_without_baker(&[("town.usda", &source), ("town.usda.bead", "{ cells: { size: 10 } }")]);
+	assert!(baked.bake(id).await.is_err());
+
+	let settings = r#"{ cells: { size: 10, proxy: { surface: "source" } } }"#;
+	let kept = asset_manager_without_baker(&[("town.usda", &source), ("town.usda.bead", settings)]);
+	kept.bake(id).await.expect("a proxy that keeps its materials needs no baker");
 }
 
 #[r#async::test]
@@ -408,6 +607,10 @@ async fn invalid_settings_fail_the_bake() {
 		"{ cells: { size: 10, proxy: { error: 0 } } }",
 		"{ cells: { size: 10, proxy: { triangles: 999 } } }",
 		"{ cells: { size: 10, proxy: { triangles: 1000001 } } }",
+		"{ cells: { size: 10, proxy: { surface: \"painted\" } } }",
+		"{ cells: { size: 10, proxy: { resolution: 32 } } }",
+		"{ cells: { size: 10, proxy: { resolution: 100 } } }",
+		"{ cells: { size: 10, proxy: { resolution: 8192 } } }",
 	] {
 		let manager = asset_manager(&[("town.usda", &source), ("town.usda.bead", settings)]);
 		assert!(manager.bake("town.usda").await.is_err(), "{settings}");
@@ -426,6 +629,8 @@ fn settings_default_from_the_cell_size() {
 			distance: 512.0,
 			error: 0.512,
 			triangles: 50_000,
+			surface: ProxySurfaceSource::Baked,
+			resolution: 512,
 			precision: MeshPrecision::default(),
 		}
 	);

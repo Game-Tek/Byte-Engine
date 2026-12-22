@@ -24,6 +24,19 @@ pub trait PipelineManager {
 		std::any::type_name::<Self>().rsplit("::").next().unwrap_or_default()
 	}
 
+	/// Attempts to finish building GPU state that depends on compiled pipeline layouts.
+	///
+	/// Returns `true` once the manager is ready to update and prepare frames. A manager whose state needs no
+	/// deferred layout setup is ready immediately.
+	fn try_build(&mut self, _context: &mut ghi::implementation::Context) -> bool {
+		true
+	}
+
+	/// Reports whether the manager has finished building its GPU state.
+	fn is_ready(&self) -> bool {
+		true
+	}
+
 	/// Adopts scene messages and requests resources before new windows are created.
 	///
 	/// The application calls this after publishing the tick's changes and without borrowing the graphics
@@ -54,7 +67,7 @@ pub trait PipelineManager {
 	/// [`SceneBackgroundFrame`]. A manager that asked for none ignores it.
 	///
 	/// `fields` holds the application's vector fields as this frame shows them. A manager whose shaders read fields
-	/// resolves their names with [`Fields::slot`] and binds [`Fields::set`]; see [`Fields`].
+	/// resolves their names with [`Fields::slot`] and binds them with [`Fields::write`]; see [`Fields`].
 	///
 	/// Return one command per sink that renders this frame, paired with that sink's [`Sink::index`]. A sink without
 	/// an entry records nothing, so the renderer clears the targets this manager would have written first.

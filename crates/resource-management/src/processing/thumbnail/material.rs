@@ -7,9 +7,14 @@ use std::fmt::Write as _;
 
 use besl::parser::Node;
 
-use crate::formats::bemx::{
-	self,
-	besl::{Backdrop, Coordinates, Input, LowerError, Lowering, March, Stage},
+use super::{THUMBNAIL_EXTENT, impostor_view};
+use crate::{
+	asset::impostor::{IMPOSTOR_DOMAIN, IMPOSTOR_PROPERTIES},
+	formats::bemx::{
+		self,
+		besl::{Backdrop, Coordinates, Input, LowerError, Lowering, March, Stage},
+	},
+	processing::processors::impostor::{ImpostorLayer, ImpostorProjection},
 };
 
 /// The kernel helpers every thumbnail program starts with.
@@ -42,24 +47,36 @@ pub(crate) struct MaterialProgram {
 	pub(crate) source: String,
 	/// The image of each texture the source samples, in slot order from [`FIRST_TEXTURE_SLOT`].
 	pub(crate) images: Vec<String>,
+	/// The least longer side, in texels, of the image levels that show the material sharply.
+	pub(crate) image_side: u32,
 }
 
 /// Writes the program that draws the surface `graph` describes, reading each parameter from `parameters` by name.
 ///
+/// A material of the `Impostor` domain shows one frame of its atlas, which spans the circle other materials show their
+/// sphere in.
+///
 /// Fails when the graph reads a value a thumbnail has none of, such as the scene behind the surface, or a parameter
 /// `parameters` doesn't give.
 pub(crate) fn material_program(
+	domain: &str,
 	graph: &bemx::Graph,
 	parameters: &[(String, ParameterValue)],
 ) -> Result<MaterialProgram, String> {
 	let surface = *graph.surface();
-	let mut lowering = Lowering::new(
-		graph,
-		ThumbnailStage {
-			parameters,
-			textures: Vec::new(),
-		},
-	);
+	let mut stage = ThumbnailStage {
+		parameters,
+		textures: Vec::new(),
+		impostor: domain == IMPOSTOR_DOMAIN,
+	};
+	let mut surface_source = String::with_capacity(1024);
+	let mut image_side = THUMBNAIL_EXTENT;
+	if stage.impostor {
+		let (prologue, frames) = impostor_prologue(&mut stage).map_err(describe_lower_error)?;
+		surface_source.push_str(&prologue);
+		image_side *= frames;
+	}
+	let mut lowering = Lowering::new(graph, stage);
 
 	// The surface's inputs, each written as a local of the name `material.besl` reads, or as its default.
 	let defaults: [(&str, Option<bemx::NodeId>, &str); 7] = [
@@ -86,7 +103,6 @@ pub(crate) fn material_program(
 	}
 	let (statements, stage) = lowering.finish();
 
-	let mut surface_source = String::with_capacity(1024);
 	for statement in &statements {
 		writeln!(surface_source, "\t{}", besl::write(statement).trim()).expect("Writing to a string never fails.");
 	}
@@ -125,7 +141,50 @@ pub(crate) fn material_program(
 				.expect("The stage only records textures the parameters give an image.")
 		})
 		.collect();
-	Ok(MaterialProgram { source, images })
+	Ok(MaterialProgram {
+		source,
+		images,
+		image_side,
+	})
+}
+
+/// Writes the statements that read an impostor's atlas at the pixel and declare [`IMPOSTOR_PROPERTIES`], and returns
+/// them with the atlas's frames per side.
+///
+/// The picture looks along the frame's own direction, so it is the frame as baked, without parallax or blending.
+fn impostor_prologue(stage: &mut ThumbnailStage) -> Result<(String, u32), LowerError> {
+	let mut layers = [0; 3];
+	for (slot, layer) in layers.iter_mut().zip(ImpostorLayer::ALL) {
+		*slot = stage.texture(layer.name())?;
+	}
+	let [albedo, normal_depth, surface] = layers;
+	let [frames, projection] = [stage.scalar("frames")?, stage.scalar("projection")?];
+	let frames = (frames as u32).max(2);
+	let (frame, axes) = impostor_view(ImpostorProjection::from_material_value(projection), frames);
+
+	let [column, row] = frame.map(|index| float_literal(index as f32));
+	let scale = float_literal(1.0 / frames as f32);
+	let [right, up, backward] = axes.map(|axis| format!("vec3f({})", axis.map(float_literal).join(", ")));
+	// A frame's columns run toward the viewer's left. Texels no frame covers hold no normal to normalize.
+	let source = format!(
+		"	let impostor_uv: vec2f = vec2f({column} + 0.5 - px * 0.5, {row} + 0.5 - py * 0.5) * {scale};
+	let impostor_albedo: vec4f = texture_lod(texture_{albedo}, impostor_uv, 0.0);
+	let impostor_normal_depth: vec4f = texture_lod(texture_{normal_depth}, impostor_uv, 0.0);
+	let impostor_surface: vec4f = texture_lod(texture_{surface}, impostor_uv, 0.0);
+	let impostor_base_color: vec3f = vec3f(impostor_albedo.x, impostor_albedo.y, impostor_albedo.z);
+	let impostor_coverage: f32 = impostor_albedo.w;
+	let impostor_mesh_normal: vec3f = vec3f(impostor_normal_depth.x, impostor_normal_depth.y, impostor_normal_depth.z) * 2.0 - vec3f(1.0, 1.0, 1.0);
+	let impostor_view_normal: vec3f = vec3f(dot(impostor_mesh_normal, {right}), dot(impostor_mesh_normal, {up}), dot(impostor_mesh_normal, {backward}));
+	let impostor_normal: vec3f = when dot(impostor_view_normal, impostor_view_normal) > 0.0001 {{
+		true => {{ normalize(impostor_view_normal) }}
+		false => {{ thumbnail_view }}
+	}};
+	let impostor_roughness: f32 = impostor_surface.x;
+	let impostor_metalness: f32 = impostor_surface.y;
+	let impostor_occlusion: f32 = impostor_surface.z;
+"
+	);
+	Ok((source, frames))
 }
 
 /// Rewords a lowering error for a thumbnail, whose sphere carries every input but the scene behind it.
@@ -145,6 +204,45 @@ struct ThumbnailStage<'p> {
 	parameters: &'p [(String, ParameterValue)],
 	/// The texture parameters the graph samples, in the order their slots follow [`FIRST_TEXTURE_SLOT`].
 	textures: Vec<String>,
+	/// Whether the material belongs to the `Impostor` domain, so [`impostor_prologue`] declares its properties.
+	impostor: bool,
+}
+
+impl ThumbnailStage<'_> {
+	/// Returns the index of the texture parameter `name` among the program's textures, adding it the first time.
+	fn texture(&mut self, name: &str) -> Result<usize, LowerError> {
+		let known = self
+			.parameters
+			.iter()
+			.any(|(parameter, value)| parameter == name && matches!(value, ParameterValue::Image(_)));
+		if !known {
+			return Err(LowerError::UnknownTexture { name: name.to_string() });
+		}
+		Ok(self.textures.iter().position(|known| known == name).unwrap_or_else(|| {
+			self.textures.push(name.to_string());
+			self.textures.len() - 1
+		}))
+	}
+
+	/// Returns the components of the parameter `name`, which must be of type `type`.
+	fn components(&self, name: &str, r#type: bemx::Type) -> Result<&[f32], LowerError> {
+		self.parameters
+			.iter()
+			.find_map(|(parameter, value)| match value {
+				ParameterValue::Components(components) if parameter == name && components.len() == r#type.width() => {
+					Some(components.as_slice())
+				}
+				_ => None,
+			})
+			.ok_or_else(|| LowerError::UnknownParameter {
+				name: name.to_string(),
+				r#type,
+			})
+	}
+
+	fn scalar(&self, name: &str) -> Result<f32, LowerError> {
+		self.components(name, bemx::Type::Float).map(|components| components[0])
+	}
 }
 
 impl<'a> Stage<'a> for ThumbnailStage<'_> {
@@ -166,27 +264,21 @@ impl<'a> Stage<'a> for ThumbnailStage<'_> {
 		}))
 	}
 
+	fn property(&mut self, name: &'a str, r#type: bemx::Type) -> Option<Node<'a>> {
+		(self.impostor && IMPOSTOR_PROPERTIES.contains(&(name, r#type))).then(|| Node::member_expression(name))
+	}
+
 	fn backdrop(&mut self, _: Backdrop, _: Node<'a>) -> Option<Node<'a>> {
 		None
 	}
 
+	/// A thumbnail's sphere isn't placed, so its object space is the world's and the normal only needs its length.
+	fn object_normal(&mut self, normal: Node<'a>) -> Option<Node<'a>> {
+		Some(Node::call("normalize", vec![normal]))
+	}
+
 	fn sample(&mut self, texture: &'a str, coordinates: Coordinates<'a>) -> Result<Node<'a>, LowerError> {
-		let known = self
-			.parameters
-			.iter()
-			.any(|(name, value)| name == texture && matches!(value, ParameterValue::Image(_)));
-		if !known {
-			return Err(LowerError::UnknownTexture {
-				name: texture.to_string(),
-			});
-		}
-		let index = match self.textures.iter().position(|known| known == texture) {
-			Some(index) => index,
-			None => {
-				self.textures.push(texture.to_string());
-				self.textures.len() - 1
-			}
-		};
+		let index = self.texture(texture)?;
 		// Compute kernels have no derivatives to pick a level with; the uploaded level is already near the sphere's size.
 		Ok(Node::call(
 			"texture_lod",
@@ -204,22 +296,7 @@ impl<'a> Stage<'a> for ThumbnailStage<'_> {
 	}
 
 	fn parameter(&mut self, name: &'a str, r#type: bemx::Type) -> Result<Node<'a>, LowerError> {
-		let unknown = || LowerError::UnknownParameter {
-			name: name.to_string(),
-			r#type,
-		};
-		let components = self
-			.parameters
-			.iter()
-			.find_map(|(parameter, value)| match value {
-				ParameterValue::Components(components) if parameter == name => Some(components),
-				_ => None,
-			})
-			.ok_or_else(unknown)?;
-		if components.len() != r#type.width() {
-			return Err(unknown());
-		}
-		Ok(literal(components))
+		self.components(name, r#type).map(literal)
 	}
 }
 
@@ -286,8 +363,26 @@ mod tests {
 			("albedo".to_string(), ParameterValue::Image("textures/albedo.png".to_string())),
 			("tint".to_string(), ParameterValue::Components(vec![1.0, 0.5, 0.25])),
 		];
-		let program = material_program(&graph, &parameters).expect("The material program should be written.");
+		let program = material_program("World", &graph, &parameters).expect("The material program should be written.");
 		assert_eq!(program.images, ["textures/albedo.png"]);
+
+		let builtins = besl::Builtins::new();
+		besl::compile_to_besl(&program.source, besl::Program::new(&builtins))
+			.unwrap_or_else(|error| panic!("The material program should compile: {error:?}\n{}", program.source));
+	}
+
+	/// A material that stores its normals in object space, as a baked proxy surface does, still gets a thumbnail.
+	#[test]
+	fn a_material_program_reads_an_object_space_normal() {
+		let graph = bemx::json::parse(
+			r#"{ nodes: [
+				{ name: "stored", node: "constant", value: [0.0, 2.0, 0.0] },
+				{ name: "normal", node: "transformnormal", in: "stored", fromspace: "object", tospace: "world" },
+				{ name: "surface", node: "surface", normal: "normal" },
+			] }"#,
+		)
+		.expect("The test graph should parse.");
+		let program = material_program("World", &graph, &[]).expect("The material program should be written.");
 
 		let builtins = besl::Builtins::new();
 		besl::compile_to_besl(&program.source, besl::Program::new(&builtins))

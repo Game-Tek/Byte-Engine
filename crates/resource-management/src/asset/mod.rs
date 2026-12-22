@@ -22,6 +22,7 @@ pub mod impostor;
 pub mod intercept;
 pub mod manager;
 pub mod post_process;
+pub mod proxy;
 pub mod provenance;
 pub mod validation;
 pub mod workers;
@@ -665,6 +666,77 @@ pub(crate) fn finish_mesh(
 	)
 }
 
+/// Bakes every image the variants `materials` sample, so a baker that draws with them finds each stored.
+///
+/// The impostor and proxy surface bakes call it before their bakers load the materials.
+pub(crate) async fn bake_material_images(
+	context: handler::BakeContext<'_>,
+	materials: impl IntoIterator<Item = &str>,
+) -> Result<(), handler::LoadErrors> {
+	use crate::resources::image::Image;
+	use crate::resources::shading::material::{ValueModel, Variant};
+
+	let mut images = Vec::<String>::new();
+	for material in materials {
+		let variant = context.request::<Variant>(material).await?;
+		for variable in &variant.resource().variables {
+			if let ValueModel::Image(image) = &variable.value
+				&& !images.iter().any(|known| known == image.id().as_ref())
+			{
+				images.push(image.id().to_string());
+			}
+		}
+	}
+	context.bake_dependencies::<Image>(&images, 8).await?;
+	Ok(())
+}
+
+/// Encodes a square image of `side × side` RGBA texels of 8 bits, rows from the top, with smaller levels and
+/// compression, and stores it under `id`. `coverage` is the alpha cutoff whose coverage the smaller levels keep, for
+/// an image whose alpha masks.
+///
+/// The impostor and proxy surface bakes store the layers their bakers drew with it.
+pub(crate) async fn store_rgba_image(
+	context: handler::BakeContext<'_>,
+	id: &str,
+	semantic: crate::processing::processors::Semantic,
+	gamma: crate::types::Gamma,
+	coverage: Option<f32>,
+	side: u32,
+	texels: Vec<u8>,
+) -> Result<(), handler::LoadErrors> {
+	use crate::processing::processors::{ImageProcessorSettings, OwnedImageSource, SourceChannels, SourceEncoding};
+
+	let settings = ImageProcessorSettings {
+		mips: true,
+		compression: true,
+		coverage,
+		cpu_readable: false,
+	};
+	let mut data = Vec::with_capacity_in(texels.len(), context.allocator());
+	data.extend_from_slice(&texels);
+	drop(texels);
+	let image = context
+		.image_processor()
+		.process_owned_in(
+			semantic,
+			gamma,
+			settings,
+			|| {
+				Ok(OwnedImageSource {
+					extent: utils::Extent::square(side),
+					channels: SourceChannels::RGBA,
+					encoding: SourceEncoding::U8,
+					data,
+				})
+			},
+			context.allocator(),
+		)
+		.await?;
+	let (asset, data) = image.into_asset(ResourceId::new(id));
+	context.store(asset, &data).await.map(drop)
+}
+
 /// Stores one generated model and returns the serialized reference used by its parent resource.
 pub(crate) async fn store_model<M: crate::Model>(
 	context: handler::BakeContext<'_>,
@@ -999,6 +1071,20 @@ mod mesh_lod_settings_tests {
 
 pub mod mounts;
 pub mod storage_backend;
+
+/// The `Asset` struct is one asset a tool offers a person to use, whether or not it was baked yet.
+///
+/// [`AssetManager::assets`](manager::AssetManager::assets) lists them. Request an unbaked one from the
+/// [`ResourceManager`](crate::ResourceManager) next, which bakes it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Asset {
+	/// The ID that names both the asset's source file and the resource it bakes to.
+	pub id: String,
+	/// The stored resource's class once baked, or every class the source file can bake to before.
+	pub classes: Vec<String>,
+	/// Whether the store holds a resource under the ID, even a stale one.
+	pub baked: bool,
+}
 
 pub use mounts::Mounts;
 pub use provenance::{BakeInput, Provenance};

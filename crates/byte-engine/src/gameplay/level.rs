@@ -61,6 +61,30 @@ pub fn level_entity_handle_from_root(root: Handle, entity: u32) -> Handle {
 	Handle::from_id(root.id() + 1 + entity)
 }
 
+/// The `LevelOrigin` struct says which level or prefab a spawn came from, so a tool can trace a spawned entity back to
+/// the file that places it.
+///
+/// [`Spawner::spawn`] publishes it on the spawn's root. Follow `world.factory::<LevelOrigin>().listener()` from before
+/// the spawn, and find an entity's spawn index with [`Self::entity`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelOrigin {
+	/// The ID of the level or prefab that was loaded.
+	pub id: String,
+	/// How many entities the loaded level or prefab itself holds, without those of the prefabs it places.
+	pub entities: u32,
+	/// Where the spawn was placed.
+	pub transform: Transform,
+}
+
+impl LevelOrigin {
+	/// Returns the spawn index of the level's own entity that spawned as `handle` under `root`, or `None` when `handle`
+	/// is the root, belongs to a prefab the level places, or isn't of this spawn.
+	pub fn entity(&self, root: Handle, handle: Handle) -> Option<u32> {
+		let index = handle.id().checked_sub(root.id())?.checked_sub(1)?;
+		(index < self.entities).then_some(index)
+	}
+}
+
 /// Payload field `{ "$entity": "<id>" }` referencing another entity in the same level/prefab; resolve via [`Self::handle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +128,19 @@ pub struct Loaded {
 	indices: HashMap<String, usize>,
 	/// Prebuilt collision shapes per referenced hull set ID so spawns share them without rebuilding.
 	hull_shapes: HashMap<String, Shapes>,
+}
+
+/// Whether the resource `id` is a hull set. Its ID always has a `hulls/` fragment, which tells it from a level's other
+/// resources without asking the store for each one's class.
+fn is_hull(id: &str) -> bool {
+	id.split_once('#')
+		.is_some_and(|(_, fragment)| fragment.starts_with(HULL_FRAGMENT_PREFIX))
+}
+
+/// Whether a spawn of `level` needs more than its payload from the store, which [`Loaded::complete`] reads: the prefabs
+/// it places and the hull sets its bodies name.
+pub(crate) fn needs_store(level: &Level) -> bool {
+	!level.instances.is_empty() || level.resources.iter().any(|link| is_hull(link.as_str()))
 }
 
 /// The `Template` struct is one baked level or prefab and its payload.
@@ -240,10 +277,7 @@ impl Loaded {
 		let mut missing = Vec::<&str>::new();
 		for link in self.templates.iter().flat_map(|template| &template.level.resources) {
 			let id = link.as_str();
-			let is_hull = id
-				.split_once('#')
-				.is_some_and(|(_, fragment)| fragment.starts_with(HULL_FRAGMENT_PREFIX));
-			if is_hull && !self.hull_shapes.contains_key(id) && !missing.contains(&id) {
+			if is_hull(id) && !self.hull_shapes.contains_key(id) && !missing.contains(&id) {
 				missing.push(id);
 			}
 		}
@@ -592,6 +626,14 @@ impl Spawner {
 			Some(parent) => world.factory::<SceneNode>().derive(root, SceneNode::under(parent)),
 			None => world.factory::<Scene>().derive(root, Scene),
 		}
+		world.factory::<LevelOrigin>().derive(
+			root,
+			LevelOrigin {
+				id: root_id.clone(),
+				entities: loaded.templates[0].level.entities,
+				transform: placement.transform,
+			},
+		);
 		for (expansion, planned) in expansions.iter().enumerate() {
 			let template = &templates[planned.template];
 			let owner = planned.owner.map_or(root, |(owner, entity)| handle(owner, entity));

@@ -15,13 +15,14 @@ use crate::shader::generator::{ShaderGenerationSettings, Stages};
 use crate::types::{AlphaMode, ShaderTypes};
 
 /// Lowers a material's BEMX graph into renderer-specific BESL (install per domain via `AssetManager::set_program_generator`, using [`bemx::besl::Lowering`]).
+/// Methods taking `read` must report every application parameter (e.g. `render.decals.enabled`) that affected their result or [`Self::embedded_domains`]/[`Self::assembles`]/[`Self::assembled_key`] so bakes invalidate accurately.
 pub trait ProgramGenerator: Send + Sync {
 	/// Returns the producer asset to link against when this generator bakes a raster fragment.
 	fn raster_producer(&self) -> Option<&str> {
 		None
 	}
 
-	/// Fingerprint of generator code/config (excluding graph, params, and modules) recorded to invalidate stale bakes.
+	/// Fingerprint of generator code/non-parameter config (excluding graph, material/reported params, and modules) recorded to invalidate stale bakes.
 	fn identity(&self) -> u64;
 
 	/// Asset-root module sets this generator imports; tracked as bake inputs and passed to `generate` via [`ProgramModules`].
@@ -48,6 +49,7 @@ pub trait ProgramGenerator: Send + Sync {
 		parameters: &'a [MaterialParameter],
 		embedded: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String>;
 
 	/// Builds the optional closest-hit BESL program stored alongside [`Self::generate`] for ray tracing.
@@ -56,8 +58,9 @@ pub trait ProgramGenerator: Send + Sync {
 		graph: &'a bemx::Graph,
 		parameters: &'a [MaterialParameter],
 		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<Option<besl::parser::Node<'a>>, String> {
-		let _ = (graph, parameters, modules);
+		let _ = (graph, parameters, modules, read);
 		Ok(None)
 	}
 
@@ -80,8 +83,12 @@ pub trait ProgramGenerator: Send + Sync {
 	}
 
 	/// Per-stage specialization constants from [`VariantModel::variable_values`] (used at pipeline creation, or AOT-baked on DX12 via `SHADER_VARIANTS`).
-	fn specializations(&self, variable_values: &[Option<&[f32]>]) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
-		let _ = variable_values;
+	fn specializations(
+		&self,
+		variable_values: &[Option<&[f32]>],
+		read: &mut dyn FnMut(&str),
+	) -> Vec<(ShaderTypes, Vec<SpecializationConstant>)> {
+		let _ = (variable_values, read);
 		Vec::new()
 	}
 
@@ -91,8 +98,9 @@ pub trait ProgramGenerator: Send + Sync {
 		id: &str,
 		arms: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<(besl::parser::Node<'a>, ShaderGenerationSettings), String> {
-		let _ = (id, arms, modules);
+		let _ = (id, arms, modules, read);
 		Err(NO_ASSEMBLED_SHADERS.to_string())
 	}
 }
@@ -204,9 +212,12 @@ impl ParameterKind {
 /// Adapts standalone BESL ASTs before linking (install via `AssetManager::set_program_transform`; materials use [`ProgramGenerator`]).
 pub trait ProgramTransform: Send + Sync {
 	/// Returns `program` adapted to the renderer, before it links.
-	fn transform<'a>(&self, program: besl::parser::Node<'a>) -> besl::parser::Node<'a>;
+	///
+	/// Call `read` with the full name of each application parameter that decides the result for this program, such as
+	/// `render.gtao.enabled`. The bake records it, so changing the parameter makes only the shaders that depend on it stale.
+	fn transform<'a>(&self, program: besl::parser::Node<'a>, read: &mut dyn FnMut(&str)) -> besl::parser::Node<'a>;
 
-	/// Fingerprint of transform code/config recorded with standalone shaders to invalidate stale bakes.
+	/// Fingerprint of transform code/non-parameter config (excluding reported parameters) recorded with standalone shaders to invalidate stale bakes.
 	fn identity(&self) -> u64;
 }
 

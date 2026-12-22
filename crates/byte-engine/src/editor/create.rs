@@ -3,6 +3,7 @@
 //! The pure functions here build the IDs and source text; [`create`] reads what it needs from the application's
 //! sources and writes the result through the inspector, which creates the folder when it doesn't exist.
 
+use resource_management::asset::Asset;
 use serde_json::{Value, json};
 
 use super::views::palette::{self, Create};
@@ -61,31 +62,26 @@ fn has(ids: &[String], stem: &str, extension: &str) -> bool {
 	})
 }
 
-/// The root materials among the application's `.bema` sources, as their IDs with the IDs of their graphs. A source
-/// that can't be read or parsed is left out, as is a variant.
-pub(super) fn root_materials(app: &GraphicsApplication) -> Vec<(String, String)> {
-	materials(app)
-		.filter_map(|(id, material)| Some((id, root_graph(&material)?)))
-		.collect()
+/// The root materials among the `.bema` sources in `assets`, with the IDs of their graphs. A source that can't be read
+/// or parsed is left out, as is a variant.
+pub(super) fn root_materials<'a>(app: &GraphicsApplication, assets: &'a [Asset]) -> impl Iterator<Item = (&'a Asset, String)> {
+	materials(app, assets).filter_map(|(asset, material)| Some((asset, root_graph(&material)?)))
 }
 
-/// The variants among the application's `.bema` sources: those with a `parent`. A source that can't be read or parsed
-/// is left out.
-pub(super) fn variants(app: &GraphicsApplication) -> Vec<String> {
-	materials(app)
+/// The variants among the `.bema` sources in `assets`: those with a `parent`. A source that can't be read or parsed is
+/// left out.
+pub(super) fn variants<'a>(app: &GraphicsApplication, assets: &'a [Asset]) -> impl Iterator<Item = &'a Asset> {
+	materials(app, assets)
 		.filter(|(_, material)| material.get("parent").is_some())
-		.map(|(id, _)| id)
-		.collect()
+		.map(|(asset, _)| asset)
 }
 
-/// Every `.bema` source of the application that reads and parses, with its parsed source.
-fn materials(app: &GraphicsApplication) -> impl Iterator<Item = (String, Value)> + '_ {
-	let ids = app.inspector().source_assets("bema").unwrap_or_else(|error| {
-		log::warn!("The palette couldn't list the game's materials. {error}");
-		Vec::new()
-	});
-	ids.into_iter()
-		.filter_map(|id| read_material(app, &id).ok().map(|material| (id, material)))
+/// Every `.bema` source in `assets` that reads and parses, with its parsed source.
+fn materials<'a>(app: &GraphicsApplication, assets: &'a [Asset]) -> impl Iterator<Item = (&'a Asset, Value)> {
+	assets
+		.iter()
+		.filter(|asset| asset.id.ends_with(".bema"))
+		.filter_map(|asset| read_material(app, &asset.id).ok().map(|material| (asset, material)))
 }
 
 /// Reads and parses the `.bema` source `id`.

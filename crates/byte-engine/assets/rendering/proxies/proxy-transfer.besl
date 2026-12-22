@@ -1,0 +1,100 @@
+// Records the surfaces a cell's proxy stands for: from each texel of the proxy's textures, casts rays against the
+// proxy's normal into the cell's real meshes and sums what the closest-hit shader reads where each ray stops.
+//
+// This is the ray-cast form of attribute transfer after simplification ("A general method for preserving attribute
+// values on simplified meshes", Cignoni et al., 1998): the detailed surface's attributes are resampled into a texture
+// over the simplified one. A ray starts above the proxy, since simplification moves the proxy to either side of the
+// surface it stands for, and runs through it for the same distance again. The levels reference specifies the rays,
+// where they stop, and what a texel keeps; the bake divides the sums on the CPU.
+//
+// Each invocation owns its texel, so its sums need no atomics.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::scene::*;
+use ::byte_engine::rendering::visibility::layouts::ray_traced_scene::*;
+use ::byte_engine::rendering::visibility::layouts::sampling::*;
+// The texels come from the lightmap bake's raster, as its `LightmapTexel`.
+use ::byte_engine::rendering::lightmaps::layouts::lightmap_bake::*;
+use ::byte_engine::rendering::proxies::layouts::proxy_transfer::*;
+
+main: fn (input: StageInput, scene: Scene, ray_traced_scene: RayTracedScene, proxy_transfer: ProxyTransfer) -> void {
+	let texel_index: u32 = input.launch_index.x + proxy_transfer.proxy_transfer_parameters.launch_offset;
+	when texel_index >= proxy_transfer.proxy_transfer_parameters.texel_count {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let texel: LightmapTexel = proxy_transfer.proxy_transfer_texels[texel_index];
+	let width: f32 = proxy_transfer.proxy_transfer_parameters.width;
+	let reach: f32 = proxy_transfer.proxy_transfer_parameters.reach;
+	let basis: Basis = orthonormal_basis(texel.normal);
+	let direction: vec3f = vec3f(0.0, 0.0, 0.0) - texel.normal;
+	let above: vec3f = texel.position + texel.normal * reach;
+
+	let color: vec3f = vec3f(0.0, 0.0, 0.0);
+	let normal: vec3f = vec3f(0.0, 0.0, 0.0);
+	let surface: vec3f = vec3f(0.0, 0.0, 0.0);
+	let covered: f32 = 0.0;
+	let clear: f32 = 0.0;
+	for (let ray: u32 = 0; ray < PROXY_TRANSFER_RAYS; ray = ray + 1) {
+		// The four diagonals of the texel, a quarter of its width along each axis of the surface's plane.
+		let along: vec2f = vec2f(f32(ray & 1) - 0.5, f32(ray >> 1) - 0.5) * (width * 0.5);
+		let origin: vec3f = above + basis.tangent * along.x + basis.bitangent * along.y;
+		let remaining: f32 = reach * 2.0;
+		let passed_mask: bool = false;
+		let stopped: bool = false;
+		for (let pass: u32 = 0; pass <= PROXY_TRANSFER_PASSES; pass = pass + 1) {
+			let hit: Hit = intersect(ray_traced_scene.scene_structure, 255, origin, direction, 0.0, remaining);
+			when hit.distance < 0.0 {
+				true => {
+					break;
+				}
+				false => {}
+			}
+			let read: ProxyTransferSurface = invoke(
+				hit,
+				ProxyTransferSurface(width, PROXY_TRANSFER_PASSED, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, 0.0))
+			);
+			when read.stop == PROXY_TRANSFER_STOPPED {
+				true => {
+					color = color + read.base_color;
+					normal = normal + read.normal;
+					surface = surface + read.surface;
+					stopped = true;
+					break;
+				}
+				false => {}
+			}
+			when read.stop == PROXY_TRANSFER_CLEAR {
+				true => {
+					passed_mask = true;
+				}
+				false => {}
+			}
+			let step: f32 = hit.distance + PROXY_TRANSFER_STEP;
+			origin = origin + direction * step;
+			remaining = remaining - step;
+			when remaining <= 0.0 {
+				true => {
+					break;
+				}
+				false => {}
+			}
+		}
+		when stopped {
+			true => {
+				covered = covered + 1.0;
+			}
+			false => when passed_mask {
+				true => {
+					clear = clear + 1.0;
+				}
+				false => {}
+			}
+		}
+	}
+	proxy_transfer.proxy_transfer_color[texel_index] = vec4f(color.x, color.y, color.z, covered);
+	proxy_transfer.proxy_transfer_normal[texel_index] = vec4f(normal.x, normal.y, normal.z, clear);
+	proxy_transfer.proxy_transfer_surface[texel_index] = vec4f(surface.x, surface.y, surface.z, 0.0);
+}

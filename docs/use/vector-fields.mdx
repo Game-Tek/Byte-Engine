@@ -179,11 +179,11 @@ main: fn (input: StageInput, fields: Fields) -> void {
 }
 ```
 
-On the Rust side, bind `fields.set()` where your pipeline takes the layer, built with `fields.layout()`, as
-[Share a descriptor set between shaders](/docs/use/shared-descriptor-sets) shows. Resolve the name with
-`fields.slot("wind")` and pass the slot to the shader, here in a push constant. Pass `u32::MAX` while the name
-resolves to nothing; that slot reads zero. Resolve the name again whenever `fields.generation()` changes, which is
-when a field was created or deleted.
+On the Rust side, create a set for the layer, as
+[Share a descriptor set between shaders](/docs/use/shared-descriptor-sets) shows, and fill it with
+`fields.write(frame, layout.binder(set))`. Resolve the name with `fields.slot("wind")` and pass the slot to the
+shader, here in a push constant. Pass `u32::MAX` while the name resolves to nothing; that slot reads zero. Whenever
+`fields.generation()` changes, which is when a field was created or deleted, write the set and resolve the name again.
 
 ## Remove a field
 

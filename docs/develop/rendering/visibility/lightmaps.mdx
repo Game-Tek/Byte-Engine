@@ -22,8 +22,9 @@ Guiding for Production Lightmap Baking" (Silvennoinen and Sloan, 2019).
 
 `gameplay/level/lightmap.rs` holds `LightmapAssetHandler`, which BELD runs for
 each `.lightmap.bead` file. It bakes the level and every mesh, material,
-environment, and shader the trace reads, then hands the rest to a thread of its
-own, because the trace blocks on the GPU. The steps' files are in
+environment, and shader the trace reads, then hands the rest to the
+[bake worker](/docs/develop/rendering/proxies#one-gpu-for-every-bake), whose
+device every GPU bake shares, because the trace blocks on the GPU. The steps' files are in
 `rendering/lighting/lightmaps/`.
 
 | Step | Code | What it does |

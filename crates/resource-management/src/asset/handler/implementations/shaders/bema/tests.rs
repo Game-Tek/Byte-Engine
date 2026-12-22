@@ -78,6 +78,7 @@ impl ProgramGenerator for MinimalTestShaderGenerator {
 		_: &'a [MaterialParameter],
 		_: &'a [AssembledArm<'a>],
 		_: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
 		Ok(Some((empty_main(), ShaderGenerationSettings::compute(utils::Extent::line(128)))))
 	}
@@ -96,8 +97,9 @@ impl ProgramGenerator for HitTestShaderGenerator {
 		parameters: &'a [MaterialParameter],
 		_: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
-		MinimalTestShaderGenerator.generate(graph, parameters, &[], modules)
+		MinimalTestShaderGenerator.generate(graph, parameters, &[], modules, read)
 	}
 
 	fn generate_hit<'a>(
@@ -105,6 +107,7 @@ impl ProgramGenerator for HitTestShaderGenerator {
 		_: &'a bemx::Graph,
 		_: &'a [MaterialParameter],
 		_: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<besl::parser::Node<'a>>, String> {
 		besl::parse(HIT_PROGRAM).map(Some).map_err(|error| format!("{error:?}"))
 	}
@@ -123,6 +126,7 @@ impl ProgramGenerator for FragmentTestGenerator {
 		_: &'a [MaterialParameter],
 		_: &'a [AssembledArm<'a>],
 		_: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
 		Ok(Some((empty_main(), ShaderGenerationSettings::fragment())))
 	}
@@ -149,6 +153,7 @@ impl ProgramGenerator for EmbeddingTestGenerator {
 		_: &'a [MaterialParameter],
 		embedded: &'a [AssembledArm<'a>],
 		_: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
 		Ok(Some((
 			empty_main(),
@@ -173,6 +178,7 @@ impl ProgramGenerator for AssemblingTestGenerator {
 		_: &'a [MaterialParameter],
 		_: &'a [AssembledArm<'a>],
 		_: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(besl::parser::Node<'a>, ShaderGenerationSettings)>, String> {
 		Ok(None)
 	}
@@ -201,6 +207,7 @@ impl ProgramGenerator for AssemblingTestGenerator {
 		_: &str,
 		arms: &'a [AssembledArm<'a>],
 		_: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<(besl::parser::Node<'a>, ShaderGenerationSettings), String> {
 		Ok((
 			empty_main(),

@@ -8,7 +8,10 @@ use std::{collections::HashMap, convert::Infallible};
 
 use math::{Point, Vector};
 
-use super::{BakedPrimitive, MeshPrimitiveSource, MeshProcessorSession, MeshSettings, Placement};
+use super::{
+	BakedPrimitive, LightmapUvSettings, MeshPrimitiveSource, MeshProcessorSession, MeshSettings, Placement,
+	lightmap_uvs::generate_lightmap_uvs,
+};
 use crate::{
 	resources::{ModelSpace, geometry::mesh::Primitive},
 	types::{VertexComponent, VertexSemantics},
@@ -20,10 +23,10 @@ use crate::{
 ///
 /// Next, read the level with [`BakedPrimitive::read`].
 pub fn level_within(primitive: &Primitive, error: f32) -> Option<u8> {
-	// Errors never fall from one level to the next, and only a primitive that takes over starts above zero.
-	if primitive.lods.first()?.error > 0.0 {
+	if primitive.takes_over() {
 		return None;
 	}
+	// Errors never fall from one level to the next.
 	primitive
 		.lods
 		.iter()
@@ -36,9 +39,29 @@ pub fn level_within(primitive: &Primitive, error: f32) -> Option<u8> {
 ///
 /// Add every placement with [`Self::place`], reduce the result with [`Self::simplify`], check it with
 /// [`Self::triangle_count`], and bake it with [`Self::into_session`].
+///
+/// A proxy that gets a surface of its own starts with [`Self::one_surface`] instead: its placements merge into one
+/// primitive whatever they draw with, which [`Self::unwrap`] gives texture coordinates and [`Self::surface`] lends to
+/// the bake of its textures.
 #[derive(Default)]
 pub struct ProxyGeometry {
 	primitives: Vec<MergedPrimitive>,
+	/// Whether every placement merges into one primitive that keeps positions only.
+	one_surface: bool,
+}
+
+/// The `ProxySurfaceGeometry` struct lends the triangles of a proxy that is one surface to the bake that draws its
+/// textures, which needs to know where each texel lies on the proxy.
+///
+/// Get it from [`ProxyGeometry::surface`] after [`ProxyGeometry::unwrap`].
+pub struct ProxySurfaceGeometry<'a> {
+	pub positions: &'a [[f32; 3]],
+	/// Each vertex's unit normal.
+	pub normals: &'a [[f32; 3]],
+	/// Each vertex's texture coordinate in the unit square, v down.
+	pub uvs: &'a [[f32; 2]],
+	/// Three vertices for each triangle.
+	pub indices: &'a [u32],
 }
 
 /// The `MergedPrimitive` struct holds every placed triangle of one material whose vertices have the same attributes.
@@ -66,16 +89,35 @@ struct MergedPrimitive {
 const SMOOTH_COSINE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 impl ProxyGeometry {
+	/// Creates geometry whose placements all merge into one primitive of positions, whatever their materials and
+	/// vertex attributes, so reducing it crosses the borders between materials.
+	///
+	/// Next, add placements with [`Self::place`], reduce them, and call [`Self::unwrap`].
+	pub fn one_surface() -> Self {
+		Self {
+			primitives: Vec::new(),
+			one_surface: true,
+		}
+	}
+
 	/// Adds `source`, drawn with material slot `material`, where `placement` puts it.
 	///
 	/// Positions, normals, and tangents are transformed, and a mirrored placement's triangles keep facing out.
 	pub fn place(&mut self, material: usize, source: &BakedPrimitive, placement: &Placement) {
-		let attributes = [
-			source.normals.is_some(),
-			source.tangents.is_some(),
-			source.uvs.is_some(),
-			source.colors.is_some(),
-		];
+		// One surface draws with one material and gets normals and texture coordinates of its own later.
+		let (material, attributes) = if self.one_surface {
+			(0, [false; 4])
+		} else {
+			(
+				material,
+				[
+					source.normals.is_some(),
+					source.tangents.is_some(),
+					source.uvs.is_some(),
+					source.colors.is_some(),
+				],
+			)
+		};
 		let index = self
 			.primitives
 			.iter()
@@ -102,6 +144,9 @@ impl ProxyGeometry {
 		merged
 			.positions
 			.extend(source.positions.iter().map(|&position| placement.point(position)));
+		if self.one_surface {
+			return;
+		}
 		// A normal scales by the inverse of the placement's scale, so it stays perpendicular to its surface.
 		let inverse_scale = placement.scale.map(f32::recip);
 		let normals = source.normals.iter().flatten();
@@ -119,6 +164,70 @@ impl ProxyGeometry {
 	/// Returns how many triangles the geometry has.
 	pub fn triangle_count(&self) -> usize {
 		self.primitives.iter().map(|primitive| primitive.indices.len() / 3).sum()
+	}
+
+	/// Returns the area of the geometry's triangles, in square model units.
+	pub fn area(&self) -> f32 {
+		let area = |primitive: &MergedPrimitive| {
+			let triangles = primitive.indices.as_chunks::<3>().0.iter();
+			triangles.map(|triangle| primitive.face(triangle).length() * 0.5).sum::<f32>()
+		};
+		self.primitives.iter().map(area).sum()
+	}
+
+	/// Gives geometry made with [`Self::one_surface`] texture coordinates in which no two triangles overlap, and
+	/// normals that fit its triangles. `resolution` is the side, in texels, of the textures the coordinates will read,
+	/// which the gaps between charts are measured at.
+	///
+	/// Returns whether the charts were too many to keep their gaps. Call it after the last [`Self::simplify`] or
+	/// [`Self::join`]. Next, lend [`Self::surface`] to the bake of the textures.
+	pub fn unwrap(&mut self, resolution: u32) -> bool {
+		debug_assert!(self.one_surface, "only one surface has texture coordinates of its own");
+		let Some(primitive) = self.primitives.first_mut() else {
+			return false;
+		};
+		let layout = generate_lightmap_uvs(
+			&primitive.positions,
+			&mut primitive.indices,
+			LightmapUvSettings {
+				resolution,
+				..LightmapUvSettings::default()
+			},
+		);
+		// A vertex that two charts share is now one vertex for each.
+		gather(&mut primitive.positions, &layout.xref);
+		primitive.uvs = layout.uvs;
+		primitive.shade();
+		primitive.attributes = [true, false, true, false];
+		// The normals now fit the triangles, so baking the mesh doesn't make them again.
+		primitive.reduced = false;
+		layout.cramped
+	}
+
+	/// Returns the triangles of geometry made with [`Self::one_surface`], or `None` before [`Self::unwrap`] or for
+	/// geometry without triangles.
+	pub fn surface(&self) -> Option<ProxySurfaceGeometry<'_>> {
+		let primitive = self.primitives.first().filter(|primitive| !primitive.uvs.is_empty())?;
+		Some(ProxySurfaceGeometry {
+			positions: &primitive.positions,
+			normals: &primitive.normals,
+			uvs: &primitive.uvs,
+			indices: &primitive.indices,
+		})
+	}
+
+	/// Returns the share of the unit square the texture coordinates of [`Self::surface`] cover, or zero without them.
+	pub fn uv_area(&self) -> f32 {
+		let Some(surface) = self.surface() else {
+			return 0.0;
+		};
+		let triangles = surface.indices.as_chunks::<3>().0.iter();
+		triangles
+			.map(|triangle| {
+				let [a, b, c] = triangle.map(|vertex| surface.uvs[vertex as usize]);
+				((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() * 0.5
+			})
+			.sum()
 	}
 
 	/// Removes as many triangles as it can while the surface moves by at most `error`, keeping the pieces it's made of
@@ -202,6 +311,16 @@ impl ProxyGeometry {
 }
 
 impl MergedPrimitive {
+	/// Returns twice the area of `triangle` along its normal. The processor takes triangles whose edges' own cross
+	/// product points into the surface, so the edges go in the other order to point out of it.
+	fn face(&self, triangle: &[u32; 3]) -> Vector<ModelSpace> {
+		let [a, b, c] = triangle.map(|vertex| {
+			let [x, y, z] = self.positions[vertex as usize];
+			Point::<ModelSpace>::new(x, y, z)
+		});
+		(c - a).cross(b - a)
+	}
+
 	/// Replaces the triangles with `indices` and keeps only the vertices they use, in first-use order.
 	fn keep(&mut self, mut indices: Vec<u32>) {
 		const UNUSED: u32 = u32::MAX;
@@ -234,21 +353,13 @@ impl MergedPrimitive {
 		let positions = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(&self.positions), 12, 0)
 			.expect("positions are three tightly packed floats");
 		let welded = meshopt::generate_position_remap(&positions);
-		// Twice each triangle's area along its normal. The processor takes triangles whose edges' own cross product points
-		// into the surface, so the edges go in the other order to point out of it. The length makes larger triangles
-		// weigh more where several meet.
+		// The length of a face makes larger triangles weigh more where several meet.
 		let faces: Vec<Vector<ModelSpace>> = self
 			.indices
 			.as_chunks::<3>()
 			.0
 			.iter()
-			.map(|triangle| {
-				let [a, b, c] = triangle.map(|vertex| {
-					let [x, y, z] = self.positions[vertex as usize];
-					Point::<ModelSpace>::new(x, y, z)
-				});
-				(c - a).cross(b - a)
-			})
+			.map(|triangle| self.face(triangle))
 			.collect();
 		// The triangles at each position, all in one list: those of a position end where the next one's start.
 		let mut starts = vec![0u32; self.positions.len() + 1];
@@ -382,5 +493,77 @@ mod tests {
 			(primitive.vertex_count, normals.is_some())
 		});
 		assert_eq!(primitives.collect::<Vec<_>>(), [(3, true), (6, false)]);
+	}
+
+	/// Returns a unit cube with its minimum corner at the origin, as a baked primitive without attributes.
+	fn cube(material: u32) -> BakedPrimitive {
+		let corner = |index: u16| [f32::from(index & 1), f32::from(index >> 1 & 1), f32::from(index >> 2 & 1)];
+		// Two triangles for each face, wound to face out as stored triangles are.
+		let faces: [[u16; 4]; 6] = [
+			[0, 2, 3, 1],
+			[4, 5, 7, 6],
+			[0, 1, 5, 4],
+			[2, 6, 7, 3],
+			[0, 4, 6, 2],
+			[1, 3, 7, 5],
+		];
+		BakedPrimitive {
+			material,
+			triangles: faces.iter().flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]]).collect(),
+			positions: (0..8).map(corner).collect(),
+			normals: None,
+			tangents: None,
+			bitangents: None,
+			uvs: None,
+			colors: None,
+			radius: 1.0,
+		}
+	}
+
+	#[test]
+	fn one_surface_merges_materials_and_unwraps_without_overlap() {
+		let mut geometry = ProxyGeometry::one_surface();
+		geometry.place(0, &cube(0), &Placement::IDENTITY);
+		let aside = Placement {
+			position: [3.0, 0.0, 0.0],
+			..Placement::IDENTITY
+		};
+		geometry.place(1, &cube(1), &aside);
+		assert!((geometry.area() - 12.0).abs() < 1e-4);
+
+		const SIDE: usize = 128;
+		geometry.unwrap(SIDE as u32);
+		let surface = geometry.surface().expect("an unwrapped surface has triangles");
+		assert_eq!(surface.indices.len(), 72);
+		assert_eq!(surface.normals.len(), surface.positions.len());
+		assert!(surface.uvs.iter().flatten().all(|value| (0.0..=1.0).contains(value)));
+
+		// No texel center lies well inside two triangles.
+		let mut covered = vec![false; SIDE * SIDE];
+		for triangle in surface.indices.as_chunks::<3>().0 {
+			let [a, b, c] = triangle.map(|vertex| surface.uvs[vertex as usize].map(|value| value * SIDE as f32));
+			let edge = |from: [f32; 2], to: [f32; 2], point: [f32; 2]| {
+				(to[0] - from[0]) * (point[1] - from[1]) - (to[1] - from[1]) * (point[0] - from[0])
+			};
+			let area = edge(a, b, c);
+			for (index, texel) in covered.iter_mut().enumerate() {
+				let point = [(index % SIDE) as f32 + 0.5, (index / SIDE) as f32 + 0.5];
+				let weights = [edge(b, c, point), edge(c, a, point), edge(a, b, point)].map(|weight| weight / area);
+				if weights.iter().all(|&weight| weight > 0.05) {
+					assert!(!*texel, "two triangles cover the texel at {point:?}");
+					*texel = true;
+				}
+			}
+		}
+		let share = covered.iter().filter(|&&texel| texel).count() as f32 / covered.len() as f32;
+		assert!(share > 0.2, "the charts cover only {share} of the square");
+		assert!((geometry.uv_area() - share).abs() < 0.2);
+
+		let material = Link::<VariantModel>::new("proxy.variant");
+		let proxy = geometry.into_session(MeshSettings::default()).unwrap().finish(&[material], &[]);
+		assert_eq!(proxy.mesh.primitives.len(), 1);
+		let primitive = &proxy.mesh.primitives[0];
+		assert!(primitive.stream(Streams::Vertices(VertexSemantics::UV), 0).is_some());
+		assert!(primitive.stream(Streams::Vertices(VertexSemantics::Normal), 0).is_some());
 	}
 }

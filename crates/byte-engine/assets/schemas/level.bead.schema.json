@@ -54,6 +54,16 @@
               "maximum": 1000000,
               "default": 50000,
               "description": "The triangles a proxy may hold at full detail."
+            },
+            "surface": {
+              "enum": ["baked", "source"],
+              "default": "baked",
+              "description": "What a proxy draws with: one material and textures of its own, baked from its placements, or the materials of its placements."
+            },
+            "resolution": {
+              "enum": [64, 128, 256, 512, 1024, 2048, 4096],
+              "default": 512,
+              "description": "The most texels along each side of a baked surface's textures."
             }
           },
           "additionalProperties": false

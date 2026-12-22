@@ -11,7 +11,6 @@ use ghi::submission::command_buffer::{
 use ghi::submission::frame::Frame as _;
 use ghi::submission::queue::{FrameRequest, Queue as _, QueueExecution as _};
 use resource_management::Reference;
-use resource_management::parameters::Parameter;
 use resource_management::resource::resource_manager::ResourceManager;
 use resource_management::resources::{
 	geometry::lightmap::LightmapInstance, geometry::mesh::Mesh as ResourceMesh, image::Image as ResourceImage,
@@ -27,15 +26,16 @@ use super::guides::{GuideGroups, group_texels};
 use super::scene::LevelScene;
 use super::texels::{LightmapTexel, NO_LIGHTMAP_TEXEL, TexelRaster, TexelSurface};
 use crate::core::EntityHandle;
+use crate::rendering::baking::{BakeGpu, BakeSession};
 use crate::core::handle::Handle;
 use crate::rendering::pipelines::pipeline_compilation::{PipelineManager, PipelineState};
+use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::{
 	geometry::acceleration_structures::{SceneAccelerationStructures, TracedPrimitive},
 	geometry::{
 		GeometryBuffers, GeometryCapacity, GeometryCounts, GeometryHandles, MeshData, PreparedLevels, PreparedMesh,
 		PreparedSurface,
 	},
-	layout::set_layouts,
 	layout::shader_data::{
 		LightingData, MESH_INSTANCE_FLAG_DOUBLE_SIDED, MaterialData, ShaderMeshInstance, model_mirrored_flag,
 	},
@@ -48,13 +48,13 @@ use crate::rendering::pipelines::visibility::{
 	materials::material_parameters::MaterialParameters,
 	ray_tracing::HitShading,
 };
-use crate::rendering::resources::loading::{Event, LoadError, LoadPipeline, Loader, LoaderLane};
+use crate::rendering::resources::loading::{Event, LoadError, LoadPipeline, LoaderLane};
 use crate::rendering::resources::resource_loading::load_texture;
 use crate::rendering::scene::renderable::mesh::{MeshKey, MeshSource};
-use crate::rendering::shaders::set_layout::{ENGINE_MODULES, SetLayout};
+use crate::rendering::shaders::set_layout::{Layer, SetLayout, SetLayouts};
 use crate::rendering::{GraphicsDevice, PipelineManagerClient};
 
-/// The ray generation shader that traces the paths.
+/// The ray generation shader that traces the paths, which takes every set the bake creates.
 pub(crate) const LIGHTMAP_TRACE_SHADER: &str = "byte_engine/rendering/lightmaps/lightmap-trace.besl";
 /// The pipeline that resolves the paths' light into the image and dilates it.
 pub(crate) const LIGHTMAP_DILATE_PIPELINE: &str = "byte_engine/rendering/lightmaps/lightmap-dilate.pipeline";
@@ -119,49 +119,40 @@ pub(crate) struct UnlitMesh {
 	pub(crate) primitives: u32,
 }
 
-/// Traces `scene`'s lightmap synchronously using `resources` and `settings`; call from a worker thread.
-pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: TraceSettings) -> Result<TracedLightmap, String> {
-	let device = GraphicsDevice::try_new(
-		[
-			Parameter::new("debug", "false"),
-			Parameter::new("ghi.features.ray-tracing", "true"),
-			Parameter::new("ghi.features.mesh-shading", "false"),
-		]
-		.as_slice(),
-		true,
-	)?;
-	let mut render = device.create_context();
-	if !render.supports_ray_tracing() {
-		return Err("that the GPU can't trace rays".to_string());
-	}
-	let runtime =
-		compio::runtime::Runtime::new().map_err(|error| format!("that the bake's task runtime couldn't start: {error}"))?;
+/// The layers of the sets the bake creates, all read from the shader that traces them.
+const SCENE_LAYER: Layer = Layer::new(set_layouts::SCENE.path(), LIGHTMAP_TRACE_SHADER);
+const RAY_TRACED_SCENE_LAYER: Layer = Layer::new(set_layouts::RAY_TRACED_SCENE.path(), LIGHTMAP_TRACE_SHADER);
+const LIGHTS_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::visibility::layouts::scene_lights::SceneLights",
+	LIGHTMAP_TRACE_SHADER,
+);
+const BAKE_LAYER: Layer = Layer::new(
+	"::byte_engine::rendering::lightmaps::layouts::lightmap_bake::LightmapBake",
+	LIGHTMAP_TRACE_SHADER,
+);
+
+/// Traces the lightmap of `scene` with `settings`. The loading timeline reads the baked meshes, materials, and
+/// environment through `resources`, and so does the pipeline compiler read the baked shaders.
+///
+/// Runs on the bake worker's thread with its `gpu`, through [`bake_on`](crate::rendering::baking::bake_on), and blocks
+/// it until the GPU work finishes. Returns the most likely cause of what stopped the bake.
+pub(crate) fn trace(
+	gpu: &mut BakeGpu,
+	resources: ResourceManager,
+	scene: LevelScene,
+	settings: TraceSettings,
+) -> Result<TracedLightmap, String> {
 	// The geometry buffers hold every mesh's full detail at once, so they're sized to the level's meshes.
-	let resources = EntityHandle::from(resources);
-	let capacity = runtime.block_on(mesh_capacity(&resources, scene.meshes.iter().map(|mesh| &mesh.source)))?;
-	let handles = GeometryHandles::new(&mut render, capacity, true);
-	let mut loader = Loader::new(&device, [].as_slice());
-	let geometry = GeometryBuffers::import(&handles, &mut render, &mut loader);
-	// The loading lanes and the pipeline servers read through the same manager.
-	let shader_resources = resources.clone();
-	let (mut client, lanes) = loader.spawn(
-		BakeLoad::new(resources, geometry),
-		LANE_COUNT,
-		BACKGROUND_LANE_COUNT,
-		RESULT_CAPACITY,
-	);
-	let (pipelines, pipeline_manager, servers) = PipelineManager::new(&mut render, 1);
-
-	loader.run(&runtime);
-	for lane in lanes {
-		runtime.spawn(lane.run()).detach();
-	}
-	for server in servers {
-		// Nothing recompiles a baked lightmap's pipelines, so each compilation waits for current shaders.
-		runtime.spawn(server.run(shader_resources.clone(), None)).detach();
-	}
-
-	runtime.block_on(async move {
+	gpu.session(resources, scene.meshes.iter().map(|mesh| &mesh.source), true, async |session| {
+		let BakeSession {
+			device,
+			mut render,
+			handles,
+			mut client,
+			pipelines,
+			pipeline_manager,
+			resources,
+		} = session;
 		let mut loaded = load_scene(
 			&mut client,
 			scene.meshes.iter().map(|mesh| &mesh.source),
@@ -170,15 +161,21 @@ pub(crate) fn trace(resources: ResourceManager, scene: LevelScene, settings: Tra
 		.await?;
 		let alpha_modes = alpha_modes(&loaded);
 		let layout = lay_out(&scene, &loaded, &alpha_modes, &settings)?;
+		let layouts = SetLayouts::read(
+			&resources,
+			[SCENE_LAYER, RAY_TRACED_SCENE_LAYER, LIGHTS_LAYER, BAKE_LAYER],
+		)
+		.await
+		.map_err(|error| format!("that the bake's set layouts couldn't be read ({error})"))?;
 		let mut bake = Bake::new(
 			&mut render,
-			&device,
+			&layouts,
+			device,
 			&handles,
 			pipelines,
 			pipeline_manager,
 			&scene,
 			&mut loaded,
-			alpha_modes,
 			&settings,
 		);
 		bake.prepare(&mut render).await?;
@@ -544,6 +541,177 @@ pub(crate) async fn load_scene<'a>(
 	}
 }
 
+/* Traced scene */
+
+/// The `TracedInstance` struct places one loaded mesh in a [`TracedScene`].
+pub(crate) struct TracedInstance {
+	pub(crate) mesh: MeshKey,
+	pub(crate) model: ghi::pod::Mat4x3f,
+	/// What keeps the instance's material parameter blocks apart from other instances'. Zero is reserved.
+	pub(crate) handle: Handle,
+}
+
+/// The `TracedScene` struct is the scene a bake traces rays into: the scene set its hit shaders read, and the
+/// acceleration structures over every instance.
+///
+/// The lightmap and proxy surface bakes build one from what [`load_scene`] loaded. Each frame, call [`Self::admit`]
+/// and write the shader binding table from the records it returns, then prepare and record [`Self::structures`] with
+/// [`Self::traced`], bind [`Self::scene_set`] and the structures' set, and commit the structures.
+pub(crate) struct TracedScene {
+	pub(crate) structures: SceneAccelerationStructures,
+	/// One entry per primitive of every instance, whose record hits on it read.
+	pub(crate) traced: Vec<TracedPrimitive>,
+	/// Each material slot's alpha mode as the acceleration structures take it: rays only meet opaque slots.
+	alpha_modes: Vec<AlphaMode>,
+	/// The images the loading timeline uploaded, which the first frame interns and binds.
+	pending_images: Vec<(u32, ghi::implementation::DetachedImage)>,
+	/// The layout of [`Self::scene_set`], which names its texture array when a frame binds an image.
+	scene_layout: SetLayout,
+	pub(crate) scene_set: ghi::DescriptorSetHandle,
+}
+
+impl TracedScene {
+	/// Creates the scene's records, buffers, and set from what `loaded` holds, with one instance of its mesh per entry
+	/// of `instances`, and takes the loaded textures. `name` starts the names of the GPU objects.
+	///
+	/// `evaluations` gives each material slot's arm for hit shaders that dispatch on it; an empty slice leaves the
+	/// table zeroed. With `every_material`, rays meet masked and blended materials too, for hit shaders that decide
+	/// by themselves whether a ray stops; without it they meet opaque ones only.
+	///
+	/// `layouts` must hold the scene and ray-traced scene layers, which the bake reads from a shader it traces with.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn new(
+		render: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
+		handles: &GeometryHandles,
+		loaded: &mut LoadedScene,
+		instances: &[TracedInstance],
+		name: &str,
+		evaluations: &[u32],
+		every_material: bool,
+	) -> Self {
+		let primitives = instances
+			.iter()
+			.filter_map(|instance| loaded.meshes.get(&instance.mesh))
+			.map(|(data, _)| data.primitives.len())
+			.sum::<usize>()
+			.max(1);
+		let mut structures = SceneAccelerationStructures::new(render, layouts, handles, primitives as u32)
+			.expect("the bake's geometry keeps flat triangle lists");
+
+		// Materials: their records and parameter blocks.
+		let mut materials = vec![MaterialData::default(); MAX_MATERIALS];
+		let alpha_modes = if every_material {
+			vec![AlphaMode::Opaque; MAX_MATERIALS]
+		} else {
+			alpha_modes(loaded)
+		};
+		let mut double_sided = vec![false; MAX_MATERIALS];
+		let mut parameters = MaterialParameters::new();
+		for (id, slot, record, description) in &loaded.materials {
+			let index = *slot as usize;
+			materials[index] = *record;
+			double_sided[index] = description.double_sided;
+			parameters.adopt_material(*slot, id.as_str().into(), description.parameters.clone());
+		}
+
+		// Instances: one record per primitive of every instance, which hits read by their record.
+		let mut mesh_instances = Vec::with_capacity(primitives);
+		let mut traced = Vec::new();
+		for instance in instances {
+			let Some((data, _)) = loaded.meshes.get(&instance.mesh) else {
+				continue;
+			};
+			structures.register_mesh(instance.mesh, data);
+			for (primitive_index, primitive) in data.primitives.iter().enumerate() {
+				let traced_record = traced.len() as u32;
+				let mut record = ShaderMeshInstance::new(instance.model, primitive.material_index);
+				let flags = if double_sided[primitive.material_index as usize] {
+					MESH_INSTANCE_FLAG_DOUBLE_SIDED
+				} else {
+					0
+				};
+				let level = primitive.lods.drawn(0).expect(
+					"Bake mesh has no resident detail level. The most likely cause is a mesh that was placed without its full detail.",
+				);
+				record.set_level(level.level, flags);
+				record.set_parameter_block(parameters.block(instance.handle, primitive.material_index));
+				mesh_instances.push(record);
+				traced.push(TracedPrimitive {
+					renderable: instance.handle,
+					mesh: instance.mesh,
+					primitive: primitive_index as u32,
+					record: traced_record,
+					model: instance.model,
+				});
+			}
+		}
+		// A scene without primitives still binds a one-record table.
+		if mesh_instances.is_empty() {
+			mesh_instances.push(bytemuck::Zeroable::zeroed());
+		}
+
+		let mesh_instances_buffer = upload(render, &format!("{name} Mesh Instances"), &mesh_instances);
+		let materials_buffer = upload(render, &format!("{name} Materials"), &materials);
+		let (first, values) = parameters.take_changes(0).unwrap_or((0, &[]));
+		let mut parameter_values = vec![[0.0f32; 4]; (first + values.len()).max(1)];
+		parameter_values[first..first + values.len()].copy_from_slice(values);
+		let parameters_buffer = upload(render, &format!("{name} Material Parameters"), &parameter_values);
+		// The hit shaders read no view or dispatch records, but the scene set declares them.
+		let unused = upload(render, &format!("{name} Unused Records"), &vec![0u32; 1 << 16]);
+		let evaluations_buffer = if evaluations.is_empty() {
+			unused
+		} else {
+			upload(render, &format!("{name} Material Evaluations"), evaluations)
+		};
+
+		let scene_layout = layouts.get(set_layouts::SCENE).clone();
+		let scene_set = scene_layout.create_set(render, &format!("{name} Scene"));
+		let binder = scene_layout.binder(scene_set);
+		render.write(&[
+			binder.buffer("views", unused),
+			binder.buffer("mesh_instances", mesh_instances_buffer),
+			binder.buffer("vertex_positions", handles.vertex_positions),
+			binder.buffer("vertex_normals", handles.vertex_normals),
+			binder.buffer("vertex_uvs", handles.vertex_uvs),
+			binder.buffer("vertex_indices", handles.vertex_indices),
+			binder.buffer("meshlet_vertices", handles.meshlet_vertices),
+			binder.buffer("meshlet_triangles", handles.meshlet_triangles),
+			binder.buffer("meshlets", handles.meshlets),
+			binder.buffer("primitive_lods", handles.primitive_lods),
+			binder.buffer("materials", materials_buffer),
+			binder.buffer("mesh_dispatch_work", unused),
+			binder.buffer("material_evaluations", evaluations_buffer),
+			binder.buffer("material_parameters", parameters_buffer),
+			binder.buffer("vertex_lightmap_uvs", handles.vertex_lightmap_uvs),
+		]);
+
+		Self {
+			structures,
+			traced,
+			alpha_modes,
+			pending_images: std::mem::take(&mut loaded.textures),
+			scene_layout,
+			scene_set,
+		}
+	}
+
+	/// Binds the images that arrived, creates the bottom levels of the meshes not yet admitted, and returns the
+	/// material slot of every hit record, in record order, for the frame's shader binding table.
+	pub(crate) fn admit(&mut self, frame: &mut ghi::implementation::Frame) -> &[u32] {
+		for (slot, image) in self.pending_images.drain(..) {
+			let image = frame.intern_image(image);
+			frame.write(&[self
+				.scene_layout
+				.binder(self.scene_set)
+				.texture_element("textures", image, slot)]);
+		}
+		let alpha_modes = &self.alpha_modes;
+		self.structures
+			.admit(frame, &self.traced, |slot| &alpha_modes[slot as usize])
+	}
+}
+
 /* Texels */
 
 /// Atlas layout and world-space lit primitives used to rasterize each page's texels.
@@ -760,17 +928,13 @@ pub(super) struct LightmapBakeParameters {
 
 /// Descriptor sets and layouts owned by [`Bake`].
 struct BakeDescriptors {
-	/// The layout of [`Self::scene_set`], which names its texture array when the bake binds an image.
-	scene_layout: SetLayout,
-	scene_set: ghi::DescriptorSetHandle,
 	lights_set: ghi::DescriptorSetHandle,
 	bake_layout: SetLayout,
 	bake_set: ghi::DescriptorSetHandle,
 }
 
-/// One-shot textures and environment uploaded by the loader, bound on the first settle frame.
+/// One-shot environment uploaded by the loader, bound on the first settle frame.
 struct PendingResources {
-	images: Vec<(u32, ghi::implementation::DetachedImage)>,
 	environment: Option<EnvironmentMaps>,
 	environment_sampler: ghi::SamplerHandle,
 }
@@ -783,12 +947,10 @@ struct Bake {
 	frame: u64,
 	pipelines: PipelineManagerClient,
 	pipeline_manager: PipelineManager,
-	structures: SceneAccelerationStructures,
+	scene: TracedScene,
 	shading: HitShading,
 	dilate: crate::rendering::PipelineRef,
-	traced: Vec<TracedPrimitive>,
-	alpha_modes: Vec<AlphaMode>,
-	/// Images and environment uploaded by the loader, flushed once during [`Self::prepare`].
+	/// Environment uploaded by the loader, flushed once during [`Self::prepare`].
 	pending: Option<PendingResources>,
 	descriptors: BakeDescriptors,
 	parameters: ghi::BufferHandle<LightmapBakeParameters>,
@@ -886,79 +1048,33 @@ impl Bake {
 	#[allow(clippy::too_many_arguments)]
 	fn new(
 		render: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		device: &GraphicsDevice,
 		handles: &GeometryHandles,
 		pipelines: PipelineManagerClient,
 		pipeline_manager: PipelineManager,
 		scene: &LevelScene,
 		loaded: &mut LoadedScene,
-		alpha_modes: Vec<AlphaMode>,
 		settings: &TraceSettings,
 	) -> Self {
 		let queue = device.graphics_queue();
-		// The bake traces every primitive of every mesh entity that loaded, one instance each.
-		let primitives = scene
+		// The bake traces every primitive of every mesh entity that loaded, one instance each. Parameter blocks are
+		// kept per entity; the bake sets none, so any handle the entity alone has will do, and zero is reserved.
+		let instances = scene
 			.meshes
 			.iter()
-			.filter_map(|mesh| loaded.meshes.get(&mesh.source.key()))
-			.map(|(data, _)| data.primitives.len())
-			.sum::<usize>()
-			.max(1);
-		let mut structures = SceneAccelerationStructures::new(render, handles, primitives as u32)
-			.expect("the bake's geometry keeps flat triangle lists");
+			.map(|mesh| TracedInstance {
+				mesh: mesh.source.key(),
+				model: mesh.transform.get_matrix().into(),
+				handle: Handle::from_id(mesh.entity + 1),
+			})
+			.collect::<Vec<_>>();
+		// Paths only meet opaque surfaces, and the hit shaders read no evaluation records.
+		let traced_scene = TracedScene::new(render, layouts, handles, loaded, &instances, "Lightmap Bake", &[], false);
 		let mut shading = HitShading::new(render, LIGHTMAP_TRACE_SHADER, "lightmap bake");
 		let dilate = pipelines.request_pipeline(LIGHTMAP_DILATE_PIPELINE);
-
-		// Materials: their records, hit groups, and parameter blocks.
-		let mut materials = vec![MaterialData::default(); MAX_MATERIALS];
-		let mut double_sided = vec![false; MAX_MATERIALS];
-		let mut parameters = MaterialParameters::new();
-		for (id, slot, record, description) in &loaded.materials {
-			let index = *slot as usize;
-			materials[index] = *record;
-			double_sided[index] = description.double_sided;
+		for (_, slot, _, description) in &loaded.materials {
 			shading.set_material(*slot, description.hit_group.as_ref());
-			parameters.adopt_material(*slot, id.as_str().into(), description.parameters.clone());
-		}
-
-		// Instances: one record per primitive of every mesh entity, which hits read by their record.
-		let mut mesh_instances = Vec::with_capacity(primitives);
-		let mut traced = Vec::new();
-		for mesh in &scene.meshes {
-			let key = mesh.source.key();
-			let Some((data, _)) = loaded.meshes.get(&key) else {
-				continue;
-			};
-			structures.register_mesh(key, data);
-			let model = mesh.transform.get_matrix().into();
-			// Non-zero per-entity handle for parameter block lookup (0 is reserved).
-			let handle = Handle::from_id(mesh.entity + 1);
-			for (primitive_index, primitive) in data.primitives.iter().enumerate() {
-				let traced_record = traced.len() as u32;
-				let mut record = ShaderMeshInstance::new(model, primitive.material_index);
-				let flags = if double_sided[primitive.material_index as usize] {
-					MESH_INSTANCE_FLAG_DOUBLE_SIDED
-				} else {
-					0
-				};
-				let level = primitive.lods.drawn(0).expect(
-					"Lightmap bake mesh has no resident detail level. The most likely cause is a mesh that was placed without its full detail.",
-				);
-				record.set_level(level.level, flags);
-				record.set_parameter_block(parameters.block(handle, primitive.material_index));
-				mesh_instances.push(record);
-				traced.push(TracedPrimitive {
-					renderable: handle,
-					mesh: key,
-					primitive: primitive_index as u32,
-					record: traced_record,
-					model,
-				});
-			}
-		}
-		// A scene without primitives still binds a one-record table.
-		if mesh_instances.is_empty() {
-			mesh_instances.push(bytemuck::Zeroable::zeroed());
 		}
 
 		// Lights, as the renderer uploads them.
@@ -977,54 +1093,18 @@ impl Bake {
 		}
 		lighting.write(1.0, environment_intensity, || scene.lights.iter().copied());
 
-		let mesh_instances_buffer = upload(render, "Lightmap Bake Mesh Instances", &mesh_instances);
-		let materials_buffer = upload(render, "Lightmap Bake Materials", &materials);
-		let (first, values) = parameters.take_changes(0).unwrap_or((0, &[]));
-		let mut parameter_values = vec![[0.0f32; 4]; (first + values.len()).max(1)];
-		parameter_values[first..first + values.len()].copy_from_slice(values);
-		let parameters_buffer = upload(render, "Lightmap Bake Material Parameters", &parameter_values);
 		let lighting_data = render.build_buffer_with::<LightingData>(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Lightmap Bake Lights")
 				.host_access(ghi::HostAccess::Write),
 			|buffer| *buffer = *lighting,
 		);
-		// The hit shaders read no view, dispatch, or evaluation records, but the scene set declares them.
-		let unused = upload(render, "Lightmap Bake Unused Records", &vec![0u32; 1 << 16]);
-
-		let scene_layout = set_layouts::layout(set_layouts::SCENE);
-		let scene_set = scene_layout.create_set(render, "Lightmap Bake Scene");
-		let binder = scene_layout.binder(scene_set);
-		render.write(&[
-			binder.buffer("views", unused),
-			binder.buffer("mesh_instances", mesh_instances_buffer),
-			binder.buffer("vertex_positions", handles.vertex_positions),
-			binder.buffer("vertex_normals", handles.vertex_normals),
-			binder.buffer("vertex_uvs", handles.vertex_uvs),
-			binder.buffer("vertex_indices", handles.vertex_indices),
-			binder.buffer("meshlet_vertices", handles.meshlet_vertices),
-			binder.buffer("meshlet_triangles", handles.meshlet_triangles),
-			binder.buffer("meshlets", handles.meshlets),
-			binder.buffer("primitive_lods", handles.primitive_lods),
-			binder.buffer("materials", materials_buffer),
-			binder.buffer("mesh_dispatch_work", unused),
-			binder.buffer("material_evaluations", unused),
-			binder.buffer("material_parameters", parameters_buffer),
-			binder.buffer("vertex_lightmap_uvs", handles.vertex_lightmap_uvs),
-		]);
-
-		let lights_layout = SetLayout::from_layer(
-			"::byte_engine::rendering::visibility::layouts::scene_lights::SceneLights",
-			ENGINE_MODULES,
-		);
-		let lights_set = lights_layout.create_set(render, "Lightmap Bake Lights");
-		render.write(&[lights_layout.binder(lights_set).buffer("lighting_data", lighting_data)]);
+		let lights_set = layouts.create_set(render, LIGHTS_LAYER, "Lightmap Bake Lights", |set| {
+			[set.buffer("lighting_data", lighting_data)]
+		});
 
 		// The texels, their sums, and the image. Each page fills them in turn; see `load_page`.
-		let bake_layout = SetLayout::from_layer(
-			"::byte_engine::rendering::lightmaps::layouts::lightmap_bake::LightmapBake",
-			ENGINE_MODULES,
-		);
+		let bake_layout = layouts.get(BAKE_LAYER).clone();
 		let bake_set = bake_layout.create_set(render, "Lightmap Bake");
 		let page = PageBuffers::new(render);
 		let parameters = render.build_buffer::<LightmapBakeParameters>(
@@ -1065,19 +1145,14 @@ impl Bake {
 			frame: 0,
 			pipelines,
 			pipeline_manager,
-			structures,
+			scene: traced_scene,
 			shading,
 			dilate,
-			traced,
-			alpha_modes,
 			pending: Some(PendingResources {
-				images: std::mem::take(&mut loaded.textures),
 				environment: loaded.environment.take(),
 				environment_sampler,
 			}),
 			descriptors: BakeDescriptors {
-				scene_layout,
-				scene_set,
 				lights_set,
 				bake_layout,
 				bake_set,
@@ -1132,7 +1207,7 @@ impl Bake {
 			);
 			match self.pipelines.get(self.dilate) {
 				PipelineState::Failed => return Err("that the dilation pipeline failed to compile".to_string()),
-				_ if self.structures.built() && self.shading.settled() && self.pipelines.pipeline(self.dilate).is_some() => {
+				_ if self.scene.structures.built() && self.shading.settled() && self.pipelines.pipeline(self.dilate).is_some() => {
 					return Ok(());
 				}
 				_ => compio::time::sleep(POLL_INTERVAL).await,
@@ -1226,10 +1301,8 @@ impl Bake {
 			synchronizer,
 			pipelines,
 			pipeline_manager,
-			structures,
+			scene,
 			shading,
-			traced,
-			alpha_modes,
 			descriptors,
 			parameters: parameters_buffer,
 			..
@@ -1242,29 +1315,21 @@ impl Bake {
 				let frame = execution.frame().expect("the bake requests a frame");
 				if let FrameWork::Settle(pending) = &mut work
 					&& let Some(pending) = pending.take()
+					&& let Some(environment) = pending.environment
 				{
-					for (slot, image) in pending.images {
-						let image = frame.intern_image(image);
-						frame.write(&[descriptors
-							.scene_layout
-							.binder(descriptors.scene_set)
-							.texture_element("textures", image, slot)]);
-					}
-					if let Some(environment) = pending.environment {
-						let specular = frame.intern_image(environment.specular_image);
-						frame.write(&[descriptors.bake_layout.binder(descriptors.bake_set).sampled(
-							"lightmap_environment_specular",
-							specular,
-							pending.environment_sampler,
-						)]);
-					}
+					let specular = frame.intern_image(environment.specular_image);
+					frame.write(&[descriptors.bake_layout.binder(descriptors.bake_set).sampled(
+						"lightmap_environment_specular",
+						specular,
+						pending.environment_sampler,
+					)]);
 				}
 				pipeline_manager.publish(frame);
-				let alpha_modes = &*alpha_modes;
-				let record_materials = structures.admit(frame, traced, |slot| &alpha_modes[slot as usize]);
+				let record_materials = scene.admit(frame);
 				let hit = shading.prepare(frame, pipelines, record_materials);
-				let structure_work = structures.prepare(frame, traced, &bump);
-				let ray_traced_scene = structures.descriptor_set();
+				let structure_work = scene.structures.prepare(frame, &mut scene.traced, &bump);
+				let ray_traced_scene = scene.structures.descriptor_set();
+				let scene_set = scene.scene_set;
 				*frame.map(*parameters_buffer) = parameters;
 				execution.record(*command_buffer, |recording| {
 					if !structure_work.builds.is_empty() {
@@ -1278,7 +1343,7 @@ impl Bake {
 								recording
 									.bind_ray_tracing_pipeline(pipeline)
 									.bind_descriptor_sets(&[
-										descriptors.scene_set,
+										scene_set,
 										ray_traced_scene,
 										descriptors.lights_set,
 										descriptors.bake_set,
@@ -1300,7 +1365,7 @@ impl Bake {
 				[]
 			},
 		);
-		structures.commit(true);
+		scene.structures.commit(true);
 		render.wait();
 	}
 }

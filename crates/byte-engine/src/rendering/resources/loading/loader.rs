@@ -66,12 +66,17 @@ pub struct Loader {
 }
 
 impl Loader {
-	/// Creates the loader context on `device`'s copy queue and the staging memory lanes share.
+	/// Creates the loader context on `device`'s copy queue and the staging memory lanes share. Native reads go through
+	/// `io_queue`, from [`GraphicsDevice::create_io_queue`], which [`Self::run`] hands back once the loader stops.
 	///
 	/// # Parameters
 	/// Read from `parameters`, the `render.loading` subtree of the application's:
 	/// - `batch-window`: Milliseconds a batch collects uploads before the loader submits it. Defaults to 4.
-	pub fn new(device: &GraphicsDevice, parameters: impl Parameters) -> Self {
+	pub fn new(
+		device: &GraphicsDevice,
+		parameters: impl Parameters,
+		io_queue: Option<ghi::implementation::ResourceIoQueue>,
+	) -> Self {
 		let mut context = device.create_context();
 		let queue = device.copy_queue();
 		context.set_frames_in_flight(ghi::MAX_FRAMES_IN_FLIGHT as u8);
@@ -83,15 +88,6 @@ impl Loader {
 		});
 		let (staging_buffer, staging, staging_worker) =
 			UploadStagingArena::create(&mut context, STAGING_BYTE_COUNT, "Loader Staging Buffer");
-		// Native I/O stays optional so devices without it still load staged textures.
-		let io_queue = context
-			.create_resource_io_queue(ghi::io::ResourceIoQueueDescriptor::new().name("Loader I/O"))
-			.inspect_err(|error| {
-				log::warn!(
-					"Native texture I/O is unavailable, so GPU-encoded textures won't load. The most likely cause is that this platform's storage runtime is missing. {error}"
-				);
-			})
-			.ok();
 		let batch_window = parameters
 			.get_parameter("batch-window")
 			.and_then(|parameter| parameter.parse::<f64>().ok())
@@ -137,7 +133,11 @@ impl Loader {
 	///
 	/// Run it on the thread that runs the lanes. The batcher waits for the GPU at every batch, so it never shares that
 	/// thread. The loader stops once every lane is gone and its last batch is finished.
-	pub fn run(self, runtime: &compio::runtime::Runtime) {
+	///
+	/// Returns the batcher's thread, which ends with the I/O queue [`Self::new`] was given. An owner that lends its
+	/// queue to one loader after another joins it once the lanes are gone; one that lives as long as its loader drops
+	/// it.
+	pub fn run(self, runtime: &compio::runtime::Runtime) -> std::thread::JoinHandle<Option<ghi::implementation::ResourceIoQueue>> {
 		let Self {
 			batcher,
 			staging_worker,
@@ -148,7 +148,7 @@ impl Loader {
 		std::thread::Builder::new()
 			.name("Loader Batcher".to_string())
 			.spawn(move || batcher.run())
-			.expect("Failed to start the loader batcher thread. The most likely cause is that the process ran out of threads. Free some threads, or raise the process's thread limit.");
+			.expect("Failed to start the loader batcher thread. The most likely cause is that the process ran out of threads. Free some threads, or raise the process's thread limit.")
 	}
 }
 
@@ -318,7 +318,16 @@ impl Batcher {
 	/// waiting then would only delay the lanes. Once every lane is gone none is busy, so the last batch is due at
 	/// once. Submitting a batch returns once its copies landed, so the next batch collects while lanes wait on this
 	/// thread's answer, not while the GPU copies.
-	fn run(mut self) {
+	///
+	/// Returns the I/O queue with none of this loader's files left open on it, for its owner to lend again.
+	fn run(mut self) -> Option<ghi::implementation::ResourceIoQueue> {
+		self.collect();
+		self.close_cached_files();
+		self.io_queue.take()
+	}
+
+	/// Runs the loop of [`Self::run`], and returns once every lane is gone and nothing is in flight.
+	fn collect(&mut self) {
 		let requests = self.requests.clone();
 		let mut opened = Instant::now();
 		let mut open = true;

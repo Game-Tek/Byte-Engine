@@ -1,7 +1,6 @@
 //! The simple render model provides a simplified rendering model for Byte-Engine applications. Useful for debugging and prototyping.
 
 use ghi::{
-	context::Context as _,
 	submission::command_buffer::{
 		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
@@ -13,13 +12,13 @@ use utils::RGBA;
 use crate::{
 	core::Entity,
 	rendering::{
-		SetLayout, Sink,
+		Sink,
 		pipelines::simple::{
 			CameraShaderData,
 			resource_manager::{SIMPLE_INDEX_CAPACITY, SIMPLE_VERTEX_CAPACITY},
 		},
 		render_pass::RenderPassFunction,
-		shaders::set_layout::ENGINE_MODULES,
+		shaders::set_layout::SetLayout,
 	},
 };
 
@@ -38,31 +37,16 @@ pub(crate) struct InstanceBatch {
 /// The simple `PipelineManager` creates one in `create_sink` and prepares it every frame the sink renders.
 pub struct RenderPass {
 	pub(super) index: usize,
-	descriptor_set: ghi::DescriptorSetHandle,
+	descriptor_set: Option<ghi::DescriptorSetHandle>,
 	/// The sink's `main` and `depth` targets, cleared and stored by every frame's scene draw.
 	attachments: [ghi::AttachmentInformation; 2],
 }
 
-/// The layer that declares the descriptor set the simple pipeline's shaders share, in `simple/layouts/scene.besl`.
-const SCENE_LAYER: &str = "::byte_engine::rendering::simple::layouts::scene::Scene";
+/// The BESL path of the descriptor set the simple pipeline's shaders share, in `simple/layouts/scene.besl`.
+pub(super) const SCENE_LAYER: &str = "::byte_engine::rendering::simple::layouts::scene::Scene";
 
 impl RenderPass {
-	pub fn new(
-		context: &mut ghi::implementation::Context,
-		camera_data_buffer: ghi::BaseBufferHandle,
-		instance_data_buffer: ghi::BaseBufferHandle,
-		index: usize,
-		targets: [ghi::BaseImageHandle; 2],
-	) -> Self {
-		let layout = SetLayout::from_layer(SCENE_LAYER, ENGINE_MODULES);
-		let descriptor_set = layout.create_set(context, "Simple Scene Descriptor Set");
-		let scene = layout.binder(descriptor_set);
-
-		context.write(&[
-			scene.buffer("cameras", camera_data_buffer),
-			scene.buffer("instances", instance_data_buffer),
-		]);
-
+	pub fn new(index: usize, targets: [ghi::BaseImageHandle; 2]) -> Self {
 		// Reverse-Z depth clears to the far plane at 0, matching the target's optimized clear value.
 		let [main, depth] = targets;
 		let attachments = [
@@ -82,7 +66,7 @@ impl RenderPass {
 
 		Self {
 			index,
-			descriptor_set,
+			descriptor_set: None,
 			attachments,
 		}
 	}
@@ -92,24 +76,33 @@ impl Entity for RenderPass {}
 
 impl RenderPass {
 	pub(super) fn prepare<'a>(
-		&'a self,
+		&'a mut self,
 		frame: &mut ghi::implementation::Frame,
+		layout: &SetLayout,
 		sink: &Sink,
 		camera_data_buffer: ghi::BufferHandle<[CameraShaderData; 8]>,
+		instance_data_buffer: ghi::BaseBufferHandle,
 		vertex_buffer: ghi::BufferHandle<[[f32; 3]; SIMPLE_VERTEX_CAPACITY]>,
 		index_buffer: ghi::BufferHandle<[u32; SIMPLE_INDEX_CAPACITY]>,
 		pipeline: ghi::PipelineHandle,
 		instance_batches: &'a [InstanceBatch],
 		background: Option<crate::rendering::RenderPassReturn<'a>>,
 	) -> impl RenderPassFunction + 'a {
+		let descriptor_set = *self.descriptor_set.get_or_insert_with(|| {
+			let set = layout.create_set(frame, "Simple Scene Descriptor Set");
+			let scene = layout.binder(set);
+			frame.write(&[
+				scene.buffer("cameras", camera_data_buffer),
+				scene.buffer("instances", instance_data_buffer),
+			]);
+			set
+		});
 		// The simple model has no transparent surfaces, so its background is drawn after every surface.
 		let camera_data_buffer = frame.map(camera_data_buffer);
 
 		camera_data_buffer[sink.index()] = CameraShaderData {
 			vp: sink.view_projection().into(),
 		};
-
-		let descriptor_set = self.descriptor_set;
 
 		let sink_index = sink.index();
 		let extent = sink.extent();

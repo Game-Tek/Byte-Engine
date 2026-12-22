@@ -61,10 +61,16 @@ impl AssetHandler for PipelineAssetHandler {
 							context.error(format_args!("Pipeline '{}' could not bake its linked fragment. {error}", id.as_ref()));
 							LoadErrors::FailedToProcess
 						};
-						let settings = super::besl::parse_shader_settings(spec.as_ref()).map_err(fail)?.name(linked_id.clone());
-						let modules = super::besl::read_module_files(&context, source_id, source).await.map_err(fail)?;
-						let program = super::besl::parse_standalone_program(source, &modules, context.program_transform())
+						let settings = super::besl::parse_shader_settings(spec.as_ref())
+							.map_err(fail)?
+							.name(linked_id.clone());
+						let modules = super::besl::read_module_files(&context, source_id, source)
+							.await
 							.map_err(fail)?;
+						let program = super::besl::parse_standalone_program(source, &modules, |program| {
+							context.transform_program(program)
+						})
+						.map_err(fail)?;
 						let mut prepared = context.prepare_shader(program, &settings).map_err(fail)?;
 						prepared.link_fragment(producer).map_err(fail)?;
 						let (shader, bytes) = context.compile_prepared(&linked_id, prepared).await.map_err(fail)?;

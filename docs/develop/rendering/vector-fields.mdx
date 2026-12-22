@@ -50,8 +50,9 @@ its three descriptors by the names the reference gives them, and dispatches it o
 `field_records.besl` declares the record, the table, and `field_coordinate`, which places a world position in a
 field's box. Two layers declare the table and the two image arrays over it:
 
-- `Fields` in `fields.besl`, for shaders outside the visibility pipeline. `Fields` owns its descriptor set and hands
-  it, its layout, and name lookups to each `PipelineManager::prepare`.
+- `Fields` in `fields.besl`, for shaders outside the visibility pipeline. Each pipeline that reads it creates its own
+  set, and `Fields::write` fills it. The renderer lends `Fields` to each `PipelineManager::prepare` for that and for
+  name lookups.
 - The visibility pipeline's `Scene` layer, which mirrors the same three bindings so material shaders don't take one
   more set. `follow_fields` in the visibility manager's `adoption.rs` writes them whenever `Fields::generation`
   changes.

@@ -101,7 +101,7 @@ impl AtlasBuilder {
 /// Gives every texel of the tile at `origin` that holds no surface the mean of its covered or already filled
 /// neighbors in the tile, pass after pass, until every texel holds a value (Brucks 2018). With `keeps_alpha`, filled
 /// texels keep their alpha, as the albedo layer's coverage must. A tile without coverage stays empty.
-fn dilate_tile(
+pub(crate) fn dilate_tile(
 	layer: &mut [[f32; 4]],
 	coverage: &[bool],
 	keeps_alpha: bool,
@@ -158,16 +158,18 @@ fn dilate_tile(
 	}
 }
 
-fn encode_unorm(value: f32) -> u8 {
+/// Encodes a value from 0 through 1 in 8 bits.
+pub(crate) fn encode_unorm(value: f32) -> u8 {
 	(value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Encodes a linear value with the sRGB transfer function.
-fn encode_srgb(value: f32) -> u8 {
+pub(crate) fn encode_srgb(value: f32) -> u8 {
 	encode_unorm(utils::color::linear_to_srgb(value.clamp(0.0, 1.0)))
 }
 
-fn encode_linear(texels: &[[f32; 4]]) -> Vec<u8> {
+/// Encodes every channel of `texels` in 8 bits, without a transfer function.
+pub(crate) fn encode_linear(texels: &[[f32; 4]]) -> Vec<u8> {
 	texels.iter().flat_map(|texel| texel.map(encode_unorm)).collect()
 }
 

@@ -174,6 +174,32 @@ pub async fn load_vector(resource_manager: &resource_management::ResourceManager
 	Ok(reference.resource().clone().into())
 }
 
+/// The `UiVectorLoader` struct loads SVG vector assets on the application's loading thread so startup never blocks on
+/// icon or illustration loading.
+pub struct UiVectorLoader {
+	pub(crate) resources: crate::core::EntityHandle<resource_management::ResourceManager>,
+}
+
+impl crate::rendering::resources::loading::LoadPipeline for UiVectorLoader {
+	type Key = String;
+	type Request = String;
+	type Resident = Vector;
+
+	fn key(request: &Self::Request) -> Self::Key {
+		request.clone()
+	}
+
+	async fn load(
+		&self,
+		id: String,
+		_lane: &mut crate::rendering::resources::loading::LoaderLane<Self>,
+	) -> Result<Vector, crate::rendering::resources::loading::LoadError> {
+		load_vector(&self.resources, &id)
+			.await
+			.map_err(crate::rendering::resources::loading::LoadError)
+	}
+}
+
 /// The `VectorView` struct keeps a vector image a component drew, so the component can recolor it as its state
 /// changes, such as a button under the pointer. Draw one with [`draw_vector`].
 pub struct VectorView<C: 'static> {

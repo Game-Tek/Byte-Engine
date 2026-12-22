@@ -67,6 +67,20 @@ settings.
 - If the bake warns that a proxy lies far from what it stands for, its square holds more than the triangle budget
   shows. The same two settings help.
 
+Each proxy gets one material and three small textures of its own, baked from the meshes it stands for, so a distant
+square costs one draw whatever it holds. The bake traces rays for that, so it needs a GPU that can trace rays.
+
+- If distant squares look blurry, raise `proxy.resolution`, the most texels along each side of a proxy's textures. It
+  starts at 512.
+- To bake without a ray tracing GPU, or to compare, draw the proxies with the materials of their meshes instead:
+
+```json5
+{
+	"$schema": "byte_engine/schemas/level.bead.schema.json",
+	cells: { size: 32, proxy: { surface: "source" } },
+}
+```
+
 [Cells](/docs/reference/assets/levels#cells) lists every field and what goes into a proxy.
 
 ## Step the segments

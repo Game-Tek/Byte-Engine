@@ -53,11 +53,20 @@ impl GraphicsApplication {
 	/// Installs the visibility-buffer PBR pipeline once per `scene` and queues its mesh/material/texture loader lanes.
 	/// Start the loading thread with [`GraphicsApplication::launch_deferred_tasks_thread`], then create an [`Environment`](crate::rendering::Environment) on `scene`.
 	pub fn setup_pbr_visibility_shading_render_pipeline(&mut self, scene: SceneId) {
-		let _span = tracing::debug_span!("GraphicsApplication::setup_pbr_visibility_shading_render_pipeline").entered();
-		let scope = self.scene_messages(scene).clone();
 		let visibility_pipeline_settings = VisibilityPipelineSettings::from_parameters(
 			self.parameters().scope(rendering::pipelines::visibility::RENDER_PARAMETERS),
 		);
+		self.setup_pbr_visibility_shading_render_pipeline_with(scene, visibility_pipeline_settings);
+	}
+
+	/// Installs the visibility-buffer PBR pipeline for `scene` with explicit `visibility_pipeline_settings`.
+	pub(crate) fn setup_pbr_visibility_shading_render_pipeline_with(
+		&mut self,
+		scene: SceneId,
+		visibility_pipeline_settings: VisibilityPipelineSettings,
+	) {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_pbr_visibility_shading_render_pipeline").entered();
+		let scope = self.scene_messages(scene).clone();
 		let runtime_settings = rendering::pipelines::visibility::VisibilityRuntimeSettings::new(
 			|prefix| self.configure(prefix),
 			&visibility_pipeline_settings,

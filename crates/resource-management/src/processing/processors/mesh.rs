@@ -15,7 +15,7 @@ pub use lightmap_uvs::{LightmapUvSettings, LightmapUvSource, inset_lightmap_uv, 
 pub use lod::MeshLodSettings;
 pub use packing::{MeshPrimitiveProcessingError, MeshProcessorSession, ProcessedMesh};
 pub use precision::{MeshPrecision, NormalPrecision};
-pub use proxy::{ProxyGeometry, level_within};
+pub use proxy::{ProxyGeometry, ProxySurfaceGeometry, level_within};
 pub use repeat::{BakedPrimitive, Placement, ClusterPrimitive};
 pub use source::{AuthoredLevel, MeshPrimitiveSource, VertexSkin};
 pub use validation::MeshProcessingError;

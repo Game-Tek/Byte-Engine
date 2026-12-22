@@ -128,6 +128,26 @@ impl GraphicsDevice {
 		)
 	}
 
+	/// Creates a queue that reads GPU-encoded files straight into this device's resources, for
+	/// [`Loader::new`](crate::rendering::resources::loading::Loader::new).
+	///
+	/// Returns `None` where the platform has no native I/O, so textures load through staging there. A process can
+	/// hold few of these: on Metal each one starts I/O threads that the process never gets back, so create one for the
+	/// life of whatever owns the device, and lend it to each loader in turn.
+	pub fn create_io_queue(&self, queue_type: ghi::io::ResourceIoQueueType) -> Option<ghi::implementation::ResourceIoQueue> {
+		use ghi::io::ResourceIoContext as _;
+		// The queue loads into any context of the device, so the context that creates it needn't outlive it.
+		let mut context = self.create_context();
+		context
+			.create_resource_io_queue(ghi::io::ResourceIoQueueDescriptor::new().name("Loader I/O").queue_type(queue_type))
+			.inspect_err(|error| {
+				log::warn!(
+					"Native texture I/O is unavailable, so GPU-encoded textures won't load. The most likely cause is that this platform's storage runtime is missing. {error}"
+				);
+			})
+			.ok()
+	}
+
 	/// Returns the queue the renderer records and presents frames on.
 	#[must_use]
 	pub fn graphics_queue(&self) -> ghi::QueueHandle {

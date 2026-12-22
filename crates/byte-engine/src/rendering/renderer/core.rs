@@ -765,12 +765,11 @@ impl Renderer {
 
 	/// Registers a [`PipelineManager`] for `scene` (whose [`PipelineManager::prepare`] drains loader events each frame);
 	/// next add passes with [`Self::add_render_pass`] or open a window with [`Self::create_window`].
-	pub fn add_pipeline_manager(&mut self, scene: SceneId, mut pipeline_manager: impl PipelineManager + 'static) {
+	pub fn add_pipeline_manager(&mut self, scene: SceneId, pipeline_manager: impl PipelineManager + 'static) {
 		assert!(
 			scene.index() < self.scenes.len(),
 			"Scene pipeline names an unknown scene. The most likely cause is a scene id from another renderer. Install scene pipelines for `SceneId::WORLD` or a scene `Renderer::create_scene` returned."
 		);
-		let pipeline_manager_id = self.pipeline_managers.len();
 		// Existing sinks initialize immediately; deferred sinks do so on their first active frame.
 		let sinks: SmallVec<[SinkId; 16]> = self
 			.graph
@@ -783,6 +782,8 @@ impl Renderer {
 					.then_some(sink_id)
 			})
 			.collect();
+		let pipeline_manager_id = self.pipeline_managers.len();
+		let mut pipeline_manager = pipeline_manager;
 		for sink_id in sinks {
 			self.graph.create_manager_sink(
 				&mut self.registrations,
@@ -792,7 +793,6 @@ impl Renderer {
 				sink_id,
 			);
 		}
-
 		self.pipeline_managers.push((scene, Box::new(pipeline_manager)));
 	}
 
@@ -841,8 +841,10 @@ impl Renderer {
 
 	/// Reports whether a new frame is needed; passes adopt pending inputs while answering, so call after tick publication.
 	pub(crate) fn needs_frame(&mut self) -> bool {
-		let mut needs_frame =
-			self.redraw_requested || self.graph.has_pending_sinks() || self.unbuilt_window_graph().is_some();
+		let mut needs_frame = self.redraw_requested
+			|| self.graph.has_pending_sinks()
+			|| self.unbuilt_window_graph().is_some()
+			|| self.pipeline_managers.iter().any(|(_, manager)| !manager.is_ready());
 		// Ask every registration so each adopts its inputs this tick, even when an earlier one already answered.
 		for registration in &mut self.registrations {
 			needs_frame |= registration.installed().needs_frame();
@@ -864,7 +866,9 @@ impl Renderer {
 	pub(crate) fn update(&mut self) {
 		self.shown_transforms.adopt();
 		for (_, pipeline_manager) in &mut self.pipeline_managers {
-			pipeline_manager.update(&self.shown_transforms);
+			if pipeline_manager.try_build(&mut self.graph.context) {
+				pipeline_manager.update(&self.shown_transforms);
+			}
 		}
 	}
 
@@ -915,6 +919,13 @@ impl Renderer {
 		// Catch up acquisition for unhoisted, newly adopted, or screenshot-captured hidden windows.
 		self.acquire_swapchain_images(|sink| screenshot_requests.iter().any(|(captured, _)| *captured == sink));
 		self.redraw_requested = false;
+
+		// Build any pipeline manager whose layout-provider shaders published since `update`.
+		for (_, pipeline_manager) in &mut self.pipeline_managers {
+			if !pipeline_manager.is_ready() && pipeline_manager.try_build(&mut self.graph.context) {
+				pipeline_manager.update(&self.shown_transforms);
+			}
+		}
 
 		// Sinks wait for the fusion catalog, and deferred sinks also for the first frame to be presented.
 		if (self.started_frame_count > 0 || !self.defer_first_frame_sink_setup)
@@ -1564,6 +1575,10 @@ impl Renderer {
 			})
 	}
 
+	/// Installs a pre-connected windowing app so the first [`Self::create_window`] skips connecting.
+	pub(crate) fn set_window_app(&mut self, app: ghi::platform::window::App) {
+		self.app = Some(app);
+	}
 	/// Creates a window's swapchain and sink; pair with [`Self::create_camera`] and update via [`Self::set_window_features`].
 	pub fn create_window(&mut self, handle: Handle, window: Window) {
 		let _span = tracing::debug_span!("Renderer::create_window").entered();
@@ -1614,7 +1629,8 @@ impl Renderer {
 			}
 		};
 		// Tile functions write swapchains as render attachments, so only compute-backed tiles or debug views need `Storage`.
-		let mut swapchain_uses = ghi::Uses::RenderTarget | ghi::Uses::TransferSource;
+		// A UI drawn over the window samples it for its backdrop blurs.
+		let mut swapchain_uses = ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::TransferSource;
 		if !self.graph.context.supports_tile_functions() || self.graph.debug_view_settings.enabled {
 			swapchain_uses |= ghi::Uses::Storage;
 		}
@@ -1724,7 +1740,7 @@ impl Renderer {
 		for view in 0..xr_display.views.len() {
 			let swapchain = self.graph.context.bind(
 				ghi::context::SwapchainTarget::XrView(view),
-				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::TransferSource,
+				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::Image | ghi::Uses::TransferSource,
 			);
 			let sink_id = self.graph.sinks.len();
 			self.graph.sinks.push(Some(SinkEntry {
@@ -2026,7 +2042,9 @@ use crate::rendering::{
 		Installed, InstalledBackground, InstalledFeature, InstalledPasses, InstalledSceneBackground, MainPlace,
 		MainRenderTarget, PassHints, RenderFeature, RenderFeatureId, RenderPass, RenderPassBuilder, RenderPassState,
 		SceneBackground, SceneBackgroundFrame, SinkScope,
-		pixel_steps::{Fusion, InstalledStep, InstalledSteps, PixelRun, PixelStep, Planned, load_fusions, plan},
+		pixel_steps::{
+			Fusion, InstalledStep, InstalledSteps, PixelRun, PixelStep, Planned, has_adjacent_steps, load_fusions, plan,
+		},
 	},
 };
 use crate::{

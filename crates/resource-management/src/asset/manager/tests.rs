@@ -141,7 +141,7 @@ impl AssetHandler for DelayedDependencyAssetHandler {
 	}
 }
 
-/// Bakes `.script` sources line-by-line: `dep`, `try`, `link`, `setting`, `query`, `list`, `load`, `out`, `sidecar`,
+/// Bakes `.script` sources line-by-line: `dep`, `try`, `link`, `setting`, `parameter`, `elements`, `under`, `query`, `list`, `load`, `out`, `sidecar`,
 /// `resolve`, `info`, `warn`, `error`, `store_only`, `variant`, `marked`, `owned`, `stream`, `group`, `payload`,
 /// `zeros`, `fail`, `wait`, and `at <fragment|-> <cmd>`. `group` stores the resource in a group after a one-byte
 /// `#part`.
@@ -178,6 +178,10 @@ impl ScriptedAssetHandler {
 impl AssetHandler for ScriptedAssetHandler {
 	fn can_handle(&self, id: &str) -> bool {
 		id == "script"
+	}
+
+	fn classes(&self, _: &str) -> &'static [&'static str] {
+		&["TestResource", "Marked"]
 	}
 
 	/// The file's own bake stores each fragment named `held…`.
@@ -220,6 +224,17 @@ impl AssetHandler for ScriptedAssetHandler {
 					let _ = context.link::<TestResource>(arg);
 				}
 				"setting" => payload.extend_from_slice(context.setting(arg).to_string().as_bytes()),
+				"parameter" => {
+					let _ = context.get_parameter(arg);
+				}
+				"elements" => {
+					let _ = context.get_elements(arg).count();
+				}
+				"under" => {
+					for parameter in context.parameters_under(arg) {
+						payload.extend_from_slice(format!("{}={};", parameter.name(), parameter.value()).as_bytes());
+					}
+				}
 				"query" => {
 					let ids = context
 						.query_resources(crate::resource::storage_backend::Query::new("TestVariant"))
@@ -430,6 +445,38 @@ async fn excluded_assets_never_bake_nor_serve_what_needs_them() {
 	for id in ["wip/draft.script", "parent.script"] {
 		assert!(!s.stored(id).await, "{id}");
 	}
+}
+
+#[r#async::test]
+async fn assets_lists_each_source_and_stored_resource_once_and_says_whether_it_is_baked() {
+	let s = Scripted::with_files(&[
+		("baked.script", "marked\nout part"),
+		("deleted.script", "marked\nout part"),
+		("excluded.script", "marked"),
+		("other.script", ""),
+		("notes.unknown", ""),
+	]);
+	let s = s.next(|manager| manager.set_excluded_assets(vec![Glob::new("excluded.*")]));
+	let listed = async || {
+		let assets = s.manager.assets(&["Marked"]).await.unwrap();
+		assets.into_iter().map(|asset| (asset.id, asset.baked)).collect::<Vec<_>>()
+	};
+	let expect = |assets: &[(&str, bool)]| assets.iter().map(|(id, baked)| (id.to_string(), *baked)).collect::<Vec<_>>();
+
+	// Any script might bake to the class until it bakes.
+	assert_eq!(
+		listed().await,
+		expect(&[("baked.script", false), ("deleted.script", false), ("other.script", false)])
+	);
+
+	for id in ["baked.script", "deleted.script", "other.script"] {
+		s.bake(id).await.unwrap();
+	}
+	s.remove("deleted.script");
+
+	// The other script baked to another class, and the deleted one's resources are still stored.
+	assert!(s.stored("deleted.script").await);
+	assert_eq!(listed().await, expect(&[("baked.script", true), ("baked.script#part", true)]));
 }
 
 #[r#async::test]
@@ -738,6 +785,95 @@ async fn a_changed_or_removed_setting_rebakes_only_the_resources_that_read_it() 
 	assert_eq!(run(Some(1)).await, (0, 0));
 	assert_eq!(run(Some(2)).await, (1, 0));
 	assert_eq!(run(None).await, (1, 0));
+}
+
+/// Bakes `script` under each configuration of `runs` in turn, and checks whether each run baked it.
+async fn assert_rebakes(script: &str, runs: &[(&str, bool)]) {
+	let mut scripted = Scripted::with_files(&[("reader.script", script)]);
+	for (index, (configuration, rebakes)) in runs.iter().enumerate() {
+		let parameters = crate::parameters::parameters_from_json(configuration).unwrap();
+		scripted = scripted.next(|m| m.set_parameters(parameters));
+		scripted.bake_if_stale("reader.script").await.unwrap();
+		assert_eq!(
+			scripted.bakes("reader.script"),
+			usize::from(*rebakes),
+			"script: {script}, run {index}: {configuration}"
+		);
+	}
+}
+
+#[r#async::test]
+async fn a_changed_set_or_unset_parameter_rebakes_only_the_resources_that_read_it() {
+	assert_rebakes(
+		"parameter game.lods.near",
+		&[
+			(r#"{ "game": { "lods": { "near": 10, "far": 50 } } }"#, true),
+			(r#"{ "game": { "lods": { "near": 10, "far": 50 } } }"#, false),
+			// Its siblings and the rest of the file don't matter, nor does how the name is nested.
+			(
+				r#"{ "game": { "lods": { "near": 10, "far": 60 } }, "audio": { "speakers": "mono" } }"#,
+				false,
+			),
+			(r#"{ "game.lods.near": 10 }"#, false),
+			(r#"{ "game": { "lods": { "near": 20 } } }"#, true),
+			(r#"{}"#, true),
+			(r#"{}"#, false),
+			// An empty value is a value.
+			(r#"{ "game": { "lods": { "near": "" } } }"#, true),
+		],
+	)
+	.await;
+}
+
+#[r#async::test]
+async fn a_change_anywhere_under_a_read_prefix_rebakes_the_resource() {
+	assert_rebakes(
+		"under game.lods",
+		&[
+			(r#"{ "game": { "lods": { "near": 10, "trees": { "far": 50 } } } }"#, true),
+			// The order of the keys doesn't matter, nor does a name that only starts with the same text.
+			(
+				r#"{ "game": { "lods": { "trees": { "far": 50 }, "near": 10 }, "lods-far": 1 } }"#,
+				false,
+			),
+			(r#"{ "game": { "lods": { "near": 10, "trees": { "far": 60 } } } }"#, true),
+			(
+				r#"{ "game": { "lods": { "near": 10, "trees": { "far": 60, "near": 5 } } } }"#,
+				true,
+			),
+			(r#"{ "game": { "lods": { "near": 10 } } }"#, true),
+			(r#"{ "game": {} }"#, true),
+			(r#"{}"#, false),
+		],
+	)
+	.await;
+}
+
+#[r#async::test]
+async fn an_added_changed_or_removed_element_rebakes_the_resources_that_read_the_array() {
+	assert_rebakes(
+		"elements game.levels",
+		&[
+			(r#"{ "game": { "levels": ["a"] } }"#, true),
+			(r#"{ "game": { "levels": ["a"] } }"#, false),
+			(r#"{ "game": { "levels": ["a", "b"] } }"#, true),
+			(r#"{ "game": { "levels": ["a", "c"] } }"#, true),
+			(r#"{ "game": { "levels": ["a"] } }"#, true),
+		],
+	)
+	.await;
+}
+
+#[r#async::test]
+async fn a_dependency_that_bakes_the_same_under_a_changed_parameter_leaves_its_parent_current() {
+	let first = Scripted::configured(|m| m.set_parameters(vec![Parameter::new("quality", "1")]));
+	first.add("mesh.script", "dep material.script");
+	first.add("material.script", "parameter quality");
+	first.bake_if_stale("mesh.script").await.unwrap();
+
+	let next = first.next(|m| m.set_parameters(vec![Parameter::new("quality", "2")]));
+	next.bake_if_stale("mesh.script").await.unwrap();
+	assert_eq!((next.bakes("material.script"), next.bakes("mesh.script")), (1, 0));
 }
 
 #[cfg(debug_assertions)]
@@ -1334,4 +1470,31 @@ async fn validators_reject_oversized_resources_on_every_store_path_without_stori
 		s.manager.resource_trace().items("2048.slice.script")[0].message(),
 		"Rejected resource '2048.slice.script'. The payload is 2048 bytes, over the 1024-byte limit."
 	);
+}
+
+#[r#async::test]
+async fn concurrent_roots_share_epoch_while_sequential_roots_catch_edits() {
+	let s = Scripted::with_files(&[
+		("shared.script", "payload v1"),
+		("a.script", "dep shared.script"),
+		("b.script", "dep shared.script"),
+	]);
+	s.bake_if_stale("a.script").await.unwrap();
+	s.bake_if_stale("b.script").await.unwrap();
+
+	let epoch_before = s.manager.epoch.load(Ordering::Acquire);
+	s.manager.with_workers(async |workers| {
+		utils::r#async::try_join_all([workers.bake_if_stale("a.script"), workers.bake_if_stale("b.script")])
+			.await
+			.unwrap();
+	});
+	// Both concurrent roots ran in one burst, so epoch advanced once rather than once per root.
+	assert_eq!(s.manager.epoch.load(Ordering::Acquire), epoch_before + 1);
+	assert_eq!(s.bakes("shared.script"), 1);
+
+	// A source edit between bursts is still caught by the next sequential root.
+	s.add("shared.script", "payload v2");
+	s.bake_if_stale("a.script").await.unwrap();
+	assert_eq!(s.manager.epoch.load(Ordering::Acquire), epoch_before + 2);
+	assert_eq!(s.bakes("shared.script"), 2);
 }

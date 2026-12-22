@@ -83,6 +83,21 @@ fn draw_list_multiplies_effective_opacity_into_layers_and_text() {
 }
 
 #[test]
+fn a_backdrop_blur_fades_with_its_element_and_runs_nothing_once_hidden() {
+	let blurs = |opacity: f32| {
+		render_draw_list(Size::new(100, 100), async move |ctx| {
+			ctx.element("glass").container(|c| {
+				c.opacity(opacity).style(ConcreteLayer::default().color(RGBA::new(1.0, 1.0, 1.0, 0.8).into()).backdrop_blur(16.0))
+			}).await;
+		})
+		.blurs
+	};
+	let faded = blurs(0.5);
+	assert_eq!((faded.len(), faded[0].color[3]), (1, 0.5), "a blur draws at its element's opacity, whatever its color's alpha");
+	assert!(blurs(0.0).is_empty(), "a hidden element still blurs its backdrop");
+}
+
+#[test]
 fn a_relative_gradient_spans_the_element_box_and_follows_a_resize() {
 	use crate::ui::{LinearGradient, Transform, UiPoint};
 

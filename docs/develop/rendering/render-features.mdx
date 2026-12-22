@@ -79,6 +79,33 @@ is the number of registrations with that name and the sinks they reach.
 
 When a window or render image is removed, every feature drops that sink's pass.
 
+## Descriptor set layouts
+
+Descriptor set layouts come directly from the pipelines that already compile the
+shaders taking each layer — there is no separate startup layout-reading thread.
+As soon as `PipelineManagerServer` reads a pipeline's baked shaders (before
+native GPU pipeline compilation finishes), it publishes the merged `SetLayout`s
+on that `PipelineRef`, so `PipelineManagerClient::layout` and
+`PipelineManagerClient::sets` return them immediately.
+
+| Stage | Where | What happens |
+| --- | --- | --- |
+| Request | `create_pass` or `PipelineManager::new` | The pass or scene pipeline requests its pipelines through `PipelineManagerClient`. |
+| Publish layouts | `PipelineManagerServer` | As soon as a pipeline's baked shaders are read, its merged `SetLayout`s are published on its `PipelineRef` without waiting for GPU PSO compilation. |
+| Create sets | `RenderPass::prepare` or `PipelineManager::try_build` | The pass looks up its layouts via `PipelineManagerClient::layout` and creates/writes its descriptor sets lazily on the first frame they are available. |
+
+A change must keep these true:
+
+- The render thread never parses BESL. Linking a layer's module took half a
+  second of a debug start before the layouts came from baked shaders.
+- Every layout-provider pipeline requested by `VisibilityPipelineManager` must
+  be baked in every configuration that uses it. `set_layouts::layout_pipelines`
+  lists only the pipelines of built-in features, and
+  `layouts_are_read_only_from_shaders_the_features_bake` checks every
+  combination.
+- A layer that only an assembled shader takes (such as displacement or the
+  G-buffer) is created when the loader publishes that assembled pipeline.
+
 ## Pixel steps
 
 A pixel step registers the same way, with

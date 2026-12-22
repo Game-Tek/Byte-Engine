@@ -684,7 +684,6 @@ impl App {
 		let game_mice = GameMice::new(state.pointer());
 		let preferences = PreferenceWatch::new(state.pointer());
 		app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-		app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
 		Ok(App {
 			mtm,
@@ -780,6 +779,7 @@ impl App {
 			// Never order in or activate background windows; Accessory avoids a Dock icon/menu bar.
 			app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 		} else {
+			app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 			window.makeKeyAndOrderFront(None);
 			app.activate();
 		}

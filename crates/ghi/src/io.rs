@@ -580,7 +580,10 @@ pub trait ResourceIoContext {
 		extent: Extent,
 	) -> Result<ResourceIoImageSourceLayout, ResourceIoError>;
 
-	/// Creates a persistent queue that can populate resources owned by this context.
+	/// Creates a persistent queue that can populate resources of any context of this context's device: each
+	/// submission names the context that owns its destinations. The queue may outlive this context.
+	///
+	/// Create few and keep them: on Metal each queue starts I/O threads that the process never gets back.
 	fn create_resource_io_queue(
 		&mut self,
 		descriptor: ResourceIoQueueDescriptor<'_>,

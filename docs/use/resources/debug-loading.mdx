@@ -55,7 +55,7 @@ When the signature changes, a debug application deletes every resource before it
 A release application never deletes the store: it stops with an error that says the store can't be opened.
 Rebuild the directory with the matching BELD build before packaging.
 
-Each bake also records everything it observed: the source files it read, the resources it was baked from, and the settings that shaped it, such as the render features.
+Each bake also records everything it observed: the source files it read, the resources it was baked from, and the parameters and settings that shaped it, such as the render features.
 A resource is current while all of those are unchanged; see [freshness](/docs/reference/resource-management#freshness).
 During a debug request, Byte Engine checks the requested resource and bakes again only what a changed input reaches.
 
@@ -90,8 +90,8 @@ while let Some(update) = updates.read() {
 ```
 
 A resource the store doesn't hold yet still waits for its first bake, and so does a stored copy that no longer matches the resource's type.
-A stored copy baked under a [setting](/docs/reference/resource-management#settings) whose value has changed since also waits for its bake, whether its own bake read the setting or a bake of a resource it was baked from did.
-A setting describes how the running application is configured, such as the render features a shader is adapted to, so a copy baked for another configuration may not work with the code that requests it.
+A stored copy baked under a [parameter](/docs/reference/resource-management#parameters) or [setting](/docs/reference/resource-management#settings) whose value has changed since also waits for its bake, whether its own bake read the value or a bake of a resource it was baked from did.
+These values describe how the running application is configured, such as the render features a shader is adapted to, so a copy baked for another configuration may not work with the code that requests it.
 A changed shader toolchain doesn't make a request wait: what it compiles still fits the application.
 If a fresh bake fails, the system keeps the stored copy and the bake trace records the error.
 

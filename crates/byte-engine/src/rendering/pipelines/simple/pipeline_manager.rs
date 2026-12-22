@@ -261,31 +261,41 @@ impl crate::rendering::pipelines::pipeline_manager::PipelineManager for Pipeline
 		let Some(pipeline) = self.pipeline_manager.pipeline(self.pipeline) else {
 			return SmallVec::new();
 		};
+		let Some(layout) = self.pipeline_manager.layout(self.pipeline, super::render_pass::SCENE_LAYER) else {
+			return SmallVec::new();
+		};
 		self.resolve_pending_renderables(transforms);
 		self.write_instance_data(frame);
 		let instance_batches: &[InstanceBatch] = instance_batches_in(&self.instances, frame_allocator).leak();
 
-		sinks
-			.iter()
-			.filter_map(|sink| {
-				let sink_state = self.sinks.iter().find(|sink_state| sink_state.index == sink.index())?;
-				let background = background.prepare_background(frame, sink, frame_allocator);
-				let command = sink_state.prepare(
-					frame,
-					sink,
-					self.camera_data_buffer,
-					self.vertex_positions_buffer,
-					self.indices_buffer,
-					pipeline,
-					instance_batches,
-					background,
-				);
-				Some((
-					sink.index(),
-					crate::rendering::render_pass::allocate_render_command(frame_allocator, command),
-				))
-			})
-			.collect()
+		let camera_data_buffer = self.camera_data_buffer;
+		let instance_data_buffer = self.instance_data_buffer.into();
+		let vertex_positions_buffer = self.vertex_positions_buffer;
+		let indices_buffer = self.indices_buffer;
+		let mut commands = SmallVec::new();
+		for sink_state in &mut self.sinks {
+			let Some(sink) = sinks.iter().find(|sink| sink.index() == sink_state.index) else {
+				continue;
+			};
+			let background = background.prepare_background(frame, sink, frame_allocator);
+			let command = sink_state.prepare(
+				frame,
+				&layout,
+				sink,
+				camera_data_buffer,
+				instance_data_buffer,
+				vertex_positions_buffer,
+				indices_buffer,
+				pipeline,
+				instance_batches,
+				background,
+			);
+			commands.push((
+				sink.index(),
+				crate::rendering::render_pass::allocate_render_command(frame_allocator, command),
+			));
+		}
+		commands
 	}
 
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder) {
@@ -307,13 +317,7 @@ impl crate::rendering::pipelines::pipeline_manager::PipelineManager for Pipeline
 			color: main.into(),
 			depth: depth.into(),
 		});
-		self.sinks.push(RenderPass::new(
-			render_pass_builder.context(),
-			self.camera_data_buffer.into(),
-			self.instance_data_buffer.into(),
-			sink_id,
-			[main.into(), depth.into()],
-		))
+		self.sinks.push(RenderPass::new(sink_id, [main.into(), depth.into()]))
 	}
 }
 

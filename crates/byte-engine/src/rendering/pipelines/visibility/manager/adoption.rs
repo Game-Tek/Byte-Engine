@@ -11,7 +11,7 @@ enum MissingArm {
 	Displacement,
 }
 
-impl VisibilityPipelineManager {
+impl VisibilityWorld {
 	/// Finishes renderer-specific adoption of loaded resources and publishes only fully usable ones.
 	///
 	/// `generated_environment` holds the maps of the environment the scene background generates, such as the atmosphere
@@ -92,7 +92,8 @@ impl VisibilityPipelineManager {
 						self.refresh_materials(|material| material.coverage_arm.is_some());
 						materials_changed = true;
 					}
-					CompiledAssembledShader::Displacement { keys, pipeline } => {
+					CompiledAssembledShader::Displacement { keys, pipeline, layout } => {
+						self.displacement_pass.create_set(frame, &layout, &self.geometry);
 						self.scene.render_info.displacement_pipeline = Some(pipeline);
 						self.displacement_arms.publish(keys, ());
 						self.refresh_materials(|material| material.displacement.is_some());
@@ -101,7 +102,9 @@ impl VisibilityPipelineManager {
 					CompiledAssembledShader::Lighting {
 						pipeline,
 						local_pipeline,
+						gbuffer_layout,
 					} => {
+						self.scene.render_info.gbuffer_layout = Some(gbuffer_layout);
 						self.scene.render_info.lighting_pipeline = Some(pipeline);
 						self.scene.render_info.local_lighting_pipeline = Some(local_pipeline);
 					}

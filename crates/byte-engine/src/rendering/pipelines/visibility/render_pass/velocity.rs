@@ -13,6 +13,7 @@ use utils::Extent;
 
 use super::{ComputeStage, Pipelines, SinkHistory};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, Sink, TargetId, View};
 
 /// The transform store pipeline, named as [`Pipelines::request`] takes it.
@@ -107,6 +108,7 @@ impl MotionState {
 	/// keeps the transforms in every frame, for readers of motion other than `Velocity`'s writers.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		scene_descriptor_set: ghi::DescriptorSetHandle,
 		target: TargetId,
@@ -121,7 +123,7 @@ impl MotionState {
 				.name("Motion Previous Clip Transforms")
 				.length(instance_capacity as usize),
 		);
-		let descriptor_set = set_layouts::create_set(context, set_layouts::VELOCITY, "Velocity Descriptor Set", |set| {
+		let descriptor_set = layouts.create_set(context, set_layouts::VELOCITY, "Velocity Descriptor Set", |set| {
 			[
 				set.buffer("motion_parameters", parameters),
 				set.buffer("previous_clip_transforms", previous_clip_transforms),

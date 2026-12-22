@@ -292,7 +292,7 @@ impl crate::context::Context for Context {
 			let replacement = self.create_buffer_resource(name.as_deref(), size, uses, host_access, copies);
 			*self.buffers.resource_mut(handle) = replacement;
 			self.queue_buffer_clear(handle);
-			self.rewrite_descriptors_for_handle(PrivateHandles::Buffer(handle));
+			self.rewrite_descriptors_for_handle(PrivateHandles::Buffer(handle), None);
 		}
 	}
 
@@ -590,14 +590,15 @@ impl crate::context::ContextCreate for Context {
 /// Decides whether a Metal swapchain with `uses` renders directly into drawables and whether its layer can stay
 /// framebuffer-only.
 ///
-/// Swapchains accessed only as render attachments (and optionally read back as transfer sources) render directly into
-/// the layer's drawable, skipping the offscreen backing image and presentation copy. Storage or sampled uses bind into
-/// persistent descriptor sets, which need a stable per-sequence proxy image.
+/// Swapchains render directly into the layer's drawable, skipping the offscreen backing image and presentation copy,
+/// unless shaders write them: storage uses write a per-sequence proxy image. Shaders read the drawable itself through
+/// their descriptor sets, whose entries [`Context::acquire_swapchain_image_for_sequence`] encodes for each frame.
 fn swapchain_drawable_policy(uses: crate::Uses) -> (bool, bool) {
-	let direct_drawable = !uses.intersects(crate::Uses::Storage | crate::Uses::Image);
+	let direct_drawable = !uses.intersects(crate::Uses::Storage);
 	let framebuffer_only = direct_drawable
 		&& !uses.intersects(
-			crate::Uses::TransferSource
+			crate::Uses::Image
+				| crate::Uses::TransferSource
 				| crate::Uses::TransferDestination
 				| crate::Uses::BlitSource
 				| crate::Uses::BlitDestination,
@@ -622,7 +623,7 @@ mod tests {
 		);
 		assert_eq!(
 			swapchain_drawable_policy(crate::Uses::RenderTarget | crate::Uses::Image),
-			(false, false)
+			(true, false)
 		);
 		assert_eq!(
 			swapchain_drawable_policy(crate::Uses::RenderTarget | crate::Uses::Storage | crate::Uses::TransferSource),

@@ -10,6 +10,7 @@ pub struct AssetManager {
 	/// The renderer's adaptation every standalone BESL program goes through before it links.
 	pub(in crate::asset) program_transform: Option<Box<dyn ProgramTransform>>,
 	pub(in crate::asset) impostor_baker: Option<Box<dyn crate::asset::impostor::ImpostorBaker>>,
+	pub(in crate::asset) proxy_surface_baker: Option<Box<dyn crate::asset::proxy::ProxySurfaceBaker>>,
 	/// The compiler every handler that bakes shaders compiles them with.
 	pub(in crate::asset) shader_compiler: Box<dyn ShaderCompiler>,
 	/// The BESL built-ins every shader a handler bakes links against, built once for the manager.
@@ -31,6 +32,8 @@ pub struct AssetManager {
 	unflushed: AtomicBool,
 	/// The fingerprint of every declared setting, by name. See [`AssetManager::declare_setting`].
 	settings: HashMap<String, u64>,
+	/// The application's resolved parameters, which bakes read by name. See [`AssetManager::set_parameters`].
+	pub(in crate::asset) parameters: Vec<Parameter>,
 	/// Counts the times source files may have changed. A freshness check holds until the count moves.
 	epoch: AtomicU64,
 	/// Whether sources hold still for this manager's whole life, so no request discards earlier checks.
@@ -110,7 +113,12 @@ struct RootInFlight<'w, 's> {
 
 impl<'w, 's> RootInFlight<'w, 's> {
 	fn enter(workers: &'w AssetWorkers<'s>) -> Self {
-		workers.manager.roots_in_flight.fetch_add(1, Ordering::AcqRel);
+		let previous = workers.manager.roots_in_flight.fetch_add(1, Ordering::AcqRel);
+		// Without `verify_once`, advance epoch when a new burst starts after going idle so edits missed by the watcher
+		// are still caught, while concurrent roots in the same burst share one freshness cache.
+		if previous == 0 && !workers.manager.verify_once {
+			workers.manager.epoch.fetch_add(1, Ordering::AcqRel);
+		}
 		Self { workers, left: false }
 	}
 
@@ -182,6 +190,7 @@ impl AssetManager {
 			program_generators: HashMap::default(),
 			program_transform: None,
 			impostor_baker: None,
+			proxy_surface_baker: None,
 			shader_compiler: Box::new(PlatformShaderCompilerAdapter::new()),
 			besl_builtins: besl::Builtins::new(),
 			interceptor: None,
@@ -194,6 +203,7 @@ impl AssetManager {
 			roots_in_flight: AtomicUsize::new(0),
 			unflushed: AtomicBool::new(false),
 			settings: HashMap::from_iter([(SHADER_CODE_SETTING.to_owned(), shader_code_fingerprint())]),
+			parameters: Vec::new(),
 			epoch: AtomicU64::new(0),
 			verify_once: false,
 			store_generation: AtomicU64::new(0),
@@ -291,6 +301,14 @@ impl AssetManager {
 		self.settings.insert(name.to_owned(), fingerprint);
 	}
 
+	/// Sets the application's resolved parameters, which bakes read through [`BakeContext`] so that each resource
+	/// records the ones it depends on; set before [`Self::with_workers`].
+	///
+	/// Pass what [`layer_parameters`](crate::parameters::layer_parameters) returns, the same values the application runs with.
+	pub fn set_parameters(&mut self, parameters: Vec<Parameter>) {
+		self.parameters = parameters;
+	}
+
 	/// Promises sources never change during this manager's lifetime (for one-shot bakers like BELD) so each resource is checked once.
 	pub fn verify_once(&mut self) {
 		self.verify_once = true;
@@ -359,6 +377,13 @@ impl AssetManager {
 	pub fn set_impostor_baker<B: crate::asset::impostor::ImpostorBaker + 'static>(&mut self, baker: B) {
 		self.declare_setting(crate::asset::impostor::IMPOSTOR_BAKER_SETTING, baker.identity());
 		self.impostor_baker = Some(Box::new(baker));
+	}
+
+	/// Installs the baker that draws the textures of cell proxies; without it, a level cut into cells bakes its
+	/// proxies only with `cells.proxy.surface = "source"`.
+	pub fn set_proxy_surface_baker<B: crate::asset::proxy::ProxySurfaceBaker + 'static>(&mut self, baker: B) {
+		self.declare_setting(crate::asset::proxy::PROXY_SURFACE_BAKER_SETTING, baker.identity());
+		self.proxy_surface_baker = Some(Box::new(baker));
 	}
 
 	/// Replaces the platform compiler every shader bakes with, so tests can bake shaders without a platform toolchain.
@@ -447,6 +472,82 @@ impl AssetManager {
 			.collect::<Vec<_>>();
 		ids.sort_unstable();
 		Ok(ids)
+	}
+
+	/// Lists every asset that is, or can bake to, a resource of one of `classes`, once each, in ID order, without baking
+	/// any. The rules are specified under [Assets](/docs/reference/inspector#assets).
+	///
+	/// It walks the asset storage once, however many classes it's asked for, so ask for all of them together. Next,
+	/// request the asset someone picks, which bakes it when it's missing or stale.
+	pub async fn assets(&self, classes: &[&str]) -> Result<Vec<asset::Asset>, String> {
+		let sources = self.storage_backend.discover().await?;
+		let files: HashSet<&str> = sources.iter().map(asset::AssetSource::id).collect();
+		let mut assets = Vec::new();
+
+		// What the store holds of the classes, but for what a deleted file left behind.
+		for class in classes {
+			let query = resource::storage_backend::Query::new(*class);
+			let page = self.resource_storage_backend.query(query).await.map_err(|error| {
+				format!(
+					"Assets could not be listed. The most likely cause is an unreadable resource store: {error:?}. Check the resources directory."
+				)
+			})?;
+			for (stored, _) in page.items {
+				let id = ResourceId::new(stored.id());
+				let base = id.get_base();
+				let base = base.as_ref();
+				// Only a format that lists its classes is known to bake from files; others may bake from none. The walk
+				// leaves out mounts that aren't discovered, so the file itself decides.
+				let gone = !files.contains(base)
+					&& !self.source_classes(base).is_empty()
+					&& self
+						.storage_backend
+						.version(ResourceId::new(base))
+						.await
+						.is_ok_and(|version| version == AssetVersion::missing());
+				if !gone && !self.is_excluded(stored.id()) {
+					assets.push(asset::Asset {
+						id: stored.id().to_owned(),
+						classes: vec![(*class).to_owned()],
+						baked: true,
+					});
+				}
+			}
+		}
+
+		// The files that can bake to one of the classes and never baked.
+		let listed: HashSet<&str> = assets.iter().map(|asset| asset.id.as_str()).collect();
+		let mut unbaked = Vec::new();
+		for source in &sources {
+			let id = source.id();
+			let candidates = self.source_classes(id);
+			if listed.contains(id)
+				|| !candidates.iter().any(|class| classes.contains(class))
+				|| self.is_excluded(id)
+				// A file stored as another class, such as a model that holds only an animation, isn't what was asked for.
+				|| self.resource_storage_backend.read(ResourceId::new(id)).await.is_some()
+			{
+				continue;
+			}
+			unbaked.push(asset::Asset {
+				id: id.to_owned(),
+				classes: candidates.iter().map(|class| (*class).to_owned()).collect(),
+				baked: false,
+			});
+		}
+		assets.append(&mut unbaked);
+		assets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+		Ok(assets)
+	}
+
+	/// Returns every class the source file `id` can bake to, by its format; none when no handler bakes it or its
+	/// handler doesn't say.
+	fn source_classes(&self, id: &str) -> &'static [&'static str] {
+		let asset_type = ResourceId::new(id).get_asset_type();
+		self.asset_handlers
+			.iter()
+			.find(|handler| handler.can_handle(asset_type))
+			.map_or(&[], |handler| handler.classes(asset_type))
 	}
 
 	/// Reads raw source bytes for `id` (pair with [`Self::write_source`]).
@@ -726,11 +827,6 @@ impl<'s> AssetWorkers<'s> {
 	/// Refreshes tracked root `id` in the background and publishes updates via [`crate::resource::ResourceUpdateListener`] when newer.
 	#[cfg(debug_assertions)]
 	pub(crate) fn refresh(&self, id: &str) {
-		// Stand in for a root request by advancing epoch so cached checks don't mask source edits.
-		if !self.manager.verify_once {
-			self.manager.epoch.fetch_add(1, Ordering::AcqRel);
-		}
-
 		if begin_reload(&mut self.manager.hot_reload.lock().reloads, id) {
 			self.dispatch_reload(id.to_owned());
 		}
@@ -849,11 +945,6 @@ impl<'s> AssetWorkers<'s> {
 		}
 
 		let is_root = matches!(origin, BakeOrigin::Root | BakeOrigin::Background);
-
-		// Without `verify_once`, advance epoch per root request so edits missed by the watcher are still caught.
-		if matches!(origin, BakeOrigin::Root) && !self.manager.verify_once {
-			self.manager.epoch.fetch_add(1, Ordering::AcqRel);
-		}
 
 		// Counting starts before admission, so roots still waiting for memory keep the flush from running early.
 		let root = is_root.then(|| RootInFlight::enter(self));
@@ -1350,7 +1441,9 @@ impl<'s> AssetWorkers<'s> {
 			BakeInput::Setting { name, fingerprint } if name == SHADER_COMPILER_SETTING => {
 				self.manager.shader_compiler_fingerprint().await != *fingerprint
 			}
-			BakeInput::Setting { name, fingerprint } => self.manager.setting(name) != *fingerprint,
+			BakeInput::Setting { .. } | BakeInput::Parameter { .. } | BakeInput::ParameterScope { .. } => {
+				self.manager.configuration_changed(input)
+			}
 		};
 
 		if changed { InputCheck::Changed } else { InputCheck::Unchanged }
@@ -1367,7 +1460,24 @@ impl AssetManager {
 		self.settings.get(name).copied().unwrap_or(0)
 	}
 
-	/// Walks provenance records (without baking) to check if `id` and its dependencies match current app settings (excluding shader toolchain) so stale-while-revalidate can safely serve it.
+	/// Returns whether `input` is a setting or parameters whose value differs from the recorded one. The caller checks
+	/// the shader compiler's setting, which must be awaited, and every other kind of input itself.
+	fn configuration_changed(&self, input: &BakeInput) -> bool {
+		match input {
+			BakeInput::Setting { name, fingerprint } => self.setting(name) != *fingerprint,
+			BakeInput::Parameter { name, fingerprint } => {
+				parameter_fingerprint(self.parameters[..].get_parameter(name)) != *fingerprint
+			}
+			BakeInput::ParameterScope { prefix, fingerprint } => {
+				parameters_fingerprint(parameters_under(&self.parameters, prefix)) != *fingerprint
+			}
+			BakeInput::Source { .. } | BakeInput::Resource { .. } | BakeInput::Query { .. } | BakeInput::Listing { .. } => {
+				false
+			}
+		}
+	}
+
+	/// Walks provenance records (without baking) to check if `id` and its dependencies match current app settings and parameters (excluding shader toolchain) so stale-while-revalidate can safely serve it.
 	#[cfg(debug_assertions)]
 	pub(crate) fn baked_under_current_settings(&self, id: &str) -> bool {
 		let mut pending = vec![id.to_owned()];
@@ -1389,13 +1499,10 @@ impl AssetManager {
 				Some(inputs) => {
 					for input in inputs {
 						match input {
-							BakeInput::Setting { name, fingerprint } => {
-								if name != SHADER_COMPILER_SETTING && self.setting(&name) != fingerprint {
-									return false;
-								}
-							}
 							BakeInput::Resource { id, .. } => pending.push(id),
-							BakeInput::Source { .. } | BakeInput::Query { .. } | BakeInput::Listing { .. } => {}
+							BakeInput::Setting { name, .. } if name == SHADER_COMPILER_SETTING => {}
+							input if self.configuration_changed(&input) => return false,
+							_ => {}
 						}
 					}
 				}
@@ -1706,7 +1813,11 @@ use std::{
 };
 
 use announcement;
-use utils::{Glob, hash::HashMap, sync::Mutex};
+use utils::{
+	Glob,
+	hash::{HashMap, HashSet},
+	sync::Mutex,
+};
 
 use super::bake_state::{BakeReporter, BakeTracker};
 #[cfg(debug_assertions)]
@@ -1728,11 +1839,15 @@ use crate::{
 		},
 		intercept::BakeInterceptor,
 		post_process::{DynPostProcess, post_process_setting},
-		provenance::{BakeInput, MISSING_RESOURCE, Provenance, resource_fingerprint, set_fingerprint},
+		provenance::{
+			BakeInput, MISSING_RESOURCE, Provenance, parameter_fingerprint, parameters_fingerprint, resource_fingerprint,
+			set_fingerprint,
+		},
 		storage_backend::{AssetVersion, VersionChange},
 	},
 	r#async::BoxedFuture,
 	online_docs_url,
+	parameters::{Parameter, Parameters as _, parameters_under},
 	processing::processors::image::ImageProcessor,
 	resource::{self, StorageBackend as ResourceStorageBackend},
 	shader::program::{PlatformShaderCompilerAdapter, ProgramGenerator, ProgramTransform, ShaderCompiler},

@@ -129,6 +129,7 @@ pub(super) struct UiDrawElement {
 #[derive(Debug, Clone)]
 pub(super) struct UiBlurDrawElement {
 	pub(super) place: UiDrawPlace,
+	/// A shadow's color. A backdrop blur paints no color, so only its alpha counts: the element's opacity.
 	pub(super) color: [f32; 4],
 	/// The corner radii in layout units, as [`UiDrawElement::corner_radii`].
 	pub(super) corner_radii: [f32; 4],
@@ -613,7 +614,7 @@ pub(super) const UI_KIND_SLUG_GLYPH: u32 = 4;
 pub(super) const UI_KIND_SECTOR: u32 = 6;
 pub(super) const UI_KIND_SECTOR_BLUR: u32 = 7;
 pub(super) const UI_KIND_PATH: u32 = 8;
-/// A backdrop blur shaped by a path. Its resolution mix rides in `color.w`, since a backdrop blur paints no color.
+/// A backdrop blur shaped by a path. Its color is [`super::blur::blur_color`]'s, since a backdrop blur paints no color.
 pub(super) const UI_KIND_PATH_BLUR: u32 = 9;
 /// Gaussian outer shadow: `a` = offset/grown rect, `radii` = grown corners, `sides.x` = pixel sigma.
 pub(super) const UI_KIND_SHADOW: u32 = 10;
@@ -623,7 +624,7 @@ pub(super) const UI_KIND_INSET_SHADOW: u32 = 11;
 pub(super) const UI_KIND_SAMPLED_SHADOW: u32 = 12;
 /// A trapezoid layer. `a` is the box, `radii` the four fitted corner insets, and `sides` the stroke widths.
 pub(super) const UI_KIND_TRAPEZOID: u32 = 13;
-/// A backdrop blur shaped by a trapezoid. Its resolution mix rides in `color.w`, like every backdrop blur.
+/// A backdrop blur shaped by a trapezoid. Its color is packed like every backdrop blur's.
 pub(super) const UI_KIND_TRAPEZOID_BLUR: u32 = 14;
 /// The widest shadow sigma, in pixels, that the backdrop blur's filter can reach.
 pub(super) const UI_MAX_SAMPLED_SHADOW_SIGMA: f32 = UI_BLUR_SIGMA_SCALE * 8.0;
@@ -668,7 +669,7 @@ pub(super) fn curve_bits(piece: u32, count: u32, caps: u32) -> u32 {
 const _: () = assert!(MAX_CURVE_PIECES <= 255);
 
 /// 64-byte (one cache line) GPU quad record matching `layouts/ui.besl`, pulled as 6 vertices without vertex/index buffers.
-/// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]).
+/// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store their strength in `color.x` and resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct UiPrimitive {

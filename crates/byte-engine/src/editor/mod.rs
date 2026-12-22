@@ -11,6 +11,8 @@ mod create;
 mod gym;
 mod interaction;
 mod kit;
+mod preparing;
+mod saving;
 mod scene;
 mod shell;
 mod thumbnails;
@@ -25,16 +27,20 @@ pub use shell::Shell;
 pub use shell::{Button, Label, Panel};
 pub use views::icons::Icons;
 
+use resource_management::asset::Asset;
+
 use crate::accessibility::MotionPreference;
 use crate::application::graphics::GraphicsApplication;
 use crate::configuration::{ConfigurationEventId, ConfigurationUpdateState, ConfigurationValue};
 use crate::core::Creator as _;
 use crate::core::messaging::channel::{Channel as _, DefaultChannel};
 use crate::core::messaging::listener::{DefaultListener, Listener as _};
+use crate::core::messaging::message::DeleteMessage;
 use crate::core::{
 	factory::{CreateMessage, Factory},
 	handle::Handle,
 };
+use crate::editor::interaction::history::{Action, Operation};
 use crate::editor::views::layers::Layer;
 use crate::gameplay::level::level_entity_handle_from_root;
 use crate::ghi::platform::window::{Event, Events};
@@ -49,7 +55,7 @@ use crate::simulation::physics::{RayQuery, RayQueryResponse};
 use crate::simulation::space::Transform;
 use crate::simulation::space::transform::TransformationUpdate;
 use crate::ui::layout::engine::Engine;
-use crate::ui::{Fonts, Key, Render, RenderRevision, Size, UiPoint, UiVector};
+use crate::ui::{Key, Render, RenderRevision, Size, UiPoint, UiVector};
 
 /// The size a resource window opens at, in points.
 const RESOURCE_WINDOW: [u32; 2] = [1100, 720];
@@ -140,6 +146,8 @@ struct ResourceWindow {
 	asset: String,
 	/// The window's UI engine, render factory, and accessibility state.
 	ui: WindowUi,
+	/// The window's UI overlay feature, updated when async-loaded fonts arrive.
+	overlay: crate::rendering::RenderFeatureId<crate::ui::render_pass::UiOverlay>,
 	/// The stage slot the window's main panel shows, while it previews a mesh or material.
 	preview: Option<usize>,
 }
@@ -210,16 +218,20 @@ pub(crate) struct EditorState {
 	held: interaction::bindings::Held,
 	/// Whether the editor closed and its pass keeps drawing for the scene drawer to leave.
 	closing: bool,
-	/// The operations an undo or redo is applying, kept to reuse their storage.
-	applying: Vec<interaction::history::Operation>,
+	/// The operations an undo or redo still has to apply.
+	applying: Vec<Operation>,
 	/// What the editor changed in the game, to undo and redo.
 	history: interaction::history::History,
+	/// What the editor changed since the last save, and the levels it saves into.
+	saving: saving::Saving,
 	/// The palette result the pointer pressed, until it leaves the palette or is released.
 	palette_press: Option<usize>,
 	/// What the palette was last used for, newest first, by label and kind, which it lists first when it opens.
 	recent: Vec<(String, views::palette::Kind)>,
 	/// Reads the thumbnails the palette shows beside its resources, off the frame.
 	thumbnails: thumbnails::ThumbnailLoader,
+	/// The picked assets that still load or bake, off the frame.
+	preparing: preparing::Preparing,
 	/// The settings the palette asked the game to change, by event, until their systems answer.
 	settings: Vec<(ConfigurationEventId, String)>,
 	/// The physics world's answers to the carried mesh's ray queries.
@@ -250,37 +262,69 @@ pub(crate) struct EditorState {
 	stage: views::preview::Stage,
 	/// Shared font files (with [`kit::theme::VALUE_FONT`] alias) reused by every resource window; see `ui::Fonts`.
 	fonts: Vec<(&'static str, Arc<[u8]>)>,
+	/// The editor's UI overlay feature, updated when async-loaded fonts arrive.
+	overlay: crate::rendering::RenderFeatureId<crate::ui::render_pass::UiOverlay>,
+	/// Requested font asset IDs in slot order (0 = label/default, 1 = value).
+	font_slots: Vec<&'static str>,
+	/// Loaded font bytes by asset ID, assembled in `font_slots` order whenever a font finishes loading.
+	loaded_fonts: Vec<(&'static str, Arc<[u8]>)>,
+	/// Loads the editor's font assets on the application's loading thread.
+	font_loader: crate::rendering::resources::loading::LoaderClient<crate::ui::UiFontLoader>,
+	/// Requested `(purpose, asset_id)` icon overrides loaded asynchronously on the loading thread.
+	icon_assets: Vec<(&'static str, &'static str)>,
+	/// Loads the editor's custom SVG icon assets on the application's loading thread.
+	vector_loader: crate::rendering::resources::loading::LoaderClient<crate::ui::UiVectorLoader>,
 	/// The icons the editor draws, the game's over the editor's own, which every resource window draws too.
 	icons: Box<[(&'static str, crate::ui::Vector)]>,
 	/// Resource windows requested during action handling, opened once the active engine borrow ends.
 	pending_resources: Vec<PendingResource>,
 }
 
-/// Appends the second font (or first) as [`kit::theme::VALUE_FONT`] so panels have a dedicated value typeface.
-fn typefaces(fonts: Fonts<'_>) -> Vec<(&'static str, Arc<[u8]>)> {
-	let mut typefaces = fonts.to_vec();
-	if let Some((_, values)) = fonts.get(1).or(fonts.first()) {
+/// Assembles loaded font bytes in `slots` order and appends the [`kit::theme::VALUE_FONT`] alias (slot 1 or slot 0).
+fn assemble_fonts(slots: &[&'static str], loaded: &[(&'static str, Arc<[u8]>)]) -> Vec<(&'static str, Arc<[u8]>)> {
+	let mut typefaces: Vec<(&'static str, Arc<[u8]>)> = slots
+		.iter()
+		.filter_map(|slot| {
+			loaded
+				.iter()
+				.find(|(id, _)| id == slot)
+				.map(|(_, data)| (*slot, data.clone()))
+		})
+		.collect();
+	let value_slot = slots.get(1).or(slots.first());
+	if let Some(value_slot) = value_slot
+		&& let Some((_, values)) = loaded.iter().find(|(id, _)| id == value_slot)
+	{
 		typefaces.push((kit::theme::VALUE_FONT, values.clone()));
 	}
 	typefaces
 }
 
 /// Installs the editor over `app` (starts closed); call after game render passes and before the first window or deferred tasks thread so its pass draws last.
-/// Uses `fonts` (label/value via [`crate::ui::load_font`]; see [`Fonts`]) and `icons` (overrides e.g. [`views::icons::DELETE_ENTITY`]; see [`Icons`], [`crate::ui::Vector`]).
-pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, icons: Icons<'_>) -> Editor {
+/// `fonts` names label/value font asset IDs and `icons` names `(purpose, asset_id)` SVG overrides; both load asynchronously on the loading thread.
+pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static str], icons: Icons<'_>) -> Editor {
 	let _span = tracing::debug_span!("Editor::install").entered();
-	let fonts = typefaces(fonts);
-	let icons = views::icons::merged(icons);
+	views::icons::warn_unknown(icons);
+	let default_icons = views::icons::merged(&[]);
 	let renders = crate::core::standalone::factory();
 	// The gizmo draws over the game's frame, and the editor's panels over the gizmo.
 	let gizmo_feature = interaction::gizmo::register(app.renderer_mut());
-	app.setup_ui_render_pass(None, "editor", &renders, &fonts);
+	let overlay = app.setup_ui_render_pass(None, "editor", &renders, &[]);
 	// A closed editor costs nothing: its pass forwards the frame unchanged.
 	app.inspector()
 		.update_configuration("render.pass.editor", ConfigurationValue::from("bypassed"));
 	let (actions, layer) = interaction::input::install(app);
 
-	let mut engine = Engine::with_context(Shell::new(viewport, icons.clone())).with_fonts(&fonts);
+	let mut font_loader = app.spawn_ui_font_loader();
+	for &font_id in fonts {
+		font_loader.request(font_id.to_string());
+	}
+	let mut vector_loader = app.spawn_ui_vector_loader();
+	for &(_, asset_id) in icons {
+		vector_loader.request(asset_id.to_string());
+	}
+
+	let mut engine = Engine::with_context(Shell::new(viewport, default_icons.clone()));
 	engine.set_waker(app.waker().into());
 	engine.mount(async |root| shell::shell(root).await);
 
@@ -310,9 +354,11 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 			closing: false,
 			applying: Vec::new(),
 			history: interaction::history::History::default(),
+			saving: saving::Saving::new(app),
 			palette_press: None,
 			recent: Vec::new(),
 			thumbnails: thumbnails::ThumbnailLoader::default(),
+			preparing: preparing::Preparing::default(),
 			settings: Vec::new(),
 			rays: app.world().factory::<RayQueryResponse>().listener(),
 			// What was logged before the editor existed isn't news.
@@ -328,8 +374,14 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: Fonts<'_>, 
 			flown: None,
 			window_cameras: app.messages().channel(),
 			stage: views::preview::Stage::install(app),
-			fonts,
-			icons,
+			fonts: Vec::new(),
+			overlay,
+			font_slots: fonts.to_vec(),
+			loaded_fonts: Vec::new(),
+			font_loader,
+			icon_assets: icons.to_vec(),
+			vector_loader,
+			icons: default_icons,
 			pending_resources: Vec::new(),
 		},
 	}
@@ -353,10 +405,12 @@ impl Editor {
 
 	/// Steps editor input, scene polling, gizmo/camera updates, and UI rendering for this tick.
 	pub fn frame(&mut self, app: &mut GraphicsApplication) {
+		self.adopt_assets(app);
 		while let Some(message) = self.state.windows.read() {
 			// The editor frees the cursor of the game's first window.
 			if self.state.window.is_none() {
 				self.state.window = Some((message.handle(), message.data().features()));
+				self.ui.engine.ctx_mut().game_camera = message.data().camera().copied();
 			}
 		}
 		// A resource window's native id is known once the renderer opened it, which window events name it by.
@@ -388,6 +442,8 @@ impl Editor {
 		}
 
 		self.follow_windows(app);
+		self.state.saving.follow();
+		self.finish_save();
 		// Post last frame's shell edits before this frame's input so a pointer release ends the gesture after its final edit.
 		self.state.drain_actions(&mut self.ui.engine, app, None);
 		// The list is taken out while it's read, since a toggle needs the whole editor, and put back to keep its storage.
@@ -423,6 +479,7 @@ impl Editor {
 		self.state.find_shown(&mut self.ui.engine, polled);
 		self.state.adopt_hits(&mut self.ui.engine);
 		self.state.report_settings(app);
+		self.adopt_prepared(app);
 		self.state.toast_log(&mut self.ui.engine);
 		self.state.move_carry(&mut self.ui.engine, app);
 		self.state.fly_camera(&mut self.ui.engine, app);
@@ -445,6 +502,72 @@ impl Editor {
 		self.show_thumbnails(app);
 	}
 
+	/// Adopts editor fonts and custom SVG icons finished by the loading thread since the previous tick.
+	fn adopt_assets(&mut self, app: &mut GraphicsApplication) {
+		use crate::rendering::resources::loading::Event as LoadEvent;
+
+		let mut fonts_changed = false;
+		while let Some(event) = self.state.font_loader.poll() {
+			match event {
+				LoadEvent::Ready { key, resident } => {
+					if let Some(&slot) = self.state.font_slots.iter().find(|&&slot| slot == key) {
+						match self.state.loaded_fonts.iter_mut().find(|(id, _)| *id == slot) {
+							Some((_, bytes)) => *bytes = resident,
+							None => self.state.loaded_fonts.push((slot, resident)),
+						}
+						fonts_changed = true;
+					}
+				}
+				LoadEvent::Failed { error, .. } => log::error!("{error}"),
+			}
+		}
+		if fonts_changed {
+			self.state.fonts = assemble_fonts(&self.state.font_slots, &self.state.loaded_fonts);
+			self.ui.engine.set_fonts(&self.state.fonts);
+			self.ui.published = None;
+			app.renderer_mut()
+				.render_feature_mut(self.state.overlay)
+				.set_fonts(&self.state.fonts);
+			for resource in &mut self.resources {
+				resource.ui.engine.set_fonts(&self.state.fonts);
+				resource.ui.published = None;
+				app.renderer_mut()
+					.render_feature_mut(resource.overlay)
+					.set_fonts(&self.state.fonts);
+			}
+		}
+
+		let mut icons_changed = false;
+		let mut merged_icons = None;
+		while let Some(event) = self.state.vector_loader.poll() {
+			match event {
+				LoadEvent::Ready { key, resident } => {
+					for &(purpose, asset_id) in &self.state.icon_assets {
+						if asset_id != key {
+							continue;
+						}
+						let list = merged_icons.get_or_insert_with(|| self.state.icons.to_vec());
+						match list.iter_mut().find(|(name, _)| *name == purpose) {
+							Some((_, existing)) => *existing = resident.clone(),
+							None => list.push((purpose, resident.clone())),
+						}
+						icons_changed = true;
+					}
+				}
+				LoadEvent::Failed { error, .. } => log::error!("{error}"),
+			}
+		}
+		if icons_changed && let Some(list) = merged_icons {
+			self.state.icons = list.into_boxed_slice();
+			self.ui.engine.ctx_mut().icons = self.state.icons.clone();
+			self.ui.published = None;
+			for resource in &mut self.resources {
+				resource.ui.engine.ctx_mut().icons = self.state.icons.clone();
+				resource.ui.published = None;
+			}
+		}
+	}
+
 	/// Requests missing thumbnails for every open palette and forwards arrived pixels to each shell (clearing when closed).
 	fn show_thumbnails(&mut self, app: &GraphicsApplication) {
 		let mut arrived = Vec::new();
@@ -461,7 +584,7 @@ impl Editor {
 			};
 			// The IDs are copied out, since handing a shell its thumbnails needs it mutably.
 			let ids: Vec<String> = (palette.results.iter())
-				.filter(|entry| entry.kind.has_thumbnail())
+				.filter(|entry| entry.has_thumbnail())
 				.map(|entry| entry.label.clone())
 				.collect();
 			let mut changed = false;
@@ -541,7 +664,7 @@ impl Editor {
 				.window_factory()
 				.create(Window::new(&id, extent).with_feature(Features::DECORATIONS));
 			let renders = crate::core::standalone::factory();
-			app.setup_ui_render_pass(Some(window), "editor window", &renders, &self.state.fonts);
+			let overlay = app.setup_ui_render_pass(Some(window), "editor window", &renders, &self.state.fonts);
 			// The window reports its size in pixels once it opens, which replaces this first guess.
 			let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.state.icons.clone());
 			shell.layers.push(layer);
@@ -558,6 +681,7 @@ impl Editor {
 				id: None,
 				asset: id,
 				ui: WindowUi::new(engine, renders),
+				overlay,
 				preview,
 			});
 		}
@@ -829,8 +953,8 @@ impl EditorState {
 		});
 	}
 
-	/// Spawns a numbered waypoint at the editor camera's current transform.
-	fn save_waypoint(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication) {
+	/// Spawns a numbered waypoint, or a camera with the game camera's settings, where the editor's camera stands.
+	fn save_view(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication, as_camera: bool) {
 		self.take_over(engine, app);
 		let Some((fly, _)) = &self.flight else {
 			engine.ctx_mut().toasts.post(
@@ -839,16 +963,37 @@ impl EditorState {
 			);
 			return;
 		};
-		let name = format!("Waypoint {}", self.waypoints(engine).len() + 1);
-		let source = interaction::carry::level_source(&name, &fly.transform(), "waypoint", serde_json::json!({}));
+		let view = fly.transform();
+		let (name, kind, settings) = if as_camera {
+			let scene = &engine.ctx().scene;
+			let cameras = scene.iter().filter(|entity| entity.camera.is_some()).count();
+			let game = engine.ctx().game_view();
+			let mut camera = game.and_then(|game| game.camera.clone()).unwrap_or_default();
+			if let Some(fov) = self.fov {
+				camera.set_fov(fov);
+			}
+			let mut settings = serde_json::to_value(&camera)
+				.expect("Camera failed to serialize. The most likely cause is a non-finite setting. Check the game's camera.");
+			if let Some(settings) = settings.as_object_mut() {
+				settings.retain(|_, setting| !setting.is_null());
+			}
+			(format!("Camera {cameras}"), "camera", saving::shortened(settings))
+		} else {
+			let name = format!("Waypoint {}", self.waypoints(engine).len() + 1);
+			(name, "waypoint", serde_json::json!({}))
+		};
+		let entity = interaction::carry::level_entity(&name, &view, kind, settings);
 		// The handle is cloned so the application's alley can be borrowed for the spawn.
 		let inspector = app.inspector().clone();
-		match inspector.spawn_level(&source, app.alley_mut()) {
-			Ok(_) => engine
-				.ctx_mut()
-				.toasts
-				.post(log::Level::Info, &format!("Saved the view as {name}.")),
-			Err(error) => log::warn!("The editor couldn't save the view as a waypoint. {error}"),
+		match inspector.spawn_level(&interaction::carry::level_source(&entity), app.alley_mut()) {
+			Ok(root) => {
+				self.adopt_placed(root, level_entity_handle_from_root(root, 0), entity);
+				engine.ctx_mut().toasts.post(
+					log::Level::Info,
+					&format!("Marked the view as {name}. Save the level to keep it."),
+				);
+			}
+			Err(error) => log::warn!("The editor couldn't mark the view. {error}"),
 		}
 	}
 
@@ -869,8 +1014,10 @@ impl EditorState {
 		};
 		self.pop(engine, app);
 		match pick.asset {
-			gym::Asset::Prefab(id) => self.carry_prefab(engine, &id, false),
-			gym::Asset::Mesh(settings) => self.carry_spawned(engine, app, &pick.name, None, "mesh", settings, false),
+			gym::Asset::Prefab(id) => self.carry_prefab(engine, app, &id, false),
+			gym::Asset::Mesh(settings) => {
+				self.carry_spawned(engine, app, &pick.name, None, "mesh", settings, false);
+			}
 		}
 	}
 
@@ -976,7 +1123,10 @@ impl EditorState {
 			return;
 		}
 		let shell = engine.ctx_mut();
-		let Some((game, mut settings)) = shell.scene.iter().find_map(|entity| Some((entity, entity.camera.clone()?))) else {
+		let game = shell
+			.game_view()
+			.and_then(|entity| Some((entity.handle, entity.transform.clone(), entity.camera.clone()?)));
+		let Some((game, view, mut settings)) = game else {
 			return;
 		};
 		if let Some(fov) = self.fov {
@@ -994,13 +1144,13 @@ impl EditorState {
 				camera
 			}
 		};
-		let fly = interaction::fly::Fly::from_transform(&game.transform);
+		let fly = interaction::fly::Fly::from_transform(&view);
 		app.world()
 			.channel::<TransformationUpdate>()
 			.send(TransformationUpdate::new(camera, fly.transform()));
 		self.window_cameras.send(SetWindowCamera::new(window, camera));
 		shell.view_camera = Some(camera);
-		self.flight = Some((fly, game.handle));
+		self.flight = Some((fly, game));
 	}
 
 	/// Adjusts the editor camera's FOV by Alt+scroll `delta` without altering the game camera's FOV.
@@ -1243,7 +1393,7 @@ impl EditorState {
 		match engine.ctx().layers.top() {
 			Some(Layer::Carry(carry)) => {
 				match (phase, carry.held) {
-					(ActionPhase::Started, false) | (ActionPhase::Ended, true) => self.place_carry(engine, app),
+					(ActionPhase::Started, false) | (ActionPhase::Ended, true) => self.place_carry(engine),
 					(ActionPhase::Cancelled, true) => self.pop(engine, app),
 					_ => {}
 				}
@@ -1323,17 +1473,11 @@ impl EditorState {
 		Some(view.ray([self.pointer.x, self.pointer.y]))
 	}
 
-	/// World ground point under the pointer, falling back to the origin.
-	fn ground_position(&self) -> Point {
+	/// Returns where a carry starts: the ground under the pointer, or the origin when it points at none.
+	fn pointed_ground(&self) -> Point {
 		self.pointer_ray()
 			.and_then(interaction::carry::ground_point)
 			.unwrap_or(Point::origin())
-	}
-
-	/// Pushes a carried prefab layer positioned at the ground under the pointer.
-	fn carry_prefab(&mut self, engine: &mut Engine<Shell>, id: &str, held: bool) {
-		let carry = interaction::carry::Carry::prefab(id, self.ground_position(), held);
-		engine.ctx_mut().layers.push(Layer::Carry(carry));
 	}
 
 	/// Starts carrying `entry` at the ground under the pointer (`held` if dragged); meshes/lights spawn immediately, prefabs spawn on placement.
@@ -1346,7 +1490,7 @@ impl EditorState {
 	) {
 		let (light, kind, settings) = match entry.kind {
 			views::palette::Kind::Prefab => {
-				self.carry_prefab(engine, &entry.label, held);
+				self.carry_prefab(engine, app, &entry.label, held);
 				return;
 			}
 			views::palette::Kind::Light(light) => {
@@ -1357,10 +1501,23 @@ impl EditorState {
 			}
 			_ => (None, "mesh", serde_json::json!({ "resource": { "$resource": entry.label } })),
 		};
-		self.carry_spawned(engine, app, entry.name(), light, kind, settings, held);
+		let root = self.carry_spawned(engine, app, entry.name(), light, kind, settings, held);
+		// The renderer draws the mesh once it bakes. Only baking tells whether the file holds one at all.
+		if let Some(root) = root
+			&& !entry.baked
+		{
+			self.preparing.place_mesh(app.inspector(), &entry.label, root);
+		}
 	}
 
-	/// Spawns a carried mesh or light entity under the pointer until placed.
+	/// Starts carrying the prefab `id`, and loads it meanwhile, so it's likely ready where it's placed.
+	fn carry_prefab(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication, id: &str, held: bool) {
+		self.preparing.place_prefab(app.inspector(), id);
+		let carry = interaction::carry::Carry::prefab(id, self.pointed_ground(), held);
+		engine.ctx_mut().layers.push(Layer::Carry(carry));
+	}
+
+	/// Spawns a carried mesh or light entity under the pointer until placed, and returns its level's root.
 	fn carry_spawned(
 		&mut self,
 		engine: &mut Engine<Shell>,
@@ -1370,17 +1527,21 @@ impl EditorState {
 		kind: &str,
 		settings: serde_json::Value,
 		held: bool,
-	) {
-		let position = self.ground_position();
-		let source = interaction::carry::level_source(name, &interaction::carry::placed(position, light), kind, settings);
+	) -> Option<Handle> {
+		let position = self.pointed_ground();
+		let entity = interaction::carry::level_entity(name, &interaction::carry::placed(position, light), kind, settings);
 		// The handle is cloned so the application's alley can be borrowed for the spawn.
 		let inspector = app.inspector().clone();
-		match inspector.spawn_level(&source, app.alley_mut()) {
+		match inspector.spawn_level(&interaction::carry::level_source(&entity), app.alley_mut()) {
 			Ok(root) => {
-				let carry = interaction::carry::Carry::spawned(root, position, light, held);
+				let carry = interaction::carry::Carry::spawned(root, entity, position, light, held);
 				engine.ctx_mut().layers.push(Layer::Carry(carry));
+				Some(root)
 			}
-			Err(error) => log::warn!("The editor couldn't place '{name}'. {error}"),
+			Err(error) => {
+				log::warn!("The editor couldn't place '{name}'. {error}");
+				None
+			}
 		}
 	}
 
@@ -1441,11 +1602,20 @@ impl EditorState {
 		for action in actions {
 			match action {
 				shell::ShellAction::DeleteEntity(handle) => {
-					// The deleted entity can't be dragged on.
-					if self.drag.as_ref().is_some_and(|(dragged, _)| *dragged == handle) {
-						self.release_gizmo();
+					if self.saving.holds(handle) {
+						self.edit(
+							engine,
+							app,
+							Operation {
+								entity: handle,
+								action: Action::Delete,
+							},
+						);
+					} else {
+						// Nothing says how to spawn it again, so there's nothing to undo or save.
+						self.saving.record_unsavable(handle);
+						self.delete(app, handle);
 					}
-					post_inspector(app, DELETE_MESSAGE_TYPE, handle, "null", "The editor couldn't delete the entity.");
 				}
 				shell::ShellAction::PostMessage(entity, message_type, payload) => {
 					if let Err(error) = app.inspector().post_message(message_type, entity, &payload) {
@@ -1480,7 +1650,7 @@ impl EditorState {
 	fn apply_entity_edit(
 		&mut self,
 		engine: &mut Engine<Shell>,
-		app: &GraphicsApplication,
+		app: &mut GraphicsApplication,
 		handle: Handle,
 		change: views::fields::Change,
 	) {
@@ -1488,39 +1658,34 @@ impl EditorState {
 		let Some(entity) = shell.scene.iter_mut().find(|entity| entity.handle == handle) else {
 			return;
 		};
-		let (message_type, payload) = match change {
+		let setting = |kind, from, to| {
+			const PLAIN: &str = "The edited value failed to serialize. The most likely cause is a non-finite value. Check the edited field.";
+			let [from, to] = [from, to].map(|value: Result<_, serde_json::Error>| value.expect(PLAIN));
+			Action::Setting { kind, from, to }
+		};
+		let action = match change {
 			views::fields::Change::Transform(transform) => {
-				let delta = interaction::history::Delta::between(&entity.transform, &transform);
-				self.edit(engine, app, interaction::history::Operation { entity: handle, delta });
-				return;
+				Action::Transform(interaction::history::Delta::between(&entity.transform, &transform))
+			}
+			// An entity without a name goes by its type, which is what undoing its first name leaves it with.
+			views::fields::Change::Name(name) => {
+				setting("name", serde_json::to_value(entity.label()), serde_json::to_value(name))
 			}
 			views::fields::Change::Camera(camera) => {
-				let payload = serde_json::to_string(&camera);
-				entity.camera = Some(camera);
-				(CAMERA_UPDATE_MESSAGE_TYPE, payload)
-			}
-			// Renames bypass inspector messages by deriving a new `Name` component picked up on the next scene poll.
-			views::fields::Change::Name(name) => {
-				app.world()
-					.factory::<crate::gameplay::Name>()
-					.derive(handle, crate::gameplay::Name::new(name));
-				return;
+				setting("camera", serde_json::to_value(&entity.camera), serde_json::to_value(camera))
 			}
 			views::fields::Change::Light(light) => {
-				let payload = serde_json::to_string(&light.payload);
-				let message_type = light.kind.update_message();
-				entity.light = Some(light);
-				(message_type, payload)
+				let Some(from) = entity.light.as_ref() else {
+					return;
+				};
+				setting(light.kind.property(), Ok(from.payload.clone()), Ok(light.payload))
 			}
 		};
-		let payload = payload.expect(
-			"The edited value failed to serialize. The most likely cause is a non-finite value. Check the edited field.",
-		);
-		post_inspector(app, message_type, handle, &payload, "The editor couldn't change the entity.");
+		self.edit(engine, app, Operation { entity: handle, action });
 	}
 
-	/// Finalizes a carried mesh/light or spawns a carried prefab at its position and selects it.
-	fn place_carry(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication) {
+	/// Finalizes and selects a carried mesh/light, or leaves a carried prefab to spawn at its position once it's loaded.
+	fn place_carry(&mut self, engine: &mut Engine<Shell>) {
 		let layers = &mut engine.ctx_mut().layers;
 		if layers.carry_mut().is_none() {
 			return;
@@ -1529,16 +1694,19 @@ impl EditorState {
 			return;
 		};
 		let entity = match carry.load {
-			interaction::carry::Load::Spawned { entity, .. } => entity,
+			interaction::carry::Load::Spawned {
+				root,
+				entity,
+				mut source,
+			} => {
+				let transform = interaction::carry::placed(carry.position, carry.light);
+				source["components"]["transform"] = saving::transform_payload(&transform);
+				self.adopt_placed(root, entity, source);
+				entity
+			}
 			interaction::carry::Load::Prefab(id) => {
-				let inspector = app.inspector().clone();
-				match inspector.spawn_resource(&id, Transform::from_position(carry.position), app.alley_mut()) {
-					Ok(root) => level_entity_handle_from_root(root, 0),
-					Err(error) => {
-						log::warn!("The editor couldn't place prefab '{id}'. {error}");
-						return;
-					}
-				}
+				self.preparing.put_prefab(&id, carry.position);
+				return;
 			}
 		};
 		engine.ctx_mut().selected = Some(entity);
@@ -1605,7 +1773,7 @@ impl EditorState {
 	}
 
 	/// Applies the active gizmo drag at `pointer` (with snap/carry modifiers) and posts the updated transform.
-	fn drag_to(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication, pointer: UiPoint) {
+	fn drag_to(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication, pointer: UiPoint) {
 		let held = self.held;
 		let situation = self.situation(engine, true);
 		let holding = |binding| interaction::bindings::holding(binding, &situation, held);
@@ -1633,9 +1801,9 @@ impl EditorState {
 			return;
 		};
 		state.stretch = drag.stretch(pixel, snap);
-		let operation = interaction::history::Operation {
+		let operation = Operation {
 			entity: *handle,
-			delta: interaction::history::Delta::between(&entity.transform, &transform),
+			action: Action::Transform(interaction::history::Delta::between(&entity.transform, &transform)),
 		};
 		let moved = transform.get_position() - entity.transform.get_position();
 		self.edit(engine, app, operation);
@@ -1660,29 +1828,33 @@ impl EditorState {
 		self.move_camera(engine, app, |fly| fly.carry(offset));
 	}
 
+	/// Takes in what the editor placed, shown by the spawn at `root`, so it can be undone and saved. `handle` is its
+	/// entity, or `root` for a prefab, and `source` the entity as a level file writes it.
+	fn adopt_placed(&mut self, root: Handle, handle: Handle, source: serde_json::Value) {
+		self.saving.place(root, handle, source);
+		self.history.record(Operation {
+			entity: handle,
+			action: Action::Spawn,
+		});
+	}
+
 	/// Applies `operation` and records it, so it can be undone.
-	fn edit(
-		&mut self,
-		engine: &mut Engine<Shell>,
-		app: &GraphicsApplication,
-		operation: interaction::history::Operation,
-	) {
-		self.history.record(operation);
+	fn edit(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication, operation: Operation) {
+		self.history.record(operation.clone());
 		self.apply(engine, app, operation);
 	}
 
 	/// Undoes or redoes the last history step (cancelling any active drag) and toasts if the stack is empty.
-	fn step_history(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication, redo: bool) {
+	fn step_history(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication, redo: bool) {
 		// An undo mid-drag would fight the drag, which moves from where it started.
 		self.release_gizmo();
-		let mut operations = std::mem::take(&mut self.applying);
 		if redo {
-			operations.extend(self.history.redo());
+			self.applying.extend(self.history.redo());
 		} else {
-			operations.extend(self.history.undo());
+			self.applying.extend(self.history.undo());
 		}
 		// Every step holds at least one operation, so none means the stack was empty.
-		if operations.is_empty() {
+		if self.applying.is_empty() {
 			let message = if redo {
 				"Nothing left to redo."
 			} else {
@@ -1690,20 +1862,30 @@ impl EditorState {
 			};
 			engine.ctx_mut().toasts.post(log::Level::Info, message);
 		}
-		for operation in operations.drain(..) {
+		// One that brings an entity back gives it a new handle, which the operations still to apply must follow.
+		while !self.applying.is_empty() {
+			let operation = self.applying.remove(0);
 			self.apply(engine, app, operation);
 		}
-		self.applying = operations;
 	}
 
 	/// Applies `operation` to the cached entity immediately (so UI/gizmo don't lag a poll) and posts it to the game.
-	fn apply(
-		&mut self,
-		engine: &mut Engine<Shell>,
-		app: &GraphicsApplication,
-		operation: interaction::history::Operation,
-	) {
-		let interaction::history::Operation { entity: handle, delta } = operation;
+	fn apply(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication, operation: Operation) {
+		let handle = operation.entity;
+		match operation.action {
+			Action::Spawn => return self.restore(engine, app, handle),
+			Action::Delete => {
+				if let Some(root) = self.saving.delete(handle) {
+					// An application without a scene graph deletes only what it's told to, so the root alone wouldn't do.
+					self.delete(app, handle);
+					if root != handle {
+						self.delete(app, root);
+					}
+				}
+				return;
+			}
+			Action::Transform(_) | Action::Setting { .. } => {}
+		}
 		let shell = engine.ctx_mut();
 		let Some(entity) = shell.scene.iter_mut().find(|entity| entity.handle == handle) else {
 			log::warn!(
@@ -1711,11 +1893,48 @@ impl EditorState {
 			);
 			return;
 		};
-		entity.transform = delta.applied_to(&entity.transform);
-		let payload = serde_json::to_string(&entity.transform).expect(
-			"Transform failed to serialize. The most likely cause is a non-finite component. Check the edited transform.",
-		);
-		post_inspector(app, TRANSFORMATION_UPDATE_MESSAGE_TYPE, handle, &payload, "The editor couldn't move the entity.");
+		match post(app, entity, &operation.action) {
+			Ok(()) => self.saving.record(operation),
+			Err(error) => {
+				log::warn!("The editor couldn't change the entity. {error} Check that the game registers inspector messages.")
+			}
+		}
+	}
+
+	/// Deletes the entity `handle` from the game, with everything below it.
+	fn delete(&mut self, app: &GraphicsApplication, handle: Handle) {
+		// A deleted entity can't be dragged on.
+		self.release_gizmo();
+		if let Err(error) = app.inspector().post_message(DELETE_MESSAGE_TYPE, handle, "null") {
+			log::warn!("The editor couldn't delete the entity. {error} Check that the game registers inspector messages.");
+		}
+	}
+
+	/// Spawns the deleted entity `handle` again, with those deleted with it, selects it, and makes the history follow
+	/// its new handle.
+	fn restore(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication, handle: Handle) {
+		// The handle is cloned so the application's alley can be borrowed for the spawn.
+		let inspector = app.inspector().clone();
+		let spawned = self.saving.source(handle, |id| saving::read_level(&inspector, id)).and_then(|entities| {
+			let source = serde_json::json!({ "entities": entities }).to_string();
+			inspector.spawn_level(&source, app.alley_mut())
+		});
+		let root = match spawned {
+			Ok(root) => root,
+			Err(error) => return toast_failure(engine, &format!("The editor couldn't bring the entity back. {error}")),
+		};
+		let moves = self.saving.restored(handle, root);
+		// An application without a scene graph still shows what was below the entity, which spawned again too.
+		let deletions = app.world().channel::<DeleteMessage>();
+		for (below, _) in moves.iter().skip(1) {
+			deletions.send(DeleteMessage::new(*below));
+		}
+		self.history.readdress(&moves);
+		interaction::history::readdress(&mut self.applying, &moves);
+		engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+		// The next operation may change the entity, so it's listed before the next poll would.
+		self.polled = None;
+		self.poll_scene(engine, app);
 	}
 
 	/// Ends a gizmo drag, leaving the entity as the last drag motion left it.
@@ -1766,6 +1985,14 @@ impl EditorState {
 	}
 }
 
+/// Says in a toast why an action failed. The user waits for it, so it shows whatever `log.level` lets through, which a
+/// logged warning wouldn't by default.
+pub(super) fn toast_failure(engine: &mut Engine<Shell>, message: &str) {
+	// A toast shows one line, and a bake's error gives its cause and fix on lines of their own.
+	let message: Vec<_> = message.split_whitespace().collect();
+	engine.ctx_mut().toasts.post(log::Level::Warn, &message.join(" "));
+}
+
 /// Writes the open material graph to its source asset when requested so it rebakes; invalid graphs report errors on the canvas.
 fn save_graph(engine: &mut Engine<Shell>, app: &GraphicsApplication) {
 	let Some(graph) = engine.ctx_mut().layers.graph_mut() else {
@@ -1794,6 +2021,47 @@ fn post_inspector(app: &GraphicsApplication, message_type: &str, entity: Handle,
 	if let Err(error) = app.inspector().post_message(message_type, entity, payload) {
 		log::warn!("{context} {error} Check that the game registers inspector messages.");
 	}
+}
+
+/// Applies `action`, a change to a component of `entity`, to the editor's copy, and posts it to the game.
+fn post(app: &GraphicsApplication, entity: &mut scene::SceneEntity, action: &Action) -> Result<(), String> {
+	const PLAIN: &str = "The entity failed to serialize. The most likely cause is a non-finite value. Check the edited field.";
+	let refused = |kind: &str| format!("The most likely cause is that the entity has no `{kind}` that takes the change anymore.");
+	let (message_type, payload) = match action {
+		Action::Transform(delta) => {
+			entity.transform = delta.applied_to(&entity.transform);
+			(
+				TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+				serde_json::to_string(&entity.transform).expect(PLAIN),
+			)
+		}
+		// No message carries a name. The next poll lists the new one.
+		Action::Setting { kind: "name", to, .. } => {
+			let name = to.as_str().filter(|name| !name.is_empty()).ok_or_else(|| refused("name"))?;
+			app.world()
+				.factory::<crate::gameplay::Name>()
+				.derive(entity.handle, crate::gameplay::Name::new(name.to_owned()));
+			return Ok(());
+		}
+		Action::Setting { kind: "camera", from, to } => {
+			let mut payload = serde_json::to_value(&entity.camera).expect(PLAIN);
+			interaction::history::change(&mut payload, from, to);
+			let camera = serde_json::from_value::<Camera>(payload).map_err(|_| refused("camera"))?;
+			let payload = serde_json::to_string(&camera).expect(PLAIN);
+			entity.camera = Some(camera);
+			(CAMERA_UPDATE_MESSAGE_TYPE, payload)
+		}
+		Action::Setting { kind, from, to } => {
+			let light = entity.light.as_mut().filter(|light| light.kind.property() == *kind);
+			let light = light.ok_or_else(|| refused(kind))?;
+			let mut payload = light.payload.clone();
+			interaction::history::change(&mut payload, from, to);
+			*light = light.with_payload(payload).ok_or_else(|| refused(kind))?;
+			(light.kind.update_message(), light.payload.to_string())
+		}
+		Action::Spawn | Action::Delete => return Ok(()),
+	};
+	app.inspector().post_message(message_type, entity.handle, &payload)
 }
 
 /// Removes a carried mesh or light from the scene. A carried prefab hasn't spawned, so it only stops being carried.
@@ -1828,10 +2096,11 @@ fn palette_entries(
 	match scope {
 		Scope::Nodes => {
 			if let Some(graph) = graph {
-				let materials = create::root_materials(app).into_iter();
+				let assets = assets(app, &["Material"]);
+				let materials = create::root_materials(app, &assets);
 				entries.extend(materials.filter(|(_, of)| of == graph).map(|(material, _)| Entry {
 					detail: "New variant".to_owned(),
-					..Entry::new(material, Kind::Material)
+					..Entry::asset(material, Kind::Material)
 				}));
 			}
 			let kinds = resource_management::formats::bemx::kinds::KINDS.iter();
@@ -1840,18 +2109,19 @@ fn palette_entries(
 		}
 		Scope::Configure => return settings().collect(),
 		Scope::Explore => {
-			explorable(app, &mut entries);
+			let assets = assets(app, &["Mesh", "Image", "Flipbook", "Material", "Variant"]);
+			explorable(app, &assets, &mut entries);
 			// Only the explorer opens meshes: everywhere else, a mesh is placed.
-			extend_entries(&mut entries, app.inspector().resources("Mesh"), Kind::MeshPreview, "meshes");
+			entries.extend(of_class(&assets, "Mesh").map(|asset| Entry::asset(asset, Kind::MeshPreview)));
 			return entries;
 		}
 		Scope::Materials => {
-			let materials = create::root_materials(app).into_iter();
-			return materials.map(|(material, _)| Entry::new(material, Kind::Material)).collect();
+			let assets = assets(app, &["Material"]);
+			let materials = create::root_materials(app, &assets);
+			return materials.map(|(material, _)| Entry::asset(material, Kind::Material)).collect();
 		}
 		Scope::Textures(_) => {
-			textures(app, &mut entries);
-			return entries;
+			return textures(&assets(app, &["Image", "Flipbook"])).collect();
 		}
 		Scope::Gyms => {
 			extend_entries(&mut entries, app.inspector().source_assets("level"), Kind::Gym, "levels");
@@ -1865,13 +2135,15 @@ fn palette_entries(
 		Scope::Waypoints | Scope::Entities => return entries,
 		Scope::All | Scope::Place => {}
 	}
-	extend_entries(&mut entries, app.inspector().resources("Mesh"), Kind::Mesh, "meshes");
-	// Prefer source prefabs in dev builds (baked on spawn) so deleted sources aren't listed and unbaked ones are; fall back to store.
-	let prefabs = app
-		.inspector()
-		.source_assets("prefab")
-		.or_else(|_| app.inspector().resources("Prefab"));
-	extend_entries(&mut entries, prefabs, Kind::Prefab, "prefabs");
+	let assets = assets(
+		app,
+		match scope {
+			Scope::All => &["Mesh", "Prefab", "Image", "Flipbook", "Material", "Variant"],
+			_ => &["Mesh", "Prefab"],
+		},
+	);
+	entries.extend(of_class(&assets, "Mesh").map(|asset| Entry::asset(asset, Kind::Mesh)));
+	entries.extend(of_class(&assets, "Prefab").map(|asset| Entry::asset(asset, Kind::Prefab)));
 	entries.extend(
 		interaction::carry::LIGHTS
 			.iter()
@@ -1880,35 +2152,50 @@ fn palette_entries(
 	entries.push(Entry::new("Browse gym", Kind::BrowseGym));
 	if *scope == Scope::All {
 		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
+		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 		entries.push(Entry::new("New level", Kind::NewLevel));
 		entries.push(Entry::new("New material", Kind::NewMaterial));
 		entries.push(Entry::new("New variant", Kind::NewVariant));
-		explorable(app, &mut entries);
+		explorable(app, &assets, &mut entries);
 		entries.extend(settings());
 	}
 	entries
 }
 
-/// Appends explorable resources (`.bemx` graphs, material variants, and source textures) to `entries`.
-fn explorable(app: &GraphicsApplication, entries: &mut Vec<views::palette::Entry>) {
-	use views::palette::{Entry, Kind};
-	extend_entries(entries, app.inspector().source_assets("bemx"), Kind::Graph, "material graphs");
-	entries.extend(create::variants(app).into_iter().map(|id| Entry::new(id, Kind::Variant)));
-	textures(app, entries);
+/// Lists the application's assets of `classes`, baked or not, or none when they can't be listed.
+fn assets(app: &GraphicsApplication, classes: &[&str]) -> Vec<Asset> {
+	app.inspector().assets(classes).unwrap_or_else(|error| {
+		log::warn!("The palette couldn't list the game's assets. {error}");
+		Vec::new()
+	})
 }
 
-/// Adds the PNG and JPEG texture sources a development build can read to `entries`.
-fn textures(app: &GraphicsApplication, entries: &mut Vec<views::palette::Entry>) {
+/// The `assets` that are, or can bake to, a resource of `class`.
+fn of_class<'a>(assets: &'a [Asset], class: &str) -> impl Iterator<Item = &'a Asset> {
+	assets.iter().filter(move |asset| asset.classes.iter().any(|of| of == class))
+}
+
+/// Appends what the editor opens from source files to `entries`: `.bemx` graphs, and the material variants and textures
+/// in `assets`. A build without sources can open none of them, so it adds none.
+fn explorable(app: &GraphicsApplication, assets: &[Asset], entries: &mut Vec<views::palette::Entry>) {
 	use views::palette::{Entry, Kind};
-	for extension in ["png", "jpg", "jpeg"] {
-		match app.inspector().source_assets(extension) {
-			Ok(textures) => entries.extend(textures.into_iter().map(|id| Entry::new(id, Kind::Texture))),
-			Err(error) => {
-				log::warn!("The palette couldn't list the game's textures. {error}");
-				// Every extension fails alike, so one warning is enough.
-				break;
-			}
+	match app.inspector().source_assets("bemx") {
+		Ok(graphs) => entries.extend(graphs.into_iter().map(|id| Entry::new(id, Kind::Graph))),
+		Err(error) => {
+			log::warn!("The palette couldn't list the game's material graphs. {error}");
+			return;
 		}
 	}
+	entries.extend(create::variants(app, assets).map(|asset| Entry::asset(asset, Kind::Variant)));
+	entries.extend(textures(assets));
 }
 
+/// The PNG and JPEG images in `assets`, the formats the texture preview reads, but for those inside a model file.
+fn textures(assets: &[Asset]) -> impl Iterator<Item = views::palette::Entry> {
+	assets
+		.iter()
+		.filter(|asset| {
+			!asset.id.contains('#') && [".png", ".jpg", ".jpeg"].iter().any(|extension| asset.id.ends_with(extension))
+		})
+		.map(|asset| views::palette::Entry::asset(asset, views::palette::Kind::Texture))
+}

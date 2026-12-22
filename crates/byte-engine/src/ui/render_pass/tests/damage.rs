@@ -66,7 +66,7 @@ fn blur_footprints_over_a_scene_cover_the_kernel_reads_every_frame() {
 	let viewport = Extent::square(400);
 	let draw_list = blur_list(vec![blur_element([100.0; 2], [50.0; 2], 8.0)]);
 	let mut out = Vec::new();
-	blur_footprints(&draw_list, viewport, true, &mut out);
+	blur_footprints(&draw_list, viewport, Some(&Default::default()), &mut out);
 	let sigma = blur_sigma(8.0);
 	let margin = blur_read_margin(sigma);
 	assert_eq!(out, [region(100 - margin, 100 - margin, 50 + margin * 2, 50 + margin * 2)]);
@@ -82,6 +82,26 @@ fn blur_footprints_over_a_scene_cover_the_kernel_reads_every_frame() {
 }
 
 #[test]
+fn a_blur_whose_whole_footprint_is_over_opaque_ui_does_not_follow_the_scene() {
+	let viewport = Extent::square(400);
+	let draw_list = blur_list(vec![blur_element([100.0; 2], [50.0; 2], 8.0)]);
+	let margin = blur_read_margin(blur_sigma(8.0));
+	let footprint = region(100 - margin, 100 - margin, 50 + margin * 2, 50 + margin * 2);
+	let damage = |panel: [f32; 4], damage: &[UiPixelRegion]| {
+		let mut damage = damage.to_vec();
+		let coverage = crate::rendering::ScreenCoverage::default().with_opaque(panel.map(|edge| edge / 400.0));
+		blur_footprints(&draw_list, viewport, Some(&coverage), &mut damage);
+		damage
+	};
+	assert!(damage([0.0, 0.0, 300.0, 300.0], &[]).is_empty());
+	// A panel that ends inside the kernel's reach lets the scene into the blur.
+	assert_eq!(damage([0.0, 0.0, 150.0, 300.0], &[]), [footprint]);
+	// Damage to the panel itself still redoes the blur.
+	let touch = region(120, 120, 1, 1);
+	assert_eq!(damage([0.0, 0.0, 300.0, 300.0], &[touch]), [touch, footprint]);
+}
+
+#[test]
 fn damage_a_blur_reads_redoes_it_and_every_blur_its_footprint_reaches() {
 	let viewport = Extent::square(400);
 	let draw_list = blur_list(vec![
@@ -92,7 +112,7 @@ fn damage_a_blur_reads_redoes_it_and_every_blur_its_footprint_reaches() {
 	let margin = blur_read_margin(blur_sigma(8.0));
 	let touch = region(100 - margin, 120, 1, 1);
 	let mut damage = vec![touch];
-	blur_footprints(&draw_list, viewport, false, &mut damage);
+	blur_footprints(&draw_list, viewport, None, &mut damage);
 	assert_eq!(damage, [
 		touch,
 		region(100 - margin, 100 - margin, 50 + margin * 2, 50 + margin * 2),
@@ -101,10 +121,10 @@ fn damage_a_blur_reads_redoes_it_and_every_blur_its_footprint_reaches() {
 
 	let far = region(300, 300, 20, 20);
 	let mut damage = vec![far];
-	blur_footprints(&draw_list, viewport, false, &mut damage);
+	blur_footprints(&draw_list, viewport, None, &mut damage);
 	assert_eq!(damage, [far]);
 	damage.clear();
-	blur_footprints(&draw_list, viewport, false, &mut damage);
+	blur_footprints(&draw_list, viewport, None, &mut damage);
 	assert!(damage.is_empty());
 }
 
@@ -128,7 +148,7 @@ fn only_elements_touching_damage_get_primitives() {
 	assert!(damage_intersects(None, [1000.0, 1000.0, 1001.0, 1001.0]));
 }
 
-fn run_composite(source: &str, images: &mut [(&str, &mut Texture)], region: UiPixelRegion, target: Option<[u32; 2]>, threads: u32) {
+fn run_composite(source: &str, mut scene: Option<&mut Texture>, images: &mut [(&str, &mut Texture)], region: UiPixelRegion, target: Option<[u32; 2]>, threads: u32) {
 	let builtins = besl::Builtins::new();
 	let program = compile_shader_vm(&simple_compute::compile_test_program(&builtins, source));
 	let mut push = program.push_constant_buffer();
@@ -139,6 +159,9 @@ fn run_composite(source: &str, images: &mut [(&str, &mut Texture)], region: UiPi
 	}
 	for x in 0..threads {
 		let mut desc = program.bindings();
+		if let Some(scene) = scene.as_deref_mut() {
+			desc.bind_texture("scene", scene);
+		}
 		for (name, image) in images.iter_mut() {
 			desc.bind_image(*name, image);
 		}
@@ -154,13 +177,13 @@ fn composite_besl_vm_places_the_premultiplied_layer_inside_the_region() {
 
 	let mut scene = Texture::from_texels(3, 1, &[[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]]);
 	let (mut over, mut result) = (layer(), unwritten());
-	run_composite(UI_COMPOSITE_BESL, &mut [("scene", &mut scene), ("layer", &mut over), ("result", &mut result)], region(0, 0, 2, 1), None, 3);
+	run_composite(UI_COMPOSITE_BESL, Some(&mut scene), &mut [("layer", &mut over), ("result", &mut result)], region(0, 0, 2, 1), None, 3);
 	assert_rgba_close(rgba(&result, [0, 0]), [0.5, 0.5, 0.0, 1.0], 0.0001);
 	assert_rgba_close(rgba(&result, [1, 0]), [0.0, 0.0, 1.0, 1.0], 0.0001);
 	assert_rgba_close(rgba(&result, [2, 0]), [9.0; 4], 0.0);
 
 	let (mut over, mut result) = (layer(), unwritten());
-	run_composite(UI_LAYER_COMPOSITE_BESL, &mut [("layer", &mut over), ("result", &mut result)], region(0, 0, 2, 1), None, 3);
+	run_composite(UI_LAYER_COMPOSITE_BESL, None, &mut [("layer", &mut over), ("result", &mut result)], region(0, 0, 2, 1), None, 3);
 	assert_rgba_close(rgba(&result, [0, 0]), [0.0, 0.5, 0.0, 1.0], 0.0001);
 	assert_rgba_close(rgba(&result, [1, 0]), [0.0, 0.0, 0.0, 1.0], 0.0001);
 	assert_rgba_close(rgba(&result, [2, 0]), [9.0; 4], 0.0);
@@ -171,7 +194,7 @@ fn composite_besl_vm_writes_a_blur_backdrop_where_its_window_starts() {
 	let mut scene = Texture::from_texels(4, 1, &[[1.0, 0.0, 0.0, 1.0]; 4]);
 	let mut layer = Texture::from_texels(4, 1, &[[0.0; 4], [0.0; 4], [0.0, 0.5, 0.0, 0.5], [0.0; 4]]);
 	let mut result = Texture::from_texels(2, 1, &[[9.0; 4]; 2]);
-	run_composite(UI_COMPOSITE_BESL, &mut [("scene", &mut scene), ("layer", &mut layer), ("result", &mut result)], region(2, 0, 2, 1), Some([2, 0]), 2);
+	run_composite(UI_COMPOSITE_BESL, Some(&mut scene), &mut [("layer", &mut layer), ("result", &mut result)], region(2, 0, 2, 1), Some([2, 0]), 2);
 	assert_rgba_close(rgba(&result, [0, 0]), [0.5, 0.5, 0.0, 1.0], 0.0001);
 	assert_rgba_close(rgba(&result, [1, 0]), [1.0, 0.0, 0.0, 1.0], 0.0001);
 }

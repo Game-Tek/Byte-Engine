@@ -13,6 +13,10 @@ impl AssetHandler for EXRAssetHandler {
 			|| r#type.eq_ignore_ascii_case("image/x-exr")
 	}
 
+	fn classes(&self, _: &str) -> &'static [&'static str] {
+		&["Image"]
+	}
+
 	/// Decodes one EXR and stores its linear image without environment lighting maps.
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(url).await?;

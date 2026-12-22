@@ -232,8 +232,7 @@ fn run_helper_test(
 ) -> besl::vm::Buffer {
 	// A texture named like a member of the material evaluation layer is the layer's, where the helpers read it through
 	// the layer. The test declares every other texture itself, numbered after the results.
-	let layout =
-		super::super::super::layout::set_layouts::layout(super::super::super::layout::set_layouts::MATERIAL_EVALUATION);
+	let layout = crate::rendering::shaders::set_layout::reflect(super::super::super::layout::set_layouts::MATERIAL_EVALUATION);
 	let layer = layout.interface();
 	let mut nodes = (1..)
 		.zip(textures.iter().filter(|(name, ..)| layer.binding(name).is_none()))

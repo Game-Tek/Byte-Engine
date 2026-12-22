@@ -23,6 +23,7 @@ use crate::configuration::{Read, Setting};
 use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::layout::shader_data::ReflectionShaderParameters;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder};
 
 /// The reflection light pyramid's mips: half the lit image's size down to one sixty-fourth, light levels 1 through 6.
@@ -115,6 +116,7 @@ impl ScreenSpaceReflections {
 	/// [`crate::rendering::RenderPassBuilder::create_history_render_target`].
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
+		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		evaluation: SetBinder<'_>,
 		min_depth_pyramid: ghi::ImageHandle,
@@ -131,7 +133,7 @@ impl ScreenSpaceReflections {
 				.copies(ghi::Copies::PerFrame),
 		);
 		// The first mip filters the previous frame's light; each fused level pass builds up to two mips from the mip above.
-		let first_mip_set = set_layouts::create_set(
+		let first_mip_set = layouts.create_set(
 			context,
 			set_layouts::REFLECTION_LIGHT_PYRAMID,
 			"Reflection Light Pyramid Descriptor Set",
@@ -146,7 +148,7 @@ impl ScreenSpaceReflections {
 			let source_mip = (pass as u32) * 2;
 			let level_a = source_mip + 1;
 			let level_b = (source_mip + 2).min(LIGHT_PYRAMID_MIP_COUNT - 1);
-			set_layouts::create_set(
+			layouts.create_set(
 				context,
 				set_layouts::REFLECTION_LIGHT_PYRAMID_LEVEL,
 				"Reflection Light Pyramid Level Descriptor Set",

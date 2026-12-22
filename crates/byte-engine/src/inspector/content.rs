@@ -4,8 +4,8 @@
 //! These need parts the application creates after the inspector, so the application hands them over once they exist:
 //! its spawner with [`DefaultInspector::set_spawner`], its resource manager with
 //! [`DefaultInspector::set_resource_manager`]. The rules are specified under
-//! [Spawning levels](/docs/reference/inspector#spawning-levels), [Resources](/docs/reference/inspector#resources), and
-//! [Source assets](/docs/reference/inspector#source-assets).
+//! [Spawning levels](/docs/reference/inspector#spawning-levels), [Resources](/docs/reference/inspector#resources),
+//! [Assets](/docs/reference/inspector#assets), and [Source assets](/docs/reference/inspector#source-assets).
 
 #![expect(
 	clippy::disallowed_types,
@@ -19,7 +19,7 @@ use std::sync::{
 
 use resource_management::{
 	ResourceManager,
-	asset::{ImageSetting, ResolvedImageSettings, handler::implementations::models::level::bake_level},
+	asset::{Asset, ImageSetting, ResolvedImageSettings, handler::implementations::models::level::bake_level},
 	resource::storage_backend::Query,
 	resources::geometry::mesh::Mesh,
 };
@@ -29,7 +29,7 @@ use crate::{
 	core::{EntityHandle, execution::alley::Alley, handle::Handle, messaging::message_bus::MessageScope},
 	gameplay::{
 		Spawner,
-		level::{Loaded, Placement},
+		level::{Loaded, Placement, needs_store},
 	},
 	simulation::space::Transform,
 };
@@ -75,7 +75,7 @@ impl DefaultInspector {
 	/// Gives the inspector the spawner levels spawn with, replacing any earlier one.
 	///
 	/// Give it the same spawner the application spawns its own levels with, so a spawned level knows the
-	/// application's kinds. Next, spawn with [`Self::spawn_level`] or [`Self::spawn_resource`].
+	/// application's kinds. Next, spawn with [`Self::spawn_level`] or [`Self::spawn_loaded`].
 	pub fn set_spawner(&self, spawner: Arc<Spawner>) {
 		*self.spawner.lock() = Some(spawner);
 	}
@@ -136,26 +136,31 @@ impl DefaultInspector {
 		const FAILURE: &str = "The level could not be spawned.";
 		let spawner = self.spawner(FAILURE)?;
 		let (level, payload, order) = bake_level(source.as_bytes()).map_err(|cause| format!("{FAILURE} {cause}"))?;
-		let placed = !level.instances.is_empty();
+		let needs_store = needs_store(&level);
 		let mut loaded = Loaded::level("the inspector's level", level, payload);
-		// Only a level that places prefabs needs the store.
-		if placed {
+		if needs_store {
 			loaded = self.on_store(FAILURE, |store| loaded.complete(store))?;
 		}
 		let root = spawner.spawn(scope, &loaded, placement, alley)?;
 		Ok(Spawned { root, loaded, order })
 	}
 
-	/// Spawns the baked level or prefab `id` at `transform` and returns the spawn's root.
+	/// Loads the level or prefab `id` with every prefab it reaches, to spawn with [`Self::spawn_loaded`].
 	///
-	/// A prefab takes its parameters' defaults. Use it to drop a stored prefab into a running application, such as
-	/// from an editor's palette of [`Self::resources`] of class `Prefab`. Delete the root to remove it. The components
-	/// decode on `alley`, as [`Self::spawn_level`]'s do.
-	pub fn spawn_resource(&self, id: &str, transform: Transform, alley: &mut Alley) -> Result<Handle, String> {
-		let failure = format!("'{id}' could not be spawned.");
-		let spawner = self.spawner(&failure)?;
-		let loaded = self.on_store(&failure, |store| Loaded::load(store, id))?;
-		spawner.spawn(&self.world, &loaded, Placement::at(transform), alley)
+	/// It reads the store on the calling thread and waits for it, and a development build bakes what's missing or
+	/// stale first, which can take seconds. Call it off the frame, such as from a thread of an editor's own.
+	pub fn load_level(&self, id: &str) -> Result<Loaded, String> {
+		self.on_store(&format!("'{id}' could not be loaded."), |store| Loaded::load(store, id))
+	}
+
+	/// Spawns the `loaded` level or prefab at `transform` and returns the spawn's root.
+	///
+	/// A prefab takes its parameters' defaults. Use it to drop a prefab from [`Self::load_level`] into a running
+	/// application, such as one picked among an editor's [`Self::assets`]. Delete the root to remove it. The
+	/// components decode on `alley`, as [`Self::spawn_level`]'s do, so call it from the application's thread.
+	pub fn spawn_loaded(&self, loaded: &Loaded, transform: Transform, alley: &mut Alley) -> Result<Handle, String> {
+		let spawner = self.spawner("The level could not be spawned.")?;
+		spawner.spawn(&self.world, loaded, Placement::at(transform), alley)
 	}
 
 	/// Returns the spawner the application gave, or the error that says to give one.
@@ -171,7 +176,56 @@ impl DefaultInspector {
 		let _ = self.resource_manager.set(resources);
 	}
 
-	/// Returns the ID of every stored resource of `class`, such as `Mesh`, in ID order.
+	/// Returns every asset that is, or can bake to, a resource of one of `classes`, such as `Mesh`, once each, in ID
+	/// order, and says which are baked. It bakes nothing.
+	///
+	/// Use it to let a person browse what they can use, such as in an editor's palette. An application that bakes
+	/// nothing, such as a release build, lists what its store holds. It walks the asset directory on the calling
+	/// thread, once for all the classes, so ask for them together, and only when a list is wanted. Next, use the
+	/// picked one, such as with [`Self::mesh`] or [`Self::load_level`], which bakes it when it's missing or stale. The
+	/// rules are specified under [Assets](/docs/reference/inspector#assets).
+	pub fn assets(&self, classes: &[&str]) -> Result<Vec<Asset>, String> {
+		self.on_store("Assets could not be listed.", |store| async move {
+			#[cfg(debug_assertions)]
+			{
+				let classes: Vec<String> = classes.iter().map(|class| (*class).to_owned()).collect();
+				let listed = store
+					.on_assets(async move |workers| {
+						let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+						workers.manager().assets(&classes).await
+					})
+					.await;
+				if let Some(assets) = listed {
+					return assets;
+				}
+			}
+			let mut assets = Vec::new();
+			for class in classes {
+				let stored = query_all(store, class).await?;
+				assets.extend(stored.into_iter().map(|id| Asset {
+					id,
+					classes: vec![(*class).to_owned()],
+					baked: true,
+				}));
+			}
+			assets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+			Ok(assets)
+		})
+	}
+
+	/// Returns the class of the resource `id`, such as `Mesh`, which a development build bakes first when it's missing or
+	/// stale.
+	///
+	/// Use it to bake an asset from [`Self::assets`] and learn which of its classes it is. Baking can take seconds, so
+	/// call it off the frame.
+	pub fn class(&self, id: &str) -> Result<String, String> {
+		self.on_store(&format!("'{id}' could not be read."), |store| async {
+			store.class(id).await.map_err(|error| format!("'{id}' could not be read. {error}"))
+		})
+	}
+
+	/// Returns the ID of every stored resource of `class`, such as `Mesh`, in ID order. A development build's store holds
+	/// only what was baked; list with [`Self::assets`] what can still bake too.
 	///
 	/// It reads the resource store on a thread of its own and waits for it, so call it when a list is wanted, such as
 	/// when an editor opens its asset palette, not every frame.
@@ -481,6 +535,41 @@ mod tests {
 	fn folders_list_the_top_folder_then_every_folder_that_holds_a_file_once() {
 		let ids = ["b/c/d.png", "a.bemx", "b/e.level", "b/c/f.png"].map(String::from);
 		assert_eq!(folders_of(&ids), ["/", "b/", "b/c/"]);
+	}
+
+	// Installing an asset manager over a store is a development-build feature.
+	#[cfg(debug_assertions)]
+	#[test]
+	fn assets_lists_files_that_never_baked_and_nothing_unbaked_without_an_asset_directory() {
+		let hosted = || ResourceManager::hosted(resource_management::resource::storage_backend::MemoryStorageBackend::new());
+		let (without_sources, _world) = inspector();
+		without_sources.set_resource_manager(EntityHandle::from(hosted()));
+		assert_eq!(without_sources.assets(&["Prefab"]).unwrap(), []);
+
+		let directory = std::env::temp_dir().join(format!("inspector-assets-{}", std::process::id()));
+		std::fs::create_dir_all(&directory).unwrap();
+		std::fs::write(directory.join("crate.prefab"), "{ entities: [] }").unwrap();
+		let store = hosted();
+		store.install_assets(
+			resource_management::asset::storage_backend::FileStorageBackend::new(directory.clone()),
+			|assets| {
+				assets.add_asset_handler(resource_management::asset::handler::implementations::models::prefab::PrefabAssetHandler {});
+			},
+		);
+		let (inspector, _world) = inspector();
+		inspector.set_resource_manager(EntityHandle::from(store));
+		let prefab = |baked| {
+			vec![Asset {
+				id: "crate.prefab".to_owned(),
+				classes: vec!["Prefab".to_owned()],
+				baked,
+			}]
+		};
+
+		assert_eq!(inspector.assets(&["Prefab"]).unwrap(), prefab(false));
+		assert_eq!(inspector.class("crate.prefab").unwrap(), "Prefab");
+		assert_eq!(inspector.assets(&["Prefab"]).unwrap(), prefab(true));
+		std::fs::remove_dir_all(directory).unwrap();
 	}
 
 	#[test]

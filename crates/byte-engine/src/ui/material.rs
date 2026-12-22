@@ -114,6 +114,7 @@ impl ProgramGenerator for UiShaderGenerator {
 		parameters: &'a [MaterialParameter],
 		_: &'a [resource_management::shader::program::AssembledArm<'a>],
 		modules: &'a ProgramModules,
+		_: &mut dyn FnMut(&str),
 	) -> Result<Option<(Node<'a>, ShaderGenerationSettings)>, String> {
 		let program = ui_material_program(graph, parameters, modules.get(&UI_MATERIAL_MODULES))?;
 		Ok(Some((program, ShaderGenerationSettings::fragment())))
@@ -488,7 +489,7 @@ mod tests {
 		let modules = modules();
 		let graph = bemx::json::parse(graph).map_err(|error| error.to_string())?;
 		let (program, settings) = UiShaderGenerator
-			.generate(&graph, parameters, &[], &modules)?
+			.generate(&graph, parameters, &[], &modules, &mut |_| {})?
 			.expect("UI materials always build a shader.");
 		let mut lexed = besl::lex(&builtins, program).map_err(|error| format!("{error:?}"))?;
 		resource_management::shader::besl::backends::platform::PlatformShaderCompiler::new()

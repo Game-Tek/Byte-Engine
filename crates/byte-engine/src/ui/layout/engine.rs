@@ -318,6 +318,15 @@ impl<C: 'static> Engine<C> {
 		self
 	}
 
+	/// Replaces the fonts this engine lays text out with and invalidates text measurements so the next evaluation
+	/// re-measures with the new faces.
+	pub fn set_fonts(&mut self, fonts: crate::ui::Fonts<'_>) {
+		self.text_system = TextSystem::with_fonts(fonts);
+		self.core.tree.invalidate_texts();
+		self.layout.retained = None;
+		self.render.retained = None;
+	}
+
 	/// Creates a UI engine with shared context `ctx`; next call [`Self::mount`], then [`Self::evaluate`]/[`Self::render`].
 	pub fn with_context(ctx: C) -> Self {
 		let (sender, commands) = std::sync::mpsc::channel();

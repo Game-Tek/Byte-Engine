@@ -6,10 +6,10 @@
 
 use crate::ui::{CurvePoint, CurveSegment, FillRule, Vector, VectorLayer};
 
-/// The `Icons` type names the icons the editor draws, as pairs of a purpose from this module and the [`Vector`] to
-/// draw there, such as one [`crate::ui::load_vector`] loads from an SVG asset. Pass it to [`crate::editor::install`];
-/// a purpose left out keeps the editor's own icon.
-pub type Icons<'a> = &'a [(&'static str, Vector)];
+/// The `Icons` type names the icons the editor draws, as pairs of a purpose from this module and the SVG asset ID to
+/// load for it on the loading thread. Pass it to [`crate::editor::install`]; a purpose left out keeps the editor's own
+/// icon.
+pub type Icons<'a> = &'a [(&'static str, &'static str)];
 
 /// The button in the scene panel that deletes the selected entity.
 pub const DELETE_ENTITY: &str = "delete-entity";
@@ -63,7 +63,7 @@ pub const BROWSE_GYMS: &str = "browse-gyms";
 pub const OPEN_GYM: &str = "open-gym";
 /// The palette entry that moves the camera to a waypoint.
 pub const GO_TO_WAYPOINT: &str = "go-to-waypoint";
-/// The palette entry that saves a waypoint where the camera stands.
+/// The palette entries that save a waypoint or a camera where the camera stands.
 pub const SAVE_WAYPOINT: &str = "save-waypoint";
 /// The palette entry that finds an entity of the scene and turns the camera onto it.
 pub const FIND_ENTITY: &str = "find-entity";
@@ -100,10 +100,21 @@ pub const PURPOSES: [&str; 28] = [
 	FIND_ENTITY,
 ];
 
+/// Warns about any icon override whose name is not one of [`PURPOSES`].
+pub(crate) fn warn_unknown(icons: Icons<'_>) {
+	for (name, _) in icons {
+		if !PURPOSES.contains(name) {
+			log::warn!(
+				"The editor doesn't draw an icon named \"{name}\". The name is likely misspelled or names a picture instead of a place. Name it by one of the purposes in byte_engine::editor::views::icons, such as DELETE_ENTITY."
+			);
+		}
+	}
+}
+
 /// The icons the editor and its windows draw: the editor's own vectors, each replaced by the game's icon for the same
 /// purpose, and the game's icons for places that otherwise draw a tile. Logs each name that isn't a purpose, since the
 /// editor never draws it.
-pub(crate) fn merged(icons: Icons<'_>) -> Box<[(&'static str, Vector)]> {
+pub(crate) fn merged(icons: &[(&'static str, Vector)]) -> Box<[(&'static str, Vector)]> {
 	for (name, _) in icons {
 		if !PURPOSES.contains(name) {
 			log::warn!(

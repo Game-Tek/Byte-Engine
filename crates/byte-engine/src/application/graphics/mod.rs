@@ -293,7 +293,8 @@ impl GraphicsApplication {
 		let gamepad_analog = configuration.register(GAMEPAD_CONFIGURATION);
 		let debug_views = Arc::new(rendering::DebugViewCatalog::default());
 		let renderer_debug_views = Arc::clone(&debug_views);
-		// The store and the CPU services open on the alley's workers while graphics creation stays on the caller.
+		// The store and CPU services open on worker lanes while the windowing system and graphics device initialize
+		// on the main thread (which AppKit requires and Metal's `!Send` device handles live on).
 		let (
 			(resource_storage, (inspector, console, retained_streams, targets, world, generator_factory)),
 			(graphics_device, mut renderer, pipeline_compilation_servers),
@@ -359,6 +360,10 @@ impl GraphicsApplication {
 					},
 				),
 				|| {
+					let window_app = debug_span!("GraphicsApplication::connect_window_app").in_scope(|| {
+						// Headless or non-main-thread callers fall back to lazy connection on first window creation.
+						ghi::platform::window::App::new("main_window").ok()
+					});
 					let graphics_device = debug_span!("GraphicsDevice::new").in_scope(|| {
 						rendering::GraphicsDevice::new(
 							render_parameters,
@@ -367,7 +372,7 @@ impl GraphicsApplication {
 						)
 					});
 					let _span = debug_span!("Renderer::new").entered();
-					let (renderer, servers) = rendering::renderer::Renderer::new(
+					let (mut renderer, servers) = rendering::renderer::Renderer::new(
 						&graphics_device,
 						&world_messages,
 						render_parameters,
@@ -377,6 +382,9 @@ impl GraphicsApplication {
 						Arc::clone(&metrics),
 						unattended.is_some(),
 					);
+					if let Some(app) = window_app {
+						renderer.set_window_app(app);
+					}
 					(graphics_device, renderer, servers)
 				},
 			)
@@ -1231,6 +1239,7 @@ impl GraphicsApplication {
 			self.loader = LoaderState::Pending(rendering::resources::loading::Loader::new(
 				&self.graphics_device,
 				self.application.parameters().scope("render.loading"),
+				self.graphics_device.create_io_queue(ghi::io::ResourceIoQueueType::Concurrent),
 			));
 		}
 		let LoaderState::Pending(loader) = &mut self.loader else {
@@ -1328,6 +1337,30 @@ impl GraphicsApplication {
 		let materials = crate::ui::material::UiMaterials::new(client);
 		self.ui_materials = Some(materials.clone());
 		materials
+	}
+
+	/// Spawns an async UI font loader on the application's loading thread; call before
+	/// [`Self::launch_deferred_tasks_thread`].
+	pub fn spawn_ui_font_loader(
+		&mut self,
+	) -> crate::rendering::resources::loading::LoaderClient<crate::ui::UiFontLoader> {
+		let resources = self.resource_manager_handle();
+		let (loader, _) = self.loader_and_renderer_mut();
+		let (client, lanes) = loader.spawn(crate::ui::UiFontLoader { resources }, 2, 1, 16);
+		self.add_deferred_task(move |runtime| lanes.into_iter().for_each(|lane| runtime.spawn(lane.run()).detach()));
+		client
+	}
+
+	/// Spawns an async UI vector loader on the application's loading thread; call before
+	/// [`Self::launch_deferred_tasks_thread`].
+	pub fn spawn_ui_vector_loader(
+		&mut self,
+	) -> crate::rendering::resources::loading::LoaderClient<crate::ui::UiVectorLoader> {
+		let resources = self.resource_manager_handle();
+		let (loader, _) = self.loader_and_renderer_mut();
+		let (client, lanes) = loader.spawn(crate::ui::UiVectorLoader { resources }, 4, 2, 64);
+		self.add_deferred_task(move |runtime| lanes.into_iter().for_each(|lane| runtime.spawn(lane.run()).detach()));
+		client
 	}
 
 	/// Effective reduced-motion preference (`accessibility.motion` or OS default); pass to [`crate::ui::layout::engine::Engine::set_motion`].

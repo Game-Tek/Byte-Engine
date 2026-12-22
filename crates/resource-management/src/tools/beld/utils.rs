@@ -19,6 +19,7 @@ where
 	RS: crate::resource::StorageBackend + 'static,
 {
 	let mut asset_manager = AssetManager::new(storage_backend, resource_storage_backend);
+	asset_manager.set_parameters(parameters.to_vec());
 	configure(&mut asset_manager, parameters);
 	asset_manager.set_excluded_assets(globs(parameters.scope("assets"), "exclude"));
 	asset_manager

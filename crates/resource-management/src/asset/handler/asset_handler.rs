@@ -2,6 +2,16 @@
 pub trait AssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool;
 
+	/// Returns every class a source file of `type` can bake to under its own ID, such as `Mesh` and `Animation` for a
+	/// model file.
+	///
+	/// [`AssetManager::assets`](crate::asset::manager::AssetManager::assets) lists files that never baked by it, and
+	/// leaves out what a deleted file of the type once baked. The default names none, so such files are listed only
+	/// by what the store holds.
+	fn classes(&self, _type: &str) -> &'static [&'static str] {
+		&[]
+	}
+
 	/// Returns whether recursive asset discovery should include a source handled by this implementation.
 	fn should_discover(&self, _id: ResourceId<'_>, _has_sidecar: bool) -> bool {
 		true
@@ -29,6 +39,8 @@ pub trait AssetHandler {
 pub trait DynAssetHandler: Send + Sync {
 	fn can_handle(&self, r#type: &str) -> bool;
 
+	fn classes(&self, r#type: &str) -> &'static [&'static str];
+
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool;
 
 	fn identity(&self) -> u64;
@@ -48,6 +60,10 @@ pub trait DynAssetHandler: Send + Sync {
 impl<T: AssetHandler + Send + Sync + 'static> DynAssetHandler for T {
 	fn can_handle(&self, r#type: &str) -> bool {
 		AssetHandler::can_handle(self, r#type)
+	}
+
+	fn classes(&self, r#type: &str) -> &'static [&'static str] {
+		AssetHandler::classes(self, r#type)
 	}
 
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool {
@@ -378,6 +394,22 @@ impl<'a> BakeContext<'a> {
 			},
 		);
 		fingerprint
+	}
+
+	/// Returns every parameter whose name starts with `prefix` and a `.`, and records them together as one bake input.
+	///
+	/// Use it for a nested object in `config.json` whose keys the handler doesn't know. When it does, read each one with
+	/// [`Parameters::get_parameter`], so a change to the others leaves the resource current.
+	pub fn parameters_under(&self, prefix: &str) -> impl Iterator<Item = &'a Parameter> {
+		let parameters = &self.asset_manager.parameters;
+		upsert_input(
+			&mut self.asset_storage_backend.inputs.lock(),
+			BakeInput::ParameterScope {
+				prefix: prefix.to_string(),
+				fingerprint: parameters_fingerprint(parameters_under(parameters, prefix)),
+			},
+		);
+		parameters_under(parameters, prefix)
 	}
 
 	/// Schedules `id` in the background and returns a [`Link`] immediately without waiting or recording a dependency (use [`Self::bake_dependency`] to read contents).
@@ -856,11 +888,24 @@ impl<'a> BakeContext<'a> {
 		Ok(found)
 	}
 
-	/// Returns the renderer's transform for standalone BESL programs, or `None` when the manager has none.
-	pub fn program_transform(&self) -> Option<&'a dyn ProgramTransform> {
+	/// Returns the standalone BESL `program` adapted by the renderer's
+	/// [`ProgramTransform`](crate::shader::program::ProgramTransform), or as it is when the manager has none.
+	pub fn transform_program<'p>(&self, program: besl::parser::Node<'p>) -> besl::parser::Node<'p> {
 		// Recorded even without a transform, so installing one later makes the shader stale.
 		self.setting(PROGRAM_TRANSFORM_SETTING);
-		self.asset_manager.program_transform.as_deref()
+		match &self.asset_manager.program_transform {
+			Some(transform) => transform.transform(program, &mut self.parameter_recorder()),
+			None => program,
+		}
+	}
+
+	/// Returns the `read` function a [`ProgramGenerator`] or a
+	/// [`ProgramTransform`](crate::shader::program::ProgramTransform) reports its parameters to, which records each one
+	/// as an input of this bake.
+	pub fn parameter_recorder(&self) -> impl FnMut(&str) + '_ {
+		|name| {
+			self.get_parameter(name);
+		}
 	}
 
 	/// Returns the baker that draws impostors, or `None` when the manager has none.
@@ -868,6 +913,13 @@ impl<'a> BakeContext<'a> {
 		// Recorded even without a baker, so installing one later makes models with impostors stale.
 		self.setting(crate::asset::impostor::IMPOSTOR_BAKER_SETTING);
 		self.asset_manager.impostor_baker.as_deref()
+	}
+
+	/// Returns the baker that draws the textures of cell proxies, or `None` when the manager has none.
+	pub fn proxy_surface_baker(&self) -> Option<&'a dyn crate::asset::proxy::ProxySurfaceBaker> {
+		// Recorded even without a baker, so installing one later makes proxies with baked surfaces stale.
+		self.setting(crate::asset::proxy::PROXY_SURFACE_BAKER_SETTING);
+		self.asset_manager.proxy_surface_baker.as_deref()
 	}
 
 	/// Lazily emits an intermediate product (`<resource_id>.<ext>`) to the [`BakeInterceptor`](crate::asset::intercept::BakeInterceptor) only if wanted.
@@ -942,6 +994,24 @@ impl<'a> BakeContext<'a> {
 	) -> Result<(Shader, Box<[u8]>), String> {
 		let shader = self.prepare_shader(program, &settings)?;
 		self.compile_prepared(&settings.name, shader).await
+	}
+}
+
+/// A bake reads the application's parameters through its context, so each one it reads becomes an input.
+///
+/// Hand a part of the bake its own subtree with [`Parameters::scope`]. A name that isn't set is recorded too, so setting
+/// it later makes the resource stale. For an object whose keys aren't known, use [`BakeContext::parameters_under`].
+impl Parameters for BakeContext<'_> {
+	fn get_parameter(&self, name: &str) -> Option<&Parameter> {
+		let parameter = self.asset_manager.parameters[..].get_parameter(name);
+		upsert_input(
+			&mut self.asset_storage_backend.inputs.lock(),
+			BakeInput::Parameter {
+				name: name.to_string(),
+				fingerprint: parameter_fingerprint(parameter),
+			},
+		);
+		parameter
 	}
 }
 
@@ -1078,18 +1148,22 @@ use crate::asset::{
 	bake_memory::BakeAllocator,
 	manager::{AssetManager, BakeDispatch},
 	post_process::post_process_setting,
-	provenance::{BakeInput, MISSING_RESOURCE, insert_sorted, recorded_source, resource_fingerprint, upsert_input},
+	provenance::{
+		BakeInput, MISSING_RESOURCE, insert_sorted, parameter_fingerprint, parameters_fingerprint, recorded_source,
+		resource_fingerprint, upsert_input,
+	},
 	storage_backend::AssetVersion,
 };
 use crate::{
 	Link, Model, ProcessedAsset, Reference, SerializableResource, StoredModel, asset,
 	r#async::BoxedFuture,
+	parameters::{Parameter, Parameters, parameters_under},
 	processing::processors::image::ImageProcessor,
 	resource,
 	resources::shading::material::Shader,
 	shader::{
 		besl::backends::platform::PlatformShaderLanguage,
 		generator::ShaderGenerationSettings,
-		program::{PreparedBeslShader, ProgramGenerator, ProgramTransform, prepare_besl_shader},
+		program::{PreparedBeslShader, ProgramGenerator, prepare_besl_shader},
 	},
 };

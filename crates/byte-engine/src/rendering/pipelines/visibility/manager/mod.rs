@@ -279,6 +279,32 @@ impl VisibilityPipelineSettings {
 		settings
 	}
 
+	/// Clamps geometry, instance, shadow, and GI capacities for a small preview scene (such as the editor's resource
+	/// preview stage) while preserving every shader-baked feature flag.
+	pub(crate) fn for_preview(mut self) -> Self {
+		self.geometry_capacity = GeometryCapacity {
+			vertices: self.geometry_capacity.vertices.min(65536),
+			deformed_vertices: self.geometry_capacity.deformed_vertices.min(16384),
+			vertex_indices: self.geometry_capacity.vertex_indices.min(65536 * 2),
+			triangles: self.geometry_capacity.triangles.min(65536 * 2),
+			meshlets: self.geometry_capacity.meshlets.min(2048),
+			levels: self.geometry_capacity.levels.min(1024),
+			skinning_vertices: self.geometry_capacity.skinning_vertices.min(16384),
+			meshlet_vertices: self.geometry_capacity.meshlet_vertices,
+		};
+		self.instance_capacity = InstanceCapacity {
+			instances: self.instance_capacity.instances.min(64),
+			meshlet_groups: self.instance_capacity.meshlet_groups.min(4096),
+		};
+		self.shadow_map_budget_mib = self.shadow_map_budget_mib.min(4);
+		self.directional_shadow_map_resolution = self.directional_shadow_map_resolution.min(512);
+		self.surfel_capacity = self.surfel_capacity.min(*SURFEL_CAPACITY_RANGE.start());
+		self.surfel_ray_budget = self.surfel_ray_budget.min(SURFEL_RAY_BUDGET_STEP);
+		self.probe_ray_budget = self.probe_ray_budget.min(*PROBE_RAY_BUDGET_RANGE.start());
+		self.validate().unwrap_or_else(|reason| panic!("{reason}"));
+		self
+	}
+
 	/// Validates cross-field and range invariants, returning an error on the first violation.
 	fn validate(&self) -> Result<(), String> {
 		self.geometry_capacity.validate()?;

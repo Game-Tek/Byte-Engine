@@ -60,6 +60,59 @@ impl BakeInput {
 		}
 	}
 
+	/// Returns the kind prefix (including the trailing `:`) used by [`Self::key`].
+	///
+	/// Every variant has a distinct prefix and none is a prefix of another (`parameter:` vs `parameters:` differ at
+	/// byte 9), so comparing prefixes first preserves the exact lexicographical order of [`Self::key`].
+	fn key_prefix(&self) -> &'static str {
+		match self {
+			BakeInput::Source { .. } => "source:",
+			BakeInput::Resource { .. } => "resource:",
+			BakeInput::Query { .. } => "query:",
+			BakeInput::Listing { .. } => "listing:",
+			BakeInput::Setting { .. } => "setting:",
+			BakeInput::Parameter { .. } => "parameter:",
+			BakeInput::ParameterScope { .. } => "parameters:",
+		}
+	}
+
+	/// Compares two inputs by their [`Self::key`] order without allocating.
+	fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+		self.key_prefix().cmp(other.key_prefix()).then_with(|| match (self, other) {
+			(BakeInput::Source { id: a, .. }, BakeInput::Source { id: b, .. })
+			| (BakeInput::Resource { id: a, .. }, BakeInput::Resource { id: b, .. })
+			| (BakeInput::Listing { pattern: a, .. }, BakeInput::Listing { pattern: b, .. })
+			| (BakeInput::Setting { name: a, .. }, BakeInput::Setting { name: b, .. })
+			| (BakeInput::Parameter { name: a, .. }, BakeInput::Parameter { name: b, .. })
+			| (BakeInput::ParameterScope { prefix: a, .. }, BakeInput::ParameterScope { prefix: b, .. }) => a.cmp(b),
+			(
+				BakeInput::Query {
+					class: class_a,
+					predicates: pred_a,
+					..
+				},
+				BakeInput::Query {
+					class: class_b,
+					predicates: pred_b,
+					..
+				},
+			) => {
+				fn query_bytes<'a>(
+					class: &'a str,
+					predicates: &'a [(String, String)],
+				) -> impl Iterator<Item = u8> + 'a {
+					class.bytes().chain(
+						predicates
+							.iter()
+							.flat_map(|(p, v)| [b','].into_iter().chain(p.bytes()).chain([b'='].into_iter()).chain(v.bytes())),
+					)
+				}
+				query_bytes(class_a, pred_a).cmp(query_bytes(class_b, pred_b))
+			}
+			_ => unreachable!("key_prefix matched so both variants are identical"),
+		})
+	}
+
 	/// Returns the source ID when the input is a source file.
 	pub fn source_id(&self) -> Option<&str> {
 		match self {
@@ -106,8 +159,7 @@ impl BakeInput {
 ///
 /// A sorted list persists the same bytes whatever order a handler's concurrent reads finished in.
 pub(crate) fn upsert_input(inputs: &mut Vec<BakeInput>, input: BakeInput) {
-	let key = input.key();
-	match inputs.binary_search_by(|existing| existing.key().cmp(&key)) {
+	match inputs.binary_search_by(|existing| existing.cmp_key(&input)) {
 		Ok(index) => inputs[index] = input,
 		Err(index) => inputs.insert(index, input),
 	}
@@ -115,8 +167,16 @@ pub(crate) fn upsert_input(inputs: &mut Vec<BakeInput>, input: BakeInput) {
 
 /// Returns the version `inputs`, sorted by key, record for the source file `id`.
 pub(crate) fn recorded_source<'a>(inputs: &'a [BakeInput], id: &str) -> Option<&'a AssetVersion> {
-	let key = format!("source:{id}");
-	let index = inputs.binary_search_by(|existing| existing.key().cmp(&key)).ok()?;
+	let index = inputs
+		.binary_search_by(|existing| {
+			existing.key_prefix().cmp("source:").then_with(|| {
+				existing
+					.source_id()
+					.expect("source: prefix belongs only to BakeInput::Source")
+					.cmp(id)
+			})
+		})
+		.ok()?;
 	inputs[index].source_version()
 }
 

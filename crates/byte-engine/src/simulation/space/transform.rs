@@ -154,6 +154,24 @@ impl Transform {
 		)
 	}
 
+	/// Returns this transform relative to `parent`, so that `parent.compose(&relative)` places it back here.
+	///
+	/// Use it to find the offset that keeps something where it is when it starts to follow `parent`, such as the
+	/// offset of an [`Anchor`](crate::gameplay::Anchor). `parent` must have no scale of zero.
+	pub fn relative_to(&self, parent: &Self) -> Self {
+		let turn_back = parent.orientation.inverse();
+		let scale = Scale::new(
+			parent.scale.x().recip(),
+			parent.scale.y().recip(),
+			parent.scale.z().recip(),
+		);
+		Self::new(
+			Point::origin() + scale * turn_back.rotate_vector(self.position - parent.position),
+			scale * self.scale,
+			turn_back.compose(self.orientation),
+		)
+	}
+
 	/// Builds the renderer-facing affine matrix with scale applied before rotation and translation.
 	pub fn get_matrix(&self) -> Matrix {
 		Matrix::from_translation(self.position.into_maths())

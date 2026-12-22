@@ -15,8 +15,8 @@ use crate::{core::handle::Handle, simulation::physics::LocalSpace};
 /// A joint stops dead at its limits. Add [`Self::with_resistance`] for one that gives way gradually instead, as the
 /// joints of a body do.
 ///
-/// Bodies that a constraint holds still collide with each other. Shape and place them so that they do not touch in
-/// any pose the constraint allows.
+/// Two bodies that a joint connects don't collide with each other, so their shapes may overlap where they meet, as an
+/// upper arm and a forearm do at the elbow. The bodies of a [`Self::distance`] constraint still collide.
 #[derive(Debug, Clone)]
 pub struct Constraint {
 	bodies: [Handle; 2],
@@ -211,6 +211,11 @@ impl Constraint {
 	/// Returns what the constraint holds its two bodies to.
 	pub fn kind(&self) -> Kind {
 		self.kind
+	}
+
+	/// Returns whether the constraint keeps its anchors at the same place, so its bodies must be free to overlap there.
+	pub(crate) fn is_joint(&self) -> bool {
+		!matches!(self.kind, Kind::Distance { .. })
 	}
 
 	/// Returns the resistance that [`Self::with_resistance`] gave the constraint, if any.

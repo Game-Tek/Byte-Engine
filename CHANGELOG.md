@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A body can pose a bone, so a character can turn into a ragdoll. Create an `Anchor` from an entity to a `Bone`, the reverse of holding a weapon in a hand, and the bone follows the entity; see [anchored bones](docs/reference/animation/animators.mdx#anchored-bones). `Transform::relative_to` returns the offset that keeps the bone where it is.
+- Breaking: two physics bodies joined by a hinge, constant velocity, or ball constraint no longer [collide with each other](docs/reference/physics.mdx#constraints), so the parts of a limb can overlap at the joint. Bodies held only by a distance constraint still collide.
 - Breaking: Byte-Engine needs `nightly-2026-12-22`, which compiles the `byte-engine` crate about a quarter faster. [Pin it in your project](docs/use/setup/project.mdx#pin-the-rust-toolchain). The crate no longer uses `generic_const_exprs`.
 - A UI text can be marked `decorative`, so screen readers skip it, and `Engine::measure_text` returns the size a text takes.
 - The [editor](docs/use/editor.mdx#edit-the-scene) opens on a main screen the first time in each run: your running game drawn as text in its own colors, with the BΞ logo and actions to edit the scene, search everything the editor can do, or start a level. Press Enter to turn the text back into the picture. The palette's **Main screen** entry brings it back.

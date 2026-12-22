@@ -1,6 +1,6 @@
 ---
 title: Animators
-description: Look up how animators play graphs, with requests, playback, events, updates, queries, the data stream, pose layers, bone anchors, sequenced poses, and errors.
+description: Look up how animators play graphs, with requests, playback, events, updates, queries, the data stream, pose layers, bone anchors, anchored bones, sequenced poses, and errors.
 icon: Film
 ---
 
@@ -316,6 +316,26 @@ in a hand.
 | Shear | A node's global transform that shears, from non-uniform scale under rotation, loses its shear in the decomposition. |
 | No animator | An anchor whose source entity has no animator, or one that posted no pose yet, posts nothing. |
 | Removal | Deleting the anchor posts an unparent update for its target. Deleting the source or target entity stops the anchor without one. |
+
+### Anchored bones
+
+An anchored bone is an [anchor](/docs/reference/world#anchors) the other way
+around from a [bone anchor](#bone-anchors): its source is an entity and its
+target is a node of an animator's canonical skeleton. The node follows the
+entity, like the limbs of a ragdoll that follow physics bodies.
+
+| Rule | Behavior |
+| --- | --- |
+| Adoption | The animation system adopts anchored bones created on its world scope at the start of its next step. Creating one again under its handle replaces it. |
+| Node | The name resolves as a bone anchor's does. An anchor whose name doesn't resolve is reported and does nothing. |
+| Placement | The node's world transform is the source's world transform composed with the anchor's offset. The posted pose holds it relative to the animator's entity. |
+| Transforms | The system reads the transformation updates of the source and of the animator's entity posted from the tick of its previous step on. The node follows its animator until it has read one of each. |
+| Other nodes | A node without an anchor keeps its local transform from the animator's pose, sequenced or not, relative to its parent's transform in the posted pose. |
+| Layers | [Pose layers](#pose-layers) don't apply to a pose with an anchored bone. |
+| Graph | The graph keeps playing underneath, with its requests, events, and root motion. |
+| Bone anchors | Bone anchors on the same animator follow the posted pose. |
+| Several anchors | When several anchors target one node, the one adopted last places it. |
+| Removal | Deleting the anchor or its source hands the node back to the animator at the start of the next step. Deleting the animator's entity ends the anchor. |
 
 ### Sequenced poses
 

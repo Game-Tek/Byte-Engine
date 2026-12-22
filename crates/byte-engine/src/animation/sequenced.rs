@@ -59,7 +59,7 @@ pub(crate) struct SequencedPose {
 	/// The clip's tracks mapped onto the canonical skeleton of the graph named, built when the clip first samples.
 	targets: Option<(std::num::NonZeroU64, TrackTargets)>,
 	clip_pose: Vec<LocalTransform>,
-	blended: Vec<LocalTransform>,
+	pub(crate) blended: Vec<LocalTransform>,
 	pub(crate) global: Vec<AffineMatrix>,
 }
 

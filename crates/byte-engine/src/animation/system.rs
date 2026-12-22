@@ -9,6 +9,9 @@
 	)
 )]
 
+use math::AffineMatrix;
+use resource_management::resources::geometry::skeleton::LocalTransform;
+
 #[cfg(feature = "headed")]
 use crate::rendering::UpdatePose;
 use crate::{
@@ -33,7 +36,7 @@ use crate::{
 	},
 	gameplay::Anchor,
 	simulation::{
-		space::{ParentedTransformationUpdate, Transform, UnparentTransformation},
+		space::{ParentedTransformationUpdate, Transform, TransformationUpdate, UnparentTransformation},
 		time::Time,
 	},
 };
@@ -81,6 +84,10 @@ const _: () = assert!(size_of::<Option<AnimationGraphId>>() == size_of::<u64>())
 ///
 /// Create the anchor on the world scope with `world.create(Anchor::new(Bone::new(character, "RightHand"), weapon))`.
 /// The [`AnimationSystem`] adopts it and keeps the weapon on the node as the character's animator poses it.
+///
+/// Turn the anchor around to pose the node from an entity, as a ragdoll does from its physics bodies:
+/// `world.create(Anchor::new(limb, Bone::new(character, "RightHand")))`. The rules are specified under
+/// [anchored bones](/docs/reference/animation/animators#anchored-bones).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bone {
 	owner: Handle,
@@ -145,7 +152,98 @@ struct BoneAnchorSlot {
 	anchor: Anchor<Bone, Handle>,
 	/// The node the name resolved to in the canonical skeleton of the graph it names, or `None` when the name was
 	/// rejected there. A different graph, after the owner's animator is replaced, resolves it again.
-	node: Option<(std::num::NonZeroU64, Option<u32>)>,
+	node: ResolvedNode,
+}
+
+/// The node a bone's name resolved to in the graph named, or `None` inside when the name was rejected there.
+type ResolvedNode = Option<(std::num::NonZeroU64, Option<u32>)>;
+
+/// Returns the node `name` resolves to in `graph`'s canonical skeleton, looking it up only the first time for each
+/// graph and reporting a name that no single node has.
+fn resolve_node(resolved: &mut ResolvedNode, graph: &AnimationGraph, name: &'static str) -> Option<u32> {
+	match *resolved {
+		Some((known, node)) if known == graph.id() => node,
+		_ => {
+			let node = crate::animation::math::unique_node(graph.canonical_skeleton(), name)
+				.map(|node| node as u32)
+				.map_err(|lookup| BoneAnchorError::from_lookup(lookup, name))
+				.inspect_err(|error| log::error!("A bone anchor was rejected and does nothing: {error}"))
+				.ok();
+			*resolved = Some((graph.id(), node));
+			node
+		}
+	}
+}
+
+/// The `AnchoredBone` struct keeps one adopted anchor that places a node, and the node its name resolved to.
+struct AnchoredBone {
+	/// The anchor's own entity.
+	handle: Handle,
+	anchor: Anchor<Handle, Bone>,
+	node: ResolvedNode,
+}
+
+/// The `AnchoredPose` struct keeps the anchored bones of one animator with the pose they give it, so posing reuses
+/// its storage every step.
+#[derive(Default)]
+struct AnchoredPose {
+	/// In adoption order, so the last anchor of a node places it.
+	bones: Vec<AnchoredBone>,
+	/// Where the anchors put each node this step, relative to the animator's entity.
+	placed: Vec<Option<AffineMatrix>>,
+	/// The global pose of this step, or empty while no anchor places a node.
+	global: Vec<AffineMatrix>,
+}
+
+impl AnchoredPose {
+	/// Poses the anchored nodes from where `transforms` say their sources are, and every other node by its
+	/// `local_pose` under its parent.
+	fn pose(
+		&mut self,
+		owner: Handle,
+		transforms: &utils::hash::HashMap<Handle, Option<Transform>>,
+		graph: &AnimationGraph,
+		local_pose: &[LocalTransform],
+	) {
+		self.global.clear();
+		let latest = |handle: Handle| transforms.get(&handle)?.as_ref();
+		let Some(owner) = latest(owner) else {
+			return;
+		};
+		let nodes = &graph.canonical_skeleton().nodes;
+		self.placed.clear();
+		self.placed.resize(nodes.len(), None);
+		for bone in &mut self.bones {
+			let Some(source) = latest(*bone.anchor.source()) else {
+				continue;
+			};
+			let Some(node) = resolve_node(&mut bone.node, graph, bone.anchor.target().name) else {
+				continue;
+			};
+			let local = source.compose(bone.anchor.offset()).relative_to(owner);
+			self.placed[node as usize] = Some(AffineMatrix::from_scale_rotation_translation(
+				local.scale(),
+				local.get_orientation(),
+				local.get_position() - math::Point::origin(),
+			));
+		}
+		if self.placed.iter().all(Option::is_none) {
+			return;
+		}
+		// Parents precede their children, so each parent is already posed.
+		for ((node, placed), local) in nodes.iter().zip(&self.placed).zip(local_pose) {
+			let global = placed.unwrap_or_else(|| {
+				let local = AffineMatrix::from_scale_rotation_translation(local.scale, local.rotation, local.translation);
+				node.parent.map_or(local, |parent| self.global[parent as usize] * local)
+			});
+			self.global.push(global);
+		}
+	}
+
+	/// Returns the global pose of this step, or `None` while no anchor places a node.
+	fn global(&self) -> Option<&[AffineMatrix]> {
+		(!self.global.is_empty()).then_some(&self.global)
+	}
 }
 
 /// The `RootMotionUpdate` struct carries the root motion a step extracted for one animator, for the code that owns
@@ -292,6 +390,12 @@ pub struct AnimationSystem {
 	unparented: DefaultChannel<UnparentTransformation>,
 	/// Each bone anchor, by its handle.
 	bone_anchors: utils::hash::HashMap<Handle, BoneAnchorSlot>,
+	anchored_bone_creations: DefaultListener<CreateMessage<Anchor<Handle, Bone>>>,
+	/// The anchored bones and the pose they give, by the animator's entity.
+	anchored: utils::hash::HashMap<Handle, AnchoredPose>,
+	transforms: DefaultListener<TransformationUpdate>,
+	/// The latest world transform read for each entity that `anchored` needs: animators and their anchors' sources.
+	latest_transforms: utils::hash::HashMap<Handle, Option<Transform>>,
 }
 
 impl AnimationSystem {
@@ -340,6 +444,10 @@ impl AnimationSystem {
 			parented: scope.channel::<ParentedTransformationUpdate>(),
 			unparented: scope.channel::<UnparentTransformation>(),
 			bone_anchors: utils::hash::HashMap::default(),
+			anchored_bone_creations: scope.factory().listener(),
+			anchored: utils::hash::HashMap::default(),
+			transforms: scope.channel::<TransformationUpdate>().listener(),
+			latest_transforms: utils::hash::HashMap::default(),
 		}
 	}
 
@@ -365,6 +473,7 @@ impl AnimationSystem {
 		self.retire_deleted();
 		self.adopt_created();
 		self.adopt_bone_anchors();
+		self.adopt_anchored_bones();
 		self.apply_requests();
 		self.apply_sequences();
 		self.apply_drivers();
@@ -386,11 +495,20 @@ impl AnimationSystem {
 				sequenced.weight > 0.0
 					&& sequenced.pose(&mut self.pool, graph.id(), graph.canonical_skeleton(), pose.local_pose)
 			});
+			// Anchored bones replace the nodes they place in the pose the animator would post.
+			if let Some(anchored) = self.anchored.get_mut(handle) {
+				let local_pose = match sequenced {
+					true => &self.sequenced[handle].blended,
+					false => pose.local_pose,
+				};
+				anchored.pose(*handle, &self.latest_transforms, &self.graphs[*graph], local_pose);
+			}
 			#[cfg(feature = "headed")]
 			{
-				let global_pose = match sequenced {
-					true => &self.sequenced[handle].global,
-					false => pose.global_pose,
+				let global_pose = match self.anchored.get(handle).and_then(AnchoredPose::global) {
+					Some(anchored) => anchored,
+					None if sequenced => &self.sequenced[handle].global,
+					None => pose.global_pose,
 				};
 				self.poses
 					.send(crate::rendering::UpdatePose::new(*handle, global_pose.to_vec()));
@@ -430,24 +548,13 @@ impl AnimationSystem {
 				continue;
 			};
 			let graph = &self.graphs[self.animated[index].1];
-			let node = match slot.node {
-				Some((resolved, node)) if resolved == graph.id() => node,
-				_ => {
-					let skeleton = graph.canonical_skeleton();
-					let node = crate::animation::math::unique_node(skeleton, bone.name)
-						.map(|node| node as u32)
-						.map_err(|lookup| BoneAnchorError::from_lookup(lookup, bone.name))
-						.inspect_err(|error| log::error!("A bone anchor was rejected and posts nothing: {error}"))
-						.ok();
-					slot.node = Some((graph.id(), node));
-					node
-				}
-			};
-			let Some(node) = node else {
+			let Some(node) = resolve_node(&mut slot.node, graph, bone.name) else {
 				continue;
 			};
+			let anchored = self.anchored.get(&bone.owner).and_then(AnchoredPose::global);
+			let global_pose = anchored.unwrap_or(pose.global_pose);
 			let Some((scale, rotation, translation)) =
-				pose.global_pose[node as usize].to_scale_rotation_translation::<math::WorldSpace>()
+				global_pose[node as usize].to_scale_rotation_translation::<math::WorldSpace>()
 			else {
 				// A node scaled to nothing has no orientation to follow; the target keeps its last placement.
 				continue;
@@ -471,6 +578,36 @@ impl AnimationSystem {
 				node: None,
 			};
 			self.bone_anchors.insert(handle, slot);
+		}
+	}
+
+	/// Adopts the anchored bones created since the last step, then reads where their entities are.
+	///
+	/// Every transform of the scope passes by here, so only the entities that an anchored bone needs are looked up.
+	fn adopt_anchored_bones(&mut self) {
+		while let Some(created) = self.anchored_bone_creations.read() {
+			let handle = created.handle();
+			let anchor = created.into_data();
+			for anchored in self.anchored.values_mut() {
+				anchored.bones.retain(|bone| bone.handle != handle);
+			}
+			let owner = anchor.target().owner;
+			for entity in [owner, *anchor.source()] {
+				self.latest_transforms.entry(entity).or_default();
+			}
+			self.anchored.entry(owner).or_default().bones.push(AnchoredBone {
+				handle,
+				anchor,
+				node: None,
+			});
+		}
+		self.anchored.retain(|_, anchored| !anchored.bones.is_empty());
+		while let Some(update) = self.transforms.read() {
+			if !self.latest_transforms.is_empty()
+				&& let Some(latest) = self.latest_transforms.get_mut(&update.handle())
+			{
+				*latest = Some(update.into_data());
+			}
 		}
 	}
 
@@ -516,6 +653,13 @@ impl AnimationSystem {
 			let deleted = *deletion.handle();
 			self.sequenced.remove(&deleted);
 			self.driven.remove(&deleted);
+			self.latest_transforms.remove(&deleted);
+			self.anchored.remove(&deleted);
+			for anchored in self.anchored.values_mut() {
+				anchored
+					.bones
+					.retain(|bone| bone.handle != deleted && *bone.anchor.source() != deleted);
+			}
 			let sides = |slot: &BoneAnchorSlot| (slot.anchor.source().owner, *slot.anchor.target());
 			if let Some(target) = crate::gameplay::anchor::retire_anchors(&mut self.bone_anchors, deleted, sides) {
 				self.unparented.send(UnparentTransformation::new(target));
@@ -1088,6 +1232,40 @@ mod tests {
 		assert!(rig.parented.to_vec().is_empty());
 		rig.step_100ms();
 		assert!(rig.parented.to_vec().is_empty());
+	}
+
+	#[test]
+	fn anchored_bone_follows_its_entity_and_carries_its_children_until_let_go() {
+		let mut rig = SystemRig::armed();
+		let (body, weapon) = (Handle::new(), Handle::new());
+		rig.scope.create(Anchor::new(Bone::new(rig.entity, "hand"), weapon));
+		rig.step_100ms();
+
+		// The entity stands at x = 10, turned a quarter about +Y, so world -Z is its +X.
+		let turned = crate::animation::math::yaw_rotation(std::f32::consts::FRAC_PI_2);
+		let place = |handle, x, y, z| {
+			let transform = Transform::from_position(math::Point::new(x, y, z)).rotation(turned);
+			rig.scope
+				.channel::<TransformationUpdate>()
+				.send(TransformationUpdate::new(handle, transform));
+		};
+		place(rig.entity, 10.0, 0.0, 0.0);
+		place(body, 10.0, 5.0, -3.0);
+		let offset = Transform::from_position(math::Point::new(1.0, 0.0, 0.0));
+		let anchor = rig
+			.scope
+			.create(Anchor::new(body, Bone::new(rig.entity, "root")).with_offset(offset))
+			.handle();
+		rig.parented.to_vec();
+		rig.step_100ms();
+		// The hand hangs one meter above the root, which the body holds three meters along +X, plus its offset.
+		let hand = rig.parented.to_vec().pop().expect("the weapon follows").local().get_position();
+		assert!((hand - math::Point::new(4.0, 6.0, 0.0)).length() < 1e-4, "{hand:?}");
+
+		rig.scope.channel::<DeleteMessage>().send(DeleteMessage::new(anchor));
+		rig.step_100ms();
+		let hand = rig.parented.to_vec().pop().expect("the weapon follows").local().get_position();
+		math::assert_float_eq!(hand.y(), 1.0);
 	}
 
 	#[cfg(feature = "headed")]

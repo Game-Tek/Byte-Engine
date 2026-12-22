@@ -91,9 +91,9 @@ impl Constraints {
 		Some(removed.constraint)
 	}
 
-	/// Returns the handles of the two bodies of every constraint.
-	pub(crate) fn bodies(&self) -> impl Iterator<Item = [Handle; 2]> + '_ {
-		self.held.iter().map(|held| held.constraint.bodies())
+	/// Returns every constraint.
+	pub(crate) fn iter(&self) -> impl Iterator<Item = &Constraint> + '_ {
+		self.held.iter().map(|held| &held.constraint)
 	}
 
 	/// Builds active constraint rows for step `dt` and applies warm-start impulses to `solver`.

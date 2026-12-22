@@ -26,7 +26,8 @@ use crate::{
 ///
 /// `Source` is what the target follows and picks the system that keeps it there: a [`Handle`] for another entity,
 /// served by [`AnchorSystem`], or a [`Bone`](crate::animation::system::Bone), served by the animation system.
-/// `Target` is what follows, usually an entity's [`Handle`]. Create it on the world scope with
+/// `Target` is what follows, usually an entity's [`Handle`]. A [`Bone`](crate::animation::system::Bone) target follows
+/// an entity instead, as a ragdoll's limbs follow physics bodies. Create it on the world scope with
 /// `world.create(Anchor::new(source, target))`; delete its handle to detach the target.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Anchor<Source, Target> {

@@ -94,6 +94,8 @@ pub struct World {
 	manifolds: Vec<ManifoldPart>,
 	/// Sorted constrained body-slot pairs; bypasses manifold recycling and defines sleep islands.
 	held: Vec<[usize; 2]>,
+	/// The sorted slot pairs of `held` that a joint connects, which don't collide with each other.
+	jointed: Vec<[usize; 2]>,
 	/// Kinematic movers in creation order (determines sweep order).
 	movers: Vec<Mover>,
 	/// Reusable scratch list of candidate obstacle slots for kinematic sweeps.
@@ -143,6 +145,7 @@ impl World {
 			created: Vec::new(),
 			manifolds: Vec::new(),
 			held: Vec::new(),
+			jointed: Vec::new(),
 			movers: Vec::new(),
 			obstacles: Vec::new(),
 			scratch: ContactScratch::default(),
@@ -231,7 +234,7 @@ impl World {
 
 	/// Wakes bodies constrained to `handle` when it appears, moves, or is removed.
 	fn wake_held_to(&mut self, handle: Handle) {
-		for bodies in self.constraints.bodies().filter(|bodies| bodies.contains(&handle)) {
+		for bodies in self.constraints.iter().map(Constraint::bodies).filter(|bodies| bodies.contains(&handle)) {
 			for index in bodies.iter().filter_map(|body| self.handles_to_bodies.get(body)) {
 				self.sleep.wake(self.bodies.get_mut(), index.index(), 0, |_, _| ());
 			}
@@ -690,12 +693,20 @@ impl World {
 		self.bodies.join();
 		self.held.clear();
 		let slot = |handle| Some(self.handles_to_bodies.get(&handle)?.index());
-		let held = self.constraints.bodies().filter_map(|[first, second]| {
-			let (first, second) = (slot(first)?, slot(second)?);
-			Some([first.min(second), first.max(second)])
-		});
-		self.held.extend(held);
+		self.jointed.clear();
+		for constraint in self.constraints.iter() {
+			let [first, second] = constraint.bodies();
+			let (Some(first), Some(second)) = (slot(first), slot(second)) else {
+				continue;
+			};
+			let pair = [first.min(second), first.max(second)];
+			self.held.push(pair);
+			if constraint.is_joint() {
+				self.jointed.push(pair);
+			}
+		}
 		self.held.sort_unstable();
+		self.jointed.sort_unstable();
 	}
 
 	/// Detects contacts and woken sleepers in this lane's dynamically balanced broadphase share for `round`.
@@ -711,6 +722,7 @@ impl World {
 			manifolds: &self.manifolds,
 			lane: lane.idx(),
 			held: &self.held,
+			jointed: &self.jointed,
 		};
 		detect_contacts(
 			&self.bounds,
@@ -960,6 +972,9 @@ fn detect_contacts(
 		if a.active_since().min(b.active_since()) != round {
 			return;
 		}
+		if recycled.jointed.binary_search(&[first, second]).is_ok() {
+			return;
+		}
 		// A body without mass is never changed by a contact, and a sleeping one only if it wakes.
 		let mobility = |body: &PhysicsBody| match body.rest {
 			Rest::Asleep { .. } => Mobility::Asleep,
@@ -1029,6 +1044,8 @@ struct Recycled<'a> {
 	lane: usize,
 	/// Sorted constrained slot pairs (excluded from manifold recycling).
 	held: &'a [[usize; 2]],
+	/// The pairs of `held` that a joint connects, which have no contacts to search for.
+	jointed: &'a [[usize; 2]],
 }
 
 impl Recycled<'_> {

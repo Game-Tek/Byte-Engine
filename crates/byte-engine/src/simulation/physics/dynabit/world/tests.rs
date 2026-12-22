@@ -753,6 +753,24 @@ fn a_hinge_lets_its_body_turn_about_its_pin_only() {
 }
 
 #[test]
+fn jointed_bodies_overlap_freely_and_collide_again_once_let_go() {
+	let mut scene = Scene::new(1);
+	scene.world.gravity = Vector::zero();
+	let pivot = pt(0.0, 5.0, 0.0);
+	// Two bars that overlap in a cross at the pivot.
+	let first = scene.add(bar(pivot));
+	let second = scene.add(bar(pivot).ori(hanging()));
+	let joint = scene.join(Constraint::ball(first, second, UnitVector::x_axis(), None, None));
+	scene.run(30);
+	assert_point_near(scene.body(first).position, pivot, 1e-4);
+	assert_point_near(scene.body(second).position, pivot, 1e-4);
+
+	scene.delete(joint);
+	scene.run(30);
+	assert!((scene.body(second).position - scene.body(first).position).length() > 0.05);
+}
+
+#[test]
 fn a_hinge_stops_at_either_end_of_its_limit() {
 	for (toward, stop) in [(1.0, -0.5), (-1.0, 0.5)] {
 		let mut scene = Scene::new(1);

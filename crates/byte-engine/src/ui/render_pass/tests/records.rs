@@ -153,7 +153,7 @@ fn a_zoomed_container_draws_its_lengths_at_the_inherited_scale() {
 			.await;
 	});
 	let [stroke, shadow, fill] = &draw_list.elements[..] else { panic!("expected 3 layers") };
-	assert_eq!((stroke.corner_radii, stroke.stroke_widths), ([12.0; 4], [3.0, 4.0, 9.0, 8.0]));
+	assert_eq!((stroke.corner_radii, stroke.layer_kind.stroke_widths()), ([12.0; 4], Some([3.0, 4.0, 9.0, 8.0])));
 	assert_eq!(shadow.layer_kind, LayerKind::Shadow(Shadow { offset: [2.0, 6.0], sigma: 2.0, spread: 1.0, inset: false }));
 	assert_eq!(fill.fade, EdgeFeather::edges(3.0, 4.0, 9.0, 8.0));
 }

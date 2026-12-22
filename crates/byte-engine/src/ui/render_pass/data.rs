@@ -5,7 +5,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use super::*;
 use crate::ui::components::container::{ContainerShape, fitted_radii};
@@ -70,12 +70,13 @@ pub(super) struct UiDrawPlace {
 	pub(super) position: [f32; 2],
 	pub(super) size: [f32; 2],
 	pub(super) clip: Option<DrawClip>,
-	pub(super) clip_mask: Option<DrawClipMask>,
+	/// 1-based index into [`UiDrawList::clip_masks`], or `None` when unmasked/unrotated/still.
+	pub(super) clip_mask: Option<NonZeroU32>,
 }
 
 impl UiDrawPlace {
 	/// Places an entry where the render entry `placement` draws, under the shared `clip_mask`.
-	pub(super) fn of(placement: &crate::ui::layout::RenderPlacement, clip_mask: Option<DrawClipMask>) -> Self {
+	pub(super) fn of(placement: &crate::ui::layout::RenderPlacement, clip_mask: Option<NonZeroU32>) -> Self {
 		Self {
 			depth: placement.position.z(),
 			order: placement.id,
@@ -93,11 +94,11 @@ impl UiDrawPlace {
 
 	/// The pixels the box covers, grown by `margin` and turned like its element, which damage tests against.
 	#[inline]
-	pub(super) fn damage_bounds(&self, sx: f32, sy: f32, margin: f32) -> [f32; 4] {
+	pub(super) fn damage_bounds(&self, clip_masks: &[DrawClipMask], sx: f32, sy: f32, margin: f32) -> [f32; 4] {
 		let pixel_size = [self.size[0] * sx, self.size[1] * sy];
 		turned_bounds(
 			element_bounds(self.position, pixel_size, sx, sy, margin),
-			self.clip_mask,
+			resolve_clip_mask(clip_masks, self.clip_mask),
 			sx,
 			sy,
 		)
@@ -105,9 +106,22 @@ impl UiDrawPlace {
 
 	/// Reports whether [`Self::damage_bounds`] touch `damage`.
 	#[inline]
-	pub(super) fn damaged(&self, damage: Option<&[UiPixelRegion]>, sx: f32, sy: f32, margin: f32) -> bool {
-		damage_intersects(damage, self.damage_bounds(sx, sy, margin))
+	pub(super) fn damaged(
+		&self,
+		clip_masks: &[DrawClipMask],
+		damage: Option<&[UiPixelRegion]>,
+		sx: f32,
+		sy: f32,
+		margin: f32,
+	) -> bool {
+		damage_intersects(damage, self.damage_bounds(clip_masks, sx, sy, margin))
 	}
+}
+
+/// Resolves an optional 1-based clip mask index against `clip_masks`.
+#[inline]
+pub(super) fn resolve_clip_mask(clip_masks: &[DrawClipMask], index: Option<NonZeroU32>) -> Option<DrawClipMask> {
+	index.and_then(|i| clip_masks.get(i.get() as usize - 1).copied())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,8 +134,6 @@ pub(super) struct UiDrawElement {
 	pub(super) corner_exponent: f32,
 	pub(super) shape: Option<ContainerShape>,
 	pub(super) layer_kind: LayerKind,
-	/// A stroke's widths in layout units, top, right, bottom, left; all 0 for a fill or a shadow.
-	pub(super) stroke_widths: [f32; 4],
 	/// The layer's own feather, which fades its paint inward from the element's edges.
 	pub(super) fade: EdgeFeather,
 }
@@ -312,7 +324,11 @@ pub(super) struct UiDrawMotion {
 
 impl UiDrawMotion {
 	/// Describes the motion from `previous` to `placement`, both in layout units.
-	pub(super) fn between(previous: &crate::ui::layout::RenderMotion, placement: &crate::ui::layout::RenderPlacement) -> Self {
+	pub(super) fn between(
+		previous: &crate::ui::layout::RenderMotion,
+		placement: &crate::ui::layout::RenderPlacement,
+		clip_mask: Option<ClipMask>,
+	) -> Self {
 		let position = [placement.position.x(), placement.position.y()];
 		let size = [placement.size.x(), placement.size.y()];
 		let ratio = |axis: usize| {
@@ -348,7 +364,7 @@ impl UiDrawMotion {
 			])
 		};
 		let clip_offset = edge_offset(previous.clip, placement.clip)
-			.or_else(|| edge_offset(previous.mask, placement.clip_mask.map(|mask| mask.geometry)))
+			.or_else(|| edge_offset(previous.mask, clip_mask.map(|mask| mask.geometry)))
 			.unwrap_or([0.0; 4]);
 		Self {
 			linear: [
@@ -403,8 +419,10 @@ pub(super) struct UiDrawList {
 	pub(super) paths: Vec<UiPathDrawElement>,
 	pub(super) images: Vec<UiImageDrawElement>,
 	pub(super) texts: Vec<UiTextDrawElement>,
-	/// The material fills [`UiPaint::material`] indexes.
+	/// The material fills 1-based [`UiPaint::material`] indexes.
 	pub(super) materials: Vec<UiMaterialFill>,
+	/// The clip masks 1-based [`UiDrawPlace::clip_mask`] indexes.
+	pub(super) clip_masks: Vec<DrawClipMask>,
 	/// The motions [`DrawClipMask::motion`] indexes, and the seconds they took.
 	pub(super) motions: Vec<UiDrawMotion>,
 	pub(super) motion_interval: f32,
@@ -433,6 +451,7 @@ impl Clone for UiDrawList {
 			images: self.images.clone(),
 			texts: self.texts.clone(),
 			materials: self.materials.clone(),
+			clip_masks: self.clip_masks.clone(),
 			motions: self.motions.clone(),
 			motion_interval: self.motion_interval,
 		}
@@ -447,6 +466,7 @@ impl Clone for UiDrawList {
 		self.images.clone_from(&source.images);
 		self.texts.clone_from(&source.texts);
 		self.materials.clone_from(&source.materials);
+		self.clip_masks.clone_from(&source.clip_masks);
 		self.motions.clone_from(&source.motions);
 		self.motion_interval = source.motion_interval;
 	}
@@ -458,8 +478,8 @@ pub(super) struct UiPaint {
 	pub(super) color: [f32; 4],
 	pub(super) color_end: [f32; 4],
 	pub(super) gradient: [f32; 4],
-	/// Index into [`UiDrawList::materials`] when material-painted (`color` then carries element opacity).
-	pub(super) material: Option<u32>,
+	/// 1-based index into [`UiDrawList::materials`] when material-painted (`color` then carries element opacity).
+	pub(super) material: Option<NonZeroU32>,
 }
 
 /// Material fill and inherited element scale for evaluating material coordinates in element units.
@@ -1528,18 +1548,22 @@ pub(super) fn draw_clip_mask_from_layout(
 	})
 }
 
-/// Resolves a render entry's shared clip mask, appending its motion to `motions` when moving.
+/// Resolves a render entry's shared clip mask into `clip_masks`, appending its motion to `motions` when moving.
 #[inline]
 pub(super) fn placement_clip_mask(
 	render: &engine::Render,
 	placement: &crate::ui::layout::RenderPlacement,
 	motions: &mut Vec<UiDrawMotion>,
-) -> Option<DrawClipMask> {
+	clip_masks: &mut Vec<DrawClipMask>,
+) -> Option<NonZeroU32> {
+	let clip_mask = render.clip_mask(placement);
 	let motion = match render.motion(placement) {
 		None => 0,
-		Some(previous) => push_draw_motion(previous, placement, motions),
+		Some(previous) => push_draw_motion(previous, placement, clip_mask, motions),
 	};
-	draw_clip_mask_from_layout(placement.clip_mask, placement.rotation, motion)
+	let mask = draw_clip_mask_from_layout(clip_mask, placement.rotation, motion)?;
+	clip_masks.push(mask);
+	NonZeroU32::new(clip_masks.len() as u32)
 }
 
 /// Appends a moving entry to `motions` and returns its [`DrawClipMask::motion`] (out-of-line so still renders stay fast).
@@ -1547,9 +1571,10 @@ pub(super) fn placement_clip_mask(
 fn push_draw_motion(
 	previous: &crate::ui::layout::RenderMotion,
 	placement: &crate::ui::layout::RenderPlacement,
+	clip_mask: Option<ClipMask>,
 	motions: &mut Vec<UiDrawMotion>,
 ) -> u32 {
-	motions.push(UiDrawMotion::between(previous, placement));
+	motions.push(UiDrawMotion::between(previous, placement, clip_mask));
 	motions.len() as u32
 }
 

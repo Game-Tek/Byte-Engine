@@ -1,5 +1,7 @@
 //! Clipping, clip-mask, and visual-transform preparation.
 
+use std::num::NonZeroU32;
+
 use super::*;
 use crate::ui::components::container::{ContainerShape, fitted_radii, inner_corners};
 
@@ -19,8 +21,10 @@ pub(super) enum EffectiveClip {
 pub(super) struct VisualState {
 	pub(super) clip: EffectiveClip,
 	descendant_clip: EffectiveClip,
-	mask: Option<ClipMask>,
-	descendant_mask: Option<ClipMask>,
+	/// 1-based index into `LayoutCache::visual_masks`, or `None` when unmasked.
+	mask: Option<NonZeroU32>,
+	/// 1-based index into `LayoutCache::visual_masks` inherited by descendants, or `None`.
+	descendant_mask: Option<NonZeroU32>,
 	/// The placement shift of the container that made `clip` and `mask`, which painting moves them by.
 	clip_shift: Offset,
 	descendant_clip_shift: Offset,
@@ -55,10 +59,13 @@ impl VisualState {
 	}
 
 	/// The mask the element is painted with, moved as [`Self::paint_clip`] is.
-	pub(super) fn paint_mask(&self) -> Option<ClipMask> {
-		self.mask.map(|mask| ClipMask {
-			geometry: mask.geometry.translated(self.clip_shift),
-			..mask
+	pub(super) fn paint_mask(&self, masks: &[ClipMask]) -> Option<ClipMask> {
+		self.mask.and_then(|index| {
+			let mask = *masks.get(index.get() as usize - 1)?;
+			Some(ClipMask {
+				geometry: mask.geometry.translated(self.clip_shift),
+				..mask
+			})
 		})
 	}
 }
@@ -89,14 +96,20 @@ impl EffectiveClip {
 }
 
 /// Resolves clip and mask inheritance together without allocating per-element maps.
-pub(super) fn prepare_visual_state(elements: &[LayoutElement], tree: &RetainedTree, states: &mut Vec<VisualState>) {
+pub(super) fn prepare_visual_state(
+	elements: &[LayoutElement],
+	tree: &RetainedTree,
+	states: &mut Vec<VisualState>,
+	masks: &mut Vec<ClipMask>,
+) {
 	states.clear();
 	states.resize(tree.elements.len(), VisualState::default());
+	masks.clear();
 	for element in elements {
 		let Some(index) = tree.index_of(element) else {
 			continue;
 		};
-		states[index] = inherited_visual_state(element, index, tree, states);
+		states[index] = inherited_visual_state(element, index, tree, states, masks);
 	}
 }
 
@@ -106,7 +119,12 @@ pub(super) fn inherited_visual_state(
 	index: usize,
 	tree: &RetainedTree,
 	states: &[VisualState],
+	masks: &mut Vec<ClipMask>,
 ) -> VisualState {
+	// On incremental updates, reuse this element's own mask slot so repeated animations never grow `masks`.
+	let previous_own_mask = states[index]
+		.descendant_mask
+		.filter(|&slot| Some(slot) != states[index].mask);
 	let mut inherited = tree.parent(index).map(|parent| states[parent]).unwrap_or_default();
 	let node = &tree.elements[index];
 	let primitive = &node.primitive;
@@ -129,7 +147,7 @@ pub(super) fn inherited_visual_state(
 		scale,
 	};
 	if let Primitives::Container(container) = primitive
-		&& container.clip
+		&& container.clip()
 	{
 		// Descendants clip to the border's inner edge, so they never paint over an inset stroke. The display box
 		// already follows the inherited scale, and the border, corners, and feather follow it as the paint does.
@@ -151,14 +169,23 @@ pub(super) fn inherited_visual_state(
 		// A rounded container masks its descendants even without a feather; the rectangle clip cannot round.
 		let own_feather = crate::ui::style::first_layer_feather(node.style.layers()).map(|feather| feather.scaled(scale));
 		let rounded = corners.iter().flatten().any(|radius| *radius > 0.0);
-		state.descendant_mask = (own_feather.is_some() || rounded)
-			.then(|| ClipMask {
+		if own_feather.is_some() || rounded {
+			let new_mask = ClipMask {
 				geometry,
 				feather: own_feather.unwrap_or_else(EdgeFeather::none),
 				corners,
 				corner_exponent: container.corner_exponent,
-			})
-			.or(mask);
+			};
+			if let Some(slot) = previous_own_mask
+				&& let Some(entry) = masks.get_mut(slot.get() as usize - 1)
+			{
+				*entry = new_mask;
+				state.descendant_mask = Some(slot);
+			} else {
+				masks.push(new_mask);
+				state.descendant_mask = NonZeroU32::new(masks.len() as u32);
+			}
+		}
 	}
 	state
 }
@@ -262,7 +289,7 @@ pub(super) fn clipped_hit_elements<'a>(
 		});
 		// Placement is reused across shape edits, so the shape is read from the tree as it is now.
 		let shape = index.and_then(|index| match &tree.elements[index].primitive {
-			Primitives::Container(container) => container.shape.map(|shape| match shape {
+			Primitives::Container(container) => container.shape().map(|shape| match shape {
 				ContainerShape::Sector(sector) => ContainerShape::Sector(sector),
 				ContainerShape::Trapezoid(trapezoid) => ContainerShape::Trapezoid(trapezoid.scaled(states[index].scale)),
 			}),

@@ -106,7 +106,7 @@ fn primitives_merge_every_element_type_in_painter_order() {
 #[test]
 fn clip_masks_scale_to_viewport_pixels_and_are_shared() {
 	let arena = bumpalo::Bump::new();
-	let mask = Some(DrawClipMask {
+	let mask = DrawClipMask {
 		position: [10.0, 20.0],
 		size: [30.0, 40.0],
 		edges: [1.0, 2.0, 3.0, 4.0],
@@ -114,9 +114,10 @@ fn clip_masks_scale_to_viewport_pixels_and_are_shared() {
 		corner_exponent: 3.0,
 		rotation: Rotation { cos: 0.0, sin: 1.0, x: 7.0, y: 9.0 },
 		motion: 0,
-	});
-	let with_mask = || UiDrawElement { place: UiDrawPlace { clip_mask: mask, size: [50.0; 2], ..Default::default() }, ..draw_element(0.0, 2.0) };
-	let list = elements_list([100.0; 2], vec![with_mask(), draw_element(0.0, 2.0), with_mask()]);
+	};
+	let mask_index = std::num::NonZeroU32::new(1);
+	let with_mask = || UiDrawElement { place: UiDrawPlace { clip_mask: mask_index, size: [50.0; 2], ..Default::default() }, ..draw_element(0.0, 2.0) };
+	let list = UiDrawList { clip_masks: vec![mask], ..elements_list([100.0; 2], vec![with_mask(), draw_element(0.0, 2.0), with_mask()]) };
 	let (primitives, _, masks, _) = build(&list, Extent::rectangle(200, 300), &arena);
 
 	assert_eq!(primitives.iter().map(|p| p.mask()).collect::<Vec<_>>(), [1, 0, 1]);
@@ -132,7 +133,7 @@ fn elements_that_draw_nothing_take_no_capacity_and_a_full_buffer_reports_truncat
 	let hidden = [
 		UiDrawElement { paint: UiPaint::flat([1.0, 1.0, 1.0, 0.0]), ..draw_element(0.0, 2.0) },
 		UiDrawElement { place: UiDrawPlace { size: [50.0; 2], clip: Some(DrawClip { position: [80.0; 2], size: [10.0; 2] }), ..Default::default() }, ..draw_element(0.0, 2.0) },
-		UiDrawElement { layer_kind: LayerKind::Stroke { widths: [f32::NAN; 4] }, stroke_widths: [f32::NAN; 4], ..draw_element(0.0, 2.0) },
+		UiDrawElement { layer_kind: LayerKind::Stroke { widths: [f32::NAN; 4] }, ..draw_element(0.0, 2.0) },
 	];
 	let mut elements: Vec<_> = hidden.iter().cycle().take(MAX_UI_PRIMITIVES + 3).copied().collect();
 	elements.push(draw_element(0.0, 2.0));

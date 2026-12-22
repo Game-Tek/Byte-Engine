@@ -1,6 +1,6 @@
 //! Task scheduling, event delivery, focus, and retained runtime state.
 
-use std::{any::Any, time::Instant};
+use std::{any::Any, num::NonZeroU64, time::Instant};
 
 use smallvec::SmallVec;
 
@@ -27,9 +27,9 @@ pub(crate) struct UiTask {
 	/// Each element whose extent this task waits to change, with the extent it last knew.
 	pub(super) extent_waits: Vec<Registration<(Id, LayoutExtent)>>,
 	/// Poll number of the last proactive-read wait (one slot covers all polled reads in a task, woken by [`poll_reads`]).
-	pub(super) read_wait: Option<u64>,
+	pub(super) read_wait: Option<NonZeroU64>,
 	/// Poll number of the last focus/pressed wait, woken by [`Runtime::wake_state_waits`].
-	pub(super) state_wait: Option<u64>,
+	pub(super) state_wait: Option<NonZeroU64>,
 }
 
 impl UiTask {
@@ -53,8 +53,8 @@ impl UiTask {
 		self.text_edits.keep_waits_from(poll);
 		self.timer_waits.retain(|wait| wait.polled == poll);
 		self.extent_waits.retain(|wait| wait.polled == poll);
-		self.read_wait = self.read_wait.filter(|polled| *polled == poll);
-		self.state_wait = self.state_wait.filter(|polled| *polled == poll);
+		self.read_wait = self.read_wait.filter(|polled| polled.get() == poll);
+		self.state_wait = self.state_wait.filter(|polled| polled.get() == poll);
 	}
 }
 
@@ -505,7 +505,7 @@ impl Runtime {
 	/// Registers the current poll of `task` as waiting on a polled value. The wait asks for no tick of its own.
 	pub(super) fn wait_for_read(&mut self, task: TaskId, poll: u64) {
 		if let Some(task) = self.tasks.get_mut(task) {
-			task.read_wait = Some(poll);
+			task.read_wait = NonZeroU64::new(poll);
 		}
 	}
 
@@ -620,7 +620,7 @@ impl Runtime {
 	/// Registers the current poll of `task` as waiting for any element's focus or pressed state to change.
 	pub(super) fn wait_for_state(&mut self, task: TaskId, poll: u64) {
 		if let Some(task) = self.tasks.get_mut(task) {
-			task.state_wait = Some(poll);
+			task.state_wait = NonZeroU64::new(poll);
 		}
 	}
 

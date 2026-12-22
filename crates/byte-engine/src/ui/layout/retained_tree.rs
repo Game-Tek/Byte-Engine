@@ -146,17 +146,23 @@ fn property_inputs(primitive: &Primitives) -> PropertyInputs {
 	}
 }
 
-/// Captures accessibility-only container metadata (role, label/value hash, focusable, toggled) not tracked by revision classes.
-fn semantic_inputs(primitive: &Primitives) -> Option<(Option<accesskit::Role>, u64, bool, Option<bool>)> {
+/// Captures accessibility-only container metadata (role, label/value hash, focusable, toggled, scroll axes) not tracked by revision classes.
+fn semantic_inputs(primitive: &Primitives) -> Option<(Option<accesskit::Role>, u64, bool, Option<bool>, Option<[bool; 2]>)> {
 	let Primitives::Container(container) = primitive else {
 		return None;
 	};
 	let texts = {
 		use std::hash::BuildHasher as _;
 		std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
-			.hash_one((container.label.as_deref(), container.value.as_deref()))
+			.hash_one((container.label(), container.value()))
 	};
-	Some((container.role, texts, container.focusable, container.toggled))
+	Some((
+		container.role(),
+		texts,
+		container.focusable(),
+		container.toggled(),
+		container.scroll().map(|scroll| scroll.axes),
+	))
 }
 
 /// Returns the curve segments of a primitive, which are compared by content.
@@ -250,8 +256,10 @@ pub(super) struct RetainedTree {
 	pub(super) text_changes: Vec<usize>,
 	/// Reused to compare text edits without allocating for visual-only updates.
 	text_before: String,
-	/// Counts accessibility-only edits (role/label/value/toggled) not tracked by revision classes; see [`semantic_inputs`].
+	/// Counts accessibility-only edits (role/label/value/toggled/scroll axes) not tracked by revision classes; see [`semantic_inputs`].
 	pub(super) semantics: u64,
+	/// Counts text content edits so the accessibility tree rebuilds when a label changes without a placement edit.
+	pub(super) text_content: u64,
 	/// Reused to compare style layers and curve segments across an edit.
 	style_before: Vec<ConcreteLayer>,
 	segments_before: Vec<CurveSegment>,
@@ -467,7 +475,7 @@ impl RetainedTree {
 
 	/// Reports whether `id` is a container a directional move or kept focus can give focus to now.
 	pub(super) fn is_focusable(&self, id: Id) -> bool {
-		self.container(id).is_some_and(|container| container.focusable)
+		self.container(id).is_some_and(|container| container.focusable())
 	}
 
 	/// Returns the nearest hit-testable visual ancestor of `id` (e.g. a field's well that preserves focus on click).
@@ -541,6 +549,9 @@ impl RetainedTree {
 		// A transform and a display size only change the visual box, so each replays the visual pass alone.
 		if transform != element.transform || !properties.same_display(&properties_after) {
 			mark_visual(&mut self.visual_changed, &mut self.visual_changes, index);
+		}
+		if text_measurement_inputs(&element.primitive).is_some_and(|(content, _, _)| content != self.text_before) {
+			self.text_content += 1;
 		}
 		if properties.same_placement(&properties_after) {
 			self.revisions.placement = before.placement;

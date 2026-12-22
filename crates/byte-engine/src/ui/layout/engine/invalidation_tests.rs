@@ -49,24 +49,33 @@ fn scene(stage: usize) -> Engine<usize> {
 	})
 }
 
-fn placed(p: &RenderPlacement) -> (u32, Location3, Size, Option<Geometry>, Option<ClipMask>, f32) {
-	(p.id, p.position, p.size, p.clip, p.clip_mask, p.opacity)
+fn placed(render: &Render, p: &RenderPlacement) -> (u32, Location3, Size, Option<Geometry>, Option<ClipMask>, f32) {
+	(p.id, p.position, p.size, p.clip, render.clip_mask(p), p.opacity)
 }
 
 fn assert_same_render(actual: &Render, expected: &Render) {
 	assert_eq!(actual.size(), expected.size());
 	assert_eq!(actual.elements().count(), expected.elements().count());
 	for (a, e) in actual.elements().zip(expected.elements()) {
-		assert_eq!((placed(&a.placement), a.corner_radii, a.corner_exponent), (placed(&e.placement), e.corner_radii, e.corner_exponent));
+		assert_eq!(
+			(placed(actual, &a.placement), a.corner_radii, a.corner_exponent),
+			(placed(expected, &e.placement), e.corner_radii, e.corner_exponent)
+		);
 		assert!(a.style.layers() == e.style.layers(), "render layers differ");
 	}
 	assert_eq!(actual.texts().count(), expected.texts().count());
 	for (a, e) in actual.texts().zip(expected.texts()) {
-		assert_eq!((placed(&a.placement), a.font_size, &a.content, a.color), (placed(&e.placement), e.font_size, &e.content, e.color));
+		assert_eq!(
+			(placed(actual, &a.placement), a.font_size, &a.content, a.color),
+			(placed(expected, &e.placement), e.font_size, &e.content, e.color)
+		);
 	}
 	assert_eq!(actual.curves().count(), expected.curves().count());
 	for (a, e) in actual.curves().zip(expected.curves()) {
-		assert_eq!((placed(&a.placement), &a.segments), (placed(&e.placement), &e.segments));
+		assert_eq!(
+			(placed(actual, &a.placement), &a.segments),
+			(placed(expected, &e.placement), &e.segments)
+		);
 		assert!(a.style.layers() == e.style.layers(), "render layers differ");
 	}
 }

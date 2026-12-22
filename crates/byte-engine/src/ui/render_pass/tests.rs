@@ -302,7 +302,6 @@ fn draw_element(corner_radius: f32, corner_exponent: f32) -> UiDrawElement {
 		shape: None,
 		fade: EdgeFeather::none(),
 		layer_kind: LayerKind::Fill,
-		stroke_widths: [0.0; 4],
 	}
 }
 

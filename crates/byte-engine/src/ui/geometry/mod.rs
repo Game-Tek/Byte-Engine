@@ -12,21 +12,30 @@ pub enum Depth {
 	Absolute(i32),
 }
 
+/// Extra placement constraints for [`Position::Absolute`]: fallback places and keep-out box.
+///
+/// Boxed out of [`Position`] so the common flow and simple absolute cases stay compact and allocation-free.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbsoluteExtras {
+	/// The places layout tries after `x` and `y`, filled from the front; see [`Position::or`].
+	pub fallbacks: [Option<(Anchor, Anchor)>; 3],
+	/// The box no place may overlap, in layout units from the viewport's top-left corner; see
+	/// [`Position::clear_of`].
+	pub keep_out: Option<Geometry>,
+}
+
 /// The `Position` enum lets a container leave its parent's flow and sit at a fixed spot in the parent's box, such as a
 /// badge in a card's corner or a heads-up display pinned to the window's bottom-right corner.
 ///
 /// Set it with `Properties::position`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Position {
 	Flow,
 	Absolute {
 		x: Anchor,
 		y: Anchor,
-		/// The places layout tries after `x` and `y`, filled from the front; see [`Position::or`].
-		fallbacks: [Option<(Anchor, Anchor)>; 3],
-		/// The box no place may overlap, in layout units from the viewport's top-left corner; see
-		/// [`Position::clear_of`].
-		keep_out: Option<Geometry>,
+		/// Fallback places and keep-out box, allocated only when [`Position::or`] or [`Position::clear_of`] is used.
+		extras: Option<Box<AbsoluteExtras>>,
 	},
 }
 
@@ -45,12 +54,7 @@ impl Position {
 	/// Next, to keep the container from landing under the pointer, add other places with [`Self::or`] and the box to
 	/// stay clear of with [`Self::clear_of`].
 	pub fn anchored(x: Anchor, y: Anchor) -> Self {
-		Self::Absolute {
-			x,
-			y,
-			fallbacks: [None; 3],
-			keep_out: None,
-		}
+		Self::Absolute { x, y, extras: None }
 	}
 
 	/// Adds a place layout tries when the ones before it would put the container over the box given to
@@ -59,8 +63,14 @@ impl Position {
 	///
 	/// Next, call [`Self::clear_of`]; without a box to stay clear of, layout never tries a fallback.
 	pub fn or(mut self, x: Anchor, y: Anchor) -> Self {
-		if let Self::Absolute { fallbacks, .. } = &mut self {
-			let free = fallbacks.iter_mut().find(|pair| pair.is_none());
+		if let Self::Absolute { extras, .. } = &mut self {
+			let extras = extras.get_or_insert_with(|| {
+				Box::new(AbsoluteExtras {
+					fallbacks: [None; 3],
+					keep_out: None,
+				})
+			});
+			let free = extras.fallbacks.iter_mut().find(|pair| pair.is_none());
 			debug_assert!(
 				free.is_some(),
 				"A position was given a fourth fallback. The most likely cause is a list of places longer than a position holds. Keep the three most useful fallbacks."
@@ -81,8 +91,14 @@ impl Position {
 	///
 	/// Next, read which place layout took with [`crate::ui::EvaluationContext::position_choice`].
 	pub fn clear_of(mut self, keep_out: impl Into<Geometry>) -> Self {
-		if let Self::Absolute { keep_out: held, .. } = &mut self {
-			*held = Some(keep_out.into());
+		if let Self::Absolute { extras, .. } = &mut self {
+			let extras = extras.get_or_insert_with(|| {
+				Box::new(AbsoluteExtras {
+					fallbacks: [None; 3],
+					keep_out: None,
+				})
+			});
+			extras.keep_out = Some(keep_out.into());
 		}
 		self
 	}
@@ -93,14 +109,8 @@ impl Position {
 	///
 	/// A container's size doesn't depend on which place it takes, so every candidate is tested with the same `child`.
 	#[inline]
-	pub(crate) fn resolve(self, origin: Offset, parent: Size, child: Size) -> Option<(Offset, u8)> {
-		let Self::Absolute {
-			x,
-			y,
-			fallbacks,
-			keep_out,
-		} = self
-		else {
+	pub(crate) fn resolve(&self, origin: Offset, parent: Size, child: Size) -> Option<(Offset, u8)> {
+		let Self::Absolute { x, y, extras } = self else {
 			return None;
 		};
 		let at = |(x, y): (Anchor, Anchor)| {
@@ -109,8 +119,11 @@ impl Position {
 				origin.y() + y.offset(parent.y(), child.y()),
 			)
 		};
-		let own = at((x, y));
-		let Some(keep_out) = keep_out else {
+		let own = at((*x, *y));
+		let Some(extras) = extras.as_deref() else {
+			return Some((own, 0));
+		};
+		let Some(keep_out) = extras.keep_out else {
 			return Some((own, 0));
 		};
 		// Strict comparisons, so boxes that only touch don't overlap and a box without area overlaps when inside.
@@ -123,7 +136,8 @@ impl Position {
 		if clear(own) {
 			return Some((own, 0));
 		}
-		let fallback = fallbacks
+		let fallback = extras
+			.fallbacks
 			.iter()
 			.flatten()
 			.enumerate()

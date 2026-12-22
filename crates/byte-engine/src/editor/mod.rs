@@ -204,6 +204,8 @@ pub(crate) struct EditorState {
 	entities: Vec<InspectedEntity>,
 	/// The search the overview's rows were last found for.
 	searched: String,
+	/// The selected entity [`Self::find_shown`] last raised to the top of the scene overview.
+	raised: Option<Handle>,
 	/// The query of the last click on the game view, whose hit becomes the selection.
 	picking: Option<Handle>,
 	/// The renderer's answers to screen scene queries.
@@ -257,6 +259,9 @@ pub(crate) struct EditorState {
 	fov: Option<math::Degrees>,
 	/// The push the fly keys held this frame: right, up, and forward.
 	thrust: [f32; 3],
+	/// Whether a fly key held now was part of a shortcut, such as the S of Cmd+S, so it doesn't fly the camera when Cmd is
+	/// let go first. It lasts until the fly keys are let go.
+	thrust_spent: bool,
 	/// How far the right-button drag moved this frame, in normalized window coordinates, which turns the camera.
 	turned: [f32; 2],
 	/// Where the right-button drag last was, while it turns the camera.
@@ -352,6 +357,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 			polled: None,
 			entities: Vec::new(),
 			searched: String::new(),
+			raised: None,
 			picking: None,
 			hits: app.world().factory::<ScreenSceneHit>().listener(),
 			gizmo: interaction::gizmo::State::default(),
@@ -380,6 +386,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 			speed: 1.0,
 			fov: None,
 			thrust: [0.0; 3],
+			thrust_spent: false,
 			turned: [0.0; 2],
 			look: None,
 			flown: None,
@@ -746,8 +753,11 @@ impl EditorState {
 		match action.value {
 			// The keys and the right-button drag fly the editor's camera while nothing over the scene takes them.
 			Value::Vector3(push) if handle == self.actions.fly => {
-				if scene && self.flies(engine) {
-					self.thrust = [push.x, push.y, push.z];
+				let thrust = [push.x, push.y, push.z];
+				let shortcut = self.held.contains(interaction::bindings::Key::Cmd);
+				self.thrust_spent = thrust != [0.0; 3] && (self.thrust_spent || shortcut);
+				if scene && !self.thrust_spent && self.flies(engine) {
+					self.thrust = thrust;
 				}
 			}
 			Value::Vector2(v) if handle == self.actions.look => {
@@ -941,7 +951,7 @@ impl EditorState {
 		});
 	}
 
-	/// Selects `entity` and glides the editor camera to frame it ([`interaction::fly::subject`]) in sync with the scene highlight ([`views::drawer::following`]).
+	/// Selects `entity` and glides the editor camera to frame it ([`interaction::fly::subject`]) on [`views::drawer::following`].
 	fn look_at(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication, entity: Handle) {
 		let Some(found) = engine.ctx().scene.iter().find(|found| found.handle == entity) else {
 			return;
@@ -972,7 +982,7 @@ impl EditorState {
 			let room = shell::open_room(window[0], 1.0, [shell::DRAWERS_WIDTH, 0.0]);
 			let (distance, aside) = interaction::fly::beside(room, window, fov, distance);
 			let framed = fly.framing(target, distance, aside);
-			// Glide in sync with the scene highlight, or jump immediately under reduced motion.
+			// Glide, or jump immediately under reduced motion.
 			match app.motion() {
 				MotionPreference::Full => fly.glide(&framed),
 				MotionPreference::Reduced => *fly = framed,
@@ -1296,19 +1306,21 @@ impl EditorState {
 	/// Moves selection by `step` rows in the scene list with wraparound, or picks an end row if nothing is selected.
 	fn step_selection(&mut self, engine: &mut Engine<Shell>, step: isize) {
 		let shell = engine.ctx_mut();
-		let rows = shell.shown.len();
+		// Steps through the scene's order, since the overview shows the selected entity first.
+		let order = scene::shown(&self.entities, &shell.scene, &shell.search);
+		let rows = order.len();
 		if rows == 0 {
 			return;
 		}
 		let listed = shell
 			.selected
-			.and_then(|selected| shell.shown.iter().position(|shown| *shown == selected));
+			.and_then(|selected| order.iter().position(|shown| *shown == selected));
 		let row = match listed {
 			Some(row) => views::palette::wrapped(row, step, rows),
 			None if step < 0 => rows - 1,
 			None => 0,
 		};
-		shell.selected = Some(shell.shown[row]);
+		shell.selected = Some(order[row]);
 	}
 
 	/// Moves the highlight of the palette, or of the setting it found, by `delta` rows.
@@ -2043,11 +2055,16 @@ impl EditorState {
 	/// Recomputes filtered scene rows when polled or search text changed, bumping `scene_revision` if the list changed.
 	fn find_shown(&mut self, engine: &mut Engine<Shell>, polled: bool) {
 		let shell = engine.ctx();
-		if !polled && shell.search == self.searched {
+		if !polled && shell.search == self.searched && shell.selected == self.raised {
 			return;
 		}
 		self.searched.clone_from(&shell.search);
-		let shown = scene::shown(&self.entities, &shell.scene, &shell.search);
+		self.raised = shell.selected;
+		let mut shown = scene::shown(&self.entities, &shell.scene, &shell.search);
+		// The selected entity goes first, where its row meets its name in the entity's drawer.
+		if let Some(row) = shown.iter().position(|handle| Some(*handle) == shell.selected) {
+			shown[..=row].rotate_right(1);
+		}
 		if shown != shell.shown {
 			let shell = engine.ctx_mut();
 			shell.shown = shown;

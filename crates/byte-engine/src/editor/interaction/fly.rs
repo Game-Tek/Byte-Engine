@@ -1,7 +1,7 @@
 //! How the editor's own camera flies: the model viewer's movement, where held keys push the camera along its view and
 //! it glides to a stop once they're released, a drag of the pointer turns it, a scroll sets how fast it flies, and an
-//! Alt+scroll how wide it sees. Framing an entity glides the camera there on the curve the scene list's highlight
-//! slides on, [`drawer::following`], until it arrives or keys steer it.
+//! Alt+scroll how wide it sees. Framing an entity glides the camera there on the curve a list's highlight slides
+//! on, [`drawer::following`], until it arrives or keys steer it.
 //!
 //! These are pure functions of the camera's state and its input; the editor feeds them the keys and the drag, and
 //! sends the transform [`Fly::step`] returns to the camera it switched the game window to.
@@ -138,8 +138,7 @@ impl Fly {
 	}
 
 	/// Sends the camera gliding, at rest and turned no way, to where `to` stands, as when the editor frames an entity
-	/// someone found while the scene list's highlight slides to its row. Each [`Self::step`] moves it on until it
-	/// arrives, or until keys or a drag steer it.
+	/// someone found. Each [`Self::step`] moves it on until it arrives, or until keys or a drag steer it.
 	pub(crate) fn glide(&mut self, to: &Self) {
 		self.velocity = Vector::new(0.0, 0.0, 0.0);
 		self.destination = Some(to.position);

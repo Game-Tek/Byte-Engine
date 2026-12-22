@@ -82,7 +82,7 @@ async fn rule<C: 'static>(parent: &mut EvaluationContext<C>, width: f32) -> Eval
 
 /// Declares a panel's title over a rule that separates it from the content, `width` wide, under `parent`. Returns the
 /// title's row, which can hold a button at its end.
-pub(crate) async fn header<C: 'static>(parent: &mut EvaluationContext<C>, title: &str, width: f32) -> EvaluationContext<C> {
+async fn header<C: 'static>(parent: &mut EvaluationContext<C>, title: &str, width: f32) -> EvaluationContext<C> {
 	let mut header = parent
 		.element("header")
 		.container(|c| c.width(width.into()).height(HEADER_HEIGHT.into()).flow(flow::centered_row))

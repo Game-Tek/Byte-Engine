@@ -28,8 +28,8 @@ pub(crate) use resource_panels::{fits, open_room};
 use crate::core::handle::Handle;
 use crate::editor::interaction::gizmo::Tool;
 use crate::editor::kit::theme::{
-	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, CORNER, DANGER, FIELD_HEIGHT, HEADER_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP,
-	ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
+	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, CORNER, DANGER, FIELD_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP, ROW_HEIGHT,
+	SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
 };
 use crate::editor::kit::{self, theme};
 use crate::editor::scene::SceneEntity;
@@ -40,7 +40,9 @@ use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
-use crate::ui::{Anchor, Curve, Id, LayoutExtent, Position, Properties, Size, Sizing, Transform, UiPoint, Vector, flow};
+use crate::ui::{
+	Anchor, Curve, Id, LayoutExtent, Position, Properties, Size, Sizing, Spring, Transform, UiPoint, Vector, flow,
+};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
@@ -77,10 +79,8 @@ pub struct Shell {
 	pub(crate) search_scene: bool,
 	/// Whether the search field takes text, which keeps the scene drawer whole.
 	pub(crate) searching: bool,
-	/// Whether the pointer rests on the scene drawer, which keeps it whole; see [`rest`].
-	pub(crate) resting: bool,
-	/// The row of the slim scene drawer whose name shows beside it, while the pointer is on it.
-	pub(crate) named: Option<usize>,
+	/// Whether the pointer is on the scene drawer, which keeps it whole; see [`point`].
+	pub(crate) pointed: bool,
 	/// Filtered entity handles in display order from [`Editor::frame`](crate::editor::Editor::frame); changes bump `scene_revision`.
 	pub(crate) shown: Vec<Handle>,
 	/// The editor's modes, from the scene up: what shows, and what takes input.
@@ -145,8 +145,7 @@ impl Shell {
 			search: String::new(),
 			search_scene: false,
 			searching: false,
-			resting: false,
-			named: None,
+			pointed: false,
 			shown: Vec::new(),
 			layers: Layers::default(),
 			tool: Tool::Move,
@@ -223,14 +222,7 @@ impl Shell {
 	/// Whether the scene drawer shows only its icons, to leave room for the selected entity's drawer: while an entity is
 	/// selected, and nobody points at the list or searches it.
 	fn slim(&self) -> bool {
-		self.selection().is_some() && !self.resting && !self.searching
-	}
-
-	/// The row of the scene list `y` layout units down the window, or `None` where the list shows no row.
-	fn row_at(&self, y: f32) -> Option<usize> {
-		let row = (y - LIST_TOP) / ROW_STEP;
-		let shown = row >= 0.0 && y < self.viewport.y() - LIST_BOTTOM;
-		(shown && (row as usize) < self.shown.len()).then_some(row as usize)
+		self.selection().is_some() && !self.pointed && !self.searching
 	}
 
 	/// The selected entity, while it is still in the scene.
@@ -243,21 +235,24 @@ impl Shell {
 /// The width of the scene drawer while it's whole, and of the entity's drawer beside it while it's slim. As they're
 /// equal, the two trade places in the same room: whichever is covered shows [`SLIM_WIDTH`] of itself.
 const PANEL_WIDTH: f32 = 300.0;
-/// The width of the scene drawer while it shows only its icons, which puts them in its middle.
-const SLIM_WIDTH: f32 = (INSET + ROW_PADDING) * 2.0 + ICON_SIZE;
-/// The room at the sides of a row of the scene list, and between its icon and its name, which ends the slim drawer
-/// right where the names start.
-const ROW_PADDING: f32 = 10.0;
+/// The inset on the left of the slim scene drawer: small, so an icon in the middle of the drawer also looks centered in
+/// the selected row's square, which reaches the drawer's right edge.
+const SLIM_INSET: f32 = 2.0;
+/// The width of the scene drawer while it shows only its icons: past the inset, what shows of a row is a square.
+const SLIM_WIDTH: f32 = SLIM_INSET + ROW_HEIGHT;
+/// The room at the sides of a row of the scene list, which puts its icon in the middle of the slim drawer.
+const ROW_PADDING: f32 = (SLIM_WIDTH - ICON_SIZE) * 0.5 - SLIM_INSET;
+/// The room inside the entity's name field before its text.
+const NAME_PADDING: f32 = 8.0;
+/// The room between a row's icon and its name, which starts the name exactly where the entity's drawer shows it in its
+/// name field, so the two read as one.
+const ICON_GAP: u32 = (SLIM_WIDTH + NAME_PADDING - ROW_PADDING - ICON_SIZE) as u32;
 /// How much of the window's left the scene drawer and the entity's cover together, whether or not an entity is selected.
 pub(crate) const DRAWERS_WIDTH: f32 = SLIM_WIDTH + PANEL_WIDTH;
 /// The width of what either drawer holds, inside its insets.
 pub(crate) const CONTENT_WIDTH: f32 = PANEL_WIDTH - INSET * 2.0;
-/// How far apart the rows of the scene list start.
-const ROW_STEP: f32 = ROW_HEIGHT + ROW_GAP as f32;
-/// How far down the scene drawer its list starts, under the header and the search field's gap.
-const LIST_TOP: f32 = INSET + HEADER_HEIGHT + 2.0 + 6.0 * 2.0;
-/// The room the search field takes under the list, with the gap above it.
-const LIST_BOTTOM: f32 = INSET + FIELD_HEIGHT + 6.0;
+/// How far down the scene drawer its list starts, level with the name at the top of the entity's drawer.
+const LIST_TOP: f32 = INSET;
 /// The size of the button that deletes the selected entity.
 const DELETE_SIZE: f32 = 24.0;
 /// The gap between the blocks of the entity's drawer.
@@ -274,14 +269,13 @@ const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + (CORNER - CONTROL_CORNER) * 2.0;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
-	// The scene drawer goes over the entity's, and over the name beside its icons.
+	// The scene drawer goes over the entity's.
 	let (entity, mut fields) = entity_drawer(root).await;
-	name_tag(root).await;
-	let (mut sidebar, mut content, title) = sidebar(root).await;
-	let (mut highlight, mut empty) = scene_list(&mut content).await;
+	let (mut sidebar, mut content) = sidebar(root).await;
+	let mut empty = scene_list(&mut content).await;
 	let well = scene_search(&mut content).await;
-	let (mut seam, seam_line) = seam(&mut sidebar.frame).await;
-	// The line where the drawers meet while no entity is selected, and so no seam is drawn.
+	let (mut seam, seam_line, seam_recess) = seam(&mut sidebar.frame).await;
+	// The line where the drawers meet while the list shows no selected entity, and so no seam is drawn.
 	let mut divider = sidebar
 		.frame
 		.element("divider")
@@ -295,22 +289,27 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		})
 		.await;
 	let divider_id = divider.id();
-	sidebar.frame.element("rest").component(async |ctx| rest(ctx).await).await;
+	sidebar.frame.element("point").component(async |ctx| point(ctx).await).await;
 
 	// How far the scene drawer is open, from 0, slim, to 1, whole. Only what shows moves; the list is laid out whole.
-	let (frame_id, content_id, title_id, highlight_id) = (sidebar.frame.id(), content.id(), title.id(), highlight.frame.id());
+	let (frame_id, content_id) = (sidebar.frame.id(), content.id());
 	let whole = root
 		.animation(drawer::shown(1.0), move |frame, v| {
 			let width = SLIM_WIDTH + (PANEL_WIDTH - SLIM_WIDTH) * v.current;
-			let inner = width - INSET * 2.0;
+			// As the drawer turns slim, its content moves left into the smaller inset, and its inset on the right shrinks
+			// to the seam's line.
+			let shift = (INSET - SLIM_INSET) * (1.0 - v.current);
+			let right = 1.0 + (INSET - 1.0) * v.current;
+			let inner = width - (INSET - shift) - right;
 			frame.update_container(frame_id, |c| {
 				c.display_width((kit::TUCK + width).into()).style(theme::shelf(v.current))
 			});
-			for id in [content_id, highlight_id, well] {
+			for id in [content_id, well] {
 				frame.update_container(id, |c| c.display_width(inner.into()));
 			}
-			frame.update_container(title_id, |c| c.opacity(v.current));
-			frame.update_curve(seam_line, |c| seam_outline(c, width));
+			frame.update_container(content_id, |c| c.transform(Transform::identity().translate_x(-shift)));
+			frame.update_curve(seam_line, |c| seam_outline(c, width, shift));
+			frame.update_container(seam_recess, |c| seam_recess_place(c, width, shift, v.current));
 			frame.update_container(divider_id, |c| c.transform(Transform::identity().translate_x(width)));
 		})
 		.await;
@@ -331,35 +330,32 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 
 	// The editor starts closed, with the drawer hidden; the engine moves it whenever the editor opens or closes.
 	let mut gone = true;
-	// Wake only when open state, selection, its row or panels, or the window's height changes.
+	// Wake only when open state, selection, its panels, or whether it's listed changes.
 	let mut state = root.proactive(|shell: &Shell| {
 		let selection = shell
 			.selection()
 			.map(|entity| (entity.handle, Part::of(entity), shell.panels_of(entity)));
-		// The selected entity's row in the list, which the highlight and the seam slide to.
-		let row = shell
-			.selected
-			.and_then(|selected| shell.shown.iter().position(|shown| *shown == selected));
+		// Whether the list shows the selected entity, whose row the seam then goes around.
+		let listed = selection
+			.as_ref()
+			.is_some_and(|(selected, ..)| shell.shown.contains(selected));
 		// Whether the list is empty, and if so whether a search emptied it.
 		let emptied = shell.shown.is_empty().then(|| !shell.search.trim().is_empty());
-		let height = shell.viewport.y();
-		(shell.layers.editing(), selection, row, emptied, height, shell.slim())
+		(shell.layers.editing(), selection, listed, emptied, shell.slim())
 	});
 	loop {
 		let changed = select! {
 			_ = state.next() => true,
 			_ = sidebar.shown.moved() => false,
 		};
-		if changed && let Some(&(open, selection, row, emptied, height, slim)) = state.latest() {
+		if changed && let Some(&(open, _, listed, emptied, slim)) = state.latest() {
 			// A drawer turned back partway starts from where it stands.
 			sidebar.follow(open).await;
 			entity.follow(open).await;
-			let selected = selection.is_some();
-			divider
-				.update_container(|c| c.opacity(if selected { 0.0 } else { 1.0 }))
-				.await;
+			divider.update_container(|c| c.opacity(if listed { 0.0 } else { 1.0 })).await;
+			seam.update_container(|c| c.opacity(if listed { 1.0 } else { 0.0 })).await;
 			whole
-				.update(|whole| drawer::head(whole, !slim, drawer::ENTER, drawer::EXIT))
+				.update(|whole| drawer::head(whole, !slim, drawer::GROW, drawer::SHRINK))
 				.await;
 			// The pointer hits what's laid out, not what shows, so the slim drawer leaves the entity's its clicks at once.
 			let width = if slim { SLIM_WIDTH } else { PANEL_WIDTH };
@@ -374,12 +370,6 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 				None => "",
 			};
 			empty.update_text(|t| t.content(message)).await;
-			let offset = row.map(|row| row as f32 * ROW_STEP);
-			highlight.follow(offset).await;
-			// The seam's tab waits under the window while the list doesn't show the selected row.
-			let in_list = |offset: &f32| LIST_TOP + offset + ROW_HEIGHT <= height - LIST_BOTTOM;
-			let tab = offset.filter(in_list).unwrap_or(height);
-			seam.follow(selected.then_some(tab)).await;
 			fields.show(root).await;
 		}
 		// The drawers left together: the editor's render pass can stop drawing.
@@ -410,119 +400,42 @@ pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 }
 
 /// Declares the left scene drawer (starts hidden) and returns it with its content, which [`scene_list`] and
-/// [`scene_search`] fill in, and its title.
-async fn sidebar(
-	root: &mut EvaluationContext<Shell>,
-) -> (kit::Drawer<Shell>, EvaluationContext<Shell>, EvaluationContext<Shell>) {
+/// [`scene_search`] fill in.
+async fn sidebar(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, EvaluationContext<Shell>) {
 	let (mut sidebar, mut content) =
 		kit::Drawer::declare(root, "sidebar", kit::Side::Left, PANEL_WIDTH, Sizing::full(), 0.0).await;
 	sidebar.frame.update_container(|c| c.style(theme::shelf(1.0))).await;
 	// The clip cuts the rows off where the slim drawer ends.
 	content.update_container(|c| c.clip(true)).await;
-	let title = kit::header(&mut content, "Scene", CONTENT_WIDTH).await;
-	(sidebar, content, title)
+	(sidebar, content)
 }
 
-/// Follows the pointer over the scene drawer, whose element `ctx` declares under: once it rests there, the drawer opens
-/// whole, and once it's gone for a moment, the drawer may turn slim again; see [`Shell::slim`].
-async fn rest(ctx: &mut EvaluationContext<Shell>) {
-	/// How long the pointer stays before the drawer opens, in steps, so one that only passes over doesn't open it.
-	const STEP: Duration = Duration::from_millis(50);
-	const STEPS: u32 = 4;
-	/// How long the pointer is gone before the drawer closes, so one that slips off the edge doesn't close it.
-	const LINGER: Duration = Duration::from_millis(200);
+/// Opens the scene drawer whole while the pointer is on it, whose element `ctx` declares under; see [`Shell::slim`].
+async fn point(ctx: &mut EvaluationContext<Shell>) {
+	/// How often a pointer that arrived with a button held is checked for letting go.
+	const HELD: Duration = Duration::from_millis(50);
 
 	loop {
 		ctx.on(Events::PointerEntered).await;
-		let mut steps = 0;
-		let stayed = loop {
-			if steps == STEPS {
-				break true;
-			}
-			let pointer = ctx.pointer().await;
-			// A held button is a drag that crosses the drawer, such as one of the gizmo.
-			steps = if pointer.pressed { 0 } else { steps + 1 };
-			let slim = ctx
-				.with(move |shell: &mut Shell| {
-					let row = shell.row_at(pointer.position.y);
-					shell.named = row.filter(|_| shell.slim() && !pointer.pressed);
-					shell.slim()
-				})
-				.await;
-			// One that's whole already stays so, even when a row is picked as soon as the pointer is there.
-			if !slim {
-				break true;
-			}
-			let left = select! {
+		// A held button is a drag that crosses the drawer, such as one of the gizmo, which leaves it slim.
+		let mut left = false;
+		while !left && ctx.pointer().await.pressed {
+			left = select! {
 				_ = ctx.on(Events::PointerExited) => true,
-				_ = ctx.wait(STEP) => false,
+				_ = ctx.wait(HELD) => false,
 			};
-			if left {
-				break false;
-			}
-		};
-		ctx.with(move |shell: &mut Shell| {
-			shell.named = None;
-			shell.resting = stayed;
-		})
-		.await;
-		if !stayed {
+		}
+		if left {
 			continue;
 		}
-		loop {
-			ctx.on(Events::PointerExited).await;
-			let back = select! {
-				_ = ctx.on(Events::PointerEntered) => true,
-				_ = ctx.wait(LINGER) => false,
-			};
-			if !back {
-				break;
-			}
-		}
-		ctx.with(|shell: &mut Shell| shell.resting = false).await;
+		ctx.with(|shell: &mut Shell| shell.pointed = true).await;
+		ctx.on(Events::PointerExited).await;
+		ctx.with(|shell: &mut Shell| shell.pointed = false).await;
 	}
 }
 
-/// Declares the tag beside the slim scene drawer's icons that names the row under the pointer, [`Shell::named`], until
-/// the drawer opens over it.
-async fn name_tag(root: &mut EvaluationContext<Shell>) {
-	let mut tag = kit::panel(root, "name tag", |c| {
-		c.absolute_position(SLIM_WIDTH + 4.0, LIST_TOP)
-			.width(Sizing::fit())
-			.height(ROW_HEIGHT.into())
-			.padding(ROW_PADDING, 0.0)
-			.corner_radius(CONTROL_CORNER)
-			.flow(flow::centered_row)
-			.hit_testable(false)
-			.opacity(0.0)
-	})
-	.await;
-	let mut name = kit::label(&mut tag, "name", "", TextRole::Body).await;
-	root.element("name tag follow")
-		.component(async move |ctx| {
-			let mut named = ctx.proactive(|shell: &Shell| {
-				let row = shell.named?;
-				let handle = shell.shown.get(row)?;
-				let entity = shell.scene.iter().find(|entity| entity.handle == *handle)?;
-				Some((row, entity.label().to_owned()))
-			});
-			loop {
-				named.next().await;
-				let Some((row, label)) = named.latest().cloned().flatten() else {
-					tag.update_container(|c| c.opacity(0.0)).await;
-					continue;
-				};
-				name.update_text(|t| t.content(&label)).await;
-				let down = row as f32 * ROW_STEP;
-				tag.update_container(|c| c.opacity(1.0).transform(Transform::identity().translate_y(down)))
-					.await;
-			}
-		})
-		.await;
-}
-
-/// Declares the reactive scene list via [`EvaluationContext::each`], returning its selection highlight and empty-state label.
-async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<Shell>, EvaluationContext<Shell>) {
+/// Declares the reactive scene list via [`EvaluationContext::each`], returning its empty-state label.
+async fn scene_list(content: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 	let width = CONTENT_WIDTH;
 	let mut list = content
 		.element("list")
@@ -533,13 +446,12 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<S
 				// The UI has no scroll container, so rows past the bottom are cut.
 				.clip(true)
 				.flow(flow::column_with_gap(ROW_GAP))
+				// The selected row rises to the top as the others make room.
+				.placement(Spring::default().stiffness(900.0).damping(60.0))
 				.role(crate::ui::Role::List)
 				.label("Scene")
 		})
 		.await;
-	let mut highlight = kit::Highlight::declare(&mut list, Position::absolute(0, 0), width, ROW_HEIGHT).await;
-	// The seam outlines the row, open toward the entity's drawer.
-	highlight.frame.update_container(|c| c.style([theme::opening()])).await;
 	// Out of the list's flow, so it takes no row's place.
 	let mut empty_line = list
 		.element("empty")
@@ -556,52 +468,106 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<S
 		async move |ctx, handle| row(ctx, handle, width).await,
 	)
 	.await;
-	(highlight, empty)
+	empty
 }
 
-/// How far the seam reaches past the selected row both ways: beyond the window, so sliding it moves the tab without
-/// outlining it again, and a tab slid out of the window leaves the line in it.
-const SEAM_REACH: f32 = 4096.0;
+/// How tall the seam is: beyond any window, so it never follows the window's height.
+const SEAM_HEIGHT: f32 = 8192.0;
 
-/// Declares the line where the entity's drawer meets the scene drawer `frame`, which slides with the list's highlight,
-/// and returns it with the id of its curve; see [`seam_outline`].
-async fn seam(frame: &mut EvaluationContext<Shell>) -> (kit::Highlight<Shell>, Id) {
-	let position = Position::absolute(kit::TUCK + INSET, LIST_TOP - SEAM_REACH);
-	let mut seam = kit::Highlight::declare(frame, position, PANEL_WIDTH - INSET, SEAM_REACH * 2.0).await;
-	seam.frame.update_container(|c| c.style([]).clip(false)).await;
+/// Declares the line where the entity's drawer meets the scene drawer `frame`, around the selected row at the top of the
+/// list, and returns it with the ids of its curve and of the row's recess; see [`seam_outline`] and
+/// [`seam_recess_place`].
+async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>, Id, Id) {
+	let mut seam = frame
+		.element("seam")
+		.container(|c| {
+			c.absolute_position(kit::TUCK + INSET, 0.0)
+				.width((PANEL_WIDTH - INSET).into())
+				.height(SEAM_HEIGHT.into())
+				.clip(false)
+				.hit_testable(false)
+				.opacity(0.0)
+				// Under the drawer's content, so the row's icon and name draw over the recess.
+				.depth(crate::ui::Depth::Relative(-1))
+		})
+		.await;
+	let mut recess = seam
+		.element("recess")
+		.container(|c| {
+			let c = c
+				.absolute_position(0.0, LIST_TOP)
+				.width((PANEL_WIDTH - INSET).into())
+				.height(ROW_HEIGHT.into())
+				.clip(true)
+				// Square on the right, where it opens.
+				.corner_radii([CONTROL_CORNER, 0.0, 0.0, CONTROL_CORNER])
+				.corner_exponent(SQUIRCLE)
+				.hit_testable(false);
+			seam_recess_place(c, PANEL_WIDTH, 0.0, 1.0)
+		})
+		.await;
+	// The shade is wider than the recess ever is, so the clip cuts its right edge off and leaves that side open.
+	recess
+		.element("shade")
+		.container(|c| {
+			c.absolute_position(0.0, 0.0)
+				.width((PANEL_WIDTH + CORNER * 2.0).into())
+				.height(ROW_HEIGHT.into())
+				.corner_radius(CONTROL_CORNER)
+				.corner_exponent(SQUIRCLE)
+				.hit_testable(false)
+				.style(theme::recess())
+		})
+		.await;
+	let recess = recess.id();
 	let line = seam
-		.frame
 		.element("line")
-		.curve(|c| seam_outline(c.style([theme::selection_edge()]), PANEL_WIDTH))
+		.curve(|c| seam_outline(c.style([theme::selection_edge()]), PANEL_WIDTH, 0.0))
 		.await
 		.id();
-	(seam, line)
+	(seam, line, recess)
+}
+
+/// Fits the selected row's recess inside the seam of a scene drawer that shows `width` of itself, `over` of the way
+/// open. `shift` moves its left side as it does the seam's.
+fn seam_recess_place(
+	recess: Properties<crate::ui::Container>,
+	width: f32,
+	shift: f32,
+	over: f32,
+) -> Properties<crate::ui::Container> {
+	let across = width - INSET + shift;
+	recess
+		.transform(Transform::identity().translate_x(-shift))
+		.display_width(across.into())
+		.style([theme::opening(across, over)])
 }
 
 /// Routes the seam of a scene drawer that shows `width` of itself: down the drawers' shared edge, except around the
-/// selected row, whose outline flares into it as a browser's tab does.
-fn seam_outline(curve: Properties<Curve>, width: f32) -> Properties<Curve> {
-	// The corners match the row's tint, whose edge is half a unit outside the line's middle.
+/// selected row, whose outline flares into it as a browser's tab does. The row's left side sits `shift` left of the
+/// drawer's inset.
+fn seam_outline(curve: Properties<Curve>, width: f32, shift: f32) -> Properties<Curve> {
+	// The corners match the row's recess, whose edge is half a unit outside the line's middle.
 	const R: f32 = CONTROL_CORNER - 0.5;
 	/// How far from the corner a cubic's control points sit to draw a [`SQUIRCLE`]'s, as a fraction of the radius: it puts
 	/// the cubic's middle on the superellipse's, `1 - 2^(-1/3)` of the radius in from both sides.
 	const K: f32 = R * 0.2168;
 	// The line's middle runs half a unit inside the row, which puts the one-unit line on whole units.
-	const LEFT: f32 = 0.5;
-	const TOP: f32 = SEAM_REACH + 0.5;
-	const BOTTOM: f32 = SEAM_REACH + ROW_HEIGHT - 0.5;
+	const TOP: f32 = LIST_TOP + 0.5;
+	const BOTTOM: f32 = LIST_TOP + ROW_HEIGHT - 0.5;
+	let left = 0.5 - shift;
 	let edge = width - INSET - 0.5;
 	curve
 		.clear_segments()
 		.line((edge, 0.0), (edge, TOP - R))
 		.cubic((edge, TOP - R), (edge, TOP - K), (edge - K, TOP), (edge - R, TOP))
-		.line((edge - R, TOP), (LEFT + R, TOP))
-		.cubic((LEFT + R, TOP), (LEFT + K, TOP), (LEFT, TOP + K), (LEFT, TOP + R))
-		.line((LEFT, TOP + R), (LEFT, BOTTOM - R))
-		.cubic((LEFT, BOTTOM - R), (LEFT, BOTTOM - K), (LEFT + K, BOTTOM), (LEFT + R, BOTTOM))
-		.line((LEFT + R, BOTTOM), (edge - R, BOTTOM))
+		.line((edge - R, TOP), (left + R, TOP))
+		.cubic((left + R, TOP), (left + K, TOP), (left, TOP + K), (left, TOP + R))
+		.line((left, TOP + R), (left, BOTTOM - R))
+		.cubic((left, BOTTOM - R), (left, BOTTOM - K), (left + K, BOTTOM), (left + R, BOTTOM))
+		.line((left + R, BOTTOM), (edge - R, BOTTOM))
 		.cubic((edge - R, BOTTOM), (edge - K, BOTTOM), (edge, BOTTOM + K), (edge, BOTTOM + R))
-		.line((edge, BOTTOM + R), (edge, SEAM_REACH * 2.0))
+		.line((edge, BOTTOM + R), (edge, SEAM_HEIGHT))
 }
 
 /// Declares the scene's search field under the list in `content`, and returns the id of its well.
@@ -946,7 +912,7 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
 			.height(ROW_HEIGHT.into())
 			.clip(false)
 			.padding(ROW_PADDING, 0.0)
-			.flow(flow::centered_row_with_gap(ROW_PADDING as u32))
+			.flow(flow::centered_row_with_gap(ICON_GAP))
 	})
 	.await;
 	let mut mark = row
@@ -1166,7 +1132,8 @@ async fn title(panel: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell>
 		.element("title")
 		.container(|c| {
 			c.width(CONTENT_WIDTH.into())
-				.height(HEADER_HEIGHT.into())
+				// As tall as a row of the scene list, so the name stays level with the selected row.
+				.height(ROW_HEIGHT.into())
 				.flow(flow::centered_row_with_gap(6))
 		})
 		.await;
@@ -1308,7 +1275,7 @@ pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static 
 
 /// Editable entity name field (shows `–` with no selection; ignores empty submissions).
 async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let mut field = kit::Field::declare(ctx, "well", width, true, |c| c.label("Name")).await;
+	let mut field = kit::Field::declare(ctx, "well", width, true, |c| c.label("Name").padding(NAME_PADDING, 0.0)).await;
 	let mut text = kit::label(&mut field.well, "name", "–", TextRole::Body).await;
 	let mut shown = None;
 	// What the well shows and typing starts from, and the name it replaces.
@@ -1677,7 +1644,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_scene_list_turns_slim_beside_a_selection_and_opens_while_the_pointer_rests_on_it() {
+	fn the_scene_list_turns_slim_beside_a_selection_and_opens_while_the_pointer_is_on_it() {
 		use crate::editor::scene::SceneEntity;
 		use crate::editor::views::layers::Layer;
 		use crate::simulation::space::Transform;
@@ -1716,9 +1683,9 @@ mod tests {
 		};
 		// A place in the window, in layout units, as the engine takes the pointer's.
 		let at = |x: f32, y: f32| UiPoint::new(x * 2.0 / size.x() - 1.0, 1.0 - y * 2.0 / size.y());
-		let (scene, icon) = (at(700.0, 500.0), at(25.0, 63.0));
+		let (scene, icon) = (at(700.0, 500.0), at(14.0, 21.0));
 		// On the second row's name, which only the whole list shows, over the entity's drawer.
-		let name = at(200.0, 91.0);
+		let name = at(200.0, 49.0);
 		let click = |engine: &mut Engine<super::Shell>, place: UiPoint| {
 			engine.pointer_moved(place);
 			engine.evaluate(size, &allocator);
@@ -1730,7 +1697,7 @@ mod tests {
 
 		engine.pointer_moved(scene);
 		settle(&mut engine);
-		click(&mut engine, at(200.0, 63.0));
+		click(&mut engine, at(200.0, 21.0));
 		settle(&mut engine);
 		assert_eq!(engine.ctx().selected, Some(first));
 		assert!(
@@ -1758,20 +1725,19 @@ mod tests {
 		engine.pointer_released(scene);
 		settle(&mut engine);
 
+		// The list opens and closes with the pointer within a few frames, without waiting on a clock.
 		engine.pointer_moved(icon);
+		(0..3).for_each(|_| drop(engine.evaluate(size, &allocator)));
+		assert!(!engine.ctx().slim(), "It opens as soon as the pointer is on it.");
 		settle(&mut engine);
 		click(&mut engine, name);
-		assert_eq!(
-			engine.ctx().selected,
-			Some(second),
-			"Once the pointer rests on it, it opens and takes a pick."
-		);
+		assert_eq!(engine.ctx().selected, Some(second), "Once it's open, it takes a pick.");
 		settle(&mut engine);
 		assert!(!engine.ctx().slim(), "It stays open while the pointer is on it.");
 
 		engine.pointer_moved(scene);
-		settle(&mut engine);
-		assert!(engine.ctx().slim(), "It turns slim again once the pointer is gone.");
+		(0..3).for_each(|_| drop(engine.evaluate(size, &allocator)));
+		assert!(engine.ctx().slim(), "It turns slim again as soon as the pointer is gone.");
 
 		engine.ctx_mut().search_scene = true;
 		settle(&mut engine);

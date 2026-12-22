@@ -115,7 +115,7 @@ says Cmd+K.
    To find an entity, press Cmd+F and type part of its name; an entity without a name goes by its type. Press Enter
    or click one, and the editor selects it and glides the camera, without turning it, until the entity sits in the
    middle of the space beside the drawers. When that space is narrow, the camera stands farther back.
-   The camera arrives as the scene list's highlight reaches the entity's row, and jumps there with reduced motion.
+   With reduced motion, the camera jumps there.
    An entity that draws a stored mesh is framed whole, by the box around its mesh; any other entity is framed by its
    origin, at least 4 meters away for an entity of scale 1 and farther for larger ones.
 
@@ -123,14 +123,15 @@ says Cmd+K.
    Enter or Escape, or click elsewhere, to give the keys back to the camera.
 
 3. Click an entity in the game view, or its row in the scene list, to select it. Press the Up and Down arrow keys to
-   select the previous or next entity in the list; hold one to keep moving. The panel beside the list, empty until
-   then, joins the entity's row and shows the entity's name, its transform while it has one, and its camera or light
-   settings. A light shows its color and intensity in the form it was authored in, such as a temperature in kelvin and
-   a flux in lumens. Its shadow range shows `auto` until you set it; type `auto` to hand it back to the renderer.
+   select the previous or next entity in the scene; hold one to keep moving. The selected entity moves to the top of
+   the list. The panel beside the list, empty until then, joins the entity's row and shows the entity's name, its
+   transform while it has one, and its camera or light settings. A light shows its color and intensity in the form it
+   was authored in, such as a temperature in kelvin and a flux in lumens. Its shadow range shows `auto` until you set
+   it; type `auto` to hand it back to the renderer.
 
    While an entity is selected, the scene list shrinks to a strip of icons to make room for the panel: a camera, a
-   light bulb, a cube for a mesh, and two tiles for anything else. Rest the pointer on the strip, or search the scene,
-   and the list grows back over the panel for you to pick another entity. Move the pointer away to shrink it again.
+   light bulb, a cube for a mesh, and two tiles for anything else. Point at the strip, or search the scene, and the list
+   grows back over the panel for you to pick another entity. Move the pointer away to shrink it again.
 
    To rename the entity, click its name, type the new one, and press Enter; Escape keeps the old name. An entity
    without a name shows its type, which you can type over to name it. Undoing an entity's first name

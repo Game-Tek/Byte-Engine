@@ -6,7 +6,6 @@
 )]
 
 use std::{
-	collections::HashSet,
 	hash::Hash,
 	sync::{
 		Arc,
@@ -15,7 +14,7 @@ use std::{
 };
 
 use smallvec::SmallVec;
-use utils::{r#async::oneshot, sync::Mutex};
+use utils::{hash::HashSet, r#async::oneshot, sync::Mutex};
 
 use super::loader::{BufferRegion, ImageUpload, NativeImageUpload, StagedUpload, UploadRequest};
 use super::upload_staging::{StagingLease, UploadStagingArena};
@@ -377,7 +376,7 @@ pub(super) fn spawn_lanes<P: LoadPipeline>(
 	let needed_lane_count = lane_count - background_lane_count;
 
 	let pipeline = Arc::new(pipeline);
-	let registry = Arc::new(Mutex::new(HashSet::new()));
+	let registry = Arc::new(Mutex::new(HashSet::default()));
 
 	(0..lane_count)
 		.map(|index| LoaderLane {

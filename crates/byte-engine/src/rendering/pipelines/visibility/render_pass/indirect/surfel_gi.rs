@@ -368,6 +368,7 @@ impl SurfelPool {
 		tracing: RayTracing,
 		hits: &RayHits,
 	) -> Option<SurfelFrame> {
+		let pipelines = pipeline_manager.compute_pipelines();
 		let [
 			count,
 			scan_groups,
@@ -381,8 +382,9 @@ impl SurfelPool {
 			resolve,
 			allocate,
 			spatial,
-		] = self.pipelines.resolve(pipeline_manager)?;
-		let sort = hits.sort(pipeline_manager, self.ray_budget)?;
+		] = self.pipelines.resolve(&pipelines)?;
+		let sort = hits.sort(&pipelines, self.ray_budget)?;
+		drop(pipelines);
 		let eye = sink.view().eye();
 		let camera = [eye.x, eye.y, eye.z];
 		*frame.map(self.parameters) = SurfelGiParameters {

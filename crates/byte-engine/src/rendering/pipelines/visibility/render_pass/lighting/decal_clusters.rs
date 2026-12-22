@@ -57,8 +57,11 @@ impl DecalClusterPass {
 	}
 
 	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
-	pub(in super::super) fn pipelines(&self, pipeline_manager: &PipelineManagerClient) -> Option<[ghi::PipelineHandle; 1]> {
-		self.pipelines.resolve(pipeline_manager)
+	pub(in super::super) fn pipelines(
+		&self,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+	) -> Option<[ghi::PipelineHandle; 1]> {
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Returns the bucketing recording for a frame whose decal table holds `decal_count` decals, or `None` when it holds

@@ -344,29 +344,35 @@ impl VisibilityWorld {
 		self.shadow_layout = retain_layout(self.shadow_layout, shadows.layout(), &budget);
 		self.shadow_slots = shadows.slots();
 		// Shadow views follow the first sink's camera, and each map's importance the largest sink.
-		let (cascades, shadow_views) = debug_span!("Visibility::shadow_views").in_scope(|| {
+		#[cfg(debug_assertions)]
+		let shadow_probes = sinks.first().map(|sink| self.shadow_probes(sink)).unwrap_or_default();
+		self.shadow_views.clear();
+		#[cfg(debug_assertions)]
+		{
+			self.shadow_views.probes = shadow_probes;
+		}
+		let cascades = debug_span!("Visibility::shadow_views").in_scope(|| {
 			sinks
 				.first()
-				.map(|sink| self.shadow_views(sink, &shadows, &ies_scales))
+				.map(|sink| fill_shadow_views(&self.settings, sink, &shadows, &ies_scales, &mut self.shadow_views))
 				.unwrap_or_default()
 		});
 		let sink_pixels = sinks
 			.iter()
 			.map(|sink| sink.extent().width() as f32 * sink.extent().height() as f32)
 			.fold(0.0, f32::max);
-		// The frame's states become the kept ones only once the frame-wide work records, below.
-		let mut shadow_states = self.shadow_states.clone();
-		let shadow_draws = debug_span!("Visibility::update_shadow_states").in_scope(|| {
-			shadow_states.update(
+		// Plan shadow updates without mutating or cloning `self.shadow_states`; commit only once frame-wide work records.
+		let (shadow_plan, shadow_draws) = debug_span!("Visibility::update_shadow_states").in_scope(|| {
+			self.shadow_states.plan(
 				&shadows,
 				self.shadow_layout,
-				&shadow_views,
+				&self.shadow_views,
 				sink_pixels,
 				self.settings.directional_shadow_map_resolution,
 				self.settings.shadow_update_texels,
 			)
 		});
-		self.write_views(frame, sinks, &shadow_views, &shadow_states);
+		self.write_views(frame, sinks, &shadow_plan);
 		// Under virtual shadow maps the first sun's levels take the directional views, level `l` view `1 + l`, placed
 		// around the first sink's camera.
 		let virtual_shadow_placement = match (sinks.first(), shadows.suns.first()) {
@@ -412,26 +418,30 @@ impl VisibilityWorld {
 			active_views.push(ViewFrustum::from_view(caster_view));
 		}
 		// A local light casts shadows only once its map holds a drawn one.
-		let shadow_for = |index| shadow_states.shadow_for(&shadows, index);
+		let shadow_for = |index| shadow_plan.shadow_for(&self.shadow_states, &shadows, index);
 		// Like the views above, exposure comes from the first sink; every sink shares one lighting upload.
 		let exposure = sinks.first().map_or(1.0, Sink::exposure_scale);
 		debug_span!("Visibility::write_lighting").in_scope(|| {
 			self.scene
 				.write_lighting(frame, shadow_for, exposure, self.environment.intensity(), &ies_scales)
 		});
+		let drawn_cascades = shadow_plan.drawn_cascades(&self.shadow_states, shadows.layout().suns);
+		let shadow_suns = {
+			let shadows = shadows;
+			shadows.suns
+		};
 		let shadow_work = ShadowWork {
-			suns: shadows.suns.clone(),
+			suns: shadow_suns,
 			cascade_resolution: self.settings.directional_shadow_map_resolution,
 			receiver_fit: if self.settings.cascade_fitting == CascadeFitting::Receivers {
 				cascades
 			} else {
 				Default::default()
 			},
-			drawn_cascades: shadow_states.drawn_cascades(shadows.layout().suns),
+			drawn_cascades,
 			layout: self.shadow_layout,
 			draws: shadow_draws,
 		};
-		drop(shadows);
 		// Skinned and displaced instances move their vertices only when visible in at least one active view. Their
 		// bounds change with them, so the virtual shadow map's pages over them are drawn again.
 		let (rewritten, moved) = self.deform_instances(frame, &active_views, alley, frame_allocator);
@@ -711,9 +721,12 @@ impl VisibilityWorld {
 			);
 		}
 		if frame_work_recorded {
-			#[cfg(debug_assertions)]
-			shadow_states.warn_if_starved(self.settings.shadow_update_texels);
-			self.shadow_states = shadow_states;
+			self.shadow_states.commit(
+				shadow_plan,
+				&self.shadow_views,
+				#[cfg(debug_assertions)]
+				self.settings.shadow_update_texels,
+			);
 			if let Some((levels, _)) = virtual_shadows {
 				self.virtual_shadow_levels = Some(levels);
 				self.virtual_shadow_changes = 0..0;

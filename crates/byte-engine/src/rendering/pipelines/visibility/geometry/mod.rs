@@ -591,7 +591,7 @@ impl GeometryBuffers {
 				let mut primitive = prepared.primitive.clone();
 				primitive.material_index = *material_index;
 				// The prepared levels count from the start of the prepared records; the mesh starts at its ranges.
-				for level in primitive.lods.levels_mut().iter_mut().filter(|level| level.resident) {
+				for level in primitive.lods.resident_levels_mut() {
 					level.level += ranges.levels.start;
 					level.vertex_base += ranges.vertices.start;
 				}
@@ -645,8 +645,8 @@ impl GeometryBuffers {
 		let unaddressable = prepared
 			.primitives
 			.iter()
-			.flat_map(|prepared| prepared.primitive.lods.levels())
-			.find(|level| level.resident && level.meshlet_count as usize > MAX_INSTANCE_MESHLETS);
+			.flat_map(|prepared| prepared.primitive.lods.resident_levels())
+			.find(|level| level.meshlet_count as usize > MAX_INSTANCE_MESHLETS);
 		if let Some(level) = unaddressable {
 			return Err(level.meshlet_count);
 		}
@@ -760,7 +760,7 @@ impl GeometryBuffers {
 			]);
 			// The prepared levels count from the start of the prepared records; the block starts at its ranges.
 			let mut lods = prepared.primitives[levels.primitive as usize].primitive.lods;
-			for level in lods.levels_mut().iter_mut().filter(|level| level.resident) {
+			for level in lods.resident_levels_mut() {
 				level.level = block.levels.start + level.level - elements.levels.start;
 				level.vertex_base = block.vertices.start + level.vertex_base - elements.vertices.start;
 			}

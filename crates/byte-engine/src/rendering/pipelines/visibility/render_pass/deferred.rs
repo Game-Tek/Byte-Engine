@@ -135,9 +135,9 @@ impl DeferredEvaluation {
 	/// Returns the compiled pipeline that writes the background's motion, or `None` while it is still compiling.
 	pub(super) fn background_pipeline(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<ghi::PipelineHandle> {
-		self.background.resolve(pipeline_manager).map(|[pipeline]| pipeline)
+		self.background.resolve(pipelines).map(|[pipeline]| pipeline)
 	}
 
 	/// Returns a `Copy` snapshot of the handles needed while recording commands, or `None` before [`Self::create_set`].

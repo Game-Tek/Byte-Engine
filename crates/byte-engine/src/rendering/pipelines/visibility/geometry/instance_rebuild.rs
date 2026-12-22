@@ -329,10 +329,10 @@ where
 				followed.records.start.min(scratch.rewritten.start)..followed.records.end.max(scratch.rewritten.end)
 			};
 		}
-		// Rays hit a moved primitive where it is now. Few primitives move in a frame, so each is looked up.
+		// Rays hit a moved primitive where it is now. `traced` is sorted by record slot, so binary search updates in O(log N).
 		for moved in &scratch.traced {
-			if let Some(primitive) = traced.iter_mut().find(|primitive| primitive.record == moved.record) {
-				primitive.model = moved.model;
+			if let Ok(index) = traced.binary_search_by_key(&moved.record, |primitive| primitive.record) {
+				traced[index].model = moved.model;
 			}
 		}
 	}
@@ -357,7 +357,7 @@ where
 		let kept = &mut share.kept[offset];
 		if kept.held.holds(view) {
 			if let (Some(wanted), Some(residency)) = (kept.held.wanted, kept.residency) {
-				sources.residencies.want(residency, wanted as u8);
+				sources.residencies.want(residency, wanted);
 			}
 			continue;
 		}
@@ -428,7 +428,7 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 			let sphere = WorldSphere::new(&shader_mesh_instance.model(), entity.bounding_sphere);
 			let held = view.held(&entity.lods, sphere);
 			if let (Some(wanted), Some(slot)) = (held.wanted, entity.residency) {
-				sources.residencies.want(slot, wanted as u8);
+				sources.residencies.want(slot, wanted);
 			}
 			held
 		}
@@ -444,7 +444,7 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 	// Naming another level's record is all a level switch takes. The camera's views then draw this level, and each
 	// shadow view this level or a coarser one that the task shader reaches from it, whichever its texels show.
 	let lod = (wanted.is_some() || traced)
-		.then(|| entity.lods.drawn(wanted.unwrap_or(usize::MAX)))
+		.then(|| entity.lods.drawn(wanted.map_or(usize::MAX, usize::from)))
 		.flatten();
 	let Some(lod) = lod else {
 		// The instance stays listed, so its record says that it draws nothing.
@@ -554,13 +554,12 @@ mod tests {
 				handle: Handle::from_id(index + 1),
 				mesh: MeshKey::Generated(u64::from(index % 3)),
 				primitive: 0,
-				materials: RenderableMaterials::Single(index % MATERIALS),
+				materials: RenderableMaterials::single(index % MATERIALS),
 				shader_mesh_instance: ShaderMeshInstance::new(bytemuck::Zeroable::zeroed(), index % MATERIALS),
 				bounding_sphere: [0.0; 4],
 				lods: ResidentLods::new(&[ResidentLod {
 					level: index,
 					meshlet_count: 1 + index % 40,
-					resident: true,
 					..ResidentLod::default()
 				}]),
 				residency: None,
@@ -769,7 +768,6 @@ mod tests {
 			level,
 			meshlet_count,
 			error,
-			resident: true,
 			..ResidentLod::default()
 		};
 		let plant = ResidentLods::new(&[level(0, 18, 0.0), level(1, 9, 0.02), level(2, 6, 0.05)]).replaced_at(Some(0.2));
@@ -786,7 +784,7 @@ mod tests {
 					handle: Handle::from_id(index + 1),
 					mesh: MeshKey::Generated(1),
 					primitive: primitive as u32,
-					materials: RenderableMaterials::Single(1),
+					materials: RenderableMaterials::single(1),
 					// Material one is masked, as plants are.
 					shader_mesh_instance: ShaderMeshInstance::new(model.into(), 1),
 					bounding_sphere: [0.0, 0.0, 0.0, 0.5],

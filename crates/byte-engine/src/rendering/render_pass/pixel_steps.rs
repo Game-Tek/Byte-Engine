@@ -235,7 +235,7 @@ impl PixelRun {
 		// Every step's layer names its descriptors apart, so the run binds them all by name with its own.
 		let resources = steps
 			.iter()
-			.flat_map(|(_, _, step)| step.resources(sink).iter().copied())
+			.flat_map(|(_, _, step)| step.resources(sink).iter().cloned())
 			.chain([simple_tile::Resource::combined_image_sampler(
 				"source",
 				source,

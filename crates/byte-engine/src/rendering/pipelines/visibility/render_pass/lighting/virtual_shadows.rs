@@ -240,7 +240,7 @@ impl VirtualShadowMaps {
 	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
-		pipeline_manager: &PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		data: ShaderVirtualShadowFrame,
 		mark: &VirtualShadowMark,
 		sink: &Sink,
@@ -252,8 +252,8 @@ impl VirtualShadowMaps {
 
 		let pages = self.pages.as_ref()?;
 		let [free, invalidate, mark_pipeline, find_free, allocate, clear, hierarchy, cells] =
-			pages.pipelines.resolve(pipeline_manager)?;
-		let [solid, double_sided] = pages.draw_pipelines.resolve(pipeline_manager)?;
+			pages.pipelines.resolve(pipelines)?;
+		let [solid, double_sided] = pages.draw_pipelines.resolve(pipelines)?;
 
 		let changed_records = data.changed_end.saturating_sub(data.changed_first);
 		*frame.map(self.frame) = data;

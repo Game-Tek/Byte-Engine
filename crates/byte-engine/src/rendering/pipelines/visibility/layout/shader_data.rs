@@ -264,18 +264,18 @@ pub struct LightData {
 }
 
 impl LightingData {
-	/// Writes exposure, environment scale, and up to [`MAX_LIGHTS`] lights (directional first, preserving order); calls `lights` twice.
-	pub(crate) fn write<I: Iterator<Item = LightData>>(
+	/// Writes exposure, environment scale, and up to [`MAX_LIGHTS`] lights (directional first, preserving order) in a single pass.
+	pub(crate) fn write(
 		&mut self,
 		exposure: f32,
 		environment_intensity: f32,
-		lights: impl Fn() -> I,
+		directional_count: usize,
+		lights: impl Iterator<Item = LightData>,
 	) {
 		self.exposure = exposure;
 		self.environment_intensity = environment_intensity;
-		let directional_count = lights().take(MAX_LIGHTS).filter(LightData::is_directional).count();
 		let (mut next_directional, mut next_local) = (0, directional_count);
-		for light in lights().take(MAX_LIGHTS) {
+		for light in lights.take(MAX_LIGHTS) {
 			let slot = if light.is_directional() {
 				&mut next_directional
 			} else {
@@ -284,6 +284,7 @@ impl LightingData {
 			self.lights[*slot] = light;
 			*slot += 1;
 		}
+		debug_assert_eq!(next_directional, directional_count);
 		self.count = next_local as u32;
 		self.directional_count = directional_count as u32;
 	}
@@ -293,7 +294,7 @@ impl LightData {
 	/// The `light_type` shaders read for a directional light.
 	pub(crate) const DIRECTIONAL: u32 = 68;
 
-	fn is_directional(&self) -> bool {
+	pub(crate) fn is_directional(&self) -> bool {
 		self.light_type == Self::DIRECTIONAL
 	}
 }
@@ -590,7 +591,8 @@ mod tests {
 			light(LightData::DIRECTIONAL, 4.0),
 		];
 		let mut table: Box<LightingData> = bytemuck::allocation::zeroed_box();
-		table.write(1.0, 1.0, || scene.iter().copied());
+		let directional_count = scene.iter().take(MAX_LIGHTS).filter(|l| l.is_directional()).count();
+		table.write(1.0, 1.0, directional_count, scene.iter().copied());
 
 		assert_eq!((table.count, table.directional_count), (5, 2));
 		let order: Vec<f32> = table.lights[..5].iter().map(|light| light.color.x).collect();

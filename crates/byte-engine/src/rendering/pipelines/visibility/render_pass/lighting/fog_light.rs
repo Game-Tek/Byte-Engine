@@ -235,11 +235,11 @@ impl FogLightPass {
 	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
-		pipeline_manager: &PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		sink: &Sink,
 		fog: &ExponentialHeightFog,
 	) -> Option<[ComputeStage<2>; 2]> {
-		let [tiles, march] = self.pipelines.resolve(pipeline_manager)?;
+		let [tiles, march] = self.pipelines.resolve(pipelines)?;
 		*frame.map(self.parameters) = fog_light_shader_parameters(fog, sink, blue_noise_slice(sink, frame.key().frame_index()));
 		// One workgroup per tile, and one thread per mask word of 32 lights.
 		let tile_workgroup = FOG_LIGHT_TILE_MASK_WORDS;

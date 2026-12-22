@@ -64,8 +64,12 @@ impl BackdropPass {
 
 	/// Returns the copy of a sink of `extent`, one thread per texel of the half-resolution copy, or `None` while its
 	/// pipeline is still compiling.
-	pub(super) fn prepare(&self, pipeline_manager: &PipelineManagerClient, extent: Extent) -> Option<ComputeStage> {
-		let [pipeline] = self.pipelines.resolve(pipeline_manager)?;
+	pub(super) fn prepare(
+		&self,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+		extent: Extent,
+	) -> Option<ComputeStage> {
+		let [pipeline] = self.pipelines.resolve(pipelines)?;
 
 		Some(ComputeStage {
 			label: "Backdrop",

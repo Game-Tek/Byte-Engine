@@ -115,9 +115,9 @@ impl SubsurfacePass {
 	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
 	pub(in super::super) fn pipelines(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<[ghi::PipelineHandle; 1]> {
-		self.pipelines.resolve(pipeline_manager)
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Binds this frame's `depth`, the `targets` material evaluation writes, and the engine's `blue_noise`, which turns

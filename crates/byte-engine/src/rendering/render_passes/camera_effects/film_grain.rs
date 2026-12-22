@@ -222,6 +222,8 @@ pub struct FilmGrainPass {
 	resources: [simple_tile::Resource; 1],
 	parameters: ghi::BufferHandle<FilmGrainShaderData>,
 	frame: u32,
+	/// Cached height-dependent grain constants, recomputed only when the sink height changes.
+	cached: Option<(u32, FilmGrainShaderData)>,
 }
 
 impl Entity for FilmGrainPass {}
@@ -258,6 +260,7 @@ impl FilmGrainPass {
 			resources: [simple_tile::Resource::buffer("grain_parameters", parameters)],
 			parameters,
 			frame: 0,
+			cached: None,
 		}
 	}
 }
@@ -275,9 +278,19 @@ impl crate::rendering::render_pass::pixel_steps::PixelStep<FilmGrain> for FilmGr
 		if self.settings.level <= 0.0 {
 			return false;
 		}
-		let extent = sink.extent();
+		let height = sink.extent().height();
 		self.frame = self.frame.wrapping_add(1);
-		*frame.map(self.parameters) = film_grain_shader_data(&self.settings, extent.height(), self.frame);
+		let mut data = match self.cached {
+			Some((cached_height, data)) if cached_height == height => data,
+			_ => {
+				let data = film_grain_shader_data(&self.settings, height, self.frame);
+				self.cached = Some((height, data));
+				data
+			}
+		};
+		// Golden-ratio steps spread consecutive frames over the whole seed range.
+		data.seed = self.frame.wrapping_mul(0x9E37_79B9);
+		*frame.map(self.parameters) = data;
 		true
 	}
 }

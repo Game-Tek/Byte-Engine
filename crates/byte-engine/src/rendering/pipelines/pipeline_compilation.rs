@@ -137,6 +137,14 @@ impl ComputePipelines<'_> {
 	pub(crate) fn state(&self, pipeline: PipelineRef) -> PipelineState {
 		self.0.get(&pipeline).map_or(PipelineState::Failed, |entry| entry.state)
 	}
+
+	/// Returns a published pipeline handle, or `None` while it is unavailable.
+	pub(crate) fn pipeline(&self, pipeline: PipelineRef) -> Option<ghi::PipelineHandle> {
+		match self.state(pipeline) {
+			PipelineState::Ready(handle) => Some(handle),
+			PipelineState::Pending | PipelineState::Failed => None,
+		}
+	}
 }
 
 /// Non-blocking, cloneable client that coalesces identical pipeline requests before queuing compilation.

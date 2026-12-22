@@ -217,7 +217,8 @@ impl Renderer {
 	/// was hoisted.
 	pub(crate) fn acquire_swapchain_images(&mut self, captured: impl Fn(SinkId) -> bool) -> Option<std::time::Instant> {
 		if self.acquisitions.0 != self.started_frame_count {
-			self.acquisitions = (self.started_frame_count, SmallVec::new());
+			self.acquisitions.0 = self.started_frame_count;
+			self.acquisitions.1.clear();
 		}
 		// A window still needs deciding when this frame has no entry for it, or when it is hidden and a screenshot
 		// captures it.

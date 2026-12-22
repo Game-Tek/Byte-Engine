@@ -1091,7 +1091,8 @@ impl Bake {
 				scene.lights.len()
 			);
 		}
-		lighting.write(1.0, environment_intensity, || scene.lights.iter().copied());
+		let directional_count = scene.lights.iter().take(MAX_LIGHTS).filter(|l| l.is_directional()).count();
+		lighting.write(1.0, environment_intensity, directional_count, scene.lights.iter().copied());
 
 		let lighting_data = render.build_buffer_with::<LightingData>(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)

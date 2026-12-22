@@ -30,9 +30,9 @@ impl LightClusterPass {
 	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
 	pub(in super::super) fn pipelines(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<[ghi::PipelineHandle; 1]> {
-		self.pipelines.resolve(pipeline_manager)
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Creates the cluster masks, binds them for material evaluation, and requests the bucketing pipeline.

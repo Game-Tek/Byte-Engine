@@ -1,10 +1,12 @@
 //! Chooses which shadow maps draw each frame within the update budget, and remembers what each map was drawn with.
 //!
 //! The shadow map updates of the visibility pipeline's Reference page specify these rules. [`ShadowMapStates`] keeps,
-//! for every map, the view it was drawn with and how many frames ago. Each frame, [`ShadowMapStates::update`] matches
-//! the maps to this frame's [`ShadowLightSelection`], ranks them with [`schedule_updates`], and records the ones that
-//! draw. Next, write the views it keeps into the views buffer and draw the returned [`ShadowDraw`]s with
-//! [`super::super::render_pass::ShadowMaps::prepare`].
+//! for every map, the view it was drawn with and how many frames ago. Each frame, [`ShadowMapStates::plan`] matches
+//! the maps to this frame's [`ShadowLightSelection`] without mutating or cloning the state, ranks them with
+//! [`schedule_updates`], and returns a [`ShadowUpdatePlan`] alongside the [`ShadowDraw`]s to record. Next, write the
+//! views it keeps into the views buffer, draw the returned [`ShadowDraw`]s with
+//! [`super::super::render_pass::ShadowMaps::prepare`], and call [`ShadowMapStates::commit`] once the frame records
+//! those draws.
 
 #[cfg(debug_assertions)]
 mod diagnostics;
@@ -114,9 +116,22 @@ pub(crate) struct ShadowViews {
 	#[cfg(debug_assertions)]
 	pub(crate) probes: Probes,
 	/// Each shadowed sun's cascades as the CPU fitted them, by sun slot.
-	pub(crate) cascades: SmallVec<[[ShaderViewData; SHADOW_CASCADE_COUNT]; MAX_DIRECTIONAL_SHADOW_COUNT]>,
-	pub(crate) cones: SmallVec<[ShaderViewData; MAX_CONE_SHADOW_COUNT]>,
-	pub(crate) points: SmallVec<[[ShaderViewData; POINT_SHADOW_FACE_COUNT]; MAX_POINT_SHADOW_COUNT]>,
+	pub(crate) cascades: Vec<[ShaderViewData; SHADOW_CASCADE_COUNT]>,
+	pub(crate) cones: Vec<ShaderViewData>,
+	pub(crate) points: Vec<[ShaderViewData; POINT_SHADOW_FACE_COUNT]>,
+}
+
+impl ShadowViews {
+	/// Clears all per-frame views while retaining heap capacity for reuse on the next frame.
+	pub(crate) fn clear(&mut self) {
+		#[cfg(debug_assertions)]
+		{
+			self.probes = Probes::default();
+		}
+		self.cascades.clear();
+		self.cones.clear();
+		self.points.clear();
+	}
 }
 
 /// Returns `current` with a projection that places every receiver outside the cascade, for a cascade that holds no
@@ -248,20 +263,160 @@ impl Unit {
 	}
 }
 
+/// Sentinel indicating a cone or point slot has no matching previous entry in [`ShadowMapStates`].
+const NO_MATCH: u8 = u8::MAX;
+
+/// The `ShadowUpdatePlan` struct holds one frame's shadow draw decisions without mutating [`ShadowMapStates`].
+///
+/// Build it with [`ShadowMapStates::plan`], query effective views and drawn masks while preparing the frame, and apply
+/// it in place with [`ShadowMapStates::commit`] only once the frame actually records its shadow draws.
+pub(crate) struct ShadowUpdatePlan {
+	layout: ShadowLayout,
+	carried_texels: u64,
+	cascade_suns: u8,
+	/// Sun light index per slot in this frame's selection (`None` for empty slots).
+	sun_indices: [Option<usize>; MAX_DIRECTIONAL_SHADOW_COUNT],
+	/// Bit `s` set when sun slot `s` kept its previous cascades (same index and same directional layout).
+	suns_kept: u8,
+	/// Bit `4 * s + c` set when cascade `c` of sun `s` draws this frame.
+	drawn_cascades: u16,
+	/// Slots of cones in this frame's selection, paired with their previous index in `ShadowMapStates::cones` (`NO_MATCH` if new/invalidated).
+	cones: SmallVec<[(ShadowSlot, u8); MAX_CONE_SHADOW_COUNT]>,
+	/// Bit `i` set when cone `i` draws this frame.
+	drawn_cones: u16,
+	/// Slots of points in this frame's selection, paired with their previous index in `ShadowMapStates::points` (`NO_MATCH` if new/invalidated).
+	points: SmallVec<[(ShadowSlot, u8); MAX_POINT_SHADOW_COUNT]>,
+	/// Bit `face` of `drawn_point_faces[i]` set when face `face` of point `i` draws this frame.
+	drawn_point_faces: [u8; MAX_POINT_SHADOW_COUNT],
+	#[cfg(debug_assertions)]
+	starvation: diagnostics::PlannedStarvation,
+}
+
+impl ShadowUpdatePlan {
+	fn cascade_drawn(&self, slot: usize, cascade: usize) -> bool {
+		(self.drawn_cascades & (1u16 << (slot * SHADOW_CASCADE_COUNT + cascade))) != 0
+	}
+
+	fn sun_kept(&self, slot: usize) -> bool {
+		(self.suns_kept & (1u8 << slot)) != 0
+	}
+
+	fn cone_drawn(&self, position: usize) -> bool {
+		(self.drawn_cones & (1u16 << position)) != 0
+	}
+
+	fn point_face_drawn(&self, position: usize, face: usize) -> bool {
+		(self.drawn_point_faces[position] & (1u8 << face)) != 0
+	}
+
+	/// Returns the effective view cascade `cascade` of sun slot `slot` holds for this frame, or `None` when undrawn.
+	pub(crate) fn cascade_view(
+		&self,
+		states: &ShadowMapStates,
+		views: &ShadowViews,
+		slot: usize,
+		cascade: usize,
+	) -> Option<ShaderViewData> {
+		if self.cascade_drawn(slot, cascade) {
+			Some(views.cascades[slot][cascade])
+		} else if self.sun_kept(slot) {
+			states.suns.get(slot).and_then(|sun| sun.cascades[cascade].view())
+		} else {
+			None
+		}
+	}
+
+	/// Returns the effective view the cone at `position` holds for this frame, or `None` when undrawn.
+	pub(crate) fn cone_view(&self, states: &ShadowMapStates, views: &ShadowViews, position: usize) -> Option<ShaderViewData> {
+		if self.cone_drawn(position) {
+			Some(views.cones[position])
+		} else {
+			let prev = self.cones[position].1;
+			(prev != NO_MATCH).then(|| states.cones[prev as usize].1.view()).flatten()
+		}
+	}
+
+	/// Returns the effective view face `face` of the point at `position` holds for this frame, or `None` when undrawn.
+	pub(crate) fn point_face_view(
+		&self,
+		states: &ShadowMapStates,
+		views: &ShadowViews,
+		position: usize,
+		face: usize,
+	) -> Option<ShaderViewData> {
+		if self.point_face_drawn(position, face) {
+			Some(views.points[position][face])
+		} else {
+			let prev = self.points[position].1;
+			(prev != NO_MATCH)
+				.then(|| states.points[prev as usize].1[face].view())
+				.flatten()
+		}
+	}
+
+	/// Returns `selection`'s shadow for the scene light at `index`, or none for a local light whose map holds nothing
+	/// yet: a cone's map, or every face of a point's cube.
+	pub(crate) fn shadow_for(
+		&self,
+		states: &ShadowMapStates,
+		selection: &ShadowLightSelection<'_>,
+		index: usize,
+	) -> LightShadow {
+		let shadow = selection.shadow_for(index);
+		let drawn = match shadow {
+			LightShadow::Cone { view_index, .. } => {
+				let position = view_index as usize - CONE_SHADOW_VIEW_OFFSET;
+				self.cone_drawn(position) || {
+					let prev = self.cones[position].1;
+					prev != NO_MATCH && states.cones[prev as usize].1.is_drawn()
+				}
+			}
+			LightShadow::Point { view_index, .. } => {
+				let position = (view_index as usize - POINT_SHADOW_VIEW_OFFSET) / POINT_SHADOW_FACE_COUNT;
+				let prev = self.points[position].1;
+				(0..POINT_SHADOW_FACE_COUNT).all(|face| {
+					self.point_face_drawn(position, face)
+						|| (prev != NO_MATCH && states.points[prev as usize].1[face].is_drawn())
+				})
+			}
+			LightShadow::None | LightShadow::Directional { .. } | LightShadow::Virtual => true,
+		};
+		if drawn { shadow } else { LightShadow::None }
+	}
+
+	/// Returns one bit per cascade of `sun_count` suns, bit `4s + c` for cascade `c` of sun slot `s`, set for the
+	/// cascades that hold a drawn map this frame.
+	pub(crate) fn drawn_cascades(&self, states: &ShadowMapStates, sun_count: usize) -> u32 {
+		let mut mask = 0u32;
+		for slot in 0..sun_count.min(MAX_DIRECTIONAL_SHADOW_COUNT) {
+			let kept = self.sun_kept(slot);
+			let previous = kept.then(|| states.suns.get(slot)).flatten();
+			for cascade in 0..SHADOW_CASCADE_COUNT {
+				let is_drawn = self.cascade_drawn(slot, cascade) || previous.is_some_and(|sun| sun.cascades[cascade].is_drawn());
+				if is_drawn {
+					mask |= 1u32 << (slot * SHADOW_CASCADE_COUNT + cascade);
+				}
+			}
+		}
+		mask
+	}
+}
+
 /// The `ShadowMapStates` struct remembers what every shadow map was drawn with, so a map that doesn't draw this frame
 /// keeps its view and its contents.
 ///
-/// The visibility pipeline manager owns one. Each frame it calls [`Self::update`] on a copy and keeps the copy only once
-/// the frame records the draws, so a frame that doesn't record leaves every map as it was.
-#[derive(Clone, Default)]
+/// The visibility pipeline manager owns one. Each frame it calls [`Self::plan`] without mutating or cloning the state,
+/// and applies the plan in place with [`Self::commit`] only once the frame records the draws.
+#[derive(Default)]
 pub(crate) struct ShadowMapStates {
 	#[cfg(debug_assertions)]
 	warning: diagnostics::Warning,
-	suns: [SunState; MAX_DIRECTIONAL_SHADOW_COUNT],
+	/// Active sun slots (empty when virtual shadow maps handle directional lights).
+	suns: Vec<SunState>,
 	/// The cones of the last selection, in its order.
-	cones: SmallVec<[(ShadowSlot, MapState); MAX_CONE_SHADOW_COUNT]>,
+	cones: Vec<(ShadowSlot, MapState)>,
 	/// The points of the last selection, in its order.
-	points: SmallVec<[(ShadowSlot, [MapState; POINT_SHADOW_FACE_COUNT]); MAX_POINT_SHADOW_COUNT]>,
+	points: Vec<(ShadowSlot, [MapState; POINT_SHADOW_FACE_COUNT])>,
 	/// The layout of the images the maps were drawn into.
 	layout: ShadowLayout,
 	/// The budget earlier frames left unspent, which this frame may spend. It never exceeds the largest map that
@@ -271,8 +426,10 @@ pub(crate) struct ShadowMapStates {
 }
 
 impl ShadowMapStates {
-	/// Matches the maps to `selection`, chooses the ones that draw this frame within `budget` texels, and records them.
-	/// Returns the maps to draw.
+	/// Matches the maps to `selection`, chooses the ones that draw this frame within `budget` texels, and returns a
+	/// [`ShadowUpdatePlan`] plus the maps to draw without mutating `self`.
+	///
+	/// Apply the returned plan with [`Self::commit`] once the frame records the draws.
 	///
 	/// Texels the competing maps leave unspent carry over to the next frame, up to the largest of them, so a budget
 	/// that holds half a map draws that map every other frame.
@@ -280,16 +437,90 @@ impl ShadowMapStates {
 	/// `layout` is the layout the images take this frame; an image whose size changes loses its maps. `views` holds
 	/// every map's view this frame. A sun's cascades count the pixels of `sink_pixels`, the largest sink, as their
 	/// importance, and cost `cascade_resolution` squared texels each.
-	pub(crate) fn update(
-		&mut self,
+	pub(crate) fn plan(
+		&self,
 		selection: &ShadowLightSelection<'_>,
 		layout: ShadowLayout,
 		views: &ShadowViews,
 		sink_pixels: f32,
 		cascade_resolution: u32,
 		budget: u64,
-	) -> ShadowDraws {
-		self.match_selection(selection, layout);
+	) -> (ShadowUpdatePlan, ShadowDraws) {
+		let directional_kept = self.layout.suns == layout.suns;
+		let mut sun_indices = [None; MAX_DIRECTIONAL_SHADOW_COUNT];
+		let mut suns_kept = 0u8;
+		for slot in 0..MAX_DIRECTIONAL_SHADOW_COUNT {
+			let index = selection.suns.get(slot).map(|sun| sun.index);
+			sun_indices[slot] = index;
+			if directional_kept && index.is_some() && self.suns.get(slot).is_some_and(|state| state.index == index) {
+				suns_kept |= 1u8 << slot;
+			}
+		}
+
+		let cone_kept = |size_class: usize| self.layout.cones[size_class] == layout.cones[size_class];
+		let cones: SmallVec<[(ShadowSlot, u8); MAX_CONE_SHADOW_COUNT]> = selection
+			.cones
+			.iter()
+			.map(|cone| {
+				let slot = slot_of(cone, LocalShadowKind::Cone);
+				let prev = if cone_kept(slot.size_class) {
+					self.cones
+						.iter()
+						.position(|(kept, _)| *kept == slot)
+						.map_or(NO_MATCH, |i| i as u8)
+				} else {
+					NO_MATCH
+				};
+				(slot, prev)
+			})
+			.collect();
+
+		let point_kept = |size_class: usize| self.layout.points[size_class] == layout.points[size_class];
+		let points: SmallVec<[(ShadowSlot, u8); MAX_POINT_SHADOW_COUNT]> = selection
+			.points
+			.iter()
+			.map(|point| {
+				let slot = slot_of(point, LocalShadowKind::Point);
+				let prev = if point_kept(slot.size_class) {
+					self.points
+						.iter()
+						.position(|(kept, _)| *kept == slot)
+						.map_or(NO_MATCH, |i| i as u8)
+				} else {
+					NO_MATCH
+				};
+				(slot, prev)
+			})
+			.collect();
+
+		let empty_state = MapState::default();
+		let previous_state = |unit: Unit| -> &MapState {
+			match unit {
+				Unit::Cascade { slot, cascade } => {
+					if (suns_kept & (1u8 << slot)) != 0 {
+						self.suns.get(slot).map_or(&empty_state, |sun| &sun.cascades[cascade])
+					} else {
+						&empty_state
+					}
+				}
+				Unit::Cone(position) => {
+					let prev = cones[position].1;
+					if prev != NO_MATCH {
+						&self.cones[prev as usize].1
+					} else {
+						&empty_state
+					}
+				}
+				Unit::PointFace { position, face } => {
+					let prev = points[position].1;
+					if prev != NO_MATCH {
+						&self.points[prev as usize].1[face]
+					} else {
+						&empty_state
+					}
+				}
+			}
+		};
 
 		let cascade_texels = u64::from(cascade_resolution).pow(2);
 		let class_texels = |size_class: usize| u64::from(local_shadow_map_resolution(size_class)).pow(2);
@@ -330,43 +561,162 @@ impl ShadowMapStates {
 			.collect::<SmallVec<[_; SHADOW_MAPS_INLINE]>>();
 		let candidates = competing
 			.iter()
-			.map(|&(unit, importance, texels)| self.state(unit).candidate(unit.view(views), importance, texels))
+			.map(|&(unit, importance, texels)| previous_state(unit).candidate(unit.view(views), importance, texels))
 			.collect::<SmallVec<[_; SHADOW_MAPS_INLINE]>>();
 		let always_drawn_texels = cascade_texels * always_drawn.len() as u64;
 		let frame_share = budget.saturating_sub(always_drawn_texels);
 		let available = frame_share.saturating_add(self.carried_texels);
 		let (drawn, remaining) = schedule_updates(&candidates, available);
 		let largest = candidates.iter().map(|candidate| candidate.texels).max().unwrap_or(0);
-		self.carried_texels = remaining.min(largest);
+		let carried_texels = remaining.min(largest);
 
 		#[cfg(debug_assertions)]
-		self.check_starvation(selection, views, &competing, &drawn, frame_share);
+		let starvation = diagnostics::PlannedStarvation::collect(selection, &competing, &drawn, frame_share);
 
+		let mut drawn_cascades = 0u16;
+		let mut drawn_cones = 0u16;
+		let mut drawn_point_faces = [0u8; MAX_POINT_SHADOW_COUNT];
 		let mut draws = ShadowDraws::new();
-		let competing = competing.iter().map(|(unit, ..)| *unit).zip(drawn);
-		for (unit, drawn) in always_drawn.iter().map(|unit| (*unit, true)).chain(competing) {
-			let state = self.state_mut(unit);
-			#[cfg(debug_assertions)]
-			if drawn {
-				state.history.capture(&views.probes);
-			}
-			state.commit(unit.view(views), drawn);
-			if drawn {
+		for (unit, will_draw) in always_drawn
+			.iter()
+			.map(|unit| (*unit, true))
+			.chain(competing.iter().map(|(unit, ..)| *unit).zip(drawn))
+		{
+			if will_draw {
+				match unit {
+					Unit::Cascade { slot, cascade } => drawn_cascades |= 1u16 << (slot * SHADOW_CASCADE_COUNT + cascade),
+					Unit::Cone(position) => drawn_cones |= 1u16 << position,
+					Unit::PointFace { position, face } => drawn_point_faces[position] |= 1u8 << face,
+				}
 				draws.push(unit.draw(selection));
 			}
 		}
 		draws.sort_unstable_by_key(|draw| (draw.image, draw.layer));
-		draws
+
+		let plan = ShadowUpdatePlan {
+			layout,
+			carried_texels,
+			cascade_suns: cascade_suns as u8,
+			sun_indices,
+			suns_kept,
+			drawn_cascades,
+			cones,
+			drawn_cones,
+			points,
+			drawn_point_faces,
+			#[cfg(debug_assertions)]
+			starvation,
+		};
+		(plan, draws)
 	}
 
-	fn state(&self, unit: Unit) -> &MapState {
-		match unit {
-			Unit::Cascade { slot, cascade } => &self.suns[slot].cascades[cascade],
-			Unit::Cone(position) => &self.cones[position].1,
-			Unit::PointFace { position, face } => &self.points[position].1[face],
+	/// Applies a previously planned frame in place once its shadow draws have been recorded.
+	pub(crate) fn commit(
+		&mut self,
+		plan: ShadowUpdatePlan,
+		views: &ShadowViews,
+		#[cfg(debug_assertions)] budget: u64,
+	) {
+		self.layout = plan.layout;
+		self.carried_texels = plan.carried_texels;
+
+		// Update sun states in place; keep `suns` empty when virtual shadow maps handle all directional lights.
+		let cascade_suns = plan.cascade_suns as usize;
+		self.suns.resize_with(cascade_suns, SunState::default);
+		for slot in 0..cascade_suns {
+			if !plan.sun_kept(slot) {
+				self.suns[slot] = SunState {
+					index: plan.sun_indices[slot],
+					..SunState::default()
+				};
+			}
 		}
+
+		// Update cone states: mutate in place when slots did not reorder, otherwise rebuild into a fresh Vec.
+		let cones_in_place = plan.cones.len() == self.cones.len()
+			&& plan
+				.cones
+				.iter()
+				.enumerate()
+				.all(|(i, &(_, prev))| prev as usize == i);
+		if !cones_in_place {
+			self.cones = plan
+				.cones
+				.iter()
+				.map(|&(slot, prev)| {
+					let state = if prev != NO_MATCH {
+						self.cones[prev as usize].1
+					} else {
+						MapState::default()
+					};
+					(slot, state)
+				})
+				.collect();
+		}
+
+		// Update point states: mutate in place when slots did not reorder, otherwise rebuild into a fresh Vec.
+		let points_in_place = plan.points.len() == self.points.len()
+			&& plan
+				.points
+				.iter()
+				.enumerate()
+				.all(|(i, &(_, prev))| prev as usize == i);
+		if !points_in_place {
+			self.points = plan
+				.points
+				.iter()
+				.map(|&(slot, prev)| {
+					let faces = if prev != NO_MATCH {
+						self.points[prev as usize].1
+					} else {
+						Default::default()
+					};
+					(slot, faces)
+				})
+				.collect();
+		}
+
+		#[cfg(debug_assertions)]
+		self.check_starvation(&plan.starvation, views);
+
+		// Commit drawn views and increment ages for skipped maps.
+		for slot in 0..cascade_suns {
+			for cascade in 0..SHADOW_CASCADE_COUNT {
+				let drawn = plan.cascade_drawn(slot, cascade);
+				let state = &mut self.suns[slot].cascades[cascade];
+				#[cfg(debug_assertions)]
+				if drawn {
+					state.history.capture(&views.probes);
+				}
+				state.commit(&views.cascades[slot][cascade], drawn);
+			}
+		}
+		for position in 0..self.cones.len() {
+			let drawn = plan.cone_drawn(position);
+			let state = &mut self.cones[position].1;
+			#[cfg(debug_assertions)]
+			if drawn {
+				state.history.capture(&views.probes);
+			}
+			state.commit(&views.cones[position], drawn);
+		}
+		for position in 0..self.points.len() {
+			for face in 0..POINT_SHADOW_FACE_COUNT {
+				let drawn = plan.point_face_drawn(position, face);
+				let state = &mut self.points[position].1[face];
+				#[cfg(debug_assertions)]
+				if drawn {
+					state.history.capture(&views.probes);
+				}
+				state.commit(&views.points[position][face], drawn);
+			}
+		}
+
+		#[cfg(debug_assertions)]
+		self.warn_if_starved(budget);
 	}
 
+	#[cfg(debug_assertions)]
 	fn state_mut(&mut self, unit: Unit) -> &mut MapState {
 		match unit {
 			Unit::Cascade { slot, cascade } => &mut self.suns[slot].cascades[cascade],
@@ -375,85 +725,38 @@ impl ShadowMapStates {
 		}
 	}
 
-	/// Keeps the state of every map that keeps its place, and starts every other map as never drawn: a new map, a map
-	/// in another slot or size class, and every map of an image that changes size.
-	fn match_selection(&mut self, selection: &ShadowLightSelection<'_>, layout: ShadowLayout) {
-		let previous = std::mem::replace(&mut self.layout, layout);
-		let directional_kept = previous.suns == layout.suns;
-		for (slot, state) in self.suns.iter_mut().enumerate() {
-			let index = selection.suns.get(slot).map(|sun| sun.index);
-			if index.is_none() || state.index != index || !directional_kept {
-				*state = SunState {
-					index,
-					..SunState::default()
-				};
-			}
-		}
-		let cone_kept = |size_class: usize| previous.cones[size_class] == layout.cones[size_class];
-		self.cones = selection
-			.cones
-			.iter()
-			.map(|cone| {
-				let slot = slot_of(cone, LocalShadowKind::Cone);
-				let state = self
-					.cones
-					.iter()
-					.find(|(kept, _)| *kept == slot && cone_kept(slot.size_class))
-					.map_or_else(MapState::default, |(_, state)| *state);
-				(slot, state)
-			})
-			.collect();
-		let point_kept = |size_class: usize| previous.points[size_class] == layout.points[size_class];
-		self.points = selection
-			.points
-			.iter()
-			.map(|point| {
-				let slot = slot_of(point, LocalShadowKind::Point);
-				let faces = self
-					.points
-					.iter()
-					.find(|(kept, _)| *kept == slot && point_kept(slot.size_class))
-					.map_or_else(Default::default, |(_, faces)| *faces);
-				(slot, faces)
-			})
-			.collect();
-	}
-
-	/// Returns the view cascade `cascade` of sun slot `slot` was drawn from, or `None` when it holds nothing.
-	pub(crate) fn cascade_view(&self, slot: usize, cascade: usize) -> Option<ShaderViewData> {
-		self.suns[slot].cascades[cascade].view()
+	/// Test helper: plans and immediately commits one frame's shadow updates.
+	#[cfg(test)]
+	fn update(
+		&mut self,
+		selection: &ShadowLightSelection<'_>,
+		layout: ShadowLayout,
+		views: &ShadowViews,
+		sink_pixels: f32,
+		cascade_resolution: u32,
+		budget: u64,
+	) -> ShadowDraws {
+		let (plan, draws) = self.plan(selection, layout, views, sink_pixels, cascade_resolution, budget);
+		self.commit(
+			plan,
+			views,
+			#[cfg(debug_assertions)]
+			budget,
+		);
+		draws
 	}
 
 	/// Returns the view the cone at `position` of the last selection was drawn from, or `None` when it holds nothing.
+	#[cfg(test)]
 	pub(crate) fn cone_view(&self, position: usize) -> Option<ShaderViewData> {
 		self.cones[position].1.view()
 	}
 
-	/// Returns the view face `face` of the point at `position` of the last selection was drawn from, or `None` when it
-	/// holds nothing.
-	pub(crate) fn point_face_view(&self, position: usize, face: usize) -> Option<ShaderViewData> {
-		self.points[position].1[face].view()
-	}
-
-	/// Returns `selection`'s shadow for the scene light at `index`, or none for a local light whose map holds nothing
-	/// yet: a cone's map, or every face of a point's cube.
-	pub(crate) fn shadow_for(&self, selection: &ShadowLightSelection<'_>, index: usize) -> LightShadow {
-		let shadow = selection.shadow_for(index);
-		let drawn = match shadow {
-			LightShadow::Cone { view_index, .. } => self.cone_view(view_index as usize - CONE_SHADOW_VIEW_OFFSET).is_some(),
-			LightShadow::Point { view_index, .. } => {
-				let position = (view_index as usize - POINT_SHADOW_VIEW_OFFSET) / POINT_SHADOW_FACE_COUNT;
-				self.points[position].1.iter().all(MapState::is_drawn)
-			}
-			LightShadow::None | LightShadow::Directional { .. } | LightShadow::Virtual => true,
-		};
-		if drawn { shadow } else { LightShadow::None }
-	}
-
 	/// Returns one bit per cascade of `sun_count` suns, bit `4s + c` for cascade `c` of sun slot `s`, set for the
 	/// cascades that hold a drawn map.
+	#[cfg(test)]
 	pub(crate) fn drawn_cascades(&self, sun_count: usize) -> u32 {
-		self.suns[..sun_count]
+		self.suns[..sun_count.min(self.suns.len())]
 			.iter()
 			.flat_map(|sun| &sun.cascades)
 			.enumerate()
@@ -552,7 +855,7 @@ mod tests {
 				.map(|_| std::array::from_fn(|cascade| view(100.0 + cascade as f32)))
 				.collect(),
 			cones: cones.iter().map(|id| view(*id)).collect(),
-			points: SmallVec::new(),
+			points: Vec::new(),
 		}
 	}
 

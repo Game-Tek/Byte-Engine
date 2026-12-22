@@ -39,6 +39,23 @@ pub(crate) fn sample_tracks(nodes: &[SkeletonNode], tracks: &[NodeTrack], time: 
 	}
 }
 
+/// Samples one node's local transform at `time`, starting from `rest` and applying any curves present in `track`.
+pub(crate) fn sample_node(rest: LocalTransform, track: Option<&NodeTrack>, time: f32) -> LocalTransform {
+	let mut local = rest;
+	if let Some(track) = track {
+		if let Some(curve) = &track.translation {
+			local.translation = sample_resource_curve(curve, time);
+		}
+		if let Some(curve) = &track.rotation {
+			local.rotation = sample_resource_curve(curve, time);
+		}
+		if let Some(curve) = &track.scale {
+			local.scale = sample_resource_curve(curve, time);
+		}
+	}
+	local
+}
+
 /// Builds global skeleton transforms from a complete local pose, one transform for each of `skeleton`'s nodes.
 ///
 /// Skeleton validation guarantees that every parent transform precedes its

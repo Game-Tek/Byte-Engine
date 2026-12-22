@@ -18,7 +18,7 @@ mod tracks;
 #[cfg(test)]
 mod tests;
 
-use std::{borrow::Cow, collections::HashMap};
+use std::borrow::Cow;
 
 pub use kinds::{Decode, Decoding, Evaluation, Form, Mirrored, Motion, Track, TrackKinds};
 use resource_management::{
@@ -31,6 +31,7 @@ use resource_management::{
 };
 use serde::Deserialize as _;
 pub use system::{SequenceLoadWorker, SequenceSystem};
+use utils::hash::HashMap;
 
 use crate::{
 	core::{handle::Handle, messaging::message::Message, messaging::message_bus::MessageScope},
@@ -88,9 +89,9 @@ impl LoadedSequence {
 			id: None,
 			sequence,
 			setups,
-			prefabs: HashMap::new(),
-			animations: HashMap::new(),
-			skeletons: HashMap::new(),
+			prefabs: HashMap::default(),
+			animations: HashMap::default(),
+			skeletons: HashMap::default(),
 		})
 	}
 
@@ -125,9 +126,9 @@ impl LoadedSequence {
 		let mut loaded = Self {
 			id: Some(id.to_string()),
 			setups: Vec::with_capacity(sequence.setups.len()),
-			prefabs: HashMap::new(),
-			animations: HashMap::new(),
-			skeletons: HashMap::new(),
+			prefabs: HashMap::default(),
+			animations: HashMap::default(),
+			skeletons: HashMap::default(),
 			sequence,
 		};
 		for named in &loaded.sequence.setups {

@@ -198,12 +198,11 @@ pub(super) fn extract_function_signature<'a>(
 ) -> Result<FunctionSignature<'a>, VmError> {
 	let function_ref = &program[function];
 	let (params, return_type, statements) = match function_ref.node() {
-		Nodes::Function {
-			params,
-			return_type,
-			statements,
-			..
-		} => (params.as_slice(), *return_type, statements.as_slice()),
+		Nodes::Function(function) => (
+			function.params.as_slice(),
+			function.return_type,
+			function.statements.as_slice(),
+		),
 		node => {
 			return Err(VmError::UnsupportedExpression {
 				message: format!("Expected a function, but found {}", describe_node(node)),
@@ -249,8 +248,8 @@ pub(super) fn resolve_callable_return_type(program: &Program, callable: &NodeId)
 			let return_type = *r#return;
 			resolve_value_type(program, &return_type)
 		}
-		Nodes::Function { return_type, .. } => {
-			let return_type = *return_type;
+		Nodes::Function(function) => {
+			let return_type = function.return_type;
 			resolve_function_return_type(program, &return_type)?.ok_or_else(|| VmError::UnsupportedExpression {
 				message: "Void functions cannot be used as value expressions".to_string(),
 			})
@@ -460,7 +459,7 @@ pub(super) fn extract_access_chain(program: &Program, expression: &NodeId) -> Re
 		}
 		Nodes::Expression(Expressions::Member { source, .. }) => {
 			let source = *source;
-			if matches!(program[source].node(), Nodes::Binding { .. } | Nodes::PushConstant { .. }) {
+			if matches!(program[source].node(), Nodes::Binding(_) | Nodes::PushConstant { .. }) {
 				Ok((source, Vec::new()))
 			} else {
 				Err(VmError::UnsupportedExpression {
@@ -468,7 +467,7 @@ pub(super) fn extract_access_chain(program: &Program, expression: &NodeId) -> Re
 				})
 			}
 		}
-		Nodes::Binding { .. } | Nodes::PushConstant { .. } => Ok((*expression, Vec::new())),
+		Nodes::Binding(_) | Nodes::PushConstant { .. } => Ok((*expression, Vec::new())),
 		node => Err(VmError::UnsupportedExpression {
 			message: format!("Expected a buffer accessor, but found {}", describe_node(node)),
 		}),
@@ -478,7 +477,7 @@ pub(super) fn extract_access_chain(program: &Program, expression: &NodeId) -> Re
 pub(super) fn accessor_references_buffer(program: &Program, expression: &NodeId) -> bool {
 	extract_access_chain(program, expression)
 		.ok()
-		.is_some_and(|(binding, _)| matches!(program[binding].node(), Nodes::Binding { .. } | Nodes::PushConstant { .. }))
+		.is_some_and(|(binding, _)| matches!(program[binding].node(), Nodes::Binding(_) | Nodes::PushConstant { .. }))
 }
 
 /// Checks that a descriptor array of `count` elements starting at `slot` fits in the flat resource slot range.
@@ -503,20 +502,14 @@ pub(super) fn resolve_texture_array_access(
 	let Ok(binding) = extract_binding_reference(program, left) else {
 		return Ok(None);
 	};
-	let Nodes::Binding {
-		name,
-		placement,
-		read,
-		write,
-		r#type: BindingTypes::CombinedImageSampler { format, .. },
-		count: Some(count),
-		..
-	} = program[binding].node()
-	else {
+	let Nodes::Binding(binding) = program[binding].node() else {
 		return Ok(None);
 	};
-	let slot = placed_slot(program.text(*name), *placement)?;
-	require_descriptor_access(slot, *read, *write, RequiredAccess::Read)?;
+	let (BindingTypes::CombinedImageSampler { format, .. }, Some(count)) = (&binding.r#type, binding.count) else {
+		return Ok(None);
+	};
+	let slot = placed_slot(program.text(binding.name), binding.placement)?;
+	require_descriptor_access(slot, binding.read, binding.write, RequiredAccess::Read)?;
 	check_descriptor_array_range(slot, count.get())?;
 	let value_type = ValueType::builtin(if format.is_empty() { "Texture2D" } else { format.as_str() })
 		.filter(is_resource_type)
@@ -542,24 +535,20 @@ pub(super) fn resolve_image_array_access(
 		return Ok(None);
 	};
 	let (slot, count) = match program[binding].node() {
-		Nodes::Binding {
-			name,
-			placement,
-			r#type: BindingTypes::Image { .. },
-			count: Some(count),
-			..
-		} => (placed_slot(program.text(*name), *placement)?, count.get()),
-		// The VM holds each layer of a `StorageImageArray` as its own 2D image, at the binding's slot plus the layer.
-		Nodes::Binding {
-			name,
-			placement,
-			r#type: BindingTypes::Image {
-				shape: crate::ImageShape::Layered,
-				..
-			},
-			count: None,
-			..
-		} => (placed_slot(program.text(*name), *placement)?, VM_IMAGE_LAYERS),
+		Nodes::Binding(binding) => match (&binding.r#type, binding.count) {
+			(BindingTypes::Image { .. }, Some(count)) => {
+				(placed_slot(program.text(binding.name), binding.placement)?, count.get())
+			}
+			// The VM holds each layer of a `StorageImageArray` as its own 2D image, at the binding's slot plus the layer.
+			(
+				BindingTypes::Image {
+					shape: crate::ImageShape::Layered,
+					..
+				},
+				None,
+			) => (placed_slot(program.text(binding.name), binding.placement)?, VM_IMAGE_LAYERS),
+			_ => return Ok(None),
+		},
 		_ => return Ok(None),
 	};
 	check_descriptor_array_range(slot, count)?;
@@ -577,12 +566,12 @@ pub(super) fn accessor_references_output(program: &Program, expression: &NodeId)
 pub(super) fn extract_binding_reference(program: &Program, expression: &NodeId) -> Result<NodeId, VmError> {
 	let borrowed = &program[expression];
 	match borrowed.node() {
-		Nodes::Binding { .. } | Nodes::PushConstant { .. } => Ok(*expression),
+		Nodes::Binding(_) | Nodes::PushConstant { .. } => Ok(*expression),
 		Nodes::Expression(Expressions::Member { source, .. }) => {
 			let source = *source;
 
 			match program[source].node() {
-				Nodes::Binding { .. } | Nodes::PushConstant { .. } => Ok(source),
+				Nodes::Binding(_) | Nodes::PushConstant { .. } => Ok(source),
 				Nodes::Expression(Expressions::Member { .. }) => extract_binding_reference(program, &source),
 				_ => Err(VmError::UnsupportedExpression {
 					message: format!(
@@ -717,17 +706,17 @@ pub(super) fn describe_node(node: &Nodes) -> &'static str {
 	match node {
 		Nodes::Scope { .. } => "scope",
 		Nodes::Use { .. } => "use declaration",
-		Nodes::Layer { .. } => "layer",
+		Nodes::Layer(_) => "layer",
 		Nodes::Signature { .. } => "signature",
 		Nodes::Struct { .. } => "struct",
 		Nodes::Member { .. } => "member",
-		Nodes::Function { .. } => "function",
-		Nodes::Conditional { .. } => "conditional",
-		Nodes::When { .. } => "match",
+		Nodes::Function(_) => "function",
+		Nodes::Conditional(_) => "conditional",
+		Nodes::When(_) => "match",
 		Nodes::ForLoop { .. } => "for loop",
 		Nodes::Specialization { .. } => "specialization",
 		Nodes::Expression(_) => "expression",
-		Nodes::Binding { .. } => "binding",
+		Nodes::Binding(_) => "binding",
 		Nodes::PushConstant { .. } => "push constant",
 		Nodes::Intrinsic { .. } => "intrinsic",
 		Nodes::Input { .. } => "input",

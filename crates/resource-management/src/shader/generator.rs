@@ -173,7 +173,7 @@ pub(crate) fn ordered_shader_nodes(
 	backend_name: &str,
 ) -> Vec<besl::NodeId> {
 	assert!(
-		matches!(program[main_function_node].node(), besl::Nodes::Function { .. }),
+		matches!(program[main_function_node].node(), besl::Nodes::Function(_)),
 		"{backend_name} shader generation requires a function node as the main function. The provided node was not a function."
 	);
 
@@ -183,7 +183,7 @@ pub(crate) fn ordered_shader_nodes(
 		!node.node().is_leaf()
 			&& !matches!(
 				node.node(),
-				besl::Nodes::Conditional { .. } | besl::Nodes::When { .. } | besl::Nodes::ForLoop { .. }
+				besl::Nodes::Conditional(_) | besl::Nodes::When(_) | besl::Nodes::ForLoop { .. }
 			)
 	});
 	ordered
@@ -283,7 +283,7 @@ fn breaks_enclosing_loop(program: &besl::Program, statement: &besl::NodeId) -> b
 	match program[statement].node() {
 		besl::Nodes::Expression(besl::Expressions::Break) => true,
 		// A condition or scrutinee can't hold a `break`, so walking every branch child only finds branch statements.
-		branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => {
+		branch @ (besl::Nodes::Conditional(_) | besl::Nodes::When(_)) => {
 			branch.branch_children().any(|node| breaks_enclosing_loop(program, node))
 		}
 		_ => false,
@@ -541,14 +541,14 @@ fn expression_uses_f16(program: &besl::Program, node: &besl::NodeId) -> bool {
 		| besl::Nodes::Const { r#type, .. }
 		| besl::Nodes::Expression(besl::Expressions::VariableDeclaration { r#type, .. }) => type_uses_f16(program, r#type),
 		besl::Nodes::Struct { name, .. } => is_f16_besl_type(program.text(*name)),
-		besl::Nodes::Function { return_type, .. }
-		| besl::Nodes::Intrinsic {
+		besl::Nodes::Function(function) => type_uses_f16(program, &function.return_type),
+		besl::Nodes::Intrinsic {
 			r#return: return_type, ..
 		} => type_uses_f16(program, return_type),
 		besl::Nodes::Expression(expression) => match expression {
 			besl::Expressions::Member { source, .. } => expression_uses_f16(program, source),
 			besl::Expressions::FunctionCall { function, .. } => expression_uses_f16(program, function),
-			besl::Expressions::IntrinsicCall { intrinsic, .. } => expression_uses_f16(program, intrinsic),
+			besl::Expressions::IntrinsicCall(call) => expression_uses_f16(program, &call.intrinsic),
 			besl::Expressions::Operator { operator, left, right } => {
 				if *operator == besl::Operators::Assignment {
 					expression_uses_f16(program, left)
@@ -573,7 +573,7 @@ fn expression_uses_f16(program: &besl::Program, node: &besl::NodeId) -> bool {
 /// Reports whether a node contains one numeric literal that can require explicit narrowing.
 fn is_numeric_literal(program: &besl::Program, node: &besl::NodeId) -> bool {
 	match program[node].node() {
-		besl::Nodes::Expression(besl::Expressions::Literal { value }) => value.parse::<f32>().is_ok(),
+		besl::Nodes::Expression(besl::Expressions::Literal { value }) => program.text(*value).parse::<f32>().is_ok(),
 		besl::Nodes::Expression(besl::Expressions::Expression { elements }) if elements.len() == 1 => {
 			is_numeric_literal(program, &elements[0])
 		}
@@ -640,15 +640,15 @@ pub(crate) trait NodeEmitter<'p> {
 		let program = self.program();
 		match program[this_node].node() {
 			// A `use` and a signature only link names, and a layer's members emit where code reads them.
-			besl::Nodes::Scope { .. } | besl::Nodes::Use { .. } | besl::Nodes::Layer { .. } | besl::Nodes::Signature { .. } => {
-			}
-			besl::Nodes::Function {
-				name,
-				statements,
-				return_type,
-				params,
-				..
-			} => self.emit_function_node(string, this_node, program.text(*name), statements, return_type, params),
+			besl::Nodes::Scope { .. } | besl::Nodes::Use { .. } | besl::Nodes::Layer(_) | besl::Nodes::Signature { .. } => {}
+			besl::Nodes::Function(function) => self.emit_function_node(
+				string,
+				this_node,
+				program.text(function.name),
+				&function.statements,
+				&function.return_type,
+				&function.params,
+			),
 			// The ray tracing prelude declares `Hit` before the helpers that return it.
 			besl::Nodes::Struct { name, .. } if program.text(*name) == besl::HIT_STRUCT => {}
 			besl::Nodes::Struct {
@@ -672,17 +672,15 @@ pub(crate) trait NodeEmitter<'p> {
 				self.emit_variable_declaration(string, program.text(*name), program.name(*r#type).unwrap())
 			}
 			besl::Nodes::Expression(expression) => self.emit_expression_node(string, expression),
-			besl::Nodes::Conditional {
-				condition,
-				statements,
-				else_branch,
-			} => self.emit_conditional_node(string, condition, statements, else_branch.as_ref()),
-			besl::Nodes::When {
-				scrutinee,
-				r#type,
-				arms,
-				default,
-			} => self.emit_when_node(string, scrutinee, r#type, arms, default),
+			besl::Nodes::Conditional(conditional) => self.emit_conditional_node(
+				string,
+				&conditional.condition,
+				&conditional.statements,
+				conditional.else_branch.as_ref(),
+			),
+			besl::Nodes::When(when) => {
+				self.emit_when_node(string, &when.scrutinee, &when.r#type, &when.arms, &when.default)
+			}
 			besl::Nodes::ForLoop {
 				initializer,
 				condition,
@@ -699,7 +697,7 @@ pub(crate) trait NodeEmitter<'p> {
 			| besl::Nodes::Output { .. }
 			| besl::Nodes::TaskPayload { .. }
 			| besl::Nodes::Workgroup { .. }
-			| besl::Nodes::Binding { .. }
+			| besl::Nodes::Binding(_)
 			| besl::Nodes::Const { .. } => unreachable!("The backend lowers its own declarations in `emit_node`."),
 		}
 	}
@@ -996,15 +994,10 @@ pub(crate) trait NodeEmitter<'p> {
 		expected_parameters: usize,
 	) -> Result<(), ()> {
 		let program = self.program();
-		let besl::Nodes::Function {
-			params,
-			return_type,
-			statements,
-			..
-		} = program[function].node()
-		else {
+		let besl::Nodes::Function(function_node) = program[function].node() else {
 			return Err(());
 		};
+		let (params, return_type, statements) = (&function_node.params, &function_node.return_type, &function_node.statements);
 		if params.len() != expected_parameters {
 			return Err(());
 		}
@@ -1210,7 +1203,8 @@ pub(crate) trait NodeEmitter<'p> {
 				let name = program.text(function.get_name().unwrap());
 				Self::emit_type_name(string, name);
 				let texture_parameters: Vec<bool> = match function.node() {
-					besl::Nodes::Function { params, .. } => params
+					besl::Nodes::Function(function) => function
+						.params
 						.iter()
 						.map(|parameter| texture_parameter_name(program, parameter).is_some())
 						.collect(),
@@ -1229,12 +1223,8 @@ pub(crate) trait NodeEmitter<'p> {
 				self.emit_function_call_extra_arguments(string, &function_ref, !parameters.is_empty());
 				string.push(')');
 			}
-			besl::Expressions::IntrinsicCall {
-				intrinsic,
-				arguments,
-				elements,
-			} => {
-				self.emit_intrinsic_call(string, intrinsic, arguments, elements);
+			besl::Expressions::IntrinsicCall(call) => {
+				self.emit_intrinsic_call(string, &call.intrinsic, &call.arguments, &call.elements);
 			}
 			besl::Expressions::Expression { elements } => {
 				for element in elements {
@@ -1251,7 +1241,7 @@ pub(crate) trait NodeEmitter<'p> {
 			besl::Expressions::VariableDeclaration { name, r#type } => {
 				self.emit_variable_declaration(string, program.text(*name), program.name(*r#type).unwrap());
 			}
-			besl::Expressions::Literal { value } => string.push_str(value),
+			besl::Expressions::Literal { value } => string.push_str(program.text(*value)),
 			besl::Expressions::Return { value } => {
 				string.push_str("return");
 				if let Some(value) = value {
@@ -1293,16 +1283,16 @@ pub(crate) trait NodeEmitter<'p> {
 			besl::ElseBranch::If(conditional) => {
 				// Emit the link directly so backend-specific conditional rewrites never apply to an `else if`.
 				let conditional = &program[conditional];
-				let besl::Nodes::Conditional {
-					condition,
-					statements,
-					else_branch,
-				} = conditional.node()
-				else {
+				let besl::Nodes::Conditional(conditional) = conditional.node() else {
 					unreachable!("An `else if` link always holds a conditional node");
 				};
 				string.push(' ');
-				self.emit_conditional_node(string, condition, statements, else_branch.as_ref());
+				self.emit_conditional_node(
+					string,
+					&conditional.condition,
+					&conditional.statements,
+					conditional.else_branch.as_ref(),
+				);
 			}
 			besl::ElseBranch::Block(statements) => {
 				string.push_str(formatting.space_str());

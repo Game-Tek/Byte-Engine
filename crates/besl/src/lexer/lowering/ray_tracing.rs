@@ -60,15 +60,15 @@ pub(in crate::lexer) fn validate_payload(program: &Program, r#type: &NodeId) -> 
 /// only parameter of a `main` that returns the payload's type.
 pub(super) fn validate_entry_payload(program: &Program, function: &NodeId) -> Result<(), LexError> {
 	let function = &program[function];
-	let Nodes::Function {
+	let Nodes::Function(function) = function.node() else {
+		return Ok(());
+	};
+	let FunctionNode {
 		name,
 		params,
 		return_type,
 		..
-	} = function.node()
-	else {
-		return Ok(());
-	};
+	} = function.as_ref();
 	if program.text(*name) != "main" {
 		return Ok(());
 	}
@@ -157,10 +157,10 @@ impl Lexer<'_, '_> {
 		};
 
 		// A body-less intrinsic expands to its arguments, as `build_intrinsic` expands the registered ones.
-		Ok(Node::expression(Expressions::IntrinsicCall {
+		Ok(Node::expression(Expressions::intrinsic_call(
 			intrinsic,
-			elements: arguments.clone(),
+			arguments.clone(),
 			arguments,
-		}))
+		)))
 	}
 }

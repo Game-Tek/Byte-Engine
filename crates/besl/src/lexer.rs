@@ -11,8 +11,9 @@ mod resolution;
 mod samplers;
 
 pub use ast::{
-	BindingTypes, Builtins, ElseBranch, Expressions, FixedArray, ImageShape, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, WhenArm, Name,
-	Node, NodeId, NodeMap, NodeSet, Nodes, Placement, Program, UnsignedTexels,
+	BindingNode, BindingTypes, Builtins, ConditionalNode, ElseBranch, Expressions, FixedArray, FunctionNode, ImageShape,
+	IntrinsicCallNode, LayerNode, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, Name, Node, NodeId, NodeMap, NodeSet, Nodes,
+	Placement, Program, UnsignedTexels, WhenArm, WhenNode,
 };
 pub(crate) use ast::{FLOAT_INPUT_ATTACHMENT, UNSIGNED_INPUT_ATTACHMENT, STORAGE_IMAGE_3D, UNSIGNED_TEXTURE_2D, UNSIGNED_TEXTURE_3D};
 pub use layers::place_descriptors;
@@ -102,7 +103,7 @@ mod tests {
 	fn main_statements<'a>(program: &'a Program<'_>) -> &'a [NodeId] {
 		let main = program.get_main().expect("expected main");
 		match program[main].node() {
-			Nodes::Function { statements, .. } => statements,
+			Nodes::Function(function) => &function.statements,
 			_ => panic!("expected main function"),
 		}
 	}
@@ -163,14 +164,14 @@ mod tests {
 		let Nodes::Expression(Expressions::Operator { right, .. }) = program[main_statements(&program)[0]].node() else {
 			panic!("expected color assignment");
 		};
-		let Nodes::Expression(Expressions::IntrinsicCall { intrinsic, arguments, .. }) = program[right].node() else {
+		let Nodes::Expression(Expressions::IntrinsicCall(call)) = program[right].node() else {
 			panic!("expected sample call");
 		};
-		let Nodes::Intrinsic { name, elements, .. } = program[intrinsic].node() else {
+		let Nodes::Intrinsic { name, elements, .. } = program[call.intrinsic].node() else {
 			panic!("expected intrinsic");
 		};
 		let params = elements.iter().filter(|e| matches!(program[*e].node(), Nodes::Parameter { .. })).count();
-		assert_eq!((program.text(*name), params, arguments.len()), ("sample", 3, 3));
+		assert_eq!((program.text(*name), params, call.arguments.len()), ("sample", 3, 3));
 	}
 
 	#[test]
@@ -189,30 +190,32 @@ mod tests {
 
 		assert!(matches!(
 			root_child(&program, "data"),
-			Nodes::Binding { slot: 0, read: true, write: true, memory_class: BufferMemoryClass::Device, r#type: BindingTypes::Buffer { members }, count: None, .. }
-			if members.iter().map(|m| program.name(*m)).collect::<Vec<_>>() == [Some("value"), Some("weight")]
+			Nodes::Binding(b) if b.slot == 0 && b.read && b.write && b.memory_class == BufferMemoryClass::Device && b.count.is_none()
+				&& matches!(&b.r#type, BindingTypes::Buffer { members } if members.iter().map(|m| program.name(*m)).collect::<Vec<_>>() == [Some("value"), Some("weight")])
 		));
 		assert!(matches!(
 			root_child(&program, "texture"),
-			Nodes::Binding { slot: 1, read: true, write: false, r#type: BindingTypes::CombinedImageSampler { format, .. }, .. } if format.is_empty()
+			Nodes::Binding(b) if b.slot == 1 && b.read && !b.write
+				&& matches!(&b.r#type, BindingTypes::CombinedImageSampler { format, .. } if format.is_empty())
 		));
 		assert!(matches!(
 			root_child(&program, "texture_array"),
-			Nodes::Binding { slot: 2, r#type: BindingTypes::CombinedImageSampler { format, .. }, count: Some(c), .. }
-			if format == "ArrayTexture2D" && c.get() == 16
+			Nodes::Binding(b) if b.slot == 2 && b.count.is_some_and(|c| c.get() == 16)
+				&& matches!(&b.r#type, BindingTypes::CombinedImageSampler { format, .. } if format == "ArrayTexture2D")
 		));
 		assert!(matches!(
 			root_child(&program, "volume"),
-			Nodes::Binding { r#type: BindingTypes::CombinedImageSampler { format, .. }, .. } if format == "Texture3D"
+			Nodes::Binding(b) if matches!(&b.r#type, BindingTypes::CombinedImageSampler { format, .. } if format == "Texture3D")
 		));
 		assert!(matches!(
 			root_child(&program, "result"),
-			Nodes::Binding { slot: 4, read: false, write: true, r#type: BindingTypes::Image { format, shape: crate::ImageShape::Flat }, .. }
-			if format.as_deref() == Some("rgba16f")
+			Nodes::Binding(b) if b.slot == 4 && !b.read && b.write
+				&& matches!(&b.r#type, BindingTypes::Image { format, shape: crate::ImageShape::Flat } if format.as_deref() == Some("rgba16f"))
 		));
 		assert!(matches!(
 			root_child(&program, "unformatted_result"),
-			Nodes::Binding { slot: 5, read: false, write: true, r#type: BindingTypes::Image { format: None, shape: crate::ImageShape::Flat }, .. }
+			Nodes::Binding(b) if b.slot == 5 && !b.read && b.write
+				&& matches!(&b.r#type, BindingTypes::Image { format: None, shape: crate::ImageShape::Flat })
 		));
 	}
 
@@ -242,7 +245,7 @@ mod tests {
 		}
 		assert!(matches!(
 			root_child(&fragment, "instances"),
-			Nodes::Binding { r#type: BindingTypes::BufferArray { element, .. }, .. } if fragment.name(*element) == Some("Instance")
+			Nodes::Binding(b) if matches!(b.r#type, BindingTypes::BufferArray { element, .. } if fragment.name(element) == Some("Instance"))
 		));
 		assert_eq!(io_field(&fragment, "_besl_output_color").1, 0);
 	}
@@ -285,8 +288,8 @@ mod tests {
 		let program = lex(&builtins, "faces: descriptor<{ type: StorageImageArray<rgba16f>, binding: 0, access: write }>; main: fn (input: StageInput) -> void { write(faces[input.thread_layer], input.thread_id, vec4f(1.0, 1.0, 1.0, 1.0)); }");
 		assert!(matches!(
 			root_child(&program, "faces"),
-			Nodes::Binding { r#type: BindingTypes::Image { format, shape: crate::ImageShape::Layered }, count: None, .. }
-			if format.as_deref() == Some("rgba16f")
+			Nodes::Binding(b) if b.count.is_none()
+				&& matches!(&b.r#type, BindingTypes::Image { format, shape: crate::ImageShape::Layered } if format.as_deref() == Some("rgba16f"))
 		));
 	}
 
@@ -297,8 +300,8 @@ mod tests {
 		let program = lex(&builtins, "cells: descriptor<{ type: StorageImage3D<rgba16f>, binding: 0, access: read_write }>; main: fn (input: StageInput) -> void { let size: vec3u = image_size(cells); let cell: vec3u = vec3u(input.thread_id.x, input.thread_id.y, input.thread_layer); let old: vec4f = image_load(cells, cell); write(cells, cell, old); }");
 		assert!(matches!(
 			root_child(&program, "cells"),
-			Nodes::Binding { r#type: BindingTypes::Image { format, shape: crate::ImageShape::Volume }, count: None, .. }
-			if format.as_deref() == Some("rgba16f")
+			Nodes::Binding(b) if b.count.is_none()
+				&& matches!(&b.r#type, BindingTypes::Image { format, shape: crate::ImageShape::Volume } if format.as_deref() == Some("rgba16f"))
 		));
 	}
 
@@ -318,7 +321,10 @@ mod tests {
 			}
 		"#);
 		let sampler = |name: &str| match root_child(&program, name) {
-			Nodes::Binding { r#type: BindingTypes::CombinedImageSampler { sampler, .. }, .. } => *sampler,
+			Nodes::Binding(b) => match &b.r#type {
+				BindingTypes::CombinedImageSampler { sampler, .. } => *sampler,
+				_ => panic!("expected texture binding {name}"),
+			},
 			_ => panic!("expected texture binding {name}"),
 		};
 		let expected = crate::SamplerState {
@@ -351,7 +357,10 @@ mod tests {
 			}
 		"#);
 		let texture = |name: &str| match root_child(&program, name) {
-			Nodes::Binding { r#type: BindingTypes::CombinedImageSampler { format, texels, .. }, .. } => (format.as_str(), *texels),
+			Nodes::Binding(b) => match &b.r#type {
+				BindingTypes::CombinedImageSampler { format, texels, .. } => (format.as_str(), *texels),
+				_ => panic!("expected texture binding {name}"),
+			},
 			_ => panic!("expected texture binding {name}"),
 		};
 		assert_eq!(texture("packed"), ("", Some(UnsignedTexels::R32)));
@@ -385,7 +394,7 @@ mod tests {
 			main: fn () -> void { let color: vec4f = load(albedo); let normal: vec4u = load(packed_normal); color; normal; }
 		"#);
 		let attachment = |name: &str| match root_child(&program, name) {
-			Nodes::Binding { r#type, .. } => r#type.clone(),
+			Nodes::Binding(b) => b.r#type.clone(),
 			_ => panic!("expected input attachment binding {name}"),
 		};
 		assert_eq!(attachment("albedo"), BindingTypes::InputAttachment { texels: None, attachment: 0 });
@@ -444,8 +453,8 @@ mod tests {
 		let builtins = Builtins::new();
 		let program = lex(&builtins, "count: fn (n: u32) -> u32 { return count(n); }");
 		let count = program.get_child(program.root(), "count").expect("count");
-		let Nodes::Function { statements, .. } = program[count].node() else { panic!("expected fn") };
-		let Nodes::Expression(Expressions::Return { value: Some(value) }) = program[statements[0]].node() else { panic!("expected return") };
+		let Nodes::Function(function) = program[count].node() else { panic!("expected fn") };
+		let Nodes::Expression(Expressions::Return { value: Some(value) }) = program[function.statements[0]].node() else { panic!("expected return") };
 		let Nodes::Expression(Expressions::FunctionCall { function, .. }) = program[value].node() else { panic!("expected call") };
 		assert_eq!(*function, count);
 	}
@@ -482,8 +491,7 @@ mod tests {
 		assert_eq!(program.text(*name), binding);
 		assert!(matches!(
 			program[source].node(),
-			Nodes::Binding { r#type: BindingTypes::BufferArray { fixed: Some(fixed), .. }, .. }
-			if fixed.count.get() == count && fixed.alias == alias
+			Nodes::Binding(b) if matches!(&b.r#type, BindingTypes::BufferArray { fixed: Some(fixed), .. } if fixed.count.get() == count && fixed.alias == alias)
 		));
 	}
 
@@ -547,13 +555,13 @@ mod tests {
 		let program = lex(&builtins,
 			"main: fn () -> void { let n: u32 = 0; when n { 0 | 1 => n = 1, 1 | 2 => n = 2, 0 => n = 3, 3 | _ => n = 4, 4 => n = 5 } }",
 		);
-		let Nodes::When { r#type, arms, default, .. } = program[main_statements(&program)[1]].node() else {
+		let Nodes::When(when) = program[main_statements(&program)[1]].node() else {
 			panic!("expected when");
 		};
-		assert_eq!(program.name(*r#type), Some("u32"));
-		let labels: Vec<&[i64]> = arms.iter().map(|arm| arm.values.as_slice()).collect();
+		assert_eq!(program.name(when.r#type), Some("u32"));
+		let labels: Vec<&[i64]> = when.arms.iter().map(|arm| arm.values.as_slice()).collect();
 		assert_eq!(labels, [&[0, 1][..], &[2]]);
-		assert_eq!(default.len(), 1);
+		assert_eq!(when.default.len(), 1);
 	}
 
 	#[test]
@@ -561,7 +569,7 @@ mod tests {
 		let builtins = Builtins::new();
 		let program = lex(&builtins, "Config: struct { main: u32, }\nmain: fn () -> void { }");
 		let main = program.get_main().expect("main function should be found");
-		assert!(matches!(program[main].node(), Nodes::Function { name, .. } if program.text(*name) == "main"));
+		assert!(matches!(program[main].node(), Nodes::Function(f) if program.text(f.name) == "main"));
 		assert!(lex(&builtins, "Config: struct { main: u32, }").get_main().is_none());
 	}
 
@@ -796,8 +804,8 @@ mod tests {
 		let expected = [("max", "f32"), ("min", "f32"), ("max", "vec3f"), ("clamp", "vec3f")];
 		for (statement, (expected_name, expected_type)) in main_statements(&program)[1..].iter().zip(expected) {
 			let Nodes::Expression(Expressions::Operator { right, .. }) = program[statement].node() else { panic!("expected assignment") };
-			let Nodes::Expression(Expressions::IntrinsicCall { intrinsic, .. }) = program[right].node() else { panic!("expected intrinsic call") };
-			let Nodes::Intrinsic { name, r#return, .. } = program[intrinsic].node() else { panic!("expected intrinsic") };
+			let Nodes::Expression(Expressions::IntrinsicCall(call)) = program[right].node() else { panic!("expected intrinsic call") };
+			let Nodes::Intrinsic { name, r#return, .. } = program[call.intrinsic].node() else { panic!("expected intrinsic") };
 			assert_eq!((program.text(*name), program.name(*r#return)), (expected_name, Some(expected_type)));
 		}
 	}

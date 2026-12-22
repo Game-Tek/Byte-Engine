@@ -113,10 +113,12 @@ pub(super) fn pack_bool_members(program: &mut Program, root: &NodeId) -> Result<
 	for (container, members) in containers.iter().zip(packed_members) {
 		match program[container].node_mut() {
 			Nodes::Struct { fields: list, .. } | Nodes::PushConstant { members: list } => *list = members,
-			Nodes::Binding {
-				r#type: super::ast::BindingTypes::Buffer { members: list },
-				..
-			} => *list = members,
+			Nodes::Binding(binding) => {
+				let super::ast::BindingTypes::Buffer { members: list } = &mut binding.r#type else {
+					unreachable!("Only member containers are collected");
+				};
+				*list = members;
+			}
 			_ => unreachable!("Only member containers are collected"),
 		}
 	}
@@ -127,12 +129,14 @@ pub(super) fn pack_bool_members(program: &mut Program, root: &NodeId) -> Result<
 /// the members of layers.
 fn collect_containers(program: &Program, scope: &NodeId, names: TypeNames, containers: &mut Vec<NodeId>) {
 	let node = &program[scope];
-	let (Nodes::Scope { children, .. } | Nodes::Layer { members: children, .. }) = node.node() else {
-		return;
+	let children = match node.node() {
+		Nodes::Scope { children, .. } => children,
+		Nodes::Layer(layer) => &layer.members,
+		_ => return,
 	};
 	for child in children {
 		let has_bool = match program[child].node() {
-			Nodes::Scope { .. } | Nodes::Layer { .. } => {
+			Nodes::Scope { .. } | Nodes::Layer(_) => {
 				collect_containers(program, child, names, containers);
 				false
 			}
@@ -140,13 +144,15 @@ fn collect_containers(program: &Program, scope: &NodeId, names: TypeNames, conta
 			Nodes::Struct {
 				template: None, fields, ..
 			}
-			| Nodes::PushConstant { members: fields }
-			| Nodes::Binding {
-				r#type: super::ast::BindingTypes::Buffer { members: fields },
-				..
-			} => fields
+			| Nodes::PushConstant { members: fields } => fields
 				.iter()
 				.any(|member| member_is_bool(program, member, names) || member_is_bool_array(program, member, names)),
+			Nodes::Binding(binding) => match &binding.r#type {
+				super::ast::BindingTypes::Buffer { members: fields } => fields
+					.iter()
+					.any(|member| member_is_bool(program, member, names) || member_is_bool_array(program, member, names)),
+				_ => false,
+			},
 			_ => false,
 		};
 		if has_bool {
@@ -168,11 +174,12 @@ fn plan_container(
 	let (container_name, members, is_struct) = match program[container].node() {
 		Nodes::Struct { name, fields, .. } => (format!("Struct `{}`", program.text(*name)), fields.clone(), true),
 		Nodes::PushConstant { members } => ("The push constant".to_string(), members.clone(), false),
-		Nodes::Binding {
-			name,
-			r#type: super::ast::BindingTypes::Buffer { members },
-			..
-		} => (format!("Buffer `{}`", program.text(*name)), members.clone(), false),
+		Nodes::Binding(binding) => match &binding.r#type {
+			super::ast::BindingTypes::Buffer { members } => {
+				(format!("Buffer `{}`", program.text(binding.name)), members.clone(), false)
+			}
+			_ => unreachable!("Only member containers are collected"),
+		},
 		_ => unreachable!("Only member containers are collected"),
 	};
 
@@ -243,7 +250,7 @@ fn rewrite_declarations(
 				rewrite_declarations(program, child, packing, visited)?;
 				false
 			}
-			Nodes::Function { .. } | Nodes::Const { .. } => true,
+			Nodes::Function(_) | Nodes::Const { .. } => true,
 			_ => false,
 		};
 		if is_body {
@@ -415,8 +422,8 @@ fn construct(
 /// Builds `value ? mask : 0` as a `u32`, folding a literal `true` or `false`.
 fn bit_value(program: &mut Program, value: &NodeId, mask: u32) -> NodeId {
 	match program[value].node() {
-		Nodes::Expression(Expressions::Literal { value }) if value == "true" => return literal(program, mask),
-		Nodes::Expression(Expressions::Literal { value }) if value == "false" => return literal(program, 0),
+		Nodes::Expression(Expressions::Literal { value }) if program.text(*value) == "true" => return literal(program, mask),
+		Nodes::Expression(Expressions::Literal { value }) if program.text(*value) == "false" => return literal(program, 0),
 		_ => {}
 	}
 	let if_true = literal(program, mask);
@@ -468,9 +475,13 @@ fn reject_write_only_buffer(program: &Program, place: &NodeId, base: Option<&Nod
 		return Ok(());
 	};
 	let binding = &program[binding];
-	let Nodes::Binding { name, read: false, .. } = binding.node() else {
+	let Nodes::Binding(binding) = binding.node() else {
 		return Ok(());
 	};
+	if binding.read {
+		return Ok(());
+	}
+	let name = &binding.name;
 	let member = match program[place].node() {
 		Nodes::Expression(Expressions::Accessor { right, .. }) => program.name(*right).unwrap_or_default(),
 		_ => "",
@@ -485,9 +496,9 @@ fn reject_write_only_buffer(program: &Program, place: &NodeId, base: Option<&Nod
 /// Returns the binding a place such as `values[i].record` is rooted in, or `None` when it is rooted in a local.
 fn written_binding(program: &Program, place: &NodeId) -> Option<NodeId> {
 	match program[place].node() {
-		Nodes::Binding { .. } => Some(*place),
+		Nodes::Binding(_) => Some(*place),
 		Nodes::Expression(Expressions::Member { source, .. }) => {
-			matches!(program[source].node(), Nodes::Binding { .. }).then(|| *source)
+			matches!(program[source].node(), Nodes::Binding(_)).then(|| *source)
 		}
 		Nodes::Expression(Expressions::Accessor { left, .. }) => written_binding(program, left),
 		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
@@ -513,12 +524,12 @@ fn first_side_effecting_call(program: &Program, expression: &NodeId, visited: &m
 	match node.node() {
 		Nodes::Expression(Expressions::FunctionCall { function, .. }) => {
 			let target = &program[function];
-			if let Nodes::Function { name, .. } = target.node() {
-				return Some(program.text(*name).to_string());
+			if let Nodes::Function(function) = target.node() {
+				return Some(program.text(function.name).to_string());
 			}
 		}
-		Nodes::Expression(Expressions::IntrinsicCall { intrinsic, .. }) => {
-			if let Some(name) = program.name(*intrinsic).filter(|name| name.starts_with("atomic_")) {
+		Nodes::Expression(Expressions::IntrinsicCall(call)) => {
+			if let Some(name) = program.name(call.intrinsic).filter(|name| name.starts_with("atomic_")) {
 				return Some(name.to_string());
 			}
 		}
@@ -591,12 +602,8 @@ fn expression(program: &mut Program, expression: Expressions) -> NodeId {
 }
 
 fn literal(program: &mut Program, value: u32) -> NodeId {
-	expression(
-		program,
-		Expressions::Literal {
-			value: value.to_string(),
-		},
-	)
+	let value = program.intern(&value.to_string());
+	expression(program, Expressions::Literal { value })
 }
 
 fn operator(program: &mut Program, operator: Operators, left: NodeId, right: NodeId) -> NodeId {
@@ -606,12 +613,5 @@ fn operator(program: &mut Program, operator: Operators, left: NodeId, right: Nod
 /// Calls the conversion intrinsic `intrinsic` on `value`. Conversions have no body, so the call's elements are its
 /// argument.
 fn convert(program: &mut Program, intrinsic: NodeId, value: NodeId) -> NodeId {
-	expression(
-		program,
-		Expressions::IntrinsicCall {
-			intrinsic,
-			arguments: vec![value],
-			elements: vec![value],
-		},
-	)
+	expression(program, Expressions::intrinsic_call(intrinsic, vec![value], vec![value]))
 }

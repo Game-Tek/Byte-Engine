@@ -24,10 +24,8 @@ impl<'p> Generator<'p> {
 	pub(crate) fn emit_buffer_binding_structs(&mut self, string: &mut String, bindings: &[&besl::NodeId]) {
 		let program = self.program;
 		for binding in bindings {
-			if let besl::Nodes::Binding {
-				r#type: besl::BindingTypes::Buffer { members },
-				..
-			} = program[*binding].node()
+			if let besl::Nodes::Binding(binding_node) = program[*binding].node()
+				&& let besl::BindingTypes::Buffer { members } = &binding_node.r#type
 			{
 				self.emit_buffer_binding_struct(string, binding, members.as_slice());
 			}
@@ -70,7 +68,7 @@ impl<'p> Generator<'p> {
 	) {
 		let vertex = matches!(stage, Stages::Vertex);
 		let return_type = match self.program[main_function_node].node() {
-			besl::Nodes::Function { return_type, .. } => Some(*return_type),
+			besl::Nodes::Function(function) => Some(function.return_type),
 			_ => None,
 		};
 		self.emit_shader_module(
@@ -404,9 +402,10 @@ impl<'p> Generator<'p> {
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
-		let besl::Nodes::Function { statements, .. } = node.node() else {
+		let besl::Nodes::Function(main_fn) = node.node() else {
 			return;
 		};
+		let statements = &main_fn.statements;
 		let formatting = ShaderFormatting::new(self.minified);
 
 		string.push_str("vertex VertexOutput ");
@@ -468,12 +467,10 @@ impl<'p> Generator<'p> {
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
-		let besl::Nodes::Function {
-			statements, return_type, ..
-		} = node.node()
-		else {
+		let besl::Nodes::Function(main_fn) = node.node() else {
 			return;
 		};
+		let (statements, return_type) = (&main_fn.statements, &main_fn.return_type);
 		let formatting = ShaderFormatting::new(self.minified);
 		let return_type_name = program.name(*return_type).unwrap_or("void").to_string();
 		let returns_explicit_output = return_type_name != "void";
@@ -650,14 +647,13 @@ impl<'p> Generator<'p> {
 		let mut field_count = output_members.len();
 		let mut input_attachment_fields = Vec::with_capacity(self.input_attachments.len());
 		for &binding_node in &self.input_attachments {
-			let besl::Nodes::Binding {
-				name,
-				r#type: besl::BindingTypes::InputAttachment { texels, attachment },
-				..
-			} = program[binding_node].node()
-			else {
+			let besl::Nodes::Binding(binding) = program[binding_node].node() else {
 				continue;
 			};
+			let besl::BindingTypes::InputAttachment { texels, attachment } = &binding.r#type else {
+				continue;
+			};
+			let name = &binding.name;
 			if let Some((_, existing_member)) = output_members.iter().find(|(location, _)| location == attachment) {
 				input_attachment_fields.push((binding_node, existing_member.clone()));
 				continue;

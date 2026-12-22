@@ -251,7 +251,7 @@ impl ProgramEvaluation {
 fn reflect_ray_payload(program: &besl::Program, main: &besl::NodeId) -> Result<Option<RayPayload>, String> {
 	// Entry normalization leaves a closest hit's payload as the only parameter of `main`.
 	let closest_hit_payload = match program[main].node() {
-		besl::Nodes::Function { params, .. } => params.iter().find_map(|parameter| match program[parameter].node() {
+		besl::Nodes::Function(function) => function.params.iter().find_map(|parameter| match program[parameter].node() {
 			besl::Nodes::Parameter { r#type, .. } => Some(*r#type),
 			_ => None,
 		}),
@@ -264,8 +264,8 @@ fn reflect_ray_payload(program: &besl::Program, main: &besl::NodeId) -> Result<O
 		crate::shader::graph::dependency_order(program, main)
 			.iter()
 			.find_map(|node| match program[node].node() {
-				besl::Nodes::Expression(besl::Expressions::IntrinsicCall { intrinsic, .. }) => {
-					match program[intrinsic].node() {
+				besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) => {
+					match program[call.intrinsic].node() {
 						besl::Nodes::Intrinsic { name, r#return, .. } if *name == invoke => Some(*r#return),
 						_ => None,
 					}
@@ -317,7 +317,7 @@ pub(crate) fn collect_bindings(program: &besl::Program, node: &besl::NodeId) -> 
 		.iter()
 		.map(|node| {
 			let layout = match program[node].node() {
-				besl::Nodes::Binding { layout, .. } => layout.as_deref(),
+				besl::Nodes::Binding(binding) => binding.layout.as_deref(),
 				_ => None,
 			};
 			Ok((layout, reflect_binding(program, node)?))
@@ -368,7 +368,7 @@ pub(crate) fn collect_set_nodes(program: &besl::Program, scope: &besl::NodeId) -
 	let mut sets = Vec::<ProgramSet>::new();
 	for node in declared {
 		let (layout, placement) = match program[node].node() {
-			besl::Nodes::Binding { layout, placement, .. } => (layout.clone(), *placement),
+			besl::Nodes::Binding(binding) => (binding.layout.clone(), binding.placement),
 			_ => continue,
 		};
 		// A binding of a layer `main` doesn't take belongs to no set of the program.
@@ -411,7 +411,7 @@ pub(crate) fn collect_set_nodes(program: &besl::Program, scope: &besl::NodeId) -
 /// Returns the slot of a binding node, its number within its set.
 fn binding_slot(program: &besl::Program, node: &besl::NodeId) -> u32 {
 	match program[node].node() {
-		besl::Nodes::Binding { slot, .. } => *slot,
+		besl::Nodes::Binding(binding) => binding.slot,
 		_ => u32::MAX,
 	}
 }
@@ -435,7 +435,13 @@ fn collect_binding_nodes(program: &besl::Program, node: &besl::NodeId) -> Result
 /// Reflects the persisted metadata of one binding node.
 fn reflect_binding(program: &besl::Program, node: &besl::NodeId) -> Result<BindingUsage, String> {
 	let node = &program[node];
-	let besl::Nodes::Binding {
+	let besl::Nodes::Binding(binding) = node.node() else {
+		return Err(
+			"Invalid binding node. The most likely cause is that reflection collected a node that is not a binding."
+				.to_string(),
+		);
+	};
+	let besl::BindingNode {
 		name,
 		slot,
 		read,
@@ -443,13 +449,7 @@ fn reflect_binding(program: &besl::Program, node: &besl::NodeId) -> Result<Bindi
 		r#type,
 		count,
 		..
-	} = node.node()
-	else {
-		return Err(
-			"Invalid binding node. The most likely cause is that reflection collected a node that is not a binding."
-				.to_string(),
-		);
-	};
+	} = binding.as_ref();
 
 	let (kind, buffer_stride) = match r#type {
 		besl::BindingTypes::Buffer { members } => (
@@ -512,12 +512,12 @@ fn build_bindings(program: &besl::Program, node: &besl::NodeId, state: &mut Bind
 	let node_ref = node_borrow.node();
 
 	match node_ref {
-		besl::Nodes::Function { statements, .. } => {
-			for statement in statements {
+		besl::Nodes::Function(function) => {
+			for statement in &function.statements {
 				build_bindings(program, statement, state);
 			}
 		}
-		branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => {
+		branch @ (besl::Nodes::Conditional(_) | besl::Nodes::When(_)) => {
 			for child in branch.branch_children() {
 				build_bindings(program, child, state);
 			}
@@ -545,9 +545,9 @@ fn build_bindings(program: &besl::Program, node: &besl::NodeId, state: &mut Bind
 					build_bindings(program, argument, state);
 				}
 			}
-			besl::Expressions::IntrinsicCall { arguments, elements, .. } => {
+			besl::Expressions::IntrinsicCall(call) => {
 				// Intrinsic lowering emits the instantiated elements, not the definition template.
-				for element in arguments.iter().chain(elements) {
+				for element in call.arguments.iter().chain(&call.elements) {
 					build_bindings(program, element, state);
 				}
 			}
@@ -590,9 +590,10 @@ fn build_bindings(program: &besl::Program, node: &besl::NodeId, state: &mut Bind
 			| besl::Expressions::Break
 			| besl::Expressions::Bail { .. } => {}
 		},
-		besl::Nodes::Binding { slot, layout, .. } => {
+		besl::Nodes::Binding(binding) => {
+			let (slot, layout) = (&binding.slot, &binding.layout);
 			let duplicate = state.nodes.iter().any(|collected| {
-				matches!(program[collected].node(), besl::Nodes::Binding { slot: collected, layout: collected_layout, .. } if collected == slot && collected_layout == layout)
+				matches!(program[collected].node(), besl::Nodes::Binding(collected) if collected.slot == *slot && collected.layout == *layout)
 			});
 			if duplicate {
 				state.error = Some(format!(
@@ -629,10 +630,13 @@ fn build_bindings(program: &besl::Program, node: &besl::NodeId, state: &mut Bind
 				build_bindings(program, child, state);
 			}
 		}
-		besl::Nodes::Struct { fields: nested, .. }
-		| besl::Nodes::Scope { children: nested, .. }
-		| besl::Nodes::Layer { members: nested, .. } => {
+		besl::Nodes::Struct { fields: nested, .. } | besl::Nodes::Scope { children: nested, .. } => {
 			for child in nested {
+				build_bindings(program, child, state);
+			}
+		}
+		besl::Nodes::Layer(layer) => {
+			for child in &layer.members {
 				build_bindings(program, child, state);
 			}
 		}

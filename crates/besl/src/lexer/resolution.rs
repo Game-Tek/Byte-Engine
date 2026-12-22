@@ -32,13 +32,9 @@ fn find_reference(program: &Program, chain: &[NodeId], name: Name) -> Option<Nod
 	for node in chain.iter().rev() {
 		let reference = match program[node].node() {
 			Nodes::Intrinsic { .. } => find_descendant(program, node, name, DescendantSearch::Any),
-			Nodes::Function {
-				name: function_name,
-				params,
-				..
-			} => (*function_name == name)
+			Nodes::Function(function) => (function.name == name)
 				.then_some(*node)
-				.or_else(|| find_named_child(program, params, name)),
+				.or_else(|| find_named_child(program, &function.params, name)),
 			_ => find_descendant(program, node, name, DescendantSearch::NonIntrinsic),
 		};
 
@@ -393,11 +389,12 @@ pub(super) fn resolve_accessed_member(program: &Program, left: &NodeId, name: &s
 	if let Some(source) = expression_source(program, left) {
 		let source = &program[source];
 		match source.node() {
-			Nodes::Binding {
-				r#type: BindingTypes::Buffer { members },
-				..
+			Nodes::Binding(binding) => {
+				if let BindingTypes::Buffer { members } = &binding.r#type {
+					return find_member(members).ok_or_else(|| missing(owner(source)));
+				}
 			}
-			| Nodes::PushConstant { members } => {
+			Nodes::PushConstant { members } => {
 				return find_member(members).ok_or_else(|| missing(owner(source)));
 			}
 			_ => {}
@@ -432,9 +429,9 @@ pub(super) fn find_descendant(program: &Program, node: &NodeId, child_name: Name
 		Nodes::Struct { .. }
 		| Nodes::Member { .. }
 		| Nodes::Parameter { .. }
-		| Nodes::Function { .. }
+		| Nodes::Function(_)
 		| Nodes::PushConstant { .. }
-		| Nodes::Binding { .. }
+		| Nodes::Binding(_)
 			if mode == DescendantSearch::NonIntrinsic =>
 		{
 			None
@@ -457,18 +454,15 @@ pub(super) fn find_descendant(program: &Program, node: &NodeId, child_name: Name
 			}
 		}
 		Nodes::Member { r#type, .. } | Nodes::Parameter { r#type, .. } => find_descendant(program, r#type, child_name, mode),
-		Nodes::Function { params, statements, .. } => find_in_function(program, params, statements, child_name, mode),
+		Nodes::Function(function) => find_in_function(program, &function.params, &function.statements, child_name, mode),
 		// Control-flow statements own their block scopes, so later statements never see declarations inside them.
-		Nodes::Conditional { .. } | Nodes::When { .. } | Nodes::ForLoop { .. } => None,
+		Nodes::Conditional(_) | Nodes::When(_) | Nodes::ForLoop { .. } => None,
 		Nodes::Expression(expression) => find_in_expression(program, expression, child_name, mode),
-		Nodes::Binding {
-			r#type: BindingTypes::Buffer { members },
-			..
-		} => find_in_descendants(program, members, child_name, mode),
-		Nodes::Binding {
-			r#type: BindingTypes::BufferArray { element, .. },
-			..
-		} => find_descendant(program, element, child_name, mode),
+		Nodes::Binding(binding) => match &binding.r#type {
+			BindingTypes::Buffer { members } => find_in_descendants(program, members, child_name, mode),
+			BindingTypes::BufferArray { element, .. } => find_descendant(program, element, child_name, mode),
+			_ => None,
+		},
 		Nodes::Input { format, .. }
 		| Nodes::Output { format, .. }
 		| Nodes::TaskPayload { format, .. }
@@ -555,8 +549,8 @@ pub(super) fn find_in_expression(
 		Expressions::Accessor { left, right } => {
 			find_descendant(program, right, child_name, mode).or_else(|| find_descendant(program, left, child_name, mode))
 		}
-		Expressions::IntrinsicCall { intrinsic, .. } => {
-			let intrinsic = &program[intrinsic];
+		Expressions::IntrinsicCall(call) => {
+			let intrinsic = &program[call.intrinsic];
 			if let Nodes::Intrinsic { r#return, .. } = intrinsic.node() {
 				find_descendant(program, r#return, child_name, mode)
 			} else {
@@ -673,7 +667,7 @@ pub fn infer_expression_type(program: &Program, expression: &NodeId) -> Option<N
 		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
 			infer_expression_type(program, &elements[0])
 		}
-		Nodes::Expression(Expressions::Literal { value }) => infer_literal_type(program, value),
+		Nodes::Expression(Expressions::Literal { value }) => infer_literal_type(program, program.text(*value)),
 		Nodes::Expression(Expressions::VariableDeclaration { r#type, .. }) => Some(*r#type),
 		Nodes::Expression(Expressions::Member { source, .. }) => infer_member_type(program, source),
 		Nodes::Expression(Expressions::Accessor { left, right }) => {
@@ -691,7 +685,7 @@ pub fn infer_expression_type(program: &Program, expression: &NodeId) -> Option<N
 			}
 		}
 		Nodes::Expression(Expressions::FunctionCall { function, .. }) => infer_callable_return_type(program, function),
-		Nodes::Expression(Expressions::IntrinsicCall { intrinsic, .. }) => infer_callable_return_type(program, intrinsic),
+		Nodes::Expression(Expressions::IntrinsicCall(call)) => infer_callable_return_type(program, &call.intrinsic),
 		Nodes::Expression(Expressions::Operator { operator, left, right }) => {
 			infer_operator_result_type(program, operator, left, right)
 		}
@@ -723,10 +717,10 @@ fn runtime_buffer_array_element(program: &Program, expression: &NodeId) -> Optio
 	let source = expression_source(program, expression)?;
 	let borrowed = &program[source];
 	match borrowed.node() {
-		Nodes::Binding {
-			r#type: BindingTypes::BufferArray { element, .. },
-			..
-		} => Some(*element),
+		Nodes::Binding(binding) => match &binding.r#type {
+			BindingTypes::BufferArray { element, .. } => Some(*element),
+			_ => None,
+		},
 		_ => None,
 	}
 }
@@ -736,10 +730,7 @@ pub(super) fn is_layered_image_reference(program: &Program, expression: &NodeId)
 	expression_source(program, expression).is_some_and(|source| {
 		matches!(
 			program[source].node(),
-			Nodes::Binding {
-				r#type: BindingTypes::Image { shape: crate::ImageShape::Layered, .. },
-				..
-			}
+			Nodes::Binding(binding) if matches!(binding.r#type, BindingTypes::Image { shape: crate::ImageShape::Layered, .. })
 		)
 	})
 }
@@ -750,7 +741,9 @@ pub(super) fn is_sampled_texture(program: &Program, expression: &NodeId) -> bool
 		expression_source(program, expression).is_some_and(|source| {
 			matches!(
 				program[source].node(),
-				Nodes::Binding { r#type: BindingTypes::CombinedImageSampler { .. }, count, .. } if count.is_some() == array
+				Nodes::Binding(binding)
+					if matches!(binding.r#type, BindingTypes::CombinedImageSampler { .. })
+						&& binding.count.is_some() == array
 			)
 		})
 	};
@@ -767,7 +760,7 @@ pub(super) fn is_sampled_texture(program: &Program, expression: &NodeId) -> bool
 fn expression_source(program: &Program, expression: &NodeId) -> Option<NodeId> {
 	let borrowed = &program[expression];
 	match borrowed.node() {
-		Nodes::Binding { .. } => Some(*expression),
+		Nodes::Binding(_) => Some(*expression),
 		Nodes::Expression(Expressions::Member { source, .. }) => Some(*source),
 		Nodes::Expression(Expressions::Accessor { right, .. }) if !is_index(program, right) => {
 			expression_source(program, right)
@@ -855,42 +848,34 @@ pub(super) fn infer_member_type(program: &Program, source: &NodeId) -> Option<No
 		| Nodes::Specialization { r#type, .. }
 		| Nodes::Const { r#type, .. } => Some(*r#type),
 		Nodes::Expression(Expressions::VariableDeclaration { r#type, .. }) => Some(*r#type),
-		// Integer textures expose unsigned built-in types so reads pick unsigned overloads; float textures stay untyped.
-		Nodes::Binding {
-			r#type: BindingTypes::CombinedImageSampler {
+		Nodes::Binding(binding) => match &binding.r#type {
+			// Integer textures expose unsigned built-in types so reads pick unsigned overloads; float textures stay untyped.
+			BindingTypes::CombinedImageSampler {
 				format, texels: Some(_), ..
-			},
-			count: None,
-			..
-		} => builtin_type(
-			program,
-			if format == "Texture3D" {
-				UNSIGNED_TEXTURE_3D
-			} else {
-				UNSIGNED_TEXTURE_2D
-			},
-		),
-		// A 3D storage image has a known type, so its intrinsics select the overloads that take a `vec3u` coordinate.
-		Nodes::Binding {
-			r#type: BindingTypes::Image {
+			} if binding.count.is_none() => builtin_type(
+				program,
+				if format == "Texture3D" {
+					UNSIGNED_TEXTURE_3D
+				} else {
+					UNSIGNED_TEXTURE_2D
+				},
+			),
+			// A 3D storage image has a known type, so its intrinsics select the overloads that take a `vec3u` coordinate.
+			BindingTypes::Image {
 				shape: crate::ImageShape::Volume,
 				..
-			},
-			count: None,
-			..
-		} => builtin_type(program, STORAGE_IMAGE_3D),
-		// An input attachment has a known type too, so `load` selects the overload of its texel kind.
-		Nodes::Binding {
-			r#type: BindingTypes::InputAttachment { texels, .. },
-			..
-		} => builtin_type(
-			program,
-			if texels.is_some() {
-				UNSIGNED_INPUT_ATTACHMENT
-			} else {
-				FLOAT_INPUT_ATTACHMENT
-			},
-		),
+			} if binding.count.is_none() => builtin_type(program, STORAGE_IMAGE_3D),
+			// An input attachment has a known type too, so `load` selects the overload of its texel kind.
+			BindingTypes::InputAttachment { texels, .. } => builtin_type(
+				program,
+				if texels.is_some() {
+					UNSIGNED_INPUT_ATTACHMENT
+				} else {
+					FLOAT_INPUT_ATTACHMENT
+				},
+			),
+			_ => None,
+		},
 		Nodes::Expression(Expressions::Member { source, name }) => {
 			let parent_type = infer_member_type(program, source)?;
 			find_named_member_type(program, &parent_type, *name)
@@ -952,7 +937,7 @@ pub(super) fn find_named_member_type(program: &Program, parent_type: &NodeId, me
 
 pub(super) fn infer_callable_return_type(program: &Program, callable: &NodeId) -> Option<NodeId> {
 	match program[callable].node() {
-		Nodes::Function { return_type, .. } => Some(*return_type),
+		Nodes::Function(function) => Some(function.return_type),
 		Nodes::Struct { .. } => Some(*callable),
 		Nodes::Intrinsic { r#return, .. } => Some(*r#return),
 		_ => None,
@@ -1045,11 +1030,11 @@ pub(super) fn expression_has_reliable_type(program: &Program, expression: &NodeI
 			Expressions::Literal { .. }
 			| Expressions::VariableDeclaration { .. }
 			| Expressions::FunctionCall { .. }
-			| Expressions::IntrinsicCall { .. },
+			| Expressions::IntrinsicCall(_),
 		) => true,
 		Nodes::Expression(Expressions::Member { source, .. }) => !matches!(
 			program[source].node(),
-			Nodes::Binding { .. } | Nodes::Input { .. } | Nodes::Output { .. }
+			Nodes::Binding(_) | Nodes::Input { .. } | Nodes::Output { .. }
 		),
 		Nodes::Expression(Expressions::Operator { left, right, .. }) => {
 			expression_has_reliable_type(program, left) && expression_has_reliable_type(program, right)
@@ -1107,11 +1092,7 @@ fn call_candidate(program: &Program, node: &NodeId, name: Name, parameters: &[No
 		Nodes::Intrinsic {
 			name: candidate_name, ..
 		} => *candidate_name == name && intrinsic_matches_parameters(program, node, parameters),
-		Nodes::Function {
-			name: candidate_name,
-			params,
-			..
-		} => *candidate_name == name && params.len() == parameters.len(),
+		Nodes::Function(function) => function.name == name && function.params.len() == parameters.len(),
 		Nodes::Struct {
 			name: candidate_name,
 			fields,
@@ -1145,7 +1126,7 @@ fn collect_intrinsic_local_declarations(program: &Program, node: &NodeId, declar
 			}
 		}
 		// Functions and constants are declarations the body refers to, not part of it.
-		Nodes::Function { .. } | Nodes::Const { .. } => {}
+		Nodes::Function(_) | Nodes::Const { .. } => {}
 		other => {
 			for child in other.children() {
 				collect_intrinsic_local_declarations(program, child, declarations);
@@ -1193,14 +1174,10 @@ fn instantiate_intrinsic_node(program: &mut Program, node: &NodeId, instantiatio
 			scope
 		}
 		Nodes::Expression(expression) => Node::expression(instantiate_intrinsic_expression(program, expression, instantiation)),
-		Nodes::Conditional {
-			condition,
-			statements,
-			else_branch,
-		} => {
-			let condition = instantiate_intrinsic_node(program, condition, instantiation);
-			let statements = instantiate_intrinsic_block(program, statements, instantiation);
-			let else_branch = else_branch.as_ref().map(|else_branch| match else_branch {
+		Nodes::Conditional(conditional) => {
+			let condition = instantiate_intrinsic_node(program, &conditional.condition, instantiation);
+			let statements = instantiate_intrinsic_block(program, &conditional.statements, instantiation);
+			let else_branch = conditional.else_branch.as_ref().map(|else_branch| match else_branch {
 				ElseBranch::Block(statements) => {
 					ElseBranch::Block(instantiate_intrinsic_block(program, statements, instantiation))
 				}
@@ -1208,22 +1185,18 @@ fn instantiate_intrinsic_node(program: &mut Program, node: &NodeId, instantiatio
 			});
 			Node::conditional(condition, statements, else_branch)
 		}
-		Nodes::When {
-			scrutinee,
-			r#type,
-			arms,
-			default,
-		} => {
-			let scrutinee = instantiate_intrinsic_node(program, scrutinee, instantiation);
-			let arms = arms
+		Nodes::When(when) => {
+			let scrutinee = instantiate_intrinsic_node(program, &when.scrutinee, instantiation);
+			let arms = when
+				.arms
 				.iter()
 				.map(|arm| WhenArm {
 					values: arm.values.clone(),
 					statements: instantiate_intrinsic_block(program, &arm.statements, instantiation),
 				})
 				.collect();
-			let default = instantiate_intrinsic_block(program, default, instantiation);
-			Node::when(scrutinee, *r#type, arms, default)
+			let default = instantiate_intrinsic_block(program, &when.default, instantiation);
+			Node::when(scrutinee, when.r#type, arms, default)
 		}
 		Nodes::ForLoop {
 			initializer,
@@ -1275,21 +1248,17 @@ fn instantiate_intrinsic_expression(
 				.map(|parameter| instantiate_intrinsic_node(program, parameter, instantiation))
 				.collect(),
 		},
-		Expressions::IntrinsicCall {
-			intrinsic,
-			arguments,
-			elements,
-		} => Expressions::IntrinsicCall {
-			intrinsic: *intrinsic,
-			arguments: arguments
+		Expressions::IntrinsicCall(call) => Expressions::intrinsic_call(
+			call.intrinsic,
+			call.arguments
 				.iter()
 				.map(|argument| instantiate_intrinsic_node(program, argument, instantiation))
 				.collect(),
-			elements: elements
+			call.elements
 				.iter()
 				.map(|element| instantiate_intrinsic_node(program, element, instantiation))
 				.collect(),
-		},
+		),
 		Expressions::Expression { elements } => Expressions::Expression {
 			elements: elements
 				.iter()
@@ -1317,7 +1286,7 @@ fn instantiate_intrinsic_expression(
 			name: *name,
 			r#type: *r#type,
 		},
-		Expressions::Literal { value } => Expressions::Literal { value: value.clone() },
+		Expressions::Literal { value } => Expressions::Literal { value: *value },
 		Expressions::Return { value } => Expressions::Return {
 			value: value
 				.as_ref()
@@ -1350,9 +1319,8 @@ mod tests {
 	}
 
 	fn literal(program: &mut Program, value: &str) -> NodeId {
-		program.add(Node::expression(Expressions::Literal {
-			value: value.to_string(),
-		}))
+		let value = program.intern(value);
+		program.add(Node::expression(Expressions::Literal { value }))
 	}
 
 	#[test]

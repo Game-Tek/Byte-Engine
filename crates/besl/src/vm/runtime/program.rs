@@ -147,6 +147,8 @@ pub struct ExecutableProgram {
 	pub(in super::super) invoke_payload: Option<ValueType>,
 	/// Whether `main` returns `| ()`, which only a fragment shader may, so a ray tracing pipeline rejects it.
 	pub(in super::super) main_bails: bool,
+	/// Names of workgroup-shared variables indexed by dense compile-time slot, used for error messages.
+	pub(in super::super) workgroup_names: Vec<String>,
 }
 
 impl std::fmt::Debug for ExecutableProgram {

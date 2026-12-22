@@ -12,9 +12,10 @@ impl<'a> Compiler<'a> {
 	) -> Result<usize, VmError> {
 		require_type(expected_type, &target.value_type)?;
 		let index = self.compile_index(target.index_expression.as_ref())?;
+		let slot = self.workgroup_slot(target.name);
 		Ok(self.emit_cold_to(|register| WorkgroupInstruction::LoadWorkgroup {
 			register,
-			name: target.name,
+			slot,
 			index,
 			count: target.count,
 		}))
@@ -36,9 +37,9 @@ impl<'a> Compiler<'a> {
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
 				self.compile_function_call_expression(function, parameters, expected_type)
 			}
-			Nodes::Expression(Expressions::IntrinsicCall {
-				intrinsic, arguments, ..
-			}) => self.compile_intrinsic_call_expression(intrinsic, arguments, expected_type),
+			Nodes::Expression(Expressions::IntrinsicCall(call)) => {
+				self.compile_intrinsic_call_expression(&call.intrinsic, &call.arguments, expected_type)
+			}
 			Nodes::Expression(Expressions::Operator {
 				operator: operator @ (Operators::LogicalAnd | Operators::LogicalOr),
 				left,
@@ -73,7 +74,7 @@ impl<'a> Compiler<'a> {
 				Ok(self.emit_arithmetic(operator, &left_type, &right_type, left, right))
 			}
 			Nodes::Expression(Expressions::Literal { value }) => {
-				let value = parse_literal(value, expected_type)?;
+				let value = parse_literal(self.program.text(*value), expected_type)?;
 				Ok(self.emit_literal(value))
 			}
 			Nodes::Expression(Expressions::Member { source, name }) => {
@@ -107,15 +108,13 @@ impl<'a> Compiler<'a> {
 						input,
 						value_type,
 					}))
-				} else if is_resource_type(expected_type) && matches!(self.program[source].node(), Nodes::Binding { .. }) {
+				} else if is_resource_type(expected_type) && matches!(self.program[source].node(), Nodes::Binding(_)) {
 					let (slot, layout) = {
 						let source_ref = &self.program[source];
-						let Nodes::Binding {
-							name, r#type, placement, ..
-						} = source_ref.node()
-						else {
+						let Nodes::Binding(binding) = source_ref.node() else {
 							unreachable!("Resource sources are checked before compiling the handle")
 						};
+						let (name, r#type, placement) = (&binding.name, &binding.r#type, &binding.placement);
 						let layout = match r#type {
 							BindingTypes::CombinedImageSampler { .. } => DescriptorLayout::Texture,
 							BindingTypes::Image { .. } => DescriptorLayout::Image,
@@ -397,7 +396,8 @@ impl<'a> Compiler<'a> {
 				self.infer_expression_type(&inner, expected_type)
 			}
 			Nodes::Expression(Expressions::Literal { value }) => {
-				if matches!(value.as_str(), "true" | "false") {
+				let value = self.program.text(*value);
+				if matches!(value, "true" | "false") {
 					return Ok(ValueType::Bool);
 				}
 				// Decimal and scientific notation remain floating-point when comparisons
@@ -445,8 +445,8 @@ impl<'a> Compiler<'a> {
 					}
 				}
 			}
-			Nodes::Expression(Expressions::IntrinsicCall { intrinsic, .. }) => {
-				let intrinsic = *intrinsic;
+			Nodes::Expression(Expressions::IntrinsicCall(call)) => {
+				let intrinsic = call.intrinsic;
 				resolve_callable_return_type(self.program, &intrinsic)
 			}
 			Nodes::Expression(Expressions::FunctionCall { function, .. }) => {

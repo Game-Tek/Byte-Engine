@@ -255,28 +255,26 @@ impl TaskOutputs {
 	}
 }
 
-/// The `WorkgroupState` struct holds the `workgroup` variables the lanes of one workgroup share.
+/// The `WorkgroupState` struct holds the `workgroup` variables the lanes of one workgroup share, indexed by dense
+/// compile-time slot.
 ///
 /// [`DescriptorBindings`] owns one and clears it when a run starts, so a workgroup never reads what an earlier one
 /// stored.
 #[derive(Default)]
 pub(in super::super) struct WorkgroupState {
-	values: FxHashMap<String, Vec<Option<Value>>>,
+	values: Vec<Vec<Option<Value>>>,
 }
 
 impl WorkgroupState {
-	/// Clears values from the previous workgroup while retaining its names and allocated map storage.
+	/// Clears values from the previous workgroup while retaining its allocated slot storage.
 	#[inline]
 	pub(in super::super) fn begin_workgroup(&mut self) {
-		if self.values.is_empty() {
-			return;
-		}
-		for values in self.values.values_mut() {
+		for values in &mut self.values {
 			values.fill(None);
 		}
 	}
 
-	fn element(&mut self, name: &str, index: usize, count: usize) -> Result<&mut Option<Value>, VmError> {
+	fn element(&mut self, slot: u32, name: &str, index: usize, count: usize) -> Result<&mut Option<Value>, VmError> {
 		if index >= count {
 			return Err(VmError::WorkgroupIndexOutOfBounds {
 				name: name.to_string(),
@@ -284,37 +282,54 @@ impl WorkgroupState {
 				count,
 			});
 		}
-		Ok(named_element(&mut self.values, name, index, count))
+		let slot = slot as usize;
+		if slot >= self.values.len() {
+			self.values.resize_with(slot + 1, Vec::new);
+		}
+		let values = &mut self.values[slot];
+		if values.len() != count {
+			values.clear();
+			values.resize(count, None);
+		}
+		Ok(&mut values[index])
 	}
 
 	/// Returns the element an earlier instruction initialized, for a load or an atomic.
-	fn initialized(&mut self, name: &str, index: usize, count: usize) -> Result<&mut Value, VmError> {
-		self.element(name, index, count)?
+	fn initialized(&mut self, slot: u32, name: &str, index: usize, count: usize) -> Result<&mut Value, VmError> {
+		self.element(slot, name, index, count)?
 			.as_mut()
 			.ok_or_else(|| VmError::UninitializedWorkgroupValue { name: name.to_string() })
 	}
 
 	/// Loads one value initialized by an earlier instruction of the running workgroup.
-	pub(in super::super) fn load(&mut self, name: &str, index: usize, count: usize) -> Result<Value, VmError> {
-		self.initialized(name, index, count).cloned()
+	pub(in super::super) fn load(&mut self, slot: u32, name: &str, index: usize, count: usize) -> Result<Value, VmError> {
+		self.initialized(slot, name, index, count).cloned()
 	}
 
 	/// Replaces one workgroup value.
-	pub(in super::super) fn store(&mut self, name: &str, index: usize, count: usize, value: Value) -> Result<(), VmError> {
-		*self.element(name, index, count)? = Some(value);
+	pub(in super::super) fn store(
+		&mut self,
+		slot: u32,
+		name: &str,
+		index: usize,
+		count: usize,
+		value: Value,
+	) -> Result<(), VmError> {
+		*self.element(slot, name, index, count)? = Some(value);
 		Ok(())
 	}
 
 	/// Applies one relaxed integer read-modify-write operation to a shared scalar or array element.
 	pub(in super::super) fn atomic_apply(
 		&mut self,
+		slot: u32,
 		name: &str,
 		index: usize,
 		count: usize,
 		operation: AtomicOperation,
 		value: &Value,
 	) -> Result<Value, VmError> {
-		let stored = self.initialized(name, index, count)?;
+		let stored = self.initialized(slot, name, index, count)?;
 		let previous = stored.clone();
 		*stored = apply_atomic_operation(operation, &previous, value)?;
 		Ok(previous)
@@ -323,13 +338,14 @@ impl WorkgroupState {
 	/// Replaces one shared integer only when it still matches the expected value.
 	pub(in super::super) fn atomic_compare_exchange(
 		&mut self,
+		slot: u32,
 		name: &str,
 		index: usize,
 		count: usize,
 		expected: &Value,
 		desired: &Value,
 	) -> Result<Value, VmError> {
-		let stored = self.initialized(name, index, count)?;
+		let stored = self.initialized(slot, name, index, count)?;
 		let previous = stored.clone();
 		if previous == *expected {
 			stored.clone_from(desired);

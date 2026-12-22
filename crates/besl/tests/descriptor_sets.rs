@@ -30,14 +30,9 @@ const SOURCE: &str = r#"
 fn placement(program: &Program, name: &str) -> Option<Placement> {
 	fn find(program: &Program, node: NodeId, name: &str) -> Option<Option<Placement>> {
 		match program[node].node() {
-			Nodes::Binding {
-				name: binding,
-				placement,
-				..
-			} if program.text(*binding) == name => Some(*placement),
-			Nodes::Scope { children, .. } | Nodes::Layer { members: children, .. } => {
-				children.iter().find_map(|child| find(program, *child, name))
-			}
+			Nodes::Binding(binding) if program.text(binding.name) == name => Some(binding.placement),
+			Nodes::Scope { children, .. } => children.iter().find_map(|child| find(program, *child, name)),
+			Nodes::Layer(layer) => layer.members.iter().find_map(|child| find(program, *child, name)),
 			_ => None,
 		}
 	}

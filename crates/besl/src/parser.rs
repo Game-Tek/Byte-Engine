@@ -287,8 +287,8 @@ mod tests {
 		let Nodes::Struct { name: "Light", fields } = &node["Light"].node else { panic!("expected struct") };
 		assert!(matches!(
 			fields.as_slice(),
-			[p, c] if matches!(&p.node, Nodes::Member { name: "position", r#type } if r#type == "vec3f")
-				&& matches!(&c.node, Nodes::Member { name: "color", r#type } if r#type == "vec3f")
+			[p, c] if matches!(&p.node, Nodes::Member { name: "position", r#type: "vec3f", count: None })
+				&& matches!(&c.node, Nodes::Member { name: "color", r#type: "vec3f", count: None })
 		));
 
 		let Nodes::Function { name: "main", params, return_type, statements, .. } = &node["main"].node else { panic!("expected main") };

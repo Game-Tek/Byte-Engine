@@ -231,8 +231,8 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 
 		let Some(binding) = self.hlsl_buffer_binding_source(source) else {
 			// Textures, images, and acceleration structures are globals named after their binding.
-			if let besl::Nodes::Binding { name, .. } = program[source].node() {
-				let _ = write!(string, "{}", crate::shader::generator::binding_global(program.text(*name)));
+			if let besl::Nodes::Binding(binding) = program[source].node() {
+				let _ = write!(string, "{}", crate::shader::generator::binding_global(program.text(binding.name)));
 				return true;
 			}
 			return false;
@@ -556,10 +556,8 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 				let array_texture = match besl::referenced_binding(program, &arguments[0]) {
 					Some(binding) => matches!(
 						program[binding].node(),
-						besl::Nodes::Binding {
-							r#type: besl::BindingTypes::CombinedImageSampler { format, .. },
-							..
-						} if format == "ArrayTexture2D"
+						besl::Nodes::Binding(binding)
+							if matches!(&binding.r#type, besl::BindingTypes::CombinedImageSampler { format, .. } if format == "ArrayTexture2D")
 					),
 					None => definition.iter().any(|element| {
 						matches!(

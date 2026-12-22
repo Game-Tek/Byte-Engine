@@ -39,7 +39,7 @@ pub(super) fn layer_path(program: &Program, chain: &[NodeId], name: &str) -> Str
 /// Reports whether `parameter` is a function parameter of a layer type.
 pub(super) fn is_layer_parameter(program: &Program, parameter: &NodeId) -> bool {
 	match program[parameter].node() {
-		Nodes::Parameter { r#type, .. } => matches!(program[r#type].node(), Nodes::Layer { .. }),
+		Nodes::Parameter { r#type, .. } => matches!(program[r#type].node(), Nodes::Layer(_)),
 		_ => false,
 	}
 }
@@ -52,7 +52,7 @@ pub(super) fn layer_of(program: &Program, expression: &NodeId) -> Option<NodeId>
 	};
 	let source = &program[source];
 	match source.node() {
-		Nodes::Parameter { r#type, .. } if matches!(program[r#type].node(), Nodes::Layer { .. }) => Some(*r#type),
+		Nodes::Parameter { r#type, .. } if matches!(program[r#type].node(), Nodes::Layer(_)) => Some(*r#type),
 		_ => None,
 	}
 }
@@ -60,15 +60,15 @@ pub(super) fn layer_of(program: &Program, expression: &NodeId) -> Option<NodeId>
 /// Links `layer.name`: a read of the layer's member `name`, under the member's own name, as backends emit it.
 pub(super) fn member_access(program: &mut Program, layer: &NodeId, name: &str) -> Result<NodeId, LexError> {
 	let layer = &program[layer];
-	let Nodes::Layer {
+	let Nodes::Layer(layer) = layer.node() else {
+		unreachable!("`layer_of` returns only layers");
+	};
+	let LayerNode {
 		name: layer_name,
 		members,
 		push_constant,
 		..
-	} = layer.node()
-	else {
-		unreachable!("`layer_of` returns only layers");
-	};
+	} = layer.as_ref();
 
 	let member = if push_constant.as_deref() == Some(name) {
 		members
@@ -104,9 +104,10 @@ pub(super) fn record_entry_layers(program: &mut Program, root: &NodeId) -> Resul
 	let Some(main) = program.get_main() else {
 		return Ok(());
 	};
-	let Nodes::Function { params, .. } = program[main].node() else {
+	let Nodes::Function(main_fn) = program[main].node() else {
 		return Ok(());
 	};
+	let params = &main_fn.params;
 
 	// The program's own block is a direct child of the root.
 	let own = match program[root].node() {
@@ -121,20 +122,20 @@ pub(super) fn record_entry_layers(program: &mut Program, root: &NodeId) -> Resul
 	let layers = params
 		.iter()
 		.filter_map(|parameter| match program[parameter].node() {
-			Nodes::Parameter { r#type, .. } if matches!(program[r#type].node(), Nodes::Layer { .. }) => Some(*r#type),
+			Nodes::Parameter { r#type, .. } if matches!(program[r#type].node(), Nodes::Layer(_)) => Some(*r#type),
 			_ => None,
 		})
 		.collect::<Vec<_>>();
 	for (index, layer) in layers.into_iter().enumerate() {
-		let Nodes::Layer {
+		let Nodes::Layer(layer) = program[layer].node_mut() else {
+			continue;
+		};
+		let LayerNode {
 			path,
 			push_constant,
 			entry,
 			..
-		} = program[layer].node_mut()
-		else {
-			continue;
-		};
+		} = layer.as_mut();
 		*entry = Some(index);
 
 		if push_constant.is_some() {
@@ -165,14 +166,15 @@ fn erase_layer_parameters_once(program: &mut Program, node: &NodeId, visited: &m
 	}
 	// Decide what to keep while only reading the program, and write a list back only when it loses an entry.
 	match program[node].node() {
-		Nodes::Function { params, .. } if params.iter().any(|parameter| is_layer_parameter(program, parameter)) => {
-			let kept = params
+		Nodes::Function(function) if function.params.iter().any(|parameter| is_layer_parameter(program, parameter)) => {
+			let kept = function
+				.params
 				.iter()
 				.copied()
 				.filter(|parameter| !is_layer_parameter(program, parameter))
 				.collect();
-			if let Nodes::Function { params, .. } = program[node].node_mut() {
-				*params = kept;
+			if let Nodes::Function(function) = program[node].node_mut() {
+				function.params = kept;
 			}
 		}
 		Nodes::Expression(Expressions::FunctionCall { parameters, .. })
@@ -230,17 +232,16 @@ pub fn place_descriptors(program: &mut Program) -> Result<(), LexError> {
 					visit(program, child, None, has_main, layers, sets, unplaced);
 				}
 			}
-			Nodes::Layer {
-				path, members, entry, ..
-			} => {
+			Nodes::Layer(layer) => {
 				// Without a `main`, the layers form their sets in declaration order.
-				let order = if has_main { *entry } else { Some(*layers) };
+				let order = if has_main { layer.entry } else { Some(*layers) };
 				*layers += 1;
-				for member in members {
-					visit(program, member, Some((path, order)), has_main, layers, sets, unplaced);
+				for member in &layer.members {
+					visit(program, member, Some((&layer.path, order)), has_main, layers, sets, unplaced);
 				}
 			}
-			Nodes::Binding { layout, .. } => {
+			Nodes::Binding(binding) => {
+				let layout = &binding.layout;
 				let key = match (layout.as_deref(), layer) {
 					(None, _) => Some((2, 0)),
 					// A layer `main` doesn't take forms no set.
@@ -267,8 +268,8 @@ pub fn place_descriptors(program: &mut Program) -> Result<(), LexError> {
 	let has_main = program.get_main().is_some();
 	visit(program, &root, None, has_main, &mut 0, &mut sets, &mut unplaced);
 	for binding in unplaced {
-		if let Nodes::Binding { placement, .. } = program[binding].node_mut() {
-			*placement = None;
+		if let Nodes::Binding(binding) = program[binding].node_mut() {
+			binding.placement = None;
 		}
 	}
 	sets.sort_by_key(|(key, ..)| *key);
@@ -278,7 +279,7 @@ pub fn place_descriptors(program: &mut Program) -> Result<(), LexError> {
 	for (set, (_, layout, bindings)) in sets.iter_mut().enumerate() {
 		let set_name = layout.as_deref().unwrap_or("the shader's own descriptors");
 		bindings.sort_by_key(|binding| match program[binding].node() {
-			Nodes::Binding { slot, .. } => *slot,
+			Nodes::Binding(binding) => binding.slot,
 			_ => unreachable!("Only bindings are grouped into sets"),
 		});
 
@@ -287,26 +288,26 @@ pub fn place_descriptors(program: &mut Program) -> Result<(), LexError> {
 			..Placement::default()
 		};
 		for (index, binding) in bindings.iter().enumerate() {
-			let Nodes::Binding {
-				name,
-				slot,
-				r#type,
-				count,
-				..
-			} = program[binding].node()
-			else {
+			let Nodes::Binding(binding_node) = program[binding].node() else {
 				unreachable!("Only bindings are grouped into sets");
 			};
-			let (name, slot, count) = (*name, *slot, count.map_or(1, |count| count.get()));
-			let takes_sampler = matches!(r#type, BindingTypes::CombinedImageSampler { sampler: None, .. });
+			let (name, slot, count) = (
+				binding_node.name,
+				binding_node.slot,
+				binding_node.count.map_or(1, |count| count.get()),
+			);
+			let takes_sampler = matches!(
+				binding_node.r#type,
+				BindingTypes::CombinedImageSampler { sampler: None, .. }
+			);
 			if slot != index as u32 {
 				let name = program.text(name);
 				return Err(LexError::invalid(format!(
 					"Descriptor `{name}` of descriptor set `{set_name}` takes binding {slot}, where the set's next free number is {index}. The most likely cause is a binding number that repeats another one or skips a number. Number the bindings of each set from 0 without gaps or repeats."
 				)));
 			}
-			if let Nodes::Binding { placement: target, .. } = program[binding].node_mut() {
-				*target = Some(placement);
+			if let Nodes::Binding(binding_node) = program[binding].node_mut() {
+				binding_node.placement = Some(placement);
 			}
 
 			let name = program.text(name);
@@ -335,13 +336,10 @@ impl Program<'_> {
 		let mut placed = Vec::<(u32, u32, NodeId)>::new();
 		for index in 0..self.node_count() {
 			let id = NodeId::from_index(index);
-			if let Nodes::Binding {
-				slot,
-				placement: Some(placement),
-				..
-			} = self[id].node()
+			if let Nodes::Binding(binding) = self[id].node()
+				&& let Some(placement) = binding.placement
 			{
-				placed.push((placement.set, *slot, id));
+				placed.push((placement.set, binding.slot, id));
 			}
 		}
 		placed.sort_by_key(|&(set, slot, _)| (set, slot));
@@ -349,22 +347,16 @@ impl Program<'_> {
 		let mut next = Placement::default();
 		for (new_slot, (_, _, id)) in placed.into_iter().enumerate() {
 			let (count, takes_sampler) = match self[id].node() {
-				Nodes::Binding { r#type, count, .. } => (
-					count.map_or(1, |count| count.get()),
-					matches!(r#type, BindingTypes::CombinedImageSampler { sampler: None, .. }),
+				Nodes::Binding(binding) => (
+					binding.count.map_or(1, |count| count.get()),
+					matches!(binding.r#type, BindingTypes::CombinedImageSampler { sampler: None, .. }),
 				),
 				_ => continue,
 			};
-			if let Nodes::Binding {
-				slot,
-				layout,
-				placement,
-				..
-			} = self[id].node_mut()
-			{
-				*slot = new_slot as u32;
-				*layout = None;
-				*placement = Some(next);
+			if let Nodes::Binding(binding) = self[id].node_mut() {
+				binding.slot = new_slot as u32;
+				binding.layout = None;
+				binding.placement = Some(next);
 			}
 			next.resource += count;
 			if takes_sampler {

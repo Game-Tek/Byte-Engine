@@ -285,22 +285,14 @@ fn accessible_binding<'n>(
 	node: &'n Nodes,
 	access: RequiredAccess,
 ) -> Result<(ResourceSlot, &'n BindingTypes), VmError> {
-	let Nodes::Binding {
-		name,
-		placement,
-		read,
-		write,
-		r#type,
-		..
-	} = node
-	else {
+	let Nodes::Binding(binding) = node else {
 		return Err(VmError::UnsupportedExpression {
 			message: format!("Expected a binding access, but found {}", describe_node(node)),
 		});
 	};
-	let slot = placed_slot(program.text(*name), *placement)?;
-	require_descriptor_access(slot, *read, *write, access)?;
-	Ok((slot, r#type))
+	let slot = placed_slot(program.text(binding.name), binding.placement)?;
+	require_descriptor_access(slot, binding.read, binding.write, access)?;
+	Ok((slot, &binding.r#type))
 }
 
 /// Resolves selectors rooted at either a fixed buffer member or a runtime buffer element.

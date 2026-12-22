@@ -80,7 +80,8 @@ fn call_arity_is_validated_before_arguments_are_lowered() {
 	let called_name = program.intern("called");
 	let called_function = program.add_to_root(Node::function(called_name, vec![parameter], void_type, Vec::new()));
 	let invalid_argument = program.add(Node::expression(Expressions::Continue));
-	let extra_argument = program.add(Node::expression(Expressions::Literal { value: "1".to_string() }));
+	let extra_literal = program.intern("1");
+	let extra_argument = program.add(Node::expression(Expressions::Literal { value: extra_literal }));
 	let call = program.add(Node::expression(Expressions::FunctionCall {
 		function: called_function,
 		parameters: vec![invalid_argument, extra_argument],
@@ -98,12 +99,13 @@ fn call_arity_is_validated_before_arguments_are_lowered() {
 	let void_type = program.get_child(program.root(), "void").expect("Expected void type");
 	let write_name = program.intern("write");
 	let intrinsic = program.add_to_root(Node::intrinsic(write_name, Vec::new(), void_type));
-	let argument = program.add(Node::expression(Expressions::Literal { value: "1".to_string() }));
-	let call = program.add(Node::expression(Expressions::IntrinsicCall {
+	let arg_literal = program.intern("1");
+	let argument = program.add(Node::expression(Expressions::Literal { value: arg_literal }));
+	let call = program.add(Node::expression(Expressions::intrinsic_call(
 		intrinsic,
-		arguments: vec![argument],
-		elements: Vec::new(),
-	}));
+		vec![argument],
+		Vec::new(),
+	)));
 	let main_name = program.intern("main");
 	program.add_to_root(Node::function(main_name, Vec::new(), void_type, vec![call]));
 

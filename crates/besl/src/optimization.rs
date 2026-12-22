@@ -101,9 +101,10 @@ fn collect_unused_local_declarations(
 	removals: &mut NodeSet,
 ) {
 	let function_ref = &program[function];
-	let Nodes::Function { statements, .. } = function_ref.node() else {
+	let Nodes::Function(function_node) = function_ref.node() else {
 		return;
 	};
+	let statements = &function_node.statements;
 
 	// One walk finds every declaration still read, so each candidate is a set lookup instead of a function walk.
 	let mut used = NodeSet::for_program(program);
@@ -142,19 +143,17 @@ fn collect_local_declaration_candidates(
 		}
 
 		match program[statement].node() {
-			Nodes::Conditional {
-				statements, else_branch, ..
-			} => {
-				collect_local_declaration_candidates(program, statements, candidates);
-				if let Some(else_branch) = else_branch {
+			Nodes::Conditional(conditional) => {
+				collect_local_declaration_candidates(program, &conditional.statements, candidates);
+				if let Some(else_branch) = &conditional.else_branch {
 					collect_local_declaration_candidates(program, else_branch.statements(), candidates);
 				}
 			}
-			Nodes::When { arms, default, .. } => {
-				for arm in arms {
+			Nodes::When(when) => {
+				for arm in &when.arms {
 					collect_local_declaration_candidates(program, &arm.statements, candidates);
 				}
-				collect_local_declaration_candidates(program, default, candidates);
+				collect_local_declaration_candidates(program, &when.default, candidates);
 			}
 			Nodes::ForLoop { statements, .. } => {
 				collect_local_declaration_candidates(program, statements, candidates);
@@ -249,10 +248,8 @@ fn update_blocks(program: &mut Program, node: &NodeId, update: &mut dyn FnMut(&m
 		*block_mut(program[node].node_mut(), index).expect("The block was found above") = statements;
 		index += 1;
 	}
-	if let Nodes::Conditional {
-		else_branch: Some(ElseBranch::If(conditional)),
-		..
-	} = program[node].node()
+	if let Nodes::Conditional(conditional) = program[node].node()
+		&& let Some(ElseBranch::If(conditional)) = &conditional.else_branch
 	{
 		let conditional = *conditional;
 		changed |= update_blocks(program, &conditional, update);
@@ -264,17 +261,16 @@ fn update_blocks(program: &mut Program, node: &NodeId, update: &mut dyn FnMut(&m
 /// the last one.
 fn block_mut(node: &mut Nodes, index: usize) -> Option<&mut Vec<NodeId>> {
 	match node {
-		Nodes::Function { statements, .. } | Nodes::ForLoop { statements, .. } => (index == 0).then_some(statements),
-		Nodes::Conditional {
-			statements, else_branch, ..
-		} => match (index, else_branch) {
-			(0, _) => Some(statements),
+		Nodes::Function(function) => (index == 0).then_some(&mut function.statements),
+		Nodes::ForLoop { statements, .. } => (index == 0).then_some(statements),
+		Nodes::Conditional(conditional) => match (index, &mut conditional.else_branch) {
+			(0, _) => Some(&mut conditional.statements),
 			(1, Some(ElseBranch::Block(statements))) => Some(statements),
 			_ => None,
 		},
-		Nodes::When { arms, default, .. } => match index.cmp(&arms.len()) {
-			std::cmp::Ordering::Less => Some(&mut arms[index].statements),
-			std::cmp::Ordering::Equal => Some(default),
+		Nodes::When(when) => match index.cmp(&when.arms.len()) {
+			std::cmp::Ordering::Less => Some(&mut when.arms[index].statements),
+			std::cmp::Ordering::Equal => Some(&mut when.default),
 			std::cmp::Ordering::Greater => None,
 		},
 		_ => None,
@@ -319,7 +315,7 @@ impl<'p> EffectAnalysis<'p> {
 	fn is_node_pure(&mut self, node: &NodeId) -> bool {
 		let node_ref = &self.program[node];
 		match node_ref.node() {
-			Nodes::Function { .. } => self.is_pure_function(node),
+			Nodes::Function(_) => self.is_pure_function(node),
 			// A loop can change shader termination even when its body only contains arithmetic, and control transfers
 			// change which statements run.
 			Nodes::ForLoop { .. }
@@ -328,8 +324,8 @@ impl<'p> EffectAnalysis<'p> {
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
 				parameters.iter().all(|parameter| self.is_pure(parameter)) && self.callable_is_pure(function)
 			}
-			Nodes::Expression(Expressions::IntrinsicCall { intrinsic, .. }) => {
-				node_ref.node().children().all(|child| self.is_pure(child)) && self.intrinsic_is_pure(intrinsic)
+			Nodes::Expression(Expressions::IntrinsicCall(call)) => {
+				node_ref.node().children().all(|child| self.is_pure(child)) && self.intrinsic_is_pure(&call.intrinsic)
 			}
 			Nodes::Expression(Expressions::Operator {
 				operator: Operators::Assignment,
@@ -343,7 +339,7 @@ impl<'p> EffectAnalysis<'p> {
 
 	fn callable_is_pure(&mut self, callable: &NodeId) -> bool {
 		match self.program[callable].node() {
-			Nodes::Function { .. } => self.is_pure_function(callable),
+			Nodes::Function(_) => self.is_pure_function(callable),
 			Nodes::Struct { .. } => true,
 			_ => false,
 		}
@@ -360,7 +356,7 @@ impl<'p> EffectAnalysis<'p> {
 		}
 
 		let pure = match self.program[function].node() {
-			Nodes::Function { statements, .. } => statements.iter().all(|statement| self.is_pure(statement)),
+			Nodes::Function(function) => function.statements.iter().all(|statement| self.is_pure(statement)),
 			_ => false,
 		};
 		self.active_functions.remove(function_id);
@@ -474,10 +470,10 @@ mod tests {
 	}
 
 	fn statements(program: &Program, function: NodeId) -> Vec<NodeId> {
-		let Nodes::Function { statements, .. } = program[function].node() else {
+		let Nodes::Function(function) = program[function].node() else {
 			panic!("Expected function");
 		};
-		statements.clone()
+		function.statements.clone()
 	}
 
 	#[test]
@@ -708,9 +704,10 @@ mod tests {
 			panic!("Expected one conditional statement");
 		};
 		let conditional = &program[*conditional];
-		let Nodes::Conditional { statements, .. } = conditional.node() else {
+		let Nodes::Conditional(conditional) = conditional.node() else {
 			panic!("Expected conditional statement");
 		};
+		let statements = &conditional.statements;
 
 		assert_eq!(statements.len(), 1);
 		assert!(matches!(

@@ -12,18 +12,11 @@ pub fn dependency_order(program: &besl::Program, main_function_node: &besl::Node
 	let mut active = Vec::new();
 
 	let node = &program[main_function_node];
-	let besl::Nodes::Function {
-		params,
-		return_type,
-		statements,
-		name,
-		..
-	} = node.node()
-	else {
+	let besl::Nodes::Function(main_fn) = node.node() else {
 		panic!("Root node must be a function node.")
 	};
-	assert_eq!(program.text(*name), "main");
-	for child in params.iter().chain(statements).chain([return_type]) {
+	assert_eq!(program.text(main_fn.name), "main");
+	for child in main_fn.params.iter().chain(&main_fn.statements).chain([&main_fn.return_type]) {
 		visit_node(program, child, &mut order, &mut expanded, &mut active);
 	}
 	order.push(*main_function_node);
@@ -54,17 +47,17 @@ pub fn dependency_order(program: &besl::Program, main_function_node: &besl::Node
 
 		match node_borrow.node() {
 			besl::Nodes::Scope { children, .. }
-			| besl::Nodes::Layer { members: children, .. }
 			| besl::Nodes::Struct { fields: children, .. }
 			| besl::Nodes::PushConstant { members: children }
 			| besl::Nodes::Intrinsic { elements: children, .. } => children.iter().for_each(&mut visit),
-			besl::Nodes::Function {
-				statements,
-				params,
-				return_type,
-				..
-			} => params.iter().chain(statements).chain([return_type]).for_each(&mut visit),
-			branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => {
+			besl::Nodes::Layer(layer) => layer.members.iter().for_each(&mut visit),
+			besl::Nodes::Function(function) => function
+				.params
+				.iter()
+				.chain(&function.statements)
+				.chain([&function.return_type])
+				.for_each(&mut visit),
+			branch @ (besl::Nodes::Conditional(_) | besl::Nodes::When(_)) => {
 				branch.branch_children().for_each(&mut visit)
 			}
 			besl::Nodes::ForLoop {
@@ -100,8 +93,8 @@ pub fn dependency_order(program: &besl::Program, main_function_node: &besl::Node
 					visit(function);
 					parameters.iter().for_each(&mut visit);
 				}
-				besl::Expressions::IntrinsicCall { arguments, elements, .. } => {
-					arguments.iter().chain(elements).for_each(&mut visit)
+				besl::Expressions::IntrinsicCall(call) => {
+					call.arguments.iter().chain(&call.elements).for_each(&mut visit)
 				}
 				besl::Expressions::Expression { elements } => elements.iter().for_each(&mut visit),
 				besl::Expressions::Macro { body, .. } => visit(body),
@@ -113,7 +106,7 @@ pub fn dependency_order(program: &besl::Program, main_function_node: &besl::Node
 				| besl::Expressions::Break
 				| besl::Expressions::Bail { .. } => {}
 			},
-			besl::Nodes::Binding { r#type, .. } => match r#type {
+			besl::Nodes::Binding(binding) => match &binding.r#type {
 				besl::BindingTypes::Buffer { members } => members.iter().for_each(&mut visit),
 				besl::BindingTypes::BufferArray { element, .. } => visit(element),
 				besl::BindingTypes::Image { .. }

@@ -22,10 +22,7 @@ impl<'p> Generator<'p> {
 			|| order.iter().any(|node| {
 				matches!(
 					program[node].node(),
-					besl::Nodes::Binding {
-						r#type: besl::BindingTypes::AccelerationStructure,
-						..
-					}
+					besl::Nodes::Binding(binding) if matches!(binding.r#type, besl::BindingTypes::AccelerationStructure)
 				)
 			})
 	}

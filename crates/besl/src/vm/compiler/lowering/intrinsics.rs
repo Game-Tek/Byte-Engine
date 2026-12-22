@@ -526,12 +526,13 @@ impl<'a> Compiler<'a> {
 			require_type(&return_type, &target.value_type)?;
 			let index = self.compile_index(target.index_expression.as_ref())?;
 			let value = self.compile_value_expression(&arguments[1], &return_type)?;
-			let (name, count) = (target.name, target.count);
+			let slot = self.workgroup_slot(target.name);
+			let count = target.count;
 			if let Some(operation) = operation {
 				return Ok(self.emit_cold_to(|register| WorkgroupInstruction::AtomicWorkgroup {
 					register,
 					operation,
-					name,
+					slot,
 					index,
 					count,
 					value,
@@ -540,7 +541,7 @@ impl<'a> Compiler<'a> {
 			let desired = self.compile_value_expression(&arguments[2], &return_type)?;
 			return Ok(self.emit_cold_to(|register| WorkgroupInstruction::AtomicCompareExchangeWorkgroup {
 				register,
-				name,
+				slot,
 				index,
 				count,
 				expected: value,
@@ -685,8 +686,9 @@ impl<'a> Compiler<'a> {
 					}
 					let index = self.compile_index(target.index_expression.as_ref())?;
 					let value = self.compile_value_expression(&arguments[1], &target.value_type)?;
+					let slot = self.workgroup_slot(target.name);
 					self.emit_cold(WorkgroupInstruction::StoreWorkgroup {
-						name: target.name,
+						slot,
 						index,
 						count: target.count,
 						value,

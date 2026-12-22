@@ -391,12 +391,12 @@ pub(super) enum WorkgroupInstruction {
 	},
 	LoadWorkgroup {
 		register: usize,
-		name: String,
+		slot: u32,
 		index: Option<usize>,
 		count: usize,
 	},
 	StoreWorkgroup {
-		name: String,
+		slot: u32,
 		index: Option<usize>,
 		count: usize,
 		value: usize,
@@ -404,14 +404,14 @@ pub(super) enum WorkgroupInstruction {
 	AtomicWorkgroup {
 		register: usize,
 		operation: AtomicOperation,
-		name: String,
+		slot: u32,
 		index: Option<usize>,
 		count: usize,
 		value: usize,
 	},
 	AtomicCompareExchangeWorkgroup {
 		register: usize,
-		name: String,
+		slot: u32,
 		index: Option<usize>,
 		count: usize,
 		expected: usize,

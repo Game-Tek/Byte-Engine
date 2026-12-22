@@ -6,17 +6,10 @@ impl<'a> Compiler<'a> {
 		let program = self.program;
 
 		match program[statement].node() {
-			Nodes::Conditional {
-				condition,
-				statements,
-				else_branch,
-			} => self.compile_conditional(condition, statements, else_branch.as_ref()),
-			Nodes::When {
-				scrutinee,
-				r#type,
-				arms,
-				default,
-			} => self.compile_when(scrutinee, r#type, arms, default),
+			Nodes::Conditional(conditional) => {
+				self.compile_conditional(&conditional.condition, &conditional.statements, conditional.else_branch.as_ref())
+			}
+			Nodes::When(when) => self.compile_when(&when.scrutinee, &when.r#type, &when.arms, &when.default),
 			Nodes::ForLoop {
 				initializer,
 				condition,
@@ -58,9 +51,9 @@ impl<'a> Compiler<'a> {
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
 				self.compile_call_statement(function, parameters)
 			}
-			Nodes::Expression(Expressions::IntrinsicCall {
-				intrinsic, arguments, ..
-			}) => self.compile_intrinsic_call_statement(intrinsic, arguments),
+			Nodes::Expression(Expressions::IntrinsicCall(call)) => {
+				self.compile_intrinsic_call_statement(&call.intrinsic, &call.arguments)
+			}
 			// A declaration without a value is a temporary the lexer hoisted for a `when` value; every branch that
 			// reaches its read stores to it first.
 			Nodes::Expression(Expressions::VariableDeclaration { name, r#type }) => {
@@ -266,8 +259,9 @@ impl<'a> Compiler<'a> {
 						SharedStorageKind::Workgroup => {
 							let index = self.compile_index(target.index_expression.as_ref())?;
 							let value = self.compile_value_expression(&right, &target.value_type)?;
+							let slot = self.workgroup_slot(target.name);
 							WorkgroupInstruction::StoreWorkgroup {
-								name: target.name,
+								slot,
 								index,
 								count: target.count,
 								value,
@@ -406,7 +400,7 @@ impl<'a> Compiler<'a> {
 	pub(super) fn compile_call_statement(&mut self, function: &NodeId, parameters: &[NodeId]) -> Result<(), VmError> {
 		let program = self.program;
 		let node = program[function].node();
-		if !matches!(node, Nodes::Function { .. }) {
+		if !matches!(node, Nodes::Function(_)) {
 			return Err(VmError::UnsupportedStatement {
 				message: format!("Expected a function call statement, but found {}", describe_node(node)),
 			});

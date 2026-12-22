@@ -6,11 +6,10 @@ impl<'p> Generator<'p> {
 	pub(crate) fn uses_tile_context(&self, function: &besl::NodeId) -> bool {
 		let program = self.program;
 		any_code_node(program, function, true, &mut |node| match program[node].node() {
-			besl::Nodes::Expression(besl::Expressions::IntrinsicCall {
-				intrinsic, arguments, ..
-			}) => match program.name(*intrinsic) {
+			besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) => match program.name(call.intrinsic) {
 				Some("output_extent" | "load") => true,
-				Some("write") => arguments
+				Some("write") => call
+					.arguments
 					.first()
 					.and_then(|node| besl::referenced_output(program, node))
 					.is_some(),
@@ -90,12 +89,10 @@ impl<'p> Generator<'p> {
 	/// or layer the argument selects, and returns whether the texture has one. See [`Self::emit_static_samplers`].
 	pub(crate) fn emit_fixed_sampler_name(program: &besl::Program, string: &mut String, texture: &besl::NodeId) -> bool {
 		match program[texture].node() {
-			besl::Nodes::Binding {
-				name,
-				r#type: besl::BindingTypes::CombinedImageSampler { sampler: Some(_), .. },
-				..
-			} => {
-				Self::emit_static_sampler_name(string, program.text(*name));
+			besl::Nodes::Binding(binding)
+				if matches!(binding.r#type, besl::BindingTypes::CombinedImageSampler { sampler: Some(_), .. }) =>
+			{
+				Self::emit_static_sampler_name(string, program.text(binding.name));
 				true
 			}
 			besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => Self::emit_fixed_sampler_name(program, string, source),

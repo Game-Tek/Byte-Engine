@@ -103,12 +103,12 @@ impl<'p> Generator<'p> {
 		let mut descriptors = false;
 		let mut samplers = false;
 		for node in &order {
-			if let besl::Nodes::Binding { placement, r#type, .. } = program[node].node() {
-				if placement.is_none_or(|placement| placement.set >= besl::MAX_DESCRIPTOR_SETS) {
+			if let besl::Nodes::Binding(binding) = program[node].node() {
+				if binding.placement.is_none_or(|placement| placement.set >= besl::MAX_DESCRIPTOR_SETS) {
 					return Err(());
 				}
 				descriptors = true;
-				samplers |= matches!(r#type, besl::BindingTypes::CombinedImageSampler { .. });
+				samplers |= matches!(binding.r#type, besl::BindingTypes::CombinedImageSampler { .. });
 			}
 		}
 		let push_constants = hoist_push_constant(program, &mut order);
@@ -339,9 +339,10 @@ impl<'p> Generator<'p> {
 	fn emit_binding_access(&mut self, string: &mut String, binding: &besl::NodeId, index: Option<&besl::NodeId>) {
 		let program = self.program;
 		let node = &program[binding];
-		let besl::Nodes::Binding { name, r#type, .. } = node.node() else {
+		let besl::Nodes::Binding(binding_node) = node.node() else {
 			unreachable!("Expected a binding node.");
 		};
+		let (name, r#type) = (&binding_node.name, &binding_node.r#type);
 		match r#type {
 			besl::BindingTypes::CombinedImageSampler { format, texels, .. } => {
 				let unsigned = texels.is_some();
@@ -398,15 +399,13 @@ impl<'p> Generator<'p> {
 	fn emit_resource_element(&mut self, string: &mut String, binding: &besl::NodeId, index: Option<&besl::NodeId>) {
 		let program = self.program;
 		let node = &program[binding];
-		let besl::Nodes::Binding {
-			name,
-			placement: Some(placement),
-			..
-		} = node.node()
-		else {
+		let besl::Nodes::Binding(binding_node) = node.node() else {
 			unreachable!("`generate` admits only placed bindings.");
 		};
-		let _ = write!(string, "{}", crate::shader::generator::binding_global(program.text(*name)));
+		let Some(placement) = binding_node.placement else {
+			unreachable!("`generate` admits only placed bindings.");
+		};
+		let _ = write!(string, "{}", crate::shader::generator::binding_global(program.text(binding_node.name)));
 		string.push('[');
 		self.emit_heap_index(string, placement.set, 'x', placement.resource, index);
 		string.push(']');
@@ -426,10 +425,7 @@ impl<'p> Generator<'p> {
 	fn emit_texture_and_sampler_indices(&mut self, string: &mut String, binding: &besl::NodeId, index: Option<&besl::NodeId>) {
 		let program = self.program;
 		let placement = match program[binding].node() {
-			besl::Nodes::Binding {
-				placement: Some(placement),
-				..
-			} => *placement,
+			besl::Nodes::Binding(binding) => binding.placement.expect("`generate` admits only placed bindings."),
 			_ => unreachable!("`generate` admits only placed bindings."),
 		};
 		self.emit_heap_index(string, placement.set, 'x', placement.resource, index);
@@ -441,11 +437,11 @@ impl<'p> Generator<'p> {
 	fn emit_sampler_index(&mut self, string: &mut String, binding: &besl::NodeId, index: Option<&besl::NodeId>) {
 		let program = self.program;
 		let node = &program[binding];
-		let besl::Nodes::Binding {
-			r#type: besl::BindingTypes::CombinedImageSampler { sampler, .. },
-			placement: Some(placement),
-			..
-		} = node.node()
+		let besl::Nodes::Binding(binding_node) = node.node() else {
+			unreachable!("Expected a placed texture binding.");
+		};
+		let (besl::BindingTypes::CombinedImageSampler { sampler, .. }, Some(placement)) =
+			(&binding_node.r#type, binding_node.placement)
 		else {
 			unreachable!("Expected a placed texture binding.");
 		};
@@ -491,10 +487,8 @@ impl<'p> Generator<'p> {
 		if let Some(binding) = binding
 			&& matches!(
 				program[binding].node(),
-				besl::Nodes::Binding {
-					r#type: besl::BindingTypes::CombinedImageSampler { .. },
-					..
-				}
+				besl::Nodes::Binding(binding)
+					if matches!(binding.r#type, besl::BindingTypes::CombinedImageSampler { .. })
 			) {
 			self.emit_texture_and_sampler_indices(string, &binding, index.as_ref());
 			return;
@@ -535,16 +529,16 @@ impl<'p> Generator<'p> {
 /// Reports whether `image` is a sampled image (declared samplerless and read via `texelFetch`/`textureSize`).
 fn reads_sampled_image(program: &besl::Program, image: &besl::NodeId) -> bool {
 	besl::referenced_binding(program, image).is_some_and(|binding| {
-		matches!(program[binding].node(), besl::Nodes::Binding { r#type, read, write, .. } if r#type.is_sampled_image(*read, *write))
+		matches!(program[binding].node(), besl::Nodes::Binding(b) if b.r#type.is_sampled_image(b.read, b.write))
 	})
 }
 
 /// Returns the binding `node` names directly, as a reference to it, without an accessor in between.
 fn direct_binding(program: &besl::Program, node: &besl::NodeId) -> Option<besl::NodeId> {
 	match program[node].node() {
-		besl::Nodes::Binding { .. } => Some(*node),
+		besl::Nodes::Binding(_) => Some(*node),
 		besl::Nodes::Expression(besl::Expressions::Member { source, .. })
-			if matches!(program[source].node(), besl::Nodes::Binding { .. }) =>
+			if matches!(program[source].node(), besl::Nodes::Binding(_)) =>
 		{
 			Some(*source)
 		}
@@ -916,9 +910,10 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 	fn emit_function_call(&mut self, string: &mut String, function: &besl::NodeId, parameters: &[besl::NodeId]) -> bool {
 		let program = self.program;
 		let function = &program[function];
-		let besl::Nodes::Function { name, params, .. } = function.node() else {
+		let besl::Nodes::Function(function) = function.node() else {
 			return false;
 		};
+		let (name, params) = (&function.name, &function.params);
 		let takes_texture = |parameter: &besl::NodeId| match program[parameter].node() {
 			besl::Nodes::Parameter { r#type, .. } => program.name(*r#type).is_some_and(is_texture_besl_type),
 			_ => false,
@@ -964,7 +959,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 	fn emit_expression_member(&mut self, string: &mut String, name: besl::Name, source: &besl::NodeId) -> bool {
 		let program = self.program;
 		// A descriptor lives in the heap, at its set's base index plus its offset in the set.
-		if matches!(program[source].node(), besl::Nodes::Binding { .. }) {
+		if matches!(program[source].node(), besl::Nodes::Binding(_)) {
 			self.emit_binding_access(string, source, None);
 			return true;
 		}
@@ -1033,7 +1028,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 		let program = self.program;
 		// An element of a descriptor array is the heap element its index picks past the array's first one.
 		if let Some(binding) = direct_binding(program, left)
-			&& matches!(program[binding].node(), besl::Nodes::Binding { count: Some(_), .. })
+			&& matches!(program[binding].node(), besl::Nodes::Binding(b) if b.count.is_some())
 		{
 			self.emit_binding_access(string, &binding, Some(right));
 			return;
@@ -1052,13 +1047,14 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 		let space_char = formatting.space_str();
 
 		match node.node() {
-			besl::Nodes::Function {
-				name,
-				statements,
-				return_type,
-				params,
-				..
-			} => {
+			besl::Nodes::Function(function) => {
+				let besl::FunctionNode {
+					name,
+					statements,
+					return_type,
+					params,
+					..
+				} = function.as_ref();
 				// Texture parameters read the heap aliases of their types, which are declared before the function.
 				for parameter in params {
 					if let besl::Nodes::Parameter { r#type, .. } = program[parameter].node()
@@ -1167,18 +1163,23 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			// Stage validation admits workgroup storage only in compute and task stages.
 			besl::Nodes::Workgroup { .. } => unreachable!("Expected workgroup storage only in compute and task stages"),
 			// Accel structures and buffers use set/binding (mapped to heap by pipeline) to avoid NVIDIA heap-alias device-loss/offset bugs.
-			besl::Nodes::Binding {
-				name,
-				read,
-				write,
-				r#type:
-					r#type @ (besl::BindingTypes::AccelerationStructure
-					| besl::BindingTypes::Buffer { .. }
-					| besl::BindingTypes::BufferArray { .. }),
-				placement,
-				count,
-				..
-			} => {
+			besl::Nodes::Binding(binding)
+				if matches!(
+					binding.r#type,
+					besl::BindingTypes::AccelerationStructure
+						| besl::BindingTypes::Buffer { .. }
+						| besl::BindingTypes::BufferArray { .. }
+				) =>
+			{
+				let besl::BindingNode {
+					name,
+					read,
+					write,
+					r#type,
+					placement,
+					count,
+					..
+				} = binding.as_ref();
 				let Some(placement) = placement else {
 					unreachable!("`generate` admits only placed bindings.");
 				};
@@ -1225,13 +1226,11 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				self.emit_statement_end(string);
 			}
 			// Input attachments use set/binding + `input_attachment_index` (identity-mapped via `dynamic_rendering_local_read`); heap aliases lose the decoration.
-			besl::Nodes::Binding {
-				name,
-				r#type: besl::BindingTypes::InputAttachment { texels, attachment },
-				placement,
-				..
-			} => {
-				let Some(placement) = placement else {
+			besl::Nodes::Binding(binding) if matches!(binding.r#type, besl::BindingTypes::InputAttachment { .. }) => {
+				let besl::BindingTypes::InputAttachment { texels, attachment } = binding.r#type else {
+					unreachable!();
+				};
+				let Some(placement) = binding.placement else {
 					unreachable!("`generate` admits only placed bindings.");
 				};
 				let input = if texels.is_some() { "usubpassInput" } else { "subpassInput" };
@@ -1240,19 +1239,20 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 					"layout(set={},binding={},input_attachment_index={attachment}) uniform {input} {}",
 					placement.set,
 					placement.resource,
-					crate::shader::generator::binding_global(program.text(*name))
+					crate::shader::generator::binding_global(program.text(binding.name))
 				);
 				self.emit_statement_end(string);
 			}
 			// Image descriptors alias the 64-byte-strided resource heap, indexed from their set's base (see `emit_binding_access`).
-			besl::Nodes::Binding {
-				name,
-				read,
-				write,
-				r#type,
-				placement,
-				..
-			} => {
+			besl::Nodes::Binding(binding) => {
+				let besl::BindingNode {
+					name,
+					read,
+					write,
+					r#type,
+					placement,
+					..
+				} = binding.as_ref();
 				let Some(placement) = placement else {
 					unreachable!("`generate` admits only placed bindings.");
 				};

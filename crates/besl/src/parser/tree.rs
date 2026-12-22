@@ -183,11 +183,26 @@ impl<'a> Node<'a> {
 		}
 	}
 
-	pub fn member(name: &'a str, r#type: impl Into<String>) -> Node<'a> {
+	pub fn member(name: &'a str, r#type: &'a str) -> Node<'a> {
 		Node {
 			node: Nodes::Member {
 				name,
-				r#type: r#type.into(),
+				r#type,
+				count: None,
+			},
+		}
+	}
+
+	/// Builds a fixed-size array field `name: type[count]` inside a struct or buffer declaration.
+	pub fn member_array(name: &'a str, r#type: &'a str, count: u32) -> Node<'a> {
+		let count = NonZeroU32::new(count).expect(
+			"Invalid member array count. The most likely cause is that a fixed-size array field was declared with zero elements.",
+		);
+		Node {
+			node: Nodes::Member {
+				name,
+				r#type,
+				count: Some(count),
 			},
 		}
 	}
@@ -653,10 +668,11 @@ pub enum Nodes<'a> {
 		name: &'a str,
 		fields: Vec<Node<'a>>,
 	},
-	/// A field declared in a struct.
+	/// A field declared in a struct or buffer, optionally a fixed-size array `type[count]`.
 	Member {
 		name: &'a str,
-		r#type: String,
+		r#type: &'a str,
+		count: Option<NonZeroU32>,
 	},
 	/// A function declaration and body.
 	Function {

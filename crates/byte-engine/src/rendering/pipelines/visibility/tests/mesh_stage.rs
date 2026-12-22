@@ -3,12 +3,12 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct MeshView {
-	pub(super) view_base: u32,
-	pub(super) layer_base: u32,
-	pub(super) view_offset: u32,
-	pub(super) view_projection: [f32; 16],
-	pub(super) level_steps: u32,
+struct MeshView {
+	view_base: u32,
+	layer_base: u32,
+	view_offset: u32,
+	view_projection: [f32; 16],
+	level_steps: u32,
 }
 
 impl MeshView {
@@ -21,7 +21,7 @@ impl MeshView {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MeshAttributes {
+enum MeshAttributes {
 	None,
 	MaterialAndUv,
 	Visibility,
@@ -30,15 +30,13 @@ pub(super) enum MeshAttributes {
 }
 
 impl MeshAttributes {
-	pub(super) fn has_uv(self) -> bool {
+	fn has_uv(self) -> bool {
 		matches!(self, Self::MaterialAndUv | Self::MaterialUvAndVisibility | Self::Forward)
 	}
-
-	pub(super) fn has_normals(self) -> bool {
+	fn has_normals(self) -> bool {
 		self == Self::Forward
 	}
-
-	pub(super) fn locations(self) -> u8 {
+	fn locations(self) -> u8 {
 		match self {
 			Self::None => 0,
 			Self::Visibility => 1,
@@ -47,12 +45,10 @@ impl MeshAttributes {
 			Self::Forward => 4,
 		}
 	}
-
-	pub(super) fn material_location(self) -> Option<usize> {
+	fn material_location(self) -> Option<usize> {
 		matches!(self, Self::MaterialAndUv | Self::MaterialUvAndVisibility).then_some(0)
 	}
-
-	pub(super) fn visibility_location(self) -> Option<usize> {
+	fn visibility_location(self) -> Option<usize> {
 		match self {
 			Self::Visibility => Some(0),
 			Self::MaterialUvAndVisibility => Some(2),
@@ -63,12 +59,16 @@ impl MeshAttributes {
 
 const FIXTURE_WORK_KEY: u32 = 5;
 const FIXTURE_WORK: u32 = WORK_HEADER as u32 + FIXTURE_WORK_KEY;
-pub(super) const FIXTURE_MATERIAL_WORD: u32 = 0x8000_0005;
-pub(super) const GROUP_CORNERS: [[f32; 2]; 3] = [[-0.5, -0.5], [0.0, 0.5], [0.5, -0.5]];
+const FIXTURE_MATERIAL_WORD: u32 = 0x8000_0005;
+const GROUP_CORNERS: [[f32; 2]; 3] = [[-0.5, -0.5], [0.0, 0.5], [0.5, -0.5]];
 pub(super) const SUBSURFACE_FIXTURE_SIDE: u32 = 16;
 
 fn thread_lanes(count: u32) -> Vec<Lane> {
 	(0..count).map(|thread_idx| Lane { thread_idx, ..Lane::default() }).collect()
+}
+
+fn work_item(instance: u32, index: u32) -> u32 {
+	MeshDispatchWorkItem::new(instance, index).packed
 }
 
 fn mesh_push_constant(program: &ExecutableProgram, view_base: u32, layer_base: u32, view_count: u32, viewport: [f32; 2]) -> Buffer {
@@ -92,6 +92,50 @@ struct MeshFixture {
 }
 
 impl MeshFixture {
+	/// Builds a single-instance fixture with identity indices `0..verts.len()` and given meshlet records.
+	fn simple(
+		program: &ExecutableProgram,
+		vp: [f32; 16],
+		flags: u32,
+		radius: f32,
+		verts: &[[f32; 3]],
+		tris: &[u8],
+		meshlet_recs: &[ShaderMeshletData],
+		has_uv: bool,
+		viewport: [f32; 2],
+	) -> Self {
+		let mut views = program.array_buffer(VIEWS, 1);
+		views.write(Place::from(0).member("view_projection"), Value::Mat4F(vp)).unwrap();
+		let mut mesh_instances = program.array_buffer(MESH_INSTANCES, FIXTURE_TABLE_LENGTH);
+		write_fixture_mesh_instance(&mut mesh_instances, flags, [0; 2]);
+		let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
+		write_fixture_level(&mut primitive_lods, [0.0, 0.0, 0.0, radius], meshlet_recs.len() as u32, 0);
+		let mut positions = program.array_buffer(VERTEX_POSITIONS, verts.len());
+		write_pod_slice(&mut positions, verts);
+		let mut vertex_indices = program.array_buffer(VERTEX_INDICES, verts.len());
+		let idx: Vec<u16> = (0..verts.len() as u16).collect();
+		write_pod_slice(&mut vertex_indices, &idx);
+		let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, tris.len());
+		write_pod_slice(&mut meshlet_triangles, tris);
+		let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + meshlet_recs.len());
+		for (m, &rec) in meshlet_recs.iter().enumerate() {
+			write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX + m, rec);
+		}
+		Self {
+			views,
+			mesh_instances,
+			primitive_lods,
+			positions,
+			meshlet_vertices: None,
+			vertex_uvs: has_uv.then(|| program.array_buffer(VERTEX_UVS, verts.len())),
+			vertex_normals: None,
+			vertex_indices,
+			meshlet_triangles,
+			meshlets,
+			push_constant: mesh_push_constant(program, 0, 0, 1, viewport),
+		}
+	}
+
 	fn run<'a>(&'a mut self, program: &'a ExecutableProgram, payload: &[PayloadEntry], out: &'a mut MeshOutputs, threads: u32) -> DescriptorBindings<'a> {
 		let mut d = program.bindings();
 		d.bind_task_payload("meshlet_instances", mesh_task_payload(payload, FIXTURE_INSTANCE_INDEX, FIXTURE_WORK));
@@ -122,7 +166,7 @@ impl MeshFixture {
 	}
 }
 
-pub(super) fn assert_triangle_mesh_program(
+fn assert_triangle_mesh_program(
 	program: ExecutableProgram,
 	view: MeshView,
 	model: [f32; 12],
@@ -141,8 +185,8 @@ pub(super) fn assert_triangle_mesh_program(
 		ghi::pod::Vec3f::new(model[9], model[10], model[11]),
 	));
 	write_fixture_mesh_instance(&mut mesh_instances, mirrored, [0; 2]);
-	mesh_instances.write(Place::from(FIXTURE_INSTANCE_INDEX).member("model"), Value::Mat4x3F(model)).expect("model");
-	mesh_instances.write(Place::from(FIXTURE_INSTANCE_INDEX).member("material"), Value::U32(FIXTURE_MATERIAL_WORD)).expect("material");
+	mesh_instances.write(Place::from(FIXTURE_INSTANCE_INDEX).member("model"), Value::Mat4x3F(model)).unwrap();
+	mesh_instances.write(Place::from(FIXTURE_INSTANCE_INDEX).member("material"), Value::U32(FIXTURE_MATERIAL_WORD)).unwrap();
 
 	const LEVEL_MIN: [f32; 3] = [-2.0, -2.0, -2.0];
 	const LEVEL_EXTENT: [f32; 3] = [4.0, 4.0, 4.0];
@@ -176,11 +220,11 @@ pub(super) fn assert_triangle_mesh_program(
 	let corners = [[-1.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, -1.0, 0.0]];
 	let mut meshlet_vertices = local_vertices.then(|| program.array_buffer(MESHLET_VERTICES, FIXTURE_TABLE_LENGTH));
 	for (i, pos) in corners.into_iter().enumerate() {
-		positions.write(base_vertex as usize + i, Value::Vec3F(if local_vertices { [9.0; 3] } else { pos })).expect("pos");
+		positions.write(base_vertex as usize + i, Value::Vec3F(if local_vertices { [9.0; 3] } else { pos })).unwrap();
 		if let Some(mv) = &mut meshlet_vertices {
 			let v = ShaderMeshletVertex::new(pos, LEVEL_MIN, LEVEL_EXTENT, [0; 4], [0; 2]);
-			mv.write(Place::from(i).member("packed_lo"), Value::U32(v.packed[0])).expect("lo");
-			mv.write(Place::from(i).member("packed_hi"), Value::U32(v.packed[1])).expect("hi");
+			mv.write(Place::from(i).member("packed_lo"), Value::U32(v.packed[0])).unwrap();
+			mv.write(Place::from(i).member("packed_hi"), Value::U32(v.packed[1])).unwrap();
 		}
 	}
 	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 3);
@@ -193,15 +237,9 @@ pub(super) fn assert_triangle_mesh_program(
 		meshlet = meshlet.with_local_vertices();
 	}
 	write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, meshlet);
-	views
-		.write(Place::from((view.view_base + view.view_offset) as usize).member("view_projection"), Value::Mat4F(view.view_projection))
-		.expect("vp");
+	views.write(Place::from((view.view_base + view.view_offset) as usize).member("view_projection"), Value::Mat4F(view.view_projection)).unwrap();
 	let drawn_record = if view.level_steps == 0 { FIXTURE_LEVEL_INDEX } else { coarser_level_record(view.level_steps as usize - 1) };
-	let payload = [PayloadEntry {
-		entry: group_entry(0, view.view_offset, true),
-		meshlet: FIXTURE_MESHLET_INDEX,
-		level: drawn_record,
-	}];
+	let payload = [PayloadEntry { entry: group_entry(0, view.view_offset, true), meshlet: FIXTURE_MESHLET_INDEX, level: drawn_record }];
 	let mut fixture = MeshFixture {
 		views,
 		mesh_instances,
@@ -225,26 +263,26 @@ pub(super) fn assert_triangle_mesh_program(
 	let eps = if local_vertices { 0.0002 } else { 0.00001 };
 	assert_eq!((out.vertex_count(), out.primitive_count()), (3, 1));
 	for (i, expected) in expected_clip_positions.into_iter().enumerate() {
-		assert_rgba_close(out.vertex_position(i).expect("vertex"), expected, eps);
+		assert_rgba_close(out.vertex_position(i).unwrap(), expected, eps);
 	}
-	let tri = out.triangle(0).expect("triangle");
+	let tri = out.triangle(0).unwrap();
 	let mut sorted = tri;
 	sorted.sort_unstable();
 	assert_eq!(sorted, [0, 1, 2]);
-	let [a, b, c] = tri.map(|i| out.vertex_position(i as usize).expect("vertex"));
+	let [a, b, c] = tri.map(|i| out.vertex_position(i as usize).unwrap());
 	let area = (b[0] / b[3] - a[0] / a[3]) * (c[1] / c[3] - a[1] / a[3]) - (c[0] / c[3] - a[0] / a[3]) * (b[1] / b[3] - a[1] / a[3]);
-	assert!(area < 0.0, "triangle {tri:?} winds CCW in NDC");
+	assert!(area < 0.0, "triangle {tri:?} must wind CCW in NDC");
 	if let Some(expected) = expected_render_target_array_index {
 		assert_eq!(out.render_target_array_index(0), Some(expected));
 	}
 	if let Some(loc) = attributes.material_location() {
-		assert_eq!(out_attrs[loc].clone().expect("material"), Value::U32(FIXTURE_MATERIAL_WORD));
+		assert_eq!(out_attrs[loc].clone().unwrap(), Value::U32(FIXTURE_MATERIAL_WORD));
 	}
 	if let Some(loc) = attributes.visibility_location() {
-		assert_eq!(out_attrs[loc].clone().expect("visibility"), Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 0)));
+		assert_eq!(out_attrs[loc].clone().unwrap(), Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, 0)));
 	}
 	if let Some(world_positions) = world_positions {
-		assert_eq!(out_attrs[0].clone().expect("instance"), Value::U32(FIXTURE_INSTANCE_INDEX as u32));
+		assert_eq!(out_attrs[0].clone().unwrap(), Value::U32(FIXTURE_INSTANCE_INDEX as u32));
 		for (i, ([x, y, z], written)) in corners.into_iter().zip(world_positions).enumerate() {
 			let world = [
 				model[0] * x + model[3] * y + model[6] * z + model[9],
@@ -255,11 +293,51 @@ pub(super) fn assert_triangle_mesh_program(
 			assert_rgba_close([w[0], w[1], w[2], 1.0], [world[0], world[1], world[2], 1.0], eps);
 		}
 	}
-	std::array::from_fn(|i| out.vertex_position(i).expect("vertex"))
+	std::array::from_fn(|i| out.vertex_position(i).unwrap())
+}
+
+fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOutputs, Vec<Vec<Option<Value>>>) {
+	let program = asset!("masked-visibility-mesh.besl");
+	let total = triangles[0] + triangles[1];
+	let verts: Vec<[f32; 3]> = GROUP_CORNERS.into_iter().cycle().take(6).enumerate()
+		.map(|(i, [x, y])| [x + 0.25 * (i / 3) as f32, y, 0.5]).collect();
+	let tris: Vec<u8> = (0..total * 3).map(|i| (i % 3) as u8).collect();
+	let recs = [(0, triangles[0]), (triangles[0], triangles[1])]
+		.into_iter()
+		.enumerate()
+		.map(|(m, (first, count))| ShaderMeshletData::new(m as u32 * 3, first as u32, [3, count as u8], [0.0; 4], [-2.0; 3], [4.0; 3], 2.0, [0.0, 0.0, 1.0], 2.0))
+		.collect::<Vec<_>>();
+	let payload = [0, 1].map(|lane| PayloadEntry {
+		entry: group_entry(lane, 0, lane == 1),
+		meshlet: FIXTURE_MESHLET_INDEX + lane as usize,
+		level: FIXTURE_LEVEL_INDEX,
+	});
+	let mut fixture = MeshFixture::simple(&program, IDENTITY_MATRIX, 0, 2.0, &verts, &tris, &recs, true, [0.0; 2]);
+	let mut out = MeshOutputs::new();
+	let d = fixture.run(&program, &payload, &mut out, threads);
+	let attrs = (0..MeshAttributes::MaterialUvAndVisibility.locations())
+		.map(|loc| (0..total).map(|el| d.output_element(loc, el)).collect())
+		.collect();
+	drop(d);
+	(out, attrs)
+}
+
+fn run_visibility_cull(verts: &[[f32; 3]], tris: &[[u8; 3]], flags: u32, vp: [f32; 16], viewport: [f32; 2]) -> (MeshOutputs, Vec<Option<Value>>) {
+	let program = asset!("visibility-mesh.besl");
+	let flat_tris: Vec<u8> = tris.iter().flat_map(|t| *t).collect();
+	let rec = ShaderMeshletData::new(0, 0, [verts.len() as u8, tris.len() as u8], [0.0; 4], [-10.0; 3], [20.0; 3], 10.0, [0.0, 0.0, 1.0], 2.0);
+	let payload = [PayloadEntry { entry: group_entry(0, 0, true), meshlet: FIXTURE_MESHLET_INDEX, level: FIXTURE_LEVEL_INDEX }];
+	let mut fixture = MeshFixture::simple(&program, vp, flags, 10.0, verts, &flat_tris, &[rec], false, viewport);
+	let mut out = MeshOutputs::new();
+	let d = fixture.run(&program, &payload, &mut out, (verts.len().max(tris.len()) as u32).max(1));
+	let prims: Vec<_> = (0..tris.len()).map(|i| d.output_element(0, i)).collect();
+	drop(d);
+	let count = out.primitive_count() as usize;
+	(out, prims[..count].to_vec())
 }
 
 #[test]
-pub(super) fn mesh_stages_emit_the_triangle_and_metadata_of_their_view() {
+fn mesh_stages_emit_triangles_and_view_metadata() {
 	const MIRRORING: [f32; 12] = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
 	let stages = [
 		(MeshAttributes::Visibility, false),
@@ -291,7 +369,7 @@ pub(super) fn mesh_stages_emit_the_triangle_and_metadata_of_their_view() {
 }
 
 #[test]
-pub(super) fn forward_mesh_places_vertices_as_the_visibility_mesh_does() {
+fn forward_mesh_matches_visibility_mesh_clip_positions_bitwise() {
 	const MOVED_MIRRORING: [f32; 12] = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.125, -0.25, 0.5];
 	for (model, mirror, shift) in [
 		(IDENTITY_AFFINE_MATRIX, 1.0, [0.0; 3]),
@@ -307,64 +385,14 @@ pub(super) fn forward_mesh_places_vertices_as_the_visibility_mesh_does() {
 	}
 }
 
-pub(super) fn run_meshlet_group(triangles: [usize; 2], threads: u32) -> (MeshOutputs, Vec<Vec<Option<Value>>>) {
-	let program = asset!("masked-visibility-mesh.besl");
-	let total = triangles[0] + triangles[1];
-	let mut views = program.buffer(VIEWS);
-	views.write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX)).expect("view");
-	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, FIXTURE_TABLE_LENGTH);
-	write_fixture_mesh_instance(&mut mesh_instances, 0, [0; 2]);
-	let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
-	write_fixture_level(&mut primitive_lods, [0.0, 0.0, 0.0, 2.0], 2, 0);
-	let mut positions = program.array_buffer(VERTEX_POSITIONS, 6);
-	let verts: Vec<[f32; 3]> = GROUP_CORNERS.into_iter().cycle().take(6).enumerate()
-		.map(|(i, [x, y])| [x + 0.25 * (i / 3) as f32, y, 0.5]).collect();
-	write_pod_slice(&mut positions, &verts);
-	let mut vertex_indices = program.array_buffer(VERTEX_INDICES, 6);
-	write_pod_slice(&mut vertex_indices, &[0_u16, 1, 2, 3, 4, 5]);
-	let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, total * 3);
-	let tri_indices: Vec<u8> = (0..total * 3).map(|i| (i % 3) as u8).collect();
-	write_pod_slice(&mut meshlet_triangles, &tri_indices);
-	let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + 2);
-	for (m, (first, count)) in [(0, triangles[0]), (triangles[0], triangles[1])].into_iter().enumerate() {
-		let rec = ShaderMeshletData::new(m as u32 * 3, first as u32, [3, count as u8], [0.0; 4], [-2.0; 3], [4.0; 3], 2.0, [0.0, 0.0, 1.0], 2.0);
-		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX + m, rec);
-	}
-	let payload = [0, 1].map(|lane| PayloadEntry {
-		entry: group_entry(lane, 0, lane == 1),
-		meshlet: FIXTURE_MESHLET_INDEX + lane as usize,
-		level: FIXTURE_LEVEL_INDEX,
-	});
-	let mut fixture = MeshFixture {
-		views,
-		mesh_instances,
-		primitive_lods,
-		positions,
-		meshlet_vertices: None,
-		vertex_uvs: Some(program.array_buffer(VERTEX_UVS, 6)),
-		vertex_normals: None,
-		vertex_indices,
-		meshlet_triangles,
-		meshlets,
-		push_constant: mesh_push_constant(&program, 0, 0, 1, [0.0; 2]),
-	};
-	let mut out = MeshOutputs::new();
-	let d = fixture.run(&program, &payload, &mut out, threads);
-	let attrs = (0..MeshAttributes::MaterialUvAndVisibility.locations())
-		.map(|loc| (0..total).map(|el| d.output_element(loc, el)).collect())
-		.collect();
-	drop(d);
-	(out, attrs)
-}
-
 #[test]
-pub(super) fn visibility_mesh_main_draws_every_triangle_of_its_group() {
+fn visibility_mesh_emits_every_triangle_in_multi_meshlet_group() {
 	let (out, attrs) = run_meshlet_group([1, 1], 6);
 	assert_eq!((out.vertex_count(), out.primitive_count()), (6, 2));
 	for (i, [x, y]) in GROUP_CORNERS.into_iter().cycle().take(6).enumerate() {
-		assert_rgba_close(out.vertex_position(i).expect("vertex"), [x + 0.25 * (i / 3) as f32, y, 0.5, 1.0], 1e-5);
+		assert_rgba_close(out.vertex_position(i).unwrap(), [x + 0.25 * (i / 3) as f32, y, 0.5, 1.0], 1e-5);
 	}
-	assert_eq!([0, 1].map(|t| out.triangle(t).expect("tri")), [[0, 1, 2], [3, 4, 5]]);
+	assert_eq!([0, 1].map(|t| out.triangle(t).unwrap()), [[0, 1, 2], [3, 4, 5]]);
 	for tri in 0..2 {
 		assert_eq!(attrs[2][tri], Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, tri as u32, 0))));
 	}
@@ -374,44 +402,13 @@ pub(super) fn visibility_mesh_main_draws_every_triangle_of_its_group() {
 	let (out, attrs) = run_meshlet_group([FULL, TRIANGLES - FULL], MESH_THREADS);
 	assert_eq!((out.vertex_count(), out.primitive_count()), (6, TRIANGLES as u32));
 	for tri in FULL + 2..TRIANGLES {
-		assert_eq!(out.triangle(tri).expect("tri"), [3, 4, 5]);
+		assert_eq!(out.triangle(tri).unwrap(), [3, 4, 5]);
 		assert_eq!(attrs[2][tri], Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 1, (tri - FULL) as u32))));
 	}
 }
 
 #[test]
-pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel_triangles() {
-	let program = asset!("visibility-mesh.besl");
-	let run = |verts: &[[f32; 3]], tris: &[[u8; 3]], flags: u32, vp: [f32; 16], viewport: [f32; 2]| {
-		let mut views = program.array_buffer(VIEWS, 1);
-		views.write(Place::from(0).member("view_projection"), Value::Mat4F(vp)).expect("view");
-		let mut mesh_instances = program.array_buffer(MESH_INSTANCES, FIXTURE_TABLE_LENGTH);
-		write_fixture_mesh_instance(&mut mesh_instances, flags, [0; 2]);
-		let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
-		write_fixture_level(&mut primitive_lods, [0.0, 0.0, 0.0, 10.0], 1, 0);
-		let mut positions = program.array_buffer(VERTEX_POSITIONS, verts.len());
-		write_pod_slice(&mut positions, verts);
-		let mut vertex_indices = program.array_buffer(VERTEX_INDICES, verts.len());
-		let idx: Vec<u16> = (0..verts.len() as u16).collect();
-		write_pod_slice(&mut vertex_indices, &idx);
-		let mut meshlet_triangles = program.array_buffer(MESHLET_TRIANGLES, tris.len() * 3);
-		write_pod_slice(&mut meshlet_triangles, tris);
-		let mut meshlets = program.array_buffer(MESHLETS, FIXTURE_MESHLET_INDEX + 1);
-		let rec = ShaderMeshletData::new(0, 0, [verts.len() as u8, tris.len() as u8], [0.0; 4], [-10.0; 3], [20.0; 3], 10.0, [0.0, 0.0, 1.0], 2.0);
-		write_meshlet(&mut meshlets, FIXTURE_MESHLET_INDEX, rec);
-		let payload = [PayloadEntry { entry: group_entry(0, 0, true), meshlet: FIXTURE_MESHLET_INDEX, level: FIXTURE_LEVEL_INDEX }];
-		let mut fixture = MeshFixture {
-			views, mesh_instances, primitive_lods, positions, meshlet_vertices: None, vertex_uvs: None, vertex_normals: None,
-			vertex_indices, meshlet_triangles, meshlets, push_constant: mesh_push_constant(&program, 0, 0, 1, viewport),
-		};
-		let mut out = MeshOutputs::new();
-		let d = fixture.run(&program, &payload, &mut out, (verts.len().max(tris.len()) as u32).max(1));
-		let prims: Vec<_> = (0..tris.len()).map(|i| d.output_element(0, i)).collect();
-		drop(d);
-		let count = out.primitive_count() as usize;
-		(out, prims[..count].to_vec())
-	};
-
+fn visibility_mesh_culls_backface_frustum_degenerate_and_subpixel_triangles() {
 	let vertices = [
 		[-0.5, -0.5, 0.5], [0.0, 0.5, 0.5], [0.5, -0.5, 0.5],
 		[1.5, -0.5, 0.5], [2.0, 0.5, 0.5], [2.5, -0.5, 0.5],
@@ -422,32 +419,32 @@ pub(super) fn visibility_mesh_main_culls_frustum_backface_zero_area_and_subpixel
 	let triangles = [[0, 1, 2], [0, 2, 1], [3, 4, 5], [6, 7, 8], [9, 10, 11], [12, 13, 14]];
 	let vid = |t| Some(Value::U32(visibility_id(FIXTURE_WORK_KEY, false, 0, t)));
 
-	let (out, prims) = run(&vertices, &triangles, 0, IDENTITY_MATRIX, [100.0, 100.0]);
+	let (out, prims) = run_visibility_cull(&vertices, &triangles, 0, IDENTITY_MATRIX, [100.0, 100.0]);
 	assert_eq!((out.primitive_count(), prims), (2, vec![vid(0), vid(5)]));
 
-	let (out_ds, prims_ds) = run(&vertices, &triangles, MESH_INSTANCE_FLAG_DOUBLE_SIDED, IDENTITY_MATRIX, [100.0, 100.0]);
+	let (out_ds, prims_ds) = run_visibility_cull(&vertices, &triangles, MESH_INSTANCE_FLAG_DOUBLE_SIDED, IDENTITY_MATRIX, [100.0, 100.0]);
 	assert_eq!((out_ds.primitive_count(), prims_ds), (3, vec![vid(0), vid(1), vid(5)]));
 
-	let (out_empty, _) = run(&vertices, &[[0, 2, 1], [3, 4, 5], [9, 10, 11]], 0, IDENTITY_MATRIX, [100.0, 100.0]);
+	let (out_empty, _) = run_visibility_cull(&vertices, &[[0, 2, 1], [3, 4, 5], [9, 10, 11]], 0, IDENTITY_MATRIX, [100.0, 100.0]);
 	assert_eq!((out_empty.vertex_count(), out_empty.primitive_count()), (0, 0));
 
+	// A triangle straddling the near plane must not be culled.
 	let near_straddle_vp = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.5, 0.0];
-	let (out_near, _) = run(&[[-0.5, -0.5, 1.0], [0.5, -0.5, 1.0], [0.0, 0.5, -0.5]], &[[0, 1, 2]], 0, near_straddle_vp, [100.0, 100.0]);
+	let (out_near, _) = run_visibility_cull(&[[-0.5, -0.5, 1.0], [0.5, -0.5, 1.0], [0.0, 0.5, -0.5]], &[[0, 1, 2]], 0, near_straddle_vp, [100.0, 100.0]);
 	assert_eq!(out_near.primitive_count(), 1);
 }
 
 #[test]
-pub(super) fn mesh_work_lists_each_phases_chunks_then_its_shared_meshlets() {
-	let item = |instance: u32, index: u32| MeshDispatchWorkItem::new(instance, index).packed;
+fn mesh_work_lists_phase_chunks_then_shared_meshlets() {
 	let empty = MeshDispatchWorkItem::EMPTY.packed;
 	let (items, ranges, dispatches) = build_mesh_work(
 		[&[Some(33), None, Some(2), Some(1)], &[Some(40), Some(8)], &[], &[], &[], &[]],
 		80,
 	);
-	let mut expected = vec![item(0, 0), item(0, 1), item(2, 0), item(2, 1), item(3, 0)];
+	let mut expected = vec![work_item(0, 0), work_item(0, 1), work_item(2, 0), work_item(2, 1), work_item(3, 0)];
 	expected.resize(34, empty);
-	expected.extend([item(4, 0), item(4, 1)]);
-	expected.extend((0..8).map(|m| item(5, m)));
+	expected.extend([work_item(4, 0), work_item(4, 1)]);
+	expected.extend((0..8).map(|m| work_item(5, m)));
 	expected.resize(68, empty);
 	assert_eq!(items[..68], expected);
 	assert_eq!(ranges[..8], [0, 2, 2, 1, 34, 2, 36, 1]);
@@ -457,32 +454,30 @@ pub(super) fn mesh_work_lists_each_phases_chunks_then_its_shared_meshlets() {
 }
 
 #[test]
-pub(super) fn mesh_work_keeps_instance_order_across_a_long_phase() {
+fn mesh_work_preserves_instance_order_across_long_phase() {
 	let masked: [_; 64 * 32 + 1] = std::array::from_fn(|i| match i % 32 { 0 => Some(33), 1 => Some(3), _ => None });
 	let (items, ranges, dispatches) = build_mesh_work([&[], &masked, &[], &[], &[Some(1)], &[]], 130 + 192 + 32);
 	let (chunks, rest) = items.split_at(130);
 	let (shared, transparent) = rest.split_at(192);
-	let item = |instance, index| MeshDispatchWorkItem::new(instance, index).packed;
 	for (g, c) in chunks.as_chunks::<2>().0.iter().enumerate() {
 		let inst = (g * 32) as u32;
-		assert_eq!(*c, [item(inst, 0), item(inst, 1)]);
+		assert_eq!(*c, [work_item(inst, 0), work_item(inst, 1)]);
 	}
 	for (g, s) in shared.as_chunks::<3>().0.iter().enumerate() {
 		let inst = (g * 32 + 1) as u32;
-		assert_eq!(*s, [item(inst, 0), item(inst, 1), item(inst, 2)]);
+		assert_eq!(*s, [work_item(inst, 0), work_item(inst, 1), work_item(inst, 2)]);
 	}
-	assert_eq!(transparent[0], item(masked.len() as u32, 0));
+	assert_eq!(transparent[0], work_item(masked.len() as u32, 0));
 	assert_eq!(transparent[1..], [MeshDispatchWorkItem::EMPTY.packed; 31]);
 	assert_eq!(ranges[4..8], [0, 130, 130, 6]);
 	assert_eq!(dispatches[6..12], [130, 1, 1, 6, 1, 1]);
 }
 
 #[test]
-pub(super) fn mesh_work_draws_what_fits_the_work_buffer() {
-	let item = |instance: u32, index: u32| MeshDispatchWorkItem::new(instance, index).packed;
+fn mesh_work_clamps_to_work_buffer_capacity() {
 	let (items, ranges, dispatches) = build_mesh_work([&[Some(33)], &[Some(60 * 32)], &[], &[], &[Some(1)], &[]], 40);
-	assert_eq!(items[..2], [item(0, 0), item(0, 1)]);
-	assert!(items[2..].iter().copied().eq((0..38).map(|chunk| item(1, chunk))));
+	assert_eq!(items[..2], [work_item(0, 0), work_item(0, 1)]);
+	assert!(items[2..].iter().copied().eq((0..38).map(|chunk| work_item(1, chunk))));
 	assert_eq!(ranges[..8], [0, 2, 2, 0, 2, 38, 62, 0]);
 	assert!(ranges[8..].chunks(2).all(|r| r == [40, 0]));
 	assert_eq!(dispatches[..12], [2, 1, 1, 0, 1, 1, 38, 1, 1, 0, 1, 1]);
@@ -490,7 +485,7 @@ pub(super) fn mesh_work_draws_what_fits_the_work_buffer() {
 }
 
 #[test]
-pub(super) fn visibility_ids_decode_to_the_meshlet_every_kind_of_workgroup_drew() {
+fn visibility_ids_decode_instance_meshlet_and_triangle_for_all_workgroup_kinds() {
 	const DECODE_SOURCE: &str = r#"
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
@@ -523,10 +518,10 @@ main: fn (input: StageInput, scene: Scene, decode: Decode) -> void {
 	let mut primitive_lods = program.array_buffer(PRIMITIVE_LODS, FIXTURE_TABLE_LENGTH);
 	let mut inputs = program.buffer("inputs");
 	for (i, (key, shared, lane, tri, item, (inst, chunk), (level, first_meshlet), _)) in cases.into_iter().enumerate() {
-		work.write(WORK_HEADER + item as usize, Value::U32(MeshDispatchWorkItem::new(inst, chunk).packed)).expect("work");
-		mesh_instances.write(Place::from(inst as usize).member("level"), Value::U32(level | MESH_INSTANCE_FLAG_DOUBLE_SIDED)).expect("level");
-		primitive_lods.write(Place::from(level as usize).member("first_meshlet"), Value::U32(first_meshlet)).expect("first");
-		inputs.write(Place::from("ids").at(i), Value::U32(visibility_id(key, shared, lane, tri))).expect("id");
+		work.write(WORK_HEADER + item as usize, Value::U32(work_item(inst, chunk))).unwrap();
+		mesh_instances.write(Place::from(inst as usize).member("level"), Value::U32(level | MESH_INSTANCE_FLAG_DOUBLE_SIDED)).unwrap();
+		primitive_lods.write(Place::from(level as usize).member("first_meshlet"), Value::U32(first_meshlet)).unwrap();
+		inputs.write(Place::from("ids").at(i), Value::U32(visibility_id(key, shared, lane, tri))).unwrap();
 	}
 	let mut results = program.buffer("results");
 	let mut d = program.bindings();
@@ -542,7 +537,7 @@ main: fn (input: StageInput, scene: Scene, decode: Decode) -> void {
 	run_workgroup(&program, d, &thread_lanes(cases.len() as u32));
 
 	for (i, (_, _, _, tri, _, (inst, _), _, meshlet)) in cases.into_iter().enumerate() {
-		let decoded = [0, 1, 2].map(|f| results.read_as::<u32>(Place::from("values").at(i * 3 + f)).expect("field"));
+		let decoded = [0, 1, 2].map(|f| results.read_as::<u32>(Place::from("values").at(i * 3 + f)).unwrap());
 		assert_eq!(decoded, [inst, meshlet, tri], "case {i}");
 	}
 }

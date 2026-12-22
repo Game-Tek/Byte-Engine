@@ -983,20 +983,20 @@ fn world_capsule(position: Point, radius: f32, height: f32, center: Point<LocalS
 
 #[cfg(test)]
 mod tests {
-	use super::*;
-	use crate::simulation::physics::Shapes;
+	use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
-	/// Returns the contacts between two bodies over a step of `dt` seconds.
+	use super::*;
+	use crate::simulation::physics::{Shapes, build_convex_hull, build_hull_set, convex_hull::box_hull};
+
 	fn touches(a: (&PhysicsBody, usize), b: (&PhysicsBody, usize), dt: f32) -> Vec<Contact> {
 		let mut contacts = Vec::new();
 		intersect(a, b, dt, &mut contacts, &mut ContactScratch::default());
 		contacts
 	}
 
-	/// Returns the contact between two bodies that touch at one place, or none when they are apart.
 	fn touch(a: (&PhysicsBody, usize), b: (&PhysicsBody, usize), dt: f32) -> Option<Contact> {
 		let mut contacts = touches(a, b, dt);
-		assert!(contacts.len() <= 1, "the bodies touch at {} places", contacts.len());
+		assert!(contacts.len() <= 1, "expected <= 1 contact, got {}", contacts.len());
 		contacts.pop()
 	}
 
@@ -1021,289 +1021,40 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn swept_bounds_reach_where_a_fast_body_ends_the_step() {
-		let mut body = body();
-		body.position = Point::new(-5.0, -5.0, -5.0);
-		body.linear_velocity = Vector::new(10.0, 10.0, 10.0);
-
-		let swept = body.swept_bounds(1.0);
-
-		// The body has a radius of one and ends the step centered five units past the origin.
-		assert!(swept.min().x() <= -6.0 && swept.max().x() >= 6.0);
-		assert!(swept.min().y() <= -6.0 && swept.max().y() >= 6.0);
-		assert!(swept.min().z() <= -6.0 && swept.max().z() >= 6.0);
-
-		// A sphere with a radius of one, and a box half a unit thick where it is thinnest, that move less than half of
-		// that in the step are only tested where they are, so their swept bounds are their bounds.
-		body.linear_velocity = Vector::new(0.3, 0.0, 0.0);
-		let mut slow_box = self::body();
-		slow_box.collision_shape = Shapes::cube(Vector::new(0.5, 1.0, 1.5));
-		slow_box.linear_velocity = Vector::new(0.2, 0.0, 0.0);
-		for slow in [body, slow_box] {
-			let swept = slow.swept_bounds(1.0);
-			assert_eq!((swept.min(), swept.max()), (slow.bounds().min(), slow.bounds().max()));
-		}
+	fn body_with(shape: Shapes) -> PhysicsBody {
+		let mut b = body();
+		b.collision_shape = shape;
+		b
 	}
 
-	#[test]
-	fn slow_spheres_touch_only_where_they_are_now() {
-		let mut first = body();
-		first.linear_velocity = Vector::new(0.3, 0.0, 0.0);
-		let mut apart = body();
-		apart.position = Point::new(2.2, 0.0, 0.0);
-		let mut overlapping = body();
-		overlapping.position = Point::new(1.5, 0.0, 0.0);
-
-		// The first sphere reaches the second during the step, but it is tested where it starts.
-		assert!(touch((&first, 0), (&apart, 1), 1.0).is_none());
-		let contact = touch((&first, 0), (&overlapping, 1), 1.0).expect("overlapping spheres are in contact");
-		assert_eq!(contact.toi, 0.0);
-		assert!((contact.depth - 0.5).abs() <= 1e-6);
+	fn static_body(shape: Shapes, position: [f32; 3]) -> PhysicsBody {
+		let mut b = body_with(shape);
+		b.body_type = BodyTypes::Static;
+		b.position = Point::from_array(position);
+		b.angular_velocity = Vector::zero();
+		b.inv_mass = 0.0;
+		b
 	}
 
-	#[test]
-	fn a_fast_sphere_touches_where_its_path_meets_another() {
-		let mut first = body();
-		first.linear_velocity = Vector::new(4.0, 0.0, 0.0);
-		let mut apart = body();
-		apart.position = Point::new(4.0, 0.0, 0.0);
-
-		// The spheres have a radius of one, so they touch after the first has moved two units.
-		let contact = touch((&first, 0), (&apart, 1), 1.0).expect("the path reaches the other sphere");
-		assert!((contact.toi - 0.5).abs() <= 1e-6);
-		// The contact points are the facing points of the spheres where they are now.
-		assert!((contact.a.point - Point::new(1.0, 0.0, 0.0)).length() <= 1e-5);
-		assert!((contact.b.point - Point::new(3.0, 0.0, 0.0)).length() <= 1e-5);
+	fn character_capsule() -> Shapes {
+		Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0))
 	}
 
-	#[test]
-	fn swept_bounds_of_a_fast_box_hold_it_all_along_its_path_as_it_turns() {
-		let fast_box = || {
-			let mut body = body();
-			body.collision_shape = Shapes::cube(Vector::new(0.5, 1.0, 1.5));
-			body.rotates = true;
-			body.position = Point::new(2.0, 0.0, 0.0);
-			body.linear_velocity = Vector::new(10.0, -4.0, 0.0);
-			body.angular_velocity = Vector::new(0.0, 0.0, 3.0);
-			body
-		};
-		let swept = fast_box().swept_bounds(1.0);
-
-		for tenth in 0..=10 {
-			let mut on_the_way = fast_box();
-			(on_the_way.position, on_the_way.orientation, _) = fast_box().moved(tenth as f32 * 0.1);
-			let bounds = on_the_way.bounds();
-
-			for axis in 0..3 {
-				assert!(
-					swept.min().to_array()[axis] <= bounds.min().to_array()[axis],
-					"after {tenth} tenths"
-				);
-				assert!(
-					swept.max().to_array()[axis] >= bounds.max().to_array()[axis],
-					"after {tenth} tenths"
-				);
-			}
-		}
+	fn about_z(angle: f32) -> Orientation {
+		Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.0, angle)).unwrap()
 	}
 
-	/// Returns a wall that nothing moves, a tenth of a unit thick, whose side that faces down the x-axis is at
-	/// `face`.
+	/// Static wall 0.1 thick whose -X face sits at `face`.
 	fn thin_wall(face: f32) -> PhysicsBody {
-		let mut wall = body();
-		wall.body_type = BodyTypes::Static;
-		wall.collision_shape = Shapes::cube(Vector::new(0.05, 4.0, 4.0));
-		wall.position = Point::new(face + 0.05, 0.0, 0.0);
-		wall.angular_velocity = Vector::zero();
-		wall.inv_mass = 0.0;
-		wall
+		static_body(Shapes::cube(Vector::new(0.05, 4.0, 4.0)), [face + 0.05, 0.0, 0.0])
 	}
 
-	#[test]
-	fn fast_bodies_touch_a_thin_wall_where_their_paths_meet_it() {
-		let mut sphere = body();
-		sphere.collision_shape = Shapes::sphere(0.5);
-		let mut cube = body();
-		cube.collision_shape = Shapes::cube(Vector::new(0.5, 0.5, 0.5));
-		let mut capsule = body();
-		capsule.collision_shape = Shapes::capsule(0.5, 2.0, Point::origin());
-		let mut hull = body();
-		hull.collision_shape = diamond();
-		// Each body reaches this far toward the wall.
-		let reaches = [0.5, 0.5, 0.5, 1.0 - diamond_tip_rounding()];
-		let wall = thin_wall(5.0);
-
-		for (mut fast, reach) in [sphere, cube, capsule, hull].into_iter().zip(reaches) {
-			// The step would carry the body ten units, to the far side of the wall.
-			fast.linear_velocity = Vector::new(20.0, 0.0, 0.0);
-			let shape = fast.collision_shape.clone();
-
-			let contact = touch((&fast, 0), (&wall, 1), 0.5).expect("the path reaches the wall");
-
-			assert!((contact.toi - (5.0 - reach) / 20.0).abs() <= 1e-4, "{shape:?}: {contact:?}");
-			assert!(
-				(contact.normal.into_vector() - Vector::new(1.0, 0.0, 0.0)).length() <= 1e-4,
-				"{shape:?}: {contact:?}"
-			);
-			// The contact points are where the facing points of the bodies are now.
-			assert!((contact.a.point.x() - reach).abs() <= 2e-3, "{shape:?}: {contact:?}");
-			assert!((contact.b.point.x() - 5.0).abs() <= 2e-3, "{shape:?}: {contact:?}");
-			// The bodies are a hair short of touching at most.
-			assert!(contact.depth.abs() <= 2e-3, "{shape:?}: {contact:?}");
-
-			// The same contact is seen from the wall's side.
-			let backward = touch((&wall, 0), (&fast, 1), 0.5).expect("the path reaches the wall");
-			assert!((backward.toi - contact.toi).abs() <= 1e-4, "{shape:?}: {backward:?}");
-			assert!((backward.a.point.x() - 5.0).abs() <= 2e-3, "{shape:?}: {backward:?}");
-			assert!((backward.b.point.x() - reach).abs() <= 2e-3, "{shape:?}: {backward:?}");
-		}
+	/// Static floor whose top sits at y = 0.
+	fn floor() -> PhysicsBody {
+		static_body(Shapes::cube(Vector::new(4.0, 0.5, 4.0)), [0.0, -0.5, 0.0])
 	}
 
-	#[test]
-	fn fast_bodies_that_do_not_reach_each_other_in_the_step_do_not_touch() {
-		let fast_box = |velocity: Vector| {
-			let mut cube = body();
-			cube.collision_shape = Shapes::cube(Vector::new(0.5, 0.5, 0.5));
-			cube.linear_velocity = velocity;
-			cube
-		};
-		let wall = thin_wall(5.0);
-
-		// The wall is 4.5 units from the box: further than the box gets, behind it, and beside its path.
-		assert!(touches((&fast_box(Vector::new(20.0, 0.0, 0.0)), 0), (&wall, 1), 0.2).is_empty());
-		assert!(touches((&fast_box(Vector::new(-20.0, 0.0, 0.0)), 0), (&wall, 1), 0.5).is_empty());
-		assert!(touches((&fast_box(Vector::new(0.0, 20.0, 0.0)), 0), (&wall, 1), 0.5).is_empty());
-		// A box that passes the edge of the wall, which reaches four units up, misses it.
-		let mut above = fast_box(Vector::new(20.0, 0.0, 0.0));
-		above.position = Point::new(0.0, 4.6, 0.0);
-		assert!(touches((&above, 0), (&wall, 1), 0.5).is_empty());
-	}
-
-	#[test]
-	fn a_fast_box_that_contacts_turn_meets_a_wall_at_the_corners_of_its_side() {
-		let mut cube = body();
-		cube.collision_shape = Shapes::cube(Vector::new(0.5, 0.5, 0.5));
-		cube.rotates = true;
-		cube.angular_velocity = Vector::zero();
-		cube.linear_velocity = Vector::new(20.0, 0.0, 0.0);
-
-		let contacts = touches((&cube, 0), (&thin_wall(5.0), 1), 0.5);
-
-		// Held at one point of its side, the box would turn about it as it is stopped.
-		assert_eq!(contacts.len(), 4);
-		let mut corners: Vec<_> = contacts.iter().map(|contact| contact.corner).collect();
-		corners.sort_unstable();
-		assert_eq!(corners, [0, 1, 2, 3]);
-		for contact in &contacts {
-			assert!((contact.toi - 0.225).abs() <= 1e-4, "{contact:?}");
-			let on_box = contact.a.point.to_array();
-			assert!((on_box[0] - 0.5).abs() <= 2e-3, "{contact:?}");
-			assert!(
-				(on_box[1].abs() - 0.5).abs() <= 1e-3 && (on_box[2].abs() - 0.5).abs() <= 1e-3,
-				"{contact:?}"
-			);
-		}
-	}
-
-	#[test]
-	fn a_fast_spinning_bar_meets_a_wall_when_its_end_swings_into_it() {
-		// A bar along the x-axis that spins about the z-axis, so that its end at x = 1 swings up.
-		let mut bar = body();
-		bar.collision_shape = Shapes::cube(Vector::new(1.0, 0.05, 0.05));
-		bar.rotates = true;
-		bar.angular_velocity = Vector::new(0.0, 0.0, 20.0);
-		// A wall whose underside is half a unit above the bar's middle.
-		let mut wall = thin_wall(0.0);
-		wall.collision_shape = Shapes::cube(Vector::new(4.0, 0.5, 4.0));
-		wall.position = Point::new(0.0, 1.0, 0.0);
-
-		let contacts = touches((&bar, 0), (&wall, 1), 0.1);
-
-		// The upper corner of the bar's end is 1 along the bar and 0.05 across it, so once the bar has turned by an
-		// angle it is at a height of sin(angle) + 0.05 cos(angle), which is 0.5 at an angle of 0.47292.
-		let meets = 0.47292 / 20.0;
-		assert!(!contacts.is_empty());
-		for contact in &contacts {
-			assert!(contact.toi <= meets + 1e-5 && contact.toi >= meets - 2e-4, "{contact:?}");
-			assert!(
-				(contact.normal.into_vector() - Vector::new(0.0, 1.0, 0.0)).length() <= 1e-3,
-				"{contact:?}"
-			);
-			// The point on the bar is on the upper edge of its end, where that edge is now.
-			let on_bar = contact.a.point.to_array();
-			assert!(
-				(on_bar[0] - 1.0).abs() <= 2e-3 && (on_bar[1] - 0.05).abs() <= 2e-3,
-				"{contact:?}"
-			);
-			assert!(on_bar[2].abs() <= 0.05 + 1e-3, "{contact:?}");
-		}
-
-		// A bar that spins a hundredth as fast moves less than it is thick in the step, so it is tested where it is.
-		bar.angular_velocity = Vector::new(0.0, 0.0, 0.2);
-		assert!(!bar.outruns_its_shape(0.1));
-		assert!(touches((&bar, 0), (&wall, 1), 0.1).is_empty());
-	}
-
-	#[test]
-	fn a_capsule_stands_upright_on_its_body_whatever_the_orientation() {
-		let mut character = body();
-		// A character 1.8 tall whose origin is at its feet.
-		character.collision_shape = Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0));
-		character.position = Point::new(2.0, 1.0, 0.0);
-		// Lying on its side, as an animation might leave a character's transform.
-		let quarter_turn = Vector::<math::WorldSpace>::new(0.0, 0.0, std::f32::consts::FRAC_PI_2);
-		character.orientation = Orientation::try_from_rotation_vector(quarter_turn).unwrap();
-
-		assert!((character.bounds().min() - Point::new(1.7, 1.0, -0.3)).length() <= 1e-5);
-		assert!((character.bounds().max() - Point::new(2.3, 2.8, 0.3)).length() <= 1e-5);
-
-		// A box whose top is 0.05 above the capsule's feet touches it from below, under its lower cap.
-		let mut floor = body();
-		floor.collision_shape = Shapes::cube(Vector::new(4.0, 0.5, 4.0));
-		floor.position = Point::new(0.0, 0.55, 0.0);
-		let contact = touch((&character, 0), (&floor, 1), 1.0 / 60.0).expect("the capsule stands in the box");
-		assert!((contact.a.point - Point::new(2.0, 1.0, 0.0)).length() <= 1e-5);
-		assert!((contact.b.point - Point::new(2.0, 1.05, 0.0)).length() <= 1e-5);
-		assert!((contact.depth - 0.05).abs() <= 1e-5);
-	}
-
-	#[test]
-	fn contacts_between_two_shapes_are_the_same_for_both_body_orders() {
-		let mut capsule = body();
-		capsule.collision_shape = Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0));
-		let mut sphere = body();
-		sphere.position = Point::new(1.0, 1.0, 0.0);
-		let mut cube = body();
-		cube.collision_shape = Shapes::cube(Vector::new(0.5, 0.5, 0.5));
-		cube.position = Point::new(-0.7, 1.0, 0.0);
-
-		for other in [&sphere, &cube] {
-			let forward = touch((&capsule, 0), (other, 1), 1.0 / 60.0).expect("the shapes overlap");
-			let backward = touch((other, 0), (&capsule, 1), 1.0 / 60.0).expect("the shapes overlap");
-
-			assert_eq!(forward.normal, -backward.normal);
-			assert_eq!(forward.depth, backward.depth);
-			assert_eq!((forward.a.point, forward.b.point), (backward.b.point, backward.a.point));
-			// The capsule reaches 0.3 to each side. The sphere reaches back to 0 and the cube forward to -0.2.
-			assert!(forward.depth > 0.0 && forward.depth <= 0.3 + 1e-6);
-		}
-	}
-
-	#[test]
-	fn a_spinning_body_with_unequal_moments_keeps_its_angular_momentum() {
-		let mut body = body();
-		// A box of 1 by 2 by 3 units has unit-mass moments of 13/12, 10/12, and 5/12.
-		body.collision_shape = Shapes::cube(Vector::new(0.5, 1.0, 1.5));
-		body.angular_velocity = Vector::new(1.0, 1.0, 0.0);
-
-		body.update(MediaTime::from_seconds_f32(0.01));
-
-		// With no torque, the spin about the third axis changes at (13/12 - 10/12) / (5/12) = 0.6 per second.
-		assert!((body.angular_velocity.z() - 0.006).abs() <= 1e-5);
-	}
-
-	/// Returns a hull with a corner one unit from its middle along each axis, both ways.
+	/// Unit octahedron convex hull with corners at ±1 along each axis.
 	fn diamond() -> Shapes {
 		let tips = [
 			[1.0, 0.0, 0.0],
@@ -1314,65 +1065,298 @@ mod tests {
 			[0.0, 0.0, -1.0],
 		]
 		.map(Point::from_array);
-		Shapes::convex_hull(crate::simulation::physics::build_convex_hull(&tips).expect("the tips enclose a volume"))
+		Shapes::convex_hull(build_convex_hull(&tips).expect("valid hull"))
 	}
 
-	/// Returns how far the corners and edges of [`diamond`] are rounded when it collides.
 	fn diamond_margin() -> f32 {
 		let Shapes::ConvexHull(hull) = diamond() else {
-			unreachable!("the diamond is a hull");
+			unreachable!();
 		};
 		hull.margin()
 	}
 
-	/// Returns how far short of where its corner is a tip of [`diamond`] ends once it is rounded. The four sides at
-	/// a tip each move in by the margin, which moves where they meet in by the square root of three times as much,
-	/// and the rounding reaches the margin back out from there.
+	/// Tip inset caused by rounding the four faces meeting at a diamond corner.
 	fn diamond_tip_rounding() -> f32 {
 		diamond_margin() * (3f32.sqrt() - 1.0)
 	}
 
+	/// Static two-piece step: slab top at y = 1 (x in [-1, 1]) and block top at y = 2 (x in [1, 3]).
+	fn step_set() -> PhysicsBody {
+		static_body(
+			Shapes::hull_set(
+				build_hull_set([
+					box_hull([1.0, 0.5, 1.0], [0.0, 0.5, 0.0]),
+					box_hull([1.0, 1.0, 1.0], [2.0, 1.0, 0.0]),
+				])
+				.expect("valid hull set"),
+			),
+			[0.0; 3],
+		)
+	}
+
+	fn ball_at(position: [f32; 3]) -> PhysicsBody {
+		let mut ball = body_with(Shapes::sphere(0.5));
+		ball.position = Point::from_array(position);
+		ball.angular_velocity = Vector::zero();
+		ball
+	}
+
+	fn assert_near(actual: f32, expected: f32, eps: f32) {
+		assert!((actual - expected).abs() <= eps, "{actual} != {expected} (eps {eps})");
+	}
+
+	fn assert_point_close(actual: Point, expected: [f32; 3], eps: f32) {
+		let expected = Point::from_array(expected);
+		assert!((actual - expected).length() <= eps, "{actual:?} != {expected:?}");
+	}
+
+	fn assert_vec_close(actual: Vector, expected: [f32; 3], eps: f32) {
+		let expected = Vector::new(expected[0], expected[1], expected[2]);
+		assert!((actual - expected).length() <= eps, "{actual:?} != {expected:?}");
+	}
+
+	fn assert_hit(hit: Option<(f32, UnitVector)>, distance: f32, normal: [f32; 3]) {
+		let (found, found_normal) = hit.expect("expected ray hit");
+		assert_near(found, distance, 1e-4);
+		let normal = Vector::new(normal[0], normal[1], normal[2]).normalized().unwrap();
+		assert!(
+			(found_normal.into_vector() - normal.into_vector()).length() <= 1e-4,
+			"{found_normal:?} != {normal:?}"
+		);
+	}
+
 	#[test]
-	fn a_hull_touches_a_sphere_a_box_and_a_capsule_with_its_tip() {
-		let mut hull = body();
-		hull.collision_shape = diamond();
-		// The hull's tip at x = 1 is rounded, so it ends a little short of there. Each shape's near side is 0.25
-		// inside x = 1, and lower than the tip, so the tip touches a flat or upright part of each.
+	fn swept_bounds_expand_for_fast_bodies_and_stay_tight_for_slow_ones() {
+		let mut sphere = body();
+		sphere.position = Point::new(-5.0, -5.0, -5.0);
+		sphere.linear_velocity = Vector::new(10.0, 10.0, 10.0);
+
+		let swept = sphere.swept_bounds(1.0);
+		for axis in 0..3 {
+			assert!(swept.min().to_array()[axis] <= -6.0 && swept.max().to_array()[axis] >= 6.0);
+		}
+
+		// Bodies moving less than half their smallest extent are not swept.
+		sphere.linear_velocity = Vector::new(0.3, 0.0, 0.0);
+		let mut slow_box = body_with(Shapes::cube(Vector::new(0.5, 1.0, 1.5)));
+		slow_box.linear_velocity = Vector::new(0.2, 0.0, 0.0);
+		for slow in [sphere, slow_box] {
+			let swept = slow.swept_bounds(1.0);
+			assert_eq!((swept.min(), swept.max()), (slow.bounds().min(), slow.bounds().max()));
+		}
+	}
+
+	#[test]
+	fn slow_spheres_collide_only_at_current_position() {
+		let mut first = body();
+		first.linear_velocity = Vector::new(0.3, 0.0, 0.0);
+		let mut apart = body();
+		apart.position = Point::new(2.2, 0.0, 0.0);
+		let mut overlapping = body();
+		overlapping.position = Point::new(1.5, 0.0, 0.0);
+
+		assert!(touch((&first, 0), (&apart, 1), 1.0).is_none());
+		let contact = touch((&first, 0), (&overlapping, 1), 1.0).expect("overlapping spheres");
+		assert_eq!(contact.toi, 0.0);
+		assert_near(contact.depth, 0.5, 1e-6);
+	}
+
+	#[test]
+	fn fast_sphere_sweeps_to_time_of_impact() {
+		let mut first = body();
+		first.linear_velocity = Vector::new(4.0, 0.0, 0.0);
+		let mut apart = body();
+		apart.position = Point::new(4.0, 0.0, 0.0);
+
+		let contact = touch((&first, 0), (&apart, 1), 1.0).expect("swept hit");
+		assert_near(contact.toi, 0.5, 1e-6);
+		assert_point_close(contact.a.point, [1.0, 0.0, 0.0], 1e-5);
+		assert_point_close(contact.b.point, [3.0, 0.0, 0.0], 1e-5);
+	}
+
+	#[test]
+	fn swept_bounds_contain_rotating_box_along_entire_step() {
+		let make_box = || {
+			let mut b = body_with(Shapes::cube(Vector::new(0.5, 1.0, 1.5)));
+			b.rotates = true;
+			b.position = Point::new(2.0, 0.0, 0.0);
+			b.linear_velocity = Vector::new(10.0, -4.0, 0.0);
+			b.angular_velocity = Vector::new(0.0, 0.0, 3.0);
+			b
+		};
+		let swept = make_box().swept_bounds(1.0);
+
+		for tenth in 0..=10 {
+			let mut step = make_box();
+			(step.position, step.orientation, _) = make_box().moved(tenth as f32 * 0.1);
+			let bounds = step.bounds();
+			for axis in 0..3 {
+				assert!(swept.min().to_array()[axis] <= bounds.min().to_array()[axis]);
+				assert!(swept.max().to_array()[axis] >= bounds.max().to_array()[axis]);
+			}
+		}
+	}
+
+	#[test]
+	fn fast_shapes_sweep_against_thin_wall_symmetrically() {
+		let shapes = [
+			(Shapes::sphere(0.5), 0.5),
+			(Shapes::cube(Vector::new(0.5, 0.5, 0.5)), 0.5),
+			(Shapes::capsule(0.5, 2.0, Point::origin()), 0.5),
+			(diamond(), 1.0 - diamond_tip_rounding()),
+		];
+		let wall = thin_wall(5.0);
+
+		for (shape, reach) in shapes {
+			let mut fast = body_with(shape.clone());
+			fast.linear_velocity = Vector::new(20.0, 0.0, 0.0);
+
+			let contact = touch((&fast, 0), (&wall, 1), 0.5).expect("swept wall hit");
+			assert_near(contact.toi, (5.0 - reach) / 20.0, 1e-4);
+			assert_vec_close(contact.normal.into_vector(), [1.0, 0.0, 0.0], 1e-4);
+			assert_near(contact.a.point.x(), reach, 2e-3);
+			assert_near(contact.b.point.x(), 5.0, 2e-3);
+			assert!(contact.depth.abs() <= 2e-3, "{shape:?}: {contact:?}");
+
+			let backward = touch((&wall, 0), (&fast, 1), 0.5).expect("reverse swept hit");
+			assert_near(backward.toi, contact.toi, 1e-4);
+			assert_near(backward.a.point.x(), 5.0, 2e-3);
+			assert_near(backward.b.point.x(), reach, 2e-3);
+		}
+	}
+
+	#[test]
+	fn fast_box_misses_wall_when_short_away_parallel_or_above() {
+		let fast_box = |velocity: [f32; 3], pos: [f32; 3]| {
+			let mut cube = body_with(Shapes::cube(Vector::new(0.5, 0.5, 0.5)));
+			cube.linear_velocity = Vector::new(velocity[0], velocity[1], velocity[2]);
+			cube.position = Point::from_array(pos);
+			cube
+		};
+		let wall = thin_wall(5.0);
+
+		assert!(touches((&fast_box([20.0, 0.0, 0.0], [0.0; 3]), 0), (&wall, 1), 0.2).is_empty());
+		assert!(touches((&fast_box([-20.0, 0.0, 0.0], [0.0; 3]), 0), (&wall, 1), 0.5).is_empty());
+		assert!(touches((&fast_box([0.0, 20.0, 0.0], [0.0; 3]), 0), (&wall, 1), 0.5).is_empty());
+		assert!(touches((&fast_box([20.0, 0.0, 0.0], [0.0, 4.6, 0.0]), 0), (&wall, 1), 0.5).is_empty());
+	}
+
+	#[test]
+	fn fast_rotating_box_hits_wall_at_four_face_corners() {
+		let mut cube = body_with(Shapes::cube(Vector::new(0.5, 0.5, 0.5)));
+		cube.rotates = true;
+		cube.angular_velocity = Vector::zero();
+		cube.linear_velocity = Vector::new(20.0, 0.0, 0.0);
+
+		let contacts = touches((&cube, 0), (&thin_wall(5.0), 1), 0.5);
+		assert_eq!(contacts.len(), 4);
+		let mut corners: Vec<_> = contacts.iter().map(|c| c.corner).collect();
+		corners.sort_unstable();
+		assert_eq!(corners, [0, 1, 2, 3]);
+		for contact in &contacts {
+			assert_near(contact.toi, 0.225, 1e-4);
+			let p = contact.a.point.to_array();
+			assert_near(p[0], 0.5, 2e-3);
+			assert_near(p[1].abs(), 0.5, 1e-3);
+			assert_near(p[2].abs(), 0.5, 1e-3);
+		}
+	}
+
+	#[test]
+	fn fast_spinning_bar_sweeps_into_wall_while_slow_bar_does_not() {
+		let mut bar = body_with(Shapes::cube(Vector::new(1.0, 0.05, 0.05)));
+		bar.rotates = true;
+		bar.angular_velocity = Vector::new(0.0, 0.0, 20.0);
+		let wall = static_body(Shapes::cube(Vector::new(4.0, 0.5, 4.0)), [0.0, 1.0, 0.0]);
+
+		let contacts = touches((&bar, 0), (&wall, 1), 0.1);
+		// Upper corner reaches y = 0.5 at sin(a) + 0.05 cos(a) = 0.5 => a = 0.47292 rad.
+		let meets = 0.47292 / 20.0;
+		assert!(!contacts.is_empty());
+		for contact in &contacts {
+			assert!(contact.toi <= meets + 1e-5 && contact.toi >= meets - 2e-4, "{contact:?}");
+			assert_vec_close(contact.normal.into_vector(), [0.0, 1.0, 0.0], 1e-3);
+			let p = contact.a.point.to_array();
+			assert_near(p[0], 1.0, 2e-3);
+			assert_near(p[1], 0.05, 2e-3);
+			assert!(p[2].abs() <= 0.05 + 1e-3);
+		}
+
+		bar.angular_velocity = Vector::new(0.0, 0.0, 0.2);
+		assert!(!bar.outruns_its_shape(0.1));
+		assert!(touches((&bar, 0), (&wall, 1), 0.1).is_empty());
+	}
+
+	#[test]
+	fn non_rotating_capsule_stays_upright_regardless_of_orientation() {
+		let mut character = body_with(character_capsule());
+		character.position = Point::new(2.0, 1.0, 0.0);
+		character.orientation = about_z(FRAC_PI_2);
+
+		assert_point_close(character.bounds().min(), [1.7, 1.0, -0.3], 1e-5);
+		assert_point_close(character.bounds().max(), [2.3, 2.8, 0.3], 1e-5);
+
+		let mut floor = body_with(Shapes::cube(Vector::new(4.0, 0.5, 4.0)));
+		floor.position = Point::new(0.0, 0.55, 0.0);
+		let contact = touch((&character, 0), (&floor, 1), 1.0 / 60.0).expect("floor contact");
+		assert_point_close(contact.a.point, [2.0, 1.0, 0.0], 1e-5);
+		assert_point_close(contact.b.point, [2.0, 1.05, 0.0], 1e-5);
+		assert_near(contact.depth, 0.05, 1e-5);
+	}
+
+	#[test]
+	fn capsule_contacts_are_symmetric_across_body_order() {
+		let capsule = body_with(character_capsule());
+		let mut sphere = body();
+		sphere.position = Point::new(1.0, 1.0, 0.0);
+		let mut cube = body_with(Shapes::cube(Vector::new(0.5, 0.5, 0.5)));
+		cube.position = Point::new(-0.7, 1.0, 0.0);
+
+		for other in [&sphere, &cube] {
+			let forward = touch((&capsule, 0), (other, 1), 1.0 / 60.0).expect("overlap");
+			let backward = touch((other, 0), (&capsule, 1), 1.0 / 60.0).expect("overlap");
+			assert_eq!(forward.normal, -backward.normal);
+			assert_eq!(forward.depth, backward.depth);
+			assert_eq!((forward.a.point, forward.b.point), (backward.b.point, backward.a.point));
+			assert!(forward.depth > 0.0 && forward.depth <= 0.3 + 1e-6);
+		}
+	}
+
+	#[test]
+	fn gyroscopic_update_preserves_angular_momentum() {
+		let mut cube = body_with(Shapes::cube(Vector::new(0.5, 1.0, 1.5)));
+		cube.angular_velocity = Vector::new(1.0, 1.0, 0.0);
+		cube.update(MediaTime::from_seconds_f32(0.01));
+		// (13/12 - 10/12) / (5/12) = 0.6 rad/s^2 => 0.006 after 0.01s.
+		assert_near(cube.angular_velocity.z(), 0.006, 1e-5);
+	}
+
+	#[test]
+	fn convex_hull_tip_collides_symmetrically_with_primitives() {
+		let hull = body_with(diamond());
 		let tip = 1.0 - diamond_tip_rounding();
 		let mut sphere = body();
 		sphere.position = Point::new(1.75, 0.0, 0.0);
-		let mut cube = body();
-		cube.collision_shape = Shapes::cube(Vector::new(0.5, 0.5, 0.5));
+		let mut cube = body_with(Shapes::cube(Vector::new(0.5, 0.5, 0.5)));
 		cube.position = Point::new(1.25, -0.25, 0.25);
-		let mut capsule = body();
-		capsule.collision_shape = Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0));
+		let mut capsule = body_with(character_capsule());
 		capsule.position = Point::new(1.05, -1.0, 0.0);
 
-		for (other, on_other) in [
-			(&sphere, Point::new(0.75, 0.0, 0.0)),
-			(&cube, Point::new(0.75, 0.0, 0.0)),
-			(&capsule, Point::new(0.75, 0.0, 0.0)),
-		] {
-			let contact = touch((&hull, 0), (other, 1), 1.0 / 60.0).expect("the tip is inside the shape");
-
-			assert!(
-				(contact.normal.into_vector() - Vector::new(1.0, 0.0, 0.0)).length() <= 1e-5,
-				"{contact:?}"
-			);
-			assert!((contact.depth - (tip - 0.75)).abs() <= 1e-5, "{contact:?}");
-			assert!((contact.a.point - Point::new(tip, 0.0, 0.0)).length() <= 1e-5, "{contact:?}");
-			assert!((contact.b.point - on_other).length() <= 1e-5, "{contact:?}");
+		for other in [&sphere, &cube, &capsule] {
+			let contact = touch((&hull, 0), (other, 1), 1.0 / 60.0).expect("tip overlap");
+			assert_vec_close(contact.normal.into_vector(), [1.0, 0.0, 0.0], 1e-5);
+			assert_near(contact.depth, tip - 0.75, 1e-5);
+			assert_point_close(contact.a.point, [tip, 0.0, 0.0], 1e-5);
+			assert_point_close(contact.b.point, [0.75, 0.0, 0.0], 1e-5);
 			assert_eq!(contact.toi, 0.0);
 
-			// The other way around, the same contact is seen from the other side.
-			let backward = touch((other, 0), (&hull, 1), 1.0 / 60.0).expect("the tip is inside the shape");
+			let backward = touch((other, 0), (&hull, 1), 1.0 / 60.0).expect("reverse overlap");
 			assert!((backward.normal.into_vector() + contact.normal.into_vector()).length() <= 1e-5);
-			assert!((backward.depth - contact.depth).abs() <= 1e-5);
+			assert_near(backward.depth, contact.depth, 1e-5);
 			assert!((backward.a.point - contact.b.point).length() <= 1e-5);
 			assert!((backward.b.point - contact.a.point).length() <= 1e-5);
 		}
 
-		// Moved 0.3 further off, none of them reaches the tip.
 		for other in [&mut sphere, &mut cube, &mut capsule] {
 			other.position += Vector::new(0.3, 0.0, 0.0);
 			assert!(touch((&hull, 0), (other, 1), 1.0 / 60.0).is_none());
@@ -1381,24 +1365,17 @@ mod tests {
 	}
 
 	#[test]
-	fn hulls_touch_along_their_shallowest_overlap() {
-		let mut first = body();
-		first.collision_shape = diamond();
-		let mut second = body();
-		second.collision_shape = diamond();
+	fn convex_hulls_resolve_along_shallowest_face_normal() {
+		let first = body_with(diamond());
+		let mut second = body_with(diamond());
 		second.position = Point::new(1.5, 0.0, 0.0);
 
-		let contact = touch((&first, 0), (&second, 1), 1.0 / 60.0).expect("the tips overlap");
-
-		// The tips are 0.5 into each other, but each has slanted sides that are nearer: sliding apart along one takes
-		// 0.5 over the square root of three. Four sides are as near, and the contact is on one of them.
+		let contact = touch((&first, 0), (&second, 1), 1.0 / 60.0).expect("hull overlap");
 		let slant = 1.0 / 3f32.sqrt();
-		assert!((contact.depth - 0.5 * slant).abs() <= 1e-5, "{contact:?}");
-		let normal = contact.normal.into_vector().to_array();
-		assert!(
-			(normal[0] - slant).abs() <= 1e-5 && (normal[1].abs() - slant).abs() <= 1e-5,
-			"{contact:?}"
-		);
+		assert_near(contact.depth, 0.5 * slant, 1e-5);
+		let n = contact.normal.into_vector().to_array();
+		assert_near(n[0], slant, 1e-5);
+		assert_near(n[1].abs(), slant, 1e-5);
 		assert!((contact.a.point - contact.b.point - contact.normal.into_vector() * contact.depth).length() <= 1e-5);
 
 		second.position = Point::new(2.1, 0.0, 0.0);
@@ -1406,22 +1383,17 @@ mod tests {
 	}
 
 	#[test]
-	fn a_hull_collides_as_it_was_built_whatever_the_orientation() {
-		let mut hull = body();
-		hull.collision_shape = diamond();
+	fn non_rotating_hull_ignores_orientation_for_contacts_and_bounds() {
+		let mut hull = body_with(diamond());
 		hull.position = Point::new(2.0, 1.0, 0.0);
-		let mut floor = body();
-		floor.collision_shape = Shapes::cube(Vector::new(4.0, 0.5, 4.0));
+		let mut floor = body_with(Shapes::cube(Vector::new(4.0, 0.5, 4.0)));
 		floor.position = Point::new(0.0, -0.4, 0.0);
-		let upright = touch((&hull, 0), (&floor, 1), 1.0 / 60.0).expect("the hull's lower tip is in the floor");
+		let upright = touch((&hull, 0), (&floor, 1), 1.0 / 60.0).expect("floor contact");
 
-		// Turned an eighth of a turn about z, which would lift the tip out of the floor if the hull followed.
-		let eighth_turn = Vector::<math::WorldSpace>::new(0.0, 0.0, std::f32::consts::FRAC_PI_4);
-		hull.orientation = Orientation::try_from_rotation_vector(eighth_turn).unwrap();
-		let turned = touch((&hull, 0), (&floor, 1), 1.0 / 60.0).expect("the hull's lower tip is in the floor");
+		hull.orientation = about_z(FRAC_PI_4);
+		let turned = touch((&hull, 0), (&floor, 1), 1.0 / 60.0).expect("turned contact");
 
-		// The tip is rounded, so it is a little less deep in the floor than the hull's corner is.
-		assert!((upright.depth - (0.1 - diamond_tip_rounding())).abs() <= 1e-5);
+		assert_near(upright.depth, 0.1 - diamond_tip_rounding(), 1e-5);
 		assert_eq!(
 			(turned.depth, turned.a.point, turned.b.point),
 			(upright.depth, upright.a.point, upright.b.point)
@@ -1430,50 +1402,25 @@ mod tests {
 		assert_eq!(hull.bounds().max(), Point::new(3.0, 2.0, 1.0));
 		assert_eq!(hull.swept_bounds(1.0).min(), hull.bounds().min());
 	}
-	/// Returns a turn of `angle` radians about the z-axis.
-	/// Returns a static body shaped like a step: a slab whose top is at y = 1 from x = -1 to 1, and a block whose
-	/// top is at y = 2 from x = 1 to 3. One hull around both would slope from the slab's far edge up to the block.
-	fn step_set() -> PhysicsBody {
-		use crate::simulation::physics::{build_hull_set, convex_hull::box_hull};
-		let mut step = body();
-		step.body_type = BodyTypes::Static;
-		step.inv_mass = 0.0;
-		step.collision_shape = Shapes::hull_set(
-			build_hull_set([box_hull([1.0, 0.5, 1.0], [0.0, 0.5, 0.0]), box_hull([1.0, 1.0, 1.0], [2.0, 1.0, 0.0])])
-				.expect("two pieces make a set"),
-		);
-		step
-	}
-
-	/// Returns a sphere of radius 0.5 at `position`.
-	fn ball_at(position: [f32; 3]) -> PhysicsBody {
-		let mut ball = body();
-		ball.collision_shape = Shapes::sphere(0.5);
-		ball.position = Point::from_array(position);
-		ball.angular_velocity = Vector::zero();
-		ball
-	}
 
 	#[test]
-	fn a_hull_set_collides_as_its_pieces_and_not_as_one_hull_around_them() {
+	fn hull_set_collides_per_piece_not_convex_envelope() {
 		let step = step_set();
 
-		// Over the slab, short of the block: one hull around both would reach y = 1.5 here.
+		// Empty air above the lower slab where a single convex hull would bridge.
 		assert!(touch((&ball_at([0.0, 1.9, 0.0]), 0), (&step, 1), 0.0).is_none());
 		assert!(!bodies_overlap(&ball_at([0.0, 1.9, 0.0]), &step));
 
-		let resting = touch((&ball_at([0.0, 1.4, 0.0]), 0), (&step, 1), 0.0).expect("the ball is in the slab's top");
-		assert!((resting.depth - 0.1).abs() < 1e-3, "depth {}", resting.depth);
-		// The normal points from the ball to the step.
+		let resting = touch((&ball_at([0.0, 1.4, 0.0]), 0), (&step, 1), 0.0).expect("slab contact");
+		assert_near(resting.depth, 0.1, 1e-3);
 		assert!(resting.normal.y() < -0.999);
 		assert!(bodies_overlap(&ball_at([0.0, 1.4, 0.0]), &step));
 	}
 
 	#[test]
-	fn a_body_in_the_corner_of_a_hull_set_touches_both_pieces() {
+	fn hull_set_inner_corner_reports_contacts_on_both_pieces() {
 		let step = step_set();
 
-		// The same contacts whichever body comes first, apart from which way the normals point.
 		for flipped in [false, true] {
 			let ball = ball_at([0.55, 1.45, 0.0]);
 			let contacts = if flipped {
@@ -1484,45 +1431,41 @@ mod tests {
 
 			assert_eq!(contacts.len(), 2);
 			assert_eq!([contacts[0].corner, contacts[1].corner], [0, 1]);
-			let toward_step = if flipped { -1.0 } else { 1.0 };
-			assert!(contacts.iter().any(|contact| contact.normal.y() * toward_step < -0.999), "the slab holds it up");
-			assert!(contacts.iter().any(|contact| contact.normal.x() * toward_step > 0.999), "the block holds it back");
+			let sign = if flipped { -1.0 } else { 1.0 };
+			assert!(contacts.iter().any(|c| c.normal.y() * sign < -0.999));
+			assert!(contacts.iter().any(|c| c.normal.x() * sign > 0.999));
 			for contact in &contacts {
-				assert!((contact.depth - 0.05).abs() < 1e-3, "depth {}", contact.depth);
+				assert_near(contact.depth, 0.05, 1e-3);
 			}
 		}
 	}
 
 	#[test]
-	fn a_body_across_many_pieces_keeps_four_contacts_spread_over_them() {
-		use crate::simulation::physics::{build_hull_set, convex_hull::box_hull};
-		// Three tiles side by side along x, tops at y = 0.
-		let mut tiles = body();
-		tiles.body_type = BodyTypes::Static;
-		tiles.inv_mass = 0.0;
-		tiles.collision_shape = Shapes::hull_set(
-			build_hull_set([-2.0, 0.0, 2.0].map(|x| box_hull([1.0, 0.5, 1.0], [x, -0.5, 0.0]))).expect("tiles make a set"),
+	fn hull_set_reduces_multi_piece_contacts_to_four_spread_points() {
+		let tiles = static_body(
+			Shapes::hull_set(
+				build_hull_set([-2.0, 0.0, 2.0].map(|x| box_hull([1.0, 0.5, 1.0], [x, -0.5, 0.0])))
+					.expect("valid tiles"),
+			),
+			[0.0; 3],
 		);
-		// A plank that rotates lies across all three, so each tile holds it at a patch of its own.
-		let mut plank = body();
+		let mut plank = body_with(Shapes::cube(Vector::new(2.9, 0.5, 0.9)));
 		plank.rotates = true;
 		plank.angular_velocity = Vector::zero();
-		plank.collision_shape = Shapes::cube(Vector::new(2.9, 0.5, 0.9));
 		plank.position = Point::new(0.0, 0.45, 0.0);
 
 		let contacts = touches((&plank, 0), (&tiles, 1), 0.0);
-
 		assert_eq!(contacts.len(), 4);
-		let mut corners: Vec<u8> = contacts.iter().map(|contact| contact.corner).collect();
+		let mut corners: Vec<u8> = contacts.iter().map(|c| c.corner).collect();
 		corners.sort_unstable();
 		assert_eq!(corners, [0, 1, 2, 3]);
-		// The kept contacts reach the outer tiles: they don't all sit on one.
-		let reach = |pick: fn(f32, f32) -> f32, start: f32| contacts.iter().map(|contact| contact.a.point.x()).fold(start, pick);
-		assert!(reach(f32::min, f32::INFINITY) < -1.5 && reach(f32::max, f32::NEG_INFINITY) > 1.5);
+		let min_x = contacts.iter().map(|c| c.a.point.x()).fold(f32::INFINITY, f32::min);
+		let max_x = contacts.iter().map(|c| c.a.point.x()).fold(f32::NEG_INFINITY, f32::max);
+		assert!(min_x < -1.5 && max_x > 1.5);
 	}
 
 	#[test]
-	fn a_ray_meets_the_nearest_piece_of_a_hull_set() {
+	fn ray_cast_hits_nearest_piece_of_hull_set() {
 		let step = step_set();
 		let down = |x: f32| Ray::new(Point::new(x, 10.0, 0.0), -UnitVector::y_axis());
 
@@ -1531,115 +1474,74 @@ mod tests {
 		assert!(step.ray_cast(&down(5.0), f32::INFINITY, 0.0).is_none());
 	}
 
-	fn about_z(angle: f32) -> Orientation {
-		Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.0, angle)).unwrap()
-	}
-
-	/// Returns a static floor whose top is at height zero.
-	fn floor() -> PhysicsBody {
-		let mut floor = body();
-		floor.body_type = BodyTypes::Static;
-		floor.inv_mass = 0.0;
-		floor.collision_shape = Shapes::cube(Vector::new(4.0, 0.5, 4.0));
-		floor.position = Point::new(0.0, -0.5, 0.0);
-		floor
-	}
-
 	#[test]
-	fn only_a_body_that_rotates_is_turned_by_contacts() {
+	fn inverse_moments_are_nonzero_only_when_rotates_is_enabled() {
 		let mut sphere = body();
 		assert_eq!(sphere.inverse_moments(), [0.0; 3]);
 		sphere.rotates = true;
 		assert_eq!(sphere.inverse_moments(), [2.5; 3]);
 
-		// A box of 1 by 2 by 3 units and half a unit of mass has moments of 13/24, 10/24, and 5/24.
-		let mut cube = body();
-		cube.collision_shape = Shapes::cube(Vector::new(0.5, 1.0, 1.5));
+		let mut cube = body_with(Shapes::cube(Vector::new(0.5, 1.0, 1.5)));
 		cube.inv_mass = 2.0;
 		assert_eq!(cube.inverse_moments(), [0.0; 3]);
 		cube.rotates = true;
-		let moments = cube.inverse_moments();
-		assert!(
-			(moments[0] - 24.0 / 13.0).abs() <= 1e-5 && (moments[1] - 2.4).abs() <= 1e-5 && (moments[2] - 4.8).abs() <= 1e-5
-		);
+		let m = cube.inverse_moments();
+		assert_near(m[0], 24.0 / 13.0, 1e-5);
+		assert_near(m[1], 2.4, 1e-5);
+		assert_near(m[2], 4.8, 1e-5);
 	}
 
 	#[test]
-	fn the_bounds_of_a_body_that_rotates_follow_its_orientation() {
-		let mut cube = body();
-		cube.collision_shape = Shapes::cube(Vector::new(1.0, 0.5, 0.25));
+	fn rotating_body_bounds_follow_orientation() {
+		let mut cube = body_with(Shapes::cube(Vector::new(1.0, 0.5, 0.25)));
 		cube.position = Point::new(3.0, 0.0, 0.0);
-		cube.orientation = about_z(std::f32::consts::FRAC_PI_2);
+		cube.orientation = about_z(FRAC_PI_2);
+		assert_point_close(cube.bounds().max(), [4.0, 0.5, 0.25], 1e-6);
 
-		// As it was made, whatever its orientation.
-		assert!((cube.bounds().max() - Point::new(4.0, 0.5, 0.25)).length() <= 1e-6);
-
-		// Turned a quarter turn, its long side stands up.
 		cube.rotates = true;
-		assert!((cube.bounds().min() - Point::new(2.5, -1.0, -0.25)).length() <= 1e-5);
-		assert!((cube.bounds().max() - Point::new(3.5, 1.0, 0.25)).length() <= 1e-5);
+		assert_point_close(cube.bounds().min(), [2.5, -1.0, -0.25], 1e-5);
+		assert_point_close(cube.bounds().max(), [3.5, 1.0, 0.25], 1e-5);
 
-		// A capsule that lies down reaches along x, around its middle, which turned with it.
-		let mut capsule = body();
-		capsule.collision_shape = Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0));
-		capsule.orientation = about_z(-std::f32::consts::FRAC_PI_2);
+		let mut capsule = body_with(character_capsule());
+		capsule.orientation = about_z(-FRAC_PI_2);
 		capsule.rotates = true;
-		assert!((capsule.bounds().min() - Point::new(0.0, -0.3, -0.3)).length() <= 1e-5);
-		assert!((capsule.bounds().max() - Point::new(1.8, 0.3, 0.3)).length() <= 1e-5);
+		assert_point_close(capsule.bounds().min(), [0.0, -0.3, -0.3], 1e-5);
+		assert_point_close(capsule.bounds().max(), [1.8, 0.3, 0.3], 1e-5);
 	}
 
 	#[test]
-	fn a_box_that_rotates_touches_with_the_edge_that_it_turned_up() {
-		// A cube turned an eighth of a turn about z has an edge on top, the square root of two above its middle.
-		let mut cube = body();
-		cube.collision_shape = Shapes::cube(Vector::new(1.0, 1.0, 1.0));
-		cube.orientation = about_z(std::f32::consts::FRAC_PI_4);
-		let mut sphere = body();
-		sphere.collision_shape = Shapes::sphere(0.5);
-		sphere.position = Point::new(0.0, std::f32::consts::SQRT_2 + 0.4, 0.25);
+	fn rotating_box_collides_with_turned_edge() {
+		let mut cube = body_with(Shapes::cube(Vector::new(1.0, 1.0, 1.0)));
+		cube.orientation = about_z(FRAC_PI_4);
+		let mut sphere = body_with(Shapes::sphere(0.5));
+		sphere.position = Point::new(0.0, SQRT_2 + 0.4, 0.25);
 
-		// As it was made, its flat top is 0.4 below the sphere.
 		assert!(touch((&cube, 0), (&sphere, 1), 1.0 / 60.0).is_none());
 
 		cube.rotates = true;
-		let contact = touch((&cube, 0), (&sphere, 1), 1.0 / 60.0).expect("the edge is inside the sphere");
-		assert!(
-			(contact.normal.into_vector() - Vector::new(0.0, 1.0, 0.0)).length() <= 1e-5,
-			"{contact:?}"
-		);
-		assert!((contact.depth - 0.1).abs() <= 1e-5, "{contact:?}");
-		assert!(
-			(contact.a.point - Point::new(0.0, std::f32::consts::SQRT_2, 0.25)).length() <= 1e-5,
-			"{contact:?}"
-		);
+		let contact = touch((&cube, 0), (&sphere, 1), 1.0 / 60.0).expect("edge overlap");
+		assert_vec_close(contact.normal.into_vector(), [0.0, 1.0, 0.0], 1e-5);
+		assert_near(contact.depth, 0.1, 1e-5);
+		assert_point_close(contact.a.point, [0.0, SQRT_2, 0.25], 1e-5);
 
-		let backward = touch((&sphere, 0), (&cube, 1), 1.0 / 60.0).expect("the edge is inside the sphere");
+		let backward = touch((&sphere, 0), (&cube, 1), 1.0 / 60.0).expect("reverse overlap");
 		assert!((backward.normal.into_vector() + contact.normal.into_vector()).length() <= 1e-5);
-		assert!((backward.depth - contact.depth).abs() <= 1e-5);
+		assert_near(backward.depth, contact.depth, 1e-5);
 	}
 
 	#[test]
-	fn a_body_that_rotates_lies_on_the_floor_held_at_the_ends_of_what_touches_it() {
+	fn rotating_shapes_generate_multi_point_floor_manifolds() {
 		let margin = diamond_margin();
 		let shaped = |shape: Shapes, turn: f32, position: [f32; 3]| {
-			let mut body = body();
-			(body.collision_shape, body.orientation, body.position) = (shape, about_z(turn), Point::from_array(position));
-			body.rotates = true;
-			body
+			let mut b = body_with(shape);
+			(b.orientation, b.position, b.rotates) = (about_z(turn), Point::from_array(position), true);
+			b
 		};
 		let cube = || Shapes::cube(Vector::new(0.5, 0.5, 0.5));
-		let cube_hull = crate::simulation::physics::convex_hull::box_hull([0.5; 3], [0.0; 3]);
+		let cube_hull = box_hull([0.5; 3], [0.0; 3]);
 		let cube_margin = cube_hull.margin();
-		let (quarter_turn, eighth_turn) = (std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_4);
-		let lowest_edge = std::f32::consts::FRAC_1_SQRT_2;
-		// Where the rounded edge of the diamond, two of whose tips are level and lowest when it is turned an eighth of
-		// a turn, ends: where the rounding of those tips begins.
-		let edge_end = (1.0 - margin * 3f32.sqrt()) * lowest_edge;
-		// Each body, how deep it is in the floor, and where on the floor it is held. A box lying on a side is held at
-		// its corners and one standing on an edge at the ends of the edge, and so is a capsule lying down and a hull
-		// standing on an edge. The two sides that meet at a hull's edge each move in by the margin, which moves the
-		// edge in by the square root of one and a half times as much, and the rounding reaches the margin back out
-		// from there. A hull lying on a side is held where its rounded edges begin, as deep as its side is.
+		let edge_end = (1.0 - margin * 3f32.sqrt()) * FRAC_1_SQRT_2;
+
 		let cases = [
 			(
 				"box on a side",
@@ -1649,19 +1551,19 @@ mod tests {
 			),
 			(
 				"box on an edge",
-				shaped(cube(), eighth_turn, [0.0, lowest_edge - 0.01, 0.0]),
+				shaped(cube(), FRAC_PI_4, [0.0, FRAC_1_SQRT_2 - 0.01, 0.0]),
 				0.01,
 				vec![[0.0, -0.5], [0.0, 0.5]],
 			),
 			(
 				"capsule",
-				shaped(Shapes::capsule(0.3, 1.8, Point::origin()), quarter_turn, [0.0, 0.29, 1.0]),
+				shaped(Shapes::capsule(0.3, 1.8, Point::origin()), FRAC_PI_2, [0.0, 0.29, 1.0]),
 				0.01,
 				vec![[-0.6, 1.0], [0.6, 1.0]],
 			),
 			(
 				"hull on an edge",
-				shaped(diamond(), eighth_turn, [0.0, lowest_edge - 0.01, 0.0]),
+				shaped(diamond(), FRAC_PI_4, [0.0, FRAC_1_SQRT_2 - 0.01, 0.0]),
 				0.01 - margin * (1.5f32.sqrt() - 1.0),
 				vec![[-edge_end, 0.0], [edge_end, 0.0]],
 			),
@@ -1670,91 +1572,64 @@ mod tests {
 				shaped(Shapes::convex_hull(cube_hull), 0.0, [0.0, 0.49, 0.0]),
 				0.01,
 				[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
-					.map(|corner| corner.map(|side| side * (0.5 - cube_margin)))
+					.map(|c| c.map(|s| s * (0.5 - cube_margin)))
 					.to_vec(),
 			),
 		];
 
+		let floor = floor();
 		for (case, lying, depth, held) in cases {
-			let contacts = touches((&lying, 0), (&floor(), 1), 1.0 / 60.0);
-
+			let contacts = touches((&lying, 0), (&floor, 1), 1.0 / 60.0);
 			assert_eq!(contacts.len(), held.len(), "{case}: {contacts:?}");
 			for [x, z] in held {
 				assert!(
-					contacts
-						.iter()
-						.any(|contact| (contact.b.point - Point::new(x, 0.0, z)).length() <= 1e-4
-							&& (contact.depth - depth).abs() <= 1e-4
-							&& (contact.normal.into_vector() - Vector::new(0.0, -1.0, 0.0)).length() <= 1e-5),
-					"{case}: no contact is at ({x}, {z}): {contacts:?}"
+					contacts.iter().any(|c| (c.b.point - Point::new(x, 0.0, z)).length() <= 1e-4
+						&& (c.depth - depth).abs() <= 1e-4
+						&& (c.normal.into_vector() - Vector::new(0.0, -1.0, 0.0)).length() <= 1e-5),
+					"{case}: missing contact at ({x}, {z}): {contacts:?}"
 				);
 			}
-			// Each contact of a pair has a number of its own.
-			let mut numbers: Vec<u8> = contacts.iter().map(|contact| contact.corner).collect();
-			numbers.sort_unstable();
-			numbers.dedup();
-			assert_eq!(numbers.len(), contacts.len(), "{case}");
-			// Its bounds hold it however it is turned.
+			let mut corners: Vec<u8> = contacts.iter().map(|c| c.corner).collect();
+			corners.sort_unstable();
+			corners.dedup();
+			assert_eq!(corners.len(), contacts.len(), "{case}");
 			assert!(lying.bounds().min().y() <= -depth + 1e-5, "{case}");
 		}
 
-		// A box that does not rotate cannot rock, so one contact holds it, and a capsule on such a body stands up,
-		// with its lower cap deep in the floor.
-		let mut cube = shaped(cube(), 0.0, [1.0, 0.495, -2.0]);
-		cube.rotates = false;
-		assert_eq!(touches((&cube, 0), (&floor(), 1), 1.0 / 60.0).len(), 1);
-		let mut capsule = shaped(Shapes::capsule(0.3, 1.8, Point::origin()), quarter_turn, [0.0, 0.29, 1.0]);
-		capsule.rotates = false;
-		let contact = touch((&capsule, 0), (&floor(), 1), 1.0 / 60.0).expect("the capsule stands in the floor");
-		assert!((contact.depth - 0.61).abs() <= 1e-5, "{contact:?}");
-	}
-
-	/// Asserts that `hit` is at `distance` with `normal`.
-	fn assert_hit(hit: Option<(f32, UnitVector)>, distance: f32, normal: [f32; 3]) {
-		let (found, found_normal) = hit.expect("the ray meets the body");
-		assert!((found - distance).abs() <= 1e-4, "{found} instead of {distance}");
-		let normal = Vector::new(normal[0], normal[1], normal[2])
-			.normalized()
-			.expect("a normal has a direction");
-		assert!(
-			(found_normal.into_vector() - normal.into_vector()).length() <= 1e-4,
-			"{found_normal:?} instead of {normal:?}"
-		);
+		// Non-rotating bodies collapse to a single floor contact and keep capsules upright.
+		let mut non_rot_cube = shaped(cube(), 0.0, [1.0, 0.495, -2.0]);
+		non_rot_cube.rotates = false;
+		assert_eq!(touches((&non_rot_cube, 0), (&floor, 1), 1.0 / 60.0).len(), 1);
+		let mut non_rot_capsule = shaped(Shapes::capsule(0.3, 1.8, Point::origin()), FRAC_PI_2, [0.0, 0.29, 1.0]);
+		non_rot_capsule.rotates = false;
+		let contact = touch((&non_rot_capsule, 0), (&floor, 1), 1.0 / 60.0).expect("standing capsule");
+		assert_near(contact.depth, 0.61, 1e-5);
 	}
 
 	#[test]
-	fn a_ray_meets_a_body_where_its_shape_is_placed_and_turned() {
+	fn ray_cast_respects_rotation_upright_capsule_and_hull_rounding() {
 		let down = |x: f32, z: f32| Ray::new(Point::new(x, 10.0, z), -UnitVector::y_axis());
 
-		// A cube turned an eighth of a turn about z, 2 up, has a slanted side where x + y is the square root of two
-		// above its middle.
-		let mut cube = body();
-		cube.collision_shape = Shapes::cube(Vector::new(1.0, 1.0, 1.0));
+		let mut cube = body_with(Shapes::cube(Vector::new(1.0, 1.0, 1.0)));
 		cube.position = Point::new(0.0, 2.0, 0.0);
-		cube.orientation = about_z(std::f32::consts::FRAC_PI_4);
+		cube.orientation = about_z(FRAC_PI_4);
 		cube.rotates = true;
-		let side = 2.0 + std::f32::consts::SQRT_2 - 0.3;
 		assert_hit(
 			cube.ray_cast(&down(0.3, 0.0), f32::INFINITY, 0.0),
-			10.0 - side,
+			10.0 - (2.0 + SQRT_2 - 0.3),
 			[1.0, 1.0, 0.0],
 		);
-		// A body that does not rotate keeps its cube along the axes.
 		cube.rotates = false;
 		assert_hit(cube.ray_cast(&down(0.3, 0.0), f32::INFINITY, 0.0), 7.0, [0.0, 1.0, 0.0]);
 
-		// A character's capsule stands on its feet whatever the orientation of its body.
-		let mut character = body();
-		character.collision_shape = Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0));
+		let mut character = body_with(character_capsule());
 		character.position = Point::new(0.0, 1.0, 0.0);
-		character.orientation = about_z(std::f32::consts::FRAC_PI_2);
-		let from_the_side = Ray::new(Point::new(5.0, 2.0, 0.0), -UnitVector::x_axis());
-		assert_hit(character.ray_cast(&from_the_side, f32::INFINITY, 0.0), 4.7, [1.0, 0.0, 0.0]);
+		character.orientation = about_z(FRAC_PI_2);
+		let from_side = Ray::new(Point::new(5.0, 2.0, 0.0), -UnitVector::x_axis());
+		assert_hit(character.ray_cast(&from_side, f32::INFINITY, 0.0), 4.7, [1.0, 0.0, 0.0]);
 		assert_hit(character.ray_cast(&down(0.0, 0.0), f32::INFINITY, 0.0), 7.2, [0.0, 1.0, 0.0]);
 
-		// A hull's flat sides are where the hull's are, and its tips are rounded short of its corners.
-		let mut hull = body();
-		hull.collision_shape = diamond();
+		let hull = body_with(diamond());
 		assert_hit(hull.ray_cast(&down(0.2, 0.2), f32::INFINITY, 0.0), 9.4, [1.0, 1.0, 1.0]);
 		assert_hit(
 			hull.ray_cast(&down(0.0, 0.0), f32::INFINITY, 0.0),
@@ -1764,44 +1639,31 @@ mod tests {
 	}
 
 	#[test]
-	fn a_cone_overlaps_shapes_within_its_angle_and_range_and_rotates_with_its_body() {
-		let mut cone = body();
+	fn cone_sensor_overlaps_within_angle_range_and_rotation() {
+		let mut cone = body_with(Shapes::cone(10.0, 10.0, Point::new(0.0, 1.6, 0.0)));
 		cone.body_type = BodyTypes::Sensor;
 		cone.rotates = true;
-		// 45-degree half-angle cone extending 10 m along +Z from y = 1.6.
-		cone.collision_shape = Shapes::cone(10.0, 10.0, Point::new(0.0, 1.6, 0.0));
 
-		let mut target = body();
+		let mut target = body_with(character_capsule());
 		target.body_type = BodyTypes::Kinematic;
-		target.rotates = false;
-		target.collision_shape = Shapes::capsule(0.3, 1.8, Point::new(0.0, 0.9, 0.0));
 
-		// Directly ahead within range.
-		target.position = Point::new(0.0, 0.0, 5.0);
-		assert!(bodies_overlap(&cone, &target));
+		for (pos, expected) in [
+			([0.0, 0.0, 5.0], true),
+			([5.5, 0.0, 6.0], true),
+			([4.0, 0.0, 3.0], false),
+			([0.0, 0.0, 11.0], false),
+			([0.0, 0.0, -2.0], false),
+		] {
+			target.position = Point::from_array(pos);
+			assert_eq!(bodies_overlap(&cone, &target), expected, "pos {pos:?}");
+		}
 
-		// Inside 45-degree cone near the edge (at z = 6, radius is 6).
-		target.position = Point::new(5.5, 0.0, 6.0);
-		assert!(bodies_overlap(&cone, &target));
-
-		// Outside 45-degree angle (at z = 3, radius is 3; capsule radius is 0.3).
-		target.position = Point::new(4.0, 0.0, 3.0);
-		assert!(!bodies_overlap(&cone, &target));
-
-		// Past the cone's base (height = 10, capsule radius = 0.3).
-		target.position = Point::new(0.0, 0.0, 11.0);
-		assert!(!bodies_overlap(&cone, &target));
-
-		// Behind the apex.
-		target.position = Point::new(0.0, 0.0, -2.0);
-		assert!(!bodies_overlap(&cone, &target));
-
-		// Rotate cone +90 degrees around Y so +Z points along +X.
+		// Rotating +90 degrees around Y aims +Z along +X.
 		cone.orientation = Orientation::try_from_axis_angle(
 			UnitVector::<math::WorldSpace>::y_axis(),
-			math::Radians::new(std::f32::consts::FRAC_PI_2),
+			math::Radians::new(FRAC_PI_2),
 		)
-		.expect("valid axis-angle");
+		.unwrap();
 		target.position = Point::new(5.0, 0.0, 0.0);
 		assert!(bodies_overlap(&cone, &target));
 		target.position = Point::new(0.0, 0.0, 5.0);

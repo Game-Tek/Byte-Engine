@@ -470,11 +470,12 @@ fn bloom_extent(extent: Extent, level: usize) -> Extent {
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::{DescriptorBindings, ExecutableProgram, Place, Texture, Value};
+	use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Place, Texture, Value};
 
 	use super::*;
 	use crate::rendering::shaders::shader_vm_test::{
-		PIXEL_TILE, assert_rgba_close, compile_source, empty_image, rgba, run_at, run_pixel, tile_config, tile_lanes, tiles,
+		PIXEL_TILE, assert_rgba_close, compile_source, empty_image, rgba, run_at, run_pixel, tile_config, tile_lanes,
+		tiles,
 	};
 
 	const BLOOM_EXTRACT_PIXELS_BESL: &str = include_str!("../../../../assets/rendering/bloom/extract-pixels.besl");
@@ -482,19 +483,34 @@ mod tests {
 	const BLOOM_DOWNSAMPLE_BESL: &str = include_str!("../../../../assets/rendering/bloom/downsample.besl");
 	const BLOOM_UPSAMPLE_BESL: &str = include_str!("../../../../assets/rendering/bloom/upsample.besl");
 	const BLOOM_COMPOSITE_BESL: &str = include_str!("../../../../assets/rendering/bloom/composite.besl");
-	const BLOOM_UPSAMPLE_COMPOSITE_BESL: &str = include_str!("../../../../assets/rendering/bloom/upsample-composite.besl");
+	const BLOOM_UPSAMPLE_COMPOSITE_BESL: &str =
+		include_str!("../../../../assets/rendering/bloom/upsample-composite.besl");
 
-	/// A prefilter ceiling above any test input, so it does not take part.
 	const NO_CEILING: f32 = 65504.0;
-	/// Climb weights that add both levels as they are.
 	const UNWEIGHTED: ([f32; 3], [f32; 3]) = ([1.0; 3], [1.0; 3]);
-
-	/// The tile and lanes per tile side of the extract, as `bloom/extract.besl.bead` declares them.
 	const EXTRACT_TILE: (u32, u32) = (16, 8);
-	/// Tile size and lane width of `bloom/upsample-composite.besl.bead`.
 	const UPSAMPLE_COMPOSITE_TILE: (u32, u32) = (32, 16);
 
-	/// Executes one `(tile, width)` workgroup at `position` over `extent`.
+	fn rgb(value: [f32; 4]) -> [f32; 3] {
+		[value[0], value[1], value[2]]
+	}
+
+	fn read_image(image: &Texture, size: u32) -> Vec<[f32; 4]> {
+		(0..size * size)
+			.map(|i| rgba(image, [i % size, i / size]))
+			.collect()
+	}
+
+	fn write_params(program: &ExecutableProgram, fields: &[(&str, [f32; 4])]) -> Buffer {
+		let mut parameters = program.buffer("bloom_parameters");
+		for &(field, value) in fields {
+			parameters
+				.write(Place::from(field).at(0), Value::Vec4F(value))
+				.expect("write bloom_parameters");
+		}
+		parameters
+	}
+
 	fn run_tile(
 		program: &ExecutableProgram,
 		descriptors: &mut DescriptorBindings<'_>,
@@ -502,21 +518,14 @@ mod tests {
 		(tile, width): (u32, u32),
 		extent: [u32; 2],
 	) {
-		program.run_workgroup(descriptors, &tile_config(position, tile, extent), &tile_lanes(position, width)).expect(
-			"Failed to execute a bloom tile with the BESL VM. The most likely cause is missing runtime support or invalid workgroup memory synchronization.",
-		);
+		program
+			.run_workgroup(descriptors, &tile_config(position, tile, extent), &tile_lanes(position, width))
+			.expect("run bloom tile");
 	}
 
-	/// Runs the prefilter that weighs each pixel over a 2x2 source into one texel.
 	fn extract(source_texels: &[[f32; 4]; 4], threshold: f32, soft_knee: f32, max_brightness: f32) -> [f32; 4] {
 		let program = compile_source(BLOOM_EXTRACT_PIXELS_BESL);
-		let mut parameters = program.buffer("bloom_parameters");
-		parameters
-			.write(
-				Place::from("prefilter").at(0),
-				Value::Vec4F([threshold, soft_knee, 0.0, max_brightness]),
-			)
-			.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
+		let mut parameters = write_params(&program, &[("prefilter", [threshold, soft_knee, 0.0, max_brightness])]);
 		let mut source = Texture::from_texels(2, 2, source_texels);
 		let mut result = empty_image(1, 1);
 		let mut descriptors = program.bindings();
@@ -527,20 +536,16 @@ mod tests {
 		rgba(&result, [0, 0])
 	}
 
-	/// Runs the tiled prefilter over a `size`×`size` image (8×8 lanes covering 16×16 output texels per tile).
 	fn extract_image(size: u32, source_texels: &[[f32; 4]], pixel_weights: bool) -> Texture {
 		let program = compile_source(if pixel_weights {
 			BLOOM_EXTRACT_PIXELS_BESL
 		} else {
 			BLOOM_EXTRACT_BESL
 		});
-		let mut parameters = program.buffer("bloom_parameters");
-		parameters
-			.write(Place::from("prefilter").at(0), Value::Vec4F([0.0, 0.0, 0.0, NO_CEILING]))
-			.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
+		let mut parameters = write_params(&program, &[("prefilter", [0.0, 0.0, 0.0, NO_CEILING])]);
 		let mut source = Texture::from_texels(size, size, source_texels);
-		let mut result = empty_image(size / 2, size / 2);
 		let extent = [size / 2, size / 2];
+		let mut result = empty_image(extent[0], extent[1]);
 		for position in tiles(EXTRACT_TILE.0, extent) {
 			let mut descriptors = program.bindings();
 			descriptors.bind_texture("source_texture", &mut source);
@@ -551,127 +556,20 @@ mod tests {
 		result
 	}
 
-	/// Verifies the prefilter is mirror-symmetric and shift-invariant across lane and workgroup-tile boundaries.
-	#[test]
-	fn bloom_extract_besl_vm_filters_alike_across_tiles() {
-		for pixel_weights in [true, false] {
-			assert_extract_filters_alike_across_tiles(pixel_weights);
+	fn downsample_image(size: u32, texels: &[[f32; 4]]) -> Vec<[f32; 4]> {
+		let program = compile_source(BLOOM_DOWNSAMPLE_BESL);
+		let mut source = Texture::from_texels(size, size, texels);
+		let half = size / 2;
+		let mut result = empty_image(half, half);
+		for index in 0..half * half {
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("source_texture", &mut source);
+			descriptors.bind_image("result_texture", &mut result);
+			run_at(&program, &mut descriptors, [index % half, index / half]);
 		}
+		read_image(&result, half)
 	}
 
-	/// Checks the prefilter's symmetry and shift invariance with or without pixel weights.
-	fn assert_extract_filters_alike_across_tiles(pixel_weights: bool) {
-		const SIZE: u32 = 48;
-		// Glow sampled from two destination texels before the block to two after, in both axes.
-		let glow_around = |block: u32| -> Vec<[f32; 4]> {
-			let texels = (0..SIZE * SIZE)
-				.map(|index| {
-					let (x, y) = (index % SIZE / 2, index / SIZE / 2);
-					if x == block && y == block {
-						[8.0, 4.0, 2.0, 1.0]
-					} else {
-						[0.5, 0.25, 0.125, 1.0]
-					}
-				})
-				.collect::<Vec<_>>();
-			let result = extract_image(SIZE, &texels, pixel_weights);
-			(0..25)
-				.map(|index| rgba(&result, [block + index % 5 - 2, block + index / 5 - 2]))
-				.collect()
-		};
-
-		// 13-tap footprint is centered on the destination texel, so glow mirrors across axes and diagonal.
-		let reference = glow_around(5);
-		for index in 0..25 {
-			let (x, y) = (index % 5, index / 5);
-			for mirrored in [(4 - x) + y * 5, x + (4 - y) * 5, y + x * 5] {
-				assert_rgba_close(reference[mirrored], reference[index], 1e-6);
-			}
-		}
-
-		// Test blocks straddling 2x2 lane boundaries and the tile edge at texel 16.
-		for block in [6, 7, 14, 15, 16, 17] {
-			for (actual, expected) in glow_around(block).into_iter().zip(&reference) {
-				assert_rgba_close(actual, *expected, 1e-6);
-			}
-		}
-	}
-
-	/// Verifies threshold rejection, soft-knee extraction, and brightness ceiling.
-	#[test]
-	fn bloom_extract_pixels_besl_vm_applies_threshold_knee_and_ceiling() {
-		for (source_color, threshold, soft_knee, ceiling, expected) in [
-			([0.25, 0.2, 0.1, 0.25], 1.0, 0.5, NO_CEILING, [0.0, 0.0, 0.0, 1.0]),
-			([2.0, 1.0, 0.5, 0.25], 1.0, 0.5, NO_CEILING, [1.0, 0.5, 0.25, 1.0]),
-			([100.0, 100.0, 100.0, 1.0], 0.0, 0.0, 64.0, [64.0, 64.0, 64.0, 1.0]),
-		] {
-			assert_rgba_close(extract(&[source_color; 4], threshold, soft_knee, ceiling), expected, 1e-3);
-		}
-	}
-
-	/// Returns a `size` by `size` scene of `background` with one texel of `color` at `texel`.
-	fn lone_texel_scene(size: u32, background: f32, texel: [u32; 2], color: [f32; 3]) -> Vec<[f32; 4]> {
-		(0..size * size)
-			.map(|index| {
-				if [index % size, index / size] == texel {
-					[color[0], color[1], color[2], 1.0]
-				} else {
-					[background, background, background, 1.0]
-				}
-			})
-			.collect()
-	}
-
-	/// Verifies prefilter suppresses lone fireflies (< 0.5), preserves uniform fields, and sanitizes Inf/NaN.
-	#[test]
-	fn bloom_extract_besl_vm_holds_back_fireflies_and_keeps_light() {
-		let uniform = vec![[0.25, 0.5, 0.75, 1.0]; 32 * 32];
-		for pixel_weights in [true, false] {
-			for color in [[1024.0, 1024.0, 1024.0], [0.0, 0.0, 65504.0]] {
-				let result = extract_image(32, &lone_texel_scene(32, 0.0, [17, 14], color), pixel_weights);
-				for coordinate in [[8, 7], [9, 7], [8, 6], [7, 7]] {
-					let glow = rgba(&result, coordinate);
-					assert!(
-						glow.iter().take(3).all(|channel| *channel < 0.5),
-						"{pixel_weights} {coordinate:?}: {glow:?}"
-					);
-				}
-			}
-			assert_rgba_close(
-				rgba(&extract_image(32, &uniform, pixel_weights), [5, 9]),
-				[0.25, 0.5, 0.75, 1.0],
-				1e-3,
-			);
-
-			for bad in [f32::INFINITY, f32::NAN] {
-				let result = extract_image(32, &lone_texel_scene(32, 1.0, [16, 16], [bad, bad, bad]), pixel_weights);
-				for coordinate in [[7, 7], [8, 8], [9, 9]] {
-					let glow = rgba(&result, coordinate);
-					assert!(
-						glow.iter().all(|channel| channel.is_finite()),
-						"{pixel_weights} {bad} {coordinate:?}: {glow:?}"
-					);
-				}
-			}
-		}
-	}
-
-	/// Verifies that the downsample filter's weights sum to one and keep a block's energy without luma weighting.
-	#[test]
-	fn bloom_downsample_besl_vm_preserves_block_energy() {
-		let uniform = [[0.25, 0.5, 0.75, 1.0]; 4];
-		let firefly = [
-			[4.0, 4.0, 4.0, 1.0],
-			[0.0, 0.0, 0.0, 1.0],
-			[0.0, 0.0, 0.0, 1.0],
-			[0.0, 0.0, 0.0, 1.0],
-		];
-
-		assert_rgba_close(downsample_image(2, &uniform)[0], [0.25, 0.5, 0.75, 1.0], 1e-5);
-		assert_rgba_close(downsample_image(2, &firefly)[0], [1.0, 1.0, 1.0, 1.0], 1e-5);
-	}
-
-	/// Runs one upsample pass from `low_size` onto `high_size` with `radius` and per-channel weights.
 	fn upsample(
 		low_size: u32,
 		low_texels: &[[f32; 4]],
@@ -681,102 +579,34 @@ mod tests {
 		(same_weight, low_weight): ([f32; 3], [f32; 3]),
 	) -> Vec<[f32; 4]> {
 		let program = compile_source(BLOOM_UPSAMPLE_BESL);
-		let mut parameters = program.buffer("bloom_parameters");
-		parameters
-			.write(Place::from("filter").at(0), Value::Vec4F([radius, 0.0, 0.0, 0.0]))
-			.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
-		for (field, weight) in [("same_weight", same_weight), ("low_weight", low_weight)] {
-			parameters
-				.write(Place::from(field).at(0), Value::Vec4F([weight[0], weight[1], weight[2], 0.0]))
-				.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
-		}
+		let mut parameters = write_params(
+			&program,
+			&[
+				("filter", [radius, 0.0, 0.0, 0.0]),
+				("same_weight", [same_weight[0], same_weight[1], same_weight[2], 0.0]),
+				("low_weight", [low_weight[0], low_weight[1], low_weight[2], 0.0]),
+			],
+		);
 		let mut low = Texture::from_texels(low_size, low_size, low_texels);
 		let mut high = Texture::from_texels(high_size, high_size, high_texels);
 		let mut result = empty_image(high_size, high_size);
-		for y in 0..high_size {
-			for x in 0..high_size {
-				let mut descriptors = program.bindings();
-				descriptors.bind_texture("low_resolution_texture", &mut low);
-				descriptors.bind_texture("high_resolution_texture", &mut high);
-				descriptors.bind_image("result_texture", &mut result);
-				descriptors.bind_buffer("bloom_parameters", &mut parameters);
-				run_at(&program, &mut descriptors, [x, y]);
-			}
+		for index in 0..high_size * high_size {
+			let mut descriptors = program.bindings();
+			descriptors.bind_texture("low_resolution_texture", &mut low);
+			descriptors.bind_texture("high_resolution_texture", &mut high);
+			descriptors.bind_image("result_texture", &mut result);
+			descriptors.bind_buffer("bloom_parameters", &mut parameters);
+			run_at(&program, &mut descriptors, [index % high_size, index / high_size]);
 		}
-		(0..high_size * high_size)
-			.map(|index| rgba(&result, [index % high_size, index / high_size]))
-			.collect()
+		read_image(&result, high_size)
 	}
 
-	/// Software clamp-addressed bilinear sample at continuous texel coordinates (integers = texel centers).
-	fn bilinear(texels: &[[f32; 4]], size: u32, x: f32, y: f32) -> [f32; 3] {
-		let texel = |column: f32, row: f32| {
-			let clamp = |coordinate: f32| coordinate.clamp(0.0, (size - 1) as f32) as u32;
-			texels[(clamp(row) * size + clamp(column)) as usize]
-		};
-		let (left, top) = (x.floor(), y.floor());
-		let (fraction_x, fraction_y) = (x - left, y - top);
-		std::array::from_fn(|channel| {
-			let upper = texel(left, top)[channel] * (1.0 - fraction_x) + texel(left + 1.0, top)[channel] * fraction_x;
-			let lower =
-				texel(left, top + 1.0)[channel] * (1.0 - fraction_x) + texel(left + 1.0, top + 1.0)[channel] * fraction_x;
-			upper * (1.0 - fraction_y) + lower * fraction_y
-		})
-	}
-
-	/// Verifies upsample matches a 3×3 bilinear tent (4:2:1/16) plus per-channel weights across radii and borders.
-	#[test]
-	fn bloom_upsample_besl_vm_climbs_with_a_bilinear_tent() {
-		const LOW_SIZE: u32 = 5;
-		const HIGH_SIZE: u32 = 10;
-		const TENT: [f32; 3] = [0.25, 0.5, 0.25];
-		let low = varied_texels(LOW_SIZE * LOW_SIZE, 1.0);
-		let high = varied_texels(HIGH_SIZE * HIGH_SIZE, 2.0);
-
-		for (radius, (same_weight, low_weight)) in [0.0, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0]
-			.into_iter()
-			.zip([UNWEIGHTED, ([1.0, 0.5, 0.0], [1.0, 0.5, 2.0])].into_iter().cycle())
-		{
-			let climbed = upsample(LOW_SIZE, &low, HIGH_SIZE, &high, radius, (same_weight, low_weight));
-			for (index, actual) in climbed.into_iter().enumerate() {
-				let (x, y) = ((index as u32 % HIGH_SIZE) as f32, (index as u32 / HIGH_SIZE) as f32);
-				let scale = LOW_SIZE as f32 / HIGH_SIZE as f32;
-				let (center_x, center_y) = ((x + 0.5) * scale - 0.5, (y + 0.5) * scale - 0.5);
-				let mut expected: [f32; 4] = std::array::from_fn(|channel| {
-					if channel == 3 {
-						1.0
-					} else {
-						high[index][channel] * same_weight[channel]
-					}
-				});
-				for (row, row_weight) in TENT.iter().enumerate() {
-					for (column, column_weight) in TENT.iter().enumerate() {
-						let tap = bilinear(
-							&low,
-							LOW_SIZE,
-							center_x + (column as f32 - 1.0) * radius,
-							center_y + (row as f32 - 1.0) * radius,
-						);
-						for channel in 0..3 {
-							expected[channel] += tap[channel] * row_weight * column_weight * low_weight[channel];
-						}
-					}
-				}
-				assert_rgba_close(actual, expected, 1e-5);
-			}
-		}
-	}
-
-	/// Runs the composite over 1x1 inputs with the given intensity.
 	fn composite(scene_color: [f32; 4], bloom_color: [f32; 4], intensity: f32) -> [f32; 4] {
 		let program = compile_source(BLOOM_COMPOSITE_BESL);
 		let mut scene = Texture::from_texels(1, 1, &[scene_color]);
 		let mut bloom = Texture::from_texels(1, 1, &[bloom_color]);
 		let mut result = empty_image(1, 1);
-		let mut parameters = program.buffer("bloom_parameters");
-		parameters
-			.write(Place::from("prefilter").at(0), Value::Vec4F([0.0, 0.0, intensity, 0.0]))
-			.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
+		let mut parameters = write_params(&program, &[("prefilter", [0.0, 0.0, intensity, 0.0])]);
 		let mut descriptors = program.bindings();
 		descriptors.bind_texture("scene_texture", &mut scene);
 		descriptors.bind_texture("bloom_texture", &mut bloom);
@@ -786,27 +616,6 @@ mod tests {
 		rgba(&result, [0, 0])
 	}
 
-	/// Verifies additive composite, zero-intensity passthrough, and `f16` saturation.
-	#[test]
-	fn bloom_composite_besl_vm_adds_bloom_within_the_half_float_range() {
-		let scene_color = [0.2, 0.3, 0.4, 0.6];
-		let bloom_color = [0.5, 0.25, 0.125, 0.0];
-
-		for (scene, bloom, intensity, expected) in [
-			(scene_color, bloom_color, 0.0, scene_color),
-			(scene_color, bloom_color, 2.0, [1.2, 0.8, 0.65, 1.0]),
-			(
-				[65504.0, 1.0, 1.0, 1.0],
-				[100.0, 100.0, 100.0, 0.0],
-				1.0,
-				[65504.0, 101.0, 101.0, 1.0],
-			),
-		] {
-			assert_rgba_close(composite(scene, bloom, intensity), expected, 1e-2);
-		}
-	}
-
-	/// Runs the tiled fused top-level upsample+composite (16×16 lanes covering 32×32 pixels per tile).
 	fn upsample_composite(
 		size: u32,
 		scene_texels: &[[f32; 4]],
@@ -815,18 +624,16 @@ mod tests {
 		data: BloomShaderData,
 	) -> Texture {
 		let program = compile_source(BLOOM_UPSAMPLE_COMPOSITE_BESL);
-		let mut parameters = program.buffer("bloom_parameters");
-		for (field, value) in [
-			("prefilter", data.prefilter),
-			("filter", data.filter),
-			("same_weight", data.same_weight),
-			("low_weight", data.low_weight),
-			("scatter", data.scatter),
-		] {
-			parameters
-				.write(Place::from(field).at(0), Value::Vec4F(value))
-				.expect("Failed to initialize bloom parameters. The most likely cause is a changed production buffer layout.");
-		}
+		let mut parameters = write_params(
+			&program,
+			&[
+				("prefilter", data.prefilter),
+				("filter", data.filter),
+				("same_weight", data.same_weight),
+				("low_weight", data.low_weight),
+				("scatter", data.scatter),
+			],
+		);
 		let mut scene = Texture::from_texels(size, size, scene_texels);
 		let mut low = Texture::from_texels(size / 4, size / 4, low_texels);
 		let mut high = Texture::from_texels(size / 2, size / 2, high_texels);
@@ -843,7 +650,6 @@ mod tests {
 		result
 	}
 
-	/// Returns bloom settings with the given scatter, tail exponent, and halation, without a brightness ceiling.
 	fn settings(scatter: f32, tail_exponent: f32, halation: [f32; 3], halation_radius: [f32; 3]) -> BloomPassSettings {
 		BloomPassSettings {
 			scatter,
@@ -855,7 +661,6 @@ mod tests {
 		}
 	}
 
-	/// Builds per-climb `BloomShaderData` for a `levels`-level pyramid on a `height`-pixel sink.
 	fn climbs(settings: BloomPassSettings, levels: usize, height: u32) -> Vec<BloomShaderData> {
 		let weights = settings.level_weights(levels, height);
 		(0..levels.saturating_sub(1).max(1))
@@ -863,75 +668,255 @@ mod tests {
 			.collect()
 	}
 
-	/// Returns the composite's shader data for a `levels`-level pyramid with `scatter` and no halation.
 	fn composite_data(scatter: f32, levels: usize) -> BloomShaderData {
 		climbs(settings(scatter, 2.5, [0.0; 3], [0.005; 3]), levels, 64)[0]
 	}
 
-	/// Returns `count` distinct, smoothly varying texels, so a misplaced tap or weight changes the result.
+	fn bloom(size: u32, scene: &[[f32; 4]], settings: BloomPassSettings, levels: usize) -> Texture {
+		let data = climbs(settings, levels, size);
+		let level_size = |level: usize| size / level_divisor(level);
+
+		let mut downsampled = vec![read_image(
+			&extract_image(size, scene, settings.pixel_weights),
+			level_size(0),
+		)];
+		for level in 1..levels {
+			downsampled.push(downsample_image(level_size(level - 1), &downsampled[level - 1]));
+		}
+		let mut finished = downsampled[levels - 1].clone();
+		for level in (1..levels.saturating_sub(1)).rev() {
+			let weights = (rgb(data[level].same_weight), rgb(data[level].low_weight));
+			finished = upsample(
+				level_size(level + 1),
+				&finished,
+				level_size(level),
+				&downsampled[level],
+				1.0,
+				weights,
+			);
+		}
+		let below_top = if levels == 1 { downsampled[0].clone() } else { finished };
+		upsample_composite(size, scene, &below_top, &downsampled[0], data[0])
+	}
+
+	/// Clamp-addressed bilinear sample at continuous texel coordinates.
+	fn bilinear(texels: &[[f32; 4]], size: u32, x: f32, y: f32) -> [f32; 3] {
+		let texel = |col: f32, row: f32| {
+			let clamp = |c: f32| c.clamp(0.0, (size - 1) as f32) as u32;
+			texels[(clamp(row) * size + clamp(col)) as usize]
+		};
+		let (left, top) = (x.floor(), y.floor());
+		let (fx, fy) = (x - left, y - top);
+		std::array::from_fn(|ch| {
+			let upper = texel(left, top)[ch] * (1.0 - fx) + texel(left + 1.0, top)[ch] * fx;
+			let lower = texel(left, top + 1.0)[ch] * (1.0 - fx) + texel(left + 1.0, top + 1.0)[ch] * fx;
+			upper * (1.0 - fy) + lower * fy
+		})
+	}
+
 	fn varied_texels(count: u32, seed: f32) -> Vec<[f32; 4]> {
 		(0..count)
-			.map(|index| {
-				let value = index as f32 * 0.37 + seed;
-				[
-					value.sin().abs() * 3.0,
-					value.cos().abs() * 2.0,
-					(value * 0.5).sin().abs(),
-					1.0,
-				]
+			.map(|i| {
+				let v = i as f32 * 0.37 + seed;
+				[v.sin().abs() * 3.0, v.cos().abs() * 2.0, (v * 0.5).sin().abs(), 1.0]
 			})
 			.collect()
 	}
 
-	/// Verifies fused upsample+composite matches separate upsample+bilinear blend for even and odd sizes.
-	#[test]
-	fn bloom_upsample_composite_besl_vm_matches_separate_upsample_and_blend() {
-		for size in [64, 39] {
-			assert_upsample_composite_matches_separate_passes(size);
-		}
-	}
-
-	/// Compares fused pass against separate upsample + bilinear blend on a `size`×`size` scene.
-	fn assert_upsample_composite_matches_separate_passes(size: u32) {
-		let scene = varied_texels(size * size, 0.0);
-		let low = varied_texels((size / 4) * (size / 4), 1.0);
-		let high = varied_texels((size / 2) * (size / 2), 2.0);
-		let data = climbs(settings(0.25, 2.5, [0.1, 0.05, 0.0], [0.02; 3]), 3, size)[0];
-		let rgb = |value: [f32; 4]| [value[0], value[1], value[2]];
-
-		let fused = upsample_composite(size, &scene, &low, &high, data);
-
-		// The separate passes: climb into a top-level image, then sample it from the scene's texels and blend.
-		let top_size = size / 2;
-		let top_level = upsample(
-			size / 4,
-			&low,
-			top_size,
-			&high,
-			1.0,
-			(rgb(data.same_weight), rgb(data.low_weight)),
-		);
-		let scale = top_size as f32 / size as f32;
-		for texel in 0..size * size {
-			let coordinate = [texel % size, texel / size];
-			let (x, y) = (coordinate[0] as f32, coordinate[1] as f32);
-			let glow = bilinear(&top_level, top_size, (x + 0.5) * scale - 0.5, (y + 0.5) * scale - 0.5);
-			let original = scene[texel as usize];
-			let expected: [f32; 4] = std::array::from_fn(|channel| {
-				if channel == 3 {
-					1.0
+	fn lone_texel_scene(size: u32, background: f32, texel: [u32; 2], color: [f32; 3]) -> Vec<[f32; 4]> {
+		(0..size * size)
+			.map(|i| {
+				if [i % size, i / size] == texel {
+					[color[0], color[1], color[2], 1.0]
 				} else {
-					original[channel] * (1.0 - data.scatter[channel]) + glow[channel]
+					[background, background, background, 1.0]
 				}
-			});
-			// The fused pass stages the top level in half-float workgroup memory, matching the GPU's RGBA16F pyramid.
-			assert_rgba_close(rgba(&fused, coordinate), expected, 1e-3);
+			})
+			.collect()
+	}
+
+	fn highlight_scene(size: u32, background: f32, highlight: f32) -> Vec<[f32; 4]> {
+		let block = size / 2 - 4..size / 2 + 4;
+		(0..size * size)
+			.map(|i| {
+				let v = if block.contains(&(i % size)) && block.contains(&(i / size)) {
+					highlight
+				} else {
+					background
+				};
+				[v, v, v, 1.0]
+			})
+			.collect()
+	}
+
+	#[test]
+	fn extract_is_symmetric_and_shift_invariant_across_tiles() {
+		const SIZE: u32 = 48;
+		for pixel_weights in [true, false] {
+			let glow_around = |block: u32| -> Vec<[f32; 4]> {
+				let texels: Vec<_> = (0..SIZE * SIZE)
+					.map(|i| {
+						if (i % SIZE / 2, i / SIZE / 2) == (block, block) {
+							[8.0, 4.0, 2.0, 1.0]
+						} else {
+							[0.5, 0.25, 0.125, 1.0]
+						}
+					})
+					.collect();
+				let result = extract_image(SIZE, &texels, pixel_weights);
+				(0..25)
+					.map(|i| rgba(&result, [block + i % 5 - 2, block + i / 5 - 2]))
+					.collect()
+			};
+
+			let reference = glow_around(5);
+			for i in 0..25 {
+				let (x, y) = (i % 5, i / 5);
+				for mirrored in [(4 - x) + y * 5, x + (4 - y) * 5, y + x * 5] {
+					assert_rgba_close(reference[mirrored], reference[i], 1e-6);
+				}
+			}
+			// Blocks straddling 2x2 lane boundaries and the tile edge at texel 16.
+			for block in [6, 7, 14, 15, 16, 17] {
+				for (actual, expected) in glow_around(block).into_iter().zip(&reference) {
+					assert_rgba_close(actual, *expected, 1e-6);
+				}
+			}
 		}
 	}
 
-	/// Verifies 1-level isolation, zero-scatter passthrough, and `f16` clamping on Inf inputs.
 	#[test]
-	fn bloom_upsample_composite_besl_vm_weights_the_level_below_and_passes_through_at_zero() {
+	fn extract_applies_threshold_soft_knee_and_ceiling() {
+		for (source, threshold, knee, ceiling, expected) in [
+			([0.25, 0.2, 0.1, 0.25], 1.0, 0.5, NO_CEILING, [0.0, 0.0, 0.0, 1.0]),
+			([2.0, 1.0, 0.5, 0.25], 1.0, 0.5, NO_CEILING, [1.0, 0.5, 0.25, 1.0]),
+			([100.0, 100.0, 100.0, 1.0], 0.0, 0.0, 64.0, [64.0, 64.0, 64.0, 1.0]),
+		] {
+			assert_rgba_close(extract(&[source; 4], threshold, knee, ceiling), expected, 1e-3);
+		}
+	}
+
+	#[test]
+	fn extract_suppresses_fireflies_preserves_uniform_and_sanitizes_non_finite() {
+		let uniform = vec![[0.25, 0.5, 0.75, 1.0]; 32 * 32];
+		for pixel_weights in [true, false] {
+			for color in [[1024.0, 1024.0, 1024.0], [0.0, 0.0, 65504.0]] {
+				let result = extract_image(32, &lone_texel_scene(32, 0.0, [17, 14], color), pixel_weights);
+				for coord in [[8, 7], [9, 7], [8, 6], [7, 7]] {
+					let glow = rgba(&result, coord);
+					assert!(glow.iter().take(3).all(|c| *c < 0.5), "{pixel_weights} {coord:?}: {glow:?}");
+				}
+			}
+			assert_rgba_close(
+				rgba(&extract_image(32, &uniform, pixel_weights), [5, 9]),
+				[0.25, 0.5, 0.75, 1.0],
+				1e-3,
+			);
+			for bad in [f32::INFINITY, f32::NAN] {
+				let result = extract_image(32, &lone_texel_scene(32, 1.0, [16, 16], [bad; 3]), pixel_weights);
+				for coord in [[7, 7], [8, 8], [9, 9]] {
+					let glow = rgba(&result, coord);
+					assert!(glow.iter().all(|c| c.is_finite()), "{pixel_weights} {bad} {coord:?}: {glow:?}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn downsample_preserves_block_energy() {
+		let uniform = [[0.25, 0.5, 0.75, 1.0]; 4];
+		let firefly = [
+			[4.0, 4.0, 4.0, 1.0],
+			[0.0, 0.0, 0.0, 1.0],
+			[0.0, 0.0, 0.0, 1.0],
+			[0.0, 0.0, 0.0, 1.0],
+		];
+
+		assert_rgba_close(downsample_image(2, &uniform)[0], [0.25, 0.5, 0.75, 1.0], 1e-5);
+		assert_rgba_close(downsample_image(2, &firefly)[0], [1.0, 1.0, 1.0, 1.0], 1e-5);
+	}
+
+	#[test]
+	fn upsample_matches_bilinear_tent_with_per_channel_weights() {
+		const LOW_SIZE: u32 = 5;
+		const HIGH_SIZE: u32 = 10;
+		const TENT: [f32; 3] = [0.25, 0.5, 0.25];
+		let low = varied_texels(LOW_SIZE * LOW_SIZE, 1.0);
+		let high = varied_texels(HIGH_SIZE * HIGH_SIZE, 2.0);
+
+		for (radius, (same_w, low_w)) in [0.0, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0]
+			.into_iter()
+			.zip([UNWEIGHTED, ([1.0, 0.5, 0.0], [1.0, 0.5, 2.0])].into_iter().cycle())
+		{
+			let climbed = upsample(LOW_SIZE, &low, HIGH_SIZE, &high, radius, (same_w, low_w));
+			let scale = LOW_SIZE as f32 / HIGH_SIZE as f32;
+			for (i, actual) in climbed.into_iter().enumerate() {
+				let (x, y) = ((i as u32 % HIGH_SIZE) as f32, (i as u32 / HIGH_SIZE) as f32);
+				let (cx, cy) = ((x + 0.5) * scale - 0.5, (y + 0.5) * scale - 0.5);
+				let mut expected = std::array::from_fn(|ch| if ch == 3 { 1.0 } else { high[i][ch] * same_w[ch] });
+				for (row, rw) in TENT.iter().enumerate() {
+					for (col, cw) in TENT.iter().enumerate() {
+						let tap = bilinear(&low, LOW_SIZE, cx + (col as f32 - 1.0) * radius, cy + (row as f32 - 1.0) * radius);
+						for ch in 0..3 {
+							expected[ch] += tap[ch] * rw * cw * low_w[ch];
+						}
+					}
+				}
+				assert_rgba_close(actual, expected, 1e-5);
+			}
+		}
+	}
+
+	#[test]
+	fn composite_adds_bloom_and_saturates_at_f16_max() {
+		let scene = [0.2, 0.3, 0.4, 0.6];
+		let bloom = [0.5, 0.25, 0.125, 0.0];
+
+		for (s, b, intensity, expected) in [
+			(scene, bloom, 0.0, scene),
+			(scene, bloom, 2.0, [1.2, 0.8, 0.65, 1.0]),
+			(
+				[65504.0, 1.0, 1.0, 1.0],
+				[100.0, 100.0, 100.0, 0.0],
+				1.0,
+				[65504.0, 101.0, 101.0, 1.0],
+			),
+		] {
+			assert_rgba_close(composite(s, b, intensity), expected, 1e-2);
+		}
+	}
+
+	#[test]
+	fn fused_upsample_composite_matches_separate_passes() {
+		for size in [64, 39] {
+			let scene = varied_texels(size * size, 0.0);
+			let low = varied_texels((size / 4) * (size / 4), 1.0);
+			let high = varied_texels((size / 2) * (size / 2), 2.0);
+			let data = climbs(settings(0.25, 2.5, [0.1, 0.05, 0.0], [0.02; 3]), 3, size)[0];
+
+			let fused = upsample_composite(size, &scene, &low, &high, data);
+			let top_size = size / 2;
+			let top = upsample(size / 4, &low, top_size, &high, 1.0, (rgb(data.same_weight), rgb(data.low_weight)));
+			let scale = top_size as f32 / size as f32;
+			for i in 0..size * size {
+				let coord = [i % size, i / size];
+				let glow = bilinear(&top, top_size, (coord[0] as f32 + 0.5) * scale - 0.5, (coord[1] as f32 + 0.5) * scale - 0.5);
+				let orig = scene[i as usize];
+				let expected = std::array::from_fn(|ch| {
+					if ch == 3 {
+						1.0
+					} else {
+						orig[ch] * (1.0 - data.scatter[ch]) + glow[ch]
+					}
+				});
+				// Fused pass stages top level in f16 workgroup memory.
+				assert_rgba_close(rgba(&fused, coord), expected, 1e-3);
+			}
+		}
+	}
+
+	#[test]
+	fn fused_upsample_composite_handles_one_level_passthrough_and_overflow() {
 		let scene = [[0.2, 0.3, 0.4, 0.6]; 16 * 16];
 		let low = [[9.0, 9.0, 9.0, 1.0]; 4 * 4];
 		let high = [[0.5, 0.25, 0.125, 1.0]; 8 * 8];
@@ -951,92 +936,25 @@ mod tests {
 		assert_rgba_close(rgba(&overflowed, [3, 12]), [65504.0, 50.5, 50.5, 1.0], 1e-2);
 	}
 
-	/// Runs the full bloom chain (extract, downsample, upsample, fused composite) over `levels`.
-	fn bloom(size: u32, scene: &[[f32; 4]], settings: BloomPassSettings, levels: usize) -> Texture {
-		let data = climbs(settings, levels, size);
-		let texels = |image: &Texture, size: u32| -> Vec<[f32; 4]> {
-			(0..size * size)
-				.map(|index| rgba(image, [index % size, index / size]))
-				.collect()
-		};
-		let rgb = |value: [f32; 4]| [value[0], value[1], value[2]];
-		let level_size = |level: usize| size / level_divisor(level);
-
-		let mut downsampled = vec![texels(&extract_image(size, scene, settings.pixel_weights), level_size(0))];
-		for level in 1..levels {
-			downsampled.push(downsample_image(level_size(level - 1), &downsampled[level - 1]));
-		}
-		// Climb from the smallest level up to the one below the top, which the fused pass climbs itself.
-		let mut finished = downsampled[levels - 1].clone();
-		for level in (1..levels.saturating_sub(1)).rev() {
-			let weights = (rgb(data[level].same_weight), rgb(data[level].low_weight));
-			finished = upsample(
-				level_size(level + 1),
-				&finished,
-				level_size(level),
-				&downsampled[level],
-				1.0,
-				weights,
-			);
-		}
-		let below_top = if levels == 1 { downsampled[0].clone() } else { finished };
-		upsample_composite(size, scene, &below_top, &downsampled[0], data[0])
-	}
-
-	/// Runs the pyramid downsample over a whole `size` by `size` level into one half its size.
-	fn downsample_image(size: u32, texels: &[[f32; 4]]) -> Vec<[f32; 4]> {
-		let program = compile_source(BLOOM_DOWNSAMPLE_BESL);
-		let mut source = Texture::from_texels(size, size, texels);
-		let half = size / 2;
-		let mut result = empty_image(half, half);
-		for index in 0..half * half {
-			let mut descriptors = program.bindings();
-			descriptors.bind_texture("source_texture", &mut source);
-			descriptors.bind_image("result_texture", &mut result);
-			run_at(&program, &mut descriptors, [index % half, index / half]);
-		}
-		(0..half * half)
-			.map(|index| rgba(&result, [index % half, index / half]))
-			.collect()
-	}
-
-	/// Returns a `size` by `size` scene of `background` with an 8x8 block of `highlight` at its center.
-	fn highlight_scene(size: u32, background: f32, highlight: f32) -> Vec<[f32; 4]> {
-		let block = size / 2 - 4..size / 2 + 4;
-		(0..size * size)
-			.map(|index| {
-				let value = if block.contains(&(index % size)) && block.contains(&(index / size)) {
-					highlight
-				} else {
-					background
-				};
-				[value, value, value, 1.0]
-			})
-			.collect()
-	}
-
-	/// Verifies energy conservation: uniform fields pass through unchanged for any scatter, tail, or halation.
 	#[test]
-	fn bloom_besl_vm_passes_a_uniform_field_through() {
+	fn full_bloom_chain_preserves_uniform_field() {
 		const SIZE: u32 = 64;
 		let scene = vec![[0.5, 2.0, 30.0, 1.0]; (SIZE * SIZE) as usize];
 
-		for settings in [
+		for cfg in [
 			settings(0.04, 2.5, [0.0; 3], [0.005; 3]),
 			settings(1.0, 2.0, [0.0; 3], [0.005; 3]),
 			settings(0.5, 3.0, [0.3, 0.1, 0.0], [0.1, 0.05, 0.2]),
 		] {
-			let result = bloom(SIZE, &scene, settings, 4);
-			// Prefilter uses f16 workgroup memory (~3 significant digits), so allow 1e-2 tolerance at 30.0.
-			for coordinate in [[0, 0], [17, 40], [63, 63]] {
-				assert_rgba_close(rgba(&result, coordinate), [0.5, 2.0, 30.0, 1.0], 1e-2);
+			let result = bloom(SIZE, &scene, cfg, 4);
+			for coord in [[0, 0], [17, 40], [63, 63]] {
+				assert_rgba_close(rgba(&result, coord), [0.5, 2.0, 30.0, 1.0], 1e-2);
 			}
 		}
 	}
 
-	/// Verifies highlights shed energy into a decaying tail whose reach tightens with higher `tail_exponent`.
 	#[test]
-	fn bloom_besl_vm_spreads_a_highlight_into_a_falling_tail() {
+	fn full_bloom_spreads_highlight_into_monotonic_tail_shaped_by_exponent() {
 		const SIZE: u32 = 64;
 		let result = bloom(
 			SIZE,
@@ -1044,45 +962,20 @@ mod tests {
 			settings(0.1, 2.5, [0.0; 3], [0.005; 3]),
 			4,
 		);
-
-		assert!(
-			rgba(&result, [32, 32])[0] < 8.0,
-			"the highlight grew: {:?}",
-			rgba(&result, [32, 32])
-		);
-		// Texels right of the block, two to twenty texels past its edge.
+		assert!(rgba(&result, [32, 32])[0] < 8.0);
 		let tail = [38, 42, 48, 56].map(|x| rgba(&result, [x, 32])[0]);
-		assert!(tail[0] > 0.01, "no tail: {tail:?}");
-		assert!(
-			tail.windows(2).all(|pair| pair[0] > pair[1] && pair[1] > 0.01 * 0.9),
-			"{tail:?}"
-		);
+		assert!(tail[0] > 0.01 && tail.windows(2).all(|p| p[0] > p[1] && p[1] > 0.01 * 0.9), "{tail:?}");
 
 		let scene = highlight_scene(SIZE, 0.0, 8.0);
 		let wide = bloom(SIZE, &scene, settings(0.1, 2.0, [0.0; 3], [0.005; 3]), 4);
 		let tight = bloom(SIZE, &scene, settings(0.1, 3.0, [0.0; 3], [0.005; 3]), 4);
-
-		let (near, far) = ([36, 32], [60, 32]);
-		assert!(
-			rgba(&tight, near)[0] > rgba(&wide, near)[0],
-			"{:?} {:?}",
-			rgba(&tight, near),
-			rgba(&wide, near)
-		);
-		assert!(
-			rgba(&tight, far)[0] < rgba(&wide, far)[0],
-			"{:?} {:?}",
-			rgba(&tight, far),
-			rgba(&wide, far)
-		);
+		assert!(rgba(&tight, [36, 32])[0] > rgba(&wide, [36, 32])[0]);
+		assert!(rgba(&tight, [60, 32])[0] < rgba(&wide, [60, 32])[0]);
 	}
 
-	/// Verifies per-channel halation isolates channels and places each halo at its configured radius.
 	#[test]
-	fn bloom_besl_vm_halation_is_per_channel() {
+	fn full_bloom_halation_isolates_channels_and_radii() {
 		const SIZE: u32 = 64;
-
-		// An 8-pixel radius on a 64-pixel sink.
 		let result = bloom(
 			SIZE,
 			&highlight_scene(SIZE, 0.01, 8.0),
@@ -1090,13 +983,11 @@ mod tests {
 			4,
 		);
 		let fringe = rgba(&result, [40, 32]);
-		assert!(fringe[0] > 0.01 * 1.5, "no red fringe: {fringe:?}");
+		assert!(fringe[0] > 0.01 * 1.5, "{fringe:?}");
 		assert_rgba_close([fringe[1], fringe[2], 0.0, 1.0], [0.01, 0.01, 0.0, 1.0], 1e-6);
 
-		// Red reaches 16 pixels and green 2 on a 64-pixel sink.
 		let scene = highlight_scene(SIZE, 0.0, 8.0);
 		let result = bloom(SIZE, &scene, settings(0.0, 2.0, [0.2, 0.2, 0.0], [0.25, 0.03125, 0.0]), 4);
-
 		let (near, far) = (rgba(&result, [37, 32]), rgba(&result, [52, 32]));
 		assert!(near[1] > near[0], "{near:?}");
 		assert!(far[0] > far[1], "{far:?}");

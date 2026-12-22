@@ -117,7 +117,17 @@ mod tests {
 		let bindings: Vec<_> = evaluation
 			.bindings()
 			.iter()
-			.map(|b| (b.name.as_str(), b.kind, b.count, b.slot, b.buffer_stride, b.read, b.write))
+			.map(|b| {
+				(
+					b.name.as_str(),
+					b.kind,
+					b.count,
+					b.slot,
+					b.buffer_stride.map(std::num::NonZeroU32::get),
+					b.read,
+					b.write,
+				)
+			})
 			.collect();
 
 		assert_eq!(
@@ -161,7 +171,7 @@ mod tests {
 			"#,
 		)
 		.into_iter()
-		.map(|b| b.buffer_stride)
+		.map(|b| b.buffer_stride.map(std::num::NonZeroU32::get))
 		.collect();
 
 		let expected = if cfg!(target_os = "windows") {
@@ -288,7 +298,7 @@ mod tests {
 		assert_eq!(bindings.len(), 1);
 		assert_eq!(bindings[0].kind, BindingKind::StorageBuffer);
 		assert_eq!(bindings[0].count, 1);
-		assert_eq!(bindings[0].buffer_stride, Some(16));
+		assert_eq!(bindings[0].buffer_stride.map(std::num::NonZeroU32::get), Some(16));
 	}
 
 	#[test]

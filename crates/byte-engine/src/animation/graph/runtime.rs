@@ -678,11 +678,11 @@ mod tests {
 			tracks: vec![NodeTrack {
 				node: 0,
 				translation: Some(TranslationCurve::Linear {
-					times: vec![0.0, duration],
-					values: vec![
+					times: Box::from([0.0, duration]),
+					values: Box::from([
 						math::Vector::new(start[0], start[1], start[2]),
 						math::Vector::new(end[0], end[1], end[2]),
-					],
+					]),
 				}),
 				rotation: None,
 				scale: None,

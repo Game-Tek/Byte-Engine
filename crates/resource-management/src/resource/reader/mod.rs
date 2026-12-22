@@ -14,12 +14,11 @@ use crate::{StreamDescription, r#async::BoxedFuture, resource::stream::StreamMut
 
 #[derive(Debug)]
 /// The `ResourceReaderBacking` enum provides reusable, reader-owned storage for resource bytes.
-#[expect(clippy::large_enum_variant, reason = "a backing lives per resource read; boxing a variant would allocate on every read")]
 pub enum ResourceReaderBacking {
 	Buffer(Box<[u8]>),
 	MappedFile(MappedFileBacking),
 	/// Data that must be decoded directly into a GPU resource by a native storage queue.
-	Gpu(ResourceGpuBacking),
+	Gpu(Box<ResourceGpuBacking>),
 }
 
 impl ResourceReaderBacking {
@@ -240,7 +239,7 @@ impl StoredResourceReader {
 	/// Creates a reader that transfers ownership of a native GPU I/O source instead of mapping CPU bytes.
 	pub fn gpu(backing: ResourceGpuBacking) -> Self {
 		let encoding = backing.encoding();
-		Self::new(ResourceReaderBacking::Gpu(backing), encoding, 0)
+		Self::new(ResourceReaderBacking::Gpu(Box::new(backing)), encoding, 0)
 	}
 
 	/// Decodes a compressed payload into exact caller-owned post-decompression storage or into named streams.

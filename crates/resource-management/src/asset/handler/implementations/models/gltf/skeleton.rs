@@ -607,12 +607,12 @@ pub(crate) fn make_curve<V, T: Copy>(
 ) -> Result<Curve<V, T>, GltfImportError> {
 	match interpolation {
 		gltf::animation::Interpolation::Step if values.len() == times.len() => Ok(Curve::Step {
-			times,
-			values: values.into_iter().map(map_value).collect::<Result<_, _>>()?,
+			times: times.into_boxed_slice(),
+			values: values.into_iter().map(map_value).collect::<Result<Box<[_]>, _>>()?,
 		}),
 		gltf::animation::Interpolation::Linear if values.len() == times.len() => Ok(Curve::Linear {
-			times,
-			values: values.into_iter().map(map_value).collect::<Result<_, _>>()?,
+			times: times.into_boxed_slice(),
+			values: values.into_iter().map(map_value).collect::<Result<Box<[_]>, _>>()?,
 		}),
 		gltf::animation::Interpolation::CubicSpline if values.len() == times.len().saturating_mul(3) => {
 			Curve::cubic_spline_from_triplets(times, values.as_chunks::<3>().0, map_value)

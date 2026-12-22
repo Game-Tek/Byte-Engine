@@ -64,10 +64,12 @@ impl Parameter {
 	where
 		T::Err: std::fmt::Display,
 	{
-		self.value.parse::<T>().map_err(|error| ParameterError {
-			name: self.name.clone(),
-			value: self.value.clone(),
-			reason: error.to_string(),
+		self.value.parse::<T>().map_err(|error| {
+			ParameterError(Box::new(ParameterErrorDetails {
+				name: self.name.clone(),
+				value: self.value.clone(),
+				reason: error.to_string(),
+			}))
 		})
 	}
 
@@ -157,7 +159,12 @@ impl<P: Parameters> Parameters for ScopedParameters<'_, P> {
 ///
 /// Returned by [`Parameter::parse`]; its message names the parameter and the rejected value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParameterError {
+pub struct ParameterError(Box<ParameterErrorDetails>);
+
+/// The `ParameterErrorDetails` struct stores the context of a [`ParameterError`] on the heap so
+/// `Result<T, ParameterError>` stays pointer-sized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParameterErrorDetails {
 	name: String,
 	value: String,
 	reason: String,
@@ -168,7 +175,7 @@ impl std::fmt::Display for ParameterError {
 		write!(
 			f,
 			"Parameter `{}` is invalid. The most likely cause is that `{}` is not a valid value for it: {}",
-			self.name, self.value, self.reason
+			self.0.name, self.0.value, self.0.reason
 		)
 	}
 }

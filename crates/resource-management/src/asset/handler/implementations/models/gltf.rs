@@ -307,28 +307,27 @@ mod tests {
 		let Some(TranslationCurve::Linear { times, values }) = animation.tracks[0].translation.as_ref() else {
 			panic!("expected linear translation curve");
 		};
-		assert_eq!(times, &[0.0, 2.0]);
+		assert_eq!(times.as_ref(), &[0.0, 2.0]);
 		assert_eq!(
-			values,
+			values.as_ref(),
 			&[math::Vector::new(0.0, 0.0, -2.0), math::Vector::new(1.0, 2.0, -3.0)]
 		);
 
 		let Some(RotationCurve::CubicSpline {
 			times,
 			values,
-			in_tangents,
-			out_tangents,
+			tangents,
 		}) = animation.tracks[0].rotation.as_ref()
 		else {
 			panic!("expected cubic rotation curve");
 		};
-		assert_eq!(times, &[0.0, 2.0]);
+		assert_eq!(times.as_ref(), &[0.0, 2.0]);
 		assert_eq!(
 			values.iter().map(|value| value.to_array()).collect::<Vec<_>>(),
 			[[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]]
 		);
-		assert_eq!(in_tangents, &[[-2.0, 0.0, 0.0, 0.0], [-6.0, 0.0, 0.0, 0.0]]);
-		assert_eq!(out_tangents, &[[-4.0, 0.0, 0.0, 0.0], [-8.0, 0.0, 0.0, 0.0]]);
+		assert_eq!(tangents.in_tangents.as_ref(), &[[-2.0, 0.0, 0.0, 0.0], [-6.0, 0.0, 0.0, 0.0]]);
+		assert_eq!(tangents.out_tangents.as_ref(), &[[-4.0, 0.0, 0.0, 0.0], [-8.0, 0.0, 0.0, 0.0]]);
 	}
 
 	async fn bake_animation_only_with_sidecar(sidecar: Option<&[u8]>) -> Option<(Animation, SkeletonModel)> {

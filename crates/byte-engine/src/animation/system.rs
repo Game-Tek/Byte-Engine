@@ -658,8 +658,8 @@ mod tests {
 			tracks: vec![NodeTrack {
 				node: 0,
 				translation: Some(TranslationCurve::Linear {
-					times: vec![0.0, 1.0],
-					values: vec![math::Vector::new(0.0, 0.0, 0.0), math::Vector::new(speed, 0.0, 0.0)],
+					times: Box::from([0.0, 1.0]),
+					values: Box::from([math::Vector::new(0.0, 0.0, 0.0), math::Vector::new(speed, 0.0, 0.0)]),
 				}),
 				rotation: None,
 				scale: None,
@@ -700,8 +700,8 @@ mod tests {
 			tracks: vec![NodeTrack {
 				node: 0,
 				translation: Some(TranslationCurve::Linear {
-					times: vec![0.0, 1.0],
-					values: vec![math::Vector::new(0.0, 0.0, 0.0), math::Vector::new(1.0, 0.0, 0.0)],
+					times: Box::from([0.0, 1.0]),
+					values: Box::from([math::Vector::new(0.0, 0.0, 0.0), math::Vector::new(1.0, 0.0, 0.0)]),
 				}),
 				rotation: None,
 				scale: None,

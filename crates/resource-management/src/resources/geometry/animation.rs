@@ -7,6 +7,13 @@ use crate::{
 	resource::solver::SolveError,
 };
 
+/// The `CubicTangents` struct stores the incoming and outgoing spline tangents of a [`Curve::CubicSpline`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct CubicTangents<T> {
+	pub in_tangents: Box<[T]>,
+	pub out_tangents: Box<[T]>,
+}
+
 /// The `Curve` enum provides the keyframes of one animated local-pose component for CPU pose evaluation.
 ///
 /// Values have type `V` and cubic spline tangents have type `T`. Translation uses [`TranslationCurve`], scale uses
@@ -15,18 +22,17 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum Curve<V, T = V> {
 	Step {
-		times: Vec<f32>,
-		values: Vec<V>,
+		times: Box<[f32]>,
+		values: Box<[V]>,
 	},
 	Linear {
-		times: Vec<f32>,
-		values: Vec<V>,
+		times: Box<[f32]>,
+		values: Box<[V]>,
 	},
 	CubicSpline {
-		times: Vec<f32>,
-		values: Vec<V>,
-		in_tangents: Vec<T>,
-		out_tangents: Vec<T>,
+		times: Box<[f32]>,
+		values: Box<[V]>,
+		tangents: Box<CubicTangents<T>>,
 	},
 }
 
@@ -77,10 +83,12 @@ impl<V, T> Curve<V, T> {
 		}
 
 		Ok(Self::CubicSpline {
-			times,
-			values,
-			in_tangents,
-			out_tangents,
+			times: times.into_boxed_slice(),
+			values: values.into_boxed_slice(),
+			tangents: Box::new(CubicTangents {
+				in_tangents: in_tangents.into_boxed_slice(),
+				out_tangents: out_tangents.into_boxed_slice(),
+			}),
 		})
 	}
 
@@ -327,20 +335,20 @@ mod tests {
 				node: 1,
 				translation: None,
 				rotation: Some(RotationCurve::Step {
-					times: vec![0.0],
-					values: vec![quarter],
+					times: Box::from([0.0]),
+					values: Box::from([quarter]),
 				}),
 				scale: None,
 			},
 			NodeTrack {
 				node: 2,
 				translation: Some(TranslationCurve::Linear {
-					times: vec![0.25, 0.75],
-					values: vec![Vector::new(0.0, 1.0, 0.0), Vector::new(0.0, 1.0, 2.0)],
+					times: Box::from([0.25, 0.75]),
+					values: Box::from([Vector::new(0.0, 1.0, 0.0), Vector::new(0.0, 1.0, 2.0)]),
 				}),
 				rotation: Some(RotationCurve::Linear {
-					times: vec![0.25, 0.75],
-					values: vec![Orientation::identity(), yaw(0.5)],
+					times: Box::from([0.25, 0.75]),
+					values: Box::from([Orientation::identity(), yaw(0.5)]),
 				}),
 				scale: None,
 			},

@@ -350,30 +350,30 @@ async fn baking_stores_pipelines_and_shaders() {
 		panic!("simulation pipeline should be compute");
 	};
 	let draw = resources.request::<Pipeline>(&sparks.resource().draw_pipeline).await.unwrap();
-	let PipelineKind::Raster { shaders, .. } = &draw.resource().kind else {
+	let PipelineKind::Raster(raster) = &draw.resource().kind else {
 		panic!("draw pipeline should be raster");
 	};
-	assert_shaders_stored(&resources, std::iter::once(shader).chain(shaders)).await;
+	assert_shaders_stored(&resources, std::iter::once(shader).chain(&raster.shaders)).await;
 
 	let debris = resources.request::<ParticleSystem>("effects/debris.particles").await.unwrap();
 	assert!(debris.resource().lit && debris.resource().collides);
 	let debris_draw = resources.request::<Pipeline>(&debris.resource().draw_pipeline).await.unwrap();
-	let PipelineKind::Raster { depth_write, .. } = &debris_draw.resource().kind else {
+	let PipelineKind::Raster(raster) = &debris_draw.resource().kind else {
 		panic!("debris draw pipeline should be raster");
 	};
-	assert!(depth_write, "opaque chips should write depth");
+	assert!(raster.depth_write, "opaque chips should write depth");
 
 	// Lit chips also emit a motion draw pipeline writing Rg11b10Float + Rg16Float velocity + Depth32.
 	let motion_id = debris.resource().motion_draw_pipeline.as_ref().expect("lit system needs motion pipeline");
 	let motion_draw = resources.request::<Pipeline>(motion_id).await.unwrap();
-	let PipelineKind::Raster { shaders, attachments, .. } = &motion_draw.resource().kind else {
+	let PipelineKind::Raster(raster) = &motion_draw.resource().kind else {
 		panic!("debris motion draw pipeline should be raster");
 	};
 	assert!(matches!(
-		attachments.iter().map(|a| a.format).collect::<Vec<_>>()[..],
+		raster.attachments.iter().map(|a| a.format).collect::<Vec<_>>()[..],
 		[Format::Rg11b10Float, Format::Rg16Float, Format::Depth32]
 	));
-	assert_shaders_stored(&resources, shaders).await;
+	assert_shaders_stored(&resources, &raster.shaders).await;
 }
 
 #[r#async::test]

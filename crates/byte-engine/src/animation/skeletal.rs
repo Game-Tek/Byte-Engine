@@ -87,11 +87,7 @@ fn sample_resource_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize
 	let (interpolation, tangents) = match curve {
 		Curve::Step { .. } => (CurveInterpolation::Step, None),
 		Curve::Linear { .. } => (CurveInterpolation::Linear, None),
-		Curve::CubicSpline {
-			in_tangents,
-			out_tangents,
-			..
-		} => (CurveInterpolation::CubicSpline, Some((in_tangents, out_tangents))),
+		Curve::CubicSpline { tangents, .. } => (CurveInterpolation::CubicSpline, Some(tangents.as_ref())),
 	};
 	let (times, values) = (curve.times(), curve.values());
 	interpolate(
@@ -99,23 +95,23 @@ fn sample_resource_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize
 		KeySpan::find(times, time, |key| *key),
 		|key| values[key],
 		|key| {
-			let (in_tangents, out_tangents) = tangents.expect("Only cubic curves read tangents.");
-			(in_tangents[key].components(), out_tangents[key].components())
+			let tangents = tangents.expect("Only cubic curves read tangents.");
+			(tangents.in_tangents[key].components(), tangents.out_tangents[key].components())
 		},
 	)
 }
 
 #[cfg(test)]
 mod tests {
-	use resource_management::resources::geometry::animation::{RotationCurve, TranslationCurve};
+	use resource_management::resources::geometry::animation::{CubicTangents, RotationCurve, TranslationCurve};
 
 	use super::sample_resource_curve;
 
 	#[test]
 	fn linear_vector_sampling_clamps_and_interpolates() {
 		let curve = TranslationCurve::Linear {
-			times: vec![1.0, 3.0],
-			values: vec![math::Vector::new(2.0, 4.0, 6.0), math::Vector::new(6.0, 8.0, 10.0)],
+			times: Box::from([1.0, 3.0]),
+			values: Box::from([math::Vector::new(2.0, 4.0, 6.0), math::Vector::new(6.0, 8.0, 10.0)]),
 		};
 
 		assert_eq!(sample_resource_curve(&curve, 0.0), math::Vector::new(2.0, 4.0, 6.0));
@@ -126,11 +122,11 @@ mod tests {
 	#[test]
 	fn rotation_sampling_uses_the_shortest_quaternion_path() {
 		let curve = RotationCurve::Linear {
-			times: vec![0.0, 1.0],
-			values: vec![
+			times: Box::from([0.0, 1.0]),
+			values: Box::from([
 				math::Orientation::identity(),
 				math::Orientation::try_from_array([0.0, 0.0, 0.0, -1.0]).unwrap(),
-			],
+			]),
 		};
 
 		assert_eq!(sample_resource_curve(&curve, 0.5), math::Orientation::identity());
@@ -139,10 +135,12 @@ mod tests {
 	#[test]
 	fn cubic_vector_sampling_applies_time_scaled_tangents() {
 		let curve = TranslationCurve::CubicSpline {
-			times: vec![0.0, 2.0],
-			values: vec![math::Vector::zero(), math::Vector::new(2.0, 0.0, 0.0)],
-			in_tangents: vec![math::Vector::zero(), math::Vector::new(1.0, 0.0, 0.0)],
-			out_tangents: vec![math::Vector::new(1.0, 0.0, 0.0), math::Vector::zero()],
+			times: Box::from([0.0, 2.0]),
+			values: Box::from([math::Vector::zero(), math::Vector::new(2.0, 0.0, 0.0)]),
+			tangents: Box::new(CubicTangents {
+				in_tangents: Box::from([math::Vector::zero(), math::Vector::new(1.0, 0.0, 0.0)]),
+				out_tangents: Box::from([math::Vector::new(1.0, 0.0, 0.0), math::Vector::zero()]),
+			}),
 		};
 
 		assert_eq!(sample_resource_curve(&curve, 1.0), math::Vector::new(1.0, 0.0, 0.0));

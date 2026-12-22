@@ -6,6 +6,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+mod ascii;
 mod choosing;
 mod create;
 mod gym;
@@ -122,6 +123,12 @@ pub struct Editor {
 	/// Gizmo draw state and last-drawn view, published once per frame via `gizmo_feature`.
 	gizmo: interaction::gizmo::State,
 	gizmo_feature: crate::rendering::RenderFeatureId<interaction::gizmo::Gizmo>,
+	/// Reads the colors of the game's frame that the main screen writes its text in.
+	frame_colors: crate::rendering::RenderFeatureId<ascii::FrameColors>,
+	/// When the main screen's text last moved on, while any shows.
+	pictured: Option<Instant>,
+	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
+	greeted: bool,
 	/// The entity being dragged with the gizmo, and the drag.
 	drag: Option<(Handle, interaction::gizmo::Drag)>,
 	/// Where the pointer last was, in normalized window coordinates.
@@ -217,7 +224,8 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 	views::icons::warn_unknown(icons);
 	let default_icons = views::icons::defaults();
 	let renders = crate::core::standalone::factory();
-	// The gizmo draws over the game's frame, and the editor's panels over the gizmo.
+	// The main screen reads the game's finished frame, before the gizmo draws over it and the editor's panels over that.
+	let frame_colors = ascii::register(app.renderer_mut());
 	let gizmo_feature = interaction::gizmo::register(app.renderer_mut());
 	let overlay = app.setup_ui_render_pass(None, "editor", &renders, &[]);
 	// A closed editor costs nothing: its pass forwards the frame unchanged.
@@ -259,6 +267,9 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 		hits: app.world().factory::<ScreenSceneHit>().listener(),
 		gizmo: interaction::gizmo::State::default(),
 		gizmo_feature,
+		frame_colors,
+		pictured: None,
+		greeted: false,
 		drag: None,
 		pointer: UiPoint::new(0.0, 0.0),
 		held: interaction::bindings::Held::default(),
@@ -459,9 +470,15 @@ impl Editor {
 			self.engine.ctx_mut().place_gym = false;
 			self.place_from_gym(app);
 		}
+		if self.engine.ctx().ask_palette.is_some()
+			&& let Some(scope) = self.engine.ctx_mut().ask_palette.take()
+		{
+			self.open_palette(app, scope);
+		}
 		self.show_gym();
 		self.place_gizmo();
 		self.publish_drag();
+		self.write_picture(app);
 		// The pass draws what the editor decided this frame, and reports the view it drew through for the next.
 		self.gizmo.view = app.renderer_mut().render_feature_mut(self.gizmo_feature).show(&self.gizmo);
 
@@ -476,6 +493,35 @@ impl Editor {
 		);
 		self.step_resources(app);
 		self.show_thumbnails(app);
+	}
+
+	/// Moves the main screen's text on by one frame, in the colors last read from the game's.
+	fn write_picture(&mut self, app: &mut GraphicsApplication) {
+		let now = Instant::now();
+		let dt = (self.pictured.replace(now)).map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+		let moves = app.motion() == MotionPreference::Full;
+		let open = self.engine.ctx().layers.home();
+		let feature = app.renderer_mut().render_feature_mut(self.frame_colors);
+		if !open && self.engine.ctx().picture.shown == 0.0 {
+			self.pictured = None;
+			return feature.ask(None);
+		}
+		// The characters take the size the editor's font gives them. A second line adds only the line height.
+		let font = Some(kit::theme::VALUE_FONT);
+		let [line, two] = ["#", "#\n#"].map(|text| self.engine.measure_text(text, font, ascii::EM));
+		let em = Size::new(line.x() / ascii::EM, (two.y() - line.y()) / ascii::EM);
+		let shell = self.engine.ctx_mut();
+		let grid = ascii::Grid::cover(shell.viewport, em, shell::home::HEIGHT);
+		feature.ask(shell.camera().map(|camera| (camera, grid)));
+		shell.picture.advance(&ascii::Moment {
+			dt,
+			open,
+			moves,
+			grid,
+			// Normalized coordinates point up, and the rows run down.
+			pointer: [(self.pointer.x + 1.0) * 0.5, (1.0 - self.pointer.y) * 0.5],
+			colors: feature.colors(grid),
+		});
 	}
 
 	/// Adopts editor fonts and custom SVG icons finished by the loading thread since the previous tick.
@@ -729,7 +775,8 @@ impl Editor {
 				match action.phase {
 					ActionPhase::Started => {
 						// Unclaimed presses on the game view grab the gizmo or pick a mesh.
-						if !self.engine.pointer_pressed(pointer) && scene && !self.grab(pointer) {
+						let editing = scene && self.engine.ctx().layers.editing();
+						if !self.engine.pointer_pressed(pointer) && editing && !self.grab(pointer) {
 							self.pick(app, pointer);
 						}
 					}
@@ -799,7 +846,11 @@ impl Editor {
 	/// Opens the editor on the scene when it's closed, or pops every layer when it's open, which closes it.
 	fn toggle(&mut self, app: &GraphicsApplication) {
 		if !self.engine.ctx_mut().layers.open() {
-			self.engine.ctx_mut().layers.push(Layer::Scene);
+			let layers = &mut self.engine.ctx_mut().layers;
+			layers.push(Layer::Scene);
+			if !std::mem::replace(&mut self.greeted, true) {
+				layers.push(Layer::Home);
+			}
 			return;
 		}
 		while self.engine.ctx_mut().layers.open() {
@@ -1003,8 +1054,12 @@ impl Editor {
 	/// Syncs open/closed state with layers: enables the pass, frees the cursor, and cancels game input when open; restores them and bypasses the pass once the drawer exits.
 	fn sync_open(&mut self, app: &mut GraphicsApplication) {
 		let open = self.engine.ctx().layers.open();
-		// A closed editor's pass draws until the scene drawer has left, and then forwards the frame unchanged.
-		if self.closing && self.engine.ctx().drawer_gone {
+		// A closed editor's pass draws until its panels have left, and then forwards the frame unchanged.
+		if self.closing
+			&& self.engine.ctx().drawer_gone
+			&& self.engine.ctx().home_gone
+			&& self.engine.ctx().picture.shown == 0.0
+		{
 			self.closing = false;
 			app.inspector()
 				.update_configuration("render.pass.editor", ConfigurationValue::from("bypassed"));
@@ -1399,7 +1454,7 @@ impl Editor {
 					if entry.kind.places() {
 						shell.layers.pop();
 						self.remember(&entry);
-						self.spawn_carry(app, &entry, true);
+						self.choose(app, &entry, true);
 					}
 				}
 			}
@@ -1669,12 +1724,15 @@ impl Editor {
 		});
 	}
 
-	/// Stands the gizmo at the selection while the editor is open, in the game camera's view, and hides it otherwise.
+	/// Stands the gizmo at the selection while the editor is open on the scene, in the game camera's view, and hides it
+	/// otherwise.
 	fn place_gizmo(&mut self) {
-		let open = self.layer.borrow().open;
 		let shell = self.engine.ctx();
 		let state = &mut self.gizmo;
-		state.target = shell.selection().filter(|_| open).map(|entity| entity.transform.clone());
+		state.target = shell
+			.selection()
+			.filter(|_| shell.layers.editing())
+			.map(|entity| entity.transform.clone());
 		state.camera = shell.camera();
 		if state.target.is_none() || state.tool != shell.tool {
 			state.hovered = None;

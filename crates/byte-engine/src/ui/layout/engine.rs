@@ -229,6 +229,12 @@ impl<C: 'static> Engine<C> {
 		self.retained_render = None;
 	}
 
+	/// Returns the size `text` takes in the font named `font` at `font_size`, as a text element with them would lay out,
+	/// to size what has to match it, such as a grid of characters.
+	pub fn measure_text(&mut self, text: &str, font: Option<&'static str>, font_size: f32) -> Size {
+		self.text_system.measure(text, font, font_size * self.text_scale, None)
+	}
+
 	/// Creates a UI engine with shared context `ctx`; next call [`Self::mount`], then [`Self::evaluate`]/[`Self::render`].
 	pub fn with_context(ctx: C) -> Self {
 		let (sender, commands) = std::sync::mpsc::channel();

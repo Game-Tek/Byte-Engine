@@ -8,6 +8,7 @@
 mod graph_view;
 mod gym_view;
 mod hint_bar;
+pub(crate) mod home;
 mod level_slider;
 mod mesh_view;
 mod panels;
@@ -123,6 +124,10 @@ pub struct Shell {
 	pub(crate) palette_height: f32,
 	/// Whether the scene drawer has left the window, which a closed editor draws until.
 	pub(crate) drawer_gone: bool,
+	/// Whether the main screen's menu has faded, which a closed editor draws until.
+	pub(crate) home_gone: bool,
+	/// The text behind the main screen's menu.
+	pub(crate) picture: crate::editor::ascii::Picture,
 	/// The icons the editor draws, by purpose; see [`crate::editor::views::icons`].
 	pub(crate) icons: Box<[(&'static str, Vector)]>,
 	/// Loaded thumbnails for the open palette keyed by resource ID; cleared when the palette closes.
@@ -174,6 +179,8 @@ impl Shell {
 			finished: false,
 			palette_height: 0.0,
 			drawer_gone: true,
+			home_gone: true,
+			picture: Default::default(),
 			thumbnails: std::collections::HashMap::new(),
 			thumbnail_revision: 0,
 		}
@@ -272,6 +279,10 @@ const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + (CORNER - CONTROL_CORNER) * 2.0;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
+	// The main screen's text goes under everything, so the drawers cover it as they arrive. A component adds its elements
+	// after its siblings', so the text gets a layer of its own, declared first.
+	let mut behind = root.element("behind").container(|c| c).await;
+	behind.element("picture").component(async |ctx| home::picture(ctx).await).await;
 	// The scene drawer goes over the entity's, and over the name beside its icons.
 	let (entity, mut fields) = entity_drawer(root).await;
 	name_tag(root).await;
@@ -313,6 +324,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		})
 		.await;
 	root.element("toolbar").component(async |ctx| toolbar(ctx).await).await;
+	root.element("home").component(async |ctx| home::home(ctx).await).await;
 
 	// The gym's panel goes under the palette, which finds the gym's waypoints over it.
 	root.element("gym").component(async |ctx| gym_view::gym_view(ctx).await).await;
@@ -339,7 +351,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		// Whether the list is empty, and if so whether a search emptied it.
 		let emptied = shell.shown.is_empty().then(|| !shell.search.trim().is_empty());
 		let height = shell.viewport.y();
-		(shell.layers.open(), selection, row, emptied, height, shell.slim())
+		(shell.layers.editing(), selection, row, emptied, height, shell.slim())
 	});
 	loop {
 		let changed = select! {
@@ -914,6 +926,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		palette::Kind::Texture => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
 		palette::Kind::Node => [hex(0xB9BCC4, 1.0), hex(0x6E737C, 1.0)],
 		palette::Kind::Setting(_) => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
+		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::NewLevel
 		| palette::Kind::Folder
 		| palette::Kind::BrowseGym
@@ -1443,7 +1456,7 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 			frame.update_container(id, |c| c.transform(toolbar_transform(v.current)).opacity(v.current))
 		})
 		.await;
-	let mut selected = ctx.proactive(|shell: &Shell| shell.selection().is_some());
+	let mut selected = ctx.proactive(|shell: &Shell| shell.layers.editing() && shell.selection().is_some());
 	loop {
 		// A selection that changes before the toolbar arrives turns it around from where it is.
 		let selected = *selected.next().await;

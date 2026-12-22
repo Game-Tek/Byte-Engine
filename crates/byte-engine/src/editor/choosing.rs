@@ -53,7 +53,15 @@ impl Editor {
 					)
 				})
 				.collect(),
-			_ => palette_entries(app, &scope, self.engine.ctx().layers.graph().map(|graph| graph.id.as_str())),
+			_ => {
+				let layers = &self.engine.ctx().layers;
+				let mut entries = palette_entries(app, &scope, layers.graph().map(|graph| graph.id.as_str()));
+				// Only the window that shows the scene has a main screen to go back to.
+				if scope == views::palette::Scope::All && matches!(layers.top(), Some(Layer::Scene)) {
+					entries.push(views::palette::Entry::new("Main screen", views::palette::Kind::MainScreen));
+				}
+				entries
+			}
 		};
 		// A thumbnail read before may be stale, since its source can change while the editor runs.
 		self.thumbnails.refresh();
@@ -108,6 +116,9 @@ impl Editor {
 	/// or a texture in the preview panel, or carries what it places, `held` when dragged out of the palette.
 	pub(super) fn choose(&mut self, app: &mut GraphicsApplication, entry: &views::palette::Entry, held: bool) {
 		let id = entry.label.as_str();
+		if entry.kind.shows_scene() {
+			self.engine.ctx_mut().layers.close(|layer| matches!(layer, Layer::Home));
+		}
 		match entry.kind {
 			views::palette::Kind::Node => {
 				if let Some(graph) = self.engine.ctx_mut().layers.graph_mut()
@@ -144,6 +155,7 @@ impl Editor {
 				};
 				return self.open_palette(app, scope);
 			}
+			views::palette::Kind::MainScreen => return self.engine.ctx_mut().layers.push(Layer::Home),
 			views::palette::Kind::BrowseGym => return self.open_palette(app, views::palette::Scope::Gyms),
 			views::palette::Kind::Gym => return self.open_gym(app, id),
 			views::palette::Kind::Waypoint(index) => return self.go_to(app, index),

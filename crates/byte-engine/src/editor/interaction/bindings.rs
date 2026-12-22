@@ -266,6 +266,9 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		|s| s.on_scene() && !s.dragging,
 		|editor, app| editor.pop(app),
 	),
+	// The main screen, which gives way to the scene under it.
+	&runs(&[Key::Enter], "Edit scene", at_home, |editor, app| editor.pop(app)),
+	&runs(&[Key::Escape], "Edit scene", at_home, |editor, app| editor.pop(app)),
 	// The shortcuts Cmd starts; the palette refuses to open over a field taking text or a carried load.
 	&runs(&[Key::Cmd, Key::K], "Search everything", palette_opens, |editor, app| {
 		editor.toggle_palette(app, Scope::All)
@@ -398,7 +401,12 @@ fn chooses(s: &Situation) -> bool {
 /// Whether undo and redo apply: in the main window, while no field takes text and no drag is under way, whose held
 /// Cmd snaps and whose release records it in the history.
 fn undoes(s: &Situation) -> bool {
-	s.scene && s.layers.open() && !s.dragging && !matches!(s.top(), Some(Layer::Typing))
+	s.scene && s.layers.editing() && !s.dragging && !matches!(s.top(), Some(Layer::Typing))
+}
+
+/// Whether the main screen takes the keys.
+fn at_home(s: &Situation) -> bool {
+	matches!(s.top(), Some(Layer::Home))
 }
 
 /// Whether a resource window shows its own view, at the bottom of its layers.
@@ -550,5 +558,18 @@ mod tests {
 		let s = situation(&layers);
 		assert!(pressed(&s, Held::of(&[Key::Cmd]), Key::K, false).is_none());
 		assert!(labels(&s, &[Key::Cmd]).is_empty());
+	}
+
+	#[test]
+	fn the_main_screen_gives_way_to_the_scene_and_keeps_the_scenes_keys_from_it() {
+		let layers = layers(Layer::Home);
+		let situation = situation(&layers);
+		let runs = |keys: &[Key], key| pressed(&situation, Held::of(keys), key, false).is_some();
+		assert!(runs(&[], Key::Enter) && runs(&[], Key::Escape));
+		assert!(runs(&[Key::Cmd], Key::E), "the palettes open over it");
+		assert!(
+			!runs(&[Key::Cmd], Key::Z) && !runs(&[], Key::Down),
+			"nothing changes a scene it hides"
+		);
 	}
 }

@@ -418,6 +418,13 @@ impl Properties<'_, Text> {
 		self.target.settings.wrap = wrap;
 		self
 	}
+
+	/// Selects whether this text only decorates, such as a picture drawn in characters, so a screen reader skips it.
+	/// Texts start with it off. See [Accessibility tree](/docs/reference/gui/accessibility).
+	pub fn decorative(self, decorative: bool) -> Self {
+		self.target.decorative = decorative;
+		self
+	}
 }
 
 /// Setters for elements drawn from curve segments: stroked curves and filled paths.

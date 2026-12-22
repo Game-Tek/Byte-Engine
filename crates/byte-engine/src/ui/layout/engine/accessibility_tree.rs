@@ -142,7 +142,7 @@ fn visit(sources: &Sources, index: usize, siblings: &mut Vec<NodeId>, nodes: &mu
 fn node_of(sources: &Sources, index: usize, published: &Published) -> Option<Node> {
 	let element = &sources.tree.elements[index];
 	let mut node = match &element.primitive {
-		Primitives::Text(text) if !text.content().is_empty() => {
+		Primitives::Text(text) if !text.content().is_empty() && !text.decorative => {
 			let mut node = Node::new(if text.editable { Role::TextInput } else { Role::Label });
 			node.set_value(text.content());
 			node

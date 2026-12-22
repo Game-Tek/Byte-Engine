@@ -57,6 +57,8 @@ pub const OPEN_VARIANT: &str = "open-variant";
 pub const ADD_NODE: &str = "add-node";
 /// The palette entry that shows a runtime setting.
 pub const OPEN_SETTING: &str = "open-setting";
+/// The palette entry that opens the main screen.
+pub const MAIN_SCREEN: &str = "main-screen";
 /// The palette entry that starts a new level.
 pub const NEW_LEVEL: &str = "new-level";
 /// The palette entry that starts a new material.
@@ -79,7 +81,7 @@ pub const SAVE_WAYPOINT: &str = "save-waypoint";
 pub const FIND_ENTITY: &str = "find-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 32] = [
+pub const PURPOSES: [&str; 33] = [
 	DELETE_ENTITY,
 	CLOSE_TOAST,
 	REMOVE_NODE,
@@ -102,6 +104,7 @@ pub const PURPOSES: [&str; 32] = [
 	OPEN_VARIANT,
 	ADD_NODE,
 	OPEN_SETTING,
+	MAIN_SCREEN,
 	NEW_LEVEL,
 	NEW_MATERIAL,
 	NEW_VARIANT,

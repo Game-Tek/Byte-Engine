@@ -57,6 +57,42 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
 
 The toast stack isn't in the kit yet; see "Editor kit" in `todo.md`.
 
+## Main screen
+
+The main screen is `Layer::Home` over `Layer::Scene`. The editor pushes it the
+first time it opens in a run, and the palette's **Main screen** command pushes
+it again. While it's in the stack, `Layers::editing` is false, which keeps the
+drawers, the toolbar, the gizmo, picking, and undo away. A palette entry that
+acts in the scene, as `Kind::shows_scene` says, closes it first.
+
+The picture is ordinary UI text in the editor's value font. `ascii::Picture`
+writes it, and `home::picture` in `editor/shell/home.rs` shows it: one text
+element for each color in `ascii::COLORS`, all starting at the window's corner.
+Each element holds every row of the window, with spaces where another color
+writes, so the characters interlock into one picture. The logo is part of the
+same text, built from characters in Byte Engine's green. The
+picture leaves a dark block in the middle of the window, `ascii::Block`, with the
+logo at its top and room for the buttons of `home::menu` at its foot.
+
+The colors come from the game. The `editor-frame-colors` render pass averages
+the finished frame over each character and copies the averages to a buffer the
+CPU reads once the frame completes, so the text runs a few frames behind the
+game. The pass draws nothing and leaves `main` as it is.
+
+A change must keep these rules:
+
+| Rule | Why |
+| --- | --- |
+| Nothing is read or written while no text shows. | A closed editor, or one on the scene, must cost nothing. |
+| The grid stays within `MAX_COLUMNS` by `MAX_ROWS`. | The text is laid out again up to 30 times a second. A larger window gets larger characters instead of more. |
+| The sheet behind the text isn't quite opaque. | The renderer skips the frame under an opaque element, which would leave the text without colors. |
+| A character's density follows contrast and color more than brightness. | A bright sky would otherwise fill the window and hide the scene's shapes. |
+| Under reduced motion, the text only fades and its characters don't drift. | The change and the drift cover the whole window. |
+| The text is decorative. | A screen reader would otherwise read thousands of filler characters. |
+
+The tests in `editor/ascii.rs` guard the first two rules, how characters and
+colors are picked, and that the colors line up.
+
 ## Assets
 
 The designer works with assets and never bakes one on purpose. The palette

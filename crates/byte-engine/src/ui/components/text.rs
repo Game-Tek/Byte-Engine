@@ -8,6 +8,8 @@ pub struct Text {
 	pub(crate) settings: TextSettings,
 	/// Set for a text field: the pointer can hit it and backward deletes are routed to it while it is focused.
 	pub(crate) editable: bool,
+	/// Set for text that only decorates, which screen readers skip.
+	pub(crate) decorative: bool,
 }
 
 impl Text {
@@ -16,6 +18,7 @@ impl Text {
 			content,
 			settings: TextSettings::default(),
 			editable,
+			decorative: false,
 		}
 	}
 

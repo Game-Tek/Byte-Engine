@@ -246,7 +246,7 @@ pub(super) fn surfel_shade_lights_a_hit_with_the_scenes_lights_unless_something_
 			("color", Value::Vec3F([std::f32::consts::FRAC_PI_4; 3])),
 			("direction", Value::Vec3F(direction)),
 			("cone_cosines", Value::Vec2F([0.9, 0.8])),
-			("type", Value::U32(light_type)),
+			("flags", Value::U32(light_type)),
 			("reach", Value::F32(10.0)),
 		] {
 			shade.lights.write(Place::from("lights").at(0).member(f), v).expect(f);

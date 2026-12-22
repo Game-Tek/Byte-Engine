@@ -304,7 +304,7 @@ pub(crate) fn local_lights_scissor(
 		}
 		let mut center = Vec3f::new(light.position.x, light.position.y, light.position.z);
 		// Narrow cones fit in the sphere through the apex and cap rim, matching `light-clusters.besl`.
-		if light.light_type == 1 {
+		if light.light_type() == super::super::layout::shader_data::LightData::CONE {
 			let outer_cosine = light.cone_cosines[1];
 			let squared_cosine = outer_cosine * outer_cosine;
 			if outer_cosine > 0.0 && squared_cosine > 0.5 {
@@ -361,7 +361,7 @@ mod tests {
 	fn point_light(position: [f32; 3], reach: f32) -> LightData {
 		LightData {
 			position: ghi::pod::Vec3f::new(position[0], position[1], position[2]),
-			light_type: 0,
+			flags: LightData::pack_flags(LightData::POINT, 0, false, 0),
 			reach,
 			..LightData::default()
 		}

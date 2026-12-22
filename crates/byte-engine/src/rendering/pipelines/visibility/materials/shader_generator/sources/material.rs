@@ -1079,7 +1079,7 @@ material_evaluation_suffix_direct: fn () -> void {
 		// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
 		// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
 		let blinds_weight: f32 = 1.0;
-		let blinds: u32 = u32(material_evaluation.lighting_data.lights[light_index].blinds);
+		let blinds: u32 = (material_evaluation.lighting_data.lights[light_index].flags >> LIGHT_FLAG_BLINDS_SHIFT) & LIGHT_FLAG_BLINDS_MASK;
 		when blinds != 0 {
 			true => {
 				blinds_weight = 1.0 - f32(blinds) * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
@@ -1238,7 +1238,8 @@ material_evaluation_local_lights: fn () -> void {
 					light_bits = light_bits & (light_bits - 1)
 				) {
 					let light_index: u32 = mask_word * 32 + find_lsb(light_bits);
-					let light_type: u32 = material_evaluation.lighting_data.lights[light_index].type;
+					let light_flags: u32 = material_evaluation.lighting_data.lights[light_index].flags;
+					let light_type: u32 = light_flags & LIGHT_FLAG_TYPE_MASK;
 					let light_position: vec3f = material_evaluation.lighting_data.lights[light_index].position;
 					let surface_to_light: vec3f = light_position - world_space_vertex_position;
 					let distance_squared: f32 = dot(surface_to_light, surface_to_light);
@@ -1254,7 +1255,7 @@ material_evaluation_local_lights: fn () -> void {
 					// The light's blinds weigh it by how straight the camera looks toward it: the cosine between the view ray, -V,
 					// and L. Blinds of zero leave it whole. See the lighting reference's blinds.
 					let blinds_weight: f32 = 1.0;
-					let blinds: u32 = u32(material_evaluation.lighting_data.lights[light_index].blinds);
+					let blinds: u32 = (light_flags >> LIGHT_FLAG_BLINDS_SHIFT) & LIGHT_FLAG_BLINDS_MASK;
 					when blinds != 0 {
 						true => {
 							blinds_weight = 1.0 - f32(blinds) * (1.0 - max(0.0 - dot(V, L), 0.0)) / 255.0;
@@ -1333,7 +1334,7 @@ material_evaluation_local_lights: fn () -> void {
 					when shadow_view_index != 0 {
 						true => {
 							let shadow_layer: u32 = material_evaluation.lighting_data.lights[light_index].shadow_layer;
-							let shadow_size_class: u32 = material_evaluation.lighting_data.lights[light_index].shadow_size_class;
+							let shadow_size_class: u32 = (light_flags >> LIGHT_FLAG_SHADOW_SIZE_CLASS_SHIFT) & LIGHT_FLAG_SHADOW_SIZE_CLASS_MASK;
 							when light_type == 0 {
 								true => {
 									// Size class `c` holds cube faces of `128 << c` texels per side; `shadow_layer` is the cube.

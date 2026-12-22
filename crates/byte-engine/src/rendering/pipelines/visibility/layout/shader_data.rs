@@ -242,25 +242,16 @@ pub struct LightData {
 	pub color: Vec3f,
 	pub direction: Vec3f,
 	pub cone_cosines: [f32; 2],
-	pub light_type: u32,
+	/// Packed light flags: `light_type` (bits 0..8), `shadow_size_class` (bits 8..12),
+	/// `virtual_shadow` (bit 12), and 8-bit UNORM `blinds` (bits 16..24).
+	pub(crate) flags: u32,
 	/// Sun cascade views (4), cone view (`[0]`), or point first cube-face view (`[0]`); 0 means unshadowed.
 	pub shadow_views: [u32; 4],
-	/// Local shadow map size class; see [`super::super::layout::LOCAL_SHADOW_SIZE_CLASS_COUNT`].
-	pub(crate) shadow_size_class: u32,
-	/// Nonzero for the sun whose shadow lies in the virtual shadow map's pages instead of cascades.
-	pub(crate) virtual_shadow: u32,
-	/// 8-bit UNORM blinds factor scaling light by `1 - blinds * (1 - max(facing, 0))`.
-	pub(crate) blinds: u8,
-	pub(crate) _padding_byte: u8,
-	pub(crate) _padding_half: u16,
-	pub(crate) _padding: u32,
 	/// A sun's slot, a cone's layer, or a point's cube within the image of its size class.
 	pub shadow_layer: u32,
 	pub(crate) ies_profile: u32,
 	pub(crate) ies_c0_tangent: RuntimeUnitVector,
 	pub(crate) reach: f32,
-	/// Directional light angular radius tangent sizing penumbrae (0 for local lights).
-	pub(crate) angular_radius_tangent: f32,
 }
 
 impl LightingData {
@@ -291,11 +282,40 @@ impl LightingData {
 }
 
 impl LightData {
+	/// The `light_type` shaders read for a point light.
+	pub(crate) const POINT: u32 = 0;
+	/// The `light_type` shaders read for a cone light.
+	pub(crate) const CONE: u32 = 1;
 	/// The `light_type` shaders read for a directional light.
 	pub(crate) const DIRECTIONAL: u32 = 68;
 
-	pub(crate) fn is_directional(&self) -> bool {
-		self.light_type == Self::DIRECTIONAL
+	/// Bit mask for the light type in [`Self::flags`] (bits 0..8).
+	pub(crate) const TYPE_MASK: u32 = 0xFF;
+	/// Bit shift for the local shadow map size class in [`Self::flags`] (bits 8..12).
+	pub(crate) const SHADOW_SIZE_CLASS_SHIFT: u32 = 8;
+	/// Bit mask (unshifted) for the local shadow map size class in [`Self::flags`].
+	pub(crate) const SHADOW_SIZE_CLASS_MASK: u32 = 0xF;
+	/// Bit flag marking the sun whose shadow lies in the virtual shadow map's pages (bit 12).
+	pub(crate) const VIRTUAL_SHADOW_FLAG: u32 = 1 << 12;
+	/// Bit shift for the 8-bit UNORM blinds factor in [`Self::flags`] (bits 16..24).
+	pub(crate) const BLINDS_SHIFT: u32 = 16;
+
+	/// Packs `light_type`, `shadow_size_class`, `virtual_shadow`, and 8-bit UNORM `blinds` into [`Self::flags`].
+	pub(crate) const fn pack_flags(light_type: u32, shadow_size_class: u32, virtual_shadow: bool, blinds: u8) -> u32 {
+		debug_assert!(light_type <= Self::TYPE_MASK);
+		debug_assert!(shadow_size_class <= Self::SHADOW_SIZE_CLASS_MASK);
+		(light_type & Self::TYPE_MASK)
+			| ((shadow_size_class & Self::SHADOW_SIZE_CLASS_MASK) << Self::SHADOW_SIZE_CLASS_SHIFT)
+			| if virtual_shadow { Self::VIRTUAL_SHADOW_FLAG } else { 0 }
+			| ((blinds as u32) << Self::BLINDS_SHIFT)
+	}
+
+	pub(crate) const fn light_type(&self) -> u32 {
+		self.flags & Self::TYPE_MASK
+	}
+
+	pub(crate) const fn is_directional(&self) -> bool {
+		self.light_type() == Self::DIRECTIONAL
 	}
 }
 
@@ -472,23 +492,19 @@ const _: () = assert!(std::mem::offset_of!(ShaderViewData, fov) == 224);
 const _: () = assert!(std::mem::offset_of!(ShaderViewData, near) == 232);
 const _: () = assert!(std::mem::offset_of!(ShaderViewData, far) == 236);
 
-const _: () = assert!(std::mem::size_of::<LightData>() == 100);
+const _: () = assert!(std::mem::size_of::<LightData>() == 80);
 const _: () = assert!(std::mem::offset_of!(LightData, position) == 0);
 const _: () = assert!(std::mem::offset_of!(LightData, color) == 12);
 const _: () = assert!(std::mem::offset_of!(LightData, direction) == 24);
 const _: () = assert!(std::mem::offset_of!(LightData, cone_cosines) == 36);
-const _: () = assert!(std::mem::offset_of!(LightData, light_type) == 44);
+const _: () = assert!(std::mem::offset_of!(LightData, flags) == 44);
 const _: () = assert!(std::mem::offset_of!(LightData, shadow_views) == 48);
-const _: () = assert!(std::mem::offset_of!(LightData, shadow_size_class) == 64);
-// Blinds pair with a padding byte in a 2-byte window, which DX12's u8 storage requires.
-const _: () = assert!(std::mem::offset_of!(LightData, blinds) == 72);
-const _: () = assert!(std::mem::offset_of!(LightData, shadow_layer) == 80);
-const _: () = assert!(std::mem::offset_of!(LightData, ies_profile) == 84);
-const _: () = assert!(std::mem::offset_of!(LightData, ies_c0_tangent) == 88);
-const _: () = assert!(std::mem::offset_of!(LightData, reach) == 92);
-const _: () = assert!(std::mem::offset_of!(LightData, angular_radius_tangent) == 96);
+const _: () = assert!(std::mem::offset_of!(LightData, shadow_layer) == 64);
+const _: () = assert!(std::mem::offset_of!(LightData, ies_profile) == 68);
+const _: () = assert!(std::mem::offset_of!(LightData, ies_c0_tangent) == 72);
+const _: () = assert!(std::mem::offset_of!(LightData, reach) == 76);
 
-const _: () = assert!(std::mem::size_of::<LightingData>() == 16 + 100 * MAX_LIGHTS);
+const _: () = assert!(std::mem::size_of::<LightingData>() == 16 + 80 * MAX_LIGHTS);
 const _: () = assert!(std::mem::offset_of!(LightingData, count) == 0);
 const _: () = assert!(std::mem::offset_of!(LightingData, directional_count) == 4);
 const _: () = assert!(std::mem::offset_of!(LightingData, exposure) == 8);
@@ -579,15 +595,15 @@ mod tests {
 	fn light_table_lists_directional_lights_first() {
 		// Point lights 0 and 2 and cone 3 around suns 1 and 4, told apart by their red channel.
 		let light = |light_type: u32, tag: f32| LightData {
-			light_type,
+			flags: LightData::pack_flags(light_type, 0, false, 0),
 			color: ghi::pod::Vec3f::new(tag, 0.0, 0.0),
 			..LightData::default()
 		};
 		let scene = [
-			light(0, 0.0),
+			light(LightData::POINT, 0.0),
 			light(LightData::DIRECTIONAL, 1.0),
-			light(0, 2.0),
-			light(1, 3.0),
+			light(LightData::POINT, 2.0),
+			light(LightData::CONE, 3.0),
 			light(LightData::DIRECTIONAL, 4.0),
 		];
 		let mut table: Box<LightingData> = bytemuck::allocation::zeroed_box();
@@ -597,6 +613,21 @@ mod tests {
 		assert_eq!((table.count, table.directional_count), (5, 2));
 		let order: Vec<f32> = table.lights[..5].iter().map(|light| light.color.x).collect();
 		assert_eq!(order, [1.0, 4.0, 0.0, 2.0, 3.0]);
+	}
+
+	#[test]
+	fn light_flags_pack_fields_without_overlap() {
+		let flags = LightData::pack_flags(LightData::DIRECTIONAL, 4, true, 0xAB);
+		assert_eq!(flags & LightData::TYPE_MASK, LightData::DIRECTIONAL);
+		assert_eq!((flags >> LightData::SHADOW_SIZE_CLASS_SHIFT) & LightData::SHADOW_SIZE_CLASS_MASK, 4);
+		assert_ne!(flags & LightData::VIRTUAL_SHADOW_FLAG, 0);
+		assert_eq!((flags >> LightData::BLINDS_SHIFT) & 0xFF, 0xAB);
+
+		let local = LightData::pack_flags(LightData::CONE, 3, false, 0);
+		assert_eq!(local & LightData::TYPE_MASK, LightData::CONE);
+		assert_eq!((local >> LightData::SHADOW_SIZE_CLASS_SHIFT) & LightData::SHADOW_SIZE_CLASS_MASK, 3);
+		assert_eq!(local & LightData::VIRTUAL_SHADOW_FLAG, 0);
+		assert_eq!((local >> LightData::BLINDS_SHIFT) & 0xFF, 0);
 	}
 
 	#[test]

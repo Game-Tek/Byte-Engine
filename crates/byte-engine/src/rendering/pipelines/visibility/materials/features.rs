@@ -494,14 +494,14 @@ impl VisibilityFeatures {
 				&CONTACT_SHADOW_PIPELINES,
 				self.contact_shadows,
 			),
-			// Virtual shadow sampling (`virtual_shadows` / `virtual_shadow`) and task page culling (`OCCLUSION_PAGES`).
+			// Virtual shadow sampling (`virtual_shadows` / `LIGHT_FLAG_VIRTUAL_SHADOW`) and task page culling (`OCCLUSION_PAGES`).
 			(
 				"virtual_shadows",
 				"visibility/",
 				&VIRTUAL_SHADOW_PIPELINES,
 				self.virtual_shadows,
 			),
-			("virtual_shadow", "visibility/", &[], self.virtual_shadows),
+			("LIGHT_FLAG_VIRTUAL_SHADOW", "visibility/", &[], self.virtual_shadows),
 			("OCCLUSION_PAGES", "visibility/", &[], self.virtual_shadows),
 			// Material evaluation's subsurface outputs and images all start with this prefix.
 			("subsurface_", "visibility/", &SUBSURFACE_PIPELINES, self.subsurface),
@@ -629,7 +629,7 @@ impl ProgramTransform for CommonShaderGenerator {
 		if let Nodes::Scope { children, .. } = root.node_mut() {
 			for child in children {
 				if let Nodes::Function { statements, .. } = child.node_mut() {
-					for member in ["virtual_shadows", "virtual_shadow"] {
+					for member in ["virtual_shadows", "LIGHT_FLAG_VIRTUAL_SHADOW"] {
 						keep_statements_reading(statements, member, self.features.virtual_shadows, read);
 					}
 				}
@@ -671,7 +671,7 @@ fn feature_parameters(member: &str) -> &'static [&'static str] {
 		],
 		"lightmaps" | "lightmap_" => &[BAKED_GI_ENABLED_PARAMETER],
 		"contact_shadows" => &[CONTACT_SHADOWS_ENABLED_PARAMETER],
-		"virtual_shadows" | "virtual_shadow" | "OCCLUSION_PAGES" => &[super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER],
+		"virtual_shadows" | "LIGHT_FLAG_VIRTUAL_SHADOW" | "OCCLUSION_PAGES" => &[super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER],
 		"subsurface_" => &[SUBSURFACE_ENABLED_PARAMETER],
 		"decal_" => &[DECALS_ENABLED_PARAMETER],
 		"shading_rate" => &[SHADING_RATE_ENABLED_PARAMETER],

@@ -79,8 +79,16 @@ pub struct LutPass {
 
 impl Entity for LutPass {}
 
-/// The `LutGrading` struct registers one LUT workflow with the prepared LUT every sink's [`LutPass`] uploads its own copy
-/// of.
+/// The `LutSharedResources` struct holds the immutable 3D LUT texture, sampler, and parameters buffer shared across
+/// every sink's [`LutPass`].
+#[derive(Clone, Copy)]
+struct LutSharedResources {
+	image: ghi::ImageHandle,
+	sampler: ghi::SamplerHandle,
+	parameters: ghi::BufferHandle<LutParameters>,
+}
+
+/// The `LutGrading` struct registers one LUT workflow with the prepared LUT shared across every sink's [`LutPass`].
 ///
 /// Register it with `crate::rendering::Renderer::add_pixel_step` and `LutWorkflow::pipeline_id`, or with
 /// `crate::application::graphics::GraphicsApplication::setup_lut_render_pass` or a color-grading setup function.
@@ -88,6 +96,23 @@ pub struct LutGrading {
 	pub workflow: LutWorkflow,
 	pub lut: PreparedLut,
 	pub settings: LutPassSettings,
+	shared: Option<LutSharedResources>,
+}
+
+impl LutGrading {
+	/// Creates a LUT grading feature whose 3D LUT texture, sampler, and parameters buffer upload once on the first
+	/// sink.
+	///
+	/// Register the returned feature with `crate::rendering::Renderer::add_pixel_step` and
+	/// `LutWorkflow::pipeline_id`.
+	pub fn new(workflow: LutWorkflow, lut: PreparedLut, settings: LutPassSettings) -> Self {
+		Self {
+			workflow,
+			lut,
+			settings,
+			shared: None,
+		}
+	}
 }
 
 impl RenderFeature for LutGrading {
@@ -98,7 +123,10 @@ impl RenderFeature for LutGrading {
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> LutPass {
-		LutPass::new(builder, self.workflow, &self.lut, self.settings)
+		let shared = *self
+			.shared
+			.get_or_insert_with(|| LutPass::upload_shared(builder, self.workflow, &self.lut, self.settings));
+		LutPass::from_shared(self.workflow, shared)
 	}
 }
 
@@ -115,6 +143,18 @@ impl LutPass {
 		lut: &PreparedLut,
 		settings: LutPassSettings,
 	) -> Self {
+		let shared = Self::upload_shared(render_pass_builder, workflow, lut, settings);
+		Self::from_shared(workflow, shared)
+	}
+
+	/// Validates `lut` and `settings`, then uploads the immutable 3D LUT texture, sampler, and parameters buffer once
+	/// for all sinks sharing this feature.
+	fn upload_shared(
+		render_pass_builder: &mut RenderPassBuilder,
+		workflow: LutWorkflow,
+		lut: &PreparedLut,
+		settings: LutPassSettings,
+	) -> LutSharedResources {
 		let PreparedLut {
 			metadata: lut_metadata,
 			bytes,
@@ -140,8 +180,8 @@ impl LutPass {
 
 		// A linear, clamped sampler reads the LUT.
 		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
-		let pixels = lut_rgba16f_texels(&lut_metadata, &bytes);
-		let lut_image = create_lookup_texture(
+		let pixels = lut_rgba16f_texels(lut_metadata, bytes);
+		let image = create_lookup_texture(
 			context,
 			pending,
 			ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image)
@@ -156,11 +196,25 @@ impl LutPass {
 			|parameters| *parameters = lut_metadata.parameters(settings.strength),
 		);
 
+		LutSharedResources {
+			image,
+			sampler,
+			parameters,
+		}
+	}
+
+	/// Binds one sink's LUT pass to previously uploaded shared resources.
+	fn from_shared(workflow: LutWorkflow, shared: LutSharedResources) -> Self {
 		Self {
 			workflow,
 			resources: [
-				simple_tile::Resource::combined_image_sampler("lut_texture", lut_image, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::buffer("lut_parameters", parameters),
+				simple_tile::Resource::combined_image_sampler(
+					"lut_texture",
+					shared.image,
+					shared.sampler,
+					ghi::Layouts::Read,
+				),
+				simple_tile::Resource::buffer("lut_parameters", shared.parameters),
 			],
 		}
 	}

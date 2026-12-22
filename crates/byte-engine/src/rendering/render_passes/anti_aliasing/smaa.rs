@@ -52,25 +52,24 @@ pub struct SmaaPass {
 	counters: [ghi::CounterHandle; 2],
 }
 
+/// The `SmaaSharedResources` struct holds the immutable SMAA area and search lookup textures and linear sampler shared
+/// across every sink's [`SmaaPass`].
+#[derive(Clone, Copy)]
+struct SmaaSharedResources {
+	area_texture: ghi::ImageHandle,
+	search_texture: ghi::ImageHandle,
+	sampler: ghi::SamplerHandle,
+}
+
 impl SmaaPass {
 	/// Creates a sink-local SMAA pass and remaps `main` for later passes.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder<'_>) -> Self {
-		let source = render_pass_builder.read_from("main");
-		// Depth edges lower the edge threshold. A sink without depth binds `main` in its place and turns the test off.
-		let depth = render_pass_builder.try_read_from("depth");
-		let predicated = u32::from(depth.is_some());
-		let depth = depth.unwrap_or(source);
-		let main_format = render_pass_builder.format_of("main");
-		// Both passes write tile outputs. The builder gives `main`'s replacement the uses that needs, and the edges take
-		// them here.
-		let output = render_pass_builder
-			.create_main_render_target(ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("SMAA Output"));
+		let shared = Self::upload_shared(render_pass_builder);
+		Self::with_shared(render_pass_builder, shared)
+	}
 
-		let edge_uses = simple_tile::output_uses(&*render_pass_builder.context());
-		let edges = render_pass_builder.create_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::RG8UNORM, ghi::Uses::Image | edge_uses).name("SMAA Edges"),
-		);
-
+	/// Decodes and uploads the immutable SMAA area and search lookup textures and creates their shared sampler.
+	fn upload_shared(render_pass_builder: &mut RenderPassBuilder<'_>) -> SmaaSharedResources {
 		let (context, pending) = render_pass_builder.context_and_pending();
 		let area_pixels = decode_lookup_texture(AREA_TEXTURE, AREA_TEXTURE_BYTE_COUNT, "area texture");
 		let area_texture = create_lookup_texture(
@@ -91,6 +90,30 @@ impl SmaaPass {
 			&search_pixels,
 		);
 		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
+		SmaaSharedResources {
+			area_texture,
+			search_texture,
+			sampler,
+		}
+	}
+
+	/// Creates a sink-local SMAA pass bound to previously uploaded shared lookup textures and sampler.
+	fn with_shared(render_pass_builder: &mut RenderPassBuilder<'_>, shared: SmaaSharedResources) -> Self {
+		let source = render_pass_builder.read_from("main");
+		// Depth edges lower the edge threshold. A sink without depth binds `main` in its place and turns the test off.
+		let depth = render_pass_builder.try_read_from("depth");
+		let predicated = u32::from(depth.is_some());
+		let depth = depth.unwrap_or(source);
+		let main_format = render_pass_builder.format_of("main");
+		// Both passes write tile outputs. The builder gives `main`'s replacement the uses that needs, and the edges take
+		// them here.
+		let output = render_pass_builder
+			.create_main_render_target(ghi::resources::image::Builder::new(main_format, ghi::Uses::Image).name("SMAA Output"));
+
+		let edge_uses = simple_tile::output_uses(&*render_pass_builder.context());
+		let edges = render_pass_builder.create_render_target(
+			ghi::resources::image::Builder::new(ghi::Formats::RG8UNORM, ghi::Uses::Image | edge_uses).name("SMAA Edges"),
+		);
 
 		let edge_pipeline = render_pass_builder.tile_pipeline(
 			"SMAA Edge Detection",
@@ -106,18 +129,28 @@ impl SmaaPass {
 		let edge_pass = edge_pipeline.bind(
 			"SMAA Edge Descriptor Set",
 			&[
-				simple_tile::Resource::combined_image_sampler("source", source, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::combined_image_sampler("depth", depth, sampler, ghi::Layouts::Read),
+				simple_tile::Resource::combined_image_sampler("source", source, shared.sampler, ghi::Layouts::Read),
+				simple_tile::Resource::combined_image_sampler("depth", depth, shared.sampler, ghi::Layouts::Read),
 			],
 			&[simple_tile::Output::new("edges", ghi::BaseImageHandle::from(edges))],
 		);
 		let resolve_pass = resolve_pipeline.bind(
 			"SMAA Resolve Descriptor Set",
 			&[
-				simple_tile::Resource::combined_image_sampler("source", source, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::combined_image_sampler("edges", edges, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::combined_image_sampler("area_texture", area_texture, sampler, ghi::Layouts::Read),
-				simple_tile::Resource::combined_image_sampler("search_texture", search_texture, sampler, ghi::Layouts::Read),
+				simple_tile::Resource::combined_image_sampler("source", source, shared.sampler, ghi::Layouts::Read),
+				simple_tile::Resource::combined_image_sampler("edges", edges, shared.sampler, ghi::Layouts::Read),
+				simple_tile::Resource::combined_image_sampler(
+					"area_texture",
+					shared.area_texture,
+					shared.sampler,
+					ghi::Layouts::Read,
+				),
+				simple_tile::Resource::combined_image_sampler(
+					"search_texture",
+					shared.search_texture,
+					shared.sampler,
+					ghi::Layouts::Read,
+				),
 			],
 			&[simple_tile::Output::new("result", output)],
 		);
@@ -133,11 +166,24 @@ impl SmaaPass {
 	}
 }
 
-/// The `Smaa` struct registers subpixel morphological antialiasing, which every sink runs as its own [`SmaaPass`].
+/// The `Smaa` struct registers subpixel morphological antialiasing, sharing its immutable lookup textures across every
+/// sink's [`SmaaPass`].
 ///
 /// Register it with `crate::rendering::Renderer::add_render_pass`, or with
 /// `crate::application::graphics::GraphicsApplication::setup_smaa_render_pass`.
-pub struct Smaa;
+#[derive(Default)]
+pub struct Smaa {
+	shared: Option<SmaaSharedResources>,
+}
+
+impl Smaa {
+	/// Creates an SMAA render feature whose lookup textures and sampler upload once on the first sink.
+	///
+	/// Register the returned feature with `crate::rendering::Renderer::add_render_pass`.
+	pub fn new() -> Self {
+		Self::default()
+	}
+}
 
 impl RenderFeature for Smaa {
 	type Pass = SmaaPass;
@@ -147,7 +193,8 @@ impl RenderFeature for Smaa {
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> SmaaPass {
-		SmaaPass::new(builder)
+		let shared = *self.shared.get_or_insert_with(|| SmaaPass::upload_shared(builder));
+		SmaaPass::with_shared(builder, shared)
 	}
 }
 

@@ -53,9 +53,9 @@ it. The renderer needs the answer from the feature, because by the time a pass
 is built, the pass before it already holds its output.
 
 A pass with nothing to share uses a unit feature: a struct with no fields whose
-`create_pass` calls the pass's constructor. The feature carries the name and
-what the pass is built from, so registering it reads like the effect:
-`renderer.add_render_pass(Smaa, SinkScope::All)`.
+`create_pass` calls the pass's constructor. A feature that shares immutable GPU
+resources across sinks constructs them once and reuses them, so registering it
+still reads like the effect: `renderer.add_render_pass(Smaa::new(), SinkScope::All)`.
 
 ## Registration
 

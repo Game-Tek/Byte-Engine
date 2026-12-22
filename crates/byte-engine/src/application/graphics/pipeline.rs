@@ -204,7 +204,7 @@ impl GraphicsApplication {
 		settings: rendering::render_passes::camera_effects::depth_of_field::DepthOfFieldPassSettings,
 	) {
 		self.renderer.add_render_pass(
-			rendering::render_passes::camera_effects::depth_of_field::DepthOfField { settings },
+			rendering::render_passes::camera_effects::depth_of_field::DepthOfField::new(settings),
 			rendering::SinkScope::All,
 		);
 	}
@@ -308,12 +308,12 @@ impl GraphicsApplication {
 		settings: crate::rendering::render_passes::tone_mapping::lut::LutPassSettings,
 	) {
 		self.renderer
-			.add_pixel_step(workflow.pipeline_id(), LutGrading { workflow, lut, settings });
+			.add_pixel_step(workflow.pipeline_id(), LutGrading::new(workflow, lut, settings));
 	}
 
 	/// Installs spatial SMAA as a standalone pass; call after the pass producing `main` and before sharp overlays.
 	pub fn setup_smaa_render_pass(&mut self) {
-		self.renderer.add_render_pass(Smaa, rendering::SinkScope::All);
+		self.renderer.add_render_pass(Smaa::new(), rendering::SinkScope::All);
 	}
 
 	/// Installs temporal antialiasing (`render.pass.taa`, `render.taa.`) in place of SMAA; requires visibility pipeline velocity.

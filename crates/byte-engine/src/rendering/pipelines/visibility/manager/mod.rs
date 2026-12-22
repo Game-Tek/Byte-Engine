@@ -69,7 +69,8 @@ use super::render_pass::{
 	create_surfel_targets, create_transparent_reflection_targets, create_velocity_targets,
 };
 use super::scene::{
-	InstanceCapacity, MaterialEvaluation, OwnVertices, RenderInfo, RenderSkin, SceneMeshInstance, VisibilityScene,
+	DeformState, DeformStates, InstanceCapacity, MaterialEvaluation, OwnVertices, RenderInfo, RenderSkin, SceneMeshInstance,
+	VisibilityScene,
 };
 use super::screen_queries::ScreenQueries;
 use super::shadows::shadow_selection::{
@@ -1072,7 +1073,7 @@ struct VisibilityWorld {
 	/// Decides which meshes load finer detail levels and whose finer levels to release for room.
 	mesh_residencies: MeshResidencies,
 	/// Sinks recorded last frame with their view/extent; per-frame history is only valid while extent matches.
-	recorded_sinks: SmallVec<[Sink; 4]>,
+	recorded_sinks: SmallVec<[RecordedSink; 4]>,
 	/// The exposure the previous frame's light was multiplied by. Every recorded sink shares it.
 	recorded_exposure: f32,
 	/// The exposure the surfel pool's light was stored at by the last frame surfel GI lit.
@@ -1088,6 +1089,26 @@ struct VisibilityWorld {
 	blue_noise: ghi::ImageHandle,
 	/// The lookup tables every sink's CORTAO trace reads. Absent when the project left CORTAO out of its shaders.
 	cortao_tables: Option<CortaoTables>,
+}
+
+/// The `RecordedSink` struct retains only the per-sink history fields needed to match and reproject the next frame.
+#[derive(Clone, Copy)]
+struct RecordedSink {
+	index: usize,
+	extent: Extent,
+	view: crate::rendering::View,
+	read_targets: crate::rendering::TargetSet,
+}
+
+impl RecordedSink {
+	fn from_sink(sink: &Sink) -> Self {
+		Self {
+			index: sink.index(),
+			extent: sink.extent(),
+			view: sink.view(),
+			read_targets: sink.read_targets(),
+		}
+	}
 }
 
 impl VisibilityPipelineManager {
@@ -1351,6 +1372,7 @@ impl VisibilityPipelineManager {
 				warnings: ReportedWarnings::default(),
 				scene: VisibilityScene {
 					scene_mesh_instances: StableVec::new(),
+					deform_states: DeformStates::default(),
 					skinning_poses: HashMap::default(),
 					renderables: Default::default(),
 					lights: StableVec::new(),
@@ -1589,6 +1611,24 @@ impl VisibilityWorld {
 		for (index, primitive) in mesh.primitives.iter().enumerate() {
 			// The mesh may already hold finer levels another renderable asked for.
 			let lods: ResidentLods = self.loader.primitive_lods(key, index).unwrap_or(primitive.lods);
+			let skinning = primitive.skin.map(|skin| RenderSkin {
+				skin,
+				source_vertex_offset: primitive
+					.skinning_source_vertex_offset
+					.expect("Skinned primitive has no GPU source range. The most likely cause is that skin streams were not uploaded with the mesh resource."),
+				vertex_count: primitive.skinning_vertex_count,
+				skeleton_node_count: mesh.skeleton_node_count,
+				bounds_min: primitive.skinning_bounds_min,
+				bounds_extent: primitive.skinning_bounds_extent,
+			});
+			let has_skin = skinning.is_some();
+			let deform = skinning.map(|skin| {
+				self.scene.deform_states.insert(DeformState {
+					skinning: Some(skin),
+					own_vertices: OwnVertices::Unallocated,
+					deformed_last_frame: false,
+				})
+			});
 			self.scene.add_render_entity(SceneMeshInstance {
 				handle,
 				mesh: key,
@@ -1600,18 +1640,8 @@ impl VisibilityWorld {
 				lods,
 				residency: self.mesh_residencies.slot(key, index as u32),
 				lightmap: self.lightmaps.instance(handle, index as u32),
-				skinning: primitive.skin.map(|skin| RenderSkin {
-					skin,
-					source_vertex_offset: primitive
-						.skinning_source_vertex_offset
-						.expect("Skinned primitive has no GPU source range. The most likely cause is that skin streams were not uploaded with the mesh resource."),
-					vertex_count: primitive.skinning_vertex_count,
-					skeleton_node_count: mesh.skeleton_node_count,
-					bounds_min: primitive.skinning_bounds_min,
-					bounds_extent: primitive.skinning_bounds_extent,
-				}),
-				own_vertices: OwnVertices::Unallocated,
-				deformed_last_frame: false,
+				deform,
+				has_skin,
 			});
 		}
 		// A renderable of a mesh that is already resident arrives with no loader event.
@@ -1936,19 +1966,29 @@ impl VisibilityWorld {
 				);
 				// An instance hidden by detail level selection draws in no view.
 				if self.instance_kept[slot].is_hidden() {
-					entity.deformed_last_frame = false;
+					if let Some(deform) = entity.deform.and_then(|id| self.scene.deform_states.get_mut(id)) {
+						deform.deformed_last_frame = false;
+					}
 					break 'finish true;
 				}
 				let pose = entity
-					.skinning
-					.as_ref()
-					.and_then(|_| self.scene.skinning_poses.get(&entity.handle));
+					.has_skin
+					.then(|| self.scene.skinning_poses.get(&entity.handle))
+					.flatten();
 				if pose.is_none() && deferred.displacement.is_none() {
 					shader_mesh_instance.set_hidden(false);
-					entity.deformed_last_frame = false;
+					if let Some(deform) = entity.deform.and_then(|id| self.scene.deform_states.get_mut(id)) {
+						deform.deformed_last_frame = false;
+					}
 					break 'finish true;
 				}
-				let skin_binding = match (&entity.skinning, pose) {
+				let skin_binding = match (
+					entity
+						.deform
+						.and_then(|id| self.scene.deform_states.get(id))
+						.and_then(|deform| deform.skinning.as_ref()),
+					pose,
+				) {
 					(Some(skin), Some(pose)) => {
 						assert_eq!(
 							pose.len(),
@@ -1961,14 +2001,14 @@ impl VisibilityWorld {
 							.mesh(entity.mesh)
 							.and_then(|mesh| mesh.skins.get(skin.skin as usize))
 							.expect("Skinned instance's mesh holds no binding at its skin index. The most likely cause is that the mesh was released while an instance still drew it.");
-						Some((skin, pose, binding))
+						Some((skin.skin, skin.vertex_count, pose, binding))
 					}
 					_ => None,
 				};
 				// A skin whose pose cannot be bounded safely stays visible so it is never dropped.
 				let visible = !active_views.is_empty()
 					&& match skin_binding {
-						Some((_, pose, binding)) => skinned_object_sphere(binding, pose, entity.bounding_sphere),
+						Some((_, _, pose, binding)) => skinned_object_sphere(binding, pose, entity.bounding_sphere),
 						None => Some(entity.bounding_sphere),
 					}
 					.is_none_or(|sphere| {
@@ -1980,23 +2020,37 @@ impl VisibilityWorld {
 					});
 				if !visible {
 					shader_mesh_instance.set_hidden(true);
-					entity.deformed_last_frame = false;
+					if let Some(deform) = entity.deform.and_then(|id| self.scene.deform_states.get_mut(id)) {
+						deform.deformed_last_frame = false;
+					}
 					break 'finish true;
 				}
 				shader_mesh_instance.set_hidden(false);
 				// Allocate enough vertices for the skin or the finest LOD (which holds the most vertices).
 				let vertex_count = match skin_binding {
-					Some((skin, ..)) => skin.vertex_count,
+					Some((_, vertex_count, ..)) => vertex_count,
 					None => entity.lods.levels()[0].vertex_count,
 				};
+				let deform_id = *entity.deform.get_or_insert_with(|| {
+					self.scene.deform_states.insert(DeformState {
+						skinning: None,
+						own_vertices: OwnVertices::Unallocated,
+						deformed_last_frame: false,
+					})
+				});
+				let deform = self
+					.scene
+					.deform_states
+					.get_mut(deform_id)
+					.expect("a deformed instance's state is in the side table");
 				// Lazily allocate a per-instance deformed vertex range; keep rest pose if full.
-				if entity.own_vertices == OwnVertices::Unallocated && vertex_count > 0 {
-					entity.own_vertices =
+				if deform.own_vertices == OwnVertices::Unallocated && vertex_count > 0 {
+					deform.own_vertices =
 						allocate_deformed_vertices(&self.geometry.ranges, vertex_count, "a deformed instance")
 							.map_or(OwnVertices::Unavailable, |range| OwnVertices::Allocated { range, uvs: 0 });
 				}
-				let OwnVertices::Allocated { range, uvs } = &mut entity.own_vertices else {
-					entity.deformed_last_frame = false;
+				let OwnVertices::Allocated { range, uvs } = &mut deform.own_vertices else {
+					deform.deformed_last_frame = false;
 					break 'finish true;
 				};
 				// Deformation only writes positions/normals; copy only newly reached rest UVs since LOD vertices are prefix-ordered.
@@ -2012,10 +2066,10 @@ impl VisibilityWorld {
 					));
 					*uvs = drawn;
 				}
-				let palette = skin_binding.map(|(skin, pose, binding)| {
+				let palette = skin_binding.map(|(skin_index, _, pose, binding)| {
 					let index = self
 						.skinning_frame
-						.palette_index(entity.handle, (entity.mesh, skin.skin), sources.len());
+						.palette_index(entity.handle, (entity.mesh, skin_index), sources.len());
 					if index == sources.len() {
 						sources.push(PaletteSource { binding, pose });
 					}
@@ -2047,14 +2101,18 @@ impl VisibilityWorld {
 			let entity = self
 				.scene
 				.scene_mesh_instances
-				.get_slot_mut(slot)
+				.get_slot(slot)
 				.expect("a deferred instance's entity is in the scene");
+			let deform = entity
+				.deform
+				.and_then(|id| self.scene.deform_states.get_mut(id))
+				.expect("a deforming instance has a side-table state");
 			let shader_mesh_instance = &mut mesh_data[slot];
-			let previous_valid = entity.deformed_last_frame;
+			let previous_valid = deform.deformed_last_frame;
 			let mut posed = false;
 			if let Some(index) = palette
 				&& let Some((palette_base, kind)) = palettes[index]
-				&& let Some(skin) = &entity.skinning
+				&& let Some(skin) = &deform.skinning
 			{
 				self.scene.render_info.skinning_dispatches.push(SkinningDispatch {
 					source_vertex_base: skin.source_vertex_offset,
@@ -2099,7 +2157,7 @@ impl VisibilityWorld {
 						first_chunk: 0,
 					})
 				});
-			entity.deformed_last_frame = posed || displaced.is_some();
+			deform.deformed_last_frame = posed || displaced.is_some();
 			// A skinned instance's pose may move its vertices anywhere; a displaced one's stay within its bound.
 			match (posed, displaced) {
 				(true, _) => shader_mesh_instance.set_own_vertices(vertex_start, None),
@@ -2119,7 +2177,7 @@ impl VisibilityWorld {
 			deferred.displacement.is_some()
 				|| entities
 					.get_slot(deferred.slot as usize)
-					.is_some_and(|entity| entity.skinning.is_some())
+					.is_some_and(|entity| entity.has_skin)
 		});
 		self.skinning_frame.upload(frame, &self.skinning_pass);
 		self.displacement_pass.upload(frame, &self.displacement_frame);

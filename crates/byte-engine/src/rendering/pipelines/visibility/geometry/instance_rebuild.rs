@@ -472,7 +472,7 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 		record: shader_mesh_instance,
 		meshlets: if wanted.is_some() { lod.meshlet_count } else { 0 },
 		held,
-		deferred: (entity.skinning.is_some() || admission.displacement.is_some() || block.is_none()).then_some(Deferred {
+		deferred: (entity.has_skin || admission.displacement.is_some() || block.is_none()).then_some(Deferred {
 			slot: slot as u32,
 			vertex_base: lod.vertex_base,
 			vertex_count: lod.vertex_count,
@@ -539,7 +539,6 @@ mod tests {
 	use crate::rendering::pipelines::visibility::geometry::lod::{ResidentLod, ResidentLods};
 	use crate::rendering::pipelines::visibility::layout::shader_data::InstanceLightmap;
 	use crate::rendering::pipelines::visibility::manager::readiness::RenderableMaterials;
-	use crate::rendering::pipelines::visibility::scene::OwnVertices;
 	use crate::rendering::scene::renderable::mesh::MeshKey;
 
 	/// The material slots of the fixture scene: one per phase, then one whose entities never enter the frame.
@@ -563,10 +562,9 @@ mod tests {
 					..ResidentLod::default()
 				}]),
 				residency: None,
-				skinning: None,
-				own_vertices: OwnVertices::Unallocated,
-				deformed_last_frame: false,
 				lightmap: InstanceLightmap::NONE,
+				deform: None,
+				has_skin: false,
 			});
 			if index % 7 == 3 {
 				removed.push(handle);
@@ -790,10 +788,9 @@ mod tests {
 					bounding_sphere: [0.0, 0.0, 0.0, 0.5],
 					lods,
 					residency: residencies.slot(MeshKey::Generated(1), primitive as u32),
-					skinning: None,
-					own_vertices: OwnVertices::Unallocated,
-					deformed_last_frame: false,
 					lightmap: InstanceLightmap::NONE,
+					deform: None,
+					has_skin: false,
 				});
 			}
 		}

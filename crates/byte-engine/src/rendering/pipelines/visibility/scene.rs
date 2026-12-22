@@ -5,6 +5,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use ghi::submission::frame::Frame as _;
@@ -62,14 +63,62 @@ pub struct SceneMeshInstance {
 	pub(crate) lods: ResidentLods,
 	/// Where the primitive's wanted level is recorded each frame, when it has finer levels to load.
 	pub(crate) residency: Option<ResidencySlot>,
+	/// Where the primitive's light lies in the resident lightmap, or [`InstanceLightmap::NONE`].
+	pub(crate) lightmap: InstanceLightmap,
+	/// 1-based index into [`VisibilityScene::deform_states`] for skinned or displaced instances.
+	pub(crate) deform: Option<NonZeroU32>,
+	/// Whether this primitive has a skin binding (stored in its [`DeformState`]).
+	pub(crate) has_skin: bool,
+}
+
+/// The `DeformState` struct holds skinning and deformed-vertex state for the minority of scene instances that are
+/// skinned or displaced, keeping static [`SceneMeshInstance`] records compact.
+pub(crate) struct DeformState {
 	pub(crate) skinning: Option<RenderSkin>,
 	/// The instance's own vertices, which skinning poses and displacement moves, once it's first drawn deformed.
 	pub(crate) own_vertices: OwnVertices,
 	/// Whether skinning or displacement wrote the instance's own vertices in the last frame that drew it, so they hold
 	/// its previous positions.
 	pub(crate) deformed_last_frame: bool,
-	/// Where the primitive's light lies in the resident lightmap, or [`InstanceLightmap::NONE`].
-	pub(crate) lightmap: InstanceLightmap,
+}
+
+/// The `DeformStates` struct owns the side table of [`DeformState`] entries referenced by [`SceneMeshInstance::deform`].
+#[derive(Default)]
+pub(crate) struct DeformStates {
+	entries: Vec<Option<DeformState>>,
+	free: Vec<u32>,
+}
+
+impl DeformStates {
+	/// Inserts `state` into a recycled or fresh slot and returns its 1-based handle.
+	pub(crate) fn insert(&mut self, state: DeformState) -> NonZeroU32 {
+		if let Some(index) = self.free.pop() {
+			self.entries[index as usize] = Some(state);
+			NonZeroU32::new(index + 1).expect("deform state index + 1 is non-zero")
+		} else {
+			let index = self.entries.len() as u32;
+			self.entries.push(Some(state));
+			NonZeroU32::new(index + 1).expect("deform state index + 1 is non-zero")
+		}
+	}
+
+	/// Returns the state at `handle`, if live.
+	pub(crate) fn get(&self, handle: NonZeroU32) -> Option<&DeformState> {
+		self.entries.get(handle.get() as usize - 1).and_then(Option::as_ref)
+	}
+
+	/// Returns mutable access to the state at `handle`, if live.
+	pub(crate) fn get_mut(&mut self, handle: NonZeroU32) -> Option<&mut DeformState> {
+		self.entries.get_mut(handle.get() as usize - 1).and_then(Option::as_mut)
+	}
+
+	/// Removes and returns the state at `handle`, recycling its slot for future deformed instances.
+	pub(crate) fn remove(&mut self, handle: NonZeroU32) -> Option<DeformState> {
+		let index = handle.get() - 1;
+		let state = self.entries.get_mut(index as usize)?.take()?;
+		self.free.push(index);
+		Some(state)
+	}
 }
 
 /// The `RenderSkin` struct keeps one primitive's immutable skin source and palette mapping beside its scene instance.
@@ -231,6 +280,8 @@ impl InstanceCapacity {
 /// The `VisibilityScene` struct owns everything the renderer retains between frames for one visibility world.
 pub struct VisibilityScene {
 	pub(crate) scene_mesh_instances: StableVec<SceneMeshInstance>,
+	/// Side table of skinning and deformed-vertex state for skinned or displaced instances.
+	pub(crate) deform_states: DeformStates,
 	/// Retained global poses keyed by renderable handle.
 	pub(crate) skinning_poses: HashMap<Handle, Vec<math::AffineMatrix>>,
 	/// Each instance's lifecycle, owning its mesh wait or its resident primitive slots.
@@ -375,7 +426,9 @@ impl VisibilityScene {
 		for render_entity_handle in primitives {
 			if let Some(entity) = self.scene_mesh_instances.remove(render_entity_handle) {
 				materials.get_or_insert(entity.materials);
-				if let OwnVertices::Allocated { range, .. } = entity.own_vertices {
+				if let Some(deform) = entity.deform.and_then(|id| self.deform_states.remove(id))
+					&& let OwnVertices::Allocated { range, .. } = deform.own_vertices
+				{
 					// A finer level's UVs land past the range's start, so every copy into the range is dropped.
 					let stride = super::layout::VERTEX_UV_BUFFER_STRIDE as usize;
 					let uvs = range.start as usize * stride..range.end as usize * stride;

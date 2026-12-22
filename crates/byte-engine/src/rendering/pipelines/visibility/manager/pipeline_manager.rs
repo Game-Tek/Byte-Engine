@@ -618,7 +618,7 @@ impl VisibilityWorld {
 		let previously_recorded_sinks = &self.recorded_sinks;
 		let recorded_exposure = self.recorded_exposure;
 		let recorded_indirect_diffuse = self.recorded_indirect_diffuse;
-		let mut recorded_sinks = SmallVec::<[Sink; 4]>::new();
+		let mut recorded_sinks = SmallVec::<[RecordedSink; 4]>::new();
 		let mut frame_work_recorded = false;
 		let screen_queries = &mut self.screen_queries;
 		let count_meshlets = self.runtime_settings.lod.settings().count_meshlets;
@@ -646,13 +646,13 @@ impl VisibilityWorld {
 				let history = previously_recorded_sinks
 					.iter()
 					.find(|previous| {
-						sink.history_continues() && previous.index() == sink.index() && previous.extent() == sink.extent()
+						sink.history_continues() && previous.index == sink.index() && previous.extent == sink.extent()
 					})
 					.map(|previous| SinkHistory {
-						view: previous.view(),
+						view: previous.view,
 						exposure: recorded_exposure,
 						indirect_diffuse: recorded_indirect_diffuse,
-						read_targets: previous.read_targets(),
+						read_targets: previous.read_targets,
 					});
 				let _span = debug_span!("Visibility::prepare_sink", sink = sink.index()).entered();
 				if count_meshlets
@@ -707,7 +707,7 @@ impl VisibilityWorld {
 					screen_queries.put_back(taken);
 				}
 				let command = command?;
-				recorded_sinks.push(*sink);
+				recorded_sinks.push(RecordedSink::from_sink(sink));
 				frame_work_recorded |= command_index == 0;
 				Some((sink.index(), allocate_render_command(frame_allocator, command)))
 			})

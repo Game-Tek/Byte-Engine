@@ -184,8 +184,11 @@ impl OcclusionCulling {
 
 	/// Returns the recording that builds the pyramid, or `None` while a pipeline is still compiling. Record it after the
 	/// [`OcclusionPhase::Early`] pass and before the [`OcclusionPhase::Late`] pass.
-	pub(super) fn prepare(&self, pipeline_manager: &PipelineManagerClient) -> Option<impl RenderPassFunction + use<>> {
-		let [base, tail] = self.pipelines.resolve(pipeline_manager)?;
+	pub(super) fn prepare(
+		&self,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+	) -> Option<impl RenderPassFunction + use<>> {
+		let [base, tail] = self.pipelines.resolve(pipelines)?;
 		let [base_set, tail_set] = self.build_descriptor_sets;
 		let stages = [
 			ComputeStage {

@@ -1,13 +1,13 @@
 //! Compiled program metadata and bounded invocation configuration.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use super::super::*;
 
 /// The `SpecializationValues` struct supplies host-selected values for BESL specialization declarations.
 #[derive(Clone, Debug, Default)]
 pub struct SpecializationValues {
-	values: HashMap<String, Value>,
+	values: FxHashMap<String, Value>,
 }
 
 impl SpecializationValues {
@@ -136,9 +136,9 @@ impl<'a> ExecutionState<'a> {
 
 /// The `ExecutableProgram` struct provides a reusable host-side execution form for one lexed BESL program.
 pub struct ExecutableProgram {
-	pub(in super::super) descriptor_layouts: HashMap<ResourceSlot, DescriptorLayout>,
+	pub(in super::super) descriptor_layouts: FxHashMap<ResourceSlot, DescriptorLayout>,
 	/// The slot of every descriptor the program places in a set, by the name the program gives it.
-	pub(in super::super) descriptor_slots: HashMap<String, ResourceSlot>,
+	pub(in super::super) descriptor_slots: FxHashMap<String, ResourceSlot>,
 	pub(in super::super) functions: Vec<ExecutableFunction>,
 	pub(in super::super) main_function: usize,
 	/// The payload of a closest hit, whose `main` takes and returns it. `None` for every other program.
@@ -364,7 +364,7 @@ impl ExecutableProgram {
 
 	/// Adds the slot of every descriptor this program declares to `slots`, or fails when a name already sits at another
 	/// slot, because the programs of one pipeline read one set of bound resources.
-	pub(in super::super) fn place_descriptors_in(&self, slots: &mut HashMap<String, ResourceSlot>) -> Result<(), VmError> {
+	pub(in super::super) fn place_descriptors_in(&self, slots: &mut FxHashMap<String, ResourceSlot>) -> Result<(), VmError> {
 		for (name, slot) in &self.descriptor_slots {
 			match slots.get(name) {
 				Some(placed) if placed != slot => return Err(VmError::ConflictingDescriptorSlots { name: name.clone() }),

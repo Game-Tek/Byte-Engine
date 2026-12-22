@@ -6,7 +6,8 @@
 // anti-aliasing can't tell from single. `UiPrimitive` in `ui/render_pass/data.rs` mirrors the members in this order;
 // its documentation lists what each kind keeps in `data0`, `radii`, and `sides`.
 Primitive: struct {
-	// The pixel rectangle the quad covers. A curve piece stores its first two control points here.
+	// The pixel rectangle the quad covers. A curve piece stores its first two control points here
+	// and its third in `a`.
 	bounds: vec4f,
 	a: vec4f,
 	color: vec4f16,
@@ -117,16 +118,13 @@ has_stroke: fn (data0: u32) -> bool {
 	return (data0 >> 31) != 0;
 }
 
-// A curve piece's slice of its segment's cubic, the number of slices, and its `UI_CURVE_CAP_*` flags.
+// A curve piece's place among the pieces of its curve, whose records follow each other.
 curve_piece: fn (data0: u32) -> u32 {
-	return data0 & 255;
+	return data0 & 65535;
 }
 
+// How many pieces the piece's curve has.
 curve_piece_count: fn (data0: u32) -> u32 {
-	return (data0 >> 8) & 255;
-}
-
-curve_caps: fn (data0: u32) -> u32 {
 	return data0 >> 16;
 }
 

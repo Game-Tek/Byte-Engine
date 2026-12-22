@@ -126,7 +126,7 @@ fn resolve_root_path(program: &Program, chain: &[NodeId], path: &str) -> Option<
 				"" => "",
 				rest => rest.strip_prefix("::")?,
 			};
-			Some((*module, rest.to_string()))
+			Some((*module, rest))
 		})?,
 		_ => return None,
 	};
@@ -590,17 +590,21 @@ pub(super) fn build_intrinsic(
 	parameters: &[NodeId],
 	expansion_id: usize,
 ) -> Result<Vec<NodeId>, LexError> {
+	let parameter_count = elements
+		.iter()
+		.filter(|element| matches!(program[*element].node(), Nodes::Parameter { .. }))
+		.count();
+	if parameter_count != parameters.len() {
+		return Err(LexError::FunctionCallParametersDoNotMatchFunctionParameters);
+	}
+	if parameter_count == elements.len() {
+		return Ok(parameters.to_vec());
+	}
+
 	// Split the declaration into its parameters and its body before the expansion adds nodes to the program.
 	let (declared_parameters, body): (Vec<NodeId>, Vec<NodeId>) = elements
 		.iter()
 		.partition(|element| matches!(program[*element].node(), Nodes::Parameter { .. }));
-	if declared_parameters.len() != parameters.len() {
-		return Err(LexError::FunctionCallParametersDoNotMatchFunctionParameters);
-	}
-
-	if body.is_empty() {
-		return Ok(parameters.to_vec());
-	}
 
 	let mut locals = Vec::new();
 	for element in &body {

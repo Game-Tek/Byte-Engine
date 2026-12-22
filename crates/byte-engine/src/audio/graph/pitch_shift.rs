@@ -9,8 +9,9 @@ const HOP_SIZE: usize = WINDOW_SIZE / 8;
 const BIN_COUNT: usize = WINDOW_SIZE / 2 + 1;
 const WINDOW_MASK: usize = WINDOW_SIZE - 1;
 const _: () = assert!(WINDOW_SIZE.is_power_of_two());
+const _: () = assert!(BIN_COUNT <= u16::MAX as usize);
 /// The `PitchShiftPlans` struct lets every pitch-shift playback on one audio
-/// worker reuse the same FFT plans and scratch storage.
+/// worker reuse the same FFT plans, Hann window, and scratch storage.
 ///
 /// The audio worker owns one value inside its
 /// `AudioProcessContext` and lends it to each
@@ -21,19 +22,31 @@ pub(crate) struct PitchShiftPlans {
 	forward: RealToComplexEven<f32>,
 	inverse: ComplexToRealEven<f32>,
 	scratch: Box<[Complex32]>,
+	window: Box<[f32]>,
+	transform_buffer: Box<[f32]>,
+	spectrum: Box<[Complex32]>,
+	shifted_spectrum: Box<[Complex32]>,
 }
 
 impl PitchShiftPlans {
-	/// Builds the real forward and inverse transforms and their shared scratch buffer.
+	/// Builds the real forward and inverse transforms, Hann window, and shared scratch buffers.
 	pub(crate) fn new() -> Self {
 		let mut planner = FftPlanner::new();
 		let forward = RealToComplexEven::new(WINDOW_SIZE, &mut planner);
 		let inverse = ComplexToRealEven::new(WINDOW_SIZE, &mut planner);
 		let scratch_len = forward.get_scratch_len().max(inverse.get_scratch_len());
+		let window = (0..WINDOW_SIZE)
+			.map(|index| 0.5 - 0.5 * (TAU * index as f32 / WINDOW_SIZE as f32).cos())
+			.collect::<Vec<_>>()
+			.into_boxed_slice();
 		Self {
 			forward,
 			inverse,
 			scratch: vec![Complex32::ZERO; scratch_len].into_boxed_slice(),
+			window,
+			transform_buffer: vec![0.0; WINDOW_SIZE].into_boxed_slice(),
+			spectrum: vec![Complex32::ZERO; BIN_COUNT].into_boxed_slice(),
+			shifted_spectrum: vec![Complex32::ZERO; BIN_COUNT].into_boxed_slice(),
 		}
 	}
 }
@@ -43,9 +56,9 @@ impl PitchShiftPlans {
 struct PitchBinMapping {
 	expected_advance: f32,
 	synthesis_expected_advance: f32,
-	target_bin: usize,
 	fraction: f32,
 	magnitude_scale: f32,
+	target_bin: u16,
 }
 
 /// The `PitchShiftProcessor` struct owns reusable phase-vocoder state for one
@@ -55,10 +68,6 @@ pub(crate) struct PitchShiftProcessor {
 	input: Box<[f32]>,
 	output: Box<[f32]>,
 	normalization: Box<[f32]>,
-	window: Box<[f32]>,
-	transform_buffer: Box<[f32]>,
-	spectrum: Box<[Complex32]>,
-	shifted_spectrum: Box<[Complex32]>,
 	bin_mappings: Box<[PitchBinMapping]>,
 	previous_phase: Box<[f32]>,
 	output_phase: Box<[f32]>,
@@ -70,10 +79,6 @@ impl PitchShiftProcessor {
 	/// Precomputes ratio-specific bin mappings and allocates all mutable DSP
 	/// state before this processor reaches the audio worker.
 	pub(super) fn new(ratio: f32) -> Self {
-		let window = (0..WINDOW_SIZE)
-			.map(|index| 0.5 - 0.5 * (TAU * index as f32 / WINDOW_SIZE as f32).cos())
-			.collect::<Vec<_>>()
-			.into_boxed_slice();
 		// The ratio never changes during playback. Retain only source bins that
 		// can contribute below Nyquist and precompute their fixed mapping work.
 		let mut bin_mappings = Vec::with_capacity(BIN_COUNT);
@@ -87,9 +92,9 @@ impl PitchShiftProcessor {
 			bin_mappings.push(PitchBinMapping {
 				expected_advance,
 				synthesis_expected_advance: wrap_phase(expected_advance * ratio),
-				target_bin,
 				fraction: target - target_bin as f32,
 				magnitude_scale: nyquist_taper(target, ratio),
+				target_bin: target_bin as u16,
 			});
 		}
 		let active_bin_count = bin_mappings.len();
@@ -99,10 +104,6 @@ impl PitchShiftProcessor {
 			input: vec![0.0; WINDOW_SIZE].into_boxed_slice(),
 			output: vec![0.0; WINDOW_SIZE].into_boxed_slice(),
 			normalization: vec![0.0; WINDOW_SIZE].into_boxed_slice(),
-			window,
-			transform_buffer: vec![0.0; WINDOW_SIZE].into_boxed_slice(),
-			spectrum: vec![Complex32::ZERO; BIN_COUNT].into_boxed_slice(),
-			shifted_spectrum: vec![Complex32::ZERO; BIN_COUNT].into_boxed_slice(),
 			bin_mappings: bin_mappings.into_boxed_slice(),
 			previous_phase: vec![0.0; active_bin_count].into_boxed_slice(),
 			output_phase: vec![0.0; active_bin_count].into_boxed_slice(),
@@ -146,16 +147,16 @@ impl PitchShiftProcessor {
 	fn transform_frame(&mut self, plans: &mut PitchShiftPlans) {
 		for index in 0..WINDOW_SIZE {
 			let source_index = (self.cursor + index) & WINDOW_MASK;
-			self.transform_buffer[index] = self.input[source_index] * self.window[index];
+			plans.transform_buffer[index] = self.input[source_index] * plans.window[index];
 		}
-		self.shifted_spectrum.fill(Complex32::ZERO);
+		plans.shifted_spectrum.fill(Complex32::ZERO);
 		plans
 			.forward
-			.process_with_scratch(&mut self.transform_buffer, &mut self.spectrum, &mut plans.scratch)
+			.process_with_scratch(&mut plans.transform_buffer, &mut plans.spectrum, &mut plans.scratch)
 			.expect("Preallocated real FFT buffers must retain their planned lengths.");
 
 		for (bin, mapping) in self.bin_mappings.iter().enumerate() {
-			let value = self.spectrum[bin];
+			let value = plans.spectrum[bin];
 			let phase = value.arg();
 			let residual = wrap_phase(phase - self.previous_phase[bin] - mapping.expected_advance);
 			self.previous_phase[bin] = phase;
@@ -166,25 +167,26 @@ impl PitchShiftProcessor {
 			self.output_phase[bin] = advance_output_phase(self.output_phase[bin], synthesis_advance);
 			let magnitude = value.norm() * mapping.magnitude_scale;
 			let shifted = Complex32::from_polar(magnitude, self.output_phase[bin]);
-			self.shifted_spectrum[mapping.target_bin] += shifted * (1.0 - mapping.fraction);
-			if mapping.fraction > 0.0 && mapping.target_bin + 1 < BIN_COUNT {
-				self.shifted_spectrum[mapping.target_bin + 1] += shifted * mapping.fraction;
+			let target_bin = mapping.target_bin as usize;
+			plans.shifted_spectrum[target_bin] += shifted * (1.0 - mapping.fraction);
+			if mapping.fraction > 0.0 && target_bin + 1 < BIN_COUNT {
+				plans.shifted_spectrum[target_bin + 1] += shifted * mapping.fraction;
 			}
 		}
 
 		// A real inverse transform requires real DC and Nyquist values. The old
 		// complex transform discarded their imaginary output components too.
-		self.shifted_spectrum[0].im = 0.0;
-		self.shifted_spectrum[BIN_COUNT - 1].im = 0.0;
+		plans.shifted_spectrum[0].im = 0.0;
+		plans.shifted_spectrum[BIN_COUNT - 1].im = 0.0;
 		plans
 			.inverse
-			.process_with_scratch(&mut self.shifted_spectrum, &mut self.transform_buffer, &mut plans.scratch)
+			.process_with_scratch(&mut plans.shifted_spectrum, &mut plans.transform_buffer, &mut plans.scratch)
 			.expect("Preallocated inverse real FFT buffers must retain their planned lengths and real endpoints.");
 		let fft_scale = 1.0 / WINDOW_SIZE as f32;
 		for index in 0..WINDOW_SIZE {
 			let destination = (self.cursor + index) & WINDOW_MASK;
-			let window = self.window[index];
-			self.output[destination] += self.transform_buffer[index] * fft_scale * window;
+			let window = plans.window[index];
+			self.output[destination] += plans.transform_buffer[index] * fft_scale * window;
 			self.normalization[destination] += window * window;
 		}
 	}

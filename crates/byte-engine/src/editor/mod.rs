@@ -6,6 +6,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+mod ascii;
 mod choosing;
 mod create;
 mod gym;
@@ -210,6 +211,12 @@ pub(crate) struct EditorState {
 	/// Gizmo draw state and last-drawn view, published once per frame via `gizmo_feature`.
 	gizmo: interaction::gizmo::State,
 	gizmo_feature: crate::rendering::RenderFeatureId<interaction::gizmo::Gizmo>,
+	/// Reads the colors of the game's frame that the main screen writes its text in.
+	frame_colors: crate::rendering::RenderFeatureId<ascii::FrameColors>,
+	/// When the main screen's text last moved on, while any shows.
+	pictured: Option<Instant>,
+	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
+	greeted: bool,
 	/// The entity being dragged with the gizmo, and the drag.
 	drag: Option<(Handle, interaction::gizmo::Drag)>,
 	/// Where the pointer last was, in normalized window coordinates.
@@ -305,9 +312,10 @@ fn assemble_fonts(slots: &[&'static str], loaded: &[(&'static str, Arc<[u8]>)]) 
 pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static str], icons: Icons<'_>) -> Editor {
 	let _span = tracing::debug_span!("Editor::install").entered();
 	views::icons::warn_unknown(icons);
-	let default_icons = views::icons::merged(&[]);
+	let default_icons = views::icons::defaults();
 	let renders = crate::core::standalone::factory();
-	// The gizmo draws over the game's frame, and the editor's panels over the gizmo.
+	// The main screen reads the game's finished frame, before the gizmo draws over it and the editor's panels over that.
+	let frame_colors = ascii::register(app.renderer_mut());
 	let gizmo_feature = interaction::gizmo::register(app.renderer_mut());
 	let overlay = app.setup_ui_render_pass(None, "editor", &renders, &[]);
 	// A closed editor costs nothing: its pass forwards the frame unchanged.
@@ -348,6 +356,9 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 			hits: app.world().factory::<ScreenSceneHit>().listener(),
 			gizmo: interaction::gizmo::State::default(),
 			gizmo_feature,
+			frame_colors,
+			pictured: None,
+			greeted: false,
 			drag: None,
 			pointer: UiPoint::new(0.0, 0.0),
 			held: interaction::bindings::Held::default(),
@@ -388,7 +399,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 }
 
 impl Editor {
-	/// Registers a custom [`Panel`] shown in registration order at the bottom of the entity panel while an entity with `T` is selected.
+	/// Registers a custom [`Panel`] shown in registration order at the bottom of the entity's drawer while an entity with `T` is selected.
 	/// Register its inspector channels via [`DefaultInspector::register_message`](crate::inspector::DefaultInspector::register_message) and [`DefaultInspector::watch_property`](crate::inspector::DefaultInspector::watch_property).
 	pub fn panel<T: 'static>(&mut self, title: &'static str, panel: impl AsyncFn(&mut Panel<'_>) + 'static) {
 		let panel = Rc::new(panel);
@@ -417,7 +428,10 @@ impl Editor {
 		for resource in self.resources.iter_mut().filter(|resource| resource.id.is_none()) {
 			resource.id = app.window_id(resource.window);
 		}
-		let main_window = self.state.window.and_then(|(window, _)| Some((window, app.window_id(window)?)));
+		let main_window = self
+			.state
+			.window
+			.and_then(|(window, _)| Some((window, app.window_id(window)?)));
 		while let Some(event) = self.state.window_events.read() {
 			match event {
 				Event::Accessibility { window: id, event } => {
@@ -426,12 +440,14 @@ impl Editor {
 							.ui
 							.answer_accessibility(resource.window, event, &self.state.window_accessibility);
 					} else if let Some((window, _)) = main_window.filter(|(_, main)| *main == id) {
-						self.ui
-							.answer_accessibility(window, event, &self.state.window_accessibility);
+						self.ui.answer_accessibility(window, event, &self.state.window_accessibility);
 					}
 				}
 				// The application closed the window already; the editor lets go of what drew in it.
-				Event::Window { window: id, event: Events::Close } => {
+				Event::Window {
+					window: id,
+					event: Events::Close,
+				} => {
 					if let Some(index) = self.resources.iter().position(|resource| resource.id == Some(id)) {
 						let resource = self.resources.remove(index);
 						self.release(&resource);
@@ -486,6 +502,7 @@ impl Editor {
 		self.state.show_gym(&mut self.ui.engine);
 		self.state.place_gizmo(&self.ui.engine);
 		self.state.publish_drag(&mut self.ui.engine);
+		self.state.write_picture(&mut self.ui.engine, app);
 		// The pass draws what the editor decided this frame, and reports the view it drew through for the next.
 		self.state.gizmo.view = app
 			.renderer_mut()
@@ -538,27 +555,20 @@ impl Editor {
 		}
 
 		let mut icons_changed = false;
-		let mut merged_icons = None;
 		while let Some(event) = self.state.vector_loader.poll() {
 			match event {
 				LoadEvent::Ready { key, resident } => {
-					for &(purpose, asset_id) in &self.state.icon_assets {
-						if asset_id != key {
-							continue;
+					for (purpose, icon) in &mut self.state.icons {
+						if (self.state.icon_assets.iter()).any(|(name, asset)| name == purpose && *asset == key) {
+							*icon = resident.clone();
+							icons_changed = true;
 						}
-						let list = merged_icons.get_or_insert_with(|| self.state.icons.to_vec());
-						match list.iter_mut().find(|(name, _)| *name == purpose) {
-							Some((_, existing)) => *existing = resident.clone(),
-							None => list.push((purpose, resident.clone())),
-						}
-						icons_changed = true;
 					}
 				}
 				LoadEvent::Failed { error, .. } => log::error!("{error}"),
 			}
 		}
-		if icons_changed && let Some(list) = merged_icons {
-			self.state.icons = list.into_boxed_slice();
+		if icons_changed {
 			self.ui.engine.ctx_mut().icons = self.state.icons.clone();
 			self.ui.published = None;
 			for resource in &mut self.resources {
@@ -573,8 +583,8 @@ impl Editor {
 		let mut arrived = Vec::new();
 		self.state.thumbnails.receive(|id| arrived.push(id.to_owned()));
 		let loader = &mut self.state.thumbnails;
-		let engines = std::iter::once(&mut self.ui.engine)
-			.chain(self.resources.iter_mut().map(|resource| &mut resource.ui.engine));
+		let engines =
+			std::iter::once(&mut self.ui.engine).chain(self.resources.iter_mut().map(|resource| &mut resource.ui.engine));
 		for engine in engines {
 			let Some(palette) = engine.ctx().layers.palette() else {
 				if !engine.ctx().thumbnails.is_empty() {
@@ -626,7 +636,10 @@ impl Editor {
 				let viewport = [shell.viewport.x(), shell.viewport.y()];
 				let room = shell::open_room(viewport[0], shell.drawer_shown, shell.drawers);
 				// The drawers make room while the subject is zoomed wider than the room between them.
-				let width = self.state.stage.present(slot, viewport, shell.scale, (room[0] + room[1]) * 0.5);
+				let width = self
+					.state
+					.stage
+					.present(slot, viewport, shell.scale, (room[0] + room[1]) * 0.5);
 				let open = shell::fits(width, viewport[0], shell.drawers);
 				let image = self.state.stage.image(slot);
 				if (open, image) != (shell.drawer_open, shell.preview) {
@@ -770,7 +783,8 @@ impl EditorState {
 				match action.phase {
 					ActionPhase::Started => {
 						// Unclaimed presses on the game view grab the gizmo or pick a mesh.
-						if !engine.pointer_pressed(pointer) && scene && !self.grab(engine, pointer) {
+						let editing = scene && engine.ctx().layers.editing();
+						if !engine.pointer_pressed(pointer) && editing && !self.grab(engine, pointer) {
 							self.pick(engine, app, pointer);
 						}
 					}
@@ -845,7 +859,11 @@ impl EditorState {
 	/// Opens the editor on the scene when it's closed, or pops every layer when it's open, which closes it.
 	fn toggle(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication) {
 		if !engine.ctx_mut().layers.open() {
-			engine.ctx_mut().layers.push(Layer::Scene);
+			let layers = &mut engine.ctx_mut().layers;
+			layers.push(Layer::Scene);
+			if !std::mem::replace(&mut self.greeted, true) {
+				layers.push(Layer::Home);
+			}
 			return;
 		}
 		while engine.ctx_mut().layers.open() {
@@ -940,10 +958,20 @@ impl EditorState {
 				let (center, half) = (bounds.center(), bounds.half_extents());
 				([center.x(), center.y(), center.z()], [half.x(), half.y(), half.z()])
 			});
-		engine.ctx_mut().selected = Some(entity);
+		let shell = engine.ctx_mut();
+		shell.selected = Some(entity);
+		let window = [shell.viewport.x(), shell.viewport.y()];
+		// The editor's camera sees as wide as the game's until an Alt+scroll changes it.
+		let fov = self.fov.unwrap_or_else(|| {
+			let settings = shell.game_view().and_then(|game| game.camera.as_ref());
+			settings.map_or(Camera::new().vertical_fov(), Camera::vertical_fov)
+		});
 		self.move_camera(engine, app, |fly| {
 			let (target, distance) = interaction::fly::subject(&transform, bounds);
-			let framed = fly.framing(target, distance);
+			// The selection opens its drawer beside the scene's, so the entity goes in the room they leave.
+			let room = shell::open_room(window[0], 1.0, [shell::DRAWERS_WIDTH, 0.0]);
+			let (distance, aside) = interaction::fly::beside(room, window, fov, distance);
+			let framed = fly.framing(target, distance, aside);
 			// Glide in sync with the scene highlight, or jump immediately under reduced motion.
 			match app.motion() {
 				MotionPreference::Full => fly.glide(&framed),
@@ -1023,9 +1051,10 @@ impl EditorState {
 
 	/// Syncs open/closed state with layers: enables the pass, frees the cursor, and cancels game input when open; restores them and bypasses the pass once the drawer exits.
 	fn sync_open(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication) {
-		let open = engine.ctx().layers.open();
-		// A closed editor's pass draws until the scene drawer has left, and then forwards the frame unchanged.
-		if self.closing && engine.ctx().drawer_gone {
+		let shell = engine.ctx();
+		let open = shell.layers.open();
+		// A closed editor's pass draws until its panels have left, and then forwards the frame unchanged.
+		if self.closing && shell.drawer_gone && shell.home_gone && shell.picture.shown == 0.0 {
 			self.closing = false;
 			app.inspector()
 				.update_configuration("render.pass.editor", ConfigurationValue::from("bypassed"));
@@ -1444,7 +1473,7 @@ impl EditorState {
 					if entry.kind.places() {
 						engine.ctx_mut().layers.pop();
 						self.remember(&entry);
-						self.spawn_carry(engine, app, &entry, true);
+						self.choose(engine, app, &entry, true);
 					}
 				}
 			}
@@ -1586,7 +1615,13 @@ impl EditorState {
 			let payload = serde_json::to_string(&transform).expect(
 				"Transform failed to serialize. The most likely cause is a non-finite component. Check the pointer's ray.",
 			);
-			post_inspector(app, TRANSFORMATION_UPDATE_MESSAGE_TYPE, entity, &payload, "The editor couldn't move the carried mesh.");
+			post_inspector(
+				app,
+				TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+				entity,
+				&payload,
+				"The editor couldn't move the carried mesh.",
+			);
 		}
 	}
 
@@ -1659,7 +1694,8 @@ impl EditorState {
 			return;
 		};
 		let setting = |kind, from, to| {
-			const PLAIN: &str = "The edited value failed to serialize. The most likely cause is a non-finite value. Check the edited field.";
+			const PLAIN: &str =
+				"The edited value failed to serialize. The most likely cause is a non-finite value. Check the edited field.";
 			let [from, to] = [from, to].map(|value: Result<_, serde_json::Error>| value.expect(PLAIN));
 			Action::Setting { kind, from, to }
 		};
@@ -1726,12 +1762,44 @@ impl EditorState {
 		});
 	}
 
-	/// Stands the gizmo at the selection while the editor is open, in the game camera's view, and hides it otherwise.
+	/// Moves the main screen's text on by one frame, in the colors last read from the game's.
+	fn write_picture(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication) {
+		let now = Instant::now();
+		let dt = (self.pictured.replace(now)).map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+		let moves = app.motion() == MotionPreference::Full;
+		let open = engine.ctx().layers.home();
+		let feature = app.renderer_mut().render_feature_mut(self.frame_colors);
+		if !open && engine.ctx().picture.shown == 0.0 {
+			self.pictured = None;
+			return feature.ask(None);
+		}
+		// The characters take the size the editor's font gives them. A second line adds only the line height.
+		let font = Some(kit::theme::VALUE_FONT);
+		let [line, two] = ["#", "#\n#"].map(|text| engine.measure_text(text, font, ascii::EM));
+		let em = Size::new(line.x() / ascii::EM, (two.y() - line.y()) / ascii::EM);
+		let shell = engine.ctx_mut();
+		let grid = ascii::Grid::cover(shell.viewport, em, shell::home::HEIGHT);
+		feature.ask(shell.camera().map(|camera| (camera, grid)));
+		shell.picture.advance(&ascii::Moment {
+			dt,
+			open,
+			moves,
+			grid,
+			// Normalized coordinates point up, and the rows run down.
+			pointer: [(self.pointer.x + 1.0) * 0.5, (1.0 - self.pointer.y) * 0.5],
+			colors: feature.colors(grid),
+		});
+	}
+
+	/// Stands the gizmo at the selection while the editor is open on the scene, in the game camera's view, and hides it
+	/// otherwise.
 	fn place_gizmo(&mut self, engine: &Engine<Shell>) {
-		let open = self.layer.borrow().open;
 		let shell = engine.ctx();
 		let state = &mut self.gizmo;
-		state.target = shell.selection().filter(|_| open).map(|entity| entity.transform.clone());
+		state.target = shell
+			.selection()
+			.filter(|_| shell.layers.editing())
+			.map(|entity| entity.transform.clone());
 		state.camera = shell.camera();
 		if state.target.is_none() || state.tool != shell.tool {
 			state.hovered = None;
@@ -1915,10 +1983,13 @@ impl EditorState {
 	fn restore(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication, handle: Handle) {
 		// The handle is cloned so the application's alley can be borrowed for the spawn.
 		let inspector = app.inspector().clone();
-		let spawned = self.saving.source(handle, |id| saving::read_level(&inspector, id)).and_then(|entities| {
-			let source = serde_json::json!({ "entities": entities }).to_string();
-			inspector.spawn_level(&source, app.alley_mut())
-		});
+		let spawned = self
+			.saving
+			.source(handle, |id| saving::read_level(&inspector, id))
+			.and_then(|entities| {
+				let source = serde_json::json!({ "entities": entities }).to_string();
+				inspector.spawn_level(&source, app.alley_mut())
+			});
 		let root = match spawned {
 			Ok(root) => root,
 			Err(error) => return toast_failure(engine, &format!("The editor couldn't bring the entity back. {error}")),
@@ -2026,7 +2097,8 @@ fn post_inspector(app: &GraphicsApplication, message_type: &str, entity: Handle,
 /// Applies `action`, a change to a component of `entity`, to the editor's copy, and posts it to the game.
 fn post(app: &GraphicsApplication, entity: &mut scene::SceneEntity, action: &Action) -> Result<(), String> {
 	const PLAIN: &str = "The entity failed to serialize. The most likely cause is a non-finite value. Check the edited field.";
-	let refused = |kind: &str| format!("The most likely cause is that the entity has no `{kind}` that takes the change anymore.");
+	let refused =
+		|kind: &str| format!("The most likely cause is that the entity has no `{kind}` that takes the change anymore.");
 	let (message_type, payload) = match action {
 		Action::Transform(delta) => {
 			entity.transform = delta.applied_to(&entity.transform);
@@ -2043,7 +2115,11 @@ fn post(app: &GraphicsApplication, entity: &mut scene::SceneEntity, action: &Act
 				.derive(entity.handle, crate::gameplay::Name::new(name.to_owned()));
 			return Ok(());
 		}
-		Action::Setting { kind: "camera", from, to } => {
+		Action::Setting {
+			kind: "camera",
+			from,
+			to,
+		} => {
 			let mut payload = serde_json::to_value(&entity.camera).expect(PLAIN);
 			interaction::history::change(&mut payload, from, to);
 			let camera = serde_json::from_value::<Camera>(payload).map_err(|_| refused("camera"))?;
@@ -2067,7 +2143,13 @@ fn post(app: &GraphicsApplication, entity: &mut scene::SceneEntity, action: &Act
 /// Removes a carried mesh or light from the scene. A carried prefab hasn't spawned, so it only stops being carried.
 fn remove_carried(app: &GraphicsApplication, carry: interaction::carry::Carry) {
 	if let interaction::carry::Load::Spawned { root, .. } = carry.load {
-		post_inspector(app, DELETE_MESSAGE_TYPE, root, "null", "The editor couldn't remove the carried mesh.");
+		post_inspector(
+			app,
+			DELETE_MESSAGE_TYPE,
+			root,
+			"null",
+			"The editor couldn't remove the carried mesh.",
+		);
 	}
 }
 

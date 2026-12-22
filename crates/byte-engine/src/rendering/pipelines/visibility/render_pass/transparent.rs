@@ -182,7 +182,7 @@ impl TransparentPass {
 	/// Returns `None` while a pipeline is still compiling, which holds the frame back.
 	pub(super) fn prepare(
 		&self,
-		pipeline_manager: &PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		shaders: smallvec::SmallVec<[ghi::PipelineHandle; 2]>,
 		push_constant: MaterialEvaluationPushConstant,
 		dispatch: MeshDispatch,
@@ -192,7 +192,7 @@ impl TransparentPass {
 	) -> Option<TransparentDraw<'_>> {
 		Some(TransparentDraw {
 			pass: self,
-			pipelines: self.pipelines.resolve(pipeline_manager)?,
+			pipelines: self.pipelines.resolve(pipelines)?,
 			shaders,
 			push_constant,
 			dispatch,

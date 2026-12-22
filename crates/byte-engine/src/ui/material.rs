@@ -41,8 +41,6 @@ const MODULE_SETS: [&[&str]; 1] = [&UI_MATERIAL_MODULES];
 const UI_MATERIAL_SOURCE: &str = r#"
 ui_material: fn (
 	pipeline_input: interface {
-		curve_from: vec4f,
-		curve_to: vec2f,
 		pixel_position: vec2f,
 		primitive: u32,
 		uv: vec2f,

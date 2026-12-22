@@ -217,7 +217,7 @@ impl WideSide {
 	/// Gathers [`BodyState`] and initial angular velocity from `motions` for [`WIDTH`] contact sides.
 	#[inline]
 	fn gather(states: &[BodyState], motions: [&BodyMotion; WIDTH], sides: [&Side; WIDTH]) -> Self {
-		let bodies = sides.map(|side| states[side.object]);
+		let bodies = sides.map(|side| states[side.object as usize]);
 		let [x, y, z, inverse_mass] = columns(bodies.map(|body| body.center));
 		let [xx, yy, zz, elasticity] = columns(bodies.map(|body| body.moments));
 		let [xy, xz, yz, friction] = columns(bodies.map(|body| body.products));
@@ -489,7 +489,7 @@ fn prepare(
 	let corners = contacts.map(|contact| contact.corner);
 	let last: [[f32; 3]; WIDTH] = std::array::from_fn(|lane| {
 		if lane < group.len() {
-			last_push([sides[0][lane].object, sides[1][lane].object], corners[lane])
+			last_push([sides[0][lane].object as usize, sides[1][lane].object as usize], corners[lane])
 		} else {
 			[0.0; 3]
 		}

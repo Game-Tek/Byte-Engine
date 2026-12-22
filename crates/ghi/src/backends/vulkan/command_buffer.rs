@@ -3,8 +3,9 @@ use smallvec::SmallVec;
 use utils::{Extent, hash::HashMap};
 
 use super::{
-	AccelerationStructureMemory, Buffer, BufferHandle, BufferRange, BufferTransitionState, CommandBufferInternal, Consumption,
-	Context, Handles, Image, ImageHandle, Swapchain, TextureReadbackStorage, TransitionState, VulkanConsumption,
+	AccelerationStructureMemory, Buffer, BufferHandle, BufferRange, BufferTransitionState, BufferTransitionStates,
+	CommandBufferInternal, Consumption, Context, Handles, Image, ImageHandle, Swapchain, TextureReadbackStorage,
+	TransitionState, VulkanConsumption,
 	utils::{
 		acceleration_structure_access, attachment_image_layout, extent_into_vk_extent, image_aspect_mask,
 		texture_format_and_resource_use_to_image_layout, to_access_flags, to_clear_value, to_load_operation,
@@ -29,8 +30,10 @@ pub struct CommandBufferRecording<'a> {
 	command_buffer: graphics_hardware_interface::CommandBufferHandle,
 	frame_key: Option<FrameKey>,
 	sequence_index: u8,
-	pub(crate) states: HashMap<Handles, TransitionState>,
-	pub(crate) buffer_states: HashMap<Handles, Vec<BufferTransitionState>>,
+	/// Pre-recording whole-resource state entries, restored in reverse order if the recording is dropped unfinished.
+	undo_states: Vec<(Handles, Option<TransitionState>)>,
+	/// Pre-recording ranged buffer state entries, restored in reverse order if the recording is dropped unfinished.
+	undo_buffer_states: Vec<(Handles, Option<BufferTransitionStates>)>,
 	pipeline_bind_point: vk::PipelineBindPoint,
 
 	bound_pipeline: Option<graphics_hardware_interface::PipelineHandle>,
@@ -63,24 +66,48 @@ pub struct CommandBufferRecording<'a> {
 	/// The descriptor consumptions of the batch being planned, kept between batches so collecting them doesn't
 	/// allocate on every draw. It comes from, and returns to, the context's [`PlanningStorage`].
 	consumptions: Vec<Consumption>,
-	/// The emptied vectors of the last applied [`TransitionStateUpdates`], which the next batch plans into. Planning
-	/// borrows the recording immutably, so callers take the vectors out before planning, and applying the planned
-	/// updates puts them back.
-	transition_updates: TransitionStateUpdates,
+	/// The emptied barrier, merge, and state-update buffers of the last applied [`PlannedTransitions`], which the next
+	/// batch plans into. Planning borrows the recording immutably, so callers take the struct out before planning, and
+	/// applying the planned updates puts it back.
+	planned_transitions: PlannedTransitions,
 }
 
 impl Drop for CommandBufferRecording<'_> {
 	fn drop(&mut self) {
-		// The next recording plans into the vectors this one grew.
-		self.device.planning_storage = PlanningStorage {
-			consumptions: std::mem::take(&mut self.consumptions),
-			updates: std::mem::take(&mut self.transition_updates),
-		};
 		if !self.readbacks_finalized {
+			// Restore pre-recording states in reverse order so repeated mutations to one resource revert to its
+			// original entry.
+			for (handle, previous) in self.undo_states.drain(..).rev() {
+				match previous {
+					Some(state) => {
+						self.device.states.insert(handle, state);
+					}
+					None => {
+						self.device.states.remove(&handle);
+					}
+				}
+			}
+			for (handle, previous) in self.undo_buffer_states.drain(..).rev() {
+				match previous {
+					Some(states) => {
+						self.device.buffer_states.insert(handle, states);
+					}
+					None => {
+						self.device.buffer_states.remove(&handle);
+					}
+				}
+			}
 			for handle in std::mem::take(&mut self.texture_readbacks) {
 				self.device.cancel_texture_readback(handle);
 			}
 		}
+		// The next recording plans into the buffers this one grew.
+		self.device.planning_storage = PlanningStorage {
+			consumptions: std::mem::take(&mut self.consumptions),
+			planned: std::mem::take(&mut self.planned_transitions),
+			undo_states: std::mem::take(&mut self.undo_states),
+			undo_buffer_states: std::mem::take(&mut self.undo_buffer_states),
+		};
 		// A recording that executed handed its builds to the context already, so only a dropped one has any left.
 		if let Some(builds) = self.builds.take() {
 			self.device.abandon_recorded_builds(builds);
@@ -93,7 +120,7 @@ mod recording;
 mod transitions;
 
 pub(crate) use transitions::{ImplicitWork, PlanningStorage};
-use transitions::{PlannedTransitions, TransitionStateUpdates, buffer_image_height, buffer_row_length};
+use transitions::{PlannedTransitions, buffer_image_height, buffer_row_length};
 
 #[cfg(test)]
 mod tests {
@@ -101,7 +128,7 @@ mod tests {
 
 	use super::*;
 
-	type BufferStates = HashMap<Handles, Vec<BufferTransitionState>>;
+	type BufferStates = HashMap<Handles, BufferTransitionStates>;
 
 	fn buf(index: usize) -> Handles {
 		Handles::Buffer(BufferHandle::from_index(index))
@@ -162,7 +189,7 @@ mod tests {
 			&states.iter().copied().collect(),
 			buffer_states,
 			consumptions,
-			TransitionStateUpdates::default(),
+			PlannedTransitions::default(),
 			|_| Some(image.expect("Unexpected image lookup.")),
 			|_| Some(buffer.expect("Unexpected buffer lookup.")),
 		)

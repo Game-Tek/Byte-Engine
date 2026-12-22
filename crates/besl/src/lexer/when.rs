@@ -4,7 +4,7 @@
 //! arm bodies, then calls [`WhenDomain::of`], [`WhenDomain::pattern_value`], and [`normalize_arms`] to build a
 //! [`Nodes::When`](super::Nodes::When).
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use super::{LexError, WhenArm, NodeId, Program};
 use crate::parser;
@@ -102,7 +102,7 @@ pub(super) fn normalize_arms<T>(
 	domain: WhenDomain,
 	arms: Vec<(Vec<Option<i64>>, T)>,
 ) -> Result<(Vec<(Vec<i64>, T)>, T), LexError> {
-	let mut seen = HashSet::new();
+	let mut seen = FxHashSet::default();
 	let mut normalized = Vec::with_capacity(arms.len());
 
 	for (values, body) in arms {

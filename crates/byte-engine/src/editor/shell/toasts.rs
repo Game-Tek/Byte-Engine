@@ -4,7 +4,7 @@
 
 use super::{Shell, find_icon};
 use crate::editor::kit;
-use crate::editor::kit::theme::{CORNER, MARGIN, MUTED, SQUIRCLE, TEXT, hex, panel, solid};
+use crate::editor::kit::theme::{CORNER, ERROR, INFO, MARGIN, MUTED, SQUIRCLE, TEXT, WARNING, panel, solid};
 use crate::editor::views::icons;
 use crate::editor::views::toasts::{Corner, WIDTH};
 use crate::ui::animation::{Animation, Smoothing};
@@ -17,10 +17,6 @@ use crate::utils::r#async::select;
 const ENTER: f32 = 24.0;
 /// How fast a card closes on its place: half the distance in this many seconds.
 const HALF_LIFE: f32 = 0.05;
-/// The colors of a note's, a warning's, and an error's icon: Sonner's blue, amber, and red.
-const INFO: crate::utils::RGBA = hex(0x3E9FF5, 1.0);
-const WARNING: crate::utils::RGBA = hex(0xF5A524, 1.0);
-const ERROR: crate::utils::RGBA = hex(0xE5484D, 1.0);
 
 /// Keeps one card per toast, newer cards over older ones, and ages the toasts every frame while any shows.
 pub(super) async fn toasts(ctx: &mut EvaluationContext<Shell>) {
@@ -127,7 +123,7 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 				.role(crate::ui::Role::Alert)
 				.opacity(0.0)
 				.transform(Transform::identity().translate_y(ENTER))
-				.style(panel(1.0))
+				.style(panel())
 		})
 		.await;
 	let mut holder = card
@@ -139,9 +135,7 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 				.flow(flow::center)
 		})
 		.await;
-	let badge = find_icon(&holder, badge)
-		.await
-		.expect("The editor draws its own badge for every toast level.");
+	let badge = find_icon(&holder, badge).await;
 	kit::icon(&mut holder, &badge, 18.0, color).await;
 	// The title over the detail, between the icon and the count, each wrapping to as many lines as it needs; the card
 	// grows to hold them.
@@ -175,9 +169,7 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 		.await
 		.text("", |t| t.font_size(11.0).style([solid(MUTED)]))
 		.await;
-	let cross = find_icon(&card, icons::CLOSE_TOAST)
-		.await
-		.expect("The editor draws its own icon to close a toast.");
+	let cross = find_icon(&card, icons::CLOSE_TOAST).await;
 	let mut close = kit::Button::declare(&mut card, "close", kit::Look::Quiet(TEXT), kit::Face::Icon(&cross, 12.0), |c| {
 		c.width(22.into()).height(22.into()).absolute_position(WIDTH - 32.0, 10.0).label("Dismiss")
 	})
@@ -297,7 +289,7 @@ mod tests {
 
 	#[test]
 	fn a_toast_lands_in_the_top_corner_when_the_pointer_is_where_its_card_would_be() {
-		let mut engine = Engine::with_context(Shell::new(Size::new(800, 600), icons::merged(&[])));
+		let mut engine = Engine::with_context(Shell::new(Size::new(800, 600), icons::defaults()));
 		engine.mount(async |ctx| toasts(ctx).await);
 
 		// The pointer is near the bottom of the bottom-right card's place, so only a card with its real height covers it.

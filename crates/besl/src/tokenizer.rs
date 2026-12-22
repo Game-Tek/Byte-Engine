@@ -32,7 +32,7 @@ pub fn tokenize(source: &str) -> Vec<&str> {
 		}
 	}
 
-	let mut tokens = Vec::new();
+	let mut tokens = Vec::with_capacity(source.len() / 4);
 	let mut chars = source.char_indices().peekable();
 	let mut token_start: Option<usize> = None;
 

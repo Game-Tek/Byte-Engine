@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::{Shell};
 use crate::editor::kit;
-use crate::editor::kit::theme::{CORNER, GLASS_MUTED, MARGIN, SQUIRCLE, panel, solid};
+use crate::editor::kit::theme::{GLASS_MUTED, MARGIN, solid};
 use crate::editor::interaction::bindings::{self, Binding, Held, Situation};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Anchor, Position, Sizing, flow};
@@ -115,21 +115,17 @@ pub(super) async fn preparing(ctx: &mut EvaluationContext<Shell>) {
 
 /// Declares the hidden pill `key`, centered `bottom` units above the window's bottom edge.
 async fn pill(ctx: &mut EvaluationContext<Shell>, key: &'static str, bottom: f32) -> EvaluationContext<Shell> {
-	ctx.element(key)
-		.container(|c| {
-			c.position(Position::anchored(Anchor::Center(0.0), Anchor::End(bottom)))
-				.width(Sizing::fit())
-				.height(HEIGHT.into())
-				.padding(PADDING, 0.0)
-				.corner_radius(CORNER)
-				.corner_exponent(SQUIRCLE)
-				.clip(false)
-				.opacity(0.0)
-				.flow(flow::centered_row_with_gap(HINT_GAP))
-				// Blurred, as the toolbar is, but denser, so its small text reads over a bright sky.
-				.style(panel(0.9))
-		})
-		.await
+	kit::glass(ctx, key, |c| {
+		c.position(Position::anchored(Anchor::Center(0.0), Anchor::End(bottom)))
+			.width(Sizing::fit())
+			.height(HEIGHT.into())
+			.padding(PADDING, 0.0)
+			.opacity(0.0)
+			// It only shows things, so presses pass through it, hidden or not.
+			.hit_testable(false)
+			.flow(flow::centered_row_with_gap(HINT_GAP))
+	})
+	.await
 }
 
 /// Declares `binding` as hint `index` in `bar`: its keycaps, then what it does. Returns the hint's row.
@@ -165,7 +161,7 @@ mod tests {
 
 	#[test]
 	fn the_bar_waits_on_one_timer_while_the_user_is_partway_and_on_nothing_otherwise() {
-		let mut engine = Engine::with_context(Shell::new(Size::new(800, 600), crate::editor::views::icons::merged(&[])));
+		let mut engine = Engine::with_context(Shell::new(Size::new(800, 600), crate::editor::views::icons::defaults()));
 		engine.mount(async |ctx| hint_bar(ctx).await);
 		frame(&mut engine);
 		assert_eq!(engine.next_tick(), None, "an idle bar asked for a tick");

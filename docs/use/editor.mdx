@@ -50,7 +50,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    use byte_engine::editor::views::icons;
 
    let icons = [
-       (icons::ENTITY, "icons/cube.svg"),
+       (icons::MESH_ENTITY, "icons/cube.svg"),
        (icons::PLACE_MESH, "icons/cube.svg"),
    ];
    let mut editor = byte_engine::editor::install(
@@ -86,6 +86,13 @@ says Cmd+K.
    with F5 or Escape. Escape steps back one thing at a time: it cancels what you're carrying or typing, closes the
    palette, and then the editor. Closing the editor also closes the windows of the graphs and textures it opened.
 
+   The first time you open the editor in a run, it starts on the main screen: your running game drawn as text, with
+   the engine's logo and a few actions in the middle. Press Enter or pick **Edit scene** to turn the text
+   back into the picture and start editing. Press Cmd+K or pick **Do anything** to search everything the editor can
+   do, or pick **New level** to create a level file. Later, F5 opens the editor on the scene; to see the main screen
+   again, press Cmd+K and pick **Main screen**. If you ask your system to reduce motion, the text fades in and out and
+   its characters stay still.
+
    If you stop partway through something for a second, a bar at the bottom of the window lists the keys that finish
    it. Hold a gizmo handle still, and it shows how to snap; hold Cmd without pressing a second key, and it shows the
    shortcuts Cmd starts. The bar leaves as soon as you go on.
@@ -106,19 +113,24 @@ says Cmd+K.
    either.
 
    To find an entity, press Cmd+F and type part of its name; an entity without a name goes by its type. Press Enter
-   or click one, and the editor selects it and glides the camera along its view until the entity sits in the middle.
+   or click one, and the editor selects it and glides the camera, without turning it, until the entity sits in the
+   middle of the space beside the drawers. When that space is narrow, the camera stands farther back.
    The camera arrives as the scene list's highlight reaches the entity's row, and jumps there with reduced motion.
    An entity that draws a stored mesh is framed whole, by the box around its mesh; any other entity is framed by its
-   origin, 4 meters away for an entity of scale 1 and farther for larger ones.
+   origin, at least 4 meters away for an entity of scale 1 and farther for larger ones.
 
    The keys move the camera while no field takes text. Click the scene search, or press /, to type in it, and press
    Enter or Escape, or click elsewhere, to give the keys back to the camera.
 
 3. Click an entity in the game view, or its row in the scene list, to select it. Press the Up and Down arrow keys to
-   select the previous or next entity in the list; hold one to keep moving. The properties panel shows the
-   entity's name, its transform while it has one, and its camera or light settings. A light shows its color and
-   intensity in the form it was authored in, such as a temperature in kelvin and a flux in lumens. Its shadow range
-   shows `auto` until you set it; type `auto` to hand it back to the renderer.
+   select the previous or next entity in the list; hold one to keep moving. The panel beside the list, empty until
+   then, joins the entity's row and shows the entity's name, its transform while it has one, and its camera or light
+   settings. A light shows its color and intensity in the form it was authored in, such as a temperature in kelvin and
+   a flux in lumens. Its shadow range shows `auto` until you set it; type `auto` to hand it back to the renderer.
+
+   While an entity is selected, the scene list shrinks to a strip of icons to make room for the panel: a camera, a
+   light bulb, a cube for a mesh, and two tiles for anything else. Rest the pointer on the strip, or search the scene,
+   and the list grows back over the panel for you to pick another entity. Move the pointer away to shrink it again.
 
    To rename the entity, click its name, type the new one, and press Enter; Escape keeps the old name. An entity
    without a name shows its type, which you can type over to name it. Undoing an entity's first name
@@ -263,9 +275,9 @@ says Cmd+K.
 
 ## Add a panel for your entities
 
-Give the entity panel controls of your own, such as a button that makes a character stumble, or a readout of what
-it's doing. A panel belongs to a component type: every entity that has the component shows it at the bottom of the entity
-panel. The panel reaches your game through the inspector, so its commands also work from the console and over HTTP.
+Give an entity's drawer controls of your own, such as a button that makes a character stumble, or a readout of what
+it's doing. A panel belongs to a component type: every entity that has the component shows it at the bottom of its
+drawer. The panel reaches your game through the inspector, so its commands also work from the console and over HTTP.
 
 1. Register the messages your panel sends, on the channel your game listens on. A payload type must derive `Facet`,
    so the inspector can read it from JSON.

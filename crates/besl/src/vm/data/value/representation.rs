@@ -87,17 +87,12 @@ macro_rules! impl_copy_value_variants {
 
 			pub(crate) fn matches_type(&self, expected: &ValueType) -> bool {
 				match (self, expected) {
-					(
-						Value::Struct { value_type, fields },
-						ValueType::Struct {
-							fields: expected_fields, ..
-						},
-					) => {
+					(Value::Struct { value_type, fields }, ValueType::Struct(expected_layout)) => {
 						value_type == expected
-							&& fields.len() == expected_fields.len()
+							&& fields.len() == expected_layout.fields.len()
 							&& fields
 								.iter()
-								.zip(expected_fields)
+								.zip(&expected_layout.fields)
 								.all(|(field, expected_field)| field.matches_type(expected_field.value_type()))
 					}
 					_ => self.value_type() == *expected,
@@ -158,19 +153,19 @@ mod tests {
 
 	/// Returns a struct of type `name` whose fields are `fields` and an inner struct holding `inner`.
 	fn nested(name: &str, fields: [f32; 2], inner: f32) -> Value {
-		let inner_type = ValueType::Struct {
+		let inner_type = ValueType::Struct(Box::new(StructLayout {
 			name: "Inner".to_string(),
 			fields: Vec::new(),
 			size: 4,
 			alignment: 4,
-		};
+		}));
 		Value::Struct {
-			value_type: ValueType::Struct {
+			value_type: ValueType::Struct(Box::new(StructLayout {
 				name: name.to_string(),
 				fields: Vec::new(),
 				size: 12,
 				alignment: 4,
-			},
+			})),
 			fields: vec![
 				Value::F32(fields[0]),
 				Value::F32(fields[1]),

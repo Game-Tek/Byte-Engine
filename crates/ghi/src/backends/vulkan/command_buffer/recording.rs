@@ -9,14 +9,18 @@ impl CommandBufferRecording<'_> {
 		frame_key: Option<FrameKey>,
 		work: ImplicitWork,
 	) -> CommandBufferRecording<'_> {
-		let storage = std::mem::take(&mut device.planning_storage);
+		let mut storage = std::mem::take(&mut device.planning_storage);
+		storage.consumptions.clear();
+		storage.planned.clear();
+		storage.undo_states.clear();
+		storage.undo_buffer_states.clear();
 		let mut recording = CommandBufferRecording {
 			pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
 			command_buffer,
 			frame_key,
 			sequence_index: frame_key.map_or(0, |frame_key| frame_key.sequence_index),
-			states: device.states.clone(),
-			buffer_states: device.buffer_states.clone(),
+			undo_states: storage.undo_states,
+			undo_buffer_states: storage.undo_buffer_states,
 
 			bound_pipeline: None,
 			bound_descriptor_set_handles: SmallVec::new(),
@@ -33,7 +37,7 @@ impl CommandBufferRecording<'_> {
 			readbacks_finalized: false,
 			builds: None,
 			consumptions: storage.consumptions,
-			transition_updates: storage.updates,
+			planned_transitions: storage.planned,
 
 			device,
 		};
@@ -81,9 +85,21 @@ impl CommandBufferRecording<'_> {
 		if let Some(builds) = self.builds.take() {
 			self.device.submit_recorded_builds(builds, completion);
 		}
-		// The recording will be submitted, so its states stop being speculative.
-		self.device.states.extend(std::mem::take(&mut self.states));
-		self.device.buffer_states.extend(std::mem::take(&mut self.buffer_states));
+		// The recording will be submitted, so the in-place state updates stop being speculative.
+		self.undo_states.clear();
+		self.undo_buffer_states.clear();
+	}
+
+	/// Updates one resource's whole-resource transition state in place and logs its prior entry for drop rollback.
+	pub(super) fn set_state(&mut self, handle: Handles, state: TransitionState) {
+		let previous = self.device.states.insert(handle, state);
+		self.undo_states.push((handle, previous));
+	}
+
+	/// Updates one buffer's ranged transition states in place and logs its prior entry for drop rollback.
+	pub(super) fn set_buffer_states(&mut self, handle: Handles, states: BufferTransitionStates) {
+		let previous = self.device.buffer_states.insert(handle, states);
+		self.undo_buffer_states.push((handle, previous));
 	}
 
 	pub(super) fn get_buffer(&self, buffer_handle: BufferHandle) -> &Buffer {
@@ -198,7 +214,7 @@ impl CommandBufferRecording<'_> {
 	pub(super) fn consume_resources_current(
 		&mut self,
 		additional_transitions: impl IntoIterator<Item = Consumption>,
-	) -> TransitionStateUpdates {
+	) -> PlannedTransitions {
 		let mut consumptions = std::mem::take(&mut self.consumptions);
 		let include_read_only = !self.descriptor_resources_initialized;
 		self.ensure_descriptor_bindings();
@@ -282,15 +298,15 @@ impl CommandBufferRecording<'_> {
 			group.extend(consumptions.iter().map(|consumption| consumption.handle));
 		}
 		// An empty batch records no barrier and changes no state, which is the common case for draws after the first.
-		// It still returns the recycled vectors, so applying it hands them back.
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
-		let updates = if consumptions.is_empty() {
+		// It still returns the recycled buffers, so applying it hands them back.
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
+		let planned = if consumptions.is_empty() {
 			transition_scratch
 		} else {
 			self.consume_resources(transition_scratch, consumptions.drain(..))
 		};
 		self.consumptions = consumptions;
-		updates
+		planned
 	}
 
 	/// Gives an image-group member new contents. Returns `false` when `image` belongs to no group.
@@ -302,14 +318,14 @@ impl CommandBufferRecording<'_> {
 			return false;
 		};
 		let handle = Handles::Image(self.get_internal_base_image_handle(image));
-		let mut state = self.states.get(&handle).copied().unwrap_or(TransitionState::new(
+		let mut state = self.device.states.get(&handle).copied().unwrap_or(TransitionState::new(
 			vk::PipelineStageFlags2::empty(),
 			vk::AccessFlags2::empty(),
 			vk::ImageLayout::UNDEFINED,
 		));
 		for other in overwritten {
 			let other = Handles::Image(self.get_internal_base_image_handle(other));
-			if let Some(other) = self.states.get(&other) {
+			if let Some(other) = self.device.states.get(&other) {
 				state.stage |= other.stage | other.last_write_stage;
 				state.access |= other.access | other.last_write_access;
 				state.last_write_stage |= other.last_write_stage;
@@ -317,33 +333,33 @@ impl CommandBufferRecording<'_> {
 			}
 		}
 		state.layout = vk::ImageLayout::UNDEFINED;
-		self.states.insert(handle, state);
+		self.set_state(handle, state);
 		true
 	}
 
 	/// Records the barriers `consumptions` need and keeps the states they leave. Use it for consumptions that don't
 	/// borrow the recording; the others plan with [`Self::consume_resources`] and apply the result.
 	pub(super) fn transition(&mut self, consumptions: impl IntoIterator<Item = Consumption>) {
-		let scratch = std::mem::take(&mut self.transition_updates);
+		let scratch = std::mem::take(&mut self.planned_transitions);
 		self.consume_resources(scratch, consumptions).apply(self);
 	}
 
 	/// Like [`Self::transition`], with consumptions in Vulkan terms.
 	pub(super) fn vulkan_transition(&mut self, consumptions: impl IntoIterator<Item = VulkanConsumption>) {
-		let scratch = std::mem::take(&mut self.transition_updates);
+		let scratch = std::mem::take(&mut self.planned_transitions);
 		self.vulkan_consume_resources(scratch, consumptions).apply(self);
 	}
 
 	/// Plans the barriers `consumptions` need and records them, returning the states they leave behind.
 	///
-	/// `scratch` is the recording's emptied [`TransitionStateUpdates`], which the caller takes from it so planning can
+	/// `scratch` is the recording's emptied [`PlannedTransitions`], which the caller takes from it so planning can
 	/// borrow the recording immutably; applying the result hands it back.
 	#[must_use]
 	pub(super) fn consume_resources(
 		&self,
-		scratch: TransitionStateUpdates,
+		scratch: PlannedTransitions,
 		consumptions: impl IntoIterator<Item = Consumption>,
-	) -> TransitionStateUpdates {
+	) -> PlannedTransitions {
 		self.vulkan_consume_resources(
 			scratch,
 			consumptions
@@ -394,16 +410,16 @@ impl CommandBufferRecording<'_> {
 	/// Flags the passed resources as consumed and records the barriers they need.
 	/// Consumptions are specified directly in Vulkan terms.
 	///
-	/// `scratch` is the recording's emptied [`TransitionStateUpdates`], taken from it as for [`Self::consume_resources`].
+	/// `scratch` is the recording's emptied [`PlannedTransitions`], taken from it as for [`Self::consume_resources`].
 	#[must_use]
 	pub(super) fn vulkan_consume_resources(
 		&self,
-		scratch: TransitionStateUpdates,
+		scratch: PlannedTransitions,
 		consumptions: impl IntoIterator<Item = VulkanConsumption>,
-	) -> TransitionStateUpdates {
+	) -> PlannedTransitions {
 		let mut planned = Self::plan_vulkan_resource_transitions(
-			&self.states,
-			&self.buffer_states,
+			&self.device.states,
+			&self.device.buffer_states,
 			consumptions,
 			scratch,
 			|handle| {
@@ -436,7 +452,7 @@ impl CommandBufferRecording<'_> {
 			};
 		}
 
-		planned.updates
+		planned
 	}
 
 	/// Chains the first barrier on each freshly acquired swapchain image to the acquire semaphore wait.
@@ -481,20 +497,27 @@ impl CommandBufferRecording<'_> {
 		first_use_stage
 	}
 
-	/// Folds repeated whole-resource consumptions of one handle and layout into a single consumption.
+	/// Folds repeated whole-resource consumptions of one handle and layout into a single consumption, reusing `merged`
+	/// and `indices` across batches.
 	///
 	/// Every consumption in a batch is planned against the state from before the batch. Planning a repeat separately,
 	/// such as one per uploaded mip, would emit a second barrier whose old layout the first barrier already replaced.
 	fn merge_repeated_consumptions(
 		consumptions: impl IntoIterator<Item = VulkanConsumption>,
-	) -> SmallVec<[VulkanConsumption; 16]> {
-		const INLINE: usize = 16;
+		merged: &mut Vec<VulkanConsumption>,
+		indices: &mut HashMap<(Handles, vk::ImageLayout), usize>,
+	) {
+		const LINEAR_SEARCH_LIMIT: usize = 16;
+		merged.clear();
+		indices.clear();
 		let consumptions = consumptions.into_iter();
 		let expected = consumptions.size_hint().0;
-		let mut merged = SmallVec::<[VulkanConsumption; INLINE]>::new();
 		merged.reserve(expected);
-		// Batches that fit the inline storage search `merged` directly; an index only pays off for larger ones.
-		let mut indices = None::<HashMap<(Handles, vk::ImageLayout), usize>>;
+		// Small batches search `merged` directly; larger ones index into the reused map.
+		let mut use_index = expected > LINEAR_SEARCH_LIMIT;
+		if use_index {
+			indices.reserve(expected);
+		}
 
 		for consumption in consumptions {
 			if consumption.range.is_some() {
@@ -503,22 +526,23 @@ impl CommandBufferRecording<'_> {
 			}
 
 			let key = (consumption.handle, consumption.layout);
-			if indices.is_none() && (expected > INLINE || merged.len() >= INLINE) {
-				let mut map = HashMap::with_capacity_and_hasher(expected.max(merged.len() + 1), Default::default());
-				map.extend(
+			if !use_index && merged.len() >= LINEAR_SEARCH_LIMIT {
+				indices.reserve(merged.len() + 1);
+				indices.extend(
 					merged
 						.iter()
 						.enumerate()
 						.filter(|(_, entry)| entry.range.is_none())
 						.map(|(index, entry)| ((entry.handle, entry.layout), index)),
 				);
-				indices = Some(map);
+				use_index = true;
 			}
-			let existing = match &indices {
-				Some(indices) => indices.get(&key).copied(),
-				None => merged
+			let existing = if use_index {
+				indices.get(&key).copied()
+			} else {
+				merged
 					.iter()
-					.position(|entry| entry.range.is_none() && (entry.handle, entry.layout) == key),
+					.position(|entry| entry.range.is_none() && (entry.handle, entry.layout) == key)
 			};
 			match existing {
 				Some(index) => {
@@ -526,35 +550,31 @@ impl CommandBufferRecording<'_> {
 					merged[index].access |= consumption.access;
 				}
 				None => {
-					if let Some(indices) = &mut indices {
+					if use_index {
 						indices.insert(key, merged.len());
 					}
 					merged.push(consumption);
 				}
 			}
 		}
-
-		merged
 	}
 
 	/// Plans the barriers that `consumptions` need after `states` and `buffer_states`, and the states they leave.
 	///
-	/// The states go into `updates`, whose emptied vectors the recording passes back in so that planning reuses
-	/// their memory.
+	/// Results go into `planned`, whose emptied buffers the recording passes back in so that planning reuses their
+	/// memory.
 	pub(super) fn plan_vulkan_resource_transitions(
 		states: &HashMap<Handles, TransitionState>,
-		buffer_states: &HashMap<Handles, Vec<BufferTransitionState>>,
+		buffer_states: &HashMap<Handles, BufferTransitionStates>,
 		consumptions: impl IntoIterator<Item = VulkanConsumption>,
-		updates: TransitionStateUpdates,
+		mut planned: PlannedTransitions,
 		mut resolve_image: impl FnMut(ImageHandle) -> Option<(vk::Image, vk::Format)>,
 		mut resolve_buffer: impl FnMut(BufferHandle) -> Option<vk::Buffer>,
 	) -> PlannedTransitions {
-		let mut planned = PlannedTransitions {
-			updates,
-			..Default::default()
-		};
+		planned.clear();
+		Self::merge_repeated_consumptions(consumptions, &mut planned.merged, &mut planned.merge_index);
 
-		for consumption in Self::merge_repeated_consumptions(consumptions) {
+		for consumption in &planned.merged {
 			let handle = consumption.handle;
 			let source_state = states.get(&handle).copied();
 			let mut transition_state = TransitionState::new(consumption.stages, consumption.access, consumption.layout);
@@ -681,7 +701,9 @@ impl CommandBufferRecording<'_> {
 							.push(buffer_barrier(src_stage, src_access, buffer, range));
 					}
 
-					planned.update_buffer_state(handle, range, transition_state, buffer_states);
+					planned
+						.updates
+						.update_buffer_state(handle, range, transition_state, buffer_states);
 					if read_after_read {
 						recorded_state.last_write_stage = transition_state.last_write_stage;
 						recorded_state.last_write_access = transition_state.last_write_access;
@@ -985,7 +1007,7 @@ impl CommandBufferRecording<'_> {
 			}
 		}
 
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
 		let present_transitions = presentation_keys.iter().map(|present_key| {
 			let swapchain = self.get_swapchain(present_key.swapchain);
 			Consumption {
@@ -1009,6 +1031,7 @@ impl CommandBufferRecording<'_> {
 		self.make_host_readable_writes_visible();
 
 		let consumptions = self
+			.device
 			.states
 			.iter()
 			.filter(|(_, state)| state.access == vk::AccessFlags2::TRANSFER_WRITE)
@@ -1019,7 +1042,7 @@ impl CommandBufferRecording<'_> {
 				layout: crate::Layouts::General,
 			});
 
-		let transition_scratch = std::mem::take(&mut self.transition_updates);
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
 		self.consume_resources(transition_scratch, consumptions).apply(self);
 	}
 
@@ -1028,6 +1051,7 @@ impl CommandBufferRecording<'_> {
 	/// The fence the host waits on only makes device writes available; a barrier to the host stage makes them visible.
 	fn make_host_readable_writes_visible(&self) {
 		let (src_stage, src_access) = self
+			.device
 			.states
 			.iter()
 			.filter(|(handle, state)| {

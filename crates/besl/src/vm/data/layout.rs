@@ -2,6 +2,17 @@
 
 use super::super::*;
 
+/// The `StructLayout` struct describes the name, fields, size, and alignment of a struct [`ValueType`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructLayout {
+	pub(in super::super) name: String,
+	pub(in super::super) fields: Vec<BufferMemberLayout>,
+	/// The struct's size, rounded up to `alignment`.
+	pub(in super::super) size: usize,
+	/// The largest alignment of the struct's fields.
+	pub(in super::super) alignment: usize,
+}
+
 /// The `ValueType` enum describes portable BESL values and resource handles used by VM layouts and registers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValueType {
@@ -31,14 +42,7 @@ pub enum ValueType {
 	TextureCube,
 	TextureCubeArray,
 	ArrayTexture2D,
-	Struct {
-		name: String,
-		fields: Vec<BufferMemberLayout>,
-		/// The struct's size, rounded up to `alignment`.
-		size: usize,
-		/// The largest alignment of the struct's fields.
-		alignment: usize,
-	},
+	Struct(Box<StructLayout>),
 }
 
 /// Pairs each fieldless [`ValueType`] with its BESL type name. [`ValueType::name`] and [`ValueType::builtin`] both
@@ -73,7 +77,7 @@ const BUILTIN_VALUE_TYPES: [(&str, ValueType); 26] = [
 ];
 
 impl ValueType {
-	pub const fn size(&self) -> usize {
+	pub fn size(&self) -> usize {
 		match self {
 			ValueType::Bool => 1,
 			ValueType::U8 => 1,
@@ -97,13 +101,13 @@ impl ValueType {
 			| ValueType::TextureCube
 			| ValueType::TextureCubeArray
 			| ValueType::ArrayTexture2D => 0,
-			ValueType::Struct { size, .. } => *size,
+			ValueType::Struct(layout) => layout.size,
 		}
 	}
 
 	/// The byte boundary a value of this type starts on in buffer memory: the alignment of its scalar component, as
 	/// the scalar layout that every GPU backend uses for buffers places it.
-	pub const fn alignment(&self) -> usize {
+	pub fn alignment(&self) -> usize {
 		match self {
 			ValueType::Bool | ValueType::U8 => 1,
 			ValueType::U16
@@ -130,14 +134,14 @@ impl ValueType {
 			| ValueType::TextureCube
 			| ValueType::TextureCubeArray
 			| ValueType::ArrayTexture2D => 1,
-			ValueType::Struct { alignment, .. } => *alignment,
+			ValueType::Struct(layout) => layout.alignment,
 		}
 	}
 
 	/// Names this type the way BESL source spells it.
 	pub(in super::super) fn name(&self) -> &str {
 		match self {
-			ValueType::Struct { name, .. } => name,
+			ValueType::Struct(layout) => &layout.name,
 			builtin => {
 				BUILTIN_VALUE_TYPES
 					.iter()
@@ -159,9 +163,10 @@ impl ValueType {
 	/// Returns the elements of an array value, the `value_0`..`value_N` struct a `T[N]` type resolves to, or `None` for
 	/// any other type.
 	pub(in super::super) fn array_elements(&self) -> Option<&[BufferMemberLayout]> {
-		let ValueType::Struct { fields, .. } = self else {
+		let ValueType::Struct(layout) = self else {
 			return None;
 		};
+		let fields = &layout.fields;
 		let first = fields.first()?;
 		fields
 			.iter()
@@ -175,7 +180,7 @@ impl ValueType {
 
 	pub(in super::super) fn field(&self, name: &str) -> Option<&BufferMemberLayout> {
 		match self {
-			ValueType::Struct { fields, .. } => fields.iter().find(|field| field.name() == name),
+			ValueType::Struct(layout) => layout.fields.iter().find(|field| field.name() == name),
 			_ => None,
 		}
 	}

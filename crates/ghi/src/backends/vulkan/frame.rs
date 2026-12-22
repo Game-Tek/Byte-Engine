@@ -63,7 +63,7 @@ impl Frame<'_> {
 				};
 				vk::SemaphoreSubmitInfo::default().semaphore(semaphore).stage_mask(stage_mask)
 			})
-			.collect::<Vec<_>>();
+			.collect::<smallvec::SmallVec<[vk::SemaphoreSubmitInfo; 4]>>();
 		// ALL_COMMANDS orders the signal after the pre-present layout transition whatever stage wrote last,
 		// as the Khronos swapchain synchronization example allows.
 		let signal_semaphores = present_keys
@@ -77,7 +77,7 @@ impl Frame<'_> {
 					.semaphore(semaphore)
 					.stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
 			})
-			.collect::<Vec<_>>();
+			.collect::<smallvec::SmallVec<[vk::SemaphoreSubmitInfo; 4]>>();
 
 		let submit_info = vk::SubmitInfo2::default()
 			.command_buffer_infos(&command_buffer_infos)

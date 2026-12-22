@@ -178,50 +178,70 @@ fn distance_to_cubic(cubic: &[[f32; 2]; 4], point: [f32; 2]) -> f32 {
 		.fold(f32::INFINITY, f32::min)
 }
 
+/// The curves a stroke must paint as one shape, each with its width.
+fn stroked_curves() -> Vec<(Vec<CurveSegment>, f32)> {
+	let at = |[x, y]: [f32; 2]| CurvePoint::new(x, y);
+	let line = |from, to| CurveSegment::Line { from: at(from), to: at(to) };
+	let cubic = |p: [[f32; 2]; 4]| CurveSegment::Cubic { from: at(p[0]), control0: at(p[1]), control1: at(p[2]), to: at(p[3]) };
+	vec![
+		(vec![cubic([[6.5, 10.25], [34.0, 10.25], [30.0, 52.0], [57.0, 52.75]])], 3.0),
+		(vec![CurveSegment::Quadratic { from: at([8.0, 50.0]), control: at([30.0, 4.0]), to: at([56.0, 44.0]) }], 1.5),
+		(vec![line([9.0, 9.5], [52.25, 40.0])], 2.0),
+		// A smooth joint, then corners as sharp as a hairpin, whose round joins overlap both of their segments.
+		(vec![line([8.0, 10.0], [30.0, 10.0]), line([30.0, 10.0], [50.0, 10.0]), line([50.0, 10.0], [50.0, 40.0]), line([50.0, 40.0], [44.0, 12.0])], 6.0),
+		// A bend that crosses itself, and two runs that cross without touching ends.
+		(vec![cubic([[8.0, 50.0], [90.0, 0.0], [-26.0, 0.0], [56.0, 50.0]])], 4.0),
+		(vec![line([8.0, 8.0], [56.0, 56.0]), line([56.0, 8.0], [8.0, 56.0])], 5.0),
+		// A quarter circle symmetric about a diagonal of pixel centers, where pieces are equally close.
+		(vec![line([40.0, 8.5], [18.5, 8.5]), cubic([[18.5, 8.5], [12.98, 8.5], [8.5, 12.98], [8.5, 18.5]]), line([8.5, 18.5], [8.5, 40.0])], 1.0),
+	]
+}
+
 #[test]
-fn ui_shaders_besl_vm_draw_an_analytic_curve_without_seams() {
+fn a_stroke_covers_each_pixel_once_wherever_its_curve_meets_itself() {
 	let arena = bumpalo::Bump::new();
 	let extent = 64u32;
-	for (segment, stroke_width) in [
-		(CurveSegment::Cubic { from: CurvePoint::new(6.5, 10.25), control0: CurvePoint::new(34.0, 10.25), control1: CurvePoint::new(30.0, 52.0), to: CurvePoint::new(57.0, 52.75) }, 3.0),
-		(CurveSegment::Quadratic { from: CurvePoint::new(8.0, 50.0), control: CurvePoint::new(30.0, 4.0), to: CurvePoint::new(56.0, 44.0) }, 1.5),
-		(CurveSegment::Line { from: CurvePoint::new(9.0, 9.5), to: CurvePoint::new(52.25, 40.0) }, 2.0),
-	] {
-		let cubic = match segment {
-			CurveSegment::Cubic { from, control0, control1, to } => [from, control0, control1, to].map(|p| [p.x, p.y]),
-			CurveSegment::Quadratic { from, control, to } => {
-				let third = |a: CurvePoint, b: CurvePoint| [a.x + (b.x - a.x) * 2.0 / 3.0, a.y + (b.y - a.y) * 2.0 / 3.0];
-				[[from.x, from.y], third(from, control), third(to, control), [to.x, to.y]]
-			}
-			CurveSegment::Line { from, to } => [[from.x, from.y], [from.x, from.y], [to.x, to.y], [to.x, to.y]],
-		};
+	for (segments, stroke_width) in stroked_curves() {
+		let cubics: Vec<_> = segments
+			.iter()
+			.map(|segment| match *segment {
+				CurveSegment::Cubic { from, control0, control1, to } => [from, control0, control1, to].map(|p| [p.x, p.y]),
+				CurveSegment::Quadratic { from, control, to } => {
+					let third = |a: CurvePoint, b: CurvePoint| [a.x + (b.x - a.x) * 2.0 / 3.0, a.y + (b.y - a.y) * 2.0 / 3.0];
+					[[from.x, from.y], third(from, control), third(to, control), [to.x, to.y]]
+				}
+				CurveSegment::Line { from, to } => [[from.x, from.y], [from.x, from.y], [to.x, to.y], [to.x, to.y]],
+			})
+			.collect();
+		let bends = segments.iter().any(|segment| matches!(segment, CurveSegment::Cubic { .. }));
 		let list = UiDrawList {
 			layout_size: [extent as f32; 2],
-			curves: vec![UiCurveDrawElement { stroke_width, ..curve_element(vec![segment.clone()]) }],
+			curves: vec![UiCurveDrawElement { stroke_width, ..curve_element(segments) }],
 			..Default::default()
 		};
 		let (primitives, _, masks, _) = build(&list, Extent::square(extent), &arena);
 		let mut vertex = UiVertexVm::new(&primitives, masks.entries(), [extent as f32; 2]);
 		let mut fragment = UiFragmentVm::new(&primitives, &[UiClipMaskEntry::NONE], None);
 
-		let mut coverage = vec![(0.0f32, 0u32); (extent * extent) as usize];
+		let mut painted = vec![(0.0f32, 0u32); (extent * extent) as usize];
 		for piece in 0..primitives.len() as u32 {
 			rasterize_primitive(&mut vertex, &mut fragment, piece, |[x, y], color| {
 				if x >= 0 && y >= 0 && x < extent as i32 && y < extent as i32 && color[3] > 0.0 {
-					let pixel = &mut coverage[(y as u32 * extent + x as u32) as usize];
-					pixel.0 += color[3] * (1.0 - pixel.0);
-					pixel.1 += 1;
+					let pixel = &mut painted[(y as u32 * extent + x as u32) as usize];
+					*pixel = (color[3], pixel.1 + 1);
 				}
 			});
 		}
 
-		let tol = if matches!(segment, CurveSegment::Cubic { .. }) { CURVE_QUADRATIC_TOLERANCE_PIXELS + 0.01 } else { 0.001 };
+		let tol = if bends { CURVE_QUADRATIC_TOLERANCE_PIXELS + 0.01 } else { 0.001 };
 		for y in 0..extent {
 			for x in 0..extent {
-				let (alpha, pieces) = coverage[(y * extent + x) as usize];
-				let expected = (0.5 - (distance_to_cubic(&cubic, [x as f32 + 0.5, y as f32 + 0.5]) - stroke_width * 0.5)).clamp(0.0, 1.0);
-				assert!((alpha - expected).abs() < tol, "{segment:?} ({x}, {y}): {alpha} vs {expected}");
-				assert!(pieces <= 1, "{segment:?} ({x}, {y}): {pieces} pieces");
+				let (alpha, times) = painted[(y * extent + x) as usize];
+				let center = [x as f32 + 0.5, y as f32 + 0.5];
+				let distance = cubics.iter().map(|cubic| distance_to_cubic(cubic, center)).fold(f32::INFINITY, f32::min);
+				let expected = (0.5 - (distance - stroke_width * 0.5)).clamp(0.0, 1.0);
+				assert!((alpha - expected).abs() < tol, "{cubics:?} ({x}, {y}): {alpha} vs {expected}");
+				assert!(times <= 1, "{cubics:?} ({x}, {y}): painted {times} times");
 			}
 		}
 	}

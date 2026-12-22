@@ -7,7 +7,7 @@
 //! fits the room between them; [`fits`] decides, [`Shell::drawer_open`] carries the decision, and [`hold`] moves the
 //! drawers by it. What the base shows stays centered in the open room, [`open_room`].
 
-use super::{PROPERTIES_WIDTH, SIDEBAR_WIDTH, Shell};
+use super::{PANEL_WIDTH, Shell};
 use crate::editor::kit::theme::{INSET, TextRole, hex, solid};
 use crate::editor::kit;
 use crate::ui::flow;
@@ -20,14 +20,6 @@ const TITLE_HEIGHT: f32 = 22.0;
 
 /// Which side of the window a drawer runs against, which indexes [`Shell::drawers`].
 pub(super) use kit::Side;
-
-/// How wide the drawer on `side` is: the left as wide as the scene drawer, the right as the properties panel.
-const fn side_width(side: Side) -> f32 {
-	match side {
-		Side::Left => SIDEBAR_WIDTH,
-		Side::Right => PROPERTIES_WIDTH,
-	}
-}
 
 /// Whether content `width` pixels wide fits between `drawers`, the widths of a window's left and right drawers, 0 for
 /// one it doesn't have, in a window `window` pixels wide, so the drawers can show.
@@ -77,7 +69,7 @@ impl Drawer {
 	/// last drawers of the window left off, so one declared again as the window resizes doesn't move. It records its
 	/// width in [`Shell::drawers`], which the room between the drawers is measured by.
 	pub(super) async fn declare(ctx: &mut EvaluationContext<Shell>, side: Side, name: &str, detail: &str) -> Self {
-		let width = side_width(side);
+		let width = PANEL_WIDTH;
 		let (viewport, shown, open) = ctx
 			.with(move |shell: &mut Shell| {
 				shell.drawers[side as usize] = width;

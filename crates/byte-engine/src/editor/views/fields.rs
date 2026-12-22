@@ -1,4 +1,4 @@
-//! The values the properties panel edits: an entity's position, rotation, and scale, a camera's settings, and a
+//! The values the entity's drawer edits: an entity's position, rotation, and scale, a camera's settings, and a
 //! light's. This module says how each one reads from an entity, shows, scrubs, reads typed text, and changes the
 //! entity.
 //!
@@ -49,7 +49,7 @@ enum Scrub {
 	Exponential(f32),
 }
 
-/// The `Setting` struct is one value the properties panel shows as a field.
+/// The `Setting` struct is one value the entity's drawer shows as a field.
 #[derive(Debug)]
 pub(crate) struct Setting {
 	target: Target,

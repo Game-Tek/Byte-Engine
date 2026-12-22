@@ -372,9 +372,10 @@ pub struct SerializableResource {
 /// Keeps the first occurrence of each referenced ID, so a model that names a resource twice records it once.
 #[cfg(debug_assertions)]
 fn unique_references(references: Vec<&str>) -> Vec<String> {
+	let mut seen = utils::hash::HashSet::with_capacity_and_hasher(references.len(), Default::default());
 	let mut unique: Vec<String> = Vec::with_capacity(references.len());
 	for id in references {
-		if !unique.iter().any(|existing| existing == id) {
+		if seen.insert(id) {
 			unique.push(id.to_string());
 		}
 	}

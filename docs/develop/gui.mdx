@@ -817,7 +817,8 @@ cost on both sides. It takes 64 bytes, one cache line.
 - `header` packs the kind, the index into the mask table, and the index into
   the paint table. `data0` packs what a kind needs in integers: a rectangle's
   corner exponent, its rounded and stroked flags, and its edge fade's mask
-  index; a sector's full turn flag; a trapezoid's vertical and stroke flags; a curve piece's slice and caps. The helpers
+  index; a sector's full turn flag; a trapezoid's vertical and stroke flags; a curve piece's place in its
+  curve and the curve's piece count. The helpers
   in `data.rs` (`shape_bits`, `curve_bits`, and the `UiPrimitive` accessors)
   pack them, and the decoders at the end of `layouts/ui.besl` read them.
 - A gradient's axis and end color, and a material fill's placement, live in the
@@ -871,6 +872,7 @@ changed, with no change to what a fill runs:
 | Measure an inset shadow's shape before its blur instead of after | 5 percent slower |
 | Remove shadows, backdrop blurs, and sectors from the shader | 6 percent faster |
 | Remove every kind but the rectangle | 13 percent faster |
+| Give each curve pixel to the closest piece of the whole curve, instead of the closest of one segment | 4 percent slower |
 
 The steps depend on the whole compiled shader, so they can't be read from the
 source. Time a change instead of reasoning about it.
@@ -1067,22 +1069,40 @@ when a blur runs.
 
 ### Curves
 
-Curves are evaluated on the GPU. The CPU doesn't flatten, clip, or cache them:
-it converts each segment to a cubic in pixels, picks how many pieces to draw it
-in, and writes that many copies of the control points. The vertex shader cuts
-piece `k` out of the cubic, fits the quadratic closest to it, and bounds it
-with a box along its chord. The fragment shader finds the closest point on that
-quadratic in closed form and shades by the exact distance. A line or a quadratic
-is exact, and a cubic stays within 0.05 pixels.
+The CPU doesn't flatten, clip, or cache curves. It converts each segment to a
+cubic in pixels, cuts the cubic into pieces, and writes the quadratic closest to
+each piece as one record. The vertex shader bounds a piece with a box along its
+chord. The fragment shader finds the closest point on a quadratic in closed form
+and shades by the exact distance. A line or a quadratic is exact, and a cubic
+stays within 0.05 pixels.
 
 The piece count grows with how far the curve bends and with zoom, so a straight
 line is one piece at any length and a typical node-graph wire is six to eight.
 
-Each pixel is shaded by exactly one piece of a segment, the one whose part of the
-curve it's closest to, so translucent strokes have no seams. Path ends and
-corners are round. Where two segments meet smoothly, neither draws a cap. At a
-corner, the segment that starts there rounds it, and a translucent stroke is
-blended twice where that cap overlaps the previous segment.
+[A stroke is one shape](/docs/reference/gui/styles#curve-strokes), but the boxes
+of its pieces overlap at every joint, corner, and crossing, and the layer blends
+each box. So `curve_coverage` gives each pixel to one piece, the one whose part
+of the curve is closest. Each piece works that out for itself: it runs the same
+loop over all of the curve's records and paints only when the answer is itself.
+The loop rules most pieces out by their control points' box. Its cost grows with
+the pieces in the curve, so split a chart of thousands of segments into several
+curves. On an Apple M4, a screen full of overlapping one-segment wires takes
+about 16 percent longer than when a piece compared itself only to its neighbors.
+
+Rules a change must keep:
+
+- Write a curve's records one after another, all of them or none. Each piece
+  finds the others by its place in the curve, which `curve_bits` packs.
+- Every piece must do the same arithmetic on the same values. Two pieces can be
+  equally close to a pixel, and any difference in rounding then paints it twice
+  or not at all. That's why `laid_out_pixel` takes a curve's pixel from the
+  fragment's own position instead of the interpolated one, which rounds
+  differently in each box.
+- Don't start the loop at the piece itself or stop it early for one piece.
+
+`a_stroke_covers_each_pixel_once_wherever_its_curve_meets_itself` in
+`ui/render_pass/tests/shapes.rs` guards the coverage of joints, corners, and
+crossings.
 
 A curve's clip is tested per pixel because its quads aren't axis aligned.
 Every other element is still trimmed on the CPU.

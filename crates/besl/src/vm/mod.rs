@@ -15,7 +15,7 @@ pub use error::VmError;
 pub use half::f16;
 use instruction::*;
 use data::layout::DescriptorLayout;
-pub use data::layout::{BufferLayout, BufferMemberLayout, ValueType};
+pub use data::layout::{BufferLayout, BufferMemberLayout, StructLayout, ValueType};
 use operator::*;
 use runtime::program::{CallReturn, ExecutableFunction, ExecutionFrame, ExecutionState};
 pub use runtime::program::{ExecutableProgram, ExecutionConfig, Lane, SpecializationValues, TileInvocation};

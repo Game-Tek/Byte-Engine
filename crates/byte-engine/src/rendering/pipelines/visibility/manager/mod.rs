@@ -77,7 +77,7 @@ use super::shadows::shadow_selection::{
 	make_point_shadow_view, retain_layout, sun_cascade_view,
 };
 use super::shadows::shadow_updates::{
-	DEFAULT_SHADOW_UPDATE_TEXELS, ShadowMapStates, ShadowViews, drawn_cascade_view, undrawn_cascade_view,
+	DEFAULT_SHADOW_UPDATE_TEXELS, ShadowMapStates, ShadowUpdatePlan, ShadowViews, drawn_cascade_view, undrawn_cascade_view,
 };
 use super::shadows::virtual_shadows::{
 	DirectionalShadowTechnique, ShaderVirtualShadowFrame, VirtualShadowLevels, VirtualShadowSettings,
@@ -1040,6 +1040,8 @@ struct VisibilityWorld {
 	shadow_slots: ShadowSlots,
 	/// What every shadow map was drawn with, so maps that don't draw this frame keep their view.
 	shadow_states: ShadowMapStates,
+	/// Reusable per-frame shadow view buffers filled during preparation and read on commit.
+	shadow_views: ShadowViews,
 	/// The virtual shadow map's level placement the GPU last recorded, which the next placement scrolls from.
 	virtual_shadow_levels: Option<VirtualShadowLevels>,
 	/// Instance range and prior count changed since the last VSM update so removals also invalidate pages.
@@ -1326,6 +1328,7 @@ impl VisibilityPipelineManager {
 				shadow_layout: ShadowLayout::default(),
 				shadow_slots: ShadowSlots::new(),
 				shadow_states: ShadowMapStates::default(),
+				shadow_views: ShadowViews::default(),
 				virtual_shadow_levels: None,
 				virtual_shadow_changes: 0..0,
 				virtual_shadow_records: 0,
@@ -2159,70 +2162,12 @@ impl VisibilityWorld {
 		probes
 	}
 
-	/// Computes frustum-fitted sun cascades (empty for VSM suns) and per-map shadow views using `ies_scales`.
-	fn shadow_views(
-		&self,
-		sink: &Sink,
-		shadows: &ShadowLightSelection<'_>,
-		ies_scales: &[(f32, Option<IesProfileTexture>)],
-	) -> (SunCascades, ShadowViews) {
-		let cascade_suns = if shadows.virtual_suns { &[][..] } else { &shadows.suns[..] };
-		let cascades: SunCascades = cascade_suns
-			.iter()
-			.map(|sun| {
-				csm::make_cascade_frames(
-					sink.view(),
-					sun.direction,
-					SHADOW_CASCADE_COUNT,
-					self.settings.directional_shadow_map_resolution,
-					self.settings.cascade_splits(),
-				)
-				.collect::<SmallVec<[_; SHADOW_CASCADE_COUNT]>>()
-				.into_inner()
-				.expect("Cascade count does not match the shadow views. The most likely cause is that make_cascade_frames was called with another cascade count.")
-			})
-			.collect();
-		let views = ShadowViews {
-			#[cfg(debug_assertions)]
-			probes: self.shadow_probes(sink),
-			cascades: cascades
-				.iter()
-				.map(|frames| {
-					std::array::from_fn(|cascade| ShaderViewData {
-						far: frames[cascade].slice_far,
-						..ShaderViewData::from(frames[cascade].view)
-					})
-				})
-				.collect(),
-			cones: shadows
-				.cones
-				.iter()
-				.map(|cone| {
-					let scale = ies_scales[cone.index].0;
-					make_cone_shadow_view(cone.light, cone.transform, SHADOW_DEFAULT_EXPOSURE_SCALE, scale).into()
-				})
-				.collect(),
-			points: shadows
-				.points
-				.iter()
-				.map(|point| {
-					let scale = ies_scales[point.index].0;
-					std::array::from_fn(|face| {
-						make_point_shadow_view(point.light, point.transform, face, SHADOW_DEFAULT_EXPOSURE_SCALE, scale).into()
-					})
-				})
-				.collect(),
-		};
-		(cascades, views)
-	}
-
 	/// Uploads camera views (view 0 = first sink) and shadow views (drawn view for cached maps, or CPU fit for [`super::render_pass::CascadeFitPass`]).
 	fn write_views(
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		sinks: &[Sink],
-		current: &ShadowViews,
-		states: &ShadowMapStates,
+		plan: &ShadowUpdatePlan,
 	) {
 		if sinks.is_empty() {
 			return;
@@ -2237,25 +2182,71 @@ impl VisibilityWorld {
 		let first = sink_views[0];
 		views[..CAMERA_VIEW_OFFSET].fill(first);
 		let gpu_fit = self.settings.cascade_fitting == CascadeFitting::Receivers;
+		let current = &self.shadow_views;
+		let states = &self.shadow_states;
 		for (slot, cascades) in current.cascades.iter().enumerate() {
-			for (cascade, current) in cascades.iter().enumerate() {
-				views[sun_cascade_view(slot) + cascade] = match states.cascade_view(slot, cascade) {
-					_ if gpu_fit => *current,
-					Some(drawn) => drawn_cascade_view(&drawn, current.far),
-					None => undrawn_cascade_view(current),
+			for (cascade, current_view) in cascades.iter().enumerate() {
+				views[sun_cascade_view(slot) + cascade] = match plan.cascade_view(states, current, slot, cascade) {
+					_ if gpu_fit => *current_view,
+					Some(drawn) => drawn_cascade_view(&drawn, current_view.far),
+					None => undrawn_cascade_view(current_view),
 				};
 			}
 		}
-		for (position, current) in current.cones.iter().enumerate() {
-			views[CONE_SHADOW_VIEW_OFFSET + position] = states.cone_view(position).unwrap_or(*current);
+		for (position, current_view) in current.cones.iter().enumerate() {
+			views[CONE_SHADOW_VIEW_OFFSET + position] = plan.cone_view(states, current, position).unwrap_or(*current_view);
 		}
 		for (position, faces) in current.points.iter().enumerate() {
-			for (face, current) in faces.iter().enumerate() {
-				views[POINT_SHADOW_VIEW_OFFSET + position * POINT_SHADOW_FACE_COUNT + face] =
-					states.point_face_view(position, face).unwrap_or(*current);
+			for (face, current_view) in faces.iter().enumerate() {
+				views[POINT_SHADOW_VIEW_OFFSET + position * POINT_SHADOW_FACE_COUNT + face] = plan
+					.point_face_view(states, current, position, face)
+					.unwrap_or(*current_view);
 			}
 		}
 	}
+}
+
+/// Computes frustum-fitted sun cascades (empty for VSM suns) and fills `out` with per-map shadow views using `ies_scales`.
+fn fill_shadow_views(
+	settings: &VisibilityPipelineSettings,
+	sink: &Sink,
+	shadows: &ShadowLightSelection<'_>,
+	ies_scales: &[(f32, Option<IesProfileTexture>)],
+	out: &mut ShadowViews,
+) -> SunCascades {
+	let cascade_suns = if shadows.virtual_suns { &[][..] } else { &shadows.suns[..] };
+	let cascades: SunCascades = cascade_suns
+		.iter()
+		.map(|sun| {
+			csm::make_cascade_frames(
+				sink.view(),
+				sun.direction,
+				SHADOW_CASCADE_COUNT,
+				settings.directional_shadow_map_resolution,
+				settings.cascade_splits(),
+			)
+			.collect::<SmallVec<[_; SHADOW_CASCADE_COUNT]>>()
+			.into_inner()
+			.expect("Cascade count does not match the shadow views. The most likely cause is that make_cascade_frames was called with another cascade count.")
+		})
+		.collect();
+	out.cascades.extend(cascades.iter().map(|frames| {
+		std::array::from_fn(|cascade| ShaderViewData {
+			far: frames[cascade].slice_far,
+			..ShaderViewData::from(frames[cascade].view)
+		})
+	}));
+	out.cones.extend(shadows.cones.iter().map(|cone| {
+		let scale = ies_scales[cone.index].0;
+		ShaderViewData::from(make_cone_shadow_view(cone.light, cone.transform, SHADOW_DEFAULT_EXPOSURE_SCALE, scale))
+	}));
+	out.points.extend(shadows.points.iter().map(|point| {
+		let scale = ies_scales[point.index].0;
+		std::array::from_fn(|face| {
+			make_point_shadow_view(point.light, point.transform, face, SHADOW_DEFAULT_EXPOSURE_SCALE, scale).into()
+		})
+	}));
+	cascades
 }
 
 /// Returns the model matrix `handle` is shown at, or the identity when it has no transform.

@@ -74,7 +74,7 @@ pub struct Context {
 	pub(super) counter_results: Vec<[u64; 2]>,
 
 	pub(super) states: HashMap<super::Handles, TransitionState>,
-	pub(super) buffer_states: HashMap<super::Handles, Vec<super::BufferTransitionState>>,
+	pub(super) buffer_states: HashMap<super::Handles, super::BufferTransitionStates>,
 
 	/// The new buffer copies in device memory that the next recording zero-fills before its own commands, so no command
 	/// reads uninitialized memory. See [`Self::queue_buffer_clear`].

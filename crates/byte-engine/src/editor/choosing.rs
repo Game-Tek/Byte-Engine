@@ -27,9 +27,10 @@ impl EditorState {
 		};
 		// The textures palette answers the parameter that opened it.
 		if let Some(views::palette::Scope::Textures(parameter)) = palette {
-			engine
-				.ctx_mut()
-				.queue(shell::ShellAction::EditVariant(parameter, serde_json::Value::String(entry.label.clone())));
+			engine.ctx_mut().queue(shell::ShellAction::EditVariant(
+				parameter,
+				serde_json::Value::String(entry.label.clone()),
+			));
 			return;
 		}
 		if let Some(views::palette::Scope::Folders(what)) = &palette {
@@ -44,12 +45,7 @@ impl EditorState {
 	}
 
 	/// Opens the palette on `scope` over what's open, which offers new variants of the open graph's materials.
-	pub(super) fn open_palette(
-		&mut self,
-		engine: &mut Engine<Shell>,
-		app: &GraphicsApplication,
-		scope: views::palette::Scope,
-	) {
+	pub(super) fn open_palette(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication, scope: views::palette::Scope) {
 		// The editor lists the waypoints itself, from the scene or the gym; the inspector lists everything else.
 		let entries = match scope {
 			views::palette::Scope::Waypoints => (self.waypoints(engine).into_iter().enumerate())
@@ -65,7 +61,15 @@ impl EditorState {
 					)
 				})
 				.collect(),
-			_ => palette_entries(app, &scope, engine.ctx().layers.graph().map(|graph| graph.id.as_str())),
+			_ => {
+				let layers = &engine.ctx().layers;
+				let mut entries = palette_entries(app, &scope, layers.graph().map(|graph| graph.id.as_str()));
+				// Only the window that shows the scene has a main screen to go back to.
+				if scope == views::palette::Scope::All && matches!(layers.top(), Some(Layer::Scene)) {
+					entries.push(views::palette::Entry::new("Main screen", views::palette::Kind::MainScreen));
+				}
+				entries
+			}
 		};
 		// A thumbnail read before may be stale, since its source can change while the editor runs.
 		self.thumbnails.refresh();
@@ -126,6 +130,9 @@ impl EditorState {
 		held: bool,
 	) {
 		let id = entry.label.as_str();
+		if entry.kind.shows_scene() {
+			engine.ctx_mut().layers.close(|layer| matches!(layer, Layer::Home));
+		}
 		match entry.kind {
 			views::palette::Kind::Node => {
 				if let Some(graph) = engine.ctx_mut().layers.graph_mut()
@@ -162,6 +169,7 @@ impl EditorState {
 				};
 				return self.open_palette(engine, app, scope);
 			}
+			views::palette::Kind::MainScreen => return engine.ctx_mut().layers.push(Layer::Home),
 			views::palette::Kind::BrowseGym => return self.open_palette(engine, app, views::palette::Scope::Gyms),
 			views::palette::Kind::Gym => return self.open_gym(engine, app, id),
 			views::palette::Kind::Waypoint(index) => return self.go_to(engine, app, index),
@@ -274,12 +282,7 @@ pub(super) fn edit_texture(
 }
 
 /// Writes the parameter the variant window changed to the variant's file, which the game then bakes again.
-pub(super) fn edit_variant(
-	engine: &mut Engine<Shell>,
-	app: &GraphicsApplication,
-	name: &str,
-	value: serde_json::Value,
-) {
+pub(super) fn edit_variant(engine: &mut Engine<Shell>, app: &GraphicsApplication, name: &str, value: serde_json::Value) {
 	let Some(variant) = engine.ctx_mut().layers.variant_mut() else {
 		return;
 	};

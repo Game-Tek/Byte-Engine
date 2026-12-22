@@ -106,7 +106,7 @@ fn primitives_merge_every_element_type_in_painter_order() {
 #[test]
 fn clip_masks_scale_to_viewport_pixels_and_are_shared() {
 	let arena = bumpalo::Bump::new();
-	let mask = Some(DrawClipMask {
+	let mask = DrawClipMask {
 		position: [10.0, 20.0],
 		size: [30.0, 40.0],
 		edges: [1.0, 2.0, 3.0, 4.0],
@@ -114,9 +114,10 @@ fn clip_masks_scale_to_viewport_pixels_and_are_shared() {
 		corner_exponent: 3.0,
 		rotation: Rotation { cos: 0.0, sin: 1.0, x: 7.0, y: 9.0 },
 		motion: 0,
-	});
-	let with_mask = || UiDrawElement { place: UiDrawPlace { clip_mask: mask, size: [50.0; 2], ..Default::default() }, ..draw_element(0.0, 2.0) };
-	let list = elements_list([100.0; 2], vec![with_mask(), draw_element(0.0, 2.0), with_mask()]);
+	};
+	let mask_index = std::num::NonZeroU32::new(1);
+	let with_mask = || UiDrawElement { place: UiDrawPlace { clip_mask: mask_index, size: [50.0; 2], ..Default::default() }, ..draw_element(0.0, 2.0) };
+	let list = UiDrawList { clip_masks: vec![mask], ..elements_list([100.0; 2], vec![with_mask(), draw_element(0.0, 2.0), with_mask()]) };
 	let (primitives, _, masks, _) = build(&list, Extent::rectangle(200, 300), &arena);
 
 	assert_eq!(primitives.iter().map(|p| p.mask()).collect::<Vec<_>>(), [1, 0, 1]);
@@ -132,7 +133,7 @@ fn elements_that_draw_nothing_take_no_capacity_and_a_full_buffer_reports_truncat
 	let hidden = [
 		UiDrawElement { paint: UiPaint::flat([1.0, 1.0, 1.0, 0.0]), ..draw_element(0.0, 2.0) },
 		UiDrawElement { place: UiDrawPlace { size: [50.0; 2], clip: Some(DrawClip { position: [80.0; 2], size: [10.0; 2] }), ..Default::default() }, ..draw_element(0.0, 2.0) },
-		UiDrawElement { layer_kind: LayerKind::Stroke { widths: [f32::NAN; 4] }, stroke_widths: [f32::NAN; 4], ..draw_element(0.0, 2.0) },
+		UiDrawElement { layer_kind: LayerKind::Stroke { widths: [f32::NAN; 4] }, ..draw_element(0.0, 2.0) },
 	];
 	let mut elements: Vec<_> = hidden.iter().cycle().take(MAX_UI_PRIMITIVES + 3).copied().collect();
 	elements.push(draw_element(0.0, 2.0));
@@ -153,25 +154,31 @@ fn curve_list(curve: UiCurveDrawElement) -> UiDrawList {
 }
 
 #[test]
-fn curve_segments_become_pieces_of_the_cubic_that_traces_them() {
+fn curve_segments_become_joined_pieces() {
 	let arena = bumpalo::Bump::new();
 	let (primitives, output, ..) = build(&curve_list(curve_element(vec![cubic_wire()])), Extent::square(200), &arena);
-	let count = primitives.len() as u32;
+	let count = primitives.len();
 	assert!((2..=16).contains(&count), "piece count {count}");
-	assert_eq!(output.steps.as_slice(), [UiStep::Draw { first: 1, count }]);
+	assert_eq!(output.steps.as_slice(), [UiStep::Draw { first: 1, count: count as u32 }]);
 	for (piece, p) in primitives.iter().enumerate() {
-		assert_eq!((p.kind(), p.bounds, p.a, p.radii[0]), (UI_KIND_CURVE, [20.0, 40.0, 100.0, 40.0], [100.0, 160.0, 180.0, 160.0], 4.0));
-		assert_eq!(p.data0, curve_bits(piece as u32, count, UI_CURVE_CAP_START | UI_CURVE_CAP_END));
+		assert_eq!((p.kind(), p.radii[0], p.data0), (UI_KIND_CURVE, 4.0, curve_bits(piece, count)));
+	}
+	assert_eq!(primitives[0].bounds[..2], [20.0, 40.0]);
+	assert_eq!(primitives[count - 1].a[..2], [180.0, 160.0]);
+	for pair in primitives.windows(2) {
+		assert_eq!(pair[0].a[..2], pair[1].bounds[..2]);
 	}
 
 	let list = curve_list(curve_element(vec![
 		CurveSegment::Line { from: CurvePoint::new(0.0, 0.0), to: CurvePoint::new(30.0, 60.0) },
+		CurveSegment::Line { from: CurvePoint::new(5.0, 5.0), to: CurvePoint::new(5.0, 5.0) },
 		CurveSegment::Quadratic { from: CurvePoint::new(0.0, 0.0), control: CurvePoint::new(3.0, 6.0), to: CurvePoint::new(9.0, 0.0) },
 	]));
 	let (primitives, ..) = build(&list, Extent::square(100), &arena);
-	assert_eq!(primitives.len(), 2);
-	assert_eq!((primitives[0].bounds, primitives[0].a), ([0.0, 0.0, 10.0, 20.0], [20.0, 40.0, 30.0, 60.0]));
-	assert_eq!((primitives[1].bounds, primitives[1].a), ([0.0, 0.0, 2.0, 4.0], [5.0, 4.0, 9.0, 0.0]));
+	assert_eq!(primitives.len(), 2, "a segment without length draws nothing");
+	assert_vec4_close(primitives[0].bounds, [0.0, 0.0, 15.0, 30.0]);
+	assert_vec4_close(primitives[1].bounds, [0.0, 0.0, 3.0, 6.0]);
+	assert_vec4_close(primitives[1].a, [9.0, 0.0, 0.0, 0.0]);
 
 	for (stroke_width, alpha) in [(0.0, 1.0), (-1.0, 1.0), (f32::NAN, 1.0), (4.0, 0.0)] {
 		let list = curve_list(UiCurveDrawElement { stroke_width, paint: UiPaint::flat([1.0, 1.0, 1.0, alpha]), ..curve_element(vec![cubic_wire()]) });
@@ -189,23 +196,7 @@ fn curve_piece_count_follows_bend_and_fit_error() {
 	assert_eq!(curve_piece_count(&line), 1);
 	assert!(curve_piece_count(&gentle) <= 2);
 	assert!((4..=12).contains(&curve_piece_count(&wire)));
-	assert_eq!(curve_piece_count(&wild), MAX_CURVE_PIECES);
+	assert_eq!(curve_piece_count(&wild), MAX_SEGMENT_PIECES);
 	let zoomed = wire.map(|p| [p[0] * 4.0, p[1] * 4.0]);
 	assert!(curve_piece_count(&zoomed) > curve_piece_count(&wire));
-}
-
-#[test]
-fn curve_caps_round_path_ends_and_corners_but_not_smooth_joints() {
-	let arena = bumpalo::Bump::new();
-	let line = |from: [f32; 2], to: [f32; 2]| CurveSegment::Line { from: CurvePoint::new(from[0], from[1]), to: CurvePoint::new(to[0], to[1]) };
-	let list = curve_list(curve_element(vec![
-		line([10.0, 10.0], [30.0, 10.0]),
-		line([30.0, 10.0], [50.0, 10.0]),
-		line([50.0, 10.0], [50.0, 40.0]),
-		line([50.0, 40.0], [50.0, 40.0]),
-		line([70.0, 70.0], [90.0, 70.0]),
-	]));
-	let (primitives, ..) = build(&list, Extent::square(100), &arena);
-	let caps: Vec<_> = primitives.iter().map(|p| p.data0 >> 16).collect();
-	assert_eq!(caps, [UI_CURVE_CAP_START, 0, UI_CURVE_CAP_START | UI_CURVE_CAP_END, UI_CURVE_CAP_START | UI_CURVE_CAP_END]);
 }

@@ -25,11 +25,11 @@ impl Contact {
 	pub(crate) fn from_static(a: usize, b: usize, intersection: Intersection) -> Self {
 		Self {
 			a: Side {
-				object: a,
+				object: a as u32,
 				point: intersection.point_on_a(),
 			},
 			b: Side {
-				object: b,
+				object: b as u32,
 				point: intersection.point_on_b(),
 			},
 			normal: intersection.normal(),
@@ -52,7 +52,7 @@ impl Contact {
 /// The `Side` struct identifies one body and its world-space contact point.
 #[derive(Debug)]
 pub struct Side {
-	pub(crate) object: usize,
+	pub(crate) object: u32,
 	pub(crate) point: Point,
 }
 

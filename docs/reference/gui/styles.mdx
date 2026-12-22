@@ -27,8 +27,8 @@ all four, and a non-finite or negative width counts as 0. A stroke whose widths
 are all 0 is skipped. Containers stroke inward: the stroke fills the area
 between the box's edge and its inner edge, which each side's width moves in
 and whose corners are the inner corners described in
-[Clipping and masks](/docs/reference/gui/layout#clipping-and-masks). Curves stroke outward with their
-largest width. A gradient runs between two points; pixels
+[Clipping and masks](/docs/reference/gui/layout#clipping-and-masks). Curves stroke
+as described in [Curve strokes](#curve-strokes). A gradient runs between two points; pixels
 before the first point take the start color and pixels past the second take the
 end color. A material colors each pixel with a `UI` domain material, which the
 [BEMX reference](/docs/reference/assets/bemx#ui-domain) specifies. Only a container's
@@ -57,6 +57,23 @@ An inset shadow's hole has the element's corner exponent. With a sigma under
 half a pixel, the hole's edge is as sharp as the element's own, so along an edge
 that the offset doesn't move, such as the sides of a shadow offset straight
 down, the shadow paints nothing.
+
+### Curve strokes
+
+A stroke layer on a curve is one shape: every point within half the layer's
+largest width of any of the curve's segments.
+
+| Part | Drawn |
+| --- | --- |
+| Width | Half on each side of the curve. |
+| Ends | Round: a half circle past the end, as wide as the stroke. |
+| Joins | Round, at any angle, where one segment starts at the point another ends. |
+| Overlaps | Painted once. Corners, crossings, and segments that lie on each other are no more opaque than the rest of a translucent stroke. |
+| Segment without length | Nothing. |
+
+Two stroke layers, or the strokes of two curves, are two shapes. Where both are
+translucent and overlap, the overlap is more opaque, so give one curve every
+segment of a line that must look continuous.
 
 ## Transforms
 

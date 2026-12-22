@@ -309,6 +309,70 @@ pub(crate) enum ContainerShape {
 	Trapezoid(Trapezoid),
 }
 
+/// Packed boolean flags for [`Container`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContainerFlags(u8);
+
+impl ContainerFlags {
+	pub(crate) const CLIP: u8 = 1 << 0;
+	pub(crate) const HIT_TESTABLE: u8 = 1 << 1;
+	/// Whether a directional focus move can choose the container; see [`crate::ui::Engine::move_focus`]. It changes
+	/// neither layout nor drawing, so it stays out of [`ContainerProperties`].
+	pub(crate) const FOCUSABLE: u8 = 1 << 2;
+	/// Whether a press on the container can become a drag; see [`crate::ui::Engine::pointer_pressed`]. Like
+	/// `FOCUSABLE`, it changes neither layout nor drawing.
+	pub(crate) const DRAGGABLE: u8 = 1 << 3;
+	/// Whether a directional move past the last child of this sequence comes back at the first, and the other way. It
+	/// changes neither layout nor drawing, so it stays out of [`ContainerProperties`]. See
+	/// [Sequences](/docs/reference/gui/focus#sequences).
+	pub(crate) const FOCUS_WRAPS: u8 = 1 << 4;
+
+	#[inline]
+	pub(crate) const fn contains(self, bit: u8) -> bool {
+		self.0 & bit != 0
+	}
+
+	#[inline]
+	pub(crate) fn set(&mut self, bit: u8, enabled: bool) {
+		if enabled {
+			self.0 |= bit;
+		} else {
+			self.0 &= !bit;
+		}
+	}
+}
+
+/// Cold, rarely-set fields boxed out of [`Container`] so common layout boxes stay compact.
+#[derive(Default)]
+pub(crate) struct ContainerExtras {
+	pub(crate) shape: Option<ContainerShape>,
+	/// The point of the box that looks like its middle, as fractions of its width and height from its top-left corner,
+	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui/layout#visual-center).
+	pub(crate) visual_center: Option<[f32; 2]>,
+	/// The spring that moves the children to where the flow places them, or `None` to jump there. It changes neither
+	/// layout nor drawing until a placement changes, so it stays out of [`ContainerProperties`]. See
+	/// [Placement motion](/docs/reference/gui/layout#placement-motion).
+	pub(crate) placement: Option<crate::ui::Spring>,
+	/// How the player and components scroll the flow children, or `None` for content that stays put. A scroll makes
+	/// the container hit testable; see [Scrolling](/docs/reference/gui/layout#scrolling).
+	pub(crate) scroll: Option<crate::ui::Scroll>,
+	/// What the container is to a screen reader, or `None` for a group. It changes neither layout nor drawing, so it
+	/// stays out of [`ContainerProperties`]. See [Accessibility tree](/docs/reference/gui/accessibility).
+	pub(crate) role: Option<accesskit::Role>,
+	/// The name a screen reader reads for the container, or `None` for none. Like `role`, it changes neither layout
+	/// nor drawing.
+	pub(crate) label: Option<std::borrow::Cow<'static, str>>,
+	/// Whether a control that's on or off is on now, or `None` for a control that isn't either. Like `role`, it changes
+	/// neither layout nor drawing.
+	pub(crate) toggled: Option<bool>,
+	/// What a control that holds a setting is set to now, as a screen reader reads it, or `None` for none. Like
+	/// `role`, it changes neither layout nor drawing.
+	pub(crate) value: Option<std::borrow::Cow<'static, str>>,
+	/// The system pointer shape over the container and its descendants that set none, or `None` to take its parent's.
+	/// It changes neither layout nor drawing, so it stays out of [`ContainerProperties`].
+	pub(crate) pointer: Option<crate::rendering::Pointer>,
+}
+
 /// The `Container` struct is the retained state of a box that lays out, clips, and paints its children.
 ///
 /// The engine owns every container. Declare one with [`crate::ui::ElementSlot::container`] and edit it with
@@ -327,56 +391,22 @@ pub struct Container {
 	/// The corner radii, top left, top right, bottom right, then bottom left, in layout units; see `fitted_radii`.
 	pub corner_radii: [f32; 4],
 	pub corner_exponent: f32,
-	pub(crate) shape: Option<ContainerShape>,
 	pub depth: Depth,
 	pub position: Position,
-	pub clip: bool,
-	pub(crate) hit_testable: bool,
-	/// Whether a directional focus move can choose the container; see [`crate::ui::Engine::move_focus`]. It changes
-	/// neither layout nor drawing, so it stays out of [`ContainerProperties`].
-	pub(crate) focusable: bool,
-	/// Whether a press on the container can become a drag; see [`crate::ui::Engine::pointer_pressed`]. Like
-	/// `focusable`, it changes neither layout nor drawing.
-	pub(crate) draggable: bool,
 	/// The room kept inside the left and right edges, then inside the top and bottom ones, before the flow children.
 	pub padding: Size,
 	/// Set through the container properties' `flow`, which also counts the write in `flow_writes`.
 	pub(crate) flow: utils::InlineCopyFn<FlowInput, FlowOutput>,
 	/// How many times `flow` was set, which tells custom flows apart. See [`flow::FlowIdentity`].
 	pub(crate) flow_writes: u32,
-	/// The point of the box that looks like its middle, as fractions of its width and height from its top-left corner,
-	/// which centering flows line up; `None` for the middle. See [Visual center](/docs/reference/gui/layout#visual-center).
-	pub visual_center: Option<[f32; 2]>,
-	/// The spring that moves the children to where the flow places them, or `None` to jump there. It changes neither
-	/// layout nor drawing until a placement changes, so it stays out of `ContainerProperties`. See
-	/// [Placement motion](/docs/reference/gui/layout#placement-motion).
-	pub(crate) placement: Option<crate::ui::Spring>,
-	/// Whether a directional move past the last child of this sequence comes back at the first, and the other way. It
-	/// changes neither layout nor drawing, so it stays out of `ContainerProperties`. See
-	/// [Sequences](/docs/reference/gui/focus#sequences).
-	pub(crate) focus_wraps: bool,
-	/// How the player and components scroll the flow children, or `None` for content that stays put. A scroll makes
-	/// the container hit testable; see [Scrolling](/docs/reference/gui/layout#scrolling).
-	pub(crate) scroll: Option<crate::ui::Scroll>,
-	/// What the container is to a screen reader, or `None` for a group. It changes neither layout nor drawing, so it
-	/// stays out of `ContainerProperties`. See [Accessibility tree](/docs/reference/gui/accessibility).
-	pub(crate) role: Option<accesskit::Role>,
-	/// The name a screen reader reads for the container, or `None` for none. Like `role`, it changes neither layout
-	/// nor drawing.
-	pub(crate) label: Option<std::borrow::Cow<'static, str>>,
-	/// Whether a control that's on or off is on now, or `None` for a control that isn't either. Like `role`, it changes
-	/// neither layout nor drawing.
-	pub(crate) toggled: Option<bool>,
-	/// What a control that holds a setting is set to now, as a screen reader reads it, or `None` for none. Like
-	/// `role`, it changes neither layout nor drawing.
-	pub(crate) value: Option<std::borrow::Cow<'static, str>>,
-	/// The system pointer shape over the container and its descendants that set none, or `None` to take its parent's.
-	/// It changes neither layout nor drawing, so it stays out of `ContainerProperties`.
-	pub pointer: Option<crate::rendering::Pointer>,
+	/// Packed boolean flags (`clip`, `hit_testable`, `focusable`, `draggable`, `focus_wraps`).
+	pub(crate) flags: ContainerFlags,
+	/// Cold, rarely-set container fields allocated on first use.
+	pub(crate) extras: Option<Box<ContainerExtras>>,
 }
 
-/// Every fixed-size container property, compared to prove an edit changed nothing.
-#[derive(Clone, Copy, PartialEq)]
+/// Every container layout/clip property, compared to prove an edit changed nothing.
+#[derive(Clone, PartialEq)]
 pub(crate) struct ContainerProperties {
 	pub(crate) width: Sizing,
 	pub(crate) height: Sizing,
@@ -395,7 +425,160 @@ pub(crate) struct ContainerProperties {
 }
 
 impl Container {
-	/// Returns the fixed-size properties.
+	#[inline]
+	pub fn clip(&self) -> bool {
+		self.flags.contains(ContainerFlags::CLIP)
+	}
+
+	#[inline]
+	pub(crate) fn set_clip(&mut self, enabled: bool) {
+		self.flags.set(ContainerFlags::CLIP, enabled);
+	}
+
+	#[inline]
+	pub(crate) fn set_hit_testable(&mut self, enabled: bool) {
+		self.flags.set(ContainerFlags::HIT_TESTABLE, enabled);
+	}
+
+	#[inline]
+	pub(crate) fn focusable(&self) -> bool {
+		self.flags.contains(ContainerFlags::FOCUSABLE)
+	}
+
+	#[inline]
+	pub(crate) fn set_focusable(&mut self, enabled: bool) {
+		self.flags.set(ContainerFlags::FOCUSABLE, enabled);
+	}
+
+	#[inline]
+	pub(crate) fn draggable(&self) -> bool {
+		self.flags.contains(ContainerFlags::DRAGGABLE)
+	}
+
+	#[inline]
+	pub(crate) fn set_draggable(&mut self, enabled: bool) {
+		self.flags.set(ContainerFlags::DRAGGABLE, enabled);
+	}
+
+	#[inline]
+	pub(crate) fn focus_wraps(&self) -> bool {
+		self.flags.contains(ContainerFlags::FOCUS_WRAPS)
+	}
+
+	#[inline]
+	pub(crate) fn set_focus_wraps(&mut self, enabled: bool) {
+		self.flags.set(ContainerFlags::FOCUS_WRAPS, enabled);
+	}
+
+	#[inline]
+	pub(crate) fn shape(&self) -> Option<ContainerShape> {
+		self.extras.as_deref().and_then(|extras| extras.shape)
+	}
+
+	#[inline]
+	pub(crate) fn set_shape(&mut self, shape: Option<ContainerShape>) {
+		if shape.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).shape = shape;
+		}
+	}
+
+	#[inline]
+	pub fn visual_center(&self) -> Option<[f32; 2]> {
+		self.extras.as_deref().and_then(|extras| extras.visual_center)
+	}
+
+	#[inline]
+	pub(crate) fn set_visual_center(&mut self, visual_center: Option<[f32; 2]>) {
+		if visual_center.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).visual_center = visual_center;
+		}
+	}
+
+	#[inline]
+	pub(crate) fn placement(&self) -> Option<crate::ui::Spring> {
+		self.extras.as_deref().and_then(|extras| extras.placement)
+	}
+
+	#[inline]
+	pub(crate) fn set_placement(&mut self, placement: Option<crate::ui::Spring>) {
+		if placement.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).placement = placement;
+		}
+	}
+
+	#[inline]
+	pub(crate) fn scroll(&self) -> Option<crate::ui::Scroll> {
+		self.extras.as_deref().and_then(|extras| extras.scroll)
+	}
+
+	#[inline]
+	pub(crate) fn set_scroll(&mut self, scroll: Option<crate::ui::Scroll>) {
+		if scroll.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).scroll = scroll;
+		}
+	}
+
+	#[inline]
+	pub(crate) fn role(&self) -> Option<accesskit::Role> {
+		self.extras.as_deref().and_then(|extras| extras.role)
+	}
+
+	#[inline]
+	pub(crate) fn set_role(&mut self, role: Option<accesskit::Role>) {
+		if role.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).role = role;
+		}
+	}
+
+	#[inline]
+	pub(crate) fn label(&self) -> Option<&str> {
+		self.extras.as_deref().and_then(|extras| extras.label.as_deref())
+	}
+
+	#[inline]
+	pub(crate) fn set_label(&mut self, label: Option<std::borrow::Cow<'static, str>>) {
+		if label.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).label = label;
+		}
+	}
+
+	#[inline]
+	pub(crate) fn toggled(&self) -> Option<bool> {
+		self.extras.as_deref().and_then(|extras| extras.toggled)
+	}
+
+	#[inline]
+	pub(crate) fn set_toggled(&mut self, toggled: Option<bool>) {
+		if toggled.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).toggled = toggled;
+		}
+	}
+
+	#[inline]
+	pub(crate) fn value(&self) -> Option<&str> {
+		self.extras.as_deref().and_then(|extras| extras.value.as_deref())
+	}
+
+	#[inline]
+	pub(crate) fn set_value(&mut self, value: Option<std::borrow::Cow<'static, str>>) {
+		if value.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).value = value;
+		}
+	}
+
+	#[inline]
+	pub fn pointer(&self) -> Option<crate::rendering::Pointer> {
+		self.extras.as_deref().and_then(|extras| extras.pointer)
+	}
+
+	#[inline]
+	pub(crate) fn set_pointer(&mut self, pointer: Option<crate::rendering::Pointer>) {
+		if pointer.is_some() || self.extras.is_some() {
+			self.extras.get_or_insert_with(Default::default).pointer = pointer;
+		}
+	}
+
+	/// Returns the layout/clip properties compared across edits.
 	pub(crate) fn properties(&self) -> ContainerProperties {
 		ContainerProperties {
 			width: self.width,
@@ -404,21 +587,21 @@ impl Container {
 			display_height: self.display_height,
 			corner_radii: self.corner_radii,
 			corner_exponent: self.corner_exponent,
-			shape: self.shape,
+			shape: self.shape(),
 			depth: self.depth,
-			position: self.position,
-			clip: self.clip,
+			position: self.position.clone(),
+			clip: self.clip(),
 			hit_testable: self.takes_hits(),
 			padding: self.padding,
 			flow: self.flow_identity(),
-			visual_center: self.visual_center,
+			visual_center: self.visual_center(),
 		}
 	}
 
 	/// Whether hits stop at the container: when it's hit testable, or when it scrolls, so a press or a scroll on the
 	/// room between its children still reaches it.
 	pub(crate) fn takes_hits(&self) -> bool {
-		self.hit_testable || self.scroll.is_some()
+		self.flags.contains(ContainerFlags::HIT_TESTABLE) || self.scroll().is_some()
 	}
 
 	/// Identifies the flow, so edits that leave it alone keep the retained placement.
@@ -444,25 +627,13 @@ impl Default for Container {
 			display_height: Sizing::full(),
 			corner_radii: [0.0; 4],
 			corner_exponent: 2.0,
-			shape: None,
 			depth: Depth::default(),
 			position: Position::default(),
-			clip: true,
-			hit_testable: false,
-			focusable: false,
-			draggable: false,
 			padding: Size::new(0, 0),
 			flow: utils::InlineCopyFn::<FlowInput, FlowOutput>::new(flow::grid),
 			flow_writes: 0,
-			visual_center: None,
-			placement: None,
-			focus_wraps: false,
-			scroll: None,
-			role: None,
-			label: None,
-			toggled: None,
-			value: None,
-			pointer: None,
+			flags: ContainerFlags(ContainerFlags::CLIP),
+			extras: None,
 		}
 	}
 }

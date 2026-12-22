@@ -97,9 +97,7 @@ covers_through_shutter: fn (ui: Ui, index: u32, pixel: vec2f, translation: vec2f
 		&& moving_edge_coverage(ui, index, start) >= 0.999;
 }
 
-main: fn(pipeline_input: interface {
-	curve_from: vec4f,
-	curve_to: vec2f,
+main: fn(input: StageInput, pipeline_input: interface {
 	pixel_position: vec2f,
 	primitive: u32,
 	uv: vec2f,
@@ -108,7 +106,7 @@ main: fn(pipeline_input: interface {
 	let index: u32 = pipeline_input.primitive;
 	let kind: u32 = primitive_kind(ui.primitives[index].header);
 	let mask_index: u32 = primitive_mask(ui.primitives[index].header);
-	let pixel: vec2f = pipeline_input.pixel_position;
+	let pixel: vec2f = laid_out_pixel(ui, index, input.pixel, pipeline_input.pixel_position);
 	// The primitive's mask entry names its motion record in the corner's third slot.
 	let motion: u32 = u32(ui.masks[mask_index].corner.z);
 	let record: vec4f = ui.masks[motion].edges;
@@ -172,9 +170,7 @@ main: fn(pipeline_input: interface {
 			index,
 			point,
 			point_backdrop,
-			texture_coordinate(ui, index, point),
-			pipeline_input.curve_from,
-			pipeline_input.curve_to
+			texture_coordinate(ui, index, point)
 		);
 		let weight: f32 = clamp(
 			shaded.w

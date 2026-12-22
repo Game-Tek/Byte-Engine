@@ -530,7 +530,6 @@ mod tests {
 			flat_triangle_count: 4,
 			lods: ResidentLods::new(&[ResidentLod {
 				error,
-				resident: true,
 				..ResidentLod::default()
 			}]),
 			..ResidentPrimitive::default()

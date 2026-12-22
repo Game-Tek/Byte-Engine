@@ -129,6 +129,8 @@ pub(crate) enum Kind {
 	Node,
 	/// Shows the runtime setting the label names, which takes these values, to change it.
 	Setting(Accepts),
+	/// Opens the editor's main screen.
+	MainScreen,
 	/// Lists the folders a new level can go in.
 	NewLevel,
 	/// Lists the folders a new material can go in.
@@ -168,6 +170,7 @@ impl Kind {
 			Self::Variant => OPEN_VARIANT,
 			Self::Node => ADD_NODE,
 			Self::Setting(_) => OPEN_SETTING,
+			Self::MainScreen => MAIN_SCREEN,
 			Self::NewLevel => NEW_LEVEL,
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
@@ -184,6 +187,11 @@ impl Kind {
 	/// Whether choosing the entry places something in the scene, so it can be dragged out of the palette.
 	pub(crate) fn places(self) -> bool {
 		matches!(self, Self::Mesh | Self::Prefab | Self::Light(_))
+	}
+
+	/// Whether choosing the entry acts in the scene, which then has to show, so the main screen closes.
+	pub(crate) fn shows_scene(self) -> bool {
+		self.places() || matches!(self, Self::Gym | Self::Waypoint(_) | Self::SaveWaypoint | Self::SaveCamera | Self::Entity(_))
 	}
 }
 
@@ -239,6 +247,7 @@ impl Entry {
 			Kind::Light(_)
 			| Kind::Node
 			| Kind::Setting(_)
+			| Kind::MainScreen
 			| Kind::NewLevel
 			| Kind::NewMaterial
 			| Kind::NewVariant

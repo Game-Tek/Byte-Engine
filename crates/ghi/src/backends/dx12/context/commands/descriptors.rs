@@ -67,7 +67,7 @@ struct DescriptorRequirement {
 /// The `DescriptorRequirementCollection` struct merges the requirements of large descriptor tables without quadratic
 /// native-resource scans, and keeps small tables allocation-free.
 #[derive(Default)]
-struct DescriptorRequirementCollection {
+pub(super) struct DescriptorRequirementCollection {
 	/// The requirements by native resource key.
 	entries: SmallVec<[(usize, DescriptorRequirement); DESCRIPTOR_LINEAR_SEARCH_LIMIT]>,
 	/// The position of each key in `entries`, built once the table outgrows a linear search.
@@ -75,6 +75,13 @@ struct DescriptorRequirementCollection {
 }
 
 impl DescriptorRequirementCollection {
+	/// Empties the collected requirements while keeping the backing storage and index map capacity for reuse.
+	pub(crate) fn clear(&mut self) {
+		self.entries.clear();
+		if let Some(indices) = &mut self.indices {
+			indices.clear();
+		}
+	}
 	/// Merges one requirement into the one of its native resource, or adds it. Panics when the two uses conflict; see
 	/// [`DescriptorAliasState::merge`].
 	fn merge_or_insert(&mut self, key: usize, requirement: DescriptorRequirement) {
@@ -180,14 +187,17 @@ impl Device {
 		let pipeline_kind = pipeline.kind;
 		let layout = &self.pipeline_layouts[pipeline.layout.index() as usize];
 
-		// The scratch list keeps its capacity in the command buffer, so binding allocates nothing once it has grown.
+		// Both scratch collections keep their capacity in the command buffer, so binding allocates nothing once grown.
 		let mut retained =
 			std::mem::take(&mut self.command_buffers[command_buffer_handle.index() as usize].descriptor_sync_scratch);
+		let mut requirements = std::mem::take(
+			&mut self.command_buffers[command_buffer_handle.index() as usize].descriptor_requirements_scratch,
+		);
+		requirements.clear();
 		self.visit_used_descriptors(layout, &resolved, |resource, descriptor| {
 			retained.push((resource, descriptor))
 		});
 
-		let mut requirements = DescriptorRequirementCollection::default();
 		for (resource_descriptor, retained_descriptor) in retained.drain(..) {
 			let resource_sequence = self.frame_index_with_offset(sequence_index, retained_descriptor.frame_offset);
 			let writes = resource_descriptor.access().intersects(crate::AccessPolicies::WRITE);
@@ -257,6 +267,8 @@ impl Device {
 		if !requirements.entries.is_empty() {
 			self.mark_command_buffer_work(command_buffer_handle);
 		}
+		requirements.clear();
+		self.command_buffers[command_buffer_handle.index() as usize].descriptor_requirements_scratch = requirements;
 		barriers.submit(&command_list);
 	}
 

@@ -276,20 +276,20 @@ impl AmbientOcclusionPasses {
 	/// selected or its pass wasn't built, and `None` while a pipeline still compiles, which holds the frame back.
 	pub(in super::super) fn pipelines(
 		&self,
-		pipeline_manager: &PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		selected: Option<AmbientOcclusion>,
 	) -> Option<Option<AmbientOcclusionPipelines>> {
 		let technique = match (selected, &self.gtao, &self.cortao) {
 			(Some(AmbientOcclusion::Gtao(settings)), Some(gtao), _) => {
-				TechniquePipelines::Gtao(settings, gtao.pipelines(pipeline_manager)?)
+				TechniquePipelines::Gtao(settings, gtao.pipelines(pipelines)?)
 			}
 			(Some(AmbientOcclusion::Cortao(settings)), _, Some(cortao)) => {
-				TechniquePipelines::Cortao(settings, cortao.pipelines(pipeline_manager)?)
+				TechniquePipelines::Cortao(settings, cortao.pipelines(pipelines)?)
 			}
 			_ => return Some(None),
 		};
 		// Either technique's pass implies the denoise was built with it.
-		let denoise = self.denoise.as_ref()?.pipelines(pipeline_manager)?;
+		let denoise = self.denoise.as_ref()?.pipelines(pipelines)?;
 		Some(Some(AmbientOcclusionPipelines { technique, denoise }))
 	}
 
@@ -338,9 +338,9 @@ impl AmbientOcclusionDenoisePass {
 	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
 	pub(in super::super) fn pipelines(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<[ghi::PipelineHandle; 2]> {
-		self.pipelines.resolve(pipeline_manager)
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Wires the two-stage descriptor graph through `targets`, which [`create_ambient_occlusion_targets`] creates.

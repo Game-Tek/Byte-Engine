@@ -25,7 +25,8 @@ pub(crate) enum Look {
 	/// while chosen.
 	Toggle,
 	/// Clear at rest and lifted faintly under the pointer, for a list's row or a small icon button. Its icon turns this
-	/// color under the pointer, such as red for a button that destroys.
+	/// color under the pointer, such as red for a button that destroys. It stays clear while chosen, for a row the list
+	/// marks itself, such as with a [`super::Highlight`].
 	Quiet(RGBA),
 }
 
@@ -140,7 +141,7 @@ impl<C: 'static> Button<C> {
 		}
 	}
 
-	/// Presses a [`Look::Toggle`] in while `chosen`.
+	/// Presses a [`Look::Toggle`] in while `chosen`, and keeps a [`Look::Quiet`] clear.
 	pub(crate) async fn set_chosen(&mut self, chosen: bool) {
 		if self.chosen != chosen {
 			self.chosen = chosen;
@@ -169,7 +170,7 @@ fn style(look: Look, on: bool, chosen: bool, hovered: bool) -> ([ConcreteLayer; 
 		Look::Accent => (theme::accent_key(on, hovered), if on { ON_ACCENT } else { MUTED }),
 		Look::Toggle => (theme::toggle(chosen, hovered), if chosen || hovered { TEXT } else { GLASS_MUTED }),
 		Look::Quiet(lit_color) => (
-			theme::row(false, lit),
+			theme::row(false, lit && !chosen),
 			match (on, lit) {
 				(false, _) => RGBA { a: 0.35, ..MUTED },
 				(true, true) => lit_color,

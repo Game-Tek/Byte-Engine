@@ -217,9 +217,9 @@ impl MinDepthPyramidPass {
 	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
 	pub(super) fn pipelines(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<[ghi::PipelineHandle; 3]> {
-		self.pipelines.resolve(pipeline_manager)
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Creates the pyramid and the half-resolution camera constants, and requests the reduction pipeline.

@@ -26,6 +26,7 @@ impl Device {
 			retained_resources: Vec::new(),
 			retained_resource_keys: HashSet::default(),
 			descriptor_sync_scratch: SmallVec::new(),
+			descriptor_requirements_scratch: commands::DescriptorRequirementCollection::default(),
 			present_resources: SmallVec::new(),
 			recorded_readbacks: SmallVec::new(),
 			recorded_builds: Default::default(),

@@ -7,6 +7,7 @@
 //! their levels independently, so a large mesh refines only where the camera is close. [`MeshResidencies`] only
 //! decides; the visibility manager carries its decisions out through the loader.
 
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -23,7 +24,26 @@ const RETRY_WITHOUT_ROOM_FRAMES: u64 = 60;
 ///
 /// Get one from [`MeshResidencies::slot`] and keep it with the primitive's scene mesh instances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResidencySlot(u32);
+pub(crate) struct ResidencySlot(NonZeroU32);
+
+const _: () = assert!(std::mem::size_of::<Option<ResidencySlot>>() == 4);
+
+impl ResidencySlot {
+	/// Encodes a primitive table index as `index + 1` so `Option<ResidencySlot>` uses the zero niche.
+	fn new(index: usize) -> Self {
+		let raw = u32::try_from(index)
+			.ok()
+			.and_then(|index| index.checked_add(1))
+			.and_then(NonZeroU32::new)
+			.expect("Primitive residency slot index exceeds u32::MAX - 1.");
+		Self(raw)
+	}
+
+	/// Returns the primitive table index.
+	fn index(self) -> usize {
+		(self.0.get() - 1) as usize
+	}
+}
 
 /// The `MeshResidency` struct groups one followed mesh's primitives, which load together.
 struct MeshResidency {
@@ -123,7 +143,7 @@ impl MeshResidencies {
 	pub(crate) fn slot(&self, key: MeshKey, primitive: u32) -> Option<ResidencySlot> {
 		let mesh = &self.meshes[*self.mesh_indices.get(&key)? as usize];
 		let slot = mesh.primitives.start + primitive as usize;
-		(mesh.primitives.contains(&slot) && self.primitives[slot].base != 0).then_some(ResidencySlot(slot as u32))
+		(mesh.primitives.contains(&slot) && self.primitives[slot].base != 0).then(|| ResidencySlot::new(slot))
 	}
 
 	/// Records that an instance of the primitive in `slot` wants `level` this frame.
@@ -132,7 +152,7 @@ impl MeshResidencies {
 	/// want the same level, so the slot is read first and written only when the level is finer, which keeps lanes
 	/// from contending for its cache line.
 	pub(crate) fn want(&self, slot: ResidencySlot, level: u8) {
-		let wanted = &self.primitives[slot.0 as usize].wanted;
+		let wanted = &self.primitives[slot.index()].wanted;
 		if level < wanted.load(Ordering::Relaxed) {
 			wanted.fetch_min(level, Ordering::Relaxed);
 		}
@@ -196,7 +216,7 @@ impl MeshResidencies {
 	/// Records that a primitive of `key` now holds levels `finest` and coarser.
 	pub(crate) fn loaded(&mut self, key: MeshKey, primitive: u32, finest: u8) {
 		if let Some(slot) = self.slot(key, primitive) {
-			self.primitives[slot.0 as usize].finest = finest;
+			self.primitives[slot.index()].finest = finest;
 		}
 	}
 
@@ -227,7 +247,7 @@ impl MeshResidencies {
 			(mesh.key, (index - mesh.primitives.start) as u32)
 		});
 		if let Some(slot) = self.slot(key, primitive) {
-			self.primitives[slot.0 as usize].retry_frame = self.frame
+			self.primitives[slot.index()].retry_frame = self.frame
 				+ if released.is_some() {
 					frames_in_flight + 1
 				} else {

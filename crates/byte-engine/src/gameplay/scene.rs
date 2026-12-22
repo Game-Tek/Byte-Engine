@@ -6,7 +6,7 @@
 //! immediately. The next [`SceneGraph::cascade`] publishes every nested element,
 //! children before their parents.
 
-use std::collections::HashMap;
+use utils::hash::HashMap;
 
 use crate::core::{
 	factory::CreateMessage,

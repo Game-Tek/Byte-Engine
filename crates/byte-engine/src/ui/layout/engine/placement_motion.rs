@@ -101,7 +101,7 @@ fn spring_of_parent(tree: &RetainedTree, index: usize, indices: &[usize]) -> Opt
 /// Returns the placement spring of the element at `index`, when it's a container with one.
 fn placement_at(tree: &RetainedTree, index: usize) -> Option<Spring> {
 	match &tree.elements[index].primitive {
-		Primitives::Container(container) => container.placement,
+		Primitives::Container(container) => container.placement(),
 		_ => None,
 	}
 }

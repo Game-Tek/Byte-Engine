@@ -19,7 +19,12 @@ fn feathered_layer_mask_propagates_to_descendant_elements_and_text() {
 		});
 		eval100(&mut engine);
 		let render = engine.render();
-		let mask = |id| render.elements().find(|e| e.placement.id == id).map(|e| e.placement.clip_mask);
+		let mask = |id| {
+			render
+				.elements()
+				.find(|e| e.placement.id == id)
+				.map(|e| render.clip_mask(&e.placement))
+		};
 		let text = render.texts().find(|t| t.placement.id == 3).unwrap();
 		let expected = clip.then_some(ClipMask {
 			geometry: Geometry::new(Location3::new(0, 0, 0), Size::new(50, 40)),
@@ -29,7 +34,7 @@ fn feathered_layer_mask_propagates_to_descendant_elements_and_text() {
 		});
 		assert_eq!(mask(1).flatten(), None);
 		assert_eq!(mask(2), Some(expected));
-		assert_eq!(text.placement.clip_mask, expected);
+		assert_eq!(render.clip_mask(&text.placement), expected);
 	}
 }
 
@@ -48,7 +53,7 @@ fn descendants_clip_to_a_border_with_its_own_width_per_side_and_radius_per_corne
 	let render = engine.render();
 	let child = render.elements().find(|e| e.placement.id == 2).unwrap();
 	let inside = Geometry::new(Location3::new(8, 2, 0), Size::new(38, 32));
-	let mask = child.placement.clip_mask.unwrap();
+	let mask = render.clip_mask(&child.placement).unwrap();
 	assert_eq!(child.placement.clip, Some(inside));
 	assert_eq!(mask.geometry.size, inside.size);
 	let fit: f32 = 40.0 / 42.0;
@@ -294,7 +299,8 @@ fn a_zoomed_rounded_clip_masks_its_children_with_scaled_corners() {
 		card.element("child").container(|c| c.size(10.into())).await;
 	});
 	eval(&mut engine, Size::new(200, 200));
-	let mask = engine.render().elements().last().unwrap().placement.clip_mask.unwrap();
+	let render = engine.render();
+	let mask = render.clip_mask(&render.elements().last().unwrap().placement).unwrap();
 	assert_eq!(mask.corners, [[10.0, 10.0]; 4]);
 	assert_eq!(mask.geometry.position.x(), 2.0);
 }

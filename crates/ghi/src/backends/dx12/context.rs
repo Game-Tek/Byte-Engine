@@ -140,6 +140,8 @@ mod commands {
 	mod descriptors;
 	mod raster;
 	mod submission;
+
+	pub(super) use descriptors::DescriptorRequirementCollection;
 }
 mod counters;
 use counters::QueryStorage;
@@ -202,6 +204,7 @@ struct CommandBufferFrame {
 	retained_resources: Vec<ID3D12Resource>,
 	retained_resource_keys: HashSet<usize>,
 	descriptor_sync_scratch: SmallVec<[(ShaderResourceDescriptor, RetainedDescriptor); 32]>,
+	descriptor_requirements_scratch: commands::DescriptorRequirementCollection,
 	/// The backbuffers the recording rendered into, with the state each must end the recording in.
 	present_resources: SmallVec<[(ID3D12Resource, TextureBarrierState); 2]>,
 	recorded_readbacks: SmallVec<[TextureCopyHandle; 4]>,
@@ -238,6 +241,7 @@ impl CommandBufferFrame {
 		self.retained_resources.clear();
 		self.retained_resource_keys.clear();
 		self.descriptor_sync_scratch.clear();
+		self.descriptor_requirements_scratch.clear();
 		self.present_resources.clear();
 		self.recorded_readbacks.clear();
 		self.recorded_builds = Default::default();

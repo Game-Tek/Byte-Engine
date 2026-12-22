@@ -37,7 +37,7 @@ pub(crate) const VALUE_FONT: &str = "editor-values";
 pub(crate) const TEXT: RGBA = hex(0xE6E6E9, 1.0);
 pub(crate) const MUTED: RGBA = hex(0x8A8F98, 1.0);
 /// Muted text over glass, lighter than [`MUTED`] since the game's frame shows through it.
-pub(crate) const GLASS_MUTED: RGBA = hex(0xB9BCC4, 1.0);
+pub(crate) const GLASS_MUTED: RGBA = hex(0xD8DAE0, 1.0);
 /// Byte Engine's green, the docs site's `--be-green`, for the selection; [`ACCENT_RGB`] tints with it.
 pub(crate) const ACCENT: RGBA = hex(ACCENT_RGB, 1.0);
 pub(crate) const ACCENT_RGB: u32 = 0x41D866;
@@ -47,6 +47,10 @@ pub(crate) const ACCENT_LIGHT: RGBA = hex(0x80E599, 1.0);
 pub(crate) const AXIS_COLORS: [RGBA; 3] = [hex(0xF2545C, 1.0), hex(0x40D866, 1.0), hex(0x4D8CFF, 1.0)];
 /// The color of what destroys, such as a delete button under the pointer.
 pub(crate) const DANGER: RGBA = AXIS_COLORS[0];
+/// The colors of a note, a warning, and an error: Sonner's blue, amber, and red.
+pub(crate) const INFO: RGBA = hex(0x3E9FF5, 1.0);
+pub(crate) const WARNING: RGBA = hex(0xF5A524, 1.0);
+pub(crate) const ERROR: RGBA = hex(0xE5484D, 1.0);
 
 /// The color of copy on a key in the accent, dark so it reads over the green.
 pub(crate) const ON_ACCENT: RGBA = hex(0x0B2413, 1.0);
@@ -80,28 +84,61 @@ impl TextRole {
 	}
 }
 
-/// A raised surface lit from above, with its fill at `alpha`; below 1 it also blurs what is behind.
-pub(crate) fn panel(alpha: f32) -> [ConcreteLayer; 4] {
+/// A raised surface lit from above, for the panels that dock beside the scene.
+pub(crate) fn panel() -> [ConcreteLayer; 4] {
 	[
 		ConcreteLayer::default()
 			.color(hex(0x000000, 0.35).into())
 			.drop_shadow([0.0, 6.0], 12.0),
-		ConcreteLayer::default()
-			.color(vertical(hex(0x26272D, alpha), hex(0x1E1F24, alpha)))
-			.backdrop_blur(if alpha < 1.0 { 16.0 } else { 0.0 }),
+		ConcreteLayer::default().color(vertical(hex(0x26272D, 1.0), hex(0x1E1F24, 1.0))),
 		top_highlight(0.06),
 		hairline(0.5),
 	]
 }
 
-/// A control pushed into the surface: darker, lit from below, with the shadow inside.
-fn pressed() -> [ConcreteLayer; 3] {
+/// A [`panel`] against the window's left edge that covers another as far as `over`, from 0, level with it, to 1, above
+/// it with a shadow. It has no line on its right, where the two run into each other.
+pub(crate) fn shelf(over: f32) -> [ConcreteLayer; 5] {
+	let [_, fill, highlight, edge] = panel();
+	// The shadow falls on another dark panel, so it's near black at the edge and gone within the strip that shows of
+	// that panel; a wide, even one would only look like a darker panel.
+	let shadow = |alpha: f32, across: f32, blur: f32| solid(hex(0x000000, alpha * over)).drop_shadow([across, 0.0], blur);
 	[
-		ConcreteLayer::default().color(vertical(hex(0x1A1B1F, 1.0), hex(0x222328, 1.0))),
+		shadow(0.75, 9.0, 18.0),
+		shadow(0.8, 3.0, 8.0),
+		fill,
+		highlight,
+		edge.stroke_sides([1.0, 0.0, 1.0, 1.0]),
+	]
+}
+
+/// A selected row's tint where it opens into the panel on its right: it fades toward the panel instead of ending at it.
+pub(crate) fn opening() -> ConcreteLayer {
+	ConcreteLayer::default()
+		.color(LinearGradient::relative([0.0, 0.0], [1.0, 0.0], hex(ACCENT_RGB, 0.22), hex(ACCENT_RGB, 0.0)).into())
+}
+
+/// The line around what's selected.
+pub(crate) fn selection_edge() -> ConcreteLayer {
+	ConcreteLayer::default().color(hex(ACCENT_RGB, 0.55).into()).stroke(1.0)
+}
+
+/// A pane of dark glass, for the bars that float over the scene: it blurs what's behind it, and its edge is a thin
+/// rim of light instead of a dark line, so it blends into the frame around it.
+pub(crate) fn glass() -> [ConcreteLayer; 5] {
+	[
 		ConcreteLayer::default()
-			.color(hex(0x000000, 0.55).into())
-			.inset_shadow([0.0, 1.0], 2.0),
-		hairline(0.6),
+			.color(hex(0x000000, 0.22).into())
+			.drop_shadow([0.0, 6.0], 12.0),
+		// A tight shadow, which keeps the edge readable over a bright frame.
+		ConcreteLayer::default()
+			.color(hex(0x000000, 0.2).into())
+			.drop_shadow([0.0, 0.5], 1.0),
+		// A layer that blurs paints no color of its own, so the glass's tint is the layer over it.
+		ConcreteLayer::default().backdrop_blur(24.0),
+		// Light enough for the scene's colors to come through, and just dense enough for light text over a bright sky.
+		ConcreteLayer::default().color(vertical(hex(0x2E3037, 0.35), hex(0x1E1F24, 0.5))),
+		rim(0.5),
 	]
 }
 
@@ -129,9 +166,16 @@ pub(crate) fn typing(framed: bool) -> [ConcreteLayer; 3] {
 	[fill, shadow, ConcreteLayer::default().color(ACCENT.into()).stroke(1.0)]
 }
 
-/// A toggle: pressed while chosen, otherwise clear with a faint lift under the pointer.
+/// A toggle on [`glass`]: a lighter pane of it, with a rim of its own, while chosen, otherwise clear with a faint lift under the pointer.
 pub(crate) fn toggle(chosen: bool, hovered: bool) -> [ConcreteLayer; 3] {
-	if chosen { pressed() } else { row(false, hovered) }
+	if !chosen {
+		return row(false, hovered);
+	}
+	[
+		ConcreteLayer::default().color(vertical(hex(0xFFFFFF, 0.1), hex(0xFFFFFF, 0.05))),
+		top_highlight(0.0),
+		rim(0.3),
+	]
 }
 
 /// A surface raised above the panel it sits on, lit from above and edged in a dark hairline, so it reads as a key or
@@ -142,6 +186,17 @@ pub(crate) fn raised(hovered: bool) -> [ConcreteLayer; 3] {
 		ConcreteLayer::default().color(vertical(hex(top, 1.0), hex(bottom, 1.0))),
 		top_highlight(0.1),
 		hairline(0.6),
+	]
+}
+
+/// A keycap on [`glass`]: a soft swell of light without an outline, lifted by the shadow under it.
+pub(crate) fn keycap() -> [ConcreteLayer; 3] {
+	[
+		ConcreteLayer::default()
+			.color(hex(0x000000, 0.2).into())
+			.drop_shadow([0.0, 1.0], 1.0),
+		ConcreteLayer::default().color(vertical(hex(0xFFFFFF, 0.16), hex(0xFFFFFF, 0.09))),
+		top_highlight(0.08),
 	]
 }
 
@@ -169,22 +224,13 @@ pub(crate) fn row(selected: bool, hovered: bool) -> [ConcreteLayer; 3] {
 		[
 			ConcreteLayer::default().color(vertical(hex(ACCENT_RGB, 0.22), hex(ACCENT_RGB, 0.14))),
 			top_highlight(0.08),
-			ConcreteLayer::default().color(hex(ACCENT_RGB, 0.55).into()).stroke(1.0),
+			selection_edge(),
 		]
 	} else {
 		// A transparent fill keeps the row a surface the pointer can reach while it paints nothing.
 		let fill = if hovered { hex(0xFFFFFF, 0.05) } else { hex(0xFFFFFF, 0.0) };
 		[solid(fill), top_highlight(if hovered { 0.04 } else { 0.0 }), hairline(0.0)]
 	}
-}
-
-/// A small raised tile lit from `top` to `bottom`.
-pub(crate) fn tinted_tile(top: RGBA, bottom: RGBA) -> [ConcreteLayer; 3] {
-	[
-		ConcreteLayer::default().color(vertical(top, bottom)),
-		top_highlight(0.25),
-		hairline(0.45),
-	]
 }
 
 /// A recessed well for a value.
@@ -257,6 +303,14 @@ pub(crate) fn top_highlight(alpha: f32) -> ConcreteLayer {
 /// A dark one-pixel line around the edge; strokes paint inside the shape, so it stays crisp.
 pub(crate) fn hairline(alpha: f32) -> ConcreteLayer {
 	ConcreteLayer::default().color(hex(0x000000, alpha).into()).stroke(1.0)
+}
+
+/// A half-unit line of light around the edge, at `alpha` along the top and fading almost out toward the bottom, as
+/// glass lit from above catches it.
+pub(crate) fn rim(alpha: f32) -> ConcreteLayer {
+	ConcreteLayer::default()
+		.color(vertical(hex(0xFFFFFF, alpha), hex(0xFFFFFF, alpha * 0.2)))
+		.stroke(0.5)
 }
 
 /// A top-to-bottom gradient over the whole element, whatever its height.

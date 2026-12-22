@@ -98,7 +98,7 @@ impl RenderFeature for LutGrading {
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> LutPass {
-		LutPass::new(builder, self.workflow, self.lut.clone(), self.settings)
+		LutPass::new(builder, self.workflow, &self.lut, self.settings)
 	}
 }
 
@@ -112,7 +112,7 @@ impl LutPass {
 	pub fn new(
 		render_pass_builder: &mut RenderPassBuilder,
 		workflow: LutWorkflow,
-		lut: PreparedLut,
+		lut: &PreparedLut,
 		settings: LutPassSettings,
 	) -> Self {
 		let PreparedLut {

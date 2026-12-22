@@ -20,12 +20,18 @@ pub(crate) type CoverageRects = SmallVec<[Geometry; MAX_COVERAGE_RECTS]>;
 /// Refills `opaque` and `blurred` with what the containers in `elements` cover inside a `viewport`-sized frame.
 ///
 /// Only containers contribute: curves, paths, images, and text never cover a rectangle whole.
-pub(super) fn cover(elements: &[RenderElement], viewport: Size, opaque: &mut CoverageRects, blurred: &mut CoverageRects) {
+pub(super) fn cover(
+	elements: &[RenderElement],
+	clip_masks: &[ClipMask],
+	viewport: Size,
+	opaque: &mut CoverageRects,
+	blurred: &mut CoverageRects,
+) {
 	opaque.clear();
 	blurred.clear();
 	let frame = Geometry::new(Location3::new(0, 0, 0), viewport);
 	for element in elements {
-		let (solid, blur) = element_coverage(element);
+		let (solid, blur) = element_coverage(element, clip_masks);
 		if let Some(rect) = solid.and_then(|rect| rect.intersect(frame)) {
 			insert_opaque(opaque, rect);
 		}
@@ -37,7 +43,7 @@ pub(super) fn cover(elements: &[RenderElement], viewport: Size, opaque: &mut Cov
 
 /// Returns the rectangle `element` covers opaquely and the one it covers with a backdrop blur, each `None` when it
 /// covers none.
-fn element_coverage(element: &RenderElement) -> (Option<Geometry>, Option<Geometry>) {
+fn element_coverage(element: &RenderElement, clip_masks: &[ClipMask]) -> (Option<Geometry>, Option<Geometry>) {
 	let placement = &element.placement;
 	// Motion blur averages a moving element over its path, and a faded one lets the backdrop through, so neither
 	// covers anything whole.
@@ -85,7 +91,10 @@ fn element_coverage(element: &RenderElement) -> (Option<Geometry>, Option<Geomet
 				.map(|radius| [radius, radius])
 			}
 		});
-		let candidate = opaque_interior(display, feather, corners, placement.clip, placement.clip_mask);
+		let mask = placement
+			.clip_mask
+			.and_then(|index| clip_masks.get(index.get() as usize - 1).copied());
+		let candidate = opaque_interior(display, feather, corners, placement.clip, mask);
 		if candidate.is_some_and(|candidate| solid.is_none_or(|solid| area(candidate) > area(solid))) {
 			solid = candidate;
 		}

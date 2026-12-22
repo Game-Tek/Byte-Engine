@@ -108,16 +108,25 @@ fn ui_fragment_besl_vm_a_moving_glyph_matches_still_glyphs_along_its_path() {
 			let mut masks = UiMaskTable::default();
 			masks.set_motions(motion.as_slice(), FULL_SHUTTER);
 			let arena = bumpalo::Bump::new();
+			let clip_masks: Vec<_> = draw_clip_mask_from_layout(None, None, motion.is_some() as u32)
+				.into_iter()
+				.collect();
 			let draw_list = UiDrawList {
 				layout_size: [64.0; 2],
 				texts: vec![UiTextDrawElement {
-					place: UiDrawPlace { position: [16.0; 2], size: [48.0; 2], clip_mask: draw_clip_mask_from_layout(None, None, motion.is_some() as u32), ..Default::default() },
+					place: UiDrawPlace {
+						position: [16.0; 2],
+						size: [48.0; 2],
+						clip_mask: std::num::NonZeroU32::new(clip_masks.len() as u32),
+						..Default::default()
+					},
 					color: RGBA::white(),
 					font_size: 24.0,
 					font: None,
 					wrap: None,
 					text: "B".to_string(),
 				}],
+				clip_masks,
 				..Default::default()
 			};
 			let geometry = build_ui_slug_geometry(&draw_list, Extent::square(64), &mut text_system, &mut glyphs, &mut masks, &arena, None);

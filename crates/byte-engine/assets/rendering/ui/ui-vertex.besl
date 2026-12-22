@@ -15,21 +15,6 @@ push_constant: push_constant {
 	blur_origin: vec2f,
 }
 
-// Evaluates a cubic's blossom. With parameters drawn from {t0, t1} this yields the control points
-// of the cubic restricted to [t0, t1].
-blossom: fn (c01: vec4f, c23: vec4f, u: f32, v: f32, w: f32) -> vec2f {
-	let c0: vec2f = vec2f(c01.x, c01.y);
-	let c1: vec2f = vec2f(c01.z, c01.w);
-	let c2: vec2f = vec2f(c23.x, c23.y);
-	let c3: vec2f = vec2f(c23.z, c23.w);
-	let p01: vec2f = c0 + (c1 - c0) * u;
-	let p12: vec2f = c1 + (c2 - c1) * u;
-	let p23: vec2f = c2 + (c3 - c2) * u;
-	let p012: vec2f = p01 + (p12 - p01) * v;
-	let p123: vec2f = p12 + (p23 - p12) * v;
-	return p012 + (p123 - p012) * w;
-}
-
 // Where `point` was drawn when the shutter opened, by the motion record at `motion` in `masks`. See
 // `UiMotionRecord` in `ui/render_pass/data.rs` and `motion_warp` in `ui-fragment.besl`, its inverse.
 motion_start: fn (ui: Ui, motion: u32, point: vec2f) -> vec2f {
@@ -57,8 +42,6 @@ swept_range: fn (ui: Ui, motion: u32, origin: vec2f, tangent: vec2f, normal: vec
 
 main: fn (input: StageInput, ui: Ui) -> interface {
 	position: vec4f,
-	curve_from: vec4f,
-	curve_to: vec2f,
 	pixel_position: vec2f,
 	primitive: u32,
 	uv: vec2f,
@@ -71,8 +54,6 @@ main: fn (input: StageInput, ui: Ui) -> interface {
 
 	let bounds: vec4f = ui.primitives[primitive].bounds;
 	let a: vec4f = ui.primitives[primitive].a;
-	let curve_from: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	let curve_to: vec2f = vec2f(0.0, 0.0);
 
 	// The quad is a box along two axes: the screen's for most kinds, a curve piece's chord for curves.
 	let origin: vec2f = vec2f(0.0, 0.0);
@@ -95,26 +76,15 @@ main: fn (input: StageInput, ui: Ui) -> interface {
 		false => {}
 	}
 
-	// A curve piece holds its segment's whole cubic and which slice of it to draw.
+	// A curve piece holds the three control points of its quadratic.
 	when kind == 2 {
 		true => {
-			let piece: u32 = curve_piece(ui.primitives[primitive].data0);
-			let count: u32 = curve_piece_count(ui.primitives[primitive].data0);
-			let t0: f32 = f32(piece) / f32(count);
-			let t1: f32 = f32(piece + 1) / f32(count);
-			let s0: vec2f = blossom(bounds, a, t0, t0, t0);
-			let s1: vec2f = blossom(bounds, a, t0, t0, t1);
-			let s2: vec2f = blossom(bounds, a, t0, t1, t1);
-			let s3: vec2f = blossom(bounds, a, t1, t1, t1);
-			// The quadratic closest to a cubic slice. Its error falls with the cube of the slice count,
-			// which the CPU picks, and it is exact for a line or a quadratic stored as a cubic.
-			let control: vec2f = ((s1 + s2) * 3.0 - s0 - s3) * 0.25;
-			curve_from = vec4f(s0.x, s0.y, control.x, control.y);
-			curve_to = s3;
+			let from: vec2f = vec2f(bounds.x, bounds.y);
+			let control: vec2f = vec2f(bounds.z, bounds.w);
 
-			// Bound the slice with a box along its chord. A quadratic stays inside its control points
+			// Bound the piece with a box along its chord. A quadratic stays inside its control points
 			// along the chord and bulges half as far as its control point across it.
-			let chord: vec2f = s3 - s0;
+			let chord: vec2f = vec2f(a.x, a.y) - from;
 			let chord_length: f32 = length(chord);
 			when chord_length > 0.0001 {
 				true => {
@@ -123,11 +93,11 @@ main: fn (input: StageInput, ui: Ui) -> interface {
 				false => {}
 			}
 			normal = vec2f(0.0 - tangent.y, tangent.x);
-			let along: f32 = dot(control - s0, tangent);
-			let across: f32 = dot(control - s0, normal) * 0.5;
+			let along: f32 = dot(control - from, tangent);
+			let across: f32 = dot(control - from, normal) * 0.5;
 			// Half the stroke plus one pixel of anti-aliasing, which also covers a round cap.
 			let expansion: f32 = f32(ui.primitives[primitive].radii.x) + 1.0;
-			origin = s0;
+			origin = from;
 			along_range = vec2f(min(min(along, 0.0), chord_length) - expansion, max(max(along, 0.0), chord_length) + expansion);
 			across_range = vec2f(min(across, 0.0) - expansion, max(across, 0.0) + expansion);
 		}
@@ -179,5 +149,5 @@ main: fn (input: StageInput, ui: Ui) -> interface {
 	// Where the blur images hold this point, so a backdrop blur or a sampled shadow reads its blurred pixel.
 	let backdrop_position: vec2f = screen_position - push_constant.blur_origin;
 
-	return { position, curve_from, curve_to, pixel_position, primitive, uv, backdrop_position };
+	return { position, pixel_position, primitive, uv, backdrop_position };
 }

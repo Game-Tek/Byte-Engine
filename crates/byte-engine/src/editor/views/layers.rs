@@ -18,6 +18,8 @@ use crate::editor::views::variant::Variant;
 pub(crate) enum Layer {
 	/// The panels, the gizmo, and the selection: the bottom layer, which the editor opens on.
 	Scene,
+	/// The main screen over the scene, which starts the editor with a menu over the game drawn as text.
+	Home,
 	/// A material graph on its canvas, at the bottom of the layers of its own window.
 	Graph(Graph),
 	/// The command palette, searching what its scope finds.
@@ -72,6 +74,16 @@ impl Layers {
 	/// Whether the editor is open, which it is while any layer is.
 	pub(crate) fn open(&self) -> bool {
 		!self.stack.is_empty()
+	}
+
+	/// Whether the main screen is open, even under a palette opened from it.
+	pub(crate) fn home(&self) -> bool {
+		self.stack.iter().any(|layer| matches!(layer, Layer::Home))
+	}
+
+	/// Whether the scene's own tools show: the editor is open on the scene, and not on its main screen.
+	pub(crate) fn editing(&self) -> bool {
+		self.open() && !self.home()
 	}
 
 	/// The layer that takes input.

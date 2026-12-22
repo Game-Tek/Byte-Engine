@@ -17,10 +17,10 @@ pub(crate) mod theme;
 
 pub(crate) use buttons::{Button, Face, Look};
 pub(crate) use controls::{SWITCH, StepSlider, Switch};
-pub(crate) use drawer::{Drawer, Side};
+pub(crate) use drawer::{Drawer, Side, TUCK};
 pub(crate) use fields::{Field, Scrub, SearchField};
 pub(crate) use highlight::Highlight;
-pub(crate) use surfaces::{badge, block, header, icon, keycap, label, labelled_row, panel, text_style};
+pub(crate) use surfaces::{badge, block, glass, header, icon, keycap, label, labelled_row, panel, text_style};
 
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;

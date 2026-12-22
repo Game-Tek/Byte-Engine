@@ -119,6 +119,17 @@ fn the_tree_follows_tree_order_and_leaves_out_plain_containers() {
 }
 
 #[test]
+fn decorative_text_is_left_out() {
+	let mut engine = Engine::new();
+	engine.mount(async |ctx| {
+		ctx.element("picture").text("#=+", |t| t.decorative(true)).await;
+		ctx.element("title").text("Title", |t| t).await;
+	});
+	let (held, _) = init_tree(&mut engine, Affine::IDENTITY);
+	assert_eq!(held.node(NodeId(0)).children(), [held.find(valued("Title"))]);
+}
+
+#[test]
 fn an_update_sends_only_what_changed() {
 	let mut engine = menu();
 	let (held, _) = init_tree(&mut engine, Affine::IDENTITY);

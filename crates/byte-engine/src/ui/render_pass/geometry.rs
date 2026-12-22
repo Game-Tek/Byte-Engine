@@ -26,6 +26,7 @@ struct PrimitiveBuilder<'a, 'b> {
 	draw_first: usize,
 	cached_kernels: Option<(f32, UiBlurKernel, UiBlurKernel)>,
 	caches: Option<&'a mut UiGeometryCaches>,
+	clip_masks: &'a [DrawClipMask],
 	masks: &'a mut UiMaskTable,
 	paints: &'a mut UiPaintTable,
 	cubics: Vec<[[f32; 2]; 4], &'b bumpalo::Bump>,
@@ -77,13 +78,14 @@ impl PrimitiveBuilder<'_, '_> {
 		}
 		let margin = UI_DAMAGE_MARGIN_PIXELS;
 		let damaged = [bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin];
-		if !damage_intersects(self.damage, turned_bounds(damaged, blur.place.clip_mask, self.sx, self.sy)) {
+		let clip_mask = resolve_clip_mask(self.clip_masks, blur.place.clip_mask);
+		if !damage_intersects(self.damage, turned_bounds(damaged, clip_mask, self.sx, self.sy)) {
 			return;
 		}
 		if !self.has_room(2) {
 			return;
 		}
-		let mask = self.masks.index(None, blur.place.clip_mask, self.sx, self.sy);
+		let mask = self.masks.index(None, clip_mask, self.sx, self.sy);
 		caster.set_mask(mask);
 		// The filter is planned from a backdrop blur radius, whose sigma is `scale * sqrt(radius)`.
 		let effective_radius = (sigma_pixels / UI_BLUR_SIGMA_SCALE).powi(2).clamp(0.0, 64.0);
@@ -129,7 +131,8 @@ impl PrimitiveBuilder<'_, '_> {
 		if !self.has_room(1) {
 			return;
 		}
-		primitive.set_mask(self.masks.index(None, blur.place.clip_mask, self.sx, self.sy));
+		let clip_mask = resolve_clip_mask(self.clip_masks, blur.place.clip_mask);
+		primitive.set_mask(self.masks.index(None, clip_mask, self.sx, self.sy));
 		// The draw list gives a path blur no fade, so its band location in `data0` stays.
 		if let Some(fade) = layer_fade_mask(
 			blur.place.position,
@@ -166,10 +169,11 @@ impl PrimitiveBuilder<'_, '_> {
 			// Omit element if 0 sized in any dimension or if fully transparent
 			return;
 		}
-		if matches!(element.layer_kind, LayerKind::Stroke { .. }) && largest(element.stroke_widths) <= 0.0 {
+		if matches!(element.layer_kind, LayerKind::Stroke { .. }) && element.layer_kind.stroke_widths().is_none() {
 			return;
 		}
 		if !element.place.damaged(
+			self.clip_masks,
 			self.damage,
 			self.sx,
 			self.sy,
@@ -180,11 +184,11 @@ impl PrimitiveBuilder<'_, '_> {
 		let (sx, sy) = (self.sx, self.sy);
 		let primitive = match self.caches.as_deref_mut() {
 			Some(caches) => {
-				// Depth only orders the merge. It shifts whenever an element is added earlier in
-				// the paint order, which must not invalidate a settled rectangle.
+				// Depth only orders the merge and clip_mask is applied below, so neither invalidates a settled rectangle.
 				let key = UiDrawElement {
 					place: UiDrawPlace {
 						depth: 0,
+						clip_mask: None,
 						..element.place
 					},
 					..*element
@@ -202,7 +206,8 @@ impl PrimitiveBuilder<'_, '_> {
 			return;
 		}
 		// Mask and paint indices belong to this frame's tables, so a retained primitive gets its own each frame.
-		primitive.set_mask(self.masks.index(None, element.place.clip_mask, self.sx, self.sy));
+		let clip_mask = resolve_clip_mask(self.clip_masks, element.place.clip_mask);
+		primitive.set_mask(self.masks.index(None, clip_mask, self.sx, self.sy));
 		// The draw list gives a shadow no fade, so its shape in `data0` stays.
 		if let Some(fade) = layer_fade_mask(
 			element.place.position,
@@ -222,7 +227,7 @@ impl PrimitiveBuilder<'_, '_> {
 			);
 		}
 		if let Some(material) = element.paint.material {
-			self.output.materials.push((self.output.primitives.len() as u32, material));
+			self.output.materials.push((self.output.primitives.len() as u32, material.get() - 1));
 		}
 		self.output.primitives.push(primitive);
 	}
@@ -234,17 +239,22 @@ impl PrimitiveBuilder<'_, '_> {
 			return;
 		}
 		let half_width = stroke_width * 0.5;
-		if !curve
-			.place
-			.damaged(self.damage, self.sx, self.sy, half_width + CURVE_AA_WIDTH_PIXELS + UI_DAMAGE_MARGIN_PIXELS)
-		{
+		if !curve.place.damaged(
+			self.clip_masks,
+			self.damage,
+			self.sx,
+			self.sy,
+			half_width + CURVE_AA_WIDTH_PIXELS + UI_DAMAGE_MARGIN_PIXELS,
+		) {
 			return;
 		}
-		let mask = self.masks.index(curve.place.clip, curve.place.clip_mask, self.sx, self.sy);
+		let clip_mask = resolve_clip_mask(self.clip_masks, curve.place.clip_mask);
+		let mask = self.masks.index(curve.place.clip, clip_mask, self.sx, self.sy);
 		// Every piece of the curve shares one paint entry.
-		let paint = curve
-			.paint
-			.placed([curve.place.position[0] * self.sx, curve.place.position[1] * self.sy], [self.sx, self.sy]);
+		let paint = curve.paint.placed(
+			[curve.place.position[0] * self.sx, curve.place.position[1] * self.sy],
+			[self.sx, self.sy],
+		);
 		let paint_index = self.paints.index(&paint);
 		self.cubics.clear();
 		self.cubics.extend(
@@ -253,29 +263,33 @@ impl PrimitiveBuilder<'_, '_> {
 				.iter()
 				.filter_map(|segment| segment_cubic(segment, curve.place.position, self.sx, self.sy)),
 		);
-		for index in 0..self.cubics.len() {
-			let cubic = self.cubics[index];
-			// A smooth joint is split between its two segments, and a corner is rounded by the segment that starts at it.
-			let smooth_start = index > 0 && joins_smoothly(&self.cubics[index - 1], &cubic);
-			let shared_end = self.cubics.get(index + 1).is_some_and(|next| joined(&cubic, next));
-			let caps = if smooth_start { 0 } else { UI_CURVE_CAP_START } | if shared_end { 0 } else { UI_CURVE_CAP_END };
-			let count = curve_piece_count(&cubic);
-			for piece in 0..count {
-				if !self.has_room(1) {
-					return;
-				}
+		let count: usize = self.cubics.iter().map(|cubic| curve_piece_count(cubic) as usize).sum();
+		// Each piece reads the others' records, so a curve is written whole or not at all.
+		if count > MAX_CURVE_PIECES {
+			self.output.truncated = true;
+			return;
+		}
+		if !self.has_room(count) {
+			return;
+		}
+		let mut piece = 0;
+		for cubic in &self.cubics {
+			let slices = curve_piece_count(cubic);
+			for slice in 0..slices {
+				let [from, control, to] = cubic_slice(cubic, slice as f32 / slices as f32, (slice + 1) as f32 / slices as f32);
 				let mut primitive = UiPrimitive {
-					bounds: [cubic[0][0], cubic[0][1], cubic[1][0], cubic[1][1]],
-					a: [cubic[2][0], cubic[2][1], cubic[3][0], cubic[3][1]],
+					bounds: [from[0], from[1], control[0], control[1]],
+					a: [to[0], to[1], 0.0, 0.0],
 					color: half(paint.color),
 					radii: half([half_width, 0.0, 0.0, 0.0]),
 					header: UI_KIND_CURVE,
-					data0: curve_bits(piece, count, caps),
+					data0: curve_bits(piece, count),
 					..UiPrimitive::default()
 				};
 				primitive.set_mask(mask);
 				primitive.set_paint(paint_index);
 				self.output.primitives.push(primitive);
+				piece += 1;
 			}
 		}
 	}
@@ -285,7 +299,10 @@ impl PrimitiveBuilder<'_, '_> {
 		if !should_draw_image(image) {
 			return;
 		}
-		if !image.place.damaged(self.damage, self.sx, self.sy, UI_DAMAGE_MARGIN_PIXELS) {
+		if !image
+			.place
+			.damaged(self.clip_masks, self.damage, self.sx, self.sy, UI_DAMAGE_MARGIN_PIXELS)
+		{
 			return;
 		}
 		let (sx, sy) = (self.sx, self.sy);
@@ -302,7 +319,8 @@ impl PrimitiveBuilder<'_, '_> {
 		if !self.has_room(1) {
 			return;
 		}
-		primitive.set_mask(self.masks.index(None, image.place.clip_mask, self.sx, self.sy));
+		let clip_mask = resolve_clip_mask(self.clip_masks, image.place.clip_mask);
+		primitive.set_mask(self.masks.index(None, clip_mask, self.sx, self.sy));
 		self.output.images.push((self.output.primitives.len() as u32, source_index));
 		self.output.primitives.push(primitive);
 	}
@@ -375,6 +393,7 @@ pub(super) fn build_ui_primitives(
 		// Adjacent blurs often share a radius; their dispatch regions still remain independent.
 		cached_kernels: None,
 		caches,
+		clip_masks: &draw_list.clip_masks,
 		masks,
 		paints,
 		cubics: Vec::new_in(frame_allocator),
@@ -382,7 +401,10 @@ pub(super) fn build_ui_primitives(
 	let (mut blurs, mut elements, mut curves, mut images, mut texts, mut fills) = (0, 0, 0, 0, 0, 0);
 	loop {
 		let heads = [
-			draw_list.blurs.get(blurs).map(|blur| (blur.place.order_key(), DrawKind::Blur)),
+			draw_list
+				.blurs
+				.get(blurs)
+				.map(|blur| (blur.place.order_key(), DrawKind::Blur)),
 			draw_list
 				.elements
 				.get(elements)
@@ -395,8 +417,14 @@ pub(super) fn build_ui_primitives(
 				.images
 				.get(images)
 				.map(|image| (image.place.order_key(), DrawKind::Image)),
-			draw_list.texts.get(texts).map(|text| (text.place.order_key(), DrawKind::Text)),
-			draw_list.paths.get(fills).map(|path| (path.place.order_key(), DrawKind::Path)),
+			draw_list
+				.texts
+				.get(texts)
+				.map(|text| (text.place.order_key(), DrawKind::Text)),
+			draw_list
+				.paths
+				.get(fills)
+				.map(|path| (path.place.order_key(), DrawKind::Path)),
 		];
 		let Some((_, next)) = heads.into_iter().flatten().min() else {
 			break;
@@ -501,7 +529,7 @@ fn rectangle_primitive(element: &UiDrawElement, sx: f32, sy: f32) -> Option<UiPr
 	let rect_height = (original[3] - original[1]).max(0.0);
 	let radius_scale = sx.min(sy);
 	// A fill has no stroke widths, which is how the shader tells the two apart.
-	let [top, right, bottom, left] = element.stroke_widths;
+	let [top, right, bottom, left] = element.layer_kind.stroke_widths().unwrap_or_default();
 	let sides = [top * sy, right * sx, bottom * sy, left * sx];
 	let radii = pixel_radii(element.corner_radii, radius_scale, rect_width, rect_height);
 	let (header, data0, radii, sides) = match element.shape {
@@ -808,8 +836,8 @@ fn image_primitive(image: &UiImageDrawElement, sx: f32, sy: f32) -> Option<UiPri
 
 /// Converts a segment to a cubic in viewport pixels, or `None` when it has no length.
 ///
-/// Lines and quadratics are stored as the cubic that traces the same path, so the shader has one
-/// curve type. Its quadratic fit recovers both exactly.
+/// Lines and quadratics are stored as the cubic that traces the same path, so every segment is
+/// cut the same way. [`cubic_slice`] recovers both exactly.
 fn segment_cubic(segment: &CurveSegment, origin: [f32; 2], sx: f32, sy: f32) -> Option<[[f32; 2]; 4]> {
 	let pixel = |point: CurvePoint| {
 		let point = scaled_curve_point(point, origin, sx, sy);
@@ -837,7 +865,7 @@ fn segment_cubic(segment: &CurveSegment, origin: [f32; 2], sx: f32, sy: f32) -> 
 	(finite && extent > 0.0001).then_some(cubic)
 }
 
-/// Picks how many pieces the shader draws a cubic in.
+/// Picks how many pieces a cubic is drawn in.
 ///
 /// Each piece is drawn as one quadratic inside one bounding box, so a piece must be close to a
 /// quadratic and must not bulge far from its chord. Both limits follow from the control points:
@@ -848,40 +876,32 @@ pub(super) fn curve_piece_count(cubic: &[[f32; 2]; 4]) -> u32 {
 	let third = (c3[0] - 3.0 * c2[0] + 3.0 * c1[0] - c0[0]).hypot(c3[1] - 3.0 * c2[1] + 3.0 * c1[1] - c0[1]);
 	let fit = (third * (3.0f32.sqrt() / 54.0) / CURVE_QUADRATIC_TOLERANCE_PIXELS).cbrt();
 	let bulge = (second(c0, c1, c2).max(second(c1, c2, c3)) * 0.75 / CURVE_PIECE_BULGE_PIXELS).sqrt();
-	(fit.max(bulge).ceil() as u32).clamp(1, MAX_CURVE_PIECES)
+	(fit.max(bulge).ceil() as u32).clamp(1, MAX_SEGMENT_PIECES)
 }
 
 fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
 	(b[0] - a[0]).hypot(b[1] - a[1])
 }
 
-/// Reports whether `next` starts where `previous` ends.
-fn joined(previous: &[[f32; 2]; 4], next: &[[f32; 2]; 4]) -> bool {
-	distance(previous[3], next[0]) < 0.01
-}
-
-/// Reports whether `next` continues `previous` without a corner.
-fn joins_smoothly(previous: &[[f32; 2]; 4], next: &[[f32; 2]; 4]) -> bool {
-	// Repeated control points leave an end without a tangent, so look further along the curve.
-	let direction = |from: [f32; 2], candidates: [[f32; 2]; 3], sign: f32| {
-		candidates
-			.into_iter()
-			.map(|to| [(to[0] - from[0]) * sign, (to[1] - from[1]) * sign])
-			.find(|delta| delta[0].hypot(delta[1]) > 0.0001)
-			.map(|delta| {
-				let length = delta[0].hypot(delta[1]);
-				[delta[0] / length, delta[1] / length]
-			})
+/// The quadratic closest to the part of `cubic` between the parameters `t0` and `t1`.
+///
+/// Its error falls with the cube of how many parts the cubic is cut in, which [`curve_piece_count`] picks, and it is
+/// exact for a line or a quadratic stored as a cubic.
+fn cubic_slice(cubic: &[[f32; 2]; 4], t0: f32, t1: f32) -> [[f32; 2]; 3] {
+	let mix = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+	// The cubic's blossom, which yields the control points of the part when its parameters are drawn from `t0` and `t1`.
+	let blossom = |u: f32, v: f32, w: f32| {
+		let [p01, p12, p23] = [0, 1, 2].map(|i| mix(cubic[i], cubic[i + 1], u));
+		mix(mix(p01, p12, v), mix(p12, p23, v), w)
 	};
-	let (Some(leaving), Some(entering)) = (
-		direction(previous[3], [previous[2], previous[1], previous[0]], -1.0),
-		direction(next[0], [next[1], next[2], next[3]], 1.0),
-	) else {
-		return false;
-	};
-	joined(previous, next)
-		&& (leaving[0] * entering[1] - leaving[1] * entering[0]).abs() < 0.01
-		&& leaving[0] * entering[0] + leaving[1] * entering[1] > 0.0
+	let [s0, s1, s2, s3] = [
+		blossom(t0, t0, t0),
+		blossom(t0, t0, t1),
+		blossom(t0, t1, t1),
+		blossom(t1, t1, t1),
+	];
+	let control = [0, 1].map(|axis| ((s1[axis] + s2[axis]) * 3.0 - s0[axis] - s3[axis]) * 0.25);
+	[s0, control, s3]
 }
 
 pub(super) fn scaled_curve_point(point: CurvePoint, origin: [f32; 2], sx: f32, sy: f32) -> CurvePoint {

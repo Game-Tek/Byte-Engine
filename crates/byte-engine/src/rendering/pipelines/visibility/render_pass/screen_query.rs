@@ -87,7 +87,7 @@ impl ScreenQueryPass {
 	pub(crate) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
-		pipeline_manager: &PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		points: &[[u32; 2]],
 	) -> Option<ScreenQueryStages> {
 		debug_assert!(
@@ -97,7 +97,7 @@ impl ScreenQueryPass {
 		if points.is_empty() {
 			return None;
 		}
-		let [opaque, blended] = self.pipelines.resolve(pipeline_manager)?;
+		let [opaque, blended] = self.pipelines.resolve(pipelines)?;
 		// Unused entries name a point outside every sink, so their reads find no instance.
 		let mut written = [[u32::MAX; 2]; SCREEN_QUERY_CAPACITY];
 		written[..points.len()].copy_from_slice(points);

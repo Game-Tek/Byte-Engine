@@ -368,9 +368,9 @@ impl CortaoPass {
 	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
 	pub(in super::super::super) fn pipelines(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<[ghi::PipelineHandle; 2]> {
-		self.pipelines.resolve(pipeline_manager)
+		self.pipelines.resolve(pipelines)
 	}
 
 	/// Creates the packed and normal images, and wires the two stages to write `targets`' raw occlusion and bent

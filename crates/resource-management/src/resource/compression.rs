@@ -170,9 +170,9 @@ pub(crate) fn prepare(
 /// Returns the sorted, distinct offsets where segments start and end: 0, `size`, and every stream's start and end.
 ///
 /// Stream ranges past the payload are clamped to it, so malformed descriptions can't create out-of-range segments.
-fn segment_boundaries(size: usize, streams: Option<&[StreamDescription]>) -> Vec<usize> {
+fn segment_boundaries(size: usize, streams: Option<&[StreamDescription]>) -> smallvec::SmallVec<[usize; 16]> {
 	let streams = streams.unwrap_or_default();
-	let mut boundaries = Vec::with_capacity(2 + streams.len() * 2);
+	let mut boundaries = smallvec::SmallVec::with_capacity(2 + streams.len() * 2);
 	boundaries.extend([0, size]);
 	for stream in streams {
 		let start = stream.offset().min(size);

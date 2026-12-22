@@ -246,7 +246,7 @@ pub(crate) fn parse_branch_value<'i, 'a: 'i>(
 		})
 	})?;
 
-	expressions.push(Atoms::Branch(branch));
+	expressions.push(Atoms::Branch(Box::new(branch)));
 
 	parse_followers(iterator, expressions)
 }
@@ -258,15 +258,15 @@ pub(crate) fn parse_expression_node<'i, 'a: 'i>(
 ) -> FeatureParserResult<'i, 'a> {
 	let mut atoms = Vec::new();
 	let iterator = execute_expression_parsers(parsers, iterator, &mut atoms)?;
-	Ok((expression_atoms_to_node(&atoms), iterator))
+	Ok((expression_atoms_to_node(&mut atoms), iterator))
 }
 
-pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
+pub(crate) fn expression_atoms_to_node<'a>(atoms: &mut [Atoms<'a>]) -> Node<'a> {
 	if matches!(atoms.first(), Some(Atoms::Keyword)) {
 		return Node {
 			node: Nodes::Expression(Expressions::Return {
 				value: atoms
-					.get(1..)
+					.get_mut(1..)
 					.filter(|remaining| !remaining.is_empty())
 					.map(|remaining| Box::new(expression_atoms_to_node(remaining))),
 			}),
@@ -292,9 +292,11 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 		atoms.iter().rposition(|atom| precedence(atom) == loosest)
 	};
 	let i = split.expect("The loosest atom exists");
-	let atom = &atoms[i];
+	// Split out the loosest atom so owned payloads (`Branch`, `FunctionCall`, `RecordLiteral`) move without cloning.
+	let (left, rest) = atoms.split_at_mut(i);
+	let (atom, right) = rest.split_first_mut().expect("The loosest atom exists");
 
-	match atom {
+	match std::mem::replace(atom, Atoms::Keyword) {
 		Atoms::Keyword => Node {
 			node: Nodes::Expression(Expressions::Return { value: None }),
 		},
@@ -309,9 +311,9 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 		},
 		Atoms::Operator { operator } => Node {
 			node: Nodes::Expression(Expressions::Operator {
-				operator: *operator,
-				left: Box::new(expression_atoms_to_node(&atoms[..i])),
-				right: Box::new(expression_atoms_to_node(&atoms[i + 1..])),
+				operator,
+				left: Box::new(expression_atoms_to_node(left)),
+				right: Box::new(expression_atoms_to_node(right)),
 			}),
 		},
 		Atoms::Unary { operator } => {
@@ -319,17 +321,14 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 			debug_assert_eq!(i, 0, "A prefix operator must start the expression it applies to.");
 			Node {
 				node: Nodes::Expression(Expressions::Unary {
-					operator: *operator,
-					operand: Box::new(expression_atoms_to_node(&atoms[i + 1..])),
+					operator,
+					operand: Box::new(expression_atoms_to_node(right)),
 				}),
 			}
 		}
-		Atoms::Branch(branch) => branch.clone(),
-		Atoms::Accessor => Node::accessor(
-			expression_atoms_to_node(&atoms[..i]),
-			expression_atoms_to_node(&atoms[i + 1..]),
-		),
-		Atoms::GroupedExpression(inner) => Node::sentence(vec![expression_atoms_to_node(inner)]),
+		Atoms::Branch(branch) => *branch,
+		Atoms::Accessor => Node::accessor(expression_atoms_to_node(left), expression_atoms_to_node(right)),
+		Atoms::GroupedExpression(mut inner) => Node::sentence(vec![expression_atoms_to_node(&mut inner)]),
 		Atoms::FunctionCall {
 			name,
 			parameters,
@@ -337,11 +336,11 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 		} => {
 			let call = Node {
 				node: Nodes::Expression(Expressions::Call {
-					name: name.clone(),
-					parameters: parameters.iter().map(|v| expression_atoms_to_node(v)).collect(),
+					name,
+					parameters: parameters.into_iter().map(|mut v| expression_atoms_to_node(&mut v)).collect(),
 				}),
 			};
-			if *propagates {
+			if propagates {
 				Node {
 					node: Nodes::Expression(Expressions::Propagate { call: Box::new(call) }),
 				}
@@ -349,24 +348,24 @@ pub(crate) fn expression_atoms_to_node<'a>(atoms: &[Atoms<'a>]) -> Node<'a> {
 				call
 			}
 		}
-		Atoms::Literal { value } => Node::literal_expression(*value),
+		Atoms::Literal { value } => Node::literal_expression(value),
 		Atoms::RecordLiteral { fields } => Node::record_literal(
 			fields
-				.iter()
+				.into_iter()
 				.map(|field| RecordField {
 					name: field.name,
-					value: field
-						.value
-						.as_deref()
-						.map_or_else(|| Node::member_expression(field.name), expression_atoms_to_node),
+					value: field.value.map_or_else(
+						|| Node::member_expression(field.name),
+						|mut value| expression_atoms_to_node(&mut value),
+					),
 				})
 				.collect(),
 		),
-		Atoms::Member { name } => Node::member_expression(*name),
+		Atoms::Member { name } => Node::member_expression(name),
 		Atoms::VariableDeclaration { name, r#type } => Node {
 			node: Nodes::Expression(Expressions::VariableDeclaration {
-				name: (*name).into(),
-				r#type: r#type.clone(),
+				name: name.into(),
+				r#type,
 			}),
 		},
 	}

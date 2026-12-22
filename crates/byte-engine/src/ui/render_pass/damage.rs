@@ -109,7 +109,13 @@ pub(super) fn gpu_image_footprints(draw_list: &UiDrawList, viewport: Extent, out
 	let [sx, sy] = pixel_scale(viewport, draw_list.layout_size);
 	let live = |image: &&UiImageDrawElement| matches!(image.source, ImageSource::Gpu(_)) && should_draw_image(image);
 	out.extend(draw_list.images.iter().filter(live).filter_map(|image| {
-		UiPixelRegion::from_bounds(image.place.damage_bounds(sx, sy, UI_DAMAGE_MARGIN_PIXELS), 0.0, viewport)
+		UiPixelRegion::from_bounds(
+			image
+				.place
+				.damage_bounds(&draw_list.clip_masks, sx, sy, UI_DAMAGE_MARGIN_PIXELS),
+			0.0,
+			viewport,
+		)
 	}));
 }
 

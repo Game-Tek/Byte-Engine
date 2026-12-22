@@ -109,8 +109,12 @@ impl RayHits {
 
 	/// Returns the sort of the hits of a technique whose trace runs once for each of `rays` rays, or `None` while a sort
 	/// pipeline is still compiling.
-	pub(in super::super) fn sort(&self, pipeline_manager: &PipelineManagerClient, rays: u32) -> Option<[ComputeStage; 2]> {
-		let [scan, scatter] = self.pipelines.resolve(pipeline_manager)?;
+	pub(in super::super) fn sort(
+		&self,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+		rays: u32,
+	) -> Option<[ComputeStage; 2]> {
+		let [scan, scatter] = self.pipelines.resolve(pipelines)?;
 		let stage = |label, pipeline, threads| ComputeStage {
 			label,
 			pipeline,

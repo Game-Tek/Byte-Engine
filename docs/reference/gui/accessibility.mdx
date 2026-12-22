@@ -15,7 +15,7 @@ where each element is.
 | Rule | Value |
 | --- | --- |
 | Root | One window node, which holds every other node. Its transform is the one the host passes with each update, from layout units to the window's pixels. |
-| Exposed elements | Each element the last layout placed that's a text or a text field with content, or a container with a role, a label, a value, a toggled state, focusable on, or a scroll. An element the last layout didn't place is left out with its subtree. |
+| Exposed elements | Each element the last layout placed that's a text that isn't decorative or a text field, with content, or a container with a role, a label, a value, a toggled state, focusable on, or a scroll. An element the last layout didn't place is left out with its subtree. |
 | Flattening | An element that isn't exposed adds no node; its exposed descendants become children of the nearest exposed ancestor's node, or of the root. |
 | Order | A node's children follow tree order, the order sequences walk. See [Sequences](/docs/reference/gui/focus#sequences). |
 | Bounds | The element's logical box from the last layout, the box hits test against, so an element a placement spring moves reports where it's headed. |

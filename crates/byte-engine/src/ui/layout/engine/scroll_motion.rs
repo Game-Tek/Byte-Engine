@@ -417,7 +417,7 @@ impl ScrollMotion {
 /// container it scrolls.
 pub(super) fn innermost_scroll(tree: &RetainedTree, source: Id, accepts: impl Fn(Id, Scroll) -> bool) -> Option<Id> {
 	tree.ancestors(source)
-		.find(|&id| tree.container(id).and_then(|container| container.scroll).is_some_and(|scroll| accepts(id, scroll)))
+		.find(|&id| tree.container(id).and_then(|container| container.scroll()).is_some_and(|scroll| accepts(id, scroll)))
 }
 
 /// The `Frame` struct is the time one step moves every scroll by.
@@ -574,7 +574,7 @@ fn range_of(tree: &RetainedTree, layout: &ScrollLayout, id: Id) -> Option<(usize
 	let Primitives::Container(container) = &tree.elements[index].primitive else {
 		return None;
 	};
-	let scroll = container.scroll?;
+	let scroll = container.scroll()?;
 	let element = layout.placement.get(*layout.indices.get(index)?)?;
 	let overflow = [element.content.x() - element.size.x(), element.content.y() - element.size.y()];
 	let range = Range {

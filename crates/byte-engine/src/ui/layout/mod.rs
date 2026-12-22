@@ -10,6 +10,8 @@ mod retained_tree;
 pub mod snapshot;
 mod visual_transform;
 
+use std::num::NonZeroU32;
+
 pub use key::ElementKey;
 pub(crate) use key::slot_path;
 use utils::RGBA;
@@ -106,7 +108,8 @@ pub(crate) struct RenderPlacement {
 	pub(crate) position: Location3,
 	pub(crate) size: Size,
 	pub(crate) clip: Option<Geometry>,
-	pub(crate) clip_mask: Option<ClipMask>,
+	/// 1-based index into [`engine::Render::clip_masks`], or `None` when unmasked.
+	pub(crate) clip_mask: Option<NonZeroU32>,
 	/// The turn this element draws with; its position, size, clip, and mask are unrotated.
 	pub(crate) rotation: Option<crate::ui::geometry::transform::Rotation>,
 	/// The inherited opacity, already multiplied through the element's ancestors.
@@ -460,7 +463,7 @@ impl Measure<'_, '_> {
 	/// Returns the container's visual center point (defaulting to box midpoint) for centering flows.
 	fn visual_center(&self, index: usize, size: Size) -> Offset {
 		let [x, y] = match &self.tree.elements[index].primitive {
-			Primitives::Container(container) => container.visual_center.unwrap_or([0.5, 0.5]),
+			Primitives::Container(container) => container.visual_center().unwrap_or([0.5, 0.5]),
 			_ => [0.5, 0.5],
 		};
 		Offset::new(size.x() * x, size.y() * y)
@@ -543,7 +546,7 @@ fn layout_elements<'a>(
 				if reset != reset_layer {
 					continue;
 				}
-				let anchored = matches!(child_container.map(|value| value.position), Some(Position::Absolute { .. }));
+				let anchored = matches!(child_container.map(|value| &value.position), Some(Position::Absolute { .. }));
 				let available = match (reset, anchored) {
 					(true, _) => root_size,
 					(false, true) => offered,

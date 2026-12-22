@@ -176,9 +176,9 @@ impl SunVisibilityPass {
 	/// Returns the compiled sun visibility resolve pipeline, or `None` while it is still compiling.
 	pub(in super::super) fn resolve_pipeline(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 	) -> Option<ghi::PipelineHandle> {
-		let [pipeline] = self.resolve_pipelines.resolve(pipeline_manager)?;
+		let [pipeline] = self.resolve_pipelines.resolve(pipelines)?;
 		Some(pipeline)
 	}
 
@@ -186,11 +186,11 @@ impl SunVisibilityPass {
 	/// `None` while it is still compiling, which holds the frame back. A disabled pass neither records nor waits.
 	pub(in super::super) fn contact_shadow_pipeline(
 		&self,
-		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
 		enabled: bool,
 	) -> Option<Option<ghi::PipelineHandle>> {
 		super::super::optional_pipelines(self.trace.as_ref().filter(|_| enabled), |trace| {
-			trace.pipelines.resolve(pipeline_manager)
+			trace.pipelines.resolve(pipelines)
 		})
 		.map(|pipeline| pipeline.map(|[pipeline]| pipeline))
 	}

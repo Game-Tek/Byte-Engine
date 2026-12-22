@@ -47,12 +47,12 @@ pub enum Color {
 	Value(RGBA),
 	Gradient(LinearGradient),
 	/// A UI material, which computes the color of every pixel with a shader of its own. See [`Material`].
-	Material(Material),
+	Material(Box<Material>),
 }
 
 impl From<Material> for Color {
 	fn from(material: Material) -> Self {
-		Color::Material(material)
+		Color::Material(Box::new(material))
 	}
 }
 

@@ -235,69 +235,69 @@ impl Properties<'_, Container> {
 
 	/// Enables pointer hit testing (clicks, hovers, drags, drops); defaults off so containers pass events through.
 	pub fn hit_testable(self, enabled: bool) -> Self {
-		self.target.hit_testable = enabled;
+		self.target.set_hit_testable(enabled);
 		self
 	}
 
 	/// Allows directional focus ([`crate::ui::Engine::move_focus`]) to land on this container; observe via [`crate::ui::EvaluationContext::focus_change`].
 	pub fn focusable(self, enabled: bool) -> Self {
-		self.target.focusable = enabled;
+		self.target.set_focusable(enabled);
 		self
 	}
 
 	/// Wraps directional focus between first and last child in sequential flows (row/column); defaults off.
 	pub fn focus_wraps(self, enabled: bool) -> Self {
-		self.target.focus_wraps = enabled;
+		self.target.set_focus_wraps(enabled);
 		self
 	}
 
 	/// Sets accessibility role (e.g. [`crate::ui::Role::Button`]); `None` omits unlabeled/non-interactive containers from the tree (pair with [`Self::label`]).
 	pub fn role(self, role: impl Into<Option<crate::ui::Role>>) -> Self {
-		self.target.role = role.into();
+		self.target.set_role(role.into());
 		self
 	}
 
 	/// Sets accessibility toggled state for switches/toggle buttons (`None` if non-toggleable).
 	pub fn toggled(self, toggled: impl Into<Option<bool>>) -> Self {
-		self.target.toggled = toggled.into();
+		self.target.set_toggled(toggled.into());
 		self
 	}
 
 	/// Sets screen-reader label (empty clears to `None`; unlabeled buttons fall back to child text).
 	pub fn label(self, label: impl Into<std::borrow::Cow<'static, str>>) -> Self {
 		let label = label.into();
-		self.target.label = (!label.is_empty()).then_some(label);
+		self.target.set_label((!label.is_empty()).then_some(label));
 		self
 	}
 
 	/// Sets screen-reader value text for sliders/pickers (empty clears to `None`).
 	pub fn value(self, value: impl Into<std::borrow::Cow<'static, str>>) -> Self {
 		let value = value.into();
-		self.target.value = (!value.is_empty()).then_some(value);
+		self.target.set_value((!value.is_empty()).then_some(value));
 		self
 	}
 
 	/// Allows presses to become drags ([`crate::ui::Events::Dragged`] / [`crate::ui::Events::DragEnded`]); defaults off so buttons stay clicks.
 	pub fn draggable(self, enabled: bool) -> Self {
-		self.target.draggable = enabled;
+		self.target.set_draggable(enabled);
 		self
 	}
 
 	/// Overrides cursor shape while hovered or held (`None` inherits parent; read via [`crate::ui::Engine::take_pointer_change`]).
 	pub fn pointer(self, pointer: impl Into<Option<crate::rendering::Pointer>>) -> Self {
-		self.target.pointer = pointer.into();
+		self.target.set_pointer(pointer.into());
 		self
 	}
 
 	/// Shapes this container as an annular sector, or as a rounded rectangle again with `None`. See [`Sector`].
 	pub fn sector(self, sector: impl Into<Option<Sector>>) -> Self {
-		self.target.shape = sector.into().map(ContainerShape::Sector);
+		self.target.set_shape(sector.into().map(ContainerShape::Sector));
 		self
 	}
 
 	/// Shapes this container as a trapezoid, or as a rounded rectangle again with `None`. See [`Trapezoid`].
 	pub fn trapezoid(self, trapezoid: impl Into<Option<Trapezoid>>) -> Self {
-		self.target.shape = trapezoid.into().map(ContainerShape::Trapezoid);
+		self.target.set_shape(trapezoid.into().map(ContainerShape::Trapezoid));
 		self
 	}
 
@@ -317,7 +317,7 @@ impl Properties<'_, Container> {
 	}
 
 	pub fn clip(self, enabled: bool) -> Self {
-		self.target.clip = enabled;
+		self.target.set_clip(enabled);
 		self
 	}
 
@@ -330,19 +330,20 @@ impl Properties<'_, Container> {
 
 	/// Springs children's drawn positions to their flow slots without delaying hit/focus/geometry updates (`None` snaps).
 	pub fn placement(self, spring: impl Into<Option<crate::ui::Spring>>) -> Self {
-		self.target.placement = spring.into();
+		self.target.set_placement(spring.into());
 		self
 	}
 
 	/// Enables wheel/drag/fling scrolling (implies hit-testable; observe via [`Context::scroll_change`](crate::ui::EvaluationContext::scroll_change)); `None` disables and resets.
 	pub fn scroll(self, scroll: impl Into<Option<crate::ui::Scroll>>) -> Self {
-		self.target.scroll = scroll.into();
+		self.target.set_scroll(scroll.into());
 		self
 	}
 
 	/// Optical alignment fraction `(0..1, 0..1)` used by centering flows instead of box midpoint (set by [`crate::ui::draw_vector`]).
 	pub fn visual_center(self, center: impl Into<Option<[f32; 2]>>) -> Self {
-		self.target.visual_center = center.into().filter(|[x, y]| x.is_finite() && y.is_finite());
+		self.target
+			.set_visual_center(center.into().filter(|[x, y]| x.is_finite() && y.is_finite()));
 		self
 	}
 }
@@ -371,6 +372,13 @@ impl Properties<'_, Text> {
 	/// Wraps lines at word boundaries to the parent's offered width (ignored on editable text fields).
 	pub fn wrap(self, wrap: bool) -> Self {
 		self.target.settings.wrap = wrap;
+		self
+	}
+
+	/// Selects whether this text only decorates, such as a picture drawn in characters, so a screen reader skips it.
+	/// Texts start with it off. See [Accessibility tree](/docs/reference/gui/accessibility).
+	pub fn decorative(self, decorative: bool) -> Self {
+		self.target.decorative = decorative;
 		self
 	}
 }

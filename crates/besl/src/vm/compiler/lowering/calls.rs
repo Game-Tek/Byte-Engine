@@ -7,15 +7,14 @@ impl<'a> Compiler<'a> {
 		parameters: &[NodeId],
 		expected_type: &ValueType,
 	) -> Result<usize, VmError> {
-		let function_ref = &self.program[function];
-		match function_ref.node() {
+		let program = self.program;
+		match program[function].node() {
 			Nodes::Struct { fields, .. } => {
-				let constructor_type = resolve_value_type(self.program, function)?;
-				let fields = fields.clone();
-				self.compile_constructor_expression(function, parameters, expected_type, constructor_type, &fields)
+				let constructor_type = resolve_value_type(program, function)?;
+				self.compile_constructor_expression(function, parameters, expected_type, constructor_type, fields)
 			}
 			Nodes::Function { .. } => {
-				let signature = extract_function_signature(self.program, function)?;
+				let signature = extract_function_signature(program, function)?;
 				let return_type = signature.return_type.clone().ok_or_else(|| VmError::UnsupportedExpression {
 					message: "Void functions cannot be used as value expressions".to_string(),
 				})?;
@@ -36,7 +35,7 @@ impl<'a> Compiler<'a> {
 	pub(super) fn compile_call_arguments(
 		&mut self,
 		function: &NodeId,
-		signature: &FunctionSignature,
+		signature: &FunctionSignature<'_>,
 		parameters: &[NodeId],
 	) -> Result<(usize, Vec<usize>), VmError> {
 		require_argument_count(parameters, signature.params.len())?;
@@ -61,7 +60,7 @@ impl<'a> Compiler<'a> {
 		let mut components = Vec::with_capacity(parameters.len());
 		if matches!(
 			constructor_type,
-			ValueType::Struct { .. } | ValueType::Mat4F | ValueType::Mat4x3F
+			ValueType::Struct(_) | ValueType::Mat4F | ValueType::Mat4x3F
 		) {
 			if fields.len() != parameters.len() {
 				return Err(VmError::UnsupportedExpression {

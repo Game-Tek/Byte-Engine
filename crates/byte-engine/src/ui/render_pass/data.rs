@@ -5,7 +5,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use super::*;
 use crate::ui::components::container::{ContainerShape, fitted_radii};
@@ -55,11 +55,13 @@ pub(super) const MAX_UI_PRIMITIVES: usize = 1 << 17;
 pub(super) const MAX_UI_MASKS: usize = 1 << 12;
 /// The most material parameter entries one frame's material fills can hold; see [`UiMaterialPlacement`].
 pub(super) const MAX_UI_MATERIAL_PARAMETERS: usize = 1 << 12;
-/// Largest distance between a cubic slice and the quadratic the shader draws in its place.
+/// Largest distance between a slice of a cubic and the quadratic drawn in its place.
 pub(super) const CURVE_QUADRATIC_TOLERANCE_PIXELS: f32 = 0.05;
 /// Largest distance a curve piece may bulge from its chord, which keeps its bounding box tight.
 pub(super) const CURVE_PIECE_BULGE_PIXELS: f32 = 4.0;
-pub(super) const MAX_CURVE_PIECES: u32 = 64;
+pub(super) const MAX_SEGMENT_PIECES: u32 = 64;
+/// The most pieces one curve is drawn in, which [`curve_bits`] has room for.
+pub(super) const MAX_CURVE_PIECES: usize = u16::MAX as usize;
 pub(super) const CURVE_AA_WIDTH_PIXELS: f32 = 1.0;
 
 /// Shared painter-order placement, layout box, and clip/mask for all draw-list entry kinds.
@@ -70,12 +72,13 @@ pub(super) struct UiDrawPlace {
 	pub(super) position: [f32; 2],
 	pub(super) size: [f32; 2],
 	pub(super) clip: Option<DrawClip>,
-	pub(super) clip_mask: Option<DrawClipMask>,
+	/// 1-based index into [`UiDrawList::clip_masks`], or `None` when unmasked/unrotated/still.
+	pub(super) clip_mask: Option<NonZeroU32>,
 }
 
 impl UiDrawPlace {
 	/// Places an entry where the render entry `placement` draws, under the shared `clip_mask`.
-	pub(super) fn of(placement: &crate::ui::layout::RenderPlacement, clip_mask: Option<DrawClipMask>) -> Self {
+	pub(super) fn of(placement: &crate::ui::layout::RenderPlacement, clip_mask: Option<NonZeroU32>) -> Self {
 		Self {
 			depth: placement.position.z(),
 			order: placement.id,
@@ -93,11 +96,11 @@ impl UiDrawPlace {
 
 	/// The pixels the box covers, grown by `margin` and turned like its element, which damage tests against.
 	#[inline]
-	pub(super) fn damage_bounds(&self, sx: f32, sy: f32, margin: f32) -> [f32; 4] {
+	pub(super) fn damage_bounds(&self, clip_masks: &[DrawClipMask], sx: f32, sy: f32, margin: f32) -> [f32; 4] {
 		let pixel_size = [self.size[0] * sx, self.size[1] * sy];
 		turned_bounds(
 			element_bounds(self.position, pixel_size, sx, sy, margin),
-			self.clip_mask,
+			resolve_clip_mask(clip_masks, self.clip_mask),
 			sx,
 			sy,
 		)
@@ -105,9 +108,22 @@ impl UiDrawPlace {
 
 	/// Reports whether [`Self::damage_bounds`] touch `damage`.
 	#[inline]
-	pub(super) fn damaged(&self, damage: Option<&[UiPixelRegion]>, sx: f32, sy: f32, margin: f32) -> bool {
-		damage_intersects(damage, self.damage_bounds(sx, sy, margin))
+	pub(super) fn damaged(
+		&self,
+		clip_masks: &[DrawClipMask],
+		damage: Option<&[UiPixelRegion]>,
+		sx: f32,
+		sy: f32,
+		margin: f32,
+	) -> bool {
+		damage_intersects(damage, self.damage_bounds(clip_masks, sx, sy, margin))
 	}
+}
+
+/// Resolves an optional 1-based clip mask index against `clip_masks`.
+#[inline]
+pub(super) fn resolve_clip_mask(clip_masks: &[DrawClipMask], index: Option<NonZeroU32>) -> Option<DrawClipMask> {
+	index.and_then(|i| clip_masks.get(i.get() as usize - 1).copied())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,8 +136,6 @@ pub(super) struct UiDrawElement {
 	pub(super) corner_exponent: f32,
 	pub(super) shape: Option<ContainerShape>,
 	pub(super) layer_kind: LayerKind,
-	/// A stroke's widths in layout units, top, right, bottom, left; all 0 for a fill or a shadow.
-	pub(super) stroke_widths: [f32; 4],
 	/// The layer's own feather, which fades its paint inward from the element's edges.
 	pub(super) fade: EdgeFeather,
 }
@@ -312,7 +326,11 @@ pub(super) struct UiDrawMotion {
 
 impl UiDrawMotion {
 	/// Describes the motion from `previous` to `placement`, both in layout units.
-	pub(super) fn between(previous: &crate::ui::layout::RenderMotion, placement: &crate::ui::layout::RenderPlacement) -> Self {
+	pub(super) fn between(
+		previous: &crate::ui::layout::RenderMotion,
+		placement: &crate::ui::layout::RenderPlacement,
+		clip_mask: Option<ClipMask>,
+	) -> Self {
 		let position = [placement.position.x(), placement.position.y()];
 		let size = [placement.size.x(), placement.size.y()];
 		let ratio = |axis: usize| {
@@ -348,7 +366,7 @@ impl UiDrawMotion {
 			])
 		};
 		let clip_offset = edge_offset(previous.clip, placement.clip)
-			.or_else(|| edge_offset(previous.mask, placement.clip_mask.map(|mask| mask.geometry)))
+			.or_else(|| edge_offset(previous.mask, clip_mask.map(|mask| mask.geometry)))
 			.unwrap_or([0.0; 4]);
 		Self {
 			linear: [
@@ -403,8 +421,10 @@ pub(super) struct UiDrawList {
 	pub(super) paths: Vec<UiPathDrawElement>,
 	pub(super) images: Vec<UiImageDrawElement>,
 	pub(super) texts: Vec<UiTextDrawElement>,
-	/// The material fills [`UiPaint::material`] indexes.
+	/// The material fills 1-based [`UiPaint::material`] indexes.
 	pub(super) materials: Vec<UiMaterialFill>,
+	/// The clip masks 1-based [`UiDrawPlace::clip_mask`] indexes.
+	pub(super) clip_masks: Vec<DrawClipMask>,
 	/// The motions [`DrawClipMask::motion`] indexes, and the seconds they took.
 	pub(super) motions: Vec<UiDrawMotion>,
 	pub(super) motion_interval: f32,
@@ -433,6 +453,7 @@ impl Clone for UiDrawList {
 			images: self.images.clone(),
 			texts: self.texts.clone(),
 			materials: self.materials.clone(),
+			clip_masks: self.clip_masks.clone(),
 			motions: self.motions.clone(),
 			motion_interval: self.motion_interval,
 		}
@@ -447,6 +468,7 @@ impl Clone for UiDrawList {
 		self.images.clone_from(&source.images);
 		self.texts.clone_from(&source.texts);
 		self.materials.clone_from(&source.materials);
+		self.clip_masks.clone_from(&source.clip_masks);
 		self.motions.clone_from(&source.motions);
 		self.motion_interval = source.motion_interval;
 	}
@@ -458,8 +480,8 @@ pub(super) struct UiPaint {
 	pub(super) color: [f32; 4],
 	pub(super) color_end: [f32; 4],
 	pub(super) gradient: [f32; 4],
-	/// Index into [`UiDrawList::materials`] when material-painted (`color` then carries element opacity).
-	pub(super) material: Option<u32>,
+	/// 1-based index into [`UiDrawList::materials`] when material-painted (`color` then carries element opacity).
+	pub(super) material: Option<NonZeroU32>,
 }
 
 /// Material fill and inherited element scale for evaluating material coordinates in element units.
@@ -628,10 +650,6 @@ pub(super) const UI_KIND_TRAPEZOID: u32 = 13;
 pub(super) const UI_KIND_TRAPEZOID_BLUR: u32 = 14;
 /// The widest shadow sigma, in pixels, that the backdrop blur's filter can reach.
 pub(super) const UI_MAX_SAMPLED_SHADOW_SIGMA: f32 = UI_BLUR_SIGMA_SCALE * 8.0;
-/// Curve piece flags: the piece's segment rounds off its start or its end.
-pub(super) const UI_CURVE_CAP_START: u32 = 1;
-pub(super) const UI_CURVE_CAP_END: u32 = 2;
-
 /// [`UiPrimitive`] header bit layout (`kind:4 | mask:12 | paint:16`), matching `layouts/ui.besl` ([`MAX_UI_MASKS`], [`MAX_UI_PAINTS`]).
 const HEADER_MASK_SHIFT: u32 = 4;
 const HEADER_PAINT_SHIFT: u32 = 16;
@@ -661,12 +679,12 @@ pub(super) fn shape_bits(corner_exponent: f32, rounded: bool, stroked: bool) -> 
 	exponent << SHAPE_EXPONENT_SHIFT | if rounded { SHAPE_ROUNDED } else { 0 } | if stroked { SHAPE_STROKED } else { 0 }
 }
 
-/// Packs curve piece `data0` (`piece | count<<8 | caps<<16` using [`UI_CURVE_CAP_START`]/[`UI_CURVE_CAP_END`], [`MAX_CURVE_PIECES`] <= 255).
-pub(super) fn curve_bits(piece: u32, count: u32, caps: u32) -> u32 {
-	debug_assert!(piece < count && count <= MAX_CURVE_PIECES && caps <= 3);
-	piece | count << 8 | caps << 16
+/// Packs curve piece `data0`: `piece`, its place among its curve's pieces, and how many there are, up to
+/// [`MAX_CURVE_PIECES`].
+pub(super) fn curve_bits(piece: usize, count: usize) -> u32 {
+	debug_assert!(piece < count && count <= MAX_CURVE_PIECES);
+	piece as u32 | (count as u32) << 16
 }
-const _: () = assert!(MAX_CURVE_PIECES <= 255);
 
 /// 64-byte (one cache line) GPU quad record matching `layouts/ui.besl`, pulled as 6 vertices without vertex/index buffers.
 /// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store their strength in `color.x` and resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]).
@@ -1528,18 +1546,22 @@ pub(super) fn draw_clip_mask_from_layout(
 	})
 }
 
-/// Resolves a render entry's shared clip mask, appending its motion to `motions` when moving.
+/// Resolves a render entry's shared clip mask into `clip_masks`, appending its motion to `motions` when moving.
 #[inline]
 pub(super) fn placement_clip_mask(
 	render: &engine::Render,
 	placement: &crate::ui::layout::RenderPlacement,
 	motions: &mut Vec<UiDrawMotion>,
-) -> Option<DrawClipMask> {
+	clip_masks: &mut Vec<DrawClipMask>,
+) -> Option<NonZeroU32> {
+	let clip_mask = render.clip_mask(placement);
 	let motion = match render.motion(placement) {
 		None => 0,
-		Some(previous) => push_draw_motion(previous, placement, motions),
+		Some(previous) => push_draw_motion(previous, placement, clip_mask, motions),
 	};
-	draw_clip_mask_from_layout(placement.clip_mask, placement.rotation, motion)
+	let mask = draw_clip_mask_from_layout(clip_mask, placement.rotation, motion)?;
+	clip_masks.push(mask);
+	NonZeroU32::new(clip_masks.len() as u32)
 }
 
 /// Appends a moving entry to `motions` and returns its [`DrawClipMask::motion`] (out-of-line so still renders stay fast).
@@ -1547,9 +1569,10 @@ pub(super) fn placement_clip_mask(
 fn push_draw_motion(
 	previous: &crate::ui::layout::RenderMotion,
 	placement: &crate::ui::layout::RenderPlacement,
+	clip_mask: Option<ClipMask>,
 	motions: &mut Vec<UiDrawMotion>,
 ) -> u32 {
-	motions.push(UiDrawMotion::between(previous, placement));
+	motions.push(UiDrawMotion::between(previous, placement, clip_mask));
 	motions.len() as u32
 }
 

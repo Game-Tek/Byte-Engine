@@ -5,9 +5,7 @@
 use ::byte_engine::rendering::ui::layouts::ui::*;
 use ::byte_engine::rendering::ui::shading::*;
 
-main: fn(pipeline_input: interface {
-	curve_from: vec4f,
-	curve_to: vec2f,
+main: fn(input: StageInput, pipeline_input: interface {
 	pixel_position: vec2f,
 	primitive: u32,
 	uv: vec2f,
@@ -19,11 +17,9 @@ main: fn(pipeline_input: interface {
 	let shaded: vec4f = shade(
 		ui,
 		pipeline_input.primitive,
-		pipeline_input.pixel_position,
+		laid_out_pixel(ui, pipeline_input.primitive, input.pixel, pipeline_input.pixel_position),
 		pipeline_input.backdrop_position,
-		pipeline_input.uv,
-		pipeline_input.curve_from,
-		pipeline_input.curve_to
+		pipeline_input.uv
 	);
 	let mask: f32 = mask_coverage(ui, primitive_mask(ui.primitives[pipeline_input.primitive].header), pipeline_input.pixel_position)
 		* fade_coverage(ui, pipeline_input.primitive, pipeline_input.pixel_position)

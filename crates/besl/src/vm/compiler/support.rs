@@ -109,10 +109,10 @@ pub(super) struct FunctionParameter {
 }
 
 /// The `FunctionSignature` struct supplies parameter, return, and body information while lowering function calls.
-pub(super) struct FunctionSignature {
+pub(super) struct FunctionSignature<'a> {
 	pub(super) params: Vec<FunctionParameter>,
 	pub(super) return_type: Option<ValueType>,
-	pub(super) statements: Vec<NodeId>,
+	pub(super) statements: &'a [NodeId],
 }
 
 #[derive(Clone, Copy)]
@@ -192,7 +192,10 @@ pub(super) fn is_literal_expression(program: &Program, expression: &NodeId) -> b
 	}
 }
 
-pub(super) fn extract_function_signature(program: &Program, function: &NodeId) -> Result<FunctionSignature, VmError> {
+pub(super) fn extract_function_signature<'a>(
+	program: &'a Program<'_>,
+	function: &NodeId,
+) -> Result<FunctionSignature<'a>, VmError> {
 	let function_ref = &program[function];
 	let (params, return_type, statements) = match function_ref.node() {
 		Nodes::Function {
@@ -200,7 +203,7 @@ pub(super) fn extract_function_signature(program: &Program, function: &NodeId) -
 			return_type,
 			statements,
 			..
-		} => (params.clone(), *return_type, statements.clone()),
+		} => (params.as_slice(), *return_type, statements.as_slice()),
 		node => {
 			return Err(VmError::UnsupportedExpression {
 				message: format!("Expected a function, but found {}", describe_node(node)),
@@ -209,7 +212,7 @@ pub(super) fn extract_function_signature(program: &Program, function: &NodeId) -
 	};
 
 	let mut compiled_params = Vec::with_capacity(params.len());
-	for param in params {
+	for &param in params {
 		let param_ref = &program[param];
 		let value_type = match param_ref.node() {
 			Nodes::Parameter { r#type, .. } => resolve_value_type(program, r#type)?,
@@ -277,12 +280,12 @@ pub(super) fn resolve_value_type(program: &Program, node: &NodeId) -> Result<Val
 		});
 	};
 	let (fields, size, alignment) = compile_member_layouts(program, fields, false)?;
-	Ok(ValueType::Struct {
+	Ok(ValueType::Struct(Box::new(StructLayout {
 		name: type_name.to_string(),
 		fields,
 		size,
 		alignment,
-	})
+	})))
 }
 
 /// Returns the array aggregate of `count` packed `element`s, named and laid out the way the lexer resolves `T[N]`.
@@ -295,12 +298,12 @@ fn array_value_type(element: &ValueType, count: usize) -> ValueType {
 			count: 1,
 		})
 		.collect();
-	ValueType::Struct {
+	ValueType::Struct(Box::new(StructLayout {
 		name: format!("{}[{count}]", element.name()),
 		fields,
 		size: element.size() * count,
 		alignment: element.alignment(),
-	}
+	}))
 }
 
 pub(super) fn is_resource_type(value_type: &ValueType) -> bool {
@@ -343,7 +346,7 @@ pub(super) fn compile_buffer_array_layout(
 	};
 	let value_type = resolve_value_type(program, element)?;
 	let mut layout = match program[element].node() {
-		Nodes::Struct { fields, .. } if matches!(value_type, ValueType::Struct { .. }) => {
+		Nodes::Struct { fields, .. } if matches!(value_type, ValueType::Struct(_)) => {
 			compile_buffer_layout(program, fields)?
 		}
 		_ if is_resource_type(&value_type) || matches!(value_type, ValueType::Bool) => return Err(unsupported()),
@@ -622,7 +625,8 @@ pub(super) fn aggregate_member(value_type: &ValueType, member_name: &str) -> Res
 		return vector_member(value_type, member_name, width);
 	}
 	match value_type {
-		ValueType::Struct { fields, .. } => fields
+		ValueType::Struct(layout) => layout
+			.fields
 			.iter()
 			.enumerate()
 			.find(|(_, field)| field.name() == member_name)
@@ -658,7 +662,7 @@ pub(super) fn array_element_type(value_type: &ValueType) -> Result<(ValueType, u
 pub(super) fn aggregate_member_layout(value_type: &ValueType, member_name: &str) -> Result<(usize, ValueType, usize), VmError> {
 	let (index, field_type) = aggregate_member(value_type, member_name)?;
 	let (offset, count) = match value_type {
-		ValueType::Struct { fields, .. } => (fields[index].offset(), fields[index].count()),
+		ValueType::Struct(layout) => (layout.fields[index].offset(), layout.fields[index].count()),
 		_ => (index * field_type.size(), 1),
 	};
 	Ok((offset, field_type, count))

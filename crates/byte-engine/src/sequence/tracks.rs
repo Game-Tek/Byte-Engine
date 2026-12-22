@@ -4,7 +4,6 @@
 //! step allocates nothing. See [track kinds](/docs/reference/sequences#track-kinds).
 
 use math::{Orientation, Point, Scale};
-use resource_management::resources::geometry::skeleton::LocalTransform;
 use serde::Deserialize as _;
 use serde_json::Value;
 
@@ -155,11 +154,9 @@ struct TransformTrack {
 struct ClipNode {
 	/// The clip's resource ID, which [`Evaluation::animation`] finds it by.
 	clip: String,
-	/// The followed node and its ancestors, root first, which are all a step composes.
-	chain: Vec<usize>,
+	/// The followed node and its ancestors, root first, each paired with its resolved index in `animation.tracks`.
+	chain: Vec<(usize, Option<usize>)>,
 	offset: f64,
-	/// Scratch the pose samples into, kept so evaluation allocates nothing.
-	local: Vec<LocalTransform>,
 }
 
 impl ClipNode {
@@ -187,32 +184,35 @@ impl ClipNode {
 		let offset = offset
 			.map_or(Some(0.0), Value::as_f64)
 			.ok_or_else(|| "The most likely cause is that `offset` isn't a number of seconds.".to_string())?;
-		let mut chain = vec![followed];
-		while let Some(parent) = skeleton.nodes[*chain.last().expect("the chain starts with the node")].parent {
-			chain.push(parent as usize);
+		let mut chain = Vec::new();
+		let mut current = Some(followed);
+		while let Some(node) = current {
+			let track = animation.tracks.iter().position(|track| track.node as usize == node);
+			chain.push((node, track));
+			current = skeleton.nodes[node].parent.map(|parent| parent as usize);
 		}
 		chain.reverse();
 		Ok(Self {
 			clip: clip.into_id(),
 			chain,
 			offset,
-			local: Vec::with_capacity(skeleton.nodes.len()),
 		})
 	}
 
 	/// Returns the followed node's transform at `seconds`, or `None` when the clip is gone or the node's transform has
 	/// no scale, rotation, and translation.
-	fn at(&mut self, seconds: f64, evaluation: &Evaluation<'_>) -> Option<Transform> {
+	fn at(&self, seconds: f64, evaluation: &Evaluation<'_>) -> Option<Transform> {
 		let animation = evaluation.animation(&self.clip)?;
 		let time = (seconds + self.offset) as f32;
 		let skeleton = evaluation.skeleton(animation.skeleton.as_str())?;
-		crate::animation::skeletal::sample_local_pose(skeleton, animation, time, &mut self.local);
 		// Composes the chain root first, as the global pose does, so the node's transform matches it.
 		let global = self
 			.chain
 			.iter()
-			.map(|&node| {
-				let local = self.local[node];
+			.map(|&(node, track)| {
+				let rest = skeleton.nodes[node].rest_local;
+				let track = track.and_then(|index| animation.tracks.get(index));
+				let local = crate::animation::skeletal::sample_node(rest, track, time);
 				math::AffineMatrix::from_scale_rotation_translation(local.scale, local.rotation, local.translation)
 			})
 			.reduce(|parent, local| parent * local)
@@ -251,7 +251,7 @@ impl Track for TransformTrack {
 		};
 		let seconds = evaluation.seconds();
 		let mut transform = evaluation.latest::<Transform>(target).cloned().unwrap_or_default();
-		if let Some(node) = self.node.as_mut().and_then(|node| node.at(seconds, evaluation)) {
+		if let Some(node) = self.node.as_ref().and_then(|node| node.at(seconds, evaluation)) {
 			transform = node;
 		}
 		if let Some(position) = &self.position {

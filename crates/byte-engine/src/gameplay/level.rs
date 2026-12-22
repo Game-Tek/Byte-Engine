@@ -500,7 +500,7 @@ impl Spawner {
 			arguments
 				.strings
 				.push(template.level.value_strings(payload).ok_or_else(malformed)?);
-			templates.push(self.check(template, payload).map_err(&failed)?);
+			templates.push(self.check(template, payload).map_err(failed)?);
 		}
 		// Values from code take the string table after the templates'.
 		let code_strings = arguments.strings.len();
@@ -531,8 +531,8 @@ impl Spawner {
 			templates[0].values,
 			0,
 		)
-		.map_err(&failed)?;
-		planner.expand(0, None, root_arguments, 0).map_err(&failed)?;
+		.map_err(failed)?;
+		planner.expand(0, None, root_arguments, 0).map_err(failed)?;
 		let Planner {
 			expansions,
 			arguments: expansion_arguments,

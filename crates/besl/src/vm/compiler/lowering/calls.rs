@@ -13,7 +13,7 @@ impl<'a> Compiler<'a> {
 				let constructor_type = resolve_value_type(program, function)?;
 				self.compile_constructor_expression(function, parameters, expected_type, constructor_type, fields)
 			}
-			Nodes::Function { .. } => {
+			Nodes::Function(_) => {
 				let signature = extract_function_signature(program, function)?;
 				let return_type = signature.return_type.clone().ok_or_else(|| VmError::UnsupportedExpression {
 					message: "Void functions cannot be used as value expressions".to_string(),

@@ -6,7 +6,6 @@ authors = ["Facundo Villa <facundovilla961@gmail.com>"]
 description = "Shared allocation, async, synchronization, collection, and geometry utilities for Byte-Engine."
 license = "MIT"
 repository = "https://github.com/Game-Tek/Byte-Engine"
-homepage = "https://github.com/Game-Tek/Byte-Engine"
 documentation = "https://docs.rs/byte-engine-utils"
 readme = "../../README.md"
 keywords = ["byte-engine", "utilities", "async", "collections"]

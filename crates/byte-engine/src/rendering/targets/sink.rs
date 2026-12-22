@@ -26,24 +26,24 @@ pub const MAX_COVERAGE_REGIONS: usize = 8;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ScreenCoverage {
 	opaque: [[f32; 4]; MAX_COVERAGE_REGIONS],
-	opaque_count: usize,
 	blurred: [[f32; 4]; MAX_COVERAGE_REGIONS],
-	blurred_count: usize,
+	opaque_count: u8,
+	blurred_count: u8,
 }
 
 impl ScreenCoverage {
 	/// Appends an opaque overlay rectangle; drops past [`MAX_COVERAGE_REGIONS`] (safely shading more).
 	pub fn push_opaque(&mut self, bounds: [f32; 4]) {
-		if self.opaque_count < MAX_COVERAGE_REGIONS {
-			self.opaque[self.opaque_count] = bounds;
+		if (self.opaque_count as usize) < MAX_COVERAGE_REGIONS {
+			self.opaque[self.opaque_count as usize] = bounds;
 			self.opaque_count += 1;
 		}
 	}
 
 	/// Appends a backdrop-blurred overlay rectangle; drops past [`MAX_COVERAGE_REGIONS`] (safely shading finer).
 	pub fn push_blurred(&mut self, bounds: [f32; 4]) {
-		if self.blurred_count < MAX_COVERAGE_REGIONS {
-			self.blurred[self.blurred_count] = bounds;
+		if (self.blurred_count as usize) < MAX_COVERAGE_REGIONS {
+			self.blurred[self.blurred_count as usize] = bounds;
 			self.blurred_count += 1;
 		}
 	}
@@ -62,12 +62,12 @@ impl ScreenCoverage {
 
 	/// Returns the rectangles the overlays paint fully opaque.
 	pub fn opaque(&self) -> &[[f32; 4]] {
-		&self.opaque[..self.opaque_count]
+		&self.opaque[..self.opaque_count as usize]
 	}
 
 	/// Returns the rectangles where the overlays show the scene only through a backdrop blur.
 	pub fn blurred(&self) -> &[[f32; 4]] {
-		&self.blurred[..self.blurred_count]
+		&self.blurred[..self.blurred_count as usize]
 	}
 
 	/// Appends `other`'s rectangles after this coverage's own, as many as fit.

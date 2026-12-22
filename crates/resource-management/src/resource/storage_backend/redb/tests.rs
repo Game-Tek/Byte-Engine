@@ -427,10 +427,10 @@ fn direct_texture_selection_excludes_environment_images() {
 		photometry: None,
 	};
 	let environment = Image {
-		ibl: Some(ImageIBL {
+		ibl: Some(Box::new(ImageIBL {
 			diffuse_irradiance: subresource.clone(),
 			prefiltered_specular: subresource,
-		}),
+		})),
 		..ordinary.clone()
 	};
 	let three_channel = Image {

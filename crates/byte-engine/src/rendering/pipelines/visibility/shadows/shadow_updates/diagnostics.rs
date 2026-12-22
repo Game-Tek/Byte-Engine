@@ -33,7 +33,7 @@ fn project(m: &Mat4f, [x, y, z]: Position) -> Option<[f32; 2]> {
 	}
 	let u = m.x.x * x + m.y.x * y + m.z.x * z + m.w.x;
 	let v = m.x.y * x + m.y.y * y + m.z.y * z + m.w.y;
-	(u.abs() <= w && v.abs() <= w).then(|| [u / w, v / w])
+	(u.abs() <= w && v.abs() <= w).then_some([u / w, v / w])
 }
 
 impl History {

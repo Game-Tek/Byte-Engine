@@ -563,5 +563,5 @@ fn is_layer_parameter(program: &Program, parameter: &parser::Node<'_>, types: &[
 		return false;
 	};
 	super::resolution::get_reference(program, types, r#type)
-		.is_some_and(|declaration| matches!(program[declaration].node(), Nodes::Layer { .. }))
+		.is_some_and(|declaration| matches!(program[declaration].node(), Nodes::Layer(_)))
 }

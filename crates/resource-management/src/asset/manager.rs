@@ -43,7 +43,7 @@ pub struct AssetManager {
 	/// Per-ID freshness cache `(epoch, optional_store_gen, result)` so shared dependencies are checked once.
 	checked: Mutex<HashMap<String, (u64, Option<u64>, Result<(), LoadMessages>)>>,
 	/// The IDs of the resources this manager stored, so a forced rebuild builds each only once.
-	stored: Mutex<std::collections::HashSet<String>>,
+	stored: Mutex<HashSet<String>>,
 	/// The source IDs the asset storage listed, sorted, and the epoch it listed them in.
 	sources: Mutex<Option<(u64, Vec<String>)>>,
 	/// The patterns of asset IDs that are never baked, from the project's `assets.exclude`.
@@ -1331,7 +1331,7 @@ impl<'s> AssetWorkers<'s> {
 			let stored = async || {
 				self.manager
 					.resource_storage_backend
-					.read(ResourceId::new(id))
+					.read_metadata(ResourceId::new(id))
 					.await
 					.is_some()
 			};
@@ -1357,7 +1357,7 @@ impl<'s> AssetWorkers<'s> {
 			&& self
 				.manager
 				.resource_storage_backend
-				.read(ResourceId::new(id))
+				.read_metadata(ResourceId::new(id))
 				.await
 				.is_some()
 		{
@@ -1414,9 +1414,9 @@ impl<'s> AssetWorkers<'s> {
 					Ok(_) => self
 						.manager
 						.resource_storage_backend
-						.read(ResourceId::new(id))
+						.read_metadata(ResourceId::new(id))
 						.await
-						.map_or(MISSING_RESOURCE, |(resource, _)| resource_fingerprint(&resource)),
+						.map_or(MISSING_RESOURCE, |resource| resource_fingerprint(&resource)),
 					Err(_) => MISSING_RESOURCE,
 				};
 
@@ -1482,7 +1482,7 @@ impl AssetManager {
 	pub(crate) fn baked_under_current_settings(&self, id: &str) -> bool {
 		let mut pending = vec![id.to_owned()];
 		// Resources several records were baked from, such as a shared shader module, are walked once.
-		let mut visited = std::collections::HashSet::new();
+		let mut visited = HashSet::default();
 
 		while let Some(id) = pending.pop() {
 			if visited.contains(&id) {

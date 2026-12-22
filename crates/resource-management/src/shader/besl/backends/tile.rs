@@ -127,10 +127,10 @@ pub(crate) fn lower_as_compute(program: &mut besl::Program) -> Result<(), String
 	// Each `write` to an output becomes the storage-image `write`, found while the outputs are still outputs.
 	for call in collect_nodes(
 		program,
-		&|node| matches!(node, besl::Nodes::Expression(besl::Expressions::IntrinsicCall { intrinsic, arguments, .. }) if program[intrinsic].get_name() == Some(write) && arguments.first().and_then(|node| besl::referenced_output(program, node)).is_some()),
+		&|node| matches!(node, besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) if program[call.intrinsic].get_name() == Some(write) && call.arguments.first().and_then(|node| besl::referenced_output(program, node)).is_some()),
 	) {
-		if let besl::Nodes::Expression(besl::Expressions::IntrinsicCall { intrinsic, .. }) = program[call].node_mut() {
-			*intrinsic = write_image;
+		if let besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) = program[call].node_mut() {
+			call.intrinsic = write_image;
 		}
 	}
 
@@ -139,17 +139,17 @@ pub(crate) fn lower_as_compute(program: &mut besl::Program) -> Result<(), String
 	let output_extent = program.find_name("output_extent");
 	for call in collect_nodes(
 		program,
-		&|node| matches!(node, besl::Nodes::Expression(besl::Expressions::IntrinsicCall { intrinsic, .. }) if output_extent.is_some() && program[intrinsic].get_name() == output_extent),
+		&|node| matches!(node, besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) if output_extent.is_some() && program[call.intrinsic].get_name() == output_extent),
 	) {
 		let argument = program.add(besl::Node::expression(besl::Expressions::Member {
 			name: first_output_name,
 			source: first_output,
 		}));
-		*program[call].node_mut() = besl::Nodes::Expression(besl::Expressions::IntrinsicCall {
-			intrinsic: image_size,
-			arguments: vec![argument],
-			elements: vec![argument],
-		});
+		*program[call].node_mut() = besl::Nodes::Expression(besl::Expressions::intrinsic_call(
+			image_size,
+			vec![argument],
+			vec![argument],
+		));
 	}
 
 	for (index, output) in outputs.iter().enumerate() {
@@ -199,16 +199,18 @@ fn collect_nodes(program: &besl::Program, matches: &dyn Fn(&besl::Nodes) -> bool
 		}
 		// Scopes hold declarations, which expressions only name, so they are walked apart from expression children.
 		// The targets of a layer belong to the shader only when `main` takes the layer.
-		if let besl::Nodes::Scope { children, .. }
-		| besl::Nodes::Layer {
-			members: children,
-			entry: Some(_),
-			..
-		} = borrowed.node()
-		{
-			for child in children {
-				visit(program, child, matches, seen, found);
+		match borrowed.node() {
+			besl::Nodes::Scope { children, .. } => {
+				for child in children {
+					visit(program, child, matches, seen, found);
+				}
 			}
+			besl::Nodes::Layer(layer) if layer.entry.is_some() => {
+				for child in &layer.members {
+					visit(program, child, matches, seen, found);
+				}
+			}
+			_ => {}
 		}
 		for child in borrowed.node().children() {
 			visit(program, child, matches, seen, found);

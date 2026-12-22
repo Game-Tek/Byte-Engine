@@ -249,8 +249,9 @@ const RESOURCE: u8 = 14;
 #[derive(Default)]
 pub struct TokenWriter {
 	bytes: Vec<u8>,
-	strings: Vec<String>,
-	indices: std::collections::HashMap<String, u32>,
+	/// Length-prefixed UTF-8 strings in index order, appended as each distinct string first appears.
+	string_bytes: Vec<u8>,
+	indices: utils::hash::HashMap<String, u32>,
 }
 
 impl TokenWriter {
@@ -299,8 +300,9 @@ impl TokenWriter {
 		let index = match self.indices.get(text) {
 			Some(&index) => index,
 			None => {
-				let index = self.strings.len() as u32;
-				self.strings.push(text.to_string());
+				let index = self.indices.len() as u32;
+				self.string_bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+				self.string_bytes.extend_from_slice(text.as_bytes());
 				self.indices.insert(text.to_string(), index);
 				index
 			}
@@ -311,12 +313,7 @@ impl TokenWriter {
 
 	/// Returns the encoded tokens and the strings section that [`LevelKind::strings`] reads.
 	pub fn finish(self) -> (Vec<u8>, Vec<u8>) {
-		let mut strings = Vec::new();
-		for text in &self.strings {
-			strings.extend_from_slice(&(text.len() as u32).to_le_bytes());
-			strings.extend_from_slice(text.as_bytes());
-		}
-		(self.bytes, strings)
+		(self.bytes, self.string_bytes)
 	}
 }
 

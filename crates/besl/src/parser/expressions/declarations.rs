@@ -588,18 +588,18 @@ pub(crate) fn parse_struct<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureP
 
 		iterator.next_str(":").map_err(|_| invalid())?;
 		let type_name = iterator.next_path().map_err(|_| invalid())?;
-		let type_name = if iterator.clone().next().copied() == Some("[") {
+		let field = if iterator.clone().next().copied() == Some("[") {
 			iterator.next();
 			let count = iterator
 				.next()
-				.and_then(|value| value.parse::<u32>().ok())
+				.and_then(|value| value.parse::<NonZeroU32>().ok())
 				.ok_or_else(&invalid)?;
 			iterator.next_str("]").map_err(|_| invalid())?;
-			format!("{type_name}[{count}]")
+			Node::member_array(token, type_name, count.get())
 		} else {
-			type_name.to_string()
+			Node::member(token, type_name)
 		};
-		fields.push(Node::member(token, type_name));
+		fields.push(field);
 		needs_comma = true;
 	}
 

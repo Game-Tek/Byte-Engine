@@ -1050,6 +1050,14 @@ impl resource::ReadStorageBackend for RecordingStorage<'_> {
 		})
 	}
 
+	fn read_metadata<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<SerializableResource>> {
+		Box::pin(async move {
+			let stored = self.inner.read_metadata(id).await?;
+			self.record(&stored);
+			Some(stored)
+		})
+	}
+
 	fn query(
 		&self,
 		query: resource::storage_backend::Query,
@@ -1063,6 +1071,22 @@ impl resource::ReadStorageBackend for RecordingStorage<'_> {
 		Box::pin(async move {
 			let page = self.inner.query(query).await?;
 			for (stored, _) in &page.items {
+				self.record(stored);
+			}
+			Ok(page)
+		})
+	}
+
+	fn query_metadata(
+		&self,
+		query: resource::storage_backend::Query,
+	) -> BoxedFuture<
+		'_,
+		Result<resource::storage_backend::QueryPage<SerializableResource>, resource::storage_backend::QueryError>,
+	> {
+		Box::pin(async move {
+			let page = self.inner.query_metadata(query).await?;
+			for stored in &page.items {
 				self.record(stored);
 			}
 			Ok(page)

@@ -5,7 +5,7 @@
 //! palette shows with [`ThumbnailLoader::want`] and takes what arrived with [`ThumbnailLoader::receive`] each frame.
 //! Only development builds bake thumbnails; a release build's loader finds only those a debug bake stored.
 
-use std::collections::HashMap;
+use utils::hash::HashMap;
 use std::sync::mpsc;
 
 use crate::ui::ImageSource;

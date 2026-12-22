@@ -83,14 +83,14 @@ async fn dispatch(
 			limit,
 			format,
 		} => {
-			let roots = globs(parameters.scope("resources"), "roots");
+			let roots = globs(parameters.as_slice().scope("resources"), "roots");
 			crate::tools::beld::query(sources, destination, roots, terms, group, sort, reverse, limit, format).await
 		}
 		Commands::Inspect { id, format, payload, png } => {
 			crate::tools::beld::inspect(destination, id, format, payload, png, &mut std::io::stdout().lock()).await
 		}
 		Commands::Browse {} => {
-			let roots = globs(parameters.scope("resources"), "roots");
+			let roots = globs(parameters.as_slice().scope("resources"), "roots");
 			crate::tools::beld::browse(sources, destination, roots).await
 		}
 		Commands::Bake {

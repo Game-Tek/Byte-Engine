@@ -3,7 +3,7 @@
  *
  * The fixture is the rustdoc JSON of `test/fixtures/rustdoc-sample`. After changing
  * the fixture crate or the pinned toolchain, regenerate it from that directory with
- * `cargo +nightly-2026-08-31 rustdoc --lib -Z unstable-options --output-format json -- -Z unstable-options --document-hidden-items`
+ * `cargo +nightly-2026-12-22 rustdoc --lib -Z unstable-options --output-format json -- -Z unstable-options --document-hidden-items`
  * and copy `target/doc/sample.json` to `rustdoc.json`.
  */
 import { describe, expect, test } from 'bun:test';
@@ -146,7 +146,7 @@ describe('docs', () => {
 describe('format drift', () => {
 	test('rejects JSON from another format version and names the fix', () => {
 		const crate = { ...fixture(), format_version: 999 };
-		expect(() => buildModel(crate)).toThrow(/format version 999.*Pin TOOLCHAIN back to nightly-2026-08-31/);
+		expect(() => buildModel(crate)).toThrow(/format version 999.*Pin TOOLCHAIN back to nightly-2026-12-22/);
 	});
 
 	test('fails on an item shape the model does not know instead of dropping it', () => {

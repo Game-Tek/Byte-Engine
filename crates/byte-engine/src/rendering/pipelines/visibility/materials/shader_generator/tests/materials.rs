@@ -57,13 +57,13 @@ pub(super) fn ies_profile_uv_uses_the_uploaded_orientation_frame_in_the_besl_vm(
 			Node::binding(
 				"inputs",
 				Node::buffer(vec![
-					Node::member("emission_directions", "vec3f[5]"),
-					Node::member("axes", "vec3f[5]"),
-					Node::member("c0_tangents", "vec2u16[5]"),
+					Node::member_array("emission_directions", "vec3f", 5),
+					Node::member_array("axes", "vec3f", 5),
+					Node::member_array("c0_tangents", "vec2u16", 5),
 				]),
 				0, true, false,
 			),
-			results_binding(vec![Node::member("values", "vec2f[5]")], 1),
+			results_binding(vec![Node::member_array("values", "vec2f", 5)], 1),
 		],
 	);
 	let cases = [
@@ -669,7 +669,7 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 	let mut root = layered_program(main, &MATERIAL_EVALUATION_LAYERS, &MATERIAL_EVALUATION_MODULES, modules.get(&MATERIAL_EVALUATION_MODULES)).unwrap();
 	root.add(common_shader_module().into_iter().chain(visibility_shader_module(false, false)).collect());
 	root.add(vec![
-		Node::binding("results", Node::buffer(vec![Node::member("shaded", "atomicu32[384]")]), 0, true, true),
+		Node::binding("results", Node::buffer(vec![Node::member_array("shaded", "atomicu32", 384)]), 0, true, true),
 		tile_threshold_specialization(),
 	]);
 	let mut program = besl::lex(&builtins, root).expect("tile list link");

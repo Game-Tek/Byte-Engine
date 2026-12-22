@@ -7,6 +7,8 @@
 //! records as one tile pass that reads and writes `main` once. See
 //! [pixel steps and fusion](/docs/reference/rendering#pixel-steps-and-fusion).
 
+use std::borrow::Cow;
+
 use ghi::context::ContextCreate as _;
 use smallvec::SmallVec;
 
@@ -196,7 +198,7 @@ pub(crate) fn plan(registrations: &[(usize, Option<&str>)], fusions: &[Fusion]) 
 /// It holds no step: each frame the renderer prepares the run's step registrations and hands the
 /// run the mask of the steps that apply.
 pub(crate) struct PixelRun {
-	name: &'static str,
+	name: Cow<'static, str>,
 	/// The registrations of the run's steps, in order.
 	steps: SmallVec<[usize; 4]>,
 	pass: simple_tile::Pass,
@@ -218,10 +220,10 @@ impl PixelRun {
 		for (_, _, step) in steps.iter_mut() {
 			step.create_step(sink, builder);
 		}
-		let name: &'static str = match &*steps {
-			[(_, name, _)] => name,
+		let name: Cow<'static, str> = match &*steps {
+			[(_, name, _)] => Cow::Borrowed(name),
 			// A fused run reports one metric for its steps, built once per sink when the graph closes.
-			steps => steps.iter().map(|(_, name, _)| *name).collect::<Vec<_>>().join("+").leak(),
+			steps => Cow::Owned(steps.iter().map(|(_, name, _)| *name).collect::<Vec<_>>().join("+")),
 		};
 		let (_, _, last) = steps.last().expect("A run has at least one step");
 		let output_format = steps
@@ -243,8 +245,8 @@ impl PixelRun {
 				ghi::Layouts::Read,
 			)])
 			.collect::<SmallVec<[_; 8]>>();
-		let pass = builder.tile_pipeline(name, pipeline, &[output.format()]).bind(
-			name,
+		let pass = builder.tile_pipeline(name.clone(), pipeline, &[output.format()]).bind(
+			name.clone(),
 			&resources,
 			&[simple_tile::Output::new("result", output)],
 		);
@@ -257,8 +259,8 @@ impl PixelRun {
 	}
 
 	/// Returns the name the run reports under: its step's, or its steps' joined with `+` when fused.
-	pub(crate) fn name(&self) -> &'static str {
-		self.name
+	pub(crate) fn name(&self) -> &str {
+		&self.name
 	}
 
 	/// Returns the registrations of the run's steps, in order.
@@ -280,7 +282,10 @@ impl PixelRun {
 		// Only a fused shader reads a step mask.
 		let constant = (self.steps.len() > 1).then_some(mask);
 		let extent = sink.extent();
-		let label = self.name;
+		let label: &'a str = match &self.name {
+			Cow::Borrowed(name) => name,
+			Cow::Owned(name) => frame_allocator.alloc_str(name),
+		};
 		Some(allocate_render_command(frame_allocator, move |command_buffer| {
 			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
 			command_buffer.region(

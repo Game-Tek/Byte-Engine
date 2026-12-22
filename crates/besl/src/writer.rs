@@ -299,7 +299,16 @@ impl Writer {
 	/// Writes a struct field, buffer member, or function parameter as `name: type`.
 	fn member(&mut self, node: &Node<'_>) {
 		match node.node() {
-			Nodes::Member { name, r#type } => self.push_display(format_args!("{name}: {type}")),
+			Nodes::Member {
+				name,
+				r#type,
+				count: Some(count),
+			} => self.push_display(format_args!("{name}: {type}[{count}]")),
+			Nodes::Member {
+				name,
+				r#type,
+				count: None,
+			} => self.push_display(format_args!("{name}: {type}")),
 			Nodes::Parameter { name, r#type } => self.push_display(format_args!("{name}: {type}")),
 			_ => {}
 		}

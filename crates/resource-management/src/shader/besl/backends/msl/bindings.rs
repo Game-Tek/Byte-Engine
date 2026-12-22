@@ -138,7 +138,10 @@ impl<'p> Generator<'p> {
 	pub(crate) fn emit_argument_buffer_field(&mut self, string: &mut String, binding_node: &besl::NodeId, next_id: &mut u32) {
 		let program = self.program;
 		let node = &program[binding_node];
-		let besl::Nodes::Binding {
+		let besl::Nodes::Binding(binding) = node.node() else {
+			return;
+		};
+		let besl::BindingNode {
 			name,
 			read,
 			write,
@@ -146,10 +149,7 @@ impl<'p> Generator<'p> {
 			r#type,
 			count,
 			..
-		} = node.node()
-		else {
-			return;
-		};
+		} = binding.as_ref();
 
 		let descriptor_count = count.map(|count| count.get()).unwrap_or(1);
 		let (primary_id, secondary_id) = (*next_id, *next_id + descriptor_count);
@@ -198,14 +198,13 @@ impl<'p> Generator<'p> {
 	pub(crate) fn emit_input_attachment_parameters(&self, string: &mut String) {
 		let program = self.program;
 		for attachment in &self.input_attachments {
-			let besl::Nodes::Binding {
-				name,
-				r#type: besl::BindingTypes::InputAttachment { texels, attachment },
-				..
-			} = program[attachment].node()
-			else {
+			let besl::Nodes::Binding(binding) = program[attachment].node() else {
 				continue;
 			};
+			let besl::BindingTypes::InputAttachment { texels, attachment } = &binding.r#type else {
+				continue;
+			};
+			let name = &binding.name;
 			self.emit_separator(string);
 			let _ = write!(
 				string,
@@ -223,10 +222,10 @@ impl<'p> Generator<'p> {
 		members: &[besl::NodeId],
 	) {
 		let program = self.program;
-		let besl::Nodes::Binding { name, .. } = program[binding_node].node() else {
+		let besl::Nodes::Binding(binding) = program[binding_node].node() else {
 			return;
 		};
-		self.emit_named_struct(string, format_args!("_{name}", name = program.text(*name)), members);
+		self.emit_named_struct(string, format_args!("_{name}", name = program.text(binding.name)), members);
 	}
 
 	/// Emits the storage spelling of a struct member or array-buffer element type. User struct names keep their
@@ -258,15 +257,15 @@ impl<'p> Generator<'p> {
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
-		let besl::Nodes::Function {
+		let besl::Nodes::Function(main_fn) = node.node() else {
+			return;
+		};
+		let besl::FunctionNode {
 			name,
 			statements,
 			params,
 			..
-		} = node.node()
-		else {
-			return;
-		};
+		} = main_fn.as_ref();
 
 		string.push_str("kernel void ");
 		if program.text(*name) == "main" {
@@ -324,9 +323,10 @@ impl<'p> Generator<'p> {
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
-		let besl::Nodes::Function { statements, .. } = node.node() else {
+		let besl::Nodes::Function(main_fn) = node.node() else {
 			return;
 		};
+		let statements = &main_fn.statements;
 		let threads = self.tile_stage_context().map_or(1, |tile| tile.threads);
 
 		let _ = write!(string, "kernel void {MSL_ENTRY_POINT}({TILE_BLOCK_TYPE} tile_block");
@@ -442,15 +442,15 @@ impl<'p> Generator<'p> {
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
-		let besl::Nodes::Function {
+		let besl::Nodes::Function(main_fn) = node.node() else {
+			return;
+		};
+		let besl::FunctionNode {
 			name,
 			statements,
 			params,
 			..
-		} = node.node()
-		else {
-			return;
-		};
+		} = main_fn.as_ref();
 
 		let _ = write!(
 			string,
@@ -497,15 +497,15 @@ impl<'p> Generator<'p> {
 	) {
 		let program = self.program;
 		let node = &program[main_function_node];
-		let besl::Nodes::Function {
+		let besl::Nodes::Function(main_fn) = node.node() else {
+			return;
+		};
+		let besl::FunctionNode {
 			name,
 			statements,
 			params,
 			..
-		} = node.node()
-		else {
-			return;
-		};
+		} = main_fn.as_ref();
 
 		string.push_str("[[mesh]] void ");
 		if program.text(*name) == "main" {
@@ -559,16 +559,16 @@ impl<'p> Generator<'p> {
 
 		for node in order {
 			let node = &program[node];
-			let besl::Nodes::Binding {
-				name,
-				r#type: besl::BindingTypes::CombinedImageSampler {
-					sampler: Some(sampler), ..
-				},
-				..
-			} = node.node()
+			let besl::Nodes::Binding(binding) = node.node() else {
+				continue;
+			};
+			let besl::BindingTypes::CombinedImageSampler {
+				sampler: Some(sampler), ..
+			} = &binding.r#type
 			else {
 				continue;
 			};
+			let name = &binding.name;
 			let filter = |filter| match filter {
 				Filter::Nearest => "nearest",
 				Filter::Linear => "linear",
@@ -616,7 +616,7 @@ impl<'p> Generator<'p> {
 	fn reads_input_attachment(&self, name: besl::Name) -> bool {
 		self.input_attachments
 			.iter()
-			.any(|attachment| matches!(self.program[attachment].node(), besl::Nodes::Binding { name: binding, .. } if *binding == name))
+			.any(|attachment| matches!(self.program[attachment].node(), besl::Nodes::Binding(binding) if binding.name == name))
 	}
 
 	/// Writes the implicit stage context of a BESL function: its declaration after the function's own parameters when
@@ -638,7 +638,7 @@ impl<'p> Generator<'p> {
 	) {
 		let program = self.program;
 		let is_main = match program[function].node() {
-			besl::Nodes::Function { name, .. } => program.text(*name) == "main",
+			besl::Nodes::Function(function) => program.text(function.name) == "main",
 			// Struct constructors and intrinsics take no hidden context.
 			_ => return,
 		};
@@ -793,17 +793,15 @@ impl<'p> Generator<'p> {
 				// reads resources takes them all, the same way it takes every set.
 				if raster.fragment {
 					for attachment in &self.input_attachments {
-						let besl::Nodes::Binding {
-							name,
-							r#type: besl::BindingTypes::InputAttachment { texels, .. },
-							..
-						} = self.program[attachment].node()
-						else {
+						let besl::Nodes::Binding(binding) = self.program[attachment].node() else {
+							continue;
+						};
+						let besl::BindingTypes::InputAttachment { texels, .. } = &binding.r#type else {
 							continue;
 						};
 						list.push(
 							format_args!("{} ", input_attachment_type(texels.is_some())),
-							&crate::shader::generator::binding_global(self.program.text(*name)),
+							&crate::shader::generator::binding_global(self.program.text(binding.name)),
 						);
 					}
 				}

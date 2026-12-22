@@ -149,7 +149,7 @@ async fn store_baked_image(
 		array_layers: 1,
 		mip_count: 1,
 		cpu_readable: false,
-		ibl: Some(baked.ibl),
+		ibl: Some(Box::new(baked.ibl)),
 		photometry: None,
 	};
 

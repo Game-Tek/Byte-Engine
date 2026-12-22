@@ -43,6 +43,8 @@ pub struct ParticleManager {
 	emitter_listener: DefaultListener<CreateMessage<ParticleEmitter>>,
 	deletions_listener: DefaultListener<DeleteMessage>,
 	emitters: HashMap<Handle, EmitterState>,
+	/// Emitters that do not hold a slot yet, so `assign_slots` skips scanning when every emitter is assigned.
+	unassigned_emitters: usize,
 	/// Every system an emitter asked for, in request order. Emitters refer to their system by index.
 	systems: Vec<SystemEntry>,
 	pipeline_manager: PipelineManagerClient,
@@ -59,15 +61,19 @@ pub struct ParticleManager {
 
 /// The `EmitterState` struct is one live emitter's CPU state.
 struct EmitterState {
-	emitter: ParticleEmitter,
-	system: usize,
-	/// The emitter's slot in its system's pool, once the system has loaded and a slot was free.
-	slot: Option<usize>,
 	model: ghi::pod::Mat4x3f,
+	/// Particles spawned per second, or `None` for the system's `spawn.rate`.
+	rate: Option<f32>,
+	/// Particles spawned once each time the emitter is published, or `None` for the system's `spawn.burst`.
+	burst: Option<u32>,
 	/// Spawn debt carried between frames, so low rates still emit at the right average.
 	fractional_spawn: f32,
 	/// Publishes whose burst is not spawned yet.
 	pending_bursts: u32,
+	/// Index into `ParticleManager::systems`.
+	system: u32,
+	/// The emitter's slot in its system's pool, once the system has loaded and a slot was free.
+	slot: Option<u8>,
 	/// Whether the emitter already reported that its system had no free slot.
 	reported_full: bool,
 }
@@ -76,6 +82,8 @@ struct EmitterState {
 struct SystemEntry {
 	id: String,
 	load: SystemLoad,
+	/// Live emitters targeting this system, kept in sync with `ParticleManager::emitters`.
+	emitters: Vec<Handle>,
 }
 
 /// The `SystemLoad` enum is where a requested system is in loading. Emitters of a loading system wait for it; emitters
@@ -198,6 +206,7 @@ impl ParticleManager {
 			emitter_listener: world.factory::<ParticleEmitter>().listener(),
 			deletions_listener: world.channel::<DeleteMessage>().listener(),
 			emitters: HashMap::default(),
+			unassigned_emitters: 0,
 			systems: Vec::new(),
 			prepare_pipeline: pipeline_manager.request_pipeline("byte_engine/rendering/particles/prepare.pipeline"),
 			pipeline_manager,
@@ -219,7 +228,8 @@ impl ParticleManager {
 			match self.emitters.get_mut(&handle) {
 				// A replacement keeps the slot, so particles already in flight keep their emitter.
 				Some(state) if state.system == system => {
-					state.emitter = emitter;
+					state.rate = emitter.rate;
+					state.burst = emitter.burst;
 					state.pending_bursts += 1;
 				}
 				// A new emitter, or one that switched systems and gives its old slot back.
@@ -229,25 +239,37 @@ impl ParticleManager {
 						.map_or_else(math::Matrix::identity, Transform::get_matrix)
 						.into();
 					if let Some(previous) = self.emitters.remove(&handle) {
+						remove_system_emitter(&mut self.systems[previous.system as usize].emitters, handle);
+						if previous.slot.is_none() {
+							self.unassigned_emitters -= 1;
+						}
 						release(&mut self.systems, previous, self.simulated_time);
 					}
 					self.emitters.insert(
 						handle,
 						EmitterState {
-							emitter,
-							system,
-							slot: None,
 							model,
+							rate: emitter.rate,
+							burst: emitter.burst,
 							fractional_spawn: 0.0,
 							pending_bursts: 1,
+							system,
+							slot: None,
 							reported_full: false,
 						},
 					);
+					self.systems[system as usize].emitters.push(handle);
+					self.unassigned_emitters += 1;
 				}
 			}
 		}
 		while let Some(message) = self.deletions_listener.read() {
-			if let Some(state) = self.emitters.remove(&message.into_handle()) {
+			let handle = message.into_handle();
+			if let Some(state) = self.emitters.remove(&handle) {
+				remove_system_emitter(&mut self.systems[state.system as usize].emitters, handle);
+				if state.slot.is_none() {
+					self.unassigned_emitters -= 1;
+				}
 				release(&mut self.systems, state, self.simulated_time);
 			}
 		}
@@ -255,21 +277,22 @@ impl ParticleManager {
 
 	/// Returns the index of the system `id`, requesting it from the loader the first time an emitter names it, and
 	/// again for an emitter that names it after it failed.
-	fn system_index(&mut self, id: &str) -> usize {
+	fn system_index(&mut self, id: &str) -> u32 {
 		if let Some(index) = self.systems.iter().position(|entry| entry.id == id) {
 			let entry = &mut self.systems[index];
 			if matches!(entry.load, SystemLoad::Failed) {
 				self.systems_loader.request(id.to_string());
 				entry.load = SystemLoad::Loading;
 			}
-			return index;
+			return index as u32;
 		}
 		self.systems_loader.request(id.to_string());
 		self.systems.push(SystemEntry {
 			id: id.to_string(),
 			load: SystemLoad::Loading,
+			emitters: Vec::new(),
 		});
-		self.systems.len() - 1
+		(self.systems.len() - 1) as u32
 	}
 
 	/// Creates the GPU pools of systems that finished loading.
@@ -295,6 +318,9 @@ impl ParticleManager {
 
 	/// Frees slots whose last particle has died, then gives slots to emitters whose system is ready.
 	fn assign_slots(&mut self) {
+		if self.unassigned_emitters == 0 {
+			return;
+		}
 		for pool in self.systems.iter_mut().filter_map(|entry| entry.pool()) {
 			for slot in &mut pool.slots {
 				if matches!(*slot, Slot::Retiring(free_at) if free_at <= self.simulated_time) {
@@ -303,13 +329,14 @@ impl ParticleManager {
 			}
 		}
 		for state in self.emitters.values_mut().filter(|state| state.slot.is_none()) {
-			let entry = &mut self.systems[state.system];
+			let entry = &mut self.systems[state.system as usize];
 			let Some(pool) = entry.pool() else {
 				continue;
 			};
-			state.slot = pool.slots.iter().position(|slot| *slot == Slot::Free);
+			state.slot = pool.slots.iter().position(|slot| *slot == Slot::Free).map(|slot| slot as u8);
 			if let Some(slot) = state.slot {
-				pool.slots[slot] = Slot::Emitting;
+				pool.slots[slot as usize] = Slot::Emitting;
+				self.unassigned_emitters -= 1;
 			}
 			crate::rendering::warn_once(&mut state.reported_full, state.slot.is_none(), || {
 				format!(
@@ -373,10 +400,64 @@ impl SystemPool {
 	}
 }
 
+/// Removes `handle` from a system's emitter list when an emitter is deleted or switches systems.
+fn remove_system_emitter(list: &mut Vec<Handle>, handle: Handle) {
+	if let Some(position) = list.iter().position(|&existing| existing == handle) {
+		list.swap_remove(position);
+	}
+}
+
 /// Gives back a removed emitter's slot. Its particles keep the slot until the last of them has died.
 fn release(systems: &mut [SystemEntry], state: EmitterState, simulated_time: f64) {
-	if let (Some(slot), Some(pool)) = (state.slot, systems[state.system].pool()) {
-		pool.slots[slot] = Slot::Retiring(simulated_time + f64::from(pool.system.longest_life));
+	if let (Some(slot), Some(pool)) = (state.slot, systems[state.system as usize].pool()) {
+		pool.slots[slot as usize] = Slot::Retiring(simulated_time + f64::from(pool.system.longest_life));
+	}
+}
+
+/// Returns whether any assigned emitter in `system_emitters` will spawn at least one particle this frame.
+fn has_spawning_emitter(
+	pool: &SystemPool,
+	system_emitters: &[Handle],
+	emitters: &HashMap<Handle, EmitterState>,
+	delta_time: f32,
+) -> bool {
+	for &handle in system_emitters {
+		let Some(state) = emitters.get(&handle) else {
+			continue;
+		};
+		if state.slot.is_none() {
+			continue;
+		}
+		let burst = state.burst.unwrap_or(pool.system.burst);
+		if burst > 0 && state.pending_bursts > 0 {
+			return true;
+		}
+		let rate = state.rate.unwrap_or(pool.system.rate).max(0.0);
+		if rate > 0.0 && state.fractional_spawn + rate * delta_time >= 1.0 {
+			return true;
+		}
+	}
+	false
+}
+
+/// Advances fractional spawn debt for idle emitters whose accumulated spawn stayed below one particle.
+fn advance_idle_emitters(
+	pool: &SystemPool,
+	system_emitters: &[Handle],
+	emitters: &mut HashMap<Handle, EmitterState>,
+	delta_time: f32,
+) {
+	for &handle in system_emitters {
+		let Some(state) = emitters.get_mut(&handle) else {
+			continue;
+		};
+		if state.slot.is_none() {
+			continue;
+		}
+		let rate = state.rate.unwrap_or(pool.system.rate).max(0.0);
+		if rate > 0.0 {
+			state.fractional_spawn += rate * delta_time;
+		}
 	}
 }
 
@@ -384,7 +465,7 @@ fn release(systems: &mut [SystemEntry], state: EmitterState, simulated_time: f64
 /// how many particles were requested.
 fn write_frame_data(
 	pool: &SystemPool,
-	system: usize,
+	system_emitters: &[Handle],
 	emitters: &mut HashMap<Handle, EmitterState>,
 	data: &mut ParticleFrameData,
 	side: u32,
@@ -393,24 +474,27 @@ fn write_frame_data(
 ) -> u32 {
 	let mut spawn_total = 0u32;
 	let mut spawn_count = 0usize;
-	for state in emitters.values_mut().filter(|state| state.system == system) {
+	for &handle in system_emitters {
+		let Some(state) = emitters.get_mut(&handle) else {
+			continue;
+		};
 		let Some(slot) = state.slot else {
 			continue;
 		};
-		let rate = state.emitter.rate.unwrap_or(pool.system.rate).max(0.0);
+		let rate = state.rate.unwrap_or(pool.system.rate).max(0.0);
 		let spawn = state.fractional_spawn + rate * delta_time;
 		let streamed = spawn.floor();
 		state.fractional_spawn = spawn - streamed;
-		let burst = state.emitter.burst.unwrap_or(pool.system.burst);
+		let burst = state.burst.unwrap_or(pool.system.burst);
 		let count = (streamed as u32).saturating_add(burst.saturating_mul(std::mem::take(&mut state.pending_bursts)));
 		if count == 0 {
 			continue;
 		}
 		// Only spawning emitters need their transform: live particles never read it again.
-		data.emitters[slot] = state.model;
+		data.emitters[slot as usize] = state.model;
 		data.spawns[spawn_count] = ShaderSpawn {
 			first: spawn_total,
-			emitter: slot as u32,
+			emitter: u32::from(slot),
 		};
 		spawn_count += 1;
 		spawn_total = spawn_total.saturating_add(count);
@@ -498,8 +582,8 @@ impl PipelineManager for ParticleManager {
 		let records = !active_sinks.is_empty();
 		// The frame arena holds the active pools; it allocates on the first push, so idle frames allocate nothing.
 		let mut pools = bumpalo::collections::Vec::new_in(frame_allocator);
-		for (index, entry) in self.systems.iter_mut().enumerate() {
-			let Some(pool) = entry.pool() else {
+		for entry in &mut self.systems {
+			let SystemLoad::Ready(pool) = &mut entry.load else {
 				continue;
 			};
 			let (Some(simulate), Some(draw)) = (
@@ -508,6 +592,14 @@ impl PipelineManager for ParticleManager {
 			) else {
 				continue;
 			};
+			// Skip descriptor lookups and mapping the 14 KB frame buffer when nothing is alive and nothing spawns.
+			if self.simulated_time > pool.alive_until
+				&& !has_spawning_emitter(pool, &entry.emitters, &self.emitters, delta_time)
+			{
+				advance_idle_emitters(pool, &entry.emitters, &mut self.emitters, delta_time);
+				pool.reset = true;
+				continue;
+			}
 			// Each pipeline names the pool's buffers as its own shader declares them.
 			let (frame_data, particles, draws, dispatch) = (
 				Resource::buffer("frame", pool.frame_data),
@@ -610,7 +702,8 @@ impl PipelineManager for ParticleManager {
 			let side = pool.side ^ 1;
 			let data = frame.map(pool.frame_data);
 			(data.world_to_pixel, data.pixel_to_world, data.camera_position) = collision_frame;
-			let spawn_total = write_frame_data(pool, index, &mut self.emitters, data, side, delta_time, self.seed);
+			let spawn_total =
+				write_frame_data(pool, &entry.emitters, &mut self.emitters, data, side, delta_time, self.seed);
 			// New particles keep the system busy until the longest-lived of them dies. With nothing alive and nothing
 			// new, the system has no GPU work. Its buffers then hold stale particles, so its next simulation must start
 			// from empty.

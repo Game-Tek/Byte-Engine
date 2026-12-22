@@ -47,10 +47,10 @@ fn atomic_target_root(program: &Program, target: &NodeId) -> Option<AtomicTarget
 	let next = {
 		let target = &program[target];
 		match target.node() {
-			Nodes::Binding { read, write, .. } => {
+			Nodes::Binding(binding) => {
 				return Some(AtomicTargetRoot::Binding {
-					read: *read,
-					write: *write,
+					read: binding.read,
+					write: binding.write,
 				});
 			}
 			Nodes::Workgroup { .. } => return Some(AtomicTargetRoot::Workgroup),
@@ -101,10 +101,8 @@ fn is_fixed_array_alias(program: &Program, left: &NodeId, name: &str) -> bool {
 	};
 	matches!(
 		program[source].node(),
-		Nodes::Binding {
-			r#type: BindingTypes::BufferArray { fixed: Some(fixed), .. },
-			..
-		} if fixed.alias == name
+		Nodes::Binding(binding)
+			if matches!(&binding.r#type, BindingTypes::BufferArray { fixed: Some(fixed), .. } if fixed.alias == name)
 	)
 }
 
@@ -114,7 +112,7 @@ fn is_fixed_array_alias(program: &Program, left: &NodeId, name: &str) -> bool {
 fn lex_parameter(program: &mut Program, types: &[NodeId], name: &str, r#type: &parser::TypeName) -> Result<NodeId, LexError> {
 	let r#type = match r#type {
 		parser::TypeName::Named(type_name) => match get_reference(program, types, type_name) {
-			Some(layer) if matches!(program[layer].node(), Nodes::Layer { .. }) => layer,
+			Some(layer) if matches!(program[layer].node(), Nodes::Layer(_)) => layer,
 			_ => resolve_type_name(program, types, r#type)?,
 		},
 		_ => resolve_type_name(program, types, r#type)?,
@@ -272,7 +270,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 		};
 		let else_branch = match if_false.as_slice() {
 			[] => None,
-			[link] if matches!(self.program[*link].node(), Nodes::Conditional { .. }) => Some(ElseBranch::If(*link)),
+			[link] if matches!(self.program[*link].node(), Nodes::Conditional(_)) => Some(ElseBranch::If(*link)),
 			_ => Some(ElseBranch::Block(if_false)),
 		};
 		Ok(self.program.add(Node::conditional(scrutinee, if_true, else_branch)))
@@ -331,7 +329,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 			.map(|(member, node)| {
 				let member_node = self.lex(node)?;
 				match self.program[member_node].node_mut() {
-					Nodes::Binding { layout, .. } => *layout = Some(path.clone()),
+					Nodes::Binding(binding) => binding.layout = Some(path.clone()),
 					Nodes::PushConstant { .. } => push_constant = Some(member.to_string()),
 					_ => {}
 				}
@@ -340,13 +338,13 @@ impl<'p, 'b> Lexer<'p, 'b> {
 			.collect::<Result<Vec<_>, LexError>>()?;
 
 		let name = self.program.intern(name);
-		Ok(self.program.add(Node::new(Nodes::Layer {
+		Ok(self.program.add(Node::new(Nodes::Layer(Box::new(LayerNode {
 			name,
 			path,
 			members,
 			push_constant,
 			entry: None,
-		})))
+		})))))
 	}
 
 	/// Links `use path;`, or `use path::*;` when `glob` is set, against the declarations before it.
@@ -448,24 +446,11 @@ impl<'p, 'b> Lexer<'p, 'b> {
 				let name = self.program.intern(name);
 				self.program.add(Node::specialization(name, r#type, *id))
 			}
-			parser::Nodes::Member { name, r#type } => {
-				// Engine-built members spell a fixed array as `type[count]`.
-				let (type_name, count) = match r#type.strip_suffix(']').and_then(|array| array.split_once('[')) {
-					Some((element, count)) => (
-						element,
-						Some(count.parse().map_err(|_| {
-							LexError::invalid(format!(
-								"Member `{name}` has the invalid array type `{type}`. The most likely cause is an array count that isn't an integer. Write the type as `element[count]`.",
-								type = r#type
-							))
-						})?),
-					),
-					None => (r#type.as_str(), None),
-				};
-				let r#type = resolve_type(self.program, &self.scopes, type_name)?;
+			parser::Nodes::Member { name, r#type, count } => {
+				let r#type = resolve_type(self.program, &self.scopes, r#type)?;
 				let name = self.program.intern(name);
 				match count {
-					Some(count) => self.program.add(Node::array(name, r#type, count)),
+					Some(count) => self.program.add(Node::array(name, r#type, count.get() as usize)),
 					None => self.program.add(Node::member(name, r#type)),
 				}
 			}
@@ -523,13 +508,13 @@ impl<'p, 'b> Lexer<'p, 'b> {
 				let t = resolve_type_name(self.program, &types, return_type)?;
 
 				let interned = self.program.intern(name);
-				let this: NodeId = self.program.add(Node::new(Nodes::Function {
+				let this: NodeId = self.program.add(Node::new(Nodes::Function(Box::new(FunctionNode {
 					name: interned,
 					params: Vec::new(),
 					return_type: t,
 					statements: Vec::new(),
 					bails,
-				}));
+				}))));
 
 				self.in_scope(&this, |lexer| {
 					for param in params {
@@ -537,10 +522,10 @@ impl<'p, 'b> Lexer<'p, 'b> {
 							parser::Nodes::Parameter { name, r#type } => lex_parameter(lexer.program, &types, name, r#type)?,
 							_ => lexer.lex(param)?,
 						};
-						let Nodes::Function { params, .. } = lexer.program[this].node_mut() else {
+						let Nodes::Function(function) = lexer.program[this].node_mut() else {
 							unreachable!("The node was built as a function above");
 						};
-						params.push(param);
+						function.params.push(param);
 					}
 
 					let statements = lexer.lex_block(statements)?;
@@ -798,7 +783,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 						// Functions and scopes are not values. Naming one from inside it would also hold a strong reference
 						// to an ancestor, an `Rc` cycle that is never freed.
 						match self.program[source].node() {
-							Nodes::Function { .. } => {
+							Nodes::Function(_) => {
 								return Err(LexError::invalid(format!(
 									"Function `{name}` can't be used as a value. The most likely cause is a missing `()` after the function name."
 								)));
@@ -814,9 +799,10 @@ impl<'p, 'b> Lexer<'p, 'b> {
 						let name = self.program.intern(name.rsplit("::").next().unwrap_or(name));
 						Node::expression(Expressions::Member { source, name })
 					}
-					parser::Expressions::Literal { value } => Node::expression(Expressions::Literal {
-						value: value.to_string(),
-					}),
+					parser::Expressions::Literal { value } => {
+						let value = self.program.intern(value);
+						Node::expression(Expressions::Literal { value })
+					}
 					parser::Expressions::RecordLiteral { .. } => {
 						return Err(LexError::invalid(
 							"Record literals are valid only as structural main return values. The most likely cause is that a record value escaped entry-point normalization.",
@@ -839,19 +825,23 @@ impl<'p, 'b> Lexer<'p, 'b> {
 							return Ok(self.program.add(invoke));
 						}
 						let function = resolve_call_target(self.program, &self.scopes, name, &parameters)?;
-						let bails = matches!(self.program[function].node(), Nodes::Function { bails: true, .. });
+						let bails = matches!(self.program[function].node(), Nodes::Function(f) if f.bails);
 						validate_propagation(name, bails, propagates)?;
 						match self.program[function].node() {
-							Nodes::Function { params, .. } | Nodes::Struct { fields: params, .. } => {
-								if params.len() != parameters.len() {
+							Nodes::Function(f) => {
+								if f.params.len() != parameters.len() {
 									return Err(LexError::FunctionCallParametersDoNotMatchFunctionParameters);
 								}
-								if let Nodes::Function { name, .. } = self.program[function].node() {
-									let name = self.program.text(*name);
-									for parameter in &parameters {
-										super::samplers::validate_function_argument(self.program, name, parameter)?;
-										super::attachments::validate_function_argument(self.program, name, parameter)?;
-									}
+								let name = self.program.text(f.name);
+								for parameter in &parameters {
+									super::samplers::validate_function_argument(self.program, name, parameter)?;
+									super::attachments::validate_function_argument(self.program, name, parameter)?;
+								}
+								Node::expression(Expressions::FunctionCall { function, parameters })
+							}
+							Nodes::Struct { fields: params, .. } => {
+								if params.len() != parameters.len() {
+									return Err(LexError::FunctionCallParametersDoNotMatchFunctionParameters);
 								}
 								Node::expression(Expressions::FunctionCall { function, parameters })
 							}
@@ -885,11 +875,7 @@ impl<'p, 'b> Lexer<'p, 'b> {
 									let expansion_id = self.generated_id();
 									build_intrinsic(self.program, &elements, &parameters, expansion_id)?
 								};
-								Node::expression(Expressions::IntrinsicCall {
-									intrinsic: function,
-									arguments: parameters,
-									elements,
-								})
+								Node::expression(Expressions::intrinsic_call(function, parameters, elements))
 							}
 							_ => {
 								return Err(LexError::invalid(

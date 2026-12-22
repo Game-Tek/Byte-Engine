@@ -37,10 +37,11 @@ fn run(program: Program) -> Value {
 /// Returns the parameter names of the function `name` in `program`.
 fn parameters(program: &Program, name: &str) -> Vec<String> {
 	let function = program.get_child(program.root(), name).expect("Expected the function");
-	let Nodes::Function { params, .. } = program[function].node() else {
+	let Nodes::Function(function) = program[function].node() else {
 		panic!("Expected `{name}` to be a function");
 	};
-	params
+	function
+		.params
 		.iter()
 		.filter_map(|parameter| program.name(*parameter).map(str::to_string))
 		.collect()

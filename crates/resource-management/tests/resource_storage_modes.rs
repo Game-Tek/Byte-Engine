@@ -1,4 +1,3 @@
-#![feature(allocator_api)]
 
 use resource_management::{
 	Model, ProcessedAsset, ResourceId, SerializableResource,

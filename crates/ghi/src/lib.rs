@@ -23,7 +23,6 @@
 	clippy::undocumented_unsafe_blocks,
 	clippy::unnecessary_literal_unwrap
 )]
-#![feature(allocator_api)]
 #![feature(f16)]
 
 pub mod backends;

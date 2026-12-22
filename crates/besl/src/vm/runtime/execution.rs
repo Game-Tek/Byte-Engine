@@ -324,9 +324,11 @@ impl ExecutableProgram {
 		if subgroup_size == 0 || subgroup_size > 128 {
 			return Err(VmError::InvalidSubgroupSize { size: subgroup_size });
 		}
-		let subgroups = group_lanes(lanes, |lane| lane.thread_idx / subgroup_size);
-		let quads = group_lanes(lanes, |lane| [lane.thread_id[0] / 2, lane.thread_id[1] / 2]);
-		let workgroup = [(0..lanes.len()).collect::<Vec<_>>()];
+		// Compute lane groupings lazily on first rendezvous so compute/task/mesh dispatches don't allocate unused
+		// subgroup, quad, or barrier tables.
+		let mut subgroups: Option<Vec<Vec<usize>>> = None;
+		let mut quads: Option<Vec<Vec<usize>>> = None;
+		let mut workgroup: Option<[Vec<usize>; 1]> = None;
 
 		descriptors.begin_workgroup();
 		let main_fn = &self.functions[self.main_function];
@@ -348,8 +350,17 @@ impl ExecutableProgram {
 				lane.state.enter_call()?;
 			}
 			loop {
+				let mut any_subgroup = false;
+				let mut any_quad = false;
+				let mut any_barrier = false;
 				for lane in &mut running {
 					if lane.status != WorkgroupLaneStatus::Running {
+						match lane.status {
+							WorkgroupLaneStatus::SubgroupCollective(_) => any_subgroup = true,
+							WorkgroupLaneStatus::ScreenDerivative(_) => any_quad = true,
+							WorkgroupLaneStatus::WorkgroupBarrier(_) => any_barrier = true,
+							WorkgroupLaneStatus::Running | WorkgroupLaneStatus::Complete => {}
+						}
 						continue;
 					}
 					lane.status = match self.execute_frame(
@@ -358,35 +369,62 @@ impl ExecutableProgram {
 						&mut lane.state,
 						CollectiveBehavior::Suspend,
 					)? {
-						FrameOutcome::WorkgroupBarrier(pc) => WorkgroupLaneStatus::WorkgroupBarrier(pc),
-						FrameOutcome::SubgroupCollective(pc) => WorkgroupLaneStatus::SubgroupCollective(pc),
-						FrameOutcome::ScreenDerivative(pc) => WorkgroupLaneStatus::ScreenDerivative(pc),
+						FrameOutcome::WorkgroupBarrier(pc) => {
+							any_barrier = true;
+							WorkgroupLaneStatus::WorkgroupBarrier(pc)
+						}
+						FrameOutcome::SubgroupCollective(pc) => {
+							any_subgroup = true;
+							WorkgroupLaneStatus::SubgroupCollective(pc)
+						}
+						FrameOutcome::ScreenDerivative(pc) => {
+							any_quad = true;
+							WorkgroupLaneStatus::ScreenDerivative(pc)
+						}
 						FrameOutcome::Complete(_) => WorkgroupLaneStatus::Complete,
 					};
 				}
 
-				if Self::resume_rendezvous(
-					&mut running,
-					&subgroups,
-					|s| match s { WorkgroupLaneStatus::SubgroupCollective(pc) => Some(pc), _ => None },
-					|lane, expected_instruction, found_instruction| VmError::DivergentSubgroupCollective { lane, expected_instruction, found_instruction },
-					|lanes, group, first, pc| self.resume_subgroup_collective(lanes, group, first, pc, subgroup_size),
-				)? || Self::resume_rendezvous(
-					&mut running,
-					&quads,
-					|s| match s { WorkgroupLaneStatus::ScreenDerivative(pc) => Some(pc), _ => None },
-					|lane, expected_instruction, found_instruction| VmError::DivergentScreenDerivative { lane, expected_instruction, found_instruction },
-					|lanes, group, first, pc| self.resume_quad_derivative(lanes, group, first, pc),
-				)? || Self::resume_rendezvous(
-					&mut running,
-					&workgroup,
-					|s| match s { WorkgroupLaneStatus::WorkgroupBarrier(pc) => Some(pc), _ => None },
-					|lane, expected_instruction, found_instruction| VmError::DivergentWorkgroupBarrier { lane, expected_instruction, found_instruction },
-					|lanes, _, _, _| {
-						lanes.iter_mut().for_each(|lane| lane.status = WorkgroupLaneStatus::Running);
-						Ok(())
-					},
-				)? {
+				let resumed_subgroup = if any_subgroup {
+					let groups = subgroups.get_or_insert_with(|| group_lanes(lanes, |lane| lane.thread_idx / subgroup_size));
+					Self::resume_rendezvous(
+						&mut running,
+						groups,
+						|s| match s { WorkgroupLaneStatus::SubgroupCollective(pc) => Some(pc), _ => None },
+						|lane, expected_instruction, found_instruction| VmError::DivergentSubgroupCollective { lane, expected_instruction, found_instruction },
+						|lanes, group, first, pc| self.resume_subgroup_collective(lanes, group, first, pc, subgroup_size),
+					)?
+				} else {
+					false
+				};
+				let resumed_quad = if !resumed_subgroup && any_quad {
+					let groups = quads.get_or_insert_with(|| group_lanes(lanes, |lane| [lane.thread_id[0] / 2, lane.thread_id[1] / 2]));
+					Self::resume_rendezvous(
+						&mut running,
+						groups,
+						|s| match s { WorkgroupLaneStatus::ScreenDerivative(pc) => Some(pc), _ => None },
+						|lane, expected_instruction, found_instruction| VmError::DivergentScreenDerivative { lane, expected_instruction, found_instruction },
+						|lanes, group, first, pc| self.resume_quad_derivative(lanes, group, first, pc),
+					)?
+				} else {
+					false
+				};
+				let resumed_barrier = if !resumed_subgroup && !resumed_quad && any_barrier {
+					let groups = workgroup.get_or_insert_with(|| [(0..lanes.len()).collect::<Vec<_>>()]);
+					Self::resume_rendezvous(
+						&mut running,
+						groups,
+						|s| match s { WorkgroupLaneStatus::WorkgroupBarrier(pc) => Some(pc), _ => None },
+						|lane, expected_instruction, found_instruction| VmError::DivergentWorkgroupBarrier { lane, expected_instruction, found_instruction },
+						|lanes, _, _, _| {
+							lanes.iter_mut().for_each(|lane| lane.status = WorkgroupLaneStatus::Running);
+							Ok(())
+						},
+					)?
+				} else {
+					false
+				};
+				if resumed_subgroup || resumed_quad || resumed_barrier {
 					continue;
 				}
 				if running.iter().all(|lane| lane.status == WorkgroupLaneStatus::Complete) {
@@ -904,7 +942,7 @@ impl ExecutableProgram {
 					state.call_depth = call_depth;
 					// A collective in a called function suspends the lane like one in `main`, since the frame keeps the
 					// call stack across the rendezvous.
-					let progress = Self::execute_cold_instruction(
+					let progress = self.execute_cold_instruction(
 						&function.cold_instructions[cold_index as usize],
 						frame,
 						base,
@@ -1047,6 +1085,7 @@ impl ExecutableProgram {
 	#[inline(never)]
 	#[allow(clippy::too_many_lines)]
 	fn execute_cold_instruction(
+		&self,
 		instruction: &ColdInstruction,
 		frame: &mut ExecutionFrame,
 		base: usize,
@@ -1197,7 +1236,7 @@ impl ExecutableProgram {
 				registers[*register] = SlotValue::Vec4U(std::array::from_fn(|index| mask[index] & !removed[index]));
 			}
 			ColdInstruction::Workgroup(instruction) => {
-				Self::execute_workgroup_instruction(instruction, registers, large_values, descriptors, state.config)?;
+				self.execute_workgroup_instruction(instruction, registers, large_values, descriptors, state.config)?;
 			}
 			ColdInstruction::MeshOutput(instruction) => {
 				Self::execute_mesh_output_instruction(instruction, registers, large_values, descriptors, state)?;
@@ -1308,6 +1347,7 @@ impl ExecutableProgram {
 
 	/// Executes task-payload and workgroup-storage instructions.
 	fn execute_workgroup_instruction(
+		&self,
 		instruction: &WorkgroupInstruction,
 		registers: &mut [SlotValue],
 		large_values: &mut Vec<Value>,
@@ -1341,42 +1381,45 @@ impl ExecutableProgram {
 			}
 			WorkgroupInstruction::LoadWorkgroup {
 				register,
-				name,
+				slot,
 				index,
 				count,
 			} => {
 				let index = optional_slot_index(registers, large_values, *index)?;
-				let value = descriptors.workgroup_state.load(name, index, *count)?;
+				let name = &self.workgroup_names[*slot as usize];
+				let value = descriptors.workgroup_state.load(*slot, name, index, *count)?;
 				SlotValue::write_owned(&mut registers[*register], value, large_values);
 			}
 			WorkgroupInstruction::StoreWorkgroup {
-				name,
+				slot,
 				index,
 				count,
 				value,
 			} => {
 				let index = optional_slot_index(registers, large_values, *index)?;
 				let value = read_value(registers, large_values, *value)?;
-				descriptors.workgroup_state.store(name, index, *count, value)?;
+				let name = &self.workgroup_names[*slot as usize];
+				descriptors.workgroup_state.store(*slot, name, index, *count, value)?;
 			}
 			WorkgroupInstruction::AtomicWorkgroup {
 				register,
 				operation,
-				name,
+				slot,
 				index,
 				count,
 				value,
 			} => {
 				let index = optional_slot_index(registers, large_values, *index)?;
 				let value = read_value(registers, large_values, *value)?;
+				let name = &self.workgroup_names[*slot as usize];
 				let previous = descriptors
 					.workgroup_state
-					.atomic_apply(name, index, *count, *operation, &value)?;
+					.atomic_apply(*slot, name, index, *count, *operation, &value)?;
 				SlotValue::write_owned(&mut registers[*register], previous, large_values);
 			}
 			WorkgroupInstruction::AtomicCompareExchangeWorkgroup {
 				register,
-				name,
+				slot,
 				index,
 				count,
 				expected,
@@ -1385,9 +1428,10 @@ impl ExecutableProgram {
 				let index = optional_slot_index(registers, large_values, *index)?;
 				let expected = read_value(registers, large_values, *expected)?;
 				let desired = read_value(registers, large_values, *desired)?;
+				let name = &self.workgroup_names[*slot as usize];
 				let previous = descriptors
 					.workgroup_state
-					.atomic_compare_exchange(name, index, *count, &expected, &desired)?;
+					.atomic_compare_exchange(*slot, name, index, *count, &expected, &desired)?;
 				SlotValue::write_owned(&mut registers[*register], previous, large_values);
 			}
 			WorkgroupInstruction::SetTaskMeshOutputCount { count } => {

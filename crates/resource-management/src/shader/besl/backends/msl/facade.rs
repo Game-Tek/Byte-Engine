@@ -315,7 +315,7 @@ impl<'p> Generator<'p> {
 pub(crate) fn analyze_hidden_contexts(program: &besl::Program, order: &[besl::NodeId]) -> HashMap<besl::NodeId, HiddenContext> {
 	let mut contexts = HashMap::with_capacity_and_hasher(order.len(), Default::default());
 	for node in order {
-		if matches!(program[node].node(), besl::Nodes::Function { .. }) {
+		if matches!(program[node].node(), besl::Nodes::Function(_)) {
 			analyze_hidden_context(program, node, &mut contexts);
 		}
 	}
@@ -352,20 +352,19 @@ fn analyze_hidden_context(
 
 		let mut visit = |child: &besl::NodeId| node_requires_resource_context(program, child, visited, contexts);
 		match program[node].node() {
-			besl::Nodes::Binding { .. }
+			besl::Nodes::Binding(_)
 			| besl::Nodes::TaskPayload { .. }
 			| besl::Nodes::Workgroup { .. }
 			| besl::Nodes::PushConstant { .. } => true,
 			besl::Nodes::Scope { children, .. } | besl::Nodes::Struct { fields: children, .. } => {
 				children.iter().any(&mut visit)
 			}
-			besl::Nodes::Function {
-				params,
-				return_type,
-				statements,
-				..
-			} => params.iter().any(&mut visit) || visit(return_type) || statements.iter().any(&mut visit),
-			branch @ (besl::Nodes::Conditional { .. } | besl::Nodes::When { .. }) => branch.branch_children().any(&mut visit),
+			besl::Nodes::Function(function) => {
+				function.params.iter().any(&mut visit)
+					|| visit(&function.return_type)
+					|| function.statements.iter().any(&mut visit)
+			}
+			branch @ (besl::Nodes::Conditional(_) | besl::Nodes::When(_)) => branch.branch_children().any(&mut visit),
 			besl::Nodes::ForLoop {
 				initializer,
 				condition,
@@ -392,7 +391,7 @@ fn analyze_hidden_context(
 					function, parameters, ..
 				} => {
 					let callee = *function;
-					let callee_requires = if matches!(program[callee].node(), besl::Nodes::Function { .. }) {
+					let callee_requires = if matches!(program[callee].node(), besl::Nodes::Function(_)) {
 						analyze_hidden_context(program, &callee, contexts).requires_resources
 					} else {
 						node_requires_resource_context(program, &callee, visited, contexts)
@@ -402,9 +401,7 @@ fn analyze_hidden_context(
 							.iter()
 							.any(|parameter| node_requires_resource_context(program, parameter, visited, contexts))
 				}
-				besl::Expressions::IntrinsicCall { arguments, elements, .. } => {
-					arguments.iter().chain(elements).any(&mut visit)
-				}
+				besl::Expressions::IntrinsicCall(call) => call.arguments.iter().chain(&call.elements).any(&mut visit),
 				besl::Expressions::Expression { elements } => elements.iter().any(&mut visit),
 				besl::Expressions::Macro { body, .. } => visit(body),
 				besl::Expressions::Member { source, .. } => visit(source),
@@ -427,8 +424,8 @@ fn analyze_hidden_context(
 	let mut uses_ray_tracing_inputs = false;
 	any_code_node(program, function, false, &mut |node| {
 		let callee = match program[node].node() {
-			besl::Nodes::Expression(besl::Expressions::IntrinsicCall { intrinsic, .. }) => {
-				match program.name(*intrinsic) {
+			besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) => {
+				match program.name(call.intrinsic) {
 					Some("subgroup_lane_index") => uses_simd_lane_id = true,
 					Some(name) if RAY_TRACING_STAGE_INTRINSICS.contains(&name) => uses_ray_tracing_inputs = true,
 					_ => {}
@@ -439,7 +436,7 @@ fn analyze_hidden_context(
 			_ => None,
 		};
 		if let Some(callee) = callee
-			&& matches!(program[callee].node(), besl::Nodes::Function { .. })
+			&& matches!(program[callee].node(), besl::Nodes::Function(_))
 		{
 			let callee = analyze_hidden_context(program, &callee, contexts);
 			uses_simd_lane_id |= callee.uses_simd_lane_id;

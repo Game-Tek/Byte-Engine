@@ -1038,8 +1038,8 @@ async fn store_generated_shaders(
 	let hit_settings = closest_hit_material_stage(&compiler_name);
 
 	// Graph hashes skip generating repeated graphs; cache keys also merge distinct graphs that lower to the same source.
-	let mut unique_by_graph: HashMap<u64, usize> = HashMap::new();
-	let mut unique_by_key: HashMap<u64, usize> = HashMap::new();
+	let mut unique_by_graph: HashMap<u64, usize> = HashMap::default();
+	let mut unique_by_key: HashMap<u64, usize> = HashMap::default();
 	let mut unique = Vec::new();
 	let mut unique_index_per_material = Vec::with_capacity(materials.len());
 
@@ -1418,7 +1418,9 @@ pub const WORLD_DOMAIN: &str = "World";
 pub mod tests;
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+
+use utils::hash::HashMap;
 
 use serde_json::Value;
 

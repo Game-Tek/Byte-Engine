@@ -268,7 +268,7 @@ pub(super) fn tile_indirect_diffuse_reads_what_the_images_hold() {
 		let light = |uber: bool| {
 			let mut nodes = vec![Node::push_constant(vec![Node::member("indirect_diffuse", "u32")])];
 			nodes.extend(screen_space_indirect_diffuse_scope(uber));
-			nodes.push(results_binding(vec![Node::member("indirect", format!("vec4f[{}]", full * full))], 0));
+			nodes.push(results_binding(vec![Node::member_array("indirect", "vec4f", (full * full) as u32)], 0));
 			let executable = compile_with_prologue(
 				if uber { material_evaluation_tile_window_statements() } else { Vec::new() },
 				&format!(

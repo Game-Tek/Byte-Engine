@@ -787,7 +787,7 @@ mod tests {
 	}
 
 	fn test_material(name: &str) -> Link<VariantModel> {
-		Link::new(&format!("materials/{name}.variant"))
+		Link::new(format!("materials/{name}.variant"))
 	}
 
 	fn first_clockwise_triangle_area(scene: &ufbx::Scene) -> f32 {

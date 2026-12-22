@@ -213,7 +213,10 @@ impl<A: Allocator + Clone> Queue<A> {
 			let cell = self.cell(&record.source());
 			self.retained[cell] = record;
 		}
-		self.records.drain(..passed);
+		// `Vec::drain` only accepts allocators that implement the temporary `AllocatorNightly` trait, so move the kept
+		// records to the front instead.
+		self.records.copy_within(passed.., 0);
+		self.records.truncate(self.records.len() - passed);
 	}
 
 	pub(super) fn len(&self) -> usize {

@@ -212,7 +212,7 @@ fn results_binding(members: Vec<Node<'static>>, binding: u32) -> Node<'static> {
 }
 
 /// Declares one buffer member of type `r#type` per name, in the order given, which sets the buffer layout.
-fn members(r#type: &str, names: &[&'static str]) -> Vec<Node<'static>> {
+fn members(r#type: &'static str, names: &[&'static str]) -> Vec<Node<'static>> {
 	names.iter().map(|name| Node::member(name, r#type)).collect()
 }
 
@@ -266,12 +266,12 @@ fn octahedral_decoder_preserves_normal_directions_in_the_besl_vm() {
 			parse_besl_function(DECODE_OCTAHEDRAL_NORMAL_SOURCE),
 			Node::binding(
 				"inputs",
-				Node::buffer(vec![Node::member("values", "vec2u16[5]")]),
+				Node::buffer(vec![Node::member_array("values", "vec2u16", 5)]),
 				0,
 				true,
 				false,
 			),
-			results_binding(vec![Node::member("values", "vec3f[5]")], 1),
+			results_binding(vec![Node::member_array("values", "vec3f", 5)], 1),
 		],
 	);
 	let cases = [

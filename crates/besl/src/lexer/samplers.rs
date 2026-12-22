@@ -159,10 +159,10 @@ pub(super) fn validate_function_argument(program: &Program, function: &str, argu
 pub fn binding_sampler(program: &Program, texture: &NodeId) -> Option<SamplerState> {
 	// An indexed texture, `textures[i]` or `layers[i]`, reads through the sampler of the indexed descriptor.
 	match program[crate::referenced_binding(program, texture)?].node() {
-		Nodes::Binding {
-			r#type: BindingTypes::CombinedImageSampler { sampler, .. },
-			..
-		} => *sampler,
+		Nodes::Binding(binding) => match &binding.r#type {
+			BindingTypes::CombinedImageSampler { sampler, .. } => *sampler,
+			_ => None,
+		},
 		_ => None,
 	}
 }
@@ -174,10 +174,10 @@ pub fn binding_sampler(program: &Program, texture: &NodeId) -> Option<SamplerSta
 /// Next, lower the read with [`binding_sampler`]'s state.
 pub fn binding_texels(program: &Program, texture: &NodeId) -> Option<UnsignedTexels> {
 	match program[crate::referenced_binding(program, texture)?].node() {
-		Nodes::Binding {
-			r#type: BindingTypes::CombinedImageSampler { texels, .. },
-			..
-		} => *texels,
+		Nodes::Binding(binding) => match &binding.r#type {
+			BindingTypes::CombinedImageSampler { texels, .. } => *texels,
+			_ => None,
+		},
 		_ => None,
 	}
 }

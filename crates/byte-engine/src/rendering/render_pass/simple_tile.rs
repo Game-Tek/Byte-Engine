@@ -5,6 +5,8 @@
 //! compressed. Elsewhere the shader was baked as a compute shader and the outputs are storage images. Create each output
 //! with [`output_uses`] among its uses, and the pass records whichever form the shader was baked to.
 
+use std::borrow::Cow;
+
 use ghi::submission::command_buffer::{
 	BoundPipelineLayoutMode as _, BoundTilePipelineMode as _, CommandBufferRecording as _,
 };
@@ -66,7 +68,7 @@ impl Pipeline {
 	/// published.
 	pub fn compile(
 		pipeline_manager: &crate::rendering::PipelineManagerClient,
-		label: &'static str,
+		label: impl Into<Cow<'static, str>>,
 		pipeline_id: &str,
 		outputs: &[ghi::Formats],
 	) -> Self {
@@ -79,7 +81,12 @@ impl Pipeline {
 	///
 	/// The pass validates them against the pipeline's descriptor set layouts and outputs once the pipeline is
 	/// published, in [`Pass::ready`], and logs an error there when they do not match.
-	pub fn bind(&self, descriptor_set_name: &'static str, resources: &[Resource], outputs: &[Output]) -> Pass {
+	pub fn bind(
+		&self,
+		descriptor_set_name: impl Into<Cow<'static, str>>,
+		resources: &[Resource],
+		outputs: &[Output],
+	) -> Pass {
 		self.bind_with(descriptor_set_name, resources, outputs.to_vec())
 	}
 }
@@ -90,13 +97,13 @@ pub type Pass = SimplePass<ReadyPass, Vec<Output>>;
 impl Pass {
 	/// Adopts a published pipeline and creates this sink's descriptor sets once, one per layout the shader uses.
 	pub fn ready(&mut self, frame: &mut ghi::implementation::Frame) -> Option<ReadyPass> {
-		self.adoption.get(&self.pipeline_manager, self.pipeline, self.label, || {
+		self.adoption.get(&self.pipeline_manager, self.pipeline, &self.label, || {
 			// Borrow the reflected layouts under one read view instead of copying them.
 			let pipelines = self.pipeline_manager.compute_pipelines();
 			let compiled = pipelines.tile(self.pipeline).expect(
 				"Published tile pipeline metadata is missing. The most likely cause is that a compute or raster pipeline was supplied to a tile pass.",
 			);
-			adopt(frame, compiled, self.descriptor_set_name, &self.resources, &self.extra)
+			adopt(frame, compiled, &self.descriptor_set_name, &self.resources, &self.extra)
 		})
 	}
 
@@ -108,7 +115,7 @@ impl Pass {
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
 		let pass = self.ready(frame);
-		prepare_pass(pass, self.label, sink, frame_allocator, ReadyPass::record)
+		prepare_pass(pass, &self.label, sink, frame_allocator, ReadyPass::record)
 	}
 }
 
@@ -117,7 +124,7 @@ impl Pass {
 fn adopt(
 	frame: &mut ghi::implementation::Frame,
 	compiled: &crate::rendering::pipelines::pipeline_compilation::TilePipeline,
-	descriptor_set_name: &'static str,
+	descriptor_set_name: &str,
 	resources: &[Resource],
 	bound_outputs: &[Output],
 ) -> Result<ReadyPass, String> {

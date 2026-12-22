@@ -152,9 +152,10 @@ impl<'p> Generator<'p> {
 	fn emit_ray_generation_entry_point(&mut self, string: &mut String, main: &besl::NodeId, context: RayTracingStageContext) {
 		let program = self.program;
 		let node = &program[main];
-		let besl::Nodes::Function { statements, .. } = node.node() else {
+		let besl::Nodes::Function(main_fn) = node.node() else {
 			return;
 		};
+		let statements = &main_fn.statements;
 
 		let _ = write!(
 			string,
@@ -253,10 +254,10 @@ impl<'p> Generator<'p> {
 		context: RayTracingStageContext,
 	) -> Result<(), ()> {
 		let program = self.program;
-		let besl::Nodes::Function { return_type, .. } = program[main].node() else {
+		let besl::Nodes::Function(main_fn) = program[main].node() else {
 			return Err(());
 		};
-		let payload = Self::type_identifier(program.name(*return_type).ok_or(())?);
+		let payload = Self::type_identifier(program.name(main_fn.return_type).ok_or(())?);
 
 		// Entry normalization leaves the payload as the only parameter of a `main` that returns it.
 		// `main` stays a function of its own, so its `return` statements keep returning the payload.

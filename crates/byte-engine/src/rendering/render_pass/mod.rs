@@ -1099,7 +1099,12 @@ impl<'a> RenderPassBuilder<'a> {
 	}
 
 	/// Compiles tile pipeline `pipeline_id` for `outputs`, bound via [`simple_tile::Pipeline::bind`].
-	pub fn tile_pipeline(&self, label: &'static str, pipeline_id: &str, outputs: &[ghi::Formats]) -> simple_tile::Pipeline {
+	pub fn tile_pipeline(
+		&self,
+		label: impl Into<std::borrow::Cow<'static, str>>,
+		pipeline_id: &str,
+		outputs: &[ghi::Formats],
+	) -> simple_tile::Pipeline {
 		simple_tile::Pipeline::compile(&self.pipeline_manager, label, pipeline_id, outputs)
 	}
 

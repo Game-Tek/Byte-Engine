@@ -249,7 +249,7 @@ enum NodeWork {
 
 impl NodeWork {
 	/// Returns the name the work reports under: its registration's, or its run's.
-	fn name(&self, registrations: &[Registration]) -> &'static str {
+	fn name<'a>(&'a self, registrations: &[Registration]) -> &'a str {
 		match self {
 			Self::Pass(index) => registrations[*index].name,
 			Self::Run(run) => run.name(),

@@ -229,10 +229,20 @@ pub(crate) enum StoreRequest {
 		refresh: bool,
 		reply: oneshot::Sender<Result<(SerializableResource, MultiResourceReader), RequestError>>,
 	},
+	/// Reads metadata for `id` after baking if stale, without opening its payload.
+	RequestMetadata {
+		id: String,
+		reply: oneshot::Sender<Result<SerializableResource, RequestError>>,
+	},
 	/// Reads the resource `id` as stored.
 	Read {
 		id: String,
 		reply: oneshot::Sender<Option<(SerializableResource, MultiResourceReader)>>,
+	},
+	/// Reads metadata for `id` as stored, without opening its payload.
+	ReadMetadata {
+		id: String,
+		reply: oneshot::Sender<Option<SerializableResource>>,
 	},
 	List {
 		reply: oneshot::Sender<Result<Vec<SerializableResource>, String>>,
@@ -240,6 +250,10 @@ pub(crate) enum StoreRequest {
 	Query {
 		query: Query,
 		reply: oneshot::Sender<Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>>,
+	},
+	QueryMetadata {
+		query: Query,
+		reply: oneshot::Sender<Result<QueryPage<SerializableResource>, QueryError>>,
 	},
 	/// Runs an operation with the server's asset workers. A server without them drops it.
 	#[cfg(debug_assertions)]
@@ -387,17 +401,36 @@ impl ResourceManager {
 
 	/// Returns the stored class of `id` (e.g. `Mesh`, `Variant`, `Image`) to route untyped [`Self::request`] calls.
 	pub async fn class(&self, id: &str) -> Result<String, RequestError> {
-		let (stored, _) = self.read_stored(id, false).await?;
+		let stored = self.read_stored_metadata(id).await?;
 		Ok(stored.class().to_owned())
 	}
 
 	/// Returns one page of matching resource IDs without resolving them (debug builds see already-baked resources only).
 	pub async fn query_ids(&self, query: impl Into<Query>) -> Result<QueryPage<String>, QueryError> {
-		let page = self.reads().query(query.into()).await?;
+		let page = self.reads().query_metadata(query.into()).await?;
 		Ok(QueryPage {
-			items: page.items.into_iter().map(|(stored, _)| stored.id().to_owned()).collect(),
+			items: page.items.into_iter().map(|stored| stored.id().to_owned()).collect(),
 			cursor: page.cursor,
 		})
+	}
+
+	/// Reads the stored metadata of `id` without opening its payload, after the server made it current when it bakes.
+	async fn read_stored_metadata(&self, id: &str) -> Result<SerializableResource, RequestError> {
+		match &self.store {
+			Store::Owned(store) => store
+				.read_metadata(ResourceId::new(id))
+				.await
+				.ok_or_else(|| RequestError::Missing { id: id.to_owned() }),
+			Store::Remote(remote) => {
+				let (reply, result) = oneshot::channel();
+				remote
+					.reads
+					.0
+					.send(StoreRequest::RequestMetadata { id: id.to_owned(), reply })
+					.map_err(|_| RequestError::Missing { id: id.to_owned() })?;
+				result.await.map_err(|_| RequestError::Missing { id: id.to_owned() })?
+			}
+		}
 	}
 
 	/// Reads the stored record of `id`, after the server made it current when it bakes.
@@ -490,12 +523,31 @@ impl super::ReadStorageBackend for RemoteReads {
 		})
 	}
 
+	fn read_metadata<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<SerializableResource>> {
+		Box::pin(async move {
+			self.ask(|reply| StoreRequest::ReadMetadata {
+				id: id.as_ref().to_owned(),
+				reply,
+			})
+			.await
+			.flatten()
+		})
+	}
+
 	fn query(
 		&self,
 		query: Query,
 	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>> {
 		Box::pin(async move {
 			self.ask(|reply| StoreRequest::Query { query, reply })
+				.await
+				.unwrap_or_else(|| Err(QueryError::StorageFailure))
+		})
+	}
+
+	fn query_metadata(&self, query: Query) -> BoxedFuture<'_, Result<QueryPage<SerializableResource>, QueryError>> {
+		Box::pin(async move {
+			self.ask(|reply| StoreRequest::QueryMetadata { query, reply })
 				.await
 				.unwrap_or_else(|| Err(QueryError::StorageFailure))
 		})
@@ -562,14 +614,23 @@ pub(crate) async fn serve(
 			StoreRequest::Request { id, refresh, reply } => running.push(Box::pin(async move {
 				let _ = reply.send(request_resource(reads, workers, &id, refresh).await);
 			})),
+			StoreRequest::RequestMetadata { id, reply } => running.push(Box::pin(async move {
+				let _ = reply.send(request_metadata(reads, workers, &id).await);
+			})),
 			StoreRequest::Read { id, reply } => running.push(Box::pin(async move {
 				let _ = reply.send(reads.read(ResourceId::new(&id)).await);
+			})),
+			StoreRequest::ReadMetadata { id, reply } => running.push(Box::pin(async move {
+				let _ = reply.send(reads.read_metadata(ResourceId::new(&id)).await);
 			})),
 			StoreRequest::List { reply } => running.push(Box::pin(async move {
 				let _ = reply.send(reads.list().await);
 			})),
 			StoreRequest::Query { query, reply } => running.push(Box::pin(async move {
 				let _ = reply.send(reads.query(query).await);
+			})),
+			StoreRequest::QueryMetadata { query, reply } => running.push(Box::pin(async move {
+				let _ = reply.send(reads.query_metadata(query).await);
 			})),
 			#[cfg(debug_assertions)]
 			StoreRequest::Assets(task) => {
@@ -636,6 +697,31 @@ async fn request_resource(
 	#[cfg(debug_assertions)]
 	workers.manager().track_resource(stored.id(), stored.baked_at());
 	Ok((stored, reader))
+}
+
+/// Reads metadata for `id` (baking if stale) without opening its binary payload.
+async fn request_metadata(
+	reads: &dyn ReadStorageBackend,
+	workers: Option<&AssetWorkers<'_>>,
+	id: &str,
+) -> Result<SerializableResource, RequestError> {
+	let Some(workers) = workers else {
+		return reads
+			.read_metadata(ResourceId::new(id))
+			.await
+			.ok_or_else(|| RequestError::Missing { id: id.to_owned() });
+	};
+	#[cfg(debug_assertions)]
+	let missing = |source| RequestError::bake(id, source, workers.manager());
+	#[cfg(not(debug_assertions))]
+	let missing = |_: LoadMessages| RequestError::Missing { id: id.to_owned() };
+	workers.bake_if_stale(id).await.map_err(missing)?;
+	let Some(stored) = reads.read_metadata(ResourceId::new(id)).await else {
+		return Err(missing(LoadMessages::NoAsset));
+	};
+	#[cfg(debug_assertions)]
+	workers.manager().track_resource(stored.id(), stored.baked_at());
+	Ok(stored)
 }
 
 /// Host thread loop for [`ResourceManager::hosted`]: serves raw reads until `Install`, then serves through the asset manager's workers.

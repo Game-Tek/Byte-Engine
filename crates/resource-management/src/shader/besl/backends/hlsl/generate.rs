@@ -358,13 +358,14 @@ impl<'p> Generator<'p> {
 		let break_char = formatting.break_str();
 
 		match node.node() {
-			besl::Nodes::Function {
-				name,
-				statements,
-				return_type,
-				params,
-				..
-			} => {
+			besl::Nodes::Function(function) => {
+				let besl::FunctionNode {
+					name,
+					statements,
+					return_type,
+					params,
+					..
+				} = function.as_ref();
 				// The shared emitter escapes the reserved `main` to the `besl_main` entry point.
 				if program.text(*name) == "main" && matches!(self.stage, Stages::Task { .. }) && !self.task_payloads.is_empty() {
 					self.emit_hlsl_task_entry(string, this_node, statements, return_type, params);
@@ -474,15 +475,16 @@ impl<'p> Generator<'p> {
 			besl::Nodes::Workgroup { name, format, count } => {
 				self.emit_workgroup_declaration(string, "groupshared", 0, program.text(*name), format, *count);
 			}
-			besl::Nodes::Binding {
-				name,
-				read,
-				write,
-				r#type,
-				count,
-				placement,
-				..
-			} => {
+			besl::Nodes::Binding(binding) => {
+				let besl::BindingNode {
+					name,
+					read,
+					write,
+					r#type,
+					count,
+					placement,
+					..
+				} = binding.as_ref();
 				// Descriptors live in the shader-visible heaps, at their set's base plus their placement in the set.
 				// `generate` rejects reachable bindings without a placement before it emits any node.
 				let placement = placement.expect("HLSL generation emits only placed bindings");
@@ -761,8 +763,8 @@ impl std::fmt::Display for DescriptorIndex {
 fn emit_set_bases(program: &besl::Program, string: &mut String, order: &[besl::NodeId], break_char: &str) -> Result<(), ()> {
 	let mut set_count = 0u32;
 	for node in order {
-		if let besl::Nodes::Binding { placement, .. } = program[node].node() {
-			set_count = set_count.max(placement.ok_or(())?.set + 1);
+		if let besl::Nodes::Binding(binding) = program[node].node() {
+			set_count = set_count.max(binding.placement.ok_or(())?.set + 1);
 		}
 	}
 	if set_count == 0 {

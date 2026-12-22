@@ -575,11 +575,11 @@ fn descriptor_array_element(program: &besl::Program, node: &besl::NodeId) -> Opt
 /// identifier.
 fn is_descriptor_array(program: &besl::Program, node: &besl::NodeId) -> bool {
 	match program[node].node() {
-		besl::Nodes::Binding {
-			r#type: besl::BindingTypes::CombinedImageSampler { .. },
-			count,
-			..
-		} => count.is_some(),
+		besl::Nodes::Binding(binding)
+			if matches!(binding.r#type, besl::BindingTypes::CombinedImageSampler { .. }) =>
+		{
+			binding.count.is_some()
+		}
 		besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => is_descriptor_array(program, source),
 		_ => false,
 	}
@@ -588,10 +588,10 @@ fn is_descriptor_array(program: &besl::Program, node: &besl::NodeId) -> bool {
 /// Returns the element type when `node` refers to a runtime storage-buffer array.
 fn runtime_buffer_element(program: &besl::Program, node: &besl::NodeId) -> Option<besl::NodeId> {
 	match program[node].node() {
-		besl::Nodes::Binding {
-			r#type: besl::BindingTypes::BufferArray { element, .. },
-			..
-		} => Some(*element),
+		besl::Nodes::Binding(binding) => match &binding.r#type {
+			besl::BindingTypes::BufferArray { element, .. } => Some(*element),
+			_ => None,
+		},
 		besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => runtime_buffer_element(program, source),
 		_ => None,
 	}
@@ -600,10 +600,12 @@ fn runtime_buffer_element(program: &besl::Program, node: &besl::NodeId) -> Optio
 /// Returns whether a linked expression is the scalar value two, optionally wrapped in a scalar cast.
 fn is_two(program: &besl::Program, node: &besl::NodeId) -> bool {
 	match program[node].node() {
-		besl::Nodes::Expression(besl::Expressions::Literal { value }) => value.parse::<f64>() == Ok(2.0),
-		besl::Nodes::Expression(besl::Expressions::IntrinsicCall {
-			intrinsic, arguments, ..
-		}) if arguments.len() == 1 && matches!(program.name(*intrinsic), Some("f16" | "f32")) => is_two(program, &arguments[0]),
+		besl::Nodes::Expression(besl::Expressions::Literal { value }) => program.text(*value).parse::<f64>() == Ok(2.0),
+		besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call))
+			if call.arguments.len() == 1 && matches!(program.name(call.intrinsic), Some("f16" | "f32")) =>
+		{
+			is_two(program, &call.arguments[0])
+		}
 		_ => false,
 	}
 }
@@ -625,7 +627,7 @@ fn any_code_node<F: FnMut(&besl::NodeId) -> bool>(
 	}
 	let mut visit = |child: &besl::NodeId| any_code_node(program, child, follow_calls, predicate);
 	match program[node].node() {
-		besl::Nodes::Expression(besl::Expressions::IntrinsicCall { arguments, .. }) => arguments.iter().any(visit),
+		besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) => call.arguments.iter().any(visit),
 		besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => visit(source),
 		besl::Nodes::Expression(besl::Expressions::FunctionCall { function, parameters }) => {
 			(follow_calls && visit(function)) || parameters.iter().any(visit)
@@ -670,10 +672,7 @@ const RAY_TRACING_STAGE_INTRINSICS: [&str; 10] = [
 pub(crate) fn declares_ray_tracing(program: &besl::Program, node: &besl::NodeId) -> bool {
 	match program[node].node() {
 		besl::Nodes::Struct { name, .. } => program.text(*name) == besl::HIT_STRUCT,
-		besl::Nodes::Binding {
-			r#type: besl::BindingTypes::AccelerationStructure,
-			..
-		} => true,
+		besl::Nodes::Binding(binding) if matches!(binding.r#type, besl::BindingTypes::AccelerationStructure) => true,
 		_ => false,
 	}
 }
@@ -701,8 +700,8 @@ pub(crate) fn invoke_payload(program: &besl::Program, order: &[besl::NodeId]) ->
 	let mut payload = None;
 	for node in order {
 		any_code_node(program, node, false, &mut |node| {
-			if let besl::Nodes::Expression(besl::Expressions::IntrinsicCall { intrinsic, .. }) = program[node].node()
-				&& let besl::Nodes::Intrinsic { name, r#return, .. } = program[intrinsic].node()
+			if let besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) = program[node].node()
+				&& let besl::Nodes::Intrinsic { name, r#return, .. } = program[call.intrinsic].node()
 				&& *name == invoke
 			{
 				payload = Some(*r#return);
@@ -783,7 +782,7 @@ pub(crate) fn ray_tracing_payload_name(
 	let payload = match stage {
 		crate::shader::generator::Stages::RayGeneration => invoke_payload(program, order),
 		crate::shader::generator::Stages::ClosestHit => match program[main].node() {
-			besl::Nodes::Function { return_type, .. } => Some(*return_type),
+			besl::Nodes::Function(function) => Some(function.return_type),
 			_ => None,
 		},
 		_ => None,
@@ -877,11 +876,10 @@ fn intrinsic_requirements(program: &besl::Program, order: &[besl::NodeId]) -> In
 	let mut requirements = IntrinsicRequirements::default();
 	for node in order {
 		any_code_node(program, node, false, &mut |node| {
-			if let besl::Nodes::Expression(besl::Expressions::IntrinsicCall {
-				intrinsic, arguments, ..
-			}) = program[node].node()
-				&& let Some(name) = program.name(*intrinsic)
+			if let besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) = program[node].node()
+				&& let Some(name) = program.name(call.intrinsic)
 			{
+				let arguments = &call.arguments;
 				match name {
 					"atomic_compare_exchange" => requirements.uses_atomic_compare_exchange = true,
 					"sincos" => requirements.uses_sincos = true,

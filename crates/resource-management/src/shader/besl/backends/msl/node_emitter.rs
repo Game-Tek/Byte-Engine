@@ -410,7 +410,7 @@ impl<'p> crate::shader::generator::NodeEmitter<'p> for Generator<'p> {
 		let program = self.program;
 		match program[source].node() {
 			// Outside a stage context, a binding keeps its plain name.
-			besl::Nodes::Binding { .. } if self.stage_context.is_some() => {
+			besl::Nodes::Binding(_) if self.stage_context.is_some() => {
 				self.emit_binding_reference(string, name);
 				return true;
 			}

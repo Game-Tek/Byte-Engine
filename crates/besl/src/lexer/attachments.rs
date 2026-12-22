@@ -131,14 +131,13 @@ pub(super) fn validate_unique_attachments<'n>(
 	// The binding that names each attachment index so far. Eight indices fit on the stack.
 	let mut named = [None; MAX_INPUT_ATTACHMENTS as usize];
 	for binding in bindings {
-		let Nodes::Binding {
-			name,
-			r#type: BindingTypes::InputAttachment { attachment, .. },
-			..
-		} = program[binding].node()
-		else {
+		let Nodes::Binding(binding) = program[binding].node() else {
 			continue;
 		};
+		let BindingTypes::InputAttachment { attachment, .. } = &binding.r#type else {
+			continue;
+		};
+		let name = &binding.name;
 		match named[usize::from(*attachment)].replace(*name) {
 			Some(first) if first != *name => {
 				return Err(LexError::invalid(format!(
@@ -157,10 +156,7 @@ pub(super) fn validate_unique_attachments<'n>(
 /// Returns the type of the input attachment `expression` names, or `None` when it names another value or resource.
 fn input_attachment<'p>(program: &'p Program, expression: &NodeId) -> Option<&'p BindingTypes> {
 	match program[crate::referenced_binding(program, expression)?].node() {
-		Nodes::Binding {
-			r#type: r#type @ BindingTypes::InputAttachment { .. },
-			..
-		} => Some(r#type),
+		Nodes::Binding(binding) if matches!(binding.r#type, BindingTypes::InputAttachment { .. }) => Some(&binding.r#type),
 		_ => None,
 	}
 }

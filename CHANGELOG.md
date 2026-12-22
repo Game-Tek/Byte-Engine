@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Breaking: Byte-Engine needs `nightly-2026-12-22`, which compiles the `byte-engine` crate about a quarter faster. [Pin it in your project](docs/use/setup/project.mdx#pin-the-rust-toolchain). The crate no longer uses `generic_const_exprs`.
 - A UI text can be marked `decorative`, so screen readers skip it, and `Engine::measure_text` returns the size a text takes.
 - The [editor](docs/use/editor.mdx#edit-the-scene) opens on a main screen the first time in each run: your running game drawn as text in its own colors, with the BΞ logo and actions to edit the scene, search everything the editor can do, or start a level. Press Enter to turn the text back into the picture. The palette's **Main screen** entry brings it back.
 - A curve's stroke is [one shape](docs/reference/gui/styles.mdx#curve-strokes) that paints each pixel once. A translucent stroke used to show brighter spots at corners and crossings, and could miss a pixel where two parts of a bend meet. An animation can also route a curve on every frame it moves, with `AnimationFrame::update_curve`.

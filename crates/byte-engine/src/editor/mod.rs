@@ -69,6 +69,8 @@ struct WindowUi {
 	renders: Factory<Render>,
 	/// Last evaluated size and sent render revision so idle or unchanged UIs skip work.
 	published: Option<(Size, RenderRevision)>,
+	/// Last `(layers.revision, palette.revision)` scanned for palette thumbnails, or `None` while closed.
+	thumbnails_seen: Option<(u64, u64)>,
 	/// Whether assistive technology reads the window, so its interface sends accessibility updates.
 	accessible: bool,
 }
@@ -79,6 +81,7 @@ impl WindowUi {
 			engine,
 			renders,
 			published: None,
+			thumbnails_seen: None,
 			accessible: false,
 		}
 	}
@@ -239,6 +242,8 @@ pub(crate) struct EditorState {
 	recent: Vec<(String, views::palette::Kind)>,
 	/// Reads the thumbnails the palette shows beside its resources, off the frame.
 	thumbnails: thumbnails::ThumbnailLoader,
+	/// Scratch buffer of thumbnail IDs that arrived this frame, reused to avoid per-frame allocations.
+	thumbnail_arrived: Vec<String>,
 	/// The picked assets that still load or bake, off the frame.
 	preparing: preparing::Preparing,
 	/// The settings the palette asked the game to change, by event, until their systems answer.
@@ -375,6 +380,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 			palette_press: None,
 			recent: Vec::new(),
 			thumbnails: thumbnails::ThumbnailLoader::default(),
+			thumbnail_arrived: Vec::new(),
 			preparing: preparing::Preparing::default(),
 			settings: Vec::new(),
 			rays: app.world().factory::<RayQueryResponse>().listener(),
@@ -587,36 +593,51 @@ impl Editor {
 
 	/// Requests missing thumbnails for every open palette and forwards arrived pixels to each shell (clearing when closed).
 	fn show_thumbnails(&mut self, app: &GraphicsApplication) {
-		let mut arrived = Vec::new();
+		let arrived = &mut self.state.thumbnail_arrived;
+		arrived.clear();
 		self.state.thumbnails.receive(|id| arrived.push(id.to_owned()));
 		let loader = &mut self.state.thumbnails;
-		let engines =
-			std::iter::once(&mut self.ui.engine).chain(self.resources.iter_mut().map(|resource| &mut resource.ui.engine));
-		for engine in engines {
-			let Some(palette) = engine.ctx().layers.palette() else {
-				if !engine.ctx().thumbnails.is_empty() {
-					engine.ctx_mut().thumbnails.clear();
+		let windows = std::iter::once(&mut self.ui).chain(self.resources.iter_mut().map(|resource| &mut resource.ui));
+		for ui in windows {
+			let shell = ui.engine.ctx();
+			let Some(palette) = shell.layers.palette() else {
+				ui.thumbnails_seen = None;
+				if !shell.thumbnails.is_empty() {
+					ui.engine.ctx_mut().thumbnails.clear();
 				}
 				continue;
 			};
-			// The IDs are copied out, since handing a shell its thumbnails needs it mutably.
-			let ids: Vec<String> = (palette.results.iter())
-				.filter(|entry| entry.has_thumbnail())
-				.map(|entry| entry.label.clone())
-				.collect();
-			let mut changed = false;
-			for id in ids {
-				loader.want(app.inspector(), &id);
-				let missing = !engine.ctx().thumbnails.contains_key(&id);
-				if (missing || arrived.contains(&id))
-					&& let Some(pixels) = loader.pixels(&id)
-				{
-					engine.ctx_mut().thumbnails.insert(id, pixels.clone());
-					changed = true;
+			let key = (shell.layers.revision, palette.revision);
+			if arrived.is_empty() && ui.thumbnails_seen == Some(key) {
+				continue;
+			}
+			ui.thumbnails_seen = Some(key);
+			// Scan immutably first so idle shells aren't marked dirty via `ctx_mut()` when nothing is ready to insert.
+			let mut needs_insert = false;
+			for entry in palette.results.iter().filter(|entry| entry.has_thumbnail()) {
+				loader.want(app.inspector(), &entry.label);
+				let missing = !shell.thumbnails.contains_key(&entry.label);
+				if (missing || arrived.contains(&entry.label)) && loader.pixels(&entry.label).is_some() {
+					needs_insert = true;
 				}
 			}
-			if changed {
-				engine.ctx_mut().thumbnail_revision += 1;
+			if needs_insert {
+				let shell = ui.engine.ctx_mut();
+				if let Some(palette) = shell.layers.palette() {
+					for entry in palette.results.iter().filter(|entry| entry.has_thumbnail()) {
+						let missing = !shell.thumbnails.contains_key(&entry.label);
+						if (missing || arrived.contains(&entry.label))
+							&& let Some(pixels) = loader.pixels(&entry.label)
+						{
+							if let Some(existing) = shell.thumbnails.get_mut(&entry.label) {
+								*existing = pixels.clone();
+							} else {
+								shell.thumbnails.insert(entry.label.clone(), pixels.clone());
+							}
+						}
+					}
+				}
+				shell.thumbnail_revision += 1;
 			}
 		}
 	}

@@ -5,15 +5,15 @@ impl<'p> Generator<'p> {
 	pub(crate) fn emit_function_prototype(&mut self, string: &mut String, function_node: &besl::NodeId) {
 		let program = self.program;
 		let node = &program[function_node];
-		let besl::Nodes::Function {
+		let besl::Nodes::Function(function) = node.node() else {
+			return;
+		};
+		let besl::FunctionNode {
 			name,
 			return_type,
 			params,
 			..
-		} = node.node()
-		else {
-			return;
-		};
+		} = function.as_ref();
 
 		Self::emit_type_name(string, program.name(*return_type).unwrap());
 		string.push(' ');
@@ -30,14 +30,11 @@ impl<'p> Generator<'p> {
 	pub(crate) fn mesh_write_parts(&self, statement: &besl::NodeId) -> Option<MeshWrite> {
 		let program = self.program;
 		let node = &program[statement];
-		if let besl::Nodes::Expression(besl::Expressions::IntrinsicCall {
-			intrinsic, arguments, ..
-		}) = node.node()
-		{
-			let [index, value] = arguments.as_slice() else {
+		if let besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) = node.node() {
+			let [index, value] = call.arguments.as_slice() else {
 				return None;
 			};
-			let (per_vertex, field) = match program.name(*intrinsic) {
+			let (per_vertex, field) = match program.name(call.intrinsic) {
 				Some("set_mesh_primitive_render_target_array_index") => (false, "render_target_array_index"),
 				Some("set_mesh_vertex_position") => (true, "position"),
 				_ => return None,
@@ -276,16 +273,17 @@ impl<'p> Generator<'p> {
 					Self::identifier(program.text(*name))
 				);
 			}
-			besl::Nodes::Binding {
-				name,
-				slot,
-				read,
-				write,
-				memory_class,
-				r#type,
-				count,
-				..
-			} => {
+			besl::Nodes::Binding(binding) => {
+				let besl::BindingNode {
+					name,
+					slot,
+					read,
+					write,
+					memory_class,
+					r#type,
+					count,
+					..
+				} = binding.as_ref();
 				if self
 					.stage_context
 					.as_ref()

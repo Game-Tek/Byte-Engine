@@ -6,7 +6,6 @@ authors = ["Facundo Villa <facundovilla961@gmail.com>"]
 description = "Byte-Engine shader language parser, lexer, optimizer, and VM."
 license = "MIT"
 repository = "https://github.com/Game-Tek/Byte-Engine"
-homepage = "https://github.com/Game-Tek/Byte-Engine"
 documentation = "https://docs.rs/byte-engine-besl"
 readme = "../../README.md"
 keywords = ["byte-engine", "shader", "language", "parser"]

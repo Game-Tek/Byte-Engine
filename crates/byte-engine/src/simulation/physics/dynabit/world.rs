@@ -61,6 +61,10 @@ pub struct World {
 	active_overlaps: Vec<(Handle, Handle)>,
 	/// Working storage for the current step's overlapping pairs, swapped into `active_overlaps` so detection does not allocate.
 	current_overlaps: Vec<(Handle, Handle)>,
+	/// Cached world-space AABBs for active sensors during [`Self::detect_overlaps`], reused across steps.
+	sensor_bounds: Vec<OverlapBounds>,
+	/// Cached world-space AABBs for bodies overlapping the sensor union AABB during [`Self::detect_overlaps`], reused across steps.
+	overlap_candidates: Vec<OverlapBounds>,
 	handles_to_bodies: HashMap<Handle, StableVecHandle>,
 	/// What pairs of bodies are held to, such as a distance between them.
 	constraints: Constraints,
@@ -122,6 +126,8 @@ impl World {
 			sensors: Vec::new(),
 			active_overlaps: Vec::new(),
 			current_overlaps: Vec::new(),
+			sensor_bounds: Vec::new(),
+			overlap_candidates: Vec::new(),
 			handles_to_bodies: HashMap::with_capacity_and_hasher(1024, Default::default()),
 			constraints: Constraints::default(),
 			bounds: SweepBounds::default(),
@@ -375,27 +381,120 @@ impl World {
 		}
 	}
 
-	/// Tests all [`BodyTypes::Sensor`] bodies against non-sensors and emits [`OverlapEvent`] enter/exit diffs.
+	/// Tests all [`BodyTypes::Sensor`] bodies against all other bodies and emits [`OverlapEvent`] enter/exit diffs.
 	fn detect_overlaps(&mut self) {
 		if self.sensors.is_empty() && self.active_overlaps.is_empty() {
 			return;
 		}
 		self.current_overlaps.clear();
-		let bodies = self.bodies.get_mut();
-		for &sensor_handle in &self.sensors {
-			let Some(&sensor_index) = self.handles_to_bodies.get(&sensor_handle) else {
-				continue;
-			};
-			let Some(sensor) = bodies.get(sensor_index) else {
-				continue;
-			};
-			let sensor_bounds = sensor.bounds();
-			for other in bodies.iter() {
-				if other.handle == sensor_handle {
+		if !self.sensors.is_empty() {
+			let bodies = self.bodies.get_mut();
+			self.sensor_bounds.clear();
+			let mut sensors_min = [f32::INFINITY; 3];
+			let mut sensors_max = [f32::NEG_INFINITY; 3];
+			for &sensor_handle in &self.sensors {
+				let Some(&sensor_index) = self.handles_to_bodies.get(&sensor_handle) else {
 					continue;
+				};
+				let Some(sensor) = bodies.get(sensor_index) else {
+					continue;
+				};
+				let bounds = sensor.bounds();
+				let (min, max) = (bounds.min().to_array(), bounds.max().to_array());
+				for axis in 0..3 {
+					sensors_min[axis] = sensors_min[axis].min(min[axis]);
+					sensors_max[axis] = sensors_max[axis].max(max[axis]);
 				}
-				if aabb_overlap(&sensor_bounds, &other.bounds()) && bodies_overlap(sensor, other) {
-					self.current_overlaps.push((sensor_handle, other.handle));
+				self.sensor_bounds.push(OverlapBounds {
+					slot: sensor_index.index(),
+					min,
+					max,
+				});
+			}
+
+			match self.sensor_bounds.len() {
+				0 => {}
+				1 => {
+					// Single-sensor fast path: scan bodies once without staging or sorting.
+					let sensor_box = self.sensor_bounds[0];
+					let sensor = bodies.get_slot(sensor_box.slot).expect("sensor slot is occupied");
+					for (slot, other) in bodies.indexed_iter() {
+						if slot == sensor_box.slot {
+							continue;
+						}
+						let bounds = other.bounds();
+						let (min, max) = (bounds.min().to_array(), bounds.max().to_array());
+						if boxes_overlap(&sensor_box.min, &sensor_box.max, &min, &max) && bodies_overlap(sensor, other) {
+							self.current_overlaps.push((sensor.handle, other.handle));
+						}
+					}
+				}
+				_ => {
+					// Compute each body's AABB once and cull bodies outside the enclosing union of all sensors.
+					self.overlap_candidates.clear();
+					for (slot, other) in bodies.indexed_iter() {
+						let bounds = other.bounds();
+						let (min, max) = (bounds.min().to_array(), bounds.max().to_array());
+						if boxes_overlap(&sensors_min, &sensors_max, &min, &max) {
+							self.overlap_candidates.push(OverlapBounds { slot, min, max });
+						}
+					}
+
+					// Sweep along the axis where sensors spread widest to minimize active interval overlaps.
+					let axis = (0..3)
+						.max_by(|&a, &b| (sensors_max[a] - sensors_min[a]).total_cmp(&(sensors_max[b] - sensors_min[b])))
+						.unwrap_or(0);
+					self.sensor_bounds
+						.sort_unstable_by(|a, b| a.min[axis].total_cmp(&b.min[axis]));
+					self.overlap_candidates
+						.sort_unstable_by(|a, b| a.min[axis].total_cmp(&b.min[axis]));
+
+					let current_overlaps = &mut self.current_overlaps;
+					let mut test_pair = |sensor_box: &OverlapBounds, other_box: &OverlapBounds| {
+						if sensor_box.slot == other_box.slot
+							|| !boxes_overlap(&sensor_box.min, &sensor_box.max, &other_box.min, &other_box.max)
+						{
+							return;
+						}
+						let (Some(sensor), Some(other)) = (bodies.get_slot(sensor_box.slot), bodies.get_slot(other_box.slot)) else {
+							return;
+						};
+						if bodies_overlap(sensor, other) {
+							current_overlaps.push((sensor.handle, other.handle));
+						}
+					};
+
+					// Pass 1: pairs with sensor.min <= other.min <= sensor.max.
+					let mut candidate_start = 0;
+					for sensor_box in &self.sensor_bounds {
+						while candidate_start < self.overlap_candidates.len()
+							&& self.overlap_candidates[candidate_start].min[axis] < sensor_box.min[axis]
+						{
+							candidate_start += 1;
+						}
+						for other_box in &self.overlap_candidates[candidate_start..] {
+							if other_box.min[axis] > sensor_box.max[axis] {
+								break;
+							}
+							test_pair(sensor_box, other_box);
+						}
+					}
+
+					// Pass 2: pairs with other.min < sensor.min <= other.max (disjoint from Pass 1).
+					let mut sensor_start = 0;
+					for other_box in &self.overlap_candidates {
+						while sensor_start < self.sensor_bounds.len()
+							&& self.sensor_bounds[sensor_start].min[axis] <= other_box.min[axis]
+						{
+							sensor_start += 1;
+						}
+						for sensor_box in &self.sensor_bounds[sensor_start..] {
+							if sensor_box.min[axis] > other_box.max[axis] {
+								break;
+							}
+							test_pair(sensor_box, other_box);
+						}
+					}
 				}
 			}
 		}
@@ -909,10 +1008,16 @@ fn first_hit(bodies: &StableVec<PhysicsBody>, query: &RayQuery) -> Option<RayHit
 	nearest
 }
 
+/// The `OverlapBounds` struct caches one body's slot and world-space AABB during [`World::detect_overlaps`].
+#[derive(Clone, Copy)]
+struct OverlapBounds {
+	slot: usize,
+	min: [f32; 3],
+	max: [f32; 3],
+}
+
 /// Returns whether two axis-aligned boxes overlap or touch on all three axes.
-fn aabb_overlap(a: &AABB, b: &AABB) -> bool {
-	let (a_min, a_max) = (a.min().to_array(), a.max().to_array());
-	let (b_min, b_max) = (b.min().to_array(), b.max().to_array());
+fn boxes_overlap(a_min: &[f32; 3], a_max: &[f32; 3], b_min: &[f32; 3], b_max: &[f32; 3]) -> bool {
 	(0..3).all(|axis| a_min[axis] <= b_max[axis] && b_min[axis] <= a_max[axis])
 }
 

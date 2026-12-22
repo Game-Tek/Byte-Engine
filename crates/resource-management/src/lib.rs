@@ -6,7 +6,7 @@
 #![feature(stmt_expr_attributes)]
 #![feature(future_join)]
 #![feature(portable_simd)]
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 // Existing resource code favors explicit asset pipeline APIs and allocator-aware buffers; these lint classes are tracked as style debt, not warning output.
 #![allow(
 	clippy::await_holding_lock,
@@ -76,34 +76,44 @@ pub(crate) type DataStorage = Vec<u8>;
 pub type ResourceArchiveError = rkyv::rancor::Error;
 
 /// The `ResourceArchive` trait identifies values that the engine can store in its resource archive format.
-pub trait ResourceArchive: Sized + rkyv::Archive + for<'a> rkyv::Serialize<ResourceHighSerializer<'a>> {}
+pub trait ResourceArchive:
+	Sized
+	+ rkyv::Archive
+	+ for<'a> rkyv::Serialize<ResourceHighSerializer<'a, rkyv::ser::writer::IoWriter<Vec<u8>>>>
+	+ for<'a, 'b> rkyv::Serialize<ResourceHighSerializer<'a, rkyv::ser::writer::IoWriter<Vec<u8, &'b dyn Allocator>>>>
+{
+}
 
-impl<T> ResourceArchive for T where T: rkyv::Archive + for<'a> rkyv::Serialize<ResourceHighSerializer<'a>> {}
+impl<T> ResourceArchive for T where
+	T: rkyv::Archive
+		+ for<'a> rkyv::Serialize<ResourceHighSerializer<'a, rkyv::ser::writer::IoWriter<Vec<u8>>>>
+		+ for<'a, 'b> rkyv::Serialize<ResourceHighSerializer<'a, rkyv::ser::writer::IoWriter<Vec<u8, &'b dyn Allocator>>>>
+{
+}
 
-type ResourceHighSerializer<'a> =
-	rkyv::api::high::HighSerializer<rkyv::util::AlignedVec, rkyv::ser::allocator::ArenaHandle<'a>, ResourceArchiveError>;
+type ResourceHighSerializer<'a, W> =
+	rkyv::api::high::HighSerializer<W, rkyv::ser::allocator::ArenaHandle<'a>, ResourceArchiveError>;
 
 pub(crate) type ResourceHighDeserializer = rkyv::api::high::HighDeserializer<ResourceArchiveError>;
 
 pub(crate) type ResourceHighValidator<'a> = rkyv::api::high::HighValidator<'a, ResourceArchiveError>;
 
-/// Serializes a resource archive value into bytes for storage.
+/// Serializes a resource archive value directly into a byte vector for storage.
 pub(crate) fn to_vec<T: ResourceArchive>(value: &T) -> Result<Vec<u8>, ResourceArchiveError> {
-	rkyv::to_bytes::<ResourceArchiveError>(value).map(Vec::from)
+	rkyv::api::high::to_bytes_in::<_, ResourceArchiveError>(value, rkyv::ser::writer::IoWriter::new(Vec::new()))
+		.map(rkyv::ser::writer::IoWriter::into_inner)
 }
 
-/// Serializes a resource archive value, then moves bytes into the provided allocator.
+/// Serializes a resource archive value directly into a byte vector backed by `allocator`.
 pub(crate) fn to_vec_in<'a, T: ResourceArchive>(
 	value: &T,
 	allocator: &'a dyn Allocator,
 ) -> Result<Vec<u8, &'a dyn Allocator>, ResourceArchiveError> {
-	let bytes = rkyv::to_bytes::<ResourceArchiveError>(value)?;
-
-	let mut output = Vec::with_capacity_in(bytes.len(), allocator);
-
-	output.extend_from_slice(&bytes);
-
-	Ok(output)
+	rkyv::api::high::to_bytes_in::<_, ResourceArchiveError>(
+		value,
+		rkyv::ser::writer::IoWriter::new(Vec::new_in(allocator)),
+	)
+	.map(rkyv::ser::writer::IoWriter::into_inner)
 }
 
 /// Deserializes a resource archive value into an owned Rust value.
@@ -301,7 +311,7 @@ pub struct StreamDescription {
 	/// The subresource offset.
 	offset: usize,
 	/// The size of each of the subresource's elements, when it is an array of like elements.
-	element_size: Option<usize>,
+	element_size: Option<std::num::NonZeroU16>,
 }
 
 impl StreamDescription {
@@ -327,7 +337,7 @@ impl StreamDescription {
 			self.name,
 			self.size
 		);
-		self.element_size = Some(element_size);
+		self.element_size = u16::try_from(element_size).ok().and_then(std::num::NonZeroU16::new);
 		self
 	}
 
@@ -345,7 +355,7 @@ impl StreamDescription {
 
 	/// Returns the size of each element, when the stream is an array of like elements.
 	pub fn element_size(&self) -> Option<usize> {
-		self.element_size
+		self.element_size.map(|size| usize::from(size.get()))
 	}
 }
 

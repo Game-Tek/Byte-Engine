@@ -69,9 +69,10 @@ impl<'p> Generator<'p> {
 			let mut ids = 0u32;
 			for (index, node_id) in set.nodes.iter().enumerate() {
 				let node = &program[node_id];
-				let besl::Nodes::Binding { name, r#type, count, .. } = node.node() else {
+				let besl::Nodes::Binding(binding) = node.node() else {
 					continue;
 				};
+				let (name, r#type, count) = (&binding.name, &binding.r#type, &binding.count);
 				// An input attachment keeps its entry in the set, so the IDs after it don't move, but the shader reads
 				// it through its `[[color(n)]]` parameter, and only when code reachable from `main` reads it.
 				if let besl::BindingTypes::InputAttachment { .. } = r#type {
@@ -111,8 +112,8 @@ impl<'p> Generator<'p> {
 		include_push_constant: bool,
 	) {
 		match program[node].node() {
-			besl::Nodes::Binding { r#type, .. } => {
-				match r#type {
+			besl::Nodes::Binding(binding) => {
+				match &binding.r#type {
 					besl::BindingTypes::Buffer { members } => {
 						for member in members {
 							Self::append_storage_type_declarations(program, member, order);
@@ -139,13 +140,13 @@ impl<'p> Generator<'p> {
 				}
 			}
 			// A layer's set belongs to the shader only when `main` takes the layer.
-			besl::Nodes::Scope { children, .. }
-			| besl::Nodes::Layer {
-				members: children,
-				entry: Some(_),
-				..
-			} => {
+			besl::Nodes::Scope { children, .. } => {
 				for child in children {
+					Self::append_declared_resources(program, child, order, include_push_constant);
+				}
+			}
+			besl::Nodes::Layer(layer) if layer.entry.is_some() => {
+				for child in &layer.members {
 					Self::append_declared_resources(program, child, order, include_push_constant);
 				}
 			}
@@ -264,10 +265,10 @@ impl<'p> Generator<'p> {
 		let mut visited_structs = Vec::new();
 		for node_reference in order {
 			let node = &program[node_reference];
-			let besl::Nodes::Binding { r#type, .. } = node.node() else {
+			let besl::Nodes::Binding(binding) = node.node() else {
 				continue;
 			};
-			match r#type {
+			match &binding.r#type {
 				besl::BindingTypes::Buffer { members } => {
 					for member in members {
 						self.collect_packed_mat4x3_member(member, &mut visited_structs);
@@ -358,7 +359,7 @@ impl<'p> Generator<'p> {
 		let member = &program[member];
 		match member.node() {
 			besl::Nodes::Member { count, .. } => Some(count.is_some()),
-			besl::Nodes::Binding { .. } => Some(true),
+			besl::Nodes::Binding(_) => Some(true),
 			_ => None,
 		}
 	}
@@ -471,7 +472,7 @@ impl<'p> Generator<'p> {
 		let program = self.program;
 		matches!(
 			program[function_node].node(),
-			besl::Nodes::Function { return_type, .. } if program.name(*return_type).is_some_and(|name| name != "void")
+			besl::Nodes::Function(function) if program.name(function.return_type).is_some_and(|name| name != "void")
 		)
 	}
 
@@ -506,7 +507,7 @@ impl<'p> Generator<'p> {
 
 		for node in order {
 			match program[node].node() {
-				besl::Nodes::Binding { .. } => nodes.bindings.push(node),
+				besl::Nodes::Binding(_) => nodes.bindings.push(node),
 				besl::Nodes::Input { .. } => nodes.inputs.push(node),
 				besl::Nodes::Output { .. } => nodes.outputs.push(node),
 				besl::Nodes::TaskPayload { .. } => nodes.task_payloads.push(node),
@@ -516,8 +517,8 @@ impl<'p> Generator<'p> {
 						nodes.push_constant = Some(node);
 					}
 				}
-				besl::Nodes::Function { name, .. } if program.text(*name) == "main" => {}
-				besl::Nodes::Function { .. } => nodes.functions.push(node),
+				besl::Nodes::Function(function) if program.text(function.name) == "main" => {}
+				besl::Nodes::Function(_) => nodes.functions.push(node),
 				besl::Nodes::Struct { .. }
 				| besl::Nodes::Intrinsic { .. }
 				| besl::Nodes::Const { .. }

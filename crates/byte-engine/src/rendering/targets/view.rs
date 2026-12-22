@@ -234,7 +234,7 @@ impl View {
 	/// other way.
 	pub fn project(&self, point: Point) -> Option<[f32; 2]> {
 		let clip = self.view_projection() * Vec4f::new(point.x(), point.y(), point.z(), 1.0);
-		(clip.w > f32::EPSILON).then(|| [clip.x / clip.w, clip.y / clip.w])
+		(clip.w > f32::EPSILON).then_some([clip.x / clip.w, clip.y / clip.w])
 	}
 
 	/// Returns the world-space ray from the near plane through the point at normalized device coordinates `ndc`, as

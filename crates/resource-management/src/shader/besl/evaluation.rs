@@ -481,11 +481,11 @@ mod tests {
 		// Intrinsic definition is a template; only instantiated call elements should be collected.
 		let instantiated_name = program.intern("instantiated");
 		let instantiated = program.add(sampled_binding(instantiated_name, 100, true, false));
-		let call = program.add(besl::Node::expression(besl::Expressions::IntrinsicCall {
+		let call = program.add(besl::Node::expression(besl::Expressions::intrinsic_call(
 			intrinsic,
-			arguments: Vec::new(),
-			elements: vec![instantiated],
-		}));
+			Vec::new(),
+			vec![instantiated],
+		)));
 		let main = add_main(&mut program, vec![call]);
 
 		let bindings = collect_bindings(&program, &main).expect("Expected instantiated flat resource metadata");

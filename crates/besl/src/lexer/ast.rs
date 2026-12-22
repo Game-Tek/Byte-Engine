@@ -344,9 +344,11 @@ impl<'b> Program<'b> {
 	/// Moves `node` into the arena and returns its id (attach via [`Node::add_child`] to make reachable).
 	pub fn add(&mut self, mut node: Node) -> NodeId {
 		// Lower single-member fixed-array buffers to flat arrays so backends handle one shape (keep wrapper for descriptor arrays).
-		if let Nodes::Binding { r#type, count: None, .. } = &mut node.node {
-			let lowered = self.lowered_single_array(std::mem::replace(r#type, BindingTypes::AccelerationStructure));
-			*r#type = lowered;
+		if let Nodes::Binding(binding) = &mut node.node
+			&& binding.count.is_none()
+		{
+			let lowered = self.lowered_single_array(std::mem::replace(&mut binding.r#type, BindingTypes::AccelerationStructure));
+			binding.r#type = lowered;
 		}
 		let id = NodeId::from_index(self.node_count());
 		self.nodes.push(node);
@@ -397,7 +399,7 @@ impl<'b> Program<'b> {
 	/// Finds the function named `main` under `id`. See [`Program::get_main`].
 	fn find_main(&self, id: NodeId, main: Name) -> Option<NodeId> {
 		match self[id].node() {
-			Nodes::Function { name, .. } if *name == main => Some(id),
+			Nodes::Function(function) if function.name == main => Some(id),
 			Nodes::Scope { children, .. } => children.iter().find_map(|child| self.find_main(*child, main)),
 			_ => None,
 		}
@@ -417,13 +419,13 @@ impl<'b> Program<'b> {
 		fn visit_calls(program: &Program, node: NodeId, seen: &mut NodeSet, functions: &mut Vec<NodeId>) {
 			let children = match program[node].node() {
 				Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
-					if matches!(program[function].node(), Nodes::Function { .. }) {
+					if matches!(program[function].node(), Nodes::Function(_)) {
 						visit_function(program, *function, seen, functions);
 					}
 					parameters.as_slice()
 				}
 				// Intrinsic bodies and macro bodies are expanded by each backend, so calls inside them are not followed.
-				Nodes::Expression(Expressions::IntrinsicCall { arguments, .. }) => arguments.as_slice(),
+				Nodes::Expression(Expressions::IntrinsicCall(call)) => call.arguments.as_slice(),
 				Nodes::Expression(Expressions::Macro { .. }) => &[],
 				other => {
 					for child in other.children() {
@@ -932,36 +934,36 @@ impl Node {
 
 	pub fn function(name: Name, params: Vec<NodeId>, return_type: NodeId, statements: Vec<NodeId>) -> Node {
 		Node {
-			node: Nodes::Function {
+			node: Nodes::Function(Box::new(FunctionNode {
 				name,
 				params,
 				return_type,
 				statements,
 				bails: false,
-			},
+			})),
 		}
 	}
 
 	/// Builds a two-way branch on a `bool`. Pass `None` as `else_branch` for a branch without an `else`.
 	pub fn conditional(condition: NodeId, statements: Vec<NodeId>, else_branch: Option<ElseBranch>) -> Node {
 		Node {
-			node: Nodes::Conditional {
+			node: Nodes::Conditional(Box::new(ConditionalNode {
 				condition,
 				statements,
 				else_branch,
-			},
+			})),
 		}
 	}
 
 	/// Builds a `when` over an integer `scrutinee` with distinct `arms` labels and `default`; prefer [`crate::compile_to_besl`] to validate.
 	pub fn when(scrutinee: NodeId, r#type: NodeId, arms: Vec<WhenArm>, default: Vec<NodeId>) -> Node {
 		Node {
-			node: Nodes::When {
+			node: Nodes::When(Box::new(WhenNode {
 				scrutinee,
 				r#type,
 				arms,
 				default,
-			},
+			})),
 		}
 	}
 
@@ -1008,7 +1010,7 @@ impl Node {
 	) -> Node {
 		// `Program::add` lowers a single buffer whose only member is a fixed array.
 		Node {
-			node: Nodes::Binding {
+			node: Nodes::Binding(Box::new(BindingNode {
 				name,
 				r#type,
 				slot,
@@ -1018,14 +1020,14 @@ impl Node {
 				count,
 				layout: None,
 				placement: None,
-			},
+			})),
 		}
 	}
 
 	/// Assigns a binding to shared descriptor-set `layout` (no-op for non-bindings; unset belongs to the program's own layout).
 	pub fn in_layout(mut self, layout: &str) -> Node {
-		if let Nodes::Binding { layout: target, .. } = &mut self.node {
-			*target = Some(layout.to_string());
+		if let Nodes::Binding(binding) = &mut self.node {
+			binding.layout = Some(layout.to_string());
 		}
 		self
 	}
@@ -1114,15 +1116,13 @@ impl Node {
 
 	/// Appends `child` to container nodes (no-op on others) and returns it.
 	pub fn add_child(&mut self, child: NodeId) -> NodeId {
-		if let Nodes::Scope { children, .. }
-		| Nodes::Struct { fields: children, .. }
-		| Nodes::Function {
-			statements: children, ..
-		}
-		| Nodes::PushConstant { members: children }
-		| Nodes::Intrinsic { elements: children, .. } = &mut self.node
-		{
-			children.push(child);
+		match &mut self.node {
+			Nodes::Scope { children, .. }
+			| Nodes::Struct { fields: children, .. }
+			| Nodes::PushConstant { members: children }
+			| Nodes::Intrinsic { elements: children, .. } => children.push(child),
+			Nodes::Function(function) => function.statements.push(child),
+			_ => {}
 		}
 		child
 	}
@@ -1140,13 +1140,10 @@ impl Node {
 	pub fn get_name(&self) -> Option<Name> {
 		match &self.node {
 			Nodes::Scope { name, .. }
-			| Nodes::Layer { name, .. }
 			| Nodes::Signature { name }
-			| Nodes::Function { name, .. }
 			| Nodes::Member { name, .. }
 			| Nodes::Struct { name, .. }
 			| Nodes::Intrinsic { name, .. }
-			| Nodes::Binding { name, .. }
 			| Nodes::Parameter { name, .. }
 			| Nodes::Specialization { name, .. }
 			| Nodes::Const { name, .. }
@@ -1154,6 +1151,9 @@ impl Node {
 			| Nodes::Output { name, .. }
 			| Nodes::TaskPayload { name, .. }
 			| Nodes::Workgroup { name, .. } => Some(*name),
+			Nodes::Layer(layer) => Some(layer.name),
+			Nodes::Function(function) => Some(function.name),
+			Nodes::Binding(binding) => Some(binding.name),
 			Nodes::PushConstant { .. } => Some(Name::PUSH_CONSTANT),
 			Nodes::Expression(Expressions::VariableDeclaration { name, .. } | Expressions::Member { name, .. }) => Some(*name),
 			_ => None,
@@ -1314,6 +1314,74 @@ pub struct WhenArm {
 	pub statements: Vec<NodeId>,
 }
 
+/// The `LayerNode` struct stores the boxed payload of [`Nodes::Layer`], keeping the [`Nodes`] enum compact.
+#[derive(Clone, Debug)]
+pub struct LayerNode {
+	pub name: Name,
+	/// The layer's path from the program root, such as `::byte_engine::layouts::scene::Scene`, which names its set.
+	pub path: String,
+	pub members: Vec<NodeId>,
+	/// The name code reaches the push constant member by, which a push constant block doesn't carry itself.
+	pub push_constant: Option<String>,
+	/// Parameter index in `main` (determines reflection set order), or `None` if `main` omits this layer.
+	pub entry: Option<usize>,
+}
+
+/// The `FunctionNode` struct stores the boxed payload of [`Nodes::Function`], keeping the [`Nodes`] enum compact.
+#[derive(Clone, Debug)]
+pub struct FunctionNode {
+	pub name: Name,
+	pub params: Vec<NodeId>,
+	/// The type the function returns, without the `| ()` of a bailing function.
+	pub return_type: NodeId,
+	pub statements: Vec<NodeId>,
+	/// True for `-> T | ()` functions that can fragment-bail via `return ();` (called with `?`).
+	pub bails: bool,
+}
+
+/// The `ConditionalNode` struct stores the boxed payload of [`Nodes::Conditional`], keeping the [`Nodes`] enum compact.
+#[derive(Clone, Debug)]
+pub struct ConditionalNode {
+	pub condition: NodeId,
+	pub statements: Vec<NodeId>,
+	pub else_branch: Option<ElseBranch>,
+}
+
+/// The `WhenNode` struct stores the boxed payload of [`Nodes::When`], keeping the [`Nodes`] enum compact.
+#[derive(Clone, Debug)]
+pub struct WhenNode {
+	pub scrutinee: NodeId,
+	/// The scrutinee's type. It is `bool`, `u8`, `u16`, `u32`, or `i32`.
+	pub r#type: NodeId,
+	pub arms: Vec<WhenArm>,
+	pub default: Vec<NodeId>,
+}
+
+/// The `BindingNode` struct stores the boxed payload of [`Nodes::Binding`], keeping the [`Nodes`] enum compact.
+#[derive(Clone, Debug)]
+pub struct BindingNode {
+	pub name: Name,
+	/// The binding's number within its descriptor set, as `binding:` writes it. Each set numbers its bindings from 0.
+	pub slot: u32,
+	pub read: bool,
+	pub write: bool,
+	pub memory_class: BufferMemoryClass,
+	pub r#type: BindingTypes,
+	pub count: Option<NonZeroU32>,
+	/// Descriptor-set layout name (layer path, or `None` for program-local layout).
+	pub layout: Option<String>,
+	/// Resolved set/resource/sampler placement ([`crate::place_descriptors`]), or `None` if unused by `main`.
+	pub placement: Option<Placement>,
+}
+
+/// The `IntrinsicCallNode` struct stores the boxed payload of [`Expressions::IntrinsicCall`], keeping [`Expressions`] compact.
+#[derive(Clone, Debug)]
+pub struct IntrinsicCallNode {
+	pub intrinsic: NodeId,
+	pub arguments: Vec<NodeId>,
+	pub elements: Vec<NodeId>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Nodes {
 	/// Module or program root scope; external code accesses declarations via paths or [`Nodes::Use`].
@@ -1327,16 +1395,7 @@ pub enum Nodes {
 		target: NodeId,
 	},
 	/// Layer grouping descriptors (into layout `path`), push constant, and tile targets passed via one `main` parameter.
-	Layer {
-		name: Name,
-		/// The layer's path from the program root, such as `::byte_engine::layouts::scene::Scene`, which names its set.
-		path: String,
-		members: Vec<NodeId>,
-		/// The name code reaches the push constant member by, which a push constant block doesn't carry itself.
-		push_constant: Option<String>,
-		/// Parameter index in `main` (determines reflection set order), or `None` if `main` omits this layer.
-		entry: Option<usize>,
-	},
+	Layer(Box<LayerNode>),
 	/// Function type signature retained by name only for `use` resolution after linking expands parameters.
 	Signature {
 		name: Name,
@@ -1351,29 +1410,11 @@ pub enum Nodes {
 		r#type: NodeId,
 		count: Option<NonZeroUsize>,
 	},
-	Function {
-		name: Name,
-		params: Vec<NodeId>,
-		/// The type the function returns, without the `| ()` of a bailing function.
-		return_type: NodeId,
-		statements: Vec<NodeId>,
-		/// True for `-> T | ()` functions that can fragment-bail via `return ();` (called with `?`).
-		bails: bool,
-	},
+	Function(Box<FunctionNode>),
 	/// `if`/`else` branch lowered from bool `when` or short-circuit (`&&`/`||`) guards so backends don't emit `switch`.
-	Conditional {
-		condition: NodeId,
-		statements: Vec<NodeId>,
-		else_branch: Option<ElseBranch>,
-	},
+	Conditional(Box<ConditionalNode>),
 	/// Disjoint-label `when` over an integer (or `_`-first bool) with first-match-wins resolved; lowers to `switch`.
-	When {
-		scrutinee: NodeId,
-		/// The scrutinee's type. It is `bool`, `u8`, `u16`, `u32`, or `i32`.
-		r#type: NodeId,
-		arms: Vec<WhenArm>,
-		default: Vec<NodeId>,
-	},
+	When(Box<WhenNode>),
 	ForLoop {
 		initializer: NodeId,
 		condition: NodeId,
@@ -1387,20 +1428,7 @@ pub enum Nodes {
 		id: u32,
 	},
 	Expression(Expressions),
-	Binding {
-		name: Name,
-		/// The binding's number within its descriptor set, as `binding:` writes it. Each set numbers its bindings from 0.
-		slot: u32,
-		read: bool,
-		write: bool,
-		memory_class: BufferMemoryClass,
-		r#type: BindingTypes,
-		count: Option<NonZeroU32>,
-		/// Descriptor-set layout name (layer path, or `None` for program-local layout).
-		layout: Option<String>,
-		/// Resolved set/resource/sampler placement ([`crate::place_descriptors`]), or `None` if unused by `main`.
-		placement: Option<Placement>,
-	},
+	Binding(Box<BindingNode>),
 	PushConstant {
 		members: Vec<NodeId>,
 	},
@@ -1446,11 +1474,13 @@ pub enum Nodes {
 	},
 }
 
+const _: () = assert!(size_of::<Node>() <= 40);
+
 impl Nodes {
 	/// Iterates owned executable children in source order (statements, branches, operands), never declaration references or containers.
 	pub fn children(&self) -> impl Iterator<Item = &NodeId> {
 		let (singles, first, second): ([Option<&NodeId>; 3], &[NodeId], &[NodeId]) = match self {
-			Nodes::Function { statements, .. } => ([None; 3], statements, &[]),
+			Nodes::Function(function) => ([None; 3], &function.statements, &[]),
 			Nodes::ForLoop {
 				initializer,
 				condition,
@@ -1462,7 +1492,7 @@ impl Nodes {
 				Expressions::Return { value } => ([value.as_ref(), None, None], &[], &[]),
 				Expressions::Expression { elements } => ([None; 3], elements, &[]),
 				Expressions::FunctionCall { parameters, .. } => ([None; 3], parameters, &[]),
-				Expressions::IntrinsicCall { arguments, elements, .. } => ([None; 3], arguments, elements),
+				Expressions::IntrinsicCall(call) => ([None; 3], &call.arguments, &call.elements),
 				Expressions::Operator { left, right, .. } | Expressions::Accessor { left, right } => {
 					([Some(left), Some(right), None], &[], &[])
 				}
@@ -1493,22 +1523,13 @@ impl Nodes {
 	/// Iterates condition/scrutinee and branch statements for [`Nodes::Conditional`]/[`Nodes::When`], else empty.
 	pub fn branch_children(&self) -> impl Iterator<Item = &NodeId> {
 		let (head, statements, arms, tail): (_, &[_], &[WhenArm], &[_]) = match self {
-			Nodes::Conditional {
-				condition,
-				statements,
-				else_branch,
-			} => (
-				Some(condition),
-				statements,
+			Nodes::Conditional(conditional) => (
+				Some(&conditional.condition),
+				&conditional.statements,
 				&[],
-				else_branch.as_ref().map_or(&[], ElseBranch::statements),
+				conditional.else_branch.as_ref().map_or(&[], ElseBranch::statements),
 			),
-			Nodes::When {
-				scrutinee,
-				arms,
-				default,
-				..
-			} => (Some(scrutinee), &[], arms, default),
+			Nodes::When(when) => (Some(&when.scrutinee), &[], &when.arms, &when.default),
 			_ => (None, &[], &[], &[]),
 		};
 		head.into_iter()
@@ -1540,12 +1561,11 @@ impl Nodes {
 		};
 
 		match self {
-			Nodes::Binding {
-				r#type: BindingTypes::BufferArray { .. },
-				..
-			} => true,
-			// A descriptor array holds one resource per element.
-			Nodes::Binding { count: Some(_), .. } => true,
+			Nodes::Binding(binding)
+				if matches!(binding.r#type, BindingTypes::BufferArray { .. }) || binding.count.is_some() =>
+			{
+				true
+			}
 			Nodes::Member { r#type, count, .. } => count.is_some() || type_is_indexable(r#type),
 			Nodes::Input { format, .. } => type_is_indexable(format),
 			Nodes::Output { format, count, .. } => count.is_some() || type_is_indexable(format),
@@ -1568,10 +1588,11 @@ impl Nodes {
 	/// Reports whether this node is, or reads a member of, a storage buffer binding.
 	pub fn is_buffer_binding(&self, program: &Program) -> bool {
 		match self {
-			Nodes::Binding {
-				r#type: BindingTypes::Buffer { .. } | BindingTypes::BufferArray { .. },
-				..
-			} => true,
+			Nodes::Binding(binding)
+				if matches!(binding.r#type, BindingTypes::Buffer { .. } | BindingTypes::BufferArray { .. }) =>
+			{
+				true
+			}
 			Nodes::Expression(Expressions::Member { source, .. }) => program[source].node().is_buffer_binding(program),
 			_ => false,
 		}
@@ -1599,17 +1620,13 @@ pub enum Expressions {
 		elements: Vec<NodeId>,
 	},
 	Literal {
-		value: String,
+		value: Name,
 	},
 	FunctionCall {
 		function: NodeId,
 		parameters: Vec<NodeId>,
 	},
-	IntrinsicCall {
-		intrinsic: NodeId,
-		arguments: Vec<NodeId>,
-		elements: Vec<NodeId>,
-	},
+	IntrinsicCall(Box<IntrinsicCallNode>),
 	Operator {
 		operator: Operators,
 		left: NodeId,
@@ -1638,6 +1655,17 @@ pub enum Expressions {
 		name: String,
 		body: NodeId,
 	},
+}
+
+impl Expressions {
+	/// Builds a boxed [`Expressions::IntrinsicCall`] expression.
+	pub fn intrinsic_call(intrinsic: NodeId, arguments: Vec<NodeId>, elements: Vec<NodeId>) -> Self {
+		Self::IntrinsicCall(Box::new(IntrinsicCallNode {
+			intrinsic,
+			arguments,
+			elements,
+		}))
+	}
 }
 
 pub(super) fn builtin_intrinsic(

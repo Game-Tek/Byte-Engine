@@ -34,8 +34,9 @@ pub use lexer::UnaryOperators;
 pub use lexer::infer_expression_type;
 
 pub use crate::lexer::{
-	BindingTypes, BufferMemoryClass, ElseBranch, FixedArray, ImageShape, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, WhenArm, Placement,
-	UnsignedTexels, place_descriptors,
+	BindingNode, BindingTypes, BufferMemoryClass, ConditionalNode, ElseBranch, FixedArray, FunctionNode, ImageShape,
+	IntrinsicCallNode, LayerNode, MAX_DESCRIPTOR_SETS, MAX_INPUT_ATTACHMENTS, Placement, UnsignedTexels, WhenArm, WhenNode,
+	place_descriptors,
 };
 pub use crate::lexer::{Builtins, Name, NodeId, NodeMap, NodeSet, Program};
 pub use crate::modules::{LoadedModule, ModuleLoader, ModuleQuery, attach_modules};
@@ -175,7 +176,7 @@ pub fn referenced_output(program: &Program, expression: &NodeId) -> Option<NodeI
 /// Backends call this to find the declaration behind an intrinsic's resource argument, such as `images[index]`.
 pub fn referenced_binding(program: &Program, expression: &NodeId) -> Option<NodeId> {
 	match program[expression].node() {
-		Nodes::Binding { .. } => Some(*expression),
+		Nodes::Binding(_) => Some(*expression),
 		Nodes::Expression(Expressions::Expression { elements }) if elements.len() == 1 => {
 			referenced_binding(program, &elements[0])
 		}
@@ -192,13 +193,14 @@ pub fn is_volume_image(program: &Program, expression: &NodeId) -> bool {
 	referenced_binding(program, expression).is_some_and(|binding| {
 		matches!(
 			program[binding].node(),
-			Nodes::Binding {
-				r#type: BindingTypes::Image {
-					shape: ImageShape::Volume,
-					..
-				},
-				..
-			}
+			Nodes::Binding(binding)
+				if matches!(
+					binding.r#type,
+					BindingTypes::Image {
+						shape: ImageShape::Volume,
+						..
+					}
+				)
 		)
 	})
 }
@@ -218,10 +220,8 @@ pub fn layered_image_access(program: &Program, expression: &NodeId) -> Option<(N
 			let binding = referenced_binding(program, left)?;
 			let layered = matches!(
 				program[binding].node(),
-				Nodes::Binding {
-					r#type: BindingTypes::Image { shape: crate::ImageShape::Layered, .. },
-					..
-				}
+				Nodes::Binding(binding)
+					if matches!(binding.r#type, BindingTypes::Image { shape: crate::ImageShape::Layered, .. })
 			);
 			layered.then_some((*left, *right))
 		}

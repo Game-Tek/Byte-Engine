@@ -333,6 +333,7 @@ impl MessageScope {
 			membership: AtomicU64::new(0),
 			// A route created inside a tick replays everything it publishes during that tick.
 			tick_start: AtomicU64::new(if core.ticks { 0 } else { TICKLESS }),
+			swept_sequence: AtomicU64::new(0),
 			sweep: Mutex::new(SlotCursor {
 				chunk: NONE,
 				slot: 0,
@@ -708,6 +709,8 @@ struct TopicState {
 	membership: AtomicU64,
 	/// First sequence of the current tick (or `TICKLESS`); older records can be moved out and their chunks recycled.
 	tick_start: AtomicU64,
+	/// Highest sequence swept by [`BusCore::end_tick`] or chunk retirement, so idle topics skip `release_flag` and `sweep`.
+	swept_sequence: AtomicU64,
 	/// Resumption cursor for tick payload sweeps; accessed only while holding `release_flag`.
 	sweep: Mutex<SlotCursor>,
 	/// Registered listeners, kept for lag diagnostics.
@@ -909,17 +912,30 @@ impl BusCore {
 	/// Ends the tick under control lock: sweeps consumed payloads while chunks are pinned, advances `tick_start`, then recycles chunks.
 	fn end_tick(&self, state: &TopicState) {
 		let next = state.published(&self.pool);
-		let flag = ReleaseFlag::acquire(state);
-		let mut sweep = state.sweep.lock();
-		// An idle route has nothing to destroy and nothing new to make releasable.
-		if next == state.tick_start.load(Ordering::Relaxed) && sweep.sequence == next {
+		// An idle route has nothing to destroy and nothing new to make releasable; skip `release_flag` and `sweep`.
+		if next == state.tick_start.load(Ordering::Relaxed)
+			&& (state.drop_payload.is_none() || state.swept_sequence.load(Ordering::Acquire) == next)
+		{
+			if self.head_releasable(state) {
+				self.release_chunks(state);
+			}
 			return;
 		}
-		self.sweep_consumed_payloads(state, &mut sweep, next);
-		state.tick_start.store(next, Ordering::Release);
-		drop(sweep);
-		drop(flag);
-		self.release_chunks(state);
+		if state.drop_payload.is_some() {
+			let flag = ReleaseFlag::acquire(state);
+			let mut sweep = state.sweep.lock();
+			self.sweep_consumed_payloads(state, &mut sweep, next);
+			state.swept_sequence.store(sweep.sequence, Ordering::Release);
+			state.tick_start.store(next, Ordering::Release);
+			drop(sweep);
+			drop(flag);
+		} else {
+			// SeqCst orders this store with a listener's SeqCst `pending` decrement before `head_releasable` checks it.
+			state.tick_start.store(next, Ordering::SeqCst);
+		}
+		if self.head_releasable(state) {
+			self.release_chunks(state);
+		}
 	}
 
 	/// Destroys payloads below `end` that every listener has read. Callers hold the release flag.
@@ -989,11 +1005,13 @@ impl BusCore {
 			// The sweep may have stopped in this chunk at a slot that was still uncommitted.
 			let mut sweep = state.sweep.lock();
 			if sweep.chunk == head {
+				let end = meta.end_sequence(state.layout);
 				*sweep = SlotCursor {
 					chunk: next,
 					slot: 0,
-					sequence: meta.end_sequence(state.layout),
+					sequence: end,
 				};
+				state.swept_sequence.store(end, Ordering::Release);
 			}
 			drop(sweep);
 			state.oldest.store(next, Ordering::Release);

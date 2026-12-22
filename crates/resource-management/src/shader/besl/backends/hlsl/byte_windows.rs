@@ -29,11 +29,11 @@ impl<'p> Generator<'p> {
 				besl::Nodes::Struct {
 					template: None, fields, ..
 				} => fields.clone(),
-				besl::Nodes::PushConstant { members }
-				| besl::Nodes::Binding {
-					r#type: besl::BindingTypes::Buffer { members },
-					..
-				} => members.clone(),
+				besl::Nodes::PushConstant { members } => members.clone(),
+				besl::Nodes::Binding(binding) => match &binding.r#type {
+					besl::BindingTypes::Buffer { members } => members.clone(),
+					_ => continue,
+				},
 				_ => continue,
 			};
 			// Reflection rejects a stored layout whose windows don't fit, so a plan fails only for a struct with no

@@ -18,14 +18,12 @@
 //! Start with the [getting started guide](/docs/get-started)
 //! for installation, project setup, and the first application workflow.
 
-#![feature(allocator_api, const_trait_impl, coerce_unsized, trait_alias, unsize)]
+#![feature(const_trait_impl, coerce_unsized, trait_alias, unsize)]
 #![feature(clone_from_ref)]
 #![feature(f16)]
 // Only the UI layout runtime polls with a custom context, and the UI exists only in headed builds.
 #![feature(context_ext, local_waker)]
 #![feature(portable_simd)]
-#![feature(generic_const_exprs)] // https://github.com/rust-lang/rust/issues/133199
-#![allow(incomplete_features)]
 #![deny(unsafe_code)]
 #![deny(unused_must_use)]
 #![deny(unused_features)]

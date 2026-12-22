@@ -17,7 +17,7 @@ mod statements;
 pub(crate) fn compile(program: &Program, specializations: &SpecializationValues) -> Result<ExecutableProgram, VmError> {
 	let main = program.get_main().ok_or(VmError::MissingMainFunction)?;
 	let closest_hit_payload = closest_hit_payload(&extract_function_signature(program, &main)?)?;
-	let main_bails = matches!(program[main].node(), crate::Nodes::Function { bails: true, .. });
+	let main_bails = matches!(program[main].node(), crate::Nodes::Function(f) if f.bails);
 
 	let function_nodes = program.reachable_functions(main);
 	let mut function_ids = NodeMap::default();
@@ -26,6 +26,8 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 	}
 
 	let mut descriptor_layouts = FxHashMap::default();
+	let mut workgroup_names = Vec::new();
+	let mut workgroup_slots = FxHashMap::default();
 	let mut functions = Vec::with_capacity(function_nodes.len());
 	for function in &function_nodes {
 		functions.push(Compiler::compile_function(
@@ -33,6 +35,8 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 			function,
 			&function_ids,
 			&mut descriptor_layouts,
+			&mut workgroup_names,
+			&mut workgroup_slots,
 			specializations,
 		)?);
 	}
@@ -57,6 +61,7 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 		closest_hit_payload,
 		invoke_payload,
 		main_bails,
+		workgroup_names,
 	})
 }
 
@@ -68,18 +73,22 @@ pub(crate) fn compile(program: &Program, specializations: &SpecializationValues)
 fn collect_descriptor_slots(program: &Program, node: &NodeId, slots: &mut FxHashMap<String, ResourceSlot>) {
 	let borrowed = &program[node];
 	match borrowed.node() {
-		Nodes::Scope { children, .. } | Nodes::Layer { members: children, .. } => {
+		Nodes::Scope { children, .. } => {
 			for child in children {
 				collect_descriptor_slots(program, child, slots);
 			}
 		}
-		Nodes::Binding {
-			name,
-			placement: Some(placement),
-			..
-		} => {
-			let slot = ResourceSlot::placed(*placement);
-			let name = program.text(*name);
+		Nodes::Layer(layer) => {
+			for child in &layer.members {
+				collect_descriptor_slots(program, child, slots);
+			}
+		}
+		Nodes::Binding(binding) => {
+			let Some(placement) = binding.placement else {
+				return;
+			};
+			let slot = ResourceSlot::placed(placement);
+			let name = program.text(binding.name);
 			match slots.get_mut(name) {
 				Some(named) if named.set() <= slot.set() => *named = slot,
 				Some(_) => {}
@@ -156,6 +165,8 @@ struct Compiler<'a> {
 	locals_by_reference: NodeMap<usize>,
 	return_type: Option<ValueType>,
 	descriptor_layouts: &'a mut FxHashMap<ResourceSlot, DescriptorLayout>,
+	workgroup_names: &'a mut Vec<String>,
+	workgroup_slots: &'a mut FxHashMap<String, u32>,
 	/// The jump placeholders of each open loop, innermost last.
 	loops: Vec<LoopPatches>,
 }
@@ -281,6 +292,18 @@ impl<'a> Compiler<'a> {
 		});
 	}
 
+	/// Returns the dense slot index for a workgroup variable `name`, assigning one on first use.
+	fn workgroup_slot(&mut self, name: String) -> u32 {
+		if let Some(&slot) = self.workgroup_slots.get(&name) {
+			return slot;
+		}
+		let slot = u32::try_from(self.workgroup_names.len())
+			.expect("A BESL program declares fewer than u32::MAX workgroup variables");
+		self.workgroup_names.push(name.clone());
+		self.workgroup_slots.insert(name, slot);
+		slot
+	}
+
 	/// Compiles the `u32` element index of an indexed workgroup or buffer access, or nothing for a whole value.
 	fn compile_index(&mut self, index: Option<&NodeId>) -> Result<Option<usize>, VmError> {
 		index
@@ -294,6 +317,8 @@ impl<'a> Compiler<'a> {
 		function: &NodeId,
 		function_ids: &'a NodeMap<usize>,
 		descriptor_layouts: &'a mut FxHashMap<ResourceSlot, DescriptorLayout>,
+		workgroup_names: &'a mut Vec<String>,
+		workgroup_slots: &'a mut FxHashMap<String, u32>,
 		specializations: &'a SpecializationValues,
 	) -> Result<ExecutableFunction, VmError> {
 		let signature = extract_function_signature(program, function)?;
@@ -310,6 +335,8 @@ impl<'a> Compiler<'a> {
 			locals_by_reference: NodeMap::default(),
 			return_type: signature.return_type.clone(),
 			descriptor_layouts,
+			workgroup_names,
+			workgroup_slots,
 			loops: Vec::new(),
 		};
 

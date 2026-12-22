@@ -60,7 +60,7 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 /// Rejects a `main` declared `-> T | ()` outside a fragment stage. The lexer lets only bailing functions bail out and
 /// call bailing functions, so with a non-bailing `main` no bail-out can run in another stage.
 fn validate_bail_out(program: &besl::Program, stage: Stages, name: &str, main: &besl::NodeId) -> Result<(), String> {
-	if matches!(stage, Stages::Fragment { .. }) || !matches!(program[main].node(), besl::Nodes::Function { bails: true, .. }) {
+	if matches!(stage, Stages::Fragment { .. }) || !matches!(program[main].node(), besl::Nodes::Function(f) if f.bails) {
 		return Ok(());
 	}
 	Err(format!(
@@ -74,9 +74,10 @@ fn validate_bail_out(program: &besl::Program, stage: Stages, name: &str, main: &
 /// it, and a ray generation shader takes and returns nothing.
 fn validate_entry_point(program: &besl::Program, stage: Stages, name: &str, main: &besl::NodeId) -> Result<(), String> {
 	let main = &program[main];
-	let besl::Nodes::Function { params, return_type, .. } = main.node() else {
+	let besl::Nodes::Function(main_fn) = main.node() else {
 		return Ok(());
 	};
+	let (params, return_type) = (&main_fn.params, &main_fn.return_type);
 	let docs = || crate::online_docs_url(RAY_TRACING_ENTRY_DOCS_PATH);
 	match stage {
 		Stages::ClosestHit => {
@@ -135,10 +136,7 @@ fn validate_no_input_attachments(stage: Stages, name: &str, program: &besl::Prog
 	let Some(attachment) = sets.iter().flat_map(|set| &set.nodes).find(|node| {
 		matches!(
 			program[*node].node(),
-			besl::Nodes::Binding {
-				r#type: besl::BindingTypes::InputAttachment { .. },
-				..
-			}
+			besl::Nodes::Binding(binding) if matches!(binding.r#type, besl::BindingTypes::InputAttachment { .. })
 		)
 	}) else {
 		return Ok(());
@@ -178,13 +176,10 @@ fn validate_tile_input_attachments(
 	let sets = crate::shader::besl::evaluation::collect_set_nodes(program, &program.root())?;
 	let mut input_attachments = Vec::new();
 	for node in sets.iter().flat_map(|set| &set.nodes) {
-		if let besl::Nodes::Binding {
-			name: binding_name,
-			r#type: besl::BindingTypes::InputAttachment { texels, attachment },
-			..
-		} = program[*node].node()
+		if let besl::Nodes::Binding(binding) = program[*node].node()
+			&& let besl::BindingTypes::InputAttachment { texels, attachment } = binding.r#type
 		{
-			input_attachments.push((program.text(*binding_name), *texels, *attachment));
+			input_attachments.push((program.text(binding.name), texels, attachment));
 		}
 	}
 	if input_attachments.is_empty() {
@@ -231,15 +226,13 @@ fn code_violation(program: &besl::Program, stage: Stages, name: &str, node: &bes
 	let ray_tracing_docs = || crate::online_docs_url(RAY_TRACING_ENTRY_DOCS_PATH);
 	let tile_docs = || crate::online_docs_url(TILE_ENTRY_DOCS_PATH);
 	match program[node].node() {
-		besl::Nodes::Expression(besl::Expressions::IntrinsicCall {
-			intrinsic, arguments, ..
-		}) => {
-			let intrinsic = &program[intrinsic];
-			let call = intrinsic.get_name().map(|name| program.text(name))?;
-			if call == "write" && writes_output_overload(program, &intrinsic) {
-				return output_write_violation(program, stage, name, arguments.first()?);
+		besl::Nodes::Expression(besl::Expressions::IntrinsicCall(call)) => {
+			let intrinsic = &program[call.intrinsic];
+			let call_name = intrinsic.get_name().map(|name| program.text(name))?;
+			if call_name == "write" && writes_output_overload(program, &intrinsic) {
+				return output_write_violation(program, stage, name, call.arguments.first()?);
 			}
-			call_violation(stage, name, call)
+			call_violation(stage, name, call_name)
 		}
 		besl::Nodes::Workgroup {
 			name: storage, format, ..

@@ -3,28 +3,21 @@ impl<'p> Generator<'p> {
 	pub(crate) fn hlsl_buffer_binding_source(&self, source: &besl::NodeId) -> Option<HlslBufferBindingSource> {
 		let program = self.program;
 		match program[source].node() {
-			besl::Nodes::Binding {
-				name,
-				r#type: besl::BindingTypes::Buffer { .. },
-				write,
-				..
-			} => Some(HlslBufferBindingSource {
-				name: program.text(*name).to_string(),
-				write: *write,
-				wrapped_element: None,
-			}),
-			besl::Nodes::Binding {
-				name,
-				r#type: besl::BindingTypes::BufferArray { element, .. },
-				write,
-				..
-			} => Some(HlslBufferBindingSource {
-				name: program.text(*name).to_string(),
-				write: *write,
-				// DX12 stores narrow elements in shared 32-bit words and wraps `mat4x3f` elements in a struct; every other
-				// element indexes directly.
-				wrapped_element: program.name(*element).and_then(super::hlsl_wrapped_element),
-			}),
+			besl::Nodes::Binding(binding) => match &binding.r#type {
+				besl::BindingTypes::Buffer { .. } => Some(HlslBufferBindingSource {
+					name: program.text(binding.name).to_string(),
+					write: binding.write,
+					wrapped_element: None,
+				}),
+				besl::BindingTypes::BufferArray { element, .. } => Some(HlslBufferBindingSource {
+					name: program.text(binding.name).to_string(),
+					write: binding.write,
+					// DX12 stores narrow elements in shared 32-bit words and wraps `mat4x3f` elements in a struct; every other
+					// element indexes directly.
+					wrapped_element: program.name(*element).and_then(super::hlsl_wrapped_element),
+				}),
+				_ => None,
+			},
 			besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => self.hlsl_buffer_binding_source(source),
 			_ => None,
 		}
@@ -80,19 +73,19 @@ impl<'p> Generator<'p> {
 			return true;
 		}
 		match program[source].node() {
-			besl::Nodes::Binding {
-				r#type: besl::BindingTypes::Buffer { members },
-				..
-			} => members.iter().any(|member| {
-				matches!(
-					program[member].node(),
-					besl::Nodes::Member {
-						name,
-						count: Some(_),
-						..
-					} if program.text(*name) == member_name
-				)
-			}),
+			besl::Nodes::Binding(binding) => match &binding.r#type {
+				besl::BindingTypes::Buffer { members } => members.iter().any(|member| {
+					matches!(
+						program[member].node(),
+						besl::Nodes::Member {
+							name,
+							count: Some(_),
+							..
+						} if program.text(*name) == member_name
+					)
+				}),
+				_ => false,
+			},
 			besl::Nodes::Expression(besl::Expressions::Member { source, .. }) => {
 				self.hlsl_buffer_source_member_is_array(source, member_name)
 			}

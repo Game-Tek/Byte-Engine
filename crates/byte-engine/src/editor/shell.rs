@@ -128,7 +128,7 @@ pub struct Shell {
 	/// The icons the editor draws, by purpose; see [`crate::editor::views::icons`].
 	pub(crate) icons: Box<[(&'static str, Vector)]>,
 	/// Loaded thumbnails for the open palette keyed by resource ID; cleared when the palette closes.
-	pub(crate) thumbnails: std::collections::HashMap<String, crate::ui::ImageSource>,
+	pub(crate) thumbnails: utils::hash::HashMap<String, crate::ui::ImageSource>,
 	/// Advanced whenever `thumbnails` gains one, so the palette draws its rows again.
 	pub(crate) thumbnail_revision: u64,
 }
@@ -168,7 +168,7 @@ impl Shell {
 			drawer_gone: true,
 			home_gone: true,
 			picture: Default::default(),
-			thumbnails: std::collections::HashMap::new(),
+			thumbnails: utils::hash::HashMap::default(),
 			thumbnail_revision: 0,
 		}
 	}
@@ -1507,7 +1507,7 @@ mod tests {
 			engine.evaluate(size, &allocator);
 		}
 		let tree = engine.accessibility_tree(Affine::IDENTITY);
-		let nodes: std::collections::HashMap<NodeId, Node> = tree.nodes.into_iter().collect();
+		let nodes: utils::hash::HashMap<NodeId, Node> = tree.nodes.into_iter().collect();
 		let has = |role: Role, label: &str| nodes.values().any(|node| node.role() == role && node.label() == Some(label));
 		assert!(has(Role::List, "Scene"), "the scene list");
 		assert!(
@@ -1515,7 +1515,7 @@ mod tests {
 			"the scene's search field"
 		);
 		// A name comes from a label, or from a text somewhere inside.
-		fn named(nodes: &std::collections::HashMap<NodeId, Node>, node: &Node) -> bool {
+		fn named(nodes: &utils::hash::HashMap<NodeId, Node>, node: &Node) -> bool {
 			node.label().is_some()
 				|| node.value().is_some_and(|value| !value.is_empty())
 				|| node.children().iter().any(|child| named(nodes, &nodes[child]))

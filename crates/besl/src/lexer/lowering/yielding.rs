@@ -46,7 +46,7 @@ impl Lexer<'_, '_> {
 	/// `None` when it can't.
 	pub(super) fn enclosing_bailing_return_type(&self) -> Option<NodeId> {
 		self.scopes.iter().rev().find_map(|scope| match self.program[scope].node() {
-			Nodes::Function { return_type, bails, .. } => Some(bails.then_some(*return_type)),
+			Nodes::Function(function) => Some(function.bails.then_some(function.return_type)),
 			_ => None,
 		})?
 	}
@@ -54,7 +54,7 @@ impl Lexer<'_, '_> {
 	/// Returns the return type of the function being lexed, which a `return` value takes.
 	pub(super) fn enclosing_return_type(&self) -> Option<NodeId> {
 		self.scopes.iter().rev().find_map(|scope| match self.program[scope].node() {
-			Nodes::Function { return_type, .. } => Some(*return_type),
+			Nodes::Function(function) => Some(function.return_type),
 			_ => None,
 		})
 	}
@@ -194,7 +194,7 @@ impl Lexer<'_, '_> {
 				..
 			}) => true,
 			Nodes::Expression(Expressions::FunctionCall { function, .. }) => returns_void(function),
-			Nodes::Expression(Expressions::IntrinsicCall { intrinsic, .. }) => returns_void(intrinsic),
+			Nodes::Expression(Expressions::IntrinsicCall(call)) => returns_void(&call.intrinsic),
 			_ => false,
 		};
 		if !produces_nothing {
@@ -334,7 +334,16 @@ impl Lexer<'_, '_> {
 		};
 		let target = &self.program[target];
 		match target.node() {
-			Nodes::Function { params, .. } | Nodes::Struct { fields: params, .. } if params.len() == count => params
+			Nodes::Function(function) if function.params.len() == count => function
+				.params
+				.iter()
+				// An array field declares its element type, not its own, so inference types its argument instead.
+				.map(|param| match self.program[param].node() {
+					Nodes::Member { count: Some(_), .. } => None,
+					_ => infer_member_type(self.program, param),
+				})
+				.collect(),
+			Nodes::Struct { fields: params, .. } if params.len() == count => params
 				.iter()
 				// An array field declares its element type, not its own, so inference types its argument instead.
 				.map(|param| match self.program[param].node() {
@@ -483,7 +492,7 @@ fn is_unchangeable(program: &Program, node: &NodeId) -> bool {
 			Nodes::Const { .. }
 				| Nodes::Specialization { .. }
 				| Nodes::Input { .. }
-				| Nodes::Binding { .. }
+				| Nodes::Binding(_)
 				| Nodes::PushConstant { .. }
 		),
 		Nodes::Expression(Expressions::Unary { operand, .. }) => is_unchangeable(program, operand),

@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use super::maps::{BoundaryEdge, boundary_crosses, plane_basis, project};
+use super::maps::{BoundaryEdge, BoundaryGrid, boundary_crosses, plane_basis, project};
 use super::surface::{FLIP_EPSILON, NONE, Surface, add, dot, next_corner, norm, normalize, sub};
 
 /// The normal deviation at or above which a region never joins a chart, about 73 degrees.
@@ -77,7 +77,7 @@ pub(super) struct Segmentation<'s> {
 	/// Faces with area, largest first, the lowest index first among equals; seeds start from them in turn.
 	seed_order: Vec<u32>,
 	edges: Vec<BoundaryEdge>,
-	cells: Vec<Vec<u32>>,
+	cells: BoundaryGrid,
 }
 
 impl<'s> Segmentation<'s> {
@@ -94,7 +94,7 @@ impl<'s> Segmentation<'s> {
 			face_charts: vec![NONE; surface.face_count()],
 			seed_order,
 			edges: Vec::new(),
-			cells: Vec::new(),
+			cells: BoundaryGrid::default(),
 		};
 		segmentation.place_seeds();
 		segmentation.relocate_seeds();

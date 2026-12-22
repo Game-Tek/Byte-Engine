@@ -15,7 +15,7 @@
 export const RUSTDOC_FORMAT_VERSION = 61;
 
 /** The toolchain that produces {@link RUSTDOC_FORMAT_VERSION}. Keep it equal to `TOOLCHAIN` in `generate-api-docs.sh`. */
-export const RUSTDOC_TOOLCHAIN = 'nightly-2026-08-31';
+export const RUSTDOC_TOOLCHAIN = 'nightly-2026-12-22';
 
 /**
  * An externally tagged enum: exactly one key of `Variants` holding that variant's payload,

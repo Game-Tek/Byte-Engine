@@ -64,7 +64,9 @@ pub fn a_star_batch<T>(
 /// nothing.
 pub struct PathSearch<P = ()> {
 	frontier: BinaryHeap<FrontierEntry>,
-	paths: Vec<Option<PathState<P>>>,
+	paths: Vec<PathState<P>>,
+	/// Monotonic stamp identifying entries written during the active search so resets are O(1).
+	generation: u32,
 }
 
 impl<P> Default for PathSearch<P> {
@@ -72,6 +74,7 @@ impl<P> Default for PathSearch<P> {
 		Self {
 			frontier: BinaryHeap::new(),
 			paths: Vec::new(),
+			generation: 0,
 		}
 	}
 }
@@ -124,25 +127,50 @@ impl<P: Copy> PathSearch<P> {
 		path: &mut Vec<NodeHandle>,
 	) -> bool {
 		path.clear();
-		let Self { frontier, paths } = self;
+		self.generation = self.generation.wrapping_add(1);
+		if self.generation == 0 {
+			// Wrapped around u32::MAX; clear stale stamps once so generation 1 starts fresh.
+			for state in &mut self.paths {
+				state.generation = 0;
+			}
+			self.generation = 1;
+		}
+		let generation = self.generation;
+		let Self { frontier, paths, .. } = self;
 		frontier.clear();
 		frontier.push(FrontierEntry {
 			priority: 0f32,
 			cost: 0f32,
 			node: start,
 		});
-		paths.clear();
-		paths.resize(graph.node_count(), None);
-		paths[start as usize] = Some(PathState {
+		let node_count = graph.node_count();
+		debug_assert!(
+			node_count <= NO_PREDECESSOR as usize,
+			"graph node count exceeds reserved sentinel handle"
+		);
+		if paths.len() < node_count {
+			paths.resize(
+				node_count,
+				PathState {
+					generation: 0,
+					cost: 0f32,
+					predecessor: NO_PREDECESSOR,
+					payload,
+				},
+			);
+		}
+		paths[start as usize] = PathState {
+			generation,
 			cost: 0f32,
-			predecessor: None,
+			predecessor: NO_PREDECESSOR,
 			payload,
-		});
+		};
 
 		while let Some(FrontierEntry { cost, node, .. }) = frontier.pop() {
-			let Some(current_path) = paths[node as usize] else {
+			let current_path = paths[node as usize];
+			if current_path.generation != generation {
 				continue;
-			};
+			}
 
 			// Cheaper routes leave their previous entries in the heap.
 			if cost > current_path.cost {
@@ -157,14 +185,15 @@ impl<P: Copy> PathSearch<P> {
 				let (step_cost, payload) = step(node, current_path.payload, next);
 				let new_cost = current_path.cost + step_cost;
 				let next_path = &mut paths[next as usize];
-				let improves_path = next_path.is_none_or(|path| new_cost < path.cost);
+				let improves_path = next_path.generation != generation || new_cost < next_path.cost;
 
 				if improves_path {
-					*next_path = Some(PathState {
+					*next_path = PathState {
+						generation,
 						cost: new_cost,
-						predecessor: Some(node),
+						predecessor: node,
 						payload,
-					});
+					};
 					frontier.push(FrontierEntry {
 						priority: new_cost + heuristic(next, payload),
 						cost: new_cost,
@@ -174,13 +203,14 @@ impl<P: Copy> PathSearch<P> {
 			}
 		}
 
-		if paths[target as usize].is_none() {
+		if paths[target as usize].generation != generation {
 			return false;
 		}
 
 		// Follow predecessors backward, then reverse them into traversal order.
-		path.extend(std::iter::successors(Some(target), |current| {
-			paths[*current as usize].and_then(|path| path.predecessor)
+		path.extend(std::iter::successors(Some(target), |&current| {
+			let state = paths[current as usize];
+			(state.generation == generation && state.predecessor != NO_PREDECESSOR).then_some(state.predecessor)
 		}));
 		path.reverse();
 		true
@@ -194,10 +224,14 @@ struct FrontierEntry {
 	node: NodeHandle,
 }
 
+/// Sentinel stored in [`PathState::predecessor`] for the start node, avoiding an `Option` discriminant.
+const NO_PREDECESSOR: NodeHandle = NodeHandle::MAX;
+
 /// The `PathState` struct stores the best-known route to a visited node, with what the route carries there.
 struct PathState<P> {
+	generation: u32,
 	cost: f32,
-	predecessor: Option<NodeHandle>,
+	predecessor: NodeHandle,
 	payload: P,
 }
 

@@ -132,11 +132,11 @@ impl Manifold {
 			let shift = |side: usize| moved[side] + turned[side].rotate_vector(corner.offsets[side]) - corner.offsets[side];
 			contacts.push(Contact {
 				a: Side {
-					object: i,
+					object: i as u32,
 					point: a.position + corner.offsets[0],
 				},
 				b: Side {
-					object: j,
+					object: j as u32,
 					point: b.position + corner.offsets[1],
 				},
 				normal: corner.normal,

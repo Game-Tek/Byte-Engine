@@ -145,11 +145,17 @@ pub struct Navigation {
 	/// Each area with its transform, which arrives as a separate message. Handle ids count up as entities are
 	/// created, so keying by them iterates in creation order, which decides who keeps overlaps.
 	areas_by_id: BTreeMap<u32, (NavigationArea, Option<Transform>)>,
-	agents_by_id: BTreeMap<u32, PlacedAgent>,
+	/// Dense agent storage paired with `agent_indices` for O(1) lookup and contiguous iteration during steering.
+	agents_storage: Vec<(u32, PlacedAgent)>,
+	agent_indices: utils::hash::HashMap<u32, usize>,
 	drivers: DefaultListener<CreateMessage<crate::simulation::space::Driven>>,
 	/// Handle ids of entities placed by an outside driver (whose steering holds still); tracked separately so driving can precede agent creation.
 	driven: utils::hash::HashSet<u32>,
 	mesh: NavigationMesh,
+	/// Reusable A* working storage for [`Self::find_path`].
+	search: PathSearch<Point>,
+	/// Reusable polygon corridor buffer for [`Self::find_path`].
+	polygon_path: Vec<NodeHandle>,
 	#[cfg(feature = "headed")]
 	drawing: Option<Drawing>,
 }
@@ -228,10 +234,13 @@ impl Navigation {
 			transforms: world.channel::<TransformationUpdate>().listener(),
 			deletions: world.channel::<DeleteMessage>().listener(),
 			areas_by_id: BTreeMap::new(),
-			agents_by_id: BTreeMap::new(),
+			agents_storage: Vec::new(),
+			agent_indices: utils::hash::HashMap::default(),
 			drivers: world.factory().listener(),
 			driven: utils::hash::HashSet::default(),
 			mesh: NavigationMesh::new(Vec::new(), Vec::new()).expect("an empty mesh is valid"),
+			search: PathSearch::default(),
+			polygon_path: Vec::new(),
 			#[cfg(feature = "headed")]
 			drawing: debug.then(|| Drawing {
 				meshes: world.factory(),
@@ -260,16 +269,22 @@ impl Navigation {
 		while let Some(message) = self.agents.read() {
 			let agent = *message.data();
 			let id = message.handle().id();
-			self.agents_by_id
-				.entry(id)
-				.or_insert_with(|| PlacedAgent {
-					agent,
-					position: None,
-					velocity: Vector::new(0.0, 0.0, 0.0),
-					displacement: Vector::new(0.0, 0.0, 0.0),
-					passing: None,
-				})
-				.agent = agent;
+			if let Some(&index) = self.agent_indices.get(&id) {
+				self.agents_storage[index].1.agent = agent;
+			} else {
+				let index = self.agents_storage.len();
+				self.agents_storage.push((
+					id,
+					PlacedAgent {
+						agent,
+						position: None,
+						velocity: Vector::new(0.0, 0.0, 0.0),
+						displacement: Vector::new(0.0, 0.0, 0.0),
+						passing: None,
+					},
+				));
+				self.agent_indices.insert(id, index);
+			}
 		}
 		while let Some(message) = self.drivers.read() {
 			let id = message.handle().id();
@@ -282,11 +297,14 @@ impl Navigation {
 		// The route carries every entity's transforms, so only the areas' own count as changes.
 		while let Some(message) = self.transforms.read() {
 			let id = message.handle().id();
-			if let Some((_, transform)) = self.areas_by_id.get_mut(&id) {
+			if !self.areas_by_id.is_empty()
+				&& let Some((_, transform)) = self.areas_by_id.get_mut(&id)
+			{
 				*transform = Some(message.transform().clone());
 				changed = true;
 			}
-			if let Some(agent) = self.agents_by_id.get_mut(&id) {
+			if let Some(&index) = self.agent_indices.get(&id) {
+				let agent = &mut self.agents_storage[index].1;
 				let position = message.transform().get_position();
 				if let Some(previous) = agent.position {
 					agent.displacement += position - previous;
@@ -300,7 +318,8 @@ impl Navigation {
 			let follow = 1.0 - (-seconds / VELOCITY_AVERAGE_SECONDS).exp();
 			#[cfg(feature = "headed")]
 			let drawing = &mut self.drawing;
-			for (&id, agent) in &mut self.agents_by_id {
+			for (id, agent) in &mut self.agents_storage {
+				let id = *id;
 				agent.velocity += (agent.displacement / seconds - agent.velocity) * follow;
 				#[cfg(not(feature = "headed"))]
 				let _ = id;
@@ -324,7 +343,15 @@ impl Navigation {
 			let id = message.handle().id();
 			self.driven.remove(&id);
 			changed |= self.areas_by_id.remove(&id).is_some();
-			let agent_removed = self.agents_by_id.remove(&id).is_some();
+			let agent_removed = if let Some(index) = self.agent_indices.remove(&id) {
+				self.agents_storage.swap_remove(index);
+				if let Some(&(moved_id, _)) = self.agents_storage.get(index) {
+					self.agent_indices.insert(moved_id, index);
+				}
+				true
+			} else {
+				false
+			};
 			#[cfg(feature = "headed")]
 			if agent_removed && let Some(drawing) = &mut self.drawing {
 				drawing.show_for(|drawing| &mut drawing.radii, id, std::iter::empty());
@@ -359,7 +386,10 @@ impl Navigation {
 		path: &'path mut Vec<Point>,
 	) -> Result<&'path [Point], NavigationPathError> {
 		let id = agent.id();
-		let position = self.agents_by_id.get(&id).and_then(|placed| placed.position);
+		let position = self
+			.agent_indices
+			.get(&id)
+			.and_then(|&index| self.agents_storage[index].1.position);
 		let start = position
 			.and_then(|position| self.mesh.closest_point(position))
 			.ok_or(NavigationPathError::StartOutsideMesh)?;
@@ -367,7 +397,8 @@ impl Navigation {
 			.mesh
 			.closest_point(target)
 			.ok_or(NavigationPathError::TargetOutsideMesh)?;
-		self.mesh.find_path_into(start, target, path)?;
+		self.mesh
+			.find_path_into_with_scratch(start, target, &mut self.search, &mut self.polygon_path, path)?;
 		#[cfg(feature = "headed")]
 		if let Some(drawing) = &mut self.drawing {
 			let legs = path.windows(2).map(|pair| line(pair[0], pair[1], PATH_COLOR));
@@ -400,7 +431,15 @@ impl Navigation {
 				queued: false,
 			};
 		}
-		let Some((placed, position)) = self.agents_by_id.get(&id).and_then(|placed| Some((placed, placed.position?))) else {
+		let Some(&index) = self.agent_indices.get(&id) else {
+			return NavigationSteering {
+				velocity,
+				following_speed: f32::INFINITY,
+				queued: false,
+			};
+		};
+		let placed = &self.agents_storage[index].1;
+		let Some(position) = placed.position else {
 			return NavigationSteering {
 				velocity,
 				following_speed: f32::INFINITY,
@@ -416,10 +455,7 @@ impl Navigation {
 			&mut passing,
 			self.others(id),
 		);
-		self.agents_by_id
-			.get_mut(&id)
-			.expect("The steering agent is missing. The most likely cause is an inconsistent navigation registry.")
-			.passing = passing;
+		self.agents_storage[index].1.passing = passing;
 		NavigationSteering {
 			velocity,
 			following_speed,
@@ -429,12 +465,12 @@ impl Navigation {
 
 	/// Returns the identity, position, velocity, radius, and precedence of every other placed agent.
 	fn others(&self, id: u32) -> impl Iterator<Item = (u32, Point, Vector, f32, f32)> + '_ {
-		self.agents_by_id
+		self.agents_storage
 			.iter()
-			.filter(move |&(&other, _)| other != id)
-			.filter_map(|(&id, other)| {
+			.filter(move |(other_id, _)| *other_id != id)
+			.filter_map(|(other_id, other)| {
 				let NavigationAgent { radius, precedence } = other.agent;
-				Some((id, other.position?, other.velocity, radius, precedence))
+				Some((*other_id, other.position?, other.velocity, radius, precedence))
 			})
 	}
 
@@ -963,7 +999,7 @@ use {
 	utils::RGBA,
 };
 
-use super::{NavigationMesh, NavigationMeshBuildError, NavigationPathError, steering};
+use super::{NavigationMesh, NavigationMeshBuildError, NavigationPathError, NodeHandle, PathSearch, steering};
 use crate::{
 	MediaTime,
 	core::{

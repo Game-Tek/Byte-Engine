@@ -15,13 +15,14 @@
 )]
 
 use std::{
-	collections::HashMap,
 	sync::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
 	},
 	time::{Duration, Instant},
 };
+
+use utils::hash::HashMap;
 
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use tracing::{
@@ -207,7 +208,15 @@ impl Metrics {
 	/// The sample is dropped when that tick already left the ring.
 	pub fn set_gpu(&self, frame: u64, metric: MetricId, duration: Duration) {
 		let mut inner = self.inner.lock();
-		if let Some(sample) = inner.ring.iter_mut().rev().find(|sample| sample.frame == Some(frame)) {
+		let next = inner.next;
+		// Walk newest-first across the wrap boundary so recent frames are found in 1–3 steps.
+		let (older_or_newest, wrapped_tail) = inner.ring.split_at_mut(next);
+		if let Some(sample) = older_or_newest
+			.iter_mut()
+			.rev()
+			.chain(wrapped_tail.iter_mut().rev())
+			.find(|sample| sample.frame == Some(frame))
+		{
 			sample.values[metric.index()] = duration.as_nanos() as u64;
 		}
 	}
@@ -223,29 +232,42 @@ impl Metrics {
 	///
 	/// Call it after the tick's outermost span closed, otherwise that span's time lands in the next tick.
 	pub fn end_tick(&self, clock: TickClock) {
-		let mut sample = TickSample {
-			tick: clock.tick,
-			frame: clock.frame,
-			time: clock.time,
-			delta: clock.delta,
-			presented: clock.presented,
-			values: [ABSENT; METRIC_CAPACITY],
-		};
 		let mut inner = self.inner.lock();
-		for (index, registration) in inner.registrations.iter().enumerate() {
-			if registration.kind == MetricKind::Cpu {
-				sample.values[index] = self.cpu_accumulators[index].swap(0, Ordering::Relaxed);
-			}
-		}
 		let first_presented = clock.presented && inner.time_to_first_frame.is_none();
 		if first_presented {
 			inner.time_to_first_frame = Some(clock.time);
 		}
 		if inner.ring.len() < TICK_CAPACITY {
+			let mut sample = TickSample {
+				tick: clock.tick,
+				frame: clock.frame,
+				time: clock.time,
+				delta: clock.delta,
+				presented: clock.presented,
+				values: [ABSENT; METRIC_CAPACITY],
+			};
+			for (index, registration) in inner.registrations.iter().enumerate() {
+				if registration.kind == MetricKind::Cpu {
+					sample.values[index] = self.cpu_accumulators[index].swap(0, Ordering::Relaxed);
+				}
+			}
 			inner.ring.push(sample);
 		} else {
+			// Overwrite the oldest slot in place to avoid building and copying a 2 KiB TickSample on the stack.
 			let next = inner.next;
-			inner.ring[next] = sample;
+			let Inner { registrations, ring, .. } = &mut *inner;
+			let sample = &mut ring[next];
+			sample.tick = clock.tick;
+			sample.frame = clock.frame;
+			sample.time = clock.time;
+			sample.delta = clock.delta;
+			sample.presented = clock.presented;
+			sample.values.fill(ABSENT);
+			for (index, registration) in registrations.iter().enumerate() {
+				if registration.kind == MetricKind::Cpu {
+					sample.values[index] = self.cpu_accumulators[index].swap(0, Ordering::Relaxed);
+				}
+			}
 		}
 		inner.next = (inner.next + 1) % TICK_CAPACITY;
 		// Collectors run inside the event, so they never wait on this lock.
@@ -532,7 +554,7 @@ impl MetricsLayer {
 	pub fn new(metrics: Arc<Metrics>) -> Self {
 		Self {
 			metrics,
-			callsites: RwLock::new(HashMap::new()),
+			callsites: RwLock::new(HashMap::default()),
 		}
 	}
 

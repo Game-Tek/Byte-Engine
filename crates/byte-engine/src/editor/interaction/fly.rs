@@ -101,12 +101,7 @@ impl Fly {
 			return self.transform();
 		}
 		let forward = heading(self.yaw, self.pitch);
-		// Up across a view that tilts is shorter than a unit, so it's scaled back to one, and keys push alike at any tilt.
-		let right = up()
-			.cross(forward.into_vector())
-			.normalized()
-			.expect("The camera stops short of looking straight up or down.")
-			.into_vector();
+		let right = rightward(forward);
 		let up = forward.cross(right);
 		let push = thrust[0] * right + thrust[1] * up + thrust[2] * forward.into_vector();
 		self.velocity += push * ACCELERATION * speed * dt;
@@ -130,12 +125,12 @@ impl Fly {
 		Transform::new(self.position, Scale::identity(), heading(self.yaw, self.pitch).into())
 	}
 
-	/// The camera turned no way and moved along its view until `target` sits `distance` meters ahead, in the middle of
-	/// the view, at rest, as when the editor looks at an entity someone found.
-	pub(crate) fn framing(&self, target: Point, distance: f32) -> Self {
-		let forward = heading(self.yaw, self.pitch).into_vector();
+	/// The camera turned no way and moved until `target` sits `distance` meters ahead and `aside` meters right of the
+	/// middle of the view, at rest, as when the editor looks at an entity someone found. See [`beside`].
+	pub(crate) fn framing(&self, target: Point, distance: f32, aside: f32) -> Self {
+		let forward = heading(self.yaw, self.pitch);
 		Self {
-			position: target - forward * distance,
+			position: target - forward.into_vector() * distance - rightward(forward) * aside,
 			velocity: Vector::new(0.0, 0.0, 0.0),
 			destination: None,
 			..self.clone()
@@ -179,6 +174,31 @@ pub(crate) fn heading(yaw: f32, pitch: f32) -> UnitVector {
 		.expect("A direction from angles has unit length.")
 }
 
+/// The direction to the right of a view along `forward`, level with the horizon.
+fn rightward(forward: UnitVector) -> Vector {
+	// Up across a view that tilts is shorter than a unit, so it's scaled back to one, and keys push alike at any tilt.
+	up().cross(forward.into_vector())
+		.normalized()
+		.expect("The camera stops short of looking straight up or down.")
+		.into_vector()
+}
+
+/// How far to stand from a subject that fits a whole `window`, its width and height, from `distance`, and how far right
+/// of the view's middle to keep it, both in meters, so it sits in the middle of `room` instead: the left and right
+/// edges of the part of the window that panels leave open. `fov` is the camera's vertical field of view.
+///
+/// Next, pass both to [`Fly::framing`].
+pub(crate) fn beside(room: [f32; 2], window: [f32; 2], fov: Degrees, distance: f32) -> (f32, f32) {
+	let [width, height] = window;
+	let [left, right] = room;
+	// A subject fits a square as tall as the window. A room narrower than that shows it from farther, up to four times
+	// as far, so a window with hardly any room doesn't send the camera away.
+	let distance = distance * (height / (right - left).max(1.0)).clamp(1.0, 4.0);
+	// The view's height at the subject, in meters, over the window's gives the meters one layout unit covers there.
+	let unit = 2.0 * distance * (fov.to_radians().value() * 0.5).tan() / height.max(1.0);
+	(distance, ((left + right) - width) * 0.5 * unit)
+}
+
 /// Where to look at an entity placed by `transform`, and how far to stand from it. With `bounds`, its stored mesh's box
 /// in the mesh's own space as a center and half extents, the camera looks at the box's middle from as many of the
 /// box's radii away as a preview frames a mesh from, so the whole entity fits the view. Without, it looks at the
@@ -218,7 +238,7 @@ mod tests {
 	fn framing_puts_the_target_ahead_in_the_middle_of_the_view() {
 		let start = looking(Vector::new(1.0, -0.5, 1.0));
 		let target = Point::new(10.0, 0.0, -4.0);
-		let framed = Fly::from_transform(&start).framing(target, 5.0);
+		let framed = Fly::from_transform(&start).framing(target, 5.0, 0.0);
 		let shown = framed.transform();
 		assert!((view(&shown) - view(&start)).length() < 1e-4, "it keeps its heading");
 		let ahead = target - shown.get_position();
@@ -231,13 +251,43 @@ mod tests {
 	}
 
 	#[test]
+	fn a_subject_framed_beside_panels_sits_in_the_middle_of_the_room_they_leave() {
+		let start = looking(Vector::new(1.0, -0.5, 1.0));
+		let target = Point::new(10.0, 0.0, -4.0);
+		let fov = Degrees::new(45.0);
+		// Where the target shows across a window, in layout units from its left edge, and how far ahead it is.
+		let shown = |room: [f32; 2], window: [f32; 2]| {
+			let (distance, aside) = beside(room, window, fov, 5.0);
+			let camera = Fly::from_transform(&start).framing(target, distance, aside).transform();
+			let offset = target - camera.get_position();
+			let forward = direction_from_orientation(camera.get_orientation());
+			let ahead = offset.dot(forward.into_vector());
+			let right = offset.dot(rightward(forward));
+			let across = right / (ahead * (fov.to_radians().value() * 0.5).tan());
+			(window[0] * 0.5 + across * window[1] * 0.5, ahead)
+		};
+		let (x, ahead) = shown([560.0, 1600.0], [1600.0, 900.0]);
+		assert!((x - 1080.0).abs() < 0.1, "it sits in the middle of the room: {x}");
+		assert!(
+			(ahead - 5.0).abs() < 1e-3,
+			"a room wider than the window is tall fits it from as close"
+		);
+		let (x, ahead) = shown([560.0, 800.0], [800.0, 450.0]);
+		assert!((x - 680.0).abs() < 0.1, "a narrow room too: {x}");
+		assert!(
+			(ahead - 5.0 * 450.0 / 240.0).abs() < 1e-3,
+			"it's seen from farther, so it fits: {ahead}"
+		);
+	}
+
+	#[test]
 	fn a_framing_glide_keeps_pace_with_the_scene_lists_highlight_and_lands_with_it() {
 		use crate::simulation::time::MediaTime;
 		use crate::ui::Animation;
 
 		let start = looking(Vector::new(0.0, 0.0, 1.0));
 		let mut fly = Fly::from_transform(&start);
-		let framed = fly.framing(Point::new(1.0, 2.0, 103.0), 5.0);
+		let framed = fly.framing(Point::new(1.0, 2.0, 103.0), 5.0, 0.0);
 		fly.glide(&framed);
 		// A highlight sliding a whole list's height on the curve the list's highlight slides on.
 		let mut highlight = Animation::new(0.0, drawer::following());
@@ -269,7 +319,7 @@ mod tests {
 	fn held_keys_take_the_camera_over_from_a_glide() {
 		let start = looking(Vector::new(0.0, 0.0, 1.0));
 		let mut fly = Fly::from_transform(&start);
-		fly.glide(&fly.framing(Point::new(0.0, 0.0, 100.0), 5.0));
+		fly.glide(&fly.framing(Point::new(0.0, 0.0, 100.0), 5.0, 0.0));
 		fly.step([1.0, 0.0, 0.0], 1.0, 0.01);
 		let steered = fly.step([0.0; 3], 1.0, 0.5).get_position();
 		assert!(

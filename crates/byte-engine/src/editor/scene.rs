@@ -13,7 +13,7 @@ use crate::inspector::{InspectedEntity, find_entities};
 use crate::rendering::{Camera, ConeLight, DirectionalLight, PointLight};
 use crate::simulation::space::Transform;
 
-/// The `SceneEntity` struct is one row of the scene overview and what the properties panel shows when it is selected.
+/// The `SceneEntity` struct is one row of the scene overview and what the entity's drawer shows when it is selected.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SceneEntity {
 	/// The identity the inspector and posted messages address the entity by.
@@ -54,7 +54,7 @@ impl LightKind {
 		}
 	}
 
-	/// What the properties panel calls it.
+	/// What the entity's drawer calls it.
 	pub(crate) fn title(self) -> &'static str {
 		match self {
 			Self::Point => "Point light",
@@ -151,7 +151,7 @@ pub(crate) fn collect(entities: &[InspectedEntity]) -> Vec<SceneEntity> {
 }
 
 /// Whether going from the `old` scene to the `new` one changes the rows the list shows: an entity appeared,
-/// disappeared, or was renamed. A moved entity or a changed camera changes only values the properties panel reads on
+/// disappeared, or was renamed. A moved entity or a changed camera changes only values the entity's drawer reads on
 /// its own.
 pub(crate) fn relisted(old: &[SceneEntity], new: &[SceneEntity]) -> bool {
 	old.len() != new.len()

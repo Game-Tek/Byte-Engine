@@ -105,16 +105,17 @@ says Cmd+K.
    want to keep into your `.level` file.
 
    To find an entity, press Cmd+F and type part of its name; an entity without a name goes by its type. Press Enter
-   or click one, and the editor selects it and glides the camera along its view until the entity sits in the middle.
+   or click one, and the editor selects it and glides the camera, without turning it, until the entity sits in the
+   middle of the space beside the drawers. When that space is narrow, the camera stands farther back.
    The camera arrives as the scene list's highlight reaches the entity's row, and jumps there with reduced motion.
    An entity that draws a stored mesh is framed whole, by the box around its mesh; any other entity is framed by its
-   origin, 4 meters away for an entity of scale 1 and farther for larger ones.
+   origin, at least 4 meters away for an entity of scale 1 and farther for larger ones.
 
    The keys move the camera while no field takes text. Click the scene search, or press /, to type in it, and press
    Enter or Escape, or click elsewhere, to give the keys back to the camera.
 
 3. Click an entity in the game view, or its row in the scene list, to select it. Press the Up and Down arrow keys to
-   select the previous or next entity in the list; hold one to keep moving. The properties panel shows the
+   select the previous or next entity in the list; hold one to keep moving. A drawer slides out of the entity's row and shows the
    entity's name, its transform while it has one, and its camera or light settings. A light shows its color and
    intensity in the form it was authored in, such as a temperature in kelvin and a flux in lumens. Its shadow range
    shows `auto` until you set it; type `auto` to hand it back to the renderer.
@@ -251,9 +252,9 @@ says Cmd+K.
 
 ## Add a panel for your entities
 
-Give the entity panel controls of your own, such as a button that makes a character stumble, or a readout of what
-it's doing. A panel belongs to a component type: every entity that has the component shows it at the bottom of the entity
-panel. The panel reaches your game through the inspector, so its commands also work from the console and over HTTP.
+Give an entity's drawer controls of your own, such as a button that makes a character stumble, or a readout of what
+it's doing. A panel belongs to a component type: every entity that has the component shows it at the bottom of its
+drawer. The panel reaches your game through the inspector, so its commands also work from the console and over HTTP.
 
 1. Register the messages your panel sends, on the channel your game listens on. A payload type must derive `Facet`,
    so the inspector can read it from JSON.

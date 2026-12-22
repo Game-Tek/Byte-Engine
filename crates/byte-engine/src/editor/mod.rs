@@ -353,7 +353,7 @@ fn window_transform(engine: &Engine<Shell>) -> crate::ui::accesskit::Affine {
 }
 
 impl Editor {
-	/// Registers a custom [`Panel`] shown in registration order at the bottom of the entity panel while an entity with `T` is selected.
+	/// Registers a custom [`Panel`] shown in registration order at the bottom of the entity's drawer while an entity with `T` is selected.
 	/// Register its inspector channels via [`DefaultInspector::register_message`](crate::inspector::DefaultInspector::register_message) and [`DefaultInspector::watch_property`](crate::inspector::DefaultInspector::watch_property).
 	pub fn panel<T: 'static>(&mut self, title: &'static str, panel: impl AsyncFn(&mut Panel<'_>) + 'static) {
 		let panel = Rc::new(panel);
@@ -901,11 +901,21 @@ impl Editor {
 			});
 		self.engine.ctx_mut().selected = Some(entity);
 		self.take_over(app);
-		let (Some((fly, _)), Some(camera)) = (&mut self.flight, self.camera) else {
+		let (Some((fly, game)), Some(camera)) = (&mut self.flight, self.camera) else {
 			return;
 		};
+		let shell = self.engine.ctx();
+		let settings = (shell.scene.iter())
+			.find(|found| found.handle == *game)
+			.and_then(|game| game.camera.as_ref());
+		// The editor's camera sees as wide as the game's until an Alt+scroll changes it.
+		let fov = (self.fov).unwrap_or_else(|| settings.map_or(Camera::new().vertical_fov(), Camera::vertical_fov));
+		let window = [shell.viewport.x(), shell.viewport.y()];
 		let (target, distance) = interaction::fly::subject(&transform, bounds);
-		let framed = fly.framing(target, distance);
+		// The selection opens its drawer beside the scene's, so the entity goes in the room they leave.
+		let room = shell::open_room(window[0], 1.0, [shell::DRAWERS_WIDTH, 0.0]);
+		let (distance, aside) = interaction::fly::beside(room, window, fov, distance);
+		let framed = fly.framing(target, distance, aside);
 		// Glide in sync with the scene highlight, or jump immediately under reduced motion.
 		match app.motion() {
 			MotionPreference::Full => fly.glide(&framed),

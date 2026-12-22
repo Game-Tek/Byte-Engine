@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The [editor](docs/use/editor.mdx) has no separate entity panel. Select an entity and a drawer slides out of its row in the scene list, joined to it by one outline, with the entity's name, transform, settings, and your own panels. Finding an entity with Cmd+F centers it in the space beside the drawers.
 - The [editor](docs/use/editor.mdx) looks sleeker. Its own icons are frosted glass with rounded corners, and every place that drew a flat tile has one. The bars that float over the scene are tinted again, with a thin rim of light instead of a black outline; they had lost their tint because a blurred layer paints no color. The stray line at the left of each transform field is gone.
 - Cell proxies bake a surface for meshes with an [impostor](docs/reference/assets/index.mdx). The bake failed because it expected its rays to meet the impostor. Rays now never meet a primitive that takes over from others at a distance.
 - Breaking: a backdrop blur fades with its element's opacity, and an element at opacity 0 no longer blurs what's behind it. The alpha of the blurred layer's color no longer counts, as [styles](docs/reference/gui/styles.mdx) now says.

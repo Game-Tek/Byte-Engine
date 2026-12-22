@@ -1,8 +1,8 @@
-//! Panels an application adds to the entity panel for its own component types, such as an NPC's debug commands or a
+//! Panels an application adds to the entity's drawer for its own component types, such as an NPC's debug commands or a
 //! readout of its state.
 //!
 //! An application registers one with [`Editor::panel`](crate::editor::Editor::panel). While an entity with the
-//! panel's component is selected, the shell shows a block of its own at the bottom of the entity panel and runs the
+//! panel's component is selected, the shell shows a block of its own at the bottom of the entity's drawer and runs the
 //! panel's function in it with a [`Panel`]; the selection changing removes the block and ends the function. The panel
 //! reaches the game through the inspector, as the rest of the editor does: it reads the properties the application
 //! watches and posts the messages it registers.

@@ -21,7 +21,7 @@ const TITLE_HEIGHT: f32 = 22.0;
 /// Which side of the window a drawer runs against, which indexes [`Shell::drawers`].
 pub(super) use kit::Side;
 
-/// How wide the drawer on `side` is: the left as wide as the scene drawer, the right as the properties panel.
+/// How wide the drawer on `side` is: the left as wide as the scene drawer, the right as the entity's drawer.
 const fn side_width(side: Side) -> f32 {
 	match side {
 		Side::Left => SIDEBAR_WIDTH,

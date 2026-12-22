@@ -96,6 +96,24 @@ pub(crate) fn panel() -> [ConcreteLayer; 4] {
 	]
 }
 
+/// A [`panel`] as tall as the window that opened out of a selected [`row`] on its left, edged in the same line, so the
+/// two read as one shape. The line where they meet is the caller's to draw.
+pub(crate) fn opened() -> [ConcreteLayer; 4] {
+	let [shadow, fill, highlight, _] = panel();
+	[shadow, fill, highlight, selection_edge().stroke_sides([0.0, 1.0, 0.0, 0.0])]
+}
+
+/// A selected row's tint where a panel [`opened`] out of it: it fades toward the panel instead of ending at it.
+pub(crate) fn opening() -> ConcreteLayer {
+	ConcreteLayer::default()
+		.color(LinearGradient::relative([0.0, 0.0], [1.0, 0.0], hex(ACCENT_RGB, 0.22), hex(ACCENT_RGB, 0.0)).into())
+}
+
+/// The line around what's selected.
+pub(crate) fn selection_edge() -> ConcreteLayer {
+	ConcreteLayer::default().color(hex(ACCENT_RGB, 0.55).into()).stroke(1.0)
+}
+
 /// A pane of dark glass, for the bars that float over the scene: it blurs what's behind it, and its edge is a thin
 /// rim of light instead of a dark line, so it blends into the frame around it.
 pub(crate) fn glass() -> [ConcreteLayer; 5] {
@@ -197,7 +215,7 @@ pub(crate) fn row(selected: bool, hovered: bool) -> [ConcreteLayer; 3] {
 		[
 			ConcreteLayer::default().color(vertical(hex(ACCENT_RGB, 0.22), hex(ACCENT_RGB, 0.14))),
 			top_highlight(0.08),
-			ConcreteLayer::default().color(hex(ACCENT_RGB, 0.55).into()).stroke(1.0),
+			selection_edge(),
 		]
 	} else {
 		// A transparent fill keeps the row a surface the pointer can reach while it paints nothing.

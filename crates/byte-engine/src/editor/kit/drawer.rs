@@ -8,7 +8,7 @@ use crate::ui::{Anchor, AnimationHandle, ElementKey, Easing, Position, Sizing, T
 
 /// How far a drawer reaches past the window's edge, which hides its corners there, so only the corners facing the
 /// window's content are round.
-const TUCK: f32 = 24.0;
+pub(crate) const TUCK: f32 = 24.0;
 /// How much further than its width a drawer moves to hide, so its shadow hides too.
 const SHADOW_ROOM: f32 = 32.0;
 
@@ -24,7 +24,8 @@ pub(crate) enum Side {
 ///
 /// The owner decides when it shows and calls [`Self::follow`]; the engine moves it from wherever it stands.
 pub(crate) struct Drawer<C: 'static> {
-	frame: EvaluationContext<C>,
+	/// The panel itself, for the owner to restyle or to hang what moves with it on.
+	pub(crate) frame: EvaluationContext<C>,
 	/// How much of the drawer shows, from 0, hidden past the window's edge, to 1, in place.
 	pub(crate) shown: AnimationHandle<C, f32, Easing>,
 }
@@ -48,8 +49,6 @@ impl<C: 'static> Drawer<C> {
 			c.position(Position::anchored(anchor, Anchor::Start(0.0)))
 				.width((width + TUCK).into())
 				.height(height)
-				// The padding offers the content the height inside the insets.
-				.padding(0.0, INSET)
 				.flow(flow::row)
 				.transform(transform(side, width, shown))
 		})
@@ -68,6 +67,7 @@ impl<C: 'static> Drawer<C> {
 			.container(|c| {
 				c.width((width - INSET * 2.0).into())
 					.height(Sizing::full())
+					.padding(0.0, INSET)
 					.flow(flow::column_with_gap(6))
 			})
 			.await;
@@ -85,6 +85,11 @@ impl<C: 'static> Drawer<C> {
 		self.shown
 			.update(|shown| drawer::head(shown, open, drawer::ENTER, drawer::EXIT))
 			.await;
+	}
+
+	/// Whether the drawer has left: it's hidden and not on its way back.
+	pub(crate) async fn gone(&self) -> bool {
+		self.shown.current().await == 0.0 && self.shown.target().await == 0.0
 	}
 
 	pub(crate) async fn remove(mut self) {

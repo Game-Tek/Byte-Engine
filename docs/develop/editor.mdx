@@ -32,6 +32,10 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   starts and ends, so the application can stand its own shortcuts down. The
   editor's hook pushes `Layer::Typing`, so Escape cancels the typing instead of
   closing a layer.
+- **Entity drawer.** The selected entity's drawer is a child of the scene
+  drawer, so both move together. One curve, `seam` in `shell.rs`, draws the line
+  between them and around the selected row. Its shape never changes: it slides
+  with the list's highlight, so following the selection outlines nothing again.
 - **Icons.** The icon registry is `Shell` state, so a view looks an icon up
   with `find_icon` and hands the kit the `Vector`. Every place has an icon: the
   application's, or the editor's own from `views/icons.rs`. The editor's own are

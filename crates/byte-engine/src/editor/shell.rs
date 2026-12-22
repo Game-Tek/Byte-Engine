@@ -1,4 +1,4 @@
-//! Editor window chrome (floating toolbar, scene sidebar, properties panel) built from [kit](crate::editor::kit).
+//! Editor window chrome (floating toolbar, scene drawer, and the entity's drawer) built from [kit](crate::editor::kit).
 
 #![expect(
 	clippy::disallowed_types,
@@ -52,7 +52,7 @@ pub struct Shell {
 	pub(crate) scene: Vec<SceneEntity>,
 	/// Advanced whenever an entity appears, disappears, or is renamed, so the list knows to rebuild.
 	pub(crate) scene_revision: u64,
-	/// The entity the properties panel shows, chosen by clicking its row.
+	/// The selected entity, which its drawer shows, chosen by clicking its row.
 	pub(crate) selected: Option<Handle>,
 	/// What the search field holds.
 	pub(crate) search: String,
@@ -64,7 +64,7 @@ pub struct Shell {
 	pub(crate) layers: Layers,
 	/// What the gizmo does to the selection, as the toolbar picked it.
 	pub(crate) tool: Tool,
-	/// The last change the properties panel made, and the entity it changed, until the editor posts it to the game.
+	/// The last change made in the entity's drawer, and the entity it changed, until the editor posts it to the game.
 	pub(crate) edit: Option<(Handle, Change)>,
 	/// Whether the canvas asked to save the open graph, until the editor writes it through the inspector.
 	pub(crate) save_graph: bool,
@@ -94,7 +94,7 @@ pub struct Shell {
 	pub(crate) drawers: [f32; 2],
 	/// Forced mesh preview LOD from the level slider, or `None` for automatic distance selection.
 	pub(crate) detail_level: Option<u32>,
-	/// The entity the properties panel's trash button deleted, until the editor posts the deletion to the game.
+	/// The entity deleted with the trash button in its drawer, until the editor posts the deletion to the game.
 	pub(crate) delete: Option<Handle>,
 	/// The game's warnings and errors, shown as toasts.
 	pub(crate) toasts: crate::editor::views::toasts::Toasts,
@@ -102,7 +102,7 @@ pub struct Shell {
 	pub(crate) held: crate::editor::interaction::bindings::Held,
 	/// Text a click asked to put on the clipboard, until the editor puts it there.
 	pub(crate) copy: Option<String>,
-	/// The panels the application registered for its component types, which the entity panel shows at its bottom.
+	/// The panels the application registered for its component types, which the entity's drawer shows at its bottom.
 	pub(crate) panels: Vec<panels::Registration>,
 	/// Queued custom panel inspector messages `(entity, type, json)` waiting to be posted.
 	pub(crate) posts: Vec<(Handle, &'static str, String)>,
@@ -218,9 +218,17 @@ impl Shell {
 /// The width of the scene drawer that shows, against the window's left edge.
 const SIDEBAR_WIDTH: f32 = 260.0;
 const PROPERTIES_WIDTH: f32 = 300.0;
+/// How much of the window's left the scene drawer and the entity's drawer cover while an entity is selected.
+pub(crate) const DRAWERS_WIDTH: f32 = SIDEBAR_WIDTH + PROPERTIES_WIDTH;
 /// The width of what a properties block holds, inside the panel's insets.
 pub(crate) const CONTENT_WIDTH: f32 = PROPERTIES_WIDTH - INSET * 2.0;
-/// The gap between the blocks of the properties panel.
+/// How far down the scene drawer its list starts, under the header and the search field's gap.
+const LIST_TOP: f32 = INSET + HEADER_HEIGHT + 2.0 + 6.0 * 2.0;
+/// The room the search field takes under the list, with the gap above it.
+const LIST_BOTTOM: f32 = INSET + FIELD_HEIGHT + 6.0;
+/// The size of the button that deletes the selected entity.
+const DELETE_SIZE: f32 = 24.0;
+/// The gap between the blocks of the entity's drawer.
 const BLOCK_GAP: f32 = 12.0;
 /// The width of the name before each row of the transform block.
 const ROW_LABEL_WIDTH: f32 = 54.0;
@@ -234,9 +242,11 @@ const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + (CORNER - CONTROL_CORNER) * 2.0;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
-	let (sidebar, mut content) = sidebar(root).await;
-	let (mut outline, mut empty) = scene_list(&mut content).await;
-	let mut fields = properties(root).await;
+	let (mut sidebar, mut content) = sidebar(root).await;
+	let (mut highlight, mut empty) = scene_list(&mut content).await;
+	let (entity, mut fields) = entity_drawer(&mut sidebar.frame).await;
+	// Declared last, so it draws over both panels.
+	let mut seam = seam(&mut sidebar.frame).await;
 	root.element("toolbar").component(async |ctx| toolbar(ctx).await).await;
 
 	// The gym's panel goes under the palette, which finds the gym's waypoints over it.
@@ -250,66 +260,61 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		.component(async |ctx| hint_bar::hint_bar(ctx).await)
 		.await;
 
-	let mut shown_selection = None;
 	// The editor starts closed, with the drawer hidden; the engine moves it whenever the editor opens or closes.
-	let drawer_shown = &sidebar.shown;
 	let mut gone = true;
-	// Wake only when open state, scene list, selection, or custom panel bitmask changes.
+	// Wake only when open state, selection, its row or panels, or the window's height changes.
 	let mut state = root.proactive(|shell: &Shell| {
 		let selection = shell
 			.selection()
 			.map(|entity| (entity.handle, Part::of(entity), shell.panels_of(entity)));
-		// The selected entity's row in the list, which the list's outline slides to.
+		// The selected entity's row in the list, which the highlight and the seam slide to.
 		let row = shell
 			.selected
 			.and_then(|selected| shell.shown.iter().position(|shown| *shown == selected));
 		// Whether the list is empty, and if so whether a search emptied it.
 		let emptied = shell.shown.is_empty().then(|| !shell.search.trim().is_empty());
-		(shell.layers.open(), shell.scene_revision, selection, row, emptied)
+		let height = shell.viewport.y();
+		(shell.layers.open(), selection, row, emptied, height)
 	});
 	loop {
-		// What woke the loop.
-		enum Woke {
-			State,
-			Moved,
-		}
-		let woke = select! {
-			_ = state.next() => Woke::State,
-			_ = drawer_shown.moved() => Woke::Moved,
+		let changed = select! {
+			_ = state.next() => true,
+			_ = sidebar.shown.moved() => false,
+			_ = entity.shown.moved() => false,
 		};
-		match woke {
-			// The drawer left: the editor's render pass can stop drawing.
-			Woke::Moved => {
-				if drawer_shown.current().await == 0.0 && !gone {
-					gone = true;
-					root.with(|shell: &mut Shell| shell.drawer_gone = true).await;
-				}
+		if changed && let Some(&(open, selection, row, emptied, height)) = state.latest() {
+			// A drawer turned back partway starts from where it stands.
+			sidebar.follow(open).await;
+			entity.follow(open && selection.is_some()).await;
+			if open && gone {
+				gone = false;
+				root.with(|shell: &mut Shell| shell.drawer_gone = false).await;
 			}
-			Woke::State => {
-				let Some(&(open, revision, selection, row, emptied)) = state.latest() else {
-					continue;
-				};
-				// A drawer turned back partway starts from where it stands.
-				sidebar.follow(open).await;
-				if open && gone {
-					gone = false;
-					root.with(|shell: &mut Shell| shell.drawer_gone = false).await;
-				}
-				let message = match emptied {
-					Some(true) => "No matches",
-					Some(false) => "No entities",
-					None => "",
-				};
-				empty.update_text(|t| t.content(message)).await;
-				let offset = row.map(|row| row as f32 * (ROW_HEIGHT + ROW_GAP as f32));
-				outline.follow(offset).await;
-				// Rebuild property blocks only when selection/parts/revision change; fields track values themselves.
-				let selection = selection.map(|selection| (selection, revision));
-				if selection != shown_selection {
-					shown_selection = selection;
-					fields.show(root).await;
-				}
+			let message = match emptied {
+				Some(true) => "No matches",
+				Some(false) => "No entities",
+				None => "",
+			};
+			empty.update_text(|t| t.content(message)).await;
+			let offset = row.map(|row| row as f32 * (ROW_HEIGHT + ROW_GAP as f32));
+			highlight.follow(offset).await;
+			// The seam's tab waits under the window while the list doesn't show the selected row.
+			let in_list = |offset: &f32| LIST_TOP + offset + ROW_HEIGHT <= height - LIST_BOTTOM;
+			let tab = offset.filter(in_list).unwrap_or(height);
+			seam.follow(selection.is_some().then_some(tab)).await;
+			// A deselected entity's blocks stay until the drawer has slid away with them.
+			if selection.is_some() {
+				fields.show(root).await;
 			}
+		}
+		// Both drawers can arrive in one frame, which wakes the loop once, so every wake checks both.
+		if entity.gone().await {
+			fields.show(root).await;
+		}
+		// The scene drawer left: the editor's render pass can stop drawing.
+		if !gone && sidebar.gone().await {
+			gone = true;
+			root.with(|shell: &mut Shell| shell.drawer_gone = true).await;
 		}
 	}
 }
@@ -361,7 +366,9 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<S
 				.label("Scene")
 		})
 		.await;
-	let outline = kit::Highlight::declare(&mut list, Position::absolute(0, 0), width, ROW_HEIGHT).await;
+	let mut highlight = kit::Highlight::declare(&mut list, Position::absolute(0, 0), width, ROW_HEIGHT).await;
+	// The seam outlines the row, open toward the entity's drawer.
+	highlight.frame.update_container(|c| c.style([theme::opening()])).await;
 	// Out of the list's flow, so it takes no row's place.
 	let mut empty_line = list
 		.element("empty")
@@ -378,7 +385,45 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<S
 		async move |ctx, handle| row(ctx, handle, width).await,
 	)
 	.await;
-	(outline, empty)
+	(highlight, empty)
+}
+
+/// Declares the line where the entity's drawer meets the scene drawer `frame`: down their shared edge, except around the
+/// selected row, whose outline flares into it as a browser's tab does. It slides with the list's highlight.
+///
+/// The line and its element reach past the window both ways, so sliding it moves the tab without outlining it again, and
+/// a tab slid out of the window leaves the line in it.
+async fn seam(frame: &mut EvaluationContext<Shell>) -> kit::Highlight<Shell> {
+	const REACH: f32 = 4096.0;
+	/// How far a cubic's control points sit from its ends to draw a quarter circle, as a fraction of the radius.
+	const ARC: f32 = 0.5523;
+	const R: f32 = CONTROL_CORNER;
+	const K: f32 = R * (1.0 - ARC);
+	// The line's middle runs half a unit inside the row, which puts the one-unit line on whole units.
+	const LEFT: f32 = 0.5;
+	const TOP: f32 = REACH + 0.5;
+	const BOTTOM: f32 = REACH + ROW_HEIGHT - 0.5;
+	const EDGE: f32 = SIDEBAR_WIDTH - INSET - 0.5;
+
+	let position = Position::absolute(kit::TUCK + INSET, LIST_TOP - REACH);
+	let mut seam = kit::Highlight::declare(frame, position, SIDEBAR_WIDTH - INSET, REACH * 2.0).await;
+	seam.frame.update_container(|c| c.style([]).clip(false)).await;
+	seam.frame
+		.element("line")
+		.curve(|c| {
+			c.style([theme::selection_edge()])
+				.line((EDGE, 0.0), (EDGE, TOP - R))
+				.cubic((EDGE, TOP - R), (EDGE, TOP - K), (EDGE - K, TOP), (EDGE - R, TOP))
+				.line((EDGE - R, TOP), (LEFT + R, TOP))
+				.cubic((LEFT + R, TOP), (LEFT + K, TOP), (LEFT, TOP + K), (LEFT, TOP + R))
+				.line((LEFT, TOP + R), (LEFT, BOTTOM - R))
+				.cubic((LEFT, BOTTOM - R), (LEFT, BOTTOM - K), (LEFT + K, BOTTOM), (LEFT + R, BOTTOM))
+				.line((LEFT + R, BOTTOM), (EDGE - R, BOTTOM))
+				.cubic((EDGE - R, BOTTOM), (EDGE - K, BOTTOM), (EDGE, BOTTOM + K), (EDGE, BOTTOM + R))
+				.line((EDGE, BOTTOM + R), (EDGE, REACH * 2.0))
+		})
+		.await;
+	seam
 }
 
 /// Scene search field for [`Shell::search`]; only grabs keyboard focus when clicked or `/` is pressed so keys fly the camera otherwise.
@@ -785,7 +830,7 @@ impl PartialEq for Part {
 	}
 }
 
-/// Manages the dynamic blocks inside the properties panel (transform, camera/light settings, and app panels).
+/// Manages the dynamic blocks inside the entity's drawer (transform, camera/light settings, and app panels).
 struct Fields {
 	/// The panel, which fits the blocks it stacks.
 	panel: EvaluationContext<Shell>,
@@ -862,38 +907,57 @@ impl Fields {
 	}
 }
 
-/// Declares the right-hand properties panel with its permanent entity block and returns [`Fields`] for dynamic blocks.
-async fn properties(root: &mut EvaluationContext<Shell>) -> Fields {
-	let mut panel_element = kit::panel(root, "properties", |c| {
-		c.role(crate::ui::Role::Group)
-			.label("Properties")
-			.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
-			.width(PROPERTIES_WIDTH.into())
-			// Fit stacked blocks with a wider inter-block gap than inner controls.
-			.height(Sizing::fit())
-			.padding(INSET, INSET)
-			.flow(flow::column_with_gap(BLOCK_GAP as u32))
-	})
-	.await;
-	let width = PROPERTIES_WIDTH - INSET * 2.0;
+/// Declares the drawer that slides out of the scene drawer `frame` to show the selected entity, with the entity's name
+/// and delete button. Returns it with [`Fields`], which fills in the rest.
+async fn entity_drawer(frame: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, Fields) {
+	// It starts under the scene drawer's right inset, whose edge and round corners it covers, so the two panels' fills
+	// run into each other and only the seam divides them. The clip hides what hasn't slid out yet.
+	const WIDTH: f32 = PROPERTIES_WIDTH + INSET;
+	let mut reveal = frame
+		.element("reveal")
+		.container(|c| {
+			c.absolute_position(kit::TUCK + SIDEBAR_WIDTH - INSET, 0.0)
+				// Room for the drawer's shadow.
+				.width((WIDTH + 48.0).into())
+				.height(Sizing::full())
+				.clip(true)
+		})
+		.await;
+	let (mut entity, mut content) =
+		kit::Drawer::declare(&mut reveal, "entity", kit::Side::Left, WIDTH, Sizing::full(), 0.0).await;
+	entity
+		.frame
+		.update_container(|c| c.role(crate::ui::Role::Group).label("Properties").style(theme::opened()))
+		.await;
+	content
+		.update_container(|c| {
+			// Past the part under the scene drawer's inset.
+			c.transform(Transform::identity().translate_x(INSET))
+				.flow(flow::column_with_gap(BLOCK_GAP as u32))
+		})
+		.await;
 
-	// Entity block is always present and hosts the delete button; other blocks mount dynamically.
-	let (mut entity_block, mut entity_header) = kit::block(&mut panel_element, "entity", "Entity", CONTENT_WIDTH).await;
-	entity_block
+	let mut title = content
+		.element("title")
+		.container(|c| {
+			c.width(CONTENT_WIDTH.into())
+				.height(HEADER_HEIGHT.into())
+				.flow(flow::centered_row_with_gap(6))
+		})
+		.await;
+	title
 		.element("name")
-		.component(async move |ctx| name_field(ctx, width).await)
+		.component(async |ctx| name_field(ctx, CONTENT_WIDTH - DELETE_SIZE - 6.0).await)
 		.await;
-	entity_header
-		.element("delete")
-		.component(async move |ctx| delete_button(ctx, width).await)
-		.await;
+	title.element("delete").component(async |ctx| delete_button(ctx).await).await;
 
-	Fields {
-		panel: panel_element,
+	let fields = Fields {
+		panel: content,
 		transform: None,
 		part: None,
 		panels: ((None, 0), Vec::new()),
-	}
+	};
+	(entity, fields)
 }
 
 /// The transform block: a row of three fields for each of the position, rotation, and scale.
@@ -997,14 +1061,10 @@ async fn panel_block(
 }
 
 /// Trash button deleting the selected entity; dimmed when nothing is selected.
-async fn delete_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	const SIZE: f32 = 24.0;
+async fn delete_button(ctx: &mut EvaluationContext<Shell>) {
 	let icon = find_icon(ctx, icons::DELETE_ENTITY).await;
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(DANGER), kit::Face::Icon(&icon, 14.0), |c| {
-		c.width(SIZE.into())
-			.height(SIZE.into())
-			.absolute_position(width - SIZE, (HEADER_HEIGHT - SIZE) * 0.5)
-			.label("Delete entity")
+		c.width(DELETE_SIZE.into()).height(DELETE_SIZE.into()).label("Delete entity")
 	})
 	.await;
 	let mut selected = ctx.proactive(|shell: &Shell| shell.selection().is_some());
@@ -1139,7 +1199,8 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 	let mut toolbar = kit::glass(ctx, "toolbar", |c| {
 		c.role(crate::ui::Role::Toolbar)
 			.label("Gizmo tools")
-			.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(MARGIN)))
+			// Centered in what the drawers leave of the window, since both are open while an entity is selected.
+			.position(Position::anchored(Anchor::Center(DRAWERS_WIDTH * 0.5), Anchor::Start(MARGIN)))
 			// As wide as its tools, with the same room beside them as above and below.
 			.width(Sizing::fit())
 			.height(TOOLBAR_HEIGHT.into())
@@ -1301,6 +1362,70 @@ mod tests {
 		engine.ctx_mut().layers.pop();
 		assert!(settle(&mut engine) > 1, "The drawer didn't move out over several frames.");
 		assert!(engine.ctx().drawer_gone, "The drawer isn't gone once it left.");
+	}
+
+	#[test]
+	fn selecting_an_entity_slides_its_drawer_out_and_it_leaves_with_the_editor() {
+		use crate::editor::scene::SceneEntity;
+		use crate::editor::views::layers::Layer;
+		use crate::simulation::space::Transform;
+		use crate::simulation::time::MediaTime;
+		use crate::ui::accesskit::{Affine, Role};
+		use crate::ui::{Engine, Size};
+
+		let size = Size::new(800, 600);
+		let allocator = bumpalo::Bump::new();
+		let mut shell = super::Shell::new(size, super::icons::defaults());
+		let handle = crate::core::standalone::factory::<u8>().create(0);
+		shell.scene.push(SceneEntity {
+			handle,
+			name: "crate".to_owned(),
+			kind: String::new(),
+			transform: Transform::identity(),
+			camera: None,
+			light: None,
+			types: Vec::new(),
+			properties: Vec::new(),
+		});
+		shell.shown.push(handle);
+		shell.scene_revision = 1;
+		shell.layers.push(Layer::Scene);
+		let mut engine = Engine::with_context(shell);
+		engine.mount(async |ctx| super::shell(ctx).await);
+		// Lays the editor out until it stops moving, and returns where the entity's drawer starts and ends.
+		let settle = |engine: &mut Engine<super::Shell>| {
+			for _ in 0..20 {
+				engine.advance_clock(MediaTime::from_seconds_f32(0.1));
+				engine.evaluate(size, &allocator);
+			}
+			let tree = engine.accessibility_tree(Affine::IDENTITY);
+			tree.nodes
+				.iter()
+				.find(|(_, node)| node.role() == Role::Group && node.label() == Some("Properties"))
+				.and_then(|(_, node)| node.bounds())
+				.map(|bounds| bounds.x1)
+		};
+		let scene_edge = f64::from(super::SIDEBAR_WIDTH);
+		let hidden = |right: Option<f64>| right.is_none_or(|right| right <= scene_edge);
+		assert!(hidden(settle(&mut engine)), "Nothing is selected, so no drawer shows.");
+
+		engine.ctx_mut().selected = Some(handle);
+		assert!(
+			!hidden(settle(&mut engine)),
+			"The entity's drawer is out beside the scene drawer."
+		);
+
+		engine.ctx_mut().selected = None;
+		assert!(hidden(settle(&mut engine)), "It slides back in once nothing is selected.");
+
+		engine.ctx_mut().selected = Some(handle);
+		settle(&mut engine);
+		engine.ctx_mut().layers.pop();
+		assert!(hidden(settle(&mut engine)), "It leaves as the editor closes.");
+		assert!(
+			engine.ctx().drawer_gone,
+			"An editor closed over a selection still stops drawing."
+		);
 	}
 
 	#[test]

@@ -42,7 +42,8 @@ needs no branch for the motion.
 
 1. Get the ids of the containers the value drives with `id`.
 2. Call `animation` with the animation and a callback that edits those
-   containers through `update_container`, then await it for the handle.
+   containers through `update_container`, then await it for the handle. To
+   route a curve again as the value moves, call `update_curve`.
 3. Set the handle's target wherever your loop learns where it should go.
 
 ```rust

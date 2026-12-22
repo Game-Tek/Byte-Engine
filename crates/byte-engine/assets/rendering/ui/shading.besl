@@ -523,61 +523,66 @@ closest_parameter: fn (from: vec2f, control: vec2f, to: vec2f, pixel: vec2f) -> 
 	return t2;
 }
 
-// Tells which side of the joint at `numerator / count` along a curve primitive's cubic a pixel is
-// on: negative before the joint and positive after it. Neighboring pieces evaluate the same
-// expression on the same record, so exactly one of them owns every pixel and nothing blends twice.
-joint_side: fn (ui: Ui, index: u32, numerator: u32, count: u32, pixel: vec2f) -> f32 {
-	let c0: vec2f = vec2f(ui.primitives[index].bounds.x, ui.primitives[index].bounds.y);
-	let c1: vec2f = vec2f(ui.primitives[index].bounds.z, ui.primitives[index].bounds.w);
-	let c2: vec2f = vec2f(ui.primitives[index].a.x, ui.primitives[index].a.y);
-	let c3: vec2f = vec2f(ui.primitives[index].a.z, ui.primitives[index].a.w);
-	let t: f32 = f32(numerator) / f32(count);
-	let s: f32 = 1.0 - t;
-	let joint: vec2f = c0 * (s * s * s) + c1 * (3.0 * s * s * t) + c2 * (3.0 * s * t * t) + c3 * (t * t * t);
-	let tangent: vec2f = (c1 - c0) * (s * s) + (c2 - c1) * (2.0 * s * t) + (c3 - c2) * (t * t);
-	when dot(tangent, tangent) < 0.000000000001 {
+// The pixel a fragment shades, where its primitive was laid out. `interpolated` is that point as the quad carried it,
+// which rounds differently in each quad. The pieces of a curve must agree on it to the bit, so theirs comes from the
+// fragment's own pixel, turned back. Curves draw only to the UI's layer, whose first texel is the screen's.
+laid_out_pixel: fn (ui: Ui, index: u32, fragment: vec2u, interpolated: vec2f) -> vec2f {
+	let header: u32 = ui.primitives[index].header;
+	when primitive_kind(header) != 2 {
 		true => {
-			tangent = c3 - c0;
+			return interpolated;
 		}
 		false => {}
 	}
-	return dot(pixel - joint, tangent);
+	let turn: vec4f = ui.masks[primitive_mask(header)].rotation;
+	let offset: vec2f = vec2f(f32(fragment.x) + 0.5 - turn.z, f32(fragment.y) + 0.5 - turn.w);
+	return vec2f(turn.x * offset.x + turn.y * offset.y, turn.x * offset.y - turn.y * offset.x);
 }
 
-// Coverage of one piece of a stroked curve. The vertex shader supplies the piece's quadratic.
-curve_coverage: fn (ui: Ui, index: u32, from: vec2f, control: vec2f, to: vec2f, pixel: vec2f) -> f32 {
+// Coverage of a stroked curve at a pixel, given to the one piece whose part of the curve is closest and 0 to the rest.
+//
+// The quads of the pieces overlap at joints, corners, and wherever the curve crosses itself, and the layer blends each
+// one. So every piece finds the closest piece of the whole curve in the same loop over the same records. They can't
+// disagree, ties included, and a pixel is painted once with the coverage of the whole stroke.
+curve_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 	let piece: u32 = curve_piece(ui.primitives[index].data0);
 	let count: u32 = curve_piece_count(ui.primitives[index].data0);
-	let caps: u32 = curve_caps(ui.primitives[index].data0);
-
-	// A capped end also owns the pixels past it, which the clamped distance rounds off.
-	when piece > 0 || (caps & 1) == 0 {
-		true => {
-			when joint_side(ui, index, piece, count, pixel) < 0.0 {
-				true => {
-					return 0.0;
+	let first: u32 = index - piece;
+	// The half width rides in `radii.x`. The edge fades across the pixel centered on it.
+	let reach: f32 = f32(ui.primitives[index].radii.x) + 0.5;
+	let closest: f32 = reach * reach;
+	let owner: u32 = count;
+	for (let i: u32 = 0; i < count; i = i + 1) {
+		let points: vec4f = ui.primitives[first + i].bounds;
+		let from: vec2f = vec2f(points.x, points.y);
+		let control: vec2f = vec2f(points.z, points.w);
+		let to: vec2f = vec2f(ui.primitives[first + i].a.x, ui.primitives[first + i].a.y);
+		// A quadratic stays inside its control points' box, so most pieces are ruled out without solving for their
+		// closest point.
+		let outside: vec2f = max(min(min(from, control), to) - pixel, pixel - max(max(from, control), to));
+		when max(outside.x, outside.y) < reach {
+			true => {
+				let t: f32 = closest_parameter(from, control, to, pixel);
+				let offset: vec2f = from - pixel + ((control - from) * 2.0 + (from - control * 2.0 + to) * t) * t;
+				let squared: f32 = dot(offset, offset);
+				when squared < closest {
+					true => {
+						closest = squared;
+						owner = i;
+					}
+					false => {}
 				}
-				false => {}
 			}
+			false => {}
+		}
+	}
+	when owner != piece {
+		true => {
+			return 0.0;
 		}
 		false => {}
 	}
-	when piece + 1 < count || (caps & 2) == 0 {
-		true => {
-			when joint_side(ui, index, piece + 1, count, pixel) >= 0.0 {
-				true => {
-					return 0.0;
-				}
-				false => {}
-			}
-		}
-		false => {}
-	}
-
-	let t: f32 = closest_parameter(from, control, to, pixel);
-	let offset: vec2f = from - pixel + ((control - from) * 2.0 + (from - control * 2.0 + to) * t) * t;
-	// The half width rides in `radii.x`.
-	return clamp(0.5 - (length(offset) - f32(ui.primitives[index].radii.x)), 0.0, 1.0);
+	return clamp(reach - sqrt(closest), 0.0, 1.0);
 }
 
 // Glyph coverage computed per pixel from outline curves with the Slug algorithm.
@@ -997,7 +1002,7 @@ paint: fn (ui: Ui, index: u32, pixel: vec2f) -> vec4f {
 // The kinds that bring their own color return first. Every other kind is a coverage of its paint, and the paint is
 // resolved after the coverage, so its color and gradient aren't held across the coverage's loops and no kind pays
 // for a paint it doesn't use.
-shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_from: vec4f, curve_to: vec2f) -> vec4f {
+shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f) -> vec4f {
 	let kind: u32 = primitive_kind(ui.primitives[index].header);
 
 	// Image. Its color alpha holds the opacity.
@@ -1051,14 +1056,7 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, curve_f
 		// Trapezoid layer.
 		13 => trapezoid_record_coverage(ui, index, pixel),
 		// Curve piece.
-		2 => curve_coverage(
-			ui,
-			index,
-			vec2f(curve_from.x, curve_from.y),
-			vec2f(curve_from.z, curve_from.w),
-			curve_to,
-			pixel
-		),
+		2 => curve_coverage(ui, index, pixel),
 		// Atlas glyph.
 		5 => sample(ui.textures[0], uv).x,
 		// Sampled shadow of a sector or a path. Its caster was drawn in white and blurred like a

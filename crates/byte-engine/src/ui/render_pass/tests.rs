@@ -5,9 +5,9 @@ use utils::{Extent, RGBA};
 
 use super::Rotation;
 use super::{
-	CURVE_QUADRATIC_TOLERANCE_PIXELS, ContainerShape, DrawClip, DrawClipMask, MAX_CURVE_PIECES, MAX_UI_PRIMITIVES,
+	CURVE_QUADRATIC_TOLERANCE_PIXELS, ContainerShape, DrawClip, DrawClipMask, MAX_SEGMENT_PIECES, MAX_UI_PRIMITIVES,
 	SECTOR_FULL_TURN, SHAPE_STROKED, Sector, TRAPEZOID_VERTICAL, Trapezoid, UI_BLUR_GAUSSIAN_PAIR_COUNT,
-	UI_BLUR_GAUSSIAN_SUPPORT, UI_BLUR_HALF_DOWNSCALE, UI_CURVE_CAP_END, UI_CURVE_CAP_START, UI_KIND_BLUR,
+	UI_BLUR_GAUSSIAN_SUPPORT, UI_BLUR_HALF_DOWNSCALE, UI_KIND_BLUR,
 	UI_KIND_CURVE, UI_KIND_IMAGE, UI_KIND_INSET_SHADOW, UI_KIND_RECT, UI_KIND_SAMPLED_SHADOW, UI_KIND_SECTOR, UI_KIND_SHADOW,
 	UI_KIND_TRAPEZOID, UI_SLUG_BAND_CAPACITY, UI_SLUG_CURVE_CAPACITY, UiBlurDrawElement, UiBlurFilterPush,
 	UiBlurHalfPathRegions, UiBlurKernel, UiBlurPathRegions, UiClipMaskEntry, UiCurveDrawElement, UiDrawElement, UiDrawList,
@@ -58,8 +58,6 @@ struct UiVaryings {
 	primitive: u32,
 	pixel_position: [f32; 2],
 	uv: [f32; 2],
-	curve_from: [f32; 4],
-	curve_to: [f32; 2],
 	backdrop_position: Option<[f32; 2]>,
 }
 
@@ -174,8 +172,6 @@ impl UiFragmentVm {
 	fn run(&mut self, varyings: UiVaryings, textures: &mut [(&str, u32, &mut Texture)]) -> [f32; 4] {
 		let inputs = [
 			Value::Vec2F(varyings.backdrop_position.unwrap_or(varyings.pixel_position)),
-			Value::Vec4F(varyings.curve_from),
-			Value::Vec2F(varyings.curve_to),
 			Value::Vec2F(varyings.pixel_position),
 			Value::U32(varyings.primitive),
 			Value::Vec2F(varyings.uv),
@@ -192,7 +188,9 @@ impl UiFragmentVm {
 		for (loc, input) in inputs.into_iter().enumerate() {
 			desc.set_input(loc as u8, input);
 		}
-		self.executable.run_main(&mut desc).unwrap();
+		// The fragment shades the pixel its laid-out position is in, which holds for whatever isn't turned.
+		let lane = besl::vm::Lane { thread_id: varyings.pixel_position.map(|at| at.max(0.0) as u32), ..Default::default() };
+		self.executable.run_lane(&mut desc, &besl::vm::ExecutionConfig::default(), lane).unwrap();
 		desc.output(0).unwrap().try_into().unwrap()
 	}
 }
@@ -224,17 +222,14 @@ impl UiVertexVm {
 		desc.set_vertex_index(vertex_index);
 		self.executable.run_main(&mut desc).unwrap();
 		let vec2 = |loc: u8| -> [f32; 2] { desc.output(loc).unwrap().try_into().unwrap() };
-		let vec4 = |loc: u8| -> [f32; 4] { desc.output(loc).unwrap().try_into().unwrap() };
-		let primitive: u32 = desc.output(4).unwrap().try_into().unwrap();
+		let primitive: u32 = desc.output(2).unwrap().try_into().unwrap();
 		(
 			desc.position().unwrap(),
 			UiVaryings {
 				primitive,
-				pixel_position: vec2(3),
-				uv: vec2(5),
+				pixel_position: vec2(1),
+				uv: vec2(3),
 				backdrop_position: Some(vec2(0)),
-				curve_from: vec4(1),
-				curve_to: vec2(2),
 			},
 		)
 	}

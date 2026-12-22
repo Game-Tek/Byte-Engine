@@ -40,10 +40,10 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   drawer's display width moves, so its list is never laid out again. The pointer
   hits the logical width, so the shell sets that once, as the drawer starts to
   move, and the slim drawer leaves the entity's its clicks.
-- **Seam.** Two curves, declared by `seam` in `shell.rs`, draw the line between
-  the drawers and around the selected row. Their shapes never change: they slide
-  with the list's highlight and with the scene drawer's edge, so nothing is
-  outlined again.
+- **Seam.** One curve, declared by `seam` in `shell.rs`, draws the line between
+  the drawers and around the selected row. It slides with the list's highlight,
+  and `seam_outline` routes it again only while the scene drawer changes width.
+  Keep it one curve: two translucent strokes show where they overlap.
 - **Icons.** The icon registry is `Shell` state, so a view looks an icon up
   with `find_icon` and hands the kit the `Vector`. Every place has an icon: the
   application's, or the editor's own from `views/icons.rs`. The editor's own are

@@ -744,15 +744,23 @@ impl AnimationFrame<'_> {
 	/// Edits the container `target` with `setup`, as [`EvaluationContext::update_container`] does. An element removed
 	/// since is skipped, so an animation can outlive what it drove.
 	pub fn update_container(&mut self, target: Id, setup: impl Setup<Container>) {
+		self.update(target, setup);
+	}
+
+	/// Edits the curve `target` with `setup`, as [`EvaluationContext::update_curve`] does, such as routing it again while
+	/// what it outlines changes size. See [`Self::update_container`].
+	pub fn update_curve(&mut self, target: Id, setup: impl Setup<Curve>) {
+		self.update(target, setup);
+	}
+
+	fn update<K: ElementKind>(&mut self, target: Id, setup: impl Setup<K>) {
 		let updated = self.tree.update_element(target, |element, spares| {
-			super::properties::properties::<Container>(element, spares)
-				.map(setup)
-				.is_some()
+			super::properties::properties::<K>(element, spares).map(setup).is_some()
 		});
 		match updated {
 			Some(true) => {}
 			Some(false) => log::error!(
-				"An animation skipped an edit because its target isn't a container. The most likely cause is passing the id of a text or an image to `update_container`. Pass a container's id instead."
+				"An animation skipped an edit because its target is another kind of element. The most likely cause is passing the id of a text or an image to `update_container` or `update_curve`. Call the method that matches the element."
 			),
 			None => log::debug!("An animation skipped an edit because its target was removed."),
 		}

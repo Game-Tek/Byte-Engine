@@ -55,11 +55,13 @@ pub(super) const MAX_UI_PRIMITIVES: usize = 1 << 17;
 pub(super) const MAX_UI_MASKS: usize = 1 << 12;
 /// The most material parameter entries one frame's material fills can hold; see [`UiMaterialPlacement`].
 pub(super) const MAX_UI_MATERIAL_PARAMETERS: usize = 1 << 12;
-/// Largest distance between a cubic slice and the quadratic the shader draws in its place.
+/// Largest distance between a slice of a cubic and the quadratic drawn in its place.
 pub(super) const CURVE_QUADRATIC_TOLERANCE_PIXELS: f32 = 0.05;
 /// Largest distance a curve piece may bulge from its chord, which keeps its bounding box tight.
 pub(super) const CURVE_PIECE_BULGE_PIXELS: f32 = 4.0;
-pub(super) const MAX_CURVE_PIECES: u32 = 64;
+pub(super) const MAX_SEGMENT_PIECES: u32 = 64;
+/// The most pieces one curve is drawn in, which [`curve_bits`] has room for.
+pub(super) const MAX_CURVE_PIECES: usize = u16::MAX as usize;
 pub(super) const CURVE_AA_WIDTH_PIXELS: f32 = 1.0;
 
 /// Shared painter-order placement, layout box, and clip/mask for all draw-list entry kinds.
@@ -576,10 +578,6 @@ pub(super) const UI_KIND_TRAPEZOID: u32 = 13;
 pub(super) const UI_KIND_TRAPEZOID_BLUR: u32 = 14;
 /// The widest shadow sigma, in pixels, that the backdrop blur's filter can reach.
 pub(super) const UI_MAX_SAMPLED_SHADOW_SIGMA: f32 = UI_BLUR_SIGMA_SCALE * 8.0;
-/// Curve piece flags: the piece's segment rounds off its start or its end.
-pub(super) const UI_CURVE_CAP_START: u32 = 1;
-pub(super) const UI_CURVE_CAP_END: u32 = 2;
-
 /// [`UiPrimitive`] header bit layout (`kind:4 | mask:12 | paint:16`), matching `layouts/ui.besl` ([`MAX_UI_MASKS`], [`MAX_UI_PAINTS`]).
 const HEADER_MASK_SHIFT: u32 = 4;
 const HEADER_PAINT_SHIFT: u32 = 16;
@@ -609,12 +607,12 @@ pub(super) fn shape_bits(corner_exponent: f32, rounded: bool, stroked: bool) -> 
 	exponent << SHAPE_EXPONENT_SHIFT | if rounded { SHAPE_ROUNDED } else { 0 } | if stroked { SHAPE_STROKED } else { 0 }
 }
 
-/// Packs curve piece `data0` (`piece | count<<8 | caps<<16` using [`UI_CURVE_CAP_START`]/[`UI_CURVE_CAP_END`], [`MAX_CURVE_PIECES`] <= 255).
-pub(super) fn curve_bits(piece: u32, count: u32, caps: u32) -> u32 {
-	debug_assert!(piece < count && count <= MAX_CURVE_PIECES && caps <= 3);
-	piece | count << 8 | caps << 16
+/// Packs curve piece `data0`: `piece`, its place among its curve's pieces, and how many there are, up to
+/// [`MAX_CURVE_PIECES`].
+pub(super) fn curve_bits(piece: usize, count: usize) -> u32 {
+	debug_assert!(piece < count && count <= MAX_CURVE_PIECES);
+	piece as u32 | (count as u32) << 16
 }
-const _: () = assert!(MAX_CURVE_PIECES <= 255);
 
 /// 64-byte (one cache line) GPU quad record matching `layouts/ui.besl`, pulled as 6 vertices without vertex/index buffers.
 /// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store their strength in `color.x` and resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]).

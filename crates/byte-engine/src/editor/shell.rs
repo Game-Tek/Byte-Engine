@@ -39,7 +39,7 @@ use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
-use crate::ui::{Anchor, Id, LayoutExtent, Position, Size, Sizing, Transform, UiPoint, Vector, flow};
+use crate::ui::{Anchor, Curve, Id, LayoutExtent, Position, Properties, Size, Sizing, Transform, UiPoint, Vector, flow};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
@@ -278,7 +278,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	let (mut sidebar, mut content, title) = sidebar(root).await;
 	let (mut highlight, mut empty) = scene_list(&mut content).await;
 	let well = scene_search(&mut content).await;
-	let (mut seam, seam_row, seam_edge) = seam(&mut sidebar.frame).await;
+	let (mut seam, seam_line) = seam(&mut sidebar.frame).await;
 	// The line where the drawers meet while no entity is selected, and so no seam is drawn.
 	let mut divider = sidebar
 		.frame
@@ -308,8 +308,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 				frame.update_container(id, |c| c.display_width(inner.into()));
 			}
 			frame.update_container(title_id, |c| c.opacity(v.current));
-			frame.update_container(seam_row, |c| c.display_width((width - SEAM_SPLIT).into()));
-			frame.update_container(seam_edge, |c| c.transform(seam_transform(width)));
+			frame.update_curve(seam_line, |c| seam_outline(c, width));
 			frame.update_container(divider_id, |c| c.transform(Transform::identity().translate_x(width)));
 		})
 		.await;
@@ -556,84 +555,49 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (kit::Highlight<S
 	(highlight, empty)
 }
 
-/// How far left of the scene drawer's right edge the seam's two pieces meet.
-const SEAM_SPLIT: f32 = INSET + CONTROL_CORNER + 1.0;
-/// The width of the seam's right piece.
-const SEAM_EDGE_WIDTH: f32 = 16.0;
+/// How far the seam reaches past the selected row both ways: beyond the window, so sliding it moves the tab without
+/// outlining it again, and a tab slid out of the window leaves the line in it.
+const SEAM_REACH: f32 = 4096.0;
 
-/// Declares the line where the entity's drawer meets the scene drawer `frame`: down their shared edge, except around the
-/// selected row, whose outline flares into it as a browser's tab does. It slides with the list's highlight. Returns it
-/// with the ids of its pieces: the row's outline, which shows as far as the drawer is wide, less [`SEAM_SPLIT`], and the
-/// edge with its flares, which [`seam_transform`] keeps on the drawer's edge.
-///
-/// The line and its elements reach past the window both ways, so sliding it moves the tab without outlining it again,
-/// and a tab slid out of the window leaves the line in it.
-async fn seam(frame: &mut EvaluationContext<Shell>) -> (kit::Highlight<Shell>, Id, Id) {
-	const REACH: f32 = 4096.0;
-	/// How far a cubic's control points sit from its ends to draw a quarter circle, as a fraction of the radius.
-	const ARC: f32 = 0.5523;
-	const R: f32 = CONTROL_CORNER;
-	const K: f32 = R * (1.0 - ARC);
-	// The line's middle runs half a unit inside the row, which puts the one-unit line on whole units.
-	const LEFT: f32 = 0.5;
-	const TOP: f32 = REACH + 0.5;
-	const BOTTOM: f32 = REACH + ROW_HEIGHT - 0.5;
-	// Both within the right piece: the line down the drawers' edge, and where the piece starts.
-	const EDGE: f32 = SEAM_EDGE_WIDTH - 0.5;
-	const START: f32 = SEAM_EDGE_WIDTH + INSET - SEAM_SPLIT;
-
-	let position = Position::absolute(kit::TUCK + INSET, LIST_TOP - REACH);
-	let mut seam = kit::Highlight::declare(frame, position, PANEL_WIDTH - INSET, REACH * 2.0).await;
+/// Declares the line where the entity's drawer meets the scene drawer `frame`, which slides with the list's highlight,
+/// and returns it with the id of its curve; see [`seam_outline`].
+async fn seam(frame: &mut EvaluationContext<Shell>) -> (kit::Highlight<Shell>, Id) {
+	let position = Position::absolute(kit::TUCK + INSET, LIST_TOP - SEAM_REACH);
+	let mut seam = kit::Highlight::declare(frame, position, PANEL_WIDTH - INSET, SEAM_REACH * 2.0).await;
 	seam.frame.update_container(|c| c.style([]).clip(false)).await;
-	let mut row = seam
+	let line = seam
 		.frame
-		.element("row")
-		.container(|c| {
-			c.absolute_position(0, 0)
-				.width((PANEL_WIDTH - SEAM_SPLIT).into())
-				.height(Sizing::full())
-				.clip(true)
-		})
-		.await;
-	row.element("line")
-		.curve(|c| {
-			c.style([theme::selection_edge()])
-				.line((PANEL_WIDTH, TOP), (LEFT + R, TOP))
-				.cubic((LEFT + R, TOP), (LEFT + K, TOP), (LEFT, TOP + K), (LEFT, TOP + R))
-				.line((LEFT, TOP + R), (LEFT, BOTTOM - R))
-				.cubic((LEFT, BOTTOM - R), (LEFT, BOTTOM - K), (LEFT + K, BOTTOM), (LEFT + R, BOTTOM))
-				.line((LEFT + R, BOTTOM), (PANEL_WIDTH, BOTTOM))
-		})
-		.await;
-	let mut edge = seam
-		.frame
-		.element("edge")
-		.container(|c| {
-			c.absolute_position(0, 0)
-				.width(SEAM_EDGE_WIDTH.into())
-				.height(Sizing::full())
-				.clip(false)
-				.transform(seam_transform(PANEL_WIDTH))
-		})
-		.await;
-	edge.element("line")
-		.curve(|c| {
-			c.style([theme::selection_edge()])
-				.line((EDGE, 0.0), (EDGE, TOP - R))
-				.cubic((EDGE, TOP - R), (EDGE, TOP - K), (EDGE - K, TOP), (EDGE - R, TOP))
-				.line((EDGE - R, TOP), (START, TOP))
-				.line((START, BOTTOM), (EDGE - R, BOTTOM))
-				.cubic((EDGE - R, BOTTOM), (EDGE - K, BOTTOM), (EDGE, BOTTOM + K), (EDGE, BOTTOM + R))
-				.line((EDGE, BOTTOM + R), (EDGE, REACH * 2.0))
-		})
-		.await;
-	let (row, edge) = (row.id(), edge.id());
-	(seam, row, edge)
+		.element("line")
+		.curve(|c| seam_outline(c.style([theme::selection_edge()]), PANEL_WIDTH))
+		.await
+		.id();
+	(seam, line)
 }
 
-/// The transform that puts the seam's right piece on the edge of a scene drawer that shows `width` of itself.
-fn seam_transform(width: f32) -> Transform {
-	Transform::identity().translate_x(width - INSET - SEAM_EDGE_WIDTH)
+/// Routes the seam of a scene drawer that shows `width` of itself: down the drawers' shared edge, except around the
+/// selected row, whose outline flares into it as a browser's tab does.
+fn seam_outline(curve: Properties<Curve>, width: f32) -> Properties<Curve> {
+	// The corners match the row's tint, whose edge is half a unit outside the line's middle.
+	const R: f32 = CONTROL_CORNER - 0.5;
+	/// How far from the corner a cubic's control points sit to draw a [`SQUIRCLE`]'s, as a fraction of the radius: it puts
+	/// the cubic's middle on the superellipse's, `1 - 2^(-1/3)` of the radius in from both sides.
+	const K: f32 = R * 0.2168;
+	// The line's middle runs half a unit inside the row, which puts the one-unit line on whole units.
+	const LEFT: f32 = 0.5;
+	const TOP: f32 = SEAM_REACH + 0.5;
+	const BOTTOM: f32 = SEAM_REACH + ROW_HEIGHT - 0.5;
+	let edge = width - INSET - 0.5;
+	curve
+		.clear_segments()
+		.line((edge, 0.0), (edge, TOP - R))
+		.cubic((edge, TOP - R), (edge, TOP - K), (edge - K, TOP), (edge - R, TOP))
+		.line((edge - R, TOP), (LEFT + R, TOP))
+		.cubic((LEFT + R, TOP), (LEFT + K, TOP), (LEFT, TOP + K), (LEFT, TOP + R))
+		.line((LEFT, TOP + R), (LEFT, BOTTOM - R))
+		.cubic((LEFT, BOTTOM - R), (LEFT, BOTTOM - K), (LEFT + K, BOTTOM), (LEFT + R, BOTTOM))
+		.line((LEFT + R, BOTTOM), (edge - R, BOTTOM))
+		.cubic((edge - R, BOTTOM), (edge - K, BOTTOM), (edge, BOTTOM + K), (edge, BOTTOM + R))
+		.line((edge, BOTTOM + R), (edge, SEAM_REACH * 2.0))
 }
 
 /// Declares the scene's search field under the list in `content`, and returns the id of its well.
@@ -778,13 +742,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				.with(|shell: &mut Shell| {
 					let shown = palette_shown(&shell.layers)?;
 					let thumbnails: Vec<_> = (shown.0.iter())
-						.map(|entry| {
-							shell
-								.thumbnails
-								.get(&entry.label)
-								.filter(|_| entry.has_thumbnail())
-								.cloned()
-						})
+						.map(|entry| shell.thumbnails.get(&entry.label).filter(|_| entry.has_thumbnail()).cloned())
 						.collect();
 					Some((shown, thumbnails))
 				})
@@ -1338,7 +1296,8 @@ async fn delete_button(ctx: &mut EvaluationContext<Shell>) {
 /// Looks up the editor icon for `purpose`; see [`crate::editor::views::icons`].
 pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static str) -> Vector {
 	// Copy out only the one icon, since the shell can't stay borrowed across a declaration.
-	ctx.with(move |shell: &mut Shell| icons::find(&shell.icons, purpose).clone()).await
+	ctx.with(move |shell: &mut Shell| icons::find(&shell.icons, purpose).clone())
+		.await
 }
 
 /// Editable entity name field (shows `–` with no selection; ignores empty submissions).
@@ -1363,8 +1322,12 @@ async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			};
 			text.update_text(|t| t.content("")).await;
 			let typed = field.type_text(&label, typing).await;
-			if let Some(typed) = typed.map(|typed| typed.trim().to_owned()).filter(|typed| !typed.is_empty() && *typed != name) {
-				ctx.with(move |shell: &mut Shell| shell.edit_selection(Change::Name(typed))).await;
+			if let Some(typed) = typed
+				.map(|typed| typed.trim().to_owned())
+				.filter(|typed| !typed.is_empty() && *typed != name)
+			{
+				ctx.with(move |shell: &mut Shell| shell.edit_selection(Change::Name(typed)))
+					.await;
 			}
 			shown = None;
 		}
@@ -1383,7 +1346,9 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 	field
 		.well
 		.element("label")
-		.text(setting.label, |t| kit::text_style(TextRole::Detail)(t).style([solid(label_color)]))
+		.text(setting.label, |t| {
+			kit::text_style(TextRole::Detail)(t).style([solid(label_color)])
+		})
 		.await;
 	let mut value = kit::label(&mut field.well, "value", "–", TextRole::Value).await;
 
@@ -1528,7 +1493,11 @@ mod tests {
 		let size = Size::new(800, 600);
 		let allocator = bumpalo::Bump::new();
 		let mut shell = super::Shell::new(size, super::icons::defaults());
-		let graph = Graph::open("a.bemx", r#"{ nodes: [{ name: "surface", node: "surface", roughness: 0.5 }] }"#).unwrap();
+		let graph = Graph::open(
+			"a.bemx",
+			r#"{ nodes: [{ name: "surface", node: "surface", roughness: 0.5 }] }"#,
+		)
+		.unwrap();
 		shell.layers.push(Layer::Graph(graph));
 		let mut engine = Engine::with_context(shell);
 		engine.mount(async |ctx| super::window(ctx).await);
@@ -1568,7 +1537,10 @@ mod tests {
 		let nodes: std::collections::HashMap<NodeId, Node> = tree.nodes.into_iter().collect();
 		let has = |role: Role, label: &str| nodes.values().any(|node| node.role() == role && node.label() == Some(label));
 		assert!(has(Role::List, "Scene"), "the scene list");
-		assert!(has(Role::SearchInput, "Search by name, or type:Camera"), "the scene's search field");
+		assert!(
+			has(Role::SearchInput, "Search by name, or type:Camera"),
+			"the scene's search field"
+		);
 		// A name comes from a label, or from a text somewhere inside.
 		fn named(nodes: &std::collections::HashMap<NodeId, Node>, node: &Node) -> bool {
 			node.label().is_some()
@@ -1580,7 +1552,10 @@ mod tests {
 			.values()
 			.filter(|node| controls.contains(&node.role()) && !named(&nodes, node))
 			.count();
-		assert!(nodes.values().any(|node| controls.contains(&node.role())), "the open editor shows controls");
+		assert!(
+			nodes.values().any(|node| controls.contains(&node.role())),
+			"the open editor shows controls"
+		);
 		assert_eq!(unnamed, 0, "every control has a name");
 	}
 

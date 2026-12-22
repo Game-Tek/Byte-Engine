@@ -170,9 +170,10 @@ A curve starts at full size with no segments.
 | Segments | Lines, quadratics, and cubics | None | Points in layout units from the element's origin. An outline sets the size too. |
 | Hit width | Optional layout units | None | Kept only when finite and positive, before the inherited scale. |
 
-Only stroke layers draw a curve. Strokes extend outward and scale with the
-smaller inherited scale factor; points scale with both. Editing segments
-repaints without replaying layout.
+Only stroke layers draw a curve, each as one [stroke](/docs/reference/gui/styles#curve-strokes)
+along all of its segments. Its width scales with the smaller inherited scale
+factor; points scale with both. Editing segments repaints without replaying
+layout.
 
 ### Path
 

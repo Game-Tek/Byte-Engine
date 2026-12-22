@@ -481,6 +481,10 @@ Deferred on 2026-11-19 from a UI CPU and GPU memory report.
 - Store each distinct inherited clip mask once in the layout engine's visual state and carry 32-bit indices, keeping mask identity across incremental updates (160 to 72 bytes per tree slot).
 - Patch retained damage footprints in place on incremental renders when membership and indices are stable, instead of resizing and refilling the scratch array (`layout/engine.rs`).
 
+## UI linear-light blending (deferred)
+
+- Blend the UI layer in linear light instead of display values. A half-covered edge pixel now lands midway in display values, which gives off less than half the light, so antialiased curves look dimmer than straight runs on whole pixels. The editor's selected-row outline shows it: its corners give off about 10 percent less light than its straight parts, though their coverage is right. Every translucent color shifts, so retune the editor's glass, tints, hairlines, and shadows (`crates/byte-engine/src/editor/kit/theme.rs`), check text weight, and compare before and after screenshots. Don't correct the coverage of strokes alone: the shader doesn't know what lies behind a pixel, so a correction that suits a light line on a dark panel is wrong for a dark hairline.
+
 ## Set layout sharing (deferred)
 
 Deferred on 2026-11-24 from the review of surviving `Arc`s.

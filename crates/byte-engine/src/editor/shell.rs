@@ -996,12 +996,15 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
 	let mut kind = kit::label(&mut row.element, "kind", "", TextRole::Detail).await;
 	// The scene's revision, which a rename advances, so the row reads its names only when they may have changed.
 	let mut revision = ctx.proactive(|shell: &Shell| shell.scene_revision);
+	// The selected row opens into the entity's drawer, so a closed box under the pointer would cut it off.
+	let mut selected = ctx.proactive(move |shell: &Shell| shell.selected == Some(handle));
 
 	loop {
 		select! {
 			_ = row.clicked() => {
 				ctx.with(move |shell: &mut Shell| shell.selected = Some(handle)).await;
 			},
+			_ = selected.next() => {},
 			_ = revision.next() => {
 				let names = ctx
 					.with(move |shell: &mut Shell| {
@@ -1025,6 +1028,8 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
 				}
 			},
 		}
+		// After the wait, which holds the button.
+		row.set_chosen(selected.latest() == Some(&true)).await;
 	}
 }
 
